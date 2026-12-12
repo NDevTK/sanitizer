@@ -379,7 +379,7 @@ const tests = [
       // 1. Cross-origin CDN request must NOT be intercepted.
       let responded = false;
       listeners.fetch({
-        request: { url: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/min/vs/loader.min.js', cache: 'default', mode: 'cors' },
+        request: { url: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs/loader.min.js', cache: 'default', mode: 'cors' },
         respondWith: () => { responded = true; },
       });
       assertEqual(responded, false, 'cross-origin CDN request must bypass COI service worker');
@@ -549,7 +549,7 @@ const tests = [
       const csp = cspMatch[1];
       assert(csp.includes("default-src 'self'"), 'CSP sets default-src');
       assert(csp.includes("form-action 'none'"), 'CSP sets form-action none');
-      assert(csp.includes('https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.53.0/'),
+      assert(csp.includes('https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/'),
         'CSP pins Monaco CDN path');
       assert(/worker-src 'self' blob:;/.test(csp),
         'worker-src omits data: URI scheme');
