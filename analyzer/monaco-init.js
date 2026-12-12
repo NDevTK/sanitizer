@@ -4,8 +4,7 @@
   var CDN = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs';
 
   require.config({
-    paths: { vs: CDN },
-    'vs/nls': { availableLanguages: { '*': '' } }
+    paths: { vs: CDN }
   });
 
   require(['vs/editor/editor.main'], function () {
