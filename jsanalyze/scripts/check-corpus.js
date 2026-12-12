@@ -46,7 +46,7 @@ const CORPUS = [
   ['three.min.js',      'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js'],
   ['babel.min.js',      'https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.6/babel.min.js'],
   ['typescript.min.js', 'https://cdnjs.cloudflare.com/ajax/libs/typescript/5.3.3/typescript.min.js'],
-  ['monaco.editor.js',  'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/editor/editor.main.js'],
+  ['monaco.editor.js',  'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs/editor/editor.main.js'],
 ];
 
 function fetch(url, dest) {
