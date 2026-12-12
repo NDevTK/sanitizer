@@ -1,10 +1,9 @@
 // Monaco Editor initialization and multi-file project support.
 (function () {
   'use strict';
-  var CDN = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs';
 
   require.config({
-    paths: { vs: CDN }
+    paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs' }
   });
 
   require(['vs/editor/editor.main'], function () {
