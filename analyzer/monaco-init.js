@@ -8,21 +8,6 @@
     'vs/nls': { availableLanguages: { '*': '' } }
   });
 
-  var cachedWorkerUrl = null;
-  window.MonacoEnvironment = {
-    getWorkerUrl: function () {
-      if (!cachedWorkerUrl) {
-        var workerCode =
-          'self.MonacoEnvironment = { baseUrl: ' + JSON.stringify(CDN + '/') + ' };\n' +
-          'importScripts(' + JSON.stringify(CDN + '/base/worker/workerMain.js') + ');\n';
-        cachedWorkerUrl = URL.createObjectURL(
-          new Blob([workerCode], { type: 'text/javascript' })
-        );
-      }
-      return cachedWorkerUrl;
-    }
-  };
-
   require(['vs/editor/editor.main'], function () {
     var defaultInput = '<div style="position: fixed; z-index: -99; width: 100%; height: 100%">\n  <iframe credentialless loading="lazy" id="background" title="background" sandbox="allow-scripts" frameborder="0" height="100%" width="100%" src="https://ndevtk.github.io/Dynamic-Random/"></iframe>\n</div>\n<button onclick="alert(\'hello\')">Greet</button>\n<script>\nvar items = [\'Home\', \'About\', \'Contact\', location.search];\nvar html = \'<nav>\';\nfor (var i = 0; i < items.length; i++) {\n  html += \'<a href="/\' + items[i].toLowerCase() + \'"\' + \'>\' + items[i] + \'</a>\';\n}\nhtml += \'</nav>\';\ndocument.body.innerHTML = html;\n\nvar postMessageHandler = function(msg) {\n  var content = msg.data;\n  var msgObj = eval(content);\n  if (msgObj && msgObj.isActive) {\n    document.write("PostMessage arrived!");\n  }\n}\nwindow.addEventListener(\'message\', postMessageHandler, false);\n\nvar redirect = location.hash.slice(1);\nlocation.href = redirect;\n\nvar frame = document.createElement(\'iframe\');\nframe.src = redirect;\ndocument.body.appendChild(frame);\n<\/script>';
 
