@@ -280,7 +280,16 @@ function createCast(deps) {
             if (customIt.exact) {
               const uw = unwrapForAwaitItems(state, customIt.items);
               const res = allocArrayFromValues(ctx, uw.state, instr, 'fofc', uw.items, uw.items.length, loc);
-              return D.setReg(res.state, instr.dest, res.ref);
+              let outState = res.state;
+              if (customIt.iterObj) {
+                const fc = D.overlayGet(outState.heap, res.ref.objId);
+                if (fc) {
+                  outState = replaceHeapCell(outState, res.ref.objId, D.cellPatchMaps(fc, {
+                    meta: { iteratorObj: customIt.iterObj },
+                  }), false);
+                }
+              }
+              return D.setReg(outState, instr.dest, res.ref);
             }
             let jCustom = null;
             for (let ci = 0; ci < customIt.items.length; ci++) {
@@ -295,16 +304,18 @@ function createCast(deps) {
             const itemVal = jCustom
               ? D.withAssumptionIds(jCustom, [a.id])
               : D.opaque([a.id, ...(src.assumptionIds || [])], null, loc, src.labels);
+            const dynMeta = {
+              any: itemVal,
+              widened: D.concrete(true, 'boolean', loc),
+            };
+            if (customIt.iterObj) dynMeta.iteratorObj = customIt.iterObj;
             const dynCell = Object.freeze({
               kind: 'Array',
               fields: Object.freeze({
                 '0': itemVal,
                 length: D.opaque([a.id], 'Number', loc),
               }),
-              meta: Object.freeze({
-                any: itemVal,
-                widened: D.concrete(true, 'boolean', loc),
-              }),
+              meta: Object.freeze(dynMeta),
               typeName: 'Array',
               origin: loc,
             });
@@ -486,6 +497,61 @@ function createCast(deps) {
         loc
       );
       return D.setReg(state, instr.dest, D.opaque([a.id], null, loc, src && src.labels));
+    }
+    if (instr.castKind === 'closeIterator') {
+      const loc = instrLoc(ctx, instr);
+      if (src && src.kind !== D.V.BOTTOM) {
+        const variants = D.disjunctVariants(src);
+        for (let vi = 0; vi < variants.length; vi++) {
+          const v = variants[vi];
+          if (!v || v.kind !== D.V.OBJECT || !v.objId) continue;
+          const cell = D.overlayGet(state.heap, v.objId);
+          const iterObj = cell ? D.cellMeta(cell, 'iteratorObj') : null;
+          if (!iterObj || iterObj.kind === D.V.BOTTOM) continue;
+          const iterVars = D.disjunctVariants(iterObj);
+          for (let ii = 0; ii < iterVars.length; ii++) {
+            const iv = iterVars[ii];
+            if (!iv || iv.kind !== D.V.OBJECT || !iv.objId) continue;
+            let retFn = null;
+            const ic = D.overlayGet(state.heap, iv.objId);
+            if (ic && ic.kind === 'Proxy') {
+              const chain = resolveProxyChain(state, iv, 'get');
+              if (chain.revoked) state = markMayThrow(state);
+              for (let ti = 0; ti < chain.traps.length; ti++) {
+                const tr = chain.traps[ti];
+                const trRes = await invokeCalleeValue(
+                  ctx, state, instr, tr.trap, tr.handler,
+                  [tr.target, D.concrete('return', 'string', loc), iv], loc
+                );
+                state = trRes.state;
+                if (trRes.value && trRes.value.kind !== D.V.BOTTOM) {
+                  retFn = retFn ? D.join(retFn, trRes.value, ctx.typeDB) : trRes.value;
+                }
+              }
+              for (let ti = 0; ti < chain.targets.length; ti++) {
+                const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'return' }, loc);
+                if (tv && tv.kind !== D.V.BOTTOM) {
+                  retFn = retFn ? D.join(retFn, tv, ctx.typeDB) : tv;
+                }
+              }
+            } else {
+              retFn = propLookupForVariant(ctx, state, iv, { propName: 'return' }, loc);
+            }
+            if (!retFn || retFn.kind === D.V.BOTTOM ||
+                (retFn.kind === D.V.CONCRETE && retFn.value == null)) {
+              continue;
+            }
+            if (resolveCallableTargets(ctx, state, retFn, loc, null).targets.length > 0) {
+              const r = await invokeCalleeValue(ctx, state, instr, retFn, iv, [], loc);
+              state = r.state;
+              if (instr.forAwait && r.value && r.value.rejectionValue) {
+                state = D.addPendingThrown(state, r.value.rejectionValue, ctx.typeDB);
+              }
+            }
+          }
+        }
+      }
+      return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
     return D.setReg(state, instr.dest, src);
   }

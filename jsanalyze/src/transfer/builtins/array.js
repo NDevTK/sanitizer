@@ -286,9 +286,63 @@ function createArrayBuiltins(deps) {
         }), true);
       };
 
-      if (cell && cell.kind === 'ArrayBuffer' && m === 'slice') {
+      if (cell && cell.kind === 'ArrayBuffer' && (m === 'slice' || m === 'transfer' || m === 'transferToFixedLength' || m === 'resize')) {
         const curLen = (cell.fields && cell.fields.byteLength && cell.fields.byteLength.kind === D.V.CONCRETE && typeof cell.fields.byteLength.value === 'number')
           ? cell.fields.byteLength.value : null;
+        if (m === 'resize') {
+          const newLenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+          const nextLen = (newLenArg && newLenArg.kind === D.V.CONCRETE && typeof newLenArg.value === 'number' && newLenArg.value >= 0)
+            ? D.withFormula(D.concrete(Math.trunc(newLenArg.value), 'number', loc), SMT.mkConst(Math.trunc(newLenArg.value)))
+            : D.opaque([], 'Number', loc);
+          state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, {
+            fields: { byteLength: nextLen },
+          }), weak);
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        if (m === 'transfer' || m === 'transferToFixedLength') {
+          const newLenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+          let outLen;
+          if (!newLenArg || (newLenArg.kind === D.V.CONCRETE && newLenArg.value === undefined)) {
+            outLen = (cell.fields && cell.fields.byteLength) || D.opaque([], 'Number', loc);
+          } else if (newLenArg.kind === D.V.CONCRETE && typeof newLenArg.value === 'number' && newLenArg.value >= 0) {
+            outLen = D.withFormula(D.concrete(Math.trunc(newLenArg.value), 'number', loc), SMT.mkConst(Math.trunc(newLenArg.value)));
+          } else {
+            outLen = D.opaque([], 'Number', loc);
+          }
+          const abId = siteObjId(ctx, state, instr, 'abt');
+          const srcAny = D.cellMeta(cell, 'any');
+          const abCellObj = {
+            kind: 'ArrayBuffer',
+            fields: Object.freeze({ byteLength: outLen, detached: D.concrete(false, 'boolean', loc) }),
+            typeName: 'ArrayBuffer',
+            origin: loc,
+          };
+          if (srcAny) abCellObj.meta = Object.freeze({ any: srcAny });
+          state = writeHeapCell(state, abId, Object.freeze(abCellObj));
+          // Detach source buffer per ES2024 ArrayBufferCopyAndDetach.
+          if (!weak) {
+            const detachedCell = D.cellDeleteMeta(
+              D.cellPatchMaps(cell, {
+                fields: {
+                  byteLength: D.withFormula(D.concrete(0, 'number', loc), SMT.mkConst(0)),
+                  detached: D.concrete(true, 'boolean', loc),
+                },
+              }),
+              'any', 'writer'
+            );
+            state = replaceHeapCell(state, tv.objId, detachedCell, false);
+          } else {
+            state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, {
+              fields: {
+                byteLength: D.join((cell.fields && cell.fields.byteLength) || D.opaque([], 'Number', loc), D.concrete(0, 'number', loc)),
+                detached: D.opaque([], 'Boolean', loc),
+              },
+            }), true);
+          }
+          let outRef = D.objectRef(abId, 'ArrayBuffer', loc, tv.labels);
+          if (tv.assumptionIds && tv.assumptionIds.length > 0) outRef = D.withAssumptionIds(outRef, tv.assumptionIds);
+          return { state, value: outRef };
+        }
         let outLen = D.opaque([], 'Number', loc);
         if (curLen !== null) {
           const b0 = effectiveArgs[0] ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(0, 'number', loc);
@@ -504,6 +558,144 @@ function createArrayBuiltins(deps) {
           }), weak);
           state = propagateToBackingBuffer(state, cell, tv.objId, fillVal);
           return { state, value: tv };
+        }
+        if (m === 'copyWithin') {
+          const curLen = (cell.fields && cell.fields.length && cell.fields.length.kind === D.V.CONCRETE && typeof cell.fields.length.value === 'number')
+            ? cell.fields.length.value : null;
+          let cellAny = D.cellMeta(cell, 'any') || null;
+          if (cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+            const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+            const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
+            if (bAny) cellAny = cellAny ? D.join(cellAny, bAny) : bAny;
+          }
+          const nf = Object.assign(Object.create(null), cell.fields);
+          let copiedJoined = null;
+          const tArg = unwrapPromiseValue(effectiveArgs[0]);
+          const sArg = unwrapPromiseValue(effectiveArgs[1]);
+          const eArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+          const tOk = tArg && tArg.kind === D.V.CONCRETE && typeof tArg.value === 'number';
+          const sOk = sArg && sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number';
+          const eOk = !eArg || (eArg.kind === D.V.CONCRETE && (eArg.value === undefined || typeof eArg.value === 'number'));
+          if (curLen !== null && tOk && sOk && eOk) {
+            const normIdx = (v) => {
+              const iv = Math.trunc(v);
+              return iv < 0 ? Math.max(curLen + iv, 0) : Math.min(iv, curLen);
+            };
+            const to = normIdx(tArg.value);
+            const from = normIdx(sArg.value);
+            const fin = (eArg && typeof eArg.value === 'number') ? normIdx(eArg.value) : curLen;
+            const count = Math.min(fin - from, curLen - to);
+            const snap = [];
+            for (let k = 0; k < count; k++) {
+              const sk = String(from + k);
+              snap.push(hasOwn(cell.fields, sk) ? cell.fields[sk] : (cellAny || D.concrete(0, 'number', loc)));
+            }
+            for (let k = 0; k < count; k++) {
+              const tk = String(to + k);
+              const sv = snap[k];
+              nf[tk] = (weak && hasOwn(nf, tk)) ? D.join(nf[tk], sv) : sv;
+              copiedJoined = copiedJoined ? D.join(copiedJoined, sv) : sv;
+            }
+          } else {
+            let allJoined = cellAny;
+            for (const k in cell.fields) {
+              if (/^\d+$/.test(k)) allJoined = allJoined ? D.join(allJoined, cell.fields[k]) : cell.fields[k];
+            }
+            if (allJoined) {
+              for (const k in nf) {
+                if (/^\d+$/.test(k)) nf[k] = D.join(nf[k], allJoined);
+              }
+              cellAny = cellAny ? D.join(cellAny, allJoined) : allJoined;
+              copiedJoined = allJoined;
+            }
+          }
+          const updates = { fields: nf };
+          if (cellAny) updates.meta = { any: cellAny };
+          state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, updates), weak);
+          if (copiedJoined) state = propagateToBackingBuffer(state, cell, tv.objId, copiedJoined);
+          return { state, value: tv };
+        }
+        if (m === 'with' || m === 'reverse' || m === 'toReversed' || m === 'sort' || m === 'toSorted') {
+          const curLen = (cell.fields && cell.fields.length && cell.fields.length.kind === D.V.CONCRETE && typeof cell.fields.length.value === 'number')
+            ? cell.fields.length.value : null;
+          let cellAny = D.cellMeta(cell, 'any') || null;
+          if (cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+            const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+            const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
+            if (bAny) cellAny = cellAny ? D.join(cellAny, bAny) : bAny;
+          }
+          let allJoined = cellAny;
+          for (const k in cell.fields) {
+            if (/^\d+$/.test(k)) allJoined = allJoined ? D.join(allJoined, cell.fields[k]) : cell.fields[k];
+          }
+          const isInPlace = m === 'reverse' || m === 'sort';
+          if (m === 'sort' || m === 'toSorted') {
+            const cmp = effectiveArgs[0];
+            if (cmp && cmp.kind !== D.V.BOTTOM && allJoined && isCallableValue(ctx, cmp)) {
+              const r = await invokeCalleeValue(ctx, state, instr, cmp, D.concrete(undefined, undefined, loc), [allJoined, allJoined], loc);
+              state = r.state;
+            }
+          }
+          const nf = Object.create(null);
+          nf.BYTES_PER_ELEMENT = D.concrete(bpe, 'number', loc);
+          nf.length = cell.fields.length || D.opaque([], 'Number', loc);
+          nf.byteLength = cell.fields.byteLength || D.opaque([], 'Number', loc);
+          nf.byteOffset = isInPlace ? (cell.fields.byteOffset || D.concrete(0, 'number', loc)) : D.concrete(0, 'number', loc);
+          let outAny = cellAny;
+          if (m === 'with') {
+            const idxArg = unwrapPromiseValue(effectiveArgs[0]);
+            const valArg = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(0, 'number', loc);
+            if (curLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
+              let idx = Math.trunc(idxArg.value);
+              if (idx < 0) idx = curLen + idx;
+              for (let i = 0; i < curLen; i++) {
+                nf[String(i)] = i === idx
+                  ? valArg
+                  : (hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : (cellAny || D.concrete(0, 'number', loc)));
+              }
+            } else {
+              outAny = allJoined ? D.join(allJoined, valArg) : valArg;
+            }
+            allJoined = allJoined ? D.join(allJoined, valArg) : valArg;
+          } else if ((m === 'reverse' || m === 'toReversed') && curLen !== null) {
+            for (let i = 0; i < curLen; i++) {
+              const srcKey = String(curLen - 1 - i);
+              const sv = hasOwn(cell.fields, srcKey) ? cell.fields[srcKey] : (cellAny || D.concrete(0, 'number', loc));
+              nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i))) ? D.join(cell.fields[String(i)], sv) : sv;
+            }
+          } else if (allJoined) {
+            for (const k in cell.fields) {
+              if (/^\d+$/.test(k)) nf[k] = allJoined;
+            }
+            outAny = allJoined;
+          }
+          if (isInPlace) {
+            if (cell.fields.buffer) nf.buffer = cell.fields.buffer;
+            const updates = { fields: nf };
+            if (outAny) updates.meta = { any: outAny };
+            state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, updates), weak);
+            if (allJoined) state = propagateToBackingBuffer(state, cell, tv.objId, allJoined);
+            return { state, value: tv };
+          }
+          const newId = siteObjId(ctx, state, instr, 'tac');
+          const abId = siteObjId(ctx, state, instr, 'tacab');
+          const abObj = {
+            kind: 'ArrayBuffer',
+            fields: Object.freeze({ byteLength: nf.byteLength }),
+            typeName: 'ArrayBuffer',
+            origin: loc,
+          };
+          if (allJoined) {
+            abObj.meta = Object.freeze({ any: allJoined, writer: D.concrete(newId, 'string', loc) });
+          }
+          state = writeHeapCell(state, abId, Object.freeze(abObj));
+          nf.buffer = D.objectRef(abId, 'ArrayBuffer', loc, tv.labels);
+          const newObj = {
+            kind: 'TypedArray', fields: Object.freeze(nf), typeName: tv.typeName || 'Uint8Array', origin: loc,
+          };
+          if (outAny) newObj.meta = Object.freeze({ any: outAny });
+          state = writeHeapCell(state, newId, Object.freeze(newObj));
+          return { state, value: D.objectRef(newId, tv.typeName || 'Uint8Array', loc, tv.labels) };
         }
       }
 
@@ -1943,15 +2135,25 @@ function createArrayBuiltins(deps) {
           }
         } else if (iter && iter.kind === D.V.OBJECT && iter.objId) {
           const c = D.overlayGet(state.heap, iter.objId);
-          if (isArrayCell(iter, c)) {
+          if (isArrayCell(iter, c) || (c && (c.kind === 'Arguments' || c.kind === 'TypedArray'))) {
             const info = inspectArrayCell(c);
+            let bufAny = null;
+            if (c && c.kind === 'TypedArray' && c.fields && c.fields.buffer &&
+                c.fields.buffer.kind === D.V.OBJECT && c.fields.buffer.objId) {
+              const bc = D.overlayGet(state.heap, c.fields.buffer.objId);
+              if (bc && bc.kind === 'ArrayBuffer') bufAny = D.cellMeta(bc, 'any') || null;
+            }
             if (info.exactLen !== null) {
               for (let i = 0; i < info.exactLen; i++) {
-                elems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
+                const ev = hasOwn(info.fields, String(i))
+                  ? info.fields[String(i)]
+                  : (c && c.kind === 'TypedArray' ? (bufAny || D.cellMeta(c, 'any') || D.concrete(0, 'number', loc)) : D.concrete(undefined, undefined, loc));
+                elems.push(ev);
               }
             } else {
               exact = false;
-              if (info.joinedElems) elems.push(info.joinedElems);
+              const j = info.joinedElems ? (bufAny ? D.join(info.joinedElems, bufAny) : info.joinedElems) : bufAny;
+              if (j) elems.push(j);
             }
           } else if (isSetCell(iter, c) || isGeneratorCell(iter, c)) {
             state = raiseGeneratorThrow(state, c);

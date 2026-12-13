@@ -1573,7 +1573,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           const c = D.overlayGet(state.heap, iter.objId);
           let iterElems = null;
           let iterExact = false;
-          if (c && isArrayCell(iter, c)) {
+          if (c && (isArrayCell(iter, c) || c.kind === 'Arguments')) {
             const info = inspectArrayCell(c);
             iterExact = info.exactLen !== null;
             iterElems = [];

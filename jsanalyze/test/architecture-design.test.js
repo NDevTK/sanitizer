@@ -2890,6 +2890,102 @@ const tests = [
         'real identifier el in inline script must still trigger __jsaEl renaming');
     },
   },
+  {
+    name: 'design 32: Declarative Shadow DOM & inert template CSP/dom-convert, meta refresh, manifest/srcset CSP, Object.toString/Arguments, ArrayBuffer.transfer, TypedArray copyWithin/with, & for-of IteratorClose',
+    async fn() {
+      const api = require('../src/index.js');
+      const csp = require('../consumers/csp-derive.js');
+      const dc = require('../consumers/dom-convert.js');
+
+      // 1. Inert <template> vs live Declarative Shadow DOM in CSP & dom-convert.
+      const inertCsp = await csp.derive(
+        '<html><body><template><script>alert(1)</script><button onclick="x()">hi</button></template></body></html>',
+        { z3: false }
+      );
+      assertEqual(inertCsp['report-unsafe-inline'], false, 'inert <template> must not trigger unsafe-inline in CSP');
+
+      const dsdCsp = await csp.derive(
+        '<html><body><div><template shadowrootmode="open"><script>alert(1)</script></template></div></body></html>',
+        { z3: false }
+      );
+      assertEqual(dsdCsp['report-unsafe-inline'], true, 'declarative shadow root inline script must trigger unsafe-inline');
+
+      const dsdConv = dc.convertHtmlMarkup(
+        '<html><body><div id="host"><template shadowrootmode="open"><script>alert(1)</script><style>p{color:red}</style><img src=x onerror="alert(2)"><a href="javascript:alert(3)">x</a></template></div></body></html>',
+        'index.html', null
+      );
+      assertEqual(dsdConv.extractedScripts.length, 1, 'DSD inline script must be extracted');
+      assertEqual(dsdConv.extractedStyles.length, 1, 'DSD inline style must be extracted');
+      assert(!/onerror|javascript:/i.test(dsdConv.html), 'DSD inline handler and javascript: URL must be stripped: ' + dsdConv.html);
+
+      const inertConv = dc.convertHtmlMarkup(
+        '<html><body><template><script>alert(1)</script><button onclick="x()">hi</button></template></body></html>',
+        'index.html', null
+      );
+      assertEqual(inertConv.extractedScripts.length, 0, 'inert <template> script must remain untouched');
+
+      // 2. <meta http-equiv="refresh"> defense-in-depth stripping in dom-convert (while HTML5 analyze keeps 0 flows).
+      const metaConv = dc.convertHtmlMarkup(
+        '<html><head><meta http-equiv="refresh" content="0;url=javascript:alert(1)"><meta http-equiv="refresh" content="5;url=https://example.com"></head><body></body></html>',
+        'index.html', null
+      );
+      assert(!/javascript:/i.test(metaConv.html), 'dom-convert must strip javascript: meta refresh');
+      assert(/https:\/\/example\.com/.test(metaConv.html), 'dom-convert must preserve benign https meta refresh');
+
+      const metaTrace = await api.analyze(
+        '<html><head><meta http-equiv="refresh" content="0;url=javascript:document.body.innerHTML=location.hash"></head><body></body></html>',
+        { z3: false }
+      );
+      assertEqual(metaTrace.taintFlows.length, 0, 'HTML5 meta refresh javascript: does not execute in modern browsers');
+
+      // 3. Static HTML CSP resources: picture/source srcset, link imagesrcset, preload document, manifest-src.
+      const resCsp = await csp.derive(
+        '<html><head><link rel="preload" as="image" imagesrcset="https://img1.example/a.webp 1x, https://img2.example/b.webp 2x">' +
+        '<link rel="preload" as="document" href="https://doc.example/p.html">' +
+        '<link rel="manifest" href="https://app.example/manifest.json"></head>' +
+        '<body><picture><source srcset="https://pic.example/hero.avif 1x"><img src="https://fallback.example/hero.jpg"></picture></body></html>',
+        { z3: false }
+      );
+      assert(resCsp['img-src'].includes('https://img1.example') &&
+             resCsp['img-src'].includes('https://img2.example') &&
+             resCsp['img-src'].includes('https://pic.example'),
+        'link imagesrcset and picture source srcset must populate img-src');
+      assert(resCsp['frame-src'].includes('https://doc.example'), 'link preload as=document must populate frame-src');
+      assert(Array.isArray(resCsp['manifest-src']) && resCsp['manifest-src'].includes('https://app.example'),
+        'link rel=manifest must populate manifest-src');
+      assert(csp.format(resCsp).includes('manifest-src '), 'csp.format must include manifest-src');
+
+      // 4. Object.prototype.toString tags, true Arguments cells, ArrayBuffer.transfer, TypedArray mutations, & for-of IteratorClose.
+      for (const [label, code, want] of [
+        ['toString-Uint8Array', 'if (Object.prototype.toString.call(new Uint8Array(1)) !== "[object Uint8Array]") document.body.innerHTML = location.hash;', 0],
+        ['toString-Int32Array', 'if (Object.prototype.toString.call(new Int32Array(1)) !== "[object Int32Array]") document.body.innerHTML = location.hash;', 0],
+        ['toString-ArrayBuffer', 'if (Object.prototype.toString.call(new ArrayBuffer(1)) !== "[object ArrayBuffer]") document.body.innerHTML = location.hash;', 0],
+        ['toString-DataView', 'if (Object.prototype.toString.call(new DataView(new ArrayBuffer(1))) !== "[object DataView]") document.body.innerHTML = location.hash;', 0],
+        ['toString-Promise', 'if (Object.prototype.toString.call(Promise.resolve(1)) !== "[object Promise]") document.body.innerHTML = location.hash;', 0],
+        ['toString-Blob', 'if (Object.prototype.toString.call(new Blob([])) !== "[object Blob]") document.body.innerHTML = location.hash;', 0],
+        ['toString-URL', 'if (Object.prototype.toString.call(new URL("https://example.com")) !== "[object URL]") document.body.innerHTML = location.hash;', 0],
+        ['toString-Arguments', 'function f() { if (Object.prototype.toString.call(arguments) !== "[object Arguments]") document.body.innerHTML = location.hash; } f();', 0],
+        ['isArray-Arguments-false', 'function f() { if (Array.isArray(arguments)) document.body.innerHTML = location.hash; } f();', 0],
+        ['slice-call-Arguments', 'function f() { const a = Array.prototype.slice.call(arguments); document.body.innerHTML = a[0]; } f(location.hash);', 1],
+        ['slice-call-TypedArray', 'const u = new Uint8Array([location.hash.charCodeAt(0)]); const a = Array.prototype.slice.call(u); document.body.innerHTML = String.fromCharCode(a[0]);', 1],
+        ['ab-transfer-taint', 'const ab = new ArrayBuffer(8); new Uint8Array(ab)[0] = location.hash.charCodeAt(0); const ab2 = ab.transfer(); document.body.innerHTML = new TextDecoder().decode(ab2);', 1],
+        ['ab-transfer-detaches', 'const ab = new ArrayBuffer(8); new Uint8Array(ab)[0] = location.hash.charCodeAt(0); ab.transfer(); if (!ab.detached || ab.byteLength !== 0) document.body.innerHTML = location.hash;', 0],
+        ['ab-transferToFixedLength', 'const ab = new ArrayBuffer(8); new Uint8Array(ab)[0] = location.hash.charCodeAt(0); const ab2 = ab.transferToFixedLength(); document.body.innerHTML = new TextDecoder().decode(ab2);', 1],
+        ['ta-copyWithin-taint', 'const u = new Uint8Array([location.hash.charCodeAt(0), 65]); u.copyWithin(1, 0, 1); document.body.innerHTML = String.fromCharCode(u[1]);', 1],
+        ['ta-copyWithin-overwrite', 'const u = new Uint8Array([location.hash.charCodeAt(0), 65]); u.copyWithin(0, 1, 2); document.body.innerHTML = String.fromCharCode(u[0]);', 0],
+        ['ta-with-taint', 'const u = new Uint8Array(4).with(0, location.hash.charCodeAt(0)); document.body.innerHTML = new TextDecoder().decode(u);', 1],
+        ['ta-toReversed-taint', 'const u = new Uint8Array([location.hash.charCodeAt(0), 65]).toReversed(); document.body.innerHTML = String.fromCharCode(u[1]);', 1],
+        ['for-of-break-return', 'let leaked = ""; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { leaked = location.hash; return { done: true }; } }; } }; for (const x of it) { break; } document.body.innerHTML = leaked;', 1],
+        ['for-of-return-return', 'let leaked = ""; function f() { const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { leaked = location.hash; return { done: true }; } }; } }; for (const x of it) { return 1; } } f(); document.body.innerHTML = leaked;', 1],
+        ['for-of-throw-return', 'let leaked = ""; const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { leaked = location.hash; return { done: true }; } }; } }; try { for (const x of it) { throw new Error("x"); } } catch (e) {} document.body.innerHTML = leaked;', 1],
+        ['for-of-normal-no-return', 'let leaked = ""; let n = 0; const it = { [Symbol.iterator]() { return { next() { return n++ < 1 ? { value: 1, done: false } : { done: true }; }, return() { leaked = location.hash; return { done: true }; } }; } }; for (const x of it) {} document.body.innerHTML = leaked;', 0],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

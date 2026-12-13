@@ -529,7 +529,7 @@ function createControlFlow(hooks) {
       emit(ctx.module, predExitBlock, { op: OP.CONST, dest: oneReg, value: 1 }, loc);
       updateBlock = createBlock(ctx.module);
       ctx.blocks.set(updateBlock.id, updateBlock);
-      forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null, isForOf: isOf };
+      forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null, isForOf: isOf, forAwait: !!(isOf && node.await) };
     }
 
     if (isLiveOpenBlock(predExitBlock)) {
@@ -1259,6 +1259,24 @@ function createControlFlow(hooks) {
     return null;
   }
 
+  function emitIteratorCloses(ctx, targetLoopDepth, poppedLoops, loc) {
+    if (!ctx._loopStack) return;
+    while (ctx._loopStack.length > targetLoopDepth) {
+      const lp = ctx._loopStack.pop();
+      poppedLoops.push(lp);
+      if (lp && lp.forInMeta && lp.forInMeta.isForOf && lp.forInMeta.keysReg != null &&
+          isLiveOpenBlock(ctx.currentBlock)) {
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CAST,
+          castKind: 'closeIterator',
+          dest: newRegister(ctx.module),
+          source: lp.forInMeta.keysReg,
+          forAwait: !!lp.forInMeta.forAwait,
+        }, loc || null);
+      }
+    }
+  }
+
   // Step-by-step abrupt completion unwinding (return / break / continue / throw):
   //   * Pops ONE `finally` frame at a time so an abrupt exit from an inner
   //     `finally` still unwinds outer `finally` blocks on `_finallyStack`.
@@ -1267,25 +1285,30 @@ function createControlFlow(hooks) {
   //     so throws inside `finally` never enter their own sibling `catch`.
   //   * Trims `ctx.scope` to `fin.outerScopeDepth` before lowering `finally` so
   //     inner block lexicals cannot shadow outer bindings inside `finally`.
-  //   * Interleaves `using` / `await using` disposal inner-to-outer with
-  //     crossed `catch` and `finally` boundaries.
+  //   * Interleaves `using` / `await using` disposal and `for-of` `IteratorClose`
+  //     inner-to-outer with crossed `catch` and `finally` boundaries.
   function startAbruptUnwind(ctx, unwind) {
     if (!ctx._finallyStack) ctx._finallyStack = [];
     if (!ctx._catchStack) ctx._catchStack = [];
     if (!ctx._withStack) ctx._withStack = [];
+    if (!ctx._loopStack) ctx._loopStack = [];
     if (!isLiveOpenBlock(ctx.currentBlock)) return;
     const targetCatchDepth = unwind.targetCatchDepth != null ? unwind.targetCatchDepth : 0;
+    const targetLoopDepth = unwind.targetLoopDepth != null ? unwind.targetLoopDepth : ctx._loopStack.length;
     if (ctx._finallyStack.length > unwind.targetFinallyDepth) {
       unwind.savedScope = snapshotScope(ctx.scope);
+      unwind.targetLoopDepth = targetLoopDepth;
       unwind.poppedFinallies = [];
       unwind.poppedCatches = [];
       unwind.poppedWiths = [];
+      unwind.poppedLoops = [];
       ctx._work.push({ kind: 'abrupt_step', unwind });
       return;
     }
-    // No crossed `finally` blocks: dispose exited frames inner-to-outer
-    // (popping exited catches as we leave their scope) then emit abrupt exit.
+    // No crossed `finally` blocks: dispose exited frames inner-to-outer,
+    // close exited `for-of` iterators, then emit abrupt exit.
     const poppedCatches = [];
+    const poppedLoops = [];
     for (let i = ctx.scope.frames.length - 1; i >= unwind.targetScopeDepth; i--) {
       while (ctx._catchStack.length > targetCatchDepth &&
              ctx._catchStack[ctx._catchStack.length - 1].outerScopeDepth > i) {
@@ -1294,6 +1317,10 @@ function createControlFlow(hooks) {
       hooks.emitDisposeForFrame(ctx, ctx.scope.frames[i]);
       if (!isLiveOpenBlock(ctx.currentBlock)) break;
     }
+    if (isLiveOpenBlock(ctx.currentBlock)) {
+      emitIteratorCloses(ctx, targetLoopDepth, poppedLoops, unwind.loc);
+    }
+    while (poppedLoops.length > 0) ctx._loopStack.push(poppedLoops.pop());
     while (poppedCatches.length > 0) ctx._catchStack.push(poppedCatches.pop());
     if (isLiveOpenBlock(ctx.currentBlock)) {
       unwind.complete(ctx);
@@ -1303,7 +1330,9 @@ function createControlFlow(hooks) {
   function abruptStep(ctx, task) {
     const u = task.unwind;
     const targetCatchDepth = u.targetCatchDepth != null ? u.targetCatchDepth : 0;
+    const targetLoopDepth = u.targetLoopDepth != null ? u.targetLoopDepth : ctx._loopStack.length;
     const restoreStacks = () => {
+      while (u.poppedLoops.length > 0) ctx._loopStack.push(u.poppedLoops.pop());
       while (u.poppedWiths.length > 0) ctx._withStack.push(u.poppedWiths.pop());
       while (u.poppedCatches.length > 0) ctx._catchStack.push(u.poppedCatches.pop());
       while (u.poppedFinallies.length > 0) ctx._finallyStack.push(u.poppedFinallies.pop());
@@ -1322,6 +1351,9 @@ function createControlFlow(hooks) {
         }
       }
       if (isLiveOpenBlock(ctx.currentBlock)) {
+        emitIteratorCloses(ctx, targetLoopDepth, u.poppedLoops, u.loc);
+      }
+      if (isLiveOpenBlock(ctx.currentBlock)) {
         u.complete(ctx);
       }
       restoreStacks();
@@ -1331,6 +1363,7 @@ function createControlFlow(hooks) {
     const fin = ctx._finallyStack[ctx._finallyStack.length - 1];
     const finScopeDepth = fin.outerScopeDepth != null ? fin.outerScopeDepth : ctx.scope.frames.length;
     const finCatchDepth = fin.catchDepth != null ? fin.catchDepth : ctx._catchStack.length;
+    const finLoopDepth = fin.loopDepth != null ? fin.loopDepth : ctx._loopStack.length;
     for (let i = ctx.scope.frames.length - 1; i >= finScopeDepth; i--) {
       while (ctx._catchStack.length > finCatchDepth &&
              ctx._catchStack[ctx._catchStack.length - 1].outerScopeDepth > i) {
@@ -1342,6 +1375,7 @@ function createControlFlow(hooks) {
         return;
       }
     }
+    emitIteratorCloses(ctx, finLoopDepth, u.poppedLoops, u.loc);
 
     // Pop ONE `finally`, its sibling `catch` (if still active), and any inner `with`.
     ctx._finallyStack.pop();
@@ -1370,12 +1404,16 @@ function createControlFlow(hooks) {
     const targetCatchDepth = target.catchDepth != null ? target.catchDepth : 0;
     const targetFinallyDepth = target.finallyDepth != null ? target.finallyDepth : 0;
     const targetScopeDepth = target.exitScopeDepth != null ? target.exitScopeDepth : 0;
+    const targetIdx = ctx._loopStack ? ctx._loopStack.indexOf(target) : -1;
+    const targetLoopDepth = targetIdx >= 0 ? targetIdx : 0;
     emitPreAbruptCatchFork(ctx, loc, targetCatchDepth);
 
     startAbruptUnwind(ctx, {
       targetFinallyDepth,
       targetCatchDepth,
       targetScopeDepth,
+      targetLoopDepth,
+      loc,
       complete: (c) => emitBreakJump(c, target, loc),
     });
   }
@@ -1393,13 +1431,6 @@ function createControlFlow(hooks) {
     });
   }
 
-  function finishAbruptBreakStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitBreakJump(ctx, task.target, task.loc);
-  }
-
   function lowerContinue(ctx, node, loc) {
     const labelName = node.label ? node.label.name : null;
     const target = findContinueTarget(ctx, labelName);
@@ -1412,12 +1443,16 @@ function createControlFlow(hooks) {
     const targetScopeDepth = target.bodyScopeDepth != null
       ? target.bodyScopeDepth
       : (target.exitScopeDepth != null ? target.exitScopeDepth : 0);
+    const targetIdx = ctx._loopStack ? ctx._loopStack.indexOf(target) : -1;
+    const targetLoopDepth = targetIdx >= 0 ? (targetIdx + 1) : (ctx._loopStack ? ctx._loopStack.length : 0);
     emitPreAbruptCatchFork(ctx, loc, targetCatchDepth);
 
     startAbruptUnwind(ctx, {
       targetFinallyDepth,
       targetCatchDepth,
       targetScopeDepth,
+      targetLoopDepth,
+      loc,
       complete: (c) => emitContinueJump(c, target, loc),
     });
   }
@@ -1434,13 +1469,6 @@ function createControlFlow(hooks) {
       block: ctx.currentBlock,
       scope: snapshotScope(ctx.scope),
     });
-  }
-
-  function finishAbruptContinueStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitContinueJump(ctx, task.target, task.loc);
   }
 
   // --- try / catch / finally lowering -------------------------------------
@@ -1533,6 +1561,7 @@ function createControlFlow(hooks) {
     if (!ctx._catchStack) ctx._catchStack = [];
     const outerCatchDepth = ctx._catchStack.length;
     const outerWithDepth = ctx._withStack ? ctx._withStack.length : 0;
+    const outerLoopDepth = ctx._loopStack ? ctx._loopStack.length : 0;
     if (finalizer) {
       ctx._finallyStack.push({
         finalizer,
@@ -1542,6 +1571,7 @@ function createControlFlow(hooks) {
         outerScopeDepth,
         catchDepth: outerCatchDepth,
         withDepth: outerWithDepth,
+        loopDepth: outerLoopDepth,
       });
     }
     const tryFinallyDepth = ctx._finallyStack.length;
@@ -1559,6 +1589,7 @@ function createControlFlow(hooks) {
         implicitCatchSources: [],
         finallyDepth: tryFinallyDepth,
         outerScopeDepth,
+        loopDepth: outerLoopDepth,
       });
     }
 
@@ -2392,11 +2423,16 @@ function createControlFlow(hooks) {
     const targetScopeDepth = catchEntry && catchEntry.outerScopeDepth != null
       ? catchEntry.outerScopeDepth
       : 0;
+    const targetLoopDepth = catchEntry && catchEntry.loopDepth != null
+      ? catchEntry.loopDepth
+      : 0;
 
     startAbruptUnwind(ctx, {
       targetFinallyDepth,
       targetCatchDepth,
       targetScopeDepth,
+      targetLoopDepth,
+      loc,
       complete: (c) => emitThrowTransfer(c, argReg, catchEntry, loc),
     });
   }
@@ -2418,13 +2454,6 @@ function createControlFlow(hooks) {
     emit(ctx.module, ctx.currentBlock, {
       op: OP.THROW, value: argReg,
     }, loc);
-  }
-
-  function finishAbruptThrowStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitThrowTransfer(ctx, task.argReg, task.catchEntry, task.loc);
   }
 
   function lowerVarDecl(ctx, node, loc) {
@@ -2480,6 +2509,8 @@ function createControlFlow(hooks) {
       targetFinallyDepth: 0,
       targetCatchDepth: 0,
       targetScopeDepth: 0,
+      targetLoopDepth: 0,
+      loc,
       complete: (c) => emitReturnInstr(c, reg, loc),
     });
   }
@@ -2490,13 +2521,6 @@ function createControlFlow(hooks) {
       op: OP.RETURN, value: reg,
     }, loc);
     ctx.fn.returns.push(reg);
-  }
-
-  function finishAbruptReturnStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitReturnInstr(ctx, task.valReg, task.loc);
   }
 
   return {
@@ -2526,16 +2550,12 @@ function createControlFlow(hooks) {
     abruptStep,
     lowerBreak,
     emitBreakJump,
-    finishAbruptBreakStep,
     lowerContinue,
     emitContinueJump,
-    finishAbruptContinueStep,
     lowerReturn,
     emitReturnInstr,
-    finishAbruptReturnStep,
     lowerThrow,
     emitThrowTransfer,
-    finishAbruptThrowStep,
     tryStartsWithPureThrow,
     beginTry,
     beginScriptRegion,

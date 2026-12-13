@@ -1425,6 +1425,17 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
 - **`ArrayBuffer` cross-view aliasing, `DataView`, & ES2025 `Uint8Array` base64/hex (`builtins/array.js`, `builtins/web.js`, `transfer/construct.js`, `transfer/props.js`).**
   Propagated writes from `TypedArray` numeric indices, `.set()`, `.fill()`, `.setFromBase64()`, `.setFromHex()`, `DataView.prototype.set*`, and `TextEncoder.prototype.encodeInto` into the backing `ArrayBuffer` cell's `meta.any` + `meta.writer` so sibling `TypedArray`/`DataView` views, `TextDecoder.decode(ab)`, `ArrayBuffer.prototype.slice`, and `toBase64`/`toHex` preserve taint without losing single-view element precision.
 
+### D46. Declarative Shadow DOM & inert `<template>`, `<meta http-equiv="refresh">`, static CSP resources, `Object.toString`/`Arguments`, `ArrayBuffer.transfer`, & `for-of` `IteratorClose`
+
+- **Declarative Shadow DOM, inert `<template>`, `<meta http-equiv="refresh">`, & static HTML CSP (`src/pipeline/prepare.js`, `consumers/csp-derive.js`, `consumers/dom-convert/html-markup.js`).**
+  `collectHtmlResources` now skips `tok.ignored || tok.inert` (eliminating false-positive `'unsafe-inline'` on inert `<template>` while still inspecting live `<template shadowrootmode="open"|"closed">`) and collects `<picture><source srcset>`, `<link rel="preload" as="image" imagesrcset>`, `<link rel="preload" as="document"|"object"|"embed">`, and `<link rel="manifest">` (`manifest-src` in `csp-derive`). `dom-convert/html-markup.js` blocks dangerous `<meta http-equiv="refresh">` URLs and uses shadow-root-aware template stacks so Declarative Shadow DOM templates extract inline `<script>`/`<style>` in place and strip live `on*`/`javascript:`/`style` attributes.
+- **ECMA-262 `Object.prototype.toString` & true `Arguments` cells (`transfer/interproc.js`, `transfer.js`, `transfer/construct.js`, `transfer/props.js`, `builtins/array.js`, `builtins/core.js`).**
+  Completed `objectToStringTagSingle` for `Promise` (before promise unwrapping), `TypedArray`, `ArrayBuffer`/`SharedArrayBuffer`, `DataView`, `BigInt`, `Symbol`, `Arguments`, `Class`, `Proxy`, and live ES/Web heap cells; changed `applyGetArgs` to emit `kind: 'Arguments', typeName: 'Object', nonEnum: ['length']` (so `Array.isArray(arguments) === false`, `Object.prototype.toString.call(arguments) === '[object Arguments]'`, and `Object.keys(arguments)` skips `length`), and extended `arrayLikeView`, `expandSpreadArgs`, `Array.from`, and `Promise` combinators for `Arguments`/`TypedArray`.
+- **ES2024 `ArrayBuffer` `transfer`/`transferToFixedLength`/`resize` & `TypedArray` `copyWithin`/`with`/`reverse`/`toReversed`/`sort`/`toSorted` (`builtins/array.js`).**
+  Modeled buffer transfer (preserving `meta.any` + detaching source buffer to `byteLength: 0, detached: true`), buffer resize, and in-place/copying TypedArray mutations with backing-buffer propagation.
+- **ECMA-262 §7.4.6 `for-of` `IteratorClose` & dead IR cleanup (`src/ir.js`, `src/ir/control-flow.js`, `src/transfer/eval-ops.js`, `src/transfer/cast.js`).**
+  Preserved live `iterObj` in `meta.iteratorObj` during `forOfItems`, emitted `OP.CAST(closeIterator)` in `startAbruptUnwind`/`abruptStep` whenever `break`/`continue`/`return`/`throw` exits a `for-of` loop (interleaved with `using` disposal and `finally`), and removed four unreachable legacy `finishAbrupt*Step` handlers.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

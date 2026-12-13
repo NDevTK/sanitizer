@@ -226,25 +226,61 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     return (top && !top.htmlInside) ? top.ns : null;
   }
 
+  function isShadowRootTemplate(tok) {
+    if (!tok || !Array.isArray(tok.attrs)) return false;
+    for (const a of tok.attrs) {
+      if (a && a.name === 'shadowrootmode') {
+        const m = String(a.value || '').trim().toLowerCase();
+        return m === 'open' || m === 'closed';
+      }
+    }
+    return false;
+  }
+
+  function extractMetaRefreshUrl(content) {
+    const s = String(content || '').trim();
+    const semi = s.indexOf(';');
+    if (semi < 0) return null;
+    let rest = s.slice(semi + 1).trim();
+    if (!rest) return null;
+    if (/^url\s*=/i.test(rest)) {
+      rest = rest.replace(/^url\s*=\s*/i, '').trim();
+    }
+    if (rest.length >= 2 && ((rest[0] === "'" && rest[rest.length - 1] === "'") ||
+        (rest[0] === '"' && rest[rest.length - 1] === '"'))) {
+      rest = rest.slice(1, -1).trim();
+    } else if (rest.length >= 1 && (rest[0] === "'" || rest[0] === '"')) {
+      const q = rest[0];
+      const end = rest.indexOf(q, 1);
+      rest = (end > 0 ? rest.slice(1, end) : rest.slice(1)).trim();
+    }
+    return rest || null;
+  }
+
   // First walk: extract executable inline <script> and <style> blocks
   // into external files. Non-JS script types (application/json, importmap,
   // application/ld+json, text/template, etc.) are preserved untouched.
-  // Content inside <template> is skipped so inert template markup is not broken.
+  // Content inside inert <template> is skipped, while live Declarative Shadow
+  // DOM (`<template shadowrootmode="open"|"closed">`) extracts inline scripts
+  // and styles in place so strict CSP is upheld.
   const nsStack1 = [];
-  let templateDepth1 = 0;
+  const tplStack1 = [];
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type === 'end') {
-      if (tok.tagName === 'template' && currentNs(nsStack1) === null && templateDepth1 > 0) templateDepth1--;
+      if (tok.tagName === 'template' && currentNs(nsStack1) === null && tplStack1.length > 0) tplStack1.pop();
       advanceNsStack(nsStack1, tok);
       continue;
     }
     if (tok.type !== 'start') continue;
     const curNs = currentNs(nsStack1);
     if (tok.tagName === 'template' && curNs === null) {
-      templateDepth1++;
+      const inInert = tplStack1.some(isSh => !isSh);
+      tplStack1.push(!inInert && isShadowRootTemplate(tok));
       continue;
     }
+
+    const inInertTpl1 = tplStack1.some(isSh => !isSh);
 
     if (tok.tagName === 'script') {
       const inSvg = curNs === SVG_NS;
@@ -260,7 +296,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
       }
       body = body.trim();
-      if (templateDepth1 > 0) {
+      if (inInertTpl1) {
         if (body) {
           report('unconverted', 'template-content', tok,
             'inline <script> inside <template> left unchanged');
@@ -299,7 +335,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
       }
       body = body.trim();
-      if (templateDepth1 > 0) {
+      if (inInertTpl1) {
         if (body) {
           report('unconverted', 'template-content', tok,
             'inline <style> inside <template> left unchanged');
@@ -408,19 +444,35 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
   let firstResourceHandlerElem = null;
   let lastHandlerElement = null;
   const nsStack2 = [];
-  let templateDepth2 = 0;
+  const tplStack2 = [];
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type === 'end') {
-      if (tok.tagName === 'template' && currentNs(nsStack2) === null && templateDepth2 > 0) templateDepth2--;
+      if (tok.tagName === 'template' && currentNs(nsStack2) === null && tplStack2.length > 0) tplStack2.pop();
       advanceNsStack(nsStack2, tok);
       continue;
     }
     if (tok.type !== 'start' && tok.type !== 'self') continue;
     const curNs2 = currentNs(nsStack2);
     if (tok.type === 'start' && tok.tagName === 'template' && curNs2 === null) {
-      templateDepth2++;
+      const inInert = tplStack2.some(isSh => !isSh);
+      tplStack2.push(!inInert && isShadowRootTemplate(tok));
       continue;
+    }
+
+    // Block `<meta http-equiv="refresh" content="...;url=javascript:...">` (and unsafe data:/vbscript:).
+    if (tok.tagName === 'meta' && curNs2 === null) {
+      const heAttr = (tok.attrs || []).find(a => a.name === 'http-equiv');
+      const contentAttr = (tok.attrs || []).find(a => a.name === 'content');
+      if (heAttr && contentAttr && String(heAttr.value || '').trim().toLowerCase() === 'refresh') {
+        const refreshUrl = extractMetaRefreshUrl(contentAttr.value);
+        if (refreshUrl && isDangerousStaticUrl(refreshUrl)) {
+          report('blocked', 'meta-refresh-url', tok,
+            'unsafe <meta http-equiv="refresh"> URL removed', { attribute: 'content' });
+          tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+          continue;
+        }
+      }
     }
 
     // Block SVG <animate>/<set>/<animateTransform> targeting href / xlink:href.
@@ -444,7 +496,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       }
     }
 
-    const inTemplate = templateDepth2 > 0;
+    const inInertTemplate = tplStack2.some(isSh => !isSh);
+    const inShadowRoot = !inInertTemplate && tplStack2.some(isSh => isSh);
     const rawEvents = [];
     let styleVal = null;
     let rawJsHref = null;
@@ -467,11 +520,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         continue;
       }
       if (isEventAttr(attr.name)) {
-        if (inTemplate) {
+        if (inInertTemplate) {
           report('unconverted', 'template-content', tok,
             attr.name + ' inside <template> cannot be bound with top-level document.querySelector',
             { attribute: attr.name });
           keepAttrs.push(attr);
+          continue;
+        }
+        if (inShadowRoot) {
+          report('blocked', 'shadow-root-handler', tok,
+            attr.name + ' removed from declarative shadow root <' + tok.tagName + '>',
+            { attribute: attr.name });
           continue;
         }
         rawEvents.push({ event: attr.name.slice(2), handler: attr.value });
@@ -485,11 +544,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
               'href="javascript:…" removed from <' + tok.tagName + '>', { attribute: 'href' });
             continue;
           }
-          if (inTemplate) {
+          if (inInertTemplate) {
             report('unconverted', 'template-content', tok,
               'href="javascript:…" inside <template> cannot be bound with top-level document.querySelector',
               { attribute: 'href' });
             keepAttrs.push(attr);
+            continue;
+          }
+          if (inShadowRoot) {
+            report('blocked', 'shadow-root-script-url', tok,
+              'href="javascript:…" removed from declarative shadow root <' + tok.tagName + '>',
+              { attribute: 'href' });
             continue;
           }
           rawJsHref = { attr, body: decodeJsUrlBody(jsBody) };
@@ -504,11 +569,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       if (attr.name === 'action' || attr.name === 'formaction') {
         const jsBody = extractJsSchemeBody(attr.value);
         if (jsBody !== null) {
-          if (inTemplate) {
+          if (inInertTemplate) {
             report('unconverted', 'template-content', tok,
               attr.name + '="javascript:…" inside <template> cannot be bound with top-level document.querySelector',
               { attribute: attr.name });
             keepAttrs.push(attr);
+            continue;
+          }
+          if (inShadowRoot) {
+            report('blocked', 'shadow-root-script-url', tok,
+              attr.name + '="javascript:…" removed from declarative shadow root <' + tok.tagName + '>',
+              { attribute: attr.name });
             continue;
           }
           rawJsAction = { attr: attr.name, body: decodeJsUrlBody(jsBody) };
@@ -529,11 +600,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         continue;
       }
       if (attr.name === 'style') {
-        if (inTemplate) {
+        if (inInertTemplate) {
           report('unconverted', 'template-content', tok,
             'style attribute inside <template> cannot be bound with top-level document.querySelector',
             { attribute: 'style' });
           keepAttrs.push(attr);
+          continue;
+        }
+        if (inShadowRoot) {
+          report('blocked', 'shadow-root-style', tok,
+            'inline style attribute removed from declarative shadow root <' + tok.tagName + '>',
+            { attribute: 'style' });
           continue;
         }
         styleVal = attr.value;

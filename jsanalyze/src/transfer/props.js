@@ -1632,7 +1632,7 @@ function createProps(deps) {
           }
           return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
         }
-        const isArrayCell = cell.kind === 'Array' || obj.typeName === 'Array';
+        const isArrayCell = cell.kind === 'Array' || cell.kind === 'Arguments' || obj.typeName === 'Array';
         let joined = null;
         for (const k in cell.fields) {
           if (isArrayCell && k === 'length') continue;

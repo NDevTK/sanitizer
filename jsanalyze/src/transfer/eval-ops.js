@@ -917,7 +917,7 @@ function createEvalOps(deps) {
         exact = false;
         break;
       }
-      return { state, items, exact };
+      return { state, items, exact, iterObj };
     } finally {
       ctx._inCustomIter.delete(guardKey);
     }

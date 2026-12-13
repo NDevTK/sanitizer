@@ -2226,8 +2226,12 @@ function createInterproc(deps) {
   // Array higher-order methods, Promise.then chaining, and Disjunct
   // callee fan-out). Returns `{ state, value }`.
   function objectToStringTagSingle(state, val, db) {
-    const target = unwrapPromiseValue(val);
-    if (!target || (target.kind === D.V.CONCRETE && target.value === undefined)) return 'Undefined';
+    if (!val) return 'Undefined';
+    if (val.typeName === 'Promise' || val._promiseBox || val.resolutionValue !== undefined || val.rejectionValue !== undefined) {
+      return 'Promise';
+    }
+    const target = val;
+    if (target.kind === D.V.CONCRETE && target.value === undefined) return 'Undefined';
     if (target.kind === D.V.CONCRETE && target.value === null) return 'Null';
     if (target.kind === D.V.CONCRETE) {
       if (target.value instanceof RegExp ||
@@ -2238,6 +2242,7 @@ function createInterproc(deps) {
       if (tv === 'string') return 'String';
       if (tv === 'number') return 'Number';
       if (tv === 'boolean') return 'Boolean';
+      if (tv === 'bigint') return 'BigInt';
       return null;
     }
     if (target.kind === D.V.ONE_OF) {
@@ -2252,15 +2257,45 @@ function createInterproc(deps) {
     if (target.kind === D.V.KEY_LIST) return 'Array';
     if (target.kind === D.V.OBJECT && target.objId) {
       const c = D.overlayGet(state.heap, target.objId);
-      if (c && (c.kind === 'Array' || target.typeName === 'Array')) return 'Array';
-      if (c && (c.kind === 'RegExp' || target.typeName === 'RegExp')) return 'RegExp';
-      if (c && (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'Date' || c.kind === 'Error')) return c.kind;
+      if (!c) return 'Object';
+      if (c.kind === 'Proxy') {
+        const chain = resolveProxyChain(state, target, null);
+        if (chain.targets.length === 1 && !chain.revoked) {
+          const pt = chain.targets[0];
+          if (pt && (pt.kind === D.V.CLOSURE || pt.kind === D.V.BOUND_METHOD || pt.boundCall)) return 'Function';
+          if (pt && pt.kind === D.V.OBJECT && pt.objId) {
+            const pc = D.overlayGet(state.heap, pt.objId);
+            if (pc && (pc.kind === 'Array' || pt.typeName === 'Array')) return 'Array';
+            if (pc && pc.kind === 'Class') return 'Function';
+          }
+        }
+        return 'Object';
+      }
+      if (c.kind === 'Array' || target.typeName === 'Array') return 'Array';
+      if (c.kind === 'RegExp' || target.typeName === 'RegExp') return 'RegExp';
+      if (c.kind === 'Class') return 'Function';
+      if (c.kind === 'TypedArray') return c.typeName || target.typeName || 'Uint8Array';
+      if (c.kind === 'ArrayBuffer') return c.typeName === 'SharedArrayBuffer' ? 'SharedArrayBuffer' : 'ArrayBuffer';
+      if (c.kind === 'DataView') return 'DataView';
+      if (c.kind === 'Arguments') return 'Arguments';
+      if (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'Date' || c.kind === 'Error' ||
+          c.kind === 'WeakMap' || c.kind === 'WeakSet' || c.kind === 'WeakRef' ||
+          c.kind === 'Generator' || c.kind === 'URL' || c.kind === 'URLSearchParams' ||
+          c.kind === 'Headers' || c.kind === 'FormData' || c.kind === 'Request' ||
+          c.kind === 'Response' || c.kind === 'AbortController' || c.kind === 'AbortSignal' ||
+          c.kind === 'MessagePort' || c.kind === 'BroadcastChannel' || c.kind === 'TrustedTypePolicy') {
+        return c.kind;
+      }
+      if (c.kind === 'Blob') return c.typeName === 'File' ? 'File' : 'Blob';
+      if (c.kind === 'Event') return c.typeName || 'Event';
       return 'Object';
     }
     if (target.kind === D.V.OPAQUE && target.typeName) {
       if (target.typeName === 'String') return 'String';
       if (target.typeName === 'Boolean') return 'Boolean';
       if (target.typeName === 'Number') return 'Number';
+      if (target.typeName === 'BigInt') return 'BigInt';
+      if (target.typeName === 'Symbol') return 'Symbol';
       if (target.typeName === 'Function') return 'Function';
       if (target.typeName === 'Document') return 'HTMLDocument';
       if (db && dbType(db, target.typeName)) {
@@ -2274,18 +2309,17 @@ function createInterproc(deps) {
   }
 
   function objectToStringTag(state, val, db) {
-    const target = unwrapPromiseValue(val);
-    if (target && target.kind === D.V.DISJUNCT && Array.isArray(target.variants) && target.variants.length > 0) {
+    if (val && val.kind === D.V.DISJUNCT && Array.isArray(val.variants) && val.variants.length > 0) {
       let common = null;
-      for (let i = 0; i < target.variants.length; i++) {
-        const t = objectToStringTagSingle(state, target.variants[i], db);
+      for (let i = 0; i < val.variants.length; i++) {
+        const t = objectToStringTagSingle(state, val.variants[i], db);
         if (!t) return null;
         if (common === null) common = t;
         else if (common !== t) return null;
       }
       return common;
     }
-    return objectToStringTagSingle(state, target, db);
+    return objectToStringTagSingle(state, val, db);
   }
 
   async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
@@ -2315,7 +2349,7 @@ function createInterproc(deps) {
       return { state, value: D.opaque([], 'String', loc) };
     }
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'toString') {
-      const vars = D.disjunctVariants(unwrapPromiseValue(effThis));
+      const vars = D.disjunctVariants(effThis);
       let acc = null;
       let allKnown = vars.length > 0;
       for (let i = 0; i < vars.length; i++) {
@@ -2435,8 +2469,18 @@ function createInterproc(deps) {
     }
     if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
     const cell = D.overlayGet(state.heap, v.objId);
-    if (!cell || !cell.fields || (cell.kind !== 'Object' && cell.kind !== 'object')) return null;
+    if (!cell || !cell.fields ||
+        (cell.kind !== 'Object' && cell.kind !== 'object' &&
+         cell.kind !== 'Arguments' && cell.kind !== 'TypedArray')) {
+      return null;
+    }
     if (isArrayCell(v, cell) || cell.fields.length === undefined) return null;
+    let bufAny = null;
+    if (cell.kind === 'TypedArray' && cell.fields.buffer &&
+        cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+      const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+      if (bc && bc.kind === 'ArrayBuffer') bufAny = D.cellMeta(bc, 'any') || null;
+    }
     const lenV = cell.fields.length;
     const exact = (lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
       Number.isInteger(lenV.value) && lenV.value >= 0) ? lenV.value : null;
@@ -2444,10 +2488,16 @@ function createInterproc(deps) {
     if (exact !== null) {
       for (let i = 0; i < exact; i++) {
         const fv = cell.fields[String(i)];
-        items.push(fv !== undefined ? fv : D.concrete(undefined, undefined, loc));
+        if (fv !== undefined) {
+          items.push(fv);
+        } else if (cell.kind === 'TypedArray') {
+          items.push(bufAny || D.cellMeta(cell, 'any') || D.concrete(0, 'number', loc));
+        } else {
+          items.push(D.concrete(undefined, undefined, loc));
+        }
       }
     } else {
-      let joined = null;
+      let joined = bufAny;
       for (const k in cell.fields) {
         if (!/^\d+$/.test(k)) continue;
         joined = joined ? D.join(joined, cell.fields[k]) : cell.fields[k];

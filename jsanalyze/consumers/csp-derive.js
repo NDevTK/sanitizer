@@ -382,6 +382,7 @@ async function derive(input, options) {
   const baseUri        = new Set(["'self'"]);
   const formAction     = new Set(["'self'"]);
   const frameAncestors = new Set(["'self'"]);
+  const manifestSrc    = new Set();
   const trustedTypes   = new Set();
 
   const sources = {
@@ -398,6 +399,7 @@ async function derive(input, options) {
     'base-uri':        [],
     'form-action':     [],
     'frame-ancestors': [],
+    'manifest-src':    [],
     'trusted-types':   [],
   };
 
@@ -636,6 +638,7 @@ async function derive(input, options) {
       if (relVal === 'stylesheet') dirs.add('style-src');
       else if (relVal === 'modulepreload') dirs.add('script-src');
       else if (relVal === 'icon' || relVal === 'apple-touch-icon' || relVal === 'mask-icon') dirs.add('img-src');
+      else if (relVal === 'manifest') dirs.add('manifest-src');
     }
     for (const dir of dirs) {
       const targetSet = directiveSets[dir];
@@ -700,6 +703,7 @@ async function derive(input, options) {
     'font-src': fontSrc,
     'media-src': mediaSrc,
     'object-src': objectSrc,
+    'manifest-src': manifestSrc,
   };
 
   // --- 1. Call sites: semantic-effect driven via `query.effects(trace)` + FontFace / Audio ctors ---
@@ -950,6 +954,10 @@ async function derive(input, options) {
     partial:  trace.partial,
     warnings: trace.warnings,
   };
+  if (manifestSrc.size > 0) {
+    manifestSrc.add("'self'");
+    policy['manifest-src'] = Array.from(manifestSrc).sort();
+  }
   if (trustedTypes.size > 0) {
     policy['trusted-types'] = Array.from(trustedTypes).sort();
     policy['require-trusted-types-for'] = ["'script'"];
@@ -1157,7 +1165,7 @@ function tryParseUrl(url, base) {
 const CSP_DIRECTIVE_ORDER = [
   'default-src', 'script-src', 'style-src', 'img-src', 'connect-src',
   'frame-src', 'worker-src', 'font-src', 'media-src', 'object-src',
-  'base-uri', 'form-action', 'frame-ancestors',
+  'manifest-src', 'base-uri', 'form-action', 'frame-ancestors',
   'trusted-types', 'require-trusted-types-for',
 ];
 

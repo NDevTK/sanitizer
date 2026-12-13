@@ -7795,10 +7795,6 @@ function stepStmtTask(ctx, task) {
     case 'finish_switch':        return hooks.finishSwitchStep(ctx, task);
     case 'finish_switch_case':   return hooks.finishSwitchCaseStep(ctx, task);
     case 'abrupt_step':            return hooks.abruptStep(ctx, task);
-    case 'finish_abrupt_return':   return hooks.finishAbruptReturnStep(ctx, task);
-    case 'finish_abrupt_break':    return hooks.finishAbruptBreakStep(ctx, task);
-    case 'finish_abrupt_continue': return hooks.finishAbruptContinueStep(ctx, task);
-    case 'finish_abrupt_throw':    return hooks.finishAbruptThrowStep(ctx, task);
     default:
       throw new Error('ir: unknown statement task ' + task.kind);
   }
@@ -18799,18 +18795,19 @@ function applyGetArgs(ctx, state, instr) {
     const objId = siteObjId(ctx, state, instr, 'args');
     const isActive = !!(ctx._activeArgsCount && ctx._activeArgsCount.get(objId) > 0);
     const isEscaped = !!(ctx._escapedArgsIds && ctx._escapedArgsIds.has(objId));
+    const fields = Object.create(null);
+    for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
+      fields[String(i)] = ctx._currentEffectiveArgs[i];
+    }
+    fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
+    const cell = Object.freeze({
+      kind: 'Arguments',
+      fields: Object.freeze(fields),
+      nonEnum: D.freezeSet(['length']),
+      typeName: 'Object',
+      origin: loc,
+    });
     if (!isActive && !isEscaped) {
-      const fields = Object.create(null);
-      for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
-        fields[String(i)] = ctx._currentEffectiveArgs[i];
-      }
-      fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
-      const cell = Object.freeze({
-        kind: 'Array',
-        fields: Object.freeze(fields),
-        typeName: 'Array',
-        origin: loc,
-      });
       if (!ctx._activeArgsCount) ctx._activeArgsCount = new Map();
       if (!ctx._frameArgsIds) ctx._frameArgsIds = [];
       if (ctx._frameArgsIds.indexOf(objId) === -1) {
@@ -18818,13 +18815,10 @@ function applyGetArgs(ctx, state, instr) {
         ctx._activeArgsCount.set(objId, (ctx._activeArgsCount.get(objId) || 0) + 1);
       }
       const nextState = replaceHeapCell(state, objId, cell, false);
-      return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Array', loc));
+      return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Object', loc));
     }
-    const res = allocArrayFromValues(
-      ctx, state, instr, 'args',
-      ctx._currentEffectiveArgs, ctx._currentEffectiveArgs.length, loc
-    );
-    return D.setReg(res.state, instr.dest, res.ref);
+    const nextState = writeHeapCell(state, objId, cell);
+    return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Object', loc));
   }
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,
@@ -38196,7 +38190,7 @@ function createControlFlow(hooks) {
       emit(ctx.module, predExitBlock, { op: OP.CONST, dest: oneReg, value: 1 }, loc);
       updateBlock = createBlock(ctx.module);
       ctx.blocks.set(updateBlock.id, updateBlock);
-      forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null, isForOf: isOf };
+      forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null, isForOf: isOf, forAwait: !!(isOf && node.await) };
     }
 
     if (isLiveOpenBlock(predExitBlock)) {
@@ -38926,6 +38920,24 @@ function createControlFlow(hooks) {
     return null;
   }
 
+  function emitIteratorCloses(ctx, targetLoopDepth, poppedLoops, loc) {
+    if (!ctx._loopStack) return;
+    while (ctx._loopStack.length > targetLoopDepth) {
+      const lp = ctx._loopStack.pop();
+      poppedLoops.push(lp);
+      if (lp && lp.forInMeta && lp.forInMeta.isForOf && lp.forInMeta.keysReg != null &&
+          isLiveOpenBlock(ctx.currentBlock)) {
+        emit(ctx.module, ctx.currentBlock, {
+          op: OP.CAST,
+          castKind: 'closeIterator',
+          dest: newRegister(ctx.module),
+          source: lp.forInMeta.keysReg,
+          forAwait: !!lp.forInMeta.forAwait,
+        }, loc || null);
+      }
+    }
+  }
+
   // Step-by-step abrupt completion unwinding (return / break / continue / throw):
   //   * Pops ONE `finally` frame at a time so an abrupt exit from an inner
   //     `finally` still unwinds outer `finally` blocks on `_finallyStack`.
@@ -38934,25 +38946,30 @@ function createControlFlow(hooks) {
   //     so throws inside `finally` never enter their own sibling `catch`.
   //   * Trims `ctx.scope` to `fin.outerScopeDepth` before lowering `finally` so
   //     inner block lexicals cannot shadow outer bindings inside `finally`.
-  //   * Interleaves `using` / `await using` disposal inner-to-outer with
-  //     crossed `catch` and `finally` boundaries.
+  //   * Interleaves `using` / `await using` disposal and `for-of` `IteratorClose`
+  //     inner-to-outer with crossed `catch` and `finally` boundaries.
   function startAbruptUnwind(ctx, unwind) {
     if (!ctx._finallyStack) ctx._finallyStack = [];
     if (!ctx._catchStack) ctx._catchStack = [];
     if (!ctx._withStack) ctx._withStack = [];
+    if (!ctx._loopStack) ctx._loopStack = [];
     if (!isLiveOpenBlock(ctx.currentBlock)) return;
     const targetCatchDepth = unwind.targetCatchDepth != null ? unwind.targetCatchDepth : 0;
+    const targetLoopDepth = unwind.targetLoopDepth != null ? unwind.targetLoopDepth : ctx._loopStack.length;
     if (ctx._finallyStack.length > unwind.targetFinallyDepth) {
       unwind.savedScope = snapshotScope(ctx.scope);
+      unwind.targetLoopDepth = targetLoopDepth;
       unwind.poppedFinallies = [];
       unwind.poppedCatches = [];
       unwind.poppedWiths = [];
+      unwind.poppedLoops = [];
       ctx._work.push({ kind: 'abrupt_step', unwind });
       return;
     }
-    // No crossed `finally` blocks: dispose exited frames inner-to-outer
-    // (popping exited catches as we leave their scope) then emit abrupt exit.
+    // No crossed `finally` blocks: dispose exited frames inner-to-outer,
+    // close exited `for-of` iterators, then emit abrupt exit.
     const poppedCatches = [];
+    const poppedLoops = [];
     for (let i = ctx.scope.frames.length - 1; i >= unwind.targetScopeDepth; i--) {
       while (ctx._catchStack.length > targetCatchDepth &&
              ctx._catchStack[ctx._catchStack.length - 1].outerScopeDepth > i) {
@@ -38961,6 +38978,10 @@ function createControlFlow(hooks) {
       hooks.emitDisposeForFrame(ctx, ctx.scope.frames[i]);
       if (!isLiveOpenBlock(ctx.currentBlock)) break;
     }
+    if (isLiveOpenBlock(ctx.currentBlock)) {
+      emitIteratorCloses(ctx, targetLoopDepth, poppedLoops, unwind.loc);
+    }
+    while (poppedLoops.length > 0) ctx._loopStack.push(poppedLoops.pop());
     while (poppedCatches.length > 0) ctx._catchStack.push(poppedCatches.pop());
     if (isLiveOpenBlock(ctx.currentBlock)) {
       unwind.complete(ctx);
@@ -38970,7 +38991,9 @@ function createControlFlow(hooks) {
   function abruptStep(ctx, task) {
     const u = task.unwind;
     const targetCatchDepth = u.targetCatchDepth != null ? u.targetCatchDepth : 0;
+    const targetLoopDepth = u.targetLoopDepth != null ? u.targetLoopDepth : ctx._loopStack.length;
     const restoreStacks = () => {
+      while (u.poppedLoops.length > 0) ctx._loopStack.push(u.poppedLoops.pop());
       while (u.poppedWiths.length > 0) ctx._withStack.push(u.poppedWiths.pop());
       while (u.poppedCatches.length > 0) ctx._catchStack.push(u.poppedCatches.pop());
       while (u.poppedFinallies.length > 0) ctx._finallyStack.push(u.poppedFinallies.pop());
@@ -38989,6 +39012,9 @@ function createControlFlow(hooks) {
         }
       }
       if (isLiveOpenBlock(ctx.currentBlock)) {
+        emitIteratorCloses(ctx, targetLoopDepth, u.poppedLoops, u.loc);
+      }
+      if (isLiveOpenBlock(ctx.currentBlock)) {
         u.complete(ctx);
       }
       restoreStacks();
@@ -38998,6 +39024,7 @@ function createControlFlow(hooks) {
     const fin = ctx._finallyStack[ctx._finallyStack.length - 1];
     const finScopeDepth = fin.outerScopeDepth != null ? fin.outerScopeDepth : ctx.scope.frames.length;
     const finCatchDepth = fin.catchDepth != null ? fin.catchDepth : ctx._catchStack.length;
+    const finLoopDepth = fin.loopDepth != null ? fin.loopDepth : ctx._loopStack.length;
     for (let i = ctx.scope.frames.length - 1; i >= finScopeDepth; i--) {
       while (ctx._catchStack.length > finCatchDepth &&
              ctx._catchStack[ctx._catchStack.length - 1].outerScopeDepth > i) {
@@ -39009,6 +39036,7 @@ function createControlFlow(hooks) {
         return;
       }
     }
+    emitIteratorCloses(ctx, finLoopDepth, u.poppedLoops, u.loc);
 
     // Pop ONE `finally`, its sibling `catch` (if still active), and any inner `with`.
     ctx._finallyStack.pop();
@@ -39037,12 +39065,16 @@ function createControlFlow(hooks) {
     const targetCatchDepth = target.catchDepth != null ? target.catchDepth : 0;
     const targetFinallyDepth = target.finallyDepth != null ? target.finallyDepth : 0;
     const targetScopeDepth = target.exitScopeDepth != null ? target.exitScopeDepth : 0;
+    const targetIdx = ctx._loopStack ? ctx._loopStack.indexOf(target) : -1;
+    const targetLoopDepth = targetIdx >= 0 ? targetIdx : 0;
     emitPreAbruptCatchFork(ctx, loc, targetCatchDepth);
 
     startAbruptUnwind(ctx, {
       targetFinallyDepth,
       targetCatchDepth,
       targetScopeDepth,
+      targetLoopDepth,
+      loc,
       complete: (c) => emitBreakJump(c, target, loc),
     });
   }
@@ -39060,13 +39092,6 @@ function createControlFlow(hooks) {
     });
   }
 
-  function finishAbruptBreakStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitBreakJump(ctx, task.target, task.loc);
-  }
-
   function lowerContinue(ctx, node, loc) {
     const labelName = node.label ? node.label.name : null;
     const target = findContinueTarget(ctx, labelName);
@@ -39079,12 +39104,16 @@ function createControlFlow(hooks) {
     const targetScopeDepth = target.bodyScopeDepth != null
       ? target.bodyScopeDepth
       : (target.exitScopeDepth != null ? target.exitScopeDepth : 0);
+    const targetIdx = ctx._loopStack ? ctx._loopStack.indexOf(target) : -1;
+    const targetLoopDepth = targetIdx >= 0 ? (targetIdx + 1) : (ctx._loopStack ? ctx._loopStack.length : 0);
     emitPreAbruptCatchFork(ctx, loc, targetCatchDepth);
 
     startAbruptUnwind(ctx, {
       targetFinallyDepth,
       targetCatchDepth,
       targetScopeDepth,
+      targetLoopDepth,
+      loc,
       complete: (c) => emitContinueJump(c, target, loc),
     });
   }
@@ -39101,13 +39130,6 @@ function createControlFlow(hooks) {
       block: ctx.currentBlock,
       scope: snapshotScope(ctx.scope),
     });
-  }
-
-  function finishAbruptContinueStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitContinueJump(ctx, task.target, task.loc);
   }
 
   // --- try / catch / finally lowering -------------------------------------
@@ -39200,6 +39222,7 @@ function createControlFlow(hooks) {
     if (!ctx._catchStack) ctx._catchStack = [];
     const outerCatchDepth = ctx._catchStack.length;
     const outerWithDepth = ctx._withStack ? ctx._withStack.length : 0;
+    const outerLoopDepth = ctx._loopStack ? ctx._loopStack.length : 0;
     if (finalizer) {
       ctx._finallyStack.push({
         finalizer,
@@ -39209,6 +39232,7 @@ function createControlFlow(hooks) {
         outerScopeDepth,
         catchDepth: outerCatchDepth,
         withDepth: outerWithDepth,
+        loopDepth: outerLoopDepth,
       });
     }
     const tryFinallyDepth = ctx._finallyStack.length;
@@ -39226,6 +39250,7 @@ function createControlFlow(hooks) {
         implicitCatchSources: [],
         finallyDepth: tryFinallyDepth,
         outerScopeDepth,
+        loopDepth: outerLoopDepth,
       });
     }
 
@@ -40059,11 +40084,16 @@ function createControlFlow(hooks) {
     const targetScopeDepth = catchEntry && catchEntry.outerScopeDepth != null
       ? catchEntry.outerScopeDepth
       : 0;
+    const targetLoopDepth = catchEntry && catchEntry.loopDepth != null
+      ? catchEntry.loopDepth
+      : 0;
 
     startAbruptUnwind(ctx, {
       targetFinallyDepth,
       targetCatchDepth,
       targetScopeDepth,
+      targetLoopDepth,
+      loc,
       complete: (c) => emitThrowTransfer(c, argReg, catchEntry, loc),
     });
   }
@@ -40085,13 +40115,6 @@ function createControlFlow(hooks) {
     emit(ctx.module, ctx.currentBlock, {
       op: OP.THROW, value: argReg,
     }, loc);
-  }
-
-  function finishAbruptThrowStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitThrowTransfer(ctx, task.argReg, task.catchEntry, task.loc);
   }
 
   function lowerVarDecl(ctx, node, loc) {
@@ -40147,6 +40170,8 @@ function createControlFlow(hooks) {
       targetFinallyDepth: 0,
       targetCatchDepth: 0,
       targetScopeDepth: 0,
+      targetLoopDepth: 0,
+      loc,
       complete: (c) => emitReturnInstr(c, reg, loc),
     });
   }
@@ -40157,13 +40182,6 @@ function createControlFlow(hooks) {
       op: OP.RETURN, value: reg,
     }, loc);
     ctx.fn.returns.push(reg);
-  }
-
-  function finishAbruptReturnStep(ctx, task) {
-    if (task.poppedFinallies && task.poppedFinallies.length > 0) {
-      ctx._finallyStack.push(...task.poppedFinallies);
-    }
-    emitReturnInstr(ctx, task.valReg, task.loc);
   }
 
   return {
@@ -40193,16 +40211,12 @@ function createControlFlow(hooks) {
     abruptStep,
     lowerBreak,
     emitBreakJump,
-    finishAbruptBreakStep,
     lowerContinue,
     emitContinueJump,
-    finishAbruptContinueStep,
     lowerReturn,
     emitReturnInstr,
-    finishAbruptReturnStep,
     lowerThrow,
     emitThrowTransfer,
-    finishAbruptThrowStep,
     tryStartsWithPureThrow,
     beginTry,
     beginScriptRegion,
@@ -46801,6 +46815,9 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
     for (let ti = 0; ti < tokens.length; ti++) {
       const tok = tokens[ti];
       if (tok.type !== 'start' && tok.type !== 'self') continue;
+      // Dropped tags and inert `<template>` contents (without valid
+      // `shadowrootmode`) never execute or load resources in browsers.
+      if (tok.ignored || tok.inert) continue;
       const site = { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
       const attrs = Object.create(null);
       for (const a of tok.attrs || []) {
@@ -46843,24 +46860,40 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
           htmlResources.hasInlineStyle = true;
           htmlResources.cssTexts.push({ css: body, site, source: 'html-style' });
         }
-      } else if (tag === 'link' && attrs.href) {
+      } else if (tag === 'link') {
         const rel = String(attrs.rel || '').toLowerCase();
         const relTokens = rel.trim().split(/\s+/);
         const asAttr = String(attrs.as || '').toLowerCase();
-        if (asAttr === 'font') {
-          htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: 'html' });
-        } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
-          htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: 'html' });
-        } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
-          htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: 'html' });
-        } else if (relTokens.includes('modulepreload') || asAttr === 'script') {
-          htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: 'html' });
-        } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
-          htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: 'html' });
-        } else if (asAttr === 'fetch') {
-          htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: 'html' });
-        } else if (asAttr === 'worker') {
-          htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: 'html' });
+        if (attrs.href) {
+          if (asAttr === 'font') {
+            htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: 'html' });
+          } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
+            htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: 'html' });
+          } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
+            htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: 'html' });
+          } else if (relTokens.includes('modulepreload') || asAttr === 'script') {
+            htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: 'html' });
+          } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
+            htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: 'html' });
+          } else if (asAttr === 'fetch') {
+            htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: 'html' });
+          } else if (asAttr === 'worker') {
+            htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: 'html' });
+          } else if (asAttr === 'document') {
+            htmlResources.directives.push({ directive: 'frame-src', url: attrs.href, site, source: 'html' });
+          } else if (asAttr === 'object' || asAttr === 'embed') {
+            htmlResources.directives.push({ directive: 'object-src', url: attrs.href, site, source: 'html' });
+          } else if (relTokens.includes('manifest')) {
+            htmlResources.directives.push({ directive: 'manifest-src', url: attrs.href, site, source: 'html' });
+          }
+        }
+        if (attrs.imagesrcset && asAttr === 'image') {
+          for (const cand of attrs.imagesrcset.split(',')) {
+            const urlPart = cand.trim().split(/\s+/)[0];
+            if (urlPart) {
+              htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: 'html' });
+            }
+          }
         }
       } else if (tag === 'img') {
         if (attrs.src) {
@@ -46898,6 +46931,14 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
       } else if (tag === 'audio' || tag === 'video' || tag === 'source' || tag === 'track') {
         if (attrs.src) {
           htmlResources.directives.push({ directive: 'media-src', url: attrs.src, site, source: 'html' });
+        }
+        if (tag === 'source' && attrs.srcset) {
+          for (const cand of attrs.srcset.split(',')) {
+            const urlPart = cand.trim().split(/\s+/)[0];
+            if (urlPart) {
+              htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: 'html' });
+            }
+          }
         }
         if (attrs.poster) {
           htmlResources.directives.push({ directive: 'img-src', url: attrs.poster, site, source: 'html' });
@@ -49352,7 +49393,16 @@ function createCast(deps) {
             if (customIt.exact) {
               const uw = unwrapForAwaitItems(state, customIt.items);
               const res = allocArrayFromValues(ctx, uw.state, instr, 'fofc', uw.items, uw.items.length, loc);
-              return D.setReg(res.state, instr.dest, res.ref);
+              let outState = res.state;
+              if (customIt.iterObj) {
+                const fc = D.overlayGet(outState.heap, res.ref.objId);
+                if (fc) {
+                  outState = replaceHeapCell(outState, res.ref.objId, D.cellPatchMaps(fc, {
+                    meta: { iteratorObj: customIt.iterObj },
+                  }), false);
+                }
+              }
+              return D.setReg(outState, instr.dest, res.ref);
             }
             let jCustom = null;
             for (let ci = 0; ci < customIt.items.length; ci++) {
@@ -49367,16 +49417,18 @@ function createCast(deps) {
             const itemVal = jCustom
               ? D.withAssumptionIds(jCustom, [a.id])
               : D.opaque([a.id, ...(src.assumptionIds || [])], null, loc, src.labels);
+            const dynMeta = {
+              any: itemVal,
+              widened: D.concrete(true, 'boolean', loc),
+            };
+            if (customIt.iterObj) dynMeta.iteratorObj = customIt.iterObj;
             const dynCell = Object.freeze({
               kind: 'Array',
               fields: Object.freeze({
                 '0': itemVal,
                 length: D.opaque([a.id], 'Number', loc),
               }),
-              meta: Object.freeze({
-                any: itemVal,
-                widened: D.concrete(true, 'boolean', loc),
-              }),
+              meta: Object.freeze(dynMeta),
               typeName: 'Array',
               origin: loc,
             });
@@ -49558,6 +49610,61 @@ function createCast(deps) {
         loc
       );
       return D.setReg(state, instr.dest, D.opaque([a.id], null, loc, src && src.labels));
+    }
+    if (instr.castKind === 'closeIterator') {
+      const loc = instrLoc(ctx, instr);
+      if (src && src.kind !== D.V.BOTTOM) {
+        const variants = D.disjunctVariants(src);
+        for (let vi = 0; vi < variants.length; vi++) {
+          const v = variants[vi];
+          if (!v || v.kind !== D.V.OBJECT || !v.objId) continue;
+          const cell = D.overlayGet(state.heap, v.objId);
+          const iterObj = cell ? D.cellMeta(cell, 'iteratorObj') : null;
+          if (!iterObj || iterObj.kind === D.V.BOTTOM) continue;
+          const iterVars = D.disjunctVariants(iterObj);
+          for (let ii = 0; ii < iterVars.length; ii++) {
+            const iv = iterVars[ii];
+            if (!iv || iv.kind !== D.V.OBJECT || !iv.objId) continue;
+            let retFn = null;
+            const ic = D.overlayGet(state.heap, iv.objId);
+            if (ic && ic.kind === 'Proxy') {
+              const chain = resolveProxyChain(state, iv, 'get');
+              if (chain.revoked) state = markMayThrow(state);
+              for (let ti = 0; ti < chain.traps.length; ti++) {
+                const tr = chain.traps[ti];
+                const trRes = await invokeCalleeValue(
+                  ctx, state, instr, tr.trap, tr.handler,
+                  [tr.target, D.concrete('return', 'string', loc), iv], loc
+                );
+                state = trRes.state;
+                if (trRes.value && trRes.value.kind !== D.V.BOTTOM) {
+                  retFn = retFn ? D.join(retFn, trRes.value, ctx.typeDB) : trRes.value;
+                }
+              }
+              for (let ti = 0; ti < chain.targets.length; ti++) {
+                const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'return' }, loc);
+                if (tv && tv.kind !== D.V.BOTTOM) {
+                  retFn = retFn ? D.join(retFn, tv, ctx.typeDB) : tv;
+                }
+              }
+            } else {
+              retFn = propLookupForVariant(ctx, state, iv, { propName: 'return' }, loc);
+            }
+            if (!retFn || retFn.kind === D.V.BOTTOM ||
+                (retFn.kind === D.V.CONCRETE && retFn.value == null)) {
+              continue;
+            }
+            if (resolveCallableTargets(ctx, state, retFn, loc, null).targets.length > 0) {
+              const r = await invokeCalleeValue(ctx, state, instr, retFn, iv, [], loc);
+              state = r.state;
+              if (instr.forAwait && r.value && r.value.rejectionValue) {
+                state = D.addPendingThrown(state, r.value.rejectionValue, ctx.typeDB);
+              }
+            }
+          }
+        }
+      }
+      return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
     return D.setReg(state, instr.dest, src);
   }
@@ -51904,7 +52011,7 @@ function createConstruct(deps) {
           }
           continue;
         }
-        if (cell && isArrayCell(src, cell) && cell.fields) {
+        if (cell && (isArrayCell(src, cell) || cell.kind === 'Arguments') && cell.fields) {
           const info = inspectArrayCell(cell);
           if (info.exactLen !== null) {
             for (let j = 0; j < info.exactLen; j++) {
@@ -51948,7 +52055,7 @@ function createConstruct(deps) {
         for (const v of src.variants) {
           if (!v || v.kind !== D.V.OBJECT || !v.objId) { allExact = false; break; }
           const c = D.overlayGet(state.heap, v.objId);
-          if (!c || !isArrayCell(v, c) || !c.fields) { allExact = false; break; }
+          if (!c || (!isArrayCell(v, c) && c.kind !== 'Arguments') || !c.fields) { allExact = false; break; }
           const info = inspectArrayCell(c);
           if (info.exactLen === null) { allExact = false; break; }
           if (sharedLen === null) sharedLen = info.exactLen;
@@ -53372,7 +53479,7 @@ function createEvalOps(deps) {
         exact = false;
         break;
       }
-      return { state, items, exact };
+      return { state, items, exact, iterObj };
     } finally {
       ctx._inCustomIter.delete(guardKey);
     }
@@ -56141,8 +56248,12 @@ function createInterproc(deps) {
   // Array higher-order methods, Promise.then chaining, and Disjunct
   // callee fan-out). Returns `{ state, value }`.
   function objectToStringTagSingle(state, val, db) {
-    const target = unwrapPromiseValue(val);
-    if (!target || (target.kind === D.V.CONCRETE && target.value === undefined)) return 'Undefined';
+    if (!val) return 'Undefined';
+    if (val.typeName === 'Promise' || val._promiseBox || val.resolutionValue !== undefined || val.rejectionValue !== undefined) {
+      return 'Promise';
+    }
+    const target = val;
+    if (target.kind === D.V.CONCRETE && target.value === undefined) return 'Undefined';
     if (target.kind === D.V.CONCRETE && target.value === null) return 'Null';
     if (target.kind === D.V.CONCRETE) {
       if (target.value instanceof RegExp ||
@@ -56153,6 +56264,7 @@ function createInterproc(deps) {
       if (tv === 'string') return 'String';
       if (tv === 'number') return 'Number';
       if (tv === 'boolean') return 'Boolean';
+      if (tv === 'bigint') return 'BigInt';
       return null;
     }
     if (target.kind === D.V.ONE_OF) {
@@ -56167,15 +56279,45 @@ function createInterproc(deps) {
     if (target.kind === D.V.KEY_LIST) return 'Array';
     if (target.kind === D.V.OBJECT && target.objId) {
       const c = D.overlayGet(state.heap, target.objId);
-      if (c && (c.kind === 'Array' || target.typeName === 'Array')) return 'Array';
-      if (c && (c.kind === 'RegExp' || target.typeName === 'RegExp')) return 'RegExp';
-      if (c && (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'Date' || c.kind === 'Error')) return c.kind;
+      if (!c) return 'Object';
+      if (c.kind === 'Proxy') {
+        const chain = resolveProxyChain(state, target, null);
+        if (chain.targets.length === 1 && !chain.revoked) {
+          const pt = chain.targets[0];
+          if (pt && (pt.kind === D.V.CLOSURE || pt.kind === D.V.BOUND_METHOD || pt.boundCall)) return 'Function';
+          if (pt && pt.kind === D.V.OBJECT && pt.objId) {
+            const pc = D.overlayGet(state.heap, pt.objId);
+            if (pc && (pc.kind === 'Array' || pt.typeName === 'Array')) return 'Array';
+            if (pc && pc.kind === 'Class') return 'Function';
+          }
+        }
+        return 'Object';
+      }
+      if (c.kind === 'Array' || target.typeName === 'Array') return 'Array';
+      if (c.kind === 'RegExp' || target.typeName === 'RegExp') return 'RegExp';
+      if (c.kind === 'Class') return 'Function';
+      if (c.kind === 'TypedArray') return c.typeName || target.typeName || 'Uint8Array';
+      if (c.kind === 'ArrayBuffer') return c.typeName === 'SharedArrayBuffer' ? 'SharedArrayBuffer' : 'ArrayBuffer';
+      if (c.kind === 'DataView') return 'DataView';
+      if (c.kind === 'Arguments') return 'Arguments';
+      if (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'Date' || c.kind === 'Error' ||
+          c.kind === 'WeakMap' || c.kind === 'WeakSet' || c.kind === 'WeakRef' ||
+          c.kind === 'Generator' || c.kind === 'URL' || c.kind === 'URLSearchParams' ||
+          c.kind === 'Headers' || c.kind === 'FormData' || c.kind === 'Request' ||
+          c.kind === 'Response' || c.kind === 'AbortController' || c.kind === 'AbortSignal' ||
+          c.kind === 'MessagePort' || c.kind === 'BroadcastChannel' || c.kind === 'TrustedTypePolicy') {
+        return c.kind;
+      }
+      if (c.kind === 'Blob') return c.typeName === 'File' ? 'File' : 'Blob';
+      if (c.kind === 'Event') return c.typeName || 'Event';
       return 'Object';
     }
     if (target.kind === D.V.OPAQUE && target.typeName) {
       if (target.typeName === 'String') return 'String';
       if (target.typeName === 'Boolean') return 'Boolean';
       if (target.typeName === 'Number') return 'Number';
+      if (target.typeName === 'BigInt') return 'BigInt';
+      if (target.typeName === 'Symbol') return 'Symbol';
       if (target.typeName === 'Function') return 'Function';
       if (target.typeName === 'Document') return 'HTMLDocument';
       if (db && dbType(db, target.typeName)) {
@@ -56189,18 +56331,17 @@ function createInterproc(deps) {
   }
 
   function objectToStringTag(state, val, db) {
-    const target = unwrapPromiseValue(val);
-    if (target && target.kind === D.V.DISJUNCT && Array.isArray(target.variants) && target.variants.length > 0) {
+    if (val && val.kind === D.V.DISJUNCT && Array.isArray(val.variants) && val.variants.length > 0) {
       let common = null;
-      for (let i = 0; i < target.variants.length; i++) {
-        const t = objectToStringTagSingle(state, target.variants[i], db);
+      for (let i = 0; i < val.variants.length; i++) {
+        const t = objectToStringTagSingle(state, val.variants[i], db);
         if (!t) return null;
         if (common === null) common = t;
         else if (common !== t) return null;
       }
       return common;
     }
-    return objectToStringTagSingle(state, target, db);
+    return objectToStringTagSingle(state, val, db);
   }
 
   async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
@@ -56230,7 +56371,7 @@ function createInterproc(deps) {
       return { state, value: D.opaque([], 'String', loc) };
     }
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'toString') {
-      const vars = D.disjunctVariants(unwrapPromiseValue(effThis));
+      const vars = D.disjunctVariants(effThis);
       let acc = null;
       let allKnown = vars.length > 0;
       for (let i = 0; i < vars.length; i++) {
@@ -56350,8 +56491,18 @@ function createInterproc(deps) {
     }
     if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
     const cell = D.overlayGet(state.heap, v.objId);
-    if (!cell || !cell.fields || (cell.kind !== 'Object' && cell.kind !== 'object')) return null;
+    if (!cell || !cell.fields ||
+        (cell.kind !== 'Object' && cell.kind !== 'object' &&
+         cell.kind !== 'Arguments' && cell.kind !== 'TypedArray')) {
+      return null;
+    }
     if (isArrayCell(v, cell) || cell.fields.length === undefined) return null;
+    let bufAny = null;
+    if (cell.kind === 'TypedArray' && cell.fields.buffer &&
+        cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+      const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+      if (bc && bc.kind === 'ArrayBuffer') bufAny = D.cellMeta(bc, 'any') || null;
+    }
     const lenV = cell.fields.length;
     const exact = (lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
       Number.isInteger(lenV.value) && lenV.value >= 0) ? lenV.value : null;
@@ -56359,10 +56510,16 @@ function createInterproc(deps) {
     if (exact !== null) {
       for (let i = 0; i < exact; i++) {
         const fv = cell.fields[String(i)];
-        items.push(fv !== undefined ? fv : D.concrete(undefined, undefined, loc));
+        if (fv !== undefined) {
+          items.push(fv);
+        } else if (cell.kind === 'TypedArray') {
+          items.push(bufAny || D.cellMeta(cell, 'any') || D.concrete(0, 'number', loc));
+        } else {
+          items.push(D.concrete(undefined, undefined, loc));
+        }
       }
     } else {
-      let joined = null;
+      let joined = bufAny;
       for (const k in cell.fields) {
         if (!/^\d+$/.test(k)) continue;
         joined = joined ? D.join(joined, cell.fields[k]) : cell.fields[k];
@@ -59794,7 +59951,7 @@ function createProps(deps) {
           }
           return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
         }
-        const isArrayCell = cell.kind === 'Array' || obj.typeName === 'Array';
+        const isArrayCell = cell.kind === 'Array' || cell.kind === 'Arguments' || obj.typeName === 'Array';
         let joined = null;
         for (const k in cell.fields) {
           if (isArrayCell && k === 'length') continue;
@@ -64272,9 +64429,63 @@ function createArrayBuiltins(deps) {
         }), true);
       };
 
-      if (cell && cell.kind === 'ArrayBuffer' && m === 'slice') {
+      if (cell && cell.kind === 'ArrayBuffer' && (m === 'slice' || m === 'transfer' || m === 'transferToFixedLength' || m === 'resize')) {
         const curLen = (cell.fields && cell.fields.byteLength && cell.fields.byteLength.kind === D.V.CONCRETE && typeof cell.fields.byteLength.value === 'number')
           ? cell.fields.byteLength.value : null;
+        if (m === 'resize') {
+          const newLenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+          const nextLen = (newLenArg && newLenArg.kind === D.V.CONCRETE && typeof newLenArg.value === 'number' && newLenArg.value >= 0)
+            ? D.withFormula(D.concrete(Math.trunc(newLenArg.value), 'number', loc), SMT.mkConst(Math.trunc(newLenArg.value)))
+            : D.opaque([], 'Number', loc);
+          state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, {
+            fields: { byteLength: nextLen },
+          }), weak);
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        if (m === 'transfer' || m === 'transferToFixedLength') {
+          const newLenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+          let outLen;
+          if (!newLenArg || (newLenArg.kind === D.V.CONCRETE && newLenArg.value === undefined)) {
+            outLen = (cell.fields && cell.fields.byteLength) || D.opaque([], 'Number', loc);
+          } else if (newLenArg.kind === D.V.CONCRETE && typeof newLenArg.value === 'number' && newLenArg.value >= 0) {
+            outLen = D.withFormula(D.concrete(Math.trunc(newLenArg.value), 'number', loc), SMT.mkConst(Math.trunc(newLenArg.value)));
+          } else {
+            outLen = D.opaque([], 'Number', loc);
+          }
+          const abId = siteObjId(ctx, state, instr, 'abt');
+          const srcAny = D.cellMeta(cell, 'any');
+          const abCellObj = {
+            kind: 'ArrayBuffer',
+            fields: Object.freeze({ byteLength: outLen, detached: D.concrete(false, 'boolean', loc) }),
+            typeName: 'ArrayBuffer',
+            origin: loc,
+          };
+          if (srcAny) abCellObj.meta = Object.freeze({ any: srcAny });
+          state = writeHeapCell(state, abId, Object.freeze(abCellObj));
+          // Detach source buffer per ES2024 ArrayBufferCopyAndDetach.
+          if (!weak) {
+            const detachedCell = D.cellDeleteMeta(
+              D.cellPatchMaps(cell, {
+                fields: {
+                  byteLength: D.withFormula(D.concrete(0, 'number', loc), SMT.mkConst(0)),
+                  detached: D.concrete(true, 'boolean', loc),
+                },
+              }),
+              'any', 'writer'
+            );
+            state = replaceHeapCell(state, tv.objId, detachedCell, false);
+          } else {
+            state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, {
+              fields: {
+                byteLength: D.join((cell.fields && cell.fields.byteLength) || D.opaque([], 'Number', loc), D.concrete(0, 'number', loc)),
+                detached: D.opaque([], 'Boolean', loc),
+              },
+            }), true);
+          }
+          let outRef = D.objectRef(abId, 'ArrayBuffer', loc, tv.labels);
+          if (tv.assumptionIds && tv.assumptionIds.length > 0) outRef = D.withAssumptionIds(outRef, tv.assumptionIds);
+          return { state, value: outRef };
+        }
         let outLen = D.opaque([], 'Number', loc);
         if (curLen !== null) {
           const b0 = effectiveArgs[0] ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(0, 'number', loc);
@@ -64490,6 +64701,144 @@ function createArrayBuiltins(deps) {
           }), weak);
           state = propagateToBackingBuffer(state, cell, tv.objId, fillVal);
           return { state, value: tv };
+        }
+        if (m === 'copyWithin') {
+          const curLen = (cell.fields && cell.fields.length && cell.fields.length.kind === D.V.CONCRETE && typeof cell.fields.length.value === 'number')
+            ? cell.fields.length.value : null;
+          let cellAny = D.cellMeta(cell, 'any') || null;
+          if (cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+            const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+            const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
+            if (bAny) cellAny = cellAny ? D.join(cellAny, bAny) : bAny;
+          }
+          const nf = Object.assign(Object.create(null), cell.fields);
+          let copiedJoined = null;
+          const tArg = unwrapPromiseValue(effectiveArgs[0]);
+          const sArg = unwrapPromiseValue(effectiveArgs[1]);
+          const eArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+          const tOk = tArg && tArg.kind === D.V.CONCRETE && typeof tArg.value === 'number';
+          const sOk = sArg && sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number';
+          const eOk = !eArg || (eArg.kind === D.V.CONCRETE && (eArg.value === undefined || typeof eArg.value === 'number'));
+          if (curLen !== null && tOk && sOk && eOk) {
+            const normIdx = (v) => {
+              const iv = Math.trunc(v);
+              return iv < 0 ? Math.max(curLen + iv, 0) : Math.min(iv, curLen);
+            };
+            const to = normIdx(tArg.value);
+            const from = normIdx(sArg.value);
+            const fin = (eArg && typeof eArg.value === 'number') ? normIdx(eArg.value) : curLen;
+            const count = Math.min(fin - from, curLen - to);
+            const snap = [];
+            for (let k = 0; k < count; k++) {
+              const sk = String(from + k);
+              snap.push(hasOwn(cell.fields, sk) ? cell.fields[sk] : (cellAny || D.concrete(0, 'number', loc)));
+            }
+            for (let k = 0; k < count; k++) {
+              const tk = String(to + k);
+              const sv = snap[k];
+              nf[tk] = (weak && hasOwn(nf, tk)) ? D.join(nf[tk], sv) : sv;
+              copiedJoined = copiedJoined ? D.join(copiedJoined, sv) : sv;
+            }
+          } else {
+            let allJoined = cellAny;
+            for (const k in cell.fields) {
+              if (/^\d+$/.test(k)) allJoined = allJoined ? D.join(allJoined, cell.fields[k]) : cell.fields[k];
+            }
+            if (allJoined) {
+              for (const k in nf) {
+                if (/^\d+$/.test(k)) nf[k] = D.join(nf[k], allJoined);
+              }
+              cellAny = cellAny ? D.join(cellAny, allJoined) : allJoined;
+              copiedJoined = allJoined;
+            }
+          }
+          const updates = { fields: nf };
+          if (cellAny) updates.meta = { any: cellAny };
+          state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, updates), weak);
+          if (copiedJoined) state = propagateToBackingBuffer(state, cell, tv.objId, copiedJoined);
+          return { state, value: tv };
+        }
+        if (m === 'with' || m === 'reverse' || m === 'toReversed' || m === 'sort' || m === 'toSorted') {
+          const curLen = (cell.fields && cell.fields.length && cell.fields.length.kind === D.V.CONCRETE && typeof cell.fields.length.value === 'number')
+            ? cell.fields.length.value : null;
+          let cellAny = D.cellMeta(cell, 'any') || null;
+          if (cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+            const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+            const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
+            if (bAny) cellAny = cellAny ? D.join(cellAny, bAny) : bAny;
+          }
+          let allJoined = cellAny;
+          for (const k in cell.fields) {
+            if (/^\d+$/.test(k)) allJoined = allJoined ? D.join(allJoined, cell.fields[k]) : cell.fields[k];
+          }
+          const isInPlace = m === 'reverse' || m === 'sort';
+          if (m === 'sort' || m === 'toSorted') {
+            const cmp = effectiveArgs[0];
+            if (cmp && cmp.kind !== D.V.BOTTOM && allJoined && isCallableValue(ctx, cmp)) {
+              const r = await invokeCalleeValue(ctx, state, instr, cmp, D.concrete(undefined, undefined, loc), [allJoined, allJoined], loc);
+              state = r.state;
+            }
+          }
+          const nf = Object.create(null);
+          nf.BYTES_PER_ELEMENT = D.concrete(bpe, 'number', loc);
+          nf.length = cell.fields.length || D.opaque([], 'Number', loc);
+          nf.byteLength = cell.fields.byteLength || D.opaque([], 'Number', loc);
+          nf.byteOffset = isInPlace ? (cell.fields.byteOffset || D.concrete(0, 'number', loc)) : D.concrete(0, 'number', loc);
+          let outAny = cellAny;
+          if (m === 'with') {
+            const idxArg = unwrapPromiseValue(effectiveArgs[0]);
+            const valArg = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(0, 'number', loc);
+            if (curLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
+              let idx = Math.trunc(idxArg.value);
+              if (idx < 0) idx = curLen + idx;
+              for (let i = 0; i < curLen; i++) {
+                nf[String(i)] = i === idx
+                  ? valArg
+                  : (hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : (cellAny || D.concrete(0, 'number', loc)));
+              }
+            } else {
+              outAny = allJoined ? D.join(allJoined, valArg) : valArg;
+            }
+            allJoined = allJoined ? D.join(allJoined, valArg) : valArg;
+          } else if ((m === 'reverse' || m === 'toReversed') && curLen !== null) {
+            for (let i = 0; i < curLen; i++) {
+              const srcKey = String(curLen - 1 - i);
+              const sv = hasOwn(cell.fields, srcKey) ? cell.fields[srcKey] : (cellAny || D.concrete(0, 'number', loc));
+              nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i))) ? D.join(cell.fields[String(i)], sv) : sv;
+            }
+          } else if (allJoined) {
+            for (const k in cell.fields) {
+              if (/^\d+$/.test(k)) nf[k] = allJoined;
+            }
+            outAny = allJoined;
+          }
+          if (isInPlace) {
+            if (cell.fields.buffer) nf.buffer = cell.fields.buffer;
+            const updates = { fields: nf };
+            if (outAny) updates.meta = { any: outAny };
+            state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, updates), weak);
+            if (allJoined) state = propagateToBackingBuffer(state, cell, tv.objId, allJoined);
+            return { state, value: tv };
+          }
+          const newId = siteObjId(ctx, state, instr, 'tac');
+          const abId = siteObjId(ctx, state, instr, 'tacab');
+          const abObj = {
+            kind: 'ArrayBuffer',
+            fields: Object.freeze({ byteLength: nf.byteLength }),
+            typeName: 'ArrayBuffer',
+            origin: loc,
+          };
+          if (allJoined) {
+            abObj.meta = Object.freeze({ any: allJoined, writer: D.concrete(newId, 'string', loc) });
+          }
+          state = writeHeapCell(state, abId, Object.freeze(abObj));
+          nf.buffer = D.objectRef(abId, 'ArrayBuffer', loc, tv.labels);
+          const newObj = {
+            kind: 'TypedArray', fields: Object.freeze(nf), typeName: tv.typeName || 'Uint8Array', origin: loc,
+          };
+          if (outAny) newObj.meta = Object.freeze({ any: outAny });
+          state = writeHeapCell(state, newId, Object.freeze(newObj));
+          return { state, value: D.objectRef(newId, tv.typeName || 'Uint8Array', loc, tv.labels) };
         }
       }
 
@@ -65929,15 +66278,25 @@ function createArrayBuiltins(deps) {
           }
         } else if (iter && iter.kind === D.V.OBJECT && iter.objId) {
           const c = D.overlayGet(state.heap, iter.objId);
-          if (isArrayCell(iter, c)) {
+          if (isArrayCell(iter, c) || (c && (c.kind === 'Arguments' || c.kind === 'TypedArray'))) {
             const info = inspectArrayCell(c);
+            let bufAny = null;
+            if (c && c.kind === 'TypedArray' && c.fields && c.fields.buffer &&
+                c.fields.buffer.kind === D.V.OBJECT && c.fields.buffer.objId) {
+              const bc = D.overlayGet(state.heap, c.fields.buffer.objId);
+              if (bc && bc.kind === 'ArrayBuffer') bufAny = D.cellMeta(bc, 'any') || null;
+            }
             if (info.exactLen !== null) {
               for (let i = 0; i < info.exactLen; i++) {
-                elems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
+                const ev = hasOwn(info.fields, String(i))
+                  ? info.fields[String(i)]
+                  : (c && c.kind === 'TypedArray' ? (bufAny || D.cellMeta(c, 'any') || D.concrete(0, 'number', loc)) : D.concrete(undefined, undefined, loc));
+                elems.push(ev);
               }
             } else {
               exact = false;
-              if (info.joinedElems) elems.push(info.joinedElems);
+              const j = info.joinedElems ? (bufAny ? D.join(info.joinedElems, bufAny) : info.joinedElems) : bufAny;
+              if (j) elems.push(j);
             }
           } else if (isSetCell(iter, c) || isGeneratorCell(iter, c)) {
             state = raiseGeneratorThrow(state, c);
@@ -68594,7 +68953,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           const c = D.overlayGet(state.heap, iter.objId);
           let iterElems = null;
           let iterExact = false;
-          if (c && isArrayCell(iter, c)) {
+          if (c && (isArrayCell(iter, c) || c.kind === 'Arguments')) {
             const info = inspectArrayCell(c);
             iterExact = info.exactLen !== null;
             iterElems = [];
@@ -75676,6 +76035,7 @@ async function derive(input, options) {
   const baseUri        = new Set(["'self'"]);
   const formAction     = new Set(["'self'"]);
   const frameAncestors = new Set(["'self'"]);
+  const manifestSrc    = new Set();
   const trustedTypes   = new Set();
 
   const sources = {
@@ -75692,6 +76052,7 @@ async function derive(input, options) {
     'base-uri':        [],
     'form-action':     [],
     'frame-ancestors': [],
+    'manifest-src':    [],
     'trusted-types':   [],
   };
 
@@ -75930,6 +76291,7 @@ async function derive(input, options) {
       if (relVal === 'stylesheet') dirs.add('style-src');
       else if (relVal === 'modulepreload') dirs.add('script-src');
       else if (relVal === 'icon' || relVal === 'apple-touch-icon' || relVal === 'mask-icon') dirs.add('img-src');
+      else if (relVal === 'manifest') dirs.add('manifest-src');
     }
     for (const dir of dirs) {
       const targetSet = directiveSets[dir];
@@ -75994,6 +76356,7 @@ async function derive(input, options) {
     'font-src': fontSrc,
     'media-src': mediaSrc,
     'object-src': objectSrc,
+    'manifest-src': manifestSrc,
   };
 
   // --- 1. Call sites: semantic-effect driven via `query.effects(trace)` + FontFace / Audio ctors ---
@@ -76244,6 +76607,10 @@ async function derive(input, options) {
     partial:  trace.partial,
     warnings: trace.warnings,
   };
+  if (manifestSrc.size > 0) {
+    manifestSrc.add("'self'");
+    policy['manifest-src'] = Array.from(manifestSrc).sort();
+  }
   if (trustedTypes.size > 0) {
     policy['trusted-types'] = Array.from(trustedTypes).sort();
     policy['require-trusted-types-for'] = ["'script'"];
@@ -76451,7 +76818,7 @@ function tryParseUrl(url, base) {
 const CSP_DIRECTIVE_ORDER = [
   'default-src', 'script-src', 'style-src', 'img-src', 'connect-src',
   'frame-src', 'worker-src', 'font-src', 'media-src', 'object-src',
-  'base-uri', 'form-action', 'frame-ancestors',
+  'manifest-src', 'base-uri', 'form-action', 'frame-ancestors',
   'trusted-types', 'require-trusted-types-for',
 ];
 
@@ -81723,25 +82090,61 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     return (top && !top.htmlInside) ? top.ns : null;
   }
 
+  function isShadowRootTemplate(tok) {
+    if (!tok || !Array.isArray(tok.attrs)) return false;
+    for (const a of tok.attrs) {
+      if (a && a.name === 'shadowrootmode') {
+        const m = String(a.value || '').trim().toLowerCase();
+        return m === 'open' || m === 'closed';
+      }
+    }
+    return false;
+  }
+
+  function extractMetaRefreshUrl(content) {
+    const s = String(content || '').trim();
+    const semi = s.indexOf(';');
+    if (semi < 0) return null;
+    let rest = s.slice(semi + 1).trim();
+    if (!rest) return null;
+    if (/^url\s*=/i.test(rest)) {
+      rest = rest.replace(/^url\s*=\s*/i, '').trim();
+    }
+    if (rest.length >= 2 && ((rest[0] === "'" && rest[rest.length - 1] === "'") ||
+        (rest[0] === '"' && rest[rest.length - 1] === '"'))) {
+      rest = rest.slice(1, -1).trim();
+    } else if (rest.length >= 1 && (rest[0] === "'" || rest[0] === '"')) {
+      const q = rest[0];
+      const end = rest.indexOf(q, 1);
+      rest = (end > 0 ? rest.slice(1, end) : rest.slice(1)).trim();
+    }
+    return rest || null;
+  }
+
   // First walk: extract executable inline <script> and <style> blocks
   // into external files. Non-JS script types (application/json, importmap,
   // application/ld+json, text/template, etc.) are preserved untouched.
-  // Content inside <template> is skipped so inert template markup is not broken.
+  // Content inside inert <template> is skipped, while live Declarative Shadow
+  // DOM (`<template shadowrootmode="open"|"closed">`) extracts inline scripts
+  // and styles in place so strict CSP is upheld.
   const nsStack1 = [];
-  let templateDepth1 = 0;
+  const tplStack1 = [];
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type === 'end') {
-      if (tok.tagName === 'template' && currentNs(nsStack1) === null && templateDepth1 > 0) templateDepth1--;
+      if (tok.tagName === 'template' && currentNs(nsStack1) === null && tplStack1.length > 0) tplStack1.pop();
       advanceNsStack(nsStack1, tok);
       continue;
     }
     if (tok.type !== 'start') continue;
     const curNs = currentNs(nsStack1);
     if (tok.tagName === 'template' && curNs === null) {
-      templateDepth1++;
+      const inInert = tplStack1.some(isSh => !isSh);
+      tplStack1.push(!inInert && isShadowRootTemplate(tok));
       continue;
     }
+
+    const inInertTpl1 = tplStack1.some(isSh => !isSh);
 
     if (tok.tagName === 'script') {
       const inSvg = curNs === SVG_NS;
@@ -81757,7 +82160,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
       }
       body = body.trim();
-      if (templateDepth1 > 0) {
+      if (inInertTpl1) {
         if (body) {
           report('unconverted', 'template-content', tok,
             'inline <script> inside <template> left unchanged');
@@ -81796,7 +82199,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
       }
       body = body.trim();
-      if (templateDepth1 > 0) {
+      if (inInertTpl1) {
         if (body) {
           report('unconverted', 'template-content', tok,
             'inline <style> inside <template> left unchanged');
@@ -81905,19 +82308,35 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
   let firstResourceHandlerElem = null;
   let lastHandlerElement = null;
   const nsStack2 = [];
-  let templateDepth2 = 0;
+  const tplStack2 = [];
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type === 'end') {
-      if (tok.tagName === 'template' && currentNs(nsStack2) === null && templateDepth2 > 0) templateDepth2--;
+      if (tok.tagName === 'template' && currentNs(nsStack2) === null && tplStack2.length > 0) tplStack2.pop();
       advanceNsStack(nsStack2, tok);
       continue;
     }
     if (tok.type !== 'start' && tok.type !== 'self') continue;
     const curNs2 = currentNs(nsStack2);
     if (tok.type === 'start' && tok.tagName === 'template' && curNs2 === null) {
-      templateDepth2++;
+      const inInert = tplStack2.some(isSh => !isSh);
+      tplStack2.push(!inInert && isShadowRootTemplate(tok));
       continue;
+    }
+
+    // Block `<meta http-equiv="refresh" content="...;url=javascript:...">` (and unsafe data:/vbscript:).
+    if (tok.tagName === 'meta' && curNs2 === null) {
+      const heAttr = (tok.attrs || []).find(a => a.name === 'http-equiv');
+      const contentAttr = (tok.attrs || []).find(a => a.name === 'content');
+      if (heAttr && contentAttr && String(heAttr.value || '').trim().toLowerCase() === 'refresh') {
+        const refreshUrl = extractMetaRefreshUrl(contentAttr.value);
+        if (refreshUrl && isDangerousStaticUrl(refreshUrl)) {
+          report('blocked', 'meta-refresh-url', tok,
+            'unsafe <meta http-equiv="refresh"> URL removed', { attribute: 'content' });
+          tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+          continue;
+        }
+      }
     }
 
     // Block SVG <animate>/<set>/<animateTransform> targeting href / xlink:href.
@@ -81941,7 +82360,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       }
     }
 
-    const inTemplate = templateDepth2 > 0;
+    const inInertTemplate = tplStack2.some(isSh => !isSh);
+    const inShadowRoot = !inInertTemplate && tplStack2.some(isSh => isSh);
     const rawEvents = [];
     let styleVal = null;
     let rawJsHref = null;
@@ -81964,11 +82384,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         continue;
       }
       if (isEventAttr(attr.name)) {
-        if (inTemplate) {
+        if (inInertTemplate) {
           report('unconverted', 'template-content', tok,
             attr.name + ' inside <template> cannot be bound with top-level document.querySelector',
             { attribute: attr.name });
           keepAttrs.push(attr);
+          continue;
+        }
+        if (inShadowRoot) {
+          report('blocked', 'shadow-root-handler', tok,
+            attr.name + ' removed from declarative shadow root <' + tok.tagName + '>',
+            { attribute: attr.name });
           continue;
         }
         rawEvents.push({ event: attr.name.slice(2), handler: attr.value });
@@ -81982,11 +82408,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
               'href="javascript:…" removed from <' + tok.tagName + '>', { attribute: 'href' });
             continue;
           }
-          if (inTemplate) {
+          if (inInertTemplate) {
             report('unconverted', 'template-content', tok,
               'href="javascript:…" inside <template> cannot be bound with top-level document.querySelector',
               { attribute: 'href' });
             keepAttrs.push(attr);
+            continue;
+          }
+          if (inShadowRoot) {
+            report('blocked', 'shadow-root-script-url', tok,
+              'href="javascript:…" removed from declarative shadow root <' + tok.tagName + '>',
+              { attribute: 'href' });
             continue;
           }
           rawJsHref = { attr, body: decodeJsUrlBody(jsBody) };
@@ -82001,11 +82433,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       if (attr.name === 'action' || attr.name === 'formaction') {
         const jsBody = extractJsSchemeBody(attr.value);
         if (jsBody !== null) {
-          if (inTemplate) {
+          if (inInertTemplate) {
             report('unconverted', 'template-content', tok,
               attr.name + '="javascript:…" inside <template> cannot be bound with top-level document.querySelector',
               { attribute: attr.name });
             keepAttrs.push(attr);
+            continue;
+          }
+          if (inShadowRoot) {
+            report('blocked', 'shadow-root-script-url', tok,
+              attr.name + '="javascript:…" removed from declarative shadow root <' + tok.tagName + '>',
+              { attribute: attr.name });
             continue;
           }
           rawJsAction = { attr: attr.name, body: decodeJsUrlBody(jsBody) };
@@ -82026,11 +82464,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         continue;
       }
       if (attr.name === 'style') {
-        if (inTemplate) {
+        if (inInertTemplate) {
           report('unconverted', 'template-content', tok,
             'style attribute inside <template> cannot be bound with top-level document.querySelector',
             { attribute: 'style' });
           keepAttrs.push(attr);
+          continue;
+        }
+        if (inShadowRoot) {
+          report('blocked', 'shadow-root-style', tok,
+            'inline style attribute removed from declarative shadow root <' + tok.tagName + '>',
+            { attribute: 'style' });
           continue;
         }
         styleVal = attr.value;

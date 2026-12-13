@@ -417,10 +417,6 @@ function stepStmtTask(ctx, task) {
     case 'finish_switch':        return hooks.finishSwitchStep(ctx, task);
     case 'finish_switch_case':   return hooks.finishSwitchCaseStep(ctx, task);
     case 'abrupt_step':            return hooks.abruptStep(ctx, task);
-    case 'finish_abrupt_return':   return hooks.finishAbruptReturnStep(ctx, task);
-    case 'finish_abrupt_break':    return hooks.finishAbruptBreakStep(ctx, task);
-    case 'finish_abrupt_continue': return hooks.finishAbruptContinueStep(ctx, task);
-    case 'finish_abrupt_throw':    return hooks.finishAbruptThrowStep(ctx, task);
     default:
       throw new Error('ir: unknown statement task ' + task.kind);
   }

@@ -380,18 +380,19 @@ function applyGetArgs(ctx, state, instr) {
     const objId = siteObjId(ctx, state, instr, 'args');
     const isActive = !!(ctx._activeArgsCount && ctx._activeArgsCount.get(objId) > 0);
     const isEscaped = !!(ctx._escapedArgsIds && ctx._escapedArgsIds.has(objId));
+    const fields = Object.create(null);
+    for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
+      fields[String(i)] = ctx._currentEffectiveArgs[i];
+    }
+    fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
+    const cell = Object.freeze({
+      kind: 'Arguments',
+      fields: Object.freeze(fields),
+      nonEnum: D.freezeSet(['length']),
+      typeName: 'Object',
+      origin: loc,
+    });
     if (!isActive && !isEscaped) {
-      const fields = Object.create(null);
-      for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
-        fields[String(i)] = ctx._currentEffectiveArgs[i];
-      }
-      fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
-      const cell = Object.freeze({
-        kind: 'Array',
-        fields: Object.freeze(fields),
-        typeName: 'Array',
-        origin: loc,
-      });
       if (!ctx._activeArgsCount) ctx._activeArgsCount = new Map();
       if (!ctx._frameArgsIds) ctx._frameArgsIds = [];
       if (ctx._frameArgsIds.indexOf(objId) === -1) {
@@ -399,13 +400,10 @@ function applyGetArgs(ctx, state, instr) {
         ctx._activeArgsCount.set(objId, (ctx._activeArgsCount.get(objId) || 0) + 1);
       }
       const nextState = replaceHeapCell(state, objId, cell, false);
-      return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Array', loc));
+      return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Object', loc));
     }
-    const res = allocArrayFromValues(
-      ctx, state, instr, 'args',
-      ctx._currentEffectiveArgs, ctx._currentEffectiveArgs.length, loc
-    );
-    return D.setReg(res.state, instr.dest, res.ref);
+    const nextState = writeHeapCell(state, objId, cell);
+    return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Object', loc));
   }
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,

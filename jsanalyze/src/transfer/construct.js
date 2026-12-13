@@ -1704,7 +1704,7 @@ function createConstruct(deps) {
           }
           continue;
         }
-        if (cell && isArrayCell(src, cell) && cell.fields) {
+        if (cell && (isArrayCell(src, cell) || cell.kind === 'Arguments') && cell.fields) {
           const info = inspectArrayCell(cell);
           if (info.exactLen !== null) {
             for (let j = 0; j < info.exactLen; j++) {
@@ -1748,7 +1748,7 @@ function createConstruct(deps) {
         for (const v of src.variants) {
           if (!v || v.kind !== D.V.OBJECT || !v.objId) { allExact = false; break; }
           const c = D.overlayGet(state.heap, v.objId);
-          if (!c || !isArrayCell(v, c) || !c.fields) { allExact = false; break; }
+          if (!c || (!isArrayCell(v, c) && c.kind !== 'Arguments') || !c.fields) { allExact = false; break; }
           const info = inspectArrayCell(c);
           if (info.exactLen === null) { allExact = false; break; }
           if (sharedLen === null) sharedLen = info.exactLen;
