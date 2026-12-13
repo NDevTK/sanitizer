@@ -310,7 +310,7 @@ function typeNameToTypeof(typeName, db) {
       return 'object';
     }
     if (cn.startsWith('Global')) {
-      return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect') ? 'object' : 'function';
+      return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect' || cn === 'GlobalIntl') ? 'object' : 'function';
     }
     if (cn === 'Object' || cn === 'Array' || cn === 'RegExp' ||
         cn === 'Date' || cn === 'Map' || cn === 'Set' ||

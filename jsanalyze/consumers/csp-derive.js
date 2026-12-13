@@ -902,6 +902,12 @@ async function derive(input, options) {
         addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir);
       }
     }
+    for (const s of hr.scripts || []) {
+      if (s && s.kind === 'es-import') {
+        const u = s.resolvedUrl || s.url;
+        if (u) addStaticOrigin(u, scriptSrc, sources['script-src'], s.site, originOpts);
+      }
+    }
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
         const { urls } = extractCssResources(c.css);

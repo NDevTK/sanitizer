@@ -2394,6 +2394,86 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 27: csp-derive ES import & importmap script-src, Proxy descriptors/props, Object.prototype isPrototypeOf/propertyIsEnumerable, NavigationHistoryEntry & Intl',
+    async fn() {
+      const api = require('../src/index.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+
+      const cases = [
+        ['defineProperty-proxy-desc', `
+          const o = {};
+          const d = new Proxy({ value: location.hash, enumerable: true, configurable: true, writable: true }, {});
+          Object.defineProperty(o, 'x', d);
+          document.body.innerHTML = o.x;
+        `],
+        ['defineProperty-proxy-desc-trap', `
+          const o = {};
+          const d = new Proxy({}, {
+            get(t, k) {
+              if (k === 'value') return location.hash;
+              if (k === 'enumerable' || k === 'configurable' || k === 'writable') return true;
+            },
+          });
+          Object.defineProperty(o, 'x', d);
+          document.body.innerHTML = o.x;
+        `],
+        ['defineProperties-proxy-props', `
+          const o = {};
+          const ps = new Proxy({ x: { value: location.hash, enumerable: true } }, {});
+          Object.defineProperties(o, ps);
+          document.body.innerHTML = o.x;
+        `],
+        ['object-create-proxy-props', `
+          const ps = new Proxy({ x: { value: location.hash, enumerable: true } }, {});
+          const o = Object.create(null, ps);
+          document.body.innerHTML = o.x;
+        `],
+        ['isPrototypeOf-proxy-trap', `
+          const p = new Proxy({}, { getPrototypeOf(t) { document.body.innerHTML = location.hash; return Object.prototype; } });
+          Object.prototype.isPrototypeOf(p);
+        `],
+        ['propertyIsEnumerable-proxy', `
+          const p = new Proxy({}, { getOwnPropertyDescriptor(t, k) { document.body.innerHTML = k; return { enumerable: true, configurable: true }; } });
+          p.propertyIsEnumerable(location.hash);
+        `],
+        ['navigation-currentEntry-url', `
+          document.body.innerHTML = navigation.currentEntry.url;
+        `],
+        ['intl-listFormat', `
+          const lf = new Intl.ListFormat('en');
+          document.body.innerHTML = lf.format([location.hash, 'ok']);
+        `],
+        ['intl-segmenter', `
+          const seg = new Intl.Segmenter('en');
+          for (const s of seg.segment(location.hash)) document.body.innerHTML = s.segment;
+        `],
+        ['intl-typeof', `
+          if (typeof Intl === 'object') document.body.innerHTML = location.hash;
+        `],
+      ];
+      for (const [label, code] of cases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+
+      // csp-derive must include external ES imports and importmap-resolved remote URLs in script-src.
+      const cspImp = await cspDerive.derive(
+        '<script type="importmap">{"imports":{"m":"https://cdn.example/m.js"}}</script>' +
+        '<script type="module">import "m";</script>'
+      );
+      assert(cspImp['script-src'].includes('https://cdn.example'),
+        'csp-derive must include importmap remote origin in script-src: ' + JSON.stringify(cspImp['script-src']));
+
+      const cspEsm = await cspDerive.derive(
+        '<script type="module">import "https://esm.example/lib.js";</script>'
+      );
+      assert(cspEsm['script-src'].includes('https://esm.example'),
+        'csp-derive must include static external ES import origin in script-src: ' + JSON.stringify(cspEsm['script-src']));
+    },
+  },
 ];
 
 module.exports = { tests };

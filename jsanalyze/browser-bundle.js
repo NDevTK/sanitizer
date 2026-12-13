@@ -1222,9 +1222,34 @@ const DEFAULT_TYPE_DB = {
         go:           {},
       },
     },
-    Navigation: {
+    NavigationHistoryEntry: {
+      extends: 'EventTarget',
+      props: {
+        url:          { source: 'url', delivery: 'location-href', readType: 'String', nullable: true },
+        id:           { readType: 'String' },
+        key:          { readType: 'String' },
+        index:        { readType: 'Number' },
+        sameDocument: { readType: 'Boolean' },
+      },
       methods: {
-        navigate: { args: [{ sink: 'navigation', exploit: 'url-javascript-scheme' }] },
+        getState: {},
+      },
+    },
+    Navigation: {
+      extends: 'EventTarget',
+      props: {
+        currentEntry: { readType: 'NavigationHistoryEntry', nullable: true },
+        canGoBack:    { readType: 'Boolean' },
+        canGoForward: { readType: 'Boolean' },
+      },
+      methods: {
+        navigate:           { args: [{ sink: 'navigation', exploit: 'url-javascript-scheme' }] },
+        entries:            { returnType: 'Array', innerType: 'NavigationHistoryEntry' },
+        back:               {},
+        forward:            {},
+        traverseTo:         {},
+        reload:             {},
+        updateCurrentEntry: {},
       },
     },
     Storage: {
@@ -1454,6 +1479,7 @@ const DEFAULT_TYPE_DB = {
         Boolean:        { readType: 'GlobalBoolean' },
         Math:           { readType: 'GlobalMath' },
         JSON:           { readType: 'GlobalJSON' },
+        Intl:           { readType: 'GlobalIntl' },
         RegExp:         { readType: 'GlobalRegExpCtor' },
         Date:           { readType: 'GlobalDateCtor' },
         Error:          { readType: 'GlobalErrorCtor' },
@@ -2617,6 +2643,147 @@ const DEFAULT_TYPE_DB = {
       builtinName: 'URLPattern',
       construct: { returnType: 'URLPattern' },
     },
+    IntlListFormat: {
+      extends: 'Object',
+      methods: {
+        format:          { returnType: 'String', preservesLabelsFromArg: 0 },
+        formatToParts:   { returnType: 'Array', preservesLabelsFromArg: 0 },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlListFormatCtor: {
+      builtinName: 'ListFormat',
+      construct: { returnType: 'IntlListFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlDateTimeFormat: {
+      extends: 'Object',
+      methods: {
+        format:             { returnType: 'String', preservesLabelsFromArg: 0 },
+        formatToParts:      { returnType: 'Array', preservesLabelsFromArg: 0 },
+        formatRange:        { returnType: 'String', preservesLabelsFromArgs: true },
+        formatRangeToParts: { returnType: 'Array', preservesLabelsFromArgs: true },
+        resolvedOptions:    { returnType: 'Object' },
+      },
+    },
+    GlobalIntlDateTimeFormatCtor: {
+      builtinName: 'DateTimeFormat',
+      call: { returnType: 'IntlDateTimeFormat' },
+      construct: { returnType: 'IntlDateTimeFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlNumberFormat: {
+      extends: 'Object',
+      methods: {
+        format:             { returnType: 'String', preservesLabelsFromArg: 0 },
+        formatToParts:      { returnType: 'Array', preservesLabelsFromArg: 0 },
+        formatRange:        { returnType: 'String', preservesLabelsFromArgs: true },
+        formatRangeToParts: { returnType: 'Array', preservesLabelsFromArgs: true },
+        resolvedOptions:    { returnType: 'Object' },
+      },
+    },
+    GlobalIntlNumberFormatCtor: {
+      builtinName: 'NumberFormat',
+      call: { returnType: 'IntlNumberFormat' },
+      construct: { returnType: 'IntlNumberFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlCollator: {
+      extends: 'Object',
+      methods: {
+        compare:         { returnType: 'Number' },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlCollatorCtor: {
+      builtinName: 'Collator',
+      call: { returnType: 'IntlCollator' },
+      construct: { returnType: 'IntlCollator' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlPluralRules: {
+      extends: 'Object',
+      methods: {
+        select:          { returnType: 'String' },
+        selectRange:     { returnType: 'String' },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlPluralRulesCtor: {
+      builtinName: 'PluralRules',
+      construct: { returnType: 'IntlPluralRules' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlRelativeTimeFormat: {
+      extends: 'Object',
+      methods: {
+        format:          { returnType: 'String', preservesLabelsFromArgs: true },
+        formatToParts:   { returnType: 'Array', preservesLabelsFromArgs: true },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlRelativeTimeFormatCtor: {
+      builtinName: 'RelativeTimeFormat',
+      construct: { returnType: 'IntlRelativeTimeFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlDisplayNames: {
+      extends: 'Object',
+      methods: {
+        of:              { returnType: 'String', nullable: true, preservesLabelsFromArg: 0 },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlDisplayNamesCtor: {
+      builtinName: 'DisplayNames',
+      construct: { returnType: 'IntlDisplayNames' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlSegmentData: {
+      extends: 'Object',
+      props: {
+        segment:    { readType: 'String' },
+        index:      { readType: 'Number' },
+        input:      { readType: 'String' },
+        isWordLike: { readType: 'Boolean' },
+      },
+    },
+    IntlSegments: {
+      extends: 'Object',
+      innerType: 'IntlSegmentData',
+      methods: {
+        containing: { returnType: 'IntlSegmentData', nullable: true },
+      },
+    },
+    IntlSegmenter: {
+      extends: 'Object',
+      methods: {
+        segment:         { returnType: 'IntlSegments', preservesLabelsFromArg: 0 },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlSegmenterCtor: {
+      builtinName: 'Segmenter',
+      construct: { returnType: 'IntlSegmenter' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    GlobalIntl: {
+      builtinName: 'Intl',
+      props: {
+        ListFormat:         { readType: 'GlobalIntlListFormatCtor' },
+        DateTimeFormat:     { readType: 'GlobalIntlDateTimeFormatCtor' },
+        NumberFormat:       { readType: 'GlobalIntlNumberFormatCtor' },
+        Collator:           { readType: 'GlobalIntlCollatorCtor' },
+        PluralRules:        { readType: 'GlobalIntlPluralRulesCtor' },
+        RelativeTimeFormat: { readType: 'GlobalIntlRelativeTimeFormatCtor' },
+        DisplayNames:       { readType: 'GlobalIntlDisplayNamesCtor' },
+        Segmenter:          { readType: 'GlobalIntlSegmenterCtor' },
+      },
+      methods: {
+        getCanonicalLocales: { returnType: 'Array' },
+        supportedValuesOf:   { returnType: 'Array' },
+      },
+    },
     GlobalEventCtor:          { builtinName: 'Event',       construct: { returnType: 'Event' } },
     GlobalCustomEventCtor:    { builtinName: 'CustomEvent', construct: { returnType: 'CustomEvent' } },
     GlobalArrayBufferCtor:    { builtinName: 'ArrayBuffer', construct: { returnType: 'ArrayBuffer' }, methods: { isView: { returnType: 'Boolean' } } },
@@ -2832,6 +2999,7 @@ const DEFAULT_TYPE_DB = {
     Array:              'GlobalArrayCtor',
     String:             'GlobalStringCtor',
     JSON:               'GlobalJSON',
+    Intl:               'GlobalIntl',
     Promise:            'GlobalPromiseCtor',
     RegExp:             'GlobalRegExpCtor',
     Date:               'GlobalDateCtor',
@@ -27335,7 +27503,7 @@ function typeNameToTypeof(typeName, db) {
       return 'object';
     }
     if (cn.startsWith('Global')) {
-      return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect') ? 'object' : 'function';
+      return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect' || cn === 'GlobalIntl') ? 'object' : 'function';
     }
     if (cn === 'Object' || cn === 'Array' || cn === 'RegExp' ||
         cn === 'Date' || cn === 'Map' || cn === 'Set' ||
@@ -67595,7 +67763,55 @@ function createObjectBuiltins(deps) {
     let writableTruth = null;
     if (descVal && descVal.kind === D.V.OBJECT && descVal.objId) {
       const dc = D.overlayGet(state.heap, descVal.objId);
-      if (dc && dc.fields) {
+      if (dc && dc.kind === 'Proxy') {
+        const readDescProp = async (fieldName) => {
+          const getChain = resolveProxyChain(state, descVal, 'get');
+          if (getChain.revoked && getChain.traps.length === 0 && getChain.targets.length === 0) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return { present: false, value: null, revoked: true };
+          }
+          if (getChain.revoked) state = markMayThrow(state);
+          let present = false;
+          let acc = null;
+          for (let ti = 0; ti < getChain.traps.length; ti++) {
+            const tr = getChain.traps[ti];
+            const r = await invokeCalleeValue(
+              ctx, state, instr, tr.trap, tr.handler,
+              [tr.target, D.concrete(fieldName, 'string', loc), descVal], loc
+            );
+            state = r.state;
+            if (r.value && r.value.kind !== D.V.BOTTOM &&
+                !(r.value.kind === D.V.CONCRETE && r.value.value === undefined)) {
+              present = true;
+              acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
+            }
+          }
+          for (let ti = 0; ti < getChain.targets.length; ti++) {
+            const pt = getChain.targets[ti];
+            const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+            if (ptc && ptc.fields && hasOwn(ptc.fields, fieldName)) {
+              present = true;
+              acc = acc ? D.join(acc, ptc.fields[fieldName], ctx.typeDB) : ptc.fields[fieldName];
+            }
+          }
+          return { present, value: acc, revoked: false };
+        };
+        const vR = await readDescProp('value');
+        if (vR.revoked) return state;
+        if (vR.present) { hasValue = true; propVal = vR.value; }
+        const gR = await readDescProp('get');
+        if (gR.revoked) return state;
+        if (gR.present) getterFn = gR.value;
+        const sR = await readDescProp('set');
+        if (sR.revoked) return state;
+        if (sR.present) setterFn = sR.value;
+        const eR = await readDescProp('enumerable');
+        if (eR.revoked) return state;
+        if (eR.present) { hasEnum = true; enumTruth = D.truthiness(eR.value); }
+        const wR = await readDescProp('writable');
+        if (wR.revoked) return state;
+        if (wR.present) { hasWritable = true; writableTruth = D.truthiness(wR.value); }
+      } else if (dc && dc.fields) {
         if (hasOwn(dc.fields, 'value')) { hasValue = true; propVal = dc.fields.value; }
         if (hasOwn(dc.fields, 'get')) getterFn = dc.fields.get;
         if (hasOwn(dc.fields, 'set')) setterFn = dc.fields.set;
@@ -68337,15 +68553,27 @@ function createObjectBuiltins(deps) {
           const createdRef = D.objectRef(objId, 'Object', loc);
           if (propsArg && propsArg.kind === D.V.OBJECT && propsArg.objId) {
             const pc = D.overlayGet(state.heap, propsArg.objId);
-            if (pc && pc.fields) {
-              for (const ks in pc.fields) {
-                if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
-                state = await definePropertyOnTarget(ctx, state, instr, createdRef, ks, unwrapPromiseValue(pc.fields[ks]), loc, false, false);
+            if (pc && pc.kind === 'Proxy') {
+              const ownRes = await enumerableOwnEntries(ctx, state, propsArg, pc, loc);
+              state = ownRes.state;
+              if (ownRes.revoked) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
               }
-            }
-            if (pc && pc.symbols) {
-              for (const sk in pc.symbols) {
-                state = await definePropertyOnTarget(ctx, state, instr, createdRef, sk, unwrapPromiseValue(pc.symbols[sk]), loc, false, true);
+              for (let ei = 0; ei < ownRes.entries.length; ei++) {
+                const ent = ownRes.entries[ei];
+                state = await definePropertyOnTarget(ctx, state, instr, createdRef, ent.key, unwrapPromiseValue(ent.value), loc, false, !!ent.isSymbol);
+              }
+            } else {
+              if (pc && pc.fields) {
+                for (const ks in pc.fields) {
+                  if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
+                  state = await definePropertyOnTarget(ctx, state, instr, createdRef, ks, unwrapPromiseValue(pc.fields[ks]), loc, false, false);
+                }
+              }
+              if (pc && pc.symbols) {
+                for (const sk in pc.symbols) {
+                  state = await definePropertyOnTarget(ctx, state, instr, createdRef, sk, unwrapPromiseValue(pc.symbols[sk]), loc, false, true);
+                }
               }
             }
           }
@@ -68692,20 +68920,35 @@ function createObjectBuiltins(deps) {
             const pc = D.overlayGet(state.heap, propsObj.objId);
             const targetVariants = D.disjunctVariants(target);
             const w = targetVariants.length > 1;
-            if (pc && pc.fields) {
-              for (const ks in pc.fields) {
-                if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
-                const descVal = unwrapPromiseValue(pc.fields[ks]);
+            if (pc && pc.kind === 'Proxy') {
+              const ownRes = await enumerableOwnEntries(ctx, state, propsObj, pc, loc);
+              state = ownRes.state;
+              if (ownRes.revoked) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              for (let ei = 0; ei < ownRes.entries.length; ei++) {
+                const ent = ownRes.entries[ei];
+                const descVal = unwrapPromiseValue(ent.value);
                 for (const tgt of targetVariants) {
-                  state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, false);
+                  state = await definePropertyOnTarget(ctx, state, instr, tgt, ent.key, descVal, loc, w, !!ent.isSymbol);
                 }
               }
-            }
-            if (pc && pc.symbols) {
-              for (const sk in pc.symbols) {
-                const descVal = unwrapPromiseValue(pc.symbols[sk]);
-                for (const tgt of targetVariants) {
-                  state = await definePropertyOnTarget(ctx, state, instr, tgt, sk, descVal, loc, w, true);
+            } else {
+              if (pc && pc.fields) {
+                for (const ks in pc.fields) {
+                  if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
+                  const descVal = unwrapPromiseValue(pc.fields[ks]);
+                  for (const tgt of targetVariants) {
+                    state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, false);
+                  }
+                }
+              }
+              if (pc && pc.symbols) {
+                for (const sk in pc.symbols) {
+                  const descVal = unwrapPromiseValue(pc.symbols[sk]);
+                  for (const tgt of targetVariants) {
+                    state = await definePropertyOnTarget(ctx, state, instr, tgt, sk, descVal, loc, w, true);
+                  }
                 }
               }
             }
@@ -69174,6 +69417,141 @@ function createObjectBuiltins(deps) {
       }
       const resVal = evalObjectHasKey(state, tv, effectiveArgs[0], false, loc);
       if (resVal) return { state, value: resVal };
+    }
+    // --- 4b1b. Object.prototype.propertyIsEnumerable (`obj.propertyIsEnumerable(k)`) ---
+    if (m === 'propertyIsEnumerable' && effectiveArgs.length >= 1) {
+      const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (tv && tv.kind === D.V.OBJECT && tv.objId) {
+        const pc = D.overlayGet(state.heap, tv.objId);
+        if (pc && pc.kind === 'Proxy') {
+          const chain = resolveProxyChain(state, tv, 'getOwnPropertyDescriptor');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (chain.revoked) state = markMayThrow(state);
+          const isSym = !!(keyArg && keyArg.kind === D.V.OPAQUE && keyArg.typeName === 'Symbol');
+          const trapKey = (!isSym && keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value !== 'string')
+            ? D.concrete(String(keyArg.value), 'string', loc, keyArg.labels)
+            : (keyArg || D.concrete('undefined', 'string', loc));
+          let acc = null;
+          for (let ti = 0; ti < chain.traps.length; ti++) {
+            const tr = chain.traps[ti];
+            const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+            state = r.state;
+            let ev = D.opaque([], 'Boolean', loc);
+            const dv = unwrapPromiseValue(r.value);
+            if (dv && dv.kind === D.V.CONCRETE && dv.value === undefined) {
+              ev = D.concrete(false, 'boolean', loc);
+            } else if (dv && dv.kind === D.V.OBJECT && dv.objId) {
+              const dc = D.overlayGet(state.heap, dv.objId);
+              if (dc && dc.fields && hasOwn(dc.fields, 'enumerable')) {
+                const trb = D.truthiness(dc.fields.enumerable);
+                if (trb !== null) ev = D.concrete(trb, 'boolean', loc);
+              }
+            }
+            acc = acc ? D.join(acc, ev) : ev;
+          }
+          for (let ti = 0; ti < chain.targets.length; ti++) {
+            const pt = chain.targets[ti];
+            const res = await handle(ctx, state, instr, pt, [keyArg], loc, true, 'propertyIsEnumerable');
+            if (res) {
+              state = res.state;
+              acc = acc ? D.join(acc, res.value) : res.value;
+            }
+          }
+          return { state, value: acc || D.opaque([], 'Boolean', loc) };
+        }
+        if (pc && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value !== undefined) {
+          const ks = String(keyArg.value);
+          if (pc.nonEnum && pc.nonEnum.has(ks)) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+      }
+      const resVal = evalObjectHasKey(state, tv, keyArg, false, loc);
+      if (resVal) return { state, value: resVal };
+      return { state, value: D.opaque([], 'Boolean', loc) };
+    }
+    // --- 4b1c. Object.prototype.isPrototypeOf (`proto.isPrototypeOf(v)`) ---
+    if (m === 'isPrototypeOf') {
+      const targetArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      if (!targetArg || targetArg.kind === D.V.BOTTOM ||
+          targetArg.kind === D.V.CONCRETE || targetArg.kind === D.V.INTERVAL ||
+          targetArg.kind === D.V.STR_PATTERN) {
+        return { state, value: D.concrete(false, 'boolean', loc) };
+      }
+      const protoId = (tv && tv.kind === D.V.OBJECT && tv.objId) ? tv.objId : null;
+      let mayTrue = false;
+      let mayFalse = false;
+      let unknown = false;
+      const seen = new Set();
+      const work = D.disjunctVariants(targetArg).slice();
+      while (work.length > 0) {
+        const cur = work.pop();
+        if (!cur || cur.kind === D.V.BOTTOM) continue;
+        if (cur.kind === D.V.CONCRETE || cur.kind === D.V.INTERVAL || cur.kind === D.V.STR_PATTERN) {
+          mayFalse = true;
+          continue;
+        }
+        if (cur.kind !== D.V.OBJECT || !cur.objId) {
+          unknown = true;
+          continue;
+        }
+        if (seen.has(cur.objId)) { mayFalse = true; continue; }
+        seen.add(cur.objId);
+        const cc = D.overlayGet(state.heap, cur.objId);
+        if (!cc) { unknown = true; continue; }
+        if (cc.kind === 'Proxy') {
+          const chain = resolveProxyChain(state, cur, 'getPrototypeOf');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (chain.revoked) state = markMayThrow(state);
+          for (let ti = 0; ti < chain.traps.length; ti++) {
+            const tr = chain.traps[ti];
+            const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+            state = r.state;
+            const rv = unwrapPromiseValue(r.value);
+            for (const pv of D.disjunctVariants(rv)) {
+              if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+                mayFalse = true;
+              } else if (pv && pv.kind === D.V.OBJECT && pv.objId) {
+                if (protoId && pv.objId === protoId) mayTrue = true;
+                else work.push(pv);
+              } else {
+                unknown = true;
+              }
+            }
+          }
+          for (let ti = 0; ti < chain.targets.length; ti++) {
+            work.push(chain.targets[ti]);
+          }
+          continue;
+        }
+        if (cc.protoUnknown) { unknown = true; continue; }
+        const pids = D.cellProtos(cc);
+        if (pids.length === 0) {
+          if (cc.nullProto) { mayFalse = true; }
+          else if (protoId === 'builtin:Object.prototype') { mayTrue = true; }
+          else { mayFalse = true; }
+          continue;
+        }
+        for (let pi = 0; pi < pids.length; pi++) {
+          const pid = pids[pi];
+          if (pid === null) {
+            mayFalse = true;
+          } else if (protoId && pid === protoId) {
+            mayTrue = true;
+          } else if (pid === 'builtin:Object.prototype') {
+            mayFalse = true;
+          } else {
+            work.push(D.objectRef(pid, null, loc));
+          }
+        }
+      }
+      if (!unknown && mayTrue && !mayFalse) return { state, value: D.concrete(true, 'boolean', loc) };
+      if (!unknown && !mayTrue && mayFalse) return { state, value: D.concrete(false, 'boolean', loc) };
+      return { state, value: D.opaque([], 'Boolean', loc) };
     }
     // --- 4b2. Annex B Object.prototype.__defineGetter__ / __defineSetter__ ---
     if ((m === '__defineGetter__' || m === '__defineSetter__') && effectiveArgs.length >= 2) {
@@ -74456,6 +74834,12 @@ async function derive(input, options) {
       if (targetSet && targetList) {
         const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
         addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir);
+      }
+    }
+    for (const s of hr.scripts || []) {
+      if (s && s.kind === 'es-import') {
+        const u = s.resolvedUrl || s.url;
+        if (u) addStaticOrigin(u, scriptSrc, sources['script-src'], s.site, originOpts);
       }
     }
     for (const c of hr.cssTexts || []) {

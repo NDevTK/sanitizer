@@ -217,9 +217,34 @@ const DEFAULT_TYPE_DB = {
         go:           {},
       },
     },
-    Navigation: {
+    NavigationHistoryEntry: {
+      extends: 'EventTarget',
+      props: {
+        url:          { source: 'url', delivery: 'location-href', readType: 'String', nullable: true },
+        id:           { readType: 'String' },
+        key:          { readType: 'String' },
+        index:        { readType: 'Number' },
+        sameDocument: { readType: 'Boolean' },
+      },
       methods: {
-        navigate: { args: [{ sink: 'navigation', exploit: 'url-javascript-scheme' }] },
+        getState: {},
+      },
+    },
+    Navigation: {
+      extends: 'EventTarget',
+      props: {
+        currentEntry: { readType: 'NavigationHistoryEntry', nullable: true },
+        canGoBack:    { readType: 'Boolean' },
+        canGoForward: { readType: 'Boolean' },
+      },
+      methods: {
+        navigate:           { args: [{ sink: 'navigation', exploit: 'url-javascript-scheme' }] },
+        entries:            { returnType: 'Array', innerType: 'NavigationHistoryEntry' },
+        back:               {},
+        forward:            {},
+        traverseTo:         {},
+        reload:             {},
+        updateCurrentEntry: {},
       },
     },
     Storage: {
@@ -449,6 +474,7 @@ const DEFAULT_TYPE_DB = {
         Boolean:        { readType: 'GlobalBoolean' },
         Math:           { readType: 'GlobalMath' },
         JSON:           { readType: 'GlobalJSON' },
+        Intl:           { readType: 'GlobalIntl' },
         RegExp:         { readType: 'GlobalRegExpCtor' },
         Date:           { readType: 'GlobalDateCtor' },
         Error:          { readType: 'GlobalErrorCtor' },
@@ -1612,6 +1638,147 @@ const DEFAULT_TYPE_DB = {
       builtinName: 'URLPattern',
       construct: { returnType: 'URLPattern' },
     },
+    IntlListFormat: {
+      extends: 'Object',
+      methods: {
+        format:          { returnType: 'String', preservesLabelsFromArg: 0 },
+        formatToParts:   { returnType: 'Array', preservesLabelsFromArg: 0 },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlListFormatCtor: {
+      builtinName: 'ListFormat',
+      construct: { returnType: 'IntlListFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlDateTimeFormat: {
+      extends: 'Object',
+      methods: {
+        format:             { returnType: 'String', preservesLabelsFromArg: 0 },
+        formatToParts:      { returnType: 'Array', preservesLabelsFromArg: 0 },
+        formatRange:        { returnType: 'String', preservesLabelsFromArgs: true },
+        formatRangeToParts: { returnType: 'Array', preservesLabelsFromArgs: true },
+        resolvedOptions:    { returnType: 'Object' },
+      },
+    },
+    GlobalIntlDateTimeFormatCtor: {
+      builtinName: 'DateTimeFormat',
+      call: { returnType: 'IntlDateTimeFormat' },
+      construct: { returnType: 'IntlDateTimeFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlNumberFormat: {
+      extends: 'Object',
+      methods: {
+        format:             { returnType: 'String', preservesLabelsFromArg: 0 },
+        formatToParts:      { returnType: 'Array', preservesLabelsFromArg: 0 },
+        formatRange:        { returnType: 'String', preservesLabelsFromArgs: true },
+        formatRangeToParts: { returnType: 'Array', preservesLabelsFromArgs: true },
+        resolvedOptions:    { returnType: 'Object' },
+      },
+    },
+    GlobalIntlNumberFormatCtor: {
+      builtinName: 'NumberFormat',
+      call: { returnType: 'IntlNumberFormat' },
+      construct: { returnType: 'IntlNumberFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlCollator: {
+      extends: 'Object',
+      methods: {
+        compare:         { returnType: 'Number' },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlCollatorCtor: {
+      builtinName: 'Collator',
+      call: { returnType: 'IntlCollator' },
+      construct: { returnType: 'IntlCollator' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlPluralRules: {
+      extends: 'Object',
+      methods: {
+        select:          { returnType: 'String' },
+        selectRange:     { returnType: 'String' },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlPluralRulesCtor: {
+      builtinName: 'PluralRules',
+      construct: { returnType: 'IntlPluralRules' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlRelativeTimeFormat: {
+      extends: 'Object',
+      methods: {
+        format:          { returnType: 'String', preservesLabelsFromArgs: true },
+        formatToParts:   { returnType: 'Array', preservesLabelsFromArgs: true },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlRelativeTimeFormatCtor: {
+      builtinName: 'RelativeTimeFormat',
+      construct: { returnType: 'IntlRelativeTimeFormat' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlDisplayNames: {
+      extends: 'Object',
+      methods: {
+        of:              { returnType: 'String', nullable: true, preservesLabelsFromArg: 0 },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlDisplayNamesCtor: {
+      builtinName: 'DisplayNames',
+      construct: { returnType: 'IntlDisplayNames' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    IntlSegmentData: {
+      extends: 'Object',
+      props: {
+        segment:    { readType: 'String' },
+        index:      { readType: 'Number' },
+        input:      { readType: 'String' },
+        isWordLike: { readType: 'Boolean' },
+      },
+    },
+    IntlSegments: {
+      extends: 'Object',
+      innerType: 'IntlSegmentData',
+      methods: {
+        containing: { returnType: 'IntlSegmentData', nullable: true },
+      },
+    },
+    IntlSegmenter: {
+      extends: 'Object',
+      methods: {
+        segment:         { returnType: 'IntlSegments', preservesLabelsFromArg: 0 },
+        resolvedOptions: { returnType: 'Object' },
+      },
+    },
+    GlobalIntlSegmenterCtor: {
+      builtinName: 'Segmenter',
+      construct: { returnType: 'IntlSegmenter' },
+      methods: { supportedLocalesOf: { returnType: 'Array' } },
+    },
+    GlobalIntl: {
+      builtinName: 'Intl',
+      props: {
+        ListFormat:         { readType: 'GlobalIntlListFormatCtor' },
+        DateTimeFormat:     { readType: 'GlobalIntlDateTimeFormatCtor' },
+        NumberFormat:       { readType: 'GlobalIntlNumberFormatCtor' },
+        Collator:           { readType: 'GlobalIntlCollatorCtor' },
+        PluralRules:        { readType: 'GlobalIntlPluralRulesCtor' },
+        RelativeTimeFormat: { readType: 'GlobalIntlRelativeTimeFormatCtor' },
+        DisplayNames:       { readType: 'GlobalIntlDisplayNamesCtor' },
+        Segmenter:          { readType: 'GlobalIntlSegmenterCtor' },
+      },
+      methods: {
+        getCanonicalLocales: { returnType: 'Array' },
+        supportedValuesOf:   { returnType: 'Array' },
+      },
+    },
     GlobalEventCtor:          { builtinName: 'Event',       construct: { returnType: 'Event' } },
     GlobalCustomEventCtor:    { builtinName: 'CustomEvent', construct: { returnType: 'CustomEvent' } },
     GlobalArrayBufferCtor:    { builtinName: 'ArrayBuffer', construct: { returnType: 'ArrayBuffer' }, methods: { isView: { returnType: 'Boolean' } } },
@@ -1827,6 +1994,7 @@ const DEFAULT_TYPE_DB = {
     Array:              'GlobalArrayCtor',
     String:             'GlobalStringCtor',
     JSON:               'GlobalJSON',
+    Intl:               'GlobalIntl',
     Promise:            'GlobalPromiseCtor',
     RegExp:             'GlobalRegExpCtor',
     Date:               'GlobalDateCtor',

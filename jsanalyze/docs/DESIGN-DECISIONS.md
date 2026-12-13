@@ -1355,6 +1355,28 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
   and asserted zero unused declared `ctx._*` fields in both `src/pipeline/context.js`
   and `src/ir/ops.js#createIrContext`.
 
+### D41. CSP static ES import & importmap `script-src`, Proxy descriptors, `Object.prototype` MOP, `NavigationHistoryEntry` & ECMA-402 `Intl`
+
+- **CSP derivation for external ES imports & import maps (`consumers/csp-derive.js`).**
+  `csp-derive` now consumes `trace.htmlResources.scripts` entries with
+  `kind === 'es-import'` using `s.resolvedUrl || s.url`, so both direct static
+  `import "https://..."` specifiers and bare specifiers mapped to remote URLs
+  via `<script type="importmap">` contribute their origins to `script-src`.
+- **Proxy property descriptors & `Object.prototype` MOP (`builtins/object.js`).**
+  `definePropertyOnTarget` now reads `value` / `get` / `set` / `enumerable` /
+  `writable` through Proxy `get` traps (and throws `TypeError` on revoked Proxy
+  descriptors); `Object.create(proto, props)` and `Object.defineProperties(target, props)`
+  read Proxy `props` maps through `enumerableOwnEntries`; and
+  `Object.prototype.propertyIsEnumerable` + `Object.prototype.isPrototypeOf`
+  now dispatch Proxy `getOwnPropertyDescriptor` and `getPrototypeOf` traps (with
+  full prototype-chain traversal and `nonEnum` checks on ordinary objects).
+- **`NavigationHistoryEntry` & ECMA-402 `Intl` (`default-typedb.js`, `domain/product.js`).**
+  Added `NavigationHistoryEntry` (`url` as `'url'` source) on `Navigation.currentEntry` /
+  `entries()`, plus `GlobalIntl` (`typeof Intl === 'object'`) and standard
+  ECMA-402 formatters/segmenters (`ListFormat`, `DateTimeFormat`, `NumberFormat`,
+  `Collator`, `PluralRules`, `RelativeTimeFormat`, `DisplayNames`, `Segmenter`)
+  preserving reachable taint across `format` / `formatToParts` / `segment`.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

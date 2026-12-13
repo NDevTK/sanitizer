@@ -89,7 +89,55 @@ function createObjectBuiltins(deps) {
     let writableTruth = null;
     if (descVal && descVal.kind === D.V.OBJECT && descVal.objId) {
       const dc = D.overlayGet(state.heap, descVal.objId);
-      if (dc && dc.fields) {
+      if (dc && dc.kind === 'Proxy') {
+        const readDescProp = async (fieldName) => {
+          const getChain = resolveProxyChain(state, descVal, 'get');
+          if (getChain.revoked && getChain.traps.length === 0 && getChain.targets.length === 0) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return { present: false, value: null, revoked: true };
+          }
+          if (getChain.revoked) state = markMayThrow(state);
+          let present = false;
+          let acc = null;
+          for (let ti = 0; ti < getChain.traps.length; ti++) {
+            const tr = getChain.traps[ti];
+            const r = await invokeCalleeValue(
+              ctx, state, instr, tr.trap, tr.handler,
+              [tr.target, D.concrete(fieldName, 'string', loc), descVal], loc
+            );
+            state = r.state;
+            if (r.value && r.value.kind !== D.V.BOTTOM &&
+                !(r.value.kind === D.V.CONCRETE && r.value.value === undefined)) {
+              present = true;
+              acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
+            }
+          }
+          for (let ti = 0; ti < getChain.targets.length; ti++) {
+            const pt = getChain.targets[ti];
+            const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+            if (ptc && ptc.fields && hasOwn(ptc.fields, fieldName)) {
+              present = true;
+              acc = acc ? D.join(acc, ptc.fields[fieldName], ctx.typeDB) : ptc.fields[fieldName];
+            }
+          }
+          return { present, value: acc, revoked: false };
+        };
+        const vR = await readDescProp('value');
+        if (vR.revoked) return state;
+        if (vR.present) { hasValue = true; propVal = vR.value; }
+        const gR = await readDescProp('get');
+        if (gR.revoked) return state;
+        if (gR.present) getterFn = gR.value;
+        const sR = await readDescProp('set');
+        if (sR.revoked) return state;
+        if (sR.present) setterFn = sR.value;
+        const eR = await readDescProp('enumerable');
+        if (eR.revoked) return state;
+        if (eR.present) { hasEnum = true; enumTruth = D.truthiness(eR.value); }
+        const wR = await readDescProp('writable');
+        if (wR.revoked) return state;
+        if (wR.present) { hasWritable = true; writableTruth = D.truthiness(wR.value); }
+      } else if (dc && dc.fields) {
         if (hasOwn(dc.fields, 'value')) { hasValue = true; propVal = dc.fields.value; }
         if (hasOwn(dc.fields, 'get')) getterFn = dc.fields.get;
         if (hasOwn(dc.fields, 'set')) setterFn = dc.fields.set;
@@ -831,15 +879,27 @@ function createObjectBuiltins(deps) {
           const createdRef = D.objectRef(objId, 'Object', loc);
           if (propsArg && propsArg.kind === D.V.OBJECT && propsArg.objId) {
             const pc = D.overlayGet(state.heap, propsArg.objId);
-            if (pc && pc.fields) {
-              for (const ks in pc.fields) {
-                if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
-                state = await definePropertyOnTarget(ctx, state, instr, createdRef, ks, unwrapPromiseValue(pc.fields[ks]), loc, false, false);
+            if (pc && pc.kind === 'Proxy') {
+              const ownRes = await enumerableOwnEntries(ctx, state, propsArg, pc, loc);
+              state = ownRes.state;
+              if (ownRes.revoked) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
               }
-            }
-            if (pc && pc.symbols) {
-              for (const sk in pc.symbols) {
-                state = await definePropertyOnTarget(ctx, state, instr, createdRef, sk, unwrapPromiseValue(pc.symbols[sk]), loc, false, true);
+              for (let ei = 0; ei < ownRes.entries.length; ei++) {
+                const ent = ownRes.entries[ei];
+                state = await definePropertyOnTarget(ctx, state, instr, createdRef, ent.key, unwrapPromiseValue(ent.value), loc, false, !!ent.isSymbol);
+              }
+            } else {
+              if (pc && pc.fields) {
+                for (const ks in pc.fields) {
+                  if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
+                  state = await definePropertyOnTarget(ctx, state, instr, createdRef, ks, unwrapPromiseValue(pc.fields[ks]), loc, false, false);
+                }
+              }
+              if (pc && pc.symbols) {
+                for (const sk in pc.symbols) {
+                  state = await definePropertyOnTarget(ctx, state, instr, createdRef, sk, unwrapPromiseValue(pc.symbols[sk]), loc, false, true);
+                }
               }
             }
           }
@@ -1186,20 +1246,35 @@ function createObjectBuiltins(deps) {
             const pc = D.overlayGet(state.heap, propsObj.objId);
             const targetVariants = D.disjunctVariants(target);
             const w = targetVariants.length > 1;
-            if (pc && pc.fields) {
-              for (const ks in pc.fields) {
-                if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
-                const descVal = unwrapPromiseValue(pc.fields[ks]);
+            if (pc && pc.kind === 'Proxy') {
+              const ownRes = await enumerableOwnEntries(ctx, state, propsObj, pc, loc);
+              state = ownRes.state;
+              if (ownRes.revoked) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              for (let ei = 0; ei < ownRes.entries.length; ei++) {
+                const ent = ownRes.entries[ei];
+                const descVal = unwrapPromiseValue(ent.value);
                 for (const tgt of targetVariants) {
-                  state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, false);
+                  state = await definePropertyOnTarget(ctx, state, instr, tgt, ent.key, descVal, loc, w, !!ent.isSymbol);
                 }
               }
-            }
-            if (pc && pc.symbols) {
-              for (const sk in pc.symbols) {
-                const descVal = unwrapPromiseValue(pc.symbols[sk]);
-                for (const tgt of targetVariants) {
-                  state = await definePropertyOnTarget(ctx, state, instr, tgt, sk, descVal, loc, w, true);
+            } else {
+              if (pc && pc.fields) {
+                for (const ks in pc.fields) {
+                  if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
+                  const descVal = unwrapPromiseValue(pc.fields[ks]);
+                  for (const tgt of targetVariants) {
+                    state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, false);
+                  }
+                }
+              }
+              if (pc && pc.symbols) {
+                for (const sk in pc.symbols) {
+                  const descVal = unwrapPromiseValue(pc.symbols[sk]);
+                  for (const tgt of targetVariants) {
+                    state = await definePropertyOnTarget(ctx, state, instr, tgt, sk, descVal, loc, w, true);
+                  }
                 }
               }
             }
@@ -1668,6 +1743,141 @@ function createObjectBuiltins(deps) {
       }
       const resVal = evalObjectHasKey(state, tv, effectiveArgs[0], false, loc);
       if (resVal) return { state, value: resVal };
+    }
+    // --- 4b1b. Object.prototype.propertyIsEnumerable (`obj.propertyIsEnumerable(k)`) ---
+    if (m === 'propertyIsEnumerable' && effectiveArgs.length >= 1) {
+      const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (tv && tv.kind === D.V.OBJECT && tv.objId) {
+        const pc = D.overlayGet(state.heap, tv.objId);
+        if (pc && pc.kind === 'Proxy') {
+          const chain = resolveProxyChain(state, tv, 'getOwnPropertyDescriptor');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (chain.revoked) state = markMayThrow(state);
+          const isSym = !!(keyArg && keyArg.kind === D.V.OPAQUE && keyArg.typeName === 'Symbol');
+          const trapKey = (!isSym && keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value !== 'string')
+            ? D.concrete(String(keyArg.value), 'string', loc, keyArg.labels)
+            : (keyArg || D.concrete('undefined', 'string', loc));
+          let acc = null;
+          for (let ti = 0; ti < chain.traps.length; ti++) {
+            const tr = chain.traps[ti];
+            const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+            state = r.state;
+            let ev = D.opaque([], 'Boolean', loc);
+            const dv = unwrapPromiseValue(r.value);
+            if (dv && dv.kind === D.V.CONCRETE && dv.value === undefined) {
+              ev = D.concrete(false, 'boolean', loc);
+            } else if (dv && dv.kind === D.V.OBJECT && dv.objId) {
+              const dc = D.overlayGet(state.heap, dv.objId);
+              if (dc && dc.fields && hasOwn(dc.fields, 'enumerable')) {
+                const trb = D.truthiness(dc.fields.enumerable);
+                if (trb !== null) ev = D.concrete(trb, 'boolean', loc);
+              }
+            }
+            acc = acc ? D.join(acc, ev) : ev;
+          }
+          for (let ti = 0; ti < chain.targets.length; ti++) {
+            const pt = chain.targets[ti];
+            const res = await handle(ctx, state, instr, pt, [keyArg], loc, true, 'propertyIsEnumerable');
+            if (res) {
+              state = res.state;
+              acc = acc ? D.join(acc, res.value) : res.value;
+            }
+          }
+          return { state, value: acc || D.opaque([], 'Boolean', loc) };
+        }
+        if (pc && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value !== undefined) {
+          const ks = String(keyArg.value);
+          if (pc.nonEnum && pc.nonEnum.has(ks)) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        }
+      }
+      const resVal = evalObjectHasKey(state, tv, keyArg, false, loc);
+      if (resVal) return { state, value: resVal };
+      return { state, value: D.opaque([], 'Boolean', loc) };
+    }
+    // --- 4b1c. Object.prototype.isPrototypeOf (`proto.isPrototypeOf(v)`) ---
+    if (m === 'isPrototypeOf') {
+      const targetArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      if (!targetArg || targetArg.kind === D.V.BOTTOM ||
+          targetArg.kind === D.V.CONCRETE || targetArg.kind === D.V.INTERVAL ||
+          targetArg.kind === D.V.STR_PATTERN) {
+        return { state, value: D.concrete(false, 'boolean', loc) };
+      }
+      const protoId = (tv && tv.kind === D.V.OBJECT && tv.objId) ? tv.objId : null;
+      let mayTrue = false;
+      let mayFalse = false;
+      let unknown = false;
+      const seen = new Set();
+      const work = D.disjunctVariants(targetArg).slice();
+      while (work.length > 0) {
+        const cur = work.pop();
+        if (!cur || cur.kind === D.V.BOTTOM) continue;
+        if (cur.kind === D.V.CONCRETE || cur.kind === D.V.INTERVAL || cur.kind === D.V.STR_PATTERN) {
+          mayFalse = true;
+          continue;
+        }
+        if (cur.kind !== D.V.OBJECT || !cur.objId) {
+          unknown = true;
+          continue;
+        }
+        if (seen.has(cur.objId)) { mayFalse = true; continue; }
+        seen.add(cur.objId);
+        const cc = D.overlayGet(state.heap, cur.objId);
+        if (!cc) { unknown = true; continue; }
+        if (cc.kind === 'Proxy') {
+          const chain = resolveProxyChain(state, cur, 'getPrototypeOf');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (chain.revoked) state = markMayThrow(state);
+          for (let ti = 0; ti < chain.traps.length; ti++) {
+            const tr = chain.traps[ti];
+            const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+            state = r.state;
+            const rv = unwrapPromiseValue(r.value);
+            for (const pv of D.disjunctVariants(rv)) {
+              if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+                mayFalse = true;
+              } else if (pv && pv.kind === D.V.OBJECT && pv.objId) {
+                if (protoId && pv.objId === protoId) mayTrue = true;
+                else work.push(pv);
+              } else {
+                unknown = true;
+              }
+            }
+          }
+          for (let ti = 0; ti < chain.targets.length; ti++) {
+            work.push(chain.targets[ti]);
+          }
+          continue;
+        }
+        if (cc.protoUnknown) { unknown = true; continue; }
+        const pids = D.cellProtos(cc);
+        if (pids.length === 0) {
+          if (cc.nullProto) { mayFalse = true; }
+          else if (protoId === 'builtin:Object.prototype') { mayTrue = true; }
+          else { mayFalse = true; }
+          continue;
+        }
+        for (let pi = 0; pi < pids.length; pi++) {
+          const pid = pids[pi];
+          if (pid === null) {
+            mayFalse = true;
+          } else if (protoId && pid === protoId) {
+            mayTrue = true;
+          } else if (pid === 'builtin:Object.prototype') {
+            mayFalse = true;
+          } else {
+            work.push(D.objectRef(pid, null, loc));
+          }
+        }
+      }
+      if (!unknown && mayTrue && !mayFalse) return { state, value: D.concrete(true, 'boolean', loc) };
+      if (!unknown && !mayTrue && mayFalse) return { state, value: D.concrete(false, 'boolean', loc) };
+      return { state, value: D.opaque([], 'Boolean', loc) };
     }
     // --- 4b2. Annex B Object.prototype.__defineGetter__ / __defineSetter__ ---
     if ((m === '__defineGetter__' || m === '__defineSetter__') && effectiveArgs.length >= 2) {
