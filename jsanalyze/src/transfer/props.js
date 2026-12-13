@@ -745,7 +745,8 @@ function createProps(deps) {
           return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
         }
         const anyVal = D.cellMeta(cell, 'any');
-        if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
+        if (cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
+            /^\d+$/.test(instr.propName)) {
           let taAny = anyVal;
           if (cell.kind === 'TypedArray' &&
               cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
@@ -1697,6 +1698,12 @@ function createProps(deps) {
             sawAny = true;
             inRangeCount++;
           }
+          const cellAny = (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray')
+            ? D.cellMeta(cell, 'any') : null;
+          if (cellAny) {
+            joined = joined ? D.join(joined, cellAny) : cellAny;
+            sawAny = true;
+          }
           const maxFieldKey = highestNumericKey(cell.fields);
           const rangeSpansMissing =
             maxFieldKey === null ||
@@ -1748,8 +1755,12 @@ function createProps(deps) {
             }
           }
           const anyEntry = D.cellMeta(cell, 'any');
+          const keysEntry = D.cellMeta(cell, 'keys');
+          if (keysEntry) {
+            joinedK = joinedK ? D.join(joinedK, keysEntry) : keysEntry;
+          }
           if (anyEntry) {
-            joinedK = joinedK ? D.join(joinedK, D.opaque([], 'String', loc)) : D.opaque([], 'String', loc);
+            if (!keysEntry) joinedK = joinedK ? D.join(joinedK, D.opaque([], 'String', loc)) : D.opaque([], 'String', loc);
             joinedV = joinedV ? D.join(joinedV, anyEntry) : anyEntry;
           }
           if (D.cellMeta(cell, 'tainted')) {
@@ -1758,10 +1769,10 @@ function createProps(deps) {
             joinedK = joinedK ? D.join(joinedK, taintedVal) : taintedVal;
             joinedV = joinedV ? D.join(joinedV, taintedVal) : taintedVal;
           }
-          if (joinedV) {
+          if (joinedV || joinedK) {
             const pair = allocArrayFromValues(
               ctx, state, instr, 'pe',
-              [joinedK || D.opaque([], 'String', loc), joinedV], 2, loc
+              [joinedK || D.opaque([], 'String', loc), joinedV || D.opaque([], 'String', loc)], 2, loc
             );
             return D.setReg(pair.state, instr.dest, pair.ref);
           }
@@ -2375,6 +2386,17 @@ function createProps(deps) {
         }
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
+        if (defineOwnOnly && cell && ((cell.getters && hasOwn(cell.getters, propName)) ||
+            (cell.setters && hasOwn(cell.setters, propName)))) {
+          let cleaned = cell;
+          if (cleaned.getters && hasOwn(cleaned.getters, propName)) {
+            cleaned = D.cellDeleteMap(cleaned, 'getters', propName);
+          }
+          if (cleaned.setters && hasOwn(cleaned.setters, propName)) {
+            cleaned = D.cellDeleteMap(cleaned, 'setters', propName);
+          }
+          newState = replaceHeapCell(newState, variant.objId, cleaned, useWeak);
+        }
         newState = writeHeapField(newState, variant.objId, propName, writeVal);
         // Propagate numeric index writes on a TypedArray into its backing
         // ArrayBuffer cell (`meta.any` + `meta.writer`) so aliased views and
@@ -2664,7 +2686,7 @@ function createProps(deps) {
     if (!instr.propKind) {
       for (const ov of D.disjunctVariants(obj)) globalVarAliasGap(ctx, ov, instr.propName, loc, true);
     }
-    return await writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind);
+    return await writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
   }
 
   // A top-level `var` / function declaration IS a property of the global
@@ -2703,6 +2725,7 @@ function createProps(deps) {
     }
     if (nullThrow === 'may') state = markMayThrow(state);
     markEscapedArgsValue(ctx, val);
+    const defineOwnOnly = !!instr.isDefineField;
     if (instr.isProtoMethod || instr.accessorKind) {
       const isSymKey = !!(key && key.kind === D.V.OPAQUE && key.typeName === 'Symbol');
       const rawKeys = isSymKey
@@ -2733,13 +2756,13 @@ function createProps(deps) {
       }
     }
     if (key && key.kind === D.V.CONCRETE) {
-      return await writePropCore(ctx, state, obj, String(key.value), val, loc, false);
+      return await writePropCore(ctx, state, obj, String(key.value), val, loc, false, undefined, undefined, defineOwnOnly);
     }
     if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
       // Fast batch write when receiver is a single plain heap object or closure
       // without setters/Proxy/freeze (avoids O(|fields| * |keys|) repeated cell copies).
       const variants = D.disjunctVariants(obj);
-      if (variants.length === 1 && variants[0]) {
+      if (!defineOwnOnly && variants.length === 1 && variants[0]) {
         const v0 = variants[0];
         const cellId = (v0.kind === D.V.OBJECT && v0.objId)
           ? v0.objId
@@ -2777,7 +2800,7 @@ function createProps(deps) {
       }
       let cur = state;
       for (const kv of key.values) {
-        cur = await writePropCore(ctx, cur, obj, String(kv), val, loc, true);
+        cur = await writePropCore(ctx, cur, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
       }
       return cur;
     }
@@ -2785,7 +2808,7 @@ function createProps(deps) {
     // per ECMA-262, Symbol keys occupy a disjoint key space and can NEVER
     // overwrite string or array-index properties on `obj`.
     if (key && key.kind === D.V.OPAQUE && key.typeName === 'Symbol') {
-      return await writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol');
+      return await writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly);
     }
 
     // Unresolved / interval / opaque key: raise assumption and

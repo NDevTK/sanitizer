@@ -481,6 +481,30 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (so && so !== state) return so;
   }
 
+  // IEEE-754 strict self-inequality (`x !== x`, or `a !== e.data` where both
+  // sides denote the exact same SSA register or same SMT source symbol):
+  // in ECMAScript, `x !== x` holds if and only if `x` is `NaN`.
+  if ((op === '!==' && taken) || (op === '===' && !taken)) {
+    const sameReg = def.left === def.right;
+    const sameSym = !!(lv && rv && lv.formula && rv.formula &&
+      lv.formula.symName && rv.formula.symName &&
+      lv.formula.symName === rv.formula.symName &&
+      lv.formula.expr === rv.formula.expr);
+    if (sameReg || sameSym) {
+      const nanVal = D.withSanitizedFor(
+        D.concrete(NaN, 'number', (lv && lv.provenance) || null, lv && lv.labels),
+        TF.NUM_ATOM
+      );
+      state = D.setReg(state, def.left, nanVal);
+      state = refineClosureCellIfRead(state, defs, def.left, nanVal);
+      if (def.right !== def.left) {
+        state = D.setReg(state, def.right, nanVal);
+        state = refineClosureCellIfRead(state, defs, def.right, nanVal);
+      }
+      return state;
+    }
+  }
+
   let varReg = null;
   let lit = undefined;
   if (lv && lv.kind === D.V.CONCRETE && isPrimitive(lv.value)) {

@@ -740,10 +740,12 @@ const DEFAULT_TYPE_DB = {
     HTMLScriptElement: {
       extends: 'HTMLElement',
       props: {
-        src:         { sink: 'url',  exploit: 'url-script' },
-        textContent: { sink: 'code', exploit: 'js-expression' },
-        text:        { sink: 'code', exploit: 'js-expression' },
-        innerText:   { sink: 'code', exploit: 'js-expression' },
+        src:          { sink: 'url',  exploit: 'url-script' },
+        href:         { sink: 'url',  exploit: 'url-script' },
+        'xlink:href': { sink: 'url',  exploit: 'url-script' },
+        textContent:  { sink: 'code', exploit: 'js-expression' },
+        text:         { sink: 'code', exploit: 'js-expression' },
+        innerText:    { sink: 'code', exploit: 'js-expression' },
       },
       methods: {
         appendChild:     { args: [{ sink: 'code', exploit: 'js-expression' }], returnType: 'Node' },

@@ -227,11 +227,12 @@ const JS_UNARY_STR_OPS = [
   'js.urlOrigin',
   'js.urlHostname',
   'js.urlHost',
+  'js.urlHref',
 ];
 const JS_UNARY_STR_PREAMBLE = JS_UNARY_STR_OPS
   .map(op => '(declare-fun ' + op + ' (String) String)\n')
   .join('');
-const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|encodeURIComponent|encodeURI|jsonStringifyInner|trim|trimStart|trimEnd|toLowerCase|toUpperCase|urlProtocol|urlOrigin|urlHostname|urlHost) /;
+const JS_CUSTOM_OP_RE = /\(js\.(?:atob|decodeURIComponent|decodeURI|encodeURIComponent|encodeURI|jsonStringifyInner|trim|trimStart|trimEnd|toLowerCase|toUpperCase|urlProtocol|urlOrigin|urlHostname|urlHost|urlHref) /;
 
 
 const {
@@ -267,6 +268,7 @@ async function _solveWithUrlProtocolAxioms(inst, formula, timeoutMs, opts) {
   }
   const sorts = Object.assign(Object.create(null), formula.sorts || Object.create(null));
   const axioms = buildUrlOpAxioms(entries, 'witness', { expr: cur, sorts });
+  const hasHrefFixedPoint = entries.some(e => e.kind === 'href');
   const hasAuthHost = entries.some(e => e.kind === 'hostname' || e.kind === 'host') &&
     cur.indexOf('|__uauth_host|') !== -1;
   const needNoColon = entries.some(e => e.kind === 'hostname');
@@ -278,6 +280,22 @@ async function _solveWithUrlProtocolAxioms(inst, formula, timeoutMs, opts) {
     const nextExpr = '(and ' + cur + ' ' + allAx.join(' ') + ')';
     const res = await _solveWithCustomJsOps(inst, { expr: nextExpr, sorts, isBool: true }, timeoutMs, opts);
     if (!res || res.status !== 'sat' || !res.model) {
+      if (hasHrefFixedPoint && res && res.status === 'unsat') {
+        const soundSorts = Object.assign(Object.create(null), formula.sorts || Object.create(null));
+        const soundAxioms = buildUrlOpAxioms(entries, 'witness', {
+          expr: cur, sorts: soundSorts, omitHrefFixedPoint: true,
+        });
+        const soundExpr = soundAxioms.length > 0
+          ? '(and ' + cur + ' ' + soundAxioms.join(' ') + ')'
+          : cur;
+        const soundRes = await _solveWithCustomJsOps(
+          inst, { expr: soundExpr, sorts: soundSorts, isBool: true }, timeoutMs, opts
+        );
+        if (soundRes && soundRes.status === 'unsat') {
+          return { status: 'unsat', model: null };
+        }
+        return { status: 'unknown', model: null };
+      }
       return res;
     }
     if (hasAuthHost && typeof res.model.__uauth_host === 'string') {
@@ -322,6 +340,7 @@ async function _solveWithUrlProtocolAxioms(inst, formula, timeoutMs, opts) {
     for (const k of Object.keys(res.model)) {
       if (k.startsWith('__uproto_') || k.startsWith('__uorig_') ||
           k.startsWith('__uhostn_') || k.startsWith('__uhost_') ||
+          k.startsWith('__uhref_') || k.startsWith('__wuin_') ||
           k.startsWith('__utail_')) continue;
       clean[k] = res.model[k];
     }

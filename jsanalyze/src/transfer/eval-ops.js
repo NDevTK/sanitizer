@@ -538,13 +538,20 @@ function createEvalOps(deps) {
       }
     }
     const anyVal = D.cellMeta(cell, 'any');
+    const keysVal = D.cellMeta(cell, 'keys');
     const taintedVal = D.cellMeta(cell, 'tainted');
-    const hasDyn = !!(anyVal || taintedVal || (cell.maybeAbsentEntries && cell.maybeAbsentEntries.size > 0));
+    const hasDyn = !!(anyVal || keysVal || taintedVal || (cell.maybeAbsentEntries && cell.maybeAbsentEntries.size > 0));
     if (anyVal) {
       if (anyVal.labels && anyVal.labels.size > 0) {
         allLabels = mergeLabelSets(allLabels, anyVal.labels);
       }
       if (anyVal.assumptionIds) for (const id of anyVal.assumptionIds) idSet.add(id);
+    }
+    if (keysVal) {
+      if (keysVal.labels && keysVal.labels.size > 0) {
+        allLabels = mergeLabelSets(allLabels, keysVal.labels);
+      }
+      if (keysVal.assumptionIds) for (const id of keysVal.assumptionIds) idSet.add(id);
     }
     if (taintedVal) {
       allLabels = mergeLabelSets(allLabels, D.freezeSet(['url']));

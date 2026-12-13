@@ -16,7 +16,7 @@ function createObjectBuiltins(deps) {
     evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
     writePropCore, replaceHeapCell, writeHeapCell,
     mergeOpaqueSourceIntoFields, collectWebPairEntries, enumerableOwnEntries,
-    invokeCalleeValue, expandSpreadArgs, applyConstructCore, siteObjId,
+    invokeCalleeValue, expandSpreadArgs, applyConstructValue, siteObjId,
     materializeCustomIterable, resolveProxyChain, markMayThrow, markDefiniteThrow,
     maybeEmitDynamicDomWriteSink,
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
@@ -1971,26 +1971,30 @@ function createObjectBuiltins(deps) {
         const fnVal = effectiveArgs[0];
         const thisArg = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
         const arrArg = effectiveArgs[2];
-        let callArgs = [];
-        if (arrArg) {
-          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc);
-          state = exp.state;
-          callArgs = exp.args;
+        if (!arrArg) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom(), threw: true };
         }
-        return await invokeCalleeValue(ctx, state, instr, fnVal, thisArg, callArgs, loc);
+        const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
+        state = exp.state;
+        if (exp.threw) return { state, value: D.bottom(), threw: true };
+        return await invokeCalleeValue(ctx, state, instr, fnVal, thisArg, exp.args, loc);
       }
       if (m === 'construct') {
         const ctorVal = unwrapPromiseValue(effectiveArgs[0]);
         const arrArg = effectiveArgs[1];
         const newTargetVal = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
-        let callArgs = [];
-        if (arrArg) {
-          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc);
-          state = exp.state;
-          callArgs = exp.args;
+        if (!arrArg) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom(), threw: true };
         }
-        const nextState = await applyConstructCore(ctx, state, instr, ctorVal, callArgs, loc, newTargetVal);
-        return { state: nextState, value: D.getReg(nextState, instr.dest) };
+        const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
+        state = exp.state;
+        if (exp.threw) return { state, value: D.bottom(), threw: true };
+        const cr = await applyConstructValue(ctx, state, instr, ctorVal, exp.args, loc, newTargetVal);
+        return D.isDefiniteThrow(cr.state)
+          ? { state: cr.state, value: cr.value, threw: true }
+          : cr;
       }
       if (m === 'deleteProperty') {
         const target = unwrapPromiseValue(effectiveArgs[0]);

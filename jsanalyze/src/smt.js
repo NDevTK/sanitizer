@@ -814,17 +814,24 @@ function mkReplaceAll(s, from, to) {
       from.value && from.value.kind === 'str' &&
       to.value && to.value.kind === 'str') {
     const fv = from.value.val;
-    if (fv === '') return mkConst(s.value.val);
-    return mkConst(s.value.val.split(fv).join(to.value.val));
+    const sv = s.value.val;
+    const tv = to.value.val;
+    if (fv === '') {
+      return mkConst(sv === '' ? tv : tv + sv.split('').join(tv) + tv);
+    }
+    return mkConst(sv.split(fv).join(tv));
   }
   const { sorts, incompatible } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
     { formula: from, targetSort: 'String' },
     { formula: to, targetSort: 'String' },
   ]);
+  // SMT-LIB `str.replace_all(s, "", r)` returns `s`, whereas JS `replaceAll("", r)`
+  // inserts `r` between every code unit; require a concrete non-empty needle.
+  const emptyOrSymNeedle = !(from.value && from.value.kind === 'str' && from.value.val !== '');
   return _mkFormula(
     { op: 'str.replace_all', args: [astOf(s), astOf(from), astOf(to)] },
-    sorts, false, { stringResult: true, incompatible }
+    sorts, false, { stringResult: true, incompatible: incompatible || emptyOrSymNeedle }
   );
 }
 
@@ -908,7 +915,7 @@ function mkArith(op, l, r) {
       case '+': return mkConst(l.value.val + r.value.val);
       case '-': return mkConst(l.value.val - r.value.val);
       case '*': return mkConst(l.value.val * r.value.val);
-      case '/': if (r.value.val !== 0) { const q = Math.trunc(l.value.val / r.value.val); return mkConst(q === 0 ? 0 : q); } break;
+      case '/': if (r.value.val !== 0) return mkConst(Math.trunc(l.value.val / r.value.val)); break;
       case '%': if (r.value.val !== 0) { const rem = l.value.val % r.value.val; return mkConst(rem === 0 ? 0 : rem); } break;
     }
   }
@@ -1643,6 +1650,14 @@ function evalSmtString(formulaOrExpr, witness) {
         res = b !== null ? b : _EVAL_UNSUPPORTED;
         break;
       }
+      case 'js.urlHref': {
+        if (str(0) && typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(args[0])) {
+          res = new URL(args[0]).href;
+        } else {
+          res = _EVAL_UNSUPPORTED;
+        }
+        break;
+      }
       default:
         res = _EVAL_UNSUPPORTED;
         break;
@@ -1905,6 +1920,7 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
           const lit = t.args[1].lit;
           if (hayKey === targetKey && payload.indexOf(lit) !== -1) return true;
           if (hayKey === targetLowerKey && lit === lit.toLowerCase() &&
+              !/[\u03A3\u03C2\u03C3]/.test(payload) &&
               payloadLower.indexOf(lit) !== -1) return true;
         }
       }

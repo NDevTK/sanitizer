@@ -570,8 +570,71 @@ function computeIntervalBinOp(op, aLo, aHi, bLo, bHi) {
 // leaving the result without a formula (which makes it opaque
 // to the SMT layer — consumers fall back to label-based
 // reasoning).
+// Strictly iterative check: true iff `f` denotes a guaranteed finite JS
+// integer (concrete int, string length/indexOf, or integer arithmetic/ite over
+// guaranteed integers) — never a JS float (`0.5`), `NaN`, `Infinity`, or string.
+function isGuaranteedIntFormula(f) {
+  if (!f || f.incompatible || f.isBool || f.stringResult) return false;
+  if (f.value) return f.value.kind === 'int';
+  const root = f.ast;
+  if (!root) return false;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) return false;
+    if (n.int !== undefined) continue;
+    if (n.op === 'str.len' || n.op === 'str.indexof' || n.op === 'js.lastIndexOf') continue;
+    if ((n.op === '+' || n.op === '-' || n.op === '*') && Array.isArray(n.args) && n.args.length > 0) {
+      for (let i = 0; i < n.args.length; i++) stack.push(n.args[i]);
+      continue;
+    }
+    if (n.op === 'ite' && Array.isArray(n.args) && n.args.length === 3) {
+      stack.push(n.args[1]);
+      stack.push(n.args[2]);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isGuaranteedIntValue(v, f) {
+  if (v && v.kind === D.V.CONCRETE && typeof v.value === 'number' && Number.isSafeInteger(v.value)) {
+    return true;
+  }
+  return isGuaranteedIntFormula(f);
+}
+
+function isGuaranteedStrValue(v, f) {
+  return isStringLikeValue(v) || !!(f && SMT._internals.isStringSide(f));
+}
+
+function isGuaranteedBoolValue(v, f) {
+  if (f && f.isBool) return true;
+  if (v && v.kind === D.V.CONCRETE && typeof v.value === 'boolean') return true;
+  if (v && v.kind === D.V.OPAQUE && v.typeName === 'Boolean') return true;
+  return false;
+}
+
+function isGuaranteedNonNaN(v, f) {
+  if (isGuaranteedStrValue(v, f) || isGuaranteedBoolValue(v, f) || isGuaranteedIntValue(v, f)) {
+    return true;
+  }
+  if (f && f.value && !(f.value.kind === 'num' && Number.isNaN(f.value.val))) return true;
+  return false;
+}
+
+function sameExactPrimitiveType(a, fa, b, fb) {
+  if (isGuaranteedStrValue(a, fa) && isGuaranteedStrValue(b, fb)) return true;
+  if (isGuaranteedBoolValue(a, fa) && isGuaranteedBoolValue(b, fb)) return true;
+  if (isGuaranteedIntValue(a, fa) && isGuaranteedIntValue(b, fb)) return true;
+  return false;
+}
+
 function buildBinOpFormula(op, a, b) {
-  if (op === '===' || op === '==' || op === '!==' || op === '!=') {
+  const isLooseEq = (op === '==' || op === '!=');
+  const isStrictEq = (op === '===' || op === '!==');
+  if (isStrictEq || isLooseEq) {
     // Null, undefined, and non-finite numbers (NaN/Infinity) have no exact
     // String/Int/Bool SMT sort; comparing a symbolic operand against them
     // (including `??` lowering `x == null`) must NOT emit a sort-incompatible
@@ -620,6 +683,8 @@ function buildBinOpFormula(op, a, b) {
         for (const v of disjSide.disj.variants) {
           const fv = formulaOf(v);
           if (!fv || fv.incompatible) { ok = false; break; }
+          if (isLooseEq && !sameExactPrimitiveType(v, fv, disjSide.other, fo)) { ok = false; break; }
+          if (isStrictEq && !isGuaranteedNonNaN(v, fv) && !isGuaranteedNonNaN(disjSide.other, fo)) { ok = false; break; }
           const cmp = disjSide.swap ? SMT.mkCmp(op, fo, fv) : SMT.mkCmp(op, fv, fo);
           if (!cmp || cmp.incompatible) { ok = false; break; }
           acc = acc ? SMT.mkOr(acc, cmp) : cmp;
@@ -645,9 +710,11 @@ function buildBinOpFormula(op, a, b) {
       (fb.symName && fb.sorts && fb.sorts[fb.symName] === 'String') ||
       fb.stringResult;
     if (aStr || bStr) return SMT.mkConcat(fa, fb);
+    if (!isGuaranteedIntValue(a, fa) || !isGuaranteedIntValue(b, fb)) return null;
     return SMT.mkArith('+', fa, fb);
   }
   if (op === '-' || op === '*') {
+    if (!isGuaranteedIntValue(a, fa) || !isGuaranteedIntValue(b, fb)) return null;
     return SMT.mkArith(op, fa, fb);
   }
   // JS `/` is IEEE-754 float division (5/2 === 2.5 != div 5 2 === 2)
@@ -656,8 +723,23 @@ function buildBinOpFormula(op, a, b) {
   if (op === '/' || op === '%') {
     return null;
   }
-  if (op === '==' || op === '===' || op === '!=' || op === '!==' ||
-      op === '<' || op === '<=' || op === '>' || op === '>=') {
+  if (isLooseEq) {
+    // JS loose `==`/`!=` performs cross-type coercion (`5 == "5"`, `"" == 0`,
+    // `false == 0`, `true == 1`). Emit SMT `=` ONLY when both sides are
+    // provably the same primitive type.
+    if (!sameExactPrimitiveType(a, fa, b, fb)) return null;
+    return SMT.mkCmp(op, fa, fb);
+  }
+  if (isStrictEq) {
+    // `NaN !== NaN` is true in JS; require at least one side to be provably
+    // non-NaN before emitting reflexive SMT equality.
+    if (!isGuaranteedNonNaN(a, fa) && !isGuaranteedNonNaN(b, fb)) return null;
+    return SMT.mkCmp(op, fa, fb);
+  }
+  if (op === '<' || op === '<=' || op === '>' || op === '>=') {
+    // SMT `Int` ordering assumes integers with trichotomy (`!(x < 0) => x >= 0`),
+    // which fails on JS floats (`0 < 0.5 < 1`), `NaN`, and non-numeric strings.
+    if (!isGuaranteedIntValue(a, fa) || !isGuaranteedIntValue(b, fb)) return null;
     return SMT.mkCmp(op, fa, fb);
   }
   // JS `&&` / `||` return one of their operands (not necessarily a
@@ -1029,6 +1111,11 @@ function applySmtCallOp(op, recv, args) {
       if (!args[1].value || args[1].value.kind !== 'str' ||
           args[1].value.val.indexOf('$') !== -1) {
         return null;
+      }
+      if (op === 'replace') {
+        // An untyped bare symbol could be a global RegExp (`/a/g`) whose
+        // replacement behavior differs from single-occurrence `str.replace`.
+        if (!SMT._internals.isStringSide(args[0])) return null;
       }
       if (op === 'replaceAll') {
         // Z3 `str.replace_all(s, "", r)` returns `s`, whereas JS inserts `r`

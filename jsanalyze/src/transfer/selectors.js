@@ -269,6 +269,19 @@ function createSelectors(deps) {
     return 'unknown';
   }
 
+  function isDefiniteRegExpSyntaxError(patStr, flagStr) {
+    if (!RX.parseFlags(flagStr)) return true;
+    const parsed = RX.parseRegex(patStr, flagStr);
+    if (parsed.ok) return false;
+    const err = parsed.error || '';
+    if (err.startsWith('unsupported') || err === 'quantifier too large') return false;
+    if (err === 'nothing to repeat' && flagStr.indexOf('u') === -1 && flagStr.indexOf('v') === -1 &&
+        (patStr.indexOf('(?=') !== -1 || patStr.indexOf('(?!') !== -1)) {
+      return false;
+    }
+    return true;
+  }
+
   function buildConcreteRegExpValue(patArg, flagsArg, loc) {
     const p = unwrapPromiseValue(patArg);
     const f = flagsArg !== undefined ? unwrapPromiseValue(flagsArg) : null;
@@ -292,12 +305,7 @@ function createSelectors(deps) {
       if (f.kind !== D.V.CONCRETE || typeof f.value !== 'string') return null;
       flagStr = f.value;
     }
-    if (!/^[dgimsuvy]*$/.test(flagStr)) return null;
-    const seenFlags = new Set();
-    for (let i = 0; i < flagStr.length; i++) {
-      if (seenFlags.has(flagStr[i])) return null;
-      seenFlags.add(flagStr[i]);
-    }
+    if (isDefiniteRegExpSyntaxError(patStr, flagStr)) return null;
     const labels = f ? D.unionLabels(p, f) : (p ? p.labels : D.EMPTY_LABELS);
     return D.concrete(Object.freeze({ pattern: patStr, flags: flagStr }), 'RegExp', loc, labels);
   }

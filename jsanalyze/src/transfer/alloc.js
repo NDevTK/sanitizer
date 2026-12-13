@@ -434,8 +434,12 @@ function createAlloc(deps) {
         }
       }
       const anyVal = D.cellMeta(cell, 'any');
-      if (anyVal) {
-        entries.push({ key: D.opaque([], 'String', loc), val: anyVal });
+      const keysVal = D.cellMeta(cell, 'keys');
+      if (anyVal || keysVal) {
+        entries.push({
+          key: keysVal || D.opaque([], 'String', loc),
+          val: anyVal || D.opaque([], 'String', loc),
+        });
       }
     }
     const chainIds = val.assumptionIds ? val.assumptionIds.slice() : [];

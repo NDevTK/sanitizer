@@ -106,6 +106,28 @@ function buildUrlOpAxioms(ops, mode, options) {
   const hasPrefixConstraint = isRefutation && curExpr !== '' &&
     (curExpr.indexOf('(str.prefixof ') !== -1 || curExpr.indexOf('(str.++ ') !== -1);
 
+  const omitHrefFixedPoint = !!(options && options.omitHrefFixedPoint);
+  const hrefSymByInner = new Map();
+  for (let ei = 0; ei < ops.length; ei++) {
+    const e = ops[ei];
+    if (e && e.symName && e.kind === 'href') {
+      hrefSymByInner.set(e.innerExpr, '|' + e.symName + '|');
+    }
+  }
+  const innerAliasMap = new Map();
+  const aliasInner = (innerExpr) => {
+    if (!innerExpr || innerExpr[0] !== '(') return innerExpr;
+    let tok = innerAliasMap.get(innerExpr);
+    if (!tok) {
+      const aliasName = (isRefutation ? '__ruin_' : '__wuin_') + innerAliasMap.size;
+      if (sorts) sorts[aliasName] = 'String';
+      tok = '|' + aliasName + '|';
+      innerAliasMap.set(innerExpr, tok);
+      axioms.push('(= ' + tok + ' ' + innerExpr + ')');
+    }
+    return tok;
+  };
+
   for (let ei = 0; ei < ops.length; ei++) {
     const e = ops[ei];
     if (!e || !e.symName) continue;
@@ -122,10 +144,15 @@ function buildUrlOpAxioms(ops, mode, options) {
       if (!hasPrefixConstraint && !innerHasEq) continue;
     }
 
-    if (!isRefutation && curExpr !== '') {
-      const authEqNeedle = '(= ' + e.innerExpr + ' (str.++ "javascript://" (str.++ |__uauth_host| "/%0aalert(1)")))';
-      if (curExpr.indexOf(authEqNeedle) !== -1) {
-        if (e.kind === 'protocol') {
+    if (!isRefutation && !omitHrefFixedPoint && curExpr !== '') {
+      const authSuffix = ' (str.++ "javascript://" (str.++ |__uauth_host| "/%0aalert(1)")))';
+      const hrefTok = hrefSymByInner.get(e.innerExpr) || null;
+      const matchesAuth = curExpr.indexOf('(= ' + e.innerExpr + authSuffix) !== -1 ||
+        (hrefTok !== null && curExpr.indexOf('(= ' + hrefTok + authSuffix) !== -1);
+      if (matchesAuth) {
+        if (e.kind === 'href') {
+          axioms.push('(= ' + symTok + ' ' + aliasInner(e.innerExpr) + ')');
+        } else if (e.kind === 'protocol') {
           axioms.push('(= ' + symTok + ' "javascript:")');
         } else if (e.kind === 'origin') {
           axioms.push('(= ' + symTok + ' "null")');
@@ -136,22 +163,56 @@ function buildUrlOpAxioms(ops, mode, options) {
       }
     }
 
-    let matchTok;
-    let rawTok;
-    if (isRefutation) {
-      let innerTok = e.innerExpr;
-      if (innerTok && innerTok[0] === '(') {
-        const aliasName = '__ruin_' + ei;
-        if (sorts) sorts[aliasName] = 'String';
-        innerTok = '|' + aliasName + '|';
-        axioms.push('(= ' + innerTok + ' ' + e.innerExpr + ')');
+    if (e.kind === 'href') {
+      // `new URL(raw).href` normalizes scheme/host case, trailing slashes,
+      // dot segments, and backslashes, so in refutation mode (or sound-only
+      // feasibility re-checks) leave `href` unconstrained wrt `raw`; in witness
+      // synthesis try canonical fixed-point `href = raw`.
+      if (!isRefutation && !omitHrefFixedPoint) {
+        axioms.push('(= ' + symTok + ' ' + aliasInner(e.innerExpr) + ')');
       }
-      matchTok = innerTok;
-      rawTok = innerTok;
-    } else {
-      matchTok = '(js.toLowerCase ' + e.innerExpr + ')';
-      rawTok = e.innerExpr;
+      continue;
     }
+
+    // Sound WHATWG URL.href serialization invariants: a serialized `u.href`
+    // is already lowercase-scheme and whitespace-stripped, so its prefix
+    // unconditionally determines `u.protocol`, opaque `u.origin`, and
+    // opaque-path empty `u.hostname`/`u.host`. Emitting these whenever a
+    // sibling `js.urlHref` symbol is present lets Z3 refute infeasible guards
+    // directly from the sink payload constraint without expanding `ite`/`toLowerCase`.
+    const siblingHrefTok = hrefSymByInner.get(e.innerExpr) || null;
+    if (siblingHrefTok && !isRefutation) {
+      if (e.kind === 'protocol') {
+        for (let i = 0; i < _URL_NON_SPECIAL_SCHEMES.length; i++) {
+          const scheme = _URL_NON_SPECIAL_SCHEMES[i];
+          axioms.push('(=> (str.prefixof "' + scheme + '" ' + siblingHrefTok + ') (= ' + symTok + ' "' + scheme + '"))');
+        }
+        for (let i = 0; i < _URL_SPECIAL_HTTP_SCHEMES.length; i++) {
+          const spec = _URL_SPECIAL_HTTP_SCHEMES[i];
+          axioms.push('(=> (str.prefixof "' + spec.prefix + '" ' + siblingHrefTok + ') (= ' + symTok + ' "' + spec.protocol + '"))');
+        }
+      } else if (e.kind === 'origin') {
+        for (let i = 0; i < _URL_NON_SPECIAL_SCHEMES.length; i++) {
+          const scheme = _URL_NON_SPECIAL_SCHEMES[i];
+          axioms.push('(=> (str.prefixof "' + scheme + '" ' + siblingHrefTok + ') (= ' + symTok + ' "null"))');
+        }
+        for (let i = 0; i < _URL_SPECIAL_HTTP_SCHEMES.length; i++) {
+          const spec = _URL_SPECIAL_HTTP_SCHEMES[i];
+          axioms.push('(=> (str.prefixof "' + spec.prefix + '" ' + siblingHrefTok + ') (str.prefixof "' + spec.prefix + '" ' + symTok + '))');
+        }
+      } else {
+        for (let i = 0; i < _URL_NON_SPECIAL_SCHEMES.length; i++) {
+          const scheme = _URL_NON_SPECIAL_SCHEMES[i];
+          axioms.push('(=> (and (str.prefixof "' + scheme + '" ' + siblingHrefTok +
+            ') (not (str.prefixof "' + scheme + '//' + '" ' + siblingHrefTok + '))) (= ' + symTok + ' ""))');
+        }
+      }
+      continue;
+    }
+
+    const innerTok = aliasInner(e.innerExpr);
+    const matchTok = isRefutation ? innerTok : ('(js.toLowerCase ' + innerTok + ')');
+    const rawTok = innerTok;
 
     if (e.kind === 'protocol') {
       for (let i = 0; i < _URL_NON_SPECIAL_SCHEMES.length; i++) {
@@ -460,7 +521,8 @@ function _hasUrlProtocolOp(expr) {
     (expr.indexOf('(js.urlProtocol ') !== -1 ||
      expr.indexOf('(js.urlOrigin ') !== -1 ||
      expr.indexOf('(js.urlHostname ') !== -1 ||
-     expr.indexOf('(js.urlHost ') !== -1);
+     expr.indexOf('(js.urlHost ') !== -1 ||
+     expr.indexOf('(js.urlHref ') !== -1);
 }
 
 const _NORMALIZER_TAGS = [
@@ -511,6 +573,7 @@ const _URL_OP_SPEC = Object.freeze({
   'js.urlOrigin':   { kind: 'origin',   suffix: 'orig_' },
   'js.urlHostname': { kind: 'hostname', suffix: 'hostn_' },
   'js.urlHost':     { kind: 'host',     suffix: 'host_' },
+  'js.urlHref':     { kind: 'href',     suffix: 'href_' },
 });
 
 const _NORMALIZER_OP_MAP = Object.freeze({

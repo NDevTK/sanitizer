@@ -391,8 +391,12 @@ function createCast(deps) {
               }
             }
             const anyVal = D.cellMeta(c, 'any');
+            const keysVal = D.cellMeta(c, 'keys');
+            if (keysVal) {
+              jK = jK ? D.join(jK, keysVal) : keysVal;
+            }
             if (anyVal) {
-              jK = jK ? D.join(jK, D.opaque([], 'String', loc)) : D.opaque([], 'String', loc);
+              if (!keysVal) jK = jK ? D.join(jK, D.opaque([], 'String', loc)) : D.opaque([], 'String', loc);
               jV = jV ? D.join(jV, anyVal) : anyVal;
             }
             if (D.cellMeta(c, 'tainted')) {
@@ -401,10 +405,10 @@ function createCast(deps) {
               jK = jK ? D.join(jK, tv) : tv;
               jV = jV ? D.join(jV, tv) : tv;
             }
-            if (jV) {
+            if (jV || jK) {
               const pair = allocArrayFromValues(
                 ctx, curSt, instr, tagBase + 'w',
-                [jK || D.opaque([], 'String', loc), jV], 2, loc
+                [jK || D.opaque([], 'String', loc), jV || D.opaque([], 'String', loc)], 2, loc
               );
               return { state: pair.state, item: pair.ref };
             }
@@ -585,7 +589,8 @@ function createCast(deps) {
             }
           }
           if ((cell.kind === 'URLSearchParams' || cell.kind === 'FormData' || cell.kind === 'Headers') &&
-              !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'tainted') && !D.cellMeta(cell, 'widened')) {
+              !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'keys') &&
+              !D.cellMeta(cell, 'tainted') && !D.cellMeta(cell, 'widened')) {
             const pairs = [];
             let curState = state;
             let pairIdx = 0;

@@ -1000,7 +1000,7 @@ function requiredClass(db, sinkInfo, targetType) {
 // A `<meta http-equiv="refresh" content="...">` prefix whose URL already fixes
 // an HTTP(S) origin or a non-protocol-relative path after `<delay>;url=` cannot
 // be hijacked to `javascript:` / `data:` / cross-origin URLs by appended taint.
-const SAFE_META_REFRESH_PREFIX_RE = /^\s*\d+(?:\.\d*)?\s*[;,]\s*(?:url\s*=\s*)?['"]?(?:https?:\/\/[^/?#\\]+\/|\/[^/\\])/i;
+const SAFE_META_REFRESH_PREFIX_RE = /^\s*\d+(?:\.\d*)?\s*[;,]\s*(?:url\s*=\s*)?['"]?(?:https?:\/\/[^/?#\\\x00-\x20]+\/|\/[^/\\\x00-\x20])/i;
 
 // True iff `value` (tainted) is provably inert at the sink.
 function isInertAtSink(db, sinkInfo, targetType, value) {

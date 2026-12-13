@@ -380,18 +380,31 @@ function applyGetArgs(ctx, state, instr) {
     const objId = siteObjId(ctx, state, instr, 'args');
     const isActive = !!(ctx._activeArgsCount && ctx._activeArgsCount.get(objId) > 0);
     const isEscaped = !!(ctx._escapedArgsIds && ctx._escapedArgsIds.has(objId));
+    const spreadTail = getSpreadTail(ctx._currentEffectiveArgs);
     const fields = Object.create(null);
-    for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
-      fields[String(i)] = ctx._currentEffectiveArgs[i];
-    }
-    fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
-    const cell = Object.freeze({
+    const cellObj = {
       kind: 'Arguments',
-      fields: Object.freeze(fields),
       nonEnum: D.freezeSet(['length']),
       typeName: 'Object',
       origin: loc,
-    });
+    };
+    if (spreadTail) {
+      for (let i = 0; i < spreadTail.tailStart && i < ctx._currentEffectiveArgs.length; i++) {
+        fields[String(i)] = ctx._currentEffectiveArgs[i];
+      }
+      fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
+      cellObj.meta = Object.freeze({
+        widened: D.concrete(true, 'boolean', loc),
+        any: spreadTail.tail,
+      });
+    } else {
+      for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
+        fields[String(i)] = ctx._currentEffectiveArgs[i];
+      }
+      fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
+    }
+    cellObj.fields = Object.freeze(fields);
+    const cell = Object.freeze(cellObj);
     if (!isActive && !isEscaped) {
       if (!ctx._activeArgsCount) ctx._activeArgsCount = new Map();
       if (!ctx._frameArgsIds) ctx._frameArgsIds = [];
@@ -426,6 +439,7 @@ async function applyCall(ctx, state, instr) {
   const rawArgValues = instr.args.map(r => D.getReg(state, r));
   const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
   state = spreadRes.state;
+  if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
   let effectiveArgs = spreadRes.args;
   const isPromiseMethod = !!(instr.methodName && PROMISE_METHODS.has(instr.methodName));
   let thisValue = instr.thisArg ? D.getReg(state, instr.thisArg) : null;
@@ -1102,7 +1116,7 @@ const {
   'currentEnvCellId', 'evalObjectHasKey', 'markMayThrow', 'markDefiniteThrow',
   'markEscapedObjIds', 'markEscapedArgsValue', 'recordCallTaintEscapes',
   'unresolvedCalleeReason', 'resolveCallReturnViaDB', 'applyCallWrites',
-  'siteObjId', 'applyConstructCore', 'allocRestArray', 'writeHeapCell',
+  'siteObjId', 'applyConstructValue', 'getSpreadTail', 'withSpreadTail', 'allocRestArray', 'writeHeapCell',
   'implicitCallInstr',
   'recordSourceDelivery', 'sourceLabelToReason', 'maybeEmitSinkFlowForCall',
   'resolveCallDescriptor', 'isDomMutationType', 'isArrayCell',
@@ -1154,13 +1168,13 @@ const {
   'DEFAULT_ITERATOR_METHOD', 'ERROR_CTORS',
   'PROMISE_METHODS',
   'allocArrayFromValues', 'allocChildSym', 'allocSourceSym', 'applyCallWrites',
-  'applyConstructCore', 'buildConcreteRegExpValue', 'classifyBlobMime',
+  'applyConstructValue', 'buildConcreteRegExpValue', 'classifyBlobMime',
   'coerceObjectToPrimitive', 'collectMapEntries', 'collectReachableHeapTaint',
   'collectSetElements', 'collectWebPairEntries', 'dbType',
   'deletePropFromObjectCell', 'derivedPromiseBox',
   'enumerableOwnEntries', 'evalObjectHasKey', 'expandSpreadArgs',
   'extractStringCandidates', 'extractValueFormula', 'formulaForValue',
-  'hasOwn', 'inspectArrayCell', 'invokeCalleeValue',
+  'getSpreadTail', 'hasOwn', 'inspectArrayCell', 'invokeCalleeValue',
   'invokeUserFunction', 'isArrayCell', 'isCallableValue', 'isGeneratorCell',
   'isMapCell', 'isSetCell', 'isWeakSetCell', 'isStringLikeValue', 'iteratedElementType',
   'iteratedElementTypeForValue', 'linkPromisePassThrough', 'mapKeyForValue', 'weakKeyForValue',
@@ -1171,15 +1185,15 @@ const {
   'promiseResolvedWith', 'promiseResolverValues', 'propLookupForVariant',
   'raiseGeneratorThrow', 'recordSourceDelivery', 'replaceHeapCell',
   'resolveCallReturnViaDB', 'resolveProxyChain', 'serializeUrlSearchParamsValue',
-  'siteObjId', 'unwrapPromiseValue', 'withPromiseBox',
+  'siteObjId', 'unwrapPromiseValue', 'withPromiseBox', 'withSpreadTail',
   'wrapPromiseValue', 'writeHeapCell', 'writeHeapField', 'writePropCore',
 ])));
 
 const {
-  applyConstructCore,
   applyNew,
   buildErrorObject,
   expandSpreadArgs,
+  getSpreadTail,
   allocRestArray,
   ctorTypeName,
   adoptBuiltinInstance,

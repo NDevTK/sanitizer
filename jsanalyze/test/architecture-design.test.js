@@ -3618,6 +3618,122 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 42: SMT/Z3 soundness, js.urlHref/WHATWG URLs, SVG/meta sinks, dynamic web keys, class fields & HomeObject super, widened spread tails, builtin ctors, & zero synthetic state.regs',
+    fn: async () => {
+      // 0. Zero synthetic `%...` register slots remain anywhere in src/ (only IR SSA `%r` in ir/ops.js).
+      const srcDir = path.join(__dirname, '..', 'src');
+      const walkStack = [srcDir];
+      const synthHits = [];
+      while (walkStack.length > 0) {
+        const dir = walkStack.pop();
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) { walkStack.push(full); continue; }
+          if (!ent.name.endsWith('.js')) continue;
+          const rel = path.relative(srcDir, full);
+          if (rel === path.join('ir', 'ops.js')) continue;
+          const text = fs.readFileSync(full, 'utf8');
+          if (/['"]%[a-zA-Z]/.test(text)) synthHits.push(rel);
+        }
+      }
+      assertEqual(synthHits.length, 0, 'unexpected synthetic % register slot(s) in: ' + synthHits.join(', '));
+
+      // 1. SMT/Z3 soundness & URL normalization/backslash resolution (with Z3 enabled).
+      for (const [label, code, want] of [
+        ['smt-replaceAll-empty-concrete', 'const s = "ab".replaceAll("", "X"); if (s === "XaXbX") eval(location.hash);', 1],
+        ['smt-replaceAll-empty-symbolic', 'const h = location.hash; if (h.replaceAll("", "x").length > h.length) eval(h);', 1],
+        ['smt-div-non-int-concrete', 'const x = 5 / 2; if (x === 2.5) eval(location.hash);', 1],
+        ['smt-sigma-lower', 'const h = location.hash; if (h.toLowerCase().includes("\\u03c3")) eval(h);', 1],
+        ['smt-loose-eq-str-num', 'window.addEventListener("message", e => { const x = e.data; if (x == "5" && x !== "5") eval(location.hash); });', 1],
+        ['smt-loose-eq-zero', 'window.addEventListener("message", e => { const x = e.data; if (x == 0 && x !== 0) eval(location.hash); });', 1],
+        ['smt-loose-eq-true', 'window.addEventListener("message", e => { const x = e.data; if (x == true && x !== true) eval(location.hash); });', 1],
+        ['smt-float-between-0-1', 'window.addEventListener("message", e => { const x = e.data; if (x > 0 && x < 1) eval(location.hash); });', 1],
+        ['smt-float-mul', 'window.addEventListener("message", e => { const x = e.data; if (x * 2 === 1) eval(location.hash); });', 1],
+        ['smt-nan-self-neq', 'window.addEventListener("message", e => { const x = e.data; if (x !== x) eval(location.hash); });', 1],
+        ['smt-nan-self-neq-inert-prec', 'window.addEventListener("message", e => { const a = e.data; if (a !== e.data) document.body.innerHTML = a; });', 0],
+        ['smt-nan-self-neq-typeof-str-prec', 'window.addEventListener("message", e => { const x = e.data; if (x !== x && typeof x === "string") eval(location.hash); });', 0],
+        ['smt-nan-trichotomy', 'window.addEventListener("message", e => { const x = e.data; if (!(x < 0) && !(x >= 0)) eval(location.hash); });', 1],
+        ['smt-replace-regexp-sym', 'window.addEventListener("message", e => { if ("aa".replace(e.data, "b") === "bb") eval(location.hash); });', 1],
+        ['smt-prec-str-contradict', 'window.addEventListener("message", e => { if (e.data === "a" && e.data === "b") eval(location.hash); });', 0],
+        ['smt-prec-len-contradict', 'const s = location.hash; if (s.length > 5 && s.length < 3) eval(s);', 0],
+        ['smt-prec-int-len-add', 'const s = location.hash; if (s.length + 1 === 0) eval(s);', 0],
+        ['url-href-neq-raw', 'const raw = location.hash.slice(1); const u = new URL(raw); if (u.href !== raw) eval(raw);', 1],
+        ['url-href-case-norm', 'const raw = location.hash.slice(1); const u = new URL(raw); if (raw.startsWith("HTTP://") && u.href.startsWith("http://")) eval(raw);', 1],
+        ['url-backslash-proto-rel', 'const u = new URL("/\\\\" + location.hash.slice(1), "https://trusted.example/"); location.href = u.href;', 1],
+        ['url-backslash-double', 'const u = new URL("\\\\\\\\" + location.hash.slice(1), "https://trusted.example/"); location.href = u.href;', 1],
+        ['url-safe-rel-path-prec', 'const u = new URL("/api/" + encodeURIComponent(location.hash.slice(1)), "https://trusted.example/"); location.href = u.href;', 0],
+      ]) {
+        const res = await api.analyze(code, { z3: true });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      // 2. SVG script href/xlink:href, meta refresh, web pair dynamic keys, forEach thisArg,
+      //    class fields DefineOwnProperty, object-method super [[HomeObject]], widened spread tails,
+      //    and built-in constructor validation.
+      for (const [label, code, want] of [
+        ['svg-script-href', 'const s = document.createElementNS("http://www.w3.org/2000/svg", "script"); s.setAttribute("href", location.hash.slice(1));', 1],
+        ['svg-script-xlink-href', 'const s = document.createElementNS("http://www.w3.org/2000/svg", "script"); s.setAttribute("xlink:href", "https://" + location.hash.slice(1));', 1],
+        ['meta-refresh-tab-slash', 'const m = document.createElement("meta"); m.setAttribute("http-equiv", "refresh"); m.setAttribute("content", "0;url=/\\t" + location.hash.slice(1));', 1],
+        ['usp-dyn-key-foreach', 'const p = new URLSearchParams(); p.set(location.hash, "safe"); p.forEach((v, k) => eval(k));', 1],
+        ['usp-dyn-key-keys', 'const p = new URLSearchParams(); p.set(location.hash, "safe"); for (const k of p.keys()) eval(k);', 1],
+        ['usp-dyn-key-tostring', 'const p = new URLSearchParams(); p.set(location.hash, "safe"); eval(p.toString());', 1],
+        ['usp-ctor-dyn-key', 'const p = new URLSearchParams([[location.hash, "safe"]]); for (const [k, v] of p) eval(k);', 1],
+        ['headers-dyn-key-foreach', 'const h = new Headers(); h.set(location.hash, "safe"); h.forEach((v, k) => eval(k));', 1],
+        ['headers-dyn-key-keys', 'const h = new Headers(); h.set(location.hash, "safe"); for (const k of h.keys()) eval(k);', 1],
+        ['fd-dyn-key-foreach', 'const fd = new FormData(); fd.set(location.hash, "safe"); fd.forEach((v, k) => eval(k));', 1],
+        ['foreach-thisarg', 'const obj = { x: location.hash }; [1].forEach(function() { eval(this.x); }, obj);', 1],
+        ['nodelist-foreach-thisarg', 'const obj = { x: location.hash }; document.querySelectorAll("div").forEach(function() { eval(this.x); }, obj);', 1],
+        ['class-field-no-setter', 'class Base { set x(v) { eval(v); } } class Sub extends Base { x = location.hash; } new Sub();', 0],
+        ['class-field-shadows-own-getter', 'class A { get x() { return location.hash; } x = "safe"; } eval(new A().x);', 0],
+        ['obj-method-super-grandchild', 'const gp = { f() { return location.hash; } }; const p = { __proto__: gp, f() { return super.f(); } }; const c = { __proto__: p }; eval(c.f());', 1],
+        ['obj-method-super-home-prec', 'const gp = { f() { return "safe"; } }; const p = { __proto__: gp, f() { return super.f(); } }; const c = { __proto__: p, f() { return location.hash; } }; eval(p.f.call(c));', 0],
+        ['spread-null-throws', 'function f() {} try { f(...null); } catch (e) { eval(location.hash); }', 1],
+        ['spread-num-throws', 'function f() {} try { f(...123); } catch (e) { eval(location.hash); }', 1],
+        ['spread-emoji-cp', 'function f(a, b) { if (a === "\\uD83D\\uDE00" && b === undefined) eval(location.hash); } f(..."\\uD83D\\uDE00");', 1],
+        ['spread-usp-pairs', 'const p = new URLSearchParams("a=1"); p.set("b", location.hash); function f(x, y) { eval(y[1]); } f(...p);', 1],
+        ['spread-array-getter', 'const a = [0]; Object.defineProperty(a, 0, { get() { return location.hash; } }); function f(x) { eval(x); } f(...a);', 1],
+        ['spread-widened-param2', 'const a = []; for (let i = 0; i < window.n; i++) a.push(location.hash); function f(x, y) { eval(y); } f(...a);', 1],
+        ['spread-widened-rest', 'const a = []; for (let i = 0; i < window.n; i++) a.push(location.hash); function f(...r) { eval(r[1]); } f(...a);', 1],
+        ['spread-widened-args-len', 'const a = []; for (let i = 0; i < window.n; i++) a.push(location.hash); function f() { if (arguments.length === 2) eval(arguments[1]); } f(...a);', 1],
+        ['spread-disjunct-diff-len', 'const a = window.c ? ["safe"] : ["safe", location.hash]; function f(x, y) { eval(y); } f(...a);', 1],
+        ['spread-bind-widened', 'const a = []; for (let i = 0; i < window.n; i++) a.push(location.hash); function f(p, q, r) { eval(r); } f.bind(null, "ok")(...a);', 1],
+        ['ab-neg-throws', 'try { new ArrayBuffer(-1); } catch (e) { eval(location.hash); }', 1],
+        ['ab-inf-throws', 'try { new ArrayBuffer(Infinity); } catch (e) { eval(location.hash); }', 1],
+        ['ab-dyn-maythrow', 'try { new ArrayBuffer(window.n); } catch (e) { eval(location.hash); }', 1],
+        ['ta-neg-throws', 'try { new Uint8Array(-1); } catch (e) { eval(location.hash); }', 1],
+        ['ta-bigint-throws', 'try { new Uint8Array(1n); } catch (e) { eval(location.hash); }', 1],
+        ['ta-unaligned-throws', 'try { new Int32Array(new ArrayBuffer(8), 2); } catch (e) { eval(location.hash); }', 1],
+        ['dv-non-ab-throws', 'try { new DataView({}); } catch (e) { eval(location.hash); }', 1],
+        ['dv-prim-throws', 'try { new DataView(123); } catch (e) { eval(location.hash); }', 1],
+        ['dv-neg-off-throws', 'try { new DataView(new ArrayBuffer(8), -1); } catch (e) { eval(location.hash); }', 1],
+        ['arr-neg-throws', 'try { new Array(-1); } catch (e) { eval(location.hash); }', 1],
+        ['arr-float-throws', 'try { new Array(1.5); } catch (e) { eval(location.hash); }', 1],
+        ['arr-nan-throws', 'try { new Array(NaN); } catch (e) { eval(location.hash); }', 1],
+        ['arr-dyn-maythrow', 'try { new Array(window.n); } catch (e) { eval(location.hash); }', 1],
+        ['arr-str-prec-len', 'const a = new Array("abc"); if (a.length !== 1) eval(location.hash);', 0],
+        ['arr-str-prec-nothrow', 'try { new Array("abc"); } catch (e) { eval(location.hash); }', 0],
+        ['map-prim-throws', 'try { new Map(123); } catch (e) { eval(location.hash); }', 1],
+        ['map-str-throws', 'try { new Map("ab"); } catch (e) { eval(location.hash); }', 1],
+        ['map-empty-str-nothrow', 'try { new Map(""); } catch (e) { eval(location.hash); }', 0],
+        ['set-prim-throws', 'try { new Set(123); } catch (e) { eval(location.hash); }', 1],
+        ['wm-prim-key-throws', 'try { new WeakMap([[1, "x"]]); } catch (e) { eval(location.hash); }', 1],
+        ['wm-disj-key-maythrow', 'try { new WeakMap([[window.c ? {} : 1, "x"]]); } catch (e) { eval(location.hash); }', 1],
+        ['ws-prim-throws', 'try { new WeakSet(123); } catch (e) { eval(location.hash); }', 1],
+        ['ws-regexp-nothrow', 'try { new WeakSet([/a/]); } catch (e) { eval(location.hash); }', 0],
+        ['re-bad-pat-throws', 'try { new RegExp("["); } catch (e) { eval(location.hash); }', 1],
+        ['re-bad-flag-throws', 'try { new RegExp("a", "z"); } catch (e) { eval(location.hash); }', 1],
+        ['re-uv-flag-throws', 'try { new RegExp("a", "uv"); } catch (e) { eval(location.hash); }', 1],
+        ['re-dyn-maythrow', 'try { new RegExp(window.p); } catch (e) { eval(location.hash); }', 1],
+        ['re-valid-nothrow', 'try { new RegExp("^[a-z]+$", "i"); } catch (e) { eval(location.hash); }', 0],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

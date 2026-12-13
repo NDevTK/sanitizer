@@ -168,12 +168,15 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             baseDirF = SMT.mkConcat(baseOriginF, SMT.mkConst('/'));
           }
           if (baseOriginF && baseDirF) {
+            const isProtoRel = SMT.mkOr(
+              SMT.mkOr(SMT.mkPrefixOf(SMT.mkConst('//'), rawF), SMT.mkPrefixOf(SMT.mkConst('/\\'), rawF)),
+              SMT.mkOr(SMT.mkPrefixOf(SMT.mkConst('\\/'), rawF), SMT.mkPrefixOf(SMT.mkConst('\\\\'), rawF))
+            );
             const isRootRel = SMT.mkAnd(
-              SMT.mkPrefixOf(SMT.mkConst('/'), rawF),
-              SMT.mkNot(SMT.mkPrefixOf(SMT.mkConst('//'), rawF))
+              SMT.mkOr(SMT.mkPrefixOf(SMT.mkConst('/'), rawF), SMT.mkPrefixOf(SMT.mkConst('\\'), rawF)),
+              SMT.mkNot(isProtoRel)
             );
             const hasScheme = SMT.mkContains(rawF, SMT.mkConst(':'));
-            const isProtoRel = SMT.mkPrefixOf(SMT.mkConst('//'), rawF);
             const rootResolved = SMT.mkConcat(baseOriginF, rawF);
             const bareResolved = SMT.mkConcat(baseDirF, rawF);
             const nonRootF = SMT.mkIte(SMT.mkOr(hasScheme, isProtoRel), rawF, bareResolved);
@@ -183,19 +186,19 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
       }
       if (resolvedF && resolvedF.stringResult) {
-        hrefVal = D.withFormula(hrefVal, resolvedF);
+        hrefVal = D.withFormula(hrefVal, SMT.mkApp('js.urlHref', [resolvedF], { stringResult: true }));
         protoVal = D.withFormula(protoVal, SMT.mkApp('js.urlProtocol', [resolvedF], { stringResult: true }));
         originVal = D.withFormula(originVal, SMT.mkApp('js.urlOrigin', [resolvedF], { stringResult: true }));
         hostnameVal = D.withFormula(hostnameVal, SMT.mkApp('js.urlHostname', [resolvedF], { stringResult: true }));
         hostVal = D.withFormula(hostVal, SMT.mkApp('js.urlHost', [resolvedF], { stringResult: true }));
       }
       // Relative-path / http(s)-prefix URL scheme soundness:
-      //   - `new URL('/items/' + x, location.origin)` (prefix `/[^/\\]` or `[?#]`
+      //   - `new URL('/items/' + x, location.origin)` (prefix `/[^/\\\x00-\x20]` or `[?#]`
       //     with a safe `http:`/`https:` base) is guaranteed to inherit the base's
       //     `http:`/`https:` scheme and cannot ever produce `javascript:`/`data:`.
       //   - `new URL('https://...' + x)` is already `http:`/`https:`.
       const safePrefixScheme = /^https?:\/\//i.test(staticPref) ||
-        ((/^\/[^/\\]/.test(staticPref) || /^[?#]/.test(staticPref)) && isSafeBaseUrlArg(ctx, baseArg));
+        ((/^\/[^/\\\x00-\x20]/.test(staticPref) || /^[?#]/.test(staticPref)) && isSafeBaseUrlArg(ctx, baseArg));
       if (safePrefixScheme && urlLabels && urlLabels.size > 0) {
         hrefVal = D.withSanitizedFor(hrefVal, ['url', 'navigation']);
         protoVal = D.withSanitizedFor(protoVal, ['url', 'navigation']);
@@ -636,6 +639,10 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             }
           } else {
             metaPatch.any = prevAny ? D.join(prevAny, valArg) : valArg;
+            if (keyArg && keyArg.kind !== D.V.BOTTOM) {
+              const prevKeys = D.cellMeta(mCell, 'keys');
+              metaPatch.keys = prevKeys ? D.join(prevKeys, keyArg) : keyArg;
+            }
             hasMetaPatch = true;
           }
           patch.fields = { size: nextSizeVal };
@@ -772,6 +779,45 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           }
           return { state, value: D.opaque([], 'Boolean', loc) };
         }
+        if (m === 'keys' || m === 'values' || m === 'entries') {
+          const items = [];
+          for (const k in prevEntries) {
+            const kVal = D.concrete(k, 'string', loc);
+            const vVal = prevEntries[k];
+            if (m === 'keys') items.push(kVal);
+            else if (m === 'values') items.push(vVal);
+            else {
+              const pair = allocArrayFromValues(ctx, state, instr, 'spe', [kVal, vVal], 2, loc);
+              state = pair.state;
+              items.push(pair.ref);
+            }
+          }
+          const prevKeys = D.cellMeta(mCell, 'keys');
+          if (prevAny || prevKeys) {
+            const anyK = prevKeys || D.opaque([], 'String', loc);
+            const anyV = prevAny || D.opaque([], 'String', loc);
+            if (m === 'keys') items.push(anyK);
+            else if (m === 'values') items.push(anyV);
+            else {
+              const pair = allocArrayFromValues(ctx, state, instr, 'spe', [anyK, anyV], 2, loc);
+              state = pair.state;
+              items.push(pair.ref);
+            }
+          }
+          if (isTainted) {
+            const tvVal = D.opaque(tv.assumptionIds || [], 'String', loc,
+              mergeLabelSets(tv.labels, D.freezeSet(['url'])));
+            if (m === 'keys' || m === 'values') items.push(tvVal);
+            else {
+              const pair = allocArrayFromValues(ctx, state, instr, 'spe', [tvVal, tvVal], 2, loc);
+              state = pair.state;
+              items.push(pair.ref);
+            }
+          }
+          const hasDyn = !!(prevAny || prevKeys || isTainted || (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0));
+          const arr = allocArrayFromValues(ctx, state, instr, 'spi', items, hasDyn ? null : items.length, loc);
+          return { state: arr.state, value: arr.ref };
+        }
         if (m === 'toString') {
           if (serializeUrlSearchParamsValue) {
             const ser = serializeUrlSearchParamsValue(state, tv, loc);
@@ -780,6 +826,8 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           const vals = [tv];
           for (const k in prevEntries) vals.push(prevEntries[k]);
           if (prevAny) vals.push(prevAny);
+          const prevKeys = D.cellMeta(mCell, 'keys');
+          if (prevKeys) vals.push(prevKeys);
           const reached = collectReachableHeapTaint(state, vals);
           if (isTainted) {
             const labels = mergeLabelSets(reached.labels, D.freezeSet(['url']));
@@ -795,6 +843,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         const fallbackLabel = isHeaders ? 'network' : 'postMessage';
         const entries = mCell.entries || Object.create(null);
         const anyVal = D.cellMeta(mCell, 'any');
+        const keysVal = D.cellMeta(mCell, 'keys');
         const isTainted = !!D.cellMeta(mCell, 'tainted');
         const findSlot = (rawName) => {
           if (hasOwn(entries, rawName)) return rawName;
@@ -831,7 +880,11 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             }
             nc = D.cellPatchMaps(mCell, patch);
           } else {
-            nc = D.cellWithMeta(mCell, 'any', anyVal ? D.join(anyVal, valArg) : valArg);
+            const metaPatch = { any: anyVal ? D.join(anyVal, valArg) : valArg };
+            if (keyArg && keyArg.kind !== D.V.BOTTOM) {
+              metaPatch.keys = keysVal ? D.join(keysVal, keyArg) : keyArg;
+            }
+            nc = D.cellPatchMaps(mCell, { meta: metaPatch });
           }
           state = replaceHeapCell(state, tv.objId, nc, weak);
           return { state, value: D.concrete(undefined, undefined, loc) };
@@ -923,12 +976,13 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               items.push(pair.ref);
             }
           }
-          if (anyVal) {
-            const anyK = D.opaque([], 'String', loc);
+          if (anyVal || keysVal) {
+            const anyK = keysVal || D.opaque([], 'String', loc);
+            const anyV = anyVal || D.opaque([], 'String', loc);
             if (m === 'keys') items.push(anyK);
-            else if (m === 'values') items.push(anyVal);
+            else if (m === 'values') items.push(anyV);
             else {
-              const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [anyK, anyVal], 2, loc);
+              const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [anyK, anyV], 2, loc);
               state = pair.state;
               items.push(pair.ref);
             }
@@ -943,7 +997,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               items.push(pair.ref);
             }
           }
-          const hasDyn = !!(anyVal || isTainted || (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0));
+          const hasDyn = !!(anyVal || keysVal || isTainted || (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0));
           const arr = allocArrayFromValues(ctx, state, instr, 'hfi', items, hasDyn ? null : items.length, loc);
           return { state: arr.state, value: arr.ref };
         }

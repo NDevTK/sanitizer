@@ -17,7 +17,7 @@ function createCoreBuiltins(deps) {
     collectReachableHeapTaint, extractValueFormula, formulaForValue,
     isStringLikeValue, buildConcreteRegExpValue,
     propLookupForVariant, writeHeapCell,
-    invokeCalleeValue, expandSpreadArgs, siteObjId,
+    invokeCalleeValue, expandSpreadArgs, getSpreadTail, withSpreadTail, siteObjId,
     coerceObjectToPrimitive,
     decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
     promiseBoxFor, promiseResolverValues, withPromiseBox,
@@ -1062,13 +1062,18 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       let callArgs;
       if (m === 'call') {
         callArgs = effectiveArgs.slice(1);
+        const st = getSpreadTail(effectiveArgs);
+        if (st) {
+          withSpreadTail(callArgs, st.tail, Math.max(0, st.tailStart - 1), Math.max(0, st.minLen - 1));
+        }
       } else {
         const arrArg = effectiveArgs[1];
         if (!arrArg || (arrArg.kind === D.V.CONCRETE && arrArg.value == null)) {
           callArgs = [];
         } else {
-          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc);
+          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
           state = exp.state;
+          if (exp.threw) return { state, value: D.bottom(), threw: true };
           callArgs = exp.args;
         }
       }

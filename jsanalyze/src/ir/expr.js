@@ -11,14 +11,47 @@ const { REASONS } = require('../assumptions.js');
 const {
   OP, BIND, isAccessorKind,
   GLOBAL_ORIGIN, createBlock, newRegister, emit, addEdge,
-  isLiveOpenBlock, lowerUnimplementedExpr,
+  isLiveOpenBlock, emitUndefinedConst, lowerUnimplementedExpr,
 } = require('./ops.js');
 const {
-  nearestFunctionFrame, bindOrWriteBox, lookupBinding,
+  nearestFunctionFrame, defineLexical, emitAllocBox, bindOrWriteBox, lookupBinding,
   snapshotScope, restoreScope, emitScopePhis,
   recordCallInstr, emitIdentStore,
   activeWithEntries, activeWithObjects, findBindingOrigin, resolveOuterIdent,
 } = require('./scope.js');
+
+// Strictly iterative check: true iff an object-literal method/accessor body
+// references `super` (stopping at nested non-arrow functions/classes).
+function methodUsesSuper(fnNode) {
+  if (!fnNode || typeof fnNode !== 'object') return false;
+  const stack = [];
+  if (fnNode.body) stack.push(fnNode.body);
+  if (Array.isArray(fnNode.params)) {
+    for (let i = fnNode.params.length - 1; i >= 0; i--) stack.push(fnNode.params[i]);
+  }
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'Super') return true;
+    if (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' ||
+        n.type === 'ClassDeclaration' || n.type === 'ClassExpression') {
+      continue;
+    }
+    for (const k in n) {
+      if (k === 'loc' || k === 'type' || k === 'start' || k === 'end') continue;
+      const v = n[k];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+        }
+      } else {
+        stack.push(v);
+      }
+    }
+  }
+  return false;
+}
 
 // exprToPattern — iteratively convert ArrayExpression / ObjectExpression /
 // AssignmentExpression trees into ArrayPattern / ObjectPattern /
@@ -511,7 +544,7 @@ function createExpr(hooks) {
       const task = tasks.pop();
       switch (task.kind) {
         case 'visit': {
-          visitNode(ctx, task.node, tasks, results, task.isObjectMethod);
+          visitNode(ctx, task.node, tasks, results, task.isObjectMethod, task.homeObjectBindingName);
           break;
         }
         case 'emit_binop': {
@@ -1350,6 +1383,11 @@ function createExpr(hooks) {
             spreads: spreadSources.length > 0 ? spreadSources : null,
             entries: entries.length > 0 ? entries : null,
           }, task.loc);
+          if (task.homeBoxReg != null) {
+            emit(ctx.module, ctx.currentBlock, {
+              op: OP.SET_PROP, object: task.homeBoxReg, propName: 'v', value: dest,
+            }, task.loc);
+          }
           results.push(dest);
           break;
         }
@@ -1425,6 +1463,7 @@ function createExpr(hooks) {
           const t = hooks.resolvePropTarget(ctx, task.propName);
           const sp = { op: OP.SET_PROP, object: objReg, propName: t.propName, value: valReg };
           if (t.propKind) sp.propKind = t.propKind;
+          if (task.isDefineField) sp.isDefineField = true;
           emit(ctx.module, ctx.currentBlock, sp, task.loc);
           results.push(valReg);
           break;
@@ -1434,12 +1473,14 @@ function createExpr(hooks) {
           const valReg = results.pop();
           const keyReg = results.pop();
           const objReg = results.pop();
-          emit(ctx.module, ctx.currentBlock, {
+          const si = {
             op: OP.SET_INDEX,
             object: objReg,
             key: keyReg,
             value: valReg,
-          }, task.loc);
+          };
+          if (task.isDefineField) si.isDefineField = true;
+          emit(ctx.module, ctx.currentBlock, si, task.loc);
           results.push(valReg);
           break;
         }
@@ -1590,7 +1631,7 @@ function createExpr(hooks) {
   // tasks onto `tasks` (in reverse order, because tasks is a stack)
   // and either pushes immediate results or leaves them to be produced
   // by the follow-up tasks.
-  function visitNode(ctx, node, tasks, results, isObjectMethod) {
+  function visitNode(ctx, node, tasks, results, isObjectMethod, homeObjectBindingName) {
     if (!node) {
       tasks.push({ kind: 'emit_const', value: undefined, loc: null });
       return;
@@ -1967,16 +2008,17 @@ function createExpr(hooks) {
         }
         if (node.left.type === 'MemberExpression') {
           const baseNode = assignTargetBase(node.left);
+          const isDefineField = !!node.isDefineField;
           if (isLogical) tasks.push({ kind: 'logic_merge', logicCtx, loc });
           if (node.left.computed) {
-            tasks.push({ kind: 'emit_set_index', loc });
+            tasks.push({ kind: 'emit_set_index', isDefineField, loc });
             pushRhs();
             if (op) tasks.push({ kind: 'emit_ref_get_index', loc });
             tasks.push({ kind: 'visit', node: node.left.property });
             tasks.push({ kind: 'visit', node: baseNode });
           } else {
             const propName = node.left.property.name;
-            tasks.push({ kind: 'emit_set_prop', propName, loc });
+            tasks.push({ kind: 'emit_set_prop', propName, isDefineField, loc });
             pushRhs();
             if (op) tasks.push({ kind: 'emit_ref_get_prop', propName, loc });
             tasks.push({ kind: 'visit', node: baseNode });
@@ -2310,9 +2352,10 @@ function createExpr(hooks) {
       }
       case 'FunctionExpression':
       case 'ArrowFunctionExpression': {
-        const dest = hooks.lowerFunctionExprNode(
-          ctx, node, loc, isObjectMethod ? { isObjectMethod: true } : null
-        );
+        const fnOpts = isObjectMethod
+          ? (homeObjectBindingName ? { isObjectMethod: true, homeObjectBindingName } : { isObjectMethod: true })
+          : null;
+        const dest = hooks.lowerFunctionExprNode(ctx, node, loc, fnOpts);
         results.push(dest);
         return;
       }
@@ -2368,6 +2411,20 @@ function createExpr(hooks) {
       }
       case 'ObjectExpression': {
         const properties = node.properties || [];
+        let needsHomeObj = false;
+        for (const p of properties) {
+          if (p.type === 'SpreadElement') continue;
+          const isObjFn = !!((p.kind === 'get' || p.kind === 'set' || p.method) &&
+            p.value && p.value.type === 'FunctionExpression');
+          if (isObjFn && methodUsesSuper(p.value)) { needsHomeObj = true; break; }
+        }
+        let homeBoxReg = null;
+        let homeObjName = null;
+        if (needsHomeObj) {
+          homeBoxReg = emitAllocBox(ctx, emitUndefinedConst(ctx, loc), loc);
+          homeObjName = '<home_obj_' + (ctx._nextSuperId++) + '>';
+          defineLexical(ctx.scope, homeObjName, homeBoxReg, BIND.LET, true);
+        }
         const kinds = [];
         const staticKeys = [];
         const visitSpecs = [];
@@ -2408,12 +2465,13 @@ function createExpr(hooks) {
           staticKeys.push(key);
           visitSpecs.push({ node: p.value, isObjectMethod: isObjMethod });
         }
-        tasks.push({ kind: 'emit_object_alloc', kinds, staticKeys, loc });
+        tasks.push({ kind: 'emit_object_alloc', kinds, staticKeys, homeBoxReg, loc });
         for (let i = visitSpecs.length - 1; i >= 0; i--) {
           tasks.push({
             kind: 'visit',
             node: visitSpecs[i].node,
             isObjectMethod: visitSpecs[i].isObjectMethod,
+            homeObjectBindingName: visitSpecs[i].isObjectMethod ? homeObjName : null,
           });
         }
         return;

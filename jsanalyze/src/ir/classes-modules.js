@@ -549,6 +549,7 @@ function mkAssignThis(key, valueNode /*, loc */) {
   return {
     type: 'AssignmentExpression',
     operator: '=',
+    isDefineField: true,
     left: {
       type: 'MemberExpression',
       object: { type: 'ThisExpression', loc: null, start: 0, end: 0 },
@@ -566,6 +567,7 @@ function mkAssignThisComputed(keyExpr, valueNode) {
   return {
     type: 'AssignmentExpression',
     operator: '=',
+    isDefineField: true,
     left: {
       type: 'MemberExpression',
       object: { type: 'ThisExpression', loc: null, start: 0, end: 0 },
@@ -703,7 +705,8 @@ function findSuperOwnerFn(ctx) {
 // Resolve `super` for either a class constructor/method (`isProtoObj: false`,
 // returning the parent class object register), a static class member/field/block
 // (`isProtoObj: true`, reading static properties directly on the parent class),
-// or an object-literal method (`isProtoObj: true`, returning `this.__proto__`).
+// or an object-literal method (`isProtoObj: true`, reading `[[HomeObject]].__proto__`
+// per ECMA-262 §13.3.7.1, falling back to `this.__proto__` if unavailable).
 function resolveSuperTarget(ctx, loc) {
   const owner = findSuperOwnerFn(ctx);
   if (owner) {
@@ -712,19 +715,32 @@ function resolveSuperTarget(ctx, loc) {
       return { reg: superClassReg, isProtoObj: !!owner._isStaticMember };
     }
   }
-  let isObjMethod = !!(ctx.fn && ctx.fn._isObjectMethod);
-  if (!isObjMethod && ctx._funcStack) {
+  let objMethodFn = (ctx.fn && ctx.fn._isObjectMethod) ? ctx.fn : null;
+  if (!objMethodFn && ctx.fn && ctx.fn.isArrow && ctx._funcStack) {
     for (let i = ctx._funcStack.length - 1; i >= 0; i--) {
       const f = ctx._funcStack[i].fn;
-      if (f && f._isObjectMethod) { isObjMethod = true; break; }
+      if (f && f._isObjectMethod) { objMethodFn = f; break; }
       if (f && !f.isArrow) break;
     }
   }
-  if (isObjMethod) {
-    const thisReg = emitThisExpr(ctx, loc);
+  if (objMethodFn) {
+    let baseObjReg = null;
+    if (objMethodFn._homeObjectBindingName) {
+      let b = lookupBinding(ctx.scope, objMethodFn._homeObjectBindingName);
+      if (b && b.reg != null) {
+        baseObjReg = b.boxed ? emitReadBox(ctx, b, loc) : b.reg;
+      } else {
+        const capReg = tryCaptureFromOuterScope(ctx, objMethodFn._homeObjectBindingName, loc);
+        if (capReg != null) {
+          b = lookupBinding(ctx.scope, objMethodFn._homeObjectBindingName);
+          baseObjReg = (b && b.boxed) ? emitReadBox(ctx, b, loc) : capReg;
+        }
+      }
+    }
+    if (baseObjReg == null) baseObjReg = emitThisExpr(ctx, loc);
     const protoReg = newRegister(ctx.module);
     emit(ctx.module, ctx.currentBlock, {
-      op: OP.GET_PROP, dest: protoReg, object: thisReg, propName: '__proto__',
+      op: OP.GET_PROP, dest: protoReg, object: baseObjReg, propName: '__proto__',
     }, loc);
     return { reg: protoReg, isProtoObj: true };
   }
@@ -1263,7 +1279,7 @@ function createClassesModules(hooks) {
     // Static methods and accessors are defined together with the instance
     // methods, before any static field initialiser or static block runs,
     // so `static a = A.later(); static later() {}` sees `later`.
-    const emitStaticMember = (m, valueReg, itemLoc) => {
+    const emitStaticMember = (m, valueReg, itemLoc, isField) => {
       const keyName = staticKeyNameOf(m);
       if (keyName != null) {
         const target = resolveClassMemberTarget(ctx, m, keyName, false);
@@ -1274,15 +1290,18 @@ function createClassesModules(hooks) {
           value: valueReg,
         };
         if (target.propKind) sp.propKind = target.propKind;
+        if (isField && !target.propKind) sp.isDefineField = true;
         emit(ctx.module, ctx.currentBlock, sp, itemLoc);
       } else if (computedKeyRegs.has(m)) {
-        emit(ctx.module, ctx.currentBlock, {
+        const si = {
           op: OP.SET_INDEX,
           object: classObjReg,
           key: computedKeyRegs.get(m),
           value: valueReg,
           accessorKind: isAccessorKind(m.kind) ? m.kind : null,
-        }, itemLoc);
+        };
+        if (isField) si.isDefineField = true;
+        emit(ctx.module, ctx.currentBlock, si, itemLoc);
       }
     };
     for (const item of staticItems) {
@@ -1295,7 +1314,7 @@ function createClassesModules(hooks) {
         privateScopeStack: classPrivStack,
         isStaticMember: true,
       });
-      emitStaticMember(m, valueReg, itemLoc);
+      emitStaticMember(m, valueReg, itemLoc, false);
     }
 
     // Then static fields and `static { ... }` blocks run in source order.
@@ -1396,7 +1415,7 @@ function createClassesModules(hooks) {
       } else {
         valueReg = emitUndefinedConst(ctx, itemLoc);
       }
-      emitStaticMember(m, valueReg, itemLoc);
+      emitStaticMember(m, valueReg, itemLoc, true);
     }
 
     ctx._privateScopeStack = savedPrivStack;
@@ -1515,6 +1534,7 @@ function createClassesModules(hooks) {
       if (opts.classExprSelf) fn._classExprSelf = opts.classExprSelf;
       if (opts.privateScopeStack) fn._privateScopeStack = opts.privateScopeStack;
       if (opts.isObjectMethod) fn._isObjectMethod = true;
+      if (opts.homeObjectBindingName) fn._homeObjectBindingName = opts.homeObjectBindingName;
       if (opts.isStaticMember) fn._isStaticMember = true;
       if (opts.initFieldsBindingName) fn._initFieldsBindingName = opts.initFieldsBindingName;
       if (opts.initFieldsAfterSuper) fn._initFieldsAfterSuper = true;

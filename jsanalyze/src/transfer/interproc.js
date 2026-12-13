@@ -21,7 +21,7 @@ function createInterproc(deps) {
     getCapturedSlotKeySet, currentEnvCellId, evalObjectHasKey,
     markMayThrow, markDefiniteThrow, markEscapedObjIds, markEscapedArgsValue,
     recordCallTaintEscapes, unresolvedCalleeReason, resolveCallReturnViaDB,
-    applyCallWrites, siteObjId, applyConstructCore, allocRestArray, writeHeapCell,
+    applyCallWrites, siteObjId, applyConstructValue, getSpreadTail, withSpreadTail, allocRestArray, writeHeapCell,
     recordSourceDelivery, sourceLabelToReason, maybeEmitSinkFlowForCall,
     resolveCallDescriptor, isDomMutationType,
     isArrayCell, allocArrayFromValues, applyBuiltinMethodCall,
@@ -304,13 +304,15 @@ function createInterproc(deps) {
       }
 
       // Headers / URLSearchParams / FormData `.forEach((value, key) => ...)`:
-      // supply the collection's tainted (or stored heap) value parameter.
+      // supply the collection's tainted (or stored heap) value and key parameters.
       let skipEmptyLiveForEach = false;
+      let webCollectionExtraArgs = null;
       if (!firstParamValue && tv &&
           (tv.typeName === 'Headers' || tv.typeName === 'URLSearchParams' || tv.typeName === 'FormData')) {
         firstParamType = 'String';
         const srcLabel = tv.typeName === 'URLSearchParams' ? 'url'
           : (tv.typeName === 'FormData' ? 'postMessage' : 'network');
+        let joinedK = null;
         if (tv.kind === D.V.OBJECT && tv.objId) {
           const spCell = D.overlayGet(state.heap, tv.objId);
           let joinedV = null;
@@ -319,18 +321,24 @@ function createInterproc(deps) {
               for (const k in spCell.entries) {
                 const fv = spCell.entries[k];
                 if (fv) joinedV = joinedV ? D.join(joinedV, fv) : fv;
+                const kv = D.concrete(k, 'string', loc);
+                joinedK = joinedK ? D.join(joinedK, kv) : kv;
               }
             }
             const anyV = D.cellMeta(spCell, 'any');
             if (anyV) joinedV = joinedV ? D.join(joinedV, anyV) : anyV;
+            const anyK = D.cellMeta(spCell, 'keys');
+            if (anyK) joinedK = joinedK ? D.join(joinedK, anyK) : anyK;
             if (D.cellMeta(spCell, 'tainted')) {
               const uv = D.opaque(tv.assumptionIds || [], 'String', loc,
                 mergeLabelSets(tv.labels, D.freezeSet([srcLabel])));
               joinedV = joinedV ? D.join(joinedV, uv) : uv;
+              joinedK = joinedK ? D.join(joinedK, uv) : uv;
             }
           }
-          if (joinedV) {
-            firstParamValue = joinedV;
+          if (joinedV || joinedK) {
+            firstParamValue = joinedV || D.opaque([], 'String', loc);
+            webCollectionExtraArgs = [joinedK || D.opaque([], 'String', loc), tv];
           } else if (spCell && !D.cellMeta(spCell, 'tainted')) {
             skipEmptyLiveForEach = true;
           }
@@ -349,6 +357,7 @@ function createInterproc(deps) {
           }
           firstParamValue = D.opaque(chainIds, 'String', loc,
             mergeLabelSets(tv.labels, D.freezeSet([srcLabel])));
+          webCollectionExtraArgs = [firstParamValue, tv];
         }
       }
       if (skipEmptyLiveForEach) continue;
@@ -356,7 +365,7 @@ function createInterproc(deps) {
       const extraCbArgs = (typeof desc.callbackExtraArgsFrom === 'number' &&
         argValues.length > desc.callbackExtraArgsFrom)
         ? argValues.slice(desc.callbackExtraArgsFrom)
-        : null;
+        : webCollectionExtraArgs;
 
       const msgChanInfo = eventName === 'message' ? channelKeyForTarget(state, tv) : null;
       for (const idx of desc.callbackArgs) {
@@ -386,10 +395,15 @@ function createInterproc(deps) {
           if (iterType) cbParamType = iterType;
         }
         // An event listener runs with `this` = the EventTarget it was
-        // added to (`event.currentTarget`); every other callback API
-        // calls with `this` undefined (the global object in sloppy code).
+        // added to (`event.currentTarget`); `.forEach(cb, thisArg)` honors its
+        // optional 2nd `thisArg` parameter; other callback APIs run with `this`
+        // undefined (the global object in sloppy code).
         const isListenerApi = typeof desc.callbackEventNameArg === 'number';
-        const platformThis = isListenerApi ? (tv || null) : null;
+        const forEachThis = (!isListenerApi && instr.methodName === 'forEach' &&
+          argValues.length >= 2 && argValues[1] &&
+          !(argValues[1].kind === D.V.CONCRETE && argValues[1].value === undefined))
+          ? argValues[1] : null;
+        const platformThis = isListenerApi ? (tv || null) : forEachThis;
         // An untyped target (`es.addEventListener('update', …)` on an
         // EventSource) still delivers its type's default event.
         if (isListenerApi && !cbParamType && tv && tv.typeName) {
@@ -723,20 +737,19 @@ function createInterproc(deps) {
     const nParams = (ctorFn && ctorFn.params) ? ctorFn.params.length : 0;
     const args = [];
     for (let i = 0; i < nParams; i++) args.push(D.opaque([], null, loc));
-    const destReg = '%entry:' + name;
     const synthInstr = {
-      op: OP.NEW, _id: 'entry:' + classRef.objId, dest: destReg, ctor: null, args: [], spreadAt: null,
+      op: OP.NEW, _id: 'entry:' + classRef.objId, dest: null, ctor: null, args: [], spreadAt: null,
       calleeName: null,
     };
     const savedPath = ctx.currentPath;
     ctx.currentPath = null;
     let working = D.unfreezeState(D.freezeState(state));
     const savedThrew = ctx._instrThrew;
-    working = await applyConstructCore(ctx, working, synthInstr, classRef, args, loc);
+    const res = await applyConstructValue(ctx, working, synthInstr, classRef, args, loc);
     ctx._instrThrew = savedThrew;
     ctx.currentPath = savedPath;
-    const instance = D.getReg(working, destReg);
-    working = clearThrowRegs(D.setReg(working, destReg, D.bottom()));
+    const instance = res.value;
+    working = clearThrowRegs(res.state);
     state = D.freezeState(working);
     const thisForMethods = (instance && instance.kind !== D.V.BOTTOM) ? instance : null;
     // Prototype methods and accessors (own and inherited) with the instance as `this`.
@@ -1292,18 +1305,29 @@ function createInterproc(deps) {
     if (!callee || !callee.boundCall) {
       return { callee, thisValue, args };
     }
+    const origTail = getSpreadTail(args);
     let cur = callee;
     let boundThis = thisValue;
     let effectiveArgs = args;
+    let prepended = 0;
     const seen = new Set();
     while (cur && cur.boundCall && !seen.has(cur.boundCall)) {
       seen.add(cur.boundCall);
       const bc = cur.boundCall;
       if (bc.args && bc.args.length > 0) {
         effectiveArgs = bc.args.concat(effectiveArgs);
+        prepended += bc.args.length;
       }
       boundThis = bc.thisArg;
       cur = bc.target;
+    }
+    if (origTail && effectiveArgs !== args) {
+      withSpreadTail(
+        effectiveArgs,
+        origTail.tail,
+        origTail.tailStart + prepended,
+        origTail.minLen + prepended
+      );
     }
     return { callee: cur, thisValue: boundThis, args: effectiveArgs };
   }
@@ -1662,18 +1686,26 @@ function createInterproc(deps) {
     if (calleeFn.newTargetReg != null) {
       calleeInit = D.setReg(calleeInit, calleeFn.newTargetReg, callNewTarget);
     }
+    const spreadTail = getSpreadTail(effectiveArgs);
     const restIdx = calleeFn.restParamIndex != null ? calleeFn.restParamIndex : -1;
     const normalParamCount = restIdx >= 0 ? restIdx : calleeFn.params.length;
     for (let i = 0; i < normalParamCount && i < calleeFn.params.length; i++) {
       const paramReg = calleeFn.params[i];
-      const argValue = effectiveArgs[i] || D.concrete(undefined, undefined, loc);
+      let argValue;
+      if (spreadTail && i >= spreadTail.tailStart) {
+        argValue = i < spreadTail.minLen
+          ? spreadTail.tail
+          : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
+      } else {
+        argValue = effectiveArgs[i] || D.concrete(undefined, undefined, loc);
+      }
       calleeInit = D.setReg(calleeInit, paramReg, argValue);
     }
     if (restIdx >= 0 && restIdx < calleeFn.params.length) {
       // Collect the remaining args into a fresh Array object.
       const restParamReg = calleeFn.params[restIdx];
       const tailArgs = effectiveArgs.slice(restIdx);
-      const restObj = allocRestArray(ctx, state, instr, tailArgs, loc);
+      const restObj = allocRestArray(ctx, state, instr, tailArgs, loc, spreadTail, restIdx);
       calleeInit = writeHeapCell(calleeInit, restObj.objId, restObj.cell);
       calleeInit = D.setReg(calleeInit, restParamReg, restObj.ref);
     }
