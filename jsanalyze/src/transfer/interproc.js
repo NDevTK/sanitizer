@@ -2319,7 +2319,50 @@ function createInterproc(deps) {
       let acc = null;
       let allKnown = vars.length > 0;
       for (let i = 0; i < vars.length; i++) {
-        const tag = objectToStringTag(state, vars[i], ctx.typeDB);
+        const vr = vars[i];
+        let customTagVal = null;
+        if (vr && vr.kind === D.V.OBJECT && vr.objId) {
+          const vc = D.overlayGet(state.heap, vr.objId);
+          if (vc && vc.kind === 'Proxy') {
+            const chain = resolveProxyChain(state, vr, 'get');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            if (chain.revoked) state = markMayThrow(state);
+            const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'toStringTag' }));
+            for (let ti = 0; ti < chain.traps.length; ti++) {
+              const tr = chain.traps[ti];
+              const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, vr], loc);
+              state = r.state;
+              if (r.value && r.value.kind !== D.V.BOTTOM) {
+                customTagVal = customTagVal ? D.join(customTagVal, r.value, ctx.typeDB) : r.value;
+              }
+            }
+            for (let ti = 0; ti < chain.targets.length; ti++) {
+              const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'toStringTag', propKind: 'symbol' }, loc);
+              if (tv && tv.kind !== D.V.BOTTOM) {
+                customTagVal = customTagVal ? D.join(customTagVal, tv, ctx.typeDB) : tv;
+              }
+            }
+          } else {
+            customTagVal = propLookupForVariant(ctx, state, vr, { propName: 'toStringTag', propKind: 'symbol' }, loc);
+          }
+        }
+        if (customTagVal && customTagVal.kind === D.V.CONCRETE && typeof customTagVal.value === 'string') {
+          let v = D.concrete('[object ' + customTagVal.value + ']', 'string', loc, customTagVal.labels);
+          if (customTagVal.assumptionIds && customTagVal.assumptionIds.length > 0) {
+            v = D.withAssumptionIds(v, customTagVal.assumptionIds);
+          }
+          acc = acc ? D.join(acc, v) : v;
+          continue;
+        }
+        if (customTagVal && (customTagVal.typeName === 'String' || customTagVal.kind === D.V.STR_PATTERN ||
+            (customTagVal.kind === D.V.ONE_OF && customTagVal.typeName === 'string'))) {
+          const v = D.opaque(customTagVal.assumptionIds || [], 'String', loc, customTagVal.labels);
+          acc = acc ? D.join(acc, v) : v;
+          continue;
+        }
+        const tag = objectToStringTag(state, vr, ctx.typeDB);
         if (!tag) { allKnown = false; break; }
         const v = D.concrete('[object ' + tag + ']', 'string', loc);
         acc = acc ? D.join(acc, v) : v;

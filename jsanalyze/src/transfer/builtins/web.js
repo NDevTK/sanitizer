@@ -15,6 +15,7 @@ function createWebBuiltins(deps) {
     writeHeapField, replaceHeapCell, writeHeapCell,
     collectWebPairEntries, invokeCalleeValue, siteObjId,
     serializeUrlSearchParamsValue, allocArrayFromValues, isCallableValue,
+    resolveProxyChain, markMayThrow,
   } = deps;
 
 function isSafeBaseUrlArg(ctx, baseArg) {
@@ -333,6 +334,40 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
 
     if (tv.kind === D.V.OBJECT && tv.objId) {
       const mCell = D.overlayGet(state.heap, tv.objId);
+      if (mCell && mCell.kind === 'Proxy') {
+        const chain = resolveProxyChain(state, tv, null);
+        if (chain.revoked && chain.targets.length === 0) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        const liveKinds = new Set([
+          'URL', 'URLSearchParams', 'Headers', 'FormData',
+          'Request', 'Response', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
+        ]);
+        const webTargets = [];
+        for (let ti = 0; ti < chain.targets.length; ti++) {
+          const pt = chain.targets[ti];
+          if (pt && pt.kind === D.V.OBJECT && pt.objId) {
+            const ptc = D.overlayGet(state.heap, pt.objId);
+            if (ptc && liveKinds.has(ptc.kind)) webTargets.push(pt);
+          }
+        }
+        if (webTargets.length > 0) {
+          if (chain.revoked) state = markMayThrow(state);
+          const multiWeak = weak || webTargets.length > 1;
+          let accVal = null;
+          let anyHandled = false;
+          for (let wi = 0; wi < webTargets.length; wi++) {
+            const r = await handleInstances(ctx, state, instr, webTargets[wi], effectiveArgs, loc, multiWeak, m);
+            if (r) {
+              anyHandled = true;
+              state = r.state;
+              if (r.threw) return r;
+              if (r.value) accVal = accVal ? D.join(accVal, r.value, ctx.typeDB) : r.value;
+            }
+          }
+          if (anyHandled) return { state, value: accVal || D.concrete(undefined, undefined, loc) };
+        }
+      }
       // --- 4d3. Live URL instance methods (`toString()`, `toJSON()`) ---
       if (mCell && (mCell.kind === 'URL' || tv.typeName === 'URL') && (m === 'toString' || m === 'toJSON')) {
         const hrefVal = (mCell.fields && mCell.fields.href) || D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);

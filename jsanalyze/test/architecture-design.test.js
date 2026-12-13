@@ -2283,6 +2283,117 @@ const tests = [
       assert(impRes.taintFlows.length >= 1, 'importmap remote module must preserve taint flow');
     },
   },
+  {
+    name: 'design 26: Proxy MOP integrity/delete/Web/RegExp traps, well-known Symbols (replace/match/split/search/isConcatSpreadable/toStringTag), dynamic RegExp, CookieStore & URLPattern',
+    async fn() {
+      const api = require('../src/index.js');
+
+      const cases = [
+        ['proxy-usp-get', `
+          const sp = new URLSearchParams({ a: location.hash });
+          const p = new Proxy(sp, {});
+          document.body.innerHTML = p.get('a');
+        `],
+        ['proxy-regexp-exec', `
+          const r = /(.*)/;
+          const p = new Proxy(r, {});
+          document.body.innerHTML = p.exec(location.hash)[1];
+        `],
+        ['reflect-delete-dynamic-trap', `
+          const p = new Proxy({}, { deleteProperty(t, k) { document.body.innerHTML = k; return true; } });
+          Reflect.deleteProperty(p, location.hash);
+        `],
+        ['object-isExtensible-trap', `
+          const p = new Proxy({}, { isExtensible(t) { document.body.innerHTML = location.hash; return true; } });
+          Object.isExtensible(p);
+        `],
+        ['reflect-isExtensible-trap', `
+          const p = new Proxy({}, { isExtensible(t) { document.body.innerHTML = location.hash; return true; } });
+          Reflect.isExtensible(p);
+        `],
+        ['object-preventExtensions-trap', `
+          const p = new Proxy({}, { preventExtensions(t) { document.body.innerHTML = location.hash; return false; } });
+          Object.preventExtensions(p);
+        `],
+        ['reflect-preventExtensions-trap', `
+          const p = new Proxy({}, { preventExtensions(t) { document.body.innerHTML = location.hash; return false; } });
+          Reflect.preventExtensions(p);
+        `],
+        ['object-freeze-proxy-trap', `
+          const p = new Proxy({}, { preventExtensions(t) { document.body.innerHTML = location.hash; return false; } });
+          Object.freeze(p);
+        `],
+        ['object-seal-proxy-trap', `
+          const p = new Proxy({}, { preventExtensions(t) { document.body.innerHTML = location.hash; return false; } });
+          Object.seal(p);
+        `],
+        ['symbol-isConcatSpreadable-true', `
+          const a = { 0: location.hash, length: 1, [Symbol.isConcatSpreadable]: true };
+          document.body.innerHTML = [].concat(a)[0];
+        `],
+        ['symbol-isConcatSpreadable-false', `
+          const a = [location.hash];
+          a[Symbol.isConcatSpreadable] = false;
+          document.body.innerHTML = [].concat(a)[0][0];
+        `],
+        ['symbol-toStringTag', `
+          const o = { [Symbol.toStringTag]: location.hash };
+          document.body.innerHTML = Object.prototype.toString.call(o);
+        `],
+        ['symbol-replace', `
+          const r = { [Symbol.replace](s, rep) { return location.hash; } };
+          document.body.innerHTML = 'ok'.replace(r, 'x');
+        `],
+        ['symbol-match', `
+          const r = { [Symbol.match](s) { return [location.hash]; } };
+          document.body.innerHTML = 'ok'.match(r)[0];
+        `],
+        ['symbol-split', `
+          const r = { [Symbol.split](s) { return [location.hash]; } };
+          document.body.innerHTML = 'ok'.split(r)[0];
+        `],
+        ['symbol-search', `
+          const r = { [Symbol.search](s) { document.body.innerHTML = s; return 0; } };
+          location.hash.search(r);
+        `],
+        ['headers-from-proxy-iterable', `
+          const p = new Proxy([['x-a', location.hash]], {});
+          const h = new Headers(p);
+          document.body.innerHTML = h.get('x-a');
+        `],
+        ['usp-from-proxy-iterable', `
+          const p = new Proxy([['a', location.hash]], {});
+          const sp = new URLSearchParams(p);
+          document.body.innerHTML = sp.get('a');
+        `],
+        ['regexp-escape-source', `
+          const r = new RegExp(RegExp.escape(location.hash));
+          document.body.innerHTML = r.source;
+        `],
+        ['url-pattern-exec', `
+          const up = new URLPattern({ pathname: '/users/:id' });
+          const m = up.exec(location.href);
+          document.body.innerHTML = m.pathname.groups.id;
+        `],
+        ['url-pattern-test', `
+          const up = new URLPattern({ pathname: '/a' });
+          if (up.test(location.href)) document.body.innerHTML = location.hash;
+        `],
+        ['cookie-store-get', `
+          cookieStore.get('sid').then(c => { document.body.innerHTML = c.value; });
+        `],
+        ['cookie-store-getAll', `
+          cookieStore.getAll().then(list => { document.body.innerHTML = list[0].value; });
+        `],
+      ];
+      for (const [label, code] of cases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

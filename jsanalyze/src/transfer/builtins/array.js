@@ -757,6 +757,36 @@ function createArrayBuiltins(deps) {
             for (const arg of effectiveArgs) {
               if (arg && arg.kind === D.V.OBJECT && arg.objId) {
                 const ac = D.overlayGet(state.heap, arg.objId);
+                let spreadSym = null;
+                if (ac && ac.kind === 'Proxy') {
+                  const getChain = resolveProxyChain(state, arg, 'get');
+                  if (getChain.revoked && getChain.traps.length === 0 && getChain.targets.length === 0) {
+                    return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  }
+                  if (getChain.revoked) state = markMayThrow(state);
+                  const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'isConcatSpreadable' }));
+                  for (let gi = 0; gi < getChain.traps.length; gi++) {
+                    const tr = getChain.traps[gi];
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, arg], loc);
+                    state = r.state;
+                    if (r.value && r.value.kind !== D.V.BOTTOM) {
+                      spreadSym = spreadSym ? D.join(spreadSym, r.value, ctx.typeDB) : r.value;
+                    }
+                  }
+                  for (let ti = 0; ti < getChain.targets.length; ti++) {
+                    const sv = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: 'isConcatSpreadable', propKind: 'symbol' }, loc);
+                    if (sv && sv.kind !== D.V.BOTTOM) spreadSym = spreadSym ? D.join(spreadSym, sv, ctx.typeDB) : sv;
+                  }
+                } else {
+                  spreadSym = propLookupForVariant(ctx, state, arg, { propName: 'isConcatSpreadable', propKind: 'symbol' }, loc);
+                }
+                const spreadTruth = (spreadSym && !(spreadSym.kind === D.V.CONCRETE && spreadSym.value === undefined))
+                  ? D.truthiness(spreadSym)
+                  : null;
+                if (spreadTruth === false) {
+                  outElems.push(arg);
+                  continue;
+                }
                 if (isArrayCell(arg, ac)) {
                   const ai = inspectArrayCell(ac);
                   if (exact && ai.exactLen !== null) {
@@ -783,12 +813,40 @@ function createArrayBuiltins(deps) {
                     continue;
                   }
                 }
+                if (spreadTruth === true) {
+                  if (ac && ac.kind === 'Proxy') {
+                    const lr = await readProxyProp(ctx, state, instr, arg, 'length', loc);
+                    state = lr.state;
+                    if (lr.revoked) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    if (lr.value && lr.value.kind === D.V.CONCRETE && typeof lr.value.value === 'number' &&
+                        Number.isInteger(lr.value.value) && lr.value.value >= 0) {
+                      for (let i = 0; i < lr.value.value; i++) {
+                        const er = await readProxyProp(ctx, state, instr, arg, String(i), loc);
+                        state = er.state;
+                        if (er.revoked) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                        outElems.push(er.value);
+                      }
+                      continue;
+                    }
+                  } else if (ac && ac.fields) {
+                    const lv = ac.fields.length;
+                    if (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+                        Number.isInteger(lv.value) && lv.value >= 0) {
+                      for (let i = 0; i < lv.value; i++) {
+                        const k = String(i);
+                        outElems.push(hasOwn(ac.fields, k) ? ac.fields[k] : D.concrete(undefined, undefined, loc));
+                      }
+                      continue;
+                    }
+                    exact = false;
+                    for (const k in ac.fields) {
+                      if (/^\d+$/.test(k)) outElems.push(ac.fields[k]);
+                    }
+                    continue;
+                  }
+                }
               }
-              if (exact) {
-                outElems.push(arg);
-              } else {
-                outElems.push(arg);
-              }
+              outElems.push(arg);
             }
             if (!exact) {
               let joined = null;

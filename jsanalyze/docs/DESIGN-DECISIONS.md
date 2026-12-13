@@ -1320,6 +1320,41 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
   locked both invariants permanently with iterative AST checks in
   `test/architecture-boundary.test.js`.
 
+### D40. Complete Proxy integrity/Web/RegExp traps, well-known Symbol protocols, dynamic RegExp, `CookieStore` & `URLPattern`, and full `AnalysisContext` schema guards
+
+- **Remaining Proxy MOP traps & target unwrapping (`builtins/object.js`, `builtins/web.js`, `builtins/string-regexp.js`, `transfer/construct.js`).**
+  `Object.freeze` / `Object.seal` / `Object.preventExtensions` / `Reflect.preventExtensions`
+  now dispatch Proxy `preventExtensions` traps (forwarding revoked-Proxy `TypeError`
+  throws); `Object.isExtensible` / `Object.isSealed` / `Object.isFrozen` /
+  `Reflect.isExtensible` dispatch Proxy `isExtensible` traps; `Reflect.deleteProperty`
+  invokes Proxy `deleteProperty` traps even for dynamic/symbolic keys; `builtins/web.js`
+  and `builtins/string-regexp.js` unwrap Proxy-wrapped live Web API cells (`URL`,
+  `URLSearchParams`, `Headers`, `FormData`, `Request`, `Response`, `AbortController`,
+  `AbortSignal`, `TrustedTypePolicy`) and `RegExp` instances (`exec`/`test`);
+  `new Headers(init)` and `new URLSearchParams(init)` materialize Proxy and custom
+  pair iterables via `materializeCustomIterable` (using `isArrayCell` so Proxy-wrapped
+  Arrays never short-circuit on empty Proxy fields); and `new RegExp(pattern, flags)`
+  allocates a live `RegExp` cell preserving `.source` / `.flags` taint on dynamic
+  patterns (e.g. `new RegExp(RegExp.escape(tainted)).source`).
+- **ECMA-262 well-known Symbol protocols (`builtins/string-regexp.js`, `builtins/array.js`, `transfer/interproc.js`).**
+  `String.prototype.replace` / `replaceAll` / `match` / `matchAll` / `split` / `search`
+  dispatch custom `[Symbol.replace]` / `[Symbol.match]` / `[Symbol.matchAll]` /
+  `[Symbol.split]` / `[Symbol.search]` methods (including through Proxy `get` traps);
+  `Array.prototype.concat` honours `[Symbol.isConcatSpreadable]` (both suppressing
+  array spreading on `false` and spreading array-like objects/Proxies on `true`); and
+  `Object.prototype.toString` reads `[Symbol.toStringTag]` (preserving concrete and
+  tainted string tags).
+- **Modern Web APIs (`default-typedb.js`).**
+  Added `CookieStore` / `CookieListItem` (`cookieStore.get` / `getAll` with `cookie`
+  source and `set` / `delete` invalidation), `URLPattern` / `URLPatternResult` /
+  `URLPatternComponentResult` (`test()` and `exec()` preserving input taint across
+  matched component `.groups`), and `History.props` (`length`, `scrollRestoration`,
+  `state`).
+- **Full-`src/` `AnalysisContext` & `IrBuilderContext` schema enforcement (`test/architecture-boundary.test.js`).**
+  Extended the `ctx._*` schema guard from `src/generations.js`-only to all of `src/`
+  and asserted zero unused declared `ctx._*` fields in both `src/pipeline/context.js`
+  and `src/ir/ops.js#createIrContext`.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

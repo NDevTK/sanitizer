@@ -202,6 +202,11 @@ const DEFAULT_TYPE_DB = {
       },
     },
     History: {
+      props: {
+        length:            { readType: 'Number' },
+        scrollRestoration: { readType: 'String' },
+        state:             {},
+      },
       methods: {
         // The URL changes without a navigation: later `location.*` reads
         // in the same job are not the earlier value.
@@ -401,6 +406,7 @@ const DEFAULT_TYPE_DB = {
         trustedTypes:   { readType: 'TrustedTypePolicyFactory' },
         localStorage:   { readType: 'Storage' },
         sessionStorage: { readType: 'SessionStorage' },
+        cookieStore:    { readType: 'CookieStore' },
         top:            { readType: 'Window' },
         parent:         { readType: 'Window' },
         opener:         { readType: 'Window' },
@@ -414,6 +420,7 @@ const DEFAULT_TYPE_DB = {
         FormData:       { readType: 'GlobalFormDataCtor' },
         URL:            { readType: 'GlobalURLCtor' },
         URLSearchParams:{ readType: 'GlobalURLSearchParamsCtor' },
+        URLPattern:     { readType: 'GlobalURLPatternCtor' },
         Blob:           { readType: 'GlobalBlobCtor' },
         File:           { readType: 'GlobalFileCtor' },
         ReadableStream: { readType: 'GlobalReadableStreamCtor' },
@@ -1541,6 +1548,70 @@ const DEFAULT_TYPE_DB = {
     AbortController:          { extends: 'Object', props: { signal: { readType: 'AbortSignal' } }, methods: { abort: {} } },
     GlobalAbortControllerCtor:{ builtinName: 'AbortController', construct: { returnType: 'AbortController' } },
     GlobalAbortSignalCtor:    { builtinName: 'AbortSignal',     methods: { abort: { returnType: 'AbortSignal' }, timeout: { returnType: 'AbortSignal' }, any: { returnType: 'AbortSignal' } } },
+    CookieListItem: {
+      extends: 'Object',
+      props: {
+        name:     { source: 'cookie', delivery: 'document-cookie', readType: 'String' },
+        value:    { source: 'cookie', delivery: 'document-cookie', readType: 'String' },
+        domain:   { readType: 'String', nullable: true },
+        path:     { readType: 'String' },
+        expires:  { readType: 'Number', nullable: true },
+        secure:   { readType: 'Boolean' },
+        sameSite: { readType: 'String' },
+      },
+    },
+    CookieStore: {
+      extends: 'EventTarget',
+      methods: {
+        get:    { source: 'cookie', delivery: 'document-cookie', returnType: 'Promise', innerType: 'CookieListItem' },
+        getAll: { source: 'cookie', delivery: 'document-cookie', returnType: 'Promise', innerType: 'Array' },
+        set:    { returnType: 'Promise', invalidatesSource: ['cookie'] },
+        delete: { returnType: 'Promise', invalidatesSource: ['cookie'] },
+      },
+    },
+    URLPatternComponentResult: {
+      extends: 'Object',
+      props: {
+        input:  { readType: 'String' },
+        groups: { readType: 'Object' },
+      },
+    },
+    URLPatternResult: {
+      extends: 'Object',
+      props: {
+        inputs:   { readType: 'Array' },
+        protocol: { readType: 'URLPatternComponentResult' },
+        username: { readType: 'URLPatternComponentResult' },
+        password: { readType: 'URLPatternComponentResult' },
+        hostname: { readType: 'URLPatternComponentResult' },
+        port:     { readType: 'URLPatternComponentResult' },
+        pathname: { readType: 'URLPatternComponentResult' },
+        search:   { readType: 'URLPatternComponentResult' },
+        hash:     { readType: 'URLPatternComponentResult' },
+      },
+    },
+    URLPattern: {
+      extends: 'Object',
+      props: {
+        protocol:        { readType: 'String' },
+        username:        { readType: 'String' },
+        password:        { readType: 'String' },
+        hostname:        { readType: 'String' },
+        port:            { readType: 'String' },
+        pathname:        { readType: 'String' },
+        search:          { readType: 'String' },
+        hash:            { readType: 'String' },
+        hasRegExpGroups: { readType: 'Boolean' },
+      },
+      methods: {
+        test: { returnType: 'Boolean' },
+        exec: { returnType: 'URLPatternResult', nullable: true, preservesLabelsFromArg: 0 },
+      },
+    },
+    GlobalURLPatternCtor: {
+      builtinName: 'URLPattern',
+      construct: { returnType: 'URLPattern' },
+    },
     GlobalEventCtor:          { builtinName: 'Event',       construct: { returnType: 'Event' } },
     GlobalCustomEventCtor:    { builtinName: 'CustomEvent', construct: { returnType: 'CustomEvent' } },
     GlobalArrayBufferCtor:    { builtinName: 'ArrayBuffer', construct: { returnType: 'ArrayBuffer' }, methods: { isView: { returnType: 'Boolean' } } },
@@ -1726,6 +1797,8 @@ const DEFAULT_TYPE_DB = {
     CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
     URL:              'GlobalURLCtor',
     URLSearchParams:  'GlobalURLSearchParamsCtor',
+    URLPattern:       'GlobalURLPatternCtor',
+    cookieStore:      'CookieStore',
     FormData:         'GlobalFormDataCtor',
     Headers:          'GlobalHeadersCtor',
     BroadcastChannel: 'GlobalBroadcastChannelCtor',

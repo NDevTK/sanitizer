@@ -427,6 +427,32 @@ function createConstruct(deps) {
     if (ctorBuiltin === 'RegExp') {
       const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc);
       if (reVal) return D.setReg(state, instr.dest, reVal);
+      const patArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete('(?:)', 'string', loc);
+      const flgArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete('', 'string', loc);
+      const reId = siteObjId(ctx, state, instr, 'nre');
+      const reFields = Object.create(null);
+      reFields.source = (patArg && patArg.kind !== D.V.BOTTOM &&
+          !(patArg.kind === D.V.CONCRETE && patArg.value === undefined))
+        ? patArg
+        : D.concrete('(?:)', 'string', loc);
+      reFields.flags = (flgArg && flgArg.kind !== D.V.BOTTOM &&
+          !(flgArg.kind === D.V.CONCRETE && flgArg.value === undefined))
+        ? flgArg
+        : D.concrete('', 'string', loc);
+      reFields.lastIndex = D.concrete(0, 'number', loc);
+      state = writeHeapCell(state, reId, Object.freeze({
+        kind: 'RegExp',
+        fields: Object.freeze(reFields),
+        typeName: 'RegExp',
+        origin: loc,
+      }));
+      const reached = collectReachableHeapTaint(state, effectiveArgs);
+      let reRef = D.objectRef(reId, 'RegExp', loc);
+      if (reached.labels.size > 0) {
+        reRef = D.withLabels(reRef, reached.labels);
+        if (reached.chainIds.length > 0) reRef = D.withAssumptionIds(reRef, reached.chainIds);
+      }
+      return D.setReg(state, instr.dest, reRef);
     }
   
     // Builtin `new Set(iterable?)`.
@@ -905,6 +931,30 @@ function createConstruct(deps) {
       const hEntries = Object.create(null);
       const hMeta = Object.create(null);
       let initTainted = false;
+      const addPairItem = async (entry) => {
+        if (!entry || entry.kind !== D.V.OBJECT || !entry.objId) return;
+        const ec = D.overlayGet(state.heap, entry.objId);
+        let kVal = null;
+        let vVal = null;
+        if (ec && ec.kind === 'Proxy') {
+          const pm = await materializeCustomIterable(ctx, state, instr, entry, false, loc);
+          if (pm) {
+            state = pm.state;
+            if (pm.exact && pm.items.length >= 2) { kVal = pm.items[0]; vVal = pm.items[1]; }
+            else if (pm.items.length > 0) { vVal = pm.items[0]; }
+          }
+        } else if (ec && ec.fields) {
+          kVal = ec.fields['0'];
+          vVal = ec.fields['1'];
+        }
+        vVal = vVal || D.concrete('', 'string', loc);
+        if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
+          const slot = String(kVal.value);
+          hEntries[slot] = hEntries[slot] ? D.join(hEntries[slot], vVal) : vVal;
+        } else {
+          hMeta.any = hMeta.any ? D.join(hMeta.any, vVal) : vVal;
+        }
+      };
       if (initArg && initArg.kind !== D.V.BOTTOM &&
           !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null))) {
         for (const iv of D.disjunctVariants(initArg)) {
@@ -919,28 +969,25 @@ function createConstruct(deps) {
                   hEntries[k] = hEntries[k] ? D.join(hEntries[k], ic.entries[k]) : ic.entries[k];
                 }
               }
-            } else if (ic && (ic.kind === 'Array' || iv.typeName === 'Array') && ic.fields) {
+            } else if (ic && isArrayCell(iv, ic) && ic.fields) {
               for (const idx in ic.fields) {
                 if (!/^\d+$/.test(idx)) continue;
-                const entry = ic.fields[idx];
-                if (entry && entry.kind === D.V.OBJECT && entry.objId) {
-                  const ec = D.overlayGet(state.heap, entry.objId);
-                  const kVal = ec && ec.fields && ec.fields['0'];
-                  const vVal = (ec && ec.fields && ec.fields['1']) || D.concrete('', 'string', loc);
-                  if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
-                    const slot = String(kVal.value);
-                    hEntries[slot] = hEntries[slot] ? D.join(hEntries[slot], vVal) : vVal;
-                  } else {
-                    hMeta.any = hMeta.any ? D.join(hMeta.any, vVal) : vVal;
-                  }
-                }
-              }
-            } else if (ic && ic.fields) {
-              for (const k in ic.fields) {
-                hEntries[k] = hEntries[k] ? D.join(hEntries[k], ic.fields[k]) : ic.fields[k];
+                await addPairItem(ic.fields[idx]);
               }
             } else {
-              initTainted = true;
+              const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
+              if (cust) {
+                state = cust.state;
+                for (let ci = 0; ci < cust.items.length; ci++) {
+                  await addPairItem(cust.items[ci]);
+                }
+              } else if (ic && ic.fields) {
+                for (const k in ic.fields) {
+                  hEntries[k] = hEntries[k] ? D.join(hEntries[k], ic.fields[k]) : ic.fields[k];
+                }
+              } else {
+                initTainted = true;
+              }
             }
           } else {
             initTainted = true;
@@ -1004,6 +1051,30 @@ function createConstruct(deps) {
       const spEntries = Object.create(null);
       const spMeta = Object.create(null);
       let initTainted = false;
+      const addSpPairItem = async (entry) => {
+        if (!entry || entry.kind !== D.V.OBJECT || !entry.objId) return;
+        const ec = D.overlayGet(state.heap, entry.objId);
+        let kVal = null;
+        let vVal = null;
+        if (ec && ec.kind === 'Proxy') {
+          const pm = await materializeCustomIterable(ctx, state, instr, entry, false, loc);
+          if (pm) {
+            state = pm.state;
+            if (pm.exact && pm.items.length >= 2) { kVal = pm.items[0]; vVal = pm.items[1]; }
+            else if (pm.items.length > 0) { vVal = pm.items[0]; }
+          }
+        } else if (ec && ec.fields) {
+          kVal = ec.fields['0'];
+          vVal = ec.fields['1'];
+        }
+        vVal = vVal || D.concrete('', 'string', loc);
+        if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
+          const slot = String(kVal.value);
+          spEntries[slot] = spEntries[slot] ? D.join(spEntries[slot], vVal) : vVal;
+        } else {
+          spMeta.any = spMeta.any ? D.join(spMeta.any, vVal) : vVal;
+        }
+      };
       const initVars = initArg ? D.disjunctVariants(initArg) : [];
       for (let ivi = 0; ivi < initVars.length; ivi++) {
         const iv = initVars[ivi];
@@ -1036,27 +1107,22 @@ function createConstruct(deps) {
             const info = inspectArrayCell(ic);
             for (const k in info.fields) {
               if (k === 'length') continue;
-              const entry = info.fields[k];
-              if (entry && entry.kind === D.V.OBJECT && entry.objId) {
-                const ec = D.overlayGet(state.heap, entry.objId);
-                if (ec && ec.fields) {
-                  const kVal = ec.fields['0'];
-                  const vVal = ec.fields['1'] || D.concrete('', 'string', loc);
-                  if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
-                    const slot = String(kVal.value);
-                    spEntries[slot] = spEntries[slot] ? D.join(spEntries[slot], vVal) : vVal;
-                  } else {
-                    spMeta.any = spMeta.any ? D.join(spMeta.any, vVal) : vVal;
-                  }
-                }
-              }
-            }
-          } else if (ic && ic.fields) {
-            for (const k in ic.fields) {
-              spEntries[k] = spEntries[k] ? D.join(spEntries[k], ic.fields[k]) : ic.fields[k];
+              await addSpPairItem(info.fields[k]);
             }
           } else {
-            initTainted = true;
+            const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
+            if (cust) {
+              state = cust.state;
+              for (let ci = 0; ci < cust.items.length; ci++) {
+                await addSpPairItem(cust.items[ci]);
+              }
+            } else if (ic && ic.fields) {
+              for (const k in ic.fields) {
+                spEntries[k] = spEntries[k] ? D.join(spEntries[k], ic.fields[k]) : ic.fields[k];
+              }
+            } else {
+              initTainted = true;
+            }
           }
         } else {
           initTainted = true;

@@ -19,7 +19,8 @@ function createStringRegexpBuiltins(deps) {
     allocSourceSym, allocChildSym,
     extractValueFormula, formulaForValue, parseSimpleCaptureRegex,
     writeHeapField, writeHeapCell,
-    invokeCalleeValue, siteObjId,
+    invokeCalleeValue, siteObjId, propLookupForVariant,
+    resolveProxyChain, markMayThrow,
     inspectArrayCell, allocArrayFromValues, isCallableValue,
   } = deps;
 
@@ -209,6 +210,81 @@ function createStringRegexpBuiltins(deps) {
   ]);
 
   async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // Unwrap Proxy-wrapped RegExp targets for `exec` / `test`.
+    if ((m === 'exec' || m === 'test') && tv.kind === D.V.OBJECT && tv.objId) {
+      const pc = D.overlayGet(state.heap, tv.objId);
+      if (pc && pc.kind === 'Proxy') {
+        const chain = resolveProxyChain(state, tv, null);
+        if (chain.revoked && chain.targets.length === 0) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        const reTargets = chain.targets.filter(pt => {
+          if (regexValueOf(pt)) return true;
+          if (pt && pt.kind === D.V.OBJECT && pt.objId) {
+            const ptc = D.overlayGet(state.heap, pt.objId);
+            return !!(ptc && ptc.kind === 'RegExp');
+          }
+          return false;
+        });
+        if (reTargets.length > 0) {
+          if (chain.revoked) state = markMayThrow(state);
+          const multiWeak = weak || reTargets.length > 1;
+          let accVal = null;
+          let anyHandled = false;
+          for (let ri = 0; ri < reTargets.length; ri++) {
+            const r = await handle(ctx, state, instr, reTargets[ri], effectiveArgs, loc, multiWeak, m);
+            if (r) {
+              anyHandled = true;
+              state = r.state;
+              if (r.threw) return r;
+              if (r.value) accVal = accVal ? D.join(accVal, r.value, ctx.typeDB) : r.value;
+            }
+          }
+          if (anyHandled) return { state, value: accVal || D.concrete(null, 'null', loc) };
+        }
+      }
+    }
+    // ECMA-262 well-known RegExp Symbol protocols (`Symbol.replace`, `Symbol.match`,
+    // `Symbol.matchAll`, `Symbol.split`, `Symbol.search`) on `String.prototype.*`.
+    if ((m === 'replace' || m === 'replaceAll' || m === 'match' || m === 'matchAll' ||
+         m === 'split' || m === 'search') &&
+        (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') ||
+         tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF) &&
+        effectiveArgs.length >= 1) {
+      const arg0 = unwrapPromiseValue(effectiveArgs[0]);
+      if (arg0 && arg0.kind === D.V.OBJECT && arg0.objId) {
+        const symName = m === 'replaceAll' ? 'replace' : m;
+        const ac0 = D.overlayGet(state.heap, arg0.objId);
+        let symFn = null;
+        if (ac0 && ac0.kind === 'Proxy') {
+          const chain = resolveProxyChain(state, arg0, 'get');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (chain.revoked) state = markMayThrow(state);
+          const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: symName }));
+          for (let ti = 0; ti < chain.traps.length; ti++) {
+            const tr = chain.traps[ti];
+            const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, arg0], loc);
+            state = r.state;
+            if (r.value && r.value.kind !== D.V.BOTTOM) {
+              symFn = symFn ? D.join(symFn, r.value, ctx.typeDB) : r.value;
+            }
+          }
+          for (let ti = 0; ti < chain.targets.length; ti++) {
+            const v = propLookupForVariant(ctx, state, chain.targets[ti], { propName: symName, propKind: 'symbol' }, loc);
+            if (v && v.kind !== D.V.BOTTOM) symFn = symFn ? D.join(symFn, v, ctx.typeDB) : v;
+          }
+        } else {
+          symFn = propLookupForVariant(ctx, state, arg0, { propName: symName, propKind: 'symbol' }, loc);
+        }
+        if (symFn && symFn.kind !== D.V.BOTTOM && isCallableValue(ctx, symFn)) {
+          const callArgs = [tv].concat(effectiveArgs.slice(1));
+          const r = await invokeCalleeValue(ctx, state, instr, symFn, arg0, callArgs, loc);
+          return { state: r.state, value: r.value };
+        }
+      }
+    }
     // --- 7b. Finite OneOf<string> pointwise dispatch for pure String.prototype methods ---
     if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
         PURE_CONCRETE_STR_METHODS.has(m) &&

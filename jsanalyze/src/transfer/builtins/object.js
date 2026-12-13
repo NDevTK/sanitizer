@@ -852,14 +852,32 @@ function createObjectBuiltins(deps) {
           if (!target || target.kind === D.V.BOTTOM) {
             return { state, value: D.concrete(undefined, undefined, loc) };
           }
+          const applyIntegrity = (tgtVal, weakUpd) => {
+            if (!tgtVal || tgtVal.kind !== D.V.OBJECT || !tgtVal.objId) return;
+            const c = D.overlayGet(state.heap, tgtVal.objId);
+            if (!c) return;
+            const extra = { nonExtensible: true };
+            if (m === 'seal' || m === 'freeze') extra.sealed = true;
+            if (m === 'freeze') extra.frozen = true;
+            state = replaceHeapCell(state, tgtVal.objId, Object.freeze(Object.assign({}, c, extra)), weakUpd);
+          };
           for (const tgt of D.disjunctVariants(target)) {
             if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
               const tc = D.overlayGet(state.heap, tgt.objId);
-              if (tc) {
-                const extra = { nonExtensible: true };
-                if (m === 'seal' || m === 'freeze') extra.sealed = true;
-                if (m === 'freeze') extra.frozen = true;
-                state = replaceHeapCell(state, tgt.objId, Object.freeze(Object.assign({}, tc, extra)), false);
+              if (tc && tc.kind === 'Proxy') {
+                const chain = resolveProxyChain(state, tgt, 'preventExtensions');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (chain.revoked) state = markMayThrow(state);
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                  state = r.state;
+                }
+                const multi = chain.traps.length + chain.targets.length > 1;
+                for (const pt of chain.targets) applyIntegrity(pt, multi);
+              } else {
+                applyIntegrity(tgt, false);
               }
             }
           }
@@ -878,6 +896,38 @@ function createObjectBuiltins(deps) {
               b = m !== 'isExtensible';
             } else if (v.kind === D.V.OBJECT && v.objId) {
               const c = D.overlayGet(state.heap, v.objId);
+              if (c && c.kind === 'Proxy') {
+                const chain = resolveProxyChain(state, v, 'isExtensible');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (chain.revoked) state = markMayThrow(state);
+                let pAcc = null;
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                  state = r.state;
+                  const tv = D.truthiness(r.value);
+                  const bv = (m === 'isExtensible' && tv !== null)
+                    ? D.withFormula(D.concrete(tv, 'boolean', loc), SMT.mkConst(tv))
+                    : D.opaque([], 'Boolean', loc);
+                  pAcc = pAcc ? D.join(pAcc, bv) : bv;
+                }
+                for (const pt of chain.targets) {
+                  const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+                  let tb = null;
+                  if (ptc) {
+                    if (m === 'isFrozen') tb = !!ptc.frozen;
+                    else if (m === 'isSealed') tb = !!(ptc.sealed || ptc.frozen);
+                    else tb = !(ptc.nonExtensible || ptc.sealed || ptc.frozen);
+                  }
+                  const bv = tb !== null
+                    ? D.withFormula(D.concrete(tb, 'boolean', loc), SMT.mkConst(tb))
+                    : D.opaque([], 'Boolean', loc);
+                  pAcc = pAcc ? D.join(pAcc, bv) : bv;
+                }
+                acc = acc ? D.join(acc, pAcc || D.opaque([], 'Boolean', loc)) : (pAcc || D.opaque([], 'Boolean', loc));
+                continue;
+              }
               if (c) {
                 if (m === 'isFrozen') b = !!c.frozen;
                 else if (m === 'isSealed') b = !!(c.sealed || c.frozen);
@@ -1524,6 +1574,7 @@ function createObjectBuiltins(deps) {
       }
       if (m === 'setPrototypeOf') {
         const r = await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), effectiveArgs, loc, weak, 'setPrototypeOf');
+        if (r && r.threw) return r;
         return { state: r.state, value: D.concrete(true, 'boolean', loc) };
       }
       if (m === 'isExtensible') {
@@ -1531,6 +1582,7 @@ function createObjectBuiltins(deps) {
       }
       if (m === 'preventExtensions') {
         const r = await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), effectiveArgs, loc, weak, 'preventExtensions');
+        if (r && r.threw) return r;
         return { state: r.state, value: D.concrete(true, 'boolean', loc) };
       }
       if (m === 'apply') {
@@ -1565,7 +1617,7 @@ function createObjectBuiltins(deps) {
         const keyCands = isSymKey
           ? [keyVal.symbolName || 'any']
           : extractStringCandidates(keyVal);
-        if (target && target.kind === D.V.OBJECT && target.objId && keyCands.length === 1) {
+        if (target && target.kind === D.V.OBJECT && target.objId) {
           const tc = D.overlayGet(state.heap, target.objId);
           if (tc && tc.kind === 'Proxy') {
             const chain = resolveProxyChain(state, target, 'deleteProperty');
@@ -1574,25 +1626,33 @@ function createObjectBuiltins(deps) {
             }
             if (chain.revoked) state = markMayThrow(state);
             let trapVal = null;
+            const trapKey = isSymKey
+              ? keyVal
+              : (keyCands.length === 1
+                ? D.concrete(keyCands[0], 'string', loc)
+                : (keyVal || D.concrete('undefined', 'string', loc)));
             for (const tr of chain.traps) {
-              const trapKey = isSymKey ? keyVal : D.concrete(keyCands[0], 'string', loc);
               const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
               state = r.state;
               trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
             }
-            const multi = chain.traps.length + chain.targets.length > 1;
+            const multi = chain.traps.length + chain.targets.length > 1 || keyCands.length !== 1;
             for (const pt of chain.targets) {
               if (pt && pt.kind === D.V.OBJECT) {
-                state = deletePropFromObjectCell(state, pt, keyCands[0], multi, loc, isSymKey ? 'symbol' : undefined);
+                for (let ki = 0; ki < keyCands.length; ki++) {
+                  state = deletePropFromObjectCell(state, pt, keyCands[ki], multi, loc, isSymKey ? 'symbol' : undefined);
+                }
               }
             }
-            return { state, value: trapVal || D.concrete(true, 'boolean', loc) };
+            return { state, value: trapVal || D.opaque([], 'Boolean', loc) };
           }
-          state = deletePropFromObjectCell(state, target, keyCands[0], false, loc, isSymKey ? 'symbol' : undefined);
-          const afterCell = D.overlayGet(state.heap, target.objId);
-          const checkMap = isSymKey ? (afterCell && afterCell.symbols) : (afterCell && afterCell.fields);
-          const ok = !(afterCell && (afterCell.frozen || afterCell.sealed) && checkMap && hasOwn(checkMap, keyCands[0]));
-          return { state, value: D.concrete(ok, 'boolean', loc) };
+          if (keyCands.length === 1) {
+            state = deletePropFromObjectCell(state, target, keyCands[0], false, loc, isSymKey ? 'symbol' : undefined);
+            const afterCell = D.overlayGet(state.heap, target.objId);
+            const checkMap = isSymKey ? (afterCell && afterCell.symbols) : (afterCell && afterCell.fields);
+            const ok = !(afterCell && (afterCell.frozen || afterCell.sealed) && checkMap && hasOwn(checkMap, keyCands[0]));
+            return { state, value: D.concrete(ok, 'boolean', loc) };
+          }
         }
         return { state, value: D.opaque([], 'Boolean', loc) };
       }

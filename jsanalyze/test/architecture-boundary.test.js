@@ -358,31 +358,54 @@ const tests = [
         });
       }
 
-      // Every ctx._* slot written in src/generations.js must be declared in src/pipeline/context.js.
-      const genSrc = fs.readFileSync(path.join(srcRoot, 'generations.js'), 'utf8');
+      // Every ctx._* slot accessed anywhere in src/ (excluding src/ir.js and src/ir/*.js)
+      // must be declared in src/pipeline/context.js, and every declared slot must be used.
       const ctxSchemaSrc = fs.readFileSync(path.join(srcRoot, 'pipeline', 'context.js'), 'utf8');
-      for (const m of genSrc.matchAll(/\bctx\.(_[A-Za-z0-9_]+)\s*=/g)) {
-        const field = m[1];
-        assert(new RegExp('\\b' + field + '\\s*:').test(ctxSchemaSrc),
-          'src/pipeline/context.js must declare AnalysisContext field `' + field + '` used by src/generations.js');
+      const declaredCtxFields = new Set(Array.from(ctxSchemaSrc.matchAll(/^\s*(_[A-Za-z0-9_]+)\s*:/gm), m => m[1]));
+      const irDirPrefix = path.join(srcRoot, 'ir') + path.sep;
+      const irEntryFile = path.join(srcRoot, 'ir.js');
+      const ctxSchemaFile = path.join(srcRoot, 'pipeline', 'context.js');
+      const usedCtxFields = new Set();
+      for (const sf of graphFiles) {
+        if (!sf.startsWith(srcRoot + path.sep) || sf === irEntryFile || sf.startsWith(irDirPrefix) || sf === ctxSchemaFile) continue;
+        const s = fs.readFileSync(sf, 'utf8');
+        const rel = path.relative(pkgRoot, sf);
+        for (const m of s.matchAll(/\bctx\.(_[A-Za-z0-9_]+)\b/g)) {
+          const field = m[1];
+          usedCtxFields.add(field);
+          assert(declaredCtxFields.has(field),
+            'src/pipeline/context.js must declare AnalysisContext field `' + field + '` used by ' + rel);
+        }
       }
+      const unusedCtxFields = [...declaredCtxFields].filter(f => !usedCtxFields.has(f));
+      assertEqual(unusedCtxFields.length, 0,
+        'src/pipeline/context.js must not declare unused AnalysisContext fields: ' + unusedCtxFields.join(', '));
 
-      // Every ctx._* slot accessed across src/ir.js and src/ir/*.js must be declared in src/ir/ops.js#createIrContext.
-      const irOpsSrc = fs.readFileSync(path.join(srcRoot, 'ir', 'ops.js'), 'utf8');
+      // Every ctx._* slot accessed across src/ir.js and src/ir/*.js must be declared in
+      // src/ir/ops.js#createIrContext, and every declared slot must be used.
+      const irOpsFile = path.join(srcRoot, 'ir', 'ops.js');
+      const irOpsSrc = fs.readFileSync(irOpsFile, 'utf8');
       const irCtxMatch = irOpsSrc.match(/function createIrContext[\s\S]*?\n\}/);
       assert(irCtxMatch, 'src/ir/ops.js must define createIrContext');
       const irCtxSchema = irCtxMatch[0];
-      const irFiles = [path.join(srcRoot, 'ir.js')]
+      const declaredIrCtxFields = new Set(Array.from(irCtxSchema.matchAll(/^\s*(_[A-Za-z0-9_]+)\s*:/gm), m => m[1]));
+      const usedIrCtxFields = new Set();
+      const irFiles = [irEntryFile]
         .concat(fs.readdirSync(path.join(srcRoot, 'ir')).filter(x => x.endsWith('.js')).map(x => path.join(srcRoot, 'ir', x)));
       for (const irFile of irFiles) {
+        if (irFile === irOpsFile) continue;
         const irSrc = fs.readFileSync(irFile, 'utf8');
         const rel = path.relative(pkgRoot, irFile);
         for (const m of irSrc.matchAll(/\bctx\.(_[A-Za-z0-9_]+)\b/g)) {
           const field = m[1];
-          assert(new RegExp('\\b' + field + '\\s*:').test(irCtxSchema),
+          usedIrCtxFields.add(field);
+          assert(declaredIrCtxFields.has(field),
             'src/ir/ops.js#createIrContext must declare IrBuilderContext field `' + field + '` used by ' + rel);
         }
       }
+      const unusedIrCtxFields = [...declaredIrCtxFields].filter(f => !usedIrCtxFields.has(f));
+      assertEqual(unusedIrCtxFields.length, 0,
+        'src/ir/ops.js#createIrContext must not declare unused fields: ' + unusedIrCtxFields.join(', '));
 
       // Every declared dependency in TransferRegistry and IrRegistry must be referenced by its submodule (zero dead deps).
       const checkNoDeadRegistryDeps = (entryFile, subDir, label) => {
