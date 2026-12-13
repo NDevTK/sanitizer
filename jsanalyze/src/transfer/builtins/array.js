@@ -32,6 +32,138 @@ function createArrayBuiltins(deps) {
   const PROXY_ARRAY_MUTATE_METHODS = new Set([
     'push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin',
   ]);
+  const TYPED_ARRAY_BPE = Object.freeze({
+    Int8Array: 1, Uint8Array: 1, Uint8ClampedArray: 1,
+    Int16Array: 2, Uint16Array: 2,
+    Int32Array: 4, Uint32Array: 4,
+    Float32Array: 4, Float64Array: 8,
+    BigInt64Array: 8, BigUint64Array: 8,
+  });
+
+  function tryConcreteDefaultSort(info, cell, cmp, loc) {
+    const hasCmp = cmp && cmp.kind !== D.V.BOTTOM &&
+      !(cmp.kind === D.V.CONCRETE && cmp.value === undefined);
+    if (hasCmp) return null;
+    if (info.exactLen === null || info.exactLen > 256) return null;
+    if (cell.maybeAbsentFields && cell.maybeAbsentFields.size > 0) return null;
+    const items = [];
+    for (let i = 0; i < info.exactLen; i++) {
+      if (!hasOwn(info.fields, String(i))) {
+        items.push({ hole: true, val: D.concrete(undefined, undefined, loc) });
+        continue;
+      }
+      const v = info.fields[String(i)];
+      if (!v || v.kind !== D.V.CONCRETE) return null;
+      const t = typeof v.value;
+      if (t === 'object' && v.value !== null) return null;
+      items.push({ hole: false, val: v });
+    }
+    items.sort((a, b) => {
+      if (a.hole && b.hole) return 0;
+      if (a.hole) return 1;
+      if (b.hole) return -1;
+      const au = a.val.value === undefined;
+      const bu = b.val.value === undefined;
+      if (au && bu) return 0;
+      if (au) return 1;
+      if (bu) return -1;
+      const as = String(a.val.value);
+      const bs = String(b.val.value);
+      return as < bs ? -1 : (as > bs ? 1 : 0);
+    });
+    return items;
+  }
+
+  function allocTypedArrayFromValues(ctx, state, instr, tag, taName, bpe, elems, exact, loc) {
+    const taId = siteObjId(ctx, state, instr, tag);
+    const fields = Object.create(null);
+    const taMeta = Object.create(null);
+    fields.BYTES_PER_ELEMENT = D.concrete(bpe, 'number', loc);
+    let taLabels = D.EMPTY_LABELS;
+    const taIds = [];
+    const seenIds = new Set();
+    const recordElemTaint = (v) => {
+      if (!v) return;
+      if (v.labels && v.labels.size > 0) taLabels = mergeLabelSets(taLabels, v.labels);
+      if (v.assumptionIds) {
+        for (let ai = 0; ai < v.assumptionIds.length; ai++) {
+          const id = v.assumptionIds[ai];
+          if (!seenIds.has(id)) { seenIds.add(id); taIds.push(id); }
+        }
+      }
+    };
+    const isBig = taName === 'BigInt64Array' || taName === 'BigUint64Array';
+    const coerceElem = (raw) => {
+      const ev = unwrapPromiseValue(raw);
+      if (!ev || ev.kind === D.V.BOTTOM) return D.concrete(isBig ? 0n : 0, isBig ? 'bigint' : 'number', loc);
+      recordElemTaint(ev);
+      if (ev.kind === D.V.CONCRETE) {
+        if (isBig) return ev;
+        if (typeof ev.value === 'number') return ev;
+        let numVal = D.concrete(Number(ev.value) || 0, 'number', loc, ev.labels);
+        if (ev.assumptionIds && ev.assumptionIds.length > 0) numVal = D.withAssumptionIds(numVal, ev.assumptionIds);
+        return numVal;
+      }
+      return ev;
+    };
+    let elemLen = null;
+    if (exact) {
+      elemLen = elems.length;
+      for (let i = 0; i < elems.length; i++) {
+        fields[String(i)] = coerceElem(elems[i]);
+      }
+    } else {
+      let joined = null;
+      for (let i = 0; i < elems.length; i++) {
+        const cv = coerceElem(elems[i]);
+        joined = joined ? D.join(joined, cv) : cv;
+      }
+      if (joined) taMeta.any = joined;
+    }
+    const lenVal = elemLen !== null
+      ? D.withFormula(D.concrete(elemLen, 'number', loc), SMT.mkConst(elemLen))
+      : D.opaque([], 'Number', loc);
+    const byteLenVal = elemLen !== null
+      ? D.withFormula(D.concrete(elemLen * bpe, 'number', loc), SMT.mkConst(elemLen * bpe))
+      : D.opaque([], 'Number', loc);
+    let abAny = taMeta.any || null;
+    for (const fk in fields) {
+      if (!/^\d+$/.test(fk)) continue;
+      const fv = fields[fk];
+      if (fv && fv.labels && fv.labels.size > 0) {
+        abAny = abAny ? D.join(abAny, fv) : fv;
+      }
+    }
+    const abId = siteObjId(ctx, state, instr, tag + 'b');
+    const abCellObj = {
+      kind: 'ArrayBuffer',
+      fields: Object.freeze({ byteLength: byteLenVal }),
+      typeName: 'ArrayBuffer',
+      origin: loc,
+    };
+    if (abAny) {
+      abCellObj.meta = Object.freeze({
+        any: abAny,
+        writer: D.concrete(taId, 'string', loc),
+      });
+    }
+    state = writeHeapCell(state, abId, Object.freeze(abCellObj));
+    fields.length = lenVal;
+    fields.byteLength = byteLenVal;
+    fields.byteOffset = D.concrete(0, 'number', loc);
+    fields.buffer = D.objectRef(abId, 'ArrayBuffer', loc, taLabels);
+    const taCellObj = {
+      kind: 'TypedArray',
+      fields: Object.freeze(fields),
+      typeName: taName,
+      origin: loc,
+    };
+    if (Object.keys(taMeta).length > 0) taCellObj.meta = Object.freeze(taMeta);
+    state = writeHeapCell(state, taId, Object.freeze(taCellObj));
+    let taRef = D.objectRef(taId, taName, loc, taLabels);
+    if (taIds.length > 0) taRef = D.withAssumptionIds(taRef, taIds);
+    return { state, value: taRef };
+  }
 
   async function readProxyProp(ctx, state, instr, proxyVal, propName, loc) {
     const getChain = resolveProxyChain(state, proxyVal, 'get');
@@ -1379,6 +1511,12 @@ function createArrayBuiltins(deps) {
           }
           case 'toSorted': {
             const cmp = effectiveArgs[0];
+            const sorted = tryConcreteDefaultSort(info, cell, cmp, loc);
+            if (sorted) {
+              const vals = sorted.map(it => it.val);
+              const res = allocArrayFromValues(ctx, state, instr, 'ts', vals, vals.length, loc);
+              return { state: res.state, value: res.ref };
+            }
             if (cmp && cmp.kind !== D.V.BOTTOM && info.joinedElems) {
               const r = await invokeCalleeValue(
                 ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
@@ -1592,6 +1730,21 @@ function createArrayBuiltins(deps) {
           }
           case 'sort': {
             const cmp = effectiveArgs[0];
+            const sorted = tryConcreteDefaultSort(info, cell, cmp, loc);
+            if (sorted) {
+              const nf = Object.create(null);
+              for (const k in info.fields) nf[k] = info.fields[k];
+              for (let i = 0; i < sorted.length; i++) {
+                if (sorted[i].hole) delete nf[String(i)];
+                else nf[String(i)] = sorted[i].val;
+              }
+              const newCell = D.cellDeleteMeta(
+                Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
+                'splitSource', 'splitSep'
+              );
+              state = replaceHeapCell(state, tv.objId, newCell, weak);
+              return { state, value: tv };
+            }
             if (cmp && cmp.kind !== D.V.BOTTOM && info.joinedElems) {
               const r = await invokeCalleeValue(
                 ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
@@ -2051,13 +2204,19 @@ function createArrayBuiltins(deps) {
       }
       return { state, value: acc || D.opaque([], 'Boolean', loc) };
     }
-    // --- 6. Array static methods ---
-    if (tvBuiltin === 'Array') {
+    // --- 6. Array & TypedArray static methods ---
+    const isTypedArrayCtor = !!(tvBuiltin && hasOwn(TYPED_ARRAY_BPE, tvBuiltin));
+    if (tvBuiltin === 'Array' || isTypedArrayCtor) {
       if (m === 'of') {
+        if (isTypedArrayCtor) {
+          return allocTypedArrayFromValues(
+            ctx, state, instr, 'tao', tvBuiltin, TYPED_ARRAY_BPE[tvBuiltin], effectiveArgs, true, loc
+          );
+        }
         const res = allocArrayFromValues(ctx, state, instr, 'ao', effectiveArgs, effectiveArgs.length, loc);
         return { state: res.state, value: res.ref };
       }
-      if (m === 'isArray') {
+      if (tvBuiltin === 'Array' && m === 'isArray') {
         const arg = unwrapPromiseValue(effectiveArgs[0]);
         if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.concrete(false, 'boolean', loc) };
         let threwRevoked = false;
@@ -2108,7 +2267,7 @@ function createArrayBuiltins(deps) {
         if (threwRevoked) state = markMayThrow(state);
         return { state, value: acc || D.opaque([], 'Boolean', loc) };
       }
-      if (m === 'from' || m === 'fromAsync') {
+      if (m === 'from' || (!isTypedArrayCtor && m === 'fromAsync')) {
         const isAsync = m === 'fromAsync';
         const iter = unwrapPromiseValue(effectiveArgs[0]);
         const mapFn = effectiveArgs[1];
@@ -2162,7 +2321,7 @@ function createArrayBuiltins(deps) {
             elems = se.items.slice();
           } else if (isMapCell(iter, c)) {
             const me = collectMapEntries(c, loc);
-            exact = !me.hasDynamic;
+            exact = !me.hasDynamic && !(c.maybeAbsentEntries && c.maybeAbsentEntries.size > 0);
             for (let i = 0; i < me.entries.length; i++) {
               const pair = allocArrayFromValues(ctx, state, instr, 'afm' + i, [me.entries[i].key, me.entries[i].val], 2, loc);
               state = pair.state;
@@ -2174,6 +2333,16 @@ function createArrayBuiltins(deps) {
               state = customIt.state;
               exact = customIt.exact;
               elems = customIt.items.slice();
+            } else if (c && c.fields && c.fields.length &&
+                       c.fields.length.kind === D.V.CONCRETE &&
+                       typeof c.fields.length.value === 'number' &&
+                       Number.isInteger(c.fields.length.value) &&
+                       c.fields.length.value >= 0 && c.fields.length.value <= 64 &&
+                       !(c.maybeAbsentFields && c.maybeAbsentFields.size > 0) &&
+                       !D.cellMeta(c, 'opaqueSource')) {
+              for (let i = 0; i < c.fields.length.value; i++) {
+                elems.push(hasOwn(c.fields, String(i)) ? c.fields[String(i)] : D.concrete(undefined, undefined, loc));
+              }
             } else {
               exact = false;
               const reached = collectReachableHeapTaint(state, [iter]);
@@ -2181,8 +2350,8 @@ function createArrayBuiltins(deps) {
             }
           }
         } else if (iter && iter.kind === D.V.CONCRETE && typeof iter.value === 'string') {
-          for (let i = 0; i < iter.value.length; i++) {
-            let ch = D.concrete(iter.value[i], 'string', loc, iter.labels);
+          for (const chStr of Array.from(iter.value)) {
+            let ch = D.concrete(chStr, 'string', loc, iter.labels);
             if (iter.assumptionIds) ch = D.withAssumptionIds(ch, iter.assumptionIds);
             elems.push(ch);
           }
@@ -2211,6 +2380,11 @@ function createArrayBuiltins(deps) {
             mapped.push(isAsync ? unwrapPromiseValue(r.value) : r.value);
           }
           elems = mapped;
+        }
+        if (isTypedArrayCtor) {
+          return allocTypedArrayFromValues(
+            ctx, state, instr, 'taf', tvBuiltin, TYPED_ARRAY_BPE[tvBuiltin], elems, exact, loc
+          );
         }
         const res = allocArrayFromValues(ctx, state, instr, isAsync ? 'afa' : 'af', elems, exact ? elems.length : null, loc);
         return { state: res.state, value: isAsync ? wrapPromiseValue(res.ref, loc) : res.ref };

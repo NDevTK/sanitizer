@@ -17,6 +17,7 @@ function createCollectionBuiltins(deps) {
     invokeUserFunction, materializeCustomIterable, resolveProxyChain,
     isMapCell, isSetCell, isWeakSetCell, isGeneratorCell, mapKeyForValue, weakKeyForValue,
     collectSetElements, collectMapEntries, collectWebPairEntries,
+    isConcretePrim, sameValueZero, dedupPushSetItem, computeSetSize, computeMapSize,
     isArrayCell, inspectArrayCell, allocArrayFromValues, isCallableValue,
   } = deps;
 
@@ -227,7 +228,7 @@ function createCollectionBuiltins(deps) {
       }
       fields.size = dynamicElems
         ? D.interval(groupBuckets.size, Infinity, loc, undefined, true)
-        : D.concrete(groupBuckets.size, 'number', loc);
+        : D.withFormula(D.concrete(groupBuckets.size, 'number', loc), SMT.mkConst(groupBuckets.size));
       const cellObj = {
         kind: 'Map', fields: Object.freeze(fields), typeName: 'Map', origin: loc,
       };
@@ -243,6 +244,8 @@ function createCollectionBuiltins(deps) {
     if (tv.kind === D.V.OBJECT && tv.objId) {
       let mCell = D.overlayGet(state.heap, tv.objId);
       if (isMapCell(tv, mCell)) {
+        const isWeakMap = mCell.kind === 'WeakMap' || mCell.typeName === 'WeakMap' ||
+          (tv && tv.typeName === 'WeakMap');
         const entries = (mCell && mCell.entries) || Object.create(null);
         const anyVal = D.cellMeta(mCell, 'any');
         switch (m) {
@@ -268,7 +271,13 @@ function createCollectionBuiltins(deps) {
             const updates = {};
             if (hasEntry) updates.entries = entryPatch;
             if (hasMeta) updates.meta = metaPatch;
-            const nc = D.cellPatchMaps(mCell, updates);
+            let nc = D.cellPatchMaps(mCell, updates);
+            if (!isWeakMap) {
+              nc = D.cellWithMap(
+                nc, 'fields', 'size',
+                computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc)
+              );
+            }
             state = replaceHeapCell(state, tv.objId, nc, weak);
             return { state, value: tv };
           }
@@ -344,7 +353,13 @@ function createCollectionBuiltins(deps) {
             const updates = {};
             if (hasEntry) updates.entries = entryPatch;
             if (hasMeta) updates.meta = metaPatch;
-            const nc = D.cellPatchMaps(curCell, updates);
+            let nc = D.cellPatchMaps(curCell, updates);
+            if (!isWeakMap) {
+              nc = D.cellWithMap(
+                nc, 'fields', 'size',
+                computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc)
+              );
+            }
             state = replaceHeapCell(state, tv.objId, nc, weak);
             let retVal = insVal;
             if (hasExact) retVal = D.join(entries[slot], retVal);
@@ -372,7 +387,7 @@ function createCollectionBuiltins(deps) {
                 );
                 if (allConcreteKeys) {
                   if (info.entries.length === 0) {
-                    return { state, value: D.concrete(false, 'boolean', loc) };
+                    return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
                   }
                   let disj = null;
                   for (let ei = 0; ei < info.entries.length; ei++) {
@@ -393,24 +408,42 @@ function createCollectionBuiltins(deps) {
             const slot = mapKeyForValue(keyVal);
             if (slot && hasOwn(entries, slot)) {
               const wasMust = !weak && !anyVal && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
-              const nc = D.cellDeleteMap(mCell, 'entries', slot);
+              let nc = D.cellDeleteMap(mCell, 'entries', slot);
+              if (!isWeakMap) {
+                nc = D.cellWithMap(
+                  nc, 'fields', 'size',
+                  computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc)
+                );
+              }
               state = replaceHeapCell(state, tv.objId, nc, weak);
               if (wasMust) {
                 return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
               }
             } else if (slot && !anyVal && !hasOwn(entries, slot)) {
               return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            } else if (!slot) {
+              const existingKeys = Object.keys(entries);
+              if (existingKeys.length > 0) {
+                const allMaybe = D.freezeSet(new Set(existingKeys));
+                const fieldUpd = isWeakMap ? null : {
+                  fields: { size: D.interval(0, anyVal ? Infinity : existingKeys.length, loc, undefined, true) },
+                };
+                const nc = D.cellPatchMaps(mCell, fieldUpd, { maybeAbsentEntries: allMaybe });
+                state = replaceHeapCell(state, tv.objId, nc, weak);
+              }
             }
             return { state, value: D.opaque([], 'Boolean', loc) };
           }
           case 'clear': {
-            if (!weak) {
-              const nc = D.cellPatchMaps(mCell, {
-                entries: null,
-                meta: { any: undefined, keys: undefined, widened: undefined },
-              });
-              state = replaceHeapCell(state, tv.objId, nc, false);
+            const updates = {
+              entries: null,
+              meta: { any: undefined, keys: undefined, widened: undefined },
+            };
+            if (!isWeakMap) {
+              updates.fields = { size: D.withFormula(D.concrete(0, 'number', loc), SMT.mkConst(0)) };
             }
+            const nc = D.cellPatchMaps(mCell, updates);
+            state = replaceHeapCell(state, tv.objId, nc, weak);
             return { state, value: D.concrete(undefined, undefined, loc) };
           }
           case 'values':
@@ -511,6 +544,13 @@ function createCollectionBuiltins(deps) {
               }
             } else if (slot && !anyVal && !hasOwn(entries, slot)) {
               return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            } else if (!slot) {
+              const existingKeys = Object.keys(entries);
+              if (existingKeys.length > 0) {
+                const allMaybe = D.freezeSet(new Set(existingKeys));
+                const nc = D.cellPatchMaps(mCell, null, { maybeAbsentEntries: allMaybe });
+                state = replaceHeapCell(state, tv.objId, nc, weak);
+              }
             }
             return { state, value: D.opaque([], 'Boolean', loc) };
           }
@@ -527,12 +567,19 @@ function createCollectionBuiltins(deps) {
             const se = collectSetElements(mCell);
             let nc;
             if (!weak && se.exact) {
+              const items = se.items.slice();
+              const wasDup = dedupPushSetItem(items, val, loc);
               const entryPatch = Object.create(null);
-              entryPatch[String(se.items.length)] = val;
-              nc = D.cellPatchMaps(mCell, {
-                entries: entryPatch,
-                fields: { size: D.concrete(se.items.length + 1, 'number', loc) },
-              });
+              if (wasDup) {
+                for (let i = 0; i < items.length; i++) {
+                  if (items[i] !== se.items[i]) entryPatch[String(i)] = items[i];
+                }
+              } else {
+                entryPatch[String(items.length - 1)] = items[items.length - 1];
+              }
+              const patch = { fields: { size: computeSetSize(items, true, loc) } };
+              if (Object.keys(entryPatch).length > 0) patch.entries = entryPatch;
+              nc = D.cellPatchMaps(mCell, patch);
             } else {
               const prevAny = D.cellMeta(mCell, 'any');
               let anyVal = prevAny ? D.join(prevAny, val) : val;
@@ -549,21 +596,17 @@ function createCollectionBuiltins(deps) {
           case 'has': {
             const arg = unwrapPromiseValue(effectiveArgs[0]);
             const se = collectSetElements(mCell);
-            const allConcretePrim = se.exact && se.items.every(it =>
-              it && it.kind === D.V.CONCRETE && (typeof it.value !== 'object' || it.value === null)
-            );
+            const allConcretePrim = se.exact && se.items.every(isConcretePrim);
             if (allConcretePrim) {
-              if (arg && arg.kind === D.V.CONCRETE) {
+              if (isConcretePrim(arg)) {
                 const av = arg.value;
-                const found = se.items.some(it =>
-                  it.value === av || (Number.isNaN(it.value) && Number.isNaN(av))
-                );
-                return { state, value: D.concrete(found, 'boolean', loc) };
+                const found = se.items.some(it => sameValueZero(it.value, av));
+                return { state, value: D.withFormula(D.concrete(found, 'boolean', loc), SMT.mkConst(found)) };
               }
               const argF = arg ? formulaForValue(ctx, arg, loc) : null;
               if (argF && argF.expr && !argF.incompatible) {
                 if (se.items.length === 0) {
-                  return { state, value: D.concrete(false, 'boolean', loc) };
+                  return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
                 }
                 let disj = null;
                 for (let si = 0; si < se.items.length; si++) {
@@ -578,17 +621,59 @@ function createCollectionBuiltins(deps) {
             }
             return { state, value: D.opaque([], 'Boolean', loc) };
           }
-          case 'delete':
-            return { state, value: D.opaque([], 'Boolean', loc) };
-          case 'clear': {
-            if (!weak) {
+          case 'delete': {
+            const arg = unwrapPromiseValue(effectiveArgs[0]);
+            const se = collectSetElements(mCell);
+            if (se.exact && se.items.length === 0) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+            const allConcretePrim = se.exact && se.items.every(isConcretePrim);
+            if (allConcretePrim && isConcretePrim(arg)) {
+              const av = arg.value;
+              const matchIdx = se.items.findIndex(it => sameValueZero(it.value, av));
+              if (matchIdx === -1) {
+                return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+              }
+              const kept = se.items.filter((_, idx) => idx !== matchIdx);
+              if (!weak) {
+                let entryUpd = null;
+                if (kept.length > 0) {
+                  entryUpd = Object.create(null);
+                  if (mCell.entries) {
+                    for (const k in mCell.entries) entryUpd[k] = undefined;
+                  }
+                  for (let i = 0; i < kept.length; i++) entryUpd[String(i)] = kept[i];
+                }
+                const nc = D.cellPatchMaps(mCell, {
+                  entries: entryUpd,
+                  fields: { size: D.withFormula(D.concrete(kept.length, 'number', loc), SMT.mkConst(kept.length)) },
+                });
+                state = replaceHeapCell(state, tv.objId, nc, false);
+                return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+              }
+            }
+            if (se.items.length > 0 || D.cellMeta(mCell, 'any') || !se.exact) {
+              const prevAny = D.cellMeta(mCell, 'any');
+              let anyVal = prevAny || null;
+              if (se.joined) anyVal = anyVal ? D.join(anyVal, se.joined) : se.joined;
+              const metaPatch = { widened: D.concrete(true, 'boolean', loc) };
+              if (anyVal) metaPatch.any = anyVal;
               const nc = D.cellPatchMaps(mCell, {
                 entries: null,
-                meta: { any: undefined, widened: undefined },
-                fields: { size: D.concrete(0, 'number', loc) },
+                meta: metaPatch,
+                fields: { size: D.interval(0, Infinity, loc, undefined, true) },
               });
-              state = replaceHeapCell(state, tv.objId, nc, false);
+              state = replaceHeapCell(state, tv.objId, nc, weak);
             }
+            return { state, value: D.opaque([], 'Boolean', loc) };
+          }
+          case 'clear': {
+            const nc = D.cellPatchMaps(mCell, {
+              entries: null,
+              meta: { any: undefined, widened: undefined },
+              fields: { size: D.withFormula(D.concrete(0, 'number', loc), SMT.mkConst(0)) },
+            });
+            state = replaceHeapCell(state, tv.objId, nc, weak);
             return { state, value: D.concrete(undefined, undefined, loc) };
           }
           case 'values':
@@ -647,8 +732,10 @@ function createCollectionBuiltins(deps) {
               const sEntries = Object.create(null);
               const sMeta = Object.create(null);
               if (exact) {
-                for (let i = 0; i < items.length; i++) sEntries[String(i)] = items[i];
-                sf.size = D.concrete(items.length, 'number', loc);
+                const deduped = [];
+                for (let i = 0; i < items.length; i++) dedupPushSetItem(deduped, items[i], loc);
+                for (let i = 0; i < deduped.length; i++) sEntries[String(i)] = deduped[i];
+                sf.size = computeSetSize(deduped, true, loc);
               } else {
                 let joined = null;
                 for (const it of items) joined = joined ? D.join(joined, it) : it;
@@ -674,7 +761,7 @@ function createCollectionBuiltins(deps) {
                 } else {
                   for (const k of kA) { if (kB.has(k)) { ans = false; break; } }
                 }
-                return { state, value: D.concrete(ans, 'boolean', loc) };
+                return { state, value: D.withFormula(D.concrete(ans, 'boolean', loc), SMT.mkConst(ans)) };
               }
               return { state, value: D.opaque([], 'Boolean', loc) };
             }

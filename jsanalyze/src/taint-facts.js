@@ -986,6 +986,7 @@ function requiredClass(db, sinkInfo, targetType) {
   if (!sinkInfo) return null;
   const type = sinkInfo.type;
   const exploit = sinkInfo.exploit || null;
+  if (exploit === 'meta-refresh') return [charToken(':')];
   if ((type === 'url' || type === 'navigation') && exploit === 'url-script') return [C_ORIGIN];
   if (type === 'url' || type === 'navigation') return [C_URL, C_NAV];
   if (type === 'html') {
@@ -996,6 +997,11 @@ function requiredClass(db, sinkInfo, targetType) {
   return type ? [type] : null;
 }
 
+// A `<meta http-equiv="refresh" content="...">` prefix whose URL already fixes
+// an HTTP(S) origin or a non-protocol-relative path after `<delay>;url=` cannot
+// be hijacked to `javascript:` / `data:` / cross-origin URLs by appended taint.
+const SAFE_META_REFRESH_PREFIX_RE = /^\s*\d+(?:\.\d*)?\s*[;,]\s*(?:url\s*=\s*)?['"]?(?:https?:\/\/[^/?#\\]+\/|\/[^/\\])/i;
+
 // True iff `value` (tainted) is provably inert at the sink.
 function isInertAtSink(db, sinkInfo, targetType, value) {
   if (!value || !sinkInfo) return false;
@@ -1005,6 +1011,11 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
     const v = variants[i];
     if (!isLabelled(v)) continue;
     sawTainted = true;
+    if (sinkInfo.exploit === 'meta-refresh' &&
+        v.strPattern && typeof v.strPattern.prefix === 'string' &&
+        SAFE_META_REFRESH_PREFIX_RE.test(v.strPattern.prefix)) {
+      continue;
+    }
     const facts = factsOfValue(v);
     if (!facts) return false;
     if (sinkInfo.exploit && facts.has('exploit:' + sinkInfo.exploit)) continue;

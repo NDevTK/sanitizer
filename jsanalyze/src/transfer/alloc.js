@@ -105,21 +105,53 @@ function createAlloc(deps) {
         entries.push({ key: name, value: D.concrete(undefined, undefined, loc) });
       }
     }
+    if (opts && opts.includeSymbols) {
+      const seenSym = new Set();
+      if (cell.symbols) {
+        for (const sk in cell.symbols) {
+          if (seenSym.has(sk)) continue;
+          seenSym.add(sk);
+          entries.push({ key: sk, isSymbol: true, value: cell.symbols[sk] });
+        }
+      }
+      if (cell.symbolGetters) {
+        for (const sk in cell.symbolGetters) {
+          if (seenSym.has(sk)) continue;
+          seenSym.add(sk);
+          if (opts.keysOnly) { entries.push({ key: sk, isSymbol: true, value: null }); continue; }
+          let joined = null;
+          for (const g of accessorClosures(state, objVal, 'get', sk, 'symbol')) {
+            const r = await invokeAccessor(ctx, state, g, objVal, [], loc);
+            state = r.state;
+            const v = r.value || D.concrete(undefined, undefined, loc);
+            if (v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+          }
+          entries.push({ key: sk, isSymbol: true, value: joined || D.concrete(undefined, undefined, loc) });
+        }
+      }
+      if (cell.symbolSetters) {
+        for (const sk in cell.symbolSetters) {
+          if (seenSym.has(sk)) continue;
+          seenSym.add(sk);
+          entries.push({ key: sk, isSymbol: true, value: D.concrete(undefined, undefined, loc) });
+        }
+      }
+    }
     return { state, entries };
   }
 
-  // enumerableOwnEntries — the own enumerable string-keyed properties of
-  // a heap object as `[key, value]` pairs in property order, the way
-  // `{...o}`, `Object.assign`, `Object.keys/values/entries` and JSON
-  // serialisation observe them: a data property contributes its value,
-  // an ACCESSOR property contributes what its getter returns (the
-  // getter runs, with the object as `this`, so sinks inside it fire and
-  // its result — tainted or not — is what gets copied). A setter-only
-  // property reads as `undefined`. For `Proxy` cells, dispatches
-  // `ownKeys`, `getOwnPropertyDescriptor`, and `get` traps (or unwraps
-  // transparent targets).
+  // enumerableOwnEntries — the own enumerable string-keyed (and optionally
+  // Symbol-keyed when `opts.includeSymbols`) properties of a heap object as
+  // `{ key, value, isSymbol? }` pairs in property order, the way `{...o}`,
+  // `Object.assign`, `Object.keys/values/entries` and JSON serialisation
+  // observe them: a data property contributes its value, an ACCESSOR property
+  // contributes what its getter returns (the getter runs, with the object as
+  // `this`, so sinks inside it fire and its result — tainted or not — is what
+  // gets copied). A setter-only property reads as `undefined`. For `Proxy`
+  // cells, dispatches `ownKeys`, `getOwnPropertyDescriptor`, and `get` traps
+  // (or unwraps transparent targets).
   //
-  // Returns `{ state, entries: [{ key, value }], opaqueSources: [{ value, omit }] }`.
+  // Returns `{ state, entries: [{ key, value, isSymbol? }], opaqueSources: [{ value, omit }] }`.
   async function enumerableOwnEntries(ctx, state, objVal, cell, loc, opts) {
     if (!cell) return { state, entries: [], opaqueSources: [] };
     if (cell.kind !== 'Proxy') {
@@ -133,6 +165,7 @@ function createAlloc(deps) {
     }
 
     const includeNonEnum = !!(opts && opts.includeNonEnumerable);
+    const includeSymbols = !!(opts && opts.includeSymbols);
     const keysOnly = !!(opts && opts.keysOnly);
     const ownChain = resolveProxyChain(state, objVal, 'ownKeys');
     if (ownChain.revoked && ownChain.traps.length === 0 && ownChain.targets.length === 0) {
@@ -159,11 +192,12 @@ function createAlloc(deps) {
             const sub = await readPlainCellOwnEntries(ctx, state, pt, ptc, loc, opts);
             state = sub.state;
             for (const ent of sub.entries) {
-              if (!valByKey.has(ent.key)) {
-                keyOrder.push(ent.key);
-                valByKey.set(ent.key, ent.value);
+              const mapK = (ent.isSymbol ? 'S:' : 'P:') + ent.key;
+              if (!valByKey.has(mapK)) {
+                keyOrder.push({ mapK, key: ent.key, isSymbol: !!ent.isSymbol });
+                valByKey.set(mapK, ent.value);
               } else if (!keysOnly) {
-                valByKey.set(ent.key, D.join(valByKey.get(ent.key), ent.value));
+                valByKey.set(mapK, D.join(valByKey.get(mapK), ent.value));
               }
             }
             const ptOp = D.cellMeta(ptc, 'opaqueSource');
@@ -173,17 +207,31 @@ function createAlloc(deps) {
           opaqueSources.push({ value: pt, omit: null });
         }
       }
-      const entries = keyOrder.map(k => ({ key: k, value: valByKey.get(k) }));
+      const entries = keyOrder.map(it => it.isSymbol
+        ? { key: it.key, isSymbol: true, value: valByKey.get(it.mapK) }
+        : { key: it.key, value: valByKey.get(it.mapK) });
       return { state, entries, opaqueSources };
     }
 
-    // Collect candidate own string keys from `ownKeys` traps and unwrapped targets.
+    // Collect candidate own keys from `ownKeys` traps and unwrapped targets.
     const keyOrder = [];
     const seenKeys = new Set();
-    const addKey = (k) => {
-      if (typeof k === 'string' && !seenKeys.has(k)) {
-        seenKeys.add(k);
-        keyOrder.push(k);
+    const addKey = (k, isSymbol) => {
+      if (typeof k !== 'string') return;
+      const mapK = (isSymbol ? 'S:' : 'P:') + k;
+      if (!seenKeys.has(mapK)) {
+        seenKeys.add(mapK);
+        keyOrder.push({ key: k, isSymbol: !!isSymbol });
+      }
+    };
+    const absorbKeyVal = (el) => {
+      if (!el) return;
+      for (const dv of D.disjunctVariants(el)) {
+        if (includeSymbols && dv && dv.kind === D.V.OPAQUE && dv.typeName === 'Symbol') {
+          addKey(dv.symbolName || 'any', true);
+        } else {
+          for (const ks of extractStringCandidates(dv)) addKey(ks, false);
+        }
       }
     };
     const ownInstr = implicitCallInstr(ctx, 'proxyOwnKeys');
@@ -198,12 +246,10 @@ function createAlloc(deps) {
             const info = inspectArrayCell(kc);
             if (info.exactLen !== null) {
               for (let ki = 0; ki < info.exactLen; ki++) {
-                if (hasOwn(info.fields, String(ki))) {
-                  for (const ks of extractStringCandidates(info.fields[String(ki)])) addKey(ks);
-                }
+                if (hasOwn(info.fields, String(ki))) absorbKeyVal(info.fields[String(ki)]);
               }
             } else if (info.joinedElems) {
-              for (const ks of extractStringCandidates(info.joinedElems)) addKey(ks);
+              absorbKeyVal(info.joinedElems);
             }
           }
         }
@@ -217,10 +263,11 @@ function createAlloc(deps) {
         if (ptc) {
           const sub = await readPlainCellOwnEntries(ctx, state, pt, ptc, loc, {
             includeNonEnumerable: includeNonEnum,
+            includeSymbols,
             keysOnly: true,
           });
           state = sub.state;
-          for (const ent of sub.entries) addKey(ent.key);
+          for (const ent of sub.entries) addKey(ent.key, !!ent.isSymbol);
           const ptOp = D.cellMeta(ptc, 'opaqueSource');
           if (ptOp) opaqueSources.push({ value: ptOp, omit: D.cellMeta(ptc, 'restOmit') });
         }
@@ -233,8 +280,11 @@ function createAlloc(deps) {
     const gopdInstr = hasGopdTrap ? implicitCallInstr(ctx, 'proxyGopd') : null;
     const getInstr = !keysOnly ? implicitCallInstr(ctx, 'proxyGet') : null;
     for (let ki = 0; ki < keyOrder.length; ki++) {
-      const k = keyOrder[ki];
-      const kVal = D.concrete(k, 'string', loc);
+      const k = keyOrder[ki].key;
+      const isSym = keyOrder[ki].isSymbol;
+      const kVal = isSym
+        ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: k }))
+        : D.concrete(k, 'string', loc);
       if (hasGopdTrap) {
         let mayBeEnum = gopdChain.targets.length > 0 || includeNonEnum;
         for (let gi = 0; gi < gopdChain.traps.length; gi++) {
@@ -257,7 +307,7 @@ function createAlloc(deps) {
         if (!mayBeEnum) continue;
       }
       if (keysOnly) {
-        entries.push({ key: k, value: null });
+        entries.push(isSym ? { key: k, isSymbol: true, value: null } : { key: k, value: null });
         continue;
       }
       let readVal = null;
@@ -271,7 +321,7 @@ function createAlloc(deps) {
       }
       for (let ti = 0; ti < getChain.targets.length; ti++) {
         const pt = getChain.targets[ti];
-        const getters = accessorClosures(state, pt, 'get', k);
+        const getters = accessorClosures(state, pt, 'get', k, isSym ? 'symbol' : 'field');
         if (getters.length > 0) {
           for (const g of getters) {
             const ar = await invokeAccessor(ctx, state, g, objVal, [], loc);
@@ -280,18 +330,20 @@ function createAlloc(deps) {
             if (av.kind !== D.V.BOTTOM) readVal = readVal ? D.join(readVal, av, ctx.typeDB) : av;
           }
         } else {
-          const pv = propLookupForVariant(ctx, state, pt, { propName: k }, loc);
+          const pv = propLookupForVariant(ctx, state, pt, isSym ? { propName: k, propKind: 'symbol' } : { propName: k }, loc);
           if (pv && pv.kind !== D.V.BOTTOM) {
             readVal = readVal ? D.join(readVal, pv, ctx.typeDB) : pv;
           }
         }
       }
-      entries.push({ key: k, value: readVal || D.concrete(undefined, undefined, loc) });
+      entries.push(isSym
+        ? { key: k, isSymbol: true, value: readVal || D.concrete(undefined, undefined, loc) }
+        : { key: k, value: readVal || D.concrete(undefined, undefined, loc) });
     }
     return { state, entries, opaqueSources };
   }
 
-  async function applyObjectSpreadIntoFields(ctx, state, fields, meta, srcVal, metaOut, loc) {
+  async function applyObjectSpreadIntoFields(ctx, state, fields, meta, srcVal, metaOut, loc, symbolsOut) {
     const unwrapped = unwrapPromiseValue(srcVal);
     const variants = D.disjunctVariants(unwrapped);
     const weak = variants.length > 1;
@@ -300,13 +352,18 @@ function createAlloc(deps) {
       if (sv.kind === D.V.OBJECT) {
         const srcCell = D.overlayGet(state.heap, sv.objId);
         if (srcCell) {
-          // Enumerable own properties; accessors & Proxy traps are READ
-          // and land in the copy as plain data properties.
-          const own = await enumerableOwnEntries(ctx, state, sv, srcCell, loc);
+          // Enumerable own properties (string + Symbol per ECMA-262 CopyDataProperties);
+          // accessors & Proxy traps are READ and land in the copy as plain data properties.
+          const own = await enumerableOwnEntries(ctx, state, sv, srcCell, loc, { includeSymbols: !!symbolsOut });
           state = own.state;
           for (const ent of own.entries) {
             const k = ent.key;
-            fields[k] = (weak && fields[k] !== undefined) ? D.join(fields[k], ent.value) : ent.value;
+            if (ent.isSymbol && symbolsOut) {
+              symbolsOut[k] = (weak && symbolsOut[k] !== undefined) ? D.join(symbolsOut[k], ent.value) : ent.value;
+              metaOut.hasSymbols = true;
+            } else if (!ent.isSymbol) {
+              fields[k] = (weak && fields[k] !== undefined) ? D.join(fields[k], ent.value) : ent.value;
+            }
           }
           const opaqueList = Array.isArray(own.opaqueSources) && own.opaqueSources.length > 0
             ? own.opaqueSources
@@ -485,7 +542,8 @@ function createAlloc(deps) {
             hasMeta = true;
           }
         } else if (entry.kind === 'spread') {
-          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc);
+          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc, symbols);
+          if (allocMeta.hasSymbols) hasSymbols = true;
           if (meta.opaqueSource || meta.any || meta.restOmit) hasMeta = true;
         }
       }
@@ -520,8 +578,9 @@ function createAlloc(deps) {
         for (const k in fields) staticFields[k] = fields[k];
         for (const k in fields) delete fields[k];
         for (const srcReg of instr.spreads) {
-          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc);
+          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc, symbols);
         }
+        if (allocMeta.hasSymbols) hasSymbols = true;
         if (meta.opaqueSource || meta.any || meta.restOmit) hasMeta = true;
         for (const k in staticFields) {
           fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
@@ -558,9 +617,14 @@ function createAlloc(deps) {
         if (sv && sv.kind === D.V.OBJECT) {
           const srcCell = D.overlayGet(state.heap, sv.objId);
           if (srcCell) {
-            const own = await enumerableOwnEntries(ctx, state, sv, srcCell, loc);
+            const own = await enumerableOwnEntries(ctx, state, sv, srcCell, loc, { includeSymbols: true });
             state = own.state;
             for (const ent of own.entries) {
+              if (ent.isSymbol) {
+                symbols[ent.key] = (weak && symbols[ent.key] !== undefined) ? D.join(symbols[ent.key], ent.value) : ent.value;
+                hasSymbols = true;
+                continue;
+              }
               if (omit.has(ent.key)) continue;
               fields[ent.key] = (weak && fields[ent.key] !== undefined) ? D.join(fields[ent.key], ent.value) : ent.value;
             }

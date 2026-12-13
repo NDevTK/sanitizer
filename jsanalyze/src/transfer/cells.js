@@ -11,6 +11,7 @@
 'use strict';
 
 const D = require('../domain.js');
+const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
 
 const DOM_POOL_CELL = 'dom:pool';
@@ -289,6 +290,70 @@ function createCells(deps) {
       joinedVals = joinedVals ? D.join(joinedVals, anyVal) : anyVal;
     }
     return { entries, joinedVals, joinedKeys, hasDynamic: !!anyVal };
+  }
+
+  function isConcretePrim(v) {
+    return !!(v && v.kind === D.V.CONCRETE && (typeof v.value !== 'object' || v.value === null));
+  }
+
+  function sameValueZero(a, b) {
+    return a === b || (Number.isNaN(a) && Number.isNaN(b));
+  }
+
+  function dedupPushSetItem(items, val, loc) {
+    if (!isConcretePrim(val)) {
+      items.push(val);
+      return false;
+    }
+    let nv = val;
+    if (typeof val.value === 'number' && Object.is(val.value, -0)) {
+      nv = D.concrete(0, 'number', val.origin || loc, val.labels);
+      if (val.assumptionIds && val.assumptionIds.length > 0) {
+        nv = D.withAssumptionIds(nv, val.assumptionIds);
+      }
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (isConcretePrim(items[i]) && sameValueZero(items[i].value, nv.value)) {
+        let merged = items[i];
+        if (nv.labels && nv.labels.size > 0) merged = D.withLabels(merged, nv.labels);
+        if (nv.assumptionIds && nv.assumptionIds.length > 0) {
+          merged = D.withAssumptionIds(merged, nv.assumptionIds);
+        }
+        items[i] = merged;
+        return true;
+      }
+    }
+    items.push(nv);
+    return false;
+  }
+
+  function computeSetSize(items, exact, loc) {
+    if (!exact) return D.interval(0, Infinity, loc, undefined, true);
+    if (items.length <= 1) {
+      return D.withFormula(D.concrete(items.length, 'number', loc), SMT.mkConst(items.length));
+    }
+    let concCount = 0;
+    let allConc = true;
+    for (let i = 0; i < items.length; i++) {
+      if (isConcretePrim(items[i])) concCount++;
+      else allConc = false;
+    }
+    if (allConc) {
+      return D.withFormula(D.concrete(items.length, 'number', loc), SMT.mkConst(items.length));
+    }
+    return D.interval(Math.max(1, concCount), items.length, loc, undefined, true);
+  }
+
+  function computeMapSize(entries, anyVal, maybeAbsentEntries, loc) {
+    const keys = entries ? Object.keys(entries) : [];
+    let mustCount = 0;
+    for (let i = 0; i < keys.length; i++) {
+      if (!(maybeAbsentEntries && maybeAbsentEntries.has(keys[i]))) mustCount++;
+    }
+    if (!anyVal && mustCount === keys.length) {
+      return D.withFormula(D.concrete(mustCount, 'number', loc), SMT.mkConst(mustCount));
+    }
+    return D.interval(mustCount, anyVal ? Infinity : keys.length, loc, undefined, true);
   }
 
   function isCallableValue(ctx, v) {
@@ -638,6 +703,11 @@ function createCells(deps) {
     weakKeyForValue,
     collectSetElements,
     collectMapEntries,
+    isConcretePrim,
+    sameValueZero,
+    dedupPushSetItem,
+    computeSetSize,
+    computeMapSize,
     isCallableValue,
     isClosedShapeCell,
     isRevokedProxy,

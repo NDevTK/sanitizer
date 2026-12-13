@@ -645,28 +645,45 @@ function createStringRegexpBuiltins(deps) {
     }
 
     // Prefix/suffix decision on `Opaque('String')` carrying `strPattern`
-    // (`"q=<*>".startsWith("?") === false`, `"https://a/<*>".startsWith("https://") === true`).
+    // (`"q=<*>".startsWith("?") === false`, `"https://a/<*>".startsWith("https://") === true`,
+    // `"https://a/<*>".startsWith("a/", 8) === true`).
     if ((m === 'startsWith' || m === 'endsWith') &&
         tv && tv.kind === D.V.OPAQUE && tv.strPattern &&
-        effectiveArgs.length >= 1 &&
-        (effectiveArgs.length < 2 || !effectiveArgs[1] ||
-         (effectiveArgs[1].kind === D.V.CONCRETE && effectiveArgs[1].value === undefined))) {
+        effectiveArgs.length >= 1) {
       const needle = unwrapPromiseValue(effectiveArgs[0]);
+      const arg1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const arg1Undef = !arg1 || (arg1.kind === D.V.CONCRETE && arg1.value === undefined);
       if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
         const ns = needle.value;
-        if (ns.length === 0) return { state, value: D.concrete(true, 'boolean', loc) };
+        if (ns.length === 0) {
+          return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+        }
         if (m === 'startsWith' && tv.strPattern.prefix) {
           const pre = tv.strPattern.prefix;
-          if (pre.startsWith(ns)) return { state, value: D.concrete(true, 'boolean', loc) };
-          if (pre.length >= ns.length || !ns.startsWith(pre)) {
-            return { state, value: D.concrete(false, 'boolean', loc) };
+          let pos = null;
+          if (arg1Undef) {
+            pos = 0;
+          } else if (arg1 && arg1.kind === D.V.CONCRETE && typeof arg1.value === 'number') {
+            const p = Number.isNaN(arg1.value) ? 0 : Math.trunc(arg1.value);
+            pos = p < 0 ? 0 : p;
+          }
+          if (pos !== null && pos <= pre.length) {
+            const tail = pre.slice(pos);
+            if (tail.startsWith(ns)) {
+              return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+            }
+            if (tail.length >= ns.length || !ns.startsWith(tail)) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
           }
         }
-        if (m === 'endsWith' && tv.strPattern.suffix) {
+        if (m === 'endsWith' && arg1Undef && tv.strPattern.suffix) {
           const suf = tv.strPattern.suffix;
-          if (suf.endsWith(ns)) return { state, value: D.concrete(true, 'boolean', loc) };
+          if (suf.endsWith(ns)) {
+            return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+          }
           if (suf.length >= ns.length || !ns.endsWith(suf)) {
-            return { state, value: D.concrete(false, 'boolean', loc) };
+            return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
           }
         }
       }

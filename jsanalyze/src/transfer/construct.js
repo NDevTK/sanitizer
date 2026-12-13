@@ -23,6 +23,7 @@ function createConstruct(deps) {
     buildConcreteRegExpValue, constructLiveUrl,
     isArrayCell, isMapCell, isSetCell, isGeneratorCell, mapKeyForValue, weakKeyForValue,
     collectSetElements, collectMapEntries, collectWebPairEntries,
+    dedupPushSetItem, computeSetSize, computeMapSize,
     inspectArrayCell, allocArrayFromValues,
     siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
@@ -375,10 +376,13 @@ function createConstruct(deps) {
       const addEntry = (ek, ev, isMaybe) => {
         const slot = mapKeyForValue(ek);
         if (slot) {
-          entries[slot] = entries[slot] ? D.join(entries[slot], ev) : ev;
           if (isMaybe) {
+            entries[slot] = entries[slot] ? D.join(entries[slot], ev) : ev;
             if (!maybeAbsent) maybeAbsent = new Set();
             maybeAbsent.add(slot);
+          } else {
+            entries[slot] = ev;
+            if (maybeAbsent) maybeAbsent.delete(slot);
           }
         } else {
           meta.any = meta.any ? D.join(meta.any, ev) : ev;
@@ -393,7 +397,7 @@ function createConstruct(deps) {
           let pv = pVars[pi];
           if (!pv || pv.kind !== D.V.OBJECT || !pv.objId) {
             const reached = collectReachableHeapTaint(state, [pv]);
-            if (reached.labels.size > 0) {
+            if (reached.labels.size > 0 || (pv && pv.kind !== D.V.CONCRETE)) {
               const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
               meta.any = meta.any ? D.join(meta.any, unk) : unk;
             }
@@ -438,6 +442,8 @@ function createConstruct(deps) {
             meta.any = meta.any ? D.join(meta.any, tv) : tv;
             meta.keys = meta.keys ? D.join(meta.keys, tv) : tv;
           }
+          const wcAny = wc ? D.cellMeta(wc, 'any') : null;
+          if (wcAny) meta.any = meta.any ? D.join(meta.any, wcAny) : wcAny;
           continue;
         }
         if (iv.kind === D.V.OBJECT && iv.objId) {
@@ -464,11 +470,15 @@ function createConstruct(deps) {
             }
             const arrAny = D.cellMeta(ic, 'any');
             if (arrAny) absorbPairValue(arrAny, true);
+            if (D.cellMeta(ic, 'widened') || inspectArrayCell(ic).exactLen === null) {
+              if (!meta.any) meta.any = D.opaque([], null, loc);
+            }
           } else if (ic && (isSetCell(iv, ic) || isGeneratorCell(iv, ic))) {
             const se = collectSetElements(ic);
             for (let si = 0; si < se.items.length; si++) {
               absorbPairValue(se.items[si], multiInit || !se.exact);
             }
+            if (!se.exact && !meta.any) meta.any = D.opaque([], null, loc);
           } else if (ic) {
             const customIt = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
             if (customIt) {
@@ -476,6 +486,7 @@ function createConstruct(deps) {
               for (let ci = 0; ci < customIt.items.length; ci++) {
                 absorbPairValue(customIt.items[ci], multiInit || !customIt.exact);
               }
+              if (!customIt.exact && !meta.any) meta.any = D.opaque([], null, loc);
             } else if (ic.fields) {
               for (const k in ic.fields) {
                 absorbPairValue(ic.fields[k], multiInit);
@@ -484,14 +495,16 @@ function createConstruct(deps) {
           }
         } else {
           const reached = collectReachableHeapTaint(state, [iv]);
-          if (reached.labels.size > 0) {
-            const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
-            meta.any = meta.any ? D.join(meta.any, unk) : unk;
-          }
+          const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
+          meta.any = meta.any ? D.join(meta.any, unk) : unk;
         }
       }
+      const fields = Object.create(null);
+      if (kind === 'Map') {
+        fields.size = computeMapSize(entries, meta.any || null, maybeAbsent, loc);
+      }
       const cellObj = {
-        kind, fields: Object.freeze(Object.create(null)), typeName: kind, origin: loc,
+        kind, fields: Object.freeze(fields), typeName: kind, origin: loc,
       };
       if (Object.keys(entries).length > 0) cellObj.entries = Object.freeze(entries);
       if (Object.keys(meta).length > 0) cellObj.meta = Object.freeze(meta);
@@ -554,7 +567,7 @@ function createConstruct(deps) {
       const meta = Object.create(null);
       const initArg = unwrapPromiseValue(effectiveArgs[0]);
       let exact = true;
-      let count = 0;
+      const items = [];
       const web = collectWebPairEntries(ctx, state, initArg, loc);
       if (web) {
         for (let i = 0; i < web.entries.length; i++) {
@@ -562,7 +575,7 @@ function createConstruct(deps) {
             ctx, state, instr, 'swp' + i, [web.entries[i].key, web.entries[i].val], 2, loc
           );
           state = pair.state;
-          entries[String(count++)] = pair.ref;
+          items.push(pair.ref);
         }
         if (web.hasTainted) {
           exact = false;
@@ -582,9 +595,10 @@ function createConstruct(deps) {
           const info = inspectArrayCell(ic);
           if (info.exactLen !== null && !(ic.maybeAbsentFields && ic.maybeAbsentFields.size > 0)) {
             for (let i = 0; i < info.exactLen; i++) {
-              entries[String(count++)] = hasOwn(info.fields, String(i))
+              const el = hasOwn(info.fields, String(i))
                 ? info.fields[String(i)]
                 : D.concrete(undefined, undefined, loc);
+              dedupPushSetItem(items, el, loc);
             }
           } else {
             exact = false;
@@ -593,7 +607,7 @@ function createConstruct(deps) {
         } else if (isSetCell(initArg, ic) || isGeneratorCell(initArg, ic)) {
           const se = collectSetElements(ic);
           exact = se.exact;
-          for (let i = 0; i < se.items.length; i++) entries[String(count++)] = se.items[i];
+          for (let i = 0; i < se.items.length; i++) dedupPushSetItem(items, se.items[i], loc);
         } else if (isMapCell(initArg, ic)) {
           const me = collectMapEntries(ic, loc);
           if (me.hasDynamic || (ic.maybeAbsentEntries && ic.maybeAbsentEntries.size > 0)) exact = false;
@@ -602,14 +616,14 @@ function createConstruct(deps) {
               ctx, state, instr, 'smp' + i, [me.entries[i].key, me.entries[i].val], 2, loc
             );
             state = pair.state;
-            entries[String(count++)] = pair.ref;
+            items.push(pair.ref);
           }
         } else {
           const customIt = await materializeCustomIterable(ctx, state, instr, initArg, false, loc);
           if (customIt) {
             state = customIt.state;
             exact = customIt.exact;
-            for (let i = 0; i < customIt.items.length; i++) entries[String(count++)] = customIt.items[i];
+            for (let i = 0; i < customIt.items.length; i++) dedupPushSetItem(items, customIt.items[i], loc);
           } else {
             exact = false;
             const reached = collectReachableHeapTaint(state, [initArg]);
@@ -619,10 +633,10 @@ function createConstruct(deps) {
           }
         }
       } else if (initArg && initArg.kind === D.V.CONCRETE && typeof initArg.value === 'string') {
-        for (let i = 0; i < initArg.value.length; i++) {
-          let ch = D.concrete(initArg.value[i], 'string', loc, initArg.labels);
+        for (const chStr of Array.from(initArg.value)) {
+          let ch = D.concrete(chStr, 'string', loc, initArg.labels);
           if (initArg.assumptionIds) ch = D.withAssumptionIds(ch, initArg.assumptionIds);
-          entries[String(count++)] = ch;
+          dedupPushSetItem(items, ch, loc);
         }
       } else if (initArg && initArg.kind !== D.V.BOTTOM && !(initArg.kind === D.V.CONCRETE && initArg.value == null)) {
         exact = false;
@@ -631,10 +645,9 @@ function createConstruct(deps) {
           meta.any = D.opaque(reached.chainIds, null, loc, reached.labels);
         }
       }
+      for (let i = 0; i < items.length; i++) entries[String(i)] = items[i];
       if (!exact) meta.widened = D.concrete(true, 'boolean', loc);
-      fields.size = exact
-        ? D.concrete(count, 'number', loc)
-        : D.interval(0, Infinity, loc, undefined, true);
+      fields.size = computeSetSize(items, exact, loc);
       const cellObj = {
         kind: 'Set', fields: Object.freeze(fields), typeName: 'Set', origin: loc,
       };

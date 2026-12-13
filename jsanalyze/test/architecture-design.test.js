@@ -3195,6 +3195,59 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 36: meta-refresh sink soundness, Symbol assign/spread/rest, Set.delete & dedup, Map.size & dynamic delete, TypedArray.from/of, Array.sort/toSorted & strPattern startsWith(pos)',
+    async fn() {
+      const api = require('../src/index.js');
+      for (const [label, code, want] of [
+        // 1. HTMLMetaElement.content (meta-refresh) soundness & precision.
+        ['meta-refresh-vuln', 'const m = document.createElement("meta"); m.httpEquiv = "refresh"; m.content = "0;url=" + location.hash;', 1],
+        ['meta-refresh-encoded-safe', 'const m = document.createElement("meta"); m.httpEquiv = "refresh"; m.content = "0;url=" + encodeURIComponent(location.hash);', 0],
+        ['meta-refresh-https-prefix-safe', 'const m = document.createElement("meta"); m.httpEquiv = "refresh"; m.content = "0;url=https://example.com/" + location.hash;', 0],
+        // 2. Enumerable own Symbol properties across Object.assign, spread, and rest destructuring.
+        ['symbol-object-assign', 'const s = Symbol.for("k"); const a = { [s]: location.hash }; document.body.innerHTML = Object.assign({}, a)[s];', 1],
+        ['symbol-object-spread', 'const s = Symbol.for("k"); const a = { [s]: location.hash }; document.body.innerHTML = ({ ...a })[s];', 1],
+        ['symbol-object-rest', 'const s = Symbol.for("k"); const a = { x: 1, [s]: location.hash }; const { x, ...rest } = a; document.body.innerHTML = rest[s];', 1],
+        // 3. Set.delete, Set dedup, and weak clear soundness.
+        ['set-delete-removes', 'const s = new Set(["a"]); s.delete("a"); if (!s.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['set-delete-size', 'const s = new Set(["a", "b"]); s.delete("a"); if (s.size === 1) document.body.innerHTML = location.hash;', 1],
+        ['set-delete-conditional', 'const s = new Set(["a"]); if (window.cond) s.delete("a"); if (!s.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['set-delete-nonexistent-false', 'const s = new Set(["a"]); if (s.delete("nope")) document.body.innerHTML = location.hash;', 0],
+        ['set-delete-existing-true', 'const s = new Set(["a"]); if (!s.delete("a")) document.body.innerHTML = location.hash;', 0],
+        ['set-delete-dynamic-sound', 'const s = new Set(["a"]); s.delete(window.k); if (!s.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['set-dedup-ctor', 'const s = new Set(["a", "a"]); if (s.size !== 1) document.body.innerHTML = location.hash;', 0],
+        ['set-dedup-string', 'const s = new Set("aba"); if (s.size !== 2) document.body.innerHTML = location.hash;', 0],
+        ['set-dedup-add', 'const s = new Set(["a"]); s.add("a"); if (s.size !== 1) document.body.innerHTML = location.hash;', 0],
+        ['set-nonconcrete-size-sound', 'const s = new Set(["a", location.hash]); if (s.size === 1) document.body.innerHTML = location.hash;', 1],
+        ['set-weak-clear-sound', 'const s1 = new Set(["a"]), s2 = new Set(["b"]); (window.c ? s1 : s2).clear(); if (!s1.has("a")) document.body.innerHTML = location.hash;', 1],
+        // 4. Map.size precision, dynamic delete, opaque init, and weak clear soundness.
+        ['map-size-empty', 'const m = new Map(); if (m.size !== 0) document.body.innerHTML = location.hash;', 0],
+        ['map-size-set-two', 'const m = new Map(); m.set("a", 1); m.set("b", 2); if (m.size !== 2) document.body.innerHTML = location.hash;', 0],
+        ['map-size-overwrite', 'const m = new Map(); m.set("a", 1); m.set("a", 2); if (m.size !== 1) document.body.innerHTML = location.hash;', 0],
+        ['map-size-delete', 'const m = new Map([["a", 1], ["b", 2]]); m.delete("a"); if (m.size !== 1) document.body.innerHTML = location.hash;', 0],
+        ['map-size-clear', 'const m = new Map([["a", 1]]); m.clear(); if (m.size !== 0) document.body.innerHTML = location.hash;', 0],
+        ['map-size-cond-set-sound', 'const m = new Map(); if (window.cond) m.set("a", 1); if (m.size === 0) document.body.innerHTML = location.hash;', 1],
+        ['map-delete-dynamic-sound', 'const m = new Map([["a", 1]]); m.delete(window.k); if (!m.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['map-opaque-init-sound', 'const m = new Map(window.unk); if (m.size > 0) document.body.innerHTML = location.hash;', 1],
+        ['map-weak-clear-sound', 'const m1 = new Map([["a", 1]]), m2 = new Map([["b", 2]]); (window.c ? m1 : m2).clear(); if (!m1.has("a")) document.body.innerHTML = location.hash;', 1],
+        // 5. TypedArray.from & TypedArray.of.
+        ['uint8array-from-taint', 'const u = Uint8Array.from([location.hash.charCodeAt(0)]); document.body.innerHTML = new TextDecoder().decode(u);', 1],
+        ['uint8array-of-taint', 'const u = Uint8Array.of(location.hash.charCodeAt(0)); document.body.innerHTML = new TextDecoder().decode(u);', 1],
+        ['int16array-from-mapfn-taint', 'const u = Int16Array.from([location.hash], s => s.charCodeAt(0)); document.body.innerHTML = new TextDecoder().decode(u);', 1],
+        // 6. Array.prototype.sort / toSorted concrete default UTF-16 lexicographic sort.
+        ['array-sort-concrete', 'const a = ["b", "a"]; a.sort(); if (a[0] !== "a") document.body.innerHTML = location.hash;', 0],
+        ['array-tosorted-concrete', 'const a = [10, 2, 1].toSorted(); if (a[1] !== 10) document.body.innerHTML = location.hash;', 0],
+        // 7. strPattern startsWith concrete position argument.
+        ['strpattern-startswith-pos-true', 'if (!("https://example.com/" + location.hash).startsWith("example.com", 8)) document.body.innerHTML = location.hash;', 0],
+        ['strpattern-startswith-pos-false', 'if (("https://example.com/" + location.hash).startsWith("evil.com", 8)) document.body.innerHTML = location.hash;', 0],
+        ['strpattern-startswith-pos-boundary-sound', 'if (("https://example.com/" + location.hash).startsWith("com/x", 16)) document.body.innerHTML = location.hash;', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

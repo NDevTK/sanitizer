@@ -373,11 +373,11 @@ function createObjectBuiltins(deps) {
                 const sc = D.overlayGet(state.heap, sv.objId);
                 if (sc && (sc.fields || sc.kind === 'Proxy')) {
                   // [[Get]] on the source (getters & Proxy traps run), [[Set]] on the target.
-                  const own = await enumerableOwnEntries(ctx, state, sv, sc, loc);
+                  const own = await enumerableOwnEntries(ctx, state, sv, sc, loc, { includeSymbols: true });
                   state = own.state;
                   for (const ent of own.entries) {
                     for (const tgt of targetVariants) {
-                      state = await writePropCore(ctx, state, tgt, ent.key, ent.value, loc, srcWeak);
+                      state = await writePropCore(ctx, state, tgt, ent.key, ent.value, loc, srcWeak, ent.isSymbol ? 'symbol' : undefined);
                     }
                   }
                   const opaqueList = Array.isArray(own.opaqueSources) && own.opaqueSources.length > 0
