@@ -200,6 +200,7 @@ function newRegister(module) {
 // Attach a location to the next instruction emitted on `block`.
 const MAY_THROW_BIN_OPS = new Set([
   'in', 'instanceof', '+', '-', '*', '/', '%', '**', '&', '|', '^', '<<', '>>', '>>>',
+  '==', '!=', '<', '<=', '>', '>=',
 ]);
 
 function instrMayThrowAtRuntime(instr) {
@@ -217,7 +218,14 @@ function instrMayThrowAtRuntime(instr) {
     case OP.YIELD:
       return true;
     case OP.CAST:
-      return instr.castKind === 'await' || instr.castKind === 'forOfItems';
+      return instr.castKind === 'await' || instr.castKind === 'forOfItems' ||
+        instr.castKind === 'forInKeys' || instr.castKind === 'iterItems' ||
+        instr.castKind === 'withScope' || instr.castKind === 'closeIterator';
+    case OP.UN_OP:
+      return instr.operator === '+' || instr.operator === '-' || instr.operator === '~';
+    case OP.ALLOC:
+      return !!(instr.spreads || instr.restSource ||
+        (instr.entries && instr.entries.some(e => e.kind === 'spread')));
     case OP.BIN_OP:
       return MAY_THROW_BIN_OPS.has(instr.operator);
     default:

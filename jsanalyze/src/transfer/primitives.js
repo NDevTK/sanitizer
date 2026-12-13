@@ -552,13 +552,16 @@ function markEscapedArgsValue(ctx, val) {
 function extractStringCandidates(val) {
   const out = [];
   if (!val || val.kind === D.V.BOTTOM) return out;
+  const primToStr = (x) => (x === null || typeof x !== 'object') ? String(x) : null;
   for (const v of D.disjunctVariants(val)) {
     if (!v) continue;
-    if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-      out.push(v.value);
+    if (v.kind === D.V.CONCRETE) {
+      const s = primToStr(v.value);
+      if (s !== null) out.push(s);
     } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
       for (let i = 0; i < v.values.length; i++) {
-        if (typeof v.values[i] === 'string') out.push(v.values[i]);
+        const s = primToStr(v.values[i]);
+        if (s !== null) out.push(s);
       }
     }
   }

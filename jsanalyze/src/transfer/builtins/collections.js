@@ -240,6 +240,35 @@ function createCollectionBuiltins(deps) {
     return null;
   }
 
+  const isInvalidWeakKeyAtom = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.CONCRETE) return v.value === null || typeof v.value !== 'object';
+    if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
+    if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      return v.values.every(x => x === null || typeof x !== 'object');
+    }
+    if (v.kind === D.V.OPAQUE) {
+      if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt') {
+        return true;
+      }
+      if (v.typeName === 'Symbol' && v.symbolName && v.symbolName.startsWith('for:')) return true;
+    }
+    return false;
+  };
+  const weakKeyThrowKind = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return null;
+    const vars = D.disjunctVariants(v);
+    if (vars.length === 0) return null;
+    let anyInvalid = false;
+    let allInvalid = true;
+    for (let i = 0; i < vars.length; i++) {
+      if (isInvalidWeakKeyAtom(vars[i])) anyInvalid = true;
+      else allInvalid = false;
+    }
+    if (!anyInvalid) return null;
+    return allInvalid ? 'definite' : 'may';
+  };
+
   async function handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (tv.kind === D.V.OBJECT && tv.objId) {
       let mCell = D.overlayGet(state.heap, tv.objId);
@@ -248,11 +277,19 @@ function createCollectionBuiltins(deps) {
           (tv && tv.typeName === 'WeakMap');
         const entries = (mCell && mCell.entries) || Object.create(null);
         const anyVal = D.cellMeta(mCell, 'any');
+        const keySlotOf = (kv) => isWeakMap ? weakKeyForValue(kv) : mapKeyForValue(kv);
         switch (m) {
           case 'set': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
+            if (isWeakMap) {
+              const tk = weakKeyThrowKind(keyVal);
+              if (tk === 'definite') {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (tk === 'may') state = D.addPendingThrown(state, D.opaque([], 'TypeError', loc));
+            }
             const val = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
-            const slot = mapKeyForValue(keyVal);
+            const slot = keySlotOf(keyVal);
             const entryPatch = Object.create(null);
             const metaPatch = Object.create(null);
             let hasEntry = false, hasMeta = false;
@@ -283,8 +320,11 @@ function createCollectionBuiltins(deps) {
           }
           case 'get': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
-            const slot = mapKeyForValue(keyVal);
             const undef = D.concrete(undefined, undefined, loc);
+            if (isWeakMap && weakKeyThrowKind(keyVal) === 'definite') {
+              return { state, value: undef };
+            }
+            const slot = keySlotOf(keyVal);
             if (slot) {
               if (hasOwn(entries, slot)) {
                 let res = entries[slot];
@@ -308,7 +348,14 @@ function createCollectionBuiltins(deps) {
           case 'getOrInsert':
           case 'getOrInsertComputed': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
-            const slot = mapKeyForValue(keyVal);
+            if (isWeakMap) {
+              const tk = weakKeyThrowKind(keyVal);
+              if (tk === 'definite') {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (tk === 'may') state = D.addPendingThrown(state, D.opaque([], 'TypeError', loc));
+            }
+            const slot = keySlotOf(keyVal);
             const hasExact = !!(slot && hasOwn(entries, slot));
             const isMaybeAbsent = !!(slot && mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
             if (hasExact && !weak && !anyVal && !isMaybeAbsent) {
@@ -368,7 +415,10 @@ function createCollectionBuiltins(deps) {
           }
           case 'has': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
-            const slot = mapKeyForValue(keyVal);
+            if (isWeakMap && weakKeyThrowKind(keyVal) === 'definite') {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+            const slot = keySlotOf(keyVal);
             if (slot && !anyVal) {
               if (!hasOwn(entries, slot)) {
                 return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
@@ -405,7 +455,10 @@ function createCollectionBuiltins(deps) {
           }
           case 'delete': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
-            const slot = mapKeyForValue(keyVal);
+            if (isWeakMap && weakKeyThrowKind(keyVal) === 'definite') {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+            const slot = keySlotOf(keyVal);
             if (slot && hasOwn(entries, slot)) {
               const wasMust = !weak && !anyVal && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
               let nc = D.cellDeleteMap(mCell, 'entries', slot);
@@ -487,24 +540,14 @@ function createCollectionBuiltins(deps) {
       if (isWeakSetCell(tv, mCell)) {
         const entries = (mCell && mCell.entries) || Object.create(null);
         const anyVal = D.cellMeta(mCell, 'any');
-        const isInvalidWeakKey = (v) => {
-          if (!v || v.kind === D.V.BOTTOM) return false;
-          if (v.kind === D.V.CONCRETE || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
-          if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) return true;
-          if (v.kind === D.V.OPAQUE) {
-            if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt') {
-              return true;
-            }
-            if (v.typeName === 'Symbol' && v.symbolName && v.symbolName.startsWith('for:')) return true;
-          }
-          return false;
-        };
         const keyArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
         switch (m) {
           case 'add': {
-            if (isInvalidWeakKey(keyArg)) {
+            const tk = weakKeyThrowKind(keyArg);
+            if (tk === 'definite') {
               return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
+            if (tk === 'may') state = D.addPendingThrown(state, D.opaque([], 'TypeError', loc));
             const slot = weakKeyForValue(keyArg);
             let nc;
             if (slot) {
@@ -516,7 +559,7 @@ function createCollectionBuiltins(deps) {
             return { state, value: tv };
           }
           case 'has': {
-            if (isInvalidWeakKey(keyArg)) {
+            if (weakKeyThrowKind(keyArg) === 'definite') {
               return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             }
             const slot = weakKeyForValue(keyArg);
@@ -531,7 +574,7 @@ function createCollectionBuiltins(deps) {
             return { state, value: D.opaque([], 'Boolean', loc) };
           }
           case 'delete': {
-            if (isInvalidWeakKey(keyArg)) {
+            if (weakKeyThrowKind(keyArg) === 'definite') {
               return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             }
             const slot = weakKeyForValue(keyArg);

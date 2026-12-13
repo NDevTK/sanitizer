@@ -349,13 +349,15 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return attach(D.opaque(ids, resType, loc, labels));
     }
     const results = [];
+    let anyUnhandled = false;
     for (const va of a.values) {
       for (const vb of b.values) {
         const r = evalJsBinOp(op, va, vb);
         if (r !== undefined) results.push(r);
+        else if (!primBigIntThrow(op, va, vb)) anyUnhandled = true;
       }
     }
-    if (results.length > 0) {
+    if (!anyUnhandled && results.length > 0) {
       if (labels && labels.size > 0) {
         return attach(D.opaque(chainIds, plusIsString ? 'String' : undefined, loc, labels));
       }
@@ -366,11 +368,13 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // Concrete × OneOf → broadcast.
   if (a && a.kind === D.V.CONCRETE && b && b.kind === D.V.ONE_OF) {
     const results = [];
+    let anyUnhandled = false;
     for (const vb of b.values) {
       const r = evalJsBinOp(op, a.value, vb);
       if (r !== undefined) results.push(r);
+      else if (!primBigIntThrow(op, a.value, vb)) anyUnhandled = true;
     }
-    if (results.length > 0) {
+    if (!anyUnhandled && results.length > 0) {
       if (labels && labels.size > 0) {
         return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
       }
@@ -380,11 +384,13 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   }
   if (b && b.kind === D.V.CONCRETE && a && a.kind === D.V.ONE_OF) {
     const results = [];
+    let anyUnhandled = false;
     for (const va of a.values) {
       const r = evalJsBinOp(op, va, b.value);
       if (r !== undefined) results.push(r);
+      else if (!primBigIntThrow(op, va, b.value)) anyUnhandled = true;
     }
-    if (results.length > 0) {
+    if (!anyUnhandled && results.length > 0) {
       if (labels && labels.size > 0) {
         return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
       }
@@ -467,12 +473,24 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }));
   };
 
+  const isBigIntVal = (v) => !!(v && (
+    (v.kind === D.V.CONCRETE && typeof v.value === 'bigint') ||
+    (v.kind === D.V.OPAQUE && v.typeName === 'BigInt') ||
+    (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 && v.values.every(x => typeof x === 'bigint'))
+  ));
+  const isBigIntArith = !plusIsString && (isNumericOp || op === '+') &&
+    (isBigIntVal(a) || isBigIntVal(b));
+  const fallbackResType = plusIsString ? 'String'
+    : (isBoolCmp ? 'Boolean'
+      : (isBigIntArith ? 'BigInt'
+        : (isNumericOp ? 'Number' : null)));
+
   // Opaque on either side propagates with merged chain + labels
   // (tagging string concatenation with `'String'` and comparisons
   // with `'Boolean'` so short-circuit `&&` / `||` merge Phis narrow
   // accurately on Layer 2).
   if ((a && a.kind === D.V.OPAQUE) || (b && b.kind === D.V.OPAQUE)) {
-    return attach(attachStrPattern(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : (isNumericOp ? 'Number' : null)), loc, labels)));
+    return attach(attachStrPattern(D.opaque(chainIds, fallbackResType, loc, labels)));
   }
   // Operands are of kinds we don't know how to combine for this
   // operator (e.g. Interval + StrPattern). Result is Top with
@@ -482,6 +500,9 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   }
   if (isBoolCmp) {
     return attach(D.opaque(chainIds, 'Boolean', loc, labels));
+  }
+  if (isBigIntArith) {
+    return attach(D.opaque(chainIds, 'BigInt', loc, labels));
   }
   if (isNumericOp) {
     return attach(D.opaque(chainIds, 'Number', loc, labels));
@@ -676,7 +697,31 @@ function buildBinOpFormula(op, a, b) {
 // underlying JS exception semantics (TypeError on BigInt mix)
 // would be modelled separately when exception flow is
 // implemented.
+function primBigIntThrow(op, av, bv) {
+  const aIsBig = typeof av === 'bigint';
+  const bIsBig = typeof bv === 'bigint';
+  if (!aIsBig && !bIsBig) return null;
+  if (op === '+' && ((aIsBig && typeof bv === 'string') || (bIsBig && typeof av === 'string'))) {
+    return null;
+  }
+  const arithLike = op === '+' || op === '-' || op === '*' || op === '/'
+    || op === '%' || op === '**' || op === '&' || op === '|' || op === '^'
+    || op === '<<' || op === '>>' || op === '>>>';
+  if (arithLike && aIsBig !== bIsBig) return 'TypeError';
+  if ((op === '/' || op === '%') && bIsBig && bv === 0n) return 'RangeError';
+  if (op === '**' && bIsBig && bv < 0n) return 'RangeError';
+  if (op === '>>>' && aIsBig) return 'TypeError';
+  return null;
+}
+
 function evalJsBinOp(op, a, b) {
+  // Each RegExp literal evaluation produces a fresh JS object, whereas the
+  // IR stores one shared RegExp constant per literal site. Do not fold
+  // equality between two concrete references to the same RegExp literal.
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
+      a !== null && typeof a === 'object' && a === b) {
+    return undefined;
+  }
   // Arithmetic and bitwise ops throw TypeError if exactly one operand is
   // a BigInt and the other is not — EXCEPT `+` with a string, which
   // performs string concatenation per ECMA-262 §13.15.3 (`1n + "a" === "1a"`).
@@ -738,13 +783,39 @@ function evalJsBinOp(op, a, b) {
 // Classify whether a binary operation definitely throws or may throw
 // a runtime JS exception (TypeError / RangeError). Returns null when
 // the operation cannot throw, or `{ kind: 'definite'|'may', errorType }`.
-function binOpThrowInfo(op, a, b) {
+function binOpThrowInfoSingle(op, a, b) {
   if (!a || !b || a.kind === D.V.BOTTOM || b.kind === D.V.BOTTOM) return null;
   if (op === 'in') {
     if (b.kind === D.V.CONCRETE) {
+      // Concrete RegExp literals are objects (`typeof /re/ === 'object'`), not primitives.
+      if (b.value !== null && typeof b.value === 'object') return null;
       return { kind: 'definite', errorType: 'TypeError' };
     }
-    if (b.kind === D.V.INTERVAL || b.kind === D.V.STR_PATTERN || b.kind === D.V.ONE_OF) {
+    if (b.kind === D.V.INTERVAL || b.kind === D.V.STR_PATTERN) {
+      return { kind: 'definite', errorType: 'TypeError' };
+    }
+    if (b.kind === D.V.ONE_OF && Array.isArray(b.values) && b.values.length > 0) {
+      let anyPrim = false;
+      let allPrim = true;
+      for (let i = 0; i < b.values.length; i++) {
+        const v = b.values[i];
+        if (v !== null && typeof v === 'object') allPrim = false;
+        else anyPrim = true;
+      }
+      if (anyPrim) return { kind: allPrim ? 'definite' : 'may', errorType: 'TypeError' };
+      return null;
+    }
+    if (b.kind === D.V.OPAQUE || b.kind === D.V.TOP) {
+      const tn = b.typeName;
+      if (tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol') {
+        return { kind: 'definite', errorType: 'TypeError' };
+      }
+      if (!tn) return { kind: 'may', errorType: 'TypeError' };
+    }
+    return null;
+  }
+  if (op === 'instanceof') {
+    if (b.kind === D.V.CONCRETE || b.kind === D.V.INTERVAL || b.kind === D.V.STR_PATTERN || b.kind === D.V.ONE_OF) {
       return { kind: 'definite', errorType: 'TypeError' };
     }
     if (b.kind === D.V.OPAQUE || b.kind === D.V.TOP) {
@@ -754,43 +825,85 @@ function binOpThrowInfo(op, a, b) {
       }
       if (!tn) return { kind: 'may', errorType: 'TypeError' };
     }
-    if (b.kind === D.V.DISJUNCT && Array.isArray(b.variants)) {
-      let allThrow = true;
-      let anyThrow = false;
-      for (const v of b.variants) {
-        const ti = binOpThrowInfo(op, a, v);
-        if (ti) anyThrow = true;
-        if (!ti || ti.kind !== 'definite') allThrow = false;
-      }
-      if (anyThrow) return { kind: allThrow ? 'definite' : 'may', errorType: 'TypeError' };
-    }
     return null;
   }
-  if (op === 'instanceof') {
-    if (b.kind === D.V.CONCRETE || b.kind === D.V.INTERVAL || b.kind === D.V.STR_PATTERN) {
+  const aVals = a.kind === D.V.CONCRETE ? [a.value]
+    : (a.kind === D.V.ONE_OF && Array.isArray(a.values) ? a.values : null);
+  const bVals = b.kind === D.V.CONCRETE ? [b.value]
+    : (b.kind === D.V.ONE_OF && Array.isArray(b.values) ? b.values : null);
+  if (aVals && bVals && aVals.length > 0 && bVals.length > 0 &&
+      aVals.length * bVals.length <= BOUNDS.ONEOF_PRODUCT_LIMIT) {
+    let allThrow = true;
+    let firstErr = null;
+    for (let i = 0; i < aVals.length; i++) {
+      for (let j = 0; j < bVals.length; j++) {
+        const err = primBigIntThrow(op, aVals[i], bVals[j]);
+        if (err) {
+          if (!firstErr) firstErr = err;
+        } else {
+          allThrow = false;
+        }
+      }
+    }
+    if (firstErr) return { kind: allThrow ? 'definite' : 'may', errorType: firstErr };
+  }
+  const isBigOpaque = (v) => v.kind === D.V.OPAQUE && v.typeName === 'BigInt';
+  const isNumOpaque = (v) => v.kind === D.V.INTERVAL ||
+    (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean')) ||
+    (v.kind === D.V.CONCRETE && (typeof v.value === 'number' || typeof v.value === 'boolean'));
+  const arithLike = op === '+' || op === '-' || op === '*' || op === '/'
+    || op === '%' || op === '**' || op === '&' || op === '|' || op === '^'
+    || op === '<<' || op === '>>' || op === '>>>';
+  if (arithLike) {
+    if ((isBigOpaque(a) && isNumOpaque(b)) || (isBigOpaque(b) && isNumOpaque(a))) {
       return { kind: 'definite', errorType: 'TypeError' };
     }
-    if (b.kind === D.V.OPAQUE && !b.typeName) {
-      return { kind: 'may', errorType: 'TypeError' };
+    if (op === '>>>' && isBigOpaque(a)) {
+      return { kind: 'definite', errorType: 'TypeError' };
     }
+  }
+  return null;
+}
+
+function binOpThrowInfo(op, a, b) {
+  if (!a || !b || a.kind === D.V.BOTTOM || b.kind === D.V.BOTTOM) return null;
+  if (op === 'in' || op === 'instanceof') {
+    const bVars = D.disjunctVariants(b);
+    if (bVars.length === 0) return null;
+    let allThrow = true;
+    let firstErr = null;
+    for (let i = 0; i < bVars.length; i++) {
+      const ti = binOpThrowInfoSingle(op, a, bVars[i]);
+      if (ti) {
+        if (!firstErr) firstErr = ti.errorType;
+        if (ti.kind !== 'definite') allThrow = false;
+      } else {
+        allThrow = false;
+      }
+    }
+    if (firstErr) return { kind: allThrow ? 'definite' : 'may', errorType: firstErr };
     return null;
   }
-  if (a.kind === D.V.CONCRETE && b.kind === D.V.CONCRETE) {
-    const aIsBig = typeof a.value === 'bigint';
-    const bIsBig = typeof b.value === 'bigint';
-    if (aIsBig || bIsBig) {
-      if (op === '+' && ((aIsBig && typeof b.value === 'string') || (bIsBig && typeof a.value === 'string'))) {
-        return null;
+  const aVars = D.disjunctVariants(a);
+  const bVars = D.disjunctVariants(b);
+  if (aVars.length === 0 || bVars.length === 0) return null;
+  if (aVars.length === 1 && bVars.length === 1) {
+    return binOpThrowInfoSingle(op, aVars[0], bVars[0]);
+  }
+  let allThrow = true;
+  let firstErr = null;
+  for (let i = 0; i < aVars.length; i++) {
+    for (let j = 0; j < bVars.length; j++) {
+      const ti = binOpThrowInfoSingle(op, aVars[i], bVars[j]);
+      if (ti) {
+        if (!firstErr) firstErr = ti.errorType;
+        if (ti.kind !== 'definite') allThrow = false;
+      } else {
+        allThrow = false;
       }
-      const arithLike = op === '+' || op === '-' || op === '*' || op === '/'
-        || op === '%' || op === '**' || op === '&' || op === '|' || op === '^'
-        || op === '<<' || op === '>>' || op === '>>>';
-      if (arithLike && aIsBig !== bIsBig) return { kind: 'definite', errorType: 'TypeError' };
-      if ((op === '/' || op === '%') && bIsBig && b.value === 0n) return { kind: 'definite', errorType: 'RangeError' };
-      if (op === '**' && bIsBig && b.value < 0n) return { kind: 'definite', errorType: 'RangeError' };
-      if (op === '>>>' && aIsBig) return { kind: 'definite', errorType: 'TypeError' };
     }
   }
+  if (firstErr) return { kind: allThrow ? 'definite' : 'may', errorType: firstErr };
   return null;
 }
 

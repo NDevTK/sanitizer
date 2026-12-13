@@ -407,6 +407,7 @@ function createControlFlow(hooks) {
     // `ctx.currentBlock` to a new merge block (`condExitBlock`).
     ctx.currentBlock = headerBlock;
     const condReg = hooks.lowerExpression(ctx, node.test);
+    if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
     const condExitBlock = ctx.currentBlock;
     const headerExitScope = snapshotScope(ctx.scope);
     if (isLiveOpenBlock(condExitBlock)) {
@@ -469,7 +470,8 @@ function createControlFlow(hooks) {
 
     // Evaluate the iterable ONCE, in the pred block.
     const iterReg = hooks.lowerExpression(ctx, node.right);
-    const predExitBlock = ctx.currentBlock;
+    if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
+    let predExitBlock = ctx.currentBlock;
 
     const leftKind = node.left && node.left.type === 'VariableDeclaration' ? node.left.kind : null;
     const isLexicalDecl = leftKind === 'let' || leftKind === 'const' ||
@@ -522,14 +524,18 @@ function createControlFlow(hooks) {
         source: iterReg,
         forAwait: !!(isOf && node.await),
       }, loc);
-      emit(ctx.module, predExitBlock, {
-        op: OP.GET_PROP, dest: lenReg, object: keysReg, propName: 'length',
-      }, loc);
-      emit(ctx.module, predExitBlock, { op: OP.CONST, dest: zeroReg, value: 0 }, loc);
-      emit(ctx.module, predExitBlock, { op: OP.CONST, dest: oneReg, value: 1 }, loc);
-      updateBlock = createBlock(ctx.module);
-      ctx.blocks.set(updateBlock.id, updateBlock);
-      forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null, isForOf: isOf, forAwait: !!(isOf && node.await) };
+      if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
+      predExitBlock = ctx.currentBlock;
+      if (isLiveOpenBlock(predExitBlock)) {
+        emit(ctx.module, predExitBlock, {
+          op: OP.GET_PROP, dest: lenReg, object: keysReg, propName: 'length',
+        }, loc);
+        emit(ctx.module, predExitBlock, { op: OP.CONST, dest: zeroReg, value: 0 }, loc);
+        emit(ctx.module, predExitBlock, { op: OP.CONST, dest: oneReg, value: 1 }, loc);
+        updateBlock = createBlock(ctx.module);
+        ctx.blocks.set(updateBlock.id, updateBlock);
+        forInMeta = { keysReg, lenReg, zeroReg, oneReg, idxReg: null, idxPhi: null, isForOf: isOf, forAwait: !!(isOf && node.await) };
+      }
     }
 
     if (isLiveOpenBlock(predExitBlock)) {
@@ -794,6 +800,7 @@ function createControlFlow(hooks) {
       } else {
         hooks.lowerExpression(ctx, node.init);
       }
+      if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
     }
     const initExitBlock = ctx.currentBlock;
 
@@ -848,6 +855,7 @@ function createControlFlow(hooks) {
     let condReg;
     if (node.test) {
       condReg = hooks.lowerExpression(ctx, node.test);
+      if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
     } else {
       condReg = newRegister(ctx.module);
       emit(ctx.module, headerBlock, {
@@ -959,6 +967,7 @@ function createControlFlow(hooks) {
         }
         if (loop.updateNode && isLiveOpenBlock(ctx.currentBlock)) {
           hooks.lowerExpression(ctx, loop.updateNode);
+          if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
         }
         let nextForInIdxReg = null;
         if (loop.forInMeta && isLiveOpenBlock(ctx.currentBlock)) {
@@ -1083,6 +1092,7 @@ function createControlFlow(hooks) {
     if (condPreds.length > 0) {
       emitScopePhis(ctx, loop.condBlock, condPreds, task.loc);
       const condReg = hooks.lowerExpression(ctx, loop.testNode);
+      if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, task.loc);
       condExitBlock = ctx.currentBlock;
       condExitScope = trimSnapshotToDepth(snapshotScope(ctx.scope), loop.bodyScopeDepth);
       if (isLiveOpenBlock(condExitBlock)) {
@@ -2147,14 +2157,8 @@ function createControlFlow(hooks) {
         const caseNode = node.cases[i];
         ctx.currentBlock = curTestBlock;
         const caseValReg = hooks.lowerExpression(ctx, caseNode.test);
+        if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) emitTryThrowCheck(ctx, loc);
         const eqReg = newRegister(ctx.module);
-        emit(ctx.module, ctx.currentBlock, {
-          op: OP.BIN_OP,
-          dest: eqReg,
-          operator: '===',
-          left: discReg,
-          right: caseValReg,
-        }, loc);
         const nextTestBlock = (k + 1 < testIndices.length)
           ? (() => {
               const b = createBlock(ctx.module);
@@ -2164,23 +2168,32 @@ function createControlFlow(hooks) {
           : finalFallback;
         const dispatchBlock = ctx.currentBlock;
         const dispatchScope = snapshotScope(ctx.scope);
-        emit(ctx.module, dispatchBlock, {
-          op: OP.BRANCH,
-          cond: eqReg,
-          trueTarget: bodyBlocks[i].id,
-          falseTarget: nextTestBlock.id,
-        }, loc);
-        addEdge(dispatchBlock, bodyBlocks[i]);
-        addEdge(dispatchBlock, nextTestBlock);
-        testBlocks[i] = dispatchBlock;
-        testScopes[i] = dispatchScope;
-        if (k + 1 === testIndices.length) {
-          if (defaultIndex >= 0) {
-            testBlocks[defaultIndex] = dispatchBlock;
-            testScopes[defaultIndex] = dispatchScope;
-          } else {
-            missBlock = dispatchBlock;
-            missScope = dispatchScope;
+        if (isLiveOpenBlock(dispatchBlock)) {
+          emit(ctx.module, dispatchBlock, {
+            op: OP.BIN_OP,
+            dest: eqReg,
+            operator: '===',
+            left: discReg,
+            right: caseValReg,
+          }, loc);
+          emit(ctx.module, dispatchBlock, {
+            op: OP.BRANCH,
+            cond: eqReg,
+            trueTarget: bodyBlocks[i].id,
+            falseTarget: nextTestBlock.id,
+          }, loc);
+          addEdge(dispatchBlock, bodyBlocks[i]);
+          addEdge(dispatchBlock, nextTestBlock);
+          testBlocks[i] = dispatchBlock;
+          testScopes[i] = dispatchScope;
+          if (k + 1 === testIndices.length) {
+            if (defaultIndex >= 0) {
+              testBlocks[defaultIndex] = dispatchBlock;
+              testScopes[defaultIndex] = dispatchScope;
+            } else {
+              missBlock = dispatchBlock;
+              missScope = dispatchScope;
+            }
           }
         }
         curTestBlock = nextTestBlock;

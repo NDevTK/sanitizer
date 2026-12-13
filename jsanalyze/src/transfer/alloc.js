@@ -516,7 +516,7 @@ function createAlloc(deps) {
         if (entry.kind === 'prop') {
           const vv = D.getReg(state, entry.valReg);
           markEscapedArgsValue(ctx, vv);
-          if (!entry.accessorKind && entry.key === '__proto__') {
+          if (!entry.accessorKind && entry.key === '__proto__' && entry.isProtoSetter !== false) {
             const pv = unwrapPromiseValue(vv);
             const pSet = new Set();
             let pUnknown = false;
@@ -528,16 +528,19 @@ function createAlloc(deps) {
               } else if (v && v.kind === D.V.OBJECT && v.objId) {
                 pSet.add(v.objId);
                 anyProto = true;
-              } else if (v && v.kind !== D.V.BOTTOM) {
+              } else if (v && v.kind !== D.V.BOTTOM &&
+                  !(v.kind === D.V.CONCRETE && (v.value === undefined || typeof v.value !== 'object'))) {
                 pUnknown = true;
               }
             }
             if (anyProto) {
               allocMeta.protoSet = pSet;
               allocMeta.protoUnknown = pUnknown;
-            } else {
-              setFieldOrAccessor(entry.key, vv, null, false);
+            } else if (pUnknown) {
+              allocMeta.protoUnknown = true;
             }
+            // Per ECMA-262 Annex B.3.1, `{ __proto__: primitive }` is a no-op
+            // and never creates an own `'__proto__'` property.
             continue;
           }
           setFieldOrAccessor(entry.key, vv, entry.accessorKind || null, false);
@@ -686,12 +689,15 @@ function createAlloc(deps) {
     }
 
     // Array rest destructuring: copy src[restSliceFrom..length]
-    // into the new array with indices starting at 0.
+    // into the new array with indices starting at 0, preserving
+    // `meta.any` and widened length when the source is dynamic or multi-variant.
     if (instr.restSource && instr.kind === 'Array' && instr.restSliceFrom != null) {
       const src = unwrapPromiseValue(D.getReg(state, instr.restSource));
       const variants = D.disjunctVariants(src);
       let outIdx = 0;
       let sawObject = false;
+      let restExact = variants.length === 1;
+      let restAny = null;
       for (const sv of variants) {
         if (sv && sv.kind === D.V.OBJECT) {
           sawObject = true;
@@ -699,11 +705,19 @@ function createAlloc(deps) {
           if (srcCell && srcCell.fields) {
             let srcLen = 0;
             const lenVal = srcCell.fields.length;
-            if (lenVal && lenVal.kind === D.V.CONCRETE && typeof lenVal.value === 'number') {
+            const hasExactLen = !!(lenVal && lenVal.kind === D.V.CONCRETE && typeof lenVal.value === 'number' &&
+              Number.isInteger(lenVal.value) && lenVal.value >= 0);
+            if (hasExactLen) {
               srcLen = lenVal.value;
             } else {
+              restExact = false;
               const hi = highestNumericKey(srcCell.fields);
               if (hi !== null) srcLen = hi + 1;
+            }
+            const srcAny = D.cellMeta(srcCell, 'any');
+            const srcWidened = !!D.cellMeta(srcCell, 'widened');
+            if (srcAny || srcWidened || (srcCell.maybeAbsentFields && srcCell.maybeAbsentFields.size > 0)) {
+              restExact = false;
             }
             let curIdx = 0;
             for (let j = instr.restSliceFrom; j < srcLen; j++) {
@@ -712,22 +726,47 @@ function createAlloc(deps) {
                 fields[String(curIdx)] = fields[String(curIdx)] !== undefined
                   ? D.join(fields[String(curIdx)], e)
                   : e;
+                restAny = restAny ? D.join(restAny, e) : e;
               }
               curIdx++;
             }
+            if (srcAny) {
+              restAny = restAny ? D.join(restAny, srcAny) : srcAny;
+            }
+            if (srcWidened || !hasExactLen) {
+              for (const k in srcCell.fields) {
+                if (k === 'length') continue;
+                const fv = srcCell.fields[k];
+                if (fv) restAny = restAny ? D.join(restAny, fv) : fv;
+              }
+            }
             if (curIdx > outIdx) outIdx = curIdx;
+          } else {
+            restExact = false;
           }
         } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {
+          restExact = false;
           const elemType = iteratedElementTypeForValue(ctx, sv);
           const elemVal = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
           fields['0'] = fields['0'] !== undefined ? D.join(fields['0'], elemVal) : elemVal;
+          restAny = restAny ? D.join(restAny, elemVal) : elemVal;
           if (outIdx < 1) outIdx = 1;
           if (sv.labels && sv.labels.size > 0) {
             allocMeta.labels = mergeLabelSets(allocMeta.labels, sv.labels);
           }
+        } else if (sv && sv.kind !== D.V.BOTTOM) {
+          restExact = false;
         }
       }
-      if (sawObject || outIdx > 0) {
+      if (!restExact) {
+        fields.length = D.interval(0, Infinity, loc, undefined, true);
+        meta.widened = D.concrete(true, 'boolean', loc);
+        if (restAny) {
+          if (fields['0'] === undefined) fields['0'] = restAny;
+          meta.any = meta.any ? D.join(meta.any, restAny) : restAny;
+        }
+        hasMeta = true;
+      } else if (sawObject || outIdx > 0) {
         fields.length = D.concrete(outIdx, 'number', loc);
       }
     }
@@ -862,6 +901,7 @@ function createAlloc(deps) {
           // all reachable elements / labels so taint is never dropped.
           spreadExact = false;
           let joinedElem = null;
+          let mvIdx = 0;
           for (const sv of srcVariants) {
             const wv = collectWebPairEntries(ctx, state, sv, loc);
             if (wv) {
@@ -877,20 +917,47 @@ function createAlloc(deps) {
                 jv = jv ? D.join(jv, tv) : tv;
               }
               if (jv) {
-                const pair = allocArrayFromValues(ctx, state, instr, 'wsm', [jk || jv, jv], 2, loc);
+                const pair = allocArrayFromValues(ctx, state, instr, 'wsm' + (mvIdx++), [jk || jv, jv], 2, loc);
                 state = pair.state;
                 joinedElem = joinedElem ? D.join(joinedElem, pair.ref) : pair.ref;
               }
             } else if (sv.kind === D.V.OBJECT) {
               const srcCell = D.overlayGet(state.heap, sv.objId);
-              if (srcCell && srcCell.fields) {
-                for (const k in srcCell.fields) {
-                  if (k === 'length') continue;
-                  const e = srcCell.fields[k];
-                  if (e) joinedElem = joinedElem ? D.join(joinedElem, e) : e;
+              if (srcCell && (srcCell.kind === 'Set' || srcCell.kind === 'Generator' || srcCell.kind === 'Iterator')) {
+                state = raiseGeneratorThrow(state, srcCell);
+                const se = collectSetElements(srcCell);
+                if (se.joined) joinedElem = joinedElem ? D.join(joinedElem, se.joined) : se.joined;
+              } else if (srcCell && srcCell.kind === 'Map') {
+                const me = collectMapEntries(srcCell, loc);
+                if (me.joinedVals) {
+                  const pair = allocArrayFromValues(
+                    ctx, state, instr, 'msm' + (mvIdx++),
+                    [me.joinedKeys || D.opaque([], null, loc), me.joinedVals], 2, loc
+                  );
+                  state = pair.state;
+                  joinedElem = joinedElem ? D.join(joinedElem, pair.ref) : pair.ref;
                 }
-                const anyE = D.cellMeta(srcCell, 'any');
-                if (anyE) joinedElem = joinedElem ? D.join(joinedElem, anyE) : anyE;
+              } else if (srcCell) {
+                const customIt = (srcCell.kind === 'Proxy' ||
+                    (srcCell.kind !== 'Array' && srcCell.kind !== 'Arguments' && sv.typeName !== 'Array'))
+                  ? await materializeCustomIterable(ctx, state, instr, sv, false, loc)
+                  : null;
+                if (customIt) {
+                  state = customIt.state;
+                  for (let ck = 0; ck < customIt.items.length; ck++) {
+                    joinedElem = joinedElem ? D.join(joinedElem, customIt.items[ck]) : customIt.items[ck];
+                  }
+                } else {
+                  if (srcCell.fields) {
+                    for (const k in srcCell.fields) {
+                      if (k === 'length') continue;
+                      const e = srcCell.fields[k];
+                      if (e) joinedElem = joinedElem ? D.join(joinedElem, e) : e;
+                    }
+                  }
+                  const anyE = D.cellMeta(srcCell, 'any');
+                  if (anyE) joinedElem = joinedElem ? D.join(joinedElem, anyE) : anyE;
+                }
               }
             } else if (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP) {
               const elemType = iteratedElementTypeForValue(ctx, sv);
@@ -955,6 +1022,7 @@ function createAlloc(deps) {
     } else {
       if (allocMeta.proto !== undefined) cellObj.proto = allocMeta.proto;
       if (allocMeta.nullProto) cellObj.nullProto = true;
+      if (allocMeta.protoUnknown) cellObj.protoUnknown = true;
     }
     const cell = Object.freeze(cellObj);
     const existingCell = D.overlayGet(state.heap, objId);

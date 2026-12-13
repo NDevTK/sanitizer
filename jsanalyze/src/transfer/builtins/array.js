@@ -1025,23 +1025,32 @@ function createArrayBuiltins(deps) {
           case 'push': {
             const nf = Object.assign(Object.create(null), info.fields);
             let retLen;
+            let nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : null;
             if (info.exactLen !== null && !weak) {
               for (let i = 0; i < effectiveArgs.length; i++) {
                 nf[String(info.exactLen + i)] = effectiveArgs[i];
               }
               retLen = D.concrete(info.exactLen + effectiveArgs.length, 'number', loc);
             } else {
-              let acc = nf['0'] || null;
+              let acc = info.joinedElems || nf['0'] || null;
               for (let i = 0; i < effectiveArgs.length; i++) {
                 acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
               }
               if (acc) nf['0'] = acc;
               retLen = D.interval(0, Infinity, loc, undefined, true);
+              if (!nextMeta) nextMeta = Object.create(null);
+              if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
+              nextMeta.widened = D.concrete(true, 'boolean', loc);
             }
             nf.length = retLen;
-            const newCell = Object.freeze({
-              kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+            const cellBase = Object.assign({}, cell, {
+              kind: 'Array',
+              fields: Object.freeze(nf),
+              typeName: 'Array',
+              origin: cell.origin,
             });
+            if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
+            const newCell = Object.freeze(cellBase);
             return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: retLen };
           }
           case 'pop': {

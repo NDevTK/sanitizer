@@ -1206,6 +1206,9 @@ function createObjectBuiltins(deps) {
           };
           const sameValueAtom = (x, y) => {
             if (x.kind === D.V.CONCRETE && y.kind === D.V.CONCRETE) {
+              if (x.value !== null && typeof x.value === 'object' && x.value === y.value) {
+                return null;
+              }
               return Object.is(x.value, y.value);
             }
             if (x.kind === D.V.OBJECT && y.kind === D.V.OBJECT && x.objId && y.objId) {

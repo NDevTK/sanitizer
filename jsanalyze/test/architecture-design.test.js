@@ -3543,6 +3543,81 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 41: RegExp identity, in/instanceof/BigInt/Symbol throws, prototype/Symbol hasOwn & for-in, ToPrimitive Proxy/Array, iteration/rest-spread/WeakMap, & try/catch CFG edges',
+    async fn() {
+      const api = require('../src/index.js');
+
+      for (const [label, code, want] of [
+        // 1. Operators, RegExp literal identity, BigInt/Symbol/in/instanceof throws.
+        ['in-disjunct-regexp-num-throws', 'const x = window.c ? /a/ : 1; try { "a" in x; } catch (e) { eval(location.hash); }', 1],
+        ['in-disjunct-regexp-obj-no-throw', 'const x = window.c ? /a/ : {}; try { "a" in x; } catch (e) { eval(location.hash); }', 0],
+        ['regexp-literal-fresh-identity-neq', 'function mk() { return /a/; } if (mk() !== mk()) eval(location.hash);', 1],
+        ['regexp-literal-fresh-identity-object-is', 'function mk() { return /a/; } if (!Object.is(mk(), mk())) eval(location.hash);', 1],
+        ['regexp-literal-map-distinct-keys', 'const m = new Map(); m.set(/a/, "safe"); const v = m.get(/a/); if (v === undefined) eval(location.hash);', 1],
+        ['instanceof-oneof-prim-throws', 'const fn = window.c ? 1 : Error; try { ({}) instanceof fn; } catch (e) { eval(location.hash); }', 1],
+        ['instanceof-disjunct-null-throws', 'const fn = window.c ? null : Error; try { ({}) instanceof fn; } catch (e) { eval(location.hash); }', 1],
+        ['instanceof-opaque-string-throws', 'const s = String(window.x); try { ({}) instanceof s; } catch (e) { eval(location.hash); }', 1],
+        ['bigint-oneof-mixed-add-throws', 'const x = window.c ? 1n : 2; try { const r = x + 1n; } catch (e) { eval(location.hash); }', 1],
+        ['bigint-opaque-unary-plus-throws', 'try { const r = +(BigInt(1) + BigInt(window.x)); } catch (e) { eval(location.hash); }', 1],
+        ['symbol-unary-plus-throws', 'try { const r = +Symbol("x"); } catch (e) { eval(location.hash); }', 1],
+
+        // 2. Symbol keys, non-enumerable props, prototypes, for-in, and instanceof.
+        ['symbol-in-own', 'const s = Symbol.for("k"); const o = { [s]: 1 }; if (s in o) eval(location.hash);', 1],
+        ['symbol-hasOwn-present', 'const s = Symbol.for("k"); const o = { [s]: 1 }; if (Object.hasOwn(o, s)) eval(location.hash);', 1],
+        ['symbol-hasOwn-absent-precise', 'const s1 = Symbol.for("a"), s2 = Symbol.for("b"); const o = { [s1]: 1 }; if (Object.hasOwn(o, s2)) eval(location.hash);', 0],
+        ['non-enum-hasOwn', 'const o = {}; Object.defineProperty(o, "secret", { value: 1, enumerable: false }); if (Object.hasOwn(o, "secret")) eval(location.hash);', 1],
+        ['non-enum-symbolic-in', 'const o = {}; Object.defineProperty(o, "<img onerror=1>", { value: 1, enumerable: false }); const k = location.hash; if (k in o) document.body.innerHTML = k;', 1],
+        ['array-builtin-proto-symbolic-in', 'const k = location.hash; if (k in [] && k === "map") eval(location.search);', 1],
+        ['protoUnknown-in', 'const o = Object.create(window.proto); if ("x" in o) eval(location.hash);', 1],
+        ['protoUnknown-for-in', 'const o = Object.create(window.proto); for (const k in o) { eval(location.hash); }', 1],
+        ['mutated-object-proto-for-in', 'Object.prototype.extra = 1; const o = {}; for (const k in o) { if (k === "extra") eval(location.hash); }', 1],
+        ['object-create-class-proto-instanceof', 'class Foo {} const o = Object.create(Foo.prototype); if (o instanceof Foo) eval(location.hash);', 1],
+        ['distinct-class-instanceof-precise', 'class Foo {} class Bar {} if (new Bar() instanceof Foo) eval(location.hash);', 0],
+        ['mutated-fn-proto-instanceof', 'function Foo() {} Foo.prototype = window.p; if (({}) instanceof Foo) eval(location.hash);', 1],
+        ['proxy-getPrototypeOf-instanceof', 'class Foo {} const p = new Proxy({}, { getPrototypeOf() { return Foo.prototype; } }); if (p instanceof Foo) eval(location.hash);', 1],
+
+        // 3. ToPrimitive, Array.prototype.toString, Proxy traps, Error override, loose ==.
+        ['widened-array-toString-taint', 'const a = []; for (let i = 0; i < window.n; i++) a.push(location.hash); eval("" + a);', 1],
+        ['nested-elem-array-toString-taint', 'const a = [{ toString() { return location.hash; } }]; eval("" + a);', 1],
+        ['proxy-passthrough-toPrimitive', 'const p = new Proxy({ [Symbol.toPrimitive]() { return location.hash; } }, {}); eval("" + p);', 1],
+        ['proxy-get-trap-toPrimitive', 'const p = new Proxy({}, { get(t, k) { if (k === Symbol.toPrimitive) return () => location.hash; } }); eval("" + p);', 1],
+        ['error-own-toString-override', 'const e = new Error("safe"); e.toString = () => location.hash; eval("" + e);', 1],
+        ['loose-eq-opaque-string-toPrimitive', 'let leaked = ""; const o = { toString() { leaked = location.hash; return "x"; } }; if (o == String(window.s)) {} eval(leaked);', 1],
+
+        // 4. Iteration, numeric property keys, rest/spread, __proto__, WeakMap/WeakSet.
+        ['destructure-urlsearchparams-pairs', 'const [[k, v]] = new URLSearchParams(location.search); eval(v);', 1],
+        ['for-of-disjunct-set-array', 'const src = window.c ? new Set([location.hash]) : ["safe"]; for (const x of src) eval(x);', 1],
+        ['for-await-widened-rejected-promise', 'async function f() { const a = []; for (let i = 0; i < window.n; i++) a.push(Promise.reject(location.hash)); try { for await (const x of a) {} } catch (e) { eval(e); } } f();', 1],
+        ['for-of-array-numeric-getter', 'const a = [1]; Object.defineProperty(a, 0, { get() { return location.hash; } }); for (const x of a) eval(x);', 1],
+        ['array-rest-widened-push', 'const a = []; for (let i = 0; i < window.n; i++) a.push(location.hash); const [x, y, ...rest] = a; eval(rest[0]);', 1],
+        ['array-rest-opaque-nodelist', 'const [first, ...rest] = document.querySelectorAll("div"); if (rest.length > 0) eval(location.hash);', 1],
+        ['array-spread-disjunct-set', 'const src = window.c ? new Set([location.hash]) : ["safe"]; const arr = [...src]; eval(arr[0]);', 1],
+        ['proto-shorthand-own-prop', 'const __proto__ = location.hash; const o = { __proto__ }; eval(o.__proto__);', 1],
+        ['proto-prim-setter-noop-precise', 'const o = { __proto__: 42 }; if (Object.hasOwn(o, "__proto__")) eval(location.hash);', 0],
+        ['proto-opaque-setter-protoUnknown', 'const o = { __proto__: window.p }; if ("x" in o) eval(location.hash);', 1],
+        ['weakmap-prim-key-throws', 'const wm = new WeakMap(); try { wm.set(1, "x"); } catch (e) { eval(location.hash); }', 1],
+        ['weakset-regexp-key-no-throw', 'const ws = new WeakSet(); try { ws.add(/a/); } catch (e) { eval(location.hash); }', 0],
+
+        // 5. Try/catch throw checks across control flow, short-circuit, with, and spread.
+        ['try-while-cond-throw', 'try { while (window.g()) {} } catch (e) { eval(location.hash); }', 1],
+        ['try-for-init-throw', 'try { for (let i = window.init(); i < 1; i++) {} } catch (e) { eval(location.hash); }', 1],
+        ['try-for-update-throw', 'try { for (let i = 0; i < 1; i += window.step()) {} } catch (e) { eval(location.hash); }', 1],
+        ['try-do-while-cond-throw', 'try { do {} while (window.g()); } catch (e) { eval(location.hash); }', 1],
+        ['try-for-of-null-throw', 'try { for (const x of null) {} } catch (e) { eval(location.hash); }', 1],
+        ['try-switch-case-throw', 'try { switch (1) { case window.g(): break; } } catch (e) { eval(location.hash); }', 1],
+        ['try-ternary-branch-throw', 'try { const r = window.c ? window.a() : "ok"; } catch (e) { eval(location.hash); }', 1],
+        ['try-logical-and-throw', 'try { const r = window.c && window.a(); } catch (e) { eval(location.hash); }', 1],
+        ['try-opt-chain-throw', 'try { const a = window.c ? { b: null } : null; const r = a?.b.c; } catch (e) { eval(location.hash); }', 1],
+        ['try-with-getter-throw', 'const o = { get x() { throw location.hash; } }; try { with (o) { x; } } catch (e) { eval(e); }', 1],
+        ['try-object-spread-getter-throw', 'const o = { get x() { throw location.hash; } }; try { const c = { ...o }; } catch (e) { eval(e); }', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

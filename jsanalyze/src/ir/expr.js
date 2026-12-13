@@ -917,6 +917,7 @@ function createExpr(hooks) {
         case 'opt_chain_merge': {
           const ch = task.chainCtx;
           const normalReg = results.pop();
+          if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, task.loc);
           const normalExitBlock = ctx.currentBlock;
           const normalScope = snapshotScope(ctx.scope);
           const preds = [];
@@ -1008,6 +1009,7 @@ function createExpr(hooks) {
         case 'cond_after_then': {
           const c = task.condCtx;
           c.thenReg = results.pop();
+          if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, task.loc);
           c.thenExitBlock = ctx.currentBlock;
           c.thenScope = snapshotScope(ctx.scope);
           if (isLiveOpenBlock(c.thenExitBlock)) {
@@ -1023,6 +1025,7 @@ function createExpr(hooks) {
         case 'cond_merge': {
           const c = task.condCtx;
           const elseReg = results.pop();
+          if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, task.loc);
           const elseExitBlock = ctx.currentBlock;
           const elseScope = snapshotScope(ctx.scope);
           if (isLiveOpenBlock(elseExitBlock)) {
@@ -1127,6 +1130,7 @@ function createExpr(hooks) {
         case 'logic_merge': {
           const l = task.logicCtx;
           const rightReg = results.pop();
+          if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, task.loc);
           const rhsExitBlock = ctx.currentBlock;
           const rhsScope = snapshotScope(ctx.scope);
           if (isLiveOpenBlock(rhsExitBlock)) {
@@ -1314,7 +1318,9 @@ function createExpr(hooks) {
                   entries.push({ kind: 'prop', key: name, valReg, accessorKind: 'set' });
                 } else {
                   fields.set(name, valReg);
-                  entries.push({ kind: 'prop', key: name, valReg });
+                  const ent = { kind: 'prop', key: name, valReg };
+                  if (k === 'shorthand') ent.isProtoSetter = false;
+                  entries.push(ent);
                 }
               }
               continue;
@@ -1539,37 +1545,43 @@ function createExpr(hooks) {
     emit(ctx.module, bigBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
     addEdge(bigBlock, mergeBlock);
 
+    ctx.currentBlock = numBlock;
     const numOldReg = newRegister(ctx.module);
-    emit(ctx.module, numBlock, {
+    emit(ctx.module, ctx.currentBlock, {
       op: OP.UN_OP, dest: numOldReg, operator: '+', operand: oldReg,
     }, loc);
-    const oneNumReg = newRegister(ctx.module);
-    emit(ctx.module, numBlock, { op: OP.CONST, dest: oneNumReg, value: 1 }, loc);
-    const numNewReg = newRegister(ctx.module);
-    emit(ctx.module, numBlock, {
-      op: OP.BIN_OP, dest: numNewReg, operator: op, left: numOldReg, right: oneNumReg,
-    }, loc);
-    emit(ctx.module, numBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
-    addEdge(numBlock, mergeBlock);
+    if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, loc);
+    let numExitBlock = ctx.currentBlock;
+    let numNewReg = null;
+    if (isLiveOpenBlock(numExitBlock)) {
+      const oneNumReg = newRegister(ctx.module);
+      emit(ctx.module, numExitBlock, { op: OP.CONST, dest: oneNumReg, value: 1 }, loc);
+      numNewReg = newRegister(ctx.module);
+      emit(ctx.module, numExitBlock, {
+        op: OP.BIN_OP, dest: numNewReg, operator: op, left: numOldReg, right: oneNumReg,
+      }, loc);
+      emit(ctx.module, numExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+      addEdge(numExitBlock, mergeBlock);
+    }
 
     ctx.currentBlock = mergeBlock;
+    const newIncoming = [{ pred: bigBlock.id, value: bigNewReg }];
+    const oldIncoming = [{ pred: bigBlock.id, value: oldReg }];
+    if (numNewReg != null && numExitBlock.succs.includes(mergeBlock.id)) {
+      newIncoming.push({ pred: numExitBlock.id, value: numNewReg });
+      oldIncoming.push({ pred: numExitBlock.id, value: numOldReg });
+    }
     const newReg = newRegister(ctx.module);
     emit(ctx.module, mergeBlock, {
       op: OP.PHI,
       dest: newReg,
-      incoming: [
-        { pred: bigBlock.id, value: bigNewReg },
-        { pred: numBlock.id, value: numNewReg },
-      ],
+      incoming: newIncoming,
     }, loc);
     const oldNumReg = newRegister(ctx.module);
     emit(ctx.module, mergeBlock, {
       op: OP.PHI,
       dest: oldNumReg,
-      incoming: [
-        { pred: bigBlock.id, value: oldReg },
-        { pred: numBlock.id, value: numOldReg },
-      ],
+      incoming: oldIncoming,
     }, loc);
     return { newReg, oldNumReg };
   }
@@ -1601,13 +1613,17 @@ function createExpr(hooks) {
           const phiIncoming = [];
           for (let wi = 0; wi < withObjRegs.length; wi++) {
             const wEntry = { objReg: withObjRegs[wi] };
-            const checkBlock = ctx.currentBlock;
+            let checkBlock = ctx.currentBlock;
+            if (!isLiveOpenBlock(checkBlock)) break;
             const keyReg = newRegister(ctx.module);
             emit(ctx.module, checkBlock, { op: OP.CONST, dest: keyReg, value: node.name }, loc);
             const hasReg = newRegister(ctx.module);
             emit(ctx.module, checkBlock, {
               op: OP.BIN_OP, dest: hasReg, operator: 'in', left: keyReg, right: wEntry.objReg, isWithCheck: true,
             }, loc);
+            if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, loc);
+            checkBlock = ctx.currentBlock;
+            if (!isLiveOpenBlock(checkBlock)) break;
             const hitBlock = createBlock(ctx.module);
             const missBlock = createBlock(ctx.module);
             ctx.blocks.set(hitBlock.id, hitBlock);
@@ -1617,24 +1633,43 @@ function createExpr(hooks) {
             }, loc);
             addEdge(checkBlock, hitBlock);
             addEdge(checkBlock, missBlock);
+            ctx.currentBlock = hitBlock;
             const hitReg = newRegister(ctx.module);
             emit(ctx.module, hitBlock, {
               op: OP.GET_PROP, dest: hitReg, object: wEntry.objReg, propName: node.name,
             }, loc);
-            emit(ctx.module, hitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
-            addEdge(hitBlock, mergeBlock);
-            phiIncoming.push({ pred: hitBlock.id, value: hitReg });
+            if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, loc);
+            const hitExitBlock = ctx.currentBlock;
+            if (isLiveOpenBlock(hitExitBlock)) {
+              emit(ctx.module, hitExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+              addEdge(hitExitBlock, mergeBlock);
+              phiIncoming.push({ pred: hitExitBlock.id, value: hitReg });
+            }
             ctx.currentBlock = missBlock;
           }
-          const outerReg = resolveOuterIdent(ctx, node.name, loc);
-          const outerExitBlock = ctx.currentBlock;
-          emit(ctx.module, outerExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
-          addEdge(outerExitBlock, mergeBlock);
-          phiIncoming.push({ pred: outerExitBlock.id, value: outerReg });
+          if (isLiveOpenBlock(ctx.currentBlock)) {
+            const outerReg = resolveOuterIdent(ctx, node.name, loc);
+            if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, loc);
+            const outerExitBlock = ctx.currentBlock;
+            if (isLiveOpenBlock(outerExitBlock)) {
+              emit(ctx.module, outerExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+              addEdge(outerExitBlock, mergeBlock);
+              phiIncoming.push({ pred: outerExitBlock.id, value: outerReg });
+            }
+          }
           ctx.currentBlock = mergeBlock;
-          const dest = newRegister(ctx.module);
-          emit(ctx.module, mergeBlock, { op: OP.PHI, dest, incoming: phiIncoming }, loc);
-          results.push(dest);
+          if (phiIncoming.length === 1) {
+            results.push(phiIncoming[0].value);
+          } else if (phiIncoming.length > 1) {
+            const dest = newRegister(ctx.module);
+            emit(ctx.module, mergeBlock, { op: OP.PHI, dest, incoming: phiIncoming }, loc);
+            results.push(dest);
+          } else {
+            mergeBlock._dead = true;
+            const dest = newRegister(ctx.module);
+            emit(ctx.module, mergeBlock, { op: OP.CONST, dest, value: undefined }, loc);
+            results.push(dest);
+          }
           return;
         }
         results.push(resolveOuterIdent(ctx, node.name, loc));
@@ -1730,7 +1765,7 @@ function createExpr(hooks) {
               ctx.blocks.set(mergeBlock.id, mergeBlock);
               const resIncoming = [];
               for (const objReg of withObjRegs) {
-                const checkBlock = ctx.currentBlock;
+                let checkBlock = ctx.currentBlock;
                 if (!isLiveOpenBlock(checkBlock)) break;
                 const keyReg = newRegister(ctx.module);
                 emit(ctx.module, checkBlock, { op: OP.CONST, dest: keyReg, value: name }, loc);
@@ -1738,6 +1773,9 @@ function createExpr(hooks) {
                 emit(ctx.module, checkBlock, {
                   op: OP.BIN_OP, dest: hasReg, operator: 'in', left: keyReg, right: objReg, isWithCheck: true,
                 }, loc);
+                if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, loc);
+                checkBlock = ctx.currentBlock;
+                if (!isLiveOpenBlock(checkBlock)) break;
                 const hitBlock = createBlock(ctx.module);
                 const missBlock = createBlock(ctx.module);
                 ctx.blocks.set(hitBlock.id, hitBlock);
@@ -1747,13 +1785,18 @@ function createExpr(hooks) {
                 }, loc);
                 addEdge(checkBlock, hitBlock);
                 addEdge(checkBlock, missBlock);
+                ctx.currentBlock = hitBlock;
                 const hitResReg = newRegister(ctx.module);
                 emit(ctx.module, hitBlock, {
                   op: OP.DELETE_PROP, dest: hitResReg, object: objReg, propName: name,
                 }, loc);
-                emit(ctx.module, hitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
-                addEdge(hitBlock, mergeBlock);
-                resIncoming.push({ pred: hitBlock.id, value: hitResReg });
+                if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, loc);
+                const hitExitBlock = ctx.currentBlock;
+                if (isLiveOpenBlock(hitExitBlock)) {
+                  emit(ctx.module, hitExitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
+                  addEdge(hitExitBlock, mergeBlock);
+                  resIncoming.push({ pred: hitExitBlock.id, value: hitResReg });
+                }
                 ctx.currentBlock = missBlock;
               }
               if (isLiveOpenBlock(ctx.currentBlock)) {
@@ -2111,7 +2154,7 @@ function createExpr(hooks) {
               const withThisIncoming = [];
               for (let wi = 0; wi < withEntries.length; wi++) {
                 const entry = withEntries[wi];
-                const checkBlock = ctx.currentBlock;
+                let checkBlock = ctx.currentBlock;
                 if (!isLiveOpenBlock(checkBlock)) break;
                 const keyReg = newRegister(ctx.module);
                 emit(ctx.module, checkBlock, { op: OP.CONST, dest: keyReg, value: calleeName }, calleeLoc);
@@ -2119,6 +2162,9 @@ function createExpr(hooks) {
                 emit(ctx.module, checkBlock, {
                   op: OP.BIN_OP, dest: hasReg, operator: 'in', left: keyReg, right: entry.objReg, isWithCheck: true,
                 }, calleeLoc);
+                if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, calleeLoc);
+                checkBlock = ctx.currentBlock;
+                if (!isLiveOpenBlock(checkBlock)) break;
                 const hitBlock = createBlock(ctx.module);
                 const missBlock = createBlock(ctx.module);
                 ctx.blocks.set(hitBlock.id, hitBlock);
@@ -2133,8 +2179,9 @@ function createExpr(hooks) {
                 emit(ctx.module, hitBlock, {
                   op: OP.GET_PROP, dest: hitCalleeReg, object: entry.objReg, propName: calleeName,
                 }, calleeLoc);
+                if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, calleeLoc);
                 let hitThisReg = entry.objReg;
-                if (entry.pairReg != null) {
+                if (entry.pairReg != null && isLiveOpenBlock(ctx.currentBlock)) {
                   const ownerFnReg = lowerExpression(ctx, hooks.withOwnerFnAst());
                   const ownerKeyReg = newRegister(ctx.module);
                   emit(ctx.module, ctx.currentBlock, { op: OP.CONST, dest: ownerKeyReg, value: calleeName }, calleeLoc);
@@ -2170,18 +2217,21 @@ function createExpr(hooks) {
               }
               if (isLiveOpenBlock(ctx.currentBlock)) {
                 const outerReg = resolveOuterIdent(ctx, calleeName, calleeLoc);
-                const missExit = ctx.currentBlock;
-                const missScope = snapshotScope(ctx.scope);
-                const falseReg = newRegister(ctx.module);
-                emit(ctx.module, missExit, { op: OP.CONST, dest: falseReg, value: false }, calleeLoc);
-                const undefThisReg = newRegister(ctx.module);
-                emit(ctx.module, missExit, { op: OP.CONST, dest: undefThisReg, value: undefined }, calleeLoc);
-                emit(ctx.module, missExit, { op: OP.JUMP, target: mergeBlock.id }, calleeLoc);
-                addEdge(missExit, mergeBlock);
-                preds.push({ block: missExit, scope: missScope });
-                calleeIncoming.push({ pred: missExit.id, value: outerReg });
-                fromWithIncoming.push({ pred: missExit.id, value: falseReg });
-                withThisIncoming.push({ pred: missExit.id, value: undefThisReg });
+                if (ctx.currentBlock && ctx.currentBlock._hasMayThrow) hooks.emitTryThrowCheck(ctx, calleeLoc);
+                if (isLiveOpenBlock(ctx.currentBlock)) {
+                  const missExit = ctx.currentBlock;
+                  const missScope = snapshotScope(ctx.scope);
+                  const falseReg = newRegister(ctx.module);
+                  emit(ctx.module, missExit, { op: OP.CONST, dest: falseReg, value: false }, calleeLoc);
+                  const undefThisReg = newRegister(ctx.module);
+                  emit(ctx.module, missExit, { op: OP.CONST, dest: undefThisReg, value: undefined }, calleeLoc);
+                  emit(ctx.module, missExit, { op: OP.JUMP, target: mergeBlock.id }, calleeLoc);
+                  addEdge(missExit, mergeBlock);
+                  preds.push({ block: missExit, scope: missScope });
+                  calleeIncoming.push({ pred: missExit.id, value: outerReg });
+                  fromWithIncoming.push({ pred: missExit.id, value: falseReg });
+                  withThisIncoming.push({ pred: missExit.id, value: undefThisReg });
+                }
               }
               ctx.currentBlock = mergeBlock;
               restoreScope(ctx.scope, entryScope);
@@ -2352,7 +2402,7 @@ function createExpr(hooks) {
             visitSpecs.push({ node: p.value, isObjectMethod: isObjMethod });
             continue;
           }
-          kinds.push('prop');
+          kinds.push((p.shorthand || p.method) ? 'shorthand' : 'prop');
           const key = p.key.type === 'Identifier' ? p.key.name
             : p.key.type === 'Literal' ? String(p.key.value) : null;
           staticKeys.push(key);

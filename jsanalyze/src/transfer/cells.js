@@ -198,6 +198,7 @@ function createCells(deps) {
   function mapKeyForValue(keyVal) {
     if (!keyVal) return null;
     if (keyVal.kind === D.V.CONCRETE) {
+      if (keyVal.value !== null && typeof keyVal.value === 'object') return null;
       if (typeof keyVal.value === 'number' && Object.is(keyVal.value, -0)) return 'number:0';
       return (typeof keyVal.value) + ':' + String(keyVal.value);
     }
@@ -277,8 +278,18 @@ function createCells(deps) {
         keyVal = D.concrete(Number(k.slice('number:'.length)), 'number', loc);
       } else if (k.startsWith('boolean:')) {
         keyVal = D.concrete(k.slice('boolean:'.length) === 'true', 'boolean', loc);
+      } else if (k === 'object:null') {
+        keyVal = D.concrete(null, undefined, loc);
+      } else if (k === 'undefined:undefined') {
+        keyVal = D.concrete(undefined, undefined, loc);
+      } else if (k.startsWith('bigint:')) {
+        keyVal = D.concrete(BigInt(k.slice('bigint:'.length)), 'bigint', loc);
+      } else if (k.startsWith('sym:')) {
+        keyVal = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), {
+          symbolName: k.slice('sym:'.length),
+        }));
       } else {
-        keyVal = joinedKeys || D.opaque([], null, loc);
+        keyVal = metaKeys || D.opaque([], null, loc);
       }
       entries.push({ key: keyVal, val: v, slot: k });
       joinedVals = joinedVals ? D.join(joinedVals, v) : v;
