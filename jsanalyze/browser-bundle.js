@@ -2480,7 +2480,7 @@ const DEFAULT_TYPE_DB = {
         UTC:   { returnType: 'Number' },
       },
     },
-    GlobalErrorCtor:          { builtinName: 'Error',          call: { returnType: 'Error' }, construct: { returnType: 'Error' }, methods: { captureStackTrace: { args: [{}, {}] } } },
+    GlobalErrorCtor:          { builtinName: 'Error',          call: { returnType: 'Error' }, construct: { returnType: 'Error' }, methods: { captureStackTrace: { args: [{}, {}] }, isError: { returnType: 'Boolean' } } },
     GlobalTypeErrorCtor:      { builtinName: 'TypeError',      call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
     GlobalRangeErrorCtor:     { builtinName: 'RangeError',     call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
     GlobalSyntaxErrorCtor:    { builtinName: 'SyntaxError',    call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
@@ -19671,6 +19671,8 @@ const TYPES = {
   Map: {
     methods: {
       get: { preservesLabelsFromReceiver: true },
+      getOrInsert: { preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+      getOrInsertComputed: { preservesLabelsFromReceiver: true, callbackArgs: [1] },
       has: bool,
       delete: bool,
       clear: none,
@@ -19699,6 +19701,8 @@ const TYPES = {
   WeakMap: {
     methods: {
       get: { preservesLabelsFromReceiver: true },
+      getOrInsert: { preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+      getOrInsertComputed: { preservesLabelsFromReceiver: true, callbackArgs: [1] },
       has: bool,
       delete: bool,
     },
@@ -46668,6 +46672,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
         }
       } else if (tag === 'link' && attrs.href) {
         const rel = String(attrs.rel || '').toLowerCase();
+        const relTokens = rel.trim().split(/\s+/);
         const asAttr = String(attrs.as || '').toLowerCase();
         if (asAttr === 'font') {
           htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: 'html' });
@@ -46675,8 +46680,14 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
           htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: 'html' });
         } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
           htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: 'html' });
-        } else if (asAttr === 'script') {
+        } else if (relTokens.includes('modulepreload') || asAttr === 'script') {
           htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: 'html' });
+        } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
+          htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: 'html' });
+        } else if (asAttr === 'fetch') {
+          htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: 'html' });
+        } else if (asAttr === 'worker') {
+          htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: 'html' });
         }
       } else if (tag === 'img') {
         if (attrs.src) {
@@ -63494,7 +63505,7 @@ function createArrayBuiltins(deps) {
     'join', 'toString', 'concat', 'slice', 'at', 'toReversed', 'with',
     'toSorted', 'toSpliced', 'flat', 'forEach', 'map', 'flatMap', 'filter',
     'find', 'findLast', 'findIndex', 'findLastIndex', 'some', 'every',
-    'reduce', 'reduceRight', 'includes', 'indexOf',
+    'reduce', 'reduceRight', 'includes', 'indexOf', 'lastIndexOf',
   ]);
   const PROXY_ARRAY_MUTATE_METHODS = new Set([
     'push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin',
@@ -64977,24 +64988,40 @@ function createArrayBuiltins(deps) {
             return { state, value: hasInit ? effectiveArgs[1] : D.concrete(undefined, undefined, loc) };
           }
           case 'includes':
-          case 'indexOf': {
+          case 'indexOf':
+          case 'lastIndexOf': {
             const searchVal = unwrapPromiseValue(effectiveArgs[0]);
             const fromArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
             const hasValidFrom = !fromArg ||
               (fromArg.kind === D.V.CONCRETE && (fromArg.value === undefined || typeof fromArg.value === 'number'));
             if (info.exactLen !== null && hasValidFrom) {
               const len = info.exactLen;
-              let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : 0;
-              if (start < 0) start = Math.max(len + start, 0);
               const elems = [];
               let allConcretePrim = true;
-              for (let i = start; i < len; i++) {
-                const ev = hasOwn(info.fields, String(i))
-                  ? info.fields[String(i)]
-                  : D.concrete(undefined, undefined, loc);
-                elems.push({ idx: i, val: ev });
-                if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
-                  allConcretePrim = false;
+              if (m === 'lastIndexOf') {
+                let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : (len - 1);
+                if (start < 0) start = len + start;
+                if (start >= len) start = len - 1;
+                for (let i = start; i >= 0; i--) {
+                  if (!hasOwn(info.fields, String(i))) continue;
+                  const ev = info.fields[String(i)];
+                  elems.push({ idx: i, val: ev });
+                  if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
+                    allConcretePrim = false;
+                  }
+                }
+              } else {
+                let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : 0;
+                if (start < 0) start = Math.max(len + start, 0);
+                for (let i = start; i < len; i++) {
+                  if (m === 'indexOf' && !hasOwn(info.fields, String(i))) continue;
+                  const ev = hasOwn(info.fields, String(i))
+                    ? info.fields[String(i)]
+                    : D.concrete(undefined, undefined, loc);
+                  elems.push({ idx: i, val: ev });
+                  if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
+                    allConcretePrim = false;
+                  }
                 }
               }
               if (allConcretePrim) {
@@ -65646,6 +65673,60 @@ function createCollectionBuiltins(deps) {
             }
             return { state, value: undef };
           }
+          case 'getOrInsert':
+          case 'getOrInsertComputed': {
+            const keyVal = unwrapPromiseValue(effectiveArgs[0]);
+            const slot = mapKeyForValue(keyVal);
+            const hasExact = !!(slot && hasOwn(entries, slot));
+            if (hasExact && !weak && !anyVal) {
+              return { state, value: entries[slot] };
+            }
+            let insVal;
+            if (m === 'getOrInsertComputed') {
+              const cb = effectiveArgs[1];
+              if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+                const r = await invokeCalleeValue(
+                  ctx, state, instr, cb, D.concrete(undefined, undefined, loc),
+                  [keyVal || D.concrete(undefined, undefined, loc)], loc
+                );
+                state = r.state;
+                insVal = r.value;
+              } else {
+                insVal = D.concrete(undefined, undefined, loc);
+              }
+            } else {
+              insVal = effectiveArgs.length >= 2 ? effectiveArgs[1] : D.concrete(undefined, undefined, loc);
+            }
+            const curCell = D.overlayGet(state.heap, tv.objId) || mCell;
+            const curEntries = curCell.entries || Object.create(null);
+            const curAny = D.cellMeta(curCell, 'any');
+            const entryPatch = Object.create(null);
+            const metaPatch = Object.create(null);
+            let hasEntry = false, hasMeta = false;
+            if (slot) {
+              entryPatch[slot] = ((weak || hasOwn(curEntries, slot)) && hasOwn(curEntries, slot))
+                ? D.join(curEntries[slot], insVal)
+                : insVal;
+              hasEntry = true;
+            } else {
+              metaPatch.any = curAny ? D.join(curAny, insVal) : insVal;
+              hasMeta = true;
+            }
+            if (keyVal) {
+              const prevKeys = D.cellMeta(curCell, 'keys');
+              metaPatch.keys = prevKeys ? D.join(prevKeys, keyVal) : keyVal;
+              hasMeta = true;
+            }
+            const updates = {};
+            if (hasEntry) updates.entries = entryPatch;
+            if (hasMeta) updates.meta = metaPatch;
+            const nc = D.cellPatchMaps(curCell, updates);
+            state = replaceHeapCell(state, tv.objId, nc, weak);
+            let retVal = insVal;
+            if (hasExact) retVal = D.join(entries[slot], retVal);
+            if (curAny) retVal = D.join(curAny, retVal);
+            return { state, value: retVal };
+          }
           case 'has': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const slot = mapKeyForValue(keyVal);
@@ -66224,7 +66305,7 @@ const TF = require('../../taint-facts.js');
 
 function createCoreBuiltins(deps) {
   const {
-    PROMISE_METHODS,
+    ERROR_CTORS, PROMISE_METHODS,
     hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
     collectReachableHeapTaint, extractValueFormula, formulaForValue,
     isStringLikeValue, buildConcreteRegExpValue,
@@ -67171,6 +67252,39 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
 
   async function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+    // --- 4z. ES2025 Error.isError(arg) (checks internal [[ErrorData]] without unwrapping Proxy) ---
+    if (tvBuiltin === 'Error' && m === 'isError') {
+      const arg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.opaque([], 'Boolean', loc) };
+      const vars = D.disjunctVariants(arg);
+      let acc = null;
+      for (let i = 0; i < vars.length; i++) {
+        const v = vars[i];
+        let b = null;
+        if (!v || v.kind === D.V.CONCRETE || v.kind === D.V.INTERVAL ||
+            v.kind === D.V.STR_PATTERN || v.kind === D.V.ONE_OF ||
+            v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
+          b = false;
+        } else if (v.kind === D.V.OBJECT && v.objId) {
+          const c = D.overlayGet(state.heap, v.objId);
+          if (c) {
+            b = c.kind === 'Error' || c.kind === 'DOMException' ||
+              (c.kind !== 'Proxy' && !!(
+                (c.typeName && (ERROR_CTORS.has(c.typeName) || c.typeName === 'DOMException')) ||
+                (v.typeName && (ERROR_CTORS.has(v.typeName) || v.typeName === 'DOMException'))
+              ));
+          }
+        } else if (v.kind === D.V.OPAQUE && v.typeName) {
+          if (ERROR_CTORS.has(v.typeName) || v.typeName === 'DOMException') b = true;
+          else if (v.typeName !== 'Object' && v.typeName !== 'unknown' && v.typeName !== 'any') b = false;
+        }
+        const bv = b !== null
+          ? D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b))
+          : D.opaque([], 'Boolean', loc);
+        acc = acc ? D.join(acc, bv) : bv;
+      }
+      return { state, value: acc || D.opaque([], 'Boolean', loc) };
+    }
     // --- 5. JSON static methods ---
     if (tvBuiltin === 'JSON') {
       if (m === 'stringify') {
@@ -74010,10 +74124,6 @@ const TEXT_INSERT_METHODS = new Set([
   'appendChild', 'insertBefore', 'replaceChild',
   'append', 'prepend', 'replaceChildren', 'insertAdjacentText',
 ]);
-
-function isDefinitelyCallableValue(v) {
-  return V.isAlwaysCallable(v);
-}
 
 function mayBeStringCodeArg(v) {
   return V.mayBeStringCode(v);
@@ -87233,24 +87343,6 @@ function getSingleHtmlWriteTemplate(branchNode, varName, targetProp) {
   const lit = isPureStringLiteral(e.right);
   if (lit !== null) return concreteTemplate(lit, targetProp);
   return childTemplateFromExpr(e.right, targetProp);
-}
-
-// getSingleStringWrite — look inside an IfStatement branch
-// body and return the string literal assigned to `varName`,
-// or null when the shape isn't `{ varName = <lit> }` or
-// `varName = <lit>`.
-function getSingleStringWrite(branchNode, varName) {
-  if (!branchNode) return null;
-  let stmt = branchNode;
-  if (branchNode.type === 'BlockStatement') {
-    if (branchNode.body.length !== 1) return null;
-    stmt = branchNode.body[0];
-  }
-  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
-  const e = stmt.expression;
-  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
-  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
-  return isPureStringLiteral(e.right);
 }
 
 // concreteTemplate — build a `{kind: 'concrete'}` template

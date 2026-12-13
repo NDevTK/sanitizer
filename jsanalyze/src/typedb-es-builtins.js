@@ -160,6 +160,8 @@ const TYPES = {
   Map: {
     methods: {
       get: { preservesLabelsFromReceiver: true },
+      getOrInsert: { preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+      getOrInsertComputed: { preservesLabelsFromReceiver: true, callbackArgs: [1] },
       has: bool,
       delete: bool,
       clear: none,
@@ -188,6 +190,8 @@ const TYPES = {
   WeakMap: {
     methods: {
       get: { preservesLabelsFromReceiver: true },
+      getOrInsert: { preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+      getOrInsertComputed: { preservesLabelsFromReceiver: true, callbackArgs: [1] },
       has: bool,
       delete: bool,
     },

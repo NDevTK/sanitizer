@@ -2474,6 +2474,98 @@ const tests = [
         'csp-derive must include static external ES import origin in script-src: ' + JSON.stringify(cspEsm['script-src']));
     },
   },
+  {
+    name: 'design 28: Array.prototype.lastIndexOf, Error.isError, Map/WeakMap getOrInsert/getOrInsertComputed & HTML link modulepreload/preload CSP',
+    async fn() {
+      const api = require('../src/index.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+
+      const positiveCases = [
+        ['array-lastIndexOf-true', `
+          const a = ['x', 'y', 'x'];
+          if (a.lastIndexOf('x') === 2) document.body.innerHTML = location.hash;
+        `],
+        ['array-lastIndexOf-fromIndex', `
+          const a = ['x', 'y', 'x'];
+          if (a.lastIndexOf('x', 1) === 0) document.body.innerHTML = location.hash;
+        `],
+        ['array-lastIndexOf-proxy', `
+          const p = new Proxy(['x', 'y', 'x'], {});
+          if (p.lastIndexOf('x') === 2) document.body.innerHTML = location.hash;
+        `],
+        ['error-isError-true', `
+          if (Error.isError(new TypeError('bad'))) document.body.innerHTML = location.hash;
+        `],
+        ['map-getOrInsert-taint', `
+          const m = new Map();
+          const v = m.getOrInsert('k', location.hash);
+          document.body.innerHTML = v;
+        `],
+        ['map-getOrInsertComputed-taint', `
+          const m = new Map();
+          const v = m.getOrInsertComputed('k', () => location.hash);
+          document.body.innerHTML = v;
+        `],
+        ['map-getOrInsertComputed-persisted', `
+          const m = new Map();
+          m.getOrInsertComputed('k', () => location.hash);
+          document.body.innerHTML = m.get('k');
+        `],
+        ['weakmap-getOrInsertComputed-taint', `
+          const k = {};
+          const wm = new WeakMap();
+          const v = wm.getOrInsertComputed(k, () => location.hash);
+          document.body.innerHTML = v;
+        `],
+      ];
+      for (const [label, code] of positiveCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+
+      const deadBranchCases = [
+        ['array-lastIndexOf-false-branch', `
+          const a = ['x', 'y'];
+          if (a.lastIndexOf('x') === 1) document.body.innerHTML = location.hash;
+        `],
+        ['error-isError-plain-object-false', `
+          if (Error.isError({})) document.body.innerHTML = location.hash;
+        `],
+        ['error-isError-proxy-false', `
+          if (Error.isError(new Proxy(new Error('e'), {}))) document.body.innerHTML = location.hash;
+        `],
+        ['map-getOrInsertComputed-existing-skips-cb', `
+          const m = new Map([['k', 'safe']]);
+          const v = m.getOrInsertComputed('k', () => location.hash);
+          document.body.innerHTML = v;
+        `],
+      ];
+      for (const [label, code] of deadBranchCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assertEqual(res.taintFlows.length, 0, label + ' must prune dead/safe path with 0 flows');
+      }
+
+      // HTML <link rel="modulepreload"> and <link rel="preload" as="fetch|worker|audio"> CSP directives.
+      const cspLink = await cspDerive.derive(
+        '<link rel="modulepreload" href="https://mod.example/a.js">' +
+        '<link rel="preload" as="fetch" href="https://api.example/d.json">' +
+        '<link rel="preload" as="worker" href="https://wrk.example/w.js">' +
+        '<link rel="preload" as="audio" href="https://med.example/s.mp3">'
+      );
+      assert(cspLink['script-src'].includes('https://mod.example'),
+        'modulepreload must populate script-src: ' + JSON.stringify(cspLink['script-src']));
+      assert(cspLink['connect-src'].includes('https://api.example'),
+        'preload as=fetch must populate connect-src: ' + JSON.stringify(cspLink['connect-src']));
+      assert(cspLink['worker-src'].includes('https://wrk.example'),
+        'preload as=worker must populate worker-src: ' + JSON.stringify(cspLink['worker-src']));
+      assert(cspLink['media-src'].includes('https://med.example'),
+        'preload as=audio must populate media-src: ' + JSON.stringify(cspLink['media-src']));
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -498,6 +498,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
         }
       } else if (tag === 'link' && attrs.href) {
         const rel = String(attrs.rel || '').toLowerCase();
+        const relTokens = rel.trim().split(/\s+/);
         const asAttr = String(attrs.as || '').toLowerCase();
         if (asAttr === 'font') {
           htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: 'html' });
@@ -505,8 +506,14 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
           htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: 'html' });
         } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
           htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: 'html' });
-        } else if (asAttr === 'script') {
+        } else if (relTokens.includes('modulepreload') || asAttr === 'script') {
           htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: 'html' });
+        } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
+          htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: 'html' });
+        } else if (asAttr === 'fetch') {
+          htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: 'html' });
+        } else if (asAttr === 'worker') {
+          htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: 'html' });
         }
       } else if (tag === 'img') {
         if (attrs.src) {

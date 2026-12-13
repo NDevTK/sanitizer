@@ -27,7 +27,7 @@ function createArrayBuiltins(deps) {
     'join', 'toString', 'concat', 'slice', 'at', 'toReversed', 'with',
     'toSorted', 'toSpliced', 'flat', 'forEach', 'map', 'flatMap', 'filter',
     'find', 'findLast', 'findIndex', 'findLastIndex', 'some', 'every',
-    'reduce', 'reduceRight', 'includes', 'indexOf',
+    'reduce', 'reduceRight', 'includes', 'indexOf', 'lastIndexOf',
   ]);
   const PROXY_ARRAY_MUTATE_METHODS = new Set([
     'push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin',
@@ -1510,24 +1510,40 @@ function createArrayBuiltins(deps) {
             return { state, value: hasInit ? effectiveArgs[1] : D.concrete(undefined, undefined, loc) };
           }
           case 'includes':
-          case 'indexOf': {
+          case 'indexOf':
+          case 'lastIndexOf': {
             const searchVal = unwrapPromiseValue(effectiveArgs[0]);
             const fromArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
             const hasValidFrom = !fromArg ||
               (fromArg.kind === D.V.CONCRETE && (fromArg.value === undefined || typeof fromArg.value === 'number'));
             if (info.exactLen !== null && hasValidFrom) {
               const len = info.exactLen;
-              let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : 0;
-              if (start < 0) start = Math.max(len + start, 0);
               const elems = [];
               let allConcretePrim = true;
-              for (let i = start; i < len; i++) {
-                const ev = hasOwn(info.fields, String(i))
-                  ? info.fields[String(i)]
-                  : D.concrete(undefined, undefined, loc);
-                elems.push({ idx: i, val: ev });
-                if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
-                  allConcretePrim = false;
+              if (m === 'lastIndexOf') {
+                let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : (len - 1);
+                if (start < 0) start = len + start;
+                if (start >= len) start = len - 1;
+                for (let i = start; i >= 0; i--) {
+                  if (!hasOwn(info.fields, String(i))) continue;
+                  const ev = info.fields[String(i)];
+                  elems.push({ idx: i, val: ev });
+                  if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
+                    allConcretePrim = false;
+                  }
+                }
+              } else {
+                let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : 0;
+                if (start < 0) start = Math.max(len + start, 0);
+                for (let i = start; i < len; i++) {
+                  if (m === 'indexOf' && !hasOwn(info.fields, String(i))) continue;
+                  const ev = hasOwn(info.fields, String(i))
+                    ? info.fields[String(i)]
+                    : D.concrete(undefined, undefined, loc);
+                  elems.push({ idx: i, val: ev });
+                  if (!ev || ev.kind !== D.V.CONCRETE || (typeof ev.value === 'object' && ev.value !== null)) {
+                    allConcretePrim = false;
+                  }
                 }
               }
               if (allConcretePrim) {

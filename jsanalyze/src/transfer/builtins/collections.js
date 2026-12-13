@@ -270,6 +270,60 @@ function createCollectionBuiltins(deps) {
             }
             return { state, value: undef };
           }
+          case 'getOrInsert':
+          case 'getOrInsertComputed': {
+            const keyVal = unwrapPromiseValue(effectiveArgs[0]);
+            const slot = mapKeyForValue(keyVal);
+            const hasExact = !!(slot && hasOwn(entries, slot));
+            if (hasExact && !weak && !anyVal) {
+              return { state, value: entries[slot] };
+            }
+            let insVal;
+            if (m === 'getOrInsertComputed') {
+              const cb = effectiveArgs[1];
+              if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+                const r = await invokeCalleeValue(
+                  ctx, state, instr, cb, D.concrete(undefined, undefined, loc),
+                  [keyVal || D.concrete(undefined, undefined, loc)], loc
+                );
+                state = r.state;
+                insVal = r.value;
+              } else {
+                insVal = D.concrete(undefined, undefined, loc);
+              }
+            } else {
+              insVal = effectiveArgs.length >= 2 ? effectiveArgs[1] : D.concrete(undefined, undefined, loc);
+            }
+            const curCell = D.overlayGet(state.heap, tv.objId) || mCell;
+            const curEntries = curCell.entries || Object.create(null);
+            const curAny = D.cellMeta(curCell, 'any');
+            const entryPatch = Object.create(null);
+            const metaPatch = Object.create(null);
+            let hasEntry = false, hasMeta = false;
+            if (slot) {
+              entryPatch[slot] = ((weak || hasOwn(curEntries, slot)) && hasOwn(curEntries, slot))
+                ? D.join(curEntries[slot], insVal)
+                : insVal;
+              hasEntry = true;
+            } else {
+              metaPatch.any = curAny ? D.join(curAny, insVal) : insVal;
+              hasMeta = true;
+            }
+            if (keyVal) {
+              const prevKeys = D.cellMeta(curCell, 'keys');
+              metaPatch.keys = prevKeys ? D.join(prevKeys, keyVal) : keyVal;
+              hasMeta = true;
+            }
+            const updates = {};
+            if (hasEntry) updates.entries = entryPatch;
+            if (hasMeta) updates.meta = metaPatch;
+            const nc = D.cellPatchMaps(curCell, updates);
+            state = replaceHeapCell(state, tv.objId, nc, weak);
+            let retVal = insVal;
+            if (hasExact) retVal = D.join(entries[slot], retVal);
+            if (curAny) retVal = D.join(curAny, retVal);
+            return { state, value: retVal };
+          }
           case 'has': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const slot = mapKeyForValue(keyVal);

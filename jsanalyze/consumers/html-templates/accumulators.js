@@ -591,24 +591,6 @@ function getSingleHtmlWriteTemplate(branchNode, varName, targetProp) {
   return childTemplateFromExpr(e.right, targetProp);
 }
 
-// getSingleStringWrite — look inside an IfStatement branch
-// body and return the string literal assigned to `varName`,
-// or null when the shape isn't `{ varName = <lit> }` or
-// `varName = <lit>`.
-function getSingleStringWrite(branchNode, varName) {
-  if (!branchNode) return null;
-  let stmt = branchNode;
-  if (branchNode.type === 'BlockStatement') {
-    if (branchNode.body.length !== 1) return null;
-    stmt = branchNode.body[0];
-  }
-  if (!stmt || stmt.type !== 'ExpressionStatement') return null;
-  const e = stmt.expression;
-  if (!e || e.type !== 'AssignmentExpression' || e.operator !== '=') return null;
-  if (!e.left || e.left.type !== 'Identifier' || e.left.name !== varName) return null;
-  return isPureStringLiteral(e.right);
-}
-
 // concreteTemplate — build a `{kind: 'concrete'}` template
 // for a literal HTML string. The consumer's emitFromTemplate
 // walks the parsed tree to emit DOM calls.

@@ -12,7 +12,7 @@ const TF = require('../../taint-facts.js');
 
 function createCoreBuiltins(deps) {
   const {
-    PROMISE_METHODS,
+    ERROR_CTORS, PROMISE_METHODS,
     hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
     collectReachableHeapTaint, extractValueFormula, formulaForValue,
     isStringLikeValue, buildConcreteRegExpValue,
@@ -959,6 +959,39 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
 
   async function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+    // --- 4z. ES2025 Error.isError(arg) (checks internal [[ErrorData]] without unwrapping Proxy) ---
+    if (tvBuiltin === 'Error' && m === 'isError') {
+      const arg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.opaque([], 'Boolean', loc) };
+      const vars = D.disjunctVariants(arg);
+      let acc = null;
+      for (let i = 0; i < vars.length; i++) {
+        const v = vars[i];
+        let b = null;
+        if (!v || v.kind === D.V.CONCRETE || v.kind === D.V.INTERVAL ||
+            v.kind === D.V.STR_PATTERN || v.kind === D.V.ONE_OF ||
+            v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
+          b = false;
+        } else if (v.kind === D.V.OBJECT && v.objId) {
+          const c = D.overlayGet(state.heap, v.objId);
+          if (c) {
+            b = c.kind === 'Error' || c.kind === 'DOMException' ||
+              (c.kind !== 'Proxy' && !!(
+                (c.typeName && (ERROR_CTORS.has(c.typeName) || c.typeName === 'DOMException')) ||
+                (v.typeName && (ERROR_CTORS.has(v.typeName) || v.typeName === 'DOMException'))
+              ));
+          }
+        } else if (v.kind === D.V.OPAQUE && v.typeName) {
+          if (ERROR_CTORS.has(v.typeName) || v.typeName === 'DOMException') b = true;
+          else if (v.typeName !== 'Object' && v.typeName !== 'unknown' && v.typeName !== 'any') b = false;
+        }
+        const bv = b !== null
+          ? D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b))
+          : D.opaque([], 'Boolean', loc);
+        acc = acc ? D.join(acc, bv) : bv;
+      }
+      return { state, value: acc || D.opaque([], 'Boolean', loc) };
+    }
     // --- 5. JSON static methods ---
     if (tvBuiltin === 'JSON') {
       if (m === 'stringify') {

@@ -463,6 +463,7 @@ const tests = [
       };
       const unusedTopRequires = [];
       const unusedFactoryDeps = [];
+      const deadLocalFns = [];
       for (const gf of graphFiles) {
         const rel = path.relative(pkgRoot, gf);
         const src = fs.readFileSync(gf, 'utf8');
@@ -523,11 +524,27 @@ const tests = [
             }
           }
         }
+        const checkDeadFns = (stmts, container) => {
+          for (const s of stmts) {
+            if (s.type === 'FunctionDeclaration' && s.id && s.id.name) {
+              const usedOutside = collectUsedIdents(container, new Set([s]));
+              if (!usedOutside.has(s.id.name)) deadLocalFns.push(rel + '::' + s.id.name);
+            }
+          }
+        };
+        checkDeadFns(ast.body, ast);
+        for (const stmt of ast.body) {
+          if (stmt.type === 'FunctionDeclaration' && stmt.id && /^create[A-Z]/.test(stmt.id.name) && stmt.body) {
+            checkDeadFns(stmt.body.body, stmt.body);
+          }
+        }
       }
       assertEqual(unusedTopRequires.length, 0,
         'src/ and consumers/ must not carry unused top-level require() bindings: ' + unusedTopRequires.join(', '));
       assertEqual(unusedFactoryDeps.length, 0,
         'src/transfer/ and src/ir/ factories must not destructure unused deps/hooks: ' + unusedFactoryDeps.join(', '));
+      assertEqual(deadLocalFns.length, 0,
+        'src/ and consumers/ must not carry dead local function declarations: ' + deadLocalFns.join(', '));
 
       // Zero unused internal module.exports across src/ (excluding public API re-exports).
       const publicApiKeys = new Set();

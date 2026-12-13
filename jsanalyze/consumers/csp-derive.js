@@ -77,10 +77,6 @@ const TEXT_INSERT_METHODS = new Set([
   'append', 'prepend', 'replaceChildren', 'insertAdjacentText',
 ]);
 
-function isDefinitelyCallableValue(v) {
-  return V.isAlwaysCallable(v);
-}
-
 function mayBeStringCodeArg(v) {
   return V.mayBeStringCode(v);
 }

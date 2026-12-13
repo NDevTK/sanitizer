@@ -1377,6 +1377,15 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
   `Collator`, `PluralRules`, `RelativeTimeFormat`, `DisplayNames`, `Segmenter`)
   preserving reachable taint across `format` / `formatToParts` / `segment`.
 
+### D42. `<link rel="modulepreload">` / preload CSP, `Array.prototype.lastIndexOf`, `Error.isError`, `Map`/`WeakMap` `getOrInsert`/`getOrInsertComputed` & zero dead local functions
+
+- **Static HTML `<link>` CSP resource extraction (`src/pipeline/prepare.js`).**
+  Added `<link rel="modulepreload" href="...">` (`script-src`) plus `<link rel="preload" as="fetch"|"worker"|"audio"|"video"|"track">` (`connect-src` / `worker-src` / `media-src`) to HTML directive scanning, matching dynamic DOM link rules in `consumers/csp-derive.js`.
+- **Precision builtins (`builtins/array.js`, `builtins/core.js`, `builtins/collections.js`, `default-typedb.js`, `typedb-es-builtins.js`).**
+  Implemented `Array.prototype.lastIndexOf` (concrete reverse search with `fromIndex` and hole skipping, symbolic SMT ITE formulas, and Proxy-wrapped Array support), ES2025 `Error.isError` (checking internal `[[ErrorData]]` without unwrapping Proxies, folding definite `true`/`false` branches), and `Map`/`WeakMap` `getOrInsert` + `getOrInsertComputed` (invoking the callback only when the key is not definitely present and persisting inserted values in the heap cell).
+- **Zero dead local functions guard (`consumers/csp-derive.js`, `consumers/html-templates/accumulators.js`, `test/architecture-boundary.test.js`).**
+  Removed the last two dead local functions (`isDefinitelyCallableValue`, `getSingleStringWrite`) and added a permanent iterative AST check in `test/architecture-boundary.test.js` forbidding dead module-level and factory-level `FunctionDeclaration`s across all of `src/` and `consumers/`.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy
