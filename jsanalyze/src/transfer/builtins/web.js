@@ -320,16 +320,93 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     }
     // --- 4a0. Static `data:` URL Response body readers (no network taint) ---
     if (tv.typeName === 'Response' && tv.staticDataUrl) {
-      if (m === 'blob' || m === 'text' || m === 'json' || m === 'arrayBuffer' || m === 'formData') {
+      if (m === 'blob' || m === 'text' || m === 'json' || m === 'arrayBuffer' || m === 'formData' || m === 'bytes') {
         const inner = m === 'blob' ? 'Blob'
           : (m === 'text' ? 'String'
             : (m === 'json' ? 'Object'
-              : (m === 'formData' ? 'FormData' : 'ArrayBuffer')));
+              : (m === 'formData' ? 'FormData'
+                : (m === 'bytes' ? 'Uint8Array' : 'ArrayBuffer'))));
         return { state, value: wrapPromiseValue(D.opaque([], inner, loc), loc) };
       }
       if (m === 'clone') {
         return { state, value: tv };
       }
+    }
+
+    // --- 4a1. `TextEncoder.prototype.encodeInto(source, destination)` ---
+    if (tv.typeName === 'TextEncoder' && m === 'encodeInto') {
+      const srcArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete('', 'string', loc);
+      const dstArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const reached = collectReachableHeapTaint(state, srcArg ? [srcArg] : []);
+      const byteVal = D.opaque(reached.chainIds, 'Number', loc, reached.labels);
+      const dstVars = dstArg ? D.disjunctVariants(dstArg) : [];
+      const multiWeak = weak || dstVars.length > 1;
+      let exactRead = null;
+      let exactWritten = null;
+      const srcConcreteStr = (srcArg && srcArg.kind === D.V.CONCRETE && typeof srcArg.value === 'string')
+        ? srcArg.value : null;
+      for (let di = 0; di < dstVars.length; di++) {
+        const dv = dstVars[di];
+        if (!dv || dv.kind !== D.V.OBJECT || !dv.objId) continue;
+        const dc = D.overlayGet(state.heap, dv.objId);
+        if (!dc || dc.kind !== 'TypedArray') continue;
+        const prevAny = D.cellMeta(dc, 'any');
+        const nextAny = prevAny ? D.join(prevAny, byteVal) : byteVal;
+        const nf = Object.assign(Object.create(null), dc.fields);
+        for (const k in nf) {
+          if (/^\d+$/.test(k)) nf[k] = D.join(nf[k], byteVal);
+        }
+        state = replaceHeapCell(state, dv.objId, D.cellPatchMaps(dc, {
+          fields: nf,
+          meta: { any: nextAny },
+        }), multiWeak);
+        // Propagate into the backing ArrayBuffer cell so views (`new DataView(buf)`,
+        // `new TextDecoder().decode(buf.buffer)`) observe the written bytes.
+        const bufRef = dc.fields && dc.fields.buffer;
+        if (bufRef && bufRef.kind === D.V.OBJECT && bufRef.objId) {
+          const bc = D.overlayGet(state.heap, bufRef.objId);
+          if (bc && bc.kind === 'ArrayBuffer') {
+            const bPrevAny = D.cellMeta(bc, 'any');
+            const bNextAny = bPrevAny ? D.join(bPrevAny, byteVal) : byteVal;
+            state = replaceHeapCell(state, bufRef.objId, D.cellPatchMaps(bc, {
+              meta: { any: bNextAny },
+            }), true);
+          }
+        }
+        if (dstVars.length === 1 && srcConcreteStr !== null &&
+            dc.fields && dc.fields.length && dc.fields.length.kind === D.V.CONCRETE &&
+            typeof dc.fields.length.value === 'number' && dc.fields.length.value >= 0) {
+          const cap = Math.trunc(dc.fields.length.value);
+          let readUnits = 0;
+          let writtenBytes = 0;
+          for (let si = 0; si < srcConcreteStr.length; ) {
+            const cp = srcConcreteStr.codePointAt(si);
+            const units = cp > 0xffff ? 2 : 1;
+            const bytes = cp <= 0x7f ? 1 : (cp <= 0x7ff ? 2 : (cp <= 0xffff ? 3 : 4));
+            if (writtenBytes + bytes > cap) break;
+            writtenBytes += bytes;
+            readUnits += units;
+            si += units;
+          }
+          exactRead = readUnits;
+          exactWritten = writtenBytes;
+        }
+      }
+      const resId = siteObjId(ctx, state, instr, 'teio');
+      const resFields = Object.create(null);
+      resFields.read = exactRead !== null
+        ? D.withFormula(D.concrete(exactRead, 'number', loc), SMT.mkConst(exactRead))
+        : D.interval(0, Infinity, loc, undefined, true);
+      resFields.written = exactWritten !== null
+        ? D.withFormula(D.concrete(exactWritten, 'number', loc), SMT.mkConst(exactWritten))
+        : D.interval(0, Infinity, loc, undefined, true);
+      state = writeHeapCell(state, resId, Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(resFields),
+        typeName: 'Object',
+        origin: loc,
+      }));
+      return { state, value: D.objectRef(resId, 'Object', loc) };
     }
 
     if (tv.kind === D.V.OBJECT && tv.objId) {

@@ -633,11 +633,19 @@ function createConstruct(deps) {
                 const subContent = subBlob && subBlob.kind === 'Blob' ? D.cellMeta(subBlob, 'blobContent') : null;
                 if (subContent) {
                   ev = subContent;
+                } else {
+                  const subReached = collectReachableHeapTaint(state, [ev]);
+                  if (subReached.labels.size > 0) labels = mergeLabelSets(labels, subReached.labels);
+                  for (const id of subReached.chainIds) {
+                    if (chainIds.indexOf(id) < 0) chainIds.push(id);
+                  }
                 }
               }
               if (ev.labels && ev.labels.size > 0) labels = mergeLabelSets(labels, ev.labels);
               if (ev.assumptionIds) {
-                for (const id of ev.assumptionIds) chainIds.push(id);
+                for (const id of ev.assumptionIds) {
+                  if (chainIds.indexOf(id) < 0) chainIds.push(id);
+                }
               }
               if (ev.kind === D.V.CONCRETE) {
                 const s = String(ev.value);

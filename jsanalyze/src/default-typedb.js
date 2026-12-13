@@ -131,7 +131,7 @@ const DEFAULT_TYPE_DB = {
     DataTransfer: {
       sourceScope: 'call',
       props: {
-        files: { source: 'file', delivery: 'file-drop' },
+        files: { source: 'file', delivery: 'file-drop', readType: 'FileList' },
       },
       methods: {
         getData: { source: 'dragdrop', returnType: 'String', delivery: 'file-drop' },
@@ -738,7 +738,10 @@ const DEFAULT_TYPE_DB = {
     },
     HTMLInputElement: {
       extends: 'HTMLElement',
-      props: { formAction: { sink: 'url', severity: 'medium', exploit: 'url-javascript-scheme' } },
+      props: {
+        formAction: { sink: 'url', severity: 'medium', exploit: 'url-javascript-scheme' },
+        files:      { readType: 'FileList' },
+      },
     },
     HTMLButtonElement: {
       extends: 'HTMLElement',
@@ -808,6 +811,7 @@ const DEFAULT_TYPE_DB = {
         blob:        { source: 'network', returnType: 'Promise', innerType: 'Blob' },
         arrayBuffer: { source: 'network', returnType: 'Promise', innerType: 'ArrayBuffer' },
         formData:    { source: 'network', returnType: 'Promise', innerType: 'FormData' },
+        bytes:       { source: 'network', returnType: 'Promise', innerType: 'Uint8Array' },
         clone:       { returnType: 'Response' },
       },
     },
@@ -1203,10 +1207,11 @@ const DEFAULT_TYPE_DB = {
     // Blob / File: opaque file content.
     Blob: {
       methods: {
-        text:      { source: 'file', returnType: 'Promise' },
-        arrayBuffer: { source: 'file', returnType: 'Promise' },
-        stream:    { source: 'file' },
-        slice:     { returnType: 'Blob', preservesLabelsFromReceiver: true },
+        text:        { source: 'file', returnType: 'Promise', innerType: 'String' },
+        arrayBuffer: { source: 'file', returnType: 'Promise', innerType: 'ArrayBuffer' },
+        bytes:       { source: 'file', returnType: 'Promise', innerType: 'Uint8Array' },
+        stream:      { source: 'file', returnType: 'ReadableStream' },
+        slice:       { returnType: 'Blob', preservesLabelsFromReceiver: true },
       },
     },
     File: {
@@ -1858,11 +1863,20 @@ const DEFAULT_TYPE_DB = {
       construct: { returnType: 'MessageChannel' },
     },
     TextEncoder: {
+      props: {
+        encoding: { readType: 'String' },
+      },
       methods: {
-        encode: { returnType: 'Uint8Array', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
+        encode:     { returnType: 'Uint8Array', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
+        encodeInto: { returnType: 'Object' },
       },
     },
     TextDecoder: {
+      props: {
+        encoding:  { readType: 'String' },
+        fatal:     { readType: 'Boolean' },
+        ignoreBOM: { readType: 'Boolean' },
+      },
       methods: {
         decode: { returnType: 'String', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
       },

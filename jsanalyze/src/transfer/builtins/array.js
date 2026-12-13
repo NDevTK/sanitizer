@@ -135,6 +135,69 @@ function createArrayBuiltins(deps) {
           const contentVal = D.cellMeta(cell, 'blobContent') || D.concrete('', 'string', loc);
           return { state, value: wrapPromiseValue(contentVal, loc) };
         }
+        if (m === 'arrayBuffer' || m === 'bytes') {
+          const contentVal = D.cellMeta(cell, 'blobContent') || D.concrete('', 'string', loc);
+          let labels = (contentVal.labels && contentVal.labels.size > 0) ? contentVal.labels : D.EMPTY_LABELS;
+          if (tv.labels && tv.labels.size > 0) labels = mergeLabelSets(labels, tv.labels);
+          const chainIds = [];
+          if (contentVal.assumptionIds) {
+            for (const id of contentVal.assumptionIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+          }
+          if (tv.assumptionIds) {
+            for (const id of tv.assumptionIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+          }
+          let byteLenVal = D.opaque([], 'Number', loc);
+          if (contentVal.kind === D.V.CONCRETE && typeof contentVal.value === 'string') {
+            let utf8Len = 0;
+            const s = contentVal.value;
+            for (let si = 0; si < s.length; si++) {
+              const cp = s.codePointAt(si);
+              if (cp > 0xffff) si++;
+              if (cp <= 0x7f) utf8Len += 1;
+              else if (cp <= 0x7ff) utf8Len += 2;
+              else if (cp <= 0xffff) utf8Len += 3;
+              else utf8Len += 4;
+            }
+            byteLenVal = D.withFormula(D.concrete(utf8Len, 'number', loc), SMT.mkConst(utf8Len));
+          }
+          const byteAny = (labels.size > 0 || chainIds.length > 0)
+            ? D.opaque(chainIds, 'Number', loc, labels)
+            : null;
+          const abId = siteObjId(ctx, state, instr, m === 'bytes' ? 'bbab' : 'bab');
+          const abCellObj = {
+            kind: 'ArrayBuffer',
+            fields: Object.freeze({ byteLength: byteLenVal }),
+            typeName: 'ArrayBuffer',
+            origin: loc,
+          };
+          if (byteAny) abCellObj.meta = Object.freeze({ any: byteAny });
+          state = writeHeapCell(state, abId, Object.freeze(abCellObj));
+          let abRef = D.objectRef(abId, 'ArrayBuffer', loc, labels);
+          if (chainIds.length > 0) abRef = D.withAssumptionIds(abRef, chainIds);
+          if (contentVal.formula) abRef = D.withFormula(abRef, contentVal.formula);
+          if (m === 'arrayBuffer') {
+            return { state, value: wrapPromiseValue(abRef, loc) };
+          }
+          const u8Id = siteObjId(ctx, state, instr, 'bbu8');
+          const u8Fields = Object.create(null);
+          u8Fields.BYTES_PER_ELEMENT = D.concrete(1, 'number', loc);
+          u8Fields.length = byteLenVal;
+          u8Fields.byteLength = byteLenVal;
+          u8Fields.byteOffset = D.concrete(0, 'number', loc);
+          u8Fields.buffer = abRef;
+          const u8CellObj = {
+            kind: 'TypedArray',
+            fields: Object.freeze(u8Fields),
+            typeName: 'Uint8Array',
+            origin: loc,
+          };
+          if (byteAny) u8CellObj.meta = Object.freeze({ any: byteAny });
+          state = writeHeapCell(state, u8Id, Object.freeze(u8CellObj));
+          let u8Ref = D.objectRef(u8Id, 'Uint8Array', loc, labels);
+          if (chainIds.length > 0) u8Ref = D.withAssumptionIds(u8Ref, chainIds);
+          if (contentVal.formula) u8Ref = D.withFormula(u8Ref, contentVal.formula);
+          return { state, value: wrapPromiseValue(u8Ref, loc) };
+        }
         if (m === 'slice') {
           const startArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
           const endArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;

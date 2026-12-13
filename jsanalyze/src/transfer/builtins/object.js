@@ -197,6 +197,86 @@ function createObjectBuiltins(deps) {
           nextNonWritable.delete(ks);
         }
       }
+      // ECMA-262 §10.4.2.1: Array exotic [[DefineOwnProperty]] keeps `.length`
+      // coherent on integer index writes, truncates elements >= new length, and
+      // invalidates cached string-split metadata.
+      if (tc0.kind === 'Array' || tgt.typeName === 'Array') {
+        if (D.cellMeta(nextCell, 'splitSource') || D.cellMeta(nextCell, 'splitSep')) {
+          nextCell = D.cellDeleteMeta(nextCell, 'splitSource', 'splitSep');
+        }
+        if (ks === 'length' && hasValue && !isAccessor) {
+          const nv = unwrapPromiseValue(propVal);
+          let exactN = null;
+          if (nv && nv.kind === D.V.CONCRETE &&
+              (typeof nv.value === 'number' || typeof nv.value === 'string')) {
+            const num = Number(nv.value);
+            if (Number.isInteger(num) && num >= 0 && num <= 0xffffffff) {
+              exactN = num;
+            }
+          }
+          if (nextCell.fields) {
+            let nf = null;
+            let ng = null;
+            let ns = null;
+            if (exactN !== null && nv && typeof nv.value !== 'number') {
+              nf = Object.assign(Object.create(null), nextCell.fields);
+              const normLen = D.concrete(exactN, 'number', loc, nv.labels);
+              nf.length = (w && prevVal !== undefined) ? D.join(prevVal, normLen) : normLen;
+            }
+            for (const k in nextCell.fields) {
+              const n = Number(k);
+              if (!Number.isInteger(n) || n < 0 || String(n) !== k) continue;
+              if (exactN !== null && n < exactN) continue;
+              if (!nf) nf = Object.assign(Object.create(null), nextCell.fields);
+              if (exactN !== null && !w) {
+                delete nf[k];
+                if (nextNonEnum) nextNonEnum.delete(k);
+                if (nextNonWritable) nextNonWritable.delete(k);
+              } else {
+                nf[k] = D.join(nextCell.fields[k], D.concrete(undefined, undefined, loc));
+              }
+            }
+            if (exactN !== null && !w && nextCell.getters) {
+              for (const k in nextCell.getters) {
+                const n = Number(k);
+                if (!Number.isInteger(n) || n < 0 || String(n) !== k || n < exactN) continue;
+                if (!ng) ng = Object.assign(Object.create(null), nextCell.getters);
+                delete ng[k];
+              }
+            }
+            if (exactN !== null && !w && nextCell.setters) {
+              for (const k in nextCell.setters) {
+                const n = Number(k);
+                if (!Number.isInteger(n) || n < 0 || String(n) !== k || n < exactN) continue;
+                if (!ns) ns = Object.assign(Object.create(null), nextCell.setters);
+                delete ns[k];
+              }
+            }
+            if (nf || ng || ns) {
+              const truncPatch = Object.create(null);
+              if (nf) truncPatch.fields = Object.freeze(nf);
+              if (ng) truncPatch.getters = Object.freeze(ng);
+              if (ns) truncPatch.setters = Object.freeze(ns);
+              nextCell = Object.freeze(Object.assign({}, nextCell, truncPatch));
+            }
+          }
+        } else {
+          const idx = Number(ks);
+          if (Number.isInteger(idx) && idx >= 0 && idx < 0xffffffff && String(idx) === ks) {
+            const oldLen = tc0.fields && tc0.fields.length;
+            if (oldLen && oldLen.kind === D.V.CONCRETE && typeof oldLen.value === 'number' &&
+                idx + 1 > oldLen.value) {
+              if (tc0.nonWritable && tc0.nonWritable.has('length')) {
+                return markMayThrow(state);
+              }
+              const nextLen = D.concrete(idx + 1, 'number', loc);
+              const nf = Object.assign(Object.create(null), nextCell.fields);
+              nf.length = w ? D.join(oldLen, nextLen) : nextLen;
+              nextCell = Object.freeze(Object.assign({}, nextCell, { fields: Object.freeze(nf) }));
+            }
+          }
+        }
+      }
       const nextObj = Object.assign({}, nextCell);
       if (nextNonEnum && nextNonEnum.size > 0) nextObj.nonEnum = D.freezeSet(nextNonEnum);
       else delete nextObj.nonEnum;

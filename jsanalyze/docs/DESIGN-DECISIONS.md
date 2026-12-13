@@ -1386,6 +1386,17 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
 - **Zero dead local functions guard (`consumers/csp-derive.js`, `consumers/html-templates/accumulators.js`, `test/architecture-boundary.test.js`).**
   Removed the last two dead local functions (`isDefinitelyCallableValue`, `getSingleStringWrite`) and added a permanent iterative AST check in `test/architecture-boundary.test.js` forbidding dead module-level and factory-level `FunctionDeclaration`s across all of `src/` and `consumers/`.
 
+### D43. `Blob`/`File`/`Response` `.bytes()` & `.arrayBuffer()`, `FileList` typing, `Object.defineProperty` on Arrays, `JSON.stringify` `PropertyList` & `TextEncoder.prototype.encodeInto`
+
+- **Binary body readers & `FileList` typing (`builtins/array.js`, `builtins/web.js`, `construct.js`, `default-typedb.js`).**
+  Modeled `Blob.prototype.bytes()` and `Blob.prototype.arrayBuffer()` directly on live `Blob`/`File` heap cells (returning live `Uint8Array` / `ArrayBuffer` cells carrying exact UTF-8 byte lengths, formulas, and content labels — eliminating false positives on `new Blob(['safe']).arrayBuffer()` and preserving true source labels on tainted blobs), propagated reachable heap taint from `TypedArray`/`ArrayBuffer` parts in `new Blob(parts)`, added `bytes` to `Blob`, `Response`, and `staticDataUrl` `Response` readers, and declared `files: { readType: 'FileList' }` on `HTMLInputElement` and `DataTransfer`.
+- **ECMA-262 §10.4.2.1 Array exotic `[[DefineOwnProperty]]` (`builtins/object.js`).**
+  `definePropertyOnTarget` now updates `.length` when defining an integer index `>= length` (respecting non-writable `length`), truncates elements/accessors/descriptor flags at indices `>= newLength` on `length` definition (including numeric strings), and clears stale `splitSource`/`splitSep` metadata across `Object.defineProperty`, `Object.defineProperties`, and `Reflect.defineProperty`.
+- **ECMA-262 §25.5.2 `JSON.stringify` `PropertyList`, non-enumerable, and Symbol semantics (`builtins/core.js`).**
+  Added `extractJsonReplacerWhitelist` (supporting exact concrete Arrays and Proxy-wrapped Arrays, falling back soundly whenever length or any element is symbolic) and `collectJsonReachableTaint`, threading `PropertyList` through `applyJsonStringifyHooks`, `serializeConcreteHeapJson`, and fallback reachability collection (leaving Array elements unfiltered while filtering non-Array objects and Proxy targets, and skipping non-enumerable and Symbol properties on plain objects when no `PropertyList` is active).
+- **`TextEncoder.prototype.encodeInto` (`builtins/web.js`, `default-typedb.js`).**
+  Propagates reachable taint from the encoded source string into both the destination `TypedArray` cell and its backing `ArrayBuffer`, and returns a `{ read, written }` object cell (computing exact UTF-16 code-unit / UTF-8 byte counts for concrete inputs).
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

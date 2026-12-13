@@ -2566,6 +2566,143 @@ const tests = [
         'preload as=audio must populate media-src: ' + JSON.stringify(cspLink['media-src']));
     },
   },
+  {
+    name: 'design 29: Blob/File/Response bytes & arrayBuffer, HTMLInputElement/DataTransfer FileList, Array defineProperty, JSON.stringify PropertyList & TextEncoder.encodeInto',
+    async fn() {
+      const api = require('../src/index.js');
+
+      const positiveCases = [
+        ['blob-bytes-tainted', 'url', `
+          const b = new Blob([location.hash]);
+          b.bytes().then(u8 => { document.body.innerHTML = new TextDecoder().decode(u8); });
+        `],
+        ['file-bytes-tainted', 'url', `
+          const f = new File([location.hash], 'a.txt');
+          f.bytes().then(u8 => { document.body.innerHTML = new TextDecoder().decode(u8); });
+        `],
+        ['blob-arrayBuffer-preserves-source-label', 'url', `
+          const b = new Blob([location.hash]);
+          b.arrayBuffer().then(ab => { document.body.innerHTML = new TextDecoder().decode(ab); });
+        `],
+        ['input-files-bytes', 'file', `
+          const inp = document.querySelector('input');
+          inp.files[0].bytes().then(u8 => { document.body.innerHTML = new TextDecoder().decode(u8); });
+        `],
+        ['drop-files-bytes', 'file', `
+          document.addEventListener('drop', e => {
+            e.dataTransfer.files[0].bytes().then(u8 => { document.body.innerHTML = new TextDecoder().decode(u8); });
+          });
+        `],
+        ['fetch-response-bytes', 'network', `
+          fetch('https://api.example/d').then(r => r.bytes()).then(u8 => {
+            document.body.innerHTML = new TextDecoder().decode(u8);
+          });
+        `],
+        ['defineProperty-array-index-grows-length', 'url', `
+          const a = [];
+          Object.defineProperty(a, '0', { value: location.hash, enumerable: true, writable: true, configurable: true });
+          document.body.innerHTML = a.join('');
+        `],
+        ['reflect-defineProperty-array-index', 'url', `
+          const a = [];
+          Reflect.defineProperty(a, '0', { value: location.hash });
+          document.body.innerHTML = a.join('');
+        `],
+        ['json-stringify-replacer-array-selected', 'url', `
+          document.body.innerHTML = JSON.stringify({ a: location.hash, b: 'safe' }, ['a']);
+        `],
+        ['json-stringify-replacer-array-dynamic-sound', 'url', `
+          const k = location.search;
+          document.body.innerHTML = JSON.stringify({ a: location.hash, b: 'safe' }, [k]);
+        `],
+        ['textEncoder-encodeInto-u8', 'url', `
+          const buf = new Uint8Array(64);
+          new TextEncoder().encodeInto(location.hash, buf);
+          document.body.innerHTML = new TextDecoder().decode(buf);
+        `],
+        ['textEncoder-encodeInto-backing-ab', 'url', `
+          const ab = new ArrayBuffer(64);
+          const buf = new Uint8Array(ab);
+          new TextEncoder().encodeInto(location.hash, buf);
+          document.body.innerHTML = new TextDecoder().decode(ab);
+        `],
+        ['blob-from-encodeInto-u8', 'url', `
+          const buf = new Uint8Array(64);
+          new TextEncoder().encodeInto(location.hash, buf);
+          new Blob([buf]).text().then(t => { document.body.innerHTML = t; });
+        `],
+      ];
+      for (const [label, wantSrc, code] of positiveCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+        const gotLabels = res.taintFlows.flatMap(f => f.source.map(s => s.label));
+        assert(gotLabels.includes(wantSrc),
+          label + ' must carry source label ' + wantSrc + ', got ' + JSON.stringify(gotLabels));
+      }
+
+      const safeCases = [
+        ['blob-safe-arrayBuffer', `
+          new Blob(['safe']).arrayBuffer().then(ab => { document.body.innerHTML = new TextDecoder().decode(ab); });
+        `],
+        ['blob-safe-bytes', `
+          new Blob(['safe']).bytes().then(u8 => { document.body.innerHTML = new TextDecoder().decode(u8); });
+        `],
+        ['static-data-response-bytes', `
+          fetch('data:text/plain,hello').then(r => r.bytes()).then(u8 => { document.body.innerHTML = new TextDecoder().decode(u8); });
+        `],
+        ['defineProperty-array-length-truncates', `
+          const a = [location.hash];
+          Object.defineProperty(a, 'length', { value: 0 });
+          document.body.innerHTML = a.join('');
+        `],
+        ['defineProperty-array-length-string-truncates', `
+          const a = [location.hash];
+          Object.defineProperty(a, 'length', { value: '0' });
+          document.body.innerHTML = a.join('');
+        `],
+        ['json-stringify-replacer-array-excludes', `
+          document.body.innerHTML = JSON.stringify({ a: location.hash, b: 'safe' }, ['b']);
+        `],
+        ['json-stringify-replacer-array-nested', `
+          document.body.innerHTML = JSON.stringify({ nested: { a: location.hash, b: 'safe' } }, ['nested', 'b']);
+        `],
+        ['json-stringify-replacer-array-of-objects', `
+          document.body.innerHTML = JSON.stringify([{ a: location.hash, b: 'safe' }], ['b']);
+        `],
+        ['json-stringify-replacer-array-proxy-target', `
+          const p = new Proxy({ a: location.hash, b: 'safe' }, { get(t, k) { return t[k]; } });
+          document.body.innerHTML = JSON.stringify(p, ['b']);
+        `],
+        ['json-stringify-replacer-array-proxy-list', `
+          document.body.innerHTML = JSON.stringify({ a: location.hash, b: 'safe' }, new Proxy(['b'], {}));
+        `],
+        ['json-stringify-replacer-array-concrete-fold', `
+          const s = JSON.stringify({ a: 'x', b: 'safe' }, ['b']);
+          if (s !== '{"b":"safe"}') document.body.innerHTML = location.hash;
+        `],
+        ['json-stringify-nonEnum-and-symbol-excluded', `
+          const sym = Symbol('s');
+          const o = { [sym]: location.hash, b: 'safe' };
+          Object.defineProperty(o, 'a', { value: location.hash, enumerable: false });
+          document.body.innerHTML = JSON.stringify(o);
+        `],
+        ['textEncoder-encodeInto-safe-and-counts', `
+          const buf = new Uint8Array(4);
+          const res = new TextEncoder().encodeInto('hello', buf);
+          document.body.innerHTML = new TextDecoder().decode(buf);
+          if (res.read !== 4 || res.written !== 4) document.body.innerHTML = location.hash;
+        `],
+      ];
+      for (const [label, code] of safeCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assertEqual(res.taintFlows.length, 0, label + ' must report 0 flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

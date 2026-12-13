@@ -80,15 +80,193 @@ function createCoreBuiltins(deps) {
     return { state: r.state, value: D.opaque(ids, null, loc, labels) };
   }
 
+  // Extract an exact ECMA-262 §25.5.2 `PropertyList` (Set<string>) when
+  // `JSON.stringify`'s `replacer` argument is an exact Array (or Proxy-wrapped
+  // Array) of concrete primitives. Returns `null` whenever the array length or
+  // any element is symbolic/unknown so callers fall back soundly.
+  async function extractJsonReplacerWhitelist(ctx, state, instr, replacerArg, loc) {
+    if (!replacerArg || replacerArg.kind !== D.V.OBJECT || !replacerArg.objId) {
+      return { state, whitelist: null };
+    }
+    const cell = D.overlayGet(state.heap, replacerArg.objId);
+    if (!cell) return { state, whitelist: null };
+    const collectFromConcreteItems = (items) => {
+      const wl = new Set();
+      for (let i = 0; i < items.length; i++) {
+        const ev = unwrapPromiseValue(items[i]);
+        if (!ev || ev.kind !== D.V.CONCRETE) return null;
+        if (typeof ev.value === 'string') wl.add(ev.value);
+        else if (typeof ev.value === 'number') wl.add(String(ev.value));
+      }
+      return wl;
+    };
+    if (isArrayCell(replacerArg, cell)) {
+      if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'opaqueSource')) {
+        return { state, whitelist: null };
+      }
+      const info = inspectArrayCell(cell);
+      if (info.exactLen === null || info.numKeys.length !== info.exactLen) {
+        return { state, whitelist: null };
+      }
+      const items = [];
+      for (let i = 0; i < info.exactLen; i++) items.push(info.fields[String(i)]);
+      return { state, whitelist: collectFromConcreteItems(items) };
+    }
+    if (cell.kind === 'Proxy') {
+      const ch = resolveProxyChain(state, replacerArg, null);
+      if (ch.revoked || ch.targets.length !== 1) return { state, whitelist: null };
+      const pt = ch.targets[0];
+      if (!pt || pt.kind !== D.V.OBJECT || !pt.objId) return { state, whitelist: null };
+      const ptc = D.overlayGet(state.heap, pt.objId);
+      if (!ptc || !isArrayCell(pt, ptc) || D.cellMeta(ptc, 'any') || D.cellMeta(ptc, 'opaqueSource')) {
+        return { state, whitelist: null };
+      }
+      const getChain = resolveProxyChain(state, replacerArg, 'get');
+      const readKey = async (k) => {
+        let acc = null;
+        for (let gi = 0; gi < getChain.traps.length; gi++) {
+          const tr = getChain.traps[gi];
+          const r = await invokeCalleeValue(
+            ctx, state, instr, tr.trap, tr.handler,
+            [tr.target, D.concrete(k, 'string', loc), replacerArg], loc
+          );
+          state = r.state;
+          if (r.value && r.value.kind !== D.V.BOTTOM) {
+            acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
+          }
+        }
+        for (let ti = 0; ti < getChain.targets.length; ti++) {
+          const v = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: k }, loc);
+          if (v && v.kind !== D.V.BOTTOM) {
+            acc = acc ? D.join(acc, v, ctx.typeDB) : v;
+          }
+        }
+        return acc || D.concrete(undefined, undefined, loc);
+      };
+      const lenV = await readKey('length');
+      if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
+          !Number.isInteger(lenV.value) || lenV.value < 0 || lenV.value > 256) {
+        return { state, whitelist: null };
+      }
+      const items = [];
+      for (let i = 0; i < lenV.value; i++) {
+        items.push(await readKey(String(i)));
+      }
+      return { state, whitelist: collectFromConcreteItems(items) };
+    }
+    return { state, whitelist: null };
+  }
+
+  // Strictly iterative reachability taint collector for `JSON.stringify` that
+  // respects an optional ECMA-262 `PropertyList` (`propWhitelist`) on non-Array
+  // objects (while leaving Array elements unfiltered per §25.5.2.1).
+  function collectJsonReachableTaint(state, values, propWhitelist) {
+    let labels = D.EMPTY_LABELS;
+    const chainSet = new Set();
+    const chainIds = [];
+    const visitedCells = new Set();
+    const work = [];
+    for (const v of values) {
+      if (v) work.push(v);
+    }
+    while (work.length > 0) {
+      const cur = work.pop();
+      if (!cur || cur.kind === D.V.BOTTOM) continue;
+      if (cur.kind === D.V.DISJUNCT) {
+        for (const variant of cur.variants) work.push(variant);
+        continue;
+      }
+      if (cur.labels && cur.labels.size > 0) {
+        labels = mergeLabelSets(labels, cur.labels);
+      }
+      if (cur.assumptionIds) {
+        for (const id of cur.assumptionIds) {
+          if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
+        }
+      }
+      if (cur.resolutionValue) work.push(cur.resolutionValue);
+      if (cur.kind === D.V.OBJECT && cur.objId && !visitedCells.has(cur.objId)) {
+        visitedCells.add(cur.objId);
+        const cell = D.overlayGet(state.heap, cur.objId);
+        if (!cell) continue;
+        if (cell.kind === 'Array' || cell.kind === 'Arguments' ||
+            cell.kind === 'TypedArray' || cell.kind === 'Blob') {
+          D.forEachCellValue(cell, (fv, mapName, k) => {
+            if (mapName === 'fields' && k === 'length' && cell.kind === 'Array') return;
+            if (fv) work.push(fv);
+          });
+          continue;
+        }
+        if (cell.kind === 'Proxy') {
+          const getChain = resolveProxyChain(state, cur, 'get');
+          if (getChain.traps.length > 0) {
+            D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
+          } else {
+            for (let ti = 0; ti < getChain.targets.length; ti++) {
+              if (getChain.targets[ti]) work.push(getChain.targets[ti]);
+            }
+          }
+          continue;
+        }
+        if (propWhitelist) {
+          for (const k of propWhitelist) {
+            if (cell.fields && hasOwn(cell.fields, k) && cell.fields[k]) work.push(cell.fields[k]);
+            if (cell.getters && hasOwn(cell.getters, k) && cell.getters[k]) work.push(cell.getters[k]);
+          }
+          if (cell.proto && cell.proto.kind === D.V.OBJECT && cell.proto.objId) {
+            work.push(cell.proto);
+          }
+          if (propWhitelist.size > 0) {
+            const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || null;
+            if (dyn) work.push(dyn);
+          }
+        } else if (cell.kind === 'Object' || cell.kind === 'object') {
+          if (cell.fields) {
+            for (const k in cell.fields) {
+              if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+              if (cell.fields[k]) work.push(cell.fields[k]);
+            }
+          }
+          if (cell.getters) {
+            for (const k in cell.getters) {
+              if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+              if (cell.getters[k]) work.push(cell.getters[k]);
+            }
+          }
+          if (cell.meta) {
+            for (const k in cell.meta) {
+              if (cell.meta[k]) work.push(cell.meta[k]);
+            }
+          }
+        } else {
+          D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
+        }
+      } else if (cur.kind === D.V.OPAQUE && cur.domCell && !visitedCells.has(cur.domCell)) {
+        visitedCells.add(cur.domCell);
+        const cell = D.overlayGet(state.heap, cur.domCell);
+        if (cell) {
+          if (propWhitelist) {
+            for (const k of propWhitelist) {
+              if (cell.fields && hasOwn(cell.fields, k) && cell.fields[k]) work.push(cell.fields[k]);
+            }
+          } else {
+            D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
+          }
+        }
+      }
+    }
+    return { labels, chainIds };
+  }
+
   // Runs `toJSON` and the replacer for `value` and its own properties.
   // Returns `{ state, ran, labels, chainIds }` — `ran` false when
   // neither exists, in which case the ordinary model applies.
-  async function applyJsonStringifyHooks(ctx, state, instr, value, replacer, loc) {
+  async function applyJsonStringifyHooks(ctx, state, instr, value, replacer, loc, propWhitelist) {
     let ran = false;
     let labels = D.EMPTY_LABELS;
     const chainIds = [];
     const absorb = (st, v) => {
-      const got = collectReachableHeapTaint(st, v ? [v] : []);
+      const got = collectJsonReachableTaint(st, v ? [v] : [], propWhitelist);
       labels = mergeLabelSets(labels, got.labels);
       for (const id of got.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
     };
@@ -122,6 +300,70 @@ function createCoreBuiltins(deps) {
       if (!tv || tv.kind !== D.V.OBJECT || !tv.objId) continue;
       const cell = D.overlayGet(state.heap, tv.objId);
       if (!cell) continue;
+      let isArr = isArrayCell(tv, cell);
+      if (!isArr && cell.kind === 'Proxy') {
+        const ch = resolveProxyChain(state, tv, null);
+        for (let ci = 0; ci < ch.targets.length; ci++) {
+          const pt = ch.targets[ci];
+          if (pt && pt.kind === D.V.OBJECT && pt.objId) {
+            const ptc = D.overlayGet(state.heap, pt.objId);
+            if (isArrayCell(pt, ptc)) { isArr = true; break; }
+          }
+        }
+      }
+      if (propWhitelist && !isArr) {
+        if (cell.kind === 'Proxy') {
+          ran = true;
+          const getChain = resolveProxyChain(state, tv, 'get');
+          for (const k of propWhitelist) {
+            let acc = null;
+            for (let gi = 0; gi < getChain.traps.length; gi++) {
+              const tr = getChain.traps[gi];
+              const r = await invokeCalleeValue(
+                ctx, state, instr, tr.trap, tr.handler,
+                [tr.target, D.concrete(k, 'string', loc), tv], loc
+              );
+              state = r.state;
+              if (r.value && r.value.kind !== D.V.BOTTOM) {
+                acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
+              }
+            }
+            for (let ti = 0; ti < getChain.targets.length; ti++) {
+              const pv = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: k }, loc);
+              if (pv && pv.kind !== D.V.BOTTOM) {
+                acc = acc ? D.join(acc, pv, ctx.typeDB) : pv;
+              }
+            }
+            await visit(tv, D.concrete(k, 'string', loc), acc || D.concrete(undefined, undefined, loc), false);
+          }
+          continue;
+        }
+        for (const k of propWhitelist) {
+          if (cell.getters && hasOwn(cell.getters, k)) {
+            ran = true;
+            const gFn = callableOrNull(ctx, cell.getters[k]);
+            let gVal = D.concrete(undefined, undefined, loc);
+            if (gFn) {
+              const r = await invokeCalleeValue(ctx, state, instr, gFn, tv, [], loc);
+              state = r.state;
+              if (r.value && r.value.kind !== D.V.BOTTOM) gVal = r.value;
+            }
+            await visit(tv, D.concrete(k, 'string', loc), gVal, false);
+          } else {
+            const pv = propLookupForVariant(ctx, state, tv, { propName: k }, loc);
+            if (pv && pv.kind !== D.V.BOTTOM &&
+                !(pv.kind === D.V.CONCRETE && pv.value === undefined &&
+                  !(cell.fields && hasOwn(cell.fields, k)))) {
+              await visit(tv, D.concrete(k, 'string', loc), pv, false);
+            }
+          }
+        }
+        if (propWhitelist.size > 0) {
+          const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || null;
+          if (dyn) absorb(state, dyn);
+        }
+        continue;
+      }
       if (cell.kind === 'Proxy' || (cell.getters && Object.keys(cell.getters).length > 0)) {
         ran = true;
       }
@@ -285,7 +527,7 @@ function deepCloneValue(ctx, state, instr, rootVal, loc, cloneMap) {
   // Strictly iterative concrete JSON serializer for acyclic plain Object / Array
   // heap cells containing only concrete primitives. Returns `null` if any field is
   // non-concrete, opaque, dynamic, cyclic, or exceeds bounds.
-  function serializeConcreteHeapJson(state, rootVal) {
+  function serializeConcreteHeapJson(state, rootVal, propWhitelist) {
     if (!state || !state.heap || !rootVal) return null;
     const active = new Set();
     const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
@@ -339,18 +581,33 @@ function deepCloneValue(ctx, state, instr, rootVal, loc, cloneMap) {
         continue;
       }
       if (cell.kind !== 'Object' && cell.kind !== 'object') return null;
-      if (cell.getters) {
-        for (const _ in cell.getters) return null;
-      }
-      if (cell.setters) {
-        for (const _ in cell.setters) return null;
-      }
       const keys = [];
-      for (const k in cell.fields) {
-        const fv = unwrapPromiseValue(cell.fields[k]);
-        if (!fv) return null;
-        if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
-        keys.push({ k, fv });
+      if (propWhitelist) {
+        for (const k of propWhitelist) {
+          if (cell.getters && hasOwn(cell.getters, k)) return null;
+          if (!hasOwn(cell.fields, k)) {
+            if (cell.proto) return null;
+            continue;
+          }
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (!fv) return null;
+          if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          keys.push({ k, fv });
+        }
+      } else {
+        if (cell.getters) {
+          for (const _ in cell.getters) return null;
+        }
+        if (cell.setters) {
+          for (const _ in cell.setters) return null;
+        }
+        for (const k in cell.fields) {
+          if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (!fv) return null;
+          if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          keys.push({ k, fv });
+        }
       }
       active.add(v.objId);
       out.push('{');
@@ -998,21 +1255,29 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         const arg = unwrapPromiseValue(effectiveArgs[0]);
         const replacerArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
         const spaceArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+        const replacerFn = callableOrNull(ctx, replacerArg);
         const hasCustomReplacer = !!(replacerArg && !(replacerArg.kind === D.V.CONCRETE &&
           (replacerArg.value === null || replacerArg.value === undefined)));
         const hasSpace = !!(spaceArg && !(spaceArg.kind === D.V.CONCRETE &&
           (spaceArg.value === null || spaceArg.value === undefined)));
+        let propWhitelist = null;
+        if (!replacerFn && hasCustomReplacer) {
+          const wlRes = await extractJsonReplacerWhitelist(ctx, state, instr, replacerArg, loc);
+          state = wlRes.state;
+          propWhitelist = wlRes.whitelist;
+        }
         // `toJSON` methods and a replacer function are user code: run
         // them; the text is built from what they return.
         if (arg && arg.kind !== D.V.BOTTOM) {
-          const hooks = await applyJsonStringifyHooks(ctx, state, instr, arg, callableOrNull(ctx, replacerArg), loc);
+          const hooks = await applyJsonStringifyHooks(ctx, state, instr, arg, replacerFn, loc, propWhitelist);
           state = hooks.state;
           if (hooks.ran) {
             return { state, value: D.opaque(hooks.chainIds, 'String', loc, hooks.labels) };
           }
         }
-        const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
-        if (!hasCustomReplacer && !hasSpace && arg && arg.kind === D.V.CONCRETE &&
+        const reached = collectJsonReachableTaint(state, arg ? [arg] : [], propWhitelist);
+        const allowConcreteFold = !hasSpace && (!hasCustomReplacer || propWhitelist !== null);
+        if (allowConcreteFold && arg && arg.kind === D.V.CONCRETE &&
             (typeof arg.value === 'string' || typeof arg.value === 'number' ||
              typeof arg.value === 'boolean' || arg.value === null)) {
           let out = D.concrete(JSON.stringify(arg.value), 'string', loc, reached.labels);
@@ -1022,8 +1287,8 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         // Concrete folding for acyclic plain Object / Array graphs with concrete
         // primitive values (so `fetch(url, { body: JSON.stringify({ user: "alice" }) })`
         // exposes its exact JSON body to fetch-trace / Copy cURL and constant checks fold).
-        if (!hasCustomReplacer && !hasSpace && arg && arg.kind === D.V.OBJECT && arg.objId) {
-          const concreteJson = serializeConcreteHeapJson(state, arg);
+        if (allowConcreteFold && arg && arg.kind === D.V.OBJECT && arg.objId) {
+          const concreteJson = serializeConcreteHeapJson(state, arg, propWhitelist);
           if (concreteJson !== null) {
             let out = D.concrete(concreteJson, 'string', loc, reached.labels);
             if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
@@ -1038,7 +1303,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         // decoder solver uses a lightweight exact regex automaton (zero nested
         // `str.replace_all` overhead in Z3).
         let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
-        if (!hasCustomReplacer && arg && isStringLikeValue(arg)) {
+        if ((!hasCustomReplacer || propWhitelist !== null) && arg && isStringLikeValue(arg)) {
           const argF = formulaForValue(ctx, arg, loc);
           if (argF && argF.stringResult) {
             const innerF = SMT.mkApp('js.jsonStringifyInner', [argF], { stringResult: true });
