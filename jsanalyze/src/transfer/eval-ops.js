@@ -59,7 +59,7 @@ function createEvalOps(deps) {
       if (typeof v.value === 'string') {
         const sk = [];
         for (let i = 0; i < v.value.length; i++) sk.push(String(i));
-        return { keys: sk, nullProto: false, isArray: true };
+        return { keys: sk, nullProto: true, isArray: v.value.length > 64 };
       }
       return null;
     }

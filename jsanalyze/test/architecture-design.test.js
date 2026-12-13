@@ -3302,6 +3302,53 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 38: URLSearchParams sibling precision, 2-arg has/delete & ownerUrl sync, Headers/FormData dynamic delete & dupKeys getAll, for-in strings, and Object.keys/values/entries/getOwnPropertyNames',
+    async fn() {
+      const api = require('../src/index.js');
+      for (const [label, code, want] of [
+        // 1. URLSearchParams sibling precision, dynamic/empty keys, 2-arg has/delete, ownerUrl delete, & dupKeys getAll.
+        ['usp-sibling-safe', 'const p = new URLSearchParams(); p.set("safe", "1"); p.set("evil", location.hash); document.body.innerHTML = p.get("safe");', 0],
+        ['usp-missing-null', 'const p = new URLSearchParams(); p.set("evil", location.hash); document.body.innerHTML = p.get("missing") || "ok";', 0],
+        ['usp-same-key-taint', 'const p = new URLSearchParams(); p.set("safe", "1"); p.set("evil", location.hash); document.body.innerHTML = p.get("evil");', 1],
+        ['usp-dyn-set-get', 'const p = new URLSearchParams(); p.set(window.k, location.hash); document.body.innerHTML = p.get("any");', 1],
+        ['usp-dyn-get', 'const p = new URLSearchParams(); p.set("a", location.hash); document.body.innerHTML = p.get(window.k);', 1],
+        ['usp-empty-key', 'const p = new URLSearchParams(); p.set("", location.hash); document.body.innerHTML = p.get("");', 1],
+        ['usp-has-2arg-match', 'const p = new URLSearchParams("a=1"); if (p.has("a", "1")) document.body.innerHTML = location.hash;', 1],
+        ['usp-has-2arg-mismatch', 'const p = new URLSearchParams("a=1"); if (p.has("a", "2")) document.body.innerHTML = location.hash;', 0],
+        ['usp-delete-2arg-match', 'const p = new URLSearchParams("a=1"); p.delete("a", "1"); if (!p.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['usp-delete-2arg-mismatch', 'const p = new URLSearchParams("a=1"); p.delete("a", "2"); if (!p.has("a")) document.body.innerHTML = location.hash;', 0],
+        ['usp-delete-2arg-dynval', 'const p = new URLSearchParams("a=1"); p.delete("a", window.v); if (!p.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['usp-delete-dynkey', 'const p = new URLSearchParams("a=1"); p.delete(window.k); if (!p.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['usp-ownerurl-delete', 'const u = new URL("https://example.com/?a=1"); u.searchParams.delete("a"); if (u.search === "") document.body.innerHTML = location.hash;', 1],
+        ['usp-append-getall', 'const p = new URLSearchParams(); p.append("k", "safe"); p.append("k", location.hash); document.body.innerHTML = p.getAll("k")[1];', 1],
+        ['usp-tainted-append-getall', 'const p = new URLSearchParams(location.search); p.append("k", "safe"); document.body.innerHTML = p.getAll("k")[1];', 1],
+        // 2. Headers & FormData dynamic-key delete & FormData dupKeys getAll.
+        ['headers-delete-dynkey', 'const h = new Headers({ a: "1" }); h.delete(window.k); if (!h.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['formdata-delete-dynkey', 'const fd = new FormData(); fd.set("a", "1"); fd.delete(window.k); if (!fd.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['formdata-append-getall', 'const fd = new FormData(); fd.append("k", "safe"); fd.append("k", location.hash); document.body.innerHTML = fd.getAll("k")[1];', 1],
+        // 3. Exact for..in over concrete strings.
+        ['forin-string-exact', 'let out = ""; for (const k in "ab") out += k; if (out !== "01") document.body.innerHTML = location.hash;', 0],
+        ['forin-string-count', 'let n = 0; for (const k in "ab") n++; if (n !== 2) document.body.innerHTML = location.hash;', 0],
+        // 4. Object.keys / values / entries / getOwnPropertyNames primitives, throws, & untainted dynamic keys.
+        ['obj-keys-null-throw', 'try { Object.keys(null); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['obj-values-undef-throw', 'try { Object.values(undefined); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['obj-entries-null-throw', 'try { Object.entries(null); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['obj-keys-number-empty', 'if (Object.keys(42).length !== 0) document.body.innerHTML = location.hash;', 0],
+        ['obj-keys-bool-empty', 'if (Object.keys(true).length !== 0) document.body.innerHTML = location.hash;', 0],
+        ['obj-keys-str-exact', 'const ks = Object.keys("ab"); if (ks.length !== 2 || ks[0] !== "0" || ks[1] !== "1") document.body.innerHTML = location.hash;', 0],
+        ['obj-values-str-exact', 'const vs = Object.values("ab"); if (vs.length !== 2 || vs[0] !== "a" || vs[1] !== "b") document.body.innerHTML = location.hash;', 0],
+        ['obj-entries-str-exact', 'const es = Object.entries("ab"); if (es.length !== 2 || es[0][0] !== "0" || es[0][1] !== "a" || es[1][0] !== "1" || es[1][1] !== "b") document.body.innerHTML = location.hash;', 0],
+        ['obj-gopn-str-exact', 'const ns = Object.getOwnPropertyNames("ab"); if (ns.length !== 3 || ns[2] !== "length") document.body.innerHTML = location.hash;', 0],
+        ['obj-keys-spread-unk', 'const o = { ...window.unk }; if (Object.keys(o).length > 0) document.body.innerHTML = location.hash;', 1],
+        ['obj-keys-dyn-write', 'const o = {}; o[window.k] = 1; if (Object.keys(o).length > 0) document.body.innerHTML = location.hash;', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -445,6 +445,38 @@ function createObjectBuiltins(deps) {
             const res = allocArrayFromValues(ctx, state, instr, 'ov', [], 0, loc);
             return { state: res.state, value: res.ref };
           }
+          if (arg.kind === D.V.CONCRETE) {
+            if (arg.value === null || arg.value === undefined) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            if (typeof arg.value === 'number' || typeof arg.value === 'boolean' || typeof arg.value === 'bigint') {
+              const res = allocArrayFromValues(ctx, state, instr, 'ov', [], 0, loc);
+              return { state: res.state, value: res.ref };
+            }
+            if (typeof arg.value === 'string' && arg.value.length <= 256) {
+              const s = arg.value;
+              const items = [];
+              for (let si = 0; si < s.length; si++) {
+                const kVal = D.concrete(String(si), 'string', loc);
+                if (isKeyListOp) {
+                  items.push(kVal);
+                } else {
+                  let chVal = D.concrete(s[si], 'string', loc, arg.labels);
+                  if (arg.assumptionIds && arg.assumptionIds.length > 0) chVal = D.withAssumptionIds(chVal, arg.assumptionIds);
+                  if (m === 'values') {
+                    items.push(chVal);
+                  } else {
+                    const pair = allocArrayFromValues(ctx, state, instr, 'ose' + si, [kVal, chVal], 2, loc);
+                    state = pair.state;
+                    items.push(pair.ref);
+                  }
+                }
+              }
+              if (m === 'getOwnPropertyNames') items.push(D.concrete('length', 'string', loc));
+              const res = allocArrayFromValues(ctx, state, instr, 'ov', items, items.length, loc);
+              return { state: res.state, value: res.ref };
+            }
+          }
           // Proxy `ownKeys` + `get` trap dispatch for `keys`, `getOwnPropertyNames`, `values`, `entries`:
           if (arg.kind === D.V.OBJECT && arg.objId) {
             const pc = D.overlayGet(state.heap, arg.objId);
@@ -585,6 +617,7 @@ function createObjectBuiltins(deps) {
             const valByKey = new Map();
             let dynSrc = null;
             let hasMaybeAbsent = false;
+            let hasUnknownDyn = false;
             for (let ci = 0; ci < resolvedCells.length; ci++) {
               const c = resolvedCells[ci];
               if (c && c.maybeAbsentFields && c.maybeAbsentFields.size > 0) hasMaybeAbsent = true;
@@ -604,10 +637,17 @@ function createObjectBuiltins(deps) {
                   valByKey.set(k, D.join(valByKey.get(k), ent.value));
                 }
               }
-              const ds = D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any') || null;
-              if (ds && ds.labels && ds.labels.size > 0) {
-                dynSrc = dynSrc ? D.join(dynSrc, ds) : ds;
+              const ds = D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any') ||
+                D.cellMeta(c, 'computedWrite') || null;
+              if (ds) {
+                hasUnknownDyn = true;
+                if (ds.labels && ds.labels.size > 0) {
+                  dynSrc = dynSrc ? D.join(dynSrc, ds) : ds;
+                } else if (!dynSrc) {
+                  dynSrc = ds;
+                }
               }
+              if (D.cellMeta(c, 'widened')) hasUnknownDyn = true;
             }
             const firstCid = (variants[0] && variants[0].kind === D.V.OBJECT && variants[0].objId)
               ? variants[0].objId
@@ -648,7 +688,7 @@ function createObjectBuiltins(deps) {
               }
             }
             const ovTag = 'ov' + srcTagSuf;
-            const exactLen = (dynSrc || hasMaybeAbsent) ? null : items.length;
+            const exactLen = (dynSrc || hasUnknownDyn || hasMaybeAbsent) ? null : items.length;
             const res = allocArrayFromValues(ctx, state, instr, ovTag, items, exactLen, loc);
             return { state: res.state, value: res.ref };
           }

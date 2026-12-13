@@ -53454,7 +53454,7 @@ function createEvalOps(deps) {
       if (typeof v.value === 'string') {
         const sk = [];
         for (let i = 0; i < v.value.length; i++) sk.push(String(i));
-        return { keys: sk, nullProto: false, isArray: true };
+        return { keys: sk, nullProto: true, isArray: v.value.length > 64 };
       }
       return null;
     }
@@ -71172,6 +71172,38 @@ function createObjectBuiltins(deps) {
             const res = allocArrayFromValues(ctx, state, instr, 'ov', [], 0, loc);
             return { state: res.state, value: res.ref };
           }
+          if (arg.kind === D.V.CONCRETE) {
+            if (arg.value === null || arg.value === undefined) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            if (typeof arg.value === 'number' || typeof arg.value === 'boolean' || typeof arg.value === 'bigint') {
+              const res = allocArrayFromValues(ctx, state, instr, 'ov', [], 0, loc);
+              return { state: res.state, value: res.ref };
+            }
+            if (typeof arg.value === 'string' && arg.value.length <= 256) {
+              const s = arg.value;
+              const items = [];
+              for (let si = 0; si < s.length; si++) {
+                const kVal = D.concrete(String(si), 'string', loc);
+                if (isKeyListOp) {
+                  items.push(kVal);
+                } else {
+                  let chVal = D.concrete(s[si], 'string', loc, arg.labels);
+                  if (arg.assumptionIds && arg.assumptionIds.length > 0) chVal = D.withAssumptionIds(chVal, arg.assumptionIds);
+                  if (m === 'values') {
+                    items.push(chVal);
+                  } else {
+                    const pair = allocArrayFromValues(ctx, state, instr, 'ose' + si, [kVal, chVal], 2, loc);
+                    state = pair.state;
+                    items.push(pair.ref);
+                  }
+                }
+              }
+              if (m === 'getOwnPropertyNames') items.push(D.concrete('length', 'string', loc));
+              const res = allocArrayFromValues(ctx, state, instr, 'ov', items, items.length, loc);
+              return { state: res.state, value: res.ref };
+            }
+          }
           // Proxy `ownKeys` + `get` trap dispatch for `keys`, `getOwnPropertyNames`, `values`, `entries`:
           if (arg.kind === D.V.OBJECT && arg.objId) {
             const pc = D.overlayGet(state.heap, arg.objId);
@@ -71312,6 +71344,7 @@ function createObjectBuiltins(deps) {
             const valByKey = new Map();
             let dynSrc = null;
             let hasMaybeAbsent = false;
+            let hasUnknownDyn = false;
             for (let ci = 0; ci < resolvedCells.length; ci++) {
               const c = resolvedCells[ci];
               if (c && c.maybeAbsentFields && c.maybeAbsentFields.size > 0) hasMaybeAbsent = true;
@@ -71331,10 +71364,17 @@ function createObjectBuiltins(deps) {
                   valByKey.set(k, D.join(valByKey.get(k), ent.value));
                 }
               }
-              const ds = D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any') || null;
-              if (ds && ds.labels && ds.labels.size > 0) {
-                dynSrc = dynSrc ? D.join(dynSrc, ds) : ds;
+              const ds = D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any') ||
+                D.cellMeta(c, 'computedWrite') || null;
+              if (ds) {
+                hasUnknownDyn = true;
+                if (ds.labels && ds.labels.size > 0) {
+                  dynSrc = dynSrc ? D.join(dynSrc, ds) : ds;
+                } else if (!dynSrc) {
+                  dynSrc = ds;
+                }
               }
+              if (D.cellMeta(c, 'widened')) hasUnknownDyn = true;
             }
             const firstCid = (variants[0] && variants[0].kind === D.V.OBJECT && variants[0].objId)
               ? variants[0].objId
@@ -71375,7 +71415,7 @@ function createObjectBuiltins(deps) {
               }
             }
             const ovTag = 'ov' + srcTagSuf;
-            const exactLen = (dynSrc || hasMaybeAbsent) ? null : items.length;
+            const exactLen = (dynSrc || hasUnknownDyn || hasMaybeAbsent) ? null : items.length;
             const res = allocArrayFromValues(ctx, state, instr, ovTag, items, exactLen, loc);
             return { state: res.state, value: res.ref };
           }
@@ -75280,7 +75320,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             let nextVal;
             if (m === 'set' && !weak) {
               nextVal = valArg;
-            } else if (m === 'append' && !existed && isTainted) {
+            } else if (!existed && isTainted) {
               const priorTaint = D.opaque(tv.assumptionIds || [], 'String', loc,
                 mergeLabelSets(tv.labels, D.freezeSet(['url'])));
               nextVal = D.join(priorTaint, valArg);
@@ -75288,7 +75328,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               nextVal = prevEntries[rawKey] ? D.join(prevEntries[rawKey], valArg) : valArg;
             }
             patch.entries = { [rawKey]: nextVal };
-            if (m === 'append' && existed) {
+            if ((m === 'append' && (existed || isTainted || prevAny)) || (weak && isTainted)) {
               metaPatch.dupKeys = D.concrete(true, 'boolean', loc);
               hasMetaPatch = true;
             }
@@ -75305,11 +75345,6 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             }
           } else {
             metaPatch.any = prevAny ? D.join(prevAny, valArg) : valArg;
-            hasMetaPatch = true;
-          }
-          if (valArg && valArg.labels && valArg.labels.size > 0) {
-            const curAny = metaPatch.any || prevAny;
-            metaPatch.any = curAny ? D.join(curAny, valArg) : valArg;
             hasMetaPatch = true;
           }
           patch.fields = { size: nextSizeVal };
@@ -75337,34 +75372,111 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
           const hasValueFilter = effectiveArgs.length >= 2 &&
             !(effectiveArgs[1] && effectiveArgs[1].kind === D.V.CONCRETE && effectiveArgs[1].value === undefined);
-          if (!weak && !hasValueFilter && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const valFilter = hasValueFilter ? unwrapPromiseValue(effectiveArgs[1]) : null;
+          let mutated = false;
+          if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const rawKey = String(keyArg.value);
-            if (hasOwn(prevEntries, rawKey)) {
-              let nc = D.cellDeleteMap(mCell, 'entries', rawKey);
-              const nextSize = (exactPrevSize !== null && !prevDup)
-                ? D.withFormula(D.concrete(Math.max(0, exactPrevSize - 1), 'number', loc), SMT.mkConst(Math.max(0, exactPrevSize - 1)))
-                : D.interval(0, Infinity, loc, undefined, true);
-              nc = D.cellPatchMaps(nc, { fields: { size: nextSize } });
-              state = replaceHeapCell(state, tv.objId, nc, false);
+            if (!hasValueFilter) {
+              if (hasOwn(prevEntries, rawKey)) {
+                let nc = D.cellDeleteMap(mCell, 'entries', rawKey);
+                const exactDec = !weak && exactPrevSize !== null && !prevDup &&
+                  !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(rawKey));
+                const nextSize = exactDec
+                  ? D.withFormula(D.concrete(Math.max(0, exactPrevSize - 1), 'number', loc), SMT.mkConst(Math.max(0, exactPrevSize - 1)))
+                  : D.interval(0, Infinity, loc, undefined, true);
+                nc = D.cellPatchMaps(nc, { fields: { size: nextSize } });
+                state = replaceHeapCell(state, tv.objId, nc, weak);
+                mutated = true;
+              } else if (isTainted || prevAny) {
+                const nc = D.cellPatchMaps(mCell, { fields: { size: D.interval(0, Infinity, loc, undefined, true) } });
+                state = replaceHeapCell(state, tv.objId, nc, weak);
+                mutated = true;
+              }
+            } else if (hasOwn(prevEntries, rawKey)) {
+              const prevV = prevEntries[rawKey];
+              const exactSingle = !weak && !prevDup && !isTainted && !prevAny &&
+                !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(rawKey)) &&
+                prevV && prevV.kind === D.V.CONCRETE && valFilter && valFilter.kind === D.V.CONCRETE;
+              if (exactSingle) {
+                if (String(prevV.value) === String(valFilter.value)) {
+                  let nc = D.cellDeleteMap(mCell, 'entries', rawKey);
+                  const nextSize = exactPrevSize !== null
+                    ? D.withFormula(D.concrete(Math.max(0, exactPrevSize - 1), 'number', loc), SMT.mkConst(Math.max(0, exactPrevSize - 1)))
+                    : D.interval(0, Infinity, loc, undefined, true);
+                  nc = D.cellPatchMaps(nc, { fields: { size: nextSize } });
+                  state = replaceHeapCell(state, tv.objId, nc, false);
+                  mutated = true;
+                }
+              } else {
+                const nextMa = new Set(mCell.maybeAbsentEntries || []);
+                nextMa.add(rawKey);
+                const nc = D.cellPatchMaps(
+                  mCell,
+                  { fields: { size: D.interval(0, Infinity, loc, undefined, true) } },
+                  { maybeAbsentEntries: D.freezeSet(nextMa) }
+                );
+                state = replaceHeapCell(state, tv.objId, nc, weak);
+                mutated = true;
+              }
+            } else if (isTainted || prevAny) {
+              const nc = D.cellPatchMaps(mCell, { fields: { size: D.interval(0, Infinity, loc, undefined, true) } });
+              state = replaceHeapCell(state, tv.objId, nc, weak);
+              mutated = true;
             }
           } else {
-            const nc = D.cellPatchMaps(mCell, { fields: { size: D.interval(0, Infinity, loc, undefined, true) } });
-            state = replaceHeapCell(state, tv.objId, nc, true);
+            const existingKeys = Object.keys(prevEntries);
+            const extra = existingKeys.length > 0
+              ? { maybeAbsentEntries: D.freezeSet(new Set(existingKeys)) }
+              : null;
+            const nc = D.cellPatchMaps(
+              mCell,
+              { fields: { size: D.interval(0, Infinity, loc, undefined, true) } },
+              extra
+            );
+            state = replaceHeapCell(state, tv.objId, nc, weak);
+            mutated = true;
+          }
+          if (mutated) {
+            const ownerIdVal = D.cellMeta(mCell, 'ownerUrl');
+            if (ownerIdVal && ownerIdVal.kind === D.V.CONCRETE && typeof ownerIdVal.value === 'string') {
+              const ownerCell = D.overlayGet(state.heap, ownerIdVal.value);
+              if (ownerCell && ownerCell.fields) {
+                const prevHref = ownerCell.fields.href || D.opaque([], 'String', loc);
+                const prevSearch = ownerCell.fields.search || D.opaque([], 'String', loc);
+                const reached = collectReachableHeapTaint(state, [prevHref]);
+                const searchReached = collectReachableHeapTaint(state, [prevSearch]);
+                state = writeHeapField(state, ownerIdVal.value, 'href', D.opaque(reached.chainIds, 'String', loc, reached.labels));
+                state = writeHeapField(state, ownerIdVal.value, 'search', D.opaque(searchReached.chainIds, 'String', loc, searchReached.labels));
+              }
+            }
           }
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
         if (m === 'has') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+          const hasValueFilter = effectiveArgs.length >= 2 &&
+            !(effectiveArgs[1] && effectiveArgs[1].kind === D.V.CONCRETE && effectiveArgs[1].value === undefined);
+          const valFilter = hasValueFilter ? unwrapPromiseValue(effectiveArgs[1]) : null;
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const rawKey = String(keyArg.value);
             if (hasOwn(prevEntries, rawKey)) {
+              if (hasValueFilter) {
+                const prevV = prevEntries[rawKey];
+                if (!prevDup && !isTainted && !prevAny &&
+                    !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(rawKey)) &&
+                    prevV && prevV.kind === D.V.CONCRETE && valFilter && valFilter.kind === D.V.CONCRETE) {
+                  const eq = String(prevV.value) === String(valFilter.value);
+                  return { state, value: D.withFormula(D.concrete(eq, 'boolean', loc), SMT.mkConst(eq)) };
+                }
+                return { state, value: D.opaque([], 'Boolean', loc) };
+              }
               if (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(rawKey)) {
                 return { state, value: D.opaque([], 'Boolean', loc) };
               }
-              return { state, value: D.concrete(true, 'boolean', loc) };
+              return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
             }
             if (!isTainted && !prevAny) {
-              return { state, value: D.concrete(false, 'boolean', loc) };
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             }
           }
           return { state, value: D.opaque([], 'Boolean', loc) };
@@ -75411,6 +75523,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             const existing = findSlot(rawKey);
             const slot = existing || rawKey;
             const entryPatch = Object.create(null);
+            const patch = { entries: entryPatch };
             if (m === 'set' && !weak) {
               if (existing && existing !== rawKey) entryPatch[existing] = undefined;
               entryPatch[rawKey] = valArg;
@@ -75421,8 +75534,11 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               entryPatch[existing] = D.concrete(entries[existing].value + ', ' + valArg.value, 'string', loc);
             } else {
               entryPatch[slot] = entries[slot] ? D.join(entries[slot], valArg) : valArg;
+              if (m === 'append' && !isHeaders && existing) {
+                patch.meta = { dupKeys: D.concrete(true, 'boolean', loc) };
+              }
             }
-            nc = D.cellPatchMaps(mCell, { entries: entryPatch });
+            nc = D.cellPatchMaps(mCell, patch);
           } else {
             nc = D.cellWithMeta(mCell, 'any', anyVal ? D.join(anyVal, valArg) : valArg);
           }
@@ -75437,6 +75553,12 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               const nc = D.cellDeleteMap(mCell, 'entries', existing);
               state = replaceHeapCell(state, tv.objId, nc, weak);
             }
+          } else {
+            const existingKeys = Object.keys(entries);
+            if (existingKeys.length > 0) {
+              const nc = D.cellPatchMaps(mCell, null, { maybeAbsentEntries: D.freezeSet(new Set(existingKeys)) });
+              state = replaceHeapCell(state, tv.objId, nc, weak);
+            }
           }
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
@@ -75448,10 +75570,10 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               if (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(existing)) {
                 return { state, value: D.opaque([], 'Boolean', loc) };
               }
-              return { state, value: D.concrete(true, 'boolean', loc) };
+              return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
             }
             if (!isTainted && !anyVal) {
-              return { state, value: D.concrete(false, 'boolean', loc) };
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             }
           }
           return { state, value: D.opaque([], 'Boolean', loc) };
@@ -75471,8 +75593,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               res = res ? D.join(res, fallback) : fallback;
             }
             if (m === 'getAll') {
+              const hasDup = !!D.cellMeta(mCell, 'dupKeys');
               const elems = res ? [res] : [];
-              const exactLen = (guaranteedPresent && !anyVal && !isTainted) ? elems.length : null;
+              const exactLen = (guaranteedPresent && !anyVal && !isTainted && !hasDup) ? elems.length : null;
               const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, exactLen, loc);
               return { state: arr.state, value: arr.ref };
             }
@@ -75495,10 +75618,6 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             return { state: arr.state, value: arr.ref };
           }
           return { state, value: res ? D.disjunct([res, D.concrete(null, 'null', loc)], loc) : D.concrete(null, 'null', loc) };
-        }
-        if (m === 'toString' && mCell.kind === 'URLSearchParams' && serializeUrlSearchParamsValue) {
-          const ser = serializeUrlSearchParamsValue(state, tv, loc);
-          if (ser) return { state, value: ser };
         }
         if (m === 'keys' || m === 'values' || m === 'entries') {
           const items = [];
@@ -75569,11 +75688,12 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     // --- 4e. URLSearchParams.prototype.get(name) / getAll(name) named query-param model ---
     if (tv.typeName === 'URLSearchParams' && (m === 'get' || m === 'getAll')) {
       const keyArg = unwrapPromiseValue(effectiveArgs[0]);
-      if (keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value === 'string' && keyArg.value.length > 0) {
+      if (keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value === 'string') {
         const paramName = keyArg.value;
         let storedVal = null;
         let maybeAbsent = false;
         let spAny = null;
+        let hasDup = false;
         let isFromSafeHeap = false;
         if (tv.kind === D.V.OBJECT && tv.objId) {
           const spCell = D.overlayGet(state.heap, tv.objId);
@@ -75581,6 +75701,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             storedVal = D.cellMapGet(spCell, 'entries', paramName);
             maybeAbsent = !!(spCell.maybeAbsentEntries && spCell.maybeAbsentEntries.has(paramName));
             spAny = D.cellMeta(spCell, 'any') || null;
+            hasDup = !!D.cellMeta(spCell, 'dupKeys');
             if (!D.cellMeta(spCell, 'tainted')) {
               isFromSafeHeap = true;
             }
@@ -75589,7 +75710,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         if (storedVal) {
           const valOut = spAny ? D.join(storedVal, spAny) : storedVal;
           if (m === 'getAll') {
-            const arr = allocArrayFromValues(ctx, state, instr, 'spga', [valOut], (maybeAbsent || spAny) ? null : 1, loc);
+            const arr = allocArrayFromValues(ctx, state, instr, 'spga', [valOut], (maybeAbsent || spAny || hasDup) ? null : 1, loc);
             return { state: arr.state, value: arr.ref };
           }
           return { state, value: maybeAbsent ? D.disjunct([valOut, D.concrete(null, 'null', loc)], loc) : valOut };
@@ -75608,26 +75729,50 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           }
           return { state, value: D.concrete(null, 'null', loc) };
         }
-        const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-        const assumption = ctx.assumptions.raise(
-          REASONS.ATTACKER_INPUT,
-          'URLSearchParams.' + m + '(' + JSON.stringify(paramName) + ') reads attacker-controlled query parameter',
-          loc,
-          { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
-        );
-        chainIds.push(assumption.id);
-        const deliv = 'location-search';
-        recordSourceDelivery(ctx, 'url', deliv, assumption.id, paramName);
-        const sym = allocSourceSym(
-          ctx, 'url', loc, 'URLSearchParams.' + m + ':' + paramName, 'String', 'page',
-          { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: m }
-        );
-        const out = D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
-        if (m === 'getAll') {
-          const arr = allocArrayFromValues(ctx, state, instr, 'spga', [out], null, loc);
-          return { state: arr.state, value: arr.ref };
+        if (paramName.length > 0) {
+          const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+          const assumption = ctx.assumptions.raise(
+            REASONS.ATTACKER_INPUT,
+            'URLSearchParams.' + m + '(' + JSON.stringify(paramName) + ') reads attacker-controlled query parameter',
+            loc,
+            { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
+          );
+          chainIds.push(assumption.id);
+          const deliv = 'location-search';
+          recordSourceDelivery(ctx, 'url', deliv, assumption.id, paramName);
+          const sym = allocSourceSym(
+            ctx, 'url', loc, 'URLSearchParams.' + m + ':' + paramName, 'String', 'page',
+            { delivery: deliv, queryParam: paramName, typeName: 'URLSearchParams', prop: m }
+          );
+          const out = D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
+          if (m === 'getAll') {
+            const arr = allocArrayFromValues(ctx, state, instr, 'spga', [out], null, loc);
+            return { state: arr.state, value: arr.ref };
+          }
+          return { state, value: D.disjunct([out, D.concrete(null, 'null', loc)], loc) };
         }
-        return { state, value: D.disjunct([out, D.concrete(null, 'null', loc)], loc) };
+      } else if (tv.kind === D.V.OBJECT && tv.objId) {
+        const spCell = D.overlayGet(state.heap, tv.objId);
+        if (spCell) {
+          let joined = null;
+          if (spCell.entries) {
+            for (const k in spCell.entries) {
+              joined = joined ? D.join(joined, spCell.entries[k]) : spCell.entries[k];
+            }
+          }
+          const spAny = D.cellMeta(spCell, 'any');
+          if (spAny) joined = joined ? D.join(joined, spAny) : spAny;
+          if (D.cellMeta(spCell, 'tainted')) {
+            const fb = D.opaque(tv.assumptionIds || [], 'String', loc,
+              mergeLabelSets(tv.labels, D.freezeSet(['url'])));
+            joined = joined ? D.join(joined, fb) : fb;
+          }
+          if (m === 'getAll') {
+            const arr = allocArrayFromValues(ctx, state, instr, 'spga', joined ? [joined] : [], joined ? null : 0, loc);
+            return { state: arr.state, value: arr.ref };
+          }
+          return { state, value: joined ? D.disjunct([joined, D.concrete(null, 'null', loc)], loc) : D.concrete(null, 'null', loc) };
+        }
       }
     }
     if (tv.typeName === 'URLSearchParams' && m === 'toString') {
