@@ -87,6 +87,8 @@ function createObjectBuiltins(deps) {
     let enumTruth = null;
     let hasWritable = false;
     let writableTruth = null;
+    let hasConfig = false;
+    let configTruth = null;
     if (descVal && descVal.kind === D.V.OBJECT && descVal.objId) {
       const dc = D.overlayGet(state.heap, descVal.objId);
       if (dc && dc.kind === 'Proxy') {
@@ -137,15 +139,26 @@ function createObjectBuiltins(deps) {
         const wR = await readDescProp('writable');
         if (wR.revoked) return state;
         if (wR.present) { hasWritable = true; writableTruth = D.truthiness(wR.value); }
+        const cR = await readDescProp('configurable');
+        if (cR.revoked) return state;
+        if (cR.present) { hasConfig = true; configTruth = D.truthiness(cR.value); }
       } else if (dc && dc.fields) {
         if (hasOwn(dc.fields, 'value')) { hasValue = true; propVal = dc.fields.value; }
         if (hasOwn(dc.fields, 'get')) getterFn = dc.fields.get;
         if (hasOwn(dc.fields, 'set')) setterFn = dc.fields.set;
         if (hasOwn(dc.fields, 'enumerable')) { hasEnum = true; enumTruth = D.truthiness(dc.fields.enumerable); }
         if (hasOwn(dc.fields, 'writable')) { hasWritable = true; writableTruth = D.truthiness(dc.fields.writable); }
+        if (hasOwn(dc.fields, 'configurable')) { hasConfig = true; configTruth = D.truthiness(dc.fields.configurable); }
       }
     }
     const isAccessor = !!(getterFn || setterFn);
+    if (!isSymbol && existingOwn && tc0.nonConfig && tc0.nonConfig.has(ks)) {
+      const wasNonWritable = !!(tc0.nonWritable && tc0.nonWritable.has(ks));
+      if ((hasConfig && configTruth === true) ||
+          (wasNonWritable && ((hasWritable && writableTruth === true) || hasValue || isAccessor))) {
+        return markMayThrow(state);
+      }
+    }
     const mapPatch = Object.create(null);
     const descResolved = !!(descVal && descVal.kind === D.V.OBJECT && descVal.objId &&
       D.overlayGet(state.heap, descVal.objId));
@@ -197,6 +210,14 @@ function createObjectBuiltins(deps) {
           nextNonWritable.delete(ks);
         }
       }
+      let nextNonConfig = tc0.nonConfig ? new Set(tc0.nonConfig) : null;
+      const finalConfig = hasConfig ? configTruth : (existingOwn ? null : false);
+      if (finalConfig === false) {
+        if (!nextNonConfig) nextNonConfig = new Set();
+        nextNonConfig.add(ks);
+      } else if (finalConfig === true && nextNonConfig) {
+        nextNonConfig.delete(ks);
+      }
       // ECMA-262 §10.4.2.1: Array exotic [[DefineOwnProperty]] keeps `.length`
       // coherent on integer index writes, truncates elements >= new length, and
       // invalidates cached string-split metadata.
@@ -227,6 +248,7 @@ function createObjectBuiltins(deps) {
               const n = Number(k);
               if (!Number.isInteger(n) || n < 0 || String(n) !== k) continue;
               if (exactN !== null && n < exactN) continue;
+              if (nextNonConfig && nextNonConfig.has(k)) continue;
               if (!nf) nf = Object.assign(Object.create(null), nextCell.fields);
               if (exactN !== null && !w) {
                 delete nf[k];
@@ -240,6 +262,7 @@ function createObjectBuiltins(deps) {
               for (const k in nextCell.getters) {
                 const n = Number(k);
                 if (!Number.isInteger(n) || n < 0 || String(n) !== k || n < exactN) continue;
+                if (nextNonConfig && nextNonConfig.has(k)) continue;
                 if (!ng) ng = Object.assign(Object.create(null), nextCell.getters);
                 delete ng[k];
               }
@@ -248,6 +271,7 @@ function createObjectBuiltins(deps) {
               for (const k in nextCell.setters) {
                 const n = Number(k);
                 if (!Number.isInteger(n) || n < 0 || String(n) !== k || n < exactN) continue;
+                if (nextNonConfig && nextNonConfig.has(k)) continue;
                 if (!ns) ns = Object.assign(Object.create(null), nextCell.setters);
                 delete ns[k];
               }
@@ -282,6 +306,8 @@ function createObjectBuiltins(deps) {
       else delete nextObj.nonEnum;
       if (nextNonWritable && nextNonWritable.size > 0) nextObj.nonWritable = D.freezeSet(nextNonWritable);
       else delete nextObj.nonWritable;
+      if (nextNonConfig && nextNonConfig.size > 0) nextObj.nonConfig = D.freezeSet(nextNonConfig);
+      else delete nextObj.nonConfig;
       nextCell = Object.freeze(nextObj);
     }
     return replaceHeapCell(state, tgt.objId, nextCell, w);
@@ -301,7 +327,9 @@ function createObjectBuiltins(deps) {
     const isEnum = isSymbol
       ? true
       : (!(cell.nonEnum && cell.nonEnum.has(ks)) && !(cell.kind === 'Array' && ks === 'length'));
-    const isConfig = !cell.frozen && !cell.sealed;
+    const isConfig = !cell.frozen && !cell.sealed &&
+      !(isSymbol ? false : (cell.nonConfig && cell.nonConfig.has(ks))) &&
+      !(cell.kind === 'Array' && ks === 'length');
     const dId = siteObjId(ctx, state, instr, tag);
     const df = Object.create(null);
     if (hasGet || hasSet) {
@@ -1805,7 +1833,8 @@ function createObjectBuiltins(deps) {
             state = deletePropFromObjectCell(state, target, keyCands[0], false, loc, isSymKey ? 'symbol' : undefined);
             const afterCell = D.overlayGet(state.heap, target.objId);
             const checkMap = isSymKey ? (afterCell && afterCell.symbols) : (afterCell && afterCell.fields);
-            const ok = !(afterCell && (afterCell.frozen || afterCell.sealed) && checkMap && hasOwn(checkMap, keyCands[0]));
+            const isNonConfig = !isSymKey && !!(afterCell && ((afterCell.nonConfig && afterCell.nonConfig.has(keyCands[0])) || (afterCell.kind === 'Array' && keyCands[0] === 'length')));
+            const ok = !(afterCell && (afterCell.frozen || afterCell.sealed || isNonConfig) && checkMap && hasOwn(checkMap, keyCands[0]));
             return { state, value: D.concrete(ok, 'boolean', loc) };
           }
         }

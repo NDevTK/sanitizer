@@ -1449,6 +1449,17 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
 - **Empty-result `String.prototype` folding & analyzer UI CSP sync (`src/transfer/builtins/string-regexp.js`, `analyzer/monaco-init.js`).**
   Folded mathematically guaranteed-empty calls (`repeat(0)`/`repeat()`, `slice(s, e)` with `e===0` or same-sign `s>=e`, `substring(a, b)` with equal clamped endpoints, `substr(s, len<=0)`) on non-concrete strings to untainted `""`, and updated `analyzer/monaco-init.js` to render `manifest-src` and any future array-valued CSP directives dynamically.
 
+### D48. `HeapCell.nonConfig` & exact `delete` semantics, `URL` mutation precision, `padStart`/`padEnd` no-ops, `NavigateEvent`, `CSS.escape`/`Worklet`, & `Response.redirect`
+
+- **`HeapCell.nonConfig` & exact `delete` boolean/throw semantics (`src/domain/heap.js`, `src/ir/expr.js`, `src/worklist/liveness.js`, `src/transfer/props.js`, `src/transfer/builtins/object.js`).**
+  Added `HeapCell.nonConfig` across `definePropOnCell` (defaulting `configurable: false` on new properties per ECMA-262 and guarding invalid redefinitions of non-configurable properties), `buildDescriptorObj`, `Reflect.deleteProperty`, `joinObject`, and `objectCellLeq`. Replaced the hardcoded `OP.CONST true` after `OP.DELETE_PROP` / `OP.DELETE_INDEX` across all four IR emission sites with a `dest` register + `emitTryThrowCheck` (and `hoistedCaptureRegs` liveness for `deleteProperty` Proxy traps), fixing false negatives on `delete` of frozen/sealed/non-configurable properties, `deleteProperty` traps returning `false`, and strict-mode `delete` `TypeError` catches.
+- **Strong `URL` component mutation & origin/scheme fact preservation (`src/transfer/props.js`).**
+  Replaced weak-joining `writeHeapCell` on `URL` mutations with `replaceHeapCell(..., useWeak)` (fixing strong concrete updates like `u.pathname = '/b'`), folded concrete non-throwing `pathname`/`search`/`hash`/`username`/`password` mutations via `new URL`, and preserved `O` + `strPattern` prefix on `pathname`/`search`/`hash` mutations and `S` (scheme-only) on `host`/`hostname`/`port`/`username`/`password` mutations while leaving `u.protocol = tainted` unsanitized.
+- **`String.prototype.padStart`/`padEnd` no-op precision (`src/transfer/builtins/string-regexp.js`, `src/default-typedb.js`).**
+  Short-circuited no-op `padStart`/`padEnd` calls (`targetLength <= receiver.length` on concrete strings, `targetLength <= 0` on non-concrete strings, or `padString === ""`) without leaking `padArg` taint, and typed `Document.title` and standard read-only `Document` string/boolean properties.
+- **`NavigateEvent`, `CSS` / `Worklet`, `Response.redirect`, & `HTMLAreaElement.protocol` (`src/default-typedb.js`, `src/taint-facts.js`).**
+  Added `NavigateEvent`, `NavigationDestination`, `NavigationCurrentEntryChangeEvent` + `Navigation.eventTypes`; added `Worklet` (`addModule` `url-script` sink + `resource-load` `'script'` CSP effect), `GlobalCSS` (`paintWorklet`/`layoutWorklet`/`animationWorklet`, `escape` with CSS-only `TF.NAMED_FACTS.cssEscape` + `C_CSS` concat propagation, `supports`), and `AudioContext.audioWorklet`; added `navigation` sink on `Response.redirect`; and completed `HTMLAnchorElement` / `HTMLAreaElement` hyperlink properties (including `HTMLAreaElement.protocol`).
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

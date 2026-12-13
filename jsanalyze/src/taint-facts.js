@@ -302,6 +302,7 @@ const NAMED_FACTS = Object.freeze({
   escape: factsFromCharSet(ESCAPE_SET),
   base64: factsFromCharSet(BASE64_SET),
   urlSearchParams: factsFromCharSet(URL_SEARCH_PARAMS_SET),
+  cssEscape: closeAtom([C_CSS]),
   markup: closeAtom([T_MARKUP]),
   number: NUM_ATOM,
 });
@@ -651,6 +652,7 @@ function concatPair(db, da, dbb) {
 
   // --- Code / CSS -----------------------------------------------------
   if (out.has(T_NUM)) { out.add(C_CODE); out.add(C_CSS); }
+  else if ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS)))) { out.add(C_CSS); }
   return freeze(out);
 }
 

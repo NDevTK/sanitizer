@@ -3051,6 +3051,65 @@ const tests = [
       assertEqual(csSame.taintFlows.length, 0, 'same cookie read twice must share SMT symbol and refute contradiction');
     },
   },
+  {
+    name: 'design 34: HeapCell.nonConfig & exact delete semantics, URL component mutation precision, padStart/padEnd no-op folding, NavigateEvent, CSS.escape/Worklet & Response.redirect',
+    async fn() {
+      const api = require('../src/index.js');
+      const csp = require('../consumers/csp-derive.js');
+
+      for (const [label, code, want] of [
+        ['nonconfigurable-delete-rejected', 'const o = {}; Object.defineProperty(o, "x", { value: location.hash, configurable: false, writable: true }); delete o.x; document.body.innerHTML = o.x;', 1],
+        ['nonconfigurable-default-delete-rejected', 'const o = {}; Object.defineProperty(o, "x", { value: location.hash }); delete o.x; document.body.innerHTML = o.x;', 1],
+        ['configurable-true-delete-succeeds', 'const o = {}; Object.defineProperty(o, "x", { value: location.hash, configurable: true }); delete o.x; document.body.innerHTML = o.x;', 0],
+        ['delete-frozen-returns-false', 'const o = Object.freeze({ x: 1 }); if (!delete o.x) document.body.innerHTML = location.hash;', 1],
+        ['delete-nonconfig-returns-false', 'const o = {}; Object.defineProperty(o, "x", { value: 1 }); if (!delete o.x) document.body.innerHTML = location.hash;', 1],
+        ['delete-normal-returns-true', 'const o = { x: 1 }; if (!delete o.x) document.body.innerHTML = location.hash;', 0],
+        ['delete-proxy-trap-false', 'const p = new Proxy({}, { deleteProperty() { return false; } }); if (!delete p.x) document.body.innerHTML = location.hash;', 1],
+        ['delete-proxy-trap-true', 'const p = new Proxy({}, { deleteProperty() { return true; } }); if (!delete p.x) document.body.innerHTML = location.hash;', 0],
+        ['delete-strict-frozen-catch', '"use strict"; const o = Object.freeze({ x: 1 }); try { delete o.x; } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['delete-strict-nonconfig-catch', '"use strict"; const o = {}; Object.defineProperty(o, "x", { value: 1 }); try { delete o.x; } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['reflect-delete-nonconfig-false', 'const o = {}; Object.defineProperty(o, "x", { value: 1 }); if (Reflect.deleteProperty(o, "x")) document.body.innerHTML = location.hash;', 0],
+        ['getOwnPropDesc-nonconfig-false', 'const o = {}; Object.defineProperty(o, "x", { value: 1 }); if (Object.getOwnPropertyDescriptor(o, "x").configurable) document.body.innerHTML = location.hash;', 0],
+        ['defineProp-nonconfig-redefine-rejected', 'const o = {}; Object.defineProperty(o, "x", { value: location.hash, writable: false, configurable: false }); Object.defineProperty(o, "x", { value: "safe" }); document.body.innerHTML = o.x;', 1],
+        ['url-mutate-pathname-safe-nav', 'const u = new URL("https://example.com/p"); u.pathname = location.hash; location.href = u.href;', 0],
+        ['url-mutate-search-safe-script', 'const u = new URL("https://example.com/p"); u.search = location.hash; const s = document.createElement("script"); s.src = u.href;', 0],
+        ['url-mutate-hash-safe-nav', 'const u = new URL("https://example.com/p"); u.hash = location.hash; location.href = u.href;', 0],
+        ['url-mutate-hostname-safe-nav', 'const u = new URL("https://example.com/p"); u.hostname = location.hash; location.href = u.href;', 0],
+        ['url-mutate-hostname-vuln-script', 'const u = new URL("https://example.com/p"); u.hostname = location.hash; const s = document.createElement("script"); s.src = u.href;', 1],
+        ['url-mutate-protocol-vuln-nav', 'const u = new URL("https://example.com/p"); u.protocol = location.hash; location.href = u.href;', 1],
+        ['url-mutate-concrete-pathname', 'const u = new URL("https://example.com/a"); u.pathname = "/b"; if (u.href !== "https://example.com/b") document.body.innerHTML = location.hash;', 0],
+        ['padStart-noop-clean-str', 'document.body.innerHTML = "hello".padStart(3, location.hash);', 0],
+        ['padEnd-noop-clean-str', 'document.body.innerHTML = "hello".padEnd(5, location.hash);', 0],
+        ['padStart-empty-pad-noop', 'document.body.innerHTML = "hi".padStart(10, "");', 0],
+        ['padStart-0-nonconcrete', 'const s = document.title; document.body.innerHTML = s.padStart(0, location.hash);', 0],
+        ['padStart-tainted-adds', 'document.body.innerHTML = "hi".padStart(5, location.hash);', 1],
+        ['navigation-navigate-event', 'navigation.addEventListener("navigate", e => { document.body.innerHTML = e.destination.url; });', 1],
+        ['navigation-currententrychange', 'navigation.addEventListener("currententrychange", e => { document.body.innerHTML = e.from.url; });', 1],
+        ['css-escape-cssText-safe', 'document.body.style.cssText = "content: " + CSS.escape(location.hash);', 0],
+        ['css-escape-style-el-safe', 'const s = document.createElement("style"); s.textContent = "." + CSS.escape(location.hash) + " { color: red }";', 0],
+        ['css-escape-html-VULN', 'document.body.innerHTML = CSS.escape(location.hash);', 1],
+        ['css-escape-eval-VULN', 'eval(CSS.escape(location.hash));', 1],
+        ['css-paintWorklet-sink', 'CSS.paintWorklet.addModule(location.hash);', 1],
+        ['audioWorklet-sink', 'new AudioContext().audioWorklet.addModule(location.hash);', 1],
+        ['response-redirect-sink', 'Response.redirect(location.hash);', 1],
+        ['area-protocol-sink', 'const a = document.createElement("area"); a.protocol = location.hash;', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      const workletCsp = await csp.derive(
+        'CSS.paintWorklet.addModule("https://worklet.example/p.js"); ' +
+        'new AudioContext().audioWorklet.addModule("https://audio.example/w.js"); ' +
+        'const u = new URL("https://api.example/v1"); u.pathname = "/u/" + location.hash; fetch(u);',
+        { z3: false }
+      );
+      assert(workletCsp['script-src'].includes('https://worklet.example'), 'CSS.paintWorklet.addModule must populate script-src');
+      assert(workletCsp['script-src'].includes('https://audio.example'), 'AudioContext.audioWorklet.addModule must populate script-src');
+      assert(workletCsp['connect-src'].includes('https://api.example'), 'mutated URL fetch must retain static origin in connect-src');
+    },
+  },
 ];
 
 module.exports = { tests };

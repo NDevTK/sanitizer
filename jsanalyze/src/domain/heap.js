@@ -469,6 +469,24 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     }
     if (mergedNW.size > 0) cell.nonWritable = freezeSet(mergedNW);
   }
+  if (a.nonConfig || b.nonConfig) {
+    const mergedNC = new Set();
+    if (a.nonConfig) {
+      for (const k of a.nonConfig) {
+        if ((b.nonConfig && b.nonConfig.has(k)) || !Object.prototype.hasOwnProperty.call(b.fields, k)) {
+          mergedNC.add(k);
+        }
+      }
+    }
+    if (b.nonConfig) {
+      for (const k of b.nonConfig) {
+        if ((a.nonConfig && a.nonConfig.has(k)) || !Object.prototype.hasOwnProperty.call(a.fields, k)) {
+          mergedNC.add(k);
+        }
+      }
+    }
+    if (mergedNC.size > 0) cell.nonConfig = freezeSet(mergedNC);
+  }
   if (a.frozen && b.frozen) cell.frozen = true;
   if (a.sealed && b.sealed) cell.sealed = true;
   if (a.nonExtensible && b.nonExtensible) cell.nonExtensible = true;
@@ -511,6 +529,14 @@ function objectCellLeq(ca, cb, db) {
   if (cb.nonWritable) {
     for (const k of cb.nonWritable) {
       if (!(ca.nonWritable && ca.nonWritable.has(k)) &&
+          fa && Object.prototype.hasOwnProperty.call(fa, k)) {
+        return false;
+      }
+    }
+  }
+  if (cb.nonConfig) {
+    for (const k of cb.nonConfig) {
+      if (!(ca.nonConfig && ca.nonConfig.has(k)) &&
           fa && Object.prototype.hasOwnProperty.call(fa, k)) {
         return false;
       }

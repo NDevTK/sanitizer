@@ -760,28 +760,25 @@ function createExpr(hooks) {
         case 'emit_delete_prop': {
           const objReg = results.pop();
           const t = hooks.resolvePropTarget(ctx, task.propName);
-          const dp = { op: OP.DELETE_PROP, object: objReg, propName: t.propName };
+          const dest = newRegister(ctx.module);
+          const dp = { op: OP.DELETE_PROP, dest, object: objReg, propName: t.propName };
           if (t.propKind) dp.propKind = t.propKind;
           emit(ctx.module, ctx.currentBlock, dp, task.loc);
-          const dest = newRegister(ctx.module);
-          emit(ctx.module, ctx.currentBlock, {
-            op: OP.CONST, dest, value: true,
-          }, task.loc);
+          hooks.emitTryThrowCheck(ctx, task.loc);
           results.push(dest);
           break;
         }
         case 'emit_delete_index': {
           const keyReg = results.pop();
           const objReg = results.pop();
+          const dest = newRegister(ctx.module);
           emit(ctx.module, ctx.currentBlock, {
             op: OP.DELETE_INDEX,
+            dest,
             object: objReg,
             key: keyReg,
           }, task.loc);
-          const dest = newRegister(ctx.module);
-          emit(ctx.module, ctx.currentBlock, {
-            op: OP.CONST, dest, value: true,
-          }, task.loc);
+          hooks.emitTryThrowCheck(ctx, task.loc);
           results.push(dest);
           break;
         }
@@ -849,13 +846,11 @@ function createExpr(hooks) {
               } else {
                 const objReg = results.pop();
                 const t = hooks.resolvePropTarget(ctx, link.property.name);
-                const dp = { op: OP.DELETE_PROP, object: objReg, propName: t.propName };
+                const dest = newRegister(ctx.module);
+                const dp = { op: OP.DELETE_PROP, dest, object: objReg, propName: t.propName };
                 if (t.propKind) dp.propKind = t.propKind;
                 emit(ctx.module, ctx.currentBlock, dp, linkLoc);
-                const dest = newRegister(ctx.module);
-                emit(ctx.module, ctx.currentBlock, {
-                  op: OP.CONST, dest, value: true,
-                }, linkLoc);
+                hooks.emitTryThrowCheck(ctx, linkLoc);
                 results.push(dest);
               }
             } else if (link.computed) {
@@ -1752,11 +1747,10 @@ function createExpr(hooks) {
                 }, loc);
                 addEdge(checkBlock, hitBlock);
                 addEdge(checkBlock, missBlock);
-                emit(ctx.module, hitBlock, {
-                  op: OP.DELETE_PROP, object: objReg, propName: name,
-                }, loc);
                 const hitResReg = newRegister(ctx.module);
-                emit(ctx.module, hitBlock, { op: OP.CONST, dest: hitResReg, value: true }, loc);
+                emit(ctx.module, hitBlock, {
+                  op: OP.DELETE_PROP, dest: hitResReg, object: objReg, propName: name,
+                }, loc);
                 emit(ctx.module, hitBlock, { op: OP.JUMP, target: mergeBlock.id }, loc);
                 addEdge(hitBlock, mergeBlock);
                 resIncoming.push({ pred: hitBlock.id, value: hitResReg });

@@ -37,11 +37,12 @@ function createProps(deps) {
     maybeRegisterOnEventHandler, replaceHeapCell, invokeCalleeValue, siteObjId,
   } = deps;
 
-  function deletePropFromObjectCell(state, objVal, propName, weak, loc, propKind) {
-    if (!objVal || objVal.kind !== D.V.OBJECT || objVal.objId == null) return state;
+  function deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind) {
+    if (!objVal || objVal.kind !== D.V.OBJECT || objVal.objId == null) {
+      return { state, result: D.opaque([], 'Boolean', loc), failed: false };
+    }
     const cell = D.overlayGet(state.heap, objVal.objId);
-    if (!cell) return state;
-    if (cell.frozen || cell.sealed) return state;
+    if (!cell) return { state, result: D.opaque([], 'Boolean', loc), failed: false };
     const isSym = propKind === 'symbol';
     const dataMap = isSym ? 'symbols' : 'fields';
     const getMap = isSym ? 'symbolGetters' : 'getters';
@@ -49,29 +50,61 @@ function createProps(deps) {
     const hasData = !!(cell[dataMap] && hasOwn(cell[dataMap], propName));
     const hasGet = !!(cell[getMap] && hasOwn(cell[getMap], propName));
     const hasSet = !!(cell[setMap] && hasOwn(cell[setMap], propName));
-    if (!hasData && !hasGet && !hasSet) return state;
+    const isNonConfig = !!(cell.frozen || cell.sealed ||
+      (!isSym && cell.nonConfig && cell.nonConfig.has(propName)) ||
+      (!isSym && cell.kind === 'Array' && propName === 'length'));
+    if (isNonConfig) {
+      if (hasData || hasGet || hasSet) {
+        return { state, result: D.concrete(false, 'boolean', loc), failed: true };
+      }
+      return { state, result: D.concrete(true, 'boolean', loc), failed: false };
+    }
+    if (!hasData && !hasGet && !hasSet) {
+      return { state, result: D.concrete(true, 'boolean', loc), failed: false };
+    }
     const patch = Object.create(null);
     if (weak) {
-      if (!hasData) return state;
+      if (!hasData) return { state, result: D.concrete(true, 'boolean', loc), failed: false };
       patch[dataMap] = { [propName]: D.join(cell[dataMap][propName], D.concrete(undefined, undefined, loc)) };
     } else {
       if (hasData) patch[dataMap] = { [propName]: undefined };
       if (hasGet) patch[getMap] = { [propName]: undefined };
       if (hasSet) patch[setMap] = { [propName]: undefined };
     }
-    return replaceHeapCell(state, objVal.objId, D.cellPatchMaps(cell, patch), false);
+    let nextCell = D.cellPatchMaps(cell, patch);
+    if (!weak && !isSym && ((cell.nonEnum && cell.nonEnum.has(propName)) ||
+        (cell.nonWritable && cell.nonWritable.has(propName)))) {
+      const nextObj = Object.assign({}, nextCell);
+      if (cell.nonEnum && cell.nonEnum.has(propName)) {
+        const s = new Set(cell.nonEnum); s.delete(propName);
+        if (s.size > 0) nextObj.nonEnum = D.freezeSet(s); else delete nextObj.nonEnum;
+      }
+      if (cell.nonWritable && cell.nonWritable.has(propName)) {
+        const s = new Set(cell.nonWritable); s.delete(propName);
+        if (s.size > 0) nextObj.nonWritable = D.freezeSet(s); else delete nextObj.nonWritable;
+      }
+      nextCell = Object.freeze(nextObj);
+    }
+    return { state: replaceHeapCell(state, objVal.objId, nextCell, false), result: D.concrete(true, 'boolean', loc), failed: false };
+  }
+
+  function deletePropFromObjectCell(state, objVal, propName, weak, loc, propKind) {
+    return deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind).state;
   }
 
   async function deletePropWithProxy(ctx, state, instr, objVal, propName, weak, loc, propKind, keyVal) {
-    if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId) return state;
+    if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId) {
+      return { state, result: D.opaque([], 'Boolean', loc) };
+    }
     const cell = D.overlayGet(state.heap, objVal.objId);
     if (cell && cell.kind === 'Proxy') {
       const chain = resolveProxyChain(state, objVal, 'deleteProperty');
       if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-        return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return { state: markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
       }
       if (chain.revoked) state = markMayThrow(state);
       const multi = weak || (chain.traps.length + chain.targets.length > 1);
+      let accRes = null;
       for (const tr of chain.traps) {
         const trapKey = propKind === 'symbol'
           ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
@@ -81,34 +114,58 @@ function createProps(deps) {
           [tr.target, trapKey], loc
         );
         state = r.state;
+        const trBool = D.truthiness(r.value);
+        const resV = trBool === null
+          ? D.opaque([], 'Boolean', loc)
+          : D.concrete(trBool, 'boolean', loc);
+        if (trBool !== true) state = markMayThrow(state);
+        accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
       for (const tgt of chain.targets) {
-        state = deletePropFromObjectCell(state, tgt, propName, multi, loc, propKind);
+        const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
+        state = dr.state;
+        if (dr.failed) state = markMayThrow(state);
+        accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
       }
-      return state;
+      return { state, result: accRes || D.opaque([], 'Boolean', loc) };
     }
-    return deletePropFromObjectCell(state, objVal, propName, weak, loc, propKind);
+    const dr = deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind);
+    let nextState = dr.state;
+    if (dr.failed) nextState = markMayThrow(nextState);
+    return { state: nextState, result: dr.result };
   }
 
   async function applyDeleteProp(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
-    if (!obj) return state;
+    if (!obj) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {
-      return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      const st = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
     }
     if (nullThrow === 'may') state = markMayThrow(state);
     const variants = D.disjunctVariants(obj);
     const weak = variants.length > 1;
     let nextState = state;
+    let accRes = null;
     for (const v of variants) {
       if (v && v.kind === D.V.OBJECT) {
-        nextState = await deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
+        const r = await deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
+        nextState = r.state;
+        accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
       } else if (v && v.kind === D.V.OPAQUE && v.domCell && v.typeName === 'DOMStringMap' &&
           instr.propKind !== 'symbol') {
         nextState = domCellDeleteDatasetKey(nextState, v.domCell, instr.propName, weak, loc, ctx.typeDB);
+        accRes = accRes ? D.join(accRes, D.concrete(true, 'boolean', loc), ctx.typeDB) : D.concrete(true, 'boolean', loc);
+      } else if (v && v.kind !== D.V.BOTTOM &&
+          !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
+        const resV = D.opaque([], 'Boolean', loc);
+        accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
+    }
+    if (instr.dest != null) {
+      nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
     }
     return nextState;
   }
@@ -117,10 +174,11 @@ function createProps(deps) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
     let key = D.getReg(state, instr.key);
-    if (!obj || !key) return state;
+    if (!obj || !key) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {
-      return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      const st = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
     }
     if (nullThrow === 'may') state = markMayThrow(state);
     if (key.kind === D.V.OBJECT && key.objId) {
@@ -140,36 +198,58 @@ function createProps(deps) {
     const variants = D.disjunctVariants(obj);
     if (!propNames) {
       let nextState = state;
+      let accRes = null;
       for (const v of variants) {
         if (v && v.kind === D.V.OBJECT && v.objId) {
           const vc = D.overlayGet(nextState.heap, v.objId);
           if (vc && vc.kind === 'Proxy') {
             const chain = resolveProxyChain(nextState, v, 'deleteProperty');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              return markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
+              const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
+              return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
             }
             if (chain.revoked) nextState = markMayThrow(nextState);
             for (const tr of chain.traps) {
               const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, key], loc);
               nextState = r.state;
+              const trBool = D.truthiness(r.value);
+              const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
+              if (trBool !== true) nextState = markMayThrow(nextState);
+              accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
             }
+          } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
+            nextState = markMayThrow(nextState);
           }
         }
+      }
+      if (instr.dest != null) {
+        nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
       }
       return nextState;
     }
     const weak = variants.length > 1 || propNames.length > 1 || (isSymKey && !key.symbolName);
     let nextState = state;
+    let accRes = null;
     for (const v of variants) {
       if (v && v.kind === D.V.OBJECT) {
         for (const pn of propNames) {
-          nextState = await deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
+          const r = await deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
+          nextState = r.state;
+          accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
         }
       } else if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell && v.typeName === 'DOMStringMap') {
         for (const pn of propNames) {
           nextState = domCellDeleteDatasetKey(nextState, v.domCell, pn, weak, loc, ctx.typeDB);
         }
+        accRes = accRes ? D.join(accRes, D.concrete(true, 'boolean', loc), ctx.typeDB) : D.concrete(true, 'boolean', loc);
+      } else if (v && v.kind !== D.V.BOTTOM &&
+          !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
+        const resV = D.opaque([], 'Boolean', loc);
+        accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
+    }
+    if (instr.dest != null) {
+      nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
     }
     return nextState;
   }
@@ -2368,17 +2448,72 @@ function createProps(deps) {
               const prevHref = nf.href || D.opaque([], 'String', loc);
               const mergedLabels = mergeLabelSets(prevHref.labels, vLabels);
               const mergedIds = (prevHref.assumptionIds || []).concat(vIds);
-              const nextHref = D.opaque(mergedIds, 'String', loc, mergedLabels);
-              nf.href = nextHref;
-              if (propName === 'protocol' || propName === 'host' || propName === 'hostname' || propName === 'port') {
-                nf.origin = D.opaque(mergedIds, 'String', loc, mergedLabels);
-                if (propName === 'host') {
-                  nf.hostname = D.opaque(mergedIds, 'String', loc, mergedLabels);
-                  nf.port = D.opaque(mergedIds, 'String', loc, mergedLabels);
-                } else if (propName === 'hostname' || propName === 'port') {
-                  nf.host = D.opaque(mergedIds, 'String', loc, mergedLabels);
+              const SAFE_URL_SETTERS = new Set(['pathname', 'search', 'hash', 'username', 'password']);
+              if (!useWeak && SAFE_URL_SETTERS.has(propName) &&
+                  prevHref.kind === D.V.CONCRETE && typeof prevHref.value === 'string' &&
+                  val && val.kind === D.V.CONCRETE &&
+                  (typeof val.value === 'string' || typeof val.value === 'number' || typeof val.value === 'boolean') &&
+                  typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(prevHref.value)) {
+                const URL_COMPONENTS = [
+                  'href', 'origin', 'protocol', 'host', 'hostname', 'pathname',
+                  'search', 'hash', 'port', 'username', 'password',
+                ];
+                const pu = new URL(prevHref.value);
+                pu[propName] = String(val.value);
+                for (let ui = 0; ui < URL_COMPONENTS.length; ui++) {
+                  const ck = URL_COMPONENTS[ui];
+                  let cv = D.concrete(pu[ck], 'string', loc, mergedLabels);
+                  if (mergedIds.length > 0) cv = D.withAssumptionIds(cv, mergedIds);
+                  nf[ck] = cv;
                 }
-              } else if (propName === 'search' && nf.searchParams &&
+              } else {
+                let nextHref = D.opaque(mergedIds, 'String', loc, mergedLabels);
+                const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:']);
+                const origVal = nf.origin;
+                const protoVal = nf.protocol;
+                const prevFacts = TF.factsOfValue(prevHref);
+                const origConcreteSafe = !!(origVal && origVal.kind === D.V.CONCRETE &&
+                  typeof origVal.value === 'string' && (!origVal.labels || origVal.labels.size === 0) &&
+                  TF.urlRun('0', origVal.value + '/') === 'O');
+                const protoConcreteSafe = !!(protoVal && protoVal.kind === D.V.CONCRETE &&
+                  typeof protoVal.value === 'string' && SAFE_URL_PROTOCOLS.has(protoVal.value.toLowerCase()));
+                if (propName === 'pathname' || propName === 'search' || propName === 'hash') {
+                  if (origConcreteSafe) {
+                    if (mergedLabels.size > 0) {
+                      nextHref = D.withSanitizedFor(nextHref, TF.factsFromUrlPrefixStates(new Set(['O']), true));
+                    }
+                    nextHref = Object.freeze(Object.assign({}, nextHref, {
+                      strPattern: Object.freeze({ prefix: origVal.value + '/', suffix: '' }),
+                    }));
+                  } else if (mergedLabels.size > 0) {
+                    if (prevFacts && prevFacts.has(TF.U_PREFIX + 'O')) {
+                      nextHref = D.withSanitizedFor(nextHref, TF.factsFromUrlPrefixStates(new Set(['O']), prevFacts.has(TF.U_ASCII)));
+                    } else if (prevFacts && prevFacts.has(TF.U_PREFIX + 'S')) {
+                      nextHref = D.withSanitizedFor(nextHref, TF.factsFromUrlPrefixStates(new Set(['S']), prevFacts.has(TF.U_ASCII)));
+                    } else if (protoConcreteSafe) {
+                      const st = (origVal && (!origVal.labels || origVal.labels.size === 0)) ? 'O' : 'S';
+                      nextHref = D.withSanitizedFor(nextHref, TF.factsFromUrlPrefixStates(new Set([st]), true));
+                    }
+                  }
+                } else if (propName === 'host' || propName === 'hostname' || propName === 'port' ||
+                           propName === 'username' || propName === 'password') {
+                  if (mergedLabels.size > 0 && (protoConcreteSafe ||
+                      (prevFacts && (prevFacts.has(TF.U_PREFIX + 'O') || prevFacts.has(TF.U_PREFIX + 'S'))))) {
+                    nextHref = D.withSanitizedFor(nextHref, TF.factsFromUrlPrefixStates(new Set(['S']), true));
+                  }
+                }
+                nf.href = nextHref;
+                if (propName === 'protocol' || propName === 'host' || propName === 'hostname' || propName === 'port') {
+                  nf.origin = D.opaque(mergedIds, 'String', loc, mergedLabels);
+                  if (propName === 'host') {
+                    nf.hostname = D.opaque(mergedIds, 'String', loc, mergedLabels);
+                    nf.port = D.opaque(mergedIds, 'String', loc, mergedLabels);
+                  } else if (propName === 'hostname' || propName === 'port') {
+                    nf.host = D.opaque(mergedIds, 'String', loc, mergedLabels);
+                  }
+                }
+              }
+              if (propName === 'search' && nf.searchParams &&
                   nf.searchParams.kind === D.V.OBJECT && nf.searchParams.objId) {
                 newState = writeHeapMeta(newState, nf.searchParams.objId, 'tainted', D.concrete(true, 'boolean', loc));
                 newState = writeHeapField(newState, nf.searchParams.objId, 'size', D.interval(0, Infinity, loc, undefined, true));
@@ -2389,10 +2524,10 @@ function createProps(deps) {
                 }
               }
             }
-            newState = writeHeapCell(newState, variant.objId, D.cellPatchMaps(curUrlCell, {
+            newState = replaceHeapCell(newState, variant.objId, D.cellPatchMaps(curUrlCell, {
               fields: nf,
               meta: { urlMutated: D.concrete(true, 'boolean', loc) },
-            }));
+            }), useWeak);
           }
         }
       } else if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {

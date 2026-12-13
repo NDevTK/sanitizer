@@ -230,8 +230,52 @@ const DEFAULT_TYPE_DB = {
         getState: {},
       },
     },
+    NavigationDestination: {
+      extends: 'Object',
+      props: {
+        url:          { source: 'url', delivery: 'location-href', readType: 'String' },
+        id:           { readType: 'String', nullable: true },
+        key:          { readType: 'String', nullable: true },
+        index:        { readType: 'Number' },
+        sameDocument: { readType: 'Boolean' },
+      },
+      methods: {
+        getState: {},
+      },
+    },
+    NavigateEvent: {
+      extends: 'Event',
+      sourceScope: 'call',
+      props: {
+        destination:     { readType: 'NavigationDestination' },
+        navigationType:  { readType: 'String' },
+        canIntercept:    { readType: 'Boolean' },
+        userInitiated:   { readType: 'Boolean' },
+        hashChange:      { readType: 'Boolean' },
+        downloadRequest: { readType: 'String', nullable: true },
+        formData:        { readType: 'FormData', nullable: true },
+        info:            {},
+        signal:          { readType: 'AbortSignal' },
+      },
+      methods: {
+        intercept: { args: [{}] },
+        scroll:    {},
+      },
+    },
+    NavigationCurrentEntryChangeEvent: {
+      extends: 'Event',
+      sourceScope: 'call',
+      props: {
+        from:           { readType: 'NavigationHistoryEntry' },
+        navigationType: { readType: 'String', nullable: true },
+      },
+    },
     Navigation: {
       extends: 'EventTarget',
+      eventTypes: {
+        navigate:           'NavigateEvent',
+        currententrychange: 'NavigationCurrentEntryChangeEvent',
+      },
       props: {
         currentEntry: { readType: 'NavigationHistoryEntry', nullable: true },
         canGoBack:    { readType: 'Boolean' },
@@ -279,6 +323,13 @@ const DEFAULT_TYPE_DB = {
         cookie:      { source: 'cookie',   readType: 'String', delivery: 'cookie'            },
         referrer:    { source: 'referrer', readType: 'String', delivery: 'referrer'          },
         domain:      { source: 'referrer', readType: 'String', sink: 'origin' },
+        title:       { readType: 'String' },
+        readyState:  { readType: 'String' },
+        characterSet:{ readType: 'String' },
+        contentType: { readType: 'String' },
+        dir:         { readType: 'String' },
+        visibilityState: { readType: 'String' },
+        hidden:      { readType: 'Boolean' },
         location:    { readType: 'Location', sink: 'navigation', exploit: 'url-javascript-scheme' },
         body:        { readType: 'HTMLElement', domIdentity: 'singleton' },
         documentElement: { readType: 'HTMLElement', domIdentity: 'singleton' },
@@ -467,6 +518,8 @@ const DEFAULT_TYPE_DB = {
         XMLHttpRequest: { readType: 'GlobalXMLHttpRequestCtor' },
         DOMParser:      { readType: 'GlobalDOMParserCtor' },
         CSSStyleSheet:  { readType: 'GlobalCSSStyleSheetCtor' },
+        CSS:            { readType: 'GlobalCSS' },
+        AudioContext:   { readType: 'GlobalAudioContextCtor' },
         Uint8Array:     { readType: 'GlobalUint8ArrayCtor' },
         ArrayBuffer:    { readType: 'GlobalArrayBufferCtor' },
         DataView:       { readType: 'GlobalDataViewCtor' },
@@ -722,13 +775,34 @@ const DEFAULT_TYPE_DB = {
     HTMLAnchorElement: {
       extends: 'HTMLElement',
       props: {
-        href:     { sink: 'url', exploit: 'url-javascript-scheme' },
-        protocol: { sink: 'navigation', exploit: 'url-javascript-scheme' },
+        href:     { sink: 'url', exploit: 'url-javascript-scheme', readType: 'String' },
+        protocol: { sink: 'navigation', exploit: 'url-javascript-scheme', readType: 'String' },
+        origin:   { readType: 'String' },
+        host:     { readType: 'String' },
+        hostname: { readType: 'String' },
+        port:     { readType: 'String' },
+        pathname: { readType: 'String' },
+        search:   { readType: 'String' },
+        hash:     { readType: 'String' },
+        username: { readType: 'String' },
+        password: { readType: 'String' },
       },
     },
     HTMLAreaElement: {
       extends: 'HTMLElement',
-      props: { href: { sink: 'url', exploit: 'url-javascript-scheme' } },
+      props: {
+        href:     { sink: 'url', exploit: 'url-javascript-scheme', readType: 'String' },
+        protocol: { sink: 'navigation', exploit: 'url-javascript-scheme', readType: 'String' },
+        origin:   { readType: 'String' },
+        host:     { readType: 'String' },
+        hostname: { readType: 'String' },
+        port:     { readType: 'String' },
+        pathname: { readType: 'String' },
+        search:   { readType: 'String' },
+        hash:     { readType: 'String' },
+        username: { readType: 'String' },
+        password: { readType: 'String' },
+      },
     },
     HTMLBaseElement: {
       extends: 'HTMLElement',
@@ -1621,7 +1695,47 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalQueueMicrotask:     { call: { args: [{}], callbackArgs: [0] } },
-    GlobalResponseCtor:       { builtinName: 'Response', construct: { returnType: 'Response' }, methods: { json: { returnType: 'Response' }, error: { returnType: 'Response' }, redirect: { returnType: 'Response' } } },
+    GlobalResponseCtor: {
+      builtinName: 'Response',
+      construct: { returnType: 'Response' },
+      methods: {
+        json:     { returnType: 'Response' },
+        error:    { returnType: 'Response' },
+        redirect: { args: [{ sink: 'navigation', severity: 'medium', exploit: 'url-javascript-scheme' }, {}], returnType: 'Response' },
+      },
+    },
+    Worklet: {
+      extends: 'Object',
+      methods: {
+        addModule: {
+          args: [{ sink: 'url', severity: 'high', exploit: 'url-script' }],
+          returnType: 'Promise',
+          effect: { kind: 'resource-load', resourceType: 'script', urlArg: 0 },
+        },
+      },
+    },
+    GlobalCSS: {
+      builtinName: 'CSS',
+      props: {
+        paintWorklet:     { readType: 'Worklet' },
+        layoutWorklet:    { readType: 'Worklet' },
+        animationWorklet: { readType: 'Worklet' },
+      },
+      methods: {
+        escape:   { returnType: 'String', sanitizer: true, sanitizes: ['@cssEscape'] },
+        supports: { returnType: 'Boolean' },
+      },
+    },
+    AudioContext: {
+      extends: 'EventTarget',
+      props: {
+        audioWorklet: { readType: 'Worklet' },
+      },
+    },
+    GlobalAudioContextCtor: {
+      builtinName: 'AudioContext',
+      construct: { returnType: 'AudioContext' },
+    },
     ReadableStreamReadResult: {
       extends: 'Object',
       props: {
@@ -2063,6 +2177,8 @@ const DEFAULT_TYPE_DB = {
     WebTransport:   'GlobalWebTransportCtor',
     DOMParser:      'GlobalDOMParserCtor',
     CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
+    CSS:            'GlobalCSS',
+    AudioContext:   'GlobalAudioContextCtor',
     URL:              'GlobalURLCtor',
     URLSearchParams:  'GlobalURLSearchParamsCtor',
     URLPattern:       'GlobalURLPatternCtor',

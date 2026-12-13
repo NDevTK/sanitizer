@@ -451,8 +451,16 @@ function createStringRegexpBuiltins(deps) {
         }
       }
       if (m === 'padStart' || m === 'padEnd') {
-        const lenArg = unwrapPromiseValue(effectiveArgs[0]);
+        const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
         const padArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        const padIsEmpty = !!(padArg && padArg.kind === D.V.CONCRETE && padArg.value === '');
+        const lenIsNoOp = !lenArg || (lenArg.kind === D.V.CONCRETE && (
+          lenArg.value === undefined || lenArg.value === null || lenArg.value === false || lenArg.value === '' ||
+          (typeof lenArg.value === 'number' && (Number.isNaN(lenArg.value) || Math.trunc(lenArg.value) <= tv.value.length))
+        ));
+        if (lenIsNoOp || padIsEmpty) {
+          return { state, value: tv };
+        }
         if (lenArg && lenArg.kind === D.V.CONCRETE && typeof lenArg.value === 'number' &&
             Number.isFinite(lenArg.value) && lenArg.value >= 0 &&
             withinFoldLimit(ctx, loc, lenArg.value) &&
@@ -461,7 +469,7 @@ function createStringRegexpBuiltins(deps) {
           const padded = m === 'padStart'
             ? tv.value.padStart(lenArg.value, padStr)
             : tv.value.padEnd(lenArg.value, padStr);
-          const labels = padArg ? D.unionLabels(tv, padArg) : tv.labels;
+          const labels = (padArg && padded !== tv.value) ? D.unionLabels(tv, padArg) : tv.labels;
           let out = D.concrete(padded, 'string', loc, labels);
           if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
           return { state, value: out };
@@ -481,13 +489,25 @@ function createStringRegexpBuiltins(deps) {
       }
     }
 
-    // --- 8a0. Empty-result folding on non-concrete String receivers ---
+    // --- 8a0. Empty-result & no-op folding on non-concrete String receivers ---
     // Operations whose concrete arguments mathematically guarantee `""`
-    // regardless of the receiver string carry zero attacker bytes.
+    // regardless of the receiver string carry zero attacker bytes, and
+    // no-op `padStart`/`padEnd` calls never incorporate `padArg`.
     if (tv.kind !== D.V.CONCRETE &&
         (tv.typeName === 'String' || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
       const emptyStr = () => D.withFormula(D.concrete('', 'string', loc), SMT.mkConst(''));
-      if (m === 'repeat') {
+      if (m === 'padStart' || m === 'padEnd') {
+        const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        const padArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        const padIsEmpty = !!(padArg && padArg.kind === D.V.CONCRETE && padArg.value === '');
+        const lenIsZeroOrLess = !lenArg || (lenArg.kind === D.V.CONCRETE && (
+          lenArg.value === undefined || lenArg.value === null || lenArg.value === false || lenArg.value === '' ||
+          (typeof lenArg.value === 'number' && (Number.isNaN(lenArg.value) || Math.trunc(lenArg.value) <= 0))
+        ));
+        if (lenIsZeroOrLess || padIsEmpty) {
+          return { state, value: tv };
+        }
+      } else if (m === 'repeat') {
         if (effectiveArgs.length === 0) return { state, value: emptyStr() };
         const cntArg = unwrapPromiseValue(effectiveArgs[0]);
         if (cntArg && cntArg.kind === D.V.CONCRETE) {

@@ -115,9 +115,11 @@ function computeBlockLiveIn(fn, defs) {
           break;
         case OP.DELETE_PROP:
           ops.push(instr.object);
+          for (const r of hoistedCaptureRegs) ops.push(r);
           break;
         case OP.DELETE_INDEX:
           ops.push(instr.object, instr.key);
+          for (const r of hoistedCaptureRegs) ops.push(r);
           break;
         case OP.ALLOC:
           if (instr.entries) {
