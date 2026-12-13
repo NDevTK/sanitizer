@@ -251,6 +251,7 @@ function _mkFormula(ast, sorts, isBool, extra) {
     if (extra.stringResult) out.stringResult = true;
     if (extra.incompatible) out.incompatible = true;
     if (extra._indexOfZero) out._indexOfZero = extra._indexOfZero;
+    if (extra._lastIndexOfZero) out._lastIndexOfZero = extra._lastIndexOfZero;
   }
   let cachedExpr = null;
   Object.defineProperty(out, 'expr', {
@@ -503,30 +504,45 @@ function mkCmp(op, l, r) {
     return mkConst(ok);
   }
 
-  if (!l.incompatible && !r.incompatible) {
-    let io = null;
-    let cmpOp = op;
-    let numVal = null;
-    if (l._indexOfZero && r.value && r.value.kind === 'int') {
+  // `_indexOfZero` (from `indexOf(needle)`) and `_lastIndexOfZero` (from
+  // `lastIndexOf(needle)`, marked `incompatible: true` so non-presence position
+  // comparisons like `=== 2` stay soundly opaque) both lower exact presence
+  // comparisons (`=== -1`, `<= -1`, `< 0`, `!== -1`, `> -1`, `>= 0`) to
+  // `(not (str.contains h n))` / `(str.contains h n)`.
+  let io = null;
+  let cmpOp = op;
+  let numVal = null;
+  if (!r.incompatible && r.value && r.value.kind === 'int') {
+    if (!l.incompatible && l._indexOfZero) {
       io = l._indexOfZero;
       numVal = r.value.val;
-    } else if (r._indexOfZero && l.value && l.value.kind === 'int') {
+    } else if (l._lastIndexOfZero) {
+      io = l._lastIndexOfZero;
+      numVal = r.value.val;
+    }
+  } else if (!l.incompatible && l.value && l.value.kind === 'int') {
+    if (!r.incompatible && r._indexOfZero) {
       io = r._indexOfZero;
       numVal = l.value.val;
+    } else if (r._lastIndexOfZero) {
+      io = r._lastIndexOfZero;
+      numVal = l.value.val;
+    }
+    if (io !== null) {
       if (op === '<') cmpOp = '>';
       else if (op === '>') cmpOp = '<';
       else if (op === '<=') cmpOp = '>=';
       else if (op === '>=') cmpOp = '<=';
     }
-    if (io !== null && numVal !== null) {
-      if (((cmpOp === '===' || cmpOp === '==' || cmpOp === '<=') && numVal === -1) ||
-          (cmpOp === '<' && numVal === 0)) {
-        return mkNot(mkContains(io.haystack, io.needle));
-      }
-      if (((cmpOp === '!==' || cmpOp === '!=' || cmpOp === '>') && numVal === -1) ||
-          (cmpOp === '>=' && numVal === 0)) {
-        return mkContains(io.haystack, io.needle);
-      }
+  }
+  if (io !== null && numVal !== null) {
+    if (((cmpOp === '===' || cmpOp === '==' || cmpOp === '<=') && numVal === -1) ||
+        (cmpOp === '<' && numVal === 0)) {
+      return mkNot(mkContains(io.haystack, io.needle));
+    }
+    if (((cmpOp === '!==' || cmpOp === '!=' || cmpOp === '>') && numVal === -1) ||
+        (cmpOp === '>=' && numVal === 0)) {
+      return mkContains(io.haystack, io.needle);
     }
   }
 
@@ -744,6 +760,32 @@ function mkIndexOf(haystack, needle, offset) {
     extra._indexOfZero = { haystack, needle };
   }
   return _mkFormula(ast, sorts, false, extra);
+}
+
+// `String.prototype.lastIndexOf(needle)` (no fromIndex): returns `-1` iff
+// `!(str.contains haystack needle)`. Marked `incompatible: true` so exact
+// position comparisons (`=== 2`) remain soundly opaque while presence checks
+// (`=== -1` / `!== -1` / `< 0` / `>= 0`) lower cleanly in `mkCmp`.
+function mkLastIndexOf(haystack, needle) {
+  if (!haystack || !needle) return null;
+  if (haystack.value && haystack.value.kind === 'str' &&
+      needle.value && needle.value.kind === 'str') {
+    return mkConst(haystack.value.val.lastIndexOf(needle.value.val));
+  }
+  const { sorts, incompatible } = resolveOperandSorts([
+    { formula: haystack, targetSort: 'String' },
+    { formula: needle, targetSort: 'String' },
+  ]);
+  const extra = { incompatible: true };
+  if (!incompatible) {
+    extra._lastIndexOfZero = { haystack, needle };
+  }
+  return _mkFormula(
+    { op: 'js.lastIndexOf', args: [astOf(haystack), astOf(needle)] },
+    sorts,
+    false,
+    extra
+  );
 }
 
 function mkReplace(s, from, to) {
@@ -1683,7 +1725,7 @@ function renameSymbols(f, map) {
   if (!f || !f.sorts || !map || map.size === 0) return f;
   let rootHit = false;
   for (const k in f.sorts) { if (map.has(k)) { rootHit = true; break; } }
-  if (!rootHit && !f._indexOfZero) return f;
+  if (!rootHit && !f._indexOfZero && !f._lastIndexOfZero) return f;
 
   const quoted = new Map();
   for (const [from, to] of map) {
@@ -1695,10 +1737,11 @@ function renameSymbols(f, map) {
   while (stack.length > 0) {
     const cur = stack[stack.length - 1];
     if (!cur || !cur.sorts || done.has(cur)) { stack.pop(); continue; }
-    if (cur._indexOfZero) {
+    if (cur._indexOfZero || cur._lastIndexOfZero) {
       let pushed = false;
-      const h = cur._indexOfZero.haystack;
-      const nd = cur._indexOfZero.needle;
+      const pair = cur._indexOfZero || cur._lastIndexOfZero;
+      const h = pair.haystack;
+      const nd = pair.needle;
       if (h && !done.has(h)) { stack.push(h); pushed = true; }
       if (nd && !done.has(nd)) { stack.push(nd); pushed = true; }
       if (pushed) continue;
@@ -1717,7 +1760,17 @@ function renameSymbols(f, map) {
       nextIo.haystack !== cur._indexOfZero.haystack ||
       nextIo.needle !== cur._indexOfZero.needle
     ));
-    if (!curHit && !ioChanged) {
+    const nextLio = cur._lastIndexOfZero
+      ? {
+          haystack: done.get(cur._lastIndexOfZero.haystack) || cur._lastIndexOfZero.haystack,
+          needle: done.get(cur._lastIndexOfZero.needle) || cur._lastIndexOfZero.needle,
+        }
+      : undefined;
+    const lioChanged = !!(cur._lastIndexOfZero && (
+      nextLio.haystack !== cur._lastIndexOfZero.haystack ||
+      nextLio.needle !== cur._lastIndexOfZero.needle
+    ));
+    if (!curHit && !ioChanged && !lioChanged) {
       done.set(cur, cur);
       continue;
     }
@@ -1754,6 +1807,7 @@ function renameSymbols(f, map) {
       stringResult: cur.stringResult,
       incompatible: !!(cur.incompatible || conflict),
       _indexOfZero: (cur.incompatible || conflict) ? undefined : nextIo,
+      _lastIndexOfZero: conflict ? undefined : nextLio,
     });
     done.set(cur, out);
   }
@@ -1862,7 +1916,7 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 module.exports = {
   mkSym, mkConst, mkApp, mkNot, mkAnd, mkOr, mkCmp,
   mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkSubstr,
-  mkAt, mkIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
+  mkAt, mkIndexOf, mkLastIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
   mkArith, mkIte,
   hasSym, emitDeclarations,
   // Canonical AST-first SMT primitives, rewriters, prefix/pattern queries, catch-free codecs & evaluator

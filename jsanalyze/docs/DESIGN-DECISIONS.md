@@ -1397,6 +1397,21 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
 - **`TextEncoder.prototype.encodeInto` (`builtins/web.js`, `default-typedb.js`).**
   Propagates reachable taint from the encoded source string into both the destination `TypedArray` cell and its backing `ArrayBuffer`, and returns a `{ read, written }` object cell (computing exact UTF-16 code-unit / UTF-8 byte counts for concrete inputs).
 
+### D44. `Blob`/`Headers` call snapshots, Stage A/C `EditTree` composition, `Reflect.construct` `newTarget`, `Cache`/`ReadableStream`, & `lastIndexOf` SMT/allowlists
+
+- **Projected `Blob` bodies & branched `Headers` entries (`transfer/sinks.js`, `value-view.js`, `pipeline/finalize.js`, `consumers/fetch-trace.js`).**
+  `snapshotCallArg` now snapshots `cell.meta.blobContent` onto a disjoint `blobContent` projection field (never polluting page-JS `props`), `ValueView.projectValue` projects it and exposes `ValueView.blobContent(v)`, `fetch-trace.js` reads `V.blobContent(bv)` instead of the non-existent `V.prop(bv, 'content')`, and `joinCallArgWithProps` + `joinSnappedValue` merge both `entries` and `blobContent` across branches so branched `Headers`/`FormData`/`URLSearchParams`/`Blob` arguments retain every branch's entries.
+- **Complete bottom-up `EditTree` `compose` coverage (`consumers/dom-convert/security-rewrites.js`).**
+  Added `compose` callbacks to all remaining Stage A security wrapper rewrites (Priority 1 dynamic/guarded `setAttribute`/`setAttributeNS`, navigation calls, URL assignments, and Priority 2/3 `setAttribute('style', ...)` with an `AST.isPureExpr` guard before concrete-style inlining), ensuring nested Stage C `innerHTML`/HTML-sink rewrites compose cleanly bottom-up without surviving raw sinks or `nested-in-rewritten-code` downgrades.
+- **ECMA-262 §10.2.2 `Reflect.construct(target, args, newTarget)` (`transfer/construct.js`).**
+  Separated constructor execution and private-slot installation (`target`) from `[[Prototype]]` / `classChain` / public prototype-method installation (`newTarget`), so `Reflect.construct(A, args, B)` exposes `B.prototype`, evaluates `instanceof B === true` and `instanceof A === false`, and handles both class and function `newTarget`s.
+- **Cache API & Streams API typing (`default-typedb.js`).**
+  Declared `Cache`, `Promise<Response>` / `Promise<Cache>` inner types on `CacheStorage`, `ReadableStream` `iteratesType: 'Uint8Array'` + label-preserving `getReader` / `pipeThrough` / `tee`, `ReadableStreamDefaultReader` / `ReadableStreamReadResult`, and global `TextEncoderStream` / `TextDecoderStream` / `CompressionStream` / `DecompressionStream` constructors.
+- **`lastIndexOf` SMT presence lowering & collection allowlist refinement (`smt.js`, `transfer/operators.js`, `worklist/refine.js`, `default-typedb.js`).**
+  Added `SMT.mkLastIndexOf` with `_lastIndexOfZero` (marked `incompatible: true` so non-presence position comparisons like `=== 2` remain soundly opaque while exact presence checks `=== -1` / `!== -1` / `< 0` / `>= 0` lower to `(not (str.contains h n))` / `(str.contains h n)`), and extended `worklist/refine.js` collection allowlist refinements to accept `Array.prototype.lastIndexOf` alongside `indexOf` while guarding against `any`/`widened` arrays.
+- **Bridge cleanup (`analyzer/jsanalyze-bridge.js`).**
+  Removed the unused backwards-compatibility `__traceTaint` global alias and dead `all` variable in `__buildAcceptSet`.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

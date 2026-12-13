@@ -1258,20 +1258,30 @@ function createSinks(deps) {
           if (cache.has(val.objId)) { fr.deliver(cache.get(val.objId)); continue; }
           if (active.has(val.objId)) { fr.deliver(val); continue; }
           const cell = D.overlayGet(state.heap, val.objId);
-          if (!cell || (!cell.fields && !cell.entries)) { fr.deliver(val); continue; }
+          const blobContentVal = (cell && cell.kind === 'Blob') ? D.cellMeta(cell, 'blobContent') : null;
+          if (!cell || (!cell.fields && !cell.entries && !blobContentVal)) { fr.deliver(val); continue; }
           active.add(val.objId);
           const isPairKind = cell.kind === 'Headers' || cell.kind === 'FormData' || cell.kind === 'URLSearchParams';
           const fieldKeys = cell.fields ? Object.keys(cell.fields) : [];
           const entryKeys = (isPairKind && cell.entries) ? Object.keys(cell.entries) : [];
           const props = Object.create(null);
           const entries = isPairKind ? [] : null;
-          stack.push({
+          const finishFrame = {
             kind: 'obj_finish',
             val,
             props,
             entries,
+            blobContent: null,
             deliver: fr.deliver,
-          });
+          };
+          stack.push(finishFrame);
+          if (blobContentVal) {
+            stack.push({
+              kind: 'eval',
+              val: blobContentVal,
+              deliver: (snappedVal) => { finishFrame.blobContent = snappedVal; },
+            });
+          }
           for (let i = entryKeys.length - 1; i >= 0; i--) {
             const k = entryKeys[i];
             stack.push({
@@ -1319,6 +1329,7 @@ function createSinks(deps) {
         active.delete(fr.val.objId);
         const extra = { props: Object.freeze(fr.props) };
         if (fr.entries) extra.entries = Object.freeze(fr.entries);
+        if (fr.blobContent) extra.blobContent = fr.blobContent;
         const out = Object.freeze(Object.assign({}, fr.val, extra));
         cache.set(fr.val.objId, out);
         fr.deliver(out);
@@ -1353,7 +1364,7 @@ function createSinks(deps) {
         if (!b) { fr.deliver(a); continue; }
         if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId) {
           const joined = D.join(a, b);
-          if (a.props || b.props) {
+          if (a.props || b.props || a.entries || b.entries || a.blobContent || b.blobContent) {
             const mergedProps = Object.create(null);
             if (a.props) {
               for (const k in a.props) mergedProps[k] = a.props[k];
@@ -1368,13 +1379,62 @@ function createSinks(deps) {
                 }
               }
             }
-            stack.push({
+            let entryOrder = null;
+            let entrySlots = null;
+            const entryJoins = [];
+            if (a.entries || b.entries) {
+              entryOrder = [];
+              const mapA = new Map();
+              const mapB = new Map();
+              const addToMap = (arr, m) => {
+                for (let i = 0; i < arr.length; i++) {
+                  const e = arr[i];
+                  if (!mapA.has(e.key) && !mapB.has(e.key)) entryOrder.push(e.key);
+                  m.set(e.key, m.has(e.key) ? D.join(m.get(e.key), e.value) : e.value);
+                }
+              };
+              if (a.entries) addToMap(a.entries, mapA);
+              if (b.entries) addToMap(b.entries, mapB);
+              entrySlots = Object.create(null);
+              for (let i = 0; i < entryOrder.length; i++) {
+                const ek = entryOrder[i];
+                const ea = mapA.get(ek);
+                const eb = mapB.get(ek);
+                if (ea !== undefined && eb !== undefined) {
+                  entryJoins.push({ key: ek, a: ea, b: eb });
+                } else {
+                  entrySlots[ek] = ea !== undefined ? ea : eb;
+                }
+              }
+            }
+            const finishFrame = {
               kind: 'obj_finish',
               joined,
               mergedProps,
-              entries: a.entries || b.entries || null,
+              entryOrder,
+              entrySlots,
+              blobContent: (a.blobContent && !b.blobContent) ? a.blobContent
+                : ((!a.blobContent && b.blobContent) ? b.blobContent : null),
               deliver: fr.deliver,
-            });
+            };
+            stack.push(finishFrame);
+            if (a.blobContent && b.blobContent) {
+              stack.push({
+                kind: 'join',
+                a: a.blobContent,
+                b: b.blobContent,
+                deliver: (v) => { finishFrame.blobContent = v; },
+              });
+            }
+            for (let i = entryJoins.length - 1; i >= 0; i--) {
+              const ej = entryJoins[i];
+              stack.push({
+                kind: 'join',
+                a: ej.a,
+                b: ej.b,
+                deliver: (v) => { entrySlots[ej.key] = v; },
+              });
+            }
             for (let i = overlapKeys.length - 1; i >= 0; i--) {
               const k = overlapKeys[i];
               stack.push({
@@ -1396,7 +1456,7 @@ function createSinks(deps) {
           const nonObj = [];
           for (let i = 0; i < aVars.length + bVars.length; i++) {
             const v = i < aVars.length ? aVars[i] : bVars[i - aVars.length];
-            if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries)) {
+            if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries || v.blobContent)) {
               let g = groups.get(v.objId);
               if (!g) { g = []; groups.set(v.objId, g); }
               g.push(v);
@@ -1453,7 +1513,15 @@ function createSinks(deps) {
         });
       } else if (fr.kind === 'obj_finish') {
         const extra = { props: Object.freeze(fr.mergedProps) };
-        if (fr.entries) extra.entries = fr.entries;
+        if (fr.entrySlots && fr.entryOrder) {
+          const mergedEntries = new Array(fr.entryOrder.length);
+          for (let i = 0; i < fr.entryOrder.length; i++) {
+            const ek = fr.entryOrder[i];
+            mergedEntries[i] = Object.freeze({ key: ek, value: fr.entrySlots[ek] });
+          }
+          extra.entries = Object.freeze(mergedEntries);
+        }
+        if (fr.blobContent) extra.blobContent = fr.blobContent;
         fr.deliver(Object.freeze(Object.assign({}, fr.joined, extra)));
       } else if (fr.kind === 'disj_finish') {
         let nonObjJoined = null;

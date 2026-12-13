@@ -544,6 +544,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
                 start: repSpan.start,
                 end: repSpan.end,
                 replacement: emitDynamicSetAttrGuard(syn, method, isNS, valIdx, targetType, elemTag, true),
+                compose: (_childEdits, sliceSpan) =>
+                  emitDynamicSetAttrGuard(syn, method, isNS, valIdx, targetType, elemTag, true, sliceSpan),
               }, mark);
               return;
             }
@@ -584,6 +586,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
               start: repSpan.start,
               end: repSpan.end,
               replacement: buildGuardedSetAttr(syn, callNode, method, valIdx, helperKind),
+              compose: (_childEdits, sliceSpan) =>
+                buildGuardedSetAttr(syn, callNode, method, valIdx, helperKind, sliceSpan),
             }, mark);
             return;
           }
@@ -598,54 +602,58 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           }
           const callNode = spanNode(span);
           const wantCallReturn = !!(callNode && fc.scopes.link(callNode) && isValueUsed(fc, callNode));
-          const preDecls = [];
-          const postDecls = [];
           const rawArgs = (callNode && callNode.arguments) || [];
-          const argTexts = syn.args.map(a => sliceSynExpr(fc, a));
-          let calleeText = sliceSynExpr(fc, syn.callee);
-          if (callNode && callNode.callee && callNode.callee.type === 'MemberExpression') {
-            const objNode = callNode.callee.object;
-            const propNode = callNode.callee.property;
-            const computed = callNode.callee.computed;
-            const allArgsPure = rawArgs.length === syn.args.length && rawArgs.every(a => AST.isPureExpr(a));
-            let objExpr = fc.text(objNode);
-            let hoisted = false;
-            if (!isSimpleRef(objNode) && !(isPureDomLookup(fc, objNode) && allArgsPure)) {
-              const R = fc.fixed('__r');
-              preDecls.push(R + '=' + objExpr);
-              objExpr = R;
-              hoisted = true;
+          const renderNavCall = (sliceFn) => {
+            const preDecls = [];
+            const postDecls = [];
+            const argTexts = syn.args.map(a => sliceSynExpr(fc, a, sliceFn));
+            let calleeText = sliceSynExpr(fc, syn.callee, sliceFn);
+            if (callNode && callNode.callee && callNode.callee.type === 'MemberExpression') {
+              const objNode = callNode.callee.object;
+              const propNode = callNode.callee.property;
+              const computed = callNode.callee.computed;
+              const allArgsPure = rawArgs.length === syn.args.length && rawArgs.every(a => AST.isPureExpr(a));
+              let objExpr = fc.text(objNode, sliceFn);
+              let hoisted = false;
+              if (!isSimpleRef(objNode) && !(isPureDomLookup(fc, objNode) && allArgsPure)) {
+                const R = fc.fixed('__r');
+                preDecls.push(R + '=' + objExpr);
+                objExpr = R;
+                hoisted = true;
+              }
+              if (computed && !AST.isPureExpr(propNode)) {
+                const K = fc.fixed('__k');
+                preDecls.push(K + '=' + fc.text(propNode, sliceFn));
+                calleeText = objExpr + '[' + K + ']';
+              } else if (hoisted) {
+                calleeText = computed ? objExpr + '[' + fc.text(propNode, sliceFn) + ']' : objExpr + '.' + propNode.name;
+              }
             }
-            if (computed && !AST.isPureExpr(propNode)) {
-              const K = fc.fixed('__k');
-              preDecls.push(K + '=' + fc.text(propNode));
-              calleeText = objExpr + '[' + K + ']';
-            } else if (hoisted) {
-              calleeText = computed ? objExpr + '[' + fc.text(propNode) + ']' : objExpr + '.' + propNode.name;
+            const tailOut = [];
+            for (let i = 1; i < argTexts.length; i++) {
+              if (rawArgs[i] && rawArgs[i].type !== 'SpreadElement' && !AST.isPureExpr(rawArgs[i])) {
+                const A = fc.fixed('__a' + i);
+                postDecls.push(A + '=' + argTexts[i]);
+                tailOut.push(A);
+              } else {
+                tailOut.push(argTexts[i]);
+              }
             }
-          }
-          const tailOut = [];
-          for (let i = 1; i < argTexts.length; i++) {
-            if (rawArgs[i] && rawArgs[i].type !== 'SpreadElement' && !AST.isPureExpr(rawArgs[i])) {
-              const A = fc.fixed('__a' + i);
-              postDecls.push(A + '=' + argTexts[i]);
-              tailOut.push(A);
-            } else {
-              tailOut.push(argTexts[i]);
-            }
-          }
-          const tailArgs = tailOut.length ? ', ' + tailOut.join(', ') : '';
+            const tailArgs = tailOut.length ? ', ' + tailOut.join(', ') : '';
+            return guardIife(argTexts[0], u => calleeText + '(' + u + tailArgs + ')', {
+              helperKind: 'nav',
+              wantCallReturn,
+              preDecls,
+              postDecls,
+            });
+          };
           handledSinkSpans.add(spanKey);
           guardDiag(span, sliceSynExpr(fc, syn.callee), 'nav');
           pushSecRep({
             start: repSpan.start,
             end: repSpan.end,
-            replacement: guardIife(argTexts[0], u => calleeText + '(' + u + tailArgs + ')', {
-              helperKind: 'nav',
-              wantCallReturn,
-              preDecls,
-              postDecls,
-            }),
+            replacement: renderNavCall(null),
+            compose: (_childEdits, sliceSpan) => renderNavCall(sliceSpan),
           }, mark);
           return;
         }
@@ -654,7 +662,6 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         // `el.src = rhs`, `window.location = rhs`, `script.src = rhs`, `base.href = rhs`, etc.).
         if (isNav && isAssign && syn.left && syn.right) {
           const target = sliceSynExpr(fc, syn.left);
-          const rhs = sliceSynExpr(fc, syn.right);
           if (syn.rightIsStringLiteral && !isDangerousStaticUrl(syn.rightStringValue)) {
             return;
           }
@@ -669,40 +676,45 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           const targetType = flow.sink.targetType || '';
           const helperKind = isActiveCodeUrlSink(targetType, elemTag, sinkProp) ? 'origin' : 'nav';
           const wantAssignValue = !!(n && fc.scopes.link(n) && isValueUsed(fc, n));
-          const preDecls = [];
-          let lhsText = target;
-          if (n && n.left && n.left.type === 'MemberExpression') {
-            const objNode = n.left.object;
-            const propNode = n.left.property;
-            const computed = n.left.computed;
-            const rhsPure = AST.isPureExpr(n.right);
-            const propImpure = computed && !AST.isPureExpr(propNode);
-            let objExpr = fc.text(objNode);
-            let hoisted = false;
-            if (!isSimpleRef(objNode) && (!isPureDomLookup(fc, objNode) || !rhsPure || propImpure)) {
-              const R = fc.fixed('__r');
-              preDecls.push(R + '=' + objExpr);
-              objExpr = R;
-              hoisted = true;
+          const renderUrlAssign = (sliceFn) => {
+            const preDecls = [];
+            let lhsText = sliceSynExpr(fc, syn.left, sliceFn);
+            const rhsText = sliceSynExpr(fc, syn.right, sliceFn);
+            if (n && n.left && n.left.type === 'MemberExpression') {
+              const objNode = n.left.object;
+              const propNode = n.left.property;
+              const computed = n.left.computed;
+              const rhsPure = AST.isPureExpr(n.right);
+              const propImpure = computed && !AST.isPureExpr(propNode);
+              let objExpr = fc.text(objNode, sliceFn);
+              let hoisted = false;
+              if (!isSimpleRef(objNode) && (!isPureDomLookup(fc, objNode) || !rhsPure || propImpure)) {
+                const R = fc.fixed('__r');
+                preDecls.push(R + '=' + objExpr);
+                objExpr = R;
+                hoisted = true;
+              }
+              if (propImpure) {
+                const K = fc.fixed('__k');
+                preDecls.push(K + '=' + fc.text(propNode, sliceFn));
+                lhsText = objExpr + '[' + K + ']';
+              } else if (hoisted) {
+                lhsText = computed ? objExpr + '[' + fc.text(propNode, sliceFn) + ']' : objExpr + '.' + propNode.name;
+              }
             }
-            if (propImpure) {
-              const K = fc.fixed('__k');
-              preDecls.push(K + '=' + fc.text(propNode));
-              lhsText = objExpr + '[' + K + ']';
-            } else if (hoisted) {
-              lhsText = computed ? objExpr + '[' + fc.text(propNode) + ']' : objExpr + '.' + propNode.name;
-            }
-          }
+            return guardIife(rhsText, u => lhsText + '=' + u, {
+              helperKind,
+              wantAssignValue,
+              preDecls,
+            });
+          };
           handledSinkSpans.add(spanKey);
           guardDiag(span, target, helperKind);
           pushSecRep({
             start: repSpan.start,
             end: repSpan.end,
-            replacement: guardIife(rhs, u => lhsText + '=' + u, {
-              helperKind,
-              wantAssignValue,
-              preDecls,
-            }),
+            replacement: renderUrlAssign(null),
+            compose: (_childEdits, sliceSpan) => renderUrlAssign(sliceSpan),
           }, mark);
         }
       },
@@ -904,17 +916,24 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
               const synSet = syntaxBySpan[spanKey] || null;
               if (synSet && synSet.kind === 'call' && synSet.receiver && synSet.args && synSet.args.length > valIdx &&
                   movable(span)) {
-                const recv = sliceSynExpr(fc, synSet.receiver);
-                const valExpr = sliceSynExpr(fc, synSet.args[valIdx]);
                 const _valArgConc = V.asConcrete(valArg);
-                const concreteStyle = typeof _valArgConc === 'string' ? _valArgConc : null;
+                const valArgNode = callNode && callNode.arguments ? callNode.arguments[valIdx] : null;
+                const concreteStyle = (typeof _valArgConc === 'string' && (!valArgNode || AST.isPureExpr(valArgNode)))
+                  ? _valArgConc : null;
+                const renderStyleSetAttr = (sliceFn) => emitStyleSetAttrReplacement(
+                  sliceSynExpr(fc, synSet.receiver, sliceFn),
+                  sliceSynExpr(fc, synSet.args[valIdx], sliceFn),
+                  concreteStyle,
+                  E_VAR
+                );
                 handledSinkSpans.add(spanKey);
                 fc.diag('converted', 'style-attribute', span,
                   method + '("style", …) converted to CSSOM calls', { sink: method });
                 pushSecRep({
                   start: repSpan.start,
                   end: repSpan.end,
-                  replacement: emitStyleSetAttrReplacement(recv, valExpr, concreteStyle, E_VAR),
+                  replacement: renderStyleSetAttr(null),
+                  compose: (_childEdits, sliceSpan) => renderStyleSetAttr(sliceSpan),
                 }, mark);
               }
               return;
@@ -1023,15 +1042,24 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           return;
         }
         if (!movable(span)) return;
-        const recv = sliceSynExpr(fc, syn.receiver);
-        const valExpr = sliceSynExpr(fc, syn.args[sc.valIdx]);
+        const callNode = spanNode(span);
+        const valArgNode = callNode && callNode.arguments ? callNode.arguments[sc.valIdx] : null;
+        const concreteStyle = (typeof sc.valLit === 'string' && (!valArgNode || AST.isPureExpr(valArgNode)))
+          ? sc.valLit : null;
+        const renderStyleSetAttr = (sliceFn) => emitStyleSetAttrReplacement(
+          sliceSynExpr(fc, syn.receiver, sliceFn),
+          sliceSynExpr(fc, syn.args[sc.valIdx], sliceFn),
+          concreteStyle,
+          E_VAR
+        );
         handledSinkSpans.add(key);
         fc.diag('converted', 'style-attribute', span,
           'setAttribute("style", …) converted to CSSOM calls', { sink: 'setAttribute' });
         pushSecRep({
           start: repSpan.start,
           end: repSpan.end,
-          replacement: emitStyleSetAttrReplacement(recv, valExpr, sc.valLit, E_VAR),
+          replacement: renderStyleSetAttr(null),
+          compose: (_childEdits, sliceSpan) => renderStyleSetAttr(sliceSpan),
         }, mark);
       },
     });

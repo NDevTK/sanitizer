@@ -936,6 +936,11 @@ function applySmtCallOp(op, recv, args) {
       }
       return SMT.mkIndexOf(recv, args[0], args[1]);
     }
+    case 'lastIndexOf': {
+      if (!recv || !args[0]) return null;
+      if (args.length > 1 && args[1]) return null;
+      return SMT.mkLastIndexOf(recv, args[0]);
+    }
     case 'includes': {
       if (!recv || !args[0]) return null;
       if (args.length <= 1 || !args[1]) {

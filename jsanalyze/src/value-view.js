@@ -277,6 +277,27 @@ function entries(v) {
 }
 
 /**
+ * Extract the projected content Value of a live Blob / File snapshot (`blobContent`).
+ * Returns a single `Value`, a flat disjunct across variants, or `null`.
+ * @param {object | null | undefined} v
+ * @returns {object | null}
+ */
+function blobContent(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return null;
+  const found = [];
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur && cur.kind === KINDS.OBJECT && cur.blobContent != null) {
+      found.push(cur.blobContent);
+    }
+  }
+  if (found.length === 0) return null;
+  if (found.length === 1) return found[0];
+  return Object.freeze({ kind: KINDS.DISJUNCT, variants: Object.freeze(found) });
+}
+
+/**
  * Read a named own-property snapshot (`name`) across `object` variants of `v`.
  * Returns a single `Value` if one object variant defines `name`, a flat
  * `{ kind: 'disjunct', variants }` if multiple variants define it, or `null`
@@ -482,6 +503,10 @@ function projectValue(v) {
           !memo.has(cur.rejectionValue) && !visiting.has(cur.rejectionValue)) {
         stack.push({ node: cur.rejectionValue, phase: 0 });
       }
+      if (cur.blobContent && typeof cur.blobContent === 'object' &&
+          !memo.has(cur.blobContent) && !visiting.has(cur.blobContent)) {
+        stack.push({ node: cur.blobContent, phase: 0 });
+      }
       continue;
     }
 
@@ -554,6 +579,11 @@ function projectValue(v) {
       const proj = memo.get(cur.rejectionValue);
       if (proj !== cur.rejectionValue) { nextRej = proj; changed = true; }
     }
+    let nextBlob = cur.blobContent;
+    if (cur.blobContent && typeof cur.blobContent === 'object' && memo.has(cur.blobContent)) {
+      const proj = memo.get(cur.blobContent);
+      if (proj !== cur.blobContent) { nextBlob = proj; changed = true; }
+    }
 
     if (!changed) {
       memo.set(cur, cur);
@@ -567,6 +597,7 @@ function projectValue(v) {
         else if (k === 'entries') out[k] = nextEntries;
         else if (k === 'resolutionValue') out[k] = nextRes;
         else if (k === 'rejectionValue') out[k] = nextRej;
+        else if (k === 'blobContent') out[k] = nextBlob;
         else out[k] = cur[k];
       }
       memo.set(cur, Object.freeze(out));
@@ -590,6 +621,7 @@ module.exports = Object.freeze({
   formulaExpr,
   concatPattern,
   entries,
+  blobContent,
   prop,
   props,
   isAlwaysCallable,

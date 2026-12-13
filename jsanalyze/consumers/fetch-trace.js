@@ -591,9 +591,9 @@ function extractBodyStringVariant(bv) {
     }
   }
   if (V.hasType(bv, 'Blob') || V.hasType(bv, 'File')) {
-    const contentProp = V.prop(bv, 'content');
-    if (contentProp) {
-      const c = concreteString(contentProp);
+    const contentVal = V.blobContent(bv);
+    if (contentVal) {
+      const c = concreteString(contentVal);
       if (c != null) return c;
     }
     const attrs = [];

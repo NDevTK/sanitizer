@@ -325,14 +325,6 @@
     };
   }
 
-  // Kept for backwards compat — monaco-init.js historically
-  // called __traceTaint(files) as its own entry point. We
-  // leave it pointing at the shared trace path.
-  globalThis.__traceTaint = async function (files, options) {
-    var trace = await analyseAll(files, options);
-    return taintFindingsFromTrace(trace);
-  };
-
   // --- Unified runner --------------------------------------------------
   //
   // Runs ONE shared analyse() call and passes its `trace` into
@@ -458,7 +450,6 @@
   // strings. Returns an Array<string> suitable for passing as
   // `options.accept` to __runAllConsumers.
   globalThis.__buildAcceptSet = function (mode) {
-    var all = Object.values(J.REASONS || {});
     var def = Array.from(J.DEFAULT_ACCEPT || []);
     if (mode === 'fast') {
       // DEFAULT_ACCEPT plus smt-skipped.

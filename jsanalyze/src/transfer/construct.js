@@ -1240,49 +1240,67 @@ function createConstruct(deps) {
     // JS's `super()` semantics: the parent initialises its
     // instance fields first, then the child overrides/adds its
     // own).
-    let classTypeName = null;
-    let classChainCells = null;  // class cells ordered root-first
-    let classChainIds = null;    // class objIds ordered root-first (for `instanceof`)
-    let ctorChain = null;        // ctors to invoke ordered root-first
-    let builtinBaseCtor = null;  // built-in the chain's root class extends (`class Q extends Array`)
-    let chainHasExplicitSuper = false;
-    if (ctorValue && ctorValue.kind === D.V.OBJECT) {
-      const cell = D.overlayGet(state.heap, ctorValue.objId);
+    const classCtorValue = ctorValue;
+    const extractClassChain = (clsVal) => {
+      if (!clsVal || clsVal.kind !== D.V.OBJECT || !clsVal.objId) return null;
+      const cell = D.overlayGet(state.heap, clsVal.objId);
       const cellCtor = D.cellMeta(cell, 'ctor');
-      if (cell && cellCtor) {
-        if (ctorValue.typeName && ctorValue.typeName.startsWith('class:')) {
-          classTypeName = ctorValue.typeName.slice('class:'.length);
-        }
-        classChainCells = [];
-        classChainIds = [];
-        let cur = ctorValue;
-        const seen = new Set();
-        while (cur && cur.kind === D.V.OBJECT && !seen.has(cur.objId)) {
-          seen.add(cur.objId);
-          const c = D.overlayGet(state.heap, cur.objId);
-          if (!c || !D.cellMeta(c, 'ctor')) break;
-          classChainCells.unshift(c);
-          classChainIds.unshift(cur.objId);
-          cur = D.cellMeta(c, 'parent') || null;
-        }
-        if (cur && cur.kind !== D.V.BOTTOM && !(cur.kind === D.V.CONCRETE && cur.value == null) &&
-            TDB.builtinNameOf(ctx.typeDB, cur)) {
-          builtinBaseCtor = cur;
-        }
-        // Build ctorChain walking leaf-to-root, stopping as soon as a
-        // constructor contains an explicit `super(...)` call (which will
-        // invoke its parent constructor directly with the exact args).
-        ctorChain = [];
-        for (let i = classChainCells.length - 1; i >= 0; i--) {
-          const cv = D.cellMeta(classChainCells[i], 'ctor');
-          ctorChain.unshift(cv);
-          const cfn = (cv && cv.kind === D.V.CLOSURE && cv.functionId)
-            ? ctx.module.functions.find(f => f.id === cv.functionId)
-            : null;
-          if (cfn && cfn.hasExplicitSuper) { chainHasExplicitSuper = true; break; }
-        }
-        ctorValue = cellCtor;
+      if (!cell || !cellCtor) return null;
+      const typeLabel = (clsVal.typeName && clsVal.typeName.startsWith('class:'))
+        ? clsVal.typeName.slice('class:'.length) : null;
+      const cells = [];
+      const ids = [];
+      let cur = clsVal;
+      const seen = new Set();
+      while (cur && cur.kind === D.V.OBJECT && !seen.has(cur.objId)) {
+        seen.add(cur.objId);
+        const c = D.overlayGet(state.heap, cur.objId);
+        if (!c || !D.cellMeta(c, 'ctor')) break;
+        cells.unshift(c);
+        ids.unshift(cur.objId);
+        cur = D.cellMeta(c, 'parent') || null;
       }
+      return { cellCtor, typeLabel, cells, ids, baseTail: cur };
+    };
+    let classTypeName = null;
+    let ctorClassChainCells = null; // constructor class cells ordered root-first (private slots & super chain)
+    let ctorChain = null;           // ctors to invoke ordered root-first
+    let builtinBaseCtor = null;     // built-in the chain's root class extends (`class Q extends Array`)
+    let chainHasExplicitSuper = false;
+    const ctorClassInfo = extractClassChain(ctorValue);
+    if (ctorClassInfo) {
+      classTypeName = ctorClassInfo.typeLabel;
+      ctorClassChainCells = ctorClassInfo.cells;
+      const cur = ctorClassInfo.baseTail;
+      if (cur && cur.kind !== D.V.BOTTOM && !(cur.kind === D.V.CONCRETE && cur.value == null) &&
+          TDB.builtinNameOf(ctx.typeDB, cur)) {
+        builtinBaseCtor = cur;
+      }
+      // Build ctorChain walking leaf-to-root, stopping as soon as a
+      // constructor contains an explicit `super(...)` call (which will
+      // invoke its parent constructor directly with the exact args).
+      ctorChain = [];
+      for (let i = ctorClassChainCells.length - 1; i >= 0; i--) {
+        const cv = D.cellMeta(ctorClassChainCells[i], 'ctor');
+        ctorChain.unshift(cv);
+        const cfn = (cv && cv.kind === D.V.CLOSURE && cv.functionId)
+          ? ctx.module.functions.find(f => f.id === cv.functionId)
+          : null;
+        if (cfn && cfn.hasExplicitSuper) { chainHasExplicitSuper = true; break; }
+      }
+      ctorValue = ctorClassInfo.cellCtor;
+    }
+    // ECMA-262 §10.2.2: prototype & classChain (`instanceof`, prototype methods)
+    // come from `newTarget` (`Reflect.construct(A, args, B)` -> `B.prototype`),
+    // while constructor execution and private fields come from `target` (`A`).
+    const protoOwner = effectiveNewTarget || classCtorValue;
+    const protoClassInfo = (protoOwner === classCtorValue)
+      ? ctorClassInfo
+      : extractClassChain(protoOwner);
+    const classChainCells = protoClassInfo ? protoClassInfo.cells : null;
+    const classChainIds = protoClassInfo ? protoClassInfo.ids : null;
+    if (protoOwner !== classCtorValue) {
+      classTypeName = protoClassInfo ? protoClassInfo.typeLabel : null;
     }
   
     const chainEntries = [];
@@ -1325,7 +1343,7 @@ function createConstruct(deps) {
       }
     }
   
-    let typeName = classTypeName || ctorTypeName(ctx, ctorValue, instr);
+    let typeName = classTypeName || ctorTypeName(ctx, protoOwner || ctorValue, instr);
     // Avoid colliding a user constructor's inferred name (e.g. `new lib.Request()`)
     // with a built-in Web API TypeDB interface (`Request`, `Response`, `Event`).
     if (chainEntries.length > 0 && !classTypeName && typeName &&
@@ -1360,7 +1378,6 @@ function createConstruct(deps) {
     // constructors (`new Foo()` -> `Foo.prototype`, honoring reassigned or
     // disjunctive `Foo.prototype = p`, and `Reflect.construct(Ctor, args, NewTarget)`
     // -> `NewTarget.prototype` per ECMA-262 §10.2.2).
-    const protoOwner = effectiveNewTarget || ctorValue;
     if (protoOwner) {
       const protoSet = new Set();
       let sawProtoOwner = false;
@@ -1381,12 +1398,17 @@ function createConstruct(deps) {
         } else if (pov && pov.kind === D.V.OBJECT && pov.objId) {
           const pc = D.overlayGet(newState.heap, pov.objId);
           const customProto = pc && pc.fields && pc.fields.prototype;
+          let added = false;
           if (customProto) {
             sawProtoOwner = true;
             for (const pv of D.disjunctVariants(customProto)) {
-              if (pv && pv.kind === D.V.OBJECT && pv.objId) protoSet.add(pv.objId);
-              else if (pv && pv.kind === D.V.CONCRETE && pv.value === null) protoSet.add(null);
+              if (pv && pv.kind === D.V.OBJECT && pv.objId) { protoSet.add(pv.objId); added = true; }
+              else if (pv && pv.kind === D.V.CONCRETE && pv.value === null) { protoSet.add(null); added = true; }
             }
+          }
+          if (!added && pc && D.cellMeta(pc, 'ctor')) {
+            sawProtoOwner = true;
+            protoSet.add(pov.objId + ':proto');
           }
         }
       }
@@ -1400,19 +1422,23 @@ function createConstruct(deps) {
       }
     }
   
-    // Install prototype methods, accessors, symbols, and private methods
-    // from the inheritance chain in root-to-leaf order onto the new instance
-    // so methods are available inside constructors and subclasses override parents.
-    if (classChainCells && classChainCells.length > 0) {
+    // Install prototype methods, accessors, and symbols from `newTarget`'s
+    // class chain (root-to-leaf) and private methods/accessors from `target`'s
+    // class chain so `Reflect.construct(A, args, B)` exposes `B.prototype` and
+    // `instanceof B` while running `A`'s constructor and private slots.
+    if ((classChainCells && classChainCells.length > 0) ||
+        (ctorClassChainCells && ctorClassChainCells.length > 0)) {
       const instCell = D.overlayGet(newState.heap, objId);
       if (instCell) {
-        const protoMapPairs = [
+        const publicProtoPairs = [
           ['protoFields', 'fields', true],
           ['protoGetters', 'getters', true],
           ['protoSetters', 'setters', true],
           ['protoSymbols', 'symbols', false],
           ['protoSymbolGetters', 'symbolGetters', false],
           ['protoSymbolSetters', 'symbolSetters', false],
+        ];
+        const privateProtoPairs = [
           ['protoPrivates', 'privates', false],
           ['protoPrivateGetters', 'privateGetters', false],
           ['protoPrivateSetters', 'privateSetters', false],
@@ -1420,33 +1446,38 @@ function createConstruct(deps) {
         const mapUpdates = Object.create(null);
         let anyMapUpdate = false;
         let protoNonEnum = null;
-        for (const clsCell of classChainCells) {
-          if (!clsCell) continue;
-          for (let pi = 0; pi < protoMapPairs.length; pi++) {
-            const [srcMap, dstMap, markNonEnum] = protoMapPairs[pi];
-            const src = clsCell[srcMap];
-            if (!src) continue;
-            if (!mapUpdates[dstMap]) mapUpdates[dstMap] = Object.create(null);
-            for (const mName in src) {
-              mapUpdates[dstMap][mName] = src[mName];
-              anyMapUpdate = true;
-              if (markNonEnum) {
-                if (!protoNonEnum) protoNonEnum = new Set(instCell.nonEnum || []);
-                protoNonEnum.add(mName);
-              }
-              // Subclass method overrides parent getter/setter and vice versa.
-              if (dstMap === 'fields') {
-                if (!mapUpdates.getters) mapUpdates.getters = Object.create(null);
-                if (!mapUpdates.setters) mapUpdates.setters = Object.create(null);
-                mapUpdates.getters[mName] = undefined;
-                mapUpdates.setters[mName] = undefined;
-              } else if (dstMap === 'getters' || dstMap === 'setters') {
-                if (!mapUpdates.fields) mapUpdates.fields = Object.create(null);
-                mapUpdates.fields[mName] = undefined;
+        const applyPairs = (cellsList, pairs) => {
+          if (!cellsList) return;
+          for (const clsCell of cellsList) {
+            if (!clsCell) continue;
+            for (let pi = 0; pi < pairs.length; pi++) {
+              const [srcMap, dstMap, markNonEnum] = pairs[pi];
+              const src = clsCell[srcMap];
+              if (!src) continue;
+              if (!mapUpdates[dstMap]) mapUpdates[dstMap] = Object.create(null);
+              for (const mName in src) {
+                mapUpdates[dstMap][mName] = src[mName];
+                anyMapUpdate = true;
+                if (markNonEnum) {
+                  if (!protoNonEnum) protoNonEnum = new Set(instCell.nonEnum || []);
+                  protoNonEnum.add(mName);
+                }
+                // Subclass method overrides parent getter/setter and vice versa.
+                if (dstMap === 'fields') {
+                  if (!mapUpdates.getters) mapUpdates.getters = Object.create(null);
+                  if (!mapUpdates.setters) mapUpdates.setters = Object.create(null);
+                  mapUpdates.getters[mName] = undefined;
+                  mapUpdates.setters[mName] = undefined;
+                } else if (dstMap === 'getters' || dstMap === 'setters') {
+                  if (!mapUpdates.fields) mapUpdates.fields = Object.create(null);
+                  mapUpdates.fields[mName] = undefined;
+                }
               }
             }
           }
-        }
+        };
+        applyPairs(classChainCells, publicProtoPairs);
+        applyPairs(ctorClassChainCells, privateProtoPairs);
         if (anyMapUpdate || (classChainIds && classChainIds.length > 0)) {
           const extra = {};
           if (protoNonEnum && protoNonEnum.size > 0) extra.nonEnum = D.freezeSet(protoNonEnum);

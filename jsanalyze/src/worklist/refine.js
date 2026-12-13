@@ -416,7 +416,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     }
     const varValue = D.getReg(state, varReg);
     if (!varValue) return state;
-    // Collection allowlist via `arr.indexOf(x) >= 0` / `> -1` / `!(< 0)` / `!(<= -1)`.
+    // Collection allowlist via `arr.indexOf(x) >= 0` / `arr.lastIndexOf(x) >= 0`
+    // (or `> -1` / `!(< 0)` / `!(<= -1)`).
     const idxDef = defs.get(varReg);
     const indexInAllowlist =
       (effOp === '>=' && lit === 0 && taken) ||
@@ -424,11 +425,11 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       (effOp === '<' && lit === 0 && !taken) ||
       (effOp === '<=' && lit === -1 && !taken);
     if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
-        idxDef.methodName === 'indexOf' && idxDef.thisArg != null &&
-        idxDef.args && idxDef.args.length >= 1) {
+        (idxDef.methodName === 'indexOf' || idxDef.methodName === 'lastIndexOf') &&
+        idxDef.thisArg != null && idxDef.args && idxDef.args.length >= 1) {
       const allowed = calleeIsUserFunction(state, idxDef)
         ? null
-        : extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), 'indexOf');
+        : extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), idxDef.methodName);
       if (allowed !== null) {
         state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
       }
@@ -494,13 +495,14 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   // `typeof x` always produces a string, so `==` and `===` against
   // a string literal are identical.
   const varDef = defs.get(varReg);
-  // Collection allowlist via `arr.indexOf(x) !== -1` (or `!(arr.indexOf(x) === -1)`).
-  if (varDef && varDef.op === OP.CALL && varDef.methodName === 'indexOf' &&
+  // Collection allowlist via `arr.indexOf(x) !== -1` / `arr.lastIndexOf(x) !== -1`.
+  if (varDef && varDef.op === OP.CALL &&
+      (varDef.methodName === 'indexOf' || varDef.methodName === 'lastIndexOf') &&
       varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
       lit === -1 && ((isNeq && taken) || (isEq && !taken))) {
     const allowed = calleeIsUserFunction(state, varDef)
       ? null
-      : extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg), 'indexOf');
+      : extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg), varDef.methodName);
     if (allowed !== null) {
       state = refineByConcreteAllowlist(state, defs, varDef.args[0], allowed);
     }
@@ -940,6 +942,7 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName) {
     (typeof v.value !== 'object' || v.value === null);
 
   if (cell.kind === 'Array' || recvVal.typeName === 'Array') {
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened')) return null;
     const lenV = fields.length;
     if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
         !Number.isInteger(lenV.value) || lenV.value < 0) return null;

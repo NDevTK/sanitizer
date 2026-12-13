@@ -2703,6 +2703,107 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 30: Blob/Headers fetch-trace snapshots, Stage A/C EditTree compose, Reflect.construct newTarget, Cache/ReadableStream & lastIndexOf SMT/allowlist',
+    async fn() {
+      const api = require('../src/index.js');
+      const dc = require('../consumers/dom-convert.js');
+      const ft = require('../consumers/fetch-trace.js');
+      const tr = require('../consumers/taint-report.js');
+
+      // 1. Blob body snapshot projection & branched Headers entry merging in fetch-trace.
+      const blobSites = await ft.trace(
+        'fetch("https://api.example/u", { method: "POST", body: new Blob([JSON.stringify({ a: 1 })], { type: "application/json" }) });',
+        { z3: false }
+      );
+      assertEqual(blobSites.length, 1, 'fetch-trace must find Blob POST call');
+      assertEqual(blobSites[0].body, '{"a":1}', 'fetch-trace must extract concrete Blob body via ValueView.blobContent');
+
+      const hdrSites = await ft.trace(
+        'const h = new Headers(); if (location.hash) h.set("X-A", "1"); else h.set("X-B", "2"); fetch("https://api.example/u", { headers: h });',
+        { z3: false }
+      );
+      assertEqual(hdrSites.length, 1, 'fetch-trace must merge branched fetch call');
+      assert(hdrSites[0].headers && hdrSites[0].headers['X-A'] === '1' && hdrSites[0].headers['X-B'] === '2',
+        'branched Headers entries must merge without dropping either branch: ' + JSON.stringify(hdrSites[0].headers));
+
+      // 2. dom-convert Stage C innerHTML nested inside all Stage A security wrapper rewrites.
+      const nestedCases = [
+        ['assign-nested-innerHTML', 'const a = document.createElement("a"); a.href = (document.body.innerHTML = "<b>x</b>", location.search);'],
+        ['nav-call-nested-innerHTML', 'location.assign((document.body.innerHTML = "<b>x</b>", location.search));'],
+        ['setattr-nested-innerHTML', 'const a = document.createElement("a"); a.setAttribute("href", (document.body.innerHTML = "<b>x</b>", location.search));'],
+        ['dyn-setattr-nested-innerHTML', 'const a = document.createElement("a"); const k = location.search ? "href" : "title"; a.setAttribute(k, (document.body.innerHTML = "<b>x</b>", location.hash));'],
+        ['style-setattr-nested-innerHTML', 'const d = document.createElement("div"); d.setAttribute("style", (document.body.innerHTML = "<b>x</b>", "color:red"));'],
+      ];
+      for (const [label, code] of nestedCases) {
+        const trace = await api.analyze({ 'a.js': code }, { z3: false });
+        const out = dc.convertJsFileDetailed(code, trace, 'a.js');
+        assert(!/\.innerHTML\s*=/.test(out.code), label + ' must compose inner innerHTML rewrite without leaving raw innerHTML');
+        assert(/createElement\(['"]b['"]\)/.test(out.code), label + ' must preserve composed DOM creation');
+        assert(!out.diagnostics.some(d => d.code === 'nested-in-rewritten-code'),
+          label + ' must not downgrade inner edit to nested-in-rewritten-code');
+      }
+
+      // 3. Reflect.construct(target, args, newTarget) prototype & classChain (`instanceof`).
+      const rcPos = [
+        ['rc-class-B-proto', 'class A { constructor(x) { this.x = x; } } class B { getX() { return this.x; } } const o = Reflect.construct(A, [location.hash], B); if (o instanceof B) document.body.innerHTML = o.getX();'],
+        ['rc-fn-B-newTarget', 'class A { constructor(x) { if (new.target === B) this.x = x; } } function B() {} const o = Reflect.construct(A, [location.hash], B); if (o instanceof B) document.body.innerHTML = o.x;'],
+        ['rc-fn-A-class-B', 'function A(x) { this.x = x; } class B {} const o = Reflect.construct(A, [location.hash], B); if (o instanceof B) document.body.innerHTML = o.x;'],
+      ];
+      for (const [label, code] of rcPos) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+      const rcNeg = [
+        ['rc-not-instanceof-A', 'class A { constructor(x) { this.x = x; } } class B {} const o = Reflect.construct(A, [location.hash], B); if (o instanceof A) document.body.innerHTML = o.x;'],
+        ['rc-fn-B-not-instanceof-A', 'class A { constructor(x) { this.x = x; } } function B() {} const o = Reflect.construct(A, [location.hash], B); if (o instanceof A) document.body.innerHTML = o.x;'],
+      ];
+      for (const [label, code] of rcNeg) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.taintFlows.length, 0, label + ' must fold false instanceof branch');
+      }
+
+      // 4. CacheStorage / Cache and ReadableStream reader / pipeThrough / for-await.
+      const webApiCases = [
+        ['caches-match', 'caches.match("/api").then(r => r.text()).then(t => { document.body.innerHTML = t; });'],
+        ['caches-open-match', 'caches.open("v1").then(c => c.match("/api")).then(r => r.text()).then(t => { document.body.innerHTML = t; });'],
+        ['stream-getReader-read', 'fetch("/api").then(r => r.body.getReader().read()).then(ch => { document.body.innerHTML = new TextDecoder().decode(ch.value); });'],
+        ['stream-pipeThrough', 'fetch("/api").then(r => r.body.pipeThrough(new TextDecoderStream()).getReader().read()).then(ch => { document.body.innerHTML = ch.value; });'],
+        ['stream-for-await', 'async function run() { const r = await fetch("/api"); for await (const ch of r.body) { document.body.innerHTML = new TextDecoder().decode(ch); } } run();'],
+      ];
+      for (const [label, code] of webApiCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assert(res.taintFlows.length >= 1, label + ' must propagate taint');
+      }
+
+      // 5. Array.prototype.lastIndexOf allowlist refinement & String.prototype.lastIndexOf SMT presence.
+      for (const [label, code] of [
+        ['arr-lastIndexOf-neq', 'const x = location.hash; if (["home", "about"].lastIndexOf(x) !== -1) document.body.innerHTML = x;'],
+        ['arr-lastIndexOf-ge', 'const x = location.hash; if (["home", "about"].lastIndexOf(x) >= 0) document.body.innerHTML = x;'],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.taintFlows.length, 0, label + ' must refine allowlist to 0 flows');
+      }
+
+      const lioRep = await tr.analyze(
+        'const x = location.hash; if (x.lastIndexOf("<") === -1) { document.body.innerHTML = "<div>" + x + "</div>"; }',
+        { z3: true }
+      );
+      assertEqual(lioRep.flows.length, 1, 'lastIndexOf("<") === -1 reaches sink');
+      assert(lioRep.flows[0].pathFormula && lioRep.flows[0].pathFormula.expr.includes('str.contains'),
+        'lastIndexOf("<") === -1 must lower to str.contains pathFormula');
+      assertEqual(lioRep.flows[0].poc && lioRep.flows[0].poc.verdict, 'unsolvable',
+        'lastIndexOf("<") === -1 inside <div> must be proved unsolvable by Z3');
+
+      const lioPos = await api.analyze(
+        'const x = location.hash; if (x.lastIndexOf("a") === 2) { document.body.innerHTML = x; }',
+        { z3: true }
+      );
+      assertEqual(lioPos.taintFlows.length, 1, 'non-presence lastIndexOf("a") === 2 must stay soundly opaque');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -31,7 +31,7 @@ function joinSnappedValue(rootA, rootB, db) {
   if (!rootB) return rootA;
   const isSnappedPair = (x, y) =>
     x && y && x.kind === D.V.OBJECT && y.kind === D.V.OBJECT && x.objId === y.objId &&
-    (x.props || y.props || x.entries || y.entries);
+    (x.props || y.props || x.entries || y.entries || x.blobContent || y.blobContent);
   if (!isSnappedPair(rootA, rootB)) return D.join(rootA, rootB, db);
 
   const rootHolder = { result: null };
@@ -49,6 +49,7 @@ function joinSnappedValue(rootA, rootB, db) {
       fr.phase = 1;
       fr.mergedProps = Object.create(null);
       fr.entrySlots = null;
+      fr.blobBox = null;
       const pa = fr.a.props || Object.create(null);
       const pb = fr.b.props || Object.create(null);
       const keys = Object.keys(pa);
@@ -91,6 +92,14 @@ function joinSnappedValue(rootA, rootB, db) {
           }
         }
       }
+      if (fr.a.blobContent || fr.b.blobContent) {
+        fr.blobBox = { val: null };
+        if (fr.a.blobContent && fr.b.blobContent) {
+          stack.push({ a: fr.a.blobContent, b: fr.b.blobContent, target: fr.blobBox, key: 'val', phase: 0 });
+        } else {
+          fr.blobBox.val = fr.a.blobContent || fr.b.blobContent;
+        }
+      }
       continue;
     }
     stack.pop();
@@ -104,6 +113,7 @@ function joinSnappedValue(rootA, rootB, db) {
       }
       extra.entries = Object.freeze(mergedEntries);
     }
+    if (fr.blobBox && fr.blobBox.val) extra.blobContent = fr.blobBox.val;
     fr.target[fr.key] = Object.freeze(Object.assign({}, base, extra));
   }
   return rootHolder.result;
