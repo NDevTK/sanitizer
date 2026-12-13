@@ -6,6 +6,7 @@
 const { REASONS } = require('../../assumptions.js');
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
+const TF = require('../../taint-facts.js');
 
 function createWebBuiltins(deps) {
   const {
@@ -917,6 +918,26 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         return { state, value: D.disjunct([out, D.concrete(null, 'null', loc)], loc) };
       }
+    }
+    if (tv.typeName === 'URLSearchParams' && m === 'toString') {
+      const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+      const assumption = ctx.assumptions.raise(
+        REASONS.ATTACKER_INPUT,
+        'URLSearchParams.toString() serialises attacker-controlled query parameters',
+        loc,
+        { chain: chainIds.length > 0 ? chainIds : undefined }
+      );
+      chainIds.push(assumption.id);
+      const deliv = 'location-search';
+      recordSourceDelivery(ctx, 'url', deliv, assumption.id);
+      const sym = allocSourceSym(
+        ctx, 'url', loc, 'URLSearchParams.toString', 'String', 'page',
+        { delivery: deliv, typeName: 'URLSearchParams', prop: 'toString' }
+      );
+      const labels = mergeLabelSets(tv.labels, D.freezeSet(['url']));
+      let out = D.withFormula(D.opaque(chainIds, 'String', loc, labels), sym);
+      out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
+      return { state, value: out };
     }
     return null;
   }

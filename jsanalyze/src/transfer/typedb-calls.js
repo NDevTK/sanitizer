@@ -461,10 +461,25 @@ function createTypedbCalls(deps) {
       );
       chainIds.push(assumption.id);
       resultLabels = mergeLabelSets(resultLabels, D.freezeSet([desc.source]));
-      if (desc.delivery) {
-        recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
+      let cookieKey = null;
+      if (desc.delivery === 'cookie') {
+        if (argStrings && argStrings[0]) {
+          cookieKey = argStrings[0];
+        } else if (argValues[0] && argValues[0].kind === D.V.OBJECT && argValues[0].objId) {
+          const optCell = D.overlayGet(state.heap, argValues[0].objId);
+          const nm = optCell && optCell.fields && optCell.fields.name;
+          if (nm && nm.kind === D.V.CONCRETE && typeof nm.value === 'string' && nm.value) {
+            cookieKey = nm.value;
+          }
+        }
       }
-      const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : '';
+      const storageKey = ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
+        argStrings && argStrings[0]) ? argStrings[0] : null;
+      if (desc.delivery) {
+        const delivExtra = (storageKey || cookieKey) ? { storageKey, cookieKey } : null;
+        recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id, null, delivExtra);
+      }
+      const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : (cookieKey ? ':' + cookieKey : '');
       const disc = (resolved.targetType ? resolved.targetType + '.' : '') + srcCallName + keyArg0;
       const scope = desc.sourceScope != null
         ? desc.sourceScope
@@ -474,9 +489,11 @@ function createTypedbCalls(deps) {
         typeName: resolved.targetType || null,
         prop: srcCallName,
       };
-      if ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
-          argStrings && argStrings[0]) {
-        symMeta.storageKey = argStrings[0];
+      if (storageKey) {
+        symMeta.storageKey = storageKey;
+      }
+      if (cookieKey) {
+        symMeta.cookieKey = cookieKey;
       }
       if (desc.jsonDecoded) {
         symMeta.jsonEncoded = true;

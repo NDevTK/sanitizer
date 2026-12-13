@@ -318,7 +318,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   const isHtmlOracle = PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName);
   const isJsOracle = PocOracle.JS_ORACLE_EXPLOITS.has(exploitName);
   const isFunctionSink = !!(flow && flow.sink &&
-    (flow.sink.targetType === 'GlobalFunction' ||
+    (flow.sink.targetType === 'GlobalFunctionCtor' ||
      (typeof flow.sink.prop === 'string' && flow.sink.prop.startsWith('Function.'))));
   if (val && val.expr && isJsOracle &&
       PocOracle.jsSlotsProvablyInert(val.expr, basePath ? basePath.expr : null, exploitName, { allowReturn: isFunctionSink })) {
@@ -766,14 +766,17 @@ function buildDirectBindings(flow, payload) {
     const label = s.label || 'attacker-input';
     const delivery = s.delivery || null;
     const queryParam = s.queryParam || null;
-    const key = label + '|' + (delivery || '') + '|' + (queryParam || '');
+    const storageKey = s.storageKey || null;
+    const cookieKey = s.cookieKey || null;
+    const key = label + '|' + (delivery || '') + '|' + (queryParam || '') + '|' + (storageKey || '') + '|' + (cookieKey || '');
     if (seenDeliv.has(key)) continue;
     seenDeliv.add(key);
-    const bindKey = queryParam
-      ? (label + ':' + queryParam)
+    const keyName = queryParam || storageKey || cookieKey;
+    const bindKey = keyName
+      ? (label + ':' + keyName)
       : ((!(label in bindings)) ? label : (delivery || label));
     bindings[bindKey] = payload;
-    deliveries.push({ label, delivery, queryParam, value: payload, symbol: null });
+    deliveries.push({ label, delivery, queryParam, storageKey, cookieKey, value: payload, symbol: null });
   }
   return { bindings, deliveries };
 }

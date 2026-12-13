@@ -1466,6 +1466,7 @@ const DEFAULT_TYPE_DB = {
         AbortSignal:    { readType: 'GlobalAbortSignalCtor' },
         WebSocket:      { readType: 'GlobalWebSocketCtor' },
         EventSource:    { readType: 'GlobalEventSourceCtor' },
+        WebTransport:   { readType: 'GlobalWebTransportCtor' },
         Worker:         { readType: 'GlobalWorkerCtor' },
         SharedWorker:   { readType: 'GlobalSharedWorkerCtor' },
         XMLHttpRequest: { readType: 'GlobalXMLHttpRequestCtor' },
@@ -1922,16 +1923,21 @@ const DEFAULT_TYPE_DB = {
     RegExp: {
       extends: 'Object',
       props: {
-        source:    { readType: 'String' },
-        flags:     { readType: 'String' },
-        global:    { readType: 'Boolean' },
-        ignoreCase:{ readType: 'Boolean' },
-        multiline: { readType: 'Boolean' },
-        lastIndex: { readType: 'Number' },
+        source:      { readType: 'String' },
+        flags:       { readType: 'String' },
+        global:      { readType: 'Boolean' },
+        ignoreCase:  { readType: 'Boolean' },
+        multiline:   { readType: 'Boolean' },
+        dotAll:      { readType: 'Boolean' },
+        unicode:     { readType: 'Boolean' },
+        unicodeSets: { readType: 'Boolean' },
+        sticky:      { readType: 'Boolean' },
+        hasIndices:  { readType: 'Boolean' },
+        lastIndex:   { readType: 'Number' },
       },
       methods: {
         test:     { args: [{}], returnType: 'Boolean' },
-        exec:     { args: [{}] },
+        exec:     { args: [{}], preservesLabelsFromArg: 0, facts: 'substring' },
         toString: { returnType: 'String' },
       },
     },
@@ -2014,6 +2020,21 @@ const DEFAULT_TYPE_DB = {
       extends: 'EventTarget',
       methods: {
         close: {},
+      },
+    },
+    WebTransport: {
+      extends: 'Object',
+      props: {
+        ready:                        { readType: 'Promise' },
+        closed:                       { readType: 'Promise' },
+        incomingBidirectionalStreams: { readType: 'ReadableStream' },
+        incomingUnidirectionalStreams:{ readType: 'ReadableStream' },
+        datagrams:                    { readType: 'Object' },
+      },
+      methods: {
+        close:                     {},
+        createBidirectionalStream: { returnType: 'Promise' },
+        createUnidirectionalStream:{ returnType: 'Promise' },
       },
     },
 
@@ -2146,6 +2167,14 @@ const DEFAULT_TYPE_DB = {
         source: 'network',
         returnType: 'EventSource',
         effect: { kind: 'network-request', transport: 'EventSource', urlArg: 0 },
+      },
+    },
+    GlobalWebTransportCtor: {
+      builtinName: 'WebTransport',
+      construct: {
+        source: 'network',
+        returnType: 'WebTransport',
+        effect: { kind: 'network-request', transport: 'WebTransport', urlArg: 0 },
       },
     },
     GlobalURLCtor: {
@@ -2644,8 +2673,8 @@ const DEFAULT_TYPE_DB = {
     CookieListItem: {
       extends: 'Object',
       props: {
-        name:     { source: 'cookie', delivery: 'document-cookie', readType: 'String' },
-        value:    { source: 'cookie', delivery: 'document-cookie', readType: 'String' },
+        name:     { source: 'cookie', delivery: 'cookie', readType: 'String' },
+        value:    { source: 'cookie', delivery: 'cookie', readType: 'String' },
         domain:   { readType: 'String', nullable: true },
         path:     { readType: 'String' },
         expires:  { readType: 'Number', nullable: true },
@@ -2656,8 +2685,8 @@ const DEFAULT_TYPE_DB = {
     CookieStore: {
       extends: 'EventTarget',
       methods: {
-        get:    { source: 'cookie', delivery: 'document-cookie', returnType: 'Promise', innerType: 'CookieListItem' },
-        getAll: { source: 'cookie', delivery: 'document-cookie', returnType: 'Promise', innerType: 'Array' },
+        get:    { source: 'cookie', delivery: 'cookie', returnType: 'Promise', innerType: 'CookieListItem' },
+        getAll: { source: 'cookie', delivery: 'cookie', returnType: 'Promise', innerType: 'Array' },
         set:    { returnType: 'Promise', invalidatesSource: ['cookie'] },
         delete: { returnType: 'Promise', invalidatesSource: ['cookie'] },
       },
@@ -3036,6 +3065,7 @@ const DEFAULT_TYPE_DB = {
     FileReader:     'GlobalFileReaderCtor',
     WebSocket:      'GlobalWebSocketCtor',
     EventSource:    'GlobalEventSourceCtor',
+    WebTransport:   'GlobalWebTransportCtor',
     DOMParser:      'GlobalDOMParserCtor',
     CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
     URL:              'GlobalURLCtor',
@@ -17666,6 +17696,7 @@ const ENCODE_URI_COMPONENT_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars("-.!~*'()
 const ENCODE_URI_SET = RX.csUnion(ENCODE_URI_COMPONENT_SET, RX.csFromChars(';/?:@&=+$,#'));
 const ESCAPE_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('@*+-./%'));
 const BASE64_SET = RX.csUnion(RX.CS_WORD.filter(r => r[0] !== 0x5F), RX.csFromChars('+/='));
+const URL_SEARCH_PARAMS_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('*-+.%&='));
 
 // Named fact bundles a TypeDB `sanitizes` list may reference with a
 // leading '@' (`sanitizes: ['@encodeURIComponent']`).
@@ -17674,6 +17705,7 @@ const NAMED_FACTS = Object.freeze({
   encodeURI: factsFromCharSet(ENCODE_URI_SET),
   escape: factsFromCharSet(ESCAPE_SET),
   base64: factsFromCharSet(BASE64_SET),
+  urlSearchParams: factsFromCharSet(URL_SEARCH_PARAMS_SET),
   markup: closeAtom([T_MARKUP]),
   number: NUM_ATOM,
 });
@@ -50766,10 +50798,22 @@ function createConstruct(deps) {
           !(patArg.kind === D.V.CONCRETE && patArg.value === undefined))
         ? patArg
         : D.concrete('(?:)', 'string', loc);
+      const hasConcFlags = !flgArg || (flgArg.kind === D.V.CONCRETE && (flgArg.value === undefined || typeof flgArg.value === 'string'));
+      const flgStr = hasConcFlags && flgArg && typeof flgArg.value === 'string' ? flgArg.value : '';
       reFields.flags = (flgArg && flgArg.kind !== D.V.BOTTOM &&
           !(flgArg.kind === D.V.CONCRETE && flgArg.value === undefined))
         ? flgArg
         : D.concrete('', 'string', loc);
+      if (hasConcFlags) {
+        reFields.global = D.concrete(flgStr.indexOf('g') !== -1, 'boolean', loc);
+        reFields.ignoreCase = D.concrete(flgStr.indexOf('i') !== -1, 'boolean', loc);
+        reFields.multiline = D.concrete(flgStr.indexOf('m') !== -1, 'boolean', loc);
+        reFields.dotAll = D.concrete(flgStr.indexOf('s') !== -1, 'boolean', loc);
+        reFields.unicode = D.concrete(flgStr.indexOf('u') !== -1, 'boolean', loc);
+        reFields.unicodeSets = D.concrete(flgStr.indexOf('v') !== -1, 'boolean', loc);
+        reFields.sticky = D.concrete(flgStr.indexOf('y') !== -1, 'boolean', loc);
+        reFields.hasIndices = D.concrete(flgStr.indexOf('d') !== -1, 'boolean', loc);
+      }
       reFields.lastIndex = D.concrete(0, 'number', loc);
       state = writeHeapCell(state, reId, Object.freeze({
         kind: 'RegExp',
@@ -52970,6 +53014,7 @@ function createEvalOps(deps) {
       }
       const suffix = sufParts.length > 0 ? '&' + sufParts.join('&') : '';
       let out = D.opaque(ids, 'String', loc, allLabels);
+      if (allLabels.size > 0) out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
       if (prefix || suffix) {
         out = Object.freeze(Object.assign({}, out, {
           strPattern: Object.freeze({ prefix, suffix }),
@@ -52977,7 +53022,9 @@ function createEvalOps(deps) {
       }
       return out;
     }
-    return D.opaque(ids, 'String', loc, allLabels);
+    let out = D.opaque(ids, 'String', loc, allLabels);
+    if (allLabels.size > 0) out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
+    return out;
   }
 
   function evalProtoInstanceof(state, objVal, ctorVal, loc) {
@@ -59191,19 +59238,32 @@ function createProps(deps) {
             const typeDesc = dbType(db, obj.typeName);
             const scope = (desc.sourceScope != null ? desc.sourceScope :
               (typeDesc && typeDesc.sourceScope != null ? typeDesc.sourceScope : 'page'));
+            let inheritedCookieKey = null;
+            if (desc.delivery === 'cookie' && obj.formula && obj.formula.symName &&
+                ctx._symbolTable && ctx._symbolTable[obj.formula.symName] &&
+                ctx._symbolTable[obj.formula.symName].cookieKey) {
+              inheritedCookieKey = ctx._symbolTable[obj.formula.symName].cookieKey;
+            }
+            const propDisc = obj.typeName + '.' + instr.propName +
+              (inheritedCookieKey ? ':' + inheritedCookieKey : '');
+            const propSymMeta = {
+              delivery: desc.delivery || null,
+              typeName: obj.typeName, prop: instr.propName,
+              receiverIds: obj.assumptionIds || null,
+            };
+            if (inheritedCookieKey) propSymMeta.cookieKey = inheritedCookieKey;
             resultFormula = allocSourceSym(ctx, desc.source, loc,
-              obj.typeName + '.' + instr.propName,
+              propDisc,
               readTypeToSort(desc.readType), scope,
-              { delivery: desc.delivery || null,
-                typeName: obj.typeName, prop: instr.propName,
-                receiverIds: obj.assumptionIds || null });
+              propSymMeta);
             // Record the delivery declared on this specific
             // descriptor so flow emission can attribute the
             // correct delivery mechanism to the source. For
             // Location.hash this is 'location-fragment'; for
             // MessageEvent.data it is 'postMessage:data'.
             if (desc.delivery) {
-              recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
+              recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id, null,
+                inheritedCookieKey ? { cookieKey: inheritedCookieKey } : null);
             }
           }
           // Derived-formula propagation for non-source props (e.g.
@@ -61870,8 +61930,8 @@ function createSinks(deps) {
   // recordSourceDelivery — called at every source read
   // (GetProp / GetGlobal / resolveCallReturnViaDB / URLSearchParams.get)
   // with the SPECIFIC descriptor's delivery code, optional assumption id,
-  // and optional query parameter name.
-  function recordSourceDelivery(ctx, label, delivery, assumptionId, queryParam) {
+  // optional query parameter name, and optional `{ storageKey, cookieKey }`.
+  function recordSourceDelivery(ctx, label, delivery, assumptionId, queryParam, extra) {
     if (!ctx || !label || !delivery) return;
     if (!ctx._deliveryByLabel) ctx._deliveryByLabel = Object.create(null);
     ctx._deliveryByLabel[label] = delivery;
@@ -61881,6 +61941,8 @@ function createSinks(deps) {
         label,
         delivery,
         queryParam: queryParam || null,
+        storageKey: (extra && extra.storageKey) || null,
+        cookieKey: (extra && extra.cookieKey) || null,
       };
     }
   }
@@ -62225,19 +62287,21 @@ function createSinks(deps) {
     if (isFromTrustedOrigin(ctx, value)) return null;
     const vf = precomputedFormula !== undefined ? precomputedFormula : extractValueFormula(value);
     const deliveriesByLabel = Object.create(null);
-    function addLabelDelivery(lbl, deliv, queryParam) {
+    function addLabelDelivery(lbl, deliv, queryParam, storageKey, cookieKey) {
       if (!lbl || !deliv) return;
       if (!deliveriesByLabel[lbl]) deliveriesByLabel[lbl] = [];
       const qp = queryParam || null;
-      if (!deliveriesByLabel[lbl].some(e => e.delivery === deliv && e.queryParam === qp)) {
-        deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp });
+      const sk = storageKey || null;
+      const ck = cookieKey || null;
+      if (!deliveriesByLabel[lbl].some(e => e.delivery === deliv && e.queryParam === qp && e.storageKey === sk && e.cookieKey === ck)) {
+        deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp, storageKey: sk, cookieKey: ck });
       }
     }
     if (vf && vf.sorts && ctx._symbolTable) {
       for (const symName in vf.sorts) {
         const meta = ctx._symbolTable[symName];
         if (meta && meta.label && meta.delivery) {
-          addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null);
+          addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null, meta.storageKey || null, meta.cookieKey || null);
         }
       }
     }
@@ -62245,7 +62309,7 @@ function createSinks(deps) {
       for (let i = 0; i < value.assumptionIds.length; i++) {
         const rec = ctx._deliveryByAssumptionId[value.assumptionIds[i]];
         if (rec && rec.label && rec.delivery) {
-          addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null);
+          addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null, rec.storageKey || null, rec.cookieKey || null);
         }
       }
     }
@@ -62262,6 +62326,8 @@ function createSinks(deps) {
             handlerContext: ctx._currentHandlerContext || null,
           };
           if (d.queryParam) srcEntry.queryParam = d.queryParam;
+          if (d.storageKey) srcEntry.storageKey = d.storageKey;
+          if (d.cookieKey) srcEntry.cookieKey = d.cookieKey;
           source.push(srcEntry);
         }
       } else {
@@ -62378,7 +62444,7 @@ function createSinks(deps) {
       if (existingFlow.source) {
         const seenSrc = new Set();
         for (const s of existingFlow.source) {
-          seenSrc.add(s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || ''));
+          seenSrc.add(s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '') + '|' + (s.storageKey || '') + '|' + (s.cookieKey || ''));
         }
         const provNow = (value.provenance && value.provenance.length > 0)
           ? value.provenance
@@ -62387,13 +62453,15 @@ function createSinks(deps) {
           const delivs = deliveriesByLabel[label];
           if (!delivs || delivs.length === 0) continue;
           for (const d of delivs) {
-            const k = label + '|' + d.delivery + '|' + (d.queryParam || '');
+            const k = label + '|' + d.delivery + '|' + (d.queryParam || '') + '|' + (d.storageKey || '') + '|' + (d.cookieKey || '');
             if (seenSrc.has(k)) continue;
             // Upgrade an existing null-delivery placeholder for this label first.
             const placeholder = existingFlow.source.find(s => s.label === label && !s.delivery);
             if (placeholder) {
               placeholder.delivery = d.delivery;
               if (d.queryParam) placeholder.queryParam = d.queryParam;
+              if (d.storageKey) placeholder.storageKey = d.storageKey;
+              if (d.cookieKey) placeholder.cookieKey = d.cookieKey;
               seenSrc.add(k);
             } else {
               seenSrc.add(k);
@@ -62404,6 +62472,8 @@ function createSinks(deps) {
                 handlerContext: ctx._currentHandlerContext || null,
               };
               if (d.queryParam) srcEntry.queryParam = d.queryParam;
+              if (d.storageKey) srcEntry.storageKey = d.storageKey;
+              if (d.cookieKey) srcEntry.cookieKey = d.cookieKey;
               existingFlow.source.push(srcEntry);
             }
           }
@@ -63907,10 +63977,25 @@ function createTypedbCalls(deps) {
       );
       chainIds.push(assumption.id);
       resultLabels = mergeLabelSets(resultLabels, D.freezeSet([desc.source]));
-      if (desc.delivery) {
-        recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
+      let cookieKey = null;
+      if (desc.delivery === 'cookie') {
+        if (argStrings && argStrings[0]) {
+          cookieKey = argStrings[0];
+        } else if (argValues[0] && argValues[0].kind === D.V.OBJECT && argValues[0].objId) {
+          const optCell = D.overlayGet(state.heap, argValues[0].objId);
+          const nm = optCell && optCell.fields && optCell.fields.name;
+          if (nm && nm.kind === D.V.CONCRETE && typeof nm.value === 'string' && nm.value) {
+            cookieKey = nm.value;
+          }
+        }
       }
-      const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : '';
+      const storageKey = ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
+        argStrings && argStrings[0]) ? argStrings[0] : null;
+      if (desc.delivery) {
+        const delivExtra = (storageKey || cookieKey) ? { storageKey, cookieKey } : null;
+        recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id, null, delivExtra);
+      }
+      const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : (cookieKey ? ':' + cookieKey : '');
       const disc = (resolved.targetType ? resolved.targetType + '.' : '') + srcCallName + keyArg0;
       const scope = desc.sourceScope != null
         ? desc.sourceScope
@@ -63920,9 +64005,11 @@ function createTypedbCalls(deps) {
         typeName: resolved.targetType || null,
         prop: srcCallName,
       };
-      if ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
-          argStrings && argStrings[0]) {
-        symMeta.storageKey = argStrings[0];
+      if (storageKey) {
+        symMeta.storageKey = storageKey;
+      }
+      if (cookieKey) {
+        symMeta.cookieKey = cookieKey;
       }
       if (desc.jsonDecoded) {
         symMeta.jsonEncoded = true;
@@ -71292,6 +71379,64 @@ function createStringRegexpBuiltins(deps) {
     return RX.regexSourceOf(v.value) ? v.value : null;
   }
 
+  // Heap-allocated `kind: 'RegExp'` cell helper (for `new RegExp(dyn, flags)`):
+  // per ECMA-262, `.test()` / `.exec()` advance or reset `lastIndex` when global
+  // or sticky, while `String.prototype.match/replace/replaceAll` reset `lastIndex`
+  // to 0 for global regexes and advance/reset it for non-global sticky regexes.
+  function collectRegExpHeapCells(state, v) {
+    if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
+    const cell = D.overlayGet(state.heap, v.objId);
+    if (!cell) return null;
+    if (cell.kind === 'RegExp') return [{ objId: v.objId, cell }];
+    if (cell.kind === 'Proxy') {
+      const chain = resolveProxyChain(state, v, null);
+      const out = [];
+      for (let i = 0; i < chain.targets.length; i++) {
+        const t = chain.targets[i];
+        if (t && t.kind === D.V.OBJECT && t.objId) {
+          const tc = D.overlayGet(state.heap, t.objId);
+          if (tc && tc.kind === 'RegExp') out.push({ objId: t.objId, cell: tc });
+        }
+      }
+      return out.length > 0 ? out : null;
+    }
+    return null;
+  }
+
+  function updateRegExpCellLastIndex(ctx, state, reVal, op, weak, loc) {
+    const entries = collectRegExpHeapCells(state, reVal);
+    if (!entries) return state;
+    const multiWeak = weak || entries.length > 1;
+    for (let i = 0; i < entries.length; i++) {
+      const { objId, cell } = entries[i];
+      const flgVal = cell.fields && cell.fields.flags;
+      let isGlobal = null;
+      let isSticky = null;
+      if (flgVal && flgVal.kind === D.V.CONCRETE && typeof flgVal.value === 'string') {
+        isGlobal = flgVal.value.indexOf('g') !== -1;
+        isSticky = flgVal.value.indexOf('y') !== -1;
+      }
+      const prev = (cell.fields && cell.fields.lastIndex) || D.concrete(0, 'number', loc);
+      let next = null;
+      if (op === 'test' || op === 'exec') {
+        if (isGlobal === false && isSticky === false) continue;
+        next = D.interval(0, Infinity, loc, undefined, true);
+      } else if (op === 'match' || op === 'replace' || op === 'replaceAll') {
+        if (isGlobal === true) {
+          next = D.concrete(0, 'number', loc);
+        } else if (isGlobal === false && isSticky === false) {
+          continue;
+        } else {
+          next = D.interval(0, Infinity, loc, undefined, true);
+        }
+      }
+      if (!next) continue;
+      const finalVal = multiWeak ? D.join(prev, next, ctx.typeDB) : next;
+      state = writeHeapField(state, objId, 'lastIndex', finalVal);
+    }
+    return state;
+  }
+
   // If `node` matches exactly one character from a known set (possibly
   // through groups), return that set as a string of its characters when
   // it is small; else null.
@@ -71621,6 +71766,57 @@ function createStringRegexpBuiltins(deps) {
       }
     }
 
+    // --- 8a0. Empty-result folding on non-concrete String receivers ---
+    // Operations whose concrete arguments mathematically guarantee `""`
+    // regardless of the receiver string carry zero attacker bytes.
+    if (tv.kind !== D.V.CONCRETE &&
+        (tv.typeName === 'String' || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
+      const emptyStr = () => D.withFormula(D.concrete('', 'string', loc), SMT.mkConst(''));
+      if (m === 'repeat') {
+        if (effectiveArgs.length === 0) return { state, value: emptyStr() };
+        const cntArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (cntArg && cntArg.kind === D.V.CONCRETE) {
+          if (cntArg.value === undefined || cntArg.value === null || cntArg.value === false || cntArg.value === '') {
+            return { state, value: emptyStr() };
+          }
+          if (typeof cntArg.value === 'number' && (Number.isNaN(cntArg.value) || Math.trunc(cntArg.value) === 0)) {
+            return { state, value: emptyStr() };
+          }
+        }
+      } else if (m === 'slice' && effectiveArgs.length >= 2) {
+        const a0 = unwrapPromiseValue(effectiveArgs[0]);
+        const a1 = unwrapPromiseValue(effectiveArgs[1]);
+        if (a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
+            (Number.isNaN(a1.value) || Math.trunc(a1.value) === 0)) {
+          return { state, value: emptyStr() };
+        }
+        if (a0 && a1 && a0.kind === D.V.CONCRETE && a1.kind === D.V.CONCRETE &&
+            typeof a0.value === 'number' && typeof a1.value === 'number' &&
+            Number.isFinite(a0.value) && Number.isFinite(a1.value)) {
+          const ts = Math.trunc(a0.value);
+          const te = Math.trunc(a1.value);
+          if ((ts >= 0 && te >= 0 && ts >= te) || (ts < 0 && te < 0 && ts >= te)) {
+            return { state, value: emptyStr() };
+          }
+        }
+      } else if (m === 'substring' && effectiveArgs.length >= 2) {
+        const a0 = unwrapPromiseValue(effectiveArgs[0]);
+        const a1 = unwrapPromiseValue(effectiveArgs[1]);
+        if (a0 && a1 && a0.kind === D.V.CONCRETE && a1.kind === D.V.CONCRETE &&
+            typeof a0.value === 'number' && typeof a1.value === 'number') {
+          const na = Number.isNaN(a0.value) ? 0 : Math.max(0, Math.trunc(a0.value));
+          const nb = Number.isNaN(a1.value) ? 0 : Math.max(0, Math.trunc(a1.value));
+          if (na === nb) return { state, value: emptyStr() };
+        }
+      } else if (m === 'substr' && effectiveArgs.length >= 2) {
+        const a1 = unwrapPromiseValue(effectiveArgs[1]);
+        if (a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
+            (Number.isNaN(a1.value) || Math.trunc(a1.value) <= 0)) {
+          return { state, value: emptyStr() };
+        }
+      }
+    }
+
     // --- 8a. String.prototype.at on non-concrete string/index: may be OOB (undefined) ---
     if (m === 'at' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
       let charVal = D.opaque(tv.assumptionIds ? tv.assumptionIds.slice() : [], 'String', loc, tv.labels);
@@ -71753,6 +71949,10 @@ function createStringRegexpBuiltins(deps) {
         (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
       const patArg = unwrapPromiseValue(effectiveArgs[0]);
       const replArg = unwrapPromiseValue(effectiveArgs[1]);
+      const hasHeapRePat = !!(patArg && collectRegExpHeapCells(state, patArg));
+      if (hasHeapRePat) {
+        state = updateRegExpCellLastIndex(ctx, state, patArg, m, weak, loc);
+      }
       const patReValue = regexValueOf(patArg);
       const patParsed = patReValue ? RX.parseValue(patReValue) : null;
       const reInfo = patParsed && patParsed.source
@@ -72181,6 +72381,13 @@ function createStringRegexpBuiltins(deps) {
           }
         }
       }
+      if (hasHeapRePat) {
+        let outLabels = tv.labels || D.EMPTY_LABELS;
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (replArg && replArg.labels && replArg.labels.size > 0) outLabels = mergeLabelSets(outLabels, replArg.labels);
+        if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        return { state, value: D.opaque(outChain, 'String', loc, outLabels) };
+      }
     }
 
     // --- 9c. RegExp.prototype.test(str): concrete eval + sound SMT string-theory predicates ---
@@ -72226,6 +72433,11 @@ function createStringRegexpBuiltins(deps) {
           }
         }
       }
+      return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
+    }
+    if (m === 'test' && collectRegExpHeapCells(state, tv)) {
+      const strArg = unwrapPromiseValue(effectiveArgs[0]);
+      state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc);
       return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
     }
 
@@ -72314,6 +72526,28 @@ function createStringRegexpBuiltins(deps) {
     };
 
 const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
+
+    if (m === 'exec' && !tvReInfo && collectRegExpHeapCells(state, tv)) {
+      const strArg = unwrapPromiseValue(effectiveArgs[0]);
+      state = updateRegExpCellLastIndex(ctx, state, tv, 'exec', weak, loc);
+      const strLabels = (strArg && strArg.labels) || D.EMPTY_LABELS;
+      const chainIds = (strArg && strArg.assumptionIds) ? strArg.assumptionIds.slice() : [];
+      let arrVal = D.opaque(chainIds, 'Array', loc, strLabels);
+      if (strLabels.size > 0) arrVal = D.withSanitizedFor(arrVal, TF.propagate('substring', TF.factsOfValue(strArg)));
+      return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
+    }
+
+    if (m === 'match' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
+      const matchReArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (matchReArg && collectRegExpHeapCells(state, matchReArg)) {
+        state = updateRegExpCellLastIndex(ctx, state, matchReArg, 'match', weak, loc);
+        const strLabels = tv.labels || D.EMPTY_LABELS;
+        const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        let arrVal = D.opaque(chainIds, 'Array', loc, strLabels);
+        if (strLabels.size > 0) arrVal = D.withSanitizedFor(arrVal, TF.propagate('substring', TF.factsOfValue(tv)));
+        return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
+      }
+    }
 
 if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
         (m === 'exec' && tvReInfo !== null)) {
@@ -72593,6 +72827,7 @@ module.exports = { createStringRegexpBuiltins };
 const { REASONS } = require('../../assumptions.js');
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
+const TF = require('../../taint-facts.js');
 
 function createWebBuiltins(deps) {
   const {
@@ -73504,6 +73739,26 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         return { state, value: D.disjunct([out, D.concrete(null, 'null', loc)], loc) };
       }
+    }
+    if (tv.typeName === 'URLSearchParams' && m === 'toString') {
+      const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+      const assumption = ctx.assumptions.raise(
+        REASONS.ATTACKER_INPUT,
+        'URLSearchParams.toString() serialises attacker-controlled query parameters',
+        loc,
+        { chain: chainIds.length > 0 ? chainIds : undefined }
+      );
+      chainIds.push(assumption.id);
+      const deliv = 'location-search';
+      recordSourceDelivery(ctx, 'url', deliv, assumption.id);
+      const sym = allocSourceSym(
+        ctx, 'url', loc, 'URLSearchParams.toString', 'String', 'page',
+        { delivery: deliv, typeName: 'URLSearchParams', prop: 'toString' }
+      );
+      const labels = mergeLabelSets(tv.labels, D.freezeSet(['url']));
+      let out = D.withFormula(D.opaque(chainIds, 'String', loc, labels), sym);
+      out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
+      return { state, value: out };
     }
     return null;
   }
@@ -77553,7 +77808,7 @@ module.exports = Object.freeze({
 // (Wave 12 / Phase E, D11)
 //
 // Walks a completed trace and extracts every fetch / XHR /
-// Beacon / WebSocket / EventSource call site, resolving:
+// Beacon / WebSocket / EventSource / WebTransport call site, resolving:
 //
 //   * URL (concrete string, OneOf union of strings, or
 //     tainted opaque)
@@ -77579,7 +77834,7 @@ module.exports = Object.freeze({
 //
 //   type FetchCallSite = {
 //     api: 'fetch' | 'XMLHttpRequest' | 'Beacon' | 'WebSocket' |
-//          'EventSource' | 'Request';
+//          'EventSource' | 'WebTransport' | 'Request';
 //     url: string | null;           // concrete URL if known
 //     urlValue: Value;              // raw Value from the trace
 //     method: string;               // 'GET' / 'POST' / …
@@ -80430,7 +80685,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   const isHtmlOracle = PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName);
   const isJsOracle = PocOracle.JS_ORACLE_EXPLOITS.has(exploitName);
   const isFunctionSink = !!(flow && flow.sink &&
-    (flow.sink.targetType === 'GlobalFunction' ||
+    (flow.sink.targetType === 'GlobalFunctionCtor' ||
      (typeof flow.sink.prop === 'string' && flow.sink.prop.startsWith('Function.'))));
   if (val && val.expr && isJsOracle &&
       PocOracle.jsSlotsProvablyInert(val.expr, basePath ? basePath.expr : null, exploitName, { allowReturn: isFunctionSink })) {
@@ -80878,14 +81133,17 @@ function buildDirectBindings(flow, payload) {
     const label = s.label || 'attacker-input';
     const delivery = s.delivery || null;
     const queryParam = s.queryParam || null;
-    const key = label + '|' + (delivery || '') + '|' + (queryParam || '');
+    const storageKey = s.storageKey || null;
+    const cookieKey = s.cookieKey || null;
+    const key = label + '|' + (delivery || '') + '|' + (queryParam || '') + '|' + (storageKey || '') + '|' + (cookieKey || '');
     if (seenDeliv.has(key)) continue;
     seenDeliv.add(key);
-    const bindKey = queryParam
-      ? (label + ':' + queryParam)
+    const keyName = queryParam || storageKey || cookieKey;
+    const bindKey = keyName
+      ? (label + ':' + keyName)
       : ((!(label in bindings)) ? label : (delivery || label));
     bindings[bindKey] = payload;
-    deliveries.push({ label, delivery, queryParam, value: payload, symbol: null });
+    deliveries.push({ label, delivery, queryParam, storageKey, cookieKey, value: payload, symbol: null });
   }
   return { bindings, deliveries };
 }

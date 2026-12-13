@@ -292,6 +292,7 @@ const ENCODE_URI_COMPONENT_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars("-.!~*'()
 const ENCODE_URI_SET = RX.csUnion(ENCODE_URI_COMPONENT_SET, RX.csFromChars(';/?:@&=+$,#'));
 const ESCAPE_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('@*+-./%'));
 const BASE64_SET = RX.csUnion(RX.CS_WORD.filter(r => r[0] !== 0x5F), RX.csFromChars('+/='));
+const URL_SEARCH_PARAMS_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('*-+.%&='));
 
 // Named fact bundles a TypeDB `sanitizes` list may reference with a
 // leading '@' (`sanitizes: ['@encodeURIComponent']`).
@@ -300,6 +301,7 @@ const NAMED_FACTS = Object.freeze({
   encodeURI: factsFromCharSet(ENCODE_URI_SET),
   escape: factsFromCharSet(ESCAPE_SET),
   base64: factsFromCharSet(BASE64_SET),
+  urlSearchParams: factsFromCharSet(URL_SEARCH_PARAMS_SET),
   markup: closeAtom([T_MARKUP]),
   number: NUM_ATOM,
 });

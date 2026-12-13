@@ -665,6 +665,48 @@ const tests = [
       assert(!/older signature|src\/html\.js/.test(htmlPlanSrc),
         'dom-convert/html-plan.js must not keep legacy older-signature catch shim or stale src/html.js reference');
 
+      // Every TypeDB `delivery` code must have a matching emitter in consumers/taint-report.js.
+      const trSrc = fs.readFileSync(path.join(pkgRoot, 'consumers', 'taint-report.js'), 'utf8');
+      const trAst = api.parse(trSrc, 'consumers/taint-report.js');
+      const emitterKeys = new Set();
+      for (const st of trAst.body) {
+        if (st.type !== 'VariableDeclaration') continue;
+        for (const decl of st.declarations) {
+          if (decl.id && decl.id.type === 'Identifier' && decl.id.name === 'DEFAULT_DELIVERY_EMITTERS' &&
+              decl.init && decl.init.type === 'ObjectExpression') {
+            for (const prop of decl.init.properties) {
+              if (prop.type === 'Property' && prop.key) {
+                const kn = prop.key.type === 'Literal' ? String(prop.key.value)
+                  : (prop.key.type === 'Identifier' ? prop.key.name : null);
+                if (kn) emitterKeys.add(kn);
+              }
+            }
+          }
+        }
+      }
+      assert(emitterKeys.size >= 10, 'must discover DEFAULT_DELIVERY_EMITTERS keys in taint-report.js');
+      const missingDeliveries = [];
+      const dbTypes = api.defaultTypeDB.types || {};
+      for (const tn of Object.keys(dbTypes)) {
+        const td = dbTypes[tn];
+        if (!td || typeof td !== 'object') continue;
+        if (typeof td.delivery === 'string' && !emitterKeys.has(td.delivery)) {
+          missingDeliveries.push(tn + '->' + td.delivery);
+        }
+        for (const group of ['props', 'methods']) {
+          const map = td[group];
+          if (!map || typeof map !== 'object') continue;
+          for (const mn of Object.keys(map)) {
+            const d = map[mn];
+            if (d && typeof d.delivery === 'string' && !emitterKeys.has(d.delivery)) {
+              missingDeliveries.push(tn + '.' + mn + '->' + d.delivery);
+            }
+          }
+        }
+      }
+      assertEqual(missingDeliveries.length, 0,
+        'every defaultTypeDB delivery code must have an emitter in taint-report.js: ' + missingDeliveries.join(', '));
+
       // Zero mutable process-global TypeDB / IR / InlineCode state or ctx shims in src/
       const taintFactsSrc = fs.readFileSync(path.join(srcRoot, 'taint-facts.js'), 'utf8');
       assert(!/\b_lastDb\b/.test(taintFactsSrc), 'src/taint-facts.js must not hold module-global _lastDb');

@@ -94,6 +94,64 @@ function createStringRegexpBuiltins(deps) {
     return RX.regexSourceOf(v.value) ? v.value : null;
   }
 
+  // Heap-allocated `kind: 'RegExp'` cell helper (for `new RegExp(dyn, flags)`):
+  // per ECMA-262, `.test()` / `.exec()` advance or reset `lastIndex` when global
+  // or sticky, while `String.prototype.match/replace/replaceAll` reset `lastIndex`
+  // to 0 for global regexes and advance/reset it for non-global sticky regexes.
+  function collectRegExpHeapCells(state, v) {
+    if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
+    const cell = D.overlayGet(state.heap, v.objId);
+    if (!cell) return null;
+    if (cell.kind === 'RegExp') return [{ objId: v.objId, cell }];
+    if (cell.kind === 'Proxy') {
+      const chain = resolveProxyChain(state, v, null);
+      const out = [];
+      for (let i = 0; i < chain.targets.length; i++) {
+        const t = chain.targets[i];
+        if (t && t.kind === D.V.OBJECT && t.objId) {
+          const tc = D.overlayGet(state.heap, t.objId);
+          if (tc && tc.kind === 'RegExp') out.push({ objId: t.objId, cell: tc });
+        }
+      }
+      return out.length > 0 ? out : null;
+    }
+    return null;
+  }
+
+  function updateRegExpCellLastIndex(ctx, state, reVal, op, weak, loc) {
+    const entries = collectRegExpHeapCells(state, reVal);
+    if (!entries) return state;
+    const multiWeak = weak || entries.length > 1;
+    for (let i = 0; i < entries.length; i++) {
+      const { objId, cell } = entries[i];
+      const flgVal = cell.fields && cell.fields.flags;
+      let isGlobal = null;
+      let isSticky = null;
+      if (flgVal && flgVal.kind === D.V.CONCRETE && typeof flgVal.value === 'string') {
+        isGlobal = flgVal.value.indexOf('g') !== -1;
+        isSticky = flgVal.value.indexOf('y') !== -1;
+      }
+      const prev = (cell.fields && cell.fields.lastIndex) || D.concrete(0, 'number', loc);
+      let next = null;
+      if (op === 'test' || op === 'exec') {
+        if (isGlobal === false && isSticky === false) continue;
+        next = D.interval(0, Infinity, loc, undefined, true);
+      } else if (op === 'match' || op === 'replace' || op === 'replaceAll') {
+        if (isGlobal === true) {
+          next = D.concrete(0, 'number', loc);
+        } else if (isGlobal === false && isSticky === false) {
+          continue;
+        } else {
+          next = D.interval(0, Infinity, loc, undefined, true);
+        }
+      }
+      if (!next) continue;
+      const finalVal = multiWeak ? D.join(prev, next, ctx.typeDB) : next;
+      state = writeHeapField(state, objId, 'lastIndex', finalVal);
+    }
+    return state;
+  }
+
   // If `node` matches exactly one character from a known set (possibly
   // through groups), return that set as a string of its characters when
   // it is small; else null.
@@ -423,6 +481,57 @@ function createStringRegexpBuiltins(deps) {
       }
     }
 
+    // --- 8a0. Empty-result folding on non-concrete String receivers ---
+    // Operations whose concrete arguments mathematically guarantee `""`
+    // regardless of the receiver string carry zero attacker bytes.
+    if (tv.kind !== D.V.CONCRETE &&
+        (tv.typeName === 'String' || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
+      const emptyStr = () => D.withFormula(D.concrete('', 'string', loc), SMT.mkConst(''));
+      if (m === 'repeat') {
+        if (effectiveArgs.length === 0) return { state, value: emptyStr() };
+        const cntArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (cntArg && cntArg.kind === D.V.CONCRETE) {
+          if (cntArg.value === undefined || cntArg.value === null || cntArg.value === false || cntArg.value === '') {
+            return { state, value: emptyStr() };
+          }
+          if (typeof cntArg.value === 'number' && (Number.isNaN(cntArg.value) || Math.trunc(cntArg.value) === 0)) {
+            return { state, value: emptyStr() };
+          }
+        }
+      } else if (m === 'slice' && effectiveArgs.length >= 2) {
+        const a0 = unwrapPromiseValue(effectiveArgs[0]);
+        const a1 = unwrapPromiseValue(effectiveArgs[1]);
+        if (a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
+            (Number.isNaN(a1.value) || Math.trunc(a1.value) === 0)) {
+          return { state, value: emptyStr() };
+        }
+        if (a0 && a1 && a0.kind === D.V.CONCRETE && a1.kind === D.V.CONCRETE &&
+            typeof a0.value === 'number' && typeof a1.value === 'number' &&
+            Number.isFinite(a0.value) && Number.isFinite(a1.value)) {
+          const ts = Math.trunc(a0.value);
+          const te = Math.trunc(a1.value);
+          if ((ts >= 0 && te >= 0 && ts >= te) || (ts < 0 && te < 0 && ts >= te)) {
+            return { state, value: emptyStr() };
+          }
+        }
+      } else if (m === 'substring' && effectiveArgs.length >= 2) {
+        const a0 = unwrapPromiseValue(effectiveArgs[0]);
+        const a1 = unwrapPromiseValue(effectiveArgs[1]);
+        if (a0 && a1 && a0.kind === D.V.CONCRETE && a1.kind === D.V.CONCRETE &&
+            typeof a0.value === 'number' && typeof a1.value === 'number') {
+          const na = Number.isNaN(a0.value) ? 0 : Math.max(0, Math.trunc(a0.value));
+          const nb = Number.isNaN(a1.value) ? 0 : Math.max(0, Math.trunc(a1.value));
+          if (na === nb) return { state, value: emptyStr() };
+        }
+      } else if (m === 'substr' && effectiveArgs.length >= 2) {
+        const a1 = unwrapPromiseValue(effectiveArgs[1]);
+        if (a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
+            (Number.isNaN(a1.value) || Math.trunc(a1.value) <= 0)) {
+          return { state, value: emptyStr() };
+        }
+      }
+    }
+
     // --- 8a. String.prototype.at on non-concrete string/index: may be OOB (undefined) ---
     if (m === 'at' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
       let charVal = D.opaque(tv.assumptionIds ? tv.assumptionIds.slice() : [], 'String', loc, tv.labels);
@@ -555,6 +664,10 @@ function createStringRegexpBuiltins(deps) {
         (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
       const patArg = unwrapPromiseValue(effectiveArgs[0]);
       const replArg = unwrapPromiseValue(effectiveArgs[1]);
+      const hasHeapRePat = !!(patArg && collectRegExpHeapCells(state, patArg));
+      if (hasHeapRePat) {
+        state = updateRegExpCellLastIndex(ctx, state, patArg, m, weak, loc);
+      }
       const patReValue = regexValueOf(patArg);
       const patParsed = patReValue ? RX.parseValue(patReValue) : null;
       const reInfo = patParsed && patParsed.source
@@ -983,6 +1096,13 @@ function createStringRegexpBuiltins(deps) {
           }
         }
       }
+      if (hasHeapRePat) {
+        let outLabels = tv.labels || D.EMPTY_LABELS;
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (replArg && replArg.labels && replArg.labels.size > 0) outLabels = mergeLabelSets(outLabels, replArg.labels);
+        if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        return { state, value: D.opaque(outChain, 'String', loc, outLabels) };
+      }
     }
 
     // --- 9c. RegExp.prototype.test(str): concrete eval + sound SMT string-theory predicates ---
@@ -1028,6 +1148,11 @@ function createStringRegexpBuiltins(deps) {
           }
         }
       }
+      return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
+    }
+    if (m === 'test' && collectRegExpHeapCells(state, tv)) {
+      const strArg = unwrapPromiseValue(effectiveArgs[0]);
+      state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc);
       return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
     }
 
@@ -1116,6 +1241,28 @@ function createStringRegexpBuiltins(deps) {
     };
 
 const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
+
+    if (m === 'exec' && !tvReInfo && collectRegExpHeapCells(state, tv)) {
+      const strArg = unwrapPromiseValue(effectiveArgs[0]);
+      state = updateRegExpCellLastIndex(ctx, state, tv, 'exec', weak, loc);
+      const strLabels = (strArg && strArg.labels) || D.EMPTY_LABELS;
+      const chainIds = (strArg && strArg.assumptionIds) ? strArg.assumptionIds.slice() : [];
+      let arrVal = D.opaque(chainIds, 'Array', loc, strLabels);
+      if (strLabels.size > 0) arrVal = D.withSanitizedFor(arrVal, TF.propagate('substring', TF.factsOfValue(strArg)));
+      return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
+    }
+
+    if (m === 'match' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
+      const matchReArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (matchReArg && collectRegExpHeapCells(state, matchReArg)) {
+        state = updateRegExpCellLastIndex(ctx, state, matchReArg, 'match', weak, loc);
+        const strLabels = tv.labels || D.EMPTY_LABELS;
+        const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        let arrVal = D.opaque(chainIds, 'Array', loc, strLabels);
+        if (strLabels.size > 0) arrVal = D.withSanitizedFor(arrVal, TF.propagate('substring', TF.factsOfValue(tv)));
+        return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
+      }
+    }
 
 if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
         (m === 'exec' && tvReInfo !== null)) {

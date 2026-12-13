@@ -2,7 +2,7 @@
 // (Wave 12 / Phase E, D11)
 //
 // Walks a completed trace and extracts every fetch / XHR /
-// Beacon / WebSocket / EventSource call site, resolving:
+// Beacon / WebSocket / EventSource / WebTransport call site, resolving:
 //
 //   * URL (concrete string, OneOf union of strings, or
 //     tainted opaque)
@@ -28,7 +28,7 @@
 //
 //   type FetchCallSite = {
 //     api: 'fetch' | 'XMLHttpRequest' | 'Beacon' | 'WebSocket' |
-//          'EventSource' | 'Request';
+//          'EventSource' | 'WebTransport' | 'Request';
 //     url: string | null;           // concrete URL if known
 //     urlValue: Value;              // raw Value from the trace
 //     method: string;               // 'GET' / 'POST' / …

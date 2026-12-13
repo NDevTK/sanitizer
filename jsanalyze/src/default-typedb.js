@@ -461,6 +461,7 @@ const DEFAULT_TYPE_DB = {
         AbortSignal:    { readType: 'GlobalAbortSignalCtor' },
         WebSocket:      { readType: 'GlobalWebSocketCtor' },
         EventSource:    { readType: 'GlobalEventSourceCtor' },
+        WebTransport:   { readType: 'GlobalWebTransportCtor' },
         Worker:         { readType: 'GlobalWorkerCtor' },
         SharedWorker:   { readType: 'GlobalSharedWorkerCtor' },
         XMLHttpRequest: { readType: 'GlobalXMLHttpRequestCtor' },
@@ -917,16 +918,21 @@ const DEFAULT_TYPE_DB = {
     RegExp: {
       extends: 'Object',
       props: {
-        source:    { readType: 'String' },
-        flags:     { readType: 'String' },
-        global:    { readType: 'Boolean' },
-        ignoreCase:{ readType: 'Boolean' },
-        multiline: { readType: 'Boolean' },
-        lastIndex: { readType: 'Number' },
+        source:      { readType: 'String' },
+        flags:       { readType: 'String' },
+        global:      { readType: 'Boolean' },
+        ignoreCase:  { readType: 'Boolean' },
+        multiline:   { readType: 'Boolean' },
+        dotAll:      { readType: 'Boolean' },
+        unicode:     { readType: 'Boolean' },
+        unicodeSets: { readType: 'Boolean' },
+        sticky:      { readType: 'Boolean' },
+        hasIndices:  { readType: 'Boolean' },
+        lastIndex:   { readType: 'Number' },
       },
       methods: {
         test:     { args: [{}], returnType: 'Boolean' },
-        exec:     { args: [{}] },
+        exec:     { args: [{}], preservesLabelsFromArg: 0, facts: 'substring' },
         toString: { returnType: 'String' },
       },
     },
@@ -1009,6 +1015,21 @@ const DEFAULT_TYPE_DB = {
       extends: 'EventTarget',
       methods: {
         close: {},
+      },
+    },
+    WebTransport: {
+      extends: 'Object',
+      props: {
+        ready:                        { readType: 'Promise' },
+        closed:                       { readType: 'Promise' },
+        incomingBidirectionalStreams: { readType: 'ReadableStream' },
+        incomingUnidirectionalStreams:{ readType: 'ReadableStream' },
+        datagrams:                    { readType: 'Object' },
+      },
+      methods: {
+        close:                     {},
+        createBidirectionalStream: { returnType: 'Promise' },
+        createUnidirectionalStream:{ returnType: 'Promise' },
       },
     },
 
@@ -1141,6 +1162,14 @@ const DEFAULT_TYPE_DB = {
         source: 'network',
         returnType: 'EventSource',
         effect: { kind: 'network-request', transport: 'EventSource', urlArg: 0 },
+      },
+    },
+    GlobalWebTransportCtor: {
+      builtinName: 'WebTransport',
+      construct: {
+        source: 'network',
+        returnType: 'WebTransport',
+        effect: { kind: 'network-request', transport: 'WebTransport', urlArg: 0 },
       },
     },
     GlobalURLCtor: {
@@ -1639,8 +1668,8 @@ const DEFAULT_TYPE_DB = {
     CookieListItem: {
       extends: 'Object',
       props: {
-        name:     { source: 'cookie', delivery: 'document-cookie', readType: 'String' },
-        value:    { source: 'cookie', delivery: 'document-cookie', readType: 'String' },
+        name:     { source: 'cookie', delivery: 'cookie', readType: 'String' },
+        value:    { source: 'cookie', delivery: 'cookie', readType: 'String' },
         domain:   { readType: 'String', nullable: true },
         path:     { readType: 'String' },
         expires:  { readType: 'Number', nullable: true },
@@ -1651,8 +1680,8 @@ const DEFAULT_TYPE_DB = {
     CookieStore: {
       extends: 'EventTarget',
       methods: {
-        get:    { source: 'cookie', delivery: 'document-cookie', returnType: 'Promise', innerType: 'CookieListItem' },
-        getAll: { source: 'cookie', delivery: 'document-cookie', returnType: 'Promise', innerType: 'Array' },
+        get:    { source: 'cookie', delivery: 'cookie', returnType: 'Promise', innerType: 'CookieListItem' },
+        getAll: { source: 'cookie', delivery: 'cookie', returnType: 'Promise', innerType: 'Array' },
         set:    { returnType: 'Promise', invalidatesSource: ['cookie'] },
         delete: { returnType: 'Promise', invalidatesSource: ['cookie'] },
       },
@@ -2031,6 +2060,7 @@ const DEFAULT_TYPE_DB = {
     FileReader:     'GlobalFileReaderCtor',
     WebSocket:      'GlobalWebSocketCtor',
     EventSource:    'GlobalEventSourceCtor',
+    WebTransport:   'GlobalWebTransportCtor',
     DOMParser:      'GlobalDOMParserCtor',
     CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
     URL:              'GlobalURLCtor',

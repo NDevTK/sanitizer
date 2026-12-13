@@ -342,8 +342,8 @@ function createSinks(deps) {
   // recordSourceDelivery — called at every source read
   // (GetProp / GetGlobal / resolveCallReturnViaDB / URLSearchParams.get)
   // with the SPECIFIC descriptor's delivery code, optional assumption id,
-  // and optional query parameter name.
-  function recordSourceDelivery(ctx, label, delivery, assumptionId, queryParam) {
+  // optional query parameter name, and optional `{ storageKey, cookieKey }`.
+  function recordSourceDelivery(ctx, label, delivery, assumptionId, queryParam, extra) {
     if (!ctx || !label || !delivery) return;
     if (!ctx._deliveryByLabel) ctx._deliveryByLabel = Object.create(null);
     ctx._deliveryByLabel[label] = delivery;
@@ -353,6 +353,8 @@ function createSinks(deps) {
         label,
         delivery,
         queryParam: queryParam || null,
+        storageKey: (extra && extra.storageKey) || null,
+        cookieKey: (extra && extra.cookieKey) || null,
       };
     }
   }
@@ -697,19 +699,21 @@ function createSinks(deps) {
     if (isFromTrustedOrigin(ctx, value)) return null;
     const vf = precomputedFormula !== undefined ? precomputedFormula : extractValueFormula(value);
     const deliveriesByLabel = Object.create(null);
-    function addLabelDelivery(lbl, deliv, queryParam) {
+    function addLabelDelivery(lbl, deliv, queryParam, storageKey, cookieKey) {
       if (!lbl || !deliv) return;
       if (!deliveriesByLabel[lbl]) deliveriesByLabel[lbl] = [];
       const qp = queryParam || null;
-      if (!deliveriesByLabel[lbl].some(e => e.delivery === deliv && e.queryParam === qp)) {
-        deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp });
+      const sk = storageKey || null;
+      const ck = cookieKey || null;
+      if (!deliveriesByLabel[lbl].some(e => e.delivery === deliv && e.queryParam === qp && e.storageKey === sk && e.cookieKey === ck)) {
+        deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp, storageKey: sk, cookieKey: ck });
       }
     }
     if (vf && vf.sorts && ctx._symbolTable) {
       for (const symName in vf.sorts) {
         const meta = ctx._symbolTable[symName];
         if (meta && meta.label && meta.delivery) {
-          addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null);
+          addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null, meta.storageKey || null, meta.cookieKey || null);
         }
       }
     }
@@ -717,7 +721,7 @@ function createSinks(deps) {
       for (let i = 0; i < value.assumptionIds.length; i++) {
         const rec = ctx._deliveryByAssumptionId[value.assumptionIds[i]];
         if (rec && rec.label && rec.delivery) {
-          addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null);
+          addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null, rec.storageKey || null, rec.cookieKey || null);
         }
       }
     }
@@ -734,6 +738,8 @@ function createSinks(deps) {
             handlerContext: ctx._currentHandlerContext || null,
           };
           if (d.queryParam) srcEntry.queryParam = d.queryParam;
+          if (d.storageKey) srcEntry.storageKey = d.storageKey;
+          if (d.cookieKey) srcEntry.cookieKey = d.cookieKey;
           source.push(srcEntry);
         }
       } else {
@@ -850,7 +856,7 @@ function createSinks(deps) {
       if (existingFlow.source) {
         const seenSrc = new Set();
         for (const s of existingFlow.source) {
-          seenSrc.add(s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || ''));
+          seenSrc.add(s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '') + '|' + (s.storageKey || '') + '|' + (s.cookieKey || ''));
         }
         const provNow = (value.provenance && value.provenance.length > 0)
           ? value.provenance
@@ -859,13 +865,15 @@ function createSinks(deps) {
           const delivs = deliveriesByLabel[label];
           if (!delivs || delivs.length === 0) continue;
           for (const d of delivs) {
-            const k = label + '|' + d.delivery + '|' + (d.queryParam || '');
+            const k = label + '|' + d.delivery + '|' + (d.queryParam || '') + '|' + (d.storageKey || '') + '|' + (d.cookieKey || '');
             if (seenSrc.has(k)) continue;
             // Upgrade an existing null-delivery placeholder for this label first.
             const placeholder = existingFlow.source.find(s => s.label === label && !s.delivery);
             if (placeholder) {
               placeholder.delivery = d.delivery;
               if (d.queryParam) placeholder.queryParam = d.queryParam;
+              if (d.storageKey) placeholder.storageKey = d.storageKey;
+              if (d.cookieKey) placeholder.cookieKey = d.cookieKey;
               seenSrc.add(k);
             } else {
               seenSrc.add(k);
@@ -876,6 +884,8 @@ function createSinks(deps) {
                 handlerContext: ctx._currentHandlerContext || null,
               };
               if (d.queryParam) srcEntry.queryParam = d.queryParam;
+              if (d.storageKey) srcEntry.storageKey = d.storageKey;
+              if (d.cookieKey) srcEntry.cookieKey = d.cookieKey;
               existingFlow.source.push(srcEntry);
             }
           }

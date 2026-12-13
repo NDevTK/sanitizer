@@ -408,6 +408,7 @@ function createEvalOps(deps) {
       }
       const suffix = sufParts.length > 0 ? '&' + sufParts.join('&') : '';
       let out = D.opaque(ids, 'String', loc, allLabels);
+      if (allLabels.size > 0) out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
       if (prefix || suffix) {
         out = Object.freeze(Object.assign({}, out, {
           strPattern: Object.freeze({ prefix, suffix }),
@@ -415,7 +416,9 @@ function createEvalOps(deps) {
       }
       return out;
     }
-    return D.opaque(ids, 'String', loc, allLabels);
+    let out = D.opaque(ids, 'String', loc, allLabels);
+    if (allLabels.size > 0) out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
+    return out;
   }
 
   function evalProtoInstanceof(state, objVal, ctorVal, loc) {

@@ -1951,7 +1951,14 @@
           typeof globalThis.Jsanalyze.consumers.cspDerive.format === 'function') {
         return globalThis.Jsanalyze.consumers.cspDerive.format(policy);
       }
-      var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
+      var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','manifest-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
+      var seenDirs = Object.create(null);
+      dirs.forEach(function (d) { seenDirs[d] = true; });
+      if (policy && typeof policy === 'object') {
+        Object.keys(policy).forEach(function (k) {
+          if (!seenDirs[k] && Array.isArray(policy[k]) && k !== 'warnings') dirs.push(k);
+        });
+      }
       var out = [];
       dirs.forEach(function (d) {
         if (policy && Array.isArray(policy[d]) && policy[d].length) {
@@ -2023,7 +2030,12 @@
         }
         container.appendChild(bar);
       }
-      var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
+      var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','manifest-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
+      var seenDirectives = Object.create(null);
+      directives.forEach(function (d) { seenDirectives[d] = true; });
+      Object.keys(cspResults).forEach(function (k) {
+        if (!seenDirectives[k] && Array.isArray(cspResults[k]) && k !== 'warnings') directives.push(k);
+      });
       var hasAny = false;
       directives.forEach(function (d) {
         var vals = cspResults[d];

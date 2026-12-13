@@ -2986,6 +2986,71 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 33: heap RegExp lastIndex/exec soundness, WebTransport CSP/fetch-trace, CookieStore delivery/cookieKey PoCs, URLSearchParams.toString facts, & empty-result string folding',
+    async fn() {
+      const api = require('../src/index.js');
+      const csp = require('../consumers/csp-derive.js');
+      const ft = require('../consumers/fetch-trace.js');
+      const tr = require('../consumers/taint-report.js');
+
+      // 1. Heap RegExp lastIndex mutation, flag properties, and exec taint soundness.
+      // 2. URLSearchParams.toString() WHATWG form-urlencoded taint facts.
+      // 3. Guaranteed-empty String.prototype repeat/slice/substring/substr folding.
+      for (const [label, code, want] of [
+        ['re-dyn-g-test-lastIndex', 'const r = new RegExp(window.name, "g"); r.test("abc"); if (r.lastIndex > 0) document.body.innerHTML = location.hash;', 1],
+        ['re-dyn-i-test-lastIndex', 'const r = new RegExp(window.name, "i"); r.test("abc"); if (r.lastIndex > 0) document.body.innerHTML = location.hash;', 0],
+        ['re-dyn-g-exec-lastIndex', 'const r = new RegExp(window.name, "g"); r.exec("abc"); if (r.lastIndex > 0) document.body.innerHTML = location.hash;', 1],
+        ['re-dyn-g-match-resets', 'const r = new RegExp(window.name, "g"); r.lastIndex = 5; "abc".match(r); if (r.lastIndex !== 0) document.body.innerHTML = location.hash;', 0],
+        ['re-dyn-y-match-advances', 'const r = new RegExp(window.name, "y"); "abc".match(r); if (r.lastIndex > 0) document.body.innerHTML = location.hash;', 1],
+        ['re-dyn-y-replace-advances', 'const r = new RegExp(window.name, "y"); "abc".replace(r, "x"); if (r.lastIndex > 0) document.body.innerHTML = location.hash;', 1],
+        ['re-dyn-exec-taint', 'const r = new RegExp(window.name); const m = r.exec(location.hash); document.body.innerHTML = m[1];', 1],
+        ['re-dyn-flags-prop', 'const r = new RegExp(window.name, "gi"); if (!r.global || !r.ignoreCase || r.sticky) document.body.innerHTML = location.hash;', 0],
+        ['usp-toString-html', 'document.body.innerHTML = new URLSearchParams({ a: location.hash }).toString();', 0],
+        ['usp-toString-attr-dq', 'document.body.innerHTML = \'<div title="\' + new URLSearchParams({ a: location.hash }).toString() + \'"></div>\';', 0],
+        ['usp-toString-attr-sq', 'document.body.innerHTML = "<div title=\'" + new URLSearchParams({ a: location.hash }).toString() + "\'></div>";', 0],
+        ['usp-toString-url', 'location.href = new URLSearchParams({ a: location.hash }).toString();', 0],
+        ['usp-toString-eval-still-vuln', 'eval(new URLSearchParams({ a: location.hash }).toString());', 1],
+        ['usp-toString-script-still-vuln', 'const s = document.createElement("script"); s.textContent = new URLSearchParams({ a: location.hash }).toString();', 1],
+        ['usp-toString-decode-still-vuln', 'document.body.innerHTML = decodeURIComponent(new URLSearchParams({ a: location.hash }).toString());', 1],
+        ['usp-search-toString-html', 'document.body.innerHTML = new URLSearchParams(location.search).toString();', 0],
+        ['str-repeat-0', 'document.body.innerHTML = location.hash.repeat(0);', 0],
+        ['str-repeat-empty', 'document.body.innerHTML = location.hash.repeat();', 0],
+        ['str-slice-0-0', 'document.body.innerHTML = location.hash.slice(0, 0);', 0],
+        ['str-slice-5-2', 'document.body.innerHTML = location.hash.slice(5, 2);', 0],
+        ['str-slice-neg-2-neg-5', 'document.body.innerHTML = location.hash.slice(-2, -5);', 0],
+        ['str-slice-neg-5-0', 'document.body.innerHTML = location.hash.slice(-5, 0);', 0],
+        ['str-slice-2-5-still-tainted', 'document.body.innerHTML = location.hash.slice(2, 5);', 1],
+        ['str-substring-3-3', 'document.body.innerHTML = location.hash.substring(3, 3);', 0],
+        ['str-substr-0', 'document.body.innerHTML = location.hash.substr(2, 0);', 0],
+        ['str-substr-neg', 'document.body.innerHTML = location.hash.substr(2, -1);', 0],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      // 4. WebTransport CSP connect-src and fetch-trace network-request tracking.
+      const wtCsp = await csp.derive('new WebTransport("https://wt.example/stream");', { z3: false });
+      assert(wtCsp['connect-src'].includes('https://wt.example'), 'WebTransport must populate CSP connect-src');
+      const wtFt = await ft.trace('new WebTransport("https://wt.example/stream");', { z3: false });
+      assertEqual(wtFt.length, 1, 'fetch-trace must discover WebTransport site');
+      assertEqual(wtFt[0].api, 'WebTransport', 'fetch-trace transport api must be WebTransport');
+      assertEqual(wtFt[0].url, 'https://wt.example/stream', 'fetch-trace must capture WebTransport URL');
+
+      // 5. CookieStore canonical `cookie` delivery, cookieKey attribution, and distinct per-cookie SMT symbols.
+      const cs1 = await tr.synthesisePocs(await api.analyze('cookieStore.get("sid").then(c => { document.body.innerHTML = c.value; });'));
+      assert(cs1.taintFlows[0].poc.reproducer.includes('document.cookie = "sid='),
+        'cookieStore.get("sid") PoC must emit document.cookie for sid: ' + cs1.taintFlows[0].poc.reproducer);
+      const cs2 = await tr.synthesisePocs(await api.analyze('cookieStore.get({ name: "tok" }).then(c => { document.body.innerHTML = c.value; });'));
+      assert(cs2.taintFlows[0].poc.reproducer.includes('document.cookie = "tok='),
+        'cookieStore.get({ name: "tok" }) PoC must emit document.cookie for tok: ' + cs2.taintFlows[0].poc.reproducer);
+      const csDiff = await api.analyze('async function f() { const a = await cookieStore.get("a"); const b = await cookieStore.get("b"); if (a.value === "ok" && b.value === "bad") document.body.innerHTML = b.value; } f();');
+      assertEqual(csDiff.taintFlows.length, 1, 'distinct cookies a and b must get distinct SMT symbols');
+      const csSame = await api.analyze('async function f() { const a = await cookieStore.get("a"); const b = await cookieStore.get("a"); if (a.value === "ok" && b.value === "bad") document.body.innerHTML = b.value; } f();');
+      assertEqual(csSame.taintFlows.length, 0, 'same cookie read twice must share SMT symbol and refute contradiction');
+    },
+  },
 ];
 
 module.exports = { tests };

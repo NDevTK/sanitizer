@@ -1436,6 +1436,19 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
 - **ECMA-262 §7.4.6 `for-of` `IteratorClose` & dead IR cleanup (`src/ir.js`, `src/ir/control-flow.js`, `src/transfer/eval-ops.js`, `src/transfer/cast.js`).**
   Preserved live `iterObj` in `meta.iteratorObj` during `forOfItems`, emitted `OP.CAST(closeIterator)` in `startAbruptUnwind`/`abruptStep` whenever `break`/`continue`/`return`/`throw` exits a `for-of` loop (interleaved with `using` disposal and `finally`), and removed four unreachable legacy `finishAbrupt*Step` handlers.
 
+### D47. Heap `RegExp` `lastIndex`/`exec` soundness, `WebTransport`, `CookieStore` delivery/`cookieKey` PoCs, `URLSearchParams.toString()` facts, & empty-result string folding
+
+- **Heap-allocated `new RegExp(dyn, flags)` `lastIndex` & `exec` soundness (`src/transfer/construct.js`, `src/transfer/builtins/string-regexp.js`, `src/default-typedb.js`).**
+  Fixed three false negatives on dynamically constructed regexes: (1) `new RegExp(dyn, 'g'|'y')` previously left `fields.lastIndex` frozen at concrete `0` across `.test()`, `.exec()`, `String.prototype.match()`, and `String.prototype.replace()`/`replaceAll()`, unsoundly pruning reachable `r.lastIndex > 0` branches; (2) `RegExp.prototype.exec()` on dynamic regexes lacked `preservesLabelsFromArg: 0` and dropped argument taint; and (3) concrete flag booleans (`global`, `ignoreCase`, `multiline`, `dotAll`, `unicode`, `unicodeSets`, `sticky`, `hasIndices`) are now populated on heap `RegExp` cells and declared on `RegExp.props`.
+- **`WebTransport` network-request modeling (`src/default-typedb.js`, `consumers/fetch-trace.js`).**
+  Added `WebTransport`, `GlobalWebTransportCtor` (with `effect: { kind: 'network-request', transport: 'WebTransport', urlArg: 0 }`), `Window.props.WebTransport`, and global root `WebTransport` so both `csp-derive` (`connect-src`) and `fetch-trace` (`api: 'WebTransport'`) automatically discover `new WebTransport(url)` sites.
+- **`CookieStore` delivery fix, per-cookie `cookieKey` attribution, & TypeDB-delivery coverage guard (`src/default-typedb.js`, `src/transfer/typedb-calls.js`, `src/transfer/props.js`, `src/transfer/sinks.js`, `consumers/taint-report.js`, `test/architecture-boundary.test.js`).**
+  Fixed `CookieListItem`/`CookieStore` `delivery: 'document-cookie'` -> canonical `'cookie'`, propagated `cookieKey` (and `storageKey`) across `recordSourceDelivery`, `attributeTaintSources`, `CookieListItem` property reads (with distinct per-cookie SMT discriminators), and `taint-report.js#buildDirectBindings`, fixed stale `'GlobalFunction'` -> `'GlobalFunctionCtor'` in `taint-report.js`, and added a permanent AST guard in `test/architecture-boundary.test.js` asserting every TypeDB `delivery` code has an emitter in `consumers/taint-report.js`.
+- **WHATWG `URLSearchParams.prototype.toString()` taint facts (`src/taint-facts.js`, `src/transfer/eval-ops.js`, `src/transfer/builtins/web.js`).**
+  Added `URL_SEARCH_PARAMS_SET` (`[A-Za-z0-9_*-+.%&=]`) and `TF.NAMED_FACTS.urlSearchParams` and attached it to non-concrete tainted `URLSearchParams.toString()` outputs, eliminating false positives in HTML/attribute/URL sinks while keeping code (`eval`/`<script>`), CSS, event-handler, and post-`decodeURIComponent` flows reported.
+- **Empty-result `String.prototype` folding & analyzer UI CSP sync (`src/transfer/builtins/string-regexp.js`, `analyzer/monaco-init.js`).**
+  Folded mathematically guaranteed-empty calls (`repeat(0)`/`repeat()`, `slice(s, e)` with `e===0` or same-sign `s>=e`, `substring(a, b)` with equal clamped endpoints, `substr(s, len<=0)`) on non-concrete strings to untainted `""`, and updated `analyzer/monaco-init.js` to render `manifest-src` and any future array-valued CSP directives dynamically.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

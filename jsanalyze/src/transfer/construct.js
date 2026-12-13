@@ -459,10 +459,22 @@ function createConstruct(deps) {
           !(patArg.kind === D.V.CONCRETE && patArg.value === undefined))
         ? patArg
         : D.concrete('(?:)', 'string', loc);
+      const hasConcFlags = !flgArg || (flgArg.kind === D.V.CONCRETE && (flgArg.value === undefined || typeof flgArg.value === 'string'));
+      const flgStr = hasConcFlags && flgArg && typeof flgArg.value === 'string' ? flgArg.value : '';
       reFields.flags = (flgArg && flgArg.kind !== D.V.BOTTOM &&
           !(flgArg.kind === D.V.CONCRETE && flgArg.value === undefined))
         ? flgArg
         : D.concrete('', 'string', loc);
+      if (hasConcFlags) {
+        reFields.global = D.concrete(flgStr.indexOf('g') !== -1, 'boolean', loc);
+        reFields.ignoreCase = D.concrete(flgStr.indexOf('i') !== -1, 'boolean', loc);
+        reFields.multiline = D.concrete(flgStr.indexOf('m') !== -1, 'boolean', loc);
+        reFields.dotAll = D.concrete(flgStr.indexOf('s') !== -1, 'boolean', loc);
+        reFields.unicode = D.concrete(flgStr.indexOf('u') !== -1, 'boolean', loc);
+        reFields.unicodeSets = D.concrete(flgStr.indexOf('v') !== -1, 'boolean', loc);
+        reFields.sticky = D.concrete(flgStr.indexOf('y') !== -1, 'boolean', loc);
+        reFields.hasIndices = D.concrete(flgStr.indexOf('d') !== -1, 'boolean', loc);
+      }
       reFields.lastIndex = D.concrete(0, 'number', loc);
       state = writeHeapCell(state, reId, Object.freeze({
         kind: 'RegExp',

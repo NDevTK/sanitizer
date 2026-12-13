@@ -872,19 +872,32 @@ function createProps(deps) {
             const typeDesc = dbType(db, obj.typeName);
             const scope = (desc.sourceScope != null ? desc.sourceScope :
               (typeDesc && typeDesc.sourceScope != null ? typeDesc.sourceScope : 'page'));
+            let inheritedCookieKey = null;
+            if (desc.delivery === 'cookie' && obj.formula && obj.formula.symName &&
+                ctx._symbolTable && ctx._symbolTable[obj.formula.symName] &&
+                ctx._symbolTable[obj.formula.symName].cookieKey) {
+              inheritedCookieKey = ctx._symbolTable[obj.formula.symName].cookieKey;
+            }
+            const propDisc = obj.typeName + '.' + instr.propName +
+              (inheritedCookieKey ? ':' + inheritedCookieKey : '');
+            const propSymMeta = {
+              delivery: desc.delivery || null,
+              typeName: obj.typeName, prop: instr.propName,
+              receiverIds: obj.assumptionIds || null,
+            };
+            if (inheritedCookieKey) propSymMeta.cookieKey = inheritedCookieKey;
             resultFormula = allocSourceSym(ctx, desc.source, loc,
-              obj.typeName + '.' + instr.propName,
+              propDisc,
               readTypeToSort(desc.readType), scope,
-              { delivery: desc.delivery || null,
-                typeName: obj.typeName, prop: instr.propName,
-                receiverIds: obj.assumptionIds || null });
+              propSymMeta);
             // Record the delivery declared on this specific
             // descriptor so flow emission can attribute the
             // correct delivery mechanism to the source. For
             // Location.hash this is 'location-fragment'; for
             // MessageEvent.data it is 'postMessage:data'.
             if (desc.delivery) {
-              recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
+              recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id, null,
+                inheritedCookieKey ? { cookieKey: inheritedCookieKey } : null);
             }
           }
           // Derived-formula propagation for non-source props (e.g.
