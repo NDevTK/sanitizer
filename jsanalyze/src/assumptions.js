@@ -11,6 +11,8 @@
 
 'use strict';
 
+const { freezeSet } = require('./immutable.js');
+
 // Every reason code used in the library. The set is closed —
 // new codes must be added here and documented in ASSUMPTIONS.md.
 //
@@ -285,7 +287,7 @@ const DEFAULT_SEVERITY = Object.freeze({
 // 'precise' | 'exact'` knob which was a parallel axis
 // duplicating what the accept system already expressed.
 // One source of truth: the accept set.
-const DEFAULT_ACCEPT = Object.freeze(new Set([
+const DEFAULT_ACCEPT_LIST = Object.freeze([
   'network', 'attacker-input', 'persistent-state', 'dom-state',
   'ui-interaction', 'environmental', 'runtime-time', 'pseudorandom',
   'cryptographic-random', 'unsolvable-math',
@@ -293,7 +295,11 @@ const DEFAULT_ACCEPT = Object.freeze(new Set([
   'unimplemented', 'heap-escape',
   'loop-widening', 'summary-reused',
   // 'smt-skipped' deliberately excluded — opt-in.
-]));
+]);
+const DEFAULT_ACCEPT = freezeSet(DEFAULT_ACCEPT_LIST);
+function defaultAcceptCopy() {
+  return new Set(DEFAULT_ACCEPT_LIST);
+}
 
 // AssumptionTracker is the mutable ledger the analyser writes
 // to during the walk. It assigns stable ids and builds chain
@@ -428,10 +434,11 @@ class AssumptionTracker {
   }
 }
 
-module.exports = {
+module.exports = Object.freeze({
   REASONS,
   SEVERITIES,
   DEFAULT_SEVERITY,
   DEFAULT_ACCEPT,
+  defaultAcceptCopy,
   AssumptionTracker,
-};
+});

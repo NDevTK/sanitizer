@@ -1,0 +1,599 @@
+// value-view.js — clean, exhaustive public query & projection helpers over
+// abstract `Value` records on a `Trace`.
+//
+// Consumers should query `Value`s through `query.value` instead of manually
+// switching on raw internal lattice shapes and risking missed `disjunct` or
+// `top` arms.
+//
+// Strictly iterative, zero silent catches, zero external dependencies.
+
+'use strict';
+
+const SMT = require('./smt.js');
+const { V: KINDS } = require('./domain/product.js');
+const { freezeSet } = require('./immutable.js');
+
+// Internal-only engine implementation fields stripped by `projectValue` so the
+// public Trace contract stays decoupled from private worklist/heap plumbing.
+const _INTERNAL_VALUE_KEY_LIST = Object.freeze([
+  '_promiseBox',
+  '_promiseResolveToken',
+  '_promiseRejectToken',
+  '_proxyRevokeTarget',
+  '_refinementEpoch',
+  '_protoCell',
+  'fnCell',
+]);
+const INTERNAL_VALUE_KEYS = new Set(_INTERNAL_VALUE_KEY_LIST);
+const PUBLIC_INTERNAL_VALUE_KEYS = freezeSet(_INTERNAL_VALUE_KEY_LIST);
+
+// Iteratively flatten nested `disjunct` values into a flat array of non-bottom
+// leaf variants. Returns `[]` for nullish or `bottom` values.
+function variants(v) {
+  if (!v || typeof v !== 'object' || v.kind === KINDS.BOTTOM) return [];
+  if (v.kind !== KINDS.DISJUNCT) return [v];
+  const out = [];
+  const stack = [];
+  const raw = Array.isArray(v.variants) ? v.variants : [];
+  for (let i = raw.length - 1; i >= 0; i--) stack.push(raw[i]);
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || cur.kind === KINDS.BOTTOM) continue;
+    if (cur.kind === KINDS.DISJUNCT) {
+      const inner = Array.isArray(cur.variants) ? cur.variants : [];
+      for (let i = inner.length - 1; i >= 0; i--) stack.push(inner[i]);
+    } else {
+      out.push(cur);
+    }
+  }
+  return out;
+}
+
+// True iff `v` is absent or any leaf variant is `top` or `opaque`.
+function isUnknown(v, opts) {
+  if (!v || typeof v !== 'object') return true;
+  if (v.kind === KINDS.BOTTOM) return !!(opts && opts.treatBottomAsUnknown);
+  const vs = variants(v);
+  if (vs.length === 0) return !!(opts && opts.treatBottomAsUnknown);
+  for (let i = 0; i < vs.length; i++) {
+    const k = vs[i].kind;
+    if (k === KINDS.TOP || k === KINDS.OPAQUE) return true;
+  }
+  return false;
+}
+
+// Return the single concrete primitive if `v` has exactly one concrete value,
+// otherwise `undefined`.
+function asConcrete(v) {
+  const vs = variants(v);
+  if (vs.length !== 1) return undefined;
+  const x = vs[0];
+  if (x.kind === KINDS.CONCRETE) return x.value;
+  if (x.kind === KINDS.ONE_OF && Array.isArray(x.values) && x.values.length === 1) {
+    return x.values[0];
+  }
+  return undefined;
+}
+
+// Extract all concrete primitives across `concrete`, `oneOf`, and `disjunct`.
+// `complete` is true iff every non-bottom variant was a finite concrete set.
+function concretePrimitives(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return { values: [], complete: false };
+  const values = [];
+  const seen = new Set();
+  let complete = true;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind === KINDS.CONCRETE) {
+      if (!seen.has(cur.value)) { seen.add(cur.value); values.push(cur.value); }
+    } else if (cur.kind === KINDS.ONE_OF && Array.isArray(cur.values) && cur.values.length > 0) {
+      for (let j = 0; j < cur.values.length; j++) {
+        const val = cur.values[j];
+        if (!seen.has(val)) { seen.add(val); values.push(val); }
+      }
+    } else {
+      complete = false;
+    }
+  }
+  return { values, complete };
+}
+
+// Extract all concrete strings across `concrete`, `oneOf`, and `disjunct`.
+// `complete` is true iff every non-bottom variant consisted solely of concrete strings.
+function concreteStrings(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return { values: [], complete: false };
+  const values = [];
+  const seen = new Set();
+  let complete = true;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind === KINDS.CONCRETE && typeof cur.value === 'string') {
+      if (!seen.has(cur.value)) { seen.add(cur.value); values.push(cur.value); }
+    } else if (cur.kind === KINDS.ONE_OF && Array.isArray(cur.values) && cur.values.length > 0) {
+      let allStr = true;
+      for (let j = 0; j < cur.values.length; j++) {
+        if (typeof cur.values[j] === 'string') {
+          if (!seen.has(cur.values[j])) { seen.add(cur.values[j]); values.push(cur.values[j]); }
+        } else {
+          allStr = false;
+        }
+      }
+      if (!allStr) complete = false;
+    } else {
+      complete = false;
+    }
+  }
+  return { values, complete };
+}
+
+// Collect deduplicated taint labels iteratively across `v` and all flattened variants.
+function labels(v) {
+  if (!v || typeof v !== 'object') return [];
+  const out = [];
+  const seen = new Set();
+  const addFrom = (x) => {
+    if (!x || !x.labels) return;
+    if (x.labels instanceof Set) {
+      for (const lbl of x.labels) {
+        if (typeof lbl === 'string' && !seen.has(lbl)) { seen.add(lbl); out.push(lbl); }
+      }
+    } else if (Array.isArray(x.labels)) {
+      for (let i = 0; i < x.labels.length; i++) {
+        const lbl = x.labels[i];
+        if (typeof lbl === 'string' && !seen.has(lbl)) { seen.add(lbl); out.push(lbl); }
+      }
+    }
+  };
+  addFrom(v);
+  const vs = variants(v);
+  for (let i = 0; i < vs.length; i++) addFrom(vs[i]);
+  return out;
+}
+
+function isTainted(v) {
+  return labels(v).length > 0;
+}
+
+// Collect all nominal TypeDB type names across `v` (reading both covariant
+// `typeNames` sets and legacy `typeName` fields across all variants).
+function typeNames(v) {
+  if (!v || typeof v !== 'object') return [];
+  const out = [];
+  const seen = new Set();
+  const addFrom = (x) => {
+    if (!x) return;
+    if (typeof x.typeName === 'string' && x.typeName && !seen.has(x.typeName)) {
+      seen.add(x.typeName);
+      out.push(x.typeName);
+    }
+    if (x.typeNames) {
+      if (x.typeNames instanceof Set || Array.isArray(x.typeNames)) {
+        for (const tn of x.typeNames) {
+          if (typeof tn === 'string' && tn && !seen.has(tn)) {
+            seen.add(tn);
+            out.push(tn);
+          }
+        }
+      }
+    }
+  };
+  addFrom(v);
+  const vs = variants(v);
+  for (let i = 0; i < vs.length; i++) addFrom(vs[i]);
+  return out;
+}
+
+function hasType(v, targetType, typeDB) {
+  if (!targetType) return false;
+  const names = typeNames(v);
+  for (let i = 0; i < names.length; i++) {
+    let cur = names[i];
+    if (cur === targetType) return true;
+    if (typeDB && typeDB.types) {
+      const seen = new Set([cur]);
+      while (cur && Object.prototype.hasOwnProperty.call(typeDB.types, cur)) {
+        const desc = typeDB.types[cur];
+        if (!desc) break;
+        if (Array.isArray(desc.interfaces)) {
+          for (let j = 0; j < desc.interfaces.length; j++) {
+            if (desc.interfaces[j] === targetType) return true;
+          }
+        }
+        cur = desc.extends || desc.inherits || null;
+        if (!cur) break;
+        if (cur === targetType) return true;
+        if (seen.has(cur)) break;
+        seen.add(cur);
+      }
+    }
+  }
+  return false;
+}
+
+function formulaExpr(v) {
+  if (!v || typeof v !== 'object') return null;
+  if (v.formula && typeof v.formula.expr === 'string') return v.formula.expr;
+  return null;
+}
+
+// Extract string concatenation pattern, preferring SMT `formula.expr` (which
+// preserves all middle literal segments) over `strPattern` (`prefix`/`suffix`).
+function concatPattern(v) {
+  if (!v || typeof v !== 'object') return null;
+  if (v.kind === KINDS.CONCRETE && typeof v.value === 'string') {
+    return { parts: [v.value], literals: [v.value], prefix: v.value, suffix: v.value, complete: true };
+  }
+  if (v.formula && v.formula.expr && typeof SMT.extractConcatPattern === 'function') {
+    const parsed = SMT.extractConcatPattern(v.formula.expr);
+    if (parsed && Array.isArray(parsed.parts) && parsed.parts.length > 0) {
+      const literals = [];
+      for (let i = 0; i < parsed.parts.length; i++) {
+        if (typeof parsed.parts[i] === 'string') literals.push(parsed.parts[i]);
+      }
+      const prefix = typeof parsed.parts[0] === 'string' ? parsed.parts[0] : '';
+      const last = parsed.parts[parsed.parts.length - 1];
+      const suffix = typeof last === 'string' ? last : '';
+      return { parts: parsed.parts, literals, prefix, suffix, complete: false };
+    }
+  }
+  const pat = (v.kind === KINDS.STR_PATTERN)
+    ? (v.pattern && typeof v.pattern === 'object' ? v.pattern : v)
+    : (v.strPattern && typeof v.strPattern === 'object' ? v.strPattern : null);
+  if (pat && (typeof pat.prefix === 'string' && pat.prefix || typeof pat.suffix === 'string' && pat.suffix)) {
+    const prefix = typeof pat.prefix === 'string' ? pat.prefix : '';
+    const suffix = typeof pat.suffix === 'string' ? pat.suffix : '';
+    const parts = [];
+    if (prefix) parts.push(prefix);
+    parts.push(null);
+    if (suffix) parts.push(suffix);
+    const literals = [];
+    if (prefix) literals.push(prefix);
+    if (suffix) literals.push(suffix);
+    return { parts, literals, prefix, suffix, complete: false };
+  }
+  return null;
+}
+
+/**
+ * Extract clean key/value entry snapshots (Headers, FormData, URLSearchParams, Map).
+ * @param {object | null | undefined} v
+ * @returns {Array<{ key: string, value: object }> | null}
+ */
+function entries(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return null;
+  const out = [];
+  let any = false;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.entries && Array.isArray(cur.entries)) {
+      any = true;
+      for (let j = 0; j < cur.entries.length; j++) out.push(cur.entries[j]);
+    }
+  }
+  return any ? out : null;
+}
+
+/**
+ * Read a named own-property snapshot (`name`) across `object` variants of `v`.
+ * Returns a single `Value` if one object variant defines `name`, a flat
+ * `{ kind: 'disjunct', variants }` if multiple variants define it, or `null`
+ * if absent.
+ *
+ * @param {object | null | undefined} v
+ * @param {string} name
+ * @returns {object | null}
+ */
+function prop(v, name) {
+  if (!name || typeof name !== 'string') return null;
+  const vs = variants(v);
+  if (vs.length === 0) return null;
+  const found = [];
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind !== KINDS.OBJECT) continue;
+    const bag = cur.props || cur.fields || null;
+    if (bag && Object.prototype.hasOwnProperty.call(bag, name) && bag[name] != null) {
+      found.push(bag[name]);
+    }
+  }
+  if (found.length === 0) return null;
+  if (found.length === 1) return found[0];
+  return Object.freeze({ kind: KINDS.DISJUNCT, variants: Object.freeze(found) });
+}
+
+/**
+ * Return a merged own-property snapshot dictionary (`Record<string, Value>`)
+ * across all `object` variants of `v`, or `null` when no object variant carries
+ * a property snapshot. Every key in the snapshot is a real page JavaScript own
+ * property (analyzer metadata lives in disjoint compartments).
+ *
+ * @param {object | null | undefined} v
+ * @returns {Record<string, object> | null}
+ */
+function props(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return null;
+  const buckets = Object.create(null);
+  let any = false;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind !== KINDS.OBJECT) continue;
+    const bag = cur.props || cur.fields || null;
+    if (!bag || typeof bag !== 'object') continue;
+    for (const k in bag) {
+      if (!Object.prototype.hasOwnProperty.call(bag, k)) continue;
+      const fv = bag[k];
+      if (fv == null) continue;
+      any = true;
+      if (!buckets[k]) buckets[k] = [fv];
+      else if (buckets[k].indexOf(fv) < 0) buckets[k].push(fv);
+    }
+  }
+  if (!any) return null;
+  const out = Object.create(null);
+  for (const k in buckets) {
+    const list = buckets[k];
+    out[k] = list.length === 1
+      ? list[0]
+      : Object.freeze({ kind: KINDS.DISJUNCT, variants: Object.freeze(list) });
+  }
+  return out;
+}
+
+function isCallableVariant(v) {
+  if (!v || typeof v !== 'object') return false;
+  if (v.kind === KINDS.CLOSURE || v.kind === KINDS.BOUND_METHOD || v.boundCall) return true;
+  if (v.typeName === 'Function' || hasType(v, 'Function')) return true;
+  return false;
+}
+
+function isAlwaysCallable(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    if (!isCallableVariant(vs[i])) return false;
+  }
+  return true;
+}
+
+// Exhaustively determine whether a timer/eval argument (`setTimeout(arg0, ...)`)
+// could evaluate string code at runtime across concrete, oneOf, strPattern,
+// disjunct, opaque (non-callable), top, and tainted values.
+// Pass `{ includeUnknown: false }` to test only definite string/tainted values
+// (excluding untainted `opaque`/`top`).
+function mayBeStringCode(v, opts) {
+  if (!v || typeof v !== 'object') return false;
+  const includeUnknown = !(opts && opts.includeUnknown === false);
+  const vs = variants(v);
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (isCallableVariant(cur)) continue;
+    if (cur.kind === KINDS.CONCRETE) {
+      if (typeof cur.value === 'string') return true;
+    } else if (cur.kind === KINDS.STR_PATTERN) {
+      return true;
+    } else if (cur.kind === KINDS.ONE_OF) {
+      if (Array.isArray(cur.values) && cur.values.some(x => typeof x === 'string')) return true;
+    } else if (isTainted(cur)) {
+      return true;
+    } else if (includeUnknown && (cur.kind === KINDS.TOP || cur.kind === KINDS.OPAQUE)) {
+      return true;
+    }
+  }
+  if (isTainted(v) && !isAlwaysCallable(v)) return true;
+  return false;
+}
+
+// Exhaustive discriminator over `Value.kind`. Throws loudly if a kind is
+// neither handled explicitly nor covered by a `_` fallback handler.
+function match(v, handlers) {
+  const kind = (v && typeof v === 'object' && typeof v.kind === 'string') ? v.kind : KINDS.OPAQUE;
+  if (handlers && typeof handlers[kind] === 'function') {
+    return handlers[kind](v);
+  }
+  if (handlers && typeof handlers._ === 'function') {
+    return handlers._(v);
+  }
+  throw new Error('ValueView.match: unhandled Value kind `' + kind + '`');
+}
+
+// Public Trace projection of an internal abstract `Value`:
+// - Maps nullish / `bottom` to a minimal public `opaque` value.
+// - Iteratively strips private engine implementation fields (`INTERNAL_VALUE_KEYS`)
+//   across nested `disjunct.variants`, snapped object `.props`/`.entries`, and
+//   `resolutionValue`/`rejectionValue` without mutating the input (cycle-safe).
+function projectValue(v) {
+  if (!v || typeof v !== 'object' || v.kind === KINDS.BOTTOM) {
+    return { kind: KINDS.OPAQUE, assumptionIds: [], provenance: [] };
+  }
+  const hasInternal = (obj) => {
+    for (const k of INTERNAL_VALUE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) return true;
+    }
+    return false;
+  };
+  const memo = new WeakMap();
+  const visiting = new WeakSet();
+  const stack = [{ node: v, phase: 0 }];
+
+  while (stack.length > 0) {
+    const fr = stack[stack.length - 1];
+    const cur = fr.node;
+    if (!cur || typeof cur !== 'object') {
+      stack.pop();
+      continue;
+    }
+    if (memo.has(cur)) {
+      stack.pop();
+      continue;
+    }
+    if (cur.kind === KINDS.BOTTOM) {
+      memo.set(cur, { kind: KINDS.OPAQUE, assumptionIds: [], provenance: [] });
+      stack.pop();
+      continue;
+    }
+    if (cur.kind === KINDS.TOP) {
+      memo.set(cur, Object.freeze({
+        kind: KINDS.OPAQUE,
+        assumptionIds: Array.isArray(cur.assumptionIds) ? cur.assumptionIds : [],
+        provenance: Array.isArray(cur.provenance) ? cur.provenance : [],
+        labels: cur.labels,
+      }));
+      stack.pop();
+      continue;
+    }
+    if (fr.phase === 0) {
+      fr.phase = 1;
+      visiting.add(cur);
+      if (cur.kind === KINDS.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = cur.variants.length - 1; i >= 0; i--) {
+          const ch = cur.variants[i];
+          if (ch && typeof ch === 'object' && !memo.has(ch) && !visiting.has(ch)) {
+            stack.push({ node: ch, phase: 0 });
+          }
+        }
+      }
+      if (cur.props && typeof cur.props === 'object') {
+        const pKeys = Object.keys(cur.props);
+        for (let i = pKeys.length - 1; i >= 0; i--) {
+          const ch = cur.props[pKeys[i]];
+          if (ch && typeof ch === 'object' && !memo.has(ch) && !visiting.has(ch)) {
+            stack.push({ node: ch, phase: 0 });
+          }
+        }
+      }
+      if (Array.isArray(cur.entries)) {
+        for (let i = cur.entries.length - 1; i >= 0; i--) {
+          const ent = cur.entries[i];
+          const ch = ent && ent.value;
+          if (ch && typeof ch === 'object' && !memo.has(ch) && !visiting.has(ch)) {
+            stack.push({ node: ch, phase: 0 });
+          }
+        }
+      }
+      if (cur.resolutionValue && typeof cur.resolutionValue === 'object' &&
+          !memo.has(cur.resolutionValue) && !visiting.has(cur.resolutionValue)) {
+        stack.push({ node: cur.resolutionValue, phase: 0 });
+      }
+      if (cur.rejectionValue && typeof cur.rejectionValue === 'object' &&
+          !memo.has(cur.rejectionValue) && !visiting.has(cur.rejectionValue)) {
+        stack.push({ node: cur.rejectionValue, phase: 0 });
+      }
+      continue;
+    }
+
+    stack.pop();
+    visiting.delete(cur);
+    let changed = hasInternal(cur);
+
+    let nextVariants = cur.variants;
+    if (cur.kind === KINDS.DISJUNCT && Array.isArray(cur.variants)) {
+      const arr = new Array(cur.variants.length);
+      let vChanged = false;
+      for (let i = 0; i < cur.variants.length; i++) {
+        const raw = cur.variants[i];
+        const proj = (raw && typeof raw === 'object' && memo.has(raw)) ? memo.get(raw) : raw;
+        if (proj !== raw) vChanged = true;
+        arr[i] = proj;
+      }
+      if (vChanged) {
+        nextVariants = Object.freeze(arr);
+        changed = true;
+      }
+    }
+
+    let nextProps = cur.props;
+    if (cur.props && typeof cur.props === 'object') {
+      const pKeys = Object.keys(cur.props);
+      let pChanged = false;
+      const np = Object.create(null);
+      for (let i = 0; i < pKeys.length; i++) {
+        const pk = pKeys[i];
+        const raw = cur.props[pk];
+        const proj = (raw && typeof raw === 'object' && memo.has(raw)) ? memo.get(raw) : raw;
+        if (proj !== raw) pChanged = true;
+        np[pk] = proj;
+      }
+      if (pChanged) {
+        nextProps = Object.freeze(np);
+        changed = true;
+      }
+    }
+
+    let nextEntries = cur.entries;
+    if (Array.isArray(cur.entries)) {
+      let eChanged = false;
+      const ne = new Array(cur.entries.length);
+      for (let i = 0; i < cur.entries.length; i++) {
+        const ent = cur.entries[i];
+        const raw = ent && ent.value;
+        const proj = (raw && typeof raw === 'object' && memo.has(raw)) ? memo.get(raw) : raw;
+        if (ent && proj !== raw) {
+          eChanged = true;
+          ne[i] = Object.freeze({ key: ent.key, value: proj });
+        } else {
+          ne[i] = ent;
+        }
+      }
+      if (eChanged) {
+        nextEntries = Object.freeze(ne);
+        changed = true;
+      }
+    }
+
+    let nextRes = cur.resolutionValue;
+    if (cur.resolutionValue && typeof cur.resolutionValue === 'object' && memo.has(cur.resolutionValue)) {
+      const proj = memo.get(cur.resolutionValue);
+      if (proj !== cur.resolutionValue) { nextRes = proj; changed = true; }
+    }
+    let nextRej = cur.rejectionValue;
+    if (cur.rejectionValue && typeof cur.rejectionValue === 'object' && memo.has(cur.rejectionValue)) {
+      const proj = memo.get(cur.rejectionValue);
+      if (proj !== cur.rejectionValue) { nextRej = proj; changed = true; }
+    }
+
+    if (!changed) {
+      memo.set(cur, cur);
+    } else {
+      const out = {};
+      for (const k in cur) {
+        if (!Object.prototype.hasOwnProperty.call(cur, k)) continue;
+        if (INTERNAL_VALUE_KEYS.has(k)) continue;
+        if (k === 'variants') out[k] = nextVariants;
+        else if (k === 'props') out[k] = nextProps;
+        else if (k === 'entries') out[k] = nextEntries;
+        else if (k === 'resolutionValue') out[k] = nextRes;
+        else if (k === 'rejectionValue') out[k] = nextRej;
+        else out[k] = cur[k];
+      }
+      memo.set(cur, Object.freeze(out));
+    }
+  }
+  return memo.has(v) ? memo.get(v) : v;
+}
+
+module.exports = Object.freeze({
+  KINDS,
+  INTERNAL_VALUE_KEYS: PUBLIC_INTERNAL_VALUE_KEYS,
+  variants,
+  isUnknown,
+  asConcrete,
+  concretePrimitives,
+  concreteStrings,
+  labels,
+  isTainted,
+  typeNames,
+  hasType,
+  formulaExpr,
+  concatPattern,
+  entries,
+  prop,
+  props,
+  isAlwaysCallable,
+  mayBeStringCode,
+  match,
+  projectValue,
+});

@@ -1,0 +1,137 @@
+// immutable.js — genuinely immutable Set (`FrozenSet`) for lattice values and
+// public API constants.
+//
+// Plain `Object.freeze(new Set(...))` in JavaScript does NOT prevent `.add()`,
+// `.delete()`, or `.clear()` from mutating internal `[[SetData]]`. `FrozenSet`
+// subclasses `Set`, populates itself via `Set.prototype.add`, freezes its
+// prototype and instances, and throws `TypeError` on any mutation attempt while
+// keeping `instanceof Set === true` and native `.has()` / iteration speed.
+//
+// Zero dependencies; strictly iterative; zero catch clauses.
+
+'use strict';
+
+class FrozenSet extends Set {
+  constructor(iterable) {
+    super();
+    if (iterable != null) {
+      for (const v of iterable) Set.prototype.add.call(this, v);
+    }
+    Object.freeze(this);
+  }
+  add() {
+    throw new TypeError('Cannot mutate a frozen Set');
+  }
+  delete() {
+    throw new TypeError('Cannot mutate a frozen Set');
+  }
+  clear() {
+    throw new TypeError('Cannot mutate a frozen Set');
+  }
+}
+Object.freeze(FrozenSet.prototype);
+
+class FrozenMap extends Map {
+  constructor(entries) {
+    super();
+    if (entries != null) {
+      for (const [k, v] of entries) Map.prototype.set.call(this, k, v);
+    }
+    Object.freeze(this);
+  }
+  set() {
+    throw new TypeError('Cannot mutate a frozen Map');
+  }
+  delete() {
+    throw new TypeError('Cannot mutate a frozen Map');
+  }
+  clear() {
+    throw new TypeError('Cannot mutate a frozen Map');
+  }
+}
+Object.freeze(FrozenMap.prototype);
+
+// Return a genuinely immutable `FrozenSet`. When `fresh` is true, always
+// allocates a distinct copy (for public API exports isolated from engine
+// internals).
+function freezeSet(iterable, fresh) {
+  if (!fresh && iterable instanceof FrozenSet) return iterable;
+  return new FrozenSet(iterable);
+}
+
+// Return a genuinely immutable `FrozenMap`.
+function freezeMap(entries, fresh) {
+  if (!fresh && entries instanceof FrozenMap) return entries;
+  return new FrozenMap(entries);
+}
+
+// Strictly iterative deep freeze for public output trees (`Trace`, reports, etc.).
+// - Converts mutable `Set`/`Map` properties on unfrozen parents into `FrozenSet`/`FrozenMap`.
+// - Skips accessor descriptors (e.g. lazy `Formula.expr` getters) without triggering them.
+// - Descends through already-frozen containers so unfrozen nested children are still frozen.
+// - Handles arbitrary cyclic graphs via a `WeakSet` visited guard.
+function deepFreeze(root) {
+  if (!root || typeof root !== 'object') return root;
+  if (root instanceof Set && !(root instanceof FrozenSet)) return freezeSet(root);
+  if (root instanceof Map && !(root instanceof FrozenMap)) return freezeMap(root);
+
+  const seen = new WeakSet();
+  const stack = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+
+    if (cur instanceof FrozenSet) {
+      for (const item of cur) {
+        if (item && typeof item === 'object' && !seen.has(item)) stack.push(item);
+      }
+      continue;
+    }
+    if (cur instanceof FrozenMap) {
+      for (const [mk, mv] of cur) {
+        if (mk && typeof mk === 'object' && !seen.has(mk)) stack.push(mk);
+        if (mv && typeof mv === 'object' && !seen.has(mv)) stack.push(mv);
+      }
+      continue;
+    }
+    if (cur instanceof Set || cur instanceof Map || ArrayBuffer.isView(cur) || cur instanceof ArrayBuffer) {
+      continue;
+    }
+
+    const frozenAlready = Object.isFrozen(cur);
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) {
+        let v = cur[i];
+        if (!frozenAlready) {
+          if (v instanceof Set && !(v instanceof FrozenSet)) { v = freezeSet(v); cur[i] = v; }
+          else if (v instanceof Map && !(v instanceof FrozenMap)) { v = freezeMap(v); cur[i] = v; }
+        }
+        if (v && typeof v === 'object' && !seen.has(v)) stack.push(v);
+      }
+    } else {
+      const keys = Object.keys(cur);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const desc = Object.getOwnPropertyDescriptor(cur, k);
+        if (!desc || desc.get || desc.set) continue;
+        let v = desc.value;
+        if (!frozenAlready && desc.writable) {
+          if (v instanceof Set && !(v instanceof FrozenSet)) { v = freezeSet(v); cur[k] = v; }
+          else if (v instanceof Map && !(v instanceof FrozenMap)) { v = freezeMap(v); cur[k] = v; }
+        }
+        if (v && typeof v === 'object' && !seen.has(v)) stack.push(v);
+      }
+    }
+    if (!frozenAlready) Object.freeze(cur);
+  }
+  return root;
+}
+
+module.exports = Object.freeze({
+  FrozenSet,
+  freezeSet,
+  FrozenMap,
+  freezeMap,
+  deepFreeze,
+});

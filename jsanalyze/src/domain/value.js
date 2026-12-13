@@ -1,0 +1,1879 @@
+// domain/value.js — Value lattice: constructors, metadata helpers, branch &
+// type refinement, disjunct normalization, fingerprinting, widen, join, leq,
+// equality, and truthiness.
+//
+// Pure functions over immutable Values; depends only on `typedb.js` and
+// `domain/product.js` (zero circular dependencies). Strictly iterative; zero catch.
+
+'use strict';
+
+const { canonicalTypeName, typeLUB } = require('../typedb.js');
+const {
+  V,
+  freezeSet,
+  EMPTY_LABELS,
+  EMPTY_IDS,
+  EMPTY_TYPE_NAMES,
+  freezeLabels,
+  unionLabels,
+  labelsLeq,
+  cmpIds,
+  unionAssumptionIds,
+  freezeProvenance,
+  mergeProvenance,
+  carriesFacts,
+  freezeSanitizedFor,
+  mergeSanitizedFor,
+  sanitizedForEqual,
+  sanitizedForLeq,
+  typeChainIncludes,
+  typeNameToTypeof,
+  isPrimitiveTypeName,
+  hasTypeInDB,
+  allTypeNames,
+  withTypeNames: productWithTypeNames,
+  formulaHasSym,
+  mergeProductFacets,
+  productFacetsLeq,
+  attachProductFacets,
+} = require('./product.js');
+// --- Shared sentinels -----------------------------------------------------
+
+const BOTTOM_VALUE = Object.freeze({ kind: V.BOTTOM, labels: EMPTY_LABELS });
+
+// --- Value metadata attachment helpers ------------------------------------
+
+function mapDisjunctOrApply(value, fn) {
+  if (value.kind !== V.DISJUNCT) return fn(value);
+  const vars = value.variants;
+  const out = new Array(vars.length);
+  for (let i = 0; i < vars.length; i++) out[i] = fn(vars[i]);
+  return disjunct(out, value.provenance);
+}
+
+function cloneWithLabels(value, labels) {
+  const base = Object.assign({}, value);
+  base.labels = labels;
+  if (base.sanitizedFor) delete base.sanitizedFor;
+  return Object.freeze(base);
+}
+
+// Return a new value with `labels` unioned onto its label set. Adding raw
+// labels clears any prior `sanitizedFor` marker because newly added taint
+// has not passed through a sanitizer.
+function withLabels(value, labels) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  const incoming = labels instanceof Set ? labels : new Set(labels || []);
+  if (incoming.size === 0) return value;
+  return mapDisjunctOrApply(value, (v) => {
+    if (!v || v.kind === V.BOTTOM) return v;
+    const out = new Set(v.labels || EMPTY_LABELS);
+    for (const x of incoming) out.add(x);
+    return cloneWithLabels(v, freezeSet(out));
+  });
+}
+
+function withSanitizedFor(value, sinks) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  const san = freezeSanitizedFor(sinks);
+  if (!san && !value.sanitizedFor) return value;
+  return mapDisjunctOrApply(value, (v) => {
+    if (!v || v.kind === V.BOTTOM || (!san && !v.sanitizedFor)) return v;
+    const base = Object.assign({}, v);
+    if (san) base.sanitizedFor = san;
+    else delete base.sanitizedFor;
+    return Object.freeze(base);
+  });
+}
+
+function attachMeta(val, ids, sanitizedFor) {
+  let out = val;
+  if (ids && ids.length > 0) out = withAssumptionIds(out, ids);
+  if (sanitizedFor && sanitizedFor.size > 0 && out && carriesFacts(out, out.labels)) {
+    out = withSanitizedFor(out, sanitizedFor);
+  }
+  return out;
+}
+
+function withFormula(value, formula) {
+  if (!value || value.kind === V.BOTTOM || !formula) return value;
+  const res = mapDisjunctOrApply(value, (v) => {
+    if (!v || v.kind === V.BOTTOM) return v;
+    const base = Object.assign({}, v);
+    base.formula = formula;
+    return Object.freeze(base);
+  });
+  if (res.kind === V.DISJUNCT) {
+    const base = Object.assign({}, res);
+    base.formula = formula;
+    return Object.freeze(base);
+  }
+  return res;
+}
+
+function withAssumptionIds(value, ids) {
+  if (!value || value.kind === V.BOTTOM || !ids || !ids.length) return value;
+  return mapDisjunctOrApply(value, (v) => {
+    if (!v || v.kind === V.BOTTOM) return v;
+    const existing = v.assumptionIds || EMPTY_IDS;
+    const seen = new Set(existing);
+    const merged = existing.slice();
+    for (let i = 0; i < ids.length; i++) {
+      if (!seen.has(ids[i])) { seen.add(ids[i]); merged.push(ids[i]); }
+    }
+    if (merged.length === existing.length) return v;
+    const base = Object.assign({}, v);
+    base.assumptionIds = Object.freeze(merged);
+    return Object.freeze(base);
+  });
+}
+
+function withTypeNames(value, names) {
+  return productWithTypeNames(value, names);
+}
+
+// --- Value constructors ---------------------------------------------------
+
+function bottom() {
+  return BOTTOM_VALUE;
+}
+
+function top(provenance, labels, assumptionIds) {
+  return Object.freeze({
+    kind: V.TOP,
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+    assumptionIds: assumptionIds ? Object.freeze(assumptionIds.slice()) : EMPTY_IDS,
+  });
+}
+
+function concrete(value, typeName, provenance, labels) {
+  return Object.freeze({
+    kind: V.CONCRETE,
+    value,
+    typeName: typeName || inferTypeName(value),
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
+function oneOf(values, typeName, provenance, labels) {
+  const seen = new Set();
+  const clean = [];
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    const k = canonKey(v);
+    if (!seen.has(k)) { seen.add(k); clean.push(v); }
+  }
+  clean.sort((a, b) => {
+    const ka = canonKey(a);
+    const kb = canonKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  let resolvedType = typeName;
+  if (!resolvedType && clean.length > 0) {
+    const t0 = inferTypeName(clean[0]);
+    let sameType = true;
+    for (let i = 1; i < clean.length; i++) {
+      if (inferTypeName(clean[i]) !== t0) { sameType = false; break; }
+    }
+    if (sameType) resolvedType = t0;
+  }
+  return Object.freeze({
+    kind: V.ONE_OF,
+    values: Object.freeze(clean),
+    typeName: resolvedType || null,
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
+function interval(lo, hi, provenance, labels, isInt) {
+  if (Number.isNaN(lo) || Number.isNaN(hi) || lo > hi) {
+    throw new Error('domain: invalid interval [' + lo + ', ' + hi + ']');
+  }
+  const loFinite = Number.isFinite(lo);
+  const hiFinite = Number.isFinite(hi);
+  const resolvedIsInt = (typeof isInt === 'boolean')
+    ? isInt
+    : ((!loFinite || Number.isInteger(lo)) && (!hiFinite || Number.isInteger(hi)) && (loFinite || hiFinite));
+  return Object.freeze({
+    kind: V.INTERVAL,
+    lo, hi,
+    isInt: resolvedIsInt,
+    typeName: 'number',
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
+function strPattern(pattern, provenance, labels) {
+  return Object.freeze({
+    kind: V.STR_PATTERN,
+    pattern: Object.freeze({ ...pattern }),
+    typeName: 'string',
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
+function objectRef(objId, typeName, provenance, labels) {
+  return Object.freeze({
+    kind: V.OBJECT,
+    objId,
+    typeName: canonicalTypeName(typeName) || null,
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
+function closure(functionId, captureValues, provenance, labels, fnCell) {
+  const rec = {
+    kind: V.CLOSURE,
+    functionId,
+    captures: Object.freeze(captureValues.slice()),
+    typeName: 'Function',
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  };
+  if (fnCell) rec.fnCell = fnCell;
+  return Object.freeze(rec);
+}
+
+function boundMethod(ownerType, methodName, provenance, labels, assumptionIds, namespaceName) {
+  const rec = {
+    kind: V.BOUND_METHOD,
+    ownerType: canonicalTypeName(ownerType) || null,
+    methodName: methodName || null,
+    typeName: 'Function',
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+    assumptionIds: Object.freeze(assumptionIds ? assumptionIds.slice() : []),
+  };
+  if (namespaceName) rec.namespaceName = namespaceName;
+  return Object.freeze(rec);
+}
+
+function keyList(keys, isArrayKeys, provenance) {
+  return Object.freeze({
+    kind: V.KEY_LIST,
+    keys: Object.freeze(Array.isArray(keys) ? keys.slice() : []),
+    isArrayKeys: !!isArrayKeys,
+    typeName: 'Array',
+    provenance: freezeProvenance(provenance),
+    labels: EMPTY_LABELS,
+    assumptionIds: EMPTY_IDS,
+  });
+}
+
+function opaque(assumptionIds, typeName, provenance, labels) {
+  return Object.freeze({
+    kind: V.OPAQUE,
+    assumptionIds: Object.freeze(assumptionIds.slice()),
+    typeName: canonicalTypeName(typeName) || null,
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
+// --- Branch refinement ----------------------------------------------------
+
+function preserveValueMeta(orig, narrowed) {
+  let out = narrowed;
+  if (orig.formula) out = withFormula(out, orig.formula);
+  if (orig.assumptionIds && orig.assumptionIds.length > 0) out = withAssumptionIds(out, orig.assumptionIds);
+  if (orig.sanitizedFor && orig.sanitizedFor.size > 0 && carriesFacts(out, out.labels)) {
+    out = withSanitizedFor(out, orig.sanitizedFor);
+  }
+  return out;
+}
+
+function strictEq(a, b) {
+  if (a === null && b === null) return true;
+  if (a === undefined && b === undefined) return true;
+  if (typeof a !== typeof b) return false;
+  if (typeof a === 'number') {
+    if (Number.isNaN(a) || Number.isNaN(b)) return false;
+    return a === b;
+  }
+  return a === b;
+}
+
+function refineEq(value, literal) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  if (value.kind === V.DISJUNCT) {
+    return disjunctMap(value, (v) => refineEq(v, literal));
+  }
+  if (value.kind === V.CONCRETE) {
+    return strictEq(value.value, literal) ? value : BOTTOM_VALUE;
+  }
+  if (value.kind === V.ONE_OF) {
+    for (let i = 0; i < value.values.length; i++) {
+      if (strictEq(value.values[i], literal)) {
+        const c = concrete(literal, value.typeName, value.provenance, value.labels);
+        return preserveValueMeta(value, c);
+      }
+    }
+    return BOTTOM_VALUE;
+  }
+  return value;
+}
+
+function jsRelationalCompare(v, op, literal) {
+  if (typeof v === 'symbol') return false;
+  switch (op) {
+    case '<':  return v < literal;
+    case '<=': return v <= literal;
+    case '>':  return v > literal;
+    case '>=': return v >= literal;
+    default:   return true;
+  }
+}
+
+function invertRangeOp(op) {
+  switch (op) {
+    case '<':  return '>=';
+    case '<=': return '>';
+    case '>':  return '<=';
+    case '>=': return '<';
+    default:   return op;
+  }
+}
+
+function refineNumericRange(value, op, literal, negated) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  if (typeof literal !== 'number' || !Number.isFinite(literal)) return value;
+  const isNeg = !!negated;
+  const satisfies = (v) => {
+    const res = jsRelationalCompare(v, op, literal);
+    return isNeg ? !res : res;
+  };
+  if (value.kind === V.CONCRETE) {
+    return satisfies(value.value) ? value : BOTTOM_VALUE;
+  }
+  if (value.kind === V.ONE_OF) {
+    const kept = value.values.filter(satisfies);
+    if (kept.length === 0) return BOTTOM_VALUE;
+    if (kept.length === 1) {
+      return preserveValueMeta(value, concrete(kept[0], value.typeName, value.provenance, value.labels));
+    }
+    return preserveValueMeta(value, oneOf(kept, value.typeName, value.provenance, value.labels));
+  }
+  if (value.kind === V.INTERVAL) {
+    const effOp = isNeg ? invertRangeOp(op) : op;
+    let lo = value.lo;
+    let hi = value.hi;
+    const isInt = value.isInt !== false && Number.isInteger(literal);
+    const nextIsInt = value.isInt !== false && Number.isInteger(literal);
+    switch (effOp) {
+      case '<':
+        hi = isInt ? Math.min(hi, literal - 1) : Math.min(hi, literal);
+        break;
+      case '<=':
+        hi = Math.min(hi, literal);
+        break;
+      case '>':
+        lo = isInt ? Math.max(lo, literal + 1) : Math.max(lo, literal);
+        break;
+      case '>=':
+        lo = Math.max(lo, literal);
+        break;
+    }
+    if (lo > hi) return BOTTOM_VALUE;
+    if (lo === hi && Number.isFinite(lo)) {
+      return preserveValueMeta(value, concrete(lo, value.typeName, value.provenance, value.labels));
+    }
+    return preserveValueMeta(value, interval(lo, hi, value.provenance, value.labels, nextIsInt));
+  }
+  if (value.kind === V.DISJUNCT) {
+    return disjunctMap(value, (v) => refineNumericRange(v, op, literal, isNeg));
+  }
+  return value;
+}
+
+function refineNeq(value, literal) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  if (value.kind === V.DISJUNCT) {
+    return disjunctMap(value, (v) => refineNeq(v, literal));
+  }
+  if (value.kind === V.CONCRETE) {
+    return strictEq(value.value, literal) ? BOTTOM_VALUE : value;
+  }
+  if (value.kind === V.ONE_OF) {
+    const remaining = [];
+    for (let i = 0; i < value.values.length; i++) {
+      if (!strictEq(value.values[i], literal)) remaining.push(value.values[i]);
+    }
+    if (remaining.length === 0) return BOTTOM_VALUE;
+    if (remaining.length === 1) {
+      return preserveValueMeta(value, concrete(remaining[0], value.typeName, value.provenance, value.labels));
+    }
+    return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
+  }
+  return value;
+}
+
+// --- typeof / instanceof refinement ---------------------------------------
+
+function jsTypeof(v) {
+  if (v === null) return 'object';
+  if (v === undefined) return 'undefined';
+  return typeof v;
+}
+
+function refineByTypeCore(value, typeStr, db, negated) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  if (value.kind === V.DISJUNCT) {
+    return disjunctMap(value, (v) => refineByTypeCore(v, typeStr, db, negated));
+  }
+  const matches = (t) => (negated ? t !== typeStr : t === typeStr);
+  if (value.kind === V.CONCRETE) {
+    return matches(jsTypeof(value.value)) ? value : BOTTOM_VALUE;
+  }
+  if (value.kind === V.ONE_OF) {
+    const remaining = [];
+    for (let i = 0; i < value.values.length; i++) {
+      if (matches(jsTypeof(value.values[i]))) remaining.push(value.values[i]);
+    }
+    if (remaining.length === 0) return BOTTOM_VALUE;
+    if (remaining.length === 1) {
+      return preserveValueMeta(value, concrete(remaining[0], value.typeName, value.provenance, value.labels));
+    }
+    return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
+  }
+  if (value.kind === V.OBJECT) {
+    const t = (value.typeName && value.typeName.startsWith('class:')) ? 'function' : 'object';
+    return matches(t) ? value : BOTTOM_VALUE;
+  }
+  if (value.kind === V.KEY_LIST) {
+    return matches('object') ? value : BOTTOM_VALUE;
+  }
+  if (value.kind === V.CLOSURE || value.kind === V.BOUND_METHOD || value.boundCall) {
+    return matches('function') ? value : BOTTOM_VALUE;
+  }
+  if (value.kind === V.INTERVAL)    return matches('number') ? value : BOTTOM_VALUE;
+  if (value.kind === V.STR_PATTERN) return matches('string') ? value : BOTTOM_VALUE;
+  if (value.kind === V.OPAQUE) {
+    if (value.typeNames && value.typeNames.size > 0) {
+      const tns = allTypeNames(value);
+      const kept = [];
+      for (const tn of tns) {
+        const expected = typeNameToTypeof(tn, db);
+        if (!expected || matches(expected)) kept.push(tn);
+      }
+      if (kept.length === 0) return BOTTOM_VALUE;
+      if (kept.length === tns.size) return value;
+      const nextPrimary = kept.indexOf(value.typeName) >= 0 ? value.typeName : kept[0];
+      const copy = Object.assign({}, value, { typeName: nextPrimary });
+      delete copy.typeNames;
+      return withTypeNames(Object.freeze(copy), kept);
+    }
+    if (value.typeName) {
+      const expected = typeNameToTypeof(value.typeName, db);
+      if (expected && !matches(expected)) return BOTTOM_VALUE;
+    }
+    return value;
+  }
+  return value;
+}
+
+function refineByType(value, typeStr, db) {
+  return refineByTypeCore(value, typeStr, db, false);
+}
+
+function refineNotByType(value, typeStr, db) {
+  return refineByTypeCore(value, typeStr, db, true);
+}
+
+function refineInstanceof(value, ctorName, db) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  if (value.kind === V.DISJUNCT) {
+    return disjunctMap(value, (v) => refineInstanceof(v, ctorName, db));
+  }
+  if (value.kind === V.CONCRETE) {
+    if (value.value === null || typeof value.value !== 'object') return BOTTOM_VALUE;
+    if (ctorName === 'Object' || !value.typeName) return value;
+    if (typeChainIncludes(db, value.typeName, ctorName)) return value;
+    return (hasTypeInDB(db, value.typeName) && hasTypeInDB(db, ctorName)) ? BOTTOM_VALUE : value;
+  }
+  if (value.kind === V.ONE_OF || value.kind === V.INTERVAL || value.kind === V.STR_PATTERN) {
+    return BOTTOM_VALUE;
+  }
+  if (value.kind === V.OBJECT || value.kind === V.OPAQUE || value.kind === V.CLOSURE) {
+    if (!value.typeNames && isPrimitiveTypeName(value.typeName)) return BOTTOM_VALUE;
+    if (ctorName === 'Object') return value;
+    if (ctorName === 'Function') {
+      if (value.kind === V.CLOSURE) return value;
+      if (value.kind === V.OBJECT) {
+        return (typeof value.typeName === 'string' && value.typeName.startsWith('class:')) ? value : BOTTOM_VALUE;
+      }
+      const cat = typeNameToTypeof(value.typeName, db);
+      if (cat === 'function') return value;
+      if (cat === 'object') return BOTTOM_VALUE;
+      return value;
+    }
+    if (value.typeNames && value.typeNames.size > 0) {
+      const tns = allTypeNames(value);
+      const matched = [];
+      let canNarrowToCtor = false;
+      let hasUnknown = false;
+      for (const tn of tns) {
+        if (isPrimitiveTypeName(tn)) continue;
+        if (typeChainIncludes(db, tn, ctorName)) {
+          matched.push(tn);
+        } else if (typeChainIncludes(db, ctorName, tn) || (tn === 'Object' && hasTypeInDB(db, ctorName))) {
+          canNarrowToCtor = true;
+        } else if (!hasTypeInDB(db, tn) || !hasTypeInDB(db, ctorName)) {
+          hasUnknown = true;
+          matched.push(tn);
+        }
+      }
+      if (matched.length === 0 && !canNarrowToCtor && !hasUnknown) return BOTTOM_VALUE;
+      if (matched.length === tns.size && !canNarrowToCtor) return value;
+      const kept = matched.slice();
+      if (canNarrowToCtor && kept.indexOf(ctorName) < 0) kept.push(ctorName);
+      const nextPrimary = kept.indexOf(ctorName) >= 0 ? ctorName : kept[0];
+      const narrowed = Object.assign({}, value, { typeName: nextPrimary });
+      delete narrowed.typeNames;
+      return withTypeNames(Object.freeze(narrowed), kept);
+    }
+    if (!value.typeName) return value;
+    if (typeChainIncludes(db, value.typeName, ctorName)) return value;
+    if (typeChainIncludes(db, ctorName, value.typeName)) {
+      const narrowed = Object.assign({}, value);
+      narrowed.typeName = ctorName;
+      return Object.freeze(narrowed);
+    }
+    if (value.typeName === 'Object') {
+      if (hasTypeInDB(db, ctorName)) {
+        const narrowed = Object.assign({}, value);
+        narrowed.typeName = ctorName;
+        return Object.freeze(narrowed);
+      }
+      return value;
+    }
+    if (!hasTypeInDB(db, value.typeName) || !hasTypeInDB(db, ctorName)) {
+      return value;
+    }
+    return BOTTOM_VALUE;
+  }
+  return value;
+}
+
+function refineNotInstanceof(value, ctorName, db) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  if (value.kind === V.DISJUNCT) {
+    return disjunctMap(value, (v) => refineNotInstanceof(v, ctorName, db));
+  }
+  if (value.kind === V.CONCRETE && value.value !== null && typeof value.value === 'object') {
+    if (ctorName === 'Object') return BOTTOM_VALUE;
+    return (value.typeName && typeChainIncludes(db, value.typeName, ctorName)) ? BOTTOM_VALUE : value;
+  }
+  if (value.kind === V.CONCRETE || value.kind === V.ONE_OF ||
+      value.kind === V.INTERVAL || value.kind === V.STR_PATTERN) {
+    return value;
+  }
+  if (value.kind === V.CLOSURE && ctorName === 'Function') return BOTTOM_VALUE;
+  if (value.kind === V.OBJECT || value.kind === V.OPAQUE || value.kind === V.CLOSURE) {
+    if (value.typeNames && value.typeNames.size > 0) {
+      const tns = allTypeNames(value);
+      const kept = [];
+      for (const tn of tns) {
+        if (!typeChainIncludes(db, tn, ctorName)) kept.push(tn);
+      }
+      if (kept.length === 0) return BOTTOM_VALUE;
+      if (kept.length === tns.size) return value;
+      const nextPrimary = kept.indexOf(value.typeName) >= 0 ? value.typeName : kept[0];
+      const narrowed = Object.assign({}, value, { typeName: nextPrimary });
+      delete narrowed.typeNames;
+      return withTypeNames(Object.freeze(narrowed), kept);
+    }
+    if (!value.typeName) return value;
+    if (typeChainIncludes(db, value.typeName, ctorName)) return BOTTOM_VALUE;
+    return value;
+  }
+  return value;
+}
+
+// --- Closure capture helpers ----------------------------------------------
+
+function breakSingleClosureCaptureCycles(val, fnId) {
+  if (!val || typeof val !== 'object' || val.kind !== V.CLOSURE) return val;
+  if (val.functionId === fnId) {
+    return top(val.provenance, val.labels, val.assumptionIds);
+  }
+  if (!val.captures || val.captures.length === 0) return val;
+  let needsRewrite = false;
+  const scanStack = [val];
+  const visited = new Set();
+  while (scanStack.length > 0) {
+    const cur = scanStack.pop();
+    if (!cur || typeof cur !== 'object' || visited.has(cur)) continue;
+    visited.add(cur);
+    if (cur.kind === V.CLOSURE) {
+      if (cur !== val && cur.functionId === fnId) { needsRewrite = true; break; }
+      if (cur.captures) {
+        for (let i = 0; i < cur.captures.length; i++) {
+          if (cur.captures[i] && cur.captures[i].value) scanStack.push(cur.captures[i].value);
+        }
+      }
+    } else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) scanStack.push(cur.variants[i]);
+    }
+  }
+  if (!needsRewrite) return val;
+  return top(val.provenance, val.labels, val.assumptionIds);
+}
+
+// Strictly iterative cycle breaker for monkey-patching decorator loops.
+function breakClosureCaptureCycles(val, fnId) {
+  if (!val || typeof val !== 'object') return val;
+  if (val.kind === V.CLOSURE) return breakSingleClosureCaptureCycles(val, fnId);
+  if (val.kind === V.DISJUNCT && Array.isArray(val.variants)) {
+    let changed = false;
+    const out = new Array(val.variants.length);
+    for (let i = 0; i < val.variants.length; i++) {
+      const v = val.variants[i];
+      const nv = breakSingleClosureCaptureCycles(v, fnId);
+      if (nv !== v) changed = true;
+      out[i] = nv;
+    }
+    return changed ? disjunct(out, val.provenance) : val;
+  }
+  return val;
+}
+
+function widenClosurePair(a, b, db) {
+  const widenRec = (x, y) => widen(x, y, db);
+  const facets = mergeProductFacets(a, b, 'widen', db, widenRec);
+  const byReg = new Map();
+  const order = [];
+  const capsA = a.captures || [];
+  for (let i = 0; i < capsA.length; i++) {
+    const c = capsA[i];
+    if (!c) continue;
+    byReg.set(c.innerReg, c);
+    order.push(c.innerReg);
+  }
+  const capsB = b.captures || [];
+  for (let i = 0; i < capsB.length; i++) {
+    const c = capsB[i];
+    if (!c) continue;
+    const prev = byReg.get(c.innerReg);
+    const cleanedBVal = c.value ? breakClosureCaptureCycles(c.value, a.functionId) : null;
+    if (!prev) {
+      byReg.set(c.innerReg, cleanedBVal === c.value ? c : Object.freeze(Object.assign({}, c, { value: cleanedBVal })));
+      order.push(c.innerReg);
+    } else {
+      const va = prev.value || null;
+      const vb = cleanedBVal;
+      const widenedVal = (va && vb) ? widen(va, vb, db) : (va || vb);
+      byReg.set(c.innerReg, Object.freeze({
+        innerReg: prev.innerReg,
+        outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
+        slotKey: prev.slotKey || c.slotKey || null,
+        finalOuterReg: prev.finalOuterReg || c.finalOuterReg || null,
+        isTopSlot: !!(prev.isTopSlot || c.isTopSlot),
+        envCellId: prev.envCellId || c.envCellId || null,
+        value: widenedVal,
+      }));
+    }
+  }
+  const caps = new Array(order.length);
+  for (let i = 0; i < order.length; i++) caps[i] = byReg.get(order[i]);
+  const base = closure(a.functionId, caps, facets.provenance, facets.labels, facets.fnCell);
+  return attachProductFacets(base, facets);
+}
+
+function joinClosureCaptures(capsA, capsB) {
+  if (!capsA || capsA.length === 0) return capsB ? capsB.slice() : [];
+  if (!capsB || capsB.length === 0) return capsA.slice();
+  const byReg = new Map();
+  const order = [];
+  for (let i = 0; i < capsA.length; i++) {
+    const c = capsA[i];
+    if (!c) continue;
+    byReg.set(c.innerReg, c);
+    order.push(c.innerReg);
+  }
+  for (let i = 0; i < capsB.length; i++) {
+    const c = capsB[i];
+    if (!c) continue;
+    if (!byReg.has(c.innerReg)) {
+      byReg.set(c.innerReg, c);
+      order.push(c.innerReg);
+    } else {
+      const prev = byReg.get(c.innerReg);
+      const valA = prev.value || BOTTOM_VALUE;
+      const valB = c.value || BOTTOM_VALUE;
+      const joinedVal = (valA === valB) ? valA : join(valA, valB);
+      byReg.set(c.innerReg, {
+        innerReg: prev.innerReg,
+        outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
+        slotKey: prev.slotKey || c.slotKey || null,
+        finalOuterReg: prev.finalOuterReg || c.finalOuterReg || null,
+        isTopSlot: !!(prev.isTopSlot || c.isTopSlot),
+        envCellId: prev.envCellId || c.envCellId || null,
+        value: joinedVal,
+      });
+    }
+  }
+  const out = new Array(order.length);
+  for (let i = 0; i < order.length; i++) out[i] = byReg.get(order[i]);
+  return out;
+}
+
+// --- Disjunct factory & variant keys --------------------------------------
+
+// Merge two variants with identical `variantKey` using the declarative
+// Reduced Product Domain so dedup inside `disjunct()` never drops any facet.
+function mergeDuplicateVariant(a, b, db) {
+  if (a === b) return a;
+  const facets = mergeProductFacets(a, b, 'duplicate', db, (x, y) => join(x, y, db));
+  if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
+    const base = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), facets.provenance, facets.labels, facets.fnCell);
+    return attachProductFacets(base, facets);
+  }
+  let base = a;
+  if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
+    const nextIsInt = a.isInt !== false && b.isInt !== false;
+    if (base.isInt !== nextIsInt) {
+      base = Object.freeze(Object.assign({}, base, { isInt: nextIsInt }));
+    }
+  }
+  return attachProductFacets(base, facets);
+}
+
+function disjunct(variants, provenance, db) {
+  // Iteratively flatten nested Disjuncts and filter Bottom.
+  const flat = [];
+  const stack = [];
+  for (let i = variants.length - 1; i >= 0; i--) stack.push(variants[i]);
+  let sawTop = null;
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.TOP) {
+      sawTop = v;
+      break;
+    }
+    if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = v.variants.length - 1; i >= 0; i--) stack.push(v.variants[i]);
+    } else {
+      flat.push(v);
+    }
+  }
+  if (sawTop) {
+    const labelsAcc = new Set();
+    const idsAcc = new Set();
+    let accVal = null;
+    for (let i = 0; i < variants.length; i++) {
+      const w = variants[i];
+      if (!w || w.kind === V.BOTTOM) continue;
+      if (w.labels && w.labels.size > 0) {
+        for (const l of w.labels) labelsAcc.add(l);
+      }
+      if (w.assumptionIds) {
+        for (let j = 0; j < w.assumptionIds.length; j++) idsAcc.add(w.assumptionIds[j]);
+      }
+      if (accVal === null) {
+        accVal = w;
+      } else {
+        const mergedS = mergeSanitizedFor(accVal, w, db);
+        const mergedL = unionLabels(accVal, w);
+        let next = top(provenance || (sawTop.provenance || []), mergedL);
+        if (mergedS && mergedS.size > 0) next = withSanitizedFor(next, mergedS);
+        accVal = next;
+      }
+    }
+    const t = top(
+      provenance || (sawTop.provenance || []),
+      labelsAcc.size > 0 ? freezeSet(labelsAcc) : EMPTY_LABELS,
+      idsAcc.size > 0 ? Array.from(idsAcc) : null
+    );
+    const finalSan = accVal && accVal.sanitizedFor && accVal.sanitizedFor.size > 0
+      ? accVal.sanitizedFor : null;
+    return finalSan ? withSanitizedFor(t, finalSan) : t;
+  }
+  if (flat.length === 0) return BOTTOM_VALUE;
+
+  const seenIdx = new Map();
+  const unique = [];
+  for (let i = 0; i < flat.length; i++) {
+    const v = flat[i];
+    const k = variantKey(v);
+    if (!seenIdx.has(k)) {
+      seenIdx.set(k, unique.length);
+      unique.push(v);
+    } else {
+      const idx = seenIdx.get(k);
+      unique[idx] = mergeDuplicateVariant(unique[idx], v, db);
+    }
+  }
+
+  if (unique.length === 1) return unique[0];
+
+  let unionLabelsSet = null;
+  let sanAcc = undefined;
+  let unionIds = null;
+  let unionTypes = null;
+  for (let i = 0; i < unique.length; i++) {
+    const v = unique[i];
+    if (v.labels && v.labels.size > 0) {
+      if (!unionLabelsSet) unionLabelsSet = new Set(v.labels);
+      else for (const l of v.labels) unionLabelsSet.add(l);
+      if (sanAcc === undefined) {
+        sanAcc = (v.sanitizedFor && v.sanitizedFor.size > 0) ? v.sanitizedFor : null;
+      } else if (sanAcc !== null) {
+        const vs = v.sanitizedFor;
+        if (!vs || vs.size === 0) {
+          sanAcc = null;
+        } else {
+          const inter = new Set();
+          for (const x of sanAcc) if (vs.has(x)) inter.add(x);
+          sanAcc = inter.size > 0 ? freezeSet(inter) : null;
+        }
+      }
+    }
+    if (v.assumptionIds && v.assumptionIds.length > 0) {
+      if (!unionIds) unionIds = new Set(v.assumptionIds);
+      else for (let j = 0; j < v.assumptionIds.length; j++) unionIds.add(v.assumptionIds[j]);
+    }
+    if (v.typeName) {
+      if (!unionTypes) unionTypes = new Set();
+      unionTypes.add(v.typeName);
+    }
+    if (v.typeNames && v.typeNames.size > 0) {
+      if (!unionTypes) unionTypes = new Set();
+      for (const t of v.typeNames) unionTypes.add(t);
+    }
+  }
+  const labelsOut = unionLabelsSet ? freezeSet(unionLabelsSet) : EMPTY_LABELS;
+  const idsOut = unionIds ? Object.freeze(Array.from(unionIds)) : EMPTY_IDS;
+
+  let provOut;
+  if (provenance) {
+    provOut = freezeProvenance(provenance);
+  } else {
+    const allProv = [];
+    for (let i = 0; i < unique.length; i++) {
+      const vp = unique[i].provenance;
+      if (vp) for (let j = 0; j < vp.length; j++) allProv.push(vp[j]);
+    }
+    provOut = Object.freeze(allProv);
+  }
+
+  unique.sort((a, b) => {
+    const ka = variantKey(a);
+    const kb = variantKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+
+  const env = {
+    kind: V.DISJUNCT,
+    variants: Object.freeze(unique),
+    typeName: null,
+    provenance: provOut,
+    labels: labelsOut,
+    assumptionIds: idsOut,
+  };
+  if (unionTypes && unionTypes.size > 0) env.typeNames = freezeSet(unionTypes);
+  if (sanAcc && sanAcc.size > 0) env.sanitizedFor = sanAcc;
+  return Object.freeze(env);
+}
+
+function disjunctMap(value, fn) {
+  if (!value || value.kind === V.BOTTOM) return value;
+  if (value.kind !== V.DISJUNCT) return fn(value);
+  const out = [];
+  const vars = value.variants;
+  for (let i = 0; i < vars.length; i++) {
+    const r = fn(vars[i]);
+    if (r && r.kind !== V.BOTTOM) out.push(r);
+  }
+  if (out.length === 0) return BOTTOM_VALUE;
+  if (out.length === 1) return out[0];
+  return disjunct(out);
+}
+
+function disjunctVariants(value) {
+  if (!value || value.kind === V.BOTTOM) return [];
+  if (value.kind === V.DISJUNCT) return value.variants;
+  return [value];
+}
+
+function forInKeyListEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function singleVariantKey(v) {
+  switch (v.kind) {
+    case V.BOTTOM:    return 'B';
+    case V.TOP:       return 'T';
+    case V.CONCRETE:  return 'C:' + canonKey(v.value) + ':' + (v.typeName || '');
+    case V.ONE_OF: {
+      const ks = new Array(v.values.length);
+      for (let i = 0; i < v.values.length; i++) ks[i] = canonKey(v.values[i]);
+      return 'O:[' + ks.join(',') + ']:' + (v.typeName || '');
+    }
+    case V.INTERVAL:    return 'I:' + v.lo + ',' + v.hi;
+    case V.STR_PATTERN: return 'P:' + JSON.stringify(v.pattern);
+    case V.OBJECT:      return 'R:' + v.objId + ':' + (v.typeName || '');
+    case V.CLOSURE:     return 'F:' + v.functionId;
+    case V.BOUND_METHOD:
+      return 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
+    case V.KEY_LIST:
+      return 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
+    case V.OPAQUE: {
+      const base = 'X:' + (v.typeName || '') +
+        (v.entityId ? ':E[' + v.entityId + ']' : '') +
+        (v.innerType ? '<' + v.innerType + '>' : '') +
+        (v.domCell ? ':D[' + v.domCell + ']' : '') +
+        (v.globalName ? ':GN[' + v.globalName + ']' : '') +
+        (v.boundCall ? ':BC' : '') +
+        (v.strPattern ? ':SP[' + (v.strPattern.prefix || '') + '\0' + (v.strPattern.suffix || '') + ']' : '');
+      if ((v.labels && v.labels.size > 0) || formulaHasSym(v.formula)) {
+        const lbls = (v.labels && v.labels.size > 0)
+          ? Array.from(v.labels).sort().join(',')
+          : '';
+        const form = formulaHasSym(v.formula) ? v.formula.expr : '';
+        return base + ':L[' + lbls + ']:F[' + form + ']';
+      }
+      return base;
+    }
+    default: return '?:' + v.kind;
+  }
+}
+
+function variantKey(root) {
+  if (!root) return 'null';
+  if (root.kind !== V.DISJUNCT) return singleVariantKey(root);
+  const memo = new Map();
+  const stack = [root];
+  while (stack.length > 0) {
+    const v = stack[stack.length - 1];
+    if (!v) { stack.pop(); continue; }
+    if (memo.has(v)) { stack.pop(); continue; }
+    if (v.kind !== V.DISJUNCT) {
+      memo.set(v, singleVariantKey(v));
+      stack.pop();
+      continue;
+    }
+    let pending = false;
+    for (let i = 0; i < v.variants.length; i++) {
+      const child = v.variants[i];
+      if (child && !memo.has(child)) { stack.push(child); pending = true; }
+    }
+    if (pending) continue;
+    stack.pop();
+    const ks = new Array(v.variants.length);
+    for (let i = 0; i < v.variants.length; i++) {
+      ks[i] = v.variants[i] ? memo.get(v.variants[i]) : 'null';
+    }
+    ks.sort();
+    memo.set(v, 'D:[' + ks.join('|') + ']');
+  }
+  return memo.get(root);
+}
+
+// --- Value utilities & fingerprinting -------------------------------------
+
+function inferTypeName(value) {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  switch (typeof value) {
+    case 'string': return 'string';
+    case 'number': return 'number';
+    case 'boolean': return 'boolean';
+    case 'bigint': return 'bigint';
+    case 'object': return 'object';
+    case 'function': return 'function';
+    default: return 'unknown';
+  }
+}
+
+function canonKey(v) {
+  if (v === null) return 'null';
+  if (v === undefined) return 'undefined';
+  if (typeof v === 'bigint') return 'b:' + v.toString();
+  if (v && typeof v === 'object' && typeof v.pattern === 'string') {
+    return 're:/' + v.pattern + '/' + (typeof v.flags === 'string' ? v.flags : '');
+  }
+  return typeof v + ':' + String(v);
+}
+
+// Strictly iterative value fingerprint for C3 summary cache and D7 recursion guard.
+function valueFingerprint(root, ignoreAssumptions) {
+  if (!root) return 'none';
+  const memo = new Map();
+  const active = new Set();
+  const stack = [root];
+  while (stack.length > 0) {
+    const v = stack[stack.length - 1];
+    if (!v || memo.has(v)) { stack.pop(); continue; }
+    const k = v.kind;
+    let pending = false;
+    if (!active.has(v)) {
+      active.add(v);
+      if (k === V.OPAQUE) {
+        if (v.resolutionValue && !memo.has(v.resolutionValue) && !active.has(v.resolutionValue)) {
+          stack.push(v.resolutionValue); pending = true;
+        }
+        if (v.rejectionValue && !memo.has(v.rejectionValue) && !active.has(v.rejectionValue)) {
+          stack.push(v.rejectionValue); pending = true;
+        }
+      } else if (k === V.CLOSURE && v.captures) {
+        for (let i = 0; i < v.captures.length; i++) {
+          const cv = v.captures[i] && v.captures[i].value;
+          if (cv && !memo.has(cv) && !active.has(cv)) { stack.push(cv); pending = true; }
+        }
+      } else if (k === V.DISJUNCT && v.variants) {
+        for (let i = 0; i < v.variants.length; i++) {
+          const x = v.variants[i];
+          if (x && !memo.has(x) && !active.has(x)) { stack.push(x); pending = true; }
+        }
+      }
+      if (pending) continue;
+    }
+    stack.pop();
+    const fpOf = (x) => (!x ? 'none' : (memo.has(x) ? memo.get(x) : '~'));
+    const labelPart = (v.labels && v.labels.size > 0)
+      ? ':L[' + Array.from(v.labels).sort().join(',') + ']'
+      : '';
+    const sanPart = (v.sanitizedFor && v.sanitizedFor.size > 0)
+      ? ':S[' + Array.from(v.sanitizedFor).sort().join(',') + ']'
+      : '';
+    const formPart = (v.formula && v.formula.expr)
+      ? ':F[' + v.formula.expr + ']'
+      : '';
+    const metaPart = labelPart + sanPart;
+    let out;
+    switch (k) {
+      case V.BOTTOM:   out = '_'; break;
+      case V.TOP:      out = 'T' + metaPart + formPart; break;
+      case V.CONCRETE: out = 'c:' + canonKey(v.value) + metaPart; break;
+      case V.ONE_OF:   out = 'o:' + (v.values || []).map(canonKey).sort().join(',') + metaPart + formPart; break;
+      case V.INTERVAL: out = 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + metaPart + formPart; break;
+      case V.STR_PATTERN: {
+        const p = v.pattern || {};
+        out = 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
+        break;
+      }
+      case V.BOUND_METHOD:
+        out = 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '') + metaPart;
+        break;
+      case V.KEY_LIST:
+        out = 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
+        break;
+      case V.OPAQUE: {
+        const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
+        const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+        const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
+        const tnPart = (v.typeNames && v.typeNames.size > 0)
+          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+          : '';
+        const spPart = v.strPattern
+          ? ':SP[' + (v.strPattern.prefix || '') + '\0' + (v.strPattern.suffix || '') + ']'
+          : '';
+        const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
+          ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
+          : '';
+        const resPart = v.resolutionValue ? ':PR[' + fpOf(v.resolutionValue) + ']' : '';
+        const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
+        const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + cellPart + gnPart + spPart + idsPart + resPart + rejPart + metaPart + formPart;
+        break;
+      }
+      case V.OBJECT: {
+        const tnPart = (v.typeNames && v.typeNames.size > 0)
+          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+          : '';
+        out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + metaPart;
+        break;
+      }
+      case V.CLOSURE: {
+        const capPart = (v.captures && v.captures.length > 0)
+          ? ':C[' + v.captures.map(c => (c ? (c.innerReg + '=' + fpOf(c.value)) : '_')).join(',') + ']'
+          : '';
+        out = 'f:' + v.functionId + capPart + metaPart;
+        break;
+      }
+      case V.DISJUNCT: {
+        const parts = v.variants.map(fpOf).sort();
+        out = 'D[' + parts.join('|') + ']' + metaPart + formPart;
+        break;
+      }
+      default:
+        out = String(k) + metaPart;
+        break;
+    }
+    memo.set(v, out);
+  }
+  return memo.get(root);
+}
+
+// --- Numeric helpers ------------------------------------------------------
+
+function numericRange(v) {
+  if (!v) return null;
+  if (v.kind === V.CONCRETE && typeof v.value === 'number' && Number.isFinite(v.value)) {
+    return { lo: v.value, hi: v.value, isInt: Number.isInteger(v.value) };
+  }
+  if (v.kind === V.ONE_OF && v.typeName === 'number') {
+    let lo = Number.POSITIVE_INFINITY;
+    let hi = Number.NEGATIVE_INFINITY;
+    let allInt = true;
+    for (let i = 0; i < v.values.length; i++) {
+      const x = v.values[i];
+      if (typeof x !== 'number' || !Number.isFinite(x)) return null;
+      if (!Number.isInteger(x)) allInt = false;
+      if (x < lo) lo = x;
+      if (x > hi) hi = x;
+    }
+    return lo <= hi ? { lo, hi, isInt: allInt } : null;
+  }
+  if (v.kind === V.INTERVAL) {
+    return { lo: v.lo, hi: v.hi, isInt: v.isInt !== false };
+  }
+  return null;
+}
+
+function makeNumericRange(lo, hi, provenance, labels, isInt) {
+  if (lo === hi && Number.isFinite(lo)) {
+    return concrete(lo, 'number', provenance, labels);
+  }
+  return interval(lo, hi, provenance, labels, isInt);
+}
+
+function isBigIntSide(v) {
+  return !!(v && (
+    ((v.kind === V.CONCRETE || v.kind === V.ONE_OF) && v.typeName === 'bigint') ||
+    (v.kind === V.OPAQUE && v.typeName === 'BigInt')
+  ));
+}
+
+// Collapse two Opaque values carrying distinct `strPattern`s into a single
+// Opaque carrying their longest common prefix/suffix (or plain Opaque).
+function collapseStrPatternPair(a, b, db) {
+  const facets = mergeProductFacets(a, b, 'widen', db, (x, y) => widen(x, y, db));
+  const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : 'String';
+  const base = opaque(facets.assumptionIds || [], tn, facets.provenance, facets.labels);
+  return attachProductFacets(base, facets);
+}
+
+// --- Lattice operations: widen, join, leq, equals -------------------------
+
+function widenGroupedBucket(aList, bList, db, out) {
+  if (aList.length > 0 && bList.length > 0) {
+    let aAcc = aList[0];
+    for (let i = 1; i < aList.length; i++) aAcc = join(aAcc, aList[i]);
+    let bAcc = bList[0];
+    for (let i = 1; i < bList.length; i++) bAcc = join(bAcc, bList[i]);
+    out.push(widen(aAcc, bAcc, db));
+  } else {
+    for (let i = 0; i < aList.length; i++) out.push(aList[i]);
+    for (let i = 0; i < bList.length; i++) out.push(bList[i]);
+  }
+}
+
+function widen(a, b, db) {
+  if (!a || a.kind === V.BOTTOM) return b;
+  if (!b || b.kind === V.BOTTOM) return a;
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b);
+  const mergedSan = mergeSanitizedFor(a, b, db);
+  if (a.kind === V.TOP || b.kind === V.TOP) {
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+  }
+
+  const widenRec = (x, y) => widen(x, y, db);
+
+  // Disjunct widening
+  if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
+    const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
+    const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
+    const aNums = [], bNums = [], aBigs = [], bBigs = [], aStrs = [], bStrs = [], other = [];
+    const bucket = (vars, nums, bigs, strs) => {
+      for (let i = 0; i < vars.length; i++) {
+        const v = vars[i];
+        if (numericRange(v)) nums.push(v);
+        else if (isBigIntSide(v)) bigs.push(v);
+        else if ((v.kind === V.CONCRETE || v.kind === V.ONE_OF) && v.typeName === 'string') strs.push(v);
+        else other.push(v);
+      }
+    };
+    bucket(aVars, aNums, aBigs, aStrs);
+    bucket(bVars, bNums, bBigs, bStrs);
+    widenGroupedBucket(aNums, bNums, db, other);
+    widenGroupedBucket(aBigs, bBigs, db, other);
+    widenGroupedBucket(aStrs, bStrs, db, other);
+
+    // Widen matching Closure variants by functionId.
+    const aClosById = new Map();
+    const otherClos = [];
+    for (let i = 0; i < other.length; i++) {
+      const v = other[i];
+      if (v && v.kind === V.CLOSURE) {
+        const prev = aClosById.get(v.functionId);
+        if (prev !== undefined) {
+          otherClos[prev] = widenClosurePair(otherClos[prev], v, db);
+        } else {
+          aClosById.set(v.functionId, otherClos.length);
+          otherClos.push(v);
+        }
+      } else {
+        otherClos.push(v);
+      }
+    }
+
+    // TypeDB supertype widening with covariant `typeNames` preservation:
+    // keeps the primary supertype (`typeName`) AND preserves every merged
+    // concrete subtype in `typeNames` so subtype sinks are never lost.
+    let otherFinal = otherClos;
+    if (db) {
+      const plainTypedIdx = [];
+      for (let i = 0; i < otherClos.length; i++) {
+        const v = otherClos[i];
+        if (v && v.kind === V.OPAQUE && v.typeName && !v.domCell && !v.innerType &&
+            !v.globalName && !v.formula && !v.strPattern && !v.resolutionValue &&
+            !v.rejectionValue && !v.entityId && !v.boundCall) {
+          plainTypedIdx.push(i);
+        }
+      }
+      if (plainTypedIdx.length >= 2) {
+        const dropped = new Set();
+        // 1. Fold direct subtypes into an already-present supertype.
+        for (let ii = 0; ii < plainTypedIdx.length; ii++) {
+          const i = plainTypedIdx[ii];
+          if (dropped.has(i)) continue;
+          const vi = otherClos[i];
+          for (let jj = 0; jj < plainTypedIdx.length; jj++) {
+            if (ii === jj) continue;
+            const j = plainTypedIdx[jj];
+            if (dropped.has(j)) continue;
+            const vj = otherClos[j];
+            if (vi.typeName !== vj.typeName &&
+                typeChainIncludes(db, vi.typeName, vj.typeName) &&
+                labelsLeq(vi, vj)) {
+              const facets = mergeProductFacets(vi, vj, 'widen', db, widenRec);
+              const base = opaque(facets.assumptionIds || [], vj.typeName, facets.provenance, facets.labels);
+              otherClos[j] = attachProductFacets(base, facets);
+              dropped.add(i);
+              break;
+            }
+          }
+        }
+        // 2. Collapse 3+ distinct growing subtypes to their TypeDB LUB while
+        //    preserving every concrete subtype in covariant `typeNames`.
+        const alive = plainTypedIdx.filter(i => !dropped.has(i));
+        const distinctTypes = new Set(alive.map(i => otherClos[i].typeName));
+        if (distinctTypes.size >= 3) {
+          const aTypeSet = new Set();
+          for (let i = 0; i < aVars.length; i++) {
+            const av = aVars[i];
+            if (av && av.kind === V.OPAQUE && av.typeName) aTypeSet.add(av.typeName);
+          }
+          let sawNewType = false;
+          for (const t of distinctTypes) {
+            if (!aTypeSet.has(t)) { sawNewType = true; break; }
+          }
+          if (sawNewType) {
+            let lub = otherClos[alive[0]].typeName;
+            for (let k = 1; k < alive.length && lub; k++) {
+              lub = typeLUB(db, lub, otherClos[alive[k]].typeName);
+            }
+            if (lub) {
+              let acc = otherClos[alive[0]];
+              for (let k = 1; k < alive.length; k++) {
+                const vk = otherClos[alive[k]];
+                const facets = mergeProductFacets(acc, vk, 'widen', db, widenRec);
+                const cov = new Set(facets.typeNames || EMPTY_TYPE_NAMES);
+                cov.add(lub);
+                facets.typeNames = freezeSet(cov);
+                const base = opaque(facets.assumptionIds || [], lub, facets.provenance, facets.labels);
+                acc = attachProductFacets(base, facets);
+                dropped.add(alive[k]);
+              }
+              otherClos[alive[0]] = acc;
+            }
+          }
+        }
+        if (dropped.size > 0) {
+          otherFinal = otherClos.filter((_, idx) => !dropped.has(idx));
+        }
+      }
+    }
+
+    // Collapse growing `strPattern` Opaque variants on loop back-edges.
+    const spIdx = [];
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.OPAQUE && v.strPattern) spIdx.push(i);
+    }
+    if (spIdx.length >= 2) {
+      const aSpKeys = new Set();
+      for (let i = 0; i < aVars.length; i++) {
+        const av = aVars[i];
+        if (av && av.kind === V.OPAQUE && av.strPattern) {
+          aSpKeys.add((av.strPattern.prefix || '') + '\0' + (av.strPattern.suffix || ''));
+        }
+      }
+      let sawNewSp = false;
+      for (let i = 0; i < spIdx.length; i++) {
+        const sp = otherFinal[spIdx[i]].strPattern;
+        if (!aSpKeys.has((sp.prefix || '') + '\0' + (sp.suffix || ''))) {
+          sawNewSp = true;
+          break;
+        }
+      }
+      if (sawNewSp) {
+        let accSp = otherFinal[spIdx[0]];
+        for (let k = 1; k < spIdx.length; k++) {
+          accSp = collapseStrPatternPair(accSp, otherFinal[spIdx[k]], db);
+        }
+        const spDrop = new Set(spIdx.slice(1));
+        const nextList = [];
+        for (let i = 0; i < otherFinal.length; i++) {
+          if (i === spIdx[0]) nextList.push(accSp);
+          else if (!spDrop.has(i)) nextList.push(otherFinal[i]);
+        }
+        otherFinal = nextList;
+      }
+    }
+
+    // Collapse multiple Opaque variants sharing the same structural base.
+    const opqByBase = new Map();
+    let hasDupOpqBase = false;
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
+        const bk = (v.typeName || '') + '\0' + (v.innerType || '') + '\0' +
+          (v.domCell || '') + '\0' + (v.globalName || '') + '\0' +
+          (v.strPattern ? (v.strPattern.prefix || '') + '\x01' + (v.strPattern.suffix || '') : '');
+        let arr = opqByBase.get(bk);
+        if (!arr) { arr = [i]; opqByBase.set(bk, arr); }
+        else { arr.push(i); hasDupOpqBase = true; }
+      }
+    }
+    if (hasDupOpqBase) {
+      const dropOpq = new Set();
+      const replOpq = new Map();
+      for (const [, idxs] of opqByBase) {
+        if (idxs.length < 2) continue;
+        let acc = otherFinal[idxs[0]];
+        for (let k = 1; k < idxs.length; k++) {
+          const vk = otherFinal[idxs[k]];
+          const facets = mergeProductFacets(acc, vk, 'widen', db, widenRec);
+          const base = opaque(facets.assumptionIds || [], acc.typeName || null, facets.provenance, facets.labels);
+          acc = attachProductFacets(base, facets);
+          dropOpq.add(idxs[k]);
+        }
+        replOpq.set(idxs[0], acc);
+      }
+      const nextList = [];
+      for (let i = 0; i < otherFinal.length; i++) {
+        if (dropOpq.has(i)) continue;
+        nextList.push(replOpq.has(i) ? replOpq.get(i) : otherFinal[i]);
+      }
+      otherFinal = nextList;
+    }
+
+    // Untyped plain Opaque absorbs primitive-wrapper plain Opaques on widen
+    // (never absorbing host/DOM types whose sink/source descriptors must survive).
+    let untypedOpqIdx = -1;
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.OPAQUE && !v.typeName && !v.innerType && !v.domCell &&
+          !v.globalName && !v.strPattern && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
+        untypedOpqIdx = i;
+        break;
+      }
+    }
+    if (untypedOpqIdx >= 0) {
+      let accU = otherFinal[untypedOpqIdx];
+      const dropU = new Set();
+      for (let i = 0; i < otherFinal.length; i++) {
+        if (i === untypedOpqIdx) continue;
+        const v = otherFinal[i];
+        if (v && v.kind === V.OPAQUE && !v.domCell && !v.globalName &&
+            !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern && !v.entityId &&
+            (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+             v.typeName === 'BigInt' || v.typeName === 'Symbol')) {
+          const mergedL = unionLabels(accU, v);
+          const mergedA = unionAssumptionIds(accU, v) || [];
+          const mergedS = mergeSanitizedFor(accU, v, db);
+          accU = attachMeta(opaque(mergedA, null, mergeProvenance(accU, v), mergedL), null, mergedS);
+          dropU.add(i);
+        }
+      }
+      if (dropU.size > 0) {
+        const nextList = [];
+        for (let i = 0; i < otherFinal.length; i++) {
+          if (dropU.has(i)) continue;
+          nextList.push(i === untypedOpqIdx ? accU : otherFinal[i]);
+        }
+        otherFinal = nextList;
+      }
+    }
+    return attachMeta(disjunct(otherFinal, mergeProvenance(a, b), db), mergedIds, null);
+  }
+
+  // Same-functionId Closure widening
+  if (a.kind === V.CLOSURE && b.kind === V.CLOSURE && a.functionId === b.functionId) {
+    return widenClosurePair(a, b, db);
+  }
+
+  // Distinct `strPattern` Opaque widening
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE && a.strPattern && b.strPattern &&
+      (a.strPattern.prefix !== b.strPattern.prefix || a.strPattern.suffix !== b.strPattern.suffix)) {
+    return collapseStrPatternPair(a, b, db);
+  }
+
+  // Direct subtype/supertype Opaque widening via TypeDB `extends` chain,
+  // preserving BOTH nominal types in covariant `typeNames`.
+  if (db && a.kind === V.OPAQUE && b.kind === V.OPAQUE &&
+      a.typeName && b.typeName && a.typeName !== b.typeName &&
+      !a.domCell && !b.domCell && !a.innerType && !b.innerType &&
+      !a.formula && !b.formula && !a.resolutionValue && !b.resolutionValue &&
+      !a.rejectionValue && !b.rejectionValue && !a.entityId && !b.entityId &&
+      !a.boundCall && !b.boundCall) {
+    let superType = null;
+    if (typeChainIncludes(db, a.typeName, b.typeName)) superType = b.typeName;
+    else if (typeChainIncludes(db, b.typeName, a.typeName)) superType = a.typeName;
+    if (superType) {
+      const facets = mergeProductFacets(a, b, 'widen', db, widenRec);
+      const base = opaque(facets.assumptionIds || [], superType, facets.provenance, facets.labels);
+      return attachProductFacets(base, facets);
+    }
+  }
+
+  // BigInt widening
+  if (isBigIntSide(a) && isBigIntSide(b)) {
+    if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
+      return attachMeta(opaque(mergedIds || [], 'BigInt', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    }
+    if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && a.value === b.value) {
+      return join(a, b);
+    }
+    if (a.kind === V.ONE_OF && (b.kind === V.ONE_OF || b.kind === V.CONCRETE)) {
+      const aSet = new Set(a.values.map(canonKey));
+      const bVals = b.kind === V.ONE_OF ? b.values : [b.value];
+      if (bVals.every(v => aSet.has(canonKey(v)))) return join(a, b);
+    }
+    return attachMeta(opaque(mergedIds || [], 'BigInt', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+  }
+
+  // Numeric widening
+  const aRange = numericRange(a);
+  const bRange = numericRange(b);
+  if (aRange && bRange) {
+    const prov = mergeProvenance(a, b);
+    const bothInt = aRange.isInt && bRange.isInt;
+    if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) return join(a, b);
+    const widenedLo = bRange.lo < aRange.lo ? Number.NEGATIVE_INFINITY : aRange.lo;
+    const widenedHi = bRange.hi > aRange.hi ? Number.POSITIVE_INFINITY : aRange.hi;
+    if (widenedLo === aRange.lo && widenedHi === aRange.hi) return join(a, b);
+    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, bothInt), mergedIds, mergedSan);
+  }
+
+  // Non-numeric OneOf widening
+  if (a.kind === V.ONE_OF && (b.kind === V.ONE_OF || b.kind === V.CONCRETE) &&
+      a.typeName === b.typeName) {
+    const aSet = new Set(a.values.map(canonKey));
+    const bVals = b.kind === V.ONE_OF ? b.values : [b.value];
+    let subsumed = true;
+    for (let i = 0; i < bVals.length; i++) {
+      if (!aSet.has(canonKey(bVals[i]))) { subsumed = false; break; }
+    }
+    if (subsumed) {
+      if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+        return a;
+      }
+      return attachMeta(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+    }
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+  }
+  if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
+    const aKey = canonKey(a.value);
+    const allInA = b.values.every(v => canonKey(v) === aKey);
+    if (allInA) {
+      return attachMeta(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+    }
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+  }
+
+  // Promise resolution/rejection widening via declarative product merge
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE &&
+      (!a.typeName || !b.typeName || a.typeName === b.typeName) &&
+      (!a.innerType || !b.innerType || a.innerType === b.innerType) &&
+      (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue)) {
+    const base = join(a, b);
+    const extra = {};
+    if (a.resolutionValue && b.resolutionValue) {
+      extra.resolutionValue = widen(a.resolutionValue, b.resolutionValue, db);
+    } else if (a.resolutionValue || b.resolutionValue) {
+      extra.resolutionValue = a.resolutionValue || b.resolutionValue;
+    }
+    if (a.rejectionValue && b.rejectionValue) {
+      extra.rejectionValue = widen(a.rejectionValue, b.rejectionValue, db);
+    } else if (a.rejectionValue || b.rejectionValue) {
+      extra.rejectionValue = a.rejectionValue || b.rejectionValue;
+    }
+    return Object.freeze(Object.assign({}, base, extra));
+  }
+
+  return join(a, b, db);
+}
+
+function join(a, b, db) {
+  if (!a || a.kind === V.BOTTOM) return b;
+  if (!b || b.kind === V.BOTTOM) return a;
+  const mergedLabels = unionLabels(a, b);
+  const mergedIds = unionAssumptionIds(a, b);
+  const mergedSan = mergeSanitizedFor(a, b, db);
+  if (a.kind === V.TOP || b.kind === V.TOP) {
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+  }
+
+  if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
+    const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
+    const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
+    return attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b)), mergedIds, null);
+  }
+
+  if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
+    if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) {
+      return attachMeta(
+        boundMethod(a.ownerType, a.methodName, mergeProvenance(a, b), mergedLabels, mergedIds || [], a.namespaceName),
+        null, mergedSan
+      );
+    }
+    return disjunct([a, b], mergeProvenance(a, b));
+  }
+
+  if (a.kind === V.KEY_LIST && b.kind === V.KEY_LIST) {
+    if (forInKeyListEqual(a.keys, b.keys)) {
+      return keyList(a.keys, !!(a.isArrayKeys || b.isArrayKeys), mergeProvenance(a, b));
+    }
+    return opaque([], 'Array', mergeProvenance(a, b));
+  }
+  if ((a.kind === V.KEY_LIST && b.kind === V.OPAQUE && b.typeName === 'Array') ||
+      (b.kind === V.KEY_LIST && a.kind === V.OPAQUE && a.typeName === 'Array')) {
+    return attachMeta(opaque(mergedIds || [], 'Array', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+  }
+
+  // Opaque + Opaque: merge all auxiliary semantic facets via the Reduced Product Domain.
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
+    if ((a.entityId || null) !== (b.entityId || null)) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    if (a.entityId) {
+      if (a === b) return a;
+      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
+      return attachProductFacets(a, facets);
+    }
+    if (a.typeName && b.typeName && a.typeName !== b.typeName) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    if (!!a.typeName !== !!b.typeName && !a.strPattern && !b.strPattern) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    if (a.typeName && a.typeName === b.typeName &&
+        a.innerType && b.innerType && a.innerType !== b.innerType) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    if (a.strPattern && b.strPattern &&
+        (a.strPattern.prefix !== b.strPattern.prefix || a.strPattern.suffix !== b.strPattern.suffix)) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
+    const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
+    const base = opaque(facets.assumptionIds || [], tn, facets.provenance, facets.labels);
+    return attachProductFacets(base, facets);
+  }
+  if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
+    return disjunct([a, b], mergeProvenance(a, b));
+  }
+
+  if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
+    if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+        sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
+        (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+      return a;
+    }
+    return attachMeta(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+  }
+  if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
+    if (typeof a.value === typeof b.value) {
+      return attachMeta(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+    }
+    return disjunct([a, b], mergeProvenance(a, b));
+  }
+  if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
+    if (a.typeName && a.typeName === b.typeName) {
+      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+    }
+    return disjunct([a, b], mergeProvenance(a, b));
+  }
+  if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
+    if (b.typeName && a.typeName === b.typeName) {
+      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+    }
+    return disjunct([a, b], mergeProvenance(a, b));
+  }
+  if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
+    if (a.typeName && a.typeName === b.typeName) {
+      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+    }
+    return disjunct([a, b], mergeProvenance(a, b));
+  }
+
+  // Interval merges (guard NaN; preserve isInt only when both sides are integer-valued).
+  if (a.kind === V.INTERVAL || b.kind === V.INTERVAL) {
+    const toRange = (v) => {
+      if (v.kind === V.INTERVAL) return { lo: v.lo, hi: v.hi, isInt: v.isInt !== false };
+      if (v.kind === V.CONCRETE && typeof v.value === 'number' && !Number.isNaN(v.value)) {
+        return { lo: v.value, hi: v.value, isInt: Number.isInteger(v.value) };
+      }
+      return v.kind === V.ONE_OF ? numericRange(v) : null;
+    };
+    const ar = toRange(a);
+    const br = toRange(b);
+    if (ar && br) {
+      return attachMeta(
+        interval(Math.min(ar.lo, br.lo), Math.max(ar.hi, br.hi), mergeProvenance(a, b), mergedLabels, ar.isInt && br.isInt),
+        mergedIds, mergedSan
+      );
+    }
+  }
+
+  // Object refs (preserving covariant nominal typeNames when distinct).
+  if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
+    if (a.objId === b.objId) {
+      if (a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
+          mergedLabels === (a.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+        return a;
+      }
+      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
+      const base = objectRef(a.objId, a.typeName || b.typeName, facets.provenance, facets.labels);
+      return attachProductFacets(base, facets);
+    }
+    return disjunct([a, b], mergeProvenance(a, b), db);
+  }
+
+  // Same closure: join captures pointwise and merge product facets.
+  if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
+    if (a.functionId === b.functionId) {
+      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
+      const base = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), facets.provenance, facets.labels, facets.fnCell);
+      return attachProductFacets(base, facets);
+    }
+    return disjunct([a, b], mergeProvenance(a, b), db);
+  }
+
+  return disjunct([a, b], mergeProvenance(a, b), db);
+}
+
+function closureCapturesLeq(capsA, capsB, db) {
+  if (!capsA || capsA.length === 0) return true;
+  if (!capsB || capsB.length === 0) return false;
+  const bMap = new Map();
+  for (let i = 0; i < capsB.length; i++) {
+    const c = capsB[i];
+    if (c) bMap.set(c.innerReg, c.value || BOTTOM_VALUE);
+  }
+  for (let i = 0; i < capsA.length; i++) {
+    const c = capsA[i];
+    if (!c) continue;
+    const va = c.value || BOTTOM_VALUE;
+    const vb = bMap.has(c.innerReg) ? bMap.get(c.innerReg) : BOTTOM_VALUE;
+    if (!leq(va, vb, db)) return false;
+  }
+  return true;
+}
+
+function leq(a, b, db) {
+  if (a === b) return true;
+  if (!a || a.kind === V.BOTTOM) return true;
+  if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
+  if (!labelsLeq(a, b)) return false;
+  if (!sanitizedForLeq(a, b, db)) return false;
+  if (b.kind === V.TOP) return true;
+  if (a.kind === V.TOP) return false;
+
+  if (a.kind === V.DISJUNCT) {
+    const avs = a.variants;
+    for (let i = 0; i < avs.length; i++) {
+      if (!leq(avs[i], b, db)) return false;
+    }
+    return true;
+  }
+  if (b.kind === V.DISJUNCT) {
+    const bvs = b.variants;
+    for (let i = 0; i < bvs.length; i++) {
+      if (leq(a, bvs[i], db)) return true;
+    }
+    return false;
+  }
+
+  if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
+    return canonKey(a.value) === canonKey(b.value);
+  }
+  if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
+    const key = canonKey(a.value);
+    const bvs = b.values;
+    for (let i = 0; i < bvs.length; i++) {
+      if (canonKey(bvs[i]) === key) return true;
+    }
+    return false;
+  }
+  if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
+    if (a.values === b.values) return true;
+    if (a.values.length > b.values.length) return false;
+    const bkeys = new Set();
+    for (let i = 0; i < b.values.length; i++) bkeys.add(canonKey(b.values[i]));
+    for (let i = 0; i < a.values.length; i++) {
+      if (!bkeys.has(canonKey(a.values[i]))) return false;
+    }
+    return true;
+  }
+  if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
+    if (b.isInt !== false && a.isInt === false) return false;
+    return a.lo >= b.lo && a.hi <= b.hi;
+  }
+  if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
+    if (b.isInt !== false && !Number.isInteger(a.value)) return false;
+    return a.value >= b.lo && a.value <= b.hi;
+  }
+  if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
+    return a.values.length > 0 && a.values.every(v =>
+      typeof v === 'number' && !Number.isNaN(v) &&
+      (b.isInt === false || Number.isInteger(v)) &&
+      v >= b.lo && v <= b.hi
+    );
+  }
+  if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
+    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern);
+  }
+  if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
+    return a.objId === b.objId && productFacetsLeq(a, b, db, leq);
+  }
+  if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
+    return a.functionId === b.functionId && closureCapturesLeq(a.captures, b.captures, db);
+  }
+  if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
+    if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
+      return false;
+    }
+    return productFacetsLeq(a, b, db, leq);
+  }
+  if (a.kind === V.KEY_LIST) {
+    if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys);
+    if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array')) return true;
+    return false;
+  }
+  if (a.kind === V.CONCRETE && typeof a.value === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
+    return productFacetsLeq(a, b, db, leq);
+  }
+  if (a.kind === V.ONE_OF && a.typeName === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
+    return productFacetsLeq(a, b, db, leq);
+  }
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
+    return productFacetsLeq(a, b, db, leq);
+  }
+  return false;
+}
+
+function equals(a, b) {
+  return leq(a, b) && leq(b, a);
+}
+
+// --- Truthiness evaluation ------------------------------------------------
+
+function truthinessPrimitive(x) {
+  if (x === null || x === undefined) return false;
+  if (x === 0 || x === 0n || x === '' || x === false || Number.isNaN(x)) return false;
+  return true;
+}
+
+function truthinessSingle(v) {
+  if (!v) return null;
+  switch (v.kind) {
+    case V.BOTTOM: return null;
+    case V.TOP:    return null;
+    case V.OPAQUE: return (v.boundCall || v.typeName === 'Function' ||
+      v.typeName === 'Symbol' || v.typeName === 'Promise' ||
+      (v.typeName && v.typeName.startsWith('Global')) ||
+      (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) ? true : null;
+    case V.CONCRETE:
+      return truthinessPrimitive(v.value);
+    case V.ONE_OF: {
+      let anyTruthy = false;
+      let anyFalsy = false;
+      for (let i = 0; i < v.values.length; i++) {
+        const t = truthinessPrimitive(v.values[i]);
+        if (t) anyTruthy = true;
+        else anyFalsy = true;
+        if (anyTruthy && anyFalsy) return null;
+      }
+      if (anyTruthy && !anyFalsy) return true;
+      if (anyFalsy && !anyTruthy) return false;
+      return null;
+    }
+    case V.INTERVAL:
+      if (v.lo > 0 || v.hi < 0) return true;
+      if (v.lo === 0 && v.hi === 0) return false;
+      return null;
+    case V.STR_PATTERN:
+      if (v.pattern.exactLength !== undefined) return v.pattern.exactLength > 0;
+      return null;
+    case V.OBJECT:
+    case V.CLOSURE:
+    case V.BOUND_METHOD:
+    case V.KEY_LIST:
+      return true;
+    default:
+      return null;
+  }
+}
+
+function truthiness(v) {
+  if (!v) return null;
+  if (v.kind !== V.DISJUNCT) return truthinessSingle(v);
+  let anyT = false;
+  let anyF = false;
+  const stack = [];
+  for (let i = v.variants.length - 1; i >= 0; i--) stack.push(v.variants[i]);
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) return null;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = cur.variants.length - 1; i >= 0; i--) stack.push(cur.variants[i]);
+      continue;
+    }
+    const t = truthinessSingle(cur);
+    if (t === true) anyT = true;
+    else if (t === false) anyF = true;
+    else return null;
+    if (anyT && anyF) return null;
+  }
+  if (anyT && !anyF) return true;
+  if (anyF && !anyT) return false;
+  return null;
+}
+module.exports = {
+  bottom, top, concrete, oneOf, interval, strPattern, objectRef, closure, boundMethod, keyList, opaque,
+  disjunct, disjunctMap, disjunctVariants, variantKey,
+  join, widen, leq, equals, truthiness,
+  withLabels, withSanitizedFor, withFormula, withAssumptionIds, withTypeNames,
+  refineEq, refineNeq, refineNumericRange, refineByType, refineNotByType,
+  refineInstanceof, refineNotInstanceof,
+  inferTypeName, canonKey, valueFingerprint,
+};

@@ -114,11 +114,26 @@ const DEFAULT_DELIVERY_EMITTERS = {
       'sessionStorage.setItem(' + jsRepr(ctx.storageKey || 'key') + ', ' + jsRepr(value) + ');',
     ],
   }),
-  'cookie': (value, ctx) => ({
-    setup: [
-      'document.cookie = ' + jsRepr((ctx.cookieKey || 'key') + '=' + value) + ';',
-    ],
-  }),
+  'cookie': (value, ctx) => {
+    const raw = typeof value === 'string' ? value : JSON.stringify(value);
+    const key = ctx.cookieKey || 'key';
+    if (/[;\r\n]/.test(raw)) {
+      const safe = raw.replace(/;/g, '%3B').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+      return {
+        note: '// NOTE: cookie value for `' + key + '` contains `;` or newline which ' +
+              '`document.cookie` truncates at `;`. Encoded `;` as `%3B` below; if the ' +
+              'target does not URL-decode cookies, supply this value via a `Set-Cookie` header.',
+        setup: [
+          'document.cookie = ' + jsRepr(key + '=' + safe) + ';',
+        ],
+      };
+    }
+    return {
+      setup: [
+        'document.cookie = ' + jsRepr(key + '=' + raw) + ';',
+      ],
+    };
+  },
   'window-name': (value) => ({
     // `window.name` survives cross-origin navigation when supplied as the
     // second argument to `window.open(url, name)` — assigning `w.name = ...`
@@ -163,8 +178,13 @@ const DEFAULT_DELIVERY_EMITTERS = {
     },
   }),
   'history-state': (value) => ({
-    setup: [
-      'history.pushState(' + jsRepr(value) + ', "");',
+    note: '// NOTE: `history.state` is scoped to the target browsing context; calling ' +
+          '`history.pushState(...)` in the opener does NOT populate `w.history.state` in ' +
+          'a newly opened window. Run same-origin so `w.history.replaceState` + reload ' +
+          'delivers the state, or invoke `history.pushState(' + jsRepr(value) + ', "")` on the target page.',
+    postload: [
+      '  // Same-origin only: populate w.history.state and reload the victim window.',
+      '  try { w.history.replaceState(' + jsRepr(value) + ', ""); w.location.reload(); } catch (e) {}',
     ],
   }),
 };
@@ -254,13 +274,16 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   // pathFormula ∧ trigger(valueFormula, payload). First SAT wins.
   // Track solver `unknown` / `incompatible` outcomes separately from `unsat`
   // so timeouts and sort conflicts NEVER get mislabeled green `infeasible`.
+  const activeSolver = (options && options.solver && typeof options.solver.getModelWithStatus === 'function')
+    ? options.solver
+    : Z3;
   const basePath = flow.pathFormula || null;
   if (basePath) {
-    const baseReGuards = Z3.addRegexCaptureGuards(basePath, symbolTable);
-    if (baseReGuards && typeof Z3.getModelWithStatus === 'function') {
+    const baseReGuards = SMT.addRegexCaptureGuards(basePath, symbolTable);
+    if (baseReGuards && typeof activeSolver.getModelWithStatus === 'function') {
       const pathCheck = SMT.mkAnd(basePath, baseReGuards);
       if (pathCheck && !pathCheck.incompatible) {
-        const pr = await Z3.getModelWithStatus(pathCheck, timeoutMs);
+        const pr = await activeSolver.getModelWithStatus(pathCheck, timeoutMs);
         if (pr && pr.status === 'unsat') {
           return {
             verdict: 'infeasible',
@@ -284,7 +307,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     return {
       verdict: 'unsolvable',
       payload: null,
-      bindings: null,
+      bindings: {},
       deliveries: [],
       prerequisites: [],
       attempt: null,
@@ -302,7 +325,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     return {
       verdict: 'unsolvable',
       payload: null,
-      bindings: null,
+      bindings: {},
       deliveries: [],
       prerequisites: [],
       attempt: null,
@@ -324,7 +347,14 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     }
     return out;
   };
+  const oracleExecutes = (isHtmlOracle || isJsOracle)
+    ? ((c) => isHtmlOracle
+        ? PocOracle.htmlPocExecutes(c, exploitName)
+        : PocOracle.jsCodePocExecutes(c, { allowReturn: isFunctionSink }))
+    : null;
+  const signal = (options && options.signal) || null;
   for (const attempt of orderedAttempts) {
+    _checkAborted(signal);
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
       notes.push(attempt.name + ': unknown trigger `' + attempt.trigger + '`');
@@ -360,19 +390,29 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         note: 'path and value are unconstrained; direct delivery',
       };
     }
-    const splitGuards = Z3.addSplitDelimiterGuards(formula, symbolTable);
-    const virtualGuards = Z3.addVirtualSourceGuards(formula, symbolTable);
-    const solveFormula = virtualGuards ? SMT.mkAnd(formula, virtualGuards) : formula;
+    const splitGuards = SMT.addSplitDelimiterGuards(formula, symbolTable);
+    const virtualGuards = SMT.addVirtualSourceGuards(formula, symbolTable);
+    const applyGuards = (candFormula) => {
+      let out = candFormula;
+      if (out && !out.incompatible && virtualGuards) out = SMT.mkAnd(out, virtualGuards);
+      if (out && !out.incompatible && splitGuards) out = SMT.mkAnd(out, splitGuards);
+      return out;
+    };
+    const solveFormula = applyGuards(formula);
     if (!solveFormula || solveFormula.incompatible) {
       hadUnknownOrIncompatible = true;
       notes.push(attempt.name + ': INCOMPATIBLE');
       continue;
     }
-    const solveWithPreferredBrowserInv = (candFormula) =>
-      Z3.solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs);
+    const solveWithPreferredBrowserInv = (candFormula) => {
+      _checkAborted(signal);
+      return typeof activeSolver.solveWithBrowserInvariants === 'function'
+        ? activeSolver.solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs, signal)
+        : activeSolver.getModelWithStatus(candFormula, timeoutMs, signal ? { signal } : undefined);
+    };
     let res = null;
     let triedCleanStrengthen = false;
-    const hasNegContainsGuard = !!(virtualGuards ||
+    const hasNegContainsGuard = !!(virtualGuards || splitGuards ||
       (solveFormula.expr && (
         (solveFormula.expr.indexOf('(not ') !== -1 &&
          solveFormula.expr.indexOf('(str.contains ') !== -1) ||
@@ -383,13 +423,11 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       const eqC = TRIGGERS.equals(val, attempt.payload);
       if (eqC) {
         let eqFormula = basePath ? SMT.mkAnd(basePath, eqC) : eqC;
+        eqFormula = applyGuards(eqFormula);
         if (eqFormula && !eqFormula.incompatible) {
-          if (virtualGuards) eqFormula = SMT.mkAnd(eqFormula, virtualGuards);
-          if (eqFormula && !eqFormula.incompatible) {
-            const eqRes = await solveWithPreferredBrowserInv(eqFormula);
-            if (eqRes && eqRes.status === 'sat' && eqRes.model) {
-              res = eqRes;
-            }
+          const eqRes = await solveWithPreferredBrowserInv(eqFormula);
+          if (eqRes && eqRes.status === 'sat' && eqRes.model) {
+            res = eqRes;
           }
         }
       }
@@ -415,7 +453,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
           // avoids unconstrained prefix symbols and keeps Z3 fast & deterministic.
           let minCand = SMT.mkCmp('===', innerF, SMT.mkConst(rs.needle + attempt.payload));
           if (basePath) minCand = SMT.mkAnd(basePath, minCand);
-          if (splitGuards) minCand = SMT.mkAnd(minCand, splitGuards);
+          minCand = applyGuards(minCand);
           if (minCand && !minCand.incompatible) {
             const minRes = await solveWithPreferredBrowserInv(minCand);
             if (minRes && minRes.status === 'sat' && minRes.model) {
@@ -437,7 +475,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
           }
           let cand = SMT.mkAnd(eqInner, guard);
           if (basePath) cand = SMT.mkAnd(basePath, cand);
-          if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+          cand = applyGuards(cand);
           if (cand && !cand.incompatible) {
             const repRes = await solveWithPreferredBrowserInv(cand);
             if (repRes && repRes.status === 'sat' && repRes.model) {
@@ -451,7 +489,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
             SMT.mkNot(SMT.mkContains(innerF, needleLit))
           );
           if (basePath) cand = SMT.mkAnd(basePath, cand);
-          if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+          cand = applyGuards(cand);
           if (cand && !cand.incompatible) {
             const repRes = await solveWithPreferredBrowserInv(cand);
             if (repRes && repRes.status === 'sat' && repRes.model) {
@@ -477,7 +515,6 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
             pre = pre.split(repl).join(needle);
           }
         }
-        if (pre === attempt.payload) continue;
         let sim = pre;
         for (let oi = 0; oi < rs.ops.length; oi++) {
           sim = sim.split(rs.ops[oi].needle).join(rs.ops[oi].repl);
@@ -486,7 +523,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         const innerF = { expr: rs.innerExpr, sorts: val.sorts || Object.create(null), isBool: false, stringResult: true };
         let cand = SMT.mkCmp('===', innerF, SMT.mkConst(pre));
         if (basePath) cand = SMT.mkAnd(basePath, cand);
-        if (splitGuards) cand = SMT.mkAnd(cand, splitGuards);
+        cand = applyGuards(cand);
         if (cand && !cand.incompatible) {
           const raRes = await solveWithPreferredBrowserInv(cand);
           if (raRes && raRes.status === 'sat' && raRes.model) {
@@ -509,7 +546,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         if (!cand || cand.incompatible) continue;
         for (const g of red.guards) cand = SMT.mkAnd(cand, { expr: g, sorts: val.sorts, isBool: true });
         let segFormula = basePath ? SMT.mkAnd(basePath, cand) : cand;
-        if (splitGuards) segFormula = SMT.mkAnd(segFormula, splitGuards);
+        segFormula = applyGuards(segFormula);
         if (!segFormula || segFormula.incompatible) continue;
         const segRes = await solveWithPreferredBrowserInv(segFormula);
         if (segRes && segRes.status === 'sat' && segRes.model) { res = segRes; break; }
@@ -551,6 +588,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
           let rf = guardFormula;
           if (baseReduced) rf = SMT.mkAnd(baseReduced, rf);
           if (cand) rf = SMT.mkAnd(rf, cand);
+          rf = applyGuards(rf);
           if (!rf || rf.incompatible) continue;
           const r2 = await solveWithPreferredBrowserInv(rf);
           if (r2 && r2.status === 'sat' && r2.model) {
@@ -561,13 +599,10 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         }
       }
     }
-    if (witness !== null && (isHtmlOracle || isJsOracle) && val && val.expr) {
+    if (witness !== null && oracleExecutes && val && val.expr) {
       // Concrete post-solve verification: `contains` only proves the payload
       // reaches the sink string, not that it executes in the parsed HTML or JS.
-      const oracleExecutes = (c) => isHtmlOracle
-        ? PocOracle.htmlPocExecutes(c, exploitName)
-        : PocOracle.jsCodePocExecutes(c, { allowReturn: isFunctionSink });
-      let concrete = PocOracle.evalSmtString(val.expr, witness);
+      let concrete = SMT.evalSmtString(val.expr, witness);
       if (concrete !== null && oracleExecutes(concrete) === false &&
           attempt.trigger === 'contains' && !triedCleanStrengthen) {
         // Z3 is free to pad `contains` with syntax-breaking noise (`<a`, `"`, `/*`).
@@ -592,12 +627,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
           for (const sh of shapes) {
             if (!sh || sh.incompatible) continue;
             let rf = basePath ? SMT.mkAnd(basePath, sh) : sh;
-            if (splitGuards) rf = SMT.mkAnd(rf, splitGuards);
+            rf = applyGuards(rf);
             if (!rf || rf.incompatible) continue;
             const rr = await solveWithPreferredBrowserInv(rf);
             if (rr && rr.status === 'sat' && rr.model) {
               const cleaned = stripSynthHelperSyms(rr.model);
-              const c2 = PocOracle.evalSmtString(val.expr, cleaned);
+              const c2 = SMT.evalSmtString(val.expr, cleaned);
               if (c2 === null || oracleExecutes(c2) !== false) {
                 recovered = cleaned;
                 concrete = c2;
@@ -619,12 +654,34 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       }
     }
     if (witness !== null) {
-      const resolved = await Z3.resolveVirtualDecoderRoots(
-        witness, solveFormula, symbolTable, timeoutMs, 0
-      );
+      _checkAborted(signal);
+      const preResolvedWitness = witness;
+      const resolved = typeof activeSolver.solveWitness === 'function'
+        ? await activeSolver.solveWitness(solveFormula, {
+            symbolTable,
+            timeoutMs,
+            signal,
+            witness,
+          })
+        : null;
       if (resolved) {
         if (resolved.status === 'sat' && resolved.model) {
           witness = resolved.model;
+          if (oracleExecutes && val && val.expr) {
+            let postConcrete = SMT.evalSmtString(val.expr, witness);
+            if (postConcrete === null) {
+              const combined = Object.assign(Object.create(null), preResolvedWitness, witness);
+              postConcrete = SMT.evalSmtString(val.expr, combined);
+            }
+            if (postConcrete !== null && oracleExecutes(postConcrete) === false) {
+              hadContextRejection = true;
+              notes.push(attempt.name + ': REJECTED by ' + (isHtmlOracle ? 'HTML' : 'JS') +
+                ' context oracle after decoder root resolution (inert in rendered code ' +
+                JSON.stringify(postConcrete.length > 120 ? postConcrete.slice(0, 120) + '…' : postConcrete) + ')');
+              witness = null;
+              continue;
+            }
+          }
         } else {
           witness = null;
           status = resolved.status || 'unknown';
@@ -646,7 +703,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     const split = witnessToBindings(witness, flow, sourceSchema, symbolTable);
     let finalPayload = attempt.payload;
     if (attempt.trigger === 'jsUrlAuthority' && val && val.expr) {
-      const evaluated = PocOracle.evalSmtString(val.expr, witness);
+      const evaluated = SMT.evalSmtString(val.expr, witness);
       if (evaluated) finalPayload = evaluated;
     }
     return {
@@ -672,7 +729,9 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       witness: null,
       note: (hadUnknownOrIncompatible
         ? 'solver returned unknown/incompatible for one or more exploit attempts (not proven infeasible): '
-        : 'payloads reach the sink but none execute in the rendered HTML context (not proven infeasible): ') +
+        : 'payloads reach the sink but none execute in the ' +
+          (isJsOracle ? 'parsed JS' : 'rendered HTML') +
+          ' context (not proven infeasible): ') +
         notes.join('; '),
     };
   }
@@ -689,12 +748,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   };
 }
 
-const buildChildToParentMap = Z3.buildChildToParentMap;
-const walkSymbolAncestry = Z3.walkSymbolAncestry;
-const materializeNestedTree = Z3.materializeNestedTree;
+const buildChildToParentMap = SMT.buildChildToParentMap;
+const walkSymbolAncestry = SMT.walkSymbolAncestry;
+const materializeNestedTree = SMT.materializeNestedTree;
 
 function buildDirectBindings(flow, payload) {
-  const bindings = {};
+  const bindings = Object.create(null);
   const deliveries = [];
   const sources = (flow && flow.source) || [];
   if (sources.length === 0) {
@@ -841,7 +900,7 @@ function groupValue(g) {
 // query parameters) so same-label sources never clobber each other.
 function witnessToBindings(witness, flow, schema, symbolTable) {
   const groups = groupWitnessByParent(witness, flow, schema, symbolTable);
-  const bindings = {};
+  const bindings = Object.create(null);
   const deliveries = [];
   const prerequisites = [];
   const ownGroups = [];
@@ -910,8 +969,9 @@ function resolveDelivery(label, flow) {
 }
 
 // Safely splice pathname, query, and fragment into `contextUrl` while
-// preserving `scheme://authority` (never wiping the hostname!) and properly
-// ordering `?search` BEFORE `#hash` even when `contextUrl` already has a `#hash`.
+// preserving `scheme://authority` (never wiping the hostname!), encoding
+// `?`/`#` in `urlPath` and `#` in `urlSearch`, and ordering `?search` BEFORE
+// `#hash` even when `contextUrl` already has a `#hash`.
 function assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash) {
   const m = String(contextUrl || 'https://example.com/')
     .match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i);
@@ -924,7 +984,8 @@ function assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash) {
       url = url.slice(0, hashIdx);
     }
     if (urlSearch != null) {
-      url += (url.indexOf('?') >= 0 ? '&' : '?') + String(urlSearch).replace(/^\?/, '');
+      const extra = String(urlSearch).replace(/^\?/, '').replace(/#/g, '%23');
+      url += (url.indexOf('?') >= 0 ? '&' : '?') + extra;
     }
     if (urlHash != null) {
       url += '#' + String(urlHash).replace(/^#/, '');
@@ -939,10 +1000,14 @@ function assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash) {
   let hash = m[4] || '';
 
   if (urlPath != null) {
-    pathname = '/' + String(urlPath).replace(/^\/+/, '');
+    const safePath = String(urlPath)
+      .replace(/^\/+/, '')
+      .replace(/\?/g, '%3F')
+      .replace(/#/g, '%23');
+    pathname = '/' + safePath;
   }
   if (urlSearch != null) {
-    const extra = String(urlSearch).replace(/^\?/, '');
+    const extra = String(urlSearch).replace(/^\?/, '').replace(/#/g, '%23');
     search = search ? (search + '&' + extra) : ('?' + extra);
   }
   if (urlHash != null) {
@@ -951,8 +1016,25 @@ function assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash) {
   return origin + pathname + search + hash;
 }
 
+function emitCommentLines(body, text) {
+  const lines = String(text == null ? '' : text).split(/\r\n|[\r\n\u2028\u2029]/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('//')) body.push('  ' + line);
+    else body.push('  // ' + line);
+  }
+}
+
+function assertPlainOptions(fnName, options) {
+  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+    throw new TypeError('taint-report.' + fnName + ': options must be a plain object');
+  }
+}
+
 function buildReproducer(flow, pocRecord, db, options) {
+  assertPlainOptions('buildReproducer', options);
   if (!pocRecord || pocRecord.payload == null) return null;
+  options = options || {};
   const emitters = Object.assign({}, DEFAULT_DELIVERY_EMITTERS,
     options.deliveryEmitters || {});
   const contextUrl = options.contextUrl || 'https://example.com/';
@@ -967,6 +1049,15 @@ function buildReproducer(flow, pocRecord, db, options) {
   let urlPath     = null;
   let urlFull     = null;
   let windowName  = null;
+
+  function assignSingleChannel(channelName, currentVal, nextVal) {
+    if (currentVal != null && currentVal !== nextVal) {
+      notes.push('// NOTE: multiple `' + channelName + '` deliveries required ' +
+        '(earlier: ' + jsRepr(currentVal) + ', later: ' + jsRepr(nextVal) +
+        ') — a single navigation can only carry one value.');
+    }
+    return nextVal;
+  }
 
   function deliver(label, value, deliveryCode, queryParam, storageKey, cookieKey) {
     if (!deliveryCode) {
@@ -998,11 +1089,11 @@ function buildReproducer(flow, pocRecord, db, options) {
       return;
     }
     if (!result) return;
-    if (result.urlHash    != null) urlHash    = result.urlHash;
+    if (result.urlHash    != null) urlHash    = assignSingleChannel('location-fragment', urlHash, result.urlHash);
     if (result.urlSearch  != null) urlSearchParts.push(String(result.urlSearch).replace(/^\?/, ''));
-    if (result.urlPath    != null) urlPath    = result.urlPath;
-    if (result.urlFull    != null) urlFull    = result.urlFull;
-    if (result.windowName != null) windowName = result.windowName;
+    if (result.urlPath    != null) urlPath    = assignSingleChannel('location-pathname', urlPath, result.urlPath);
+    if (result.urlFull    != null) urlFull    = assignSingleChannel('location-href', urlFull, result.urlFull);
+    if (result.windowName != null) windowName = assignSingleChannel('window-name', windowName, result.windowName);
     if (result.setup)    for (const s of result.setup)    setup.push(s);
     if (result.preopen)  for (const s of result.preopen)  preopen.push(s);
     if (result.postload) for (const s of result.postload) postload.push(s);
@@ -1056,10 +1147,10 @@ function buildReproducer(flow, pocRecord, db, options) {
   const body = [];
   body.push('(function () {');
   body.push('  // Auto-generated PoC from jsanalyze.');
-  body.push('  // Flow: ' + describeFlow(flow));
-  body.push('  // Attempt: ' + (pocRecord.attempt || 'direct'));
+  emitCommentLines(body, 'Flow: ' + describeFlow(flow));
+  emitCommentLines(body, 'Attempt: ' + (pocRecord.attempt || 'direct'));
   if (notes.length) {
-    for (const n of notes) body.push('  ' + n.split('\n').join('\n  '));
+    for (const n of notes) emitCommentLines(body, n);
   }
   if (setup.length) {
     body.push('  // Synchronous setup (storage / cookies / state):');
@@ -1124,53 +1215,88 @@ function describeFlow(flow) {
 
 // --- Public API -----------------------------------------------------------
 
+function _checkAborted(signal) {
+  if (!signal || !signal.aborted) return;
+  const reason = signal.reason;
+  const msg = (reason instanceof Error && reason.message)
+    ? reason.message
+    : (typeof reason === 'string' && reason.length > 0 ? reason : 'Analysis aborted');
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  if (reason !== undefined) err.cause = reason;
+  throw err;
+}
+
 async function synthesisePocs(trace, options) {
+  assertPlainOptions('synthesisePocs', options);
   options = options || {};
+  const signal = options.signal || null;
+  _checkAborted(signal);
   const db = options.typeDB || TDB;
   if (!trace || !trace.taintFlows || trace.taintFlows.length === 0) {
     return trace;
   }
   const schema = trace.sourceSchema || {};
   const symbolTable = trace.symbolTable || {};
+  const enrichedFlows = [];
   for (const flow of trace.taintFlows) {
+    _checkAborted(signal);
+    let poc;
     try {
       const rec = await synthesisePocForFlow(flow, db, options, schema, symbolTable);
       rec.reproducer = buildReproducer(flow, rec, db, options);
-      flow.poc = rec;
+      poc = Object.freeze(rec);
     } catch (err) {
-      flow.poc = {
+      if (err && err.name === 'AbortError') throw err;
+      poc = Object.freeze({
         verdict: 'unsolvable',
         payload: null,
-        bindings: {},
-        deliveries: [],
-        prerequisites: [],
+        bindings: Object.freeze(Object.create(null)),
+        deliveries: Object.freeze([]),
+        prerequisites: Object.freeze([]),
         attempt: null,
         witness: null,
         reproducer: null,
         note: 'synthesis threw: ' +
           (err && err.message ? err.message : String(err)),
-      };
+      });
     }
+    enrichedFlows.push(Object.freeze(Object.assign({}, flow, { poc })));
   }
-  return trace;
+  return Object.freeze(Object.assign({}, trace, {
+    taintFlows: Object.freeze(enrichedFlows),
+  }));
 }
 
 async function analyzeReport(input, options) {
+  assertPlainOptions('analyze', options);
   options = options || {};
+  const signal = options.signal || null;
+  _checkAborted(signal);
   const trace = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
     accept: options.accept,
     watchers: options.watchers,
     smtTimeoutMs: options.smtTimeoutMs,
+    z3: options.z3,
+    solver: options.solver,
+    signal,
+    sourceType: options.sourceType,
+    inputType: options.inputType,
+    project: options.project,
     contextUrl: options.contextUrl,
     fetchExternal: options.fetchExternal,
     loadExternal: options.loadExternal,
+    logger: options.logger,
+    onCall: options.onCall,
+    onFlow: options.onFlow,
   });
 
-  await synthesisePocs(trace, options);
+  const enrichedTrace = await synthesisePocs(trace, options);
 
-  const flows = trace.taintFlows || [];
-  const refuted = trace.refutedFlows || [];
+  const flows = (enrichedTrace && enrichedTrace.taintFlows) || [];
+  const refuted = (enrichedTrace && enrichedTrace.refutedFlows) || [];
 
   const bySource = Object.create(null);
   const bySink = Object.create(null);
@@ -1238,6 +1364,7 @@ async function analyzeReport(input, options) {
 }
 
 function render(report, opts) {
+  assertPlainOptions('render', opts);
   opts = opts || {};
   const lines = [];
   const c = report.counts;
@@ -1288,9 +1415,9 @@ function render(report, opts) {
   return lines.join('\n');
 }
 
-module.exports = {
+module.exports = Object.freeze({
   analyze: analyzeReport,
   render,
   synthesisePocs,
   buildReproducer,
-};
+});

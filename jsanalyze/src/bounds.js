@@ -47,4 +47,10 @@ module.exports = Object.freeze({
   // the WITNESS solver peels when synthesising a PoC input. Deeper
   // formulas are solved as-is and may come back `unknown`.
   WITNESS_DECODER_NESTING_LIMIT: 4,
+
+  // Maximum Cartesian product size (`left.values.length * right.values.length`)
+  // expanded when folding a binary operator over two `ONE_OF` value sets.
+  // Exceeding this falls back conservatively (preserving labels, types,
+  // and coarse bounds) and raises an `unsolvable-math` assumption.
+  ONEOF_PRODUCT_LIMIT: 1024,
 });

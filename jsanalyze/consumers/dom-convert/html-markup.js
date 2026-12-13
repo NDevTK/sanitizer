@@ -1,0 +1,967 @@
+// dom-convert/html-markup.js — HTML-side CSP conversion (inline script/style
+// extraction, inline event handler externalization, javascript: URL rewriting,
+// CSS style declaration parsing, and page element-id collection).
+//
+// Strictly iterative, public ../../src/index.js + sibling ./runtime-helpers.js only.
+
+'use strict';
+
+const { html, ast: AST } = require('../../src/index.js');
+const {
+  SVG_NS,
+  MATHML_NS,
+  VOID_TAGS,
+  SVG_HTML_INTEGRATION,
+  MATHML_TEXT_INTEGRATION,
+  lineStartsOf,
+  isUrlAttr,
+  isEventAttr,
+  isJsScriptTag,
+  jsSingleQuote,
+  extractJsSchemeBody,
+  isDangerousStaticUrl,
+  isValidHandlerBody,
+} = require('./runtime-helpers.js');
+
+// --- CSS declaration parser ---------------------------------------------
+//
+// Port of the legacy `parseStyleDecls`. Splits a style
+// attribute value like `color: red; background: url(a.png);
+// margin: 0 !important` into
+// `[{prop, value, important}, …]`, respecting quoted strings,
+// CSS comments, and parenthesised function calls.
+function parseStyleDecls(styleVal) {
+  const parts = [];
+  let depth = 0, cur = '', quote = '';
+  for (let i = 0; i < styleVal.length; i++) {
+    const c = styleVal[i];
+    if (quote) {
+      cur += c;
+      if (c === '\\' && i + 1 < styleVal.length) {
+        i++;
+        cur += styleVal[i];
+      } else if (c === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (c === '/' && styleVal[i + 1] === '*') {
+      i += 2;
+      while (i < styleVal.length && !(styleVal[i] === '*' && styleVal[i + 1] === '/')) i++;
+      if (i < styleVal.length) i++;
+      cur += ' ';
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    if (c === ';' && depth === 0) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += c;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+
+  const result = [];
+  for (const d of parts) {
+    const colon = d.indexOf(':');
+    if (colon < 0) continue;
+    const rawProp = d.slice(0, colon).trim();
+    if (!rawProp) continue;
+    const prop = rawProp.startsWith('--') ? rawProp : rawProp.toLowerCase();
+    let val = d.slice(colon + 1).trim();
+    let important = false;
+    const impMatch = /!\s*important\s*$/i.exec(val);
+    if (impMatch) {
+      val = val.slice(0, impMatch.index).trim();
+      important = true;
+    }
+    result.push({ prop, value: val, important });
+  }
+  return result;
+}
+
+// --- Filename & relative-path derivation --------------------------------
+
+function dirOf(filePath) {
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  const slashIdx = normalized.lastIndexOf('/');
+  return slashIdx >= 0 ? normalized.slice(0, slashIdx + 1) : '';
+}
+
+function baseNameOf(pagePath) {
+  let b = String(pagePath || '').replace(/\\/g, '/');
+  const slashIdx = b.lastIndexOf('/');
+  if (slashIdx >= 0) b = b.slice(slashIdx + 1);
+  const dotIdx = b.lastIndexOf('.');
+  if (dotIdx >= 0) b = b.slice(0, dotIdx);
+  return b;
+}
+
+function resolveRelativePath(baseDir, ref) {
+  if (!ref) return null;
+  const cleaned = String(ref).trim().split('#')[0].split('?')[0];
+  if (!cleaned) return null;
+  // External / non-project URLs stay untouched.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned) || cleaned.startsWith('//')) return null;
+  const combined = cleaned.startsWith('/')
+    ? cleaned.slice(1)
+    : (baseDir + cleaned);
+  const segs = combined.split('/');
+  const out = [];
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  return out.join('/');
+}
+
+// --- HTML-side conversion -----------------------------------------------
+//
+// convertHtmlMarkup(htmlContent, pagePath, reservedIdents?) →
+//   { html, handlers, extractedScripts, extractedStyles }
+//
+// Walks the HTML token stream and applies every HTML-side rewrite:
+//   * inline JS <script> (preserving non-JS data/importmap script types)
+//   * inline <style>
+//   * inline on* handlers, style attrs, and javascript: href/action/src/data
+// Escapes all interpolated identifiers/properties so generated handler JS
+// is immune to string-breakout code injection, and scopes generated output
+// filenames to `pagePath`'s directory to avoid subdirectory collisions.
+function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
+  const pageDir = dirOf(pagePath || 'page.html');
+  const baseName = baseNameOf(pagePath || 'page.html');
+
+  const allocName = (prefix, ext, counter) => {
+    for (;;) {
+      const idx = counter.n++;
+      const rel = idx === 0 ? (prefix + ext) : (prefix + '.' + idx + ext);
+      const full = pageDir + rel;
+      if (!usedPaths || !usedPaths.has(full)) {
+        if (usedPaths) usedPaths.add(full);
+        return { rel, full };
+      }
+    }
+  };
+  const peekName = (prefix, ext) => {
+    for (let idx = 0; ; idx++) {
+      const rel = idx === 0 ? (prefix + ext) : (prefix + '.' + idx + ext);
+      const full = pageDir + rel;
+      if (!usedPaths || !usedPaths.has(full)) return { rel, full };
+    }
+  };
+
+  const tokens = html.tokenize(htmlContent);
+  const diagnostics = [];
+  let lineStarts = null;
+  const report = (kind, code, tok, message, detail) => {
+    const start = tok && tok.start != null ? tok.start : 0;
+    const end = tok && tok.end != null ? tok.end : start;
+    if (!lineStarts) lineStarts = lineStartsOf(htmlContent);
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= start) lo = mid; else hi = mid - 1;
+    }
+    const d = {
+      kind, code, file: pagePath || 'page.html', line: lo + 1, col: start - lineStarts[lo] + 1,
+      start, end, message,
+    };
+    if (detail) d.detail = detail;
+    diagnostics.push(d);
+  };
+  let elemCounter = 0;
+  const jsLines = [];
+  let hasUserHandlerCode = false;
+  const extractedScripts = [];
+  const extractedStyles = [];
+  const deferredHeadLinks = [];
+  const scriptCounter = { n: 0 };
+  const styleCounter = { n: 0 };
+
+  function findRawClose(startIdx, tagName) {
+    for (let j = startIdx + 1; j < tokens.length; j++) {
+      if (tokens[j].type === 'end' && tokens[j].tagName === tagName) return j;
+    }
+    return -1;
+  }
+
+  function advanceNsStack(nsStack, tok) {
+    if (tok.type === 'end') {
+      for (let k = nsStack.length - 1; k >= 0; k--) {
+        if (nsStack[k].tag === tok.tagName) {
+          nsStack.length = k;
+          break;
+        }
+      }
+      return;
+    }
+    if (tok.type !== 'start') return;
+    const top = nsStack.length ? nsStack[nsStack.length - 1] : null;
+    const parentNs = (top && !top.htmlInside) ? top.ns : null;
+    const tag = tok.tagName;
+    if (tag === 'svg' || tag === 'math') {
+      nsStack.push({ tag, ns: tag === 'svg' ? SVG_NS : MATHML_NS, htmlInside: false });
+    } else if (parentNs === SVG_NS && SVG_HTML_INTEGRATION.has(tag)) {
+      nsStack.push({ tag, ns: SVG_NS, htmlInside: true });
+    } else if (parentNs === MATHML_NS && MATHML_TEXT_INTEGRATION.has(tag)) {
+      nsStack.push({ tag, ns: MATHML_NS, htmlInside: true });
+    } else if (top && top.htmlInside && !VOID_TAGS.has(tag)) {
+      nsStack.push({ tag, ns: null, htmlInside: true });
+    }
+  }
+  function currentNs(nsStack) {
+    const top = nsStack.length ? nsStack[nsStack.length - 1] : null;
+    return (top && !top.htmlInside) ? top.ns : null;
+  }
+
+  // First walk: extract executable inline <script> and <style> blocks
+  // into external files. Non-JS script types (application/json, importmap,
+  // application/ld+json, text/template, etc.) are preserved untouched.
+  // Content inside <template> is skipped so inert template markup is not broken.
+  const nsStack1 = [];
+  let templateDepth1 = 0;
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const tok = tokens[ti];
+    if (tok.type === 'end') {
+      if (tok.tagName === 'template' && currentNs(nsStack1) === null && templateDepth1 > 0) templateDepth1--;
+      advanceNsStack(nsStack1, tok);
+      continue;
+    }
+    if (tok.type !== 'start') continue;
+    const curNs = currentNs(nsStack1);
+    if (tok.tagName === 'template' && curNs === null) {
+      templateDepth1++;
+      continue;
+    }
+
+    if (tok.tagName === 'script') {
+      const inSvg = curNs === SVG_NS;
+      const hasExtRef = inSvg
+        ? tok.attrs.some(a => a.name === 'href' || a.name === 'xlink:href')
+        : tok.attrs.some(a => a.name === 'src');
+      if (hasExtRef) continue;
+      if (!isJsScriptTag(tok.attrs)) continue;
+      const closeIdx = findRawClose(ti, 'script');
+      if (closeIdx < 0) continue;
+      let body = '';
+      for (let k = ti + 1; k < closeIdx; k++) {
+        if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
+      }
+      body = body.trim();
+      if (templateDepth1 > 0) {
+        if (body) {
+          report('unconverted', 'template-content', tok,
+            'inline <script> inside <template> left unchanged');
+        }
+        ti = closeIdx;
+        continue;
+      }
+      if (!body) {
+        // Strip empty inline JS <script></script> (when it has no id) cleanly.
+        if (!tok.attrs.some(a => a.name === 'id')) {
+          for (let k = ti; k <= closeIdx; k++) {
+            tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+          }
+        }
+        ti = closeIdx;
+        continue;
+      }
+      const alloc = allocName(baseName, '.js', scriptCounter);
+      extractedScripts.push({ name: alloc.full, relName: alloc.rel, content: body });
+      report('converted', 'inline-script', tok, 'inline <script> moved to ' + alloc.rel, { file: alloc.full });
+      const refAttr = inSvg ? 'href' : 'src';
+      tok.attrs.push({ name: refAttr, nameRaw: refAttr, value: alloc.rel, quoted: '"', boolean: false });
+      for (let k = ti + 1; k < closeIdx; k++) {
+        tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+      }
+      ti = closeIdx;
+      continue;
+    }
+
+    if (tok.tagName === 'style') {
+      const inSvg = curNs === SVG_NS;
+      const closeIdx = findRawClose(ti, 'style');
+      if (closeIdx < 0) continue;
+      let body = '';
+      for (let k = ti + 1; k < closeIdx; k++) {
+        if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
+      }
+      body = body.trim();
+      if (templateDepth1 > 0) {
+        if (body) {
+          report('unconverted', 'template-content', tok,
+            'inline <style> inside <template> left unchanged');
+        }
+        ti = closeIdx;
+        continue;
+      }
+      if (!body) {
+        // Strip empty inline <style></style> blocks cleanly so strict
+        // `style-src 'self'` never encounters an inline <style> element.
+        for (let k = ti; k <= closeIdx; k++) {
+          tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+        }
+        ti = closeIdx;
+        continue;
+      }
+      const alloc = allocName(baseName, '.css', styleCounter);
+      extractedStyles.push({ name: alloc.full, relName: alloc.rel, content: body });
+      report('converted', 'inline-style', tok, 'inline <style> moved to ' + alloc.rel, { file: alloc.full });
+      const linkTok = {
+        type: 'self',
+        tagName: 'link',
+        tagRaw: 'link',
+        attrs: [
+          { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
+          { name: 'href', nameRaw: 'href', value: alloc.rel, quoted: '"', boolean: false },
+        ],
+      };
+      if (inSvg) {
+        // An HTML <link> inside <svg> is inert; emit it in <head> / document root instead.
+        deferredHeadLinks.push(linkTok);
+        for (let k = ti; k <= closeIdx; k++) {
+          tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+        }
+      } else {
+        tokens[ti] = linkTok;
+        for (let k = ti + 1; k <= closeIdx; k++) {
+          tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+        }
+      }
+      ti = closeIdx;
+      continue;
+    }
+
+    advanceNsStack(nsStack1, tok);
+  }
+
+  // Pick free handler filename after scripts/styles have been allocated so they never collide.
+  const handlersSlot = peekName(baseName, '.handlers.js');
+  const handlersRel = handlersSlot.rel;
+  const handlersFull = handlersSlot.full;
+
+  // Pre-scan existing `id` and `data-handler` values outside <template> so
+  // generated selectors never collide with duplicate IDs or pre-existing attributes.
+  const idCounts = Object.create(null);
+  const existingHandlerValues = new Set();
+  const existingHandlerCounts = Object.create(null);
+  {
+    const scanNs = [];
+    let scanTpl = 0;
+    for (const tok of tokens) {
+      if (tok.type === 'end') {
+        if (tok.tagName === 'template' && currentNs(scanNs) === null && scanTpl > 0) scanTpl--;
+        advanceNsStack(scanNs, tok);
+        continue;
+      }
+      if (tok.type !== 'start' && tok.type !== 'self') continue;
+      if (tok.type === 'start' && tok.tagName === 'template' && currentNs(scanNs) === null) {
+        scanTpl++;
+        continue;
+      }
+      if (scanTpl === 0 && Array.isArray(tok.attrs)) {
+        const seen = new Set();
+        for (const a of tok.attrs) {
+          if (seen.has(a.name)) continue;
+          seen.add(a.name);
+          if (a.name === 'id' && a.value) {
+            idCounts[a.value] = (idCounts[a.value] || 0) + 1;
+          } else if (a.name === 'data-handler') {
+            existingHandlerValues.add(a.value);
+            existingHandlerCounts[a.value] = (existingHandlerCounts[a.value] || 0) + 1;
+          }
+        }
+      }
+      advanceNsStack(scanNs, tok);
+    }
+  }
+
+  // Collect reserved identifiers from caller + extracted scripts to avoid
+  // shadowing global `el` in generated IIFE scopes.
+  const knownIdents = new Set(reservedIdents || []);
+  for (const sc of extractedScripts) {
+    try {
+      const parsed = AST.analyzeScopes(parse(sc.content, sc.name));
+      for (const n of parsed.allNames) knownIdents.add(n);
+    } catch (_) {
+      const idRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+      let m;
+      while ((m = idRe.exec(sc.content)) !== null) knownIdents.add(m[0]);
+    }
+  }
+
+  // Second walk: for each start/self tag, extract inline event handlers +
+  // style attributes + javascript: URLs (href, action, formaction, src, data,
+  // xlink:href), strip srcdoc/unsafe data:/vbscript: URLs and SVG href animations.
+  let firstResourceHandlerElem = null;
+  let lastHandlerElement = null;
+  const nsStack2 = [];
+  let templateDepth2 = 0;
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const tok = tokens[ti];
+    if (tok.type === 'end') {
+      if (tok.tagName === 'template' && currentNs(nsStack2) === null && templateDepth2 > 0) templateDepth2--;
+      advanceNsStack(nsStack2, tok);
+      continue;
+    }
+    if (tok.type !== 'start' && tok.type !== 'self') continue;
+    const curNs2 = currentNs(nsStack2);
+    if (tok.type === 'start' && tok.tagName === 'template' && curNs2 === null) {
+      templateDepth2++;
+      continue;
+    }
+
+    // Block SVG <animate>/<set>/<animateTransform> targeting href / xlink:href.
+    if (tok.tagName === 'animate' || tok.tagName === 'set' || tok.tagName === 'animatetransform') {
+      const attrNameAttr = (tok.attrs || []).find(a => a.name === 'attributename');
+      if (attrNameAttr && /^\s*(?:xlink:)?href\s*$/i.test(attrNameAttr.value || '')) {
+        report('blocked', 'unsafe-animation', tok,
+          '<' + tok.tagName + ' attributeName=' + JSON.stringify(attrNameAttr.value) + '> removed',
+          { tag: tok.tagName });
+        if (tok.type === 'start') {
+          const closeIdx = findRawClose(ti, tok.tagName);
+          const endIdx = closeIdx >= 0 ? closeIdx : ti;
+          for (let k = ti; k <= endIdx; k++) {
+            tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+          }
+          ti = endIdx;
+        } else {
+          tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+        }
+        continue;
+      }
+    }
+
+    const inTemplate = templateDepth2 > 0;
+    const rawEvents = [];
+    let styleVal = null;
+    let rawJsHref = null;
+    let rawJsAction = null;
+    let existingId = null;
+    let existingDataHandler = null;
+    const hadScriptRef = tok.tagName === 'script' &&
+      tok.attrs.some(a => a.name === 'src' || a.name === 'href' || a.name === 'xlink:href');
+    const keepAttrs = [];
+    const seenAttrNames = new Set();
+
+    for (const attr of tok.attrs) {
+      // HTML5 first-wins duplicate attribute semantics: ignore duplicates.
+      if (seenAttrNames.has(attr.name)) continue;
+      seenAttrNames.add(attr.name);
+
+      if (attr.name === 'srcdoc') {
+        report('blocked', 'srcdoc', tok,
+          'srcdoc attribute removed from <' + tok.tagName + '>', { attribute: 'srcdoc' });
+        continue;
+      }
+      if (isEventAttr(attr.name)) {
+        if (inTemplate) {
+          report('unconverted', 'template-content', tok,
+            attr.name + ' inside <template> cannot be bound with top-level document.querySelector',
+            { attribute: attr.name });
+          keepAttrs.push(attr);
+          continue;
+        }
+        rawEvents.push({ event: attr.name.slice(2), handler: attr.value });
+        continue;
+      }
+      if (attr.name === 'href') {
+        const jsBody = extractJsSchemeBody(attr.value);
+        if (jsBody !== null) {
+          if (tok.tagName !== 'a' && tok.tagName !== 'area') {
+            report('blocked', 'script-url', tok,
+              'href="javascript:…" removed from <' + tok.tagName + '>', { attribute: 'href' });
+            continue;
+          }
+          if (inTemplate) {
+            report('unconverted', 'template-content', tok,
+              'href="javascript:…" inside <template> cannot be bound with top-level document.querySelector',
+              { attribute: 'href' });
+            keepAttrs.push(attr);
+            continue;
+          }
+          rawJsHref = { attr, body: decodeJsUrlBody(jsBody) };
+          continue;
+        }
+        if (isDangerousStaticUrl(attr.value)) {
+          report('blocked', 'script-url', tok,
+            'unsafe URL removed from href of <' + tok.tagName + '>', { attribute: 'href' });
+          continue;
+        }
+      }
+      if (attr.name === 'action' || attr.name === 'formaction') {
+        const jsBody = extractJsSchemeBody(attr.value);
+        if (jsBody !== null) {
+          if (inTemplate) {
+            report('unconverted', 'template-content', tok,
+              attr.name + '="javascript:…" inside <template> cannot be bound with top-level document.querySelector',
+              { attribute: attr.name });
+            keepAttrs.push(attr);
+            continue;
+          }
+          rawJsAction = { attr: attr.name, body: decodeJsUrlBody(jsBody) };
+          continue;
+        }
+        if (isDangerousStaticUrl(attr.value)) {
+          report('blocked', 'script-url', tok,
+            'unsafe URL removed from ' + attr.name + ' of <' + tok.tagName + '>', { attribute: attr.name });
+          continue;
+        }
+      }
+      if ((attr.name === 'src' || attr.name === 'data' || isUrlAttr(attr.name)) &&
+          attr.name !== 'href' && attr.name !== 'action' && attr.name !== 'formaction' &&
+          isDangerousStaticUrl(attr.value)) {
+        // Strip javascript:/vbscript:/unsafe data: from src, data, xlink:href, etc.
+        report('blocked', 'script-url', tok,
+          attr.name + ' with unsafe URL removed from <' + tok.tagName + '>', { attribute: attr.name });
+        continue;
+      }
+      if (attr.name === 'style') {
+        if (inTemplate) {
+          report('unconverted', 'template-content', tok,
+            'style attribute inside <template> cannot be bound with top-level document.querySelector',
+            { attribute: 'style' });
+          keepAttrs.push(attr);
+          continue;
+        }
+        styleVal = attr.value;
+        continue;
+      }
+      if (attr.name === 'id') existingId = attr.value;
+      if (attr.name === 'data-handler') existingDataHandler = attr.value;
+      keepAttrs.push(attr);
+    }
+
+    if (hadScriptRef && !existingId &&
+        !keepAttrs.some(a => a.name === 'src' || a.name === 'href' || a.name === 'xlink:href')) {
+      if (tok.type === 'self') {
+        tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+        continue;
+      }
+      const closeIdx = findRawClose(ti, 'script');
+      if (closeIdx >= 0) {
+        let body = '';
+        for (let k = ti + 1; k < closeIdx; k++) {
+          if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
+        }
+        if (!body.trim()) {
+          for (let k = ti; k <= closeIdx; k++) {
+            tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
+          }
+          ti = closeIdx;
+          continue;
+        }
+      }
+    }
+
+    // Validate extracted handler and javascript: URL bodies via parse() so one
+    // malformed attribute never breaks `<page>.handlers.js` with a SyntaxError.
+    const events = [];
+    for (const ev of rawEvents) {
+      if (isValidHandlerBody(ev.handler)) {
+        events.push(ev);
+      } else {
+        report('blocked', 'malformed-handler', tok,
+          'malformed on' + ev.event + ' handler on <' + tok.tagName + '> could not be parsed and was omitted',
+          { attribute: 'on' + ev.event });
+      }
+    }
+    let jsHref = null;
+    if (rawJsHref !== null) {
+      if (isValidHandlerBody(rawJsHref.body)) {
+        jsHref = rawJsHref.body;
+        // The element stays a link (focusable, :link styling, activation
+        // by keyboard); its click listener cancels the "#" navigation.
+        keepAttrs.push(Object.assign({}, rawJsHref.attr, { value: '#', quoted: rawJsHref.attr.quoted || '"' }));
+      } else {
+        report('blocked', 'malformed-handler', tok,
+          'malformed href="javascript:…" on <' + tok.tagName + '> could not be parsed and was omitted',
+          { attribute: 'href' });
+      }
+    }
+    let jsAction = null;
+    if (rawJsAction !== null) {
+      if (isValidHandlerBody(rawJsAction.body)) {
+        jsAction = rawJsAction;
+      } else {
+        report('blocked', 'malformed-handler', tok,
+          'malformed ' + rawJsAction.attr + '="javascript:…" on <' + tok.tagName + '> could not be parsed and was omitted',
+          { attribute: rawJsAction.attr });
+      }
+    }
+
+    advanceNsStack(nsStack2, tok);
+
+    if (events.length === 0 && jsHref === null && jsAction === null && !styleVal) {
+      tok.attrs = keepAttrs;
+      continue;
+    }
+
+    // Event handler attributes on <body>/<frameset> for window-reflecting
+    // events are handlers of the Window object.
+    const reflects = tok.tagName === 'body' || tok.tagName === 'frameset';
+    const onWindow = (ev) => reflects && WINDOW_REFLECTING_EVENTS.has(ev.event);
+    const styleDecls = styleVal ? parseStyleDecls(styleVal) : [];
+    const elementOps = events.filter(ev => !onWindow(ev)).length +
+      (jsHref !== null ? 1 : 0) + (jsAction !== null ? 1 : 0) + styleDecls.length;
+
+    // Build the selector expression with safe JS string escaping.
+    let sel = null;
+    if (elementOps > 0) {
+      if (existingId && idCounts[existingId] === 1) {
+        sel = 'document.getElementById(' + jsSingleQuote(existingId) + ')';
+      } else if (existingDataHandler !== null && existingHandlerCounts[existingDataHandler] === 1) {
+        sel = 'document.querySelector(' + jsSingleQuote('[data-handler=' + JSON.stringify(existingDataHandler) + ']') + ')';
+      } else {
+        let handlerId;
+        do {
+          handlerId = String(elemCounter++);
+        } while (existingHandlerValues.has(handlerId));
+        existingHandlerValues.add(handlerId);
+        const attrName = existingDataHandler !== null ? 'data-jsa-handler' : 'data-handler';
+        sel = 'document.querySelector(\'[' + attrName + '="' + handlerId + '"]\')';
+        keepAttrs.push({
+          name: attrName,
+          nameRaw: attrName,
+          value: handlerId,
+          quoted: '"',
+          boolean: false,
+        });
+      }
+    }
+
+    const useVar = elementOps > 1;
+    let ref = sel;
+    if (useVar) {
+      const elemCode = events.map(e => e.handler).concat(jsHref || '', jsAction ? jsAction.body : '').join('\n');
+      const elCollides = knownIdents.has('el') || /\bel\b/.test(elemCode) || /\beval\b/.test(elemCode);
+      if (!elCollides) {
+        ref = 'el';
+      } else {
+        let cand = '__jsaEl';
+        for (let idx = 1; knownIdents.has(cand) || elemCode.indexOf(cand) >= 0; idx++) {
+          cand = '__jsaEl' + idx;
+        }
+        ref = cand;
+      }
+      jsLines.push('(function() {');
+      jsLines.push('var ' + ref + ' = ' + sel + ';');
+    }
+
+    for (const ev of events) {
+      hasUserHandlerCode = true;
+      const win = onWindow(ev);
+      let lines = inlineHandlerLines(win ? 'window' : ref, ev.event, ev.handler, win, tok.tagName);
+      if (!win && (ev.event === 'load' || ev.event === 'error')) {
+        // A resource can finish loading (or fail) before this file runs:
+        // replay what the early recorder saw for this element.
+        lines = withEarlyReplay(lines, ref, ev.event);
+        if (!firstResourceHandlerElem) firstResourceHandlerElem = tok;
+      }
+      for (const l of lines) jsLines.push(l);
+      report('converted', 'inline-handler', tok,
+        'on' + ev.event + ' attribute of <' + tok.tagName + '> moved to ' + handlersRel +
+        (win ? ' as a window listener' : ' as an addEventListener call'),
+        { attribute: 'on' + ev.event, target: win ? 'window' : 'element' });
+    }
+
+    if (jsHref !== null) {
+      hasUserHandlerCode = true;
+      for (const l of jsUrlListenerLines(ref, 'click', jsHref)) jsLines.push(l);
+      report('converted', 'javascript-url', tok,
+        'href="javascript:…" of <' + tok.tagName + '> replaced by href="#" and a click listener in ' + handlersRel +
+        ' (the code runs as a function with this = window; a string result does not replace the document)',
+        { attribute: 'href' });
+    }
+
+    if (jsAction !== null) {
+      hasUserHandlerCode = true;
+      const evName = jsAction.attr === 'action' ? 'submit' : 'click';
+      for (const l of jsUrlListenerLines(ref, evName, jsAction.body)) jsLines.push(l);
+      report('converted', 'javascript-url', tok,
+        jsAction.attr + '="javascript:…" of <' + tok.tagName + '> replaced by a ' + evName + ' listener in ' + handlersRel,
+        { attribute: jsAction.attr });
+    }
+
+    if (styleDecls.length > 0) {
+      for (const d of styleDecls) {
+        jsLines.push(ref + '.style.setProperty(' + jsSingleQuote(d.prop) + ', ' +
+          jsSingleQuote(d.value) + (d.important ? ', \'important\'' : '') + ');');
+      }
+      report('converted', 'style-attribute', tok,
+        'style attribute of <' + tok.tagName + '> moved to ' + handlersRel + ' as style.setProperty calls',
+        { attribute: 'style' });
+    }
+
+    if (useVar) {
+      jsLines.push('})();');
+    }
+
+    tok.attrs = keepAttrs;
+    lastHandlerElement = tok;
+  }
+
+  // Insert deferred <link rel="stylesheet"> elements extracted from <svg><style>.
+  if (deferredHeadLinks.length > 0) {
+    let headAt = -1;
+    for (let ti = 0; ti < tokens.length; ti++) {
+      if (tokens[ti].type === 'end' && tokens[ti].tagName === 'head') { headAt = ti; break; }
+    }
+    if (headAt < 0) headAt = 0;
+    tokens.splice(headAt, 0, ...deferredHeadLinks);
+  }
+
+  // Where the handlers script goes: every element it looks up must exist,
+  // and it should run before any later script — a script that follows the
+  // last element with a handler may trigger events or add listeners of its
+  // own, and inline handlers come first. So: in front of the first script
+  // after that element; without one, right before </body>; without a
+  // </body>, at the very end.
+  if (jsLines.length) {
+    if (usedPaths) usedPaths.add(handlersFull);
+    const handlerTokens = [
+      { type: 'start', tagName: 'script', tagRaw: 'script',
+        attrs: [{ name: 'src', nameRaw: 'src', value: handlersRel, quoted: '"', boolean: false }] },
+      { type: 'end', tagName: 'script', tagRaw: 'script' },
+      { type: 'text', value: '\n' },
+    ];
+    const from = lastHandlerElement ? tokens.indexOf(lastHandlerElement) : -1;
+    let at = -1;
+    for (let ti = from + 1; from >= 0 && ti < tokens.length; ti++) {
+      const t = tokens[ti];
+      if (t.type === 'start' && t.tagName === 'script' && isJsScriptTag(t.attrs)) { at = ti; break; }
+    }
+    if (at < 0) {
+      for (let ti = tokens.length - 1; ti >= 0; ti--) {
+        if (tokens[ti].type === 'end' && tokens[ti].tagName === 'body') { at = ti; break; }
+      }
+    }
+    if (at < 0) {
+      at = tokens.length;
+      for (let ti = tokens.length - 1; ti >= 0; ti--) {
+        const t = tokens[ti];
+        if (t.type === 'end' && t.tagName === 'html') { at = ti; continue; }
+        if (t.type === 'text' && /^\s*$/.test(t.value)) continue;
+        break;
+      }
+    }
+    if (firstResourceHandlerElem) jsLines.push('if (window.__jsaEarlyEvents) window.__jsaEarlyEvents.stop();');
+    tokens.splice(at, 0, ...handlerTokens);
+  }
+
+  // onload / onerror of an element may fire while the document is still
+  // being parsed, long before the handlers script runs. A tiny recorder
+  // script placed in front of the first such element keeps those events.
+  let early = null;
+  if (firstResourceHandlerElem) {
+    const earlySlot = peekName(baseName, '.handlers.early.js');
+    if (usedPaths) usedPaths.add(earlySlot.full);
+    const earlyRel = earlySlot.rel;
+    early = { name: earlySlot.full, relName: earlyRel, content: EARLY_RECORDER_SOURCE };
+    const firstIdx = tokens.indexOf(firstResourceHandlerElem);
+    let at = firstIdx >= 0 ? firstIdx : 0;
+    for (let ti = 0; ti < at; ti++) {
+      if (tokens[ti].type === 'end' && tokens[ti].tagName === 'head') { at = ti; break; }
+    }
+    tokens.splice(at, 0,
+      { type: 'start', tagName: 'script', tagRaw: 'script',
+        attrs: [{ name: 'src', nameRaw: 'src', value: earlyRel, quoted: '"', boolean: false }] },
+      { type: 'end', tagName: 'script', tagRaw: 'script' });
+  }
+
+  return {
+    html: html.serializeTokens(tokens),
+    handlers: jsLines.length
+      ? { name: handlersFull, relName: handlersRel, content: jsLines.join('\n'), styleOnly: !hasUserHandlerCode }
+      : null,
+    early,
+    extractedScripts,
+    extractedStyles,
+    diagnostics,
+  };
+}
+
+// Records load / error events of subresources until the handlers file has
+// registered the listeners that replace onload / onerror attributes. The
+// target is stored next to the event: browsers may clear `event.target` once
+// dispatch is over.
+const EARLY_RECORDER_SOURCE =
+  '(function(){if(window.__jsaEarlyEvents)return;var q=window.__jsaEarlyEvents=[];' +
+  'function r(e){q.push({event:e,target:e.target,type:e.type})}document.addEventListener("load",r,true);document.addEventListener("error",r,true);' +
+  'q.stop=function(){document.removeEventListener("load",r,true);document.removeEventListener("error",r,true);q.length=0}})();';
+
+// `X.addEventListener(type, FN);` → the same registration, followed by a
+// replay of the events of that type the recorder saw on the element.
+function withEarlyReplay(lines, ref, eventName) {
+  const text = lines.join('\n');
+  const head = ref + '.addEventListener(' + jsSingleQuote(eventName) + ', ';
+  if (text.indexOf(head) !== 0 || text.slice(-2) !== ');') return lines;
+  const fn = text.slice(head.length, -2);
+  const ev = jsSingleQuote(eventName);
+  return ('(function(el, fn) { el.addEventListener(' + ev + ', fn); ' +
+    '(window.__jsaEarlyEvents || []).forEach(function(r) { if (r.target === el && r.type === ' + ev + ') fn.call(el, r.event); }); ' +
+    '})(' + ref + ', ' + fn + ');').split('\n');
+}
+
+// Window-reflecting event handler attributes of <body> / <frameset>.
+const WINDOW_REFLECTING_EVENTS = new Set(('blur error focus load resize scroll afterprint beforeprint ' +
+  'beforeunload hashchange languagechange message messageerror offline online pagehide pageshow ' +
+  'popstate rejectionhandled storage unhandledrejection unload pagereveal pageswap').split(' '));
+const FORM_ASSOCIATED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
+
+// The body of a javascript: URL is percent-decoded before it is evaluated.
+function decodeJsUrlBody(body) {
+  if (body.indexOf('%') < 0) return body;
+  try {
+    return decodeURIComponent(body);
+  } catch (_) {
+    return body.replace(/%([0-9A-Fa-f]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
+  }
+}
+
+function freshIn(code, base) {
+  let name = base;
+  for (let i = 1; code.indexOf(name) >= 0; i++) name = base + i;
+  return name;
+}
+
+// inlineHandlerLines — the listener that stands for one inline event handler
+// attribute in the generated `<page>.handlers.js` (a classic, sloppy-mode
+// script, which is why `with` can be used).
+//
+// What the HTML Standard specifies for an event handler content attribute
+// and how each point is reproduced:
+//
+//   * the body runs as the body of `function(event)` — for an ErrorEvent on
+//     Window, `function(event, source, lineno, colno, error)` called with the
+//     event's message, filename, lineno, colno and error;
+//   * its scope chain is: the element, the element's form owner (form
+//     associated elements only), the document, then the global scope — three
+//     nested `with` blocks, so the body text itself stays untouched;
+//   * `this` is the event's current target (the element, or window);
+//   * return value: `false` cancels the event; for window.onerror `true`
+//     cancels; for beforeunload any non-null value cancels and becomes
+//     `event.returnValue`;
+//   * the listener is registered in attribute order, before the click
+//     listener that replaces a `javascript:` href on the same element.
+function inlineHandlerLines(target, eventName, rawBody, onWindowObject, tagName) {
+  const body = String(rawBody == null ? '' : rawBody).trim();
+  const evLit = jsSingleQuote(eventName);
+  const r = freshIn(body, '__r');
+  const windowError = onWindowObject && eventName === 'error';
+  const scopeOpen = onWindowObject
+    ? 'with (document) { '
+    : 'with (document) { ' + (FORM_ASSOCIATED_TAGS.has(tagName) ? 'with (this.form || {}) { ' : '') + 'with (this) { ';
+  const scopeClose = onWindowObject ? ' }' : (FORM_ASSOCIATED_TAGS.has(tagName) ? ' } } }' : ' } }');
+  const invoke = windowError
+    ? '(function(event, source, lineno, colno, error) { ' + body + '\n}).apply(this, ' +
+      '(typeof ErrorEvent === \'function\' && ' + freshIn(body, '__e') + ' instanceof ErrorEvent) ? [' +
+      ['message', 'filename', 'lineno', 'colno', 'error'].map(k => freshIn(body, '__e') + '.' + k).join(', ') +
+      '] : [' + freshIn(body, '__e') + '])'
+    : '(function(event) { ' + body + '\n}).call(this, event)';
+  const param = windowError ? freshIn(body, '__e') : 'event';
+  if (!/\breturn\b/.test(body)) {
+    return [target + '.addEventListener(' + evLit + ', function(' + param + ') { ' + scopeOpen + invoke + ';' + scopeClose + ' });'];
+  }
+  let after;
+  if (windowError) after = 'if (' + r + ' === true) ' + param + '.preventDefault();';
+  else if (eventName === 'beforeunload') {
+    after = 'if (' + r + ' != null) { event.preventDefault(); if (event.returnValue === \'\') event.returnValue = ' + r + '; }';
+  } else after = 'if (' + r + ' === false) event.preventDefault();';
+  return [
+    target + '.addEventListener(' + evLit + ', function(' + param + ') {',
+    '  var ' + r + '; ' + scopeOpen + r + ' = ' + invoke + ';' + scopeClose,
+    '  ' + after,
+    '});',
+  ];
+}
+
+// A javascript: URL in href/action runs as the element's default action:
+// only when no earlier listener cancelled the event, and with this = window.
+// A form is only submitted by a real submission (user action, requestSubmit),
+// never by a script-made `submit` event, hence the isTrusted check there.
+function jsUrlListenerLines(ref, eventName, code) {
+  return [
+    ref + '.addEventListener(' + jsSingleQuote(eventName) + ', function(event) {',
+    '  if (event.defaultPrevented' + (eventName === 'submit' ? ' || !event.isTrusted' : '') + ') return;',
+    '  event.preventDefault();',
+    '  (function() { ' + String(code).trim() + '\n  }).call(window);',
+    '});',
+  ];
+}
+
+
+const SVG_HTML_INTEGRATION_TAGS = new Set(['foreignobject', 'desc', 'title']);
+const MATHML_TEXT_INTEGRATION_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
+
+// Elements with an id, per page: { id: { tag, ns } }. Ids that occur twice
+// with different element types are dropped. Tracks SVG HTML integration points
+// (`foreignObject`, `desc`, `title`) and MathML text integration points on the
+// top of the foreign-element stack.
+function collectPageElements(htmlSource, into) {
+  const foreign = [];
+  for (const tok of html.tokenize(htmlSource)) {
+    if (tok.type === 'end') {
+      for (let i = foreign.length - 1; i >= 0; i--) {
+        if (foreign[i].tag === tok.tagName) {
+          foreign.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    if (tok.type !== 'start' && tok.type !== 'self') continue;
+    const top = foreign.length ? foreign[foreign.length - 1] : null;
+    const parentNs = !top ? null : (top.htmlInside ? null : top.ns);
+    let ns = parentNs;
+    if (parentNs === null) {
+      if (tok.tagName === 'svg') ns = SVG_NS;
+      else if (tok.tagName === 'math') ns = MATHML_NS;
+    }
+    if (tok.type === 'start') {
+      if (ns === SVG_NS && (tok.tagName === 'svg' || SVG_HTML_INTEGRATION_TAGS.has(tok.tagName))) {
+        foreign.push({ tag: tok.tagName, ns: SVG_NS, htmlInside: tok.tagName !== 'svg' });
+      } else if (ns === MATHML_NS && (tok.tagName === 'math' || MATHML_TEXT_INTEGRATION_TAGS.has(tok.tagName) ||
+          tok.tagName === 'annotation-xml')) {
+        let htmlInside = tok.tagName !== 'math';
+        if (tok.tagName === 'annotation-xml') {
+          const enc = (tok.attrs || []).find(a => a.name === 'encoding');
+          const encVal = enc && enc.value ? String(enc.value).trim().toLowerCase() : '';
+          htmlInside = encVal === 'text/html' || encVal === 'application/xhtml+xml';
+        }
+        foreign.push({ tag: tok.tagName, ns: MATHML_NS, htmlInside });
+      }
+    }
+    const idAttr = (tok.attrs || []).find(a => a.name === 'id');
+    if (!idAttr || !idAttr.value) continue;
+    const info = { tag: tok.tagName, ns };
+    if (Object.prototype.hasOwnProperty.call(into, idAttr.value)) {
+      const prev = into[idAttr.value];
+      if (prev && (prev.tag !== info.tag || prev.ns !== info.ns)) into[idAttr.value] = null;
+    } else {
+      into[idAttr.value] = info;
+    }
+  }
+  return into;
+}
+
+module.exports = {
+  parseStyleDecls,
+  dirOf,
+  resolveRelativePath,
+  convertHtmlMarkup,
+  inlineHandlerLines,
+  collectPageElements,
+};

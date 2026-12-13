@@ -66,7 +66,11 @@ function gen(ctx) {
 }
 
 function markCurrent(ctx, name) {
-  gen(ctx).current.add(name);
+  const g = gen(ctx);
+  if (!g.current.has(name)) {
+    g.current.add(name);
+    g.clean = new WeakSet();
+  }
 }
 
 function isCurrent(ctx, name) {
@@ -88,7 +92,7 @@ function baseOf(ctx, name) {
 
 // Location suffix of an instance name, or null.
 function locationOf(name) {
-  const i = name.indexOf(INSTANCE_MARK);
+  const i = name.lastIndexOf(INSTANCE_MARK);
   return i < 0 ? null : name.slice(i + INSTANCE_MARK.length);
 }
 
@@ -128,30 +132,59 @@ function instanceFor(ctx, base, loc) {
       const inst = b + INSTANCE_MARK + loc;
       const meta = table[b];
       if (!meta || table[inst]) continue;
-      const copy = Object.assign({}, meta, { name: inst, generation: 'previous', instanceOf: b });
+      const copy = Object.assign(Object.create(null), meta, { name: inst, generation: 'previous', instanceOf: b });
       if (meta.parent && g.current.has(meta.parent)) copy.parent = meta.parent + INSTANCE_MARK + loc;
       for (const k in meta) {
         if (!(k.length > 11 && k.endsWith('SourceSorts')) || !meta[k]) continue;
         const exprKey = k.slice(0, -'Sorts'.length) + 'Expr';
         const sorts = Object.create(null);
-        let expr = typeof meta[exprKey] === 'string' ? meta[exprKey] : null;
+        const pipedRename = new Map();
+        const unpipedRename = new Map();
         for (const s in meta[k]) {
           if (g.current.has(s)) {
             const to = s + INSTANCE_MARK + loc;
             sorts[to] = meta[k][s];
-            if (expr !== null) expr = expr.split(SMT.mkSym(s, 'String').expr).join(SMT.mkSym(to, 'String').expr);
+            const toEnc = SMT._internals.quoteName(to).slice(1, -1);
+            pipedRename.set(SMT._internals.quoteName(s).slice(1, -1), toEnc);
+            unpipedRename.set(s, toEnc);
           } else {
             sorts[s] = meta[k][s];
           }
         }
         copy[k] = sorts;
-        if (expr !== null) copy[exprKey] = expr;
+        if (typeof meta[exprKey] === 'string') {
+          if (pipedRename.size > 0) {
+            const parsed = SMT.parseSmtExpr(meta[exprKey]);
+            if (parsed) {
+              const rewritten = SMT.rewriteSmtAst(parsed, (n) => {
+                if (!n || n.sym === undefined) return n;
+                if (n.piped && pipedRename.has(n.sym)) {
+                  return { sym: pipedRename.get(n.sym), piped: true };
+                }
+                if (!n.piped && unpipedRename.has(n.sym)) {
+                  return { sym: unpipedRename.get(n.sym), piped: true };
+                }
+                return n;
+              });
+              copy[exprKey] = SMT.serializeSmtAst(rewritten);
+            }
+          } else {
+            copy[exprKey] = meta[exprKey];
+          }
+        }
       }
       table[inst] = copy;
-      if (copy.parent && meta.prop != null) {
+      // Only attach instance children under an instance parent (never push
+      // duplicate `@prev:` children onto a non-instance base parent).
+      if (copy.parent && copy.parent !== meta.parent && meta.prop != null) {
         if (!ctx._symChildren) ctx._symChildren = Object.create(null);
         if (!ctx._symChildren[copy.parent]) ctx._symChildren[copy.parent] = [];
-        ctx._symChildren[copy.parent].push({ name: inst, prop: meta.prop });
+        const list = ctx._symChildren[copy.parent];
+        let dup = false;
+        for (let ci = 0; ci < list.length; ci++) {
+          if (list[ci].name === inst && list[ci].prop === meta.prop) { dup = true; break; }
+        }
+        if (!dup) list.push({ name: inst, prop: meta.prop });
       }
     }
   }
@@ -161,9 +194,9 @@ function instanceFor(ctx, base, loc) {
 // --- Value / cell rewriting ------------------------------------------------
 
 // Apply `fmap(formula) -> formula` to every formula reachable inside an
-// abstract Value (disjunct variants, closure captures, promise payloads).
-// Returns the same object when nothing changed.
-function mapValueFormulas(root, fmap) {
+// abstract Value (disjunct variants, closure captures, promise payloads,
+// and refinedProps). Returns the same object when nothing changed.
+function mapValueFormulas(root, fmap, ctx) {
   if (!root || typeof root !== 'object') return root;
   const done = new Map();
   const stack = [root];
@@ -179,6 +212,9 @@ function mapValueFormulas(root, fmap) {
     }
     if (v.resolutionValue) kids.push(v.resolutionValue);
     if (v.rejectionValue) kids.push(v.rejectionValue);
+    if (v.refinedProps && typeof v.refinedProps === 'object') {
+      for (const pk in v.refinedProps) kids.push(v.refinedProps[pk]);
+    }
     let pending = false;
     for (let i = 0; i < kids.length; i++) {
       const k = kids[i];
@@ -199,7 +235,7 @@ function mapValueFormulas(root, fmap) {
     } else {
       const patch = {};
       let changed = false;
-      if (nf !== v.formula) { patch.formula = nf; changed = true; }
+      if (nf !== v.formula) { patch.formula = nf || null; changed = true; }
       if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
         let capChanged = false;
         const caps = v.captures.map((c) => {
@@ -219,6 +255,24 @@ function mapValueFormulas(root, fmap) {
         const y = m(v.rejectionValue);
         if (y !== v.rejectionValue) { patch.rejectionValue = y; changed = true; }
       }
+      if (v.refinedProps && typeof v.refinedProps === 'object') {
+        let rpChanged = false;
+        const nrp = Object.create(null);
+        for (const pk in v.refinedProps) {
+          const origPv = v.refinedProps[pk];
+          const nextPv = m(origPv);
+          nrp[pk] = nextPv;
+          if (nextPv !== origPv) rpChanged = true;
+        }
+        if (rpChanged) {
+          const frozenRp = Object.freeze(nrp);
+          if (ctx && ctx._refinementEpoch && ctx._refinementEpoch.has(v.refinedProps)) {
+            ctx._refinementEpoch.set(frozenRp, ctx._refinementEpoch.get(v.refinedProps));
+          }
+          patch.refinedProps = frozenRp;
+          changed = true;
+        }
+      }
       if (changed) out = Object.freeze(Object.assign({}, v, patch));
     }
     done.set(v, out);
@@ -226,22 +280,15 @@ function mapValueFormulas(root, fmap) {
   return done.has(root) ? done.get(root) : root;
 }
 
-// Rewrite every field of a heap cell; `fmapFor(field)` yields the formula
-// map for that field. Returns the same cell when nothing changed.
-function mapCell(cell, fmapFor) {
-  if (!cell || !cell.fields) return cell;
-  let nf = null;
-  for (const k in cell.fields) {
-    const v = cell.fields[k];
-    if (!v || typeof v !== 'object') continue;
-    const nv = mapValueFormulas(v, fmapFor(k));
-    if (nv !== v) {
-      if (!nf) nf = Object.assign(Object.create(null), cell.fields);
-      nf[k] = nv;
-    }
-  }
-  if (!nf) return cell;
-  return Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+// Rewrite every value across all compartments of a heap cell; `fmapFor(key)`
+// yields the formula map for that slot. Returns the same cell when unchanged.
+function mapCell(cell, fmapFor, ctx) {
+  if (!cell) return cell;
+  return D.mapCellValues(cell, (v, mapName, k) => {
+    if (!v || typeof v !== 'object') return v;
+    const slotKey = mapName === 'fields' ? k : (mapName + ':' + k);
+    return mapValueFormulas(v, fmapFor(slotKey), ctx);
+  });
 }
 
 function toInstances(ctx, loc) {
@@ -258,16 +305,138 @@ function toInstances(ctx, loc) {
   };
 }
 
-function toBases(ctx) {
+// Find base names that appear in `sorts` under >= 2 distinct generation symbols
+// (e.g. both `X` and `X@prev:loc`, or `X@prev:loc1` and `X@prev:loc2`).
+function _findCollidingBases(ctx, sorts) {
+  const g = gen(ctx);
+  let seenBase = null;
+  let colliding = null;
+  for (const k in sorts) {
+    const b = g.current.has(k) ? k : g.instances.get(k);
+    if (b === undefined) continue;
+    if (!seenBase) seenBase = new Map();
+    const prev = seenBase.get(b);
+    if (prev !== undefined && prev !== k) {
+      if (!colliding) colliding = new Set();
+      colliding.add(b);
+    } else {
+      seenBase.set(b, k);
+    }
+  }
+  return colliding;
+}
+
+function _astMentionsAnySym(root, badPiped, badUnpiped) {
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.sym !== undefined) {
+      if (n.piped ? badPiped.has(n.sym) : badUnpiped.has(n.sym)) return true;
+      continue;
+    }
+    if (Array.isArray(n.args)) {
+      for (let i = 0; i < n.args.length; i++) stack.push(n.args[i]);
+    }
+  }
+  return false;
+}
+
+function _collectAstSorts(root, origSorts) {
+  const out = Object.create(null);
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.sym !== undefined) {
+      const orig = n.piped ? SMT._internals.unquoteName(n.sym) : n.sym;
+      if (Object.prototype.hasOwnProperty.call(origSorts, orig)) {
+        out[orig] = origSorts[orig];
+      }
+      continue;
+    }
+    if (Array.isArray(n.args)) {
+      for (let i = 0; i < n.args.length; i++) stack.push(n.args[i]);
+    }
+  }
+  return out;
+}
+
+function _renameInstancesToBases(ctx, f) {
+  if (!f || !f.sorts) return f;
+  const g = gen(ctx);
+  let map = null;
+  for (const k in f.sorts) {
+    const b = g.instances.get(k);
+    if (b !== undefined) { if (!map) map = new Map(); map.set(k, b); }
+  }
+  return map ? SMT.renameSymbols(f, map) : f;
+}
+
+// Revert `@prev:` instances in a heap value's formula. When two distinct
+// generations of the same base symbol co-occur, drop the formula (`null`)
+// rather than equating distinct invocations (sound in both polarities).
+function toBasesForValue(ctx) {
+  return (f) => {
+    if (!f || !f.sorts) return f;
+    if (_findCollidingBases(ctx, f.sorts)) return null;
+    return _renameInstancesToBases(ctx, f);
+  };
+}
+
+// Revert `@prev:` instances in a job exit path formula (positive polarity).
+// When two distinct generations of the same base symbol co-occur (e.g.
+// `(not (= |X@prev:loc| |X|))`), existentially drop every top-level conjunct
+// mentioning a `@prev:` instance of a colliding base while preserving all
+// non-colliding conjuncts and cross-handler prerequisites.
+function toBasesForPath(ctx) {
   const g = gen(ctx);
   return (f) => {
     if (!f || !f.sorts) return f;
-    let map = null;
+    const colliding = _findCollidingBases(ctx, f.sorts);
+    if (!colliding) return _renameInstancesToBases(ctx, f);
+    if (f.incompatible) return null;
+    const root = SMT.astOf(f);
+    if (!root) return null;
+
+    const badPiped = new Set();
+    const badUnpiped = new Set();
     for (const k in f.sorts) {
       const b = g.instances.get(k);
-      if (b !== undefined) { if (!map) map = new Map(); map.set(k, b); }
+      if (b !== undefined && colliding.has(b)) {
+        badPiped.add(SMT._internals.quoteName(k).slice(1, -1));
+        badUnpiped.add(k);
+      }
     }
-    return map ? SMT.renameSymbols(f, map) : f;
+
+    // Flatten top-level `and` conjuncts iteratively.
+    const conjuncts = [];
+    const stk = [root];
+    while (stk.length > 0) {
+      const n = stk.pop();
+      if (!n) continue;
+      if (n.op === 'and' && Array.isArray(n.args)) {
+        for (let i = n.args.length - 1; i >= 0; i--) stk.push(n.args[i]);
+      } else {
+        conjuncts.push(n);
+      }
+    }
+
+    const kept = [];
+    for (let i = 0; i < conjuncts.length; i++) {
+      if (!_astMentionsAnySym(conjuncts[i], badPiped, badUnpiped)) {
+        kept.push(conjuncts[i]);
+      }
+    }
+    if (kept.length === 0) return null;
+
+    let ast = kept[0];
+    for (let i = 1; i < kept.length; i++) {
+      ast = { op: 'and', args: [ast, kept[i]] };
+    }
+    const keptSorts = _collectAstSorts(ast, f.sorts);
+    const rebuilt = { ast, expr: SMT.serializeSmtAst(ast), sorts: keptSorts, isBool: true };
+    return _renameInstancesToBases(ctx, rebuilt);
   };
 }
 
@@ -278,8 +447,8 @@ function enterJob(ctx, state) {
   let heap = state.heap;
   for (const id of g.cells) {
     const cell = D.overlayGet(heap, id);
-    if (!cell || !cell.fields || g.clean.has(cell)) continue;
-    const next = mapCell(cell, (field) => toInstances(ctx, String(id) + '.' + field));
+    if (!cell || g.clean.has(cell)) continue;
+    const next = mapCell(cell, (field) => toInstances(ctx, String(id) + '.' + field), ctx);
     if (next === cell) { g.clean.add(cell); continue; }
     g.renamed.set(next, cell);
     heap = D.overlaySet(heap, id, next);
@@ -288,7 +457,7 @@ function enterJob(ctx, state) {
 }
 
 // Job end: rename instances back to their base names in the job's exit
-// state and remember which cells callback jobs write.
+// state (or a thrown exit state) and remember which cells callback jobs write.
 function leaveJob(ctx, entryState, exitState) {
   if (!exitState || !exitState.heap || !entryState || !entryState.heap) return exitState;
   const g = gen(ctx);
@@ -297,21 +466,48 @@ function leaveJob(ctx, entryState, exitState) {
   for (const id of delta.keys) { ids.add(id); g.cells.add(id); }
   if (g.instances.size === 0) return exitState;
   let heap = exitState.heap;
-  const back = toBases(ctx);
+  const backVal = toBasesForValue(ctx);
+  const backPath = toBasesForPath(ctx);
   for (const id of ids) {
     const cell = D.overlayGet(heap, id);
-    if (!cell || !cell.fields) continue;
+    if (!cell) continue;
     const original = g.renamed.get(cell);
     if (original) { heap = D.overlaySet(heap, id, original); continue; }
-    const next = mapCell(cell, () => back);
+    const next = mapCell(cell, () => backVal, ctx);
     if (next !== cell) heap = D.overlaySet(heap, id, next);
   }
   let out = heap === exitState.heap ? exitState : D.withHeap(exitState, heap);
   if (out.path) {
-    const np = back(out.path);
+    const np = backPath(out.path);
     if (np !== out.path) out = D.withPath(out, np);
   }
   return out;
+}
+
+// Clean a thrown exit state on callback job exit so `@prev:` instances never
+// leak into persisted state through uncaught throws.
+function leaveThrownState(ctx, entryState, thrownState) {
+  return leaveJob(ctx, entryState, thrownState);
+}
+
+// Clean both `result.exitState` and every state in `result.thrownStates` when
+// leaving a callback job.
+function leaveJobResult(ctx, entryState, result) {
+  if (!result) return result;
+  const exitState = leaveJob(ctx, entryState, result.exitState);
+  let thrownStates = result.thrownStates;
+  let thrownChanged = false;
+  if (Array.isArray(thrownStates) && thrownStates.length > 0) {
+    const nextThrown = new Array(thrownStates.length);
+    for (let i = 0; i < thrownStates.length; i++) {
+      const cleaned = leaveThrownState(ctx, entryState, thrownStates[i]);
+      nextThrown[i] = cleaned;
+      if (cleaned !== thrownStates[i]) thrownChanged = true;
+    }
+    if (thrownChanged) thrownStates = nextThrown;
+  }
+  if (exitState === result.exitState && !thrownChanged) return result;
+  return Object.assign({}, result, { exitState, thrownStates });
 }
 
 // --- Jobs and source mutation ----------------------------------------------
@@ -394,13 +590,21 @@ function aliasGroupKey(ctx, name) {
 // A field symbol `name` was allocated for `parentName.prop`.
 function noteFieldSymbol(ctx, parentName, prop, name) {
   if (!ctx._aliasGroupOf) { ctx._aliasGroupOf = new Map(); ctx._aliasGroups = new Map(); }
-  const key = aliasGroupKey(ctx, parentName) + '::' + prop;
+  const parentGroup = aliasGroupKey(ctx, parentName);
+  const key = parentGroup + '::' + prop;
   ctx._aliasGroupOf.set(name, key);
   let members = ctx._aliasGroups.get(key);
   if (!members) { members = new Set(); ctx._aliasGroups.set(key, members); }
   members.add(name);
-  // A new version of a field whose group is already marked is marked too.
-  if (ctx._mutatedGroups && ctx._mutatedGroups.has(key)) {
+  // A new version of a field whose own group, parent group, or parent symbol
+  // is already marked mutated is marked mutated too.
+  const parentMutated = !!(
+    (ctx._mutatedGroups && (ctx._mutatedGroups.has(key) || ctx._mutatedGroups.has(parentGroup))) ||
+    (ctx._mutatedSyms && ctx._mutatedSyms.has(parentName))
+  );
+  if (parentMutated) {
+    if (!ctx._mutatedGroups) ctx._mutatedGroups = new Set();
+    ctx._mutatedGroups.add(key);
     if (!ctx._mutatedSyms) ctx._mutatedSyms = new Set();
     ctx._mutatedSyms.add(name);
   }
@@ -413,23 +617,36 @@ function markOpaqueMutated(ctx, value) {
   const variants = D.disjunctVariants(value);
   for (let i = 0; i < variants.length; i++) {
     const v = variants[i];
-    if (!v || v.kind !== D.V.OPAQUE) continue;
+    if (!v || (v.kind !== D.V.OPAQUE && v.kind !== D.V.TOP)) continue;
     if (v.refinedProps) touchesRefinement = true;
+    if (v.kind === D.V.TOP && ctx._hasRefinements) touchesRefinement = true;
     if (!v.formula || !v.formula.sorts) {
       if (ctx._refinedUnnamed) touchesRefinement = true;
       continue;
     }
     if (!ctx._mutatedSyms) ctx._mutatedSyms = new Set();
+    if (!ctx._mutatedGroups) ctx._mutatedGroups = new Set();
     for (const s in v.formula.sorts) {
       const group = aliasGroupKey(ctx, s);
-      if (ctx._refinedGroups && ctx._refinedGroups.has(group)) touchesRefinement = true;
+      const descPrefix = group + '::';
+      ctx._mutatedGroups.add(group);
+      if (ctx._refinedGroups) {
+        if (ctx._refinedGroups.has(group)) {
+          touchesRefinement = true;
+        } else {
+          for (const rg of ctx._refinedGroups) {
+            if (rg.startsWith(descPrefix)) { touchesRefinement = true; break; }
+          }
+        }
+      }
       if (!ctx._mutatedSyms.has(s)) { ctx._mutatedSyms.add(s); any = true; }
-      const members = ctx._aliasGroups && ctx._aliasGroups.get(group);
-      if (members) {
-        if (!ctx._mutatedGroups) ctx._mutatedGroups = new Set();
-        ctx._mutatedGroups.add(group);
-        for (const m of members) {
-          if (!ctx._mutatedSyms.has(m)) { ctx._mutatedSyms.add(m); any = true; }
+      if (ctx._aliasGroups) {
+        for (const [gk, members] of ctx._aliasGroups) {
+          if (gk !== group && !gk.startsWith(descPrefix)) continue;
+          ctx._mutatedGroups.add(gk);
+          for (const m of members) {
+            if (!ctx._mutatedSyms.has(m)) { ctx._mutatedSyms.add(m); any = true; }
+          }
         }
       }
     }
@@ -474,5 +691,5 @@ module.exports = {
   beginJob, noteSourceRead, invalidateSource, markOpaqueMutated, isMutatedSym,
   noteFieldSymbol, noteRefinement, refinementLive,
   markCurrent, isCurrent, isInstance, baseOf, locationOf, instanceFor,
-  mapValueFormulas, enterJob, leaveJob,
+  enterJob, leaveJob, leaveJobResult,
 };

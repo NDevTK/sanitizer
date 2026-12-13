@@ -82,881 +82,33 @@
 
 'use strict';
 
-const D = require('./domain.js');
-const RX = require('./regex.js');
+const D = require("./domain.js");
+const RX = require("./regex.js");
+const DEFAULT_TYPEDB = require("./default-typedb.js");
+const {
+  CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
+  T_WS, T_NUM, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CSS,
+  freeze, isLabelled,
+  urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
+  urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
+  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
+  attrClass, dropTokensViolatedBy,
+  TRUSTED_CONTENT, TRUSTED_ATOM,
+  litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
+  mergePositional: _mergePositional, leqPositional: _leqPositional, htmlTrusted,
+} = require("./domain/positional-facts.js");
 
-// --- Tokens ---------------------------------------------------------------
-
-const CHAR_TOKENS = Object.freeze(['<', '>', '"', "'", '&', '`', '=', ':', '/', '\\']);
-const WS_CHARS = '\t\n\f\r ';
-const T_WS = '!ws';
-const T_NUM = 'num';
-const T_ENT = '&ent';
-const T_ATOM = 'atom';
-const T_MARKUP = 'markup';
-const U_PREFIX = 'U:st:';
-const H_PREFIX = 'H:end:';
-
-const C_HTML = 'html';
-const C_URL = 'url';
-const C_NAV = 'navigation';
-const C_ORIGIN = 'url-origin';
-const C_CODE = 'code';
-const C_CSS = 'css';
-
-function charToken(c) { return '!' + c; }
-
-// Text-context threshold. Markup needs a '<' to start a tag, so "no '<'"
-// alone already makes text inert. The engine nevertheless DROPS a flow
-// in element text only for a value that also lacks '>' and '"': a
-// function that escapes less than that is a partial escaper — inert
-// here, exploitable the moment its result is reused in an attribute —
-// and stays a reported flow, which the taint-report consumer's
-// HTML-context oracle then classifies ("unsolvable" in text context)
-// instead of the engine silently discarding it. The single quote is
-// checked exactly where it matters (a single-quoted attribute value).
-function inertAsText(facts) {
-  return !!(facts && facts.has('!<') && facts.has('!>') && facts.has('!"'));
+function mergePositional(a, b, base, db) {
+  return _mergePositional(a, b, base, db || DEFAULT_TYPEDB);
 }
 
-function isContentToken(t) {
-  return t === T_WS || t === T_NUM || t === T_ENT ||
-    (t.length === 2 && t[0] === '!' && CHAR_TOKENS.indexOf(t[1]) !== -1);
+function leqPositional(a, b, db) {
+  return _leqPositional(a, b, db || DEFAULT_TYPEDB);
 }
-
-function findPrefixed(set, prefix) {
-  if (!set) return null;
-  for (const t of set) {
-    if (t.length > prefix.length && t.startsWith(prefix)) return t.slice(prefix.length);
-  }
-  return null;
-}
-
-// --- URL-prefix automaton --------------------------------------------------
-//
-// Decides, from the START of a URL string, whether its scheme (and
-// origin) can still be chosen by an attacker. It follows the WHATWG URL
-// parser where that matters: leading C0-control/space is stripped, TAB
-// / LF / CR are removed everywhere, schemes are ASCII case-insensitive,
-// `\` is `/` for special schemes, extra slashes before the host are
-// skipped.
-//
-// States (strings):
-//   '0'      nothing yet
-//   'x:<p>'  fixed text <p> so far is a proper prefix-or-whole of a
-//            safe scheme name (may still become "<scheme>:")
-//   'X'      fixed alpha-led scheme-character text that is not a safe
-//            scheme prefix (e.g. "java")
-//   'T'      attacker-derived text with no ':' and no '/' '\' so far
-//            (possibly empty)
-//   'Ts'     attacker-derived text with no ':' (may contain slashes)
-//   '/'      exactly one leading slash
-//   'a0' 'a1' after "http:" / "http:/"
-//   'hE'     in the authority, host still empty
-//   'h1'     in the authority, host so far fixed by trusted text
-//   'h0'     in the authority, host influenced by the attacker
-//   'O'      decided: scheme safe AND origin not attacker-chosen
-//   'S'      decided: scheme safe, origin may be attacker-chosen
-//   'J'      trusted text selected a script / unknown scheme
-//            (`javascript:` …): what follows is code
-//   'W' 'Wo' the value AS A WHOLE resolves to a safe-scheme URL ('Wo':
-//            with a non-attacker origin), proven by parsing it; nothing
-//            is known once more text is appended
-//   'B'      attacker-influenced scheme: unsafe
-const SPECIAL_SAFE_SCHEMES = Object.freeze(['http', 'https', 'ws', 'wss', 'ftp']);
-const OTHER_SAFE_SCHEMES = Object.freeze(['mailto', 'tel', 'sms']);
-const ALL_SAFE_SCHEMES = Object.freeze(SPECIAL_SAFE_SCHEMES.concat(OTHER_SAFE_SCHEMES));
-
-function isSafeSchemePrefix(p) {
-  for (let i = 0; i < ALL_SAFE_SCHEMES.length; i++) {
-    if (ALL_SAFE_SCHEMES[i].startsWith(p)) return true;
-  }
-  return false;
-}
-
-function isAlphaCode(c) { return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A); }
-function isSchemeCode(c) {
-  return isAlphaCode(c) || (c >= 0x30 && c <= 0x39) || c === 0x2B || c === 0x2D || c === 0x2E;
-}
-
-// One character. `chosen` = the character at this position is not fixed
-// by trusted text (an attacker picks it from a set).
-function urlStep(st, c, chosen) {
-  if (c === 0x09 || c === 0x0A || c === 0x0D) return st;
-  if (st === 'O' || st === 'S' || st === 'J' || st === 'B') return st;
-  if (st === 'W' || st === 'Wo') return 'B';
-  const isSlash = c === 0x2F || c === 0x5C;
-  if (st === '0') {
-    if (c <= 0x20) return '0';
-    if (isAlphaCode(c)) {
-      if (chosen) return 'T';
-      const p = String.fromCharCode(c).toLowerCase();
-      return isSafeSchemePrefix(p) ? 'x:' + p : 'X';
-    }
-    if (isSlash) return '/';
-    return 'O';
-  }
-  if (st === 'X' || st.charCodeAt(0) === 0x78 /* x:<p> */) {
-    const p = st === 'X' ? null : st.slice(2);
-    if (isSchemeCode(c)) {
-      if (chosen) return 'T';
-      if (p === null) return 'X';
-      const np = p + String.fromCharCode(c).toLowerCase();
-      return isSafeSchemePrefix(np) ? 'x:' + np : 'X';
-    }
-    if (c === 0x3A) {
-      if (p !== null && SPECIAL_SAFE_SCHEMES.indexOf(p) !== -1) return 'a0';
-      if (p !== null && OTHER_SAFE_SCHEMES.indexOf(p) !== -1) return 'S';
-      return chosen ? 'B' : 'J';
-    }
-    return 'O';
-  }
-  if (st === 'T') {
-    if (isSchemeCode(c)) return 'T';
-    if (c === 0x3A) return 'B';
-    if (isSlash) return '/';
-    return 'O';
-  }
-  if (st === 'Ts') {
-    if (isSchemeCode(c)) return 'Ts';
-    if (c === 0x3A) return 'B';
-    return 'S';
-  }
-  if (st === '/') {
-    return isSlash ? 'hE' : 'O';
-  }
-  if (st === 'a0') return isSlash ? 'a1' : 'S';
-  if (st === 'a1') return isSlash ? 'hE' : 'S';
-  if (st === 'hE') {
-    if (isSlash) return 'hE';
-    if (c === 0x3F || c === 0x23) return 'S';
-    return chosen ? 'h0' : 'h1';
-  }
-  if (st === 'h1') {
-    if (isSlash || c === 0x3F || c === 0x23) return 'O';
-    if (c === 0x40) return chosen ? 'h0' : 'hE';
-    return chosen ? 'h0' : 'h1';
-  }
-  if (st === 'h0') {
-    if (isSlash || c === 0x3F || c === 0x23) return 'S';
-    return 'h0';
-  }
-  return 'B';
-}
-
-function urlRun(st, text) {
-  for (let i = 0; i < text.length; i++) {
-    st = urlStep(st, text.charCodeAt(i), false);
-    if (st === 'O' || st === 'S' || st === 'J' || st === 'B') return st;
-  }
-  return st;
-}
-
-// Representative characters of the automaton's character categories.
-const URL_CATEGORY_REPS = Object.freeze([
-  0x20,       // leading-strippable control / space
-  0x09,       // removed everywhere
-  0x61,       // alpha
-  0x31,       // other scheme characters
-  0x3A, 0x2F, 0x5C, 0x3F, 0x23, 0x40,
-  0x5F,       // everything else
-]);
-const URL_CATEGORY_SETS = Object.freeze([
-  RX.csNormalize([[0x00, 0x08], [0x0B, 0x0C], [0x0E, 0x20]]),
-  RX.csNormalize([[0x09, 0x0A], [0x0D, 0x0D]]),
-  RX.csNormalize([[0x41, 0x5A], [0x61, 0x7A]]),
-  RX.csNormalize([[0x30, 0x39], [0x2B, 0x2B], [0x2D, 0x2E]]),
-  [[0x3A, 0x3A]], [[0x2F, 0x2F]], [[0x5C, 0x5C]], [[0x3F, 0x3F]], [[0x23, 0x23]], [[0x40, 0x40]],
-  null,
-]);
-const URL_OTHER_SET = (() => {
-  let acc = [];
-  for (let i = 0; i < URL_CATEGORY_SETS.length; i++) {
-    if (URL_CATEGORY_SETS[i]) acc = RX.csUnion(acc, URL_CATEGORY_SETS[i]);
-  }
-  return RX.csNegate(acc);
-})();
-
-// If `set` denotes one fixed character up to ASCII case (a literal in a
-// regex, possibly closed under /i), return its lower-case code; else -1.
-function fixedCharOf(set) {
-  if (set === null) return -1;
-  const n = RX.csSize(set);
-  if (n === 1) return set[0][0];
-  if (n > 4) return -1;
-  let lower = -1;
-  for (let i = 0; i < set.length; i++) {
-    for (let cp = set[i][0]; cp <= set[i][1]; cp++) {
-      let canon = cp;
-      if (cp >= 0x41 && cp <= 0x5A) canon = cp + 32;
-      else if (cp === 0x17F) canon = 0x73;
-      else if (cp === 0x212A) canon = 0x6B;
-      if (lower === -1) lower = canon;
-      else if (lower !== canon) return -1;
-    }
-  }
-  return isAlphaCode(lower) ? lower : -1;
-}
-
-// Step over a regex edge consuming one character from `set`.
-function urlStepSet(st, set) {
-  const out = new Set();
-  const fixed = fixedCharOf(set);
-  if (fixed !== -1) {
-    out.add(urlStep(st, fixed, false));
-    return out;
-  }
-  for (let i = 0; i < URL_CATEGORY_REPS.length; i++) {
-    const catSet = URL_CATEGORY_SETS[i] || URL_OTHER_SET;
-    if (set === null || RX.csIntersects(set, catSet)) {
-      out.add(urlStep(st, URL_CATEGORY_REPS[i], true));
-    }
-  }
-  return out;
-}
-
-// A string that ENDS in state `st`: is it inert as a navigation URL /
-// does it have a non-attacker origin?
-function urlFinalSchemeSafe(st) { return st !== 'J' && st !== 'B'; }
-function urlFinalOriginSafe(st) {
-  return st === '0' || st === 'X' || st === 'T' || st === '/' || st === 'h1' || st === 'O' ||
-    st === 'Wo' || st.charCodeAt(0) === 0x78;
-}
-// A string with a prefix reaching `st`, followed by ARBITRARY attacker
-// text: which decided state does it collapse to ('O', 'S' or 'B')?
-function urlAfterArbitrary(st) {
-  if (st === 'O') return 'O';
-  if (st === 'S' || st === '/' || st === 'a0' || st === 'a1' || st === 'hE' || st === 'h1' || st === 'h0') return 'S';
-  return 'B';
-}
-
-// A tainted atom with facts `facts` placed at state `st`. `decoded`:
-// the atom sits in an HTML attribute value, i.e. character references
-// are decoded before the URL is parsed.
-function urlHole(st, facts, decoded) {
-  if (st === 'O' || st === 'S' || st === 'B') return st;
-  if (st === 'J') return facts && facts.has(T_NUM) ? 'J' : 'B';
-  if (st === 'W' || st === 'Wo') return 'B';
-  const has = (t) => !!(facts && facts.has(t));
-  // Character-absence facts survive entity decoding only when no
-  // reference can decode to the character.
-  const stable = !decoded || has(charToken('&')) || has(T_ENT);
-  const noColon = stable && has(charToken(':'));
-  const noSlash = stable && has(charToken('\\')) && has(charToken('/')) && !(decoded && has(T_ENT) && !has(charToken('&')));
-  if (st === '0') {
-    const own = findPrefixed(facts, U_PREFIX);
-    if (own !== null && (own === 'O' || own === 'S')) return own;
-    if (own !== null && stable) return own;
-    if (noColon) return noSlash ? 'T' : 'Ts';
-    return 'B';
-  }
-  if (st === 'X' || st.charCodeAt(0) === 0x78) return noColon ? 'T' : 'B';
-  if (st === 'T') return noColon ? (noSlash ? 'T' : 'Ts') : 'B';
-  if (st === 'Ts') return noColon ? 'Ts' : 'B';
-  if (st === '/') return noSlash ? '/' : 'S';
-  return 'S';
-}
-
-// A trusted, non-concrete string at state `st`: assumed empty or benign.
-function urlTrusted(st) {
-  return st === 'hE' ? 'h1' : st;
-}
-
-// --- HTML tokenizer state --------------------------------------------------
-//
-// A faithful-enough subset of the WHATWG tokenizer to know, at any
-// offset of trusted markup, what kind of place a tainted atom would land
-// in. State object:
-//   k     'data' | 'tagopen' | 'endtagopen' | 'tagname' | 'battr' |
-//         'attrname' | 'aattrname' | 'battrval' | 'val' | 'aval' |
-//         'selfclose' | 'bogus' | 'decl' | 'comment' | 'raw' |
-//         'plaintext' | 'unknown'
-//   tag   current tag name / raw-text element name (lower case)
-//   end   the current tag is an end tag
-//   attr  current attribute name (lower case)
-//   q     'd' | 's' | 'u' quoting of the current value
-//   ac    attribute class: 'p' plain, 'u' URL (scheme), 'o' URL (origin),
-//         'c' code-like (event handler, style, srcdoc, refresh)
-//   u     URL automaton state of the current URL attribute value
-//   m     partial match buffer (end tag in raw text, `<!-` …)
-//   c     comment sub-state
-//   rk    raw-text kind: 'rcdata' | 'rawtext' | 'script' | 'style'
-//   fo    foreign content (svg / math) has been opened
-const HTML_DATA = Object.freeze({ k: 'data' });
-const HTML_UNKNOWN = Object.freeze({ k: 'unknown' });
-
-function htmlSer(s) {
-  if (s.k === 'data' && !s.fo) return 'data';
-  return [s.k, s.tag || '', s.end ? '1' : '', s.attr || '', s.q || '', s.ac || '', s.u || '',
-    s.m || '', s.c || '', s.rk || '', s.fo ? '1' : ''].join('\u0001');
-}
-
-function htmlDe(str) {
-  if (str === 'data') return HTML_DATA;
-  const f = str.split('\u0001');
-  if (f.length !== 11) return HTML_UNKNOWN;
-  const s = { k: f[0] };
-  if (f[1]) s.tag = f[1];
-  if (f[2]) s.end = true;
-  if (f[3]) s.attr = f[3];
-  if (f[4]) s.q = f[4];
-  if (f[5]) s.ac = f[5];
-  if (f[6]) s.u = f[6];
-  if (f[7]) s.m = f[7];
-  if (f[8]) s.c = f[8];
-  if (f[9]) s.rk = f[9];
-  if (f[10]) s.fo = true;
-  return s;
-}
-
-const RAW_KINDS = Object.freeze({
-  script: 'script', style: 'style',
-  textarea: 'rcdata', title: 'rcdata',
-  xmp: 'rawtext', iframe: 'rawtext', noembed: 'rawtext', noframes: 'rawtext',
-});
-
-function isWsCode(c) { return c === 0x09 || c === 0x0A || c === 0x0C || c === 0x0D || c === 0x20; }
-function lowerChar(c) {
-  return (c >= 0x41 && c <= 0x5A) ? String.fromCharCode(c + 32) : String.fromCharCode(c);
-}
-
-// Classify an attribute from the TypeDB: the element type's property
-// sink for the attribute, then the element-independent attribute sinks.
-function attrClass(db, tag, attr) {
-  if (attr.startsWith('on')) return 'c';
-  if (db) {
-    const typeName = db.tagMap && Object.prototype.hasOwnProperty.call(db.tagMap, tag) ? db.tagMap[tag] : null;
-    if (typeName) {
-      const idx = attrSinkIndex(db);
-      const byAttr = idx[typeName];
-      if (byAttr && Object.prototype.hasOwnProperty.call(byAttr, attr)) return byAttr[attr];
-    }
-    const generic = db.attrSinks && Object.prototype.hasOwnProperty.call(db.attrSinks, attr) ? db.attrSinks[attr] : null;
-    if (generic === 'code' || generic === 'css' || generic === 'html') return 'c';
-    if (generic === 'url' && (!typeName || attr.indexOf(':') !== -1)) return 'u';
-  }
-  return 'p';
-}
-
-// typeName -> { lower-case attribute name -> class }, built once per
-// TypeDB from the property sinks of every tag-mapped element type
-// (walking `extends`).
-function attrSinkIndex(db) {
-  if (db._attrSinkIndex) return db._attrSinkIndex;
-  const out = Object.create(null);
-  const types = db.types || {};
-  for (const tag in db.tagMap) {
-    if (!Object.prototype.hasOwnProperty.call(db.tagMap, tag)) continue;
-    const typeName = db.tagMap[tag];
-    if (out[typeName]) continue;
-    const byAttr = Object.create(null);
-    const seen = new Set();
-    let cur = typeName;
-    while (cur && !seen.has(cur)) {
-      seen.add(cur);
-      const td = types[cur];
-      if (!td) break;
-      if (td.props) {
-        for (const p in td.props) {
-          if (!Object.prototype.hasOwnProperty.call(td.props, p)) continue;
-          const desc = td.props[p];
-          if (!desc || !desc.sink) continue;
-          const a = p.toLowerCase();
-          if (Object.prototype.hasOwnProperty.call(byAttr, a)) continue;
-          let cls = 'c';
-          if (desc.sink === 'url' || desc.sink === 'navigation') {
-            cls = desc.exploit === 'url-script' ? 'o'
-              : (desc.exploit === 'url-javascript-scheme' ? 'u' : 'c');
-          } else if (desc.sink === 'text') {
-            cls = 'p';
-          }
-          byAttr[a] = cls;
-        }
-      }
-      cur = td.extends || null;
-    }
-    out[typeName] = byAttr;
-  }
-  Object.defineProperty(db, '_attrSinkIndex', { value: out, enumerable: false, configurable: true });
-  return out;
-}
-
-// Advance the tokenizer over trusted text. Returns the new state object;
-// `sink.bad` is set when a URL attribute value turns into an
-// attacker-influenced unsafe URL while reading trusted text (the
-// attacker supplied the scheme name, the trusted text the colon).
-function htmlRun(db, state, text, sink) {
-  if (state.k === 'unknown' || state.k === 'plaintext' || text.length === 0) return state;
-  let s = Object.assign({}, state);
-  const emitTag = () => {
-    const tag = s.tag || '';
-    const fo = !!s.fo;
-    if (s.end) {
-      s = fo ? { k: 'data', fo: true } : { k: 'data' };
-      return;
-    }
-    if (tag === 'svg' || tag === 'math') { s = { k: 'data', fo: true }; return; }
-    if (tag === 'plaintext') { s = { k: 'plaintext' }; return; }
-    if (tag === 'noscript') { s = { k: 'unknown' }; return; }
-    if (Object.prototype.hasOwnProperty.call(RAW_KINDS, tag)) {
-      // Inside foreign content these elements are ordinary elements,
-      // unless an HTML integration point intervened: undecidable here.
-      if (fo && tag !== 'script') { s = { k: 'unknown' }; return; }
-      s = { k: 'raw', tag, rk: RAW_KINDS[tag], m: '' };
-      if (fo) s.fo = true;
-      return;
-    }
-    s = fo ? { k: 'data', fo: true } : { k: 'data' };
-  };
-  const startValue = (q) => {
-    s.k = 'val';
-    s.q = q;
-    s.ac = attrClass(db, s.tag || '', s.attr || '');
-    s.u = (s.ac === 'u' || s.ac === 'o') ? '0' : '';
-  };
-  const valueChar = (c) => {
-    if (s.ac !== 'u' && s.ac !== 'o') return;
-    // A character reference in trusted URL text: its decoded value is
-    // not modelled, so the URL prefix becomes undecided-for-good unless
-    // already decided.
-    if (c === 0x26) {
-      if (s.u !== 'O' && s.u !== 'S' && s.u !== 'J' && s.u !== 'B') {
-        s.u = (s.u === 'T' || s.u === 'Ts') ? 'B' : 'J';
-        if (s.u === 'B' && sink) sink.bad = true;
-      }
-      return;
-    }
-    const before = s.u;
-    s.u = urlStep(s.u, c, false);
-    if (s.u === 'B' && before !== 'B' && sink) sink.bad = true;
-  };
-  let i = 0;
-  const n = text.length;
-  while (i < n) {
-    const c = text.charCodeAt(i);
-    switch (s.k) {
-      case 'data':
-        if (c === 0x3C) s.k = 'tagopen';
-        i++;
-        break;
-      case 'tagopen':
-        if (isAlphaCode(c)) { s.k = 'tagname'; s.tag = lowerChar(c); s.end = false; i++; }
-        else if (c === 0x21) { s.k = 'decl'; s.m = ''; i++; }
-        else if (c === 0x2F) { s.k = 'endtagopen'; i++; }
-        else if (c === 0x3F) { s.k = 'bogus'; i++; }
-        else { s.k = 'data'; }                       // reprocess in data
-        break;
-      case 'endtagopen':
-        if (isAlphaCode(c)) { s.k = 'tagname'; s.tag = lowerChar(c); s.end = true; i++; }
-        else if (c === 0x3E) { s.k = 'data'; i++; }
-        else { s.k = 'bogus'; i++; }
-        break;
-      case 'tagname':
-        if (isWsCode(c)) s.k = 'battr';
-        else if (c === 0x2F) s.k = 'selfclose';
-        else if (c === 0x3E) emitTag();
-        else s.tag += lowerChar(c);
-        i++;
-        break;
-      case 'battr':
-        if (isWsCode(c)) { i++; }
-        else if (c === 0x2F) { s.k = 'selfclose'; i++; }
-        else if (c === 0x3E) { emitTag(); i++; }
-        else { s.k = 'attrname'; s.attr = lowerChar(c); i++; }
-        break;
-      case 'attrname':
-        if (isWsCode(c)) s.k = 'aattrname';
-        else if (c === 0x2F) s.k = 'selfclose';
-        else if (c === 0x3E) emitTag();
-        else if (c === 0x3D) s.k = 'battrval';
-        else s.attr += lowerChar(c);
-        i++;
-        break;
-      case 'aattrname':
-        if (isWsCode(c)) { i++; }
-        else if (c === 0x2F) { s.k = 'selfclose'; i++; }
-        else if (c === 0x3D) { s.k = 'battrval'; i++; }
-        else if (c === 0x3E) { emitTag(); i++; }
-        else { s.k = 'attrname'; s.attr = lowerChar(c); i++; }
-        break;
-      case 'battrval':
-        if (isWsCode(c)) { i++; }
-        else if (c === 0x22) { startValue('d'); i++; }
-        else if (c === 0x27) { startValue('s'); i++; }
-        else if (c === 0x3E) { emitTag(); i++; }
-        else { startValue('u'); }                    // reprocess as value
-        break;
-      case 'val':
-        if (s.q === 'd' && c === 0x22) { s.k = 'aval'; }
-        else if (s.q === 's' && c === 0x27) { s.k = 'aval'; }
-        else if (s.q === 'u' && isWsCode(c)) { s.k = 'battr'; }
-        else if (s.q === 'u' && c === 0x3E) { emitTag(); }
-        else valueChar(c);
-        i++;
-        break;
-      case 'aval':
-        if (isWsCode(c)) { s.k = 'battr'; i++; }
-        else if (c === 0x2F) { s.k = 'selfclose'; i++; }
-        else if (c === 0x3E) { emitTag(); i++; }
-        else { s.k = 'battr'; }                      // reprocess
-        break;
-      case 'selfclose':
-        if (c === 0x3E) { emitTag(); i++; }
-        else { s.k = 'battr'; }                      // reprocess
-        break;
-      case 'bogus':
-        if (c === 0x3E) s = s.fo ? { k: 'data', fo: true } : { k: 'data' };
-        i++;
-        break;
-      case 'decl':
-        if (s.m === '' && c === 0x2D) { s.m = '-'; i++; }
-        else if (s.m === '-' && c === 0x2D) { s.k = 'comment'; s.c = 'start'; s.m = ''; i++; }
-        else if (s.fo && c === 0x5B) { s = { k: 'unknown' }; i = n; }   // CDATA in foreign content
-        else { s.k = 'bogus'; s.m = ''; }            // reprocess
-        break;
-      case 'comment': {
-        const cs = s.c;
-        if (cs === 'start') {
-          if (c === 0x2D) s.c = 'startdash';
-          else if (c === 0x3E) s = s.fo ? { k: 'data', fo: true } : { k: 'data' };
-          else s.c = 'body';
-        } else if (cs === 'startdash') {
-          if (c === 0x2D) s.c = 'end';
-          else if (c === 0x3E) s = s.fo ? { k: 'data', fo: true } : { k: 'data' };
-          else s.c = 'body';
-        } else if (cs === 'body') {
-          if (c === 0x2D) s.c = 'enddash';
-        } else if (cs === 'enddash') {
-          s.c = c === 0x2D ? 'end' : 'body';
-        } else if (cs === 'end') {
-          if (c === 0x3E) s = s.fo ? { k: 'data', fo: true } : { k: 'data' };
-          else if (c === 0x21) s.c = 'endbang';
-          else if (c !== 0x2D) s.c = 'body';
-        } else {
-          if (c === 0x2D) s.c = 'enddash';
-          else if (c === 0x3E) s = s.fo ? { k: 'data', fo: true } : { k: 'data' };
-          else s.c = 'body';
-        }
-        i++;
-        break;
-      }
-      case 'raw': {
-        // Looking for `</tag` followed by whitespace, `/` or `>`.
-        const m = s.m || '';
-        const want = '</' + s.tag;
-        if (m.length === want.length) {
-          if (isWsCode(c)) { s = { k: 'battr', tag: s.tag, end: true, fo: s.fo }; if (!s.fo) delete s.fo; i++; }
-          else if (c === 0x2F) { s = { k: 'selfclose', tag: s.tag, end: true, fo: s.fo }; if (!s.fo) delete s.fo; i++; }
-          else if (c === 0x3E) { s = s.fo ? { k: 'data', fo: true } : { k: 'data' }; i++; }
-          else { s.m = ''; }                         // not an end tag: reprocess
-          break;
-        }
-        const ch = lowerChar(c);
-        if (ch === want[m.length]) {
-          s.m = m + ch;
-          i++;
-        } else if (m.length > 0) {
-          // A script containing `<!--` can enter the "double escaped"
-          // tokenizer states where `</script>` no longer closes it.
-          if (s.rk === 'script' && m === '<' && c === 0x21) { s = { k: 'unknown' }; i = n; break; }
-          s.m = '';                                  // reprocess from scratch
-        } else {
-          i++;
-        }
-        break;
-      }
-      default:
-        i = n;
-        break;
-    }
-  }
-  return s;
-}
-
-// Place a tainted atom carrying `facts` at tokenizer state `st`.
-// Returns { ok, state }.
-function htmlHole(db, st, facts) {
-  const has = (t) => !!(facts && facts.has(t));
-  // An atom right after `attr=` starts an unquoted value.
-  const s = valueClassFor(db, resolveValueStart(db, st));
-  if (has(T_NUM)) {
-    // Inert scalar text never changes the context kind; it only extends
-    // the name / value being read.
-    if (s.k === 'tagopen') return { ok: true, state: s.fo ? { k: 'data', fo: true } : HTML_DATA };
-    if (s.k === 'val' && (s.ac === 'u' || s.ac === 'o')) {
-      const u = urlHole(s.u, facts, true);
-      return { ok: u !== 'B', state: Object.assign({}, s, { u }) };
-    }
-    return { ok: true, state: s };
-  }
-  switch (s.k) {
-    case 'data':
-      if (inertAsText(facts)) return { ok: true, state: s };
-      if (has(T_MARKUP) && has(T_ATOM) && !s.fo) return { ok: true, state: s };
-      return { ok: false, state: s };
-    case 'plaintext':
-      return { ok: true, state: s };
-    case 'raw':
-      if ((s.rk === 'rcdata' || s.rk === 'rawtext') && !s.m && inertAsText(facts)) {
-        return { ok: true, state: s };
-      }
-      return { ok: false, state: s };
-    case 'val': {
-      const cur = s;
-      const q = cur.q;
-      let quoteOk;
-      if (q === 'd') quoteOk = has(charToken('"'));
-      else if (q === 's') quoteOk = has(charToken("'"));
-      else {
-        quoteOk = has(T_WS) && has(charToken('>')) && has(charToken('"')) && has(charToken("'")) &&
-          has(charToken('=')) && has(charToken('<')) && has(charToken('`'));
-      }
-      if (!quoteOk) return { ok: false, state: cur };
-      if (cur.ac === 'p') return { ok: true, state: cur };
-      if (cur.ac === 'c') return { ok: false, state: cur };
-      const u = urlHole(cur.u, facts, true);
-      const next = Object.assign({}, cur, { u });
-      if (u === 'B') return { ok: false, state: next };
-      // An origin-class attribute must not let the attacker pick the
-      // host: 'Ts' / 'S' already concede that.
-      if (cur.ac === 'o' && (u === 'S' || u === 'Ts')) return { ok: false, state: next };
-      return { ok: true, state: next };
-    }
-    default:
-      return { ok: false, state: s };
-  }
-}
-
-// A stored 'val' state names its attribute class as the TypeDB in use
-// when it was computed saw it. If the TypeDB at hand classifies the
-// attribute differently, the class is corrected and a URL prefix that
-// was not tracked is undecided-for-good.
-function valueClassFor(db, s) {
-  if (s.k !== 'val') return s;
-  const ac = attrClass(db, s.tag || '', s.attr || '');
-  if (ac === s.ac) return s;
-  return Object.assign({}, s, { ac, u: (ac === 'u' || ac === 'o') ? 'B' : '' });
-}
-
-// Content facts tracked for untainted built strings: the characters that
-// can change the tokenizer state inside element text or an attribute
-// value.
-const TRUSTED_CONTENT = Object.freeze(['!<', '!>', '!"', "!'", T_WS]);
-const TRUSTED_CONTENT_ALL = Object.freeze(new Set(TRUSTED_CONTENT));
-
-// Place an untainted, non-concrete piece `d` (see `describeOperand`) at
-// tokenizer state `st`. Returns the state after it.
-function htmlTrusted(db, st, d) {
-  if (st.k === 'unknown' || st.k === 'plaintext') return st;
-  // Number / boolean text: digits, letters, '.', '+', '-'.
-  if (d.num) return htmlRun(db, st, '0', null);
-  const s = valueClassFor(db, resolveValueStart(db, st));
-  const has = (t) => !d.built || d.content.has(t);
-  switch (s.k) {
-    case 'data':
-      if (has('!<')) return s;
-      // Built text with markup of its own: known only from the plain
-      // data state, where its summary was computed.
-      return (d.built && !s.fo) ? d.h : HTML_UNKNOWN;
-    case 'val': {
-      let stays;
-      if (s.q === 'd') stays = has('!"');
-      else if (s.q === 's') stays = has("!'");
-      else stays = has(T_WS) && has('!>') && has('!"') && has("!'");
-      if (!stays) return HTML_UNKNOWN;
-      if (s.ac !== 'u' && s.ac !== 'o') return s;
-      return Object.assign({}, s, { u: d.built ? urlBuilt(s.u, d.u) : urlTrusted(s.u) });
-    }
-    case 'raw':
-      return (!s.m && has('!<')) ? s : HTML_UNKNOWN;
-    case 'comment':
-      return (!d.built && s.c === 'body') ? s : HTML_UNKNOWN;
-    default:
-      // Tag open, tag name, attribute name, between attributes, after a
-      // closing quote, declaration: the piece could continue anything.
-      return HTML_UNKNOWN;
-  }
-}
-
-// A built untainted string whose own URL state (from the start of a URL)
-// is `bu`, appended at URL state `u`.
-function urlBuilt(u, bu) {
-  if (u === '0') return bu;
-  if (u === 'O' || u === 'S' || u === 'J' || u === 'B') return u;
-  return 'B';
-}
-
-// --- Summaries of untainted strings ----------------------------------------
-//
-//   { built: false }                          empty text, or an unknown
-//                                             value assumed well-formed
-//   { built: true, h, u, content, simple }    h: tokenizer state after it
-//                                             (from data), u: URL state
-//                                             after it (from '0'),
-//                                             content: Set ⊆ TRUSTED_CONTENT
-const TRUSTED_ATOM = Object.freeze({ built: false });
-const HTML_UNKNOWN_SER = htmlSer(HTML_UNKNOWN);
-
-let _lastDb = null;
-function summaryDb() { return _lastDb || defaultDb(); }
-
-const _litMemo = new WeakMap();   // db -> Map(text -> summary)
-function litSummary(db, text) {
-  if (text.length === 0) return TRUSTED_ATOM;
-  let memo = _litMemo.get(db);
-  if (!memo) { memo = new Map(); _litMemo.set(db, memo); }
-  let s = memo.get(text);
-  if (s) return s;
-  const content = new Set(TRUSTED_CONTENT);
-  dropTokensViolatedBy(content, text);
-  const h = htmlRun(db, HTML_DATA, text, null);
-  // Text an unknown well-formed value may equally stand for: no markup,
-  // no quote, no scheme delimiter.
-  const simple = h.k === 'data' && !h.fo && content.has('!<') && content.has('!>') &&
-    content.has('!"') && content.has("!'") && text.indexOf(':') === -1;
-  s = Object.freeze({ built: true, h, u: urlRun('0', text), content: Object.freeze(content), simple });
-  memo.set(text, s);
-  return s;
-}
-
-function summaryFromTokens(set) {
-  const hTok = findPrefixed(set, H_PREFIX);
-  if (hTok === null) return null;
-  const uTok = findPrefixed(set, U_PREFIX);
-  const content = new Set();
-  for (let i = 0; i < TRUSTED_CONTENT.length; i++) if (set.has(TRUSTED_CONTENT[i])) content.add(TRUSTED_CONTENT[i]);
-  return { built: true, h: htmlDe(hTok), u: uTok !== null ? uTok : 'B', content, simple: false };
-}
-
-function mergeSummaries(x, y) {
-  const xa = !x.built || x.simple;
-  const ya = !y.built || y.simple;
-  if (xa && ya) return TRUSTED_ATOM;
-  const xh = x.built ? htmlSer(x.h) : 'data';
-  const yh = y.built ? htmlSer(y.h) : 'data';
-  const xu = x.built ? x.u : '0';
-  const yu = y.built ? y.u : '0';
-  const content = new Set();
-  for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
-    const t = TRUSTED_CONTENT[i];
-    if ((!x.built || x.content.has(t)) && (!y.built || y.content.has(t))) content.add(t);
-  }
-  return {
-    built: true,
-    h: xh === yh ? (x.built ? x.h : y.h) : HTML_UNKNOWN,
-    u: xu === yu ? xu : 'B',
-    content,
-    simple: false,
-  };
-}
-
-// Summary of an untainted Value (iterative over Disjunct variants).
-function trustedSummary(db, v) {
-  if (!v || v.kind === D.V.BOTTOM) return TRUSTED_ATOM;
-  const vs = v.kind === D.V.DISJUNCT && Array.isArray(v.variants) ? v.variants : [v];
-  let acc = null;
-  const add = (s) => { acc = acc === null ? s : mergeSummaries(acc, s); };
-  for (let i = 0; i < vs.length; i++) {
-    const x = vs[i];
-    if (!x || x.kind === D.V.BOTTOM) continue;
-    if (x.kind === D.V.CONCRETE) {
-      add(typeof x.value === 'string' ? litSummary(db, x.value) : TRUSTED_ATOM);
-    } else if (x.kind === D.V.ONE_OF && Array.isArray(x.values)) {
-      for (let j = 0; j < x.values.length; j++) {
-        add(typeof x.values[j] === 'string' ? litSummary(db, x.values[j]) : TRUSTED_ATOM);
-      }
-    } else {
-      add((x.sanitizedFor && summaryFromTokens(x.sanitizedFor)) || TRUSTED_ATOM);
-    }
-  }
-  return acc === null ? TRUSTED_ATOM : acc;
-}
-
-function summaryTokens(s) {
-  if (!s.built) return null;
-  const out = new Set(s.content);
-  out.add(H_PREFIX + htmlSer(s.h));
-  if (s.u !== 'B') out.add(U_PREFIX + s.u);
-  return Object.freeze(out);
-}
-
-function carriesText(v) {
-  if (!v) return false;
-  if (v.kind === D.V.CONCRETE) return typeof v.value === 'string' && v.value.length > 0;
-  return v.kind === D.V.ONE_OF || v.kind === D.V.DISJUNCT;
-}
-
-// Registered with the domain (D.registerPositionalFacts): the
-// `sanitizedFor` of the merge of `a` and `b`, given `base`, the
-// domain's own merge of the taint facts.
-//
-//   both tainted      `base` (an intersection: a positional token
-//                     survives only when both sides agree);
-//   neither tainted   the merged summary of the two untainted strings;
-//   one tainted       its facts, minus an end state the untainted side
-//                     does not share (for a tainted value a missing end
-//                     state means "unknown").
-function mergePositional(a, b, base) {
-  const la = isLabelled(a);
-  const lb = isLabelled(b);
-  if (la && lb) return base;
-  const db = summaryDb();
-  if (!la && !lb) {
-    if (!(a && a.sanitizedFor) && !(b && b.sanitizedFor) && !carriesText(a) && !carriesText(b)) return null;
-    return summaryTokens(mergeSummaries(trustedSummary(db, a), trustedSummary(db, b)));
-  }
-  if (!base) return base;
-  const hTok = findPrefixed(base, H_PREFIX);
-  const uTok = findPrefixed(base, U_PREFIX);
-  if (hTok === null && uTok === null) return base;
-  const s = trustedSummary(db, la ? b : a);
-  const sh = s.built ? htmlSer(s.h) : 'data';
-  const su = s.built ? s.u : '0';
-  const dropH = hTok !== null && hTok !== sh;
-  const dropU = uTok !== null && uTok !== su;
-  if (!dropH && !dropU) return base;
-  const out = new Set(base);
-  if (dropH) out.delete(H_PREFIX + hTok);
-  if (dropU) out.delete(U_PREFIX + uTok);
-  return freeze(out);
-}
-
-// Lattice order on the positional part: is everything `b` states about
-// a string prefix true of the untainted value `a`? (For a tainted `a`
-// the domain's subset rule already covers it.)
-function leqPositional(a, b) {
-  if (!a || !b || isLabelled(a)) return true;
-  // Disjuncts are compared variant by variant by the domain.
-  if (a.kind === D.V.DISJUNCT || b.kind === D.V.DISJUNCT) return true;
-  const bs = b.sanitizedFor || null;
-  const bH = findPrefixed(bs, H_PREFIX);
-  const bU = findPrefixed(bs, U_PREFIX);
-  const bUnknownValue = !isLabelled(b) && bH === null && (b.kind === D.V.OPAQUE || b.kind === D.V.TOP);
-  if (bH === null && bU === null && !bUnknownValue) return true;
-  if (!a.sanitizedFor && !carriesText(a)) {
-    if (bUnknownValue) return true;
-  }
-  const s = trustedSummary(summaryDb(), a);
-  if (bUnknownValue) return !s.built || s.simple;
-  const sh = s.built ? htmlSer(s.h) : 'data';
-  const su = s.built ? s.u : '0';
-  if (bH !== null && bH !== HTML_UNKNOWN_SER && bH !== sh) return false;
-  if (bU !== null && bU !== su) return false;
-  if (!isLabelled(b) && s.built) {
-    for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
-      if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
-    }
-  }
-  return true;
-}
-
-D.registerPositionalFacts({ merge: mergePositional, leq: leqPositional });
 
 // --- Fact construction ------------------------------------------------------
 
-function freeze(set) {
-  return set && set.size > 0 ? Object.freeze(set) : null;
-}
 
 // Derive every implied token for an ATOM from its content / shape facts.
 function closeAtom(tokens) {
@@ -1012,6 +164,7 @@ function factsFromLiterals(literals) {
   if (!Array.isArray(literals) || literals.length === 0) return null;
   const tokens = new Set();
   let allNum = true;
+  let allAscii = true;
   let present = '';
   let ws = false;
   const states = new Set();
@@ -1026,6 +179,7 @@ function factsFromLiterals(literals) {
     if (!(typeof v === 'number' && Number.isFinite(v)) && typeof v !== 'boolean' && !/^\d+$/.test(s)) {
       allNum = false;
     }
+    if (!urlPrefixIsAscii(s)) allAscii = false;
     states.add(urlRun('0', s));
   }
   for (let i = 0; i < CHAR_TOKENS.length; i++) {
@@ -1033,6 +187,7 @@ function factsFromLiterals(literals) {
   }
   if (!ws) tokens.add(T_WS);
   if (allNum) tokens.add(T_NUM);
+  if (allAscii) tokens.add(U_ASCII);
   return closeAtomWithUrlStates(tokens, states);
 }
 
@@ -1080,7 +235,9 @@ function closeAtomWithUrlStates(tokens, states) {
 
 // Facts for an atom that has a PREFIX driving the URL automaton into one
 // of `states`, followed by arbitrary text (`startsWith`, `^…` regex).
-function factsFromUrlPrefixStates(states) {
+// Pass `asciiDecided = true` when the prefix was proven ASCII-only and
+// not decided by a strippable whitespace character (`urlPrefixIsAscii`).
+function factsFromUrlPrefixStates(states, asciiDecided) {
   if (!states || states.size === 0) return null;
   let after = 'O';
   for (const s of states) {
@@ -1088,7 +245,9 @@ function factsFromUrlPrefixStates(states) {
     if (a === 'B') return null;
     if (a === 'S') after = 'S';
   }
-  return closeAtom([U_PREFIX + after]);
+  const tokens = [U_PREFIX + after];
+  if (asciiDecided === true) tokens.push(U_ASCII);
+  return closeAtom(tokens);
 }
 
 // Facts a successful regex guard establishes about its WHOLE subject.
@@ -1106,7 +265,11 @@ function factsFromRegexGuard(parsed) {
   if (!g.wholeString) return null;
   const nfa = RX.buildNfa(g.body, parsed.flags);
   const states = RX.runTransducer(nfa, ['0'], urlStepSet);
-  return closeAtomWithUrlStates(charSetTokens(g.alphabet), states);
+  const tokens = charSetTokens(g.alphabet);
+  if (g.alphabet !== null && RX.csSubset(g.alphabet, PRINTABLE_ASCII_SET)) {
+    tokens.add(U_ASCII);
+  }
+  return closeAtomWithUrlStates(tokens, states);
 }
 
 // Facts for a capture group's text (always a member of the group body's
@@ -1116,7 +279,11 @@ function factsFromRegexNode(node, flags) {
   if (alpha === null) return null;
   const nfa = RX.buildNfa(node, flags);
   const states = RX.runTransducer(nfa, ['0'], urlStepSet);
-  return closeAtomWithUrlStates(charSetTokens(alpha), states);
+  const tokens = charSetTokens(alpha);
+  if (RX.csSubset(alpha, PRINTABLE_ASCII_SET)) {
+    tokens.add(U_ASCII);
+  }
+  return closeAtomWithUrlStates(tokens, states);
 }
 
 const NUM_ATOM = closeAtom([T_NUM]);
@@ -1157,8 +324,6 @@ function expandSanitizes(list) {
 }
 
 // --- Operand description ----------------------------------------------------
-
-function isLabelled(v) { return !!(v && v.labels && v.labels.size > 0); }
 
 // A tainted value pinned to known finite numbers / booleans: its text is
 // inert scalar text. (A merely Number-TYPED unknown value gets no fact
@@ -1222,6 +387,7 @@ function unionFacts(a, b) {
   if (!a || a.size === 0) return b && b.size > 0 ? b : null;
   if (!b || b.size === 0) return a;
   const out = new Set(a);
+  let upgradedUrl = false;
   for (const t of b) {
     if (t.startsWith(U_PREFIX)) {
       const mine = findPrefixed(out, U_PREFIX);
@@ -1230,6 +396,7 @@ function unionFacts(a, b) {
         if ((URL_STATE_RANK[theirs] || 0) > (URL_STATE_RANK[mine] || 0)) {
           out.delete(U_PREFIX + mine);
           out.add(t);
+          upgradedUrl = true;
         }
         continue;
       }
@@ -1237,6 +404,7 @@ function unionFacts(a, b) {
     if (t.startsWith(H_PREFIX) && findPrefixed(out, H_PREFIX) !== null) continue;
     out.add(t);
   }
+  if (upgradedUrl && !b.has(U_ASCII)) out.delete(U_ASCII);
   return freeze(out);
 }
 
@@ -1257,38 +425,50 @@ function intersectFacts(a, b) {
 //   { k: 'tainted', facts }     attacker-derived (facts may be null)
 function trustedOperand(v) {
   const s = v.sanitizedFor ? summaryFromTokens(v.sanitizedFor) : null;
-  if (s) return { k: 'trusted', built: true, h: s.h, u: s.u, content: s.content };
+  if (s) return { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content };
   const num = v.kind === D.V.INTERVAL ||
     (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt'));
   return { k: 'trusted', built: false, num };
 }
 
-function describeOperand(v) {
-  if (!v || v.kind === D.V.BOTTOM) return [{ k: 'lit', text: '' }];
-  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-    const out = [];
-    for (let i = 0; i < v.variants.length; i++) {
-      const sub = describeOperand(v.variants[i]);
-      for (let j = 0; j < sub.length; j++) out.push(sub[j]);
+function describeOperand(root) {
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (!v || v.kind === D.V.BOTTOM) {
+      out.push({ k: 'lit', text: '' });
+      continue;
     }
-    return out;
-  }
-  if (isLabelled(v)) return [{ k: 'tainted', facts: factsOfValue(v) }];
-  if (v.kind === D.V.CONCRETE) {
-    const x = v.value;
-    if (x === null || typeof x !== 'object') return [{ k: 'lit', text: String(x) }];
-    return [{ k: 'trusted', built: false }];
-  }
-  if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
-    const out = [];
-    for (let i = 0; i < v.values.length; i++) {
-      const x = v.values[i];
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = v.variants.length - 1; i >= 0; i--) stack.push(v.variants[i]);
+      continue;
+    }
+    if (isLabelled(v)) {
+      out.push({ k: 'tainted', facts: factsOfValue(v) });
+      continue;
+    }
+    if (v.kind === D.V.CONCRETE) {
+      const x = v.value;
       if (x === null || typeof x !== 'object') out.push({ k: 'lit', text: String(x) });
       else out.push({ k: 'trusted', built: false });
+      continue;
     }
-    return out.length > 0 ? out : [{ k: 'trusted', built: false }];
+    if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
+      if (v.values.length === 0) {
+        out.push({ k: 'trusted', built: false });
+      } else {
+        for (let i = 0; i < v.values.length; i++) {
+          const x = v.values[i];
+          if (x === null || typeof x !== 'object') out.push({ k: 'lit', text: String(x) });
+          else out.push({ k: 'trusted', built: false });
+        }
+      }
+      continue;
+    }
+    out.push(trustedOperand(v));
   }
-  return [trustedOperand(v)];
+  return out;
 }
 
 // --- Concatenation ----------------------------------------------------------
@@ -1300,13 +480,14 @@ function leadSummary(db, d) {
   if (d.k === 'lit') {
     const sink = { bad: false };
     const st = htmlRun(db, HTML_DATA, d.text, sink);
-    return { htmlOk: true, html: st, url: urlRun('0', d.text) };
+    const ur = urlRunAscii('0', true, d.text);
+    return { htmlOk: true, html: st, url: ur.u, uAscii: ur.ascii };
   }
   if (d.k === 'trusted') {
     // A built string carries its end states; an unknown value at the
     // start of the string is a complete fragment / benign URL start.
-    if (d.built) return { htmlOk: true, html: d.h, url: d.u };
-    return { htmlOk: true, html: HTML_DATA, url: '0' };
+    if (d.built) return { htmlOk: true, html: d.h, url: d.u, uAscii: !!d.uAscii };
+    return { htmlOk: true, html: HTML_DATA, url: '0', uAscii: false };
   }
   const f = d.facts;
   const htmlOk = !!(f && f.has(C_HTML));
@@ -1316,6 +497,7 @@ function leadSummary(db, d) {
     htmlOk,
     html: hEnd !== null ? htmlDe(hEnd) : null,
     url: uSt !== null ? uSt : 'B',
+    uAscii: !!(f && f.has(U_ASCII)),
   };
 }
 
@@ -1332,14 +514,25 @@ function concatTrustedPair(db, da, dbb) {
   if (dbb.k === 'lit') h = htmlRun(db, h, dbb.text, null);
   else h = htmlTrusted(db, h, dbb);
   let u = lead.url;
-  if (dbb.k === 'lit') u = urlRun(u, dbb.text);
-  else u = dbb.built ? urlBuilt(u, dbb.u) : urlTrusted(u);
+  let uAscii = !!lead.uAscii;
+  if (dbb.k === 'lit') {
+    const ur = urlRunAscii(u, uAscii, dbb.text);
+    u = ur.u;
+    uAscii = ur.ascii;
+  } else if (u === '0' && dbb.built) {
+    u = dbb.u;
+    uAscii = !!dbb.uAscii;
+  } else if (u !== 'O' && u !== 'S') {
+    const prevAfter = urlAfterArbitrary(u);
+    u = dbb.built ? urlBuilt(u, dbb.u) : urlTrusted(u);
+    if (prevAfter === 'B' || urlAfterArbitrary(u) !== prevAfter) uAscii = false;
+  }
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, content, simple: false };
+  return { built: true, h, u, uAscii, content, simple: false };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -1408,13 +601,42 @@ function concatPair(db, da, dbb) {
 
   // --- URL ------------------------------------------------------------
   let u = lead.url;
-  if (dbb.k === 'lit') u = urlRun(u, dbb.text);
-  else if (dbb.k === 'trusted') u = dbb.built ? urlBuilt(u, dbb.u) : urlTrusted(u);
-  else if (bIsAtom) u = urlHole(u, fb, false);
-  else if (u === '0') { const e = fb ? findPrefixed(fb, U_PREFIX) : null; u = e !== null ? e : 'B'; }
-  else if (u !== 'O' && u !== 'S') u = 'B';
+  let uAscii = !!lead.uAscii;
+  if (dbb.k === 'lit') {
+    const ur = urlRunAscii(u, uAscii, dbb.text);
+    u = ur.u;
+    uAscii = ur.ascii;
+  } else if (dbb.k === 'trusted') {
+    if (u === '0' && dbb.built) {
+      u = dbb.u;
+      uAscii = !!dbb.uAscii;
+    } else if (u !== 'O' && u !== 'S') {
+      const prevAfter = urlAfterArbitrary(u);
+      u = dbb.built ? urlBuilt(u, dbb.u) : urlTrusted(u);
+      if (prevAfter === 'B' || urlAfterArbitrary(u) !== prevAfter) uAscii = false;
+    }
+  } else if (bIsAtom) {
+    const prevU = u;
+    const prevAfter = urlAfterArbitrary(u);
+    u = urlHole(u, fb, false);
+    if (prevU === '0') {
+      uAscii = !!(fb && fb.has(U_ASCII));
+    } else if (prevAfter === 'B' || urlAfterArbitrary(u) !== prevAfter) {
+      uAscii = false;
+    }
+  } else if (u === '0') {
+    const e = fb ? findPrefixed(fb, U_PREFIX) : null;
+    u = e !== null ? e : 'B';
+    uAscii = !!(fb && fb.has(U_ASCII));
+  } else if (u !== 'O' && u !== 'S') {
+    u = 'B';
+    uAscii = false;
+  }
   if (u !== 'B') {
     out.add(U_PREFIX + u);
+    if (uAscii && (u === 'O' || u === 'S' || u === 'W' || u === 'Wo' || urlAfterArbitrary(u) !== 'B')) {
+      out.add(U_ASCII);
+    }
     if (u === 'J') {
       // Trusted text made this a script URL; it is inert only when every
       // attacker-derived part is inert scalar text.
@@ -1430,22 +652,7 @@ function concatPair(db, da, dbb) {
   return freeze(out);
 }
 
-// A hole at `battrval` (`<img alt=` + x) starts an unquoted value: enter
-// the value state so the attribute class is resolved from the TypeDB.
-function resolveValueStart(db, s) {
-  if (s.k !== 'battrval') return s;
-  const ns = Object.assign({}, s, { k: 'val', q: 'u' });
-  ns.ac = attrClass(db, ns.tag || '', ns.attr || '');
-  ns.u = (ns.ac === 'u' || ns.ac === 'o') ? '0' : '';
-  return ns;
-}
 
-// The TypeDB used when a caller has none at hand (pure operator code).
-let _defaultDb = null;
-function defaultDb() {
-  if (!_defaultDb) _defaultDb = require('./default-typedb.js');
-  return _defaultDb;
-}
 
 // Facts of the string concatenation `a + b` of two abstract Values.
 // Returns a frozen token Set or null. `db` is the active TypeDB.
@@ -1453,8 +660,7 @@ function defaultDb() {
 // For an untainted result the tokens are the summary of the built string
 // (null when it is indistinguishable from an unknown well-formed value).
 function concatFacts(db, a, b) {
-  if (!db) db = defaultDb();
-  _lastDb = db;
+  if (!db) db = DEFAULT_TYPEDB;
   const das = describeOperand(a);
   const dbs = describeOperand(b);
   let acc;            // undefined = no tainted pair seen yet
@@ -1477,14 +683,17 @@ function concatFacts(db, a, b) {
   // kept only if they share it.
   const hTok = findPrefixed(acc, H_PREFIX);
   const uTok = findPrefixed(acc, U_PREFIX);
+  const hasUAscii = acc.has(U_ASCII);
   const sh = trusted.built ? htmlSer(trusted.h) : 'data';
   const su = trusted.built ? trusted.u : '0';
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
-  if (!dropH && !dropU) return acc;
+  const dropUAscii = hasUAscii && (dropU || !trusted.built || !trusted.uAscii);
+  if (!dropH && !dropU && !dropUAscii) return acc;
   const out = new Set(acc);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
+  if (dropUAscii) out.delete(U_ASCII);
   return freeze(out);
 }
 
@@ -1515,8 +724,7 @@ function concatAllFacts(db, parts, sepValue) {
 //           if every piece is a complete fragment that leaves the
 //           tokenizer in the data state.
 function joinFacts(db, parts, sepValue, exact) {
-  if (!db) db = defaultDb();
-  _lastDb = db;
+  if (!db) db = DEFAULT_TYPEDB;
   const norm = (v) => {
     if (v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined) && !isLabelled(v)) {
       return D.concrete('', 'string', null);
@@ -1575,18 +783,6 @@ function joinFacts(db, parts, sepValue, exact) {
   return freeze(out);
 }
 
-// Remove from `content` every content token that trusted `text` violates.
-function dropTokensViolatedBy(content, text) {
-  if (!content || text.length === 0) return;
-  for (let i = 0; i < CHAR_TOKENS.length; i++) {
-    if (text.indexOf(CHAR_TOKENS[i]) !== -1) content.delete(charToken(CHAR_TOKENS[i]));
-  }
-  for (let i = 0; i < WS_CHARS.length; i++) {
-    if (text.indexOf(WS_CHARS[i]) !== -1) { content.delete(T_WS); break; }
-  }
-  if (!/^[0-9]*$/.test(text)) content.delete(T_NUM);
-  if (text.indexOf('&') !== -1) content.delete(T_ENT);
-}
 
 // A stand-in Value for the concatenation of `a` and `b` carrying `facts`
 // (labels are the union; the content is opaque unless both are concrete
@@ -1607,8 +803,18 @@ function carrier(a, b, facts) {
 // --- Propagation through string operations ----------------------------------
 //
 // `mode`:
-//   'identity'   the result is the same string (toString, trim*, repeat)
-//   'case'       ASCII punctuation, scheme and host are case-insensitive
+//   'identity'   the result is the same string (toString, repeat(1))
+//   'case'       ASCII punctuation, scheme and host are case-insensitive;
+//                Unicode case folding (e.g. U+017F 'ſ' -> 'S') can turn a
+//                non-ASCII prefix into an ASCII scheme, so URL prefix states
+//                survive only when proven ASCII-decided (U_ASCII) or
+//                re-derived from content facts.
+//   'trim'       strips leading/trailing Unicode whitespace (e.g. U+FEFF,
+//                U+00A0); preserves content facts, and keeps URL prefix states
+//                only when proven ASCII-decided (U_ASCII) or re-derived from
+//                content facts.
+//   'repeat'     0 or >= 2 copies: preserves content facts for atoms and drops
+//                positional HTML/URL states.
 //   'substring'  any contiguous part (slice, substring, charAt, split
 //                pieces, regex match text)
 // Anything else drops every fact.
@@ -1617,12 +823,64 @@ function propagate(mode, facts) {
   if (!facts || facts.size === 0) return null;
   if (mode === 'identity') return facts;
   if (mode === 'case') {
-    if (!facts.has(T_MARKUP)) return facts;
+    const hasMarkup = facts.has(T_MARKUP);
+    const ust = findPrefixed(facts, U_PREFIX);
+    const dropUrl = ust !== null && !facts.has(U_ASCII) &&
+      (ust === 'O' || ust === 'S' || ust === 'W' || ust === 'Wo' || ust === '/' ||
+       ust === 'a0' || ust === 'a1' || ust === 'hE' || ust === 'h1' || ust === 'h0');
+    if (!hasMarkup && !dropUrl) return facts;
     const out = new Set(facts);
-    out.delete(T_MARKUP);
-    // 'html' may have rested on the markup fact alone.
-    if (!inertAsText(out)) { out.delete(C_HTML); dropPrefixed(out, H_PREFIX); }
+    if (hasMarkup) {
+      out.delete(T_MARKUP);
+      // 'html' may have rested on the markup fact alone.
+      if (!inertAsText(out)) { out.delete(C_HTML); dropPrefixed(out, H_PREFIX); }
+    }
+    if (dropUrl) {
+      dropPrefixed(out, U_PREFIX);
+      out.delete(U_ASCII);
+      out.delete(C_URL);
+      out.delete(C_NAV);
+      out.delete(C_ORIGIN);
+      // Re-derive URL facts from content facts for atoms (`!:` -> `T`/`Ts`).
+      if (out.has(T_ATOM) && out.has(charToken(':'))) {
+        const re = (out.has(charToken('/')) && out.has(charToken('\\'))) ? 'T' : 'Ts';
+        out.add(U_PREFIX + re);
+        out.add(C_URL);
+        out.add(C_NAV);
+        if (re === 'T') out.add(C_ORIGIN);
+      }
+    }
     return freeze(out);
+  }
+  if (mode === 'trim') {
+    const content = new Set();
+    for (const t of facts) if (isContentToken(t)) content.add(t);
+    const ust = findPrefixed(facts, U_PREFIX);
+    const keepUrl = ust !== null && facts.has(U_ASCII);
+    if (keepUrl) {
+      content.add(U_PREFIX + ust);
+      content.add(U_ASCII);
+    }
+    if (facts.has(T_ATOM)) {
+      if (facts.has(T_MARKUP)) content.add(T_MARKUP);
+      return closeAtom(content);
+    }
+    if (keepUrl) {
+      if (urlFinalSchemeSafe(ust)) { content.add(C_URL); content.add(C_NAV); }
+      if (urlFinalOriginSafe(ust)) content.add(C_ORIGIN);
+    }
+    if (facts.has(C_HTML) && findPrefixed(facts, H_PREFIX) === 'data') {
+      content.add(C_HTML);
+      content.add(H_PREFIX + 'data');
+    }
+    if (content.has(T_NUM)) { content.add(C_CODE); content.add(C_CSS); }
+    return freeze(content);
+  }
+  if (mode === 'repeat') {
+    if (!facts.has(T_ATOM)) return null;
+    const content = new Set();
+    for (const t of facts) if (isContentToken(t)) content.add(t);
+    return closeAtom(content);
   }
   if (mode === 'substring') {
     const content = new Set();
@@ -1702,6 +960,7 @@ function replaceFacts(facts, removed, replacements, global) {
   const entityEscape = punctOnly && repls.every(r => ESCAPER_ENTITY_RE.test(r));
   if (ust !== null && (ust === 'O' || ust === 'S' || ust === 'W' || ust === 'Wo') && entityEscape) {
     out.add(U_PREFIX + ust);
+    if (has(U_ASCII) && removed.indexOf('/') === -1) out.add(U_ASCII);
   }
   return closeAtom(out);
 }
@@ -1757,22 +1016,22 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, H_PREFIX,
+  T_WS, T_NUM, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CSS,
   // URL automaton
-  urlStep, urlRun, urlStepSet, urlHole, urlTrusted,
+  urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary,
   // HTML tokenizer
   HTML_DATA, htmlRun, htmlHole, htmlSer, htmlDe, attrClass,
   // construction
-  closeAtom, factsFromCharSet, factsFromLiterals, factsFromUrlPrefixStates,
-  factsFromRegexGuard, factsFromRegexNode, expandSanitizes, NAMED_FACTS, NUM_ATOM,
+  closeAtom, factsFromLiterals, factsFromUrlPrefixStates,
+  factsFromRegexGuard, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
   // values
-  factsOfValue, unionFacts, intersectFacts, isLabelled, isInertScalar,
+  factsOfValue, unionFacts, isLabelled,
   // operations
   concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, textSerializationFacts,
   // untainted strings
   trustedSummary, summaryTokens, mergePositional, leqPositional, htmlTrusted, HTML_UNKNOWN,
   // sinks
-  requiredClass, isInertAtSink,
+  isInertAtSink,
 };

@@ -32,11 +32,11 @@ function createSelectors(deps) {
       : (parsed.ast.type === 'empty' ? [] : [parsed.ast]);
     let anchoredStart = false;
     let anchoredEnd = false;
-    if (items.length > 0 && items[0].type === 'assert' && items[0].kind === 'start') {
+    if (!fl.m && items.length > 0 && items[0].type === 'assert' && items[0].kind === 'start') {
       anchoredStart = true;
       items.shift();
     }
-    if (items.length > 0 && items[items.length - 1].type === 'assert' &&
+    if (!fl.m && items.length > 0 && items[items.length - 1].type === 'assert' &&
         items[items.length - 1].kind === 'end') {
       anchoredEnd = true;
       items.pop();
@@ -248,13 +248,13 @@ function createSelectors(deps) {
       return 'script';
     }
     // Per Fetch/HTML spec ("should response to request be blocked due to its MIME type"),
-    // `audio/*`, `video/*`, raster `image/*`, `font/*`, and `text/csv` are blocked even
-    // for `<script src>`.
+    // `audio/*`, `video/*`, raster `image/*`, and `text/csv` are blocked even
+    // for `<script src>` (`font/*` is NOT blocked for script destinations).
     if (base === 'text/csv' ||
         base === 'image/png' || base === 'image/jpeg' || base === 'image/gif' ||
         base === 'image/webp' || base === 'image/bmp' || base === 'image/x-icon' ||
         base === 'image/avif' ||
-        base.startsWith('audio/') || base.startsWith('video/') || base.startsWith('font/')) {
+        base.startsWith('audio/') || base.startsWith('video/')) {
       return 'inert-all';
     }
     // Navigating to / embedding `text/plain`, `application/json`, `application/octet-stream`,

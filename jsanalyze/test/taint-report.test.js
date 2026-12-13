@@ -54,8 +54,9 @@ const tests = [
     fn: async () => {
       const trace = await analyze(
         'var s = location.hash; if (s === "ok") document.body.innerHTML = s;');
-      await tr.synthesisePocs(trace, {});
-      const flow = (trace.taintFlows || [])
+      const enriched = await tr.synthesisePocs(trace, {});
+      assert(trace.taintFlows.every(f => !('poc' in f)), 'synthesisePocs must not mutate caller trace');
+      const flow = (enriched.taintFlows || [])
         .find(f => f.poc && f.poc.verdict === 'trivial');
       if (flow) {
         assertEqual(flow.poc.payload, 'ok');
@@ -68,8 +69,9 @@ const tests = [
       const trace = await analyze(
         'document.body.innerHTML = location.hash;' +
         'location.href = location.hash;');
-      await tr.synthesisePocs(trace, {});
-      for (const f of (trace.taintFlows || [])) {
+      const enriched = await tr.synthesisePocs(trace, {});
+      assert(trace.taintFlows.every(f => !('poc' in f)), 'synthesisePocs must not mutate caller trace');
+      for (const f of (enriched.taintFlows || [])) {
         assert(f.poc, 'every flow has a poc record');
         assert(f.poc.verdict, 'every poc has a verdict');
       }

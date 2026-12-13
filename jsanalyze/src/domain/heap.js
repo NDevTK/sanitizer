@@ -1,0 +1,583 @@
+// domain/heap.js — Heap cell lattice operations, symbolic heap denotation,
+// cell cloning, and DOM cell helpers.
+//
+// Pure functions; strictly iterative; zero catch clauses.
+
+'use strict';
+
+const { V } = require('./product.js');
+const { freezeSet } = require('../immutable.js');
+const SMT = require('../smt.js');
+const {
+  bottom,
+  join,
+  widen,
+  leq,
+  equals,
+  withFormula,
+  disjunct,
+} = require('./value.js');
+
+// --- Canonical heap key helpers -------------------------------------------
+
+const OBJECT_PROTO_KEYS = Object.freeze([
+  'constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
+  'toLocaleString', 'toString', 'valueOf', '__proto__',
+  '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
+]);
+
+// All Value-bearing map compartments on a HeapCell.
+// `fields` holds ONLY real own string-keyed page JavaScript properties.
+// Every analyzer-internal metadata slot, accessor, symbol property, private
+// field, class prototype member, and collection/web-pair entry lives in its
+// own disjoint compartment so page JS property names can never collide with
+// or overwrite analyzer internals.
+const CELL_VALUE_MAPS = Object.freeze([
+  'fields',
+  'meta',
+  'getters',
+  'setters',
+  'symbols',
+  'symbolGetters',
+  'symbolSetters',
+  'privates',
+  'privateGetters',
+  'privateSetters',
+  'protoFields',
+  'protoGetters',
+  'protoSetters',
+  'protoSymbols',
+  'protoSymbolGetters',
+  'protoSymbolSetters',
+  'protoPrivates',
+  'protoPrivateGetters',
+  'protoPrivateSetters',
+  'entries',
+]);
+
+// --- Disjoint HeapCell compartment accessors & updaters -------------------
+
+function cellMapGet(cell, mapName, key) {
+  if (!cell) return undefined;
+  const m = cell[mapName];
+  return (m && Object.prototype.hasOwnProperty.call(m, key)) ? m[key] : undefined;
+}
+
+function cellMeta(cell, key) {
+  if (!cell || !cell.meta) return undefined;
+  return Object.prototype.hasOwnProperty.call(cell.meta, key) ? cell.meta[key] : undefined;
+}
+
+function cellWithMap(cell, mapName, key, value) {
+  if (!cell) return cell;
+  const prev = cell[mapName];
+  if (prev && Object.prototype.hasOwnProperty.call(prev, key) && prev[key] === value) {
+    return cell;
+  }
+  const next = Object.assign(Object.create(null), prev || null);
+  next[key] = value;
+  const patch = Object.create(null);
+  patch[mapName] = Object.freeze(next);
+  return Object.freeze(Object.assign({}, cell, patch));
+}
+
+function cellWithMeta(cell, key, value) {
+  return cellWithMap(cell, 'meta', key, value);
+}
+
+function cellDeleteMap(cell, mapName) {
+  if (!cell || !cell[mapName]) return cell;
+  const prev = cell[mapName];
+  let any = false;
+  for (let i = 2; i < arguments.length; i++) {
+    if (Object.prototype.hasOwnProperty.call(prev, arguments[i])) { any = true; break; }
+  }
+  if (!any) return cell;
+  const next = Object.assign(Object.create(null), prev);
+  for (let i = 2; i < arguments.length; i++) delete next[arguments[i]];
+  const patch = Object.create(null);
+  patch[mapName] = (mapName === 'fields' || Object.keys(next).length > 0) ? Object.freeze(next) : undefined;
+  const out = Object.assign({}, cell, patch);
+  if (patch[mapName] === undefined) delete out[mapName];
+  return Object.freeze(out);
+}
+
+function cellDeleteMeta(cell) {
+  const args = [cell, 'meta'];
+  for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
+  return cellDeleteMap.apply(null, args);
+}
+
+// Immutably clone a heap cell applying updates to one or more Value-map
+// compartments (`{ fields?, meta?, getters?, setters?, symbols?, privates?,
+// protoFields?, protoGetters?, protoSetters?, protoSymbols?, entries? }`).
+// Setting a key's value to `undefined` deletes that key from the compartment.
+function cellPatchMaps(cell, mapUpdates, extraCellProps) {
+  if (!cell) return cell;
+  const out = Object.assign({}, cell, extraCellProps || null);
+  if (mapUpdates) {
+    for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+      const mName = CELL_VALUE_MAPS[mi];
+      if (!Object.prototype.hasOwnProperty.call(mapUpdates, mName)) continue;
+      const upd = mapUpdates[mName];
+      if (upd === null) {
+        if (mName === 'fields') out.fields = Object.freeze(Object.create(null));
+        else delete out[mName];
+        continue;
+      }
+      if (!upd) continue;
+      const next = Object.assign(Object.create(null), cell[mName] || null);
+      const keys = Object.keys(upd);
+      for (let ki = 0; ki < keys.length; ki++) {
+        const k = keys[ki];
+        if (upd[k] === undefined) delete next[k];
+        else next[k] = upd[k];
+      }
+      if (mName === 'fields' || Object.keys(next).length > 0) {
+        out[mName] = Object.freeze(next);
+      } else {
+        delete out[mName];
+      }
+    }
+  }
+  return Object.freeze(out);
+}
+
+// Visit every Value stored across all compartments of a HeapCell.
+function forEachCellValue(cell, fn) {
+  if (!cell) return;
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    const m = cell[mName];
+    if (!m) continue;
+    for (const k in m) {
+      fn(m[k], mName, k);
+    }
+  }
+}
+
+// Map every Value across all compartments of a HeapCell. Returns `cell`
+// unchanged (preserving reference identity) when no Value changed.
+function mapCellValues(cell, fn) {
+  if (!cell) return cell;
+  let patch = null;
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    const m = cell[mName];
+    if (!m) continue;
+    let nm = null;
+    for (const k in m) {
+      const v = m[k];
+      const nv = fn(v, mName, k);
+      if (nv !== v) {
+        if (!nm) nm = Object.assign(Object.create(null), m);
+        nm[k] = nv;
+      }
+    }
+    if (nm) {
+      if (!patch) patch = Object.create(null);
+      patch[mName] = Object.freeze(nm);
+    }
+  }
+  if (!patch) return cell;
+  return Object.freeze(Object.assign({}, cell, patch));
+}
+
+// --- DOM cell helpers -----------------------------------------------------
+
+function isDomCellKey(key) {
+  return typeof key === 'string' && key.startsWith('dom:');
+}
+
+// Tag a DOM element Value with a stable heap-cell id derived from its access
+// path, turning the DOM into a tracked state channel without changing the
+// value's lattice shape.
+function withDomCell(value, cellId) {
+  if (!value || !cellId || value.kind === V.BOTTOM) return value;
+  if (value.domCell === cellId) return value;
+  if (value.kind === V.DISJUNCT) {
+    const vars = value.variants;
+    const out = new Array(vars.length);
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v || v.kind === V.BOTTOM || v.domCell === cellId) {
+        out[i] = v;
+      } else {
+        const copy = Object.assign({}, v);
+        copy.domCell = cellId;
+        out[i] = Object.freeze(copy);
+      }
+    }
+    return disjunct(out, value.provenance);
+  }
+  const base = Object.assign({}, value);
+  base.domCell = cellId;
+  return Object.freeze(base);
+}
+
+// Immutably clone a heap cell with updated fields (preserving all metadata
+// such as proto, classChain, frozen/sealed/nonExtensible, nonEnum/nonWritable,
+// and all disjoint internal compartments).
+function cloneHeapCell(cell, fieldUpdates) {
+  if (!cell) return cell;
+  const nf = Object.assign(Object.create(null), cell.fields || null);
+  if (fieldUpdates) {
+    const keys = Object.keys(fieldUpdates);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      nf[k] = fieldUpdates[k];
+    }
+  }
+  return Object.freeze(Object.assign({}, cell, {
+    fields: Object.freeze(nf),
+  }));
+}
+
+// --- Symbolic heap values -------------------------------------------------
+
+// The SMT formula denoting a value: its attached formula, or the literal for
+// a concrete primitive. Objects, closures, and unconstrained opaques return null.
+function symbolicDenotation(v) {
+  if (!v || v.kind === V.BOTTOM) return null;
+  if (v.formula) return v.formula;
+  if (v.kind === V.CONCRETE) {
+    const t = typeof v.value;
+    if (t === 'string' || t === 'number' || t === 'boolean') {
+      const c = SMT.mkConst(v.value);
+      return c && !c.incompatible ? c : null;
+    }
+  }
+  return null;
+}
+
+// Build the `ite` formula for a heap field that two merging states disagree
+// on. Handles both `(pathA != null)` and the symmetric `(pathA == null &&
+// pathB != null)` case. Skipped during widening merges so `ite` chains stay
+// structurally bounded by acyclic merge depth.
+function guardedFieldFormula(fa, fb, pathA, pathB) {
+  if (!pathA || !pathB || pathA === pathB || pathA.expr === pathB.expr) return null;
+  const da = symbolicDenotation(fa);
+  const db = symbolicDenotation(fb);
+  if (!da || !db) return null;
+  let ite = null;
+  if (SMT.hasSym(pathA) && !pathA.incompatible) {
+    ite = SMT.mkIte(pathA, da, db);
+  } else if (SMT.hasSym(pathB) && !pathB.incompatible) {
+    ite = SMT.mkIte(pathB, db, da);
+  }
+  if (!ite || ite.incompatible) return null;
+  return ite;
+}
+
+// Used by the whole-program callback fixpoint gather: when exactly one of
+// the two merging values denotes a formula mentioning symbols, adopt it.
+function preferSymbolicDenotation(fa, fb) {
+  const da = symbolicDenotation(fa);
+  const db = symbolicDenotation(fb);
+  const aSym = !!(da && SMT.hasSym(da) && !da.incompatible);
+  const bSym = !!(db && SMT.hasSym(db) && !db.incompatible);
+  if (aSym === bSym) return null;
+  return aSym ? da : db;
+}
+
+// --- Heap cell lattice operations -----------------------------------------
+
+function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysReturn) {
+  if (!ma && !mb) return alwaysReturn ? Object.freeze(Object.create(null)) : undefined;
+  if (ma === mb) return ma;
+  const keys = new Set();
+  if (ma) for (const k in ma) keys.add(k);
+  if (mb) for (const k in mb) keys.add(k);
+  if (keys.size === 0) return alwaysReturn ? Object.freeze(Object.create(null)) : undefined;
+  const out = Object.create(null);
+  for (const k of keys) {
+    const fa = (ma && ma[k]) || bottom();
+    const fb = (mb && mb[k]) || bottom();
+    let merged = isWidening ? widen(fa, fb, db) : comb(fa, fb);
+    if (!merged.formula) {
+      if (equals(fa, fb)) {
+        // Preserve matching symbolic formula when a sibling field changed.
+        if (fa.formula && fb.formula && fa.formula.expr === fb.formula.expr) {
+          merged = withFormula(merged, fa.formula);
+        }
+      } else {
+        const guard = !isWidening ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
+        if (guard) {
+          merged = withFormula(merged, guard);
+        } else if (opts && opts.preferSymbolic) {
+          const pick = preferSymbolicDenotation(fa, fb);
+          if (pick) merged = withFormula(merged, pick);
+        }
+      }
+    }
+    out[k] = merged;
+  }
+  return Object.freeze(out);
+}
+
+// --- Multi-prototype HeapCell helpers -------------------------------------
+//
+// Fast path: a cell with a single known prototype stores `cell.proto`
+// (`objId` string or `null` for `Object.create(null)`). When a join, loop
+// allocation-site merge, or `Disjunct` argument produces >= 2 distinct
+// prototype targets, `cell.protos` stores a `FrozenSet<string | null>` and
+// `cell.proto` is omitted. `cell.protoUnknown` marks that an unknown or
+// default built-in prototype is also possible alongside any recorded targets.
+
+function cellProtos(cell) {
+  if (!cell) return [];
+  if (cell.protos && cell.protos.size > 0) return Array.from(cell.protos);
+  if (cell.proto !== undefined) return [cell.proto];
+  if (cell.nullProto) return [null];
+  return [];
+}
+
+function cellProtoIds(cell) {
+  if (!cell) return [];
+  if (cell.protos && cell.protos.size > 0) {
+    const out = [];
+    for (const p of cell.protos) {
+      if (typeof p === 'string') out.push(p);
+    }
+    return out;
+  }
+  return typeof cell.proto === 'string' ? [cell.proto] : [];
+}
+
+function applyProtoSet(target, protoSet, protoUnknown) {
+  const size = protoSet ? protoSet.size : 0;
+  if (size === 0) {
+    delete target.proto;
+    delete target.protos;
+    delete target.nullProto;
+    if (protoUnknown) target.protoUnknown = true;
+    else delete target.protoUnknown;
+    return target;
+  }
+  if (size === 1) {
+    const only = protoSet.values().next().value;
+    target.proto = only;
+    delete target.protos;
+    if (protoUnknown) {
+      target.protoUnknown = true;
+      delete target.nullProto;
+    } else {
+      delete target.protoUnknown;
+      if (only === null) target.nullProto = true;
+      else delete target.nullProto;
+    }
+    return target;
+  }
+  delete target.proto;
+  target.protos = freezeSet(protoSet);
+  delete target.nullProto;
+  if (protoUnknown) target.protoUnknown = true;
+  else delete target.protoUnknown;
+  return target;
+}
+
+function cellHasProto(cell, target) {
+  if (!cell) return false;
+  if (cell.protos && cell.protos.size > 0) return cell.protos.has(target);
+  if (cell.proto !== undefined) return cell.proto === target;
+  if (cell.nullProto) return target === null;
+  return false;
+}
+
+function cellProtosEqual(ca, cb) {
+  if (ca === cb) return true;
+  if (!ca || !cb) return false;
+  if (!!ca.protoUnknown !== !!cb.protoUnknown) return false;
+  if (!!ca.nullProto !== !!cb.nullProto) return false;
+  const pa = cellProtos(ca);
+  const pb = cellProtos(cb);
+  if (pa.length !== pb.length) return false;
+  for (let i = 0; i < pa.length; i++) {
+    if (!cellHasProto(cb, pa[i])) return false;
+  }
+  return true;
+}
+
+// Merge two heap cells pointwise using `combine` (`join` or `widen`) across
+// all Value-map compartments so heap counters and internal slots widen cleanly.
+function joinObject(a, b, pathA, pathB, opts, combine) {
+  const comb = combine || join;
+  const isWidening = comb === widen;
+  const db = (opts && opts.typeDB) || null;
+  const cell = {
+    kind: a.kind || b.kind,
+    fields: joinValueMap(a.fields, b.fields, pathA, pathB, opts, comb, isWidening, db, true),
+    typeName: (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null,
+    origin: a.origin || b.origin,
+  };
+  for (let mi = 1; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    if (a[mName] || b[mName]) {
+      const mergedMap = joinValueMap(a[mName], b[mName], pathA, pathB, opts, comb, isWidening, db, false);
+      if (mergedMap) cell[mName] = mergedMap;
+    }
+  }
+  const pa = cellProtos(a);
+  const pb = cellProtos(b);
+  const protoSet = new Set();
+  for (let i = 0; i < pa.length; i++) protoSet.add(pa[i]);
+  for (let i = 0; i < pb.length; i++) protoSet.add(pb[i]);
+  const aDefault = pa.length === 0 && !a.protoUnknown;
+  const bDefault = pb.length === 0 && !b.protoUnknown;
+  const protoUnknown = !!(a.protoUnknown || b.protoUnknown || (protoSet.size > 0 && (aDefault || bDefault)));
+  applyProtoSet(cell, protoSet, protoUnknown);
+  if (a.classChain && b.classChain && a.classChain === b.classChain) {
+    cell.classChain = a.classChain;
+  } else if (a.classChain && !b.classChain) {
+    cell.classChain = a.classChain;
+  } else if (b.classChain && !a.classChain) {
+    cell.classChain = b.classChain;
+  }
+  if (a.nonEnum || b.nonEnum) {
+    const mergedNE = new Set();
+    if (a.nonEnum) {
+      for (const k of a.nonEnum) {
+        if ((b.nonEnum && b.nonEnum.has(k)) || !Object.prototype.hasOwnProperty.call(b.fields, k)) {
+          mergedNE.add(k);
+        }
+      }
+    }
+    if (b.nonEnum) {
+      for (const k of b.nonEnum) {
+        if ((a.nonEnum && a.nonEnum.has(k)) || !Object.prototype.hasOwnProperty.call(a.fields, k)) {
+          mergedNE.add(k);
+        }
+      }
+    }
+    if (mergedNE.size > 0) cell.nonEnum = freezeSet(mergedNE);
+  }
+  if (a.nonWritable || b.nonWritable) {
+    const mergedNW = new Set();
+    if (a.nonWritable) {
+      for (const k of a.nonWritable) {
+        if ((b.nonWritable && b.nonWritable.has(k)) || !Object.prototype.hasOwnProperty.call(b.fields, k)) {
+          mergedNW.add(k);
+        }
+      }
+    }
+    if (b.nonWritable) {
+      for (const k of b.nonWritable) {
+        if ((a.nonWritable && a.nonWritable.has(k)) || !Object.prototype.hasOwnProperty.call(a.fields, k)) {
+          mergedNW.add(k);
+        }
+      }
+    }
+    if (mergedNW.size > 0) cell.nonWritable = freezeSet(mergedNW);
+  }
+  if (a.frozen && b.frozen) cell.frozen = true;
+  if (a.sealed && b.sealed) cell.sealed = true;
+  if (a.nonExtensible && b.nonExtensible) cell.nonExtensible = true;
+  return Object.freeze(cell);
+}
+
+function widenObject(a, b, pathA, pathB, opts) {
+  return joinObject(a, b, pathA, pathB, opts, widen);
+}
+
+function valueMapLeq(ma, mb, db) {
+  if (ma === mb) return true;
+  if (!ma) return true;
+  for (const f in ma) {
+    const va = ma[f] || bottom();
+    const vb = (mb && mb[f]) || bottom();
+    if (!leq(va, vb, db)) return false;
+  }
+  return true;
+}
+
+function objectCellLeq(ca, cb, db) {
+  if (ca === cb) return true;
+  if (!ca) return true;
+  if (!cb) return false;
+  if (ca.protoUnknown && !cb.protoUnknown) return false;
+  if (cb.nullProto && !ca.nullProto) return false;
+  const pa = cellProtos(ca);
+  const pb = cellProtos(cb);
+  const aDefault = pa.length === 0 && !ca.protoUnknown;
+  const bDefault = pb.length === 0 && !cb.protoUnknown;
+  if (aDefault && !bDefault && !cb.protoUnknown) return false;
+  for (let i = 0; i < pa.length; i++) {
+    if (!cellHasProto(cb, pa[i])) return false;
+  }
+  if (cb.frozen && !ca.frozen) return false;
+  if (cb.sealed && !ca.sealed) return false;
+  if (cb.nonExtensible && !ca.nonExtensible) return false;
+  const fa = ca.fields;
+  if (cb.nonWritable) {
+    for (const k of cb.nonWritable) {
+      if (!(ca.nonWritable && ca.nonWritable.has(k)) &&
+          fa && Object.prototype.hasOwnProperty.call(fa, k)) {
+        return false;
+      }
+    }
+  }
+  if (cb.nonEnum) {
+    for (const k of cb.nonEnum) {
+      if (!(ca.nonEnum && ca.nonEnum.has(k)) &&
+          fa && Object.prototype.hasOwnProperty.call(fa, k)) {
+        return false;
+      }
+    }
+  }
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    if (!valueMapLeq(ca[mName], cb[mName], db)) return false;
+  }
+  return true;
+}
+
+// Strict equivalence of two abstract values for variant merging: requires
+// both lattice equality AND identical symbolic formula so merging two
+// variants never drops a distinct SMT expression.
+function valueEquivalentForMerge(a, b) {
+  if (a === b) return true;
+  if (!equals(a, b)) return false;
+  const fa = a && a.formula ? a.formula.expr : '';
+  const fb = b && b.formula ? b.formula.expr : '';
+  return fa === fb;
+}
+
+function valueMapEquivalentForMerge(ma, mb) {
+  if (ma === mb) return true;
+  if (!ma && !mb) return true;
+  const ka = ma ? Object.keys(ma) : [];
+  const kb = mb ? Object.keys(mb) : [];
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i];
+    if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) return false;
+    if (!valueEquivalentForMerge(ma[k], mb[k])) return false;
+  }
+  return true;
+}
+
+module.exports = {
+  OBJECT_PROTO_KEYS,
+  CELL_VALUE_MAPS,
+  cellMapGet,
+  cellMeta,
+  cellWithMap,
+  cellWithMeta,
+  cellDeleteMap,
+  cellDeleteMeta,
+  cellPatchMaps,
+  cellProtos,
+  cellProtoIds,
+  applyProtoSet,
+  cellProtosEqual,
+  forEachCellValue,
+  mapCellValues,
+  isDomCellKey,
+  withDomCell,
+  cloneHeapCell,
+  joinObject,
+  widenObject,
+  objectCellLeq,
+  valueEquivalentForMerge,
+  valueMapEquivalentForMerge,
+};

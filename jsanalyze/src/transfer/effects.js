@@ -1,0 +1,388 @@
+// transfer/effects.js — explicit per-function transitive EffectSummary and
+// structured `ctx` epoch snapshots.
+//
+// Replaces scattered ad-hoc flags (`_readsGlobalHeap`, `_hasNestedClosureCall`,
+// inline epoch strings) with a single iterative call-graph fixed-point summary
+// over IR modules, driving both k-CFA summary-cache keying and callback purity
+// verification uniformly.
+//
+// Strictly iterative, zero silent catches, zero external dependencies.
+
+'use strict';
+
+const { OP } = require('../ir.js');
+
+function hasOwn(obj, k) {
+  return obj != null && Object.prototype.hasOwnProperty.call(obj, k);
+}
+
+/**
+ * @typedef {object} EffectSummary
+ * @property {boolean} usesThis
+ * @property {boolean} readsGlobalHeap
+ * @property {boolean} writesGlobalHeap
+ * @property {boolean} readsClosureSlots
+ * @property {boolean} writesClosureSlots
+ * @property {boolean} mutatesHeap
+ * @property {boolean} invokesDynamic
+ * @property {boolean} hasNestedFunc
+ * @property {boolean} pure
+ */
+
+/**
+ * @typedef {object} EpochSnapshot
+ * @property {number} mutSeq
+ * @property {number} mutCount
+ * @property {number} tamperEpoch
+ * @property {number} promiseEpoch
+ * @property {boolean} hasPromiseBoxes
+ * @property {number} flowEmitCount
+ * @property {boolean} builtinProtoTouched
+ * @property {string} jobInvalidatedKey
+ * @property {string} tamperedMethodsKey
+ */
+
+/**
+ * Compute frozen transitive `EffectSummary` records for every function in `mod`
+ * via a strictly iterative fixed-point over direct static call edges.
+ *
+ * @param {object} mod
+ * @returns {Map<string, Readonly<EffectSummary>>}
+ */
+function computeModuleEffectSummaries(mod) {
+  if (!mod || !Array.isArray(mod.functions)) return new Map();
+  if (mod._effectSummaries instanceof Map) return mod._effectSummaries;
+
+  const byId = new Map();
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i];
+    if (fn && fn.id) byId.set(fn.id, fn);
+  }
+
+  // Pass 0: collect per-function `OP.FUNC` (and `OP.COPY` of `OP.FUNC`) register
+  // -> `functionId` maps, per-slotKey all observed live registers, and any
+  // module-wide `OP.SET_GLOBAL` names.
+  const funcRegByFn = new Map(); // fnId -> Map<reg, targetFnId>
+  const slotRegsByFn = new Map(); // defFnId -> Map<slotKey, Set<reg>>
+  const setGlobalNames = new Set();
+
+  const recordSlotReg = (defFnId, slotKey, reg) => {
+    if (!defFnId || !slotKey || !reg) return;
+    let sm = slotRegsByFn.get(defFnId);
+    if (!sm) { sm = new Map(); slotRegsByFn.set(defFnId, sm); }
+    let set = sm.get(slotKey);
+    if (!set) { set = new Set(); sm.set(slotKey, set); }
+    set.add(reg);
+  };
+
+  for (const [fnId, fn] of byId) {
+    const fmap = new Map();
+    if (fn._finalSlotRegs) {
+      for (const sk in fn._finalSlotRegs) {
+        if (hasOwn(fn._finalSlotRegs, sk)) recordSlotReg(fnId, sk, fn._finalSlotRegs[sk]);
+      }
+    }
+    if (fn.cfg && fn.cfg.blocks) {
+      for (const [, blk] of fn.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        for (let i = 0; i < instrs.length; i++) {
+          const ins = instrs[i];
+          if (ins.op === OP.FUNC && ins.dest != null && ins.functionId) {
+            fmap.set(ins.dest, ins.functionId);
+          } else if (ins.op === OP.SET_GLOBAL && ins.name) {
+            setGlobalNames.add(ins.name);
+          }
+          if (ins.liveBindings) {
+            for (const sk in ins.liveBindings) {
+              if (hasOwn(ins.liveBindings, sk)) recordSlotReg(fnId, sk, ins.liveBindings[sk]);
+            }
+          }
+          if (ins.op === OP.FUNC && Array.isArray(ins.captures)) {
+            for (let ci = 0; ci < ins.captures.length; ci++) {
+              const cap = ins.captures[ci];
+              if (!cap || !cap.slotKey) continue;
+              if (cap.outerReg) recordSlotReg(fnId, cap.slotKey, cap.outerReg);
+              if (cap.finalOuterReg) recordSlotReg(fnId, cap.slotKey, cap.finalOuterReg);
+            }
+          }
+        }
+      }
+      // Propagate `OP.COPY` of `OP.FUNC` registers iteratively within `fn`.
+      let copyChanged = true;
+      while (copyChanged) {
+        copyChanged = false;
+        for (const [, blk] of fn.cfg.blocks) {
+          const instrs = blk.instructions || [];
+          for (let i = 0; i < instrs.length; i++) {
+            const ins = instrs[i];
+            if (ins.op === OP.COPY && ins.dest != null && ins.src != null) {
+              const tid = fmap.get(ins.src);
+              if (tid && !fmap.has(ins.dest)) {
+                fmap.set(ins.dest, tid);
+                copyChanged = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    funcRegByFn.set(fnId, fmap);
+  }
+
+  // Resolve whether a capture entry `c` statically denotes a single immutable
+  // `OP.FUNC` target (e.g. a hoisted function declaration that is never
+  // reassigned or boxed). Returns `targetFnId` or `null`.
+  function staticCapturedFunctionId(c) {
+    if (!c || c.boxed || !c.definingFn || !c.definingFn.id || !c.slotKey || !c.outerReg) {
+      return null;
+    }
+    const defFn = c.definingFn;
+    const defId = defFn.id;
+    if (c.name && setGlobalNames.has(c.name)) return null;
+    const defFmap = funcRegByFn.get(defId);
+    if (!defFmap) return null;
+    const targetId = defFmap.get(c.outerReg);
+    if (!targetId || !byId.has(targetId)) return null;
+    const finalReg = defFn._finalSlotRegs && hasOwn(defFn._finalSlotRegs, c.slotKey)
+      ? defFn._finalSlotRegs[c.slotKey]
+      : null;
+    if (finalReg && defFmap.get(finalReg) !== targetId) return null;
+    const sm = slotRegsByFn.get(defId);
+    const observed = sm && sm.get(c.slotKey);
+    if (observed) {
+      for (const reg of observed) {
+        if (defFmap.get(reg) !== targetId) return null;
+      }
+    }
+    return targetId;
+  }
+
+  // Local pass: collect direct instruction effects and statically resolved
+  // call edges per function.
+  const local = new Map();
+  const directEdges = new Map(); // fnId -> Set<calleeFnId>
+
+  for (const [fnId, fn] of byId) {
+    const funcRegToId = new Map(funcRegByFn.get(fnId) || []);
+    const capturedRegs = new Set();
+    let hasNonStaticCapture = false;
+
+    if (Array.isArray(fn.captures)) {
+      for (let i = 0; i < fn.captures.length; i++) {
+        const c = fn.captures[i];
+        if (!c || c.innerReg == null) continue;
+        capturedRegs.add(c.innerReg);
+        const staticTarget = staticCapturedFunctionId(c);
+        if (staticTarget) {
+          funcRegToId.set(c.innerReg, staticTarget);
+        } else {
+          hasNonStaticCapture = true;
+        }
+      }
+    }
+    if (fn.selfReg != null) {
+      funcRegToId.set(fn.selfReg, fnId);
+    }
+
+    const eff = {
+      usesThis: false,
+      readsGlobalHeap: false,
+      writesGlobalHeap: false,
+      readsClosureSlots: hasNonStaticCapture,
+      writesClosureSlots: false,
+      mutatesHeap: false,
+      invokesDynamic: false,
+      hasNestedFunc: false,
+    };
+    const edges = new Set();
+
+    if (fn.cfg && fn.cfg.blocks) {
+      // Propagate `OP.COPY` of captured static function registers too.
+      let copyChanged = true;
+      while (copyChanged) {
+        copyChanged = false;
+        for (const [, blk] of fn.cfg.blocks) {
+          const instrs = blk.instructions || [];
+          for (let i = 0; i < instrs.length; i++) {
+            const ins = instrs[i];
+            if (ins.op === OP.COPY && ins.dest != null && ins.src != null) {
+              const tid = funcRegToId.get(ins.src);
+              if (tid && !funcRegToId.has(ins.dest)) {
+                funcRegToId.set(ins.dest, tid);
+                copyChanged = true;
+              }
+            }
+          }
+        }
+      }
+
+      for (const [, blk] of fn.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        for (let i = 0; i < instrs.length; i++) {
+          const ins = instrs[i];
+          const op = ins.op;
+          if (op === OP.GET_THIS) {
+            eff.usesThis = true;
+          } else if (op === OP.GET_GLOBAL) {
+            eff.readsGlobalHeap = true;
+          } else if (op === OP.SET_GLOBAL) {
+            eff.readsGlobalHeap = true;
+            eff.writesGlobalHeap = true;
+            eff.mutatesHeap = true;
+          } else if (op === OP.FUNC) {
+            eff.hasNestedFunc = true;
+            if (Array.isArray(ins.captures) && ins.captures.length > 0) {
+              eff.readsClosureSlots = true;
+            }
+          } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
+                     op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+            eff.mutatesHeap = true;
+            if (capturedRegs.has(ins.object)) {
+              eff.writesClosureSlots = true;
+            }
+          } else if (op === OP.CALL || op === OP.NEW) {
+            const targetId = (op === OP.CALL && ins.thisArg == null && ins.callee != null)
+              ? funcRegToId.get(ins.callee)
+              : null;
+            if (targetId && byId.has(targetId)) {
+              edges.add(targetId);
+            } else {
+              // Indirect, method, constructor, or external call: conservatively
+              // assume it may read globals/closures or mutate heap. Note: we do
+              // NOT set `writesGlobalHeap` or `writesClosureSlots` on unknown
+              // method calls (e.g. `c.toUpperCase()`) so callback purity checks
+              // still run dynamic verification instead of false-rejecting pure
+              // string helpers.
+              eff.invokesDynamic = true;
+              eff.readsGlobalHeap = true;
+              eff.readsClosureSlots = true;
+              eff.mutatesHeap = true;
+            }
+          }
+        }
+      }
+    }
+
+    local.set(fnId, eff);
+    directEdges.set(fnId, edges);
+  }
+
+  // Iterative fixed-point propagation along direct static call edges.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [fnId, eff] of local) {
+      const edges = directEdges.get(fnId);
+      if (!edges || edges.size === 0) continue;
+      for (const calleeId of edges) {
+        const ce = local.get(calleeId);
+        if (!ce) continue;
+        if (ce.readsGlobalHeap && !eff.readsGlobalHeap) { eff.readsGlobalHeap = true; changed = true; }
+        if (ce.writesGlobalHeap && !eff.writesGlobalHeap) { eff.writesGlobalHeap = true; changed = true; }
+        if (ce.readsClosureSlots && !eff.readsClosureSlots) { eff.readsClosureSlots = true; changed = true; }
+        if (ce.writesClosureSlots && !eff.writesClosureSlots) { eff.writesClosureSlots = true; changed = true; }
+        if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
+        if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
+        if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
+      }
+    }
+  }
+
+  const frozen = new Map();
+  for (const [fnId, eff] of local) {
+    eff.pure = !eff.readsGlobalHeap && !eff.writesGlobalHeap &&
+      !eff.readsClosureSlots && !eff.writesClosureSlots &&
+      !eff.mutatesHeap && !eff.invokesDynamic;
+    frozen.set(fnId, Object.freeze(eff));
+  }
+  mod._effectSummaries = frozen;
+  return frozen;
+}
+
+const CONSERVATIVE_SUMMARY = Object.freeze({
+  usesThis: true,
+  readsGlobalHeap: true,
+  writesGlobalHeap: true,
+  readsClosureSlots: true,
+  writesClosureSlots: true,
+  mutatesHeap: true,
+  invokesDynamic: true,
+  hasNestedFunc: true,
+  pure: false,
+});
+
+// O(1) lookup of the transitive EffectSummary for `fn` (lazily computed per module).
+function effectSummaryOf(ctx, fn) {
+  if (!fn || !fn.id) return CONSERVATIVE_SUMMARY;
+  const mod = ctx && ctx.module;
+  if (!mod) return CONSERVATIVE_SUMMARY;
+  const map = computeModuleEffectSummaries(mod);
+  return map.get(fn.id) || CONSERVATIVE_SUMMARY;
+}
+
+// Structured snapshot of every non-heap side-channel mutation epoch on `ctx`.
+// Single source of truth used by both summary-cache keying and callback purity.
+function snapshotEpochs(ctx) {
+  if (!ctx) {
+    return Object.freeze({
+      mutSeq: 0,
+      mutCount: 0,
+      tamperEpoch: 0,
+      promiseEpoch: 0,
+      hasPromiseBoxes: false,
+      flowEmitCount: 0,
+      builtinProtoTouched: false,
+      jobInvalidatedKey: '',
+      tamperedMethodsKey: '',
+    });
+  }
+  const hasPromiseBoxes = !!(ctx._promiseResolveBoxes && ctx._promiseResolveBoxes.size > 0);
+  const jobInvalidatedKey = (ctx._jobInvalidated && ctx._jobInvalidated.size > 0)
+    ? Array.from(ctx._jobInvalidated).sort().join(',')
+    : '';
+  const tamperedMethodsKey = (ctx._tamperedMethodNames && ctx._tamperedMethodNames.size > 0)
+    ? Array.from(ctx._tamperedMethodNames).sort().join(',')
+    : '';
+  return Object.freeze({
+    mutSeq: ctx._mutSeq || 0,
+    mutCount: ctx._mutCount || 0,
+    tamperEpoch: ctx._tamperEpoch || 0,
+    promiseEpoch: hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0,
+    hasPromiseBoxes,
+    flowEmitCount: ctx._flowEmitCount || 0,
+    builtinProtoTouched: !!ctx._builtinProtoTouched,
+    jobInvalidatedKey,
+    tamperedMethodsKey,
+  });
+}
+
+function epochsChanged(before, after, opts) {
+  if (!before || !after) return true;
+  if (before.mutSeq !== after.mutSeq) return true;
+  if (before.mutCount !== after.mutCount) return true;
+  if (before.tamperEpoch !== after.tamperEpoch) return true;
+  if (before.promiseEpoch !== after.promiseEpoch) return true;
+  if (before.builtinProtoTouched !== after.builtinProtoTouched) return true;
+  if (before.jobInvalidatedKey !== after.jobInvalidatedKey) return true;
+  if (before.tamperedMethodsKey !== after.tamperedMethodsKey) return true;
+  if (opts && opts.includeFlows && before.flowEmitCount !== after.flowEmitCount) return true;
+  return false;
+}
+
+function epochCacheTag(ep) {
+  if (!ep) return '';
+  return (ep.hasPromiseBoxes ? '|pe=' + ep.promiseEpoch : '') +
+    (ep.jobInvalidatedKey ? '|inv=' + ep.jobInvalidatedKey : '') +
+    (ep.tamperedMethodsKey ? '|tm=' + ep.tamperedMethodsKey : '') +
+    (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
+    (ep.mutCount ? '|mc=' + ep.mutCount : '') +
+    (ep.builtinProtoTouched ? '|bp=1' : '');
+}
+
+module.exports = {
+  computeModuleEffectSummaries,
+  effectSummaryOf,
+  snapshotEpochs,
+  epochsChanged,
+  epochCacheTag,
+};

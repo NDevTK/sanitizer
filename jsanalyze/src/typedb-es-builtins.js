@@ -362,4 +362,4 @@ function install(db) {
   return db;
 }
 
-module.exports = { install, TYPES, STATICS };
+module.exports = { install };

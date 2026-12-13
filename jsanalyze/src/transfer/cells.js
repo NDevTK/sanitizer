@@ -1,0 +1,534 @@
+// transfer/cells.js — Lower-layer heap cell writers, collection/array/callable
+// cell predicates, and DOM state-pool reflection helpers.
+//
+// Depends ONLY on `domain.js`, `assumptions.js`, `transfer/primitives`, and
+// `transfer/sinks` (`domCellRead`). Extracting these pure cell operations below
+// `props`, `eval-ops`, `typedb-calls`, `alloc`, `cast`, `interproc`, `builtins`,
+// and `construct` eliminates accidental runtime cycles across TransferRegistry.
+//
+// Strictly iterative; zero catch clauses.
+
+'use strict';
+
+const D = require('../domain.js');
+const { REASONS } = require('../assumptions.js');
+
+const DOM_POOL_CELL = 'dom:pool';
+const DOM_TEXT_WRITE_PROPS = new Set([
+  'textContent', 'innerText', 'outerText', 'innerHTML', 'outerHTML', 'nodeValue', 'data', 'text',
+]);
+// Reads that return the element's TEXT (markup is serialised escaped
+// by `innerHTML` / `outerHTML`, so those do not hand the text back raw).
+const DOM_TEXT_READ_PROPS = new Set(['textContent', 'innerText', 'outerText', 'nodeValue', 'data', 'text']);
+const DOM_ATTR_OF_PROP = { className: 'class', htmlFor: 'for', httpEquiv: 'http-equiv', acceptCharset: 'accept-charset' };
+const DOM_PROP_OF_ATTR = { 'class': 'className', 'for': 'htmlFor', 'http-equiv': 'httpEquiv', 'accept-charset': 'acceptCharset' };
+const DOM_NODE_ROOT_TYPES = new Set([
+  'Node', 'Element', 'HTMLElement', 'SVGElement', 'Document', 'DocumentFragment', 'ShadowRoot',
+  'CharacterData', 'Text', 'Attr',
+]);
+
+function createCells(deps) {
+  const {
+    hasOwn,
+    dbType,
+    siteObjId,
+    markEscapedObjIds,
+    stateRegsMentionObjId,
+    domCellRead,
+  } = deps;
+
+  // --- Heap cell mutation primitives --------------------------------------
+
+  function writeHeapCell(state, objId, cell) {
+    const existing = D.overlayGet(state.heap, objId);
+    const finalCell = existing ? D.joinObject(existing, cell, null, null, null, D.join) : cell;
+    if (!state._frozen) {
+      state.heap.own.set(objId, finalCell);
+      state.heap._ver = (state.heap._ver || 0) + 1;
+      return state;
+    }
+    const newHeap = D.overlaySet(state.heap, objId, finalCell);
+    return D.deriveState(state, { heap: newHeap });
+  }
+
+  function initHeapCell(state, objId, typeName) {
+    const existing = D.overlayGet(state.heap, objId);
+    if (existing) return state;
+    const emptyCell = Object.freeze({
+      kind: 'object',
+      fields: Object.freeze(Object.create(null)),
+      typeName: typeName || null,
+      origin: null,
+    });
+    return writeHeapCell(state, objId, emptyCell);
+  }
+
+  function replaceHeapCell(state, objId, cell, weak) {
+    if (weak) return writeHeapCell(state, objId, cell);
+    if (!state._frozen) {
+      state.heap.own.set(objId, cell);
+      state.heap._ver = (state.heap._ver || 0) + 1;
+      return state;
+    }
+    const newHeap = D.overlaySet(state.heap, objId, cell);
+    return D.deriveState(state, { heap: newHeap });
+  }
+
+  function writeHeapMap(state, objId, mapName, key, value) {
+    const cell = D.overlayGet(state.heap, objId) || Object.freeze({
+      kind: 'object',
+      fields: Object.freeze(Object.create(null)),
+      typeName: null,
+      origin: null,
+    });
+    const newCell = D.cellWithMap(cell, mapName, key, value);
+    if (!state._frozen) {
+      state.heap.own.set(objId, newCell);
+      state.heap._ver = (state.heap._ver || 0) + 1;
+      return state;
+    }
+    return D.deriveState(state, { heap: D.overlaySet(state.heap, objId, newCell) });
+  }
+
+  function writeHeapField(state, objId, field, value) {
+    return writeHeapMap(state, objId, 'fields', field, value);
+  }
+
+  function writeHeapMeta(state, objId, key, value) {
+    return writeHeapMap(state, objId, 'meta', key, value);
+  }
+
+  // --- Array / Collection / Callable / Closed-shape predicates ------------
+
+  function isArrayCell(tv, cell) {
+    return !!(cell && cell.kind !== 'Proxy' && (cell.kind === 'Array' || cell.typeName === 'Array' || (tv && tv.typeName === 'Array')));
+  }
+
+  function inspectArrayCell(cell) {
+    const fields = (cell && cell.fields) || Object.create(null);
+    const lenVal = fields.length;
+    let exactLen = null;
+    if (lenVal && lenVal.kind === D.V.CONCRETE &&
+        typeof lenVal.value === 'number' &&
+        Number.isInteger(lenVal.value) && lenVal.value >= 0) {
+      exactLen = lenVal.value;
+    }
+    const numKeys = [];
+    const elemVals = [];
+    let joinedElems = null;
+    for (const k in fields) {
+      if (k === 'length') continue;
+      const v = fields[k];
+      if (!v) continue;
+      if (/^\d+$/.test(k)) numKeys.push(Number(k));
+      elemVals.push(v);
+      joinedElems = joinedElems ? D.join(joinedElems, v) : v;
+    }
+    const anyVal = D.cellMeta(cell, 'any');
+    if (anyVal) {
+      elemVals.push(anyVal);
+      joinedElems = joinedElems ? D.join(joinedElems, anyVal) : anyVal;
+    }
+    numKeys.sort((a, b) => a - b);
+    return { fields, exactLen, numKeys, elemVals, joinedElems };
+  }
+
+  function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
+    const objId = siteObjId(ctx, state, instr, tag);
+    const fields = Object.create(null);
+    for (let i = 0; i < values.length; i++) {
+      if (values[i] !== undefined) {
+        if (markEscapedObjIds) markEscapedObjIds(ctx, values[i]);
+        fields[String(i)] = values[i];
+      }
+    }
+    fields.length = exactLen != null
+      ? D.concrete(exactLen, 'number', loc)
+      : D.interval(0, Infinity, loc, undefined, true);
+    const cell = Object.freeze({
+      kind: 'Array',
+      fields: Object.freeze(fields),
+      typeName: 'Array',
+      origin: loc,
+    });
+    const existing = D.overlayGet(state.heap, objId);
+    const canStrong = !existing ||
+      (!(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId)));
+    const nextState = canStrong
+      ? replaceHeapCell(state, objId, cell, false)
+      : writeHeapCell(state, objId, cell);
+    return { state: nextState, ref: D.objectRef(objId, 'Array', loc) };
+  }
+
+  function isMapCell(tv, cell) {
+    return !!(cell && cell.kind !== 'Proxy' && (cell.kind === 'Map' || cell.kind === 'WeakMap' ||
+      cell.typeName === 'Map' || cell.typeName === 'WeakMap' ||
+      (tv && (tv.typeName === 'Map' || tv.typeName === 'WeakMap'))));
+  }
+
+  function isSetCell(tv, cell) {
+    return !!(cell && cell.kind !== 'Proxy' && (cell.kind === 'Set' || cell.typeName === 'Set' || (tv && tv.typeName === 'Set')));
+  }
+
+  function isGeneratorCell(tv, cell) {
+    return !!(cell && cell.kind !== 'Proxy' && (cell.kind === 'Generator' || cell.kind === 'Iterator' ||
+      cell.typeName === 'Generator' || cell.typeName === 'Iterator' ||
+      (tv && (tv.typeName === 'Generator' || tv.typeName === 'Iterator'))));
+  }
+
+  function mapKeyForValue(keyVal) {
+    if (!keyVal) return null;
+    if (keyVal.kind === D.V.CONCRETE) {
+      return (typeof keyVal.value) + ':' + String(keyVal.value);
+    }
+    if (keyVal.kind === D.V.OBJECT && keyVal.objId) {
+      return 'obj:' + keyVal.objId;
+    }
+    return null;
+  }
+
+  function collectSetElements(cell) {
+    const entries = (cell && cell.entries) || Object.create(null);
+    const fields = (cell && cell.fields) || Object.create(null);
+    const anyVal = D.cellMeta(cell, 'any');
+    const widened = D.cellMeta(cell, 'widened');
+    const items = [];
+    let joined = null;
+    const numKeys = [];
+    for (const k in entries) {
+      if (/^\d+$/.test(k)) numKeys.push(Number(k));
+    }
+    numKeys.sort((a, b) => a - b);
+    for (let i = 0; i < numKeys.length; i++) {
+      const v = entries[String(numKeys[i])];
+      if (!v) continue;
+      items.push(v);
+      joined = joined ? D.join(joined, v) : v;
+    }
+    if (anyVal) {
+      items.push(anyVal);
+      joined = joined ? D.join(joined, anyVal) : anyVal;
+    }
+    const isSet = !!(cell && (cell.kind === 'Set' || cell.typeName === 'Set'));
+    const sizeExact = !isSet || !!(fields.size && fields.size.kind === D.V.CONCRETE &&
+      typeof fields.size.value === 'number' && Number.isInteger(fields.size.value) &&
+      fields.size.value >= 0);
+    const exact = sizeExact && !anyVal && !widened;
+    return { items, joined, exact };
+  }
+
+  function collectMapEntries(cell, loc) {
+    const entriesMap = (cell && cell.entries) || Object.create(null);
+    const metaKeys = D.cellMeta(cell, 'keys');
+    const anyVal = D.cellMeta(cell, 'any');
+    const entries = [];
+    let joinedVals = null;
+    let joinedKeys = metaKeys || null;
+    for (const k in entriesMap) {
+      const v = entriesMap[k];
+      if (!v) continue;
+      let keyVal = null;
+      if (k.startsWith('string:')) {
+        keyVal = D.concrete(k.slice('string:'.length), 'string', loc);
+      } else if (k.startsWith('number:')) {
+        keyVal = D.concrete(Number(k.slice('number:'.length)), 'number', loc);
+      } else if (k.startsWith('boolean:')) {
+        keyVal = D.concrete(k.slice('boolean:'.length) === 'true', 'boolean', loc);
+      } else {
+        keyVal = joinedKeys || D.opaque([], null, loc);
+      }
+      entries.push({ key: keyVal, val: v, slot: k });
+      joinedVals = joinedVals ? D.join(joinedVals, v) : v;
+      joinedKeys = joinedKeys ? D.join(joinedKeys, keyVal) : keyVal;
+    }
+    if (anyVal) {
+      const anyKey = metaKeys || D.opaque([], null, loc);
+      entries.push({ key: anyKey, val: anyVal, slot: null });
+      joinedVals = joinedVals ? D.join(joinedVals, anyVal) : anyVal;
+    }
+    return { entries, joinedVals, joinedKeys, hasDynamic: !!anyVal };
+  }
+
+  function isCallableValue(ctx, v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
+    if (v._promiseResolveToken || v._promiseRejectToken) return true;
+    if (v.typeName && ctx.typeDB) {
+      const td = dbType(ctx.typeDB, v.typeName);
+      if (td && (td.call || td.construct)) return true;
+    }
+    return false;
+  }
+
+  // Does the engine know the complete shape of this heap object? True
+  // for plain objects, class instances and class constructors whose
+  // prototype chain it tracks cell by cell; false as soon as a
+  // built-in other than Object.prototype / Function.prototype, or a
+  // value it cannot see into, is involved.
+  function isClosedShapeCell(ctx, state, obj, cell) {
+    if (!cell || !cell.fields) return false;
+    if (cell.kind !== 'Object' && cell.kind !== 'object') return false;
+    // A TypeDB type name other than Object means a built-in instance
+    // (Error, Event, …); user constructor / class names are not in the DB.
+    if (obj.typeName && obj.typeName !== 'Object' && dbType(ctx.typeDB, obj.typeName)) return false;
+    if (cell.typeName && cell.typeName !== 'Object' && cell.typeName !== obj.typeName &&
+        dbType(ctx.typeDB, cell.typeName)) {
+      return false;
+    }
+    if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'urlParamsBacked')) return false;
+    if (cell.builtinBase) return false;
+    if (obj.labels && obj.labels.size > 0) return false;
+    const seen = new Set();
+    const protoWork = D.cellProtoIds(cell).slice();
+    while (protoWork.length > 0) {
+      const cur = protoWork.pop();
+      if (typeof cur !== 'string' || seen.has(cur)) continue;
+      seen.add(cur);
+      if (cur.startsWith('builtin:')) {
+        if (cur !== 'builtin:Object.prototype' && cur !== 'builtin:Function.prototype') return false;
+        continue;
+      }
+      const pc = D.overlayGet(state.heap, cur);
+      if (!pc) continue;
+      if (pc.builtinBase || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'any')) return false;
+      const nextIds = D.cellProtoIds(pc);
+      for (let ni = 0; ni < nextIds.length; ni++) {
+        if (!seen.has(nextIds[ni])) protoWork.push(nextIds[ni]);
+      }
+    }
+    return true;
+  }
+
+  // --- DOM state pool & attribute/property reflection helpers -------------
+
+  function domAttrOfProp(prop) {
+    return hasOwn(DOM_ATTR_OF_PROP, prop) ? DOM_ATTR_OF_PROP[prop] : prop.toLowerCase();
+  }
+  function domPropOfAttr(attr) {
+    const a = attr.toLowerCase();
+    return hasOwn(DOM_PROP_OF_ATTR, a) ? DOM_PROP_OF_ATTR[a] : a;
+  }
+  function datasetKeyOfAttr(attr) {
+    const a = attr.toLowerCase();
+    if (!a.startsWith('data-') || a.length <= 5) return null;
+    const parts = a.slice(5).split('-');
+    let out = parts[0];
+    for (let i = 1; i < parts.length; i++) out += parts[i].charAt(0).toUpperCase() + parts[i].slice(1);
+    return out;
+  }
+  function attrOfDatasetKey(key) {
+    let out = 'data-';
+    for (let i = 0; i < key.length; i++) {
+      const ch = key.charAt(i);
+      out += (ch >= 'A' && ch <= 'Z') ? '-' + ch.toLowerCase() : ch;
+    }
+    return out;
+  }
+
+  // A DOM node (or an element's `dataset`): the things whose state is
+  // part of the document. Events, windows, storage are not.
+  function isDomStateHolder(ctx, v) {
+    if (!v || v.kind !== D.V.OPAQUE || !v.typeName) return false;
+    if (v.typeName === 'DOMStringMap') return true;
+    if (!ctx._domNodeTypeCache) ctx._domNodeTypeCache = new Map();
+    const cached = ctx._domNodeTypeCache.get(v.typeName);
+    if (cached !== undefined) return cached;
+    let t = v.typeName;
+    let isNode = false;
+    const visited = new Set();
+    while (t && !visited.has(t)) {
+      visited.add(t);
+      if (DOM_NODE_ROOT_TYPES.has(t)) { isNode = true; break; }
+      const desc = dbType(ctx.typeDB, t);
+      t = desc ? (desc.extends || null) : null;
+    }
+    ctx._domNodeTypeCache.set(v.typeName, isNode);
+    return isNode;
+  }
+
+  // Pool kind of a property write / read on `obj`, or null.
+  function domPoolKindOfProp(obj, propName, forRead) {
+    if (typeof propName !== 'string' || propName.length === 0) return null;
+    if (obj.typeName === 'DOMStringMap') return 'attr:' + attrOfDatasetKey(propName);
+    if (forRead ? DOM_TEXT_READ_PROPS.has(propName) : DOM_TEXT_WRITE_PROPS.has(propName)) return 'text';
+    if (DOM_TEXT_WRITE_PROPS.has(propName)) return null;
+    return 'attr:' + domAttrOfProp(propName);
+  }
+
+  function domPoolWrite(ctx, state, kind, val) {
+    if (!kind || !val || !val.labels || val.labels.size === 0) return state;
+    const prev = domCellRead(state, DOM_POOL_CELL, kind);
+    return writeHeapField(state, DOM_POOL_CELL, kind, prev ? D.join(prev, val) : val);
+  }
+
+  // Is `cellId` an identity no OTHER access path can denote — a created
+  // element, an element looked up by id, `document.body`?
+  function isExactDomIdentity(cellId) {
+    if (typeof cellId !== 'string') return false;
+    const base = cellId.endsWith('.dataset') ? cellId.slice(0, -'.dataset'.length) : cellId;
+    if (base.startsWith('cel:')) return true;
+    if (base.indexOf('(') < 0) return true;                 // singleton
+    return /^dom:[A-Za-z]*\.?getElementById\([^()]*\)$/.test(base);
+  }
+
+  function domPoolRead(ctx, state, obj, kind, loc) {
+    if (!kind) return null;
+    const cellId = obj.domCell || null;
+    if (cellId && cellId.startsWith('cel:')) return null;   // holds only what was put into it
+    if (kind !== 'text' && isExactDomIdentity(cellId)) return null;
+    const pooled = domCellRead(state, DOM_POOL_CELL, kind);
+    if (!pooled || !pooled.labels || pooled.labels.size === 0) return null;
+    const a = ctx.assumptions.raise(
+      REASONS.DOM_STATE,
+      kind === 'text'
+        ? 'text read from the DOM after analysed code wrote tainted content into it through another access path — ' +
+          'the node read may be, or contain, the node written'
+        : 'DOM state `' + kind.slice('attr:'.length) + '` read after analysed code wrote a tainted value to it ' +
+          'through another access path — the element read may be the element written',
+      loc
+    );
+    const ids = (pooled.assumptionIds || []).concat([a.id]);
+    return D.opaque(ids, 'String', loc, pooled.labels);
+  }
+
+  // A property read on a DOM object that missed its own cell: the other
+  // face of the same state, then the pool.
+  function domStateFallbackRead(ctx, state, obj, propName, loc) {
+    if (!isDomStateHolder(ctx, obj) || typeof propName !== 'string') return null;
+    if (obj.domCell) {
+      if (obj.typeName === 'DOMStringMap' && obj.domCell.endsWith('.dataset')) {
+        const viaAttr = domCellRead(state, obj.domCell.slice(0, -'.dataset'.length), 'attr:' + attrOfDatasetKey(propName));
+        if (viaAttr) return viaAttr;
+      } else if (!DOM_TEXT_WRITE_PROPS.has(propName)) {
+        const viaAttr = domCellRead(state, obj.domCell, 'attr:' + domAttrOfProp(propName));
+        if (viaAttr) return viaAttr;
+      }
+    }
+    return domPoolRead(ctx, state, obj, domPoolKindOfProp(obj, propName, true), loc);
+  }
+
+  // `getAttribute(name)` that missed `attr:name`: the reflecting
+  // property / `dataset` entry on the same element, then the pool.
+  function domAttrFallbackRead(ctx, state, obj, attrName, loc) {
+    if (!obj || typeof attrName !== 'string') return null;
+    if (obj.domCell) {
+      const viaProp = domCellRead(state, obj.domCell, domPropOfAttr(attrName));
+      if (viaProp) return viaProp;
+      const dsKey = datasetKeyOfAttr(attrName);
+      if (dsKey) {
+        const viaDataset = domCellRead(state, obj.domCell + '.dataset', dsKey);
+        if (viaDataset) return viaDataset;
+      }
+    }
+    if (!isDomStateHolder(ctx, obj)) return null;
+    return domPoolRead(ctx, state, obj, 'attr:' + attrName.toLowerCase(), loc);
+  }
+
+  // `querySelector("#id")` on the document denotes the element
+  // `getElementById("id")` does.
+  function canonicalDomCell(cell, methodName, argStrings, receiverCell) {
+    if (!cell || receiverCell || methodName !== 'querySelector') return cell;
+    const sel = argStrings && argStrings[0];
+    const m = typeof sel === 'string' ? /^\s*#([A-Za-z_][\w-]*)\s*$/.exec(sel) : null;
+    if (!m) return cell;
+    const at = cell.lastIndexOf('querySelector(');
+    return at < 0 ? cell : cell.slice(0, at) + 'getElementById(' + m[1] + ')';
+  }
+
+  function isRevokedProxy(cell) {
+    const rev = D.cellMeta(cell, 'revoked');
+    return !!(rev && rev.kind === D.V.CONCRETE && rev.value === true);
+  }
+
+  function getProxyTrap(state, handlerVal, trapName) {
+    if (!handlerVal || handlerVal.kind !== D.V.OBJECT || !handlerVal.objId) return null;
+    const hc = D.overlayGet(state.heap, handlerVal.objId);
+    if (!hc || !hc.fields) return null;
+    const trap = hc.fields[trapName];
+    return (trap && trap.kind !== D.V.BOTTOM &&
+      !(trap.kind === D.V.CONCRETE && trap.value == null)) ? trap : null;
+  }
+
+  // Strictly iterative, cycle-safe Proxy chain resolver.
+  // Walks `meta.proxyTarget` links through any nested, disjunct, or loop-cyclic
+  // Proxy cells without revisiting any Proxy `objId`, returning:
+  //   { hadProxy, revoked, traps: [{ trap, handler, target, proxy }], targets: Value[] }
+  function resolveProxyChain(state, rootVal, trapName) {
+    const traps = [];
+    const targets = [];
+    const seenProxies = new Set();
+    let hadProxy = false;
+    let revoked = false;
+    const stack = D.disjunctVariants(rootVal).slice().reverse();
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || cur.kind === D.V.BOTTOM) continue;
+      if (cur.kind === D.V.OBJECT && cur.objId) {
+        const cell = D.overlayGet(state.heap, cur.objId);
+        if (cell && cell.kind === 'Proxy') {
+          hadProxy = true;
+          if (isRevokedProxy(cell)) {
+            revoked = true;
+            continue;
+          }
+          if (seenProxies.has(cur.objId)) continue;
+          seenProxies.add(cur.objId);
+          const pTarget = D.cellMeta(cell, 'proxyTarget');
+          const pHandler = D.cellMeta(cell, 'proxyHandler');
+          const trap = trapName ? getProxyTrap(state, pHandler, trapName) : null;
+          if (trap) {
+            traps.push({ trap, handler: pHandler, target: pTarget, proxy: cur });
+            continue;
+          }
+          if (pTarget) {
+            const pVars = D.disjunctVariants(pTarget);
+            for (let i = pVars.length - 1; i >= 0; i--) {
+              stack.push(pVars[i]);
+            }
+          }
+          continue;
+        }
+      }
+      targets.push(cur);
+    }
+    return { hadProxy, revoked, traps, targets };
+  }
+
+  return {
+    writeHeapCell,
+    initHeapCell,
+    replaceHeapCell,
+    writeHeapMap,
+    writeHeapField,
+    writeHeapMeta,
+    isArrayCell,
+    inspectArrayCell,
+    allocArrayFromValues,
+    isMapCell,
+    isSetCell,
+    isGeneratorCell,
+    mapKeyForValue,
+    collectSetElements,
+    collectMapEntries,
+    isCallableValue,
+    isClosedShapeCell,
+    isRevokedProxy,
+    getProxyTrap,
+    resolveProxyChain,
+    domAttrOfProp,
+    domPropOfAttr,
+    datasetKeyOfAttr,
+    attrOfDatasetKey,
+    isDomStateHolder,
+    domPoolKindOfProp,
+    domPoolWrite,
+    isExactDomIdentity,
+    domPoolRead,
+    domStateFallbackRead,
+    domAttrFallbackRead,
+    canonicalDomCell,
+  };
+}
+
+module.exports = Object.freeze({ createCells });

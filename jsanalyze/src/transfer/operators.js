@@ -6,6 +6,8 @@
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const TF = require('../taint-facts.js');
+const BOUNDS = require('../bounds.js');
+const { REASONS } = require('../assumptions.js');
 
 // Produce the SMT formula for a Value: the value's attached
 // formula if any, or a const-literal if the value is concrete,
@@ -24,6 +26,21 @@ function isStringLikeValue(v) {
   if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return true;
   if (v.kind === D.V.STR_PATTERN) return true;
   if (v.typeName === 'String' || v.typeName === 'string') return true;
+  return false;
+}
+
+function isNumericOnlyValue(v) {
+  if (!v) return false;
+  if (v.kind === D.V.CONCRETE) {
+    return typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint';
+  }
+  if (v.kind === D.V.INTERVAL) return true;
+  if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+    return v.values.every(x => typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint');
+  }
+  if (v.kind === D.V.OPAQUE) {
+    return v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt';
+  }
   return false;
 }
 
@@ -63,7 +80,7 @@ function hasPrefixSummary(v) {
   return false;
 }
 
-function computeBinOp(op, a, b, loc, db) {
+function computeBinOp(op, a, b, loc, db, ctx) {
   // Taint labels propagate through every binary operation. The
   // result inherits the union of both operands' label sets,
   // regardless of whether the value itself folded to a concrete.
@@ -73,22 +90,25 @@ function computeBinOp(op, a, b, loc, db) {
   const labels = D.unionLabels(a, b);
   const tainted = !!(labels && labels.size > 0);
   // Sanitizer / guard facts of the result (src/taint-facts.js):
-  //   * `+` builds a string: the facts are RE-DERIVED from the operands
-  //     by tokenizing the trusted text and checking every tainted piece
-  //     against the HTML / URL context it lands in. (If the `+` turns out
-  //     to be numeric, the result is a number, for which any fact holds.)
-  //   * bitwise operators coerce to a 32-bit integer (or BigInt): inert
-  //     scalar text everywhere. Other arithmetic carries no fact.
+  //   * `+` on numeric-only operands produces a number (`TF.NUM_ATOM`);
+  //     otherwise `+` builds a string and re-derives facts from the
+  //     operands by tokenizing trusted text and checking each tainted piece.
+  //   * bitwise and numeric arithmetic operators (`-`, `*`, `/`, `%`, `**`)
+  //     coerce to numbers/BigInts (`TF.NUM_ATOM`: inert everywhere except
+  //     URL host/origin position and `tagopen`).
   //   * the logical / nullish operators return one of their operands.
   //   * comparisons yield booleans (no facts needed).
   let mergedSan = null;
   if (tainted) {
     if (op === '+') {
-      mergedSan = TF.concatFacts(db || null, a, b);
-    } else if (op === '|' || op === '&' || op === '^' || op === '<<' || op === '>>' || op === '>>>') {
+      mergedSan = (isNumericOnlyValue(a) && isNumericOnlyValue(b))
+        ? TF.NUM_ATOM
+        : TF.concatFacts(db || null, a, b);
+    } else if (op === '|' || op === '&' || op === '^' || op === '<<' || op === '>>' || op === '>>>' ||
+               op === '-' || op === '*' || op === '/' || op === '%' || op === '**') {
       mergedSan = TF.NUM_ATOM;
     } else if (op === '||' || op === '&&' || op === '??') {
-      mergedSan = D.mergeSanitizedFor(a, b);
+      mergedSan = D.mergeSanitizedFor(a, b, db);
     }
   }
 
@@ -229,6 +249,18 @@ function computeBinOp(op, a, b, loc, db) {
     const isEqOp = (op === '===' || op === '==');
     return attach(D.concrete(!isEqOp, 'boolean', loc));
   }
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') && a && b) {
+    const aIsSym = a.kind === D.V.OPAQUE && a.typeName === 'Symbol';
+    const bIsSym = b.kind === D.V.OPAQUE && b.typeName === 'Symbol';
+    const isEqOp = (op === '===' || op === '==');
+    if (aIsSym && bIsSym && a.symbolName && b.symbolName && a.symbolName !== 'any' && b.symbolName !== 'any') {
+      const same = a.symbolName === b.symbolName;
+      return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
+    }
+    if ((aIsSym && b.kind === D.V.CONCRETE) || (bIsSym && a.kind === D.V.CONCRETE)) {
+      return attach(D.concrete(!isEqOp, 'boolean', loc));
+    }
+  }
 
   // Disjoint type identity: a plain heap Object literal (`{}`) can never be
   // strictly equal (`===`) to a primitive, Closure, BoundMethod, or Opaque
@@ -282,8 +314,40 @@ function computeBinOp(op, a, b, loc, db) {
       return attach(D.concrete(folded, undefined, loc));
     }
   }
-  // Both OneOf → cartesian product.
+  const isBoolCmp = (op === '===' || op === '!==' || op === '==' || op === '!=' ||
+      op === '<' || op === '<=' || op === '>' || op === '>=' ||
+      op === 'in' || op === 'instanceof');
+  const isNumericOp = (op === '-' || op === '*' || op === '/' || op === '%' || op === '**' ||
+      op === '|' || op === '&' || op === '^' || op === '<<' || op === '>>' || op === '>>>');
+  // Both OneOf → cartesian product, bounded by BOUNDS.ONEOF_PRODUCT_LIMIT.
   if (a && a.kind === D.V.ONE_OF && b && b.kind === D.V.ONE_OF) {
+    const productSize = a.values.length * b.values.length;
+    if (productSize > BOUNDS.ONEOF_PRODUCT_LIMIT) {
+      let ids = chainIds;
+      if (ctx && ctx.assumptions) {
+        const asm = ctx.assumptions.raise(
+          REASONS.UNSOLVABLE_MATH,
+          'OneOf Cartesian product (' + productSize + ') exceeded ONEOF_PRODUCT_LIMIT (' +
+            BOUNDS.ONEOF_PRODUCT_LIMIT + ') for operator "' + op + '"',
+          loc,
+          { op, productSize, limit: BOUNDS.ONEOF_PRODUCT_LIMIT }
+        );
+        ids = chainIds.concat([asm.id]);
+      }
+      if (!plusIsString && (op === '+' || op === '-' || op === '*') &&
+          a.values.every(x => typeof x === 'number' && !Number.isNaN(x)) &&
+          b.values.every(x => typeof x === 'number' && !Number.isNaN(x))) {
+        const aLo = Math.min(...a.values), aHi = Math.max(...a.values);
+        const bLo = Math.min(...b.values), bHi = Math.max(...b.values);
+        const iv = computeIntervalBinOp(op, aLo, aHi, bLo, bHi);
+        if (iv && !(labels && labels.size > 0)) {
+          const allInt = a.values.every(Number.isInteger) && b.values.every(Number.isInteger);
+          return attach(D.interval(iv.lo, iv.hi, loc, ids, allInt));
+        }
+      }
+      const resType = plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : (isNumericOp ? 'Number' : null));
+      return attach(D.opaque(ids, resType, loc, labels));
+    }
     const results = [];
     for (const va of a.values) {
       for (const vb of b.values) {
@@ -300,9 +364,6 @@ function computeBinOp(op, a, b, loc, db) {
     }
   }
   // Concrete × OneOf → broadcast.
-  const isBoolCmp = (op === '===' || op === '!==' || op === '==' || op === '!=' ||
-      op === '<' || op === '<=' || op === '>' || op === '>=' ||
-      op === 'in' || op === 'instanceof');
   if (a && a.kind === D.V.CONCRETE && b && b.kind === D.V.ONE_OF) {
     const results = [];
     for (const vb of b.values) {
@@ -358,12 +419,15 @@ function computeBinOp(op, a, b, loc, db) {
         const resultLo = intervalResult.lo;
         const resultHi = intervalResult.hi;
         if (labels && labels.size > 0) {
-          return attach(D.opaque(chainIds, undefined, loc, labels));
+          return attach(D.opaque(chainIds, 'Number', loc, labels));
         }
         if (resultLo === resultHi && Number.isFinite(resultLo)) {
           return attach(D.concrete(resultLo, undefined, loc));
         }
         return attach(D.interval(resultLo, resultHi, loc, undefined, bothInt));
+      }
+      if (isNumericOp || op === '+') {
+        return attach(D.opaque(chainIds, 'Number', loc, labels));
       }
     }
   }
@@ -378,7 +442,7 @@ function computeBinOp(op, a, b, loc, db) {
     let acc = null;
     for (let vi = 0; vi < disj.variants.length; vi++) {
       const vv = disj.variants[vi];
-      const part = isLeftDisj ? computeBinOp('+', vv, b, loc, db) : computeBinOp('+', a, vv, loc, db);
+      const part = isLeftDisj ? computeBinOp('+', vv, b, loc, db, ctx) : computeBinOp('+', a, vv, loc, db, ctx);
       acc = acc ? D.join(acc, part) : part;
     }
     if (acc) return acc;
@@ -408,7 +472,7 @@ function computeBinOp(op, a, b, loc, db) {
   // with `'Boolean'` so short-circuit `&&` / `||` merge Phis narrow
   // accurately on Layer 2).
   if ((a && a.kind === D.V.OPAQUE) || (b && b.kind === D.V.OPAQUE)) {
-    return attach(attachStrPattern(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : null), loc, labels)));
+    return attach(attachStrPattern(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : (isNumericOp ? 'Number' : null)), loc, labels)));
   }
   // Operands are of kinds we don't know how to combine for this
   // operator (e.g. Interval + StrPattern). Result is Top with
@@ -419,21 +483,32 @@ function computeBinOp(op, a, b, loc, db) {
   if (isBoolCmp) {
     return attach(D.opaque(chainIds, 'Boolean', loc, labels));
   }
+  if (isNumericOp) {
+    return attach(D.opaque(chainIds, 'Number', loc, labels));
+  }
   return attach(D.top(loc, labels, chainIds.length > 0 ? chainIds : null));
 }
 
 // computeIntervalBinOp — interval arithmetic. Returns
 // { lo, hi } or null if the op isn't interval-compatible.
-// Infinity-safe: ∞ ± x = ∞ and ∞ - ∞ is handled as an
-// absorbing "unbounded" (returning null so the caller
-// falls through to Top — an interval [−∞, +∞] is the
-// same as "no information").
+// Infinity-safe: ∞ ± x = ∞ and ∞ - ∞ (or any NaN operand /
+// result) returns null so the caller falls back cleanly to
+// `Opaque('Number')` instead of constructing `[NaN, NaN]`.
 function computeIntervalBinOp(op, aLo, aHi, bLo, bHi) {
+  if (Number.isNaN(aLo) || Number.isNaN(aHi) || Number.isNaN(bLo) || Number.isNaN(bHi)) {
+    return null;
+  }
   if (op === '+') {
-    return { lo: aLo + bLo, hi: aHi + bHi };
+    const lo = aLo + bLo;
+    const hi = aHi + bHi;
+    if (Number.isNaN(lo) || Number.isNaN(hi)) return null;
+    return { lo, hi };
   }
   if (op === '-') {
-    return { lo: aLo - bHi, hi: aHi - bLo };
+    const lo = aLo - bHi;
+    const hi = aHi - bLo;
+    if (Number.isNaN(lo) || Number.isNaN(hi)) return null;
+    return { lo, hi };
   }
   if (op === '*') {
     // Multiplication flips sign based on operand signs; we
@@ -487,6 +562,29 @@ function buildBinOpFormula(op, a, b) {
     if ((isNonSmtConst(a) && !(b && b.kind === D.V.CONCRETE)) ||
         (isNonSmtConst(b) && !(a && a.kind === D.V.CONCRETE))) {
       return null;
+    }
+    // Two nullable String Disjuncts sharing the exact same non-nullish source
+    // symbol (e.g. `localStorage.getItem('k') !== localStorage.getItem('k')`
+    // within the same generation): both sides are equal (both null or both the
+    // same string), never NaN.
+    if (a && a.kind === D.V.DISJUNCT && b && b.kind === D.V.DISJUNCT) {
+      const nonNullOf = (d) => {
+        const non = [];
+        for (const v of d.variants) {
+          if (v && v.kind === D.V.CONCRETE && v.value === null) continue;
+          non.push(v);
+        }
+        return non.length === 1 ? non[0] : null;
+      };
+      const na = nonNullOf(a);
+      const nb = nonNullOf(b);
+      if (na && nb && na.typeName === 'String' && nb.typeName === 'String') {
+        const fna = formulaOf(na);
+        const fnb = formulaOf(nb);
+        if (fna && fnb && !fna.incompatible && !fnb.incompatible && fna.expr === fnb.expr) {
+          return SMT.mkCmp(op, fna, fnb);
+        }
+      }
     }
     const disjSide = (a && a.kind === D.V.DISJUNCT && !(b && b.kind === D.V.DISJUNCT))
       ? { disj: a, other: b, swap: false }
@@ -750,14 +848,11 @@ function applySmtCallOp(op, recv, args) {
     }
     case 'charAt':
       return SMT.mkAt(recv, args[0] || SMT.mkConst(0));
-    case 'at': {
-      if (!recv) return null;
-      const lenF = SMT.mkLength(recv);
-      if (!lenF || lenF.incompatible) return null;
-      const idxF = resolveJsSliceIndex(args[0], lenF, SMT.mkConst(0));
-      if (!idxF) return null;
-      return SMT.mkAt(recv, idxF);
-    }
+    case 'at':
+      // `String.prototype.at(i)` returns `undefined` when `i < -len || i >= len`,
+      // whereas SMT `str.at` returns `""` and `resolveJsSliceIndex` clamps `< -len`
+      // to `0`. Omit the bare string formula so OOB checks are never refuted.
+      return null;
     case 'substr': {
       if (!recv || !args[0]) return null;
       const lenF = SMT.mkLength(recv);
@@ -822,9 +917,13 @@ function applySmtCallOp(op, recv, args) {
           args[1].value.val.indexOf('$') !== -1) {
         return null;
       }
-      if (op === 'replaceAll' && args[0].value && args[0].value.kind === 'str' &&
-          args[0].value.val === '') {
-        return null;
+      if (op === 'replaceAll') {
+        // Z3 `str.replace_all(s, "", r)` returns `s`, whereas JS inserts `r`
+        // between every code unit when needle is `""`. Require a concrete
+        // non-empty needle so a symbolic empty needle cannot refute.
+        if (!args[0].value || args[0].value.kind !== 'str' || args[0].value.val === '') {
+          return null;
+        }
       }
       return op === 'replace'
         ? SMT.mkReplace(recv, args[0], args[1])
@@ -884,10 +983,8 @@ module.exports = {
   isStringLikeValue,
   nullishness,
   computeBinOp,
-  computeIntervalBinOp,
   buildBinOpFormula,
   evalJsBinOp,
   binOpThrowInfo,
-  resolveJsSliceIndex,
   applySmtCallOp,
 };

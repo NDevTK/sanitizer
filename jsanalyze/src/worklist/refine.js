@@ -1,0 +1,1185 @@
+// worklist/refine.js — branch-condition refinement, short-circuit splitting,
+// type/equality/range/allowlist narrowing, and sanitizer-guard recognition.
+//
+// Strictly iterative; zero catch clauses.
+
+"use strict";
+
+const { OP } = require("../ir.js");
+const D = require("../domain.js");
+const TDB = require("../typedb.js");
+const SMT = require("../smt.js");
+const RX = require("../regex.js");
+const TF = require("../taint-facts.js");
+const GEN = require("../generations.js");
+
+const { OBJECT_PROTO_KEYS } = D;
+// B5: refine the state across a branch edge. If `condReg` is
+// the result of a refinable BinOp (=== / !== / == / !=), narrow
+// the operand registers in the returned state so a contradiction
+// reduces them to Bottom. `taken` distinguishes the true vs
+// false successor.
+//
+// Refinement rules:
+//   x === lit  on true:  x ← refineEq(x, lit)
+//   x === lit  on false: x ← refineNeq(x, lit)
+//   x !== lit  on true:  x ← refineNeq(x, lit)
+//   x !== lit  on false: x ← refineEq(x, lit)
+//
+// "lit" is detected as a Concrete operand whose value type is
+// a primitive (string / number / boolean / null / undefined).
+// "x" is the OTHER operand register. If neither operand is a
+// concrete literal, no refinement is performed.
+//
+// Returns a fresh State (the input is untouched) so the caller
+// can pass refined states to each successor independently.
+//
+// Short-circuit conditions (`a && b || c`) are refined operand by
+// operand. The decomposition is driven by an explicit stack — no
+// recursion and no nesting cap, so a chain of any length is refined in
+// full: `refineStep` either returns the refined state or a split request
+// (refine lhs then rhs sequentially, or refine both and join), and this
+// driver schedules the pieces.
+function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
+  const operands = [state];
+  const ops = [{ k: 'eval', reg: condReg, taken, from: fromBlock, cur: curBlockId }];
+  while (ops.length > 0) {
+    const op = ops.pop();
+    if (op.k === 'eval') {
+      const s = operands.pop();
+      const r = refineStep(s, op.reg, defs, op.taken, db, op.from, blocks, op.cur, ctx);
+      if (!r || r.__refineSplit !== true) { operands.push(r); continue; }
+      if (r.mode === 'seq') {
+        operands.push(r.state);
+        ops.push({ k: 'eval', reg: r.rhsReg, taken: r.taken, from: null, cur: r.rhsBlock });
+        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock });
+      } else {
+        operands.push(r.state);
+        ops.push({ k: 'join', base: r.state });
+        ops.push({ k: 'evalWith', base: r.state, reg: r.rhsReg, taken: r.taken, cur: r.rhsBlock });
+        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock });
+      }
+    } else if (op.k === 'evalWith') {
+      operands.push(op.base);
+      ops.push({ k: 'eval', reg: op.reg, taken: op.taken, from: null, cur: op.cur });
+    } else {
+      const s1 = operands.pop();
+      const s0 = operands.pop();
+      operands.push((s0 === op.base && s1 === op.base) ? op.base : D.joinStates(s0, s1, db));
+    }
+  }
+  return operands.pop();
+}
+
+function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock) {
+  return { __refineSplit: true, mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock };
+}
+
+function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
+  let curReg = condReg;
+  let curTaken = taken;
+  // Narrow Bool-typed Opaque condition register AND filter Disjunct variants
+  // by truthiness on `if (x)` / `if (!x)` so `x && use(x)` strips `undefined`/
+  // `null`/`false`/`0`/`""` from `x` on the taken branch.
+  const condVal = D.getReg(state, condReg);
+  if (condVal && condVal.kind === D.V.OPAQUE && condVal.typeName === 'Boolean') {
+    const narrowed = D.withFormula(
+      D.concrete(curTaken, undefined, condVal.provenance, condVal.labels, condVal.assumptionIds),
+      SMT.mkConst(curTaken)
+    );
+    state = D.setReg(state, condReg, narrowed);
+  } else if (condVal && condVal.kind === D.V.DISJUNCT && Array.isArray(condVal.variants)) {
+    const kept = [];
+    for (let vi = 0; vi < condVal.variants.length; vi++) {
+      const vv = condVal.variants[vi];
+      const tr = D.truthiness(vv);
+      if (tr === null || tr === curTaken) kept.push(vv);
+    }
+    if (kept.length !== condVal.variants.length) {
+      const narrowed = kept.length === 0 ? D.bottom() : D.disjunct(kept, condVal.provenance);
+      state = D.setReg(state, condReg, narrowed);
+    }
+  }
+  const seen = new Set();
+  while (curReg != null && !seen.has(curReg)) {
+    seen.add(curReg);
+    const d = defs.get(curReg);
+    if (!d) return state;
+    if (d.op === OP.PHI) {
+      if (fromBlock != null) {
+        let matched = null;
+        for (const inc of d.incoming || []) {
+          if (inc.pred === fromBlock) { matched = inc.value; break; }
+        }
+        if (matched != null) {
+          curReg = matched;
+          continue;
+        }
+      }
+      // Short-circuit `lhs || rhs` and `lhs && rhs` lower to a 2-incoming PHI
+      // in the join block where one predecessor branches on `lhs` directly to
+      // this block (trueTarget -> `||`, falseTarget -> `&&`) and the other
+      // supplies `rhs`. Refine both operands soundly.
+      if (blocks && curBlockId != null && Array.isArray(d.incoming) && d.incoming.length === 2) {
+        for (let idx = 0; idx < 2; idx++) {
+          const shortInc = d.incoming[idx];
+          const rhsInc = d.incoming[1 - idx];
+          const predBlock = blocks.get(shortInc.pred);
+          if (!predBlock || !predBlock.terminator || predBlock.terminator.op !== OP.BRANCH) continue;
+          const lhsReg = predBlock.terminator.cond;
+          const shortVal = D.getReg(state, shortInc.value);
+          const isOr = predBlock.terminator.trueTarget === curBlockId &&
+            (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === true));
+          const isAnd = predBlock.terminator.falseTarget === curBlockId &&
+            (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === false));
+          if (isOr) {
+            // `a || b` true: either operand holds (join); false: both fail.
+            return refineSplit(curTaken ? 'join' : 'seq', state, curTaken,
+              lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
+          }
+          if (isAnd) {
+            // `a && b` true: both hold; false: either fails (join).
+            return refineSplit(curTaken ? 'seq' : 'join', state, curTaken,
+              lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
+          }
+        }
+      }
+      return state;
+    }
+    if (d.op === OP.UN_OP && d.operator === '!') {
+      curReg = d.operand;
+      curTaken = !curTaken;
+      continue;
+    }
+    break;
+  }
+  // Narrow DISJUNCT / ONE_OF condition register by branch truthiness
+  // (e.g. `RegExp.exec` returning `Array | null`, or boolean flag `OneOf(false, true)`).
+  const curVal = D.getReg(state, curReg);
+  if (curVal && curVal.kind === D.V.DISJUNCT && Array.isArray(curVal.variants)) {
+    const kept = [];
+    for (let i = 0; i < curVal.variants.length; i++) {
+      const v = curVal.variants[i];
+      const vt = D.truthiness(v);
+      if (curTaken ? (vt !== false) : (vt !== true)) kept.push(v);
+    }
+    if (kept.length !== curVal.variants.length) {
+      let narrowed = kept.length === 0 ? D.bottom() : kept[0];
+      for (let i = 1; i < kept.length; i++) narrowed = D.join(narrowed, kept[i]);
+      state = D.setReg(state, curReg, narrowed);
+      state = refineClosureCellIfRead(state, defs, curReg, narrowed);
+    }
+  } else if (curVal && curVal.kind === D.V.ONE_OF && Array.isArray(curVal.values)) {
+    const kept = [];
+    for (let i = 0; i < curVal.values.length; i++) {
+      const v = curVal.values[i];
+      const truthy = Boolean(v);
+      if (curTaken ? truthy : !truthy) kept.push(v);
+    }
+    if (kept.length !== curVal.values.length) {
+      let narrowed = kept.length === 0
+        ? D.bottom()
+        : (kept.length === 1
+          ? D.concrete(kept[0], curVal.typeName, curVal.provenance, curVal.labels)
+          : D.oneOf(kept, curVal.typeName, curVal.provenance, curVal.labels));
+      if (narrowed.kind !== D.V.BOTTOM) {
+        if (curVal.formula) narrowed = D.withFormula(narrowed, curVal.formula);
+        if (curVal.assumptionIds && curVal.assumptionIds.length > 0) {
+          narrowed = D.withAssumptionIds(narrowed, curVal.assumptionIds);
+        }
+        if (curVal.sanitizedFor && narrowed.labels && narrowed.labels.size > 0) {
+          narrowed = D.withSanitizedFor(narrowed, curVal.sanitizedFor);
+        }
+      }
+      state = D.setReg(state, curReg, narrowed);
+      state = refineClosureCellIfRead(state, defs, curReg, narrowed);
+    }
+  }
+  const def = defs.get(curReg);
+  if (!def) return state;
+
+  // --- Dictionary truthiness allowlist (`if (OK[k])`) and memoization
+  //     exclusion (`if (!cache[k]) cache[k] = ...`): when `cache[k]` is falsy
+  //     and `k` is a finite `OneOf`, drop any candidate key whose `cache[s]`
+  //     is already definitely truthy so memoization writes don't overwrite
+  //     existing exact cache entries. ---
+  if (def.op === OP.GET_INDEX && curTaken === true) {
+    const objVal = D.getReg(state, def.object);
+    const allowedKeys = extractExactConcreteObjectKeys(state, objVal, { truthyOnly: true, includeProto: true });
+    if (allowedKeys !== null) {
+      return refineByConcreteAllowlist(state, defs, def.key, allowedKeys);
+    }
+    return state;
+  }
+  if (def.op === OP.GET_INDEX && curTaken === false) {
+    const objVal = D.getReg(state, def.object);
+    const keyVal = D.getReg(state, def.key);
+    if (objVal && objVal.kind === D.V.OBJECT && objVal.objId && state.heap &&
+        keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
+      const cell = D.overlayGet(state.heap, objVal.objId);
+      if (cell && cell.fields) {
+        const kept = [];
+        for (let i = 0; i < keyVal.values.length; i++) {
+          const kv = keyVal.values[i];
+          const fv = cell.fields[String(kv)];
+          if (fv !== undefined && D.truthiness(fv) === true) continue;
+          kept.push(kv);
+        }
+        if (kept.length !== keyVal.values.length) {
+          const narrowed = kept.length === 0
+            ? D.bottom()
+            : (kept.length === 1
+              ? D.concrete(kept[0], keyVal.typeName, keyVal.provenance, keyVal.labels)
+              : D.oneOf(kept, keyVal.typeName, keyVal.provenance, keyVal.labels));
+          state = D.setReg(state, def.key, narrowed);
+          return refineClosureCellIfRead(state, defs, def.key, narrowed);
+        }
+      }
+    }
+    return state;
+  }
+
+  // --- Guards expressed as method calls -------------------------------
+  //
+  // Every refinement below first establishes WHAT is being called from
+  // the abstract values — a concrete RegExp, a string receiver, an exact
+  // Array / Set / Map heap cell — and that the callee is not a function
+  // defined by the analysed program (a user object with a method that
+  // merely shares the name proves nothing). Unknown receiver → no
+  // refinement.
+  if (def.op === OP.CALL && curTaken === true && !calleeIsUserFunction(state, def) &&
+      !builtinMethodTampered(ctx, state, def)) {
+    // 1. Regex validation (`re.test(s)` / `re.exec(s)` / `s.match(re)`):
+    let reVal = null;
+    let targetReg = null;
+    if ((def.methodName === 'test' || def.methodName === 'exec') &&
+        def.thisArg != null && def.args && def.args.length >= 1) {
+      reVal = D.getReg(state, def.thisArg);
+      targetReg = def.args[0];
+    } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1 &&
+               isStringReceiver(D.getReg(state, def.thisArg))) {
+      reVal = D.getReg(state, def.args[0]);
+      targetReg = def.thisArg;
+    }
+    if (reVal && targetReg != null && parsedRegexOf(reVal)) {
+      const tDef = defs.get(targetReg);
+      if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
+          isSafeUrlProtocolRegex(reVal)) {
+        const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null, false);
+        if (uState !== state) return uState;
+      }
+      const guardFacts = sanitizesForAnchoredRegex(reVal);
+      if (guardFacts && guardFacts.length > 0) {
+        const next = addGuardFacts(state, defs, targetReg, guardFacts);
+        if (next !== state) return next;
+      }
+    }
+    // 2. Prefix check (`s.startsWith(prefix)`): the facts are whatever
+    //    the URL-prefix automaton decides for a string beginning with
+    //    `prefix` and continuing arbitrarily.
+    if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1) {
+      const posArg = def.args.length >= 2 ? D.getReg(state, def.args[1]) : null;
+      const posZero = !posArg ||
+        (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
+      if (posZero) {
+        const prefVal = D.getReg(state, def.args[0]);
+        if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
+            (!prefVal.labels || prefVal.labels.size === 0) &&
+            isStringReceiver(D.getReg(state, def.thisArg))) {
+          const prefixFacts = TF.factsFromUrlPrefixStates(
+            new Set([TF.urlRun('0', prefVal.value)]),
+            TF.urlPrefixIsAscii(prefVal.value)
+          );
+          if (prefixFacts) {
+            const next = addGuardFacts(state, defs, def.thisArg, prefixFacts);
+            if (next !== state) return next;
+          }
+        }
+      }
+    }
+    // 3. Object own-key allowlist (`Object.hasOwn(obj, k)`, `obj.hasOwnProperty(k)`,
+    //    `Object.prototype.hasOwnProperty.call(obj, k)`):
+    let hasOwnObjReg = null;
+    let hasOwnKeyReg = null;
+    if (def.methodName === 'hasOwn' && def.thisArg != null && def.args && def.args.length >= 2) {
+      const recvVal = D.getReg(state, def.thisArg);
+      if (TDB.builtinNameOf(db, recvVal) === 'Object') {
+        hasOwnObjReg = def.args[0];
+        hasOwnKeyReg = def.args[1];
+      }
+    } else if (def.methodName === 'hasOwnProperty' && def.thisArg != null && def.args && def.args.length >= 1) {
+      hasOwnObjReg = def.thisArg;
+      hasOwnKeyReg = def.args[0];
+    } else if (def.methodName === 'call' && def.thisArg != null && def.args && def.args.length >= 2) {
+      const fnDef = defs.get(def.thisArg);
+      const fnVal = D.getReg(state, def.thisArg);
+      if (fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty' &&
+          !(fnVal && D.disjunctVariants(fnVal).some(v => v && v.kind === D.V.CLOSURE))) {
+        hasOwnObjReg = def.args[0];
+        hasOwnKeyReg = def.args[1];
+      }
+    }
+    if (hasOwnObjReg != null && hasOwnKeyReg != null) {
+      const ownKeys = extractExactConcreteObjectKeys(
+        state, D.getReg(state, hasOwnObjReg), { includeProto: false }
+      );
+      if (ownKeys !== null) {
+        return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys);
+      }
+    }
+    // 4. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
+    if ((def.methodName === 'includes' || def.methodName === 'has') &&
+        def.thisArg != null && def.args && def.args.length >= 1) {
+      const recvVal = D.getReg(state, def.thisArg);
+      const allowed = extractExactConcreteCollectionValues(state, recvVal, def.methodName);
+      if (allowed !== null) {
+        return refineByConcreteAllowlist(state, defs, def.args[0], allowed);
+      }
+    }
+  }
+
+  if (def.op !== OP.BIN_OP) return state;
+  taken = curTaken;
+  const op = def.operator;
+
+  // --- `key in obj` object-dictionary allowlist refinement ---
+  if (op === 'in' && taken === true) {
+    const allowedKeys = extractExactConcreteObjectKeys(
+      state, D.getReg(state, def.right), { includeProto: true }
+    );
+    if (allowedKeys !== null) {
+      return refineByConcreteAllowlist(state, defs, def.left, allowedKeys);
+    }
+    return state;
+  }
+
+  // --- instanceof refinement ---
+  if (op === 'instanceof') {
+    const ctorName = resolveCtorName(state, defs, def.right, db);
+    if (!ctorName) return state;
+    const varReg = def.left;
+    const varValue = D.getReg(state, varReg);
+    if (!varValue) return state;
+    // A value typed as String / Number / Boolean / Symbol / BigInt may be
+    // the PRIMITIVE, which is never `instanceof` its wrapper constructor:
+    // "not an instance" stays possible, so the false edge is not refuted.
+    if (!taken && PRIMITIVE_WRAPPER_CTORS.has(ctorName) &&
+        D.disjunctVariants(varValue).some(v => v && v.kind === D.V.OPAQUE && v.typeName === ctorName)) {
+      return state;
+    }
+    const refined = taken
+      ? D.refineInstanceof(varValue, ctorName, db)
+      : D.refineNotInstanceof(varValue, ctorName, db);
+    if (refined === varValue) return state;
+    return D.setReg(state, varReg, refined);
+  }
+
+  // --- numeric-range refinement (<, <=, >, >=) ---
+  //
+  // `x < lit` on true:  x ← refineNumericRange(x, '<',  lit)
+  // `x < lit` on false: x ← refineNumericRange(x, '>=', lit)
+  // Same pattern for <=, >, >=.
+  //
+  // Without this, a loop `for (var i = 0; i < N; i++) …`
+  // can't prune its counter — OneOf(i) grows monotonically
+  // until the ONE_OF_CAP promotes it to Interval, and the
+  // Interval itself has no upper bound because the branch
+  // constraint isn't applied. The consequence is that
+  // `items[i]` inside the loop body hits the imprecise-
+  // index fallback despite the loop being fully analysable.
+  // This restores proper convergence.
+  const rangeOps = {
+    '<':  { taken: '<',  notTaken: '>=' },
+    '<=': { taken: '<=', notTaken: '>'  },
+    '>':  { taken: '>',  notTaken: '<=' },
+    '>=': { taken: '>=', notTaken: '<'  },
+  };
+  if (rangeOps[op]) {
+    const lv0 = D.getReg(state, def.left);
+    const rv0 = D.getReg(state, def.right);
+    // Identify whichever side is a concrete numeric literal;
+    // refine the OTHER side. When swapping, invert the
+    // operator so the refinement remains semantically
+    // `var OP literal`.
+    let varReg, lit, effOp;
+    if (rv0 && rv0.kind === D.V.CONCRETE && typeof rv0.value === 'number') {
+      varReg = def.left;
+      lit = rv0.value;
+      effOp = op;
+    } else if (lv0 && lv0.kind === D.V.CONCRETE && typeof lv0.value === 'number') {
+      varReg = def.right;
+      lit = lv0.value;
+      // Invert: `lit < var` is equivalent to `var > lit`.
+      effOp = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' }[op];
+    } else {
+      return state;
+    }
+    const varValue = D.getReg(state, varReg);
+    if (!varValue) return state;
+    // Collection allowlist via `arr.indexOf(x) >= 0` / `> -1` / `!(< 0)` / `!(<= -1)`.
+    const idxDef = defs.get(varReg);
+    const indexInAllowlist =
+      (effOp === '>=' && lit === 0 && taken) ||
+      (effOp === '>' && lit === -1 && taken) ||
+      (effOp === '<' && lit === 0 && !taken) ||
+      (effOp === '<=' && lit === -1 && !taken);
+    if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
+        idxDef.methodName === 'indexOf' && idxDef.thisArg != null &&
+        idxDef.args && idxDef.args.length >= 1) {
+      const allowed = calleeIsUserFunction(state, idxDef)
+        ? null
+        : extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), 'indexOf');
+      if (allowed !== null) {
+        state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
+      }
+    }
+    const refined = D.refineNumericRange(varValue, effOp, lit, !taken);
+    if (refined === varValue) return state;
+    return D.setReg(state, varReg, refined);
+  }
+
+  // --- equality / inequality refinement (+ typeof) ---
+  const isEq  = (op === '===' || op === '==');
+  const isNeq = (op === '!==' || op === '!=');
+  if (!isEq && !isNeq) return state;
+
+  const lv = D.getReg(state, def.left);
+  const rv = D.getReg(state, def.right);
+  // Same-origin check on a parsed URL: `u.origin === location.origin` /
+  // `window.origin`. (A message event's `ev.origin` needs no refinement
+  // here: the comparison's SMT formula lands in the path condition, and
+  // the sink asks whether the path ENTAILS a trusted origin — see
+  // sinks.isFromTrustedOrigin.)
+  if ((isEq && taken) || (isNeq && !taken)) {
+    const lDef = defs.get(def.left);
+    const rDef = defs.get(def.right);
+    const isSelfOriginDef = (sideDef) => {
+      if (!sideDef) return false;
+      if (sideDef.op === OP.GET_GLOBAL && sideDef.name === 'origin') return true;
+      if (sideDef.op === OP.GET_PROP && sideDef.propName === 'origin') {
+        const oVal = D.getReg(state, sideDef.object);
+        if (oVal && (oVal.typeName === 'Location' || oVal.typeName === 'Window')) return true;
+      }
+      return false;
+    };
+    const checkSameOriginPair = (uSideDef, locSideDef) => {
+      if (!uSideDef || uSideDef.op !== OP.GET_PROP || uSideDef.propName !== 'origin') return null;
+      if (!isSelfOriginDef(locSideDef)) return null;
+      const oVal = D.getReg(state, uSideDef.object);
+      if (oVal && oVal.typeName === 'URL') {
+        return refineUrlObjectSafeProtocol(state, defs, uSideDef.object, null, true);
+      }
+      return null;
+    };
+    const so = checkSameOriginPair(lDef, rDef) || checkSameOriginPair(rDef, lDef);
+    if (so && so !== state) return so;
+  }
+
+  let varReg = null;
+  let lit = undefined;
+  if (lv && lv.kind === D.V.CONCRETE && isPrimitive(lv.value)) {
+    varReg = def.right;
+    lit = lv.value;
+  } else if (rv && rv.kind === D.V.CONCRETE && isPrimitive(rv.value)) {
+    varReg = def.left;
+    lit = rv.value;
+  } else {
+    return state;
+  }
+
+  const varValue = D.getReg(state, varReg);
+  if (!varValue) return state;
+
+  // --- typeof refinement ---
+  // `typeof x` always produces a string, so `==` and `===` against
+  // a string literal are identical.
+  const varDef = defs.get(varReg);
+  // Collection allowlist via `arr.indexOf(x) !== -1` (or `!(arr.indexOf(x) === -1)`).
+  if (varDef && varDef.op === OP.CALL && varDef.methodName === 'indexOf' &&
+      varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
+      lit === -1 && ((isNeq && taken) || (isEq && !taken))) {
+    const allowed = calleeIsUserFunction(state, varDef)
+      ? null
+      : extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg), 'indexOf');
+    if (allowed !== null) {
+      state = refineByConcreteAllowlist(state, defs, varDef.args[0], allowed);
+    }
+  }
+  if (varDef && varDef.op === OP.UN_OP && varDef.operator === 'typeof' &&
+      typeof lit === 'string') {
+    const innerReg = varDef.operand;
+    const innerValue = D.getReg(state, innerReg);
+    if (!innerValue) return state;
+    let refined;
+    if (isEq) {
+      refined = taken
+        ? D.refineByType(innerValue, lit, db)
+        : D.refineNotByType(innerValue, lit, db);
+    } else {
+      refined = taken
+        ? D.refineNotByType(innerValue, lit, db)
+        : D.refineByType(innerValue, lit, db);
+    }
+    if (refined === innerValue) return state;
+    state = D.setReg(state, innerReg, refined);
+    return refineClosureCellIfRead(state, defs, innerReg, refined);
+  }
+
+  // --- URL.protocol / URL.origin safe-scheme refinement ---
+  if (varDef && varDef.op === OP.GET_PROP &&
+      typeof lit === 'string' && ((isEq && taken) || (isNeq && !taken))) {
+    if (varDef.propName === 'protocol' && (lit === 'https:' || lit === 'http:')) {
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit, false);
+    } else if (varDef.propName === 'origin' && /^https?:\/\/[^/?#]+$/i.test(lit)) {
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null, true);
+    }
+  }
+
+  // Dictionary exact-value allowlist: `if (OK[k] === true)` / `if (OK[k] === 1)`
+  // (primitive equality excludes Object.prototype function methods).
+  if (varDef && varDef.op === OP.GET_INDEX &&
+      op === '===' && taken && lit !== undefined) {
+    const allowedKeys = extractExactConcreteObjectKeys(
+      state, D.getReg(state, varDef.object), { equalsLit: lit, includeProto: false, includeCustomProto: true }
+    );
+    if (allowedKeys !== null) {
+      state = refineByConcreteAllowlist(state, defs, varDef.key, allowedKeys);
+    }
+  }
+
+  // Loose equality against `null` / `undefined` (`x != null`, `x == undefined`)
+  // has exact, coercion-free semantics in ECMA-262: `x == null` iff `x === null || x === undefined`.
+  if ((op === '==' || op === '!=') && (lit === null || lit === undefined)) {
+    const excludeNullish = (op === '!=' && taken) || (op === '==' && !taken);
+    const refined = excludeNullish
+      ? D.refineNeq(D.refineNeq(varValue, null), undefined)
+      : D.join(D.refineEq(varValue, null), D.refineEq(varValue, undefined));
+    if (refined === varValue) return state;
+    state = D.setReg(state, varReg, refined);
+    return refineClosureCellIfRead(state, defs, varReg, refined);
+  }
+
+  // Only apply strict value refinement to strict `===` / `!==`.
+  // Loose `==` / `!=` performs JS type coercions (`"1" == 1`, `"" == 0`)
+  // that strictEq would unsoundly refute.
+  if (op !== '===' && op !== '!==') return state;
+
+  // Discriminated-union narrowing (`if (c.type === "normal")`, `if (ev.kind !== "err")`):
+  // when comparing a property of a Disjunct of heap Objects against a concrete
+  // primitive literal with `===` / `!==`, drop any Object variant whose field
+  // is refuted by the comparison so downstream reads (`c.arg`, `ev.payload`)
+  // see only the matching union member(s).
+  if (varDef && varDef.op === OP.GET_PROP && typeof varDef.propName === 'string' &&
+      state.heap) {
+    const recvVal = D.getReg(state, varDef.object);
+    if (recvVal && recvVal.kind === D.V.DISJUNCT && Array.isArray(recvVal.variants)) {
+      const wantEq = (isEq && taken) || (isNeq && !taken);
+      const kept = [];
+      for (let vi = 0; vi < recvVal.variants.length; vi++) {
+        const vv = recvVal.variants[vi];
+        if (vv && vv.kind === D.V.OBJECT && vv.objId) {
+          const cell = D.overlayGet(state.heap, vv.objId);
+          if (cell && cell.fields && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+            const hasField = Object.prototype.hasOwnProperty.call(cell.fields, varDef.propName);
+            const fv = hasField
+              ? cell.fields[varDef.propName]
+              : (!cell.proto && !cell.protos ? D.concrete(undefined, undefined, null) : null);
+            if (fv) {
+              const r = wantEq ? D.refineEq(fv, lit) : D.refineNeq(fv, lit);
+              if (r && r.kind === D.V.BOTTOM) continue;
+            }
+          }
+        }
+        kept.push(vv);
+      }
+      if (kept.length !== recvVal.variants.length) {
+        const narrowedRecv = kept.length === 0
+          ? D.bottom()
+          : D.disjunct(kept, recvVal.provenance);
+        state = D.setReg(state, varDef.object, narrowedRecv);
+        state = refineClosureCellIfRead(state, defs, varDef.object, narrowedRecv);
+      }
+    }
+  }
+
+  let refined;
+  const wantEq = isEq ? taken : !taken;
+  if (wantEq) {
+    refined = D.refineEq(varValue, lit);
+    // When `varValue` was a nullable `Disjunct` (e.g. `URLSearchParams.get`,
+    // `Storage.getItem`), `buildBinOpFormula` omitted the comparison formula
+    // because of `null`. Now that equality with non-nullish `lit` holds,
+    // conjoin `fv === lit` into `state.path` so downstream SMT guards & PoCs
+    // retain the constraint.
+    if (varValue && varValue.kind === D.V.DISJUNCT &&
+        lit !== null && lit !== undefined &&
+        !(typeof lit === 'number' && !Number.isFinite(lit)) &&
+        varValue.variants.some(vv => vv && vv.kind === D.V.CONCRETE &&
+          (vv.value === null || vv.value === undefined))) {
+      const matching = [];
+      for (let vi = 0; vi < varValue.variants.length; vi++) {
+        const vv = varValue.variants[vi];
+        if (!vv || (vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined))) continue;
+        const r = D.refineEq(vv, lit);
+        if (r && r.kind !== D.V.BOTTOM) matching.push(vv);
+      }
+      if (matching.length === 1 && matching[0].formula && !matching[0].formula.incompatible) {
+        const eqF = SMT.mkCmp('===', matching[0].formula, SMT.mkConst(lit));
+        if (eqF && !eqF.incompatible) {
+          state = D.withPath(state, state.path ? SMT.mkAnd(state.path, eqF) : eqF);
+        }
+      }
+    }
+  } else {
+    refined = D.refineNeq(varValue, lit);
+  }
+  if (refined === varValue) return state;
+
+  state = D.setReg(state, varReg, refined);
+  return refineClosureCellIfRead(state, defs, varReg, refined);
+}
+
+// When refining a register produced by `GET_PROP(obj, prop)` (either a boxed
+// `ClosureCell.v`, a plain heap `Object` field, or a property on an `Opaque`
+// object like `JSON.parse(h).tab` / `ev.data.url`), propagate the refinement
+// onto the receiver so repeated property reads inside the guarded branch
+// (`if (ALLOWED.includes(d.tab)) el.innerHTML = d.tab;`) see the narrowed value.
+function refineClosureCellIfRead(state, defs, reg, refinedVal) {
+  if (!state || !defs) return state;
+  const d = defs.get(reg);
+  if (!d || d.op !== OP.GET_PROP || typeof d.propName !== 'string') return state;
+  if (refinedVal && refinedVal.kind === D.V.BOTTOM) return state;
+  const recvVal = D.getReg(state, d.object);
+  if (!recvVal) return state;
+  if (recvVal.kind === D.V.OBJECT && recvVal.objId && state.heap) {
+    const cell = D.overlayGet(state.heap, recvVal.objId);
+    if (!cell || !cell.fields) return state;
+    if (cell.kind === 'ClosureCell' && d.propName === 'v') {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      nf.v = refinedVal;
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      return D.withHeap(state, D.overlaySet(state.heap, recvVal.objId, nextCell));
+    }
+    if ((cell.kind === 'Object' || cell.kind === 'object') &&
+        !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+      const nf = Object.assign(Object.create(null), cell.fields);
+      nf[d.propName] = refinedVal;
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      return D.withHeap(state, D.overlaySet(state.heap, recvVal.objId, nextCell));
+    }
+    return state;
+  }
+  if (recvVal.kind === D.V.OPAQUE &&
+      !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+    const rctx = defs._ctx || null;
+    const prevMap = GEN.refinementLive(rctx, recvVal.refinedProps) ? recvVal.refinedProps : null;
+    const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [d.propName]: refinedVal }));
+    GEN.noteRefinement(rctx, recvVal, nextMap);
+    const nextRecv = Object.freeze(Object.assign({}, recvVal, { refinedProps: nextMap }));
+    return D.setReg(state, d.object, nextRecv);
+  }
+  return state;
+}
+
+// ECMAScript primitive wrapper constructors.
+const PRIMITIVE_WRAPPER_CTORS = new Set(['String', 'Number', 'Boolean', 'Symbol', 'BigInt']);
+
+// The TypeDB type name a constructor expression denotes, resolved from
+// the constructor VALUE — never from the spelling of the expression:
+//
+//   * a function / class / object defined by the analysed program
+//     (`UI.Element`, a local `function Element(){}`, a class with a
+//     static `[Symbol.hasInstance]`) is not a platform type: null, and
+//     no refinement is drawn from the test;
+//   * a value the TypeDB identifies as a builtin constructor;
+//   * an unshadowed global binding read directly (`Element`) or off the
+//     global object (`window.Element`).
+function resolveCtorName(state, defs, ctorReg, db) {
+  const ctorVal = D.getReg(state, ctorReg);
+  if (!ctorVal) return null;
+  const variants = D.disjunctVariants(ctorVal);
+  if (variants.length !== 1) return null;
+  const cv = variants[0];
+  if (!cv || cv.kind === D.V.CLOSURE || cv.kind === D.V.OBJECT || cv.kind === D.V.BOUND_METHOD ||
+      cv.kind === D.V.CONCRETE || cv.kind === D.V.BOTTOM) {
+    return null;
+  }
+  const builtin = TDB.builtinNameOf(db, cv);
+  if (builtin) return builtin;
+  const ctorDef = defs.get(ctorReg);
+  if (!ctorDef) return null;
+  if (ctorDef.op === OP.GET_GLOBAL) return ctorDef.name;
+  if (ctorDef.op === OP.GET_PROP && typeof ctorDef.propName === 'string') {
+    const recv = D.getReg(state, ctorDef.object);
+    if (recv && recv.kind === D.V.OPAQUE && recv.typeName === 'Window') return ctorDef.propName;
+  }
+  return null;
+}
+
+// The analysed program replaced a builtin method the guard refinements
+// rely on — by assigning to the builtin prototype
+// (`RegExp.prototype.test = …`) or to the receiver object itself
+// (`re.test = …`). The worklist records such writes (it cannot model
+// them); a guard call through a tampered method proves nothing.
+function builtinMethodTampered(ctx, state, callDef) {
+  if (!ctx || !callDef || typeof callDef.methodName !== 'string') return false;
+  if (ctx._tamperedMethodNames && ctx._tamperedMethodNames.has(callDef.methodName)) return true;
+  if (ctx._tamperedReceivers) {
+    const regs = [callDef.thisArg];
+    if (callDef.args && callDef.args.length > 0) regs.push(callDef.args[0]);
+    for (let i = 0; i < regs.length; i++) {
+      const v = regs[i] != null ? D.getReg(state, regs[i]) : null;
+      if (v && v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object' &&
+          ctx._tamperedReceivers.has(v.value)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Record a property write the engine cannot model that replaces a
+// builtin method: on a concrete regex value, or on `X.prototype`.
+function noteMethodTamper(ctx, state, defs, instr) {
+  if (typeof instr.propName !== 'string') return;
+  const recv = D.getReg(state, instr.object);
+  if (!recv) return;
+  if (recv.kind === D.V.CONCRETE && recv.value && typeof recv.value === 'object') {
+    if (!ctx._tamperedReceivers) ctx._tamperedReceivers = new WeakSet();
+    ctx._tamperedReceivers.add(recv.value);
+    ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+    return;
+  }
+  const rDef = defs.get(instr.object);
+  const isProtoObject =
+    (recv.kind === D.V.OBJECT && typeof recv.objId === 'string' && recv.objId.startsWith('builtin:')) ||
+    (rDef && rDef.op === OP.GET_PROP && rDef.propName === 'prototype' && recv.kind !== D.V.CLOSURE);
+  if (isProtoObject) {
+    if (!ctx._tamperedMethodNames) ctx._tamperedMethodNames = new Set();
+    ctx._tamperedMethodNames.add(instr.propName);
+    ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+  }
+}
+
+// True iff a call instruction's callee value is (or may be) a function
+// defined by the analysed program. Guard refinements keyed on a builtin
+// method's semantics must not fire for such callees.
+function calleeIsUserFunction(state, callDef) {
+  if (!callDef || callDef.callee == null) return false;
+  const cv = D.getReg(state, callDef.callee);
+  if (!cv) return false;
+  const variants = D.disjunctVariants(cv);
+  for (let i = 0; i < variants.length; i++) {
+    if (variants[i] && variants[i].kind === D.V.CLOSURE) return true;
+  }
+  return false;
+}
+
+// True iff `v` is known to be a primitive string (so `v.startsWith` /
+// `v.match` are String.prototype methods). Strictly iterative.
+function isStringReceiver(root) {
+  if (!root) return false;
+  const stack = [root];
+  let sawStr = false;
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (!v) return false;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      let pushedAny = false;
+      for (let i = v.variants.length - 1; i >= 0; i--) {
+        const vv = v.variants[i];
+        if (vv && vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined)) continue;
+        stack.push(vv);
+        pushedAny = true;
+      }
+      if (!pushedAny) return false;
+      continue;
+    }
+    const ok = !!(
+      (v.kind === D.V.CONCRETE && typeof v.value === 'string') ||
+      (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+        v.values.every(x => typeof x === 'string')) ||
+      v.kind === D.V.STR_PATTERN ||
+      (v.kind === D.V.OPAQUE && (v.typeName === 'String' || (v.formula && v.formula.stringResult)))
+    );
+    if (!ok) return false;
+    sawStr = true;
+  }
+  return sawStr;
+}
+
+// Add guard-established fact tokens to the tainted value in `reg` (and
+// to the property it was read from, so re-reads inside the guarded
+// branch see them).
+function addGuardFacts(state, defs, reg, tokens) {
+  const v = D.getReg(state, reg);
+  if (!v || !v.labels || v.labels.size === 0) return state;
+  const add = tokens instanceof Set ? tokens : new Set(tokens);
+  if (add.size === 0) return state;
+  let next;
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    // Calling a string guard method (`v.startsWith(...)` / `re.test(v)`)
+    // succeeds on the non-nullish variant(s): propagate facts onto each
+    // tainted variant.
+    next = D.disjunctMap(v, (vv) => {
+      if (!vv || !vv.labels || vv.labels.size === 0) return vv;
+      return D.withSanitizedFor(vv, TF.unionFacts(add, vv.sanitizedFor));
+    });
+  } else {
+    const merged = TF.unionFacts(add, v.sanitizedFor);
+    next = D.withSanitizedFor(v, merged);
+  }
+  state = D.setReg(state, reg, next);
+  return refineClosureCellIfRead(state, defs, reg, next);
+}
+
+// A `URL` object passed a scheme check (`u.protocol === 'https:'`) or an
+// origin check (`u.origin === location.origin`, `originProven`).
+//
+//   * `u.href` is the serialised absolute URL, so it BEGINS with the
+//     proven scheme (and origin): a prefix fact that survives appending
+//     and is ASCII-decided (`TF.U_ASCII`).
+//   * The constructor's raw input (and any `String(...)` wrapper) is only
+//     known to RESOLVE to such a URL as a whole — `"x"` resolves to
+//     https but `"x" + ":…"` need not — so it gets the whole-value fact
+//     (WITHOUT `U_ASCII`, and ONLY when `u` was not mutated after construction).
+//
+// A scheme check never establishes an origin fact.
+function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProven) {
+  const uVal = D.getReg(state, uReg);
+  if (!uVal || uVal.typeName !== 'URL') return state;
+  const hrefFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'O' : 'S'), TF.U_ASCII]);
+  const rawFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'Wo' : 'W')]);
+  const addFacts = (val, facts) => {
+    if (!val || !val.labels || val.labels.size === 0) return val;
+    return D.withSanitizedFor(val, TF.unionFacts(facts, val.sanitizedFor));
+  };
+  let urlMutated = false;
+  if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
+    const cell = D.overlayGet(state.heap, uVal.objId);
+    if (cell && cell.fields) {
+      if (D.cellMeta(cell, 'urlMutated')) urlMutated = true;
+      const nf = Object.assign(Object.create(null), cell.fields);
+      if (nf.href) nf.href = addFacts(nf.href, hrefFacts);
+      if (litProtocol) nf.protocol = D.concrete(litProtocol, 'string', cell.origin);
+      const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+      state = D.withHeap(state, D.overlaySet(state.heap, uVal.objId, nextCell));
+    }
+  }
+  if (urlMutated) return state;
+  const uDef = defs.get(uReg);
+  if (uDef && (uDef.op === OP.NEW || uDef.op === OP.CALL) && uDef.args && uDef.args.length >= 1) {
+    let curRawReg = uDef.args[0];
+    const rawSeen = new Set();
+    while (curRawReg != null && !rawSeen.has(curRawReg)) {
+      rawSeen.add(curRawReg);
+      const rvNow = D.getReg(state, curRawReg);
+      const rvSan = addFacts(rvNow, rawFacts);
+      if (rvSan !== rvNow) state = D.setReg(state, curRawReg, rvSan);
+      const rDef = defs.get(curRawReg);
+      if (rDef && rDef.op === OP.CALL && rDef.calleeName === 'String' &&
+          rDef.args && rDef.args.length >= 1) {
+        const calleeV = rDef.callee != null ? D.getReg(state, rDef.callee) : null;
+        if (!calleeV || calleeV.kind !== D.V.CLOSURE) {
+          curRawReg = rDef.args[0];
+          continue;
+        }
+      }
+      break;
+    }
+  }
+  return state;
+}
+
+// The parsed regex (src/regex.js) denoted by a concrete regex Value, or
+// null when the value is not a regex or the pattern is outside what the
+// front end understands (then NO fact may be drawn from it).
+function parsedRegexOf(reVal) {
+  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value || typeof reVal.value !== 'object') return null;
+  const parsed = RX.parseValue(reVal.value);
+  return parsed && parsed.ok ? parsed : null;
+}
+
+// True iff a successful match of `reVal` proves the WHOLE subject is
+// exactly `http:` or `https:` (any ASCII case).
+function isSafeUrlProtocolRegex(reVal) {
+  const parsed = parsedRegexOf(reVal);
+  if (!parsed) return false;
+  const g = RX.guardSummary(parsed);
+  if (!g.wholeString) return false;
+  const lang = RX.enumerateLanguage(g.body, RX.REGEX_FINITE_LANGUAGE_LIMIT);
+  if (!lang || lang.length === 0) return false;
+  for (let i = 0; i < lang.length; i++) {
+    const l = lang[i].toLowerCase();
+    if (l !== 'http:' && l !== 'https:') return false;
+  }
+  return true;
+}
+
+// Extract the exact finite list of concrete untainted primitive values from an
+// exact Array, Set, or Map (keys) heap cell. Returns null if the collection is
+// widened, imprecise, or contains any non-concrete or tainted entry.
+//
+// `methodName` is the membership method being called: it must be the
+// builtin of that collection kind (`includes` / `indexOf` on an Array,
+// `has` on a Set or Map) and must not be shadowed by an own property of
+// the object (`list.includes = () => true`).
+function extractExactConcreteCollectionValues(state, recvVal, methodName) {
+  if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
+  const cell = D.overlayGet(state.heap, recvVal.objId);
+  if (!cell || !cell.fields) return null;
+  const fields = cell.fields;
+  if (Object.prototype.hasOwnProperty.call(fields, methodName)) return null;
+  const isArrayCell = cell.kind === 'Array' || recvVal.typeName === 'Array';
+  const isSetCell = !isArrayCell && (cell.kind === 'Set' || recvVal.typeName === 'Set');
+  const isMapCell = !isArrayCell && !isSetCell && (cell.kind === 'Map' || recvVal.typeName === 'Map');
+  if (methodName === 'has' ? !(isSetCell || isMapCell) : !isArrayCell) return null;
+  const isCleanPrim = (v) =>
+    v && v.kind === D.V.CONCRETE &&
+    (!v.labels || v.labels.size === 0) &&
+    (typeof v.value !== 'object' || v.value === null);
+
+  if (cell.kind === 'Array' || recvVal.typeName === 'Array') {
+    const lenV = fields.length;
+    if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
+        !Number.isInteger(lenV.value) || lenV.value < 0) return null;
+    const out = [];
+    for (let i = 0; i < lenV.value; i++) {
+      const k = String(i);
+      if (!Object.prototype.hasOwnProperty.call(fields, k)) return null;
+      if (!isCleanPrim(fields[k])) return null;
+      out.push(fields[k].value);
+    }
+    return out;
+  }
+  if (cell.kind === 'Set' || recvVal.typeName === 'Set') {
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened')) return null;
+    const szV = fields.size;
+    if (!szV || szV.kind !== D.V.CONCRETE || typeof szV.value !== 'number' ||
+        !Number.isInteger(szV.value) || szV.value < 0) return null;
+    const entries = cell.entries || Object.create(null);
+    const numKeys = [];
+    for (const k in entries) {
+      if (!/^\d+$/.test(k)) return null;
+      numKeys.push(Number(k));
+    }
+    numKeys.sort((a, b) => a - b);
+    const out = [];
+    for (let i = 0; i < numKeys.length; i++) {
+      const v = entries[String(numKeys[i])];
+      if (!isCleanPrim(v)) return null;
+      out.push(v.value);
+    }
+    return out;
+  }
+  if (cell.kind === 'Map' || recvVal.typeName === 'Map') {
+    if (D.cellMeta(cell, 'any')) return null;
+    const keysMeta = D.cellMeta(cell, 'keys');
+    if (keysMeta && keysMeta.labels && keysMeta.labels.size > 0) return null;
+    const entries = cell.entries || Object.create(null);
+    const out = [];
+    for (const k in entries) {
+      if (k.startsWith('string:')) out.push(k.slice('string:'.length));
+      else if (k.startsWith('number:')) out.push(Number(k.slice('number:'.length)));
+      else if (k.startsWith('boolean:')) out.push(k.slice('boolean:'.length) === 'true');
+      else return null;
+    }
+    return out;
+  }
+  return null;
+}
+
+// Extract the exact finite list of concrete own (and optionally inherited) keys
+// from an exact non-widened plain object heap cell. Supports:
+//   - `truthyOnly`: skip keys whose stored value is concrete falsy (`if (OK[k])`)
+//   - `equalsLit`:  skip keys whose stored value cannot equal `equalsLit` (`if (OK[k] === true)`)
+//   - `includeProto`: walk custom `cell.proto` chain and append standard
+//     `Object.prototype` keys unless `cell.nullProto` is true
+function extractExactConcreteObjectKeys(state, objVal, opts) {
+  if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !state.heap) return null;
+  if (D.disjunctVariants(objVal).length !== 1) return null;
+  const cell = D.overlayGet(state.heap, objVal.objId);
+  if (!cell || !cell.fields || (cell.kind !== 'object' && cell.kind !== 'Object')) return null;
+  const fields = cell.fields;
+  if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
+      D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
+  const keys = [];
+  const shadowed = new Set();
+  const hasEqFilter = opts && Object.prototype.hasOwnProperty.call(opts, 'equalsLit');
+  const collectFields = (flds) => {
+    for (const k in flds) {
+      if (shadowed.has(k)) continue;
+      shadowed.add(k);
+      const v = flds[k];
+      if (opts && opts.truthyOnly) {
+        if (v && v.kind === D.V.CONCRETE && !v.value) continue;
+      }
+      if (hasEqFilter) {
+        if (v && v.kind === D.V.CONCRETE && v.value !== opts.equalsLit) continue;
+      }
+      keys.push(k);
+    }
+  };
+  collectFields(fields);
+  if (opts && (opts.includeProto || opts.includeCustomProto)) {
+    if (cell.protoUnknown || cell.classChain) return null;
+    const wantObjectProto = !!opts.includeProto;
+    const appendObjectProto = () => {
+      if (!wantObjectProto) return;
+      for (let i = 0; i < OBJECT_PROTO_KEYS.length; i++) {
+        const pk = OBJECT_PROTO_KEYS[i];
+        if (!shadowed.has(pk) && keys.indexOf(pk) === -1) {
+          keys.push(pk);
+        }
+      }
+    };
+    const startProtos = D.cellProtos(cell);
+    if (startProtos.length === 0) {
+      if (!cell.nullProto) appendObjectProto();
+    } else {
+      const work = [];
+      const visitedProto = new Set([objVal.objId]);
+      for (let i = 0; i < startProtos.length; i++) {
+        if (typeof startProtos[i] === 'string') work.push(startProtos[i]);
+      }
+      while (work.length > 0) {
+        const protoId = work.pop();
+        if (visitedProto.has(protoId)) continue;
+        visitedProto.add(protoId);
+        if (protoId === 'builtin:Object.prototype') {
+          appendObjectProto();
+          continue;
+        }
+        const pCell = D.overlayGet(state.heap, protoId);
+        if (!pCell || !pCell.fields) return null;
+        if (D.cellMeta(pCell, 'any') || D.cellMeta(pCell, 'widened') || D.cellMeta(pCell, 'urlParamsBacked') ||
+            D.cellMeta(pCell, 'opaqueSource') || D.cellMeta(pCell, 'computedWrite') ||
+            pCell.protoUnknown || pCell.classChain) return null;
+        collectFields(pCell.fields);
+        if (pCell.nullProto) continue;
+        const nextProtos = D.cellProtos(pCell);
+        if (nextProtos.length === 0) {
+          appendObjectProto();
+          continue;
+        }
+        for (let i = 0; i < nextProtos.length; i++) {
+          const np = nextProtos[i];
+          if (typeof np === 'string' && !visitedProto.has(np)) work.push(np);
+        }
+      }
+    }
+  }
+  return keys;
+}
+
+function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
+  if (targetReg == null || !Array.isArray(allowedVals)) return state;
+  const targetVal = D.getReg(state, targetReg);
+  if (!targetVal) return state;
+  if (allowedVals.length === 0) {
+    return D.setReg(state, targetReg, D.bottom());
+  }
+  const tDef = defs.get(targetReg);
+  if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol') {
+    // WHATWG URL.protocol always ends with ':'; non-colon Object.prototype
+    // keys (e.g. 'toString') can never match a URL's protocol.
+    const colonVals = allowedVals.filter(v => typeof v === 'string' && v.endsWith(':'));
+    const allSafeProto = colonVals.length > 0 && colonVals.every(v => v === 'http:' || v === 'https:');
+    if (allSafeProto) {
+      state = refineUrlObjectSafeProtocol(
+        state, defs, tDef.object, colonVals.length === 1 ? colonVals[0] : null, false
+      );
+    }
+  } else if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'origin') {
+    const origVals = allowedVals.filter(v => typeof v === 'string' && v.indexOf('://') !== -1);
+    const allSafeOrigin = origVals.length > 0 && origVals.every(v => /^https?:\/\/[^/?#]+$/i.test(v));
+    if (allSafeOrigin) {
+      state = refineUrlObjectSafeProtocol(state, defs, tDef.object, null, true);
+    }
+  }
+  if (targetVal.kind === D.V.CONCRETE) {
+    const match = allowedVals.some(v => v === targetVal.value || (Number.isNaN(v) && Number.isNaN(targetVal.value)));
+    return match ? state : D.setReg(state, targetReg, D.bottom());
+  }
+  if (targetVal.kind === D.V.ONE_OF) {
+    const kept = targetVal.values.filter(val =>
+      allowedVals.some(a => a === val || (Number.isNaN(a) && Number.isNaN(val)))
+    );
+    if (kept.length === 0) return D.setReg(state, targetReg, D.bottom());
+    let narrowed = kept.length === 1
+      ? D.concrete(kept[0], targetVal.typeName, targetVal.provenance, targetVal.labels)
+      : D.oneOf(kept, targetVal.typeName, targetVal.provenance, targetVal.labels);
+    if (targetVal.formula) narrowed = D.withFormula(narrowed, targetVal.formula);
+    if (targetVal.assumptionIds && targetVal.assumptionIds.length > 0) {
+      narrowed = D.withAssumptionIds(narrowed, targetVal.assumptionIds);
+    }
+    if (targetVal.sanitizedFor && narrowed.labels && narrowed.labels.size > 0) {
+      narrowed = D.withSanitizedFor(narrowed, targetVal.sanitizedFor);
+    }
+    state = D.setReg(state, targetReg, narrowed);
+    state = refineClosureCellIfRead(state, defs, targetReg, narrowed);
+  }
+  // The value is one of a finite set of developer-written literals: its
+  // facts are whatever all of those literals satisfy.
+  const literalFacts = TF.factsFromLiterals(allowedVals);
+  if (literalFacts) state = addGuardFacts(state, defs, targetReg, literalFacts);
+  // Record the membership in the path condition too, so it is visible to
+  // the solver and to path-entailment checks (message-origin trust).
+  const tv = D.getReg(state, targetReg);
+  const tf = tv && tv.formula;
+  if (tf && tf.stringResult && !tf.incompatible && allowedVals.every(v => typeof v === 'string')) {
+    let member = null;
+    for (let i = 0; i < allowedVals.length; i++) {
+      const eq = SMT.mkCmp('===', tf, SMT.mkConst(allowedVals[i]));
+      if (!eq || eq.incompatible) { member = null; break; }
+      member = member ? SMT.mkOr(member, eq) : eq;
+    }
+    if (member) state = D.withPath(state, state.path ? SMT.mkAnd(state.path, member) : member);
+  }
+  return state;
+}
+
+// What a successful `re.test(s)` / `re.exec(s)` / `s.match(re)` proves
+// about the whole subject string, as fact tokens (src/taint-facts.js).
+//
+// The regex is parsed by the engine's regex front end and the facts are
+// derived from its AST: only when EVERY top-level alternative is anchored
+// at both ends (and the regex is not multiline) does a match constrain
+// the whole string — `/^a|b$/` is `(^a)|(b$)` and proves nothing. A
+// pattern the front end cannot classify yields no fact.
+//
+// A global / sticky regex resumes at `lastIndex`. Facts are only drawn
+// from start-anchored patterns, and `^` (non-multiline) can only match
+// at index 0, so a successful match implies the scan covered the whole
+// string even when `lastIndex` was not 0.
+function sanitizesForAnchoredRegex(reVal) {
+  const parsed = parsedRegexOf(reVal);
+  if (!parsed) return null;
+  const facts = TF.factsFromRegexGuard(parsed);
+  return facts ? Array.from(facts) : null;
+}
+
+function isPrimitive(v) {
+  if (v === null || v === undefined) return true;
+  const t = typeof v;
+  return t === 'string' || t === 'number' || t === 'boolean';
+}
+
+// True iff `refined` contains a register that's been narrowed
+// to Bottom relative to `original`. A single bottom is enough
+// to mark the successor as unreachable.
+function refinementContradicts(original, refined) {
+  if (original === refined) return false;
+  for (const [reg, value] of D.overlayEntries(refined.regs)) {
+    if (value && value.kind === D.V.BOTTOM) {
+      const orig = D.getReg(original, reg);
+      if (!orig || orig.kind !== D.V.BOTTOM) return true;
+    }
+  }
+  return false;
+}
+module.exports = {
+  refineForBranch,
+  noteMethodTamper,
+  refinementContradicts,
+};

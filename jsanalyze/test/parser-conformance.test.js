@@ -223,19 +223,21 @@ const tests = [
   {
     name: 'P3: invalid escapes are legal in tagged templates only',
     fn: () => {
-      const call = firstExpr('var p = String.raw`C:\\users\\x`;');
-      assertEqual(call.type, 'CallExpression');
-      const strings = call.arguments[0];
-      assertEqual(strings.elements[0].value, undefined, 'cooked value of an invalid escape is undefined');
-      assertDeepEqual(strings._templateRaw, ['C:\\users\\x']);
+      const tagged = firstExpr('var p = String.raw`C:\\users\\x`;');
+      assertEqual(tagged.type, 'TaggedTemplateExpression');
+      assertEqual(tagged.tag.type, 'MemberExpression');
+      assertEqual(tagged.quasi.type, 'TemplateLiteral');
+      assertEqual(tagged.quasi.quasis[0].value.cooked, null, 'cooked value of an invalid escape is null per ESTree');
+      assertDeepEqual(tagged.quasi.quasis.map(q => q.value.raw), ['C:\\users\\x']);
       for (const src of ['x = t`\\u`', 'x = t`\\u{}`', 'x = t`\\x4`', 'x = t`\\1`', 'x = t`\\08`', 'x = t`\\u{110000}`',
         'x = t`a${b}\\xg${c}\\u00`', 'x = a.b`\\u`', 'x = a()`\\u`', 'x = a`\\u``\\x`']) {
         acceptsAll([src]);
       }
-      const multi = firstExpr('x = t`ok${b}\\xg`').right.arguments[0];
-      assertEqual(multi.elements[0].value, 'ok');
-      assertEqual(multi.elements[1].value, undefined);
-      assertDeepEqual(multi._templateRaw, ['ok', '\\xg']);
+      const multi = firstExpr('x = t`ok${b}\\xg`').right;
+      assertEqual(multi.type, 'TaggedTemplateExpression');
+      assertEqual(multi.quasi.quasis[0].value.cooked, 'ok');
+      assertEqual(multi.quasi.quasis[1].value.cooked, null);
+      assertDeepEqual(multi.quasi.quasis.map(q => q.value.raw), ['ok', '\\xg']);
       // Untagged: still a syntax error, reported at the escape.
       at('x = `C:\\users`', 1, 7);
       rejectsAll(['x = `\\u`', 'x = `\\u{}`', 'x = `\\x4`', 'x = `\\1`', 'x = `\\08`', 'x = `a${b}\\u00`']);
@@ -250,8 +252,9 @@ const tests = [
       const q = firstExpr('x = `a\r\nb\rc\\\r\nd`').right.quasis[0];
       assertEqual(q.value.raw, 'a\nb\nc\\\nd');
       assertEqual(q.value.cooked, 'a\nb\ncd');
-      const tagged = firstExpr('x = t`a\r\nb\\\r\nc`').right.arguments[0];
-      assertDeepEqual(tagged._templateRaw, ['a\nb\\\nc']);
+      const tagged = firstExpr('x = t`a\r\nb\\\r\nc`').right;
+      assertEqual(tagged.type, 'TaggedTemplateExpression');
+      assertDeepEqual(tagged.quasi.quasis.map(el => el.value.raw), ['a\nb\\\nc']);
       // Line counting treats CRLF as one terminator.
       const after = parse('x = `a\r\nb`;\r\ny').body[1];
       assertEqual(after.loc.start.line, 3);
@@ -518,9 +521,10 @@ const tests = [
       assertDeepEqual(span(tpl), [4, 12]);
       assertDeepEqual(tpl.quasis.map(span), [[5, 6], [10, 11]]);
       const tagged = firstExpr('x = tag`a${b}c`').right;
+      assertEqual(tagged.type, 'TaggedTemplateExpression');
       assertDeepEqual(span(tagged), [4, 15]);
-      assertDeepEqual(span(tagged.arguments[0]), [7, 15]);
-      assertDeepEqual(tagged.arguments[0].elements.map(span), [[8, 9], [13, 14]]);
+      assertDeepEqual(span(tagged.quasi), [7, 15]);
+      assertDeepEqual(tagged.quasi.quasis.map(span), [[8, 9], [13, 14]]);
       const multi = firstExpr('x = `a\nb${c}\n`').right;
       assertEqual(locEnd(multi), '3:1');
       assertEqual(multi.quasis[1].loc.start.line + ':' + multi.quasis[1].loc.start.column, '2:5');

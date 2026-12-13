@@ -4,7 +4,7 @@
 
 'use strict';
 
-const html = require('../src/html.js');
+const html = require('../src/index.js').html;
 const HtmlTemplates = require('../consumers/html-templates.js');
 const dc = require('../consumers/dom-convert.js');
 const tr = require('../consumers/taint-report.js');
@@ -419,7 +419,7 @@ const tests = [
           severity: 'critical',
           source: [{ label: 'url', delivery: 'location-hash' }],
           sink: { kind: 'code', prop: 'eval', exploit: 'js-expression', location: { file: 'x.js', line: 3 } },
-          pathFormula: { expr: 'false', sorts: { __conflict: true }, isBool: true, incompatible: true },
+          pathFormula: { expr: 'false', sorts: {}, isBool: true, incompatible: true },
           valueFormula: SMT.mkSym('Location.hash_1', 'String'),
         }],
         refutedFlows: [],

@@ -62,20 +62,18 @@ there is no def-use chain API.
 path-sensitive analysis. Def-use chains duplicate information
 already present in the IR. Standard compiler infrastructure.
 
-### D3. Abstract state uses overlay maps without a depth cap
+### D3. Abstract state uses persistent 32-way HAMT overlays without a depth cap
 
-State is `{ own: Map, parent: State | null }`. Writes hit the
-top overlay in place (when mutable) or push a new layer (when
-frozen). No flattening threshold. Chain depth grows with
-program size; reads are O(depth).
+State maps (`regs`, `heap`) are backed by persistent 32-way bitmap-indexed
+Hash Array Mapped Tries (HAMT) in `src/domain/hamt.js` (iteratively
+implemented with FNV-1a hashing, max depth 7, `O(log_32 N)` lookup/update/
+delete/diff/equality). No flattening threshold and no depth cap.
 
-**Rationale.** A depth cap is an arbitrary assumption. The
-real fix for deep-chain performance is Hash Array Mapped
-Tries (HAMT) or similar persistent data structures; adding
-them later is a pure perf change that doesn't affect
-correctness. Until then, the library is linear on realistic
-inputs (confirmed by stress tests up to 50k sequential
-statements and 5k-deep call chains).
+**Rationale.** A depth cap is an arbitrary soundness/precision assumption,
+and linear linked overlay chains degrade to `O(depth)` on long straight-line
+blocks or deep call stacks. A persistent 32-way HAMT gives bounded
+`O(log_32 N)` operations with structural sharing, full branch immutability,
+and exact equality/diff without ever capping state history.
 
 ### D4. Path conditions are SMT-LIB AST fragments, not strings
 
@@ -95,7 +93,7 @@ stores only the SMT AST — the string form can always be
 derived from `expr` when needed for display. One source of
 truth.
 
-### D5. SMT integration uses Z3 via the vendored `z3-solver` WASM
+### D5. SMT integration uses instance-scoped Z3 (`createZ3Solver`) via vendored `z3-solver` WASM
 
 Z3 is vendored as a real copy (not a symlink) under
 `jsanalyze/vendor/z3-solver/`. The directory is a verbatim
@@ -107,14 +105,18 @@ level wrappers. The tree is checked into git so the engine
 has a self-contained copy that doesn't depend on `node_modules`
 at any consumer's level.
 
-The SMT layer imports Z3 through a single `_initZ3()` function
-in `src/z3.js` that works in both Node (requires the vendored
-`node.js` entry via an absolute path rooted at `__dirname`)
-and the browser (via the existing `globalThis.__htmldomZ3Init`
-hook from `analyzer/jsanalyze-z3-browser.js`, which itself
-loads the vendored `z3-built.js` and `browser.esm.js`). Z3 is
-REQUIRED — there is no fallback; if the solver can't load,
-analysis fails loudly.
+`src/z3.js` exposes `createZ3Solver(options?)` returning an
+isolated `SmtSolver` instance with its own Z3 `Context`,
+FIFO mutex, LRU formula cache, and `release()` lifecycle hook
+(sharing only the underlying WASM runtime). Callers may pass
+any `SmtSolver` (validated by `isSolverInterface`) via
+`options.solver` or bind defaults via `createAnalyzer({ solver })`,
+routing Layer 5 path-sat checks, post-pass `refuteTrace`,
+`trace.solveWitness()`, and consumer PoC synthesis through that
+instance. All WHATWG URL property axioms (`protocol`, `origin`,
+`host`, `hostname`) share one unified `buildUrlOpAxioms` builder.
+Legacy top-level `z3.*` functions delegate to a default singleton
+instance for backwards compatibility.
 
 The Node path deliberately uses the vendored `node.js` entry
 directly (`vendor/z3-solver/node.js`) rather than
@@ -125,9 +127,12 @@ of truth for the Z3 binary.
 
 **Rationale.** A real vendor copy (vs a symlink into the
 legacy engine's tree) means `jsanalyze/` is self-contained
-and moveable. Z3 is heavy (33 MB WASM) but the engine would
-need to ship its own copy for the browser bundle (D12) anyway,
-so duplication is inevitable — checking it in once avoids a
+and moveable. Instance-scoped solvers eliminate cross-analysis
+cache/context coupling and make solver mocking and concurrent
+pipelines clean without global state. Z3 is heavy (33 MB WASM)
+but the engine would need to ship its own copy for the browser
+bundle (D12) anyway, so duplication is inevitable — checking it
+in once avoids a
 build-time copy step and makes `git clone` enough to run the
 tests. Requiring Z3 (no optional fallback) means the "proper
 interprocedural, path-sensitive, state-correlated" contract
@@ -200,8 +205,7 @@ When the engine sees a sink operation (e.g.
 into the trace. The record contains:
 - source: every label with its origin location
 - sink: kind, prop, location
-- pathConditions: snapshot of the current SMT formula stack
-- pathFormulas: the raw SMT ASTs (for the PoC synthesizer)
+- pathFormula: canonical SMT reachability formula (and `valueFormula` for the sink value)
 - assumptionIds: every assumption on the path
 
 **Rationale.** The consumer reads flows from `trace.taintFlows`
@@ -213,7 +217,7 @@ is available.
 
 For DOM conversion, the engine needs to parse HTML literals
 (string arguments to `innerHTML = ...`). A dedicated HTML
-tokenizer + tree builder lives at `src/html.js`, ~800 lines,
+tokenizer + tree builder lives under `src/html/`,
 handles the subset needed: open/close tags, attributes,
 text, comments, CDATA, void elements, script/style raw
 content. It does NOT handle the full HTML5 parsing algorithm
@@ -249,124 +253,138 @@ not a patch to the engine.
 
 This is load-bearing for the "library vs consumer" split —
 every piece of logic has a definite home, and drift between
-the two is a design bug.
+the two is a design bug (enforced by `test/architecture-boundary.test.js`).
 
 **In the engine (`src/`):**
 
-Anything that computes KNOWLEDGE about the program — its
-values, its shapes, its reachability, its interprocedural
-effects. Every observation consumers might want is
-produced here and lands on the Trace.
+Anything that computes consumer-agnostic KNOWLEDGE about the
+program — its values, its shapes, its reachability, its
+semantic effects, its interprocedural dataflow. Every semantic
+observation consumers need is produced here and lands on the
+`Trace` (or is exposed via the public `src/index.js` facade).
 
 Specifically:
-  * Parsing JS source → AST → IR → CFG.
+  * Parsing JS source → AST → IR → CFG (`src/lex.js`,
+    `src/parse.js`, `src/ir.js`), exposed publicly as `parse`.
   * Abstract interpretation over the value lattice.
-  * Taint tracking (source → sink).
+  * Taint tracking (source → sink) and declarative semantic
+    effects (`trace.calls[].resolved.effect`, queryable via
+    `query.effects()`).
   * Interprocedural walking, path sensitivity, state
-    correlation (B4), summary caching (C3).
-  * Z3 refutation (Layer 5 of the branch cascade + post-pass).
-  * HTML literal parsing (via `src/html.js`) when the
-    analyzer sees an innerHTML / outerHTML / insertAdjacentHTML
-    sink with a non-empty string value. The parser's tree
-    AND its flat token stream are both attached to the
-    trace's innerHtmlAssignment record.
-  * **Structured HTML-template extraction** from JS
-    accumulator patterns. When an innerHTML value is built
-    by a loop (`var H = '<nav>'; for (...) { H += ...; }
-    ...; elem.innerHTML = H;`) or a branch (`if (...) H =
-    'a'; else H = 'b';`) or a nested combination, the
-    engine recognises the shape at the AST level and
-    attaches a structured `HtmlTemplate` to the
-    innerHtmlAssignment. The template covers:
-      - `kind: 'concrete'` — fully static string (parsed HTML tree)
-      - `kind: 'loop'`     — for / while / do-while / for-in /
-                             for-of accumulator, including
-                             branch-in-loop patterns that
-                             collect one accumSite per
-                             append inside the body
-      - `kind: 'branch'`   — if/else, ternary, else-if chains
-                             and nested ternaries (recursive
-                             branch templates)
-      - `kind: 'switch'`   — switch/case accumulator
-      - `kind: 'append'`   — `innerHTML +=` or one-shot
-                             fragment build from a concat chain
-                             or TemplateLiteral RHS
-      - `kind: 'opaque'`   — the engine couldn't recognise
-                             a pattern (the consumer decides
-                             what to do: leave alone, wrap
-                             in a runtime sanitizer, or emit
-                             a TODO).
-  * Interprocedural callback walking (addEventListener,
-    setTimeout, etc.). Sinks inside callbacks appear on the
-    trace via callback walking, not via per-consumer AST
-    detection.
+    correlation (B4), summary caching (C3) driven by explicit
+    transitive per-function `EffectSummary` (`src/transfer/effects.js`)
+    and structured `snapshotEpochs(ctx)` snapshots.
+  * Exhaustive public `ValueView` query layer (`src/value-view.js`,
+    exported as `query.value`) and `projectValue`
+    stripping private engine keys (`INTERNAL_VALUE_KEYS`) from every
+    projected `Trace` value.
+  * Z3 refutation (Layer 5 of the branch cascade + post-pass)
+    and engine-owned witness solving (`trace.solveWitness()`),
+    routed through instance-scoped `SmtSolver` (`createZ3Solver` /
+    `options.solver` / `createAnalyzer`).
+  * HTML parsing and serialization (`src/html/`, exposed
+    publicly as `html`), static HTML/CSS resource inventory
+    (`trace.htmlResources`), evaluated `innerHtmlAssignments`
+    and `walkedHtmlSites` (so consumers know which HTML sinks
+    were reached vs plain-object receivers).
+  * Interprocedural callback walking (`addEventListener`,
+    `setTimeout`, promises, observers, channels, etc.). Sinks
+    inside callbacks appear on the trace via callback walking,
+    not via per-consumer AST detection.
   * Multi-file project analysis (`options.project`) with
-    shared top-level scope so cross-file references
-    resolve.
+    shared top-level scope and ES module linking so cross-file
+    references resolve.
 
 **In consumers (`consumers/`):**
 
-Anything that EMITS output — source rewrites, reports, CSP
-directives, exploit PoCs. Consumers read the Trace and
-produce their domain-specific result. They never
-re-analyze, never run their own AST passes over the input
-source, and never reach into engine internals.
+Anything that EMITS consumer-specific output — source-to-source
+DOM rewrites, taint/PoC reports, CSP directives, network call
+inventories. Consumers (including nested `consumers/dom-convert/*.js`,
+checked recursively by `test/architecture-boundary.test.js`) import ONLY
+`src/index.js`, query abstract values through `query.value`, never
+duplicate engine parsers or solvers, and never re-run abstract
+interpretation.
 
 Specifically:
-  * Format conversion: taintFlow records → human-readable
-    report; trace.calls → CSP directive lists.
-  * Source-range rewriting: given a trace and the original
-    source, apply replacements at the positions the
-    engine reported. This is text substitution, not
-    analysis.
-  * HTML-token-stream mutation: dom-convert reads
-    `innerHtmlAssignment.htmlTokens` / `.template` from the
-    trace and emits DOM calls. It does NOT re-parse the
-    JS source looking for loop patterns — that's what
-    `innerHtmlAssignment.template` is for.
-  * Consumer-specific filtering: fetch-trace filters
-    trace.calls by callee name; csp-derive groups
-    trace.calls + trace.stringLiterals + trace.domMutations
-    by CSP directive.
+  * Format conversion & PoC synthesis: `taint-report.js`
+    (+ `poc-oracle.js`) reshapes `trace.taintFlows` and
+    synthesizes concrete exploit witnesses via
+    `trace.solveWitness()` (or `options.solver`).
+  * Consumer-side structured HTML-template extraction and
+    composable hierarchical source-range rewriting: `dom-convert.js`
+    + `consumers/dom-convert/{edit-tree,runtime-helpers,html-markup,
+    js-emit,security-rewrites}.js` + `consumers/html-templates.js` run
+    over the public `parse` + `html` + `query.value` + `Trace` APIs
+    with a single canonical URL blocklist (`runtime-helpers.js`) and
+    bottom-up `EditTree` composition (`edit-tree.js`) to rewrite every
+    syntactically-present DOM sink — including dead branches and
+    uncalled functions (see D20). Keeping `html-templates.js` in
+    `consumers/` keeps rewrite-specific AST/span plumbing out of the
+    consumer-agnostic core `Trace`.
+  * Semantic-effect querying: `fetch-trace.js` reads
+    `query.effects(trace, 'network-request')` and clean
+    `.entries` snapshots; `csp-derive.js` derives minimal CSP
+    directives purely from `query.effects(trace)`,
+    `trace.domMutations`, `trace.innerHtmlAssignments`, and
+    `trace.htmlResources` (with zero HTML re-tokenization).
 
-**The rule.** If a consumer is parsing JavaScript or
-running an AST walker, it's in the wrong place. The engine
-parses once, and every observation a consumer needs is
-pre-computed on the Trace. Consumers that feel the need
-to re-parse are a signal that the Trace shape needs a new
-observation field, which is a patch to the engine — not a
-workaround in the consumer.
+**The rule.** Consumers import only the public `src/index.js`
+API and never duplicate engine analysis or solver logic. Pure
+semantic facts belong on `Trace` in `src/`; source-to-source
+refactoring machinery (like `consumers/html-templates.js`) and
+exploit shaping (like `consumers/poc-oracle.js`) belong in
+`consumers/`.
 
 ### D12. Browser integration preserves the legacy UI
 
-The target is `analyzer/index.html`. The new engine will be
-loadable as:
+The target is `analyzer/index.html`. After `analyzer/coi-register.js`
+registers `coi-serviceworker.js` (for cross-origin isolation /
+`SharedArrayBuffer`), `analyzer/monaco-init.js` loads the engine
+in three plain `<script>` tags:
 
 ```html
-<script src="jsanalyze/vendor/z3-solver/z3-bootstrap.js"></script>
-<script src="jsanalyze/browser-bundle.js"></script>
+<script src="jsanalyze-z3-browser.js"></script>
+<script src="../jsanalyze/browser-bundle.js"></script>
+<script src="jsanalyze-bridge.js"></script>
 ```
 
-The `browser-bundle.js` is a concatenation of all `src/*.js`
-files with a single IIFE wrapper exposing `window.jsanalyze`
-= `{ analyze, query, consumers }`. No module system, no
-build step — the CommonJS `require()` calls in the source
-are replaced at bundle time with references to the other
-files by name.
+1. `analyzer/jsanalyze-z3-browser.js` registers the lazy
+   `globalThis.__htmldomZ3Init` hook that loads vendored
+   `jsanalyze/vendor/z3-solver/z3-built.js` (with a `blob:`
+   pthread worker shim under COEP) and `browser.esm.js`.
+2. `jsanalyze/browser-bundle.js` is built by
+   `jsanalyze/scripts/build-bundle.js` from `src/**` and
+   `consumers/*.js` into a single self-contained IIFE exposing
+   `globalThis.Jsanalyze` (with `Jsanalyze.consumers` attached
+   for the browser UI). CommonJS `require()` calls are wired
+   into a minimal module table at bundle time.
+3. `analyzer/jsanalyze-bridge.js` adapts `globalThis.Jsanalyze`
+   to the Monaco UI, exposing `globalThis.HtmldomConvert`,
+   `globalThis.__runAllConsumers`, `globalThis.__buildAcceptSet`,
+   and `globalThis.__assumptionCatalog`.
 
-**Rationale.** The legacy UI loads scripts via bare `<script>`
-tags. Matching that pattern avoids rewriting the HTML or
-adding a bundler. The browser bundle is a simple concatenation
-script (~30 lines), not a webpack config.
+**Rationale.** Plain `<script>` tags keep the static analyzer
+page deployable without a runtime module bundler or build step
+at serving time, while sharing one canonical `browser-bundle.js`
+artifact across the UI and E2E tests.
 
 ### D13. No silent exception catches anywhere in the engine
 
-The only try/catch sites are the two analysis boundaries in
-`src/index.js`. Every other caught exception is a hidden
-assumption and is forbidden. The `test/no-caps.test.js`
-regression guard enforces this structurally (greps the source
-tree). New code added under this plan must not introduce new
-catches.
+The only `try`/`catch` sites in `src/` are the **three**
+analysis-boundary catches in `src/index.js`:
+
+1. the parse / IR-build boundary (per compilation unit),
+2. the module-top worklist walk boundary, and
+3. the per-callback boundary inside the whole-program fixpoint
+   loop (so one failing callback cannot abort fixpoint
+   convergence over the remaining registered callbacks).
+
+Every other file under `src/` has zero `catch` clauses. Each
+boundary catch marks `trace.partial = true`, appends an error
+to `trace.warnings`, and raises an explicit `unimplemented`
+soundness `Assumption`. The `test/no-caps.test.js` regression
+guard enforces this structurally (greps the source tree). New
+code added under `src/` must not introduce new catches.
 
 **Rationale.** Already committed as a principle (commit
 `ce90ac7`). Restated here to prevent drift.
@@ -836,9 +854,471 @@ the same contract — hitting it falls back to the conservative result
 | `CONCRETE_STRING_FOLD_LIMIT` | length of a string materialised by concrete `repeat` / `padStart` / `padEnd` | symbolic result; assumption naming it |
 | `SPLIT_SYMBOLIC_PIECES` | leading `split` pieces that get their own SMT symbol | later pieces are tainted elements without a symbol |
 | `WITNESS_DECODER_NESTING_LIMIT` | decoder / virtual-root nesting peeled by the PoC witness solver | witness status `unknown`; never affects which flows are reported |
+| `ONEOF_PRODUCT_LIMIT` | cardinality of a `OneOf × OneOf` cartesian product in binary operators (`transfer/operators.js`) | conservative fallback (preserving labels/types/bounds); `unsolvable-math` assumption naming it |
 
 Branch refinement of `&&` / `||` chains has no nesting cap any more: it
 is driven by an explicit stack.
+
+### D26. Isolation, pipeline staging, TransferRegistry, and FrameEnv
+
+To keep `jsanalyze` safe under concurrent multi-tenant / custom-TypeDB
+workloads and eliminate large monolithic files and manual DI boilerplate:
+
+- **Zero mutable process-global engine state.** `src/taint-facts.js` no
+  longer caches a module-global `_lastDb` or mutates caller `typeDB`
+  objects with `Object.defineProperty`; attribute-sink indices live in a
+  `WeakMap` keyed by `typeDB`, and `typeDB` is threaded explicitly through
+  `domain` joins/widens/subsumption. `src/ir/scope.js` allocates fallback
+  frame ids from a per-root-scope counter rather than a module global.
+- **3-stage pipeline (`src/pipeline/{prepare,schedule,finalize}.js`).**
+  `src/index.js` is a compact public facade that owns the engine's exact
+  three fault-isolation `catch` boundaries (`buildUnit`, `runUnitWalk`,
+  `makeCallbackBoundary`) while delegating input/HTML/ES-graph preparation,
+  whole-program callback fixpoint scheduling, and trace projection/Z3
+  finalization to dedicated catch-free stage modules.
+- **Frozen `TransferRegistry` & explicit `FrameEnv`.** `src/transfer.js`
+  replaces hand-written arity-sensitive lazy forwarders and per-module
+  dependency bags with a single load-time-verified, frozen
+  `TransferRegistry` (`Proxy` view for cyclic edges, verified non-undefined
+  at boot), and `src/transfer/frame-env.js` (`pushFrameEnv` / `popFrameEnv`
+  / `withFrameEnv`) centralizes all per-frame dynamic context state and
+  `arguments` refcount cleanup across `interproc.js` and `construct.js`.
+- **Consumer modularity & deep `EditTree` composition.** `ValueView`
+  exposes `prop(v, name)` and `props(v, opts)` so consumers never read raw
+  `.props || .fields` shapes; `consumers/html-templates.js` and
+  `consumers/dom-convert/js-emit.js` are decomposed into acyclic submodules;
+  and wrapper security rewrites in `dom-convert/security-rewrites.js` attach
+  structural `EditTree` `compose` callbacks so nested DOM rewrites compose
+  strictly bottom-up.
+
+### D27. Acyclic engine graph, capability-scoped TransferRegistry, immutable TypeDB & complete Trace projection
+
+- **Strictly acyclic module graph (0 cycles across `src/` + `consumers/`).**
+  `src/domain/value.js` owns the Value lattice directly below `heap.js` and
+  `state.js` (eliminating `bindLattice` and circular `domain.js` back-edges);
+  `src/worklist.js` splits into `worklist/{liveness,refine}.js` with canonical
+  heap-key helpers in `domain/heap.js`, and injects `_analyseFunction` onto
+  `ctx` so `src/transfer.js` never requires `src/worklist.js`.
+- **Canonical context schema & capability-scoped `TransferRegistry`.**
+  `src/pipeline/context.js` explicitly initializes every `AnalysisContext` slot
+  with frozen `config` and `outputs` views; pure `attributeTaintSources`
+  replaces the `Object.create(ctx)` shim in `recordTaintEscape`; `alloc.js`
+  and `cast.js` are split out of `transfer.js`; and every transfer submodule
+  receives a `scopedView(name, declaredDeps)` Proxy that enforces declared
+  dependencies and publishes a frozen `transferModuleGraph`.
+- **Zero remaining engine singletons & immutable `defaultTypeDB`.**
+  `src/inline-code.js` accepts per-call `{ enabled, stats }` options instead of
+  mutating a global session; `default-typedb.js` installs ES built-ins and
+  deep-freezes `DEFAULT_TYPE_DB` at boot (with `WeakMap` reverse-tag memoization
+  in `sinks.js`); `extendTypeDB` / `createTypeDB` build immutable custom DBs;
+  and `consumers/taint-report.js` never falls back to global `Z3` when a custom
+  `options.solver` omits optional methods.
+- **Complete public contract & packaging.** `pipeline/finalize.js` applies deep
+  iterative `ValueView.projectValue` to every Value-bearing `Trace` field
+  (`bindings`, `mayBe`, `calls`, `domMutations`, `innerHtmlAssignments`);
+  `query.js` delegates value helpers to `ValueView` and indexes `reachability`
+  in O(1) via `WeakMap`; `src/ast-scope.js` (`api.ast`) eliminates duplicated
+  AST/scope code in `consumers/html-templates/scopes.js`; `types.d.ts` aligns
+  with runtime contracts; `package.json` adds a formal `"exports"` map; and
+  `scripts/build-bundle.js` supports `--core-only`.
+
+### D28. Strict AnalyzeOptions validation, cooperative cancellation, pure `smt-guards.js` & iterative polish
+
+- **Strict `AnalyzeOptions` contracts & cooperative `AbortSignal`.**
+  `src/index.js` eagerly validates `options.solver`, `options.signal`,
+  `options.sourceType`, and `options.inputType` (failing loudly with
+  `TypeError`), honors `options.sourceType` during `buildModule` /
+  `buildProjectModule` lowering, maps `options.z3 === false` onto
+  `REASONS.SMT_SKIPPED` without triggering rejected assumptions, and checks
+  `options.signal` cooperatively across `index.js`, `pipeline/schedule.js`,
+  `pipeline/finalize.js`, and `worklist.js` — re-throwing `AbortError` through
+  all three fault-isolation boundaries so cancellation never turns into a
+  warning.
+- **Pure SMT guards split & clean public namespaces.** Pure Z3-WASM-free
+  axiom builders, custom-JS-op lowering, and symbol-graph utilities live in
+  `src/smt-guards.js`, re-exported on frozen `api.smt` (and on `api.z3` for
+  backwards compatibility). Private `_internals` and `_initZ3` hooks are
+  stripped from public `api.smt` and `api.z3`; `consumers/taint-report.js`
+  calls pure helpers through `api.smt`; and `types.d.ts` fully types
+  `SmtUtilities`, `HtmlUtilities`, and `ExternalUtilities`.
+- **Transfer primitives, worklist cohesion & iterative `scopes.js`.**
+  Bottom-layer transfer constants and helpers (including an iterative
+  `receiverNullishThrowKind`) live in `src/transfer/primitives.js` below
+  `transfer.js` (`TransferRegistry` registers `'primitives'` independently of
+  `'core'`); `src/worklist.js` extracts `detectExactArrayLoops`,
+  `handleBranchTerminator`, and `collectFunctionExitSummary` out of
+  `_analyseFunctionBody`; and `consumers/html-templates/scopes.js` replaces
+  all depth-capped recursive helpers (`isKnownStringExpr`, `isKnownArrayExpr`,
+  `isKnownLengthNumericExpr`, `staticArrayElements`, `staticValue`,
+  `isNumericBinding`) with strictly iterative loops and an explicit frame
+  stack with local cycle sets.
+
+### D29. First-class `State` throw/epoch fields, lossless `Trace` JSON, iterative consumers & decomposed `src/html/`
+
+- **Zero `state.regs` bookkeeping slots.** Exception state (`pending`,
+  `definite`, `may`) and opaque-object mutation epochs are first-class typed
+  lattice fields (`State.throws`, `State.mutationEpoch`) in
+  `src/domain/state.js` with dedicated helpers (`addPendingThrown`,
+  `setDefiniteThrow`, `setMayThrow`, `clearThrows`, `withMutationEpoch`,
+  `deriveState`), completely removing the legacy `__pendingThrown__`,
+  `__definiteThrow__`, `__mayThrow__`, and `__mutationEpoch__` pseudo-registers
+  from `state.regs`, liveness analysis, worklist merging, and `trace.bindings`.
+- **Lossless `Trace` JSON serialization & packaging hygiene.** `Trace` carries
+  a non-enumerable `toJSON()` backed by iterative, cycle-safe
+  `query.serializeTrace(trace)` (`reachability` `Map` → sorted
+  `{ location, status }[]`, `Set` → sorted array, `Formula.sorts` `Map` →
+  sorted object, functions omitted), and `query.reachability` accepts both live
+  and deserialized forms. `createAnalyzer(defaults)` validates options eagerly,
+  `api.z3` is frozen like every other public namespace, and all six
+  `./consumers/*` entries in `package.json` declare dedicated `.d.ts` files.
+- **Complete `AnalysisContext` schema & acyclic `sinks`.** `src/pipeline/context.js`
+  initializes `_activeArgsCount` as a `Map` and declares all nine
+  `src/generations.js` fields; `extractStringCandidates` lives in
+  `transfer/primitives.js` so `sinks` depends only on `primitives` and
+  `selectors` (zero `sinks <-> typedb-calls` cycle).
+- **End-to-end iterative safety & decomposed `src/html/`.** Remaining
+  arbitrary-depth recursions in `src/` (`ast-scope.js#usesFunctionContext`,
+  `transfer/sinks.js#snapshotCallArg`/`joinCallArgWithProps`,
+  `transfer/builtins/core.js#deepCloneValue`, `transfer/builtins/array.js#flatten`)
+  and `consumers/` (`dom-convert/html-plan.js`, `dom-convert/js-emit.js`,
+  `dom-convert/security-rewrites.js`, `poc-oracle.js`, `csp-derive.js`) use
+  explicit heap stacks/queues. Monolithic HTML parsing is split into strictly
+  acyclic `src/html/{entities,tokenizer,tree-builder,serialize}.js` (imported
+  directly by `src/index.js` without an empty barrel file).
+
+### D30. Zero backwards-compatibility shims & disjoint `HeapCell` compartments
+
+- **No empty barrel files or legacy shims.** Deleted the empty `src/html.js`
+  re-export barrel, the `api.value` alias (use `api.query.value`),
+  `publicZ3.resolveVirtualDecoderRoots`, the legacy 3-argument `solveWitness`
+  overload, the 8 duplicated `smt-guards` re-exports on `api.z3` (live solely
+  on `api.smt`), the HAMT `{ own, parent }` compat branch, legacy
+  `TaintFlow.pathConditions` / `worklist.js` `pathConds`, and
+  `ValueView.props`'s `includeInternal` filter.
+- **Disjoint `HeapCell` compartments — zero page-JS key collisions.** Every
+  `HeapCell` separates real own string-keyed page JavaScript properties
+  (`fields`) from 19 disjoint internal Value-map compartments (`meta`,
+  `getters`, `setters`, `symbols`, `symbolGetters`, `symbolSetters`,
+  `privates`, `privateGetters`, `privateSetters`, `protoFields`,
+  `protoGetters`, `protoSetters`, `protoSymbols`, `protoSymbolGetters`,
+  `protoSymbolSetters`, `protoPrivates`, `protoPrivateGetters`,
+  `protoPrivateSetters`, and `entries`), with `INTERNAL_FIELD_KEYS`,
+  `isInternalFieldKey`, `ACCESSOR_KEYS`, and `accessorFieldKey` deleted.
+- **Non-colliding IR & parser representations.** `parse.js` keeps quoted /
+  numeric class member keys as `Literal` AST nodes (so `"#x"` never collides
+  with private `#x`); `src/ir/*.js` emits explicit `propKind` tags on
+  `OP.GET_PROP`/`OP.SET_PROP`, non-identifier synthetic scope names
+  (`<lexical_this>`, `<lexical_new_target>`, `<import.meta>`, `<super_class_*>`,
+  `<class_expr_*>`, `<class_field_key_*>`), and a unique JS `Symbol`
+  (`IMPLICIT_ERR_SENTINEL`) for implicit catch edges. As a result, arbitrary
+  page JS property or variable names (`__tainted__`, `__any__`, `__proto_m`,
+  `h:Authorization`, `"#x"`, `__lexical_this__`, `__import_meta__`,
+  `"__JSANALYZE_IMPLICIT_ERR__"`) can never collide with or override analyzer
+  internals.
+
+### D31. True immutability, zero global hooks/sentinels, ESTree conformance, decoupled registries & pure-JS honesty
+
+- **Truly immutable exports & isolated `FrozenSet`.** Because JavaScript's
+  `Object.freeze(new Set(...))` leaves `[[SetData]]` mutable via `.add()` /
+  `.delete()` / `.clear()`, `src/immutable.js` provides `FrozenSet` and
+  `freezeSet(iterable, fresh)` across all lattice Sets and public constants
+  (`DEFAULT_ACCEPT`, `api.html.*_ELEMENTS`, `api.query.value.INTERNAL_VALUE_KEYS`,
+  `poc-oracle` exploit sets). Public sets are allocated as fresh isolated copies
+  so even reflective `Set.prototype.clear.call(...)` cannot corrupt engine
+  internals; every public module export object (`src/index.js`, `src/ast-scope.js`,
+  `src/query.js`, `src/value-view.js`, `src/assumptions.js`, and all 6
+  consumers) is `Object.freeze()`d.
+- **Zero global hooks & zero magic sentinel keys.** Extracted
+  `src/domain/kinds.js` (`V` enum) and `src/domain/positional-facts.js` so
+  `domain/product.js` imports positional merges statically (deleting
+  `registerPositionalFacts` / `_positionalFacts` and lazy `_defaultDb`).
+  Removed `Formula.sorts.__conflict` (`mergeSorts` returns `{ sorts, conflict }`,
+  making `Formula.incompatible` the sole conflict flag), moved
+  `TaintFlow._hadUnconstrainedValue` to an internal `WeakSet` on
+  `AnalysisContext`, replaced `globalThis.__htmldomZ3Init` /
+  `globalThis.__jsanalyzeResetZ3` with explicit `z3.setZ3Init(initFn)` and lazy
+  `defaultSolver` creation, and folded virtual decoder-root resolution into
+  `solveWitness(formula, { witness, symbolTable, timeoutMs, signal })`.
+- **Cooperative `AbortSignal` through Z3 & `taint-report`, safe `__proto__`
+  serialization, and iterative `poc-oracle`.** Threaded `AbortSignal` checks
+  across all Z3 solver operations (`refuteTrace`, `checkPathSat`,
+  `getModelWithStatus`, `solveWitness`) and `consumers/taint-report.js`
+  (`analyze`, `synthesisePocs`), preserving `AbortError` across `catch`
+  boundaries. `query.serializeTrace` uses `Object.defineProperty` on non-array
+  objects so own `__proto__` keys serialize losslessly without prototype
+  mutation. `consumers/poc-oracle.js#jsCodePocExecutes` unwraps nested
+  `eval`/`Function` bodies iteratively on an explicit work stack with no depth
+  cap. `consumers/html-templates.js` drops duplicate `api.ast` re-exports.
+- **Standard ESTree `TaggedTemplateExpression` & frozen AST hygiene.**
+  `src/parse.js` emits standard ESTree `TaggedTemplateExpression` nodes (`tag`,
+  `quasi`, `cooked: null` on invalid escapes) instead of synthetic
+  `CallExpression` + `_templateRaw`; `src/ir/expr.js` lowers them directly and
+  passes `isObjectMethod` on its iterative work-stack frame instead of mutating
+  AST nodes (verified by deep-freezing synthetic `with` AST templates).
+- **Decoupled `TransferRegistry` (`cells.js`) & verified `IrRegistry`.**
+  Extracted 29 pure lower-layer heap/collection/DOM-pool helpers into
+  `src/transfer/cells.js`, moved `invokeAccessor` into `src/transfer/interproc.js`
+  (deleting `'core'`), eliminated the mutable `shared` forwarder bag in
+  `src/transfer/builtins.js`, made `typedb-calls` strictly acyclic over lower
+  layers, and replaced the untyped `hooks` object in `src/ir.js` with a
+  capability-scoped, load-time-verified, frozen `IrRegistry` exposing
+  `irModuleGraph`.
+- **Pure-JS zero-dependency honesty (no unenforced TypeScript).** Because
+  `jsanalyze` strictly carries zero npm runtime or dev dependencies (no `tsc`
+  in CI or local tests), unenforced hand-written `.d.ts` files and
+  `jsconfig.json` were removed and `package.json` `"exports"` maps directly to
+  pure `.js` entry points, guarded by a boundary test forbidding unchecked
+  `.ts`/`.d.ts`/`tsconfig*`/`jsconfig*` files outside `vendor/`.
+
+### D32. Cycle-safe Proxy & `opaqueSource` forwarding, TypeDB-agnostic domain, strict API validation & shared registry/IR schemas
+
+- **Cycle-safe Proxy & `opaqueSource` forwarding (`transfer/cells.js#resolveProxyChain`).**
+  Allocation-site merging can connect a loop-allocated Proxy's `meta.proxyTarget`
+  back to its own `objId`, or connect a spread-loop cell's `meta.opaqueSource`
+  back to itself. Centralizing all Proxy chain traversal in a single strictly
+  iterative, `seenProxies`-guarded helper (`resolveProxyChain`) in `src/transfer/cells.js`
+  fixes stack overflows (`writePropCore`) and infinite async hangs (`invokeCalleeValue`)
+  across all 15+ Proxy call sites (`props.js`, `interproc.js`, `construct.js`,
+  `eval-ops.js`, `builtins/object.js`, `transfer.js`), removes the `construct → props`
+  edge in `TransferRegistry`, and pairs with a `seenOpaque` cycle guard on
+  `opaqueSource` forwarding in `props.js`.
+- **Complete `analyze()` validation & end-to-end `AbortSignal` / iterative Z3.**
+  `src/index.js` validates `input` (string or plain file map) and every
+  `AnalyzeOptions` field (`accept` rejecting bare strings that would split
+  character-by-character, `z3`, `smtTimeoutMs`, `project`, `typeDB`, `watchers.*`,
+  `onCall`, `logger`, `solver`, `signal`, `sourceType`, `inputType`) with
+  `TypeError`, and forwards `{ signal }` into Layer 5 `checkPathSat`.
+  `src/z3.js` checks `AbortSignal` throughout `checkPathSatRaw`, URL-axiom,
+  and normalizer paths, and eliminates all direct recursion by replacing
+  `_solveWithDecoderReduction` and `_resolveVirtualDecoderRoots` with explicit
+  iterative work stacks/loops.
+- **TypeDB-agnostic domain layer (`src/domain/positional-facts.js`).**
+  Removed the inverted `domain/positional-facts.js → default-typedb.js` import.
+  Without a TypeDB, non-event attributes classify conservatively as `'?'`
+  (unclassified) with an explicit partial order (`htmlStateLeq`) and sound LUB
+  in `mergeSummaries`, resolving safely once `valueClassFor(db, s)` receives a
+  TypeDB; `src/taint-facts.js` owns the browser-default `DEFAULT_TYPEDB`
+  fallback on its public facade.
+- **Shared `src/registry.js`, schematized `IrBuilderContext` & consumer cleanup.**
+  Extracted `createScopedRegistry` into `src/registry.js` (deduplicating
+  `TransferRegistry` and `IrRegistry`), pruned all dead declared dependencies,
+  and added canonical `createIrContext` in `src/ir/ops.js` declaring every
+  `ctx._*` field across `src/ir/` (removing dead `ctx._classExprResult`).
+  Rewrote all five recursive `Value` walkers in `consumers/fetch-trace.js` as
+  flat single-variant helpers over `V.variants()`, removed duplicated `api.smt`
+  aliases (`parseSmtTree`, `evalSmtString`) from `consumers/poc-oracle.js`, and
+  removed the legacy `/* older signature */` catch shim and stale `src/html.js`
+  comment from `consumers/dom-convert/html-plan.js`.
+
+### D33. Multi-prototype `HeapCell` sets, bound constructors, end-to-end `AbortSignal`, factory validation & bounded caches
+
+- **Multi-prototype `HeapCell` lattice (`domain/heap.js#cellProtos`/`applyProtoSet`).**
+  Previously `HeapCell.proto` stored a single scalar `objId`, causing joins of
+  differing prototypes, `Disjunct` arguments to `Object.create` /
+  `Object.setPrototypeOf` / `{ __proto__ }`, and loop-allocated `Object.create(o)`
+  cycles to drop prototype targets and miss inherited taint. `HeapCell` now
+  retains a fast scalar `proto` for cardinality ≤ 1 and promotes to a frozen
+  `protos: FrozenSet<string | null>` on cardinality ≥ 2, with sound monotone
+  `joinObject` / `objectCellLeq` / `cellProtosEqual` and cycle-safe multi-prototype
+  DAG worklists across `props.js`, `eval-ops.js`, `builtins/object.js`,
+  `alloc.js`, `primitives.js`, `cells.js`, `schedule.js`, and `refine.js`.
+- **Sound bound constructors (`transfer/construct.js`).** `applyConstructCore`
+  now unwraps `boundCall` chains (and `Disjunct`s containing bound functions)
+  via `unwrapBoundCall`, prepending bound arguments and discarding bound
+  `thisArg` per ECMAScript `[[Construct]]` on bound exotic functions.
+- **Complete `AbortSignal` & `AnalyzeOptions` forwarding.** `src/external.js`
+  links `options.signal` to per-request `AbortController`s, aborts in-flight
+  `fetch()` requests and stream readers, passes `signal` to `loadExternal`, and
+  re-throws `AbortError` instead of converting cancellation into `fetch-failed`.
+  All four consumers (`taint-report`, `csp-derive`, `fetch-trace`, `dom-convert`)
+  forward the full `AnalyzeOptions` surface (including `signal`, `z3`,
+  `sourceType`, `inputType`, `typeDB`, `watchers`, and `logger`).
+- **Strict factory validation, bounded `_litMemo` & zero plain `Object.freeze(set)`.**
+  `createAnalyzer`, `analyzer.analyze`, `createZ3Solver`, `extendTypeDB`, and
+  `createTypeDB` reject malformed arguments eagerly with `TypeError` and freeze
+  returned handles. `domain/positional-facts.js#_litMemo` is bounded at 4,096
+  entries per TypeDB to prevent process-lifetime memory leaks, and all
+  remaining `Object.freeze(setVar)` calls (`heap.js`, `product.js`, `value.js`,
+  `props.js`) use `freezeSet(...)`, enforced by `architecture-boundary.test.js`.
+
+### D34. Zero global Z3 timeout side-channel, frozen `Trace` + pure `taint-report`, `__proto__` setter, Annex B accessors, `Reflect` MOP, `Symbol.hasInstance` & `Array.fromAsync`
+
+- **Per-runtime Z3 timeout callback (`src/z3.js` + `analyzer/jsanalyze-z3-browser.js`).**
+  Removed the last `globalThis` side-channel (`globalThis.__jsanalyzeZ3TimeoutMs`),
+  which also raced under concurrent analyses with distinct timeouts. Custom `initZ3`
+  providers may instead return an optional `onSetTimeout(timeoutMs)` hook invoked
+  inside `withRuntimeLock` before each `solver.check()`. Enforced by
+  `architecture-boundary.test.js`.
+- **Immutable `Trace` & pure `taint-report.synthesisePocs`.** Added `FrozenMap` /
+  `freezeMap` in `src/immutable.js` and froze the returned `Trace` (top-level
+  object, collections, flow/call/warning records, and `reachability` `FrozenMap`)
+  in `src/pipeline/finalize.js`, with `z3.refuteTrace` returning a frozen copy
+  when invoked on an already-frozen `Trace`. `consumers/taint-report.js#synthesisePocs`
+  now returns a new frozen `Trace` with enriched flow copies instead of mutating
+  `trace.taintFlows[i].poc` in place, guaranteeing shared `Trace` instances stay
+  pure across consumers.
+- **ECMAScript MOP & ES2025 soundness closures.** Modeled `o.__proto__ = p`
+  (invoking `Object.prototype.__proto__` setter / `Proxy.setPrototypeOf` while
+  still creating an own data property on `Object.create(null)`), Annex B
+  `__defineGetter__` / `__defineSetter__` / `__lookupGetter__` / `__lookupSetter__`,
+  `Reflect.get(target, k, receiver)` (invoking own and inherited getters with
+  `receiver`), `Reflect.set(target, k, v, receiver)` (passing `receiver` to
+  setters, `Proxy.set`, and non-setter data writes), `Reflect.construct`
+  `newTarget.prototype` resolution, custom `[Symbol.hasInstance]` hooks on
+  `instanceof`, and ES2025 `Array.fromAsync`.
+
+### D35. Zero leaked `_` internals, deep-frozen `Trace` & `Formula`, Proxy trap completeness & iterative helpers
+
+- **Zero private `_` leaks on public handles (`src/z3.js` + `src/index.js`).**
+  `createZ3Solver()` previously exposed `_initZ3` directly on its public
+  `SmtSolver` handle, and `createAnalyzer({ isolatedSolver: false })` exposed
+  the raw `src/z3.js` module (including `_initZ3` and `_internals`) on
+  `analyzer.solver`. `acquireZ3` now lives in a module-private `WeakMap` inside
+  `src/z3.js`, and `createAnalyzer` exposes `publicZ3` when sharing the default
+  solver. Enforced recursively across all public APIs, factory handles, and
+  consumers in `architecture-boundary.test.js`.
+- **Deeply frozen `Trace` & closure-memoized `Formula` (`src/immutable.js` + `src/smt.js` + `src/pipeline/finalize.js`).**
+  `smt.js#_mkFormula` now freezes `Formula` records and `sorts` maps while
+  caching lazy `.expr` serialization in a closure variable (so reading `.expr`
+  never mutates the `Formula`), and `immutable.js#deepFreeze` iteratively
+  freezes the entire `Trace` graph (including nested `source`/`sink`/`location`
+  records, `calls[].args`, `Formula.ast`, and `reachability` `FrozenMap` keys).
+- **Proxy trap & ES2023 completeness + iterative helpers.** Wired Proxy
+  `deleteProperty` traps on dynamic computed keys (`delete p[k]`), Proxy
+  `ownKeys` + `get` traps in `Object.values` / `Object.entries`, Proxy
+  `ownKeys` + `getOwnPropertyDescriptor` traps in `Object.getOwnPropertyDescriptors`,
+  Proxy `ownKeys` trap in `for..in` (`CAST('forInKeys')`), and `compareFn`
+  invocation in `Array.prototype.toSorted(compareFn)`. Converted
+  `taint-facts.js#describeOperand`, `worklist/refine.js#isStringReceiver`, and
+  `transfer/sinks.js#allocChildSym` from self-recursive to strictly iterative.
+
+### D36. Topological ES module ordering in `options.project`, `query.domMutations` & zero unused internal exports
+
+- **Topological ES module ordering for `options.project` (`src/pipeline/prepare.js`).**
+  Extracted shared `topoSortModuleDeps` and applied it when `options.project`
+  contains static ES module `import` / `export ... from` edges, so callers
+  listing entry files first (e.g. `project: ['main.js', 'lib.js']`) resolve
+  cross-file exports, re-exports, and namespaces reliably while classic-script
+  projects with no static module edges preserve exact caller order.
+- **Complete `api.query` facade (`src/query.js#domMutations`).** Added
+  `query.domMutations(trace, filter?)` supporting `{ kind, category, targetType,
+  file, site }` filtering so every `Trace` collection has a uniform pure query
+  helper.
+- **Minimal internal module surfaces & dead-code removal.** Pruned 110 unused
+  internal `module.exports` entries across 24 `src/` modules and deleted three
+  dead internal symbols (`domain/heap.js#objectCellEquivalentForMerge`,
+  `ir/scope.js#enclosingWithChain`, `ir.js#irRegistry`), enforced going forward
+  by `architecture-boundary.test.js`.
+
+### D37. Zero duplicate export aliases, strict consumer option validation & complete Proxy MOP for spread, assign, iteration, JSON & Promise combinators
+
+- **Zero duplicate export aliases & pruned consumer-submodule surfaces.**
+  Removed duplicate HAMT overlay export aliases (`createEmptyOverlay` /
+  `freezeOverlay`) in `src/domain/hamt.js` and `src/domain.js` (unifying on
+  canonical `overlayEmpty` / `overlayFreeze`), pruned all 33 unused internal
+  `module.exports` entries across `consumers/dom-convert/*` and
+  `consumers/html-templates/ast-utils.js`, and extended
+  `architecture-boundary.test.js` to enforce both zero duplicate export aliases
+  across `src/` + `consumers/` and zero unused internal exports across consumer
+  submodules.
+- **Strict consumer `options` validation.** All four built-in consumers
+  (`csp-derive.js`, `fetch-trace.js`, `taint-report.js`, `dom-convert.js` +
+  `dom-convert/security-rewrites.js`) now reject non-plain-object `options`
+  (`null`, primitives, arrays) eagerly with `TypeError`, matching core
+  `createAnalyzer` / `analyze` contracts.
+- **Complete Proxy MOP for `Object.assign`, `{ ...proxy }`, `JSON.stringify`,
+  iteration, `Promise` combinators & `Array.isArray`.**
+  `transfer/alloc.js#enumerableOwnEntries` now dispatches Proxy `ownKeys`,
+  `getOwnPropertyDescriptor`, and `get` traps (and propagates transparent
+  target `opaqueSources`), automatically covering `{ ...proxy }`,
+  `Object.assign({}, proxy)`, and `JSON.stringify(proxy)` (with
+  `builtins/core.js#applyJsonStringifyHooks` preserving Proxy and getter taint).
+  `transfer/cells.js` excludes `Proxy` cells from `isArrayCell` / `isMapCell` /
+  `isSetCell` / `isGeneratorCell` so mirrored `typeName` never short-circuits
+  traps, `builtins/array.js` unwraps Proxy chains in `Array.isArray` (throwing
+  `TypeError` on revoked Proxies), `transfer/operators.js` folds well-known
+  `Symbol` identity and `Symbol`-vs-concrete comparisons, and
+  `transfer/eval-ops.js#materializeCustomIterable` dispatches Proxy `get` traps
+  for `[Symbol.iterator]` / `[Symbol.asyncIterator]` / `next` / `done` / `value`
+  plus Proxy-wrapped built-in iterables across `for..of`, `[...proxy]`,
+  `Array.from`, `new Set`, `new Map`, and `Promise.all` / `allSettled` /
+  `race` / `any`.
+
+### D38. Strict core API validation, unified Proxy/iterable protocol & HTML `<script type="importmap">` resolution
+
+- **Uniform fail-loud public validation (`src/index.js`, `src/typedb.js`).**
+  `validateAnalyzeInput` eagerly verifies every `{ [filename]: source }` map
+  value is a string, `validateAnalyzeOptions` rejects `null` (matching
+  `createAnalyzer`, `createZ3Solver`, and all four consumers) and validates
+  `onFlow`, `contextUrl`, `loadExternal`, `fetchExternal`,
+  `includeUncalledFunctions`, and `htmlSchemaSources`, and `createTypeDB` /
+  `extendTypeDB` reject `null` with `TypeError`.
+- **Complete ECMAScript Proxy & iterable protocol unification.**
+  `transfer/props.js` and `transfer/eval-ops.js` coerce concrete non-Symbol
+  keys via `ToPropertyKey` (`String(k)`) before invoking Proxy `get` and `has`
+  traps; `transfer/alloc.js` uses `enumerableOwnEntries` for object rest
+  destructuring (`const { a, ...rest } = proxy`); `builtins/object.js` and
+  `interproc.js` dispatch Proxy `getOwnPropertyDescriptor` traps in both
+  `Object.hasOwn` and `Object.prototype.hasOwnProperty`; `builtins/core.js`
+  recognizes callable Proxies in `Function.prototype.call` / `apply` / `bind`;
+  `ir/expr.js` + `transfer/cast.js` lower `ArrayPattern` destructuring through
+  `OP.CAST('iterItems')` (materializing `Set`/`Map`/`Generator`/custom
+  iterables/`Proxy` while passing plain Arrays and `Opaque` regex/split values
+  through without losing per-index SMT formulas); `construct.js#expandSpreadArgs`
+  is async and invokes `materializeCustomIterable` across call/new/apply/Reflect
+  spreads; and `Object.fromEntries`, `Object.groupBy`, `Map.groupBy`, and
+  `new Blob`/`new File` all materialize custom and Proxy iterables.
+- **HTML `<script type="importmap">` resolution & shared catch-free JSON parser.**
+  Extracted the strictly iterative, catch-free RFC 8259 JSON parser into
+  `src/json-safe.js` (eliminating duplication between `JSON.parse` and HTML
+  import maps). `src/pipeline/prepare.js` parses `<script type="importmap">`
+  `imports` and `scopes` relative to the HTML document / `<base href>` and
+  threads the frozen `importMap` into `resolveRelativeModulePath` across static
+  imports/re-exports (`ir/classes-modules.js`), module dependency ordering
+  (`pipeline/prepare.js`, `pipeline/schedule.js`), and dynamic `import()`
+  (`builtins/core.js`).
+
+### D39. ECMA-262 `Reflect.set` receiver semantics, Proxy-wrapped Array MOP, remote importmap loading, live Web APIs & AST dead-import guards
+
+- **`OrdinarySetWithOwnDescriptor` (`Receiver.[[DefineOwnProperty]]`) in `transfer/props.js`.**
+  When `Reflect.set(target, k, v, receiver)` (or a transparent Proxy forwarding
+  to its target) finds no setter on `target` and `receiver !== target`,
+  `writePropCore` now dispatches through `defineOwnDataPropOnReceiver`
+  (ECMA-262 §10.1.9.2 step 2.e) — invoking `defineProperty` traps on Proxy
+  receivers or writing directly as an own data property (`defineOwnOnly: true`)
+  without re-entering `set` traps. Idiomatic Proxy `set(t, k, v, r) { return Reflect.set(t, k, v, r); }`
+  now forwards writes cleanly for both string and symbol keys.
+- **Proxy-wrapped `Array.prototype` methods (`builtins/array.js`, `builtins/collections.js`).**
+  Added `materializeProxyArray` reading `length` and `0..length-1` through the
+  Proxy `get` trap chain (matching ECMA-262 indexed array reads without
+  requiring `Symbol.iterator`) and wired both read/functional methods (`map`,
+  `filter`, `forEach`, `reduce`, `join`, `slice`, `concat`, `flat`, `flatMap`,
+  `find*`, `some`, `every`, `includes`, `indexOf`, `at`, `toReversed`,
+  `toSorted`, `toSpliced`, `with`, `values`/`keys`/`entries`) and mutating
+  methods (`push`, `pop`, `shift`, `unshift`, `splice`, `reverse`, `sort`,
+  `fill`, `copyWithin`, routing `push` through `set` traps when present) plus
+  Proxy-wrapped Array arguments/elements inside `concat`, `flat`, and `flatMap`.
+- **Importmap remote URL resolution (`ir/classes-modules.js`, `pipeline/prepare.js`).**
+  Exported `applyImportMap` through `src/ir.js` and applied it before calling
+  `externalLoader.resolveAndLoad(...)` for static ES imports so bare specifiers
+  mapped to remote `https://` URLs via `<script type="importmap">` load through
+  `fetchExternal` / `loadExternal` and link seamlessly.
+- **Live `AbortController` / `AbortSignal` & `Request` / `Response` body models (`transfer/construct.js`, `builtins/web.js`).**
+  Modeled `new AbortController()`, `controller.abort(reason)`,
+  `AbortSignal.abort(reason)`, `AbortSignal.any(signals)`, and
+  `signal.throwIfAborted()`, plus live `Request` and `new Response(body, init)` /
+  `Response.json(data)` body readers (`text()`, `json()`, `blob()`,
+  `arrayBuffer()`, `formData()`, `bytes()`) — preserving exact constructor body
+  taint while avoiding spurious `network` taint on constant `new Response(...)`
+  strings (opaque `fetch()` responses keep `network` taint).
+- **Zero dead `require()` and factory `deps` bindings (`test/architecture-boundary.test.js`).**
+  Pruned 150+ unused destructured `deps` bindings across `transfer/builtins/*.js`,
+  `transfer/builtins.js` (removing dead `hexNibble` and redundant `coreDeps`),
+  `transfer/alloc.js`, and `transfer.js`, pruned all unused top-level `require()`
+  bindings across `src/` + `consumers/` and 8 cascading unused internal exports
+  (`smt-guards.js`, `domain/positional-facts.js`, `domain/product.js`), and
+  locked both invariants permanently with iterative AST checks in
+  `test/architecture-boundary.test.js`.
 
 ## What's explicitly out of scope
 

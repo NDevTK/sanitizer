@@ -1,0 +1,2288 @@
+// architecture-design.test.js — direct verification of structural design
+// invariants across jsanalyze:
+//   1. Persistent 32-way HAMT overlays + reduced-product Value facets + covariant typeNames
+//   2. Exhaustive public ValueView (`query.value`) + real `projectValue` stripping
+//   3. Transitive per-function `EffectSummary` + structured `snapshotEpochs`
+//   4. Instance-scoped pluggable `SmtSolver` (`createZ3Solver`) & `createAnalyzer()`
+//   5. Composable hierarchical `EditTree` + single canonical URL blocklist
+//   6. Formal pure-JS `package.json` exports boundary & zero unenforced TS declarations
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const api = require('../src/index.js');
+const D = require('../src/domain.js');
+const { buildModule } = require('../src/ir.js');
+const T = require('../src/transfer.js');
+const domConvert = require('../consumers/dom-convert.js');
+const cspDerive = require('../consumers/csp-derive.js');
+const fetchTrace = require('../consumers/fetch-trace.js');
+const taintReport = require('../consumers/taint-report.js');
+const { assert, assertEqual } = require('./run.js');
+
+const tests = [
+  {
+    name: 'design 1a: persistent 32-way HAMT overlays scale O(log_32 N) with full immutability',
+    fn() {
+      let base = D.overlayEmpty();
+      const t0 = Date.now();
+      for (let i = 0; i < 10000; i++) {
+        base = D.overlaySet(base, 'k' + i, i);
+      }
+      let sum = 0;
+      for (let i = 0; i < 10000; i++) {
+        sum += D.overlayGet(base, 'k' + i);
+      }
+      const elapsed = Date.now() - t0;
+      assertEqual(sum, 49995000, 'all 10,000 HAMT entries must round-trip accurately');
+      assert(elapsed < 1000, '10,000 sequential set+get on HAMT must finish well under 1s, took ' + elapsed + 'ms');
+
+      // Branch immutability + deletion + equality + delta
+      const branchA = D.overlaySet(base, 'k42', 'branchA');
+      const branchB = D.overlayDelete(base, 'k42');
+      assertEqual(D.overlayGet(base, 'k42'), 42, 'base overlay must stay immutable');
+      assertEqual(D.overlayGet(branchA, 'k42'), 'branchA');
+      assertEqual(D.overlayGet(branchB, 'k42'), undefined);
+      assert(!D.overlayEqual(branchA, branchB));
+
+      const branchA2 = D.overlaySet(D.overlaySet(base, 'k42', 999), 'k42', 'branchA');
+      assert(D.overlayEqual(branchA, branchA2), 'structural HAMT equality must hold across distinct edit histories');
+
+      const delta = D.overlaysDelta(branchA, base);
+      assert(delta.keys.has('k42'), 'overlaysDelta must report changed key k42');
+    },
+  },
+  {
+    name: 'design 1b: reduced-product SEMANTIC_FACETS and covariant typeNames preserve subtype sinks across join/widen',
+    async fn() {
+      assert(D.SEMANTIC_FACETS && typeof D.SEMANTIC_FACETS === 'object',
+        'domain must expose declarative SEMANTIC_FACETS registry');
+      const facetNames = Object.keys(D.SEMANTIC_FACETS);
+      assert(facetNames.length >= 20, 'SEMANTIC_FACETS must cover all reduced-product facets');
+      assert(facetNames.includes('labels'), 'SEMANTIC_FACETS must include labels');
+      assert(facetNames.includes('formula'), 'SEMANTIC_FACETS must include formula');
+      assert(facetNames.includes('typeNames'), 'SEMANTIC_FACETS must include covariant typeNames');
+
+      // Covariant typeNames survive join and widening and prevent unsound subsumption.
+      const loc = { file: 'cov.js', line: 1, col: 0, pos: 0 };
+      const anchor = D.opaque([], 'HTMLAnchorElement', loc);
+      const script = D.opaque([], 'HTMLScriptElement', loc);
+      const widened = D.widen(anchor, script);
+      const tnSet = D.allTypeNames(widened);
+      assert(tnSet.has('HTMLAnchorElement'), 'widened value must retain HTMLAnchorElement in allTypeNames');
+      assert(tnSet.has('HTMLScriptElement'), 'widened value must retain HTMLScriptElement in allTypeNames');
+
+      // liveStateSubsumes(bigger, smaller, liveRegs) must reject subsumption when smaller carries an extra subtype!
+      const liveRegs = new Set(['%r1']);
+      const sAnchor = D.setReg(D.createState(), '%r1', anchor);
+      const sWidened = D.setReg(D.createState(), '%r1', widened);
+      assert(!D.liveStateSubsumes(sAnchor, sWidened, liveRegs),
+        'state with only HTMLAnchorElement must NOT subsume state with {HTMLAnchorElement, HTMLScriptElement}');
+      assert(D.liveStateSubsumes(sWidened, sAnchor, liveRegs),
+        'state with {HTMLAnchorElement, HTMLScriptElement} must subsume state with only HTMLAnchorElement');
+
+      // End-to-end: loop widening elements of different tag types must still catch subtype sinks.
+      const code = `
+        let el = document.createElement('a');
+        const n = window.outerWidth;
+        for (let i = 0; i < n; i++) {
+          if (i % 3 === 0) el = document.createElement('script');
+          else if (i % 3 === 1) el = document.createElement('iframe');
+          else el = document.createElement('div');
+        }
+        el.src = location.hash;
+        el.href = location.hash;
+      `;
+      const trace = await api.analyze(code);
+      const props = new Set(trace.taintFlows.map(f => f.sink.prop));
+      assert(props.has('src'), 'widened element must still report .src sink flow');
+      assert(props.has('href'), 'widened element must still report .href sink flow');
+    },
+  },
+  {
+    name: 'design 2: exhaustive query.value (ValueView) API and projectValue internal-field stripping',
+    async fn() {
+      const V = api.query.value;
+      assertEqual(api.value, undefined, 'api.value alias must not exist');
+
+      // Iterative flattening + concrete helpers
+      const nestedDisj = {
+        kind: 'disjunct',
+        variants: [
+          { kind: 'concrete', value: 'a', labels: new Set(['url']) },
+          {
+            kind: 'disjunct',
+            variants: [
+              { kind: 'oneOf', values: ['b', 'c'] },
+              { kind: 'bottom' },
+            ],
+          },
+        ],
+      };
+      assertEqual(V.variants(nestedDisj).length, 2, 'variants() must flatten nested disjuncts and skip bottom');
+      const strs = V.concreteStrings(nestedDisj);
+      assertEqual(strs.complete, true);
+      assertEqual(strs.values.join(','), 'a,b,c');
+      assertEqual(V.isTainted(nestedDisj), true);
+      assertEqual(V.labels(nestedDisj).join(','), 'url');
+
+      // hasType walks TypeDB extends chain
+      const anchorVal = { kind: 'opaque', typeName: 'HTMLAnchorElement' };
+      assertEqual(V.hasType(anchorVal, 'HTMLAnchorElement', api.defaultTypeDB), true);
+      assertEqual(V.hasType(anchorVal, 'HTMLElement', api.defaultTypeDB), true);
+      assertEqual(V.hasType(anchorVal, 'Element', api.defaultTypeDB), true);
+      assertEqual(V.hasType(anchorVal, 'HTMLScriptElement', api.defaultTypeDB), false);
+
+      // isAlwaysCallable and mayBeStringCode
+      const fnVal = { kind: 'closure', functionId: 'F2' };
+      const mixedTimer = { kind: 'disjunct', variants: [fnVal, { kind: 'opaque', typeName: null }] };
+      assertEqual(V.isAlwaysCallable(fnVal), true);
+      assertEqual(V.mayBeStringCode(fnVal), false);
+      assertEqual(V.isAlwaysCallable(mixedTimer), false);
+      assertEqual(V.mayBeStringCode(mixedTimer), true);
+      assertEqual(V.mayBeStringCode(mixedTimer, { includeUnknown: false }), false);
+      assertEqual(V.mayBeStringCode({ kind: 'concrete', value: 'alert(1)' }, { includeUnknown: false }), true);
+
+      // Exhaustive match throws loudly when a Value kind is unhandled
+      assertEqual(V.match({ kind: 'concrete', value: 7 }, { concrete: (x) => x.value * 2 }), 14);
+      let threw = false;
+      try {
+        V.match({ kind: 'opaque' }, { concrete: () => 1 });
+      } catch (e) {
+        threw = /unhandled Value kind/.test(e.message);
+      }
+      assert(threw, 'ValueView.match must throw on unhandled Value kind without `_` fallback');
+
+      // projectValue strips all INTERNAL_VALUE_KEYS (top-level & inside disjunct.variants)
+      const dirty = {
+        kind: 'disjunct',
+        _refinementEpoch: 5,
+        variants: [
+          { kind: 'closure', functionId: 'F1', fnCell: 'O:fn:1', _promiseBox: { id: 1 } },
+          { kind: 'opaque', typeName: 'String', _protoCell: 'P:1', _proxyRevokeTarget: 'O:2' },
+        ],
+      };
+      const clean = V.projectValue(dirty);
+      assertEqual(clean._refinementEpoch, undefined);
+      assertEqual(clean.variants[0].fnCell, undefined);
+      assertEqual(clean.variants[0]._promiseBox, undefined);
+      assertEqual(clean.variants[1]._protoCell, undefined);
+      assertEqual(clean.variants[1]._proxyRevokeTarget, undefined);
+      assertEqual(dirty._refinementEpoch, 5, 'projectValue must not mutate input');
+
+      // Real Trace must not leak any INTERNAL_VALUE_KEYS on projected values
+      const trace = await api.analyze(`
+        async function f(x) { return x; }
+        const p = f(location.hash);
+        fetch('/api/' + location.hash);
+        document.body.innerHTML = '<b>' + location.hash + '</b>';
+      `);
+      const checkClean = (val, where) => {
+        if (!val || typeof val !== 'object') return;
+        for (const k of V.INTERNAL_VALUE_KEYS) {
+          assert(!(k in val), 'leaked internal key ' + k + ' in ' + where);
+        }
+        if (Array.isArray(val.variants)) {
+          for (const vr of val.variants) checkClean(vr, where + '.variant');
+        }
+      };
+      for (const c of trace.calls) {
+        for (const a of c.args || []) checkClean(a, 'trace.calls.args');
+        checkClean(c.thisArg, 'trace.calls.thisArg');
+      }
+      for (const ih of trace.innerHtmlAssignments) checkClean(ih.value, 'trace.innerHtmlAssignments');
+    },
+  },
+  {
+    name: 'design 3: transitive EffectSummary and structured snapshotEpochs drive caching and callback purity',
+    async fn() {
+      const mod = buildModule(`
+        let counter = 0;
+        function pureLeaf(c) { return ({ '<': '&lt;' })[c]; }
+        function pureCaller(c) { return pureLeaf(c); }
+        function readsGlobal(c) { return someGlobal + c; }
+        function callsReadsGlobal(c) { return readsGlobal(c); }
+        function mutatesClosure(c) { counter++; return c; }
+        function callsMutatesClosure(c) { return mutatesClosure(c); }
+        function reassigned(c) { return c; }
+        function callsReassigned(c) { return reassigned(c); }
+        reassigned = function(c) { globalSide = 1; return c; };
+      `, 'eff.js');
+      const summaries = T.computeModuleEffectSummaries(mod);
+      const byName = new Map();
+      for (const fn of mod.functions) {
+        if (fn.name) byName.set(fn.name, summaries.get(fn.id));
+      }
+
+      assertEqual(byName.get('pureLeaf').pure, true);
+      assertEqual(byName.get('pureCaller').pure, true, 'static pure helper chain must stay pure');
+      assertEqual(byName.get('pureCaller').readsGlobalHeap, false);
+      assertEqual(byName.get('readsGlobal').readsGlobalHeap, true);
+      assertEqual(byName.get('callsReadsGlobal').readsGlobalHeap, true, 'global read must propagate transitively');
+      assertEqual(byName.get('callsReadsGlobal').pure, false);
+      assertEqual(byName.get('mutatesClosure').writesClosureSlots, true);
+      assertEqual(byName.get('callsMutatesClosure').writesClosureSlots, true, 'closure mutation must propagate transitively');
+      assertEqual(byName.get('callsReassigned').invokesDynamic, true, 'reassigned binding must fall back to dynamic call');
+      assertEqual(byName.get('callsReassigned').pure, false);
+
+      // snapshotEpochs / epochsChanged tracks every non-heap side-channel epoch uniformly
+      const mockCtx = {
+        _mutSeq: 1, _mutCount: 0, _tamperEpoch: 0, _promiseEpoch: 2,
+        _promiseResolveBoxes: new Map([['p1', {}]]),
+        _flowEmitCount: 0, _builtinProtoTouched: false,
+        _jobInvalidated: new Set(), _tamperedMethodNames: new Set(),
+      };
+      const ep0 = T.snapshotEpochs(mockCtx);
+      assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx)), false);
+      mockCtx._flowEmitCount = 1;
+      assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx)), false, 'flowEmitCount ignored unless includeFlows:true');
+      assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx), { includeFlows: true }), true);
+      mockCtx._tamperedMethodNames.add('replace');
+      assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx)), true);
+
+      // End-to-end: stateful .replace callback mutating a captured variable must NOT certify sanitization,
+      // while a pure lookup-table .replace callback MUST certify sanitization.
+      const statefulTrace = await api.analyze(`
+        let n = 0;
+        const safe = location.hash.replace(/[<>"'&]/g, c => {
+          n++;
+          return n === 1 ? '&lt;' : c;
+        });
+        document.body.innerHTML = safe;
+      `);
+      assert(statefulTrace.taintFlows.length >= 1,
+        'stateful .replace callback mutating closure slot must not be certified as a pure escaper');
+
+      const pureTrace = await api.analyze(`
+        const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        const safe = location.hash.replace(/[&<>"']/g, c => map[c]);
+        document.body.innerHTML = safe;
+      `);
+      assertEqual(pureTrace.taintFlows.length, 0,
+        'pure per-character .replace lookup callback must certify HTML escaping');
+    },
+  },
+  {
+    name: 'design 4: instance-scoped pluggable SmtSolver (createZ3Solver) and createAnalyzer()',
+    async fn() {
+      // Independent solver instances have isolated caches and lifecycle
+      const s1 = api.createZ3Solver();
+      const s2 = api.createZ3Solver();
+      assert(api.z3.isSolverInterface(s1), 'createZ3Solver() must satisfy isSolverInterface');
+      assert(s1 !== s2, 'createZ3Solver() must return distinct instances');
+      s1.resetCache();
+      s1.release();
+      s2.release();
+
+      // Custom mock SmtSolver routed through Layer 5, refuteTrace, trace.solveWitness, and all consumers
+      const counts = { checkPathSat: 0, getModelWithStatus: 0, solveWitness: 0, refuteTrace: 0 };
+      const mockSolver = {
+        async checkPathSat(formula) {
+          counts.checkPathSat++;
+          return 'sat';
+        },
+        async getModelWithStatus(formula) {
+          counts.getModelWithStatus++;
+          return { status: 'sat', model: { __mock__: 'ok' } };
+        },
+        async solveWitness(formula) {
+          counts.solveWitness++;
+          return { status: 'sat', model: { __mock__: 'witness' } };
+        },
+        async refuteTrace(trace) {
+          counts.refuteTrace++;
+          return { refuted: 0, kept: (trace.taintFlows || []).length, skipped: 0, timedOut: 0, refutedFlows: [] };
+        },
+      };
+      assert(api.z3.isSolverInterface(mockSolver), 'minimal custom mockSolver must satisfy isSolverInterface');
+
+      const analyzer = api.createAnalyzer({ solver: mockSolver });
+      const trace = await analyzer.analyze(`
+        const h = location.hash;
+        if (h.length > 0) {
+          document.body.innerHTML = h;
+        }
+      `);
+      assertEqual(trace.taintFlows.length, 1);
+      assert(counts.refuteTrace >= 1, 'createAnalyzer({ solver }) must route refuteTrace through custom solver');
+
+      const witness = await trace.solveWitness(trace.taintFlows[0].valueFormula);
+      assertEqual(witness.status, 'sat');
+      assertEqual(witness.model.__mock__, 'witness');
+      assertEqual(counts.solveWitness, 1, 'trace.solveWitness() must route through custom solver');
+
+      // Consumers accept and forward options.solver cleanly
+      const beforeRefute = counts.refuteTrace;
+      await cspDerive.derive('fetch("https://api.example/v1");', { solver: mockSolver });
+      await fetchTrace.trace('fetch("https://api.example/v1");', { solver: mockSolver });
+      await domConvert.convertProject({ 'app.js': 'document.body.innerHTML = "<b>hi</b>";' }, { solver: mockSolver });
+      await taintReport.analyze('document.body.innerHTML = location.hash;', { solver: mockSolver });
+      assert(counts.refuteTrace > beforeRefute, 'consumers must forward options.solver to analyze()');
+      assert(counts.getModelWithStatus >= 1, 'taint-report must route PoC solving through options.solver');
+
+      // Unified URL op axiom builder supports all 4 URL property modes
+      const sampleOps = [{ sym: 'u1', argExpr: '|x|' }];
+      for (const mode of ['protocol', 'origin', 'host', 'hostname']) {
+        const ax = api.smt.buildUrlOpAxioms(sampleOps, mode);
+        assert(ax && typeof ax === 'object', 'buildUrlOpAxioms must handle mode=' + mode);
+      }
+    },
+  },
+  {
+    name: 'design 5: composable EditTree bottom-up nesting, blocksAll supersession, and single canonical URL blocklist',
+    fn() {
+      const { EditTree, isDangerousStaticUrl, RUNTIME_HELPERS } = domConvert;
+      assert(EditTree && typeof EditTree.applyEditTree === 'function');
+
+      // 3-level bottom-up nested composition:
+      // source: "outer(mid(inner(x)))"
+      //          01234567890123456789
+      const src = 'outer(mid(inner(x)))';
+      const edits = [
+        {
+          start: 0,
+          end: 20,
+          compose: (_kids, slice) => 'OUTER[' + slice(6, 19) + ']',
+        },
+        {
+          start: 6,
+          end: 19,
+          compose: (_kids, slice) => 'MID<' + slice(10, 18) + '>',
+        },
+        {
+          start: 10,
+          end: 18,
+          replacement: 'INNER(y)',
+        },
+      ];
+      const composed = EditTree.applyEditTree(src, edits);
+      assertEqual(composed.code, 'OUTER[MID<INNER(y)>]',
+        '3-level nested EditTree compose edits must render strictly bottom-up');
+
+      // blocksAll supersedes nested edits via onSupersededByBlock (not onPruned)
+      const superseded = [];
+      const pruned = [];
+      const blocked = EditTree.applyEditTree('eval(location.href = x)', [
+        { start: 0, end: 23, replacement: 'void 0', blocksAll: true, id: 'outer' },
+        { start: 5, end: 22, replacement: '__safeNav(x)', id: 'inner' },
+      ], {
+        onSupersededByBlock: (inner) => superseded.push(inner.id),
+        onPruned: (inner) => pruned.push(inner.id),
+      });
+      assertEqual(blocked.code, 'void 0');
+      assertEqual(superseded.join(','), 'inner', 'blocksAll outer edit must supersede inner edit');
+      assertEqual(pruned.length, 0, 'blocksAll must not trigger onPruned');
+
+      // Crossing partial overlaps isolated into conflicts
+      const conflicts = [];
+      const partial = EditTree.applyEditTree('0123456789', [
+        { start: 0, end: 6, replacement: 'A', id: 'first' },
+        { start: 4, end: 9, replacement: 'B', id: 'crossing' },
+      ], {
+        onConflict: (c) => conflicts.push(c.id),
+      });
+      assertEqual(partial.code, 'A6789');
+      assertEqual(conflicts.join(','), 'crossing', 'crossing overlap must be isolated into conflicts');
+
+      // Centralized parenthesizeForSlot
+      assertEqual(EditTree.parenthesizeForSlot({ type: 'SequenceExpression' }, 'a, b', 'seq'), '(a, b)');
+      assertEqual(EditTree.parenthesizeForSlot({ type: 'BinaryExpression' }, 'a + b', 'seq'), 'a + b');
+      assertEqual(EditTree.parenthesizeForSlot({ type: 'BinaryExpression' }, 'a + b', 'expr'), '(a + b)');
+      assertEqual(EditTree.parenthesizeForSlot({ type: 'UnaryExpression' }, '!a', 'member'), '(!a)');
+      assertEqual(EditTree.parenthesizeForSlot({ type: 'Identifier' }, 'x', 'member'), 'x');
+
+      // Single canonical URL policy agrees between static check and injected runtime __safeUrl helper
+      const safeUrlFn = new Function('return ' + RUNTIME_HELPERS.url.code.replace(/%NAME%/g, '__safeUrl'))();
+      const testUrls = [
+        ['javascript:alert(1)', true],
+        ['  java\tscript:alert(1)', true],
+        ['vbscript:msgbox(1)', true],
+        ['data:text/html,<script>alert(1)</script>', true],
+        ['data:image/svg+xml,<svg onload=alert(1)>', true],
+        ['data:image/png;base64,iVBORw0KGgo=', false],
+        ['https://example.com/page', false],
+      ];
+      const origWarn = console.warn;
+      console.warn = () => {};
+      try {
+        for (const [u, shouldBlock] of testUrls) {
+          assertEqual(isDangerousStaticUrl(u), shouldBlock, 'static URL policy mismatch for ' + u);
+          const rtResult = safeUrlFn(u);
+          assertEqual(rtResult === undefined, shouldBlock, 'runtime __safeUrl mismatch for ' + u);
+        }
+      } finally {
+        console.warn = origWarn;
+      }
+    },
+  },
+  {
+    name: 'design 6: pure-JS package.json exports boundary, frozen public namespaces, and zero unenforced TypeScript files',
+    fn() {
+      const rootDir = path.join(__dirname, '..');
+      const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+      assertEqual(pkg.types, undefined, 'zero-dependency pure-JS package must not declare unenforced "types"');
+      assert(!fs.existsSync(path.join(rootDir, 'types.d.ts')), 'unenforced types.d.ts must be removed');
+      assert(!fs.existsSync(path.join(rootDir, 'jsconfig.json')), 'unenforced jsconfig.json must be removed');
+      assert(pkg.exports && pkg.exports['.'] === './index.js', 'package.json must export "." -> "./index.js"');
+
+      // Every declared subpath resolves to an existing pure-JS module with frozen exports.
+      const htmlTemplates = require('../consumers/html-templates.js');
+      const pocOracle = require('../consumers/poc-oracle.js');
+      const consumerModules = [
+        ['dom-convert', domConvert],
+        ['csp-derive', cspDerive],
+        ['fetch-trace', fetchTrace],
+        ['taint-report', taintReport],
+        ['html-templates', htmlTemplates],
+        ['poc-oracle', pocOracle],
+      ];
+      for (const [sub, modObj] of consumerModules) {
+        assertEqual(pkg.exports['./consumers/' + sub], './consumers/' + sub + '.js');
+        assertEqual(pkg.exports['./consumers/' + sub + '.js'], './consumers/' + sub + '.js');
+        assert(!fs.existsSync(path.join(rootDir, 'consumers', sub + '.d.ts')),
+          'unenforced consumers/' + sub + '.d.ts must be removed');
+        assert(Object.isFrozen(modObj), 'consumers/' + sub + '.js exports must be frozen');
+      }
+      assert(Object.isFrozen(api), 'src/index.js exports must be frozen');
+      assert(Object.isFrozen(api.ast), 'api.ast must be frozen');
+      assert(Object.isFrozen(api.query), 'api.query must be frozen');
+      assert(Object.isFrozen(api.query.value), 'api.query.value must be frozen');
+      assert(Object.isFrozen(api.smt), 'api.smt must be frozen');
+      assert(Object.isFrozen(api.z3), 'api.z3 must be frozen');
+      assert(Object.isFrozen(api.html), 'api.html must be frozen');
+      assert(Object.isFrozen(api.external), 'api.external must be frozen');
+      assert(Object.isFrozen(api.REASONS), 'api.REASONS must be frozen');
+      assert(Object.isFrozen(domConvert.EditTree), 'domConvert.EditTree must be frozen');
+    },
+  },
+  {
+    name: 'design 7: zero module-global TypeDB/IR state — concurrent frozen custom TypeDBs stay isolated and unmutated',
+    async fn() {
+      const TDB = require('../src/typedb.js');
+      const baseDb = api.defaultTypeDB;
+      // Clone and freeze two distinct custom TypeDBs where only dbA treats
+      // `CustomWidget.danger` as an HTML sink, while dbB treats it as safe.
+      const makeFrozenDb = (isSink) => {
+        const types = Object.assign(Object.create(null), baseDb.types, {
+          CustomWidget: Object.freeze({
+            props: Object.freeze({
+              danger: Object.freeze(isSink
+                ? { sink: 'html', severity: 'high', exploit: 'xss' }
+                : { type: 'String' }),
+            }),
+            methods: Object.freeze({}),
+          }),
+        });
+        const roots = Object.assign(Object.create(null), baseDb.roots, {
+          widget: 'CustomWidget',
+        });
+        return Object.freeze(Object.assign(Object.create(null), baseDb, {
+          types: Object.freeze(types),
+          roots: Object.freeze(roots),
+        }));
+      };
+      const dbA = makeFrozenDb(true);
+      const dbB = makeFrozenDb(false);
+      assert(TDB.lookupProp(dbA, 'CustomWidget', 'danger').sink === 'html');
+      assert(!TDB.lookupProp(dbB, 'CustomWidget', 'danger').sink);
+
+      const analyzerA = api.createAnalyzer({ typeDB: dbA });
+      const analyzerB = api.createAnalyzer({ typeDB: dbB });
+      const code = `
+        var x = location.hash;
+        var y = x.replace(/</g, '&lt;');
+        widget.danger = location.search ? x : y;
+        document.body.innerHTML = y;
+      `;
+      try {
+        const [trA, trB] = await Promise.all([
+          analyzerA.analyze(code),
+          analyzerB.analyze(code),
+        ]);
+        assertEqual(trA.partial, false, 'frozen custom dbA must analyze without TypeError mutation crash');
+        assertEqual(trB.partial, false, 'frozen custom dbB must analyze without TypeError mutation crash');
+        assert(!Object.prototype.hasOwnProperty.call(dbA, '_attrSinkIndex'),
+          'engine must store _attrSinkIndex in a WeakMap, never mutating caller TypeDB');
+        assert(!Object.prototype.hasOwnProperty.call(dbB, '_attrSinkIndex'),
+          'engine must store _attrSinkIndex in a WeakMap, never mutating caller TypeDB');
+        const widgetFlowsA = trA.taintFlows.filter(f => f.sink && f.sink.prop === 'danger');
+        const widgetFlowsB = trB.taintFlows.filter(f => f.sink && f.sink.prop === 'danger');
+        assert(widgetFlowsA.length >= 1, 'dbA must report CustomWidget.danger sink flow');
+        assertEqual(widgetFlowsB.length, 0, 'dbB must report 0 CustomWidget.danger sink flows');
+      } finally {
+        analyzerA.release();
+        analyzerB.release();
+      }
+    },
+  },
+  {
+    name: 'design 8: ValueView.prop/props, FrameEnv isolation, and frozen TransferRegistry',
+    async fn() {
+      const V = api.query.value;
+      const { FRAME_ENV_KEYS, pushFrameEnv, popFrameEnv, withFrameEnv } = require('../src/transfer/frame-env.js');
+
+      // ValueView.prop & ValueView.props across single and disjunct objects
+      const obj1 = {
+        kind: 'object',
+        objId: 'O:1',
+        props: {
+          method: { kind: 'concrete', value: 'POST' },
+          url: { kind: 'concrete', value: 'https://a.example' },
+          __internal__: { kind: 'concrete', value: 'hidden' },
+        },
+      };
+      const obj2 = {
+        kind: 'object',
+        objId: 'O:2',
+        props: {
+          method: { kind: 'concrete', value: 'PUT' },
+          body: { kind: 'concrete', value: 'hi' },
+        },
+      };
+      const disjObj = { kind: 'disjunct', variants: [obj1, obj2] };
+
+      assertEqual(V.asConcrete(V.prop(obj1, 'method')), 'POST');
+      assertEqual(V.prop(obj1, 'missing'), null);
+      assertEqual(V.concreteStrings(V.prop(disjObj, 'method')).values.join(','), 'POST,PUT');
+      assertEqual(V.asConcrete(V.prop(disjObj, 'body')), 'hi');
+
+      const pubProps = V.props(disjObj);
+      assertEqual(V.asConcrete(pubProps.__internal__), 'hidden',
+        'V.props() must preserve all real page properties including __-prefixed keys');
+      assertEqual(V.concreteStrings(pubProps.method).values.join(','), 'POST,PUT');
+      assertEqual(V.asConcrete(pubProps.body), 'hi');
+      assertEqual(V.props({ kind: 'concrete', value: 'not-an-obj' }), null);
+
+      // FrameEnv push/pop & _activeArgsCount cleanup across normal and throwing frames
+      const ctx = {
+        currentPath: 'P0',
+        currentBlockId: 'B0',
+        _currentThisValue: 'T0',
+        _currentNewTarget: 'NT0',
+        _liveSlots: { a: 1 },
+        _envCells: { F0: 'E0' },
+        _currentEffectiveArgs: ['a0'],
+        _frameArgsIds: ['args:outer'],
+        _activeArgsCount: new Map([['args:outer', 1]]),
+        _currentGeneratorYields: null,
+        _currentHandlerContext: 'H0',
+      };
+      const snap = pushFrameEnv(ctx, {
+        _currentThisValue: 'T1',
+        _frameArgsIds: null,
+        _currentHandlerContext: 'H1',
+      });
+      assertEqual(ctx._currentThisValue, 'T1');
+      assertEqual(ctx._currentHandlerContext, 'H1');
+      ctx._frameArgsIds = ['args:inner'];
+      ctx._activeArgsCount.set('args:inner', 1);
+      ctx.currentBlockId = 'B99';
+      popFrameEnv(ctx, snap);
+      assertEqual(ctx._currentThisValue, 'T0');
+      assertEqual(ctx._currentHandlerContext, 'H0');
+      assertEqual(ctx.currentBlockId, 'B0');
+      assertEqual(ctx._activeArgsCount.has('args:inner'), false, 'popFrameEnv must release popped frame args count');
+      assertEqual(ctx._activeArgsCount.get('args:outer'), 1, 'popFrameEnv must preserve outer frame args count');
+      assert(FRAME_ENV_KEYS.length >= 10);
+
+      let threw = false;
+      try {
+        await withFrameEnv(ctx, { _currentThisValue: 'T2' }, async () => {
+          assertEqual(ctx._currentThisValue, 'T2');
+          throw new Error('boom');
+        });
+      } catch (e) {
+        threw = e.message === 'boom';
+      }
+      assert(threw, 'withFrameEnv must rethrow error');
+      assertEqual(ctx._currentThisValue, 'T0', 'withFrameEnv must restore frame even on throw');
+
+      // Frozen TransferRegistry completeness check
+      assert(T.transferRegistry && Object.isFrozen(T.transferRegistry),
+        'transferRegistry must be frozen after module initialization');
+      const regKeys = Object.keys(T.transferRegistry);
+      assert(regKeys.length >= 180, 'expected complete TransferRegistry, got ' + regKeys.length);
+      for (const k of regKeys) {
+        assert(T.transferRegistry[k] !== undefined, 'TransferRegistry entry `' + k + '` must not be undefined');
+      }
+    },
+  },
+  {
+    name: 'design 9: EditTree deep bottom-up composition on security wrapper rewrites in dom-convert',
+    async fn() {
+      // A timer with uncertain first arg (`maybeFn || (() => { el.innerHTML = ... })`)
+      // triggers Stage A timer-function-guard AND Stage C innerHTML->DOM conversion
+      // inside the callback. EditTree.compose must preserve BOTH rewrites cleanly.
+      const code = `
+        var maybeFn = window.cb;
+        setTimeout(maybeFn || function () { document.body.innerHTML = '<b>ok</b>'; }, 10);
+      `;
+      const out = await domConvert.convertProject({ 'app.js': code });
+      const converted = out['app.js'];
+      assert(typeof converted === 'string', 'expected converted app.js');
+      assert(converted.includes('typeof ') && converted.includes('==="function"'),
+        'outer timer-function-guard rewrite must be present');
+      assert(converted.includes('createElement("b")') && !converted.includes('.innerHTML'),
+        'inner HTML->DOM conversion must compose cleanly inside outer timer guard via EditTree.compose');
+    },
+  },
+  {
+    name: 'design 10: deep-frozen defaultTypeDB and immutable extendTypeDB / createTypeDB builders',
+    async fn() {
+      const base = api.defaultTypeDB;
+      assert(Object.isFrozen(base), 'defaultTypeDB must be frozen at root');
+      assert(Object.isFrozen(base.types), 'defaultTypeDB.types must be frozen');
+      assert(Object.isFrozen(base.types.Element.props), 'defaultTypeDB nested props must be frozen');
+      assert(Object.isFrozen(base.tagMap), 'defaultTypeDB.tagMap must be frozen');
+
+      // Extending defaultTypeDB with a custom global source, tag, and sink must not mutate base.
+      const custom = api.extendTypeDB({
+        roots: { customSinkApi: 'CustomSinkApi' },
+        tagMap: { 'x-danger': 'CustomDangerElement' },
+        types: {
+          CustomSinkApi: {
+            methods: {
+              run: { args: [{ sink: 'custom-code', severity: 'high' }] },
+            },
+          },
+          CustomDangerElement: {
+            extends: 'HTMLElement',
+            props: {
+              rawCode: { sink: 'custom-code', severity: 'high' },
+            },
+          },
+        },
+      });
+      assert(Object.isFrozen(custom) && Object.isFrozen(custom.types.CustomSinkApi),
+        'extendTypeDB must return a deep-frozen TypeDB');
+      assertEqual(base.roots.customSinkApi, undefined, 'extendTypeDB must not mutate defaultTypeDB');
+      assertEqual(custom.types.Document.methods.createElement.returnType.map['x-danger'], 'CustomDangerElement',
+        'extendTypeDB must re-sync Document.createElement tagMap entries');
+
+      const code = `
+        customSinkApi.run(location.hash);
+        const x = document.createElement('x-danger');
+        x.rawCode = location.search;
+      `;
+      const [tCustom, tBase] = await Promise.all([
+        api.analyze(code, { typeDB: custom }),
+        api.analyze(code),
+      ]);
+      assertEqual(tCustom.warnings.length, 0);
+      assertEqual(tBase.warnings.length, 0);
+      assert(tCustom.taintFlows.some(f => f.sink.kind === 'custom-code' && f.sink.prop === 'run.arg0'),
+        'custom TypeDB must detect custom method sink');
+      assert(tCustom.taintFlows.some(f => f.sink.kind === 'custom-code' && f.sink.prop === 'rawCode' && f.sink.elementTag === 'x-danger'),
+        'custom TypeDB must detect custom tag element property sink with elementTag');
+      assert(!tBase.taintFlows.some(f => f.sink.kind === 'custom-code'),
+        'defaultTypeDB must stay completely isolated from custom TypeDB');
+
+      const mini = api.createTypeDB({
+        roots: { src: 'MiniSrc', dst: 'MiniDst' },
+        types: {
+          MiniSrc: { props: { data: { source: 'mini', readType: 'String' } } },
+          MiniDst: { props: { out: { sink: 'mini-sink', severity: 'high' } } },
+        },
+      });
+      assert(Object.isFrozen(mini), 'createTypeDB must return a frozen TypeDB');
+      const tMini = await api.analyze('dst.out = src.data;', { typeDB: mini });
+      assertEqual(tMini.taintFlows.length, 1, 'createTypeDB standalone DB must track source -> sink');
+    },
+  },
+  {
+    name: 'design 11: complete Trace ValueView.projectValue, query.value parity, O(1) reachability, and runtime Trace contract',
+    async fn() {
+      const V = api.query.value;
+      const trace = await api.analyze(`
+        async function load(flag) {
+          const p = Promise.resolve(flag ? 'a' : 'b');
+          const el = document.createElement('div');
+          el.innerHTML = '<b>ok</b>';
+          fetch('https://api.example/' + (flag ? 'x' : 'y'), { method: 'POST', body: p });
+          unknownExternal(location.hash);
+          document.body.innerHTML = location.hash;
+        }
+        load(location.search.length > 0);
+      `);
+
+      // Verify ZERO internal engine keys leak anywhere inside Trace Values.
+      const internalKeys = V.INTERNAL_VALUE_KEYS;
+      const roots = [];
+      for (const k of Object.keys(trace.bindings)) roots.push(trace.bindings[k]);
+      for (const k of Object.keys(trace.mayBe)) roots.push(trace.mayBe[k]);
+      for (const ih of trace.innerHtmlAssignments) roots.push(ih.value);
+      for (const c of trace.calls) {
+        for (const a of c.args || []) roots.push(a);
+        if (c.thisArg) roots.push(c.thisArg);
+        if (c.callee && c.callee.value) roots.push(c.callee.value);
+      }
+      for (const d of trace.domMutations) {
+        if (d.value) roots.push(d.value);
+        if (d.target) roots.push(d.target);
+        for (const a of d.args || []) roots.push(a);
+      }
+      const seen = new WeakSet();
+      const stack = roots.slice();
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+        seen.add(cur);
+        for (const ik of internalKeys) {
+          assert(!Object.prototype.hasOwnProperty.call(cur, ik),
+            'internal engine key `' + ik + '` must not leak onto public Trace');
+        }
+        if (Array.isArray(cur.variants)) for (const x of cur.variants) stack.push(x);
+        if (cur.props && typeof cur.props === 'object') {
+          for (const k of Object.keys(cur.props)) stack.push(cur.props[k]);
+        }
+        if (Array.isArray(cur.entries)) for (const e of cur.entries) if (e) stack.push(e.value);
+        if (cur.resolutionValue) stack.push(cur.resolutionValue);
+        if (cur.rejectionValue) stack.push(cur.rejectionValue);
+      }
+
+      // query.asConcrete / query.enumerate / query.typeName parity with ValueView
+      const oneElem = D.oneOf(['only']);
+      const disjConcrete = D.disjunct([D.concrete('a'), D.concrete('b')]);
+      const typedMulti = D.withTypeNames(D.opaque([], null), new Set(['HTMLScriptElement']));
+      assertEqual(api.query.asConcrete(oneElem), 'only', 'query.asConcrete must handle single-element oneOf');
+      assertEqual(api.query.enumerate(disjConcrete).join(','), 'a,b', 'query.enumerate must handle disjunct of concretes');
+      assertEqual(api.query.typeName(typedMulti), 'HTMLScriptElement', 'query.typeName must consult covariant typeNames');
+
+      // Runtime contract checks: Trace shape, query.pathTo, TaintEscape, warnings
+      assertEqual(typeof trace.schemaVersion, 'string', 'Trace.schemaVersion must be string');
+      assert(Array.isArray(trace.refutedFlows), 'Trace.refutedFlows must always be initialized as an array');
+      assert(trace.reachability instanceof Map, 'Trace.reachability must be a Map');
+      assert(trace.callGraph && Array.isArray(trace.callGraph.nodes) && Array.isArray(trace.callGraph.edges));
+      assert(Array.isArray(trace.rejectedAssumptions));
+      assert(Array.isArray(trace.walkedHtmlSites));
+      assert(trace.taintFlows.length >= 1, 'expected innerHTML taint flow');
+      const pInfo = api.query.pathTo(trace, trace.taintFlows[0]);
+      assert(pInfo && typeof pInfo === 'object' && Array.isArray(pInfo.steps) && Array.isArray(pInfo.sources),
+        'query.pathTo must return structured PathToResult');
+      assert(trace.taintEscapes.length >= 1, 'expected unknownExternal taint escape');
+      const esc = trace.taintEscapes[0];
+      assert(Array.isArray(esc.source) && esc.site && typeof esc.site.file === 'string' && Array.isArray(esc.assumptionIds),
+        'TaintEscape must match { source, site, assumptionIds, expression }');
+
+      // Warning object shape on parse failure
+      const badTrace = await api.analyze('function ( { broken');
+      assert(badTrace.warnings.length >= 1 && typeof badTrace.warnings[0] === 'object' &&
+        typeof badTrace.warnings[0].message === 'string' && typeof badTrace.warnings[0].severity === 'string',
+        'Trace.warnings entries must be structured TraceWarning objects');
+
+      // O(1) indexed query.reachability lattice precedence
+      const synthMap = new Map([
+        [{ file: 'a.js', pos: 10, line: 1, col: 10 }, 'unreachable'],
+        [{ file: 'a.js', pos: 10, line: 1, col: 10 }, 'reachable'],
+        [{ file: 'a.js', pos: 20, line: 2, col: 0 }, 'unreachable'],
+      ]);
+      const synthTrace = { reachability: synthMap };
+      assertEqual(api.query.reachability(synthTrace, { file: 'a.js', pos: 10 }), 'reachable');
+      assertEqual(api.query.reachability(synthTrace, { file: 'a.js', line: 2, col: 0 }), 'unreachable');
+      assertEqual(api.query.reachability(synthTrace, 10, 'a.js'), 'reachable');
+    },
+  },
+  {
+    name: 'design 12: scoped transferModuleGraph & irModuleGraph, custom solver isolation in taint-report, and canonical api.ast',
+    async fn() {
+      const taintReport = require('../consumers/taint-report.js');
+      const htmlTemplates = require('../consumers/html-templates.js');
+      const IR = require('../src/ir.js');
+
+      // Scoped transferModuleGraph must be frozen, include cells, omit core, and list all 11 submodules.
+      assert(T.transferModuleGraph && Object.isFrozen(T.transferModuleGraph),
+        'transferModuleGraph must be frozen');
+      assertEqual(T.transferModuleGraph.core, undefined, 'legacy core module must be removed from transferModuleGraph');
+      for (const mod of ['selectors', 'sinks', 'cells', 'eval-ops', 'typedb-calls', 'props', 'interproc', 'alloc', 'cast', 'builtins', 'construct']) {
+        assert(Array.isArray(T.transferModuleGraph[mod]),
+          'transferModuleGraph must include `' + mod + '`');
+      }
+      assertEqual(T.transferModuleGraph.selectors.join(','), 'primitives',
+        'selectors must only depend on primitives');
+      assertEqual(T.transferModuleGraph.cells.join(','), 'primitives,sinks',
+        'cells must only depend on primitives and sinks');
+      assert(IR.irModuleGraph && Object.isFrozen(IR.irModuleGraph),
+        'irModuleGraph must be frozen');
+
+      // Minimal custom SmtSolver drives taint-report without touching global Z3 or resolveVirtualDecoderRoots.
+      const Z3Internal = require('../src/z3.js');
+      assertEqual(Z3Internal.resolveVirtualDecoderRoots, undefined,
+        'resolveVirtualDecoderRoots must be folded into solveWitness, not exported separately');
+      assertEqual(api.z3.resolveVirtualDecoderRoots, undefined,
+        'api.z3 must not expose resolveVirtualDecoderRoots');
+      let modelCalls = 0;
+      let witnessCalls = 0;
+      const minimalSolver = {
+        async checkPathSat() { return 'sat'; },
+        async getModelWithStatus() {
+          modelCalls++;
+          return { status: 'sat', model: { sym_0: '<img src=x onerror=alert(1)>' } };
+        },
+        async solveWitness() {
+          witnessCalls++;
+          return { status: 'sat', model: { sym_0: '<img src=x onerror=alert(1)>' } };
+        },
+        async refuteTrace() { return { refuted: 0, kept: 0, skipped: 0, timedOut: 0, refutedFlows: [] }; },
+      };
+      const rep = await taintReport.analyze(
+        'const s = location.hash; if (s.length > 3) { document.body.innerHTML = s; }',
+        { solver: minimalSolver }
+      );
+      assert((modelCalls >= 1 || witnessCalls >= 1) && rep.flows.length >= 1,
+        'custom minimal solver must drive taint-report PoC synthesis');
+
+      // Canonical AST utilities live exclusively on api.ast (not duplicated on html-templates).
+      assertEqual(htmlTemplates.traverse, undefined, 'html-templates must not duplicate api.ast.traverse');
+      assertEqual(htmlTemplates.analyzeScopes, undefined, 'html-templates must not duplicate api.ast.analyzeScopes');
+      const parsed = api.parse('const x = 1; function f(a) { return x + a; }', 'demo.js');
+      const scopes = api.ast.analyzeScopes(parsed);
+      assert(scopes && scopes.allNames.has('x') && scopes.allNames.has('f') && scopes.allNames.has('a'),
+        'api.ast.analyzeScopes must resolve declarations across scopes');
+    },
+  },
+  {
+    name: 'design 13: strict AnalyzeOptions validation, sourceType/z3/inputType, and cooperative AbortSignal cancellation',
+    async fn() {
+      // Strict TypeError validation on malformed solver, signal, sourceType, inputType.
+      const badCases = [
+        { solver: { checkPathSat() {} } },
+        { signal: { aborted: 'yes' } },
+        { sourceType: 'commonjs' },
+        { inputType: 'xml' },
+      ];
+      for (const opts of badCases) {
+        let caught = null;
+        try {
+          await api.analyze('var x = 1;', opts);
+        } catch (err) {
+          caught = err;
+        }
+        assert(caught instanceof TypeError,
+          'malformed options ' + JSON.stringify(opts) + ' must throw TypeError, got ' + caught);
+      }
+
+      // options.sourceType: 'module' enables top-level await on bare string input.
+      const modTrace = await api.analyze(
+        'const data = await Promise.resolve(location.hash); document.body.innerHTML = data;',
+        { sourceType: 'module', z3: false }
+      );
+      assertEqual(modTrace.warnings.length, 0, 'sourceType: module must parse top-level await with zero warnings');
+      assertEqual(modTrace.rejectedAssumptions.length, 0, 'z3: false must skip Z3 without rejecting smt-skipped');
+      assert(modTrace.taintFlows.length >= 1, 'top-level await taint flow must propagate in module mode');
+
+      // options.z3: false skips custom solver calls completely.
+      let z3Calls = 0;
+      const countingSolver = {
+        async checkPathSat() { z3Calls++; return 'sat'; },
+        async getModelWithStatus() { z3Calls++; return { status: 'sat', model: {} }; },
+        async solveWitness() { z3Calls++; return { status: 'sat', model: {} }; },
+        async refuteTrace() { z3Calls++; return { refuted: 0, kept: 0, skipped: 0, timedOut: 0, refutedFlows: [] }; },
+      };
+      const noZ3Trace = await api.analyze(
+        'const s = location.hash; if (s.length > 2) { document.body.innerHTML = s; }',
+        { solver: countingSolver, z3: false }
+      );
+      assertEqual(z3Calls, 0, 'z3: false must never invoke solver methods');
+      assertEqual(noZ3Trace.rejectedAssumptions.length, 0);
+
+      // options.inputType: 'html' parses HTML even without leading markup tag.
+      const htmlTrace = await api.analyze(
+        'Hello <script>document.body.innerHTML = location.hash;</script>',
+        { inputType: 'html', z3: false }
+      );
+      assert(htmlTrace.taintFlows.length >= 1, 'inputType: html must analyze inline script in text-prefixed HTML');
+
+      // Cooperative AbortSignal: pre-aborted rejects immediately with AbortError.
+      const preAc = new AbortController();
+      preAc.abort('pre-cancelled');
+      let preErr = null;
+      try {
+        await api.analyze('var x = 1;', { signal: preAc.signal });
+      } catch (err) {
+        preErr = err;
+      }
+      assert(preErr && preErr.name === 'AbortError' && preErr.code === 'ABORT_ERR',
+        'pre-aborted signal must reject with AbortError');
+
+      // Mid-analysis AbortSignal inside watchers.onCall must propagate through catch boundaries.
+      const midAc = new AbortController();
+      let midErr = null;
+      try {
+        await api.analyze(
+          'function step(n) { document.body.title = n; } step("a"); step("b"); step("c");',
+          {
+            signal: midAc.signal,
+            z3: false,
+            watchers: {
+              onCall() { midAc.abort('stop-now'); },
+            },
+          }
+        );
+      } catch (err) {
+        midErr = err;
+      }
+      assert(midErr && midErr.name === 'AbortError' && midErr.code === 'ABORT_ERR',
+        'mid-walk AbortSignal must propagate AbortError out of all catch boundaries');
+    },
+  },
+  {
+    name: 'design 14: clean public namespaces, pure smt-guards, and strictly iterative scopes.js & receiverNullishThrowKind',
+    fn() {
+      const PRIM = require('../src/transfer/primitives.js');
+      const scopesMod = require('../consumers/html-templates/scopes.js');
+
+      // Pure SMT guards work directly via api.smt without touching Z3 WASM.
+      const smtGuards = [];
+      api.smt.addSplitDelimiterGuards(
+        smtGuards,
+        '(str.++ |x| "a")',
+        new Map([['x', 'String']]),
+        { x: { source: 'url', prop: 'hash' } }
+      );
+      assert(Array.isArray(smtGuards), 'api.smt.addSplitDelimiterGuards must run purely without Z3');
+      assertEqual(api.smt._internals, undefined);
+      assertEqual(api.z3._internals, undefined);
+      assertEqual(api.z3._initZ3, undefined);
+
+      // Iterative receiverNullishThrowKind on a 500-deep nested Disjunct chain (no recursion).
+      let deepDisj = D.concrete(null);
+      for (let i = 0; i < 500; i++) {
+        deepDisj = { kind: D.V.DISJUNCT, variants: [deepDisj, D.concrete(undefined)] };
+      }
+      assertEqual(PRIM.receiverNullishThrowKind(deepDisj), 'definite',
+        'iterative receiverNullishThrowKind must classify deep nullish Disjunct chain as definite');
+      const mixedDisj = { kind: D.V.DISJUNCT, variants: [deepDisj, D.concrete('ok')] };
+      assertEqual(PRIM.receiverNullishThrowKind(mixedDisj), 'may',
+        'iterative receiverNullishThrowKind must classify mixed Disjunct chain as may');
+
+      // Iterative staticValue on a 300-deep left-nested '+' expression (no call-stack recursion, no depth>12 cliff).
+      const parts = [];
+      for (let i = 0; i < 300; i++) parts.push('"a"');
+      const deepSrc = 'const deep = ' + parts.join(' + ') + ';';
+      const deepAst = api.parse(deepSrc, 'deep.js');
+      const deepScopes = api.ast.analyzeScopes(deepAst);
+      const initExpr = deepAst.body[0].declarations[0].init;
+      const sv = scopesMod.staticValue(initExpr, { scopes: deepScopes, budget: 20000 });
+      assert(sv && sv.values && sv.values.length === 1 && sv.values[0] === 'a'.repeat(300),
+        'iterative staticValue must fold a 300-deep + chain without overflowing the stack');
+
+      // Cyclic single-assignment bindings must terminate cleanly with null (no infinite loop).
+      const cycAst = api.parse('var a = b; var b = a; a;', 'cyc.js');
+      const cycScopes = api.ast.analyzeScopes(cycAst);
+      const cycSv = scopesMod.staticValue(cycAst.body[2].expression, { scopes: cycScopes, budget: 500 });
+      assertEqual(cycSv, null, 'iterative staticValue must guard cyclic bindings cleanly');
+
+      // Counter-style numeric binding co-induction works without mutating scope binding objects.
+      const cntAst = api.parse('let i = 0; i = i + 1; i;', 'cnt.js');
+      const cntScopes = api.ast.analyzeScopes(cntAst);
+      const cntSv = scopesMod.staticValue(cntAst.body[2].expression, { scopes: cntScopes, budget: 500 });
+      assert(cntSv && cntSv.plain === true && cntSv.type === 'number',
+        'iterative staticValue must preserve co-inductive numeric counter inference');
+      const iBinding = cntScopes.resolve(cntAst.body[2].expression);
+      assertEqual(iBinding._numericBusy, undefined,
+        'iterative staticValue must not mutate scope binding objects with _numericBusy');
+    },
+  },
+  {
+    name: 'design 15: first-class State.throws/mutationEpoch, lossless Trace JSON, eager createAnalyzer validation, and iterative stress',
+    async fn() {
+      const htmlPlan = require('../consumers/dom-convert/html-plan.js');
+      const pocOracle = require('../consumers/poc-oracle.js');
+
+      // 1. First-class State.throws & State.mutationEpoch lattice ops (zero state.regs bookkeeping keys).
+      const s0 = D.createState();
+      assertEqual(D.overlaySize(s0.regs), 0, 'fresh State must have empty regs');
+      assertEqual(D.mayThrow(s0), false);
+      assertEqual(D.isDefiniteThrow(s0), false);
+      assertEqual(D.pendingThrown(s0), null);
+      assertEqual(s0.mutationEpoch, null);
+
+      const s1 = D.setMayThrow(D.addPendingThrown(s0, D.concrete('err1')), true);
+      const s2 = D.setDefiniteThrow(D.withMutationEpoch(s0, 'e1'), true);
+      assertEqual(D.overlaySize(s1.regs), 0, 'throw state updates must never pollute state.regs');
+      assertEqual(D.overlaySize(s2.regs), 0, 'mutationEpoch updates must never pollute state.regs');
+      assertEqual(D.mayThrow(s1), true);
+      assertEqual(D.isDefiniteThrow(s2), true);
+      assertEqual(D.stateLeq(s0, s1), true, 's0 <= s1 when s1 adds throws');
+      assertEqual(D.stateLeq(s1, s0), false, 's1 !<= s0 when s1 has throws');
+      const sj = D.joinStates(s1, s2);
+      assertEqual(D.stateLeq(s1, sj), true, 's1 <= join(s1, s2)');
+      assertEqual(D.stateLeq(s2, sj), true, 's2 <= join(s1, s2)');
+      assertEqual(D.isDefiniteThrow(sj), true, 'definiteThrow join is upward-monotone boolean disjunction');
+      assertEqual(D.mayThrow(sj), true, 'mayThrow join is disjunction');
+      assertEqual(sj.mutationEpoch, 'e1', 'mutationEpoch join preserves epoch');
+      const sc = D.clearThrows(sj);
+      assertEqual(D.mayThrow(sc), false);
+      assertEqual(D.pendingThrown(sc), null);
+      assertEqual(sc.mutationEpoch, 'e1', 'clearThrows must preserve mutationEpoch');
+
+      // 2. Lossless JSON.stringify(trace) / query.serializeTrace(trace) round-trip + clean bindings.
+      const trace = await api.analyze(
+        'const h = location.hash; if (h.length > 1) { document.body.innerHTML = h; }',
+        { z3: false }
+      );
+      for (const k of Object.keys(trace.bindings)) {
+        assert(!/^__.*__$/.test(k), 'trace.bindings must not contain bookkeeping key `' + k + '`');
+      }
+      const jsonText = JSON.stringify(trace);
+      const parsed = JSON.parse(jsonText);
+      assert(Array.isArray(parsed.reachability) && parsed.reachability.length > 0,
+        'serialized trace.reachability must be a non-empty array of { location, status }');
+      const sampleEntry = parsed.reachability.find(e => e.status === 'reachable');
+      assert(sampleEntry, 'serialized reachability must include a reachable location');
+      assertEqual(api.query.reachability(parsed, sampleEntry.location), 'reachable',
+        'query.reachability must work directly on JSON-parsed Trace');
+      assertEqual(parsed.solveWitness, undefined, 'serialized Trace must omit solveWitness function');
+      assert(parsed.taintFlows.length >= 1, 'serialized Trace must preserve taintFlows');
+      assertEqual(parsed.taintFlows[0].pathConditions, undefined, 'legacy TaintFlow.pathConditions must be removed');
+      assert(parsed.innerHtmlAssignments.length >= 1, 'serialized Trace must preserve innerHtmlAssignments');
+      const flowVal = parsed.innerHtmlAssignments[0].value;
+      assert(Array.isArray(flowVal.labels) && flowVal.labels.includes('url'),
+        'serialized Value.labels must preserve taint labels as sorted arrays');
+      assert(api.query.value.labels(flowVal).includes('url'),
+        'query.value.labels must work on JSON-parsed Value');
+
+      // 3. Eager option validation in createAnalyzer(defaults).
+      for (const bad of [{ solver: {} }, { sourceType: 'bad' }, { inputType: 'xml' }, { signal: {} }]) {
+        let caught = null;
+        try {
+          api.createAnalyzer(bad);
+        } catch (err) {
+          caught = err;
+        }
+        assert(caught instanceof TypeError,
+          'createAnalyzer(' + JSON.stringify(bad) + ') must throw TypeError eagerly, got ' + caught);
+      }
+
+      // 4. Deep iterative stress tests (zero JS call-stack overflow).
+      // 4a. 500-nested arrow functions in api.ast.usesFunctionContext
+      const arrowSrc = 'const f = ' + '() => '.repeat(500) + 'this;';
+      const arrowAst = api.parse(arrowSrc, 'arrows.js');
+      const fnCtx = api.ast.usesFunctionContext(arrowAst.body[0].declarations[0].init);
+      assertEqual(fnCtx.this, true, 'iterative usesFunctionContext must see `this` through 500 nested arrows');
+      assertEqual(fnCtx.await, false);
+
+      // 4b. 300-deep nested object structuredClone (deepCloneValue) & snapshotCallArg
+      const cloneLines = ['let o = { v: location.hash };'];
+      for (let i = 0; i < 300; i++) cloneLines.push('o = { n: o };');
+      cloneLines.push('const c = structuredClone(o); fetch("https://api.example/x", { body: c });');
+      const cloneTrace = await api.analyze(cloneLines.join('\n'), { z3: false });
+      assertEqual(cloneTrace.partial, false, '300-deep structuredClone + snapshotCallArg must complete cleanly');
+      assert(cloneTrace.calls.length >= 1);
+
+      // 4c. 250-deep nested ternary & concat in dom-convert html-plan.js
+      const condExpr = 'c ? "<b>" : '.repeat(250) + '"<i>"';
+      const condSrc = 'el.innerHTML = ' + condExpr + ';';
+      const fc = htmlPlan.createFileContext(condSrc, 'cond.js', null, {}, { blacklist: new Set() });
+      const rhs = fc.ast.body[0].expression.right;
+      assertEqual(htmlPlan.isStringExpr(fc, rhs), true,
+        'iterative isStringExpr must resolve 250-deep ConditionalExpression without stack overflow');
+      const flat = htmlPlan.flattenHtmlExpr(fc, rhs, { mode: 'value' });
+      assert(Array.isArray(flat) && flat.length === 1 && flat[0].k === 'cond',
+        'iterative flattenHtmlExpr must flatten 250-deep ConditionalExpression without stack overflow');
+
+      // 4d. 300-deep nested SMT concat / replace + unary `!` in poc-oracle.js
+      let deepSmt = '|sym_0|';
+      for (let i = 0; i < 300; i++) deepSmt = '(str.++ "a" ' + deepSmt + ')';
+      const segs = pocOracle.viableOpaqueSegments(deepSmt, '<img src=x onerror=alert(1)>', null);
+      assertEqual(segs.length, 1, 'iterative viableOpaqueSegments must handle 300-deep str.++ without stack overflow');
+      const ctxs = pocOracle.classifyHtmlContexts(deepSmt);
+      assert(Array.isArray(ctxs) && ctxs.length >= 1,
+        'iterative classifyHtmlContexts must handle 300-deep str.++ without stack overflow');
+      const deepNotJs = 'if (' + '!'.repeat(300) + 'true) { alert(1); }';
+      assertEqual(pocOracle.jsCodePocExecutes(deepNotJs), true,
+        'iterative constTruthiness must handle 300-deep `!` chain without stack overflow');
+    },
+  },
+  {
+    name: 'design 16: disjoint HeapCell compartments — page JS names never collide with analyzer internals',
+    async fn() {
+      const V = api.query.value;
+
+      // 1. Plain objects with legacy internal key names behave as normal JS properties
+      //    and never strip taint or disappear from Object.keys / ValueView.props().
+      const plainTrace = await api.analyze(`
+        const obj = {
+          __tainted__: location.hash,
+          __any__: "page-any",
+          __opaqueSource__: "page-opaque",
+          __parent__: "page-parent",
+          __ctor__: "page-ctor",
+          __keys__: "page-keys",
+          __proxyTarget__: "page-proxy",
+          "__get:x__": "page-get",
+          "__set:x__": "page-set",
+          "__sym:iterator": "page-sym",
+          "__priv_c1_#x": "page-priv",
+        };
+        if (obj.__any__ === "page-any" && obj["__get:x__"] === "page-get" &&
+            obj["__sym:iterator"] === "page-sym" && Object.keys(obj).includes("__tainted__")) {
+          document.body.innerHTML = obj.__tainted__;
+        }
+        fetch("https://api.example/plain", { headers: obj });
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(plainTrace).length, 1,
+        'plain object __tainted__ property must flow cleanly and remain in Object.keys');
+      const plainCall = api.query.effects(plainTrace, 'network-request')[0];
+      const hdrProps = V.props(V.prop(plainCall.args[1], 'headers'));
+      assert(hdrProps && hdrProps.__tainted__ && hdrProps.__any__,
+        'ValueView.props() must expose page-defined __tainted__ and __any__ properties');
+      assertEqual(V.asConcrete(hdrProps.__any__), 'page-any');
+
+      // 2. Classes: static __proto_* / __parent__ / __ctor__ and string-literal "#x"
+      //    never collide with prototype methods, inheritance, constructor, or private #x.
+      const clsTrace = await api.analyze(`
+        class Base {
+          baseMethod() { return location.hash; }
+        }
+        class Sub extends Base {
+          #x = location.hash;
+          "#x" = "public-safe";
+          static __proto_m = "static-safe";
+          static __parent__ = "page-parent";
+          static __ctor__ = "page-ctor";
+          m() { return this.#x; }
+          hasPriv() { return #x in this; }
+          readSuper() { return super.baseMethod(); }
+        }
+        const inst = new Sub();
+        if (Sub.__proto_m === "static-safe" && Sub.__parent__ === "page-parent" &&
+            Sub.__ctor__ === "page-ctor" && inst["#x"] === "public-safe" &&
+            inst.hasPriv() === true && !("c1:#x" in inst) && !("__priv_c1_#x" in inst)) {
+          document.body.innerHTML = inst.m();
+          document.body.outerHTML = inst.readSuper();
+        }
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(clsTrace).length, 2,
+        'class static/public properties with legacy internal spellings must not collide with #x, super, or methods');
+
+      const clsSafeTrace = await api.analyze(`
+        class C {
+          #x = location.hash;
+          "#x" = "safe";
+        }
+        const c = new C();
+        document.body.innerHTML = c["#x"];
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(clsSafeTrace).length, 0,
+        'public string-literal field "#x" must stay completely disjoint from private #x');
+
+      // 3. Headers, FormData, URLSearchParams, Map, Set expando properties never
+      //    collide with collection entries or taint metadata.
+      const colTrace = await api.analyze(`
+        const h = new Headers();
+        h.set("Authorization", location.hash);
+        h["h:Authorization"] = "safe-h";
+        h.__tainted__ = false;
+        if (h["h:Authorization"] === "safe-h") {
+          document.body.innerHTML = h.get("Authorization");
+        }
+
+        const p = new URLSearchParams();
+        p.set("q", location.hash);
+        p["p:q"] = "safe-p";
+        p.__tainted__ = false;
+        if (p["p:q"] === "safe-p") {
+          document.body.outerHTML = p.get("q");
+        }
+
+        const m = new Map();
+        m.set("a", location.hash);
+        m["k:string:a"] = "safe-m1";
+        m["string:a"] = "safe-m2";
+        if (m["k:string:a"] === "safe-m1" && m["string:a"] === "safe-m2") {
+          const d = document.createElement("div");
+          d.innerHTML = m.get("a");
+        }
+
+        const s = new Set();
+        s.add(location.hash);
+        s["0"] = "safe-s";
+        if (s["0"] === "safe-s") {
+          for (const v of s) {
+            const sp = document.createElement("span");
+            sp.innerHTML = v;
+          }
+        }
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(colTrace).length, 4,
+        'Headers, URLSearchParams, Map, and Set entries must stay disjoint from expando fields');
+
+      const colExpandoSafe = await api.analyze(`
+        const h = new Headers();
+        h.set("X", location.hash);
+        h["h:X"] = "clean";
+        document.body.innerHTML = h["h:X"];
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(colExpandoSafe).length, 0,
+        'reading expando h["h:X"] must return clean expando value, not tainted header entry');
+
+      // 4. Lexical & module page variables `__lexical_this__` and `__import_meta__`
+      //    never collide with arrow `this` or `import.meta`.
+      const lexTrace = await api.analyze(`
+        const holder = {
+          v: location.hash,
+          run() {
+            const __lexical_this__ = "page-local";
+            return (() => (__lexical_this__ === "page-local" ? this.v : "wrong"))();
+          }
+        };
+        document.body.innerHTML = holder.run();
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(lexTrace).length, 1,
+        'page variable __lexical_this__ must not shadow arrow lexical this');
+
+      const metaTrace = await api.analyze({
+        'app.mjs': `
+          const __import_meta__ = { url: "shadowed" };
+          if (__import_meta__.url === "shadowed" && import.meta.url === "app.mjs") {
+            document.body.innerHTML = location.hash;
+          }
+        `,
+      }, { sourceType: 'module', z3: false });
+      assertEqual(api.query.taintFlows(metaTrace).length, 1,
+        'page variable __import_meta__ must not shadow import.meta');
+
+      // 5. Throwing literal "__JSANALYZE_IMPLICIT_ERR__" is preserved verbatim, not stripped.
+      const errSentinelTrace = await api.analyze(`
+        try {
+          throw "__JSANALYZE_IMPLICIT_ERR__";
+        } catch (e) {
+          if (e === "__JSANALYZE_IMPLICIT_ERR__") {
+            document.body.innerHTML = location.hash;
+          }
+        }
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(errSentinelTrace).length, 1,
+        'literal "__JSANALYZE_IMPLICIT_ERR__" thrown by page JS must not collide with implicit catch sentinel');
+
+      // 6. Proxy target owning __revoked__ / __proxyTarget__ / __proxyHandler__ never corrupts Proxy metadata.
+      const proxyTrace = await api.analyze(`
+        const target = { __revoked__: true, __proxyTarget__: "fake", payload: location.hash };
+        const p = new Proxy(target, {});
+        if (p.__revoked__ === true && p.__proxyTarget__ === "fake") {
+          document.body.innerHTML = p.payload;
+        }
+      `, { z3: false });
+      assertEqual(api.query.taintFlows(proxyTrace).length, 1,
+        'Proxy target properties __revoked__/__proxyTarget__ must not collide with Proxy cell metadata');
+    },
+  },
+  {
+    name: 'design 17: FrozenSet immutability, zero magic keys/global hooks, __proto__ serializeTrace, Z3 AbortSignal, ESTree TaggedTemplateExpression & iterative poc-oracle',
+    async fn() {
+      const pocOracle = require('../consumers/poc-oracle.js');
+
+      // 1. FrozenSet rejects .add/.delete/.clear with TypeError, and isolated engine copies survive Set.prototype.clear.call.
+      const frozenSets = [
+        ['api.DEFAULT_ACCEPT', api.DEFAULT_ACCEPT],
+        ['api.html.VOID_ELEMENTS', api.html.VOID_ELEMENTS],
+        ['api.html.RCDATA_ELEMENTS', api.html.RCDATA_ELEMENTS],
+        ['api.html.RAWTEXT_ELEMENTS', api.html.RAWTEXT_ELEMENTS],
+        ['api.html.RAW_TEXT_ELEMENTS', api.html.RAW_TEXT_ELEMENTS],
+        ['api.query.value.INTERNAL_VALUE_KEYS', api.query.value.INTERNAL_VALUE_KEYS],
+        ['pocOracle.HTML_ORACLE_EXPLOITS', pocOracle.HTML_ORACLE_EXPLOITS],
+        ['pocOracle.JS_ORACLE_EXPLOITS', pocOracle.JS_ORACLE_EXPLOITS],
+      ];
+      for (const [label, s] of frozenSets) {
+        assert(s instanceof Set && Object.isFrozen(s), label + ' must be a frozen Set');
+        for (const method of ['add', 'delete', 'clear']) {
+          let threw = false;
+          try {
+            if (method === 'clear') s.clear();
+            else s[method]('__mut__');
+          } catch (e) {
+            threw = e instanceof TypeError;
+          }
+          assert(threw, label + '.' + method + '() must throw TypeError');
+        }
+      }
+      assert(Object.isFrozen(api.html.NAMED_ENTITIES), 'api.html.NAMED_ENTITIES must be frozen');
+
+      // Even reflective Set.prototype.clear.call on public FrozenSets must not affect engine internals.
+      const origVoidSize = api.html.VOID_ELEMENTS.size;
+      const origAcceptSize = api.DEFAULT_ACCEPT.size;
+      const savedVoid = Array.from(api.html.VOID_ELEMENTS);
+      const savedAccept = Array.from(api.DEFAULT_ACCEPT);
+      try {
+        Set.prototype.clear.call(api.html.VOID_ELEMENTS);
+        Set.prototype.clear.call(api.DEFAULT_ACCEPT);
+        assertEqual(api.html.VOID_ELEMENTS.size, 0);
+        // Engine HTML parsing & default analyze must still use their isolated internal sets.
+        const parsedDoc = api.html.parse('<img src=x><p>ok</p>');
+        assert(parsedDoc.children.length >= 2, 'engine HTML parser must keep internal VOID_ELEMENTS intact');
+        const isoTrace = await api.analyze('document.body.innerHTML = location.hash;', { z3: false });
+        assertEqual(isoTrace.taintFlows.length, 1, 'engine analyze must keep internal DEFAULT_ACCEPT intact');
+      } finally {
+        for (const v of savedVoid) Set.prototype.add.call(api.html.VOID_ELEMENTS, v);
+        for (const v of savedAccept) Set.prototype.add.call(api.DEFAULT_ACCEPT, v);
+        assertEqual(api.html.VOID_ELEMENTS.size, origVoidSize);
+        assertEqual(api.DEFAULT_ACCEPT.size, origAcceptSize);
+      }
+
+      // 2. Zero leaked _hadUnconstrainedValue on TaintFlow and zero __conflict magic key in Formula.sorts.
+      const flowTrace = await api.analyze('document.body.innerHTML = location.hash;', { z3: false });
+      assertEqual(flowTrace.taintFlows.length, 1);
+      assert(!Object.prototype.hasOwnProperty.call(flowTrace.taintFlows[0], '_hadUnconstrainedValue'),
+        'TaintFlow must not leak _hadUnconstrainedValue');
+      assert(!JSON.stringify(flowTrace).includes('_hadUnconstrainedValue'),
+        'serialized Trace must not contain _hadUnconstrainedValue');
+
+      const conflictFormula = api.smt.mkCmp('===', api.smt.mkSym('x', 'String'), api.smt.mkConst(1));
+      assertEqual(conflictFormula.incompatible, true, 'sort mismatch must mark Formula.incompatible');
+      assert(!Object.prototype.hasOwnProperty.call(conflictFormula.sorts, '__conflict'),
+        'Formula.sorts must not carry a __conflict sentinel key');
+
+      // 3. serializeTrace + JSON.stringify preserve own __proto__ keys without mutating prototypes.
+      const protoObj = Object.create(null);
+      protoObj['__proto__'] = { polluted: 1 };
+      protoObj.normal = 2;
+      const ser = api.query.serializeTrace({ bindings: protoObj });
+      assert(Object.prototype.hasOwnProperty.call(ser.bindings, '__proto__'),
+        'serializeTrace must preserve __proto__ as an own data property');
+      assertEqual(ser.bindings['__proto__'].polluted, 1);
+      assertEqual(Object.getPrototypeOf(ser.bindings), Object.prototype);
+      assertEqual(({}).polluted, undefined, 'serializeTrace must never pollute Object.prototype');
+      assert(JSON.stringify(ser).includes('"__proto__"'), 'JSON.stringify must include own __proto__ key');
+
+      // 4. Cooperative AbortSignal cancels during z3.refuteTrace and taint-report.synthesisePocs.
+      const ac = new AbortController();
+      ac.abort();
+      let z3AbortErr = null;
+      try {
+        await api.z3.refuteTrace(flowTrace, { signal: ac.signal });
+      } catch (err) {
+        z3AbortErr = err;
+      }
+      assert(z3AbortErr && z3AbortErr.name === 'AbortError',
+        'z3.refuteTrace must reject with AbortError when signal is aborted');
+
+      let trAbortErr = null;
+      try {
+        await taintReport.synthesisePocs(flowTrace, { signal: ac.signal });
+      } catch (err) {
+        trAbortErr = err;
+      }
+      assert(trAbortErr && trAbortErr.name === 'AbortError',
+        'taintReport.synthesisePocs must reject with AbortError when signal is aborted');
+
+      // 5. Standard ESTree TaggedTemplateExpression AST + String.raw lowering without _templateRaw.
+      const tagAst = api.parse('String.raw`a\\nb${x}\\unicode`', 'tag.js');
+      const tagged = tagAst.body[0].expression;
+      assertEqual(tagged.type, 'TaggedTemplateExpression', 'parser must emit standard ESTree TaggedTemplateExpression');
+      assertEqual(tagged.tag.type, 'MemberExpression');
+      assertEqual(tagged.quasi.type, 'TemplateLiteral');
+      assertEqual(tagged.quasi.quasis[0].value.raw, 'a\\nb');
+      assertEqual(tagged.quasi.quasis[1].value.raw, '\\unicode');
+      assertEqual(tagged.quasi.quasis[1].value.cooked, null, 'invalid tagged escape must have cooked: null');
+
+      const rawTrace = await api.analyze(
+        'const s = String.raw`<b>\\n${location.hash}</b>`; document.body.innerHTML = s;',
+        { z3: false }
+      );
+      assertEqual(rawTrace.taintFlows.length, 1, 'TaggedTemplateExpression String.raw must preserve taint flow');
+
+      // 6. Iterative poc-oracle.jsCodePocExecutes handles deeply nested eval() chains without recursion.
+      let nested = 'alert(1)';
+      for (let i = 0; i < 12; i++) nested = 'eval(' + JSON.stringify(nested) + ')';
+      assertEqual(pocOracle.jsCodePocExecutes(nested), true,
+        'iterative jsCodePocExecutes must unwrap nested eval chains');
+
+      // 7. z3.setZ3Init replaces process-global __htmldomZ3Init / __jsanalyzeResetZ3 hooks.
+      assertEqual(globalThis.__htmldomZ3Init, undefined, 'globalThis.__htmldomZ3Init must not be set');
+      assertEqual(globalThis.__jsanalyzeResetZ3, undefined, 'globalThis.__jsanalyzeResetZ3 must not be set');
+      let badInitErr = null;
+      try {
+        api.z3.setZ3Init('not-a-function');
+      } catch (err) {
+        badInitErr = err;
+      }
+      assert(badInitErr instanceof TypeError, 'z3.setZ3Init must reject non-function values with TypeError');
+    },
+  },
+  {
+    name: 'design 18: cycle-safe Proxy/opaqueSource forwarding, strict analyze() validation, Layer 5 signal forwarding, shared registry & zero self-recursion in z3/fetch-trace',
+    async fn() {
+      const fs = require('fs');
+      const path = require('path');
+      const { createScopedRegistry } = require('../src/registry.js');
+      const PF = require('../src/domain/positional-facts.js');
+
+      // 1. Cyclic loop-allocated Proxy & spread operations must never hang or overflow the stack.
+      const cyclicCases = [
+        ['write', `let p = { x: 1 }; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); p.x = location.hash; document.body.innerHTML = p.x;`, 1],
+        ['read', `let p = { x: location.hash }; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); document.body.innerHTML = p.x;`, 1],
+        ['delete', `let p = { x: location.hash, y: location.search }; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); delete p.x; document.body.innerHTML = p.y;`, 1],
+        ['keys', `let p = { x: location.hash }; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); const ks = Object.keys(p); document.body.innerHTML = p[ks[0]];`, 1],
+        ['proto', `let p = { x: location.hash }; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); Object.getPrototypeOf(p); document.body.innerHTML = p.x;`, 1],
+        ['define', `let p = {}; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); Object.defineProperty(p, 'x', { value: location.hash }); document.body.innerHTML = p.x;`, 1],
+        ['call', `let f = (v) => v; for (let i = 0; i < 3; i++) f = new Proxy(f, {}); document.body.innerHTML = f(location.hash);`, 1],
+        ['new', `let C = function(v) { this.v = v; }; for (let i = 0; i < 3; i++) C = new Proxy(C, {}); document.body.innerHTML = (new C(location.hash)).v;`, 1],
+        ['typeof', `let p = () => 1; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); if (typeof p === 'function') document.body.innerHTML = location.hash;`, 1],
+        ['in', `let p = { a: location.hash }; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); if ('a' in p) document.body.innerHTML = p.a;`, 1],
+        ['index', `let p = { k: location.hash }; for (let i = 0; i < 3; i++) p = new Proxy(p, {}); const k = 'k'; document.body.innerHTML = p[k];`, 1],
+        ['spread', `let o = JSON.parse(location.hash); for (let i = 0; i < 3; i++) o = { ...o }; document.body.innerHTML = o.x;`, 1],
+      ];
+      for (const [label, code, minFlows] of cyclicCases) {
+        const t = await api.analyze(code, { z3: false });
+        assertEqual(t.partial, false, 'cyclic Proxy/spread `' + label + '` must complete cleanly without partial');
+        assertEqual(t.warnings.length, 0, 'cyclic Proxy/spread `' + label + '` must emit 0 warnings');
+        assert(t.taintFlows.length >= minFlows,
+          'cyclic Proxy/spread `' + label + '` must preserve taint flow (got ' + t.taintFlows.length + ')');
+      }
+
+      // 2. Strict analyze() input and option validation rejects every malformed argument with TypeError.
+      const badInputs = [null, undefined, 123, true, ['a.js']];
+      for (const inp of badInputs) {
+        let err = null;
+        try { await api.analyze(inp); } catch (e) { err = e; }
+        assert(err instanceof TypeError, 'analyze(' + JSON.stringify(inp) + ') must throw TypeError, got ' + err);
+      }
+      const badOpts = [
+        'not-an-object',
+        [],
+        { accept: 'smt-skipped' },
+        { accept: 42 },
+        { smtTimeoutMs: -1 },
+        { smtTimeoutMs: NaN },
+        { smtTimeoutMs: '5000' },
+        { z3: 'false' },
+        { project: 'a.js' },
+        { project: [123] },
+        { typeDB: {} },
+        { onCall: 123 },
+        { logger: 123 },
+        { watchers: 'bad' },
+        { watchers: { onCall: 123 } },
+      ];
+      for (const opts of badOpts) {
+        let err = null;
+        try { await api.analyze('var x = 1;', opts); } catch (e) { err = e; }
+        assert(err instanceof TypeError,
+          'analyze(code, ' + JSON.stringify(opts) + ') must throw TypeError, got ' + err);
+      }
+
+      // 3. Layer 5 checkPathSat forwards cooperative AbortSignal from analyze(..., { signal, solver }).
+      const ac = new AbortController();
+      const seenSignals = [];
+      const spySolver = {
+        async checkPathSat(formula, timeoutMs, opts) {
+          seenSignals.push(opts && opts.signal);
+          return 'sat';
+        },
+        async getModelWithStatus() { return { status: 'sat', model: {} }; },
+        async solveWitness() { return { status: 'sat', model: {} }; },
+        async refuteTrace() { return { refuted: 0, kept: 0, skipped: 0, timedOut: 0, refutedFlows: [] }; },
+      };
+      await api.analyze(
+        'const h = location.hash; if (h.indexOf("a") > 0 && h.indexOf("b") > 0) { document.body.innerHTML = h; }',
+        { solver: spySolver, signal: ac.signal }
+      );
+      assert(seenSignals.length >= 1 && seenSignals.every(s => s === ac.signal),
+        'Layer 5 checkPathSat must receive { signal } from analyze()');
+
+      // 4. Shared createScopedRegistry enforces declared deps, unique owners, and forward-ref resolution.
+      const reg = createScopedRegistry('TestRegistry');
+      const viewA = reg.scopedView('a', ['fnB']);
+      let undeclaredErr = null;
+      try { void viewA.secret; } catch (e) { undeclaredErr = e; }
+      assert(undeclaredErr instanceof Error && /undeclared dependency/.test(undeclaredErr.message),
+        'createScopedRegistry must reject undeclared dependency access');
+      reg.register('a', { fnA: () => viewA.fnB() + 1 });
+      let dupErr = null;
+      try { reg.register('b', { fnA: () => 2 }); } catch (e) { dupErr = e; }
+      assert(dupErr instanceof Error && /duplicate symbol/.test(dupErr.message),
+        'createScopedRegistry must reject duplicate symbol registration');
+      reg.register('b', { fnB: () => 41 });
+      const { registry, moduleGraph } = reg.finalize();
+      assertEqual(registry.fnA(), 42, 'forward reference in createScopedRegistry must resolve after registration');
+      assertEqual(moduleGraph.a.join(','), 'b', 'createScopedRegistry must compute verified moduleGraph');
+
+      const broken = createScopedRegistry('BrokenRegistry');
+      const bv = broken.scopedView('x', ['missingFn']);
+      void bv.missingFn;
+      let unresolvedErr = null;
+      try { broken.finalize(); } catch (e) { unresolvedErr = e; }
+      assert(unresolvedErr instanceof Error && /unresolved forward reference/.test(unresolvedErr.message),
+        'createScopedRegistry.finalize() must reject unresolved forward references');
+
+      // 5. TypeDB-free positional-facts stays sound when db is omitted and refines accurately once db is supplied.
+      const noDbMerged = D.join(D.concrete('<a href="https://a.com/'), D.concrete('<a href="https://b.com/'));
+      const noDbState = PF.trustedSummary(null, noDbMerged);
+      assertEqual(noDbState.h.k, 'val');
+      assertEqual(noDbState.h.ac, '?', 'missing db must produce conservative unclassified ? attrClass');
+      const resolvedUrlState = PF.valueClassFor(api.defaultTypeDB, noDbState.h);
+      assertEqual(resolvedUrlState.ac, 'u');
+      assertEqual(resolvedUrlState.u, 'B', 'resolving unclassified URL attr must stay conservatively unsafe (B)');
+      assertEqual(PF.leqPositional(D.concrete('<a href="https://a.com/'), noDbMerged, api.defaultTypeDB), true,
+        'resolved URL attribute state must be <= unclassified ? attribute state in positional lattice');
+
+      // 6. AST verification: zero direct self-recursion in src/z3.js and consumers/fetch-trace.js.
+      const rootDir = path.join(__dirname, '..');
+      for (const rel of ['src/z3.js', 'consumers/fetch-trace.js']) {
+        const src = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+        const ast = api.parse(src, rel);
+        const selfRecursive = [];
+        api.ast.traverse(ast, (node) => {
+          if (node.type !== 'FunctionDeclaration' || !node.id) return;
+          const fnName = node.id.name;
+          api.ast.traverse(node.body, (inner) => {
+            if (inner.type === 'CallExpression' && inner.callee &&
+                inner.callee.type === 'Identifier' && inner.callee.name === fnName) {
+              selfRecursive.push(fnName);
+            }
+          });
+        });
+        assertEqual(selfRecursive.length, 0,
+          rel + ' must contain zero direct self-recursive functions, found: ' + JSON.stringify(selfRecursive));
+      }
+    },
+  },
+  {
+    name: 'design 19: multi-prototype HeapCell lattice, bound constructors, external/consumer AbortSignal, strict factory validation & bounded _litMemo',
+    async fn() {
+      const csp = require('../consumers/csp-derive.js');
+      const fetchTrace = require('../consumers/fetch-trace.js');
+      const domConvert = require('../consumers/dom-convert.js');
+      const PF = require('../src/domain/positional-facts.js');
+
+      // 1. Multi-prototype HeapCell lattice soundness (zero false negatives on Disjunct/joined/loop prototypes).
+      const protoCases = [
+        ['Object.create(disjunct)', `const a = { x: location.hash }; const b = { y: 1 }; const arr = [a, b]; const o = Object.create(arr[Math.floor(Math.random() * 2)]); document.body.innerHTML = o.x;`],
+        ['setPrototypeOf-joined', `const a = { x: location.hash }; const b = { y: 1 }; const o = {}; for (let i = 0; i < 4; i++) { if (i === 0) Object.setPrototypeOf(o, a); else Object.setPrototypeOf(o, b); } document.body.innerHTML = o.x;`],
+        ['setPrototypeOf(disjunct)', `const a = { x: location.hash }; const b = { y: 1 }; const o = {}; const arr = [a, b]; Object.setPrototypeOf(o, arr[Math.floor(Math.random() * 2)]); document.body.innerHTML = o.x;`],
+        ['Object.create-loop', `let o = { x: location.hash }; for (let i = 0; i < 3; i++) o = Object.create(o); document.body.innerHTML = o.x;`],
+        ['cyclic-proto-forIn', `let o = { a: location.hash }; for (let i = 0; i < 3; i++) o = Object.create(o); for (const k in o) document.body.innerHTML = o[k];`],
+        ['getPrototypeOf-disjunct', `const a = { x: location.hash }; const b = { y: 1 }; const arr = [a, b]; const o = Object.create(arr[Math.floor(Math.random() * 2)]); const gp = Object.getPrototypeOf(o); document.body.innerHTML = gp.x;`],
+        ['proto-literal-disjunct', `const a = { x: location.hash }; const b = { y: 1 }; const arr = [a, b]; const o = { __proto__: arr[Math.floor(Math.random() * 2)] }; document.body.innerHTML = o.x;`],
+      ];
+      for (const [label, code] of protoCases) {
+        const t = await api.analyze(code, { z3: false });
+        assertEqual(t.partial, false, label + ' must complete without partial');
+        assertEqual(t.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(t.taintFlows.length >= 1, label + ' must preserve prototype taint flow');
+      }
+
+      // 2. Bound constructors (`new (C.bind(...))(...)`, including prefixed args and loop-bound).
+      const boundCtorCases = [
+        ['new-bound', `function C(v) { this.v = v; } const B = C.bind(null); document.body.innerHTML = (new B(location.hash)).v;`],
+        ['new-bound-prefixed', `function C(a, b) { this.v = a; } const B = C.bind(null, location.hash); document.body.innerHTML = (new B()).v;`],
+        ['new-bound-loop', `let C = function(v) { this.v = v; }; for (let i = 0; i < 3; i++) C = C.bind(null); document.body.innerHTML = (new C(location.hash)).v;`],
+      ];
+      for (const [label, code] of boundCtorCases) {
+        const t = await api.analyze(code, { z3: false });
+        assertEqual(t.partial, false, label + ' must complete without partial');
+        assertEqual(t.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(t.taintFlows.length >= 1, label + ' must preserve bound constructor taint flow');
+      }
+
+      // 3. End-to-end AbortSignal across external.js (fetchExternal + loadExternal) and ALL 4 consumers.
+      const preAc = new AbortController();
+      preAc.abort('stop');
+      for (const [label, run] of [
+        ['csp-derive', () => csp.derive('fetch("https://a.example");', { signal: preAc.signal, z3: false })],
+        ['fetch-trace', () => fetchTrace.trace('fetch("https://a.example");', { signal: preAc.signal, z3: false })],
+        ['dom-convert', () => domConvert.convertProject({ 'a.js': 'document.body.innerHTML = "<b>x</b>";' }, { signal: preAc.signal, z3: false })],
+        ['taint-report', () => taintReport.analyze('document.body.innerHTML = location.hash;', { signal: preAc.signal, z3: false })],
+      ]) {
+        let err = null;
+        try { await run(); } catch (e) { err = e; }
+        assert(err && err.name === 'AbortError' && err.code === 'ABORT_ERR',
+          label + ' must reject with AbortError when signal is aborted, got ' + err);
+      }
+
+      // Mid-flight external fetch cancellation aborts the fetch signal and propagates AbortError (never fetch-failed).
+      const extAc = new AbortController();
+      let sawFetchSignalAborted = false;
+      let extErr = null;
+      try {
+        await api.analyze('<script src="https://cdn.example/app.js"></script>', {
+          z3: false,
+          signal: extAc.signal,
+          fetchExternal: {
+            fetch(url, init) {
+              return new Promise((resolve, reject) => {
+                init.signal.addEventListener('abort', () => {
+                  sawFetchSignalAborted = true;
+                  const e = new Error('aborted');
+                  e.name = 'AbortError';
+                  reject(e);
+                });
+                extAc.abort('user-cancel');
+              });
+            },
+          },
+        });
+      } catch (e) {
+        extErr = e;
+      }
+      assertEqual(sawFetchSignalAborted, true, 'external.js must abort in-flight fetch signal when analyze() signal aborts');
+      assert(extErr && extErr.name === 'AbortError', 'aborted external fetch must reject with AbortError, got ' + extErr);
+
+      // 4. Strict validation and frozen handles on createAnalyzer, extendTypeDB, createTypeDB, and createZ3Solver.
+      for (const [label, fn] of [
+        ['createAnalyzer(string)', () => api.createAnalyzer('bad')],
+        ['createAnalyzer(array)', () => api.createAnalyzer([])],
+        ['createAnalyzer(isolatedSolver)', () => api.createAnalyzer({ isolatedSolver: 'no' })],
+        ['createAnalyzer(solverOptions)', () => api.createAnalyzer({ solverOptions: 'bad' })],
+        ['extendTypeDB(string)', () => api.extendTypeDB('bad')],
+        ['extendTypeDB(base, array)', () => api.extendTypeDB(api.defaultTypeDB, [])],
+        ['createTypeDB(number)', () => api.createTypeDB(123)],
+        ['createZ3Solver(string)', () => api.createZ3Solver('bad')],
+        ['createZ3Solver(cacheLimit)', () => api.createZ3Solver({ cacheLimit: -1 })],
+        ['createZ3Solver(initZ3)', () => api.createZ3Solver({ initZ3: 42 })],
+      ]) {
+        let err = null;
+        try { fn(); } catch (e) { err = e; }
+        assert(err instanceof TypeError, label + ' must throw TypeError, got ' + err);
+      }
+      const analyzer = api.createAnalyzer({ z3: false, isolatedSolver: false });
+      assert(Object.isFrozen(analyzer), 'createAnalyzer() handle must be frozen');
+      let badOverrideErr = null;
+      try { await analyzer.analyze('var x = 1;', 'bad'); } catch (e) { badOverrideErr = e; }
+      assert(badOverrideErr instanceof TypeError, 'analyzer.analyze(input, nonObject) must reject with TypeError');
+      const solverInst = api.createZ3Solver({ cacheLimit: 4 });
+      assert(Object.isFrozen(solverInst), 'createZ3Solver() handle must be frozen');
+      solverInst.release();
+
+      // 5. True FrozenSet on joined HeapCell sets & Disjunct labels, plus bounded _litMemo cache.
+      const cA = Object.freeze({ kind: 'object', fields: Object.freeze({ a: D.concrete(1) }), nonEnum: D.freezeSet(['a']), nonWritable: D.freezeSet(['a']) });
+      const cB = Object.freeze({ kind: 'object', fields: Object.freeze({ a: D.concrete(2) }), nonEnum: D.freezeSet(['a']), nonWritable: D.freezeSet(['a']) });
+      const cJ = D.joinObject(cA, cB);
+      let mutSetErr = null;
+      try { cJ.nonEnum.add('x'); } catch (e) { mutSetErr = e; }
+      assert(mutSetErr instanceof TypeError, 'joined HeapCell.nonEnum must be a true FrozenSet');
+      const disj = D.disjunct([D.opaque([], 'String', null, ['url']), D.concrete('ok', 'string', null, ['storage'])]);
+      let mutLabErr = null;
+      try { disj.labels.add('evil'); } catch (e) { mutLabErr = e; }
+      assert(mutLabErr instanceof TypeError, 'Disjunct.labels must be a true FrozenSet');
+
+      // Exercise _litMemo past its 4096-entry bound without error or unbounded retention.
+      for (let i = 0; i < 4200; i++) {
+        const s = PF.litSummary(null, 'lit_' + i);
+        assertEqual(s.built, true);
+      }
+    },
+  },
+  {
+    name: 'design 20: zero globalThis Z3 timeout hook, frozen Trace + pure taint-report, __proto__ setter, Annex B accessors, Reflect MOP, Symbol.hasInstance & Array.fromAsync',
+    async fn() {
+      // 1. Custom Z3 initZ3 receives per-runtime `onSetTimeout(ms)` without touching globalThis.__jsanalyzeZ3TimeoutMs.
+      delete globalThis.__jsanalyzeZ3TimeoutMs;
+      const seenTimeouts = [];
+      const customSolver = api.createZ3Solver({
+        initZ3: async () => ({
+          Solver: function MockSolver() {
+            this.set = () => {};
+            this.push = () => {};
+            this.pop = () => {};
+            this.fromString = () => {};
+            this.check = async () => 'sat';
+            this.release = () => {};
+          },
+          onSetTimeout: (ms) => { seenTimeouts.push(ms); },
+        }),
+      });
+      const sat = await customSolver.checkPathSat(api.smt.mkCmp('===', api.smt.mkSym('s', 'String'), api.smt.mkConst('x')), 3210);
+      customSolver.release();
+      assertEqual(sat, 'sat', 'mock solver returns sat');
+      assert(seenTimeouts.includes(3210), 'custom initZ3 must receive onSetTimeout(3210)');
+      assertEqual('__jsanalyzeZ3TimeoutMs' in globalThis, false, 'src/z3.js must never pollute globalThis.__jsanalyzeZ3TimeoutMs');
+
+      // 2. Returned Trace is frozen (including FrozenMap reachability) and taint-report is strictly pure.
+      const tr = await api.analyze('document.body.innerHTML = location.hash;', { z3: false });
+      assert(Object.isFrozen(tr), 'Trace must be frozen');
+      assert(Object.isFrozen(tr.taintFlows), 'Trace.taintFlows must be frozen');
+      assert(Object.isFrozen(tr.taintFlows[0]), 'Trace.taintFlows[0] must be frozen');
+      assert(tr.reachability instanceof Map, 'Trace.reachability must be a Map');
+      let mapMutErr = null;
+      try { tr.reachability.set({ file: 'x', pos: 0 }, 'reachable'); } catch (e) { mapMutErr = e; }
+      assert(mapMutErr instanceof TypeError, 'Trace.reachability must be a FrozenMap rejecting .set()');
+      const enriched = await taintReport.synthesisePocs(tr, { z3: false });
+      assertEqual('poc' in tr.taintFlows[0], false, 'synthesisePocs must not mutate caller Trace');
+      assert(enriched !== tr && Object.isFrozen(enriched), 'synthesisePocs must return a new frozen Trace');
+      assert(enriched.taintFlows[0].poc && enriched.taintFlows[0].poc.verdict, 'enriched flow carries poc');
+      const report = await taintReport.analyze('document.body.innerHTML = location.hash;', { trace: tr, z3: false });
+      assertEqual('poc' in tr.taintFlows[0], false, 'taintReport.analyze({ trace }) must not mutate caller Trace');
+      assert(report.flows[0] && report.flows[0].poc, 'taintReport.analyze report includes poc');
+      const refutedCopy = await api.z3.refuteTrace(tr, { timeoutMs: 1000 });
+      assert(Object.isFrozen(refutedCopy), 'z3.refuteTrace(frozenTrace) returns a frozen Trace without throwing');
+
+      // 3. __proto__ setter (ordinary + disjunct + Proxy setPrototypeOf + null-proto own property) & Annex B accessors.
+      const protoAndAnnexCases = [
+        ['proto-assign', 'const o = {}; o.__proto__ = { x: location.hash }; document.body.innerHTML = o.x;'],
+        ['proto-assign-disj', 'const a = { x: location.hash }, b = { y: 1 }; const o = {}; o.__proto__ = Math.random() > 0.5 ? a : b; document.body.innerHTML = o.x;'],
+        ['proto-assign-nullproto', 'const o = Object.create(null); o.__proto__ = location.hash; document.body.innerHTML = o.__proto__;'],
+        ['proxy-proto-assign', 'let saved; const p = new Proxy({}, { setPrototypeOf(t, pr) { saved = pr; return true; } }); p.__proto__ = { x: location.hash }; document.body.innerHTML = saved.x;'],
+        ['defineGetter', 'const o = {}; o.__defineGetter__("x", () => location.hash); document.body.innerHTML = o.x;'],
+        ['defineSetter', 'const o = {}; o.__defineSetter__("x", v => { document.body.innerHTML = v; }); o.x = location.hash;'],
+        ['lookupGetter', 'const o = { get x() { return location.hash; } }; const g = o.__lookupGetter__("x"); document.body.innerHTML = g();'],
+        ['lookupSetter', 'let out = ""; const o = { set x(v) { out = v; } }; const s = o.__lookupSetter__("x"); s(location.hash); document.body.innerHTML = out;'],
+      ];
+      // 4. Reflect.get/set receiver & inherited getter + Reflect.construct newTarget + Symbol.hasInstance + Array.fromAsync.
+      const mopAndEs2025Cases = [
+        ['Reflect.get-receiver', 'const p = { get x() { return this.y; } }; const r = { y: location.hash }; document.body.innerHTML = Reflect.get(p, "x", r);'],
+        ['Reflect.get-proto-getter', 'const p = { get x() { return this.y; } }; const o = Object.create(p); o.y = location.hash; document.body.innerHTML = Reflect.get(o, "x");'],
+        ['Reflect.set-receiver', 'const p = { set x(v) { this.y = v; } }; const r = {}; Reflect.set(p, "x", location.hash, r); document.body.innerHTML = r.y;'],
+        ['Reflect.set-data-receiver', 'const p = {}; const r = {}; Reflect.set(p, "y", location.hash, r); document.body.innerHTML = r.y;'],
+        ['Reflect.construct-newTarget', 'function A() {} A.prototype.x = location.hash; function B() {} const o = Reflect.construct(B, [], A); document.body.innerHTML = o.x;'],
+        ['Symbol.hasInstance', 'const C = { [Symbol.hasInstance](x) { document.body.innerHTML = x; return true; } }; location.hash instanceof C;'],
+        ['Array.fromAsync', 'async function main() { const a = await Array.fromAsync([Promise.resolve(location.hash)]); document.body.innerHTML = a[0]; } main();'],
+        ['Array.fromAsync-mapper', 'async function main() { const a = await Array.fromAsync([1], async () => location.hash); document.body.innerHTML = a[0]; } main();'],
+      ];
+      for (const [label, code] of protoAndAnnexCases.concat(mopAndEs2025Cases)) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+    },
+  },
+  {
+    name: 'design 21: zero private _ leaks on public handles, deep-frozen Trace & Formula, Proxy traps (delete/values/entries/descriptors/for-in) & Array.toSorted comparator',
+    async fn() {
+      // 1. Public factory handles expose zero `_`-prefixed internals.
+      const solver = api.createZ3Solver();
+      assertEqual(solver._initZ3, undefined, 'createZ3Solver() must not leak _initZ3');
+      solver.release();
+      const sharedAn = api.createAnalyzer({ z3: false, isolatedSolver: false });
+      assertEqual(sharedAn.solver._initZ3, undefined, 'createAnalyzer shared solver must not leak _initZ3');
+      assertEqual(sharedAn.solver._internals, undefined, 'createAnalyzer shared solver must not leak _internals');
+
+      // 2. Trace is deeply frozen (including nested source/sink/location/args/Formula/AST/sorts/FrozenMap keys)
+      //    while lazy Formula.expr and query.serializeTrace() continue working cleanly.
+      const tr = await api.analyze(
+        'const x = location.hash; fetch("https://a.example/" + x); document.body.innerHTML = x;',
+        { z3: false }
+      );
+      const unfrozen = [];
+      const seen = new WeakSet();
+      const stack = [[tr, 'trace']];
+      while (stack.length > 0) {
+        const [v, p] = stack.pop();
+        if (!v || typeof v !== 'object' || seen.has(v)) continue;
+        seen.add(v);
+        if (!Object.isFrozen(v)) unfrozen.push(p);
+        if (v instanceof Map) {
+          for (const [mk, mv] of v) { stack.push([mk, p + '.<key>']); stack.push([mv, p + '.<val>']); }
+          continue;
+        }
+        if (v instanceof Set) {
+          for (const item of v) stack.push([item, p + '.<item>']);
+          continue;
+        }
+        for (const k of Object.keys(v)) {
+          const d = Object.getOwnPropertyDescriptor(v, k);
+          if (!d || d.get || d.set) continue;
+          stack.push([d.value, p + '.' + k]);
+        }
+      }
+      assertEqual(unfrozen.length, 0, 'Trace must be deeply frozen, found unfrozen: ' + unfrozen.slice(0, 10).join(', '));
+      assert(typeof tr.taintFlows[0].valueFormula.expr === 'string' && tr.taintFlows[0].valueFormula.expr.length > 0,
+        'lazy Formula.expr must remain readable on a frozen Formula');
+      const json = JSON.stringify(api.query.serializeTrace(tr));
+      assert(typeof json === 'string' && json.includes('innerHTML'), 'serializeTrace must serialize deep-frozen Trace');
+
+      // 3. Proxy traps (dynamic deleteProperty, Object.values/entries, getOwnPropertyDescriptors, for..in)
+      //    and Array.prototype.toSorted(compareFn).
+      const cases = [
+        ['Proxy-deleteProp', 'let seen; const p = new Proxy({}, { deleteProperty(t, k) { seen = k; return true; } }); delete p[location.hash]; document.body.innerHTML = seen;'],
+        ['Proxy-Object-values', 'const p = new Proxy({}, { ownKeys() { return ["x"]; }, getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; }, get() { return location.hash; } }); document.body.innerHTML = Object.values(p)[0];'],
+        ['Proxy-Object-entries', 'const p = new Proxy({}, { ownKeys() { return ["x"]; }, getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; }, get() { return location.hash; } }); document.body.innerHTML = Object.entries(p)[0][1];'],
+        ['Proxy-Object-values-get-only', 'const p = new Proxy({ a: 1 }, { get() { return location.hash; } }); document.body.innerHTML = Object.values(p)[0];'],
+        ['Proxy-for-in', 'const p = new Proxy({}, { ownKeys() { return [location.hash]; }, getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; } }); for (const k in p) document.body.innerHTML = k;'],
+        ['Object-getOwnPropDescs-proxy', 'const p = new Proxy({}, { ownKeys() { return ["x"]; }, getOwnPropertyDescriptor() { return { value: location.hash, enumerable: true, configurable: true }; } }); document.body.innerHTML = Object.getOwnPropertyDescriptors(p).x.value;'],
+        ['Array-toSorted-cmp', 'let out = ""; [location.hash, "a"].toSorted((a, b) => { out = a; return 0; }); document.body.innerHTML = out;'],
+      ];
+      for (const [label, code] of cases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+    },
+  },
+  {
+    name: 'design 22: topological ES module ordering inside options.project & query.domMutations filtering',
+    async fn() {
+      // 1. Entry-first `options.project` still topologically orders static ES module dependencies.
+      const esmCases = [
+        ['esm-project-rev', {
+          'b.js': 'export const x = location.hash;',
+          'main.js': 'import { x } from "./b.js"; document.body.innerHTML = x;',
+        }, { project: ['main.js', 'b.js'] }],
+        ['esm-reexport-project-rev', {
+          'a.js': 'export { x as y } from "./b.js";',
+          'b.js': 'export const x = location.hash;',
+          'main.js': 'import { y } from "./a.js"; document.body.innerHTML = y;',
+        }, { project: ['main.js', 'a.js', 'b.js'] }],
+        ['esm-star-project-rev', {
+          'a.js': 'export * from "./b.js";',
+          'b.js': 'export const x = location.hash;',
+          'main.js': 'import { x } from "./a.js"; document.body.innerHTML = x;',
+        }, { project: ['main.js', 'a.js', 'b.js'] }],
+      ];
+      for (const [label, files, opts] of esmCases) {
+        const res = await api.analyze(files, Object.assign({ z3: false }, opts));
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must resolve cross-file ES module bindings regardless of project array order');
+      }
+
+      // Classic script `options.project` with no static ES module edges preserves explicit caller order.
+      const classicRes = await api.analyze({
+        'first.js': 'var shared = location.hash;',
+        'second.js': 'document.body.innerHTML = shared;',
+      }, { project: ['first.js', 'second.js'], z3: false });
+      assertEqual(classicRes.taintFlows.length, 1, 'classic script project order preserved');
+
+      // 2. query.domMutations(trace, filter?) filters cleanly and handles null safely.
+      assertEqual(api.query.domMutations(null).length, 0, 'query.domMutations(null) returns []');
+      const domTrace = await api.analyze({
+        'ui.js': 'const a = document.createElement("a"); a.setAttribute("href", "https://x.example"); a.textContent = "hi";',
+      }, { z3: false });
+      const allMuts = api.query.domMutations(domTrace);
+      const attrMuts = api.query.domMutations(domTrace, { kind: 'setAttribute', category: 'method', file: 'ui.js' });
+      const propMuts = api.query.domMutations(domTrace, { kind: 'textContent', category: 'property-set', targetType: 'HTMLAnchorElement' });
+      const noneMuts = api.query.domMutations(domTrace, { file: 'other.js' });
+      assert(allMuts.length >= 2, 'query.domMutations returns observed DOM mutations');
+      assertEqual(attrMuts.length, 1, 'filter by kind + category + file matches setAttribute');
+      assertEqual(propMuts.length, 1, 'filter by kind + category + targetType matches textContent');
+      assertEqual(noneMuts.length, 0, 'non-matching file filter returns []');
+    },
+  },
+  {
+    name: 'design 23: zero duplicate overlay aliases, strict consumer options validation & Proxy MOP assign/spread/iteration/JSON/Promise/Array.isArray',
+    async fn() {
+      // 1. Canonical overlay helpers exist and legacy aliases are removed.
+      assertEqual(typeof D.overlayEmpty, 'function', 'D.overlayEmpty must exist');
+      assertEqual(typeof D.overlayFreeze, 'function', 'D.overlayFreeze must exist');
+      assertEqual(D.createEmptyOverlay, undefined, 'D.createEmptyOverlay duplicate alias must be removed');
+      assertEqual(D.freezeOverlay, undefined, 'D.freezeOverlay duplicate alias must be removed');
+
+      // 2. All 4 built-in consumers strictly reject non-plain-object options with TypeError.
+      const badOpts = ['bad', null, 123, []];
+      const baseTrace = await api.analyze('var x = 1;', { z3: false });
+      const baseReport = await taintReport.analyze('var x = 1;', { trace: baseTrace, z3: false });
+      for (const bad of badOpts) {
+        const asyncChecks = [
+          ['cspDerive.derive', () => cspDerive.derive('var x = 1;', bad)],
+          ['fetchTrace.trace', () => fetchTrace.trace('var x = 1;', bad)],
+          ['taintReport.analyze', () => taintReport.analyze('var x = 1;', bad)],
+          ['taintReport.synthesisePocs', () => taintReport.synthesisePocs(baseTrace, bad)],
+          ['domConvert.convertProject', () => domConvert.convertProject({ 'a.js': 'var x = 1;' }, bad)],
+          ['domConvert.convertProjectDetailed', () => domConvert.convertProjectDetailed({ 'a.js': 'var x = 1;' }, bad)],
+        ];
+        for (const [label, call] of asyncChecks) {
+          let err = null;
+          try { await call(); } catch (e) { err = e; }
+          assert(err instanceof TypeError, label + ' must reject invalid options (' + JSON.stringify(bad) + ') with TypeError');
+        }
+        const syncChecks = [
+          ['taintReport.render', () => taintReport.render(baseReport, bad)],
+          ['taintReport.buildReproducer', () => taintReport.buildReproducer({}, { payload: 'x' }, api.defaultTypeDB, bad)],
+          ['domConvert.convertJsFile', () => domConvert.convertJsFile('var x = 1;', baseTrace, 'a.js', bad)],
+          ['domConvert.convertJsFileDetailed', () => domConvert.convertJsFileDetailed('var x = 1;', baseTrace, 'a.js', bad)],
+        ];
+        for (const [label, call] of syncChecks) {
+          let err = null;
+          try { call(); } catch (e) { err = e; }
+          assert(err instanceof TypeError, label + ' must throw TypeError on invalid options (' + JSON.stringify(bad) + ')');
+        }
+      }
+
+      // 3. Proxy MOP coverage across Object.assign, object spread, JSON.stringify,
+      //    for-of, array spread, Array.from, new Set, new Map, Promise.all & Array.isArray.
+      const proxyCases = [
+        ['assign-ownKeys-get', `
+          const p = new Proxy({}, {
+            ownKeys() { return ['x']; },
+            getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; },
+            get(t, k) { return k === 'x' ? location.hash : ''; },
+          });
+          document.body.innerHTML = Object.assign({}, p).x;
+        `, true],
+        ['assign-get-only', `
+          const p = new Proxy({ x: 'safe' }, { get(t, k) { return k === 'x' ? location.hash : t[k]; } });
+          document.body.innerHTML = Object.assign({}, p).x;
+        `, true],
+        ['assign-transparent', `
+          const p = new Proxy({ x: location.hash }, {});
+          document.body.innerHTML = Object.assign({}, p).x;
+        `, true],
+        ['spread-ownKeys-get', `
+          const p = new Proxy({}, {
+            ownKeys() { return ['x']; },
+            getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; },
+            get(t, k) { return k === 'x' ? location.hash : ''; },
+          });
+          document.body.innerHTML = ({ ...p }).x;
+        `, true],
+        ['spread-non-enumerable', `
+          const p = new Proxy({}, {
+            ownKeys() { return ['x']; },
+            getOwnPropertyDescriptor() { return { enumerable: false, configurable: true }; },
+            get() { return location.hash; },
+          });
+          document.body.innerHTML = ({ ...p }).x;
+        `, false],
+        ['json-stringify-proxy', `
+          const p = new Proxy({ x: 'safe' }, { get(t, k) { return k === 'x' ? location.hash : t[k]; } });
+          document.body.innerHTML = JSON.stringify(p);
+        `, true],
+        ['for-of-sym-iter-trap', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          for (const x of p) document.body.innerHTML = x;
+        `, true],
+        ['array-spread-sym-iter-trap', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          document.body.innerHTML = ([...p])[0];
+        `, true],
+        ['array-from-sym-iter-trap', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          document.body.innerHTML = Array.from(p)[0];
+        `, true],
+        ['new-set-sym-iter-trap', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          for (const x of new Set(p)) document.body.innerHTML = x;
+        `, true],
+        ['new-map-sym-iter-trap', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield ['k', location.hash]; }; } });
+          document.body.innerHTML = new Map(p).get('k');
+        `, true],
+        ['for-of-proxy-wrapped-array-trap', `
+          const p = new Proxy(['safe'], { get(t, k) { return k === '0' ? location.hash : t[k]; } });
+          for (const x of p) document.body.innerHTML = x;
+        `, true],
+        ['array-spread-transparent-array-proxy', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = ([...p])[0];
+        `, true],
+        ['promise-all-proxy', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield Promise.resolve(location.hash); }; } });
+          Promise.all(p).then(vals => { document.body.innerHTML = vals[0]; });
+        `, true],
+        ['array-isArray-proxy', `
+          if (Array.isArray(new Proxy([], {}))) document.body.innerHTML = location.hash;
+        `, true],
+        ['array-isArray-revoked', `
+          const r = Proxy.revocable([], {});
+          r.revoke();
+          try { Array.isArray(r.proxy); } catch (e) { document.body.innerHTML = location.hash; }
+        `, true],
+      ];
+      for (const [label, code, expectFlow] of proxyCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assertEqual(res.taintFlows.length >= 1, expectFlow,
+          label + ' expected flow=' + expectFlow + ', got ' + res.taintFlows.length);
+      }
+    },
+  },
+  {
+    name: 'design 24: strict core API validation, unified Proxy/iterable protocol (spread, destructuring, fromEntries, groupBy, Blob, call/apply/bind, hasOwn) & HTML importmap resolution',
+    async fn() {
+      // 1. Strict core API validation across analyze(), createTypeDB(), extendTypeDB().
+      const asyncInvalid = [
+        ['analyze(src, null)', () => api.analyze('var x = 1;', null)],
+        ['analyze({ a: 123 })', () => api.analyze({ 'a.js': 123 })],
+        ['analyze(src, { onFlow: 123 })', () => api.analyze('var x = 1;', { onFlow: 123 })],
+        ['analyze(src, { contextUrl: 123 })', () => api.analyze('var x = 1;', { contextUrl: 123 })],
+        ['analyze(src, { loadExternal: 123 })', () => api.analyze('var x = 1;', { loadExternal: 123 })],
+        ['analyze(src, { fetchExternal: "bad" })', () => api.analyze('var x = 1;', { fetchExternal: 'bad' })],
+        ['analyze(src, { includeUncalledFunctions: 123 })', () => api.analyze('var x = 1;', { includeUncalledFunctions: 123 })],
+        ['analyze(src, { htmlSchemaSources: [123] })', () => api.analyze('var x = 1;', { htmlSchemaSources: [123] })],
+      ];
+      for (const [label, fn] of asyncInvalid) {
+        let err = null;
+        try { await fn(); } catch (e) { err = e; }
+        assert(err instanceof TypeError, label + ' must reject with TypeError');
+      }
+      for (const [label, fn] of [
+        ['createTypeDB(null)', () => api.createTypeDB(null)],
+        ['extendTypeDB(null)', () => api.extendTypeDB(null)],
+      ]) {
+        let err = null;
+        try { fn(); } catch (e) { err = e; }
+        assert(err instanceof TypeError, label + ' must throw TypeError');
+      }
+
+      // 2. Unified iterable & Proxy MOP semantics across call spread, destructuring,
+      //    object rest, Object.fromEntries, Object/Map.groupBy, Blob, call/apply/bind & hasOwn.
+      const jsCases = [
+        ['fn-spread-proxy', `
+          function sink(a) { document.body.innerHTML = a; }
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          sink(...p);
+        `],
+        ['fn-spread-custom-iter', `
+          function sink(a) { document.body.innerHTML = a; }
+          const it = { [Symbol.iterator]() { return { i: 0, next() { return this.i++ === 0 ? { value: location.hash, done: false } : { done: true }; } }; } };
+          sink(...it);
+        `],
+        ['fn-spread-proxy-array', `
+          function sink(a) { document.body.innerHTML = a; }
+          const p = new Proxy(['safe'], { get(t, k) { return k === '0' ? location.hash : t[k]; } });
+          sink(...p);
+        `],
+        ['array-destructure-proxy', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          const [a] = p;
+          document.body.innerHTML = a;
+        `],
+        ['array-destructure-proxy-array', `
+          const p = new Proxy(['safe'], { get(t, k) { return k === '0' ? location.hash : t[k]; } });
+          const [a] = p;
+          document.body.innerHTML = a;
+        `],
+        ['array-destructure-set-rest', `
+          const [a, ...rest] = new Set(['safe', location.hash]);
+          document.body.innerHTML = rest[0];
+        `],
+        ['object-rest-proxy', `
+          const p = new Proxy({}, {
+            ownKeys() { return ['keep', 'x']; },
+            getOwnPropertyDescriptor() { return { enumerable: true, configurable: true }; },
+            get(t, k) { return k === 'x' ? location.hash : 'ok'; },
+          });
+          const { keep, ...rest } = p;
+          document.body.innerHTML = rest.x;
+        `],
+        ['object-fromEntries-proxy', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield ['x', location.hash]; }; } });
+          document.body.innerHTML = Object.fromEntries(p).x;
+        `],
+        ['object-groupBy-proxy', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          document.body.innerHTML = Object.groupBy(p, () => 'k').k[0];
+        `],
+        ['map-groupBy-proxy', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          document.body.innerHTML = Map.groupBy(p, () => 'k').get('k')[0];
+        `],
+        ['proxy-apply-call', `
+          const p = new Proxy(function(){}, { apply(t, thisArg, args) { return args[0]; } });
+          document.body.innerHTML = p.call(null, location.hash);
+        `],
+        ['proxy-apply-apply', `
+          const p = new Proxy(function(){}, { apply(t, thisArg, args) { return args[0]; } });
+          document.body.innerHTML = p.apply(null, [location.hash]);
+        `],
+        ['proxy-apply-bind', `
+          const p = new Proxy(function(){}, { apply(t, thisArg, args) { return args[0]; } });
+          const b = p.bind(null, location.hash);
+          document.body.innerHTML = b();
+        `],
+        ['object-hasOwn-proxy-trap', `
+          let seen = '';
+          const p = new Proxy({}, { getOwnPropertyDescriptor(t, k) { seen = k; return { enumerable: true, configurable: true, value: 1 }; } });
+          Object.hasOwn(p, location.hash);
+          document.body.innerHTML = seen;
+        `],
+        ['hasOwnProperty-call-proxy-trap', `
+          let seen = '';
+          const p = new Proxy({}, { getOwnPropertyDescriptor(t, k) { seen = k; return { enumerable: true, configurable: true, value: 1 }; } });
+          Object.prototype.hasOwnProperty.call(p, location.hash);
+          document.body.innerHTML = seen;
+        `],
+        ['new-blob-proxy', `
+          const p = new Proxy({}, { get(t, k) { if (k === Symbol.iterator) return function* () { yield location.hash; }; } });
+          new Blob(p).text().then(t => { document.body.innerHTML = t; });
+        `],
+      ];
+      for (const [label, code] of jsCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+
+      // 3. HTML <script type="importmap"> resolution (exact, trailing-/, scoped, inline module, dynamic import, malformed JSON).
+      const importMapCases = [
+        ['importmap-exact', {
+          'index.html': '<script type="importmap">{"imports":{"mylib":"./lib.js"}}</script><script type="module" src="./main.js"></script>',
+          'lib.js': 'export const val = location.hash;',
+          'main.js': 'import { val } from "mylib"; document.body.innerHTML = val;',
+        }],
+        ['importmap-prefix', {
+          'index.html': '<script type="importmap">{"imports":{"@app/":"./src/utils/"}}</script><script type="module" src="./main.js"></script>',
+          'src/utils/taint.js': 'export const x = location.hash;',
+          'main.js': 'import { x } from "@app/taint.js"; document.body.innerHTML = x;',
+        }],
+        ['importmap-scoped', {
+          'index.html': '<script type="importmap">{"imports":{"dep":"./safe.js"},"scopes":{"./sub/":{"dep":"./evil.js"}}}</script><script type="module" src="./sub/app.js"></script>',
+          'safe.js': 'export const v = "ok";',
+          'evil.js': 'export const v = location.hash;',
+          'sub/app.js': 'import { v } from "dep"; document.body.innerHTML = v;',
+        }],
+        ['importmap-inline-module', {
+          'index.html': '<script type="importmap">{"imports":{"src":"./lib.js"}}</script><script type="module">import { v } from "src"; document.body.innerHTML = v;</script>',
+          'lib.js': 'export const v = location.hash;',
+        }],
+        ['importmap-dynamic-import', {
+          'index.html': '<script type="importmap">{"imports":{"mylib":"./lib.js"}}</script><script type="module" src="./main.js"></script>',
+          'lib.js': 'export const v = location.hash;',
+          'main.js': 'import("mylib").then(m => { document.body.innerHTML = m.v; });',
+        }],
+        ['importmap-malformed-no-crash', {
+          'index.html': '<script type="importmap">{bad json</script><script>document.body.innerHTML = location.hash;</script>',
+        }],
+      ];
+      for (const [label, files] of importMapCases) {
+        const res = await api.analyze(files, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must resolve importmap and preserve taint flow');
+      }
+    },
+  },
+  {
+    name: 'design 25: Reflect.set Proxy forwarding, Proxy-wrapped Array methods, importmap remote loading, AbortController/AbortSignal & live Request/Response bodies',
+    async fn() {
+      const api = require('../src/index.js');
+
+      const taintCases = [
+        ['reflect-set-forward', `
+          const target = {};
+          const p = new Proxy(target, { set(t, k, v, r) { return Reflect.set(t, k, v, r); } });
+          p.x = location.hash;
+          document.body.innerHTML = target.x;
+        `],
+        ['reflect-set-defineProperty-trap', `
+          const target = {};
+          const p = new Proxy(target, {
+            set(t, k, v, r) { return Reflect.set(t, k, v, r); },
+            defineProperty(t, k, d) { document.body.innerHTML = d.value; return Reflect.defineProperty(t, k, d); },
+          });
+          p.x = location.hash;
+        `],
+        ['proxy-array-map-transparent', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = p.map(x => x)[0];
+        `],
+        ['proxy-array-map-trapped', `
+          const p = new Proxy(['safe'], { get(t, k) { return k === '0' ? location.hash : t[k]; } });
+          document.body.innerHTML = p.map(x => x)[0];
+        `],
+        ['proxy-array-join', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = p.join('');
+        `],
+        ['proxy-array-slice', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = p.slice(0)[0];
+        `],
+        ['proxy-array-forEach', `
+          const p = new Proxy([location.hash], {});
+          p.forEach(x => { document.body.innerHTML = x; });
+        `],
+        ['proxy-array-reduce', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = p.reduce((a, b) => a + b, '');
+        `],
+        ['proxy-array-filter', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = p.filter(Boolean)[0];
+        `],
+        ['proxy-array-concat', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = [].concat(p)[0];
+        `],
+        ['proxy-array-flat', `
+          const p = new Proxy([[location.hash]], {});
+          document.body.innerHTML = p.flat()[0];
+        `],
+        ['proxy-array-nested-flat', `
+          const p = new Proxy([location.hash], {});
+          document.body.innerHTML = [p].flat()[0];
+        `],
+        ['proxy-array-push', `
+          const arr = [];
+          const p = new Proxy(arr, {});
+          p.push(location.hash);
+          document.body.innerHTML = arr[0];
+        `],
+        ['proxy-array-push-set-trap', `
+          const arr = [];
+          const p = new Proxy(arr, { set(t, k, v, r) { return Reflect.set(t, k, v, r); } });
+          p.push(location.hash);
+          document.body.innerHTML = arr[0];
+        `],
+        ['proxy-array-values', `
+          const p = new Proxy([location.hash], {});
+          for (const x of p.values()) document.body.innerHTML = x;
+        `],
+        ['abort-controller-reason', `
+          const ac = new AbortController();
+          ac.abort(location.hash);
+          document.body.innerHTML = ac.signal.reason;
+        `],
+        ['abort-signal-abort', `
+          const s = AbortSignal.abort(location.hash);
+          document.body.innerHTML = s.reason;
+        `],
+        ['abort-signal-throwIfAborted', `
+          const s = AbortSignal.abort(location.hash);
+          try { s.throwIfAborted(); } catch (e) { document.body.innerHTML = e; }
+        `],
+        ['abort-signal-any', `
+          const s = AbortSignal.any([AbortSignal.abort(location.hash)]);
+          document.body.innerHTML = s.reason;
+        `],
+        ['request-body-text', `
+          new Request('https://a.example', { method: 'POST', body: location.hash })
+            .text().then(t => { document.body.innerHTML = t; });
+        `],
+        ['request-body-blob-text', `
+          new Request('https://a.example', { method: 'POST', body: location.hash })
+            .blob().then(b => b.text()).then(t => { document.body.innerHTML = t; });
+        `],
+        ['response-body-tainted', `
+          new Response(location.hash).text().then(t => { document.body.innerHTML = t; });
+        `],
+        ['response-json-tainted', `
+          Response.json({ x: location.hash }).text().then(t => { document.body.innerHTML = t; });
+        `],
+      ];
+      for (const [label, code] of taintCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+
+      // Constant `new Response('safe').text()` must NOT emit a false-positive network taint flow.
+      const safeRes = await api.analyze(
+        "new Response('hello').text().then(t => { document.body.innerHTML = t; });",
+        { z3: false }
+      );
+      assertEqual(safeRes.partial, false, 'safe new Response must not be partial');
+      assertEqual(safeRes.warnings.length, 0, 'safe new Response must emit 0 warnings');
+      assertEqual(safeRes.taintFlows.length, 0, 'constant new Response body must not emit spurious network taint');
+
+      // HTML <script type="importmap"> mapped to a remote URL must invoke loadExternal with the mapped URL.
+      const seenUrls = [];
+      const remoteHtml =
+        '<script type="importmap">{"imports":{"remotePkg":"https://cdn.example/pkg.js"}}</script>' +
+        '<script type="module">import { go } from "remotePkg"; go(location.hash);</script>';
+      const impRes = await api.analyze(remoteHtml, {
+        z3: false,
+        loadExternal: async (url) => {
+          seenUrls.push(url);
+          return url === 'https://cdn.example/pkg.js'
+            ? 'export function go(v) { document.body.innerHTML = v; }'
+            : null;
+        },
+      });
+      assertEqual(impRes.partial, false, 'importmap remote load must not be partial');
+      assertEqual(impRes.warnings.length, 0, 'importmap remote load must emit 0 warnings');
+      assert(seenUrls.includes('https://cdn.example/pkg.js'),
+        'loadExternal must receive the importmap-mapped URL, saw: ' + JSON.stringify(seenUrls));
+      assert(impRes.taintFlows.length >= 1, 'importmap remote module must preserve taint flow');
+    },
+  },
+];
+
+module.exports = { tests };

@@ -1,0 +1,819 @@
+// domain/hamt.js — Persistent 32-way Hash Array Mapped Trie (HAMT) for
+// abstract state overlays (registers and heap cells).
+//
+// Design properties (DESIGN-DECISIONS §D3):
+//   * 32-bit FNV-1a key hash, 5-bit branching factor (32-way), popcount
+//     bitmap-indexed dense child arrays, collision leaves for hash collisions.
+//   * Strictly bounded trie depth: ceil(32 / 5) = 7 levels unconditionally
+//     (zero depth heuristics or flattening thresholds).
+//   * 100% iterative algorithms (explicit heap stacks, zero recursion).
+//   * Zero catch clauses.
+//   * Structural subtree sharing (`nodeA === nodeB`) makes `overlaysDelta`,
+//     `trieForEachDiff`, and `trieEqual` O(changed keys * log_32 N).
+//   * Intra-block unfrozen states accumulate local writes in a small mutable
+//     `own` Map layered over a frozen HAMT root and flush into the persistent
+//     trie on `freezeOverlay`, preserving full compatibility with callers
+//     inspecting `{ own, parent, _trie, _ver, _mutable }`.
+
+'use strict';
+
+const TAG_LEAF = 0;
+const TAG_COLLISION = 1;
+const TAG_BRANCH = 2;
+
+const EMPTY_OVERLAY_MAP = new Map();
+const EMPTY_KEY_SET = new Set();
+
+// --- Hashing & bit manipulation -------------------------------------------
+
+function hashOverlayKey(k) {
+  const s = typeof k === 'string' ? k : String(k);
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  }
+  return h >>> 0;
+}
+
+function popcount32(x) {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+}
+
+// Return the dense child index for `bit` (a single-bit mask `1 << frag`,
+// frag in 0..31) inside a branch with `bitmap`.
+function bitIndex(bitmap, bit) {
+  return popcount32(bitmap & ((bit >>> 0) - 1));
+}
+
+function nodeSize(node) {
+  if (!node) return 0;
+  if (node.tag === TAG_LEAF) return 1;
+  if (node.tag === TAG_COLLISION) return node.entries.length;
+  return node.size;
+}
+
+/**
+ * @typedef {object} TrieNode
+ * @property {0 | 1 | 2} tag
+ * @property {number} [hash]
+ * @property {string} [key]
+ * @property {*} [val]
+ * @property {Array<[string, *]>} [entries]
+ * @property {number} [bitmap]
+ * @property {TrieNode[]} [children]
+ * @property {number} [size]
+ */
+
+/**
+ * @typedef {object} Overlay
+ * @property {Map<string, *>} own
+ * @property {Overlay | null} parent
+ * @property {TrieNode | null} _trie
+ * @property {number} _ver
+ * @property {boolean} _mutable
+ */
+
+/**
+ * Look up `key` in persistent 32-way HAMT `root` in O(log_32 N) (at most 7 steps).
+ * @param {TrieNode | null} root
+ * @param {string} key
+ * @returns {*}
+ */
+function trieGet(root, key) {
+  let node = root;
+  if (!node) return undefined;
+  const h = hashOverlayKey(key);
+  let shift = 0;
+  while (node) {
+    if (node.tag === TAG_LEAF) {
+      return node.key === key ? node.val : undefined;
+    }
+    if (node.tag === TAG_COLLISION) {
+      const entries = node.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) return entries[i][1];
+      }
+      return undefined;
+    }
+    const bit = 1 << ((h >>> shift) & 31);
+    if ((node.bitmap & bit) === 0) return undefined;
+    node = node.children[bitIndex(node.bitmap, bit)];
+    shift += 5;
+  }
+  return undefined;
+}
+
+function trieHas(root, key) {
+  let node = root;
+  if (!node) return false;
+  const h = hashOverlayKey(key);
+  let shift = 0;
+  while (node) {
+    if (node.tag === TAG_LEAF) return node.key === key;
+    if (node.tag === TAG_COLLISION) {
+      const entries = node.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) return true;
+      }
+      return false;
+    }
+    const bit = 1 << ((h >>> shift) & 31);
+    if ((node.bitmap & bit) === 0) return false;
+    node = node.children[bitIndex(node.bitmap, bit)];
+    shift += 5;
+  }
+  return false;
+}
+
+function trieSize(root) {
+  return nodeSize(root);
+}
+
+// Build the minimal branch chain splitting two distinct-hash leaf/collision
+// nodes `existing` and `newLeaf` starting at `startShift`.
+function splitTwoNodes(existing, newLeaf, startShift) {
+  const hA = existing.hash;
+  const hB = newLeaf.hash;
+  const totalSize = nodeSize(existing) + nodeSize(newLeaf);
+  let curShift = startShift;
+  let fragA = (hA >>> curShift) & 31;
+  let fragB = (hB >>> curShift) & 31;
+  const splitFrags = [];
+  while (fragA === fragB && curShift < 32) {
+    splitFrags.push(fragA);
+    curShift += 5;
+    fragA = (hA >>> curShift) & 31;
+    fragB = (hB >>> curShift) & 31;
+  }
+  let sub;
+  if (curShift >= 32) {
+    // Fallback if two nodes ever reached >=32 bits without diverging.
+    const entries = existing.tag === TAG_COLLISION
+      ? existing.entries.concat([[newLeaf.key, newLeaf.val]])
+      : [[existing.key, existing.val], [newLeaf.key, newLeaf.val]];
+    sub = { tag: TAG_COLLISION, hash: hB, entries };
+  } else {
+    const bitA = 1 << fragA;
+    const bitB = 1 << fragB;
+    const children = fragA < fragB ? [existing, newLeaf] : [newLeaf, existing];
+    sub = { tag: TAG_BRANCH, bitmap: (bitA | bitB) | 0, children, size: totalSize };
+  }
+  for (let si = splitFrags.length - 1; si >= 0; si--) {
+    sub = { tag: TAG_BRANCH, bitmap: (1 << splitFrags[si]) | 0, children: [sub], size: totalSize };
+  }
+  return sub;
+}
+
+function trieSet(root, key, val) {
+  const h = hashOverlayKey(key);
+  if (!root) return { tag: TAG_LEAF, hash: h, key, val };
+
+  const pathNodes = [];
+  const pathIdx = [];
+  let node = root;
+  let shift = 0;
+  let replacement = null;
+  let deltaSize = 0;
+  let insertAtBottom = false;
+  let insertBit = 0;
+  let insertIdx = 0;
+
+  while (true) {
+    if (node.tag === TAG_LEAF) {
+      if (node.key === key) {
+        if (node.val === val) return root;
+        replacement = { tag: TAG_LEAF, hash: h, key, val };
+        deltaSize = 0;
+        break;
+      }
+      deltaSize = 1;
+      if (node.hash === h) {
+        replacement = { tag: TAG_COLLISION, hash: h, entries: [[node.key, node.val], [key, val]] };
+        break;
+      }
+      replacement = splitTwoNodes(node, { tag: TAG_LEAF, hash: h, key, val }, shift);
+      break;
+    }
+    if (node.tag === TAG_COLLISION) {
+      if (node.hash === h) {
+        const entries = node.entries;
+        let found = -1;
+        for (let i = 0; i < entries.length; i++) {
+          if (entries[i][0] === key) { found = i; break; }
+        }
+        if (found >= 0 && entries[found][1] === val) return root;
+        const next = entries.slice();
+        if (found >= 0) {
+          next[found] = [key, val];
+          deltaSize = 0;
+        } else {
+          next.push([key, val]);
+          deltaSize = 1;
+        }
+        replacement = { tag: TAG_COLLISION, hash: h, entries: next };
+        break;
+      }
+      deltaSize = 1;
+      replacement = splitTwoNodes(node, { tag: TAG_LEAF, hash: h, key, val }, shift);
+      break;
+    }
+
+    const frag = (h >>> shift) & 31;
+    const bit = 1 << frag;
+    const idx = bitIndex(node.bitmap, bit);
+    if ((node.bitmap & bit) === 0) {
+      // Empty slot in this branch: insert leaf into dense children array.
+      replacement = { tag: TAG_LEAF, hash: h, key, val };
+      deltaSize = 1;
+      insertAtBottom = true;
+      insertBit = bit;
+      insertIdx = idx;
+      pathNodes.push(node);
+      pathIdx.push(idx);
+      break;
+    }
+    pathNodes.push(node);
+    pathIdx.push(idx);
+    node = node.children[idx];
+    shift += 5;
+  }
+
+  let cur = replacement;
+  let start = pathNodes.length - 1;
+  if (insertAtBottom && start >= 0) {
+    const bottom = pathNodes[start];
+    const oldCh = bottom.children;
+    const len = oldCh.length;
+    const nextCh = new Array(len + 1);
+    for (let j = 0; j < insertIdx; j++) nextCh[j] = oldCh[j];
+    nextCh[insertIdx] = cur;
+    for (let j = insertIdx; j < len; j++) nextCh[j + 1] = oldCh[j];
+    cur = {
+      tag: TAG_BRANCH,
+      bitmap: (bottom.bitmap | insertBit) | 0,
+      children: nextCh,
+      size: bottom.size + 1,
+    };
+    start--;
+  }
+  for (let i = start; i >= 0; i--) {
+    const parent = pathNodes[i];
+    const nextCh = parent.children.slice();
+    nextCh[pathIdx[i]] = cur;
+    cur = {
+      tag: TAG_BRANCH,
+      bitmap: parent.bitmap,
+      children: nextCh,
+      size: parent.size + deltaSize,
+    };
+  }
+  return cur;
+}
+
+function trieDelete(root, key) {
+  if (!root) return null;
+  const h = hashOverlayKey(key);
+  const pathNodes = [];
+  const pathBits = [];
+  const pathIdx = [];
+  let node = root;
+  let shift = 0;
+  let replacement = null;
+
+  while (true) {
+    if (node.tag === TAG_LEAF) {
+      if (node.key !== key) return root;
+      replacement = null;
+      break;
+    }
+    if (node.tag === TAG_COLLISION) {
+      if (node.hash !== h) return root;
+      const entries = node.entries;
+      let found = -1;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) { found = i; break; }
+      }
+      if (found < 0) return root;
+      if (entries.length === 2) {
+        const keep = entries[found === 0 ? 1 : 0];
+        replacement = { tag: TAG_LEAF, hash: h, key: keep[0], val: keep[1] };
+      } else {
+        const next = new Array(entries.length - 1);
+        for (let i = 0; i < found; i++) next[i] = entries[i];
+        for (let i = found + 1; i < entries.length; i++) next[i - 1] = entries[i];
+        replacement = { tag: TAG_COLLISION, hash: h, entries: next };
+      }
+      break;
+    }
+    const bit = 1 << ((h >>> shift) & 31);
+    if ((node.bitmap & bit) === 0) return root;
+    const idx = bitIndex(node.bitmap, bit);
+    pathNodes.push(node);
+    pathBits.push(bit);
+    pathIdx.push(idx);
+    node = node.children[idx];
+    shift += 5;
+  }
+
+  let cur = replacement;
+  for (let i = pathNodes.length - 1; i >= 0; i--) {
+    const parent = pathNodes[i];
+    const bit = pathBits[i];
+    const idx = pathIdx[i];
+    const oldCh = parent.children;
+    if (cur === null) {
+      const nextBitmap = (parent.bitmap ^ bit) | 0;
+      if (nextBitmap === 0) {
+        cur = null;
+      } else if (oldCh.length === 2) {
+        const sole = oldCh[idx === 0 ? 1 : 0];
+        cur = sole.tag !== TAG_BRANCH
+          ? sole
+          : { tag: TAG_BRANCH, bitmap: nextBitmap, children: [sole], size: parent.size - 1 };
+      } else {
+        const len = oldCh.length;
+        const nextCh = new Array(len - 1);
+        for (let j = 0; j < idx; j++) nextCh[j] = oldCh[j];
+        for (let j = idx + 1; j < len; j++) nextCh[j - 1] = oldCh[j];
+        cur = { tag: TAG_BRANCH, bitmap: nextBitmap, children: nextCh, size: parent.size - 1 };
+      }
+    } else if (oldCh.length === 1 && cur.tag !== TAG_BRANCH) {
+      // Canonical leaf/collision compression across single-child branch chains.
+      continue;
+    } else {
+      const nextCh = oldCh.slice();
+      nextCh[idx] = cur;
+      cur = { tag: TAG_BRANCH, bitmap: parent.bitmap, children: nextCh, size: parent.size - 1 };
+    }
+  }
+  return cur;
+}
+
+function trieSetMany(root, mapOrEntries) {
+  let cur = root;
+  if (!mapOrEntries) return cur;
+  if (mapOrEntries instanceof Map) {
+    for (const [k, v] of mapOrEntries) {
+      cur = trieSet(cur, k, v);
+    }
+    return cur;
+  }
+  if (typeof mapOrEntries[Symbol.iterator] === 'function') {
+    for (const entry of mapOrEntries) {
+      cur = trieSet(cur, entry[0], entry[1]);
+    }
+    return cur;
+  }
+  const keys = Object.keys(mapOrEntries);
+  for (let i = 0; i < keys.length; i++) {
+    cur = trieSet(cur, keys[i], mapOrEntries[keys[i]]);
+  }
+  return cur;
+}
+
+function collectSubtreeKeys(node, out) {
+  if (!node) return;
+  const stack = [node];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.tag === TAG_LEAF) {
+      out.add(n.key);
+    } else if (n.tag === TAG_COLLISION) {
+      const entries = n.entries;
+      for (let i = 0; i < entries.length; i++) out.add(entries[i][0]);
+    } else {
+      const ch = n.children;
+      for (let i = 0; i < ch.length; i++) stack.push(ch[i]);
+    }
+  }
+}
+
+function trieDeltaKeys(rootA, rootB, out) {
+  if (rootA === rootB) return;
+  const stack = [[rootA, rootB]];
+  while (stack.length > 0) {
+    const pair = stack.pop();
+    const a = pair[0], b = pair[1];
+    if (a === b) continue;
+    if (!a) { collectSubtreeKeys(b, out); continue; }
+    if (!b) { collectSubtreeKeys(a, out); continue; }
+    if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
+      let mask = (a.bitmap | b.bitmap) | 0;
+      const bmA = a.bitmap;
+      const bmB = b.bitmap;
+      const ca = a.children;
+      const cb = b.children;
+      let ia = 0;
+      let ib = 0;
+      while (mask !== 0) {
+        const bit = mask & -mask;
+        mask ^= bit;
+        const inA = (bmA & bit) !== 0;
+        const inB = (bmB & bit) !== 0;
+        const childA = inA ? ca[ia++] : null;
+        const childB = inB ? cb[ib++] : null;
+        if (childA !== childB) stack.push([childA, childB]);
+      }
+      continue;
+    }
+    if (a.tag === TAG_LEAF && b.tag === TAG_LEAF) {
+      if (a.key === b.key) {
+        if (a.val !== b.val) out.add(a.key);
+      } else {
+        out.add(a.key);
+        out.add(b.key);
+      }
+      continue;
+    }
+    collectSubtreeKeys(a, out);
+    collectSubtreeKeys(b, out);
+  }
+}
+
+// trieForEachDiff(rootA, rootB, visitor) — visit every key where `rootA`
+// and `rootB` differ (skipping shared subtrees in O(1)). Stops early as
+// soon as `visitor(key, valA, valB)` returns `false`.
+function trieForEachDiff(rootA, rootB, visitor) {
+  if (rootA === rootB) return true;
+  const stack = [[rootA, rootB]];
+  while (stack.length > 0) {
+    const pair = stack.pop();
+    const a = pair[0], b = pair[1];
+    if (a === b) continue;
+    if (!a) {
+      const sub = [b];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === TAG_LEAF) {
+          if (visitor(n.key, undefined, n.val) === false) return false;
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            if (visitor(entries[i][0], undefined, entries[i][1]) === false) return false;
+          }
+        } else {
+          const ch = n.children;
+          for (let i = 0; i < ch.length; i++) sub.push(ch[i]);
+        }
+      }
+      continue;
+    }
+    if (!b) {
+      const sub = [a];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === TAG_LEAF) {
+          if (visitor(n.key, n.val, undefined) === false) return false;
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            if (visitor(entries[i][0], entries[i][1], undefined) === false) return false;
+          }
+        } else {
+          const ch = n.children;
+          for (let i = 0; i < ch.length; i++) sub.push(ch[i]);
+        }
+      }
+      continue;
+    }
+    if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
+      let mask = (a.bitmap | b.bitmap) | 0;
+      const bmA = a.bitmap;
+      const bmB = b.bitmap;
+      const ca = a.children;
+      const cb = b.children;
+      let ia = 0;
+      let ib = 0;
+      while (mask !== 0) {
+        const bit = mask & -mask;
+        mask ^= bit;
+        const inA = (bmA & bit) !== 0;
+        const inB = (bmB & bit) !== 0;
+        const childA = inA ? ca[ia++] : null;
+        const childB = inB ? cb[ib++] : null;
+        if (childA !== childB) stack.push([childA, childB]);
+      }
+      continue;
+    }
+    if (a.tag === TAG_LEAF && b.tag === TAG_LEAF) {
+      if (a.key === b.key) {
+        if (a.val !== b.val && visitor(a.key, a.val, b.val) === false) return false;
+      } else {
+        if (visitor(a.key, a.val, undefined) === false) return false;
+        if (visitor(b.key, undefined, b.val) === false) return false;
+      }
+      continue;
+    }
+    // Mixed branch vs leaf / collision: collect keys of both subtrees and
+    // compare exact values in both roots.
+    const keys = new Set();
+    collectSubtreeKeys(a, keys);
+    collectSubtreeKeys(b, keys);
+    for (const k of keys) {
+      const va = trieGet(rootA, k);
+      const vb = trieGet(rootB, k);
+      if (va !== vb && visitor(k, va, vb) === false) return false;
+    }
+  }
+  return true;
+}
+
+function trieEqual(rootA, rootB, valEq) {
+  if (rootA === rootB) return true;
+  if (nodeSize(rootA) !== nodeSize(rootB)) return false;
+  const eq = valEq || null;
+  return trieForEachDiff(rootA, rootB, (k, va, vb) => {
+    if (va === undefined || vb === undefined) return false;
+    return eq ? !!eq(va, vb) : va === vb;
+  });
+}
+
+function trieForEach(root, fn) {
+  if (!root) return;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.tag === TAG_LEAF) {
+      fn(n.val, n.key);
+    } else if (n.tag === TAG_COLLISION) {
+      const entries = n.entries;
+      for (let i = 0; i < entries.length; i++) fn(entries[i][1], entries[i][0]);
+    } else {
+      const ch = n.children;
+      for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]);
+    }
+  }
+}
+
+function* trieEntries(root) {
+  if (!root) return;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.tag === TAG_LEAF) {
+      yield [n.key, n.val];
+    } else if (n.tag === TAG_COLLISION) {
+      const entries = n.entries;
+      for (let i = 0; i < entries.length; i++) yield entries[i];
+    } else {
+      const ch = n.children;
+      for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]);
+    }
+  }
+}
+
+// --- Overlay facade over persistent HAMT trie ---
+
+const EMPTY_FROZEN_OVERLAY = Object.freeze({
+  own: EMPTY_OVERLAY_MAP,
+  parent: null,
+  _trie: null,
+  _ver: 0,
+  _mutable: false,
+});
+
+function makeFrozenOverlay(trie) {
+  if (!trie) return EMPTY_FROZEN_OVERLAY;
+  return { own: EMPTY_OVERLAY_MAP, parent: null, _trie: trie, _ver: 0, _mutable: false };
+}
+
+function overlayToTrie(overlay) {
+  if (!overlay) return null;
+  if (!overlay.own || overlay.own.size === 0) return overlay._trie;
+  return trieSetMany(overlay._trie, overlay.own);
+}
+
+function freezeOverlay(overlay) {
+  if (!overlay) return EMPTY_FROZEN_OVERLAY;
+  if (overlay._trie !== undefined && !overlay._mutable && (!overlay.own || overlay.own.size === 0)) {
+    return overlay;
+  }
+  if (overlay._mutable && overlay.own.size === 0 && overlay.parent) {
+    return overlay.parent;
+  }
+  return makeFrozenOverlay(overlayToTrie(overlay));
+}
+
+function createEmptyOverlay() {
+  return EMPTY_FROZEN_OVERLAY;
+}
+
+function overlayChild(parent) {
+  const frozen = freezeOverlay(parent);
+  return { own: new Map(), parent: frozen, _trie: frozen._trie, _ver: 0, _mutable: true };
+}
+
+function flushMutableOverlayInPlace(overlay) {
+  if (!overlay) return EMPTY_FROZEN_OVERLAY;
+  if (overlay._mutable && overlay.own.size > 0) {
+    overlay._trie = trieSetMany(overlay._trie, overlay.own);
+    overlay.own.clear();
+    overlay.parent = makeFrozenOverlay(overlay._trie);
+  }
+  return overlay._mutable ? (overlay.parent || makeFrozenOverlay(overlay._trie)) : freezeOverlay(overlay);
+}
+
+function overlaySet(overlay, key, value) {
+  const baseTrie = overlayToTrie(overlay);
+  const nextTrie = trieSet(baseTrie, key, value);
+  if (overlay && overlay._trie !== undefined && !overlay._mutable &&
+      (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
+    return overlay;
+  }
+  return makeFrozenOverlay(nextTrie);
+}
+
+function overlayDelete(overlay, key) {
+  if (!overlay) return EMPTY_FROZEN_OVERLAY;
+  const baseTrie = overlayToTrie(overlay);
+  const nextTrie = trieDelete(baseTrie, key);
+  if (overlay._trie !== undefined && !overlay._mutable &&
+      (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
+    return overlay;
+  }
+  return makeFrozenOverlay(nextTrie);
+}
+
+function overlayMergeMap(overlay, map) {
+  if (!map || (map instanceof Map && map.size === 0)) return freezeOverlay(overlay);
+  const baseTrie = overlayToTrie(overlay);
+  const nextTrie = trieSetMany(baseTrie, map);
+  if (overlay && overlay._trie !== undefined && !overlay._mutable &&
+      (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
+    return overlay;
+  }
+  return makeFrozenOverlay(nextTrie);
+}
+
+function overlayFromMap(map) {
+  return overlayMergeMap(EMPTY_FROZEN_OVERLAY, map);
+}
+
+function overlayGet(overlay, key) {
+  if (!overlay) return undefined;
+  if (overlay._trie !== undefined) {
+    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
+      return overlay.own.get(key);
+    }
+    return trieGet(overlay._trie, key);
+  }
+  let o = overlay;
+  while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
+      return trieGet(o._trie, key);
+    }
+    if (o.own.has(key)) return o.own.get(key);
+    o = o.parent;
+  }
+  return undefined;
+}
+
+function overlayHas(overlay, key) {
+  if (!overlay) return false;
+  if (overlay._trie !== undefined) {
+    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) return true;
+    return trieHas(overlay._trie, key);
+  }
+  let o = overlay;
+  while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0 && o.own.has(key)) return true;
+      return trieHas(o._trie, key);
+    }
+    if (o.own.has(key)) return true;
+    o = o.parent;
+  }
+  return false;
+}
+
+// Iterate every key->value pair in an overlay, yielding the topmost write
+// for each key (skipping shadowed entries).
+function* overlayEntries(overlay) {
+  if (!overlay) return;
+  if (overlay._trie !== undefined) {
+    if (!overlay.own || overlay.own.size === 0) {
+      yield* trieEntries(overlay._trie);
+      return;
+    }
+    const seen = new Set();
+    for (const [k, v] of overlay.own) {
+      seen.add(k);
+      yield [k, v];
+    }
+    for (const entry of trieEntries(overlay._trie)) {
+      if (!seen.has(entry[0])) yield entry;
+    }
+    return;
+  }
+  const seen = new Set();
+  let o = overlay;
+  while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0) {
+        for (const [k, v] of o.own) {
+          if (seen.has(k)) continue;
+          seen.add(k);
+          yield [k, v];
+        }
+      }
+      for (const entry of trieEntries(o._trie)) {
+        if (!seen.has(entry[0])) { seen.add(entry[0]); yield entry; }
+      }
+      return;
+    }
+    for (const [k, v] of o.own) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      yield [k, v];
+    }
+    o = o.parent;
+  }
+}
+
+function overlayKeys(overlay) {
+  const out = [];
+  for (const [k] of overlayEntries(overlay)) out.push(k);
+  return out;
+}
+
+function overlayForEach(overlay, fn) {
+  if (!overlay) return;
+  if (overlay._trie !== undefined && (!overlay.own || overlay.own.size === 0)) {
+    trieForEach(overlay._trie, (v, k) => fn(v, k, overlay));
+    return;
+  }
+  for (const [k, v] of overlayEntries(overlay)) fn(v, k, overlay);
+}
+
+function overlaySize(overlay) {
+  if (!overlay) return 0;
+  if (overlay._trie !== undefined) {
+    const base = trieSize(overlay._trie);
+    if (!overlay.own || overlay.own.size === 0) return base;
+    let added = 0;
+    for (const k of overlay.own.keys()) {
+      if (!trieHas(overlay._trie, k)) added++;
+    }
+    return base + added;
+  }
+  let n = 0;
+  for (const _ of overlayEntries(overlay)) n++;
+  return n;
+}
+
+// Collapse an overlay into a single flat Map.
+function overlayFlatten(overlay) {
+  const out = new Map();
+  for (const [k, v] of overlayEntries(overlay)) out.set(k, v);
+  return out;
+}
+
+function overlayEqual(a, b, valEq) {
+  if (a === b) return true;
+  return trieEqual(overlayToTrie(a), overlayToTrie(b), valEq);
+}
+
+// Compute the set of keys that may differ between overlays `a` and `b`.
+// Structural sharing in the persistent 32-way HAMT skips every unchanged
+// subtree in O(1), so comparing two large states that differ on K keys
+// takes O(K * log_32 N) time.
+function overlaysDelta(a, b) {
+  if (a === b) return { shared: a, keys: EMPTY_KEY_SET };
+  const ta = overlayToTrie(a);
+  const tb = overlayToTrie(b);
+  if (ta === tb) return { shared: a, keys: EMPTY_KEY_SET };
+  const keys = new Set();
+  trieDeltaKeys(ta, tb, keys);
+  return { shared: null, keys };
+}
+
+module.exports = {
+  trieGet,
+  trieForEachDiff,
+  overlayToTrie,
+  overlayFreeze: freezeOverlay,
+  overlayEmpty: createEmptyOverlay,
+  overlayChild,
+  flushMutableOverlayInPlace,
+  overlayGet,
+  overlayHas,
+  overlaySet,
+  overlayDelete,
+  overlayMergeMap,
+  overlayFromMap,
+  overlayEntries,
+  overlayKeys,
+  overlayForEach,
+  overlaySize,
+  overlayFlatten,
+  overlayEqual,
+  overlaysDelta,
+};

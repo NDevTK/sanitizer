@@ -1,0 +1,449 @@
+// pipeline/finalize.js — Stage 3 of the analysis pipeline
+//
+// Projects per-unit analysis results into the public Trace schema (stripping
+// engine-internal value facets via ValueView.projectValue, remapping inline
+// HTML locations, merging multi-variant B4 observations), then runs the
+// post-pass Z3 refutation, fires streaming finding watchers, evaluates
+// rejected assumptions, and delivers warnings to an optional logger.
+
+'use strict';
+
+const { REASONS } = require('../assumptions.js');
+const { deepFreeze } = require('../immutable.js');
+const D = require('../domain.js');
+const { overlayEntries } = D;
+const HTML = require('../html/tree-builder.js');
+const ValueView = require('../value-view.js');
+const {
+  remapLocation,
+  remapHandlerContext,
+  remapFlowLocations,
+  remapLocationField,
+} = require('./prepare.js');
+const { checkAborted } = require('./context.js');
+
+// Iteratively join two trace-projected Values while preserving `.props` and
+// `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
+// and DOM mutations retain all reachable URLs, headers, and bodies instead of
+// keeping only the first B4 variant). Strictly iterative; zero recursion.
+function joinSnappedValue(rootA, rootB, db) {
+  if (!rootA) return rootB;
+  if (!rootB) return rootA;
+  const isSnappedPair = (x, y) =>
+    x && y && x.kind === D.V.OBJECT && y.kind === D.V.OBJECT && x.objId === y.objId &&
+    (x.props || y.props || x.entries || y.entries);
+  if (!isSnappedPair(rootA, rootB)) return D.join(rootA, rootB, db);
+
+  const rootHolder = { result: null };
+  const stack = [{ a: rootA, b: rootB, target: rootHolder, key: 'result', phase: 0 }];
+  while (stack.length > 0) {
+    const fr = stack[stack.length - 1];
+    if (!fr.a) { fr.target[fr.key] = fr.b; stack.pop(); continue; }
+    if (!fr.b) { fr.target[fr.key] = fr.a; stack.pop(); continue; }
+    if (!isSnappedPair(fr.a, fr.b)) {
+      fr.target[fr.key] = D.join(fr.a, fr.b, db);
+      stack.pop();
+      continue;
+    }
+    if (fr.phase === 0) {
+      fr.phase = 1;
+      fr.mergedProps = Object.create(null);
+      fr.entrySlots = null;
+      const pa = fr.a.props || Object.create(null);
+      const pb = fr.b.props || Object.create(null);
+      const keys = Object.keys(pa);
+      for (const k in pb) {
+        if (!Object.prototype.hasOwnProperty.call(pa, k)) keys.push(k);
+      }
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const k = keys[i];
+        const va = pa[k];
+        const vb = pb[k];
+        if (va !== undefined && vb !== undefined) {
+          stack.push({ a: va, b: vb, target: fr.mergedProps, key: k, phase: 0 });
+        } else {
+          fr.mergedProps[k] = va !== undefined ? va : vb;
+        }
+      }
+      if (fr.a.entries || fr.b.entries) {
+        const order = [];
+        const mapA = new Map();
+        const mapB = new Map();
+        const addToMap = (arr, m) => {
+          for (let i = 0; i < arr.length; i++) {
+            const e = arr[i];
+            if (!mapA.has(e.key) && !mapB.has(e.key)) order.push(e.key);
+            m.set(e.key, m.has(e.key) ? D.join(m.get(e.key), e.value, db) : e.value);
+          }
+        };
+        if (fr.a.entries) addToMap(fr.a.entries, mapA);
+        if (fr.b.entries) addToMap(fr.b.entries, mapB);
+        fr.entryOrder = order;
+        fr.entrySlots = Object.create(null);
+        for (let i = order.length - 1; i >= 0; i--) {
+          const k = order[i];
+          const ea = mapA.get(k);
+          const eb = mapB.get(k);
+          if (ea !== undefined && eb !== undefined) {
+            stack.push({ a: ea, b: eb, target: fr.entrySlots, key: k, phase: 0 });
+          } else {
+            fr.entrySlots[k] = ea !== undefined ? ea : eb;
+          }
+        }
+      }
+      continue;
+    }
+    stack.pop();
+    const base = D.join(fr.a, fr.b, db);
+    const extra = { props: Object.freeze(fr.mergedProps) };
+    if (fr.entrySlots) {
+      const mergedEntries = new Array(fr.entryOrder.length);
+      for (let i = 0; i < fr.entryOrder.length; i++) {
+        const k = fr.entryOrder[i];
+        mergedEntries[i] = Object.freeze({ key: k, value: fr.entrySlots[k] });
+      }
+      extra.entries = Object.freeze(mergedEntries);
+    }
+    fr.target[fr.key] = Object.freeze(Object.assign({}, base, extra));
+  }
+  return rootHolder.result;
+}
+
+function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin) {
+  const db = ctx.typeDB;
+
+  if (result.exitState && result.exitState.regs) {
+    for (const [reg, value] of overlayEntries(result.exitState.regs)) {
+      trace.bindings[reg] = ValueView.projectValue(value);
+    }
+  }
+
+  // Named variable value sets (`trace.mayBe` / `query.valueSetOf`).
+  if (ctx._fnMayBe) {
+    for (const name in ctx._fnMayBe) {
+      const projected = ValueView.projectValue(ctx._fnMayBe[name]);
+      trace.mayBe[name] = trace.mayBe[name]
+        ? D.join(trace.mayBe[name], projected, db)
+        : projected;
+    }
+  }
+  if (module.top && module.top._finalScope && result.exitState && result.exitState.regs) {
+    for (const varName in module.top._finalScope) {
+      const reg = module.top._finalScope[varName];
+      const val = D.getReg(result.exitState, reg);
+      if (!val || val.kind === D.V.BOTTOM) continue;
+      const projected = ValueView.projectValue(val);
+      trace.mayBe[varName] = trace.mayBe[varName]
+        ? D.join(trace.mayBe[varName], projected, db)
+        : projected;
+    }
+  }
+
+  // Reachability: record reachability across ALL functions in the
+  // module (top-level, nested functions, and callbacks), remapping
+  // inline-script filenames back to their originating HTML file.
+  for (const fn of module.functions) {
+    if (!fn || !fn.cfg) continue;
+    for (const [blockId, block] of fn.cfg.blocks) {
+      const reached = (fn === module.top && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
+        !!(ctx._reachedBlocks && ctx._reachedBlocks.has(fn.id + ':' + blockId));
+      for (const instr of block.instructions) {
+        const rawLoc = module.sourceMap.get(instr._id);
+        if (rawLoc) {
+          const loc = remapLocation(rawLoc, inlineOrigin);
+          trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
+        }
+      }
+    }
+  }
+
+  // Copy taint flows emitted during the walk into the trace.
+  // `watchers.onFinding` is fired after Z3 post-pass refutation
+  // so streaming consumers never receive refuted dead-branch flows.
+  for (const flow of ctx.taintFlows) {
+    remapFlowLocations(flow, inlineOrigin);
+    trace.taintFlows.push(flow);
+  }
+
+  // Taint escapes: same location remapping; ids are trace-global,
+  // and `expression` is the source text of the call / assignment.
+  for (const esc of ctx.taintEscapes) {
+    const rawSite = esc.site;
+    const srcText = rawSite && rawSite.file != null ? workingFiles[rawSite.file] : null;
+    esc.expression = (typeof srcText === 'string' && rawSite.pos != null && rawSite.endPos != null)
+      ? srcText.slice(rawSite.pos, rawSite.endPos)
+      : null;
+    esc.site = remapLocation(rawSite, inlineOrigin);
+    for (const s of esc.source) {
+      if (s && s.location) s.location = remapLocation(s.location, inlineOrigin);
+      if (s && s.handlerContext) s.handlerContext = remapHandlerContext(s.handlerContext, inlineOrigin);
+    }
+    esc.id = trace.taintEscapes.length + 1;
+    trace.taintEscapes.push(esc);
+  }
+
+  if (ctx._symbolTable) {
+    for (const name in ctx._symbolTable) {
+      if (trace.symbolTable[name]) continue;
+      const entry = Object.assign({}, ctx._symbolTable[name]);
+      entry.location = remapLocation(entry.location, inlineOrigin);
+      if (entry.handlerContext) {
+        entry.handlerContext = remapHandlerContext(entry.handlerContext, inlineOrigin);
+      }
+      trace.symbolTable[name] = entry;
+    }
+  }
+
+  if (ctx._symChildren) {
+    for (const parent in ctx._symChildren) {
+      if (!trace.sourceSchema[parent]) {
+        trace.sourceSchema[parent] = [];
+      }
+      const seen = new Set(trace.sourceSchema[parent].map(c => c.name));
+      for (const c of ctx._symChildren[parent]) {
+        if (!seen.has(c.name)) {
+          trace.sourceSchema[parent].push(c);
+          seen.add(c.name);
+        }
+      }
+    }
+  }
+
+  // Merge multi-variant B4 observations at the same `(file, pos, kind)` site
+  // so an empty/static 0-iteration loop variant never masks a dynamic/tainted
+  // variant or tricks dom-convert into replacing dynamic HTML with `""`.
+  const mergedIhBySite = new Map();
+  const mergedIhList = [];
+  for (const ih of ctx.innerHtmlAssignments) {
+    const siteKey = (ih.location ? ih.location.file + ':' + ih.location.pos : '?') +
+      '|' + (ih.kind || ih.prop || '');
+    const prev = mergedIhBySite.get(siteKey);
+    if (prev) {
+      if (ih.value) {
+        prev.value = prev.value ? D.join(prev.value, ih.value, db) : ih.value;
+      }
+      if (ih.labels && ih.labels.length > 0) {
+        const lset = new Set(prev.labels || []);
+        for (const l of ih.labels) lset.add(l);
+        prev.labels = Array.from(lset).sort();
+      }
+    } else {
+      const entry = Object.assign({}, ih, {
+        labels: Array.isArray(ih.labels) ? ih.labels.slice() : [],
+      });
+      mergedIhBySite.set(siteKey, entry);
+      mergedIhList.push(entry);
+    }
+  }
+  for (const ih of mergedIhList) {
+    if (ih.value) ih.value = ValueView.projectValue(ih.value);
+    const v = ih.value;
+    if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+      ih.parsedHtml = HTML.parse(v.value);
+      ih.htmlTokens = HTML.tokenize(v.value);
+      ih.concrete = v.value;
+    } else {
+      ih.parsedHtml = null;
+      ih.htmlTokens = null;
+      ih.concrete = null;
+    }
+    remapLocationField(ih, inlineOrigin);
+    trace.innerHtmlAssignments.push(ih);
+  }
+
+  const mergedCallByKey = new Map();
+  const dedupCalls = [];
+  for (const c of ctx.calls) {
+    if (c.site) c.site = remapLocation(c.site, inlineOrigin);
+    const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
+      '|' + ((c.callee && c.callee.typeName) || '') +
+      '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '');
+    const prev = mergedCallByKey.get(ck);
+    if (prev) {
+      const maxLen = Math.max((prev.args && prev.args.length) || 0, (c.args && c.args.length) || 0);
+      const nextArgs = new Array(maxLen);
+      for (let ai = 0; ai < maxLen; ai++) {
+        const pa = prev.args && ai < prev.args.length ? prev.args[ai] : null;
+        const ca = c.args && ai < c.args.length ? c.args[ai] : null;
+        nextArgs[ai] = (pa && ca) ? joinSnappedValue(pa, ca, db) : (pa || ca);
+      }
+      prev.args = nextArgs;
+      if (c.thisArg) {
+        prev.thisArg = prev.thisArg ? D.join(prev.thisArg, c.thisArg, db) : c.thisArg;
+      }
+      if (c.resolved) {
+        const pr = prev.resolved;
+        if (!pr) {
+          prev.resolved = c.resolved;
+        } else {
+          prev.resolved = Object.freeze({
+            isUserClosure: !!(pr.isUserClosure && c.resolved.isUserClosure),
+            targetType: pr.targetType || c.resolved.targetType || null,
+            prop: pr.prop || c.resolved.prop || null,
+            effect: pr.effect || c.resolved.effect || null,
+            returnType: pr.returnType || c.resolved.returnType || null,
+          });
+        }
+      }
+      prev.pathFormula = D.joinPaths(prev.pathFormula, c.pathFormula);
+    } else {
+      const entry = Object.assign({}, c, {
+        args: Array.isArray(c.args) ? c.args.slice() : [],
+      });
+      mergedCallByKey.set(ck, entry);
+      dedupCalls.push(entry);
+      trace.calls.push(entry);
+    }
+  }
+  for (const entry of dedupCalls) {
+    if (Array.isArray(entry.args)) {
+      for (let ai = 0; ai < entry.args.length; ai++) {
+        if (entry.args[ai]) entry.args[ai] = ValueView.projectValue(entry.args[ai]);
+      }
+    }
+    if (entry.thisArg) entry.thisArg = ValueView.projectValue(entry.thisArg);
+    if (entry.callee && entry.callee.value) {
+      entry.callee = Object.assign({}, entry.callee, {
+        value: ValueView.projectValue(entry.callee.value),
+      });
+    }
+  }
+
+  const seenStrKeys = new Set();
+  for (const s of ctx.stringLiterals) {
+    if (s.site) s.site = remapLocation(s.site, inlineOrigin);
+    remapLocationField(s, inlineOrigin);
+    const sk = (s.site ? s.site.file + ':' + s.site.pos : '?') + '|' + (s.context || '') + '|' + s.value;
+    if (seenStrKeys.has(sk)) continue;
+    seenStrKeys.add(sk);
+    trace.stringLiterals.push(s);
+  }
+
+  const mergedDomByKey = new Map();
+  const dedupDom = [];
+  for (const d of ctx.domMutations) {
+    if (d.site) d.site = remapLocation(d.site, inlineOrigin);
+    const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '');
+    const prev = mergedDomByKey.get(dk);
+    if (prev) {
+      if (d.value) {
+        prev.value = prev.value ? D.join(prev.value, d.value, db) : d.value;
+      }
+      if (Array.isArray(d.args) || Array.isArray(prev.args)) {
+        const maxLen = Math.max((prev.args && prev.args.length) || 0, (d.args && d.args.length) || 0);
+        const nextArgs = new Array(maxLen);
+        for (let ai = 0; ai < maxLen; ai++) {
+          const pa = prev.args && ai < prev.args.length ? prev.args[ai] : null;
+          const da = d.args && ai < d.args.length ? d.args[ai] : null;
+          nextArgs[ai] = (pa && da) ? joinSnappedValue(pa, da, db) : (pa || da);
+        }
+        prev.args = nextArgs;
+      }
+      if (d.target) {
+        prev.target = prev.target ? D.join(prev.target, d.target, db) : d.target;
+      }
+      prev.pathFormula = D.joinPaths(prev.pathFormula, d.pathFormula);
+    } else {
+      const entry = Object.assign({}, d, Array.isArray(d.args) ? { args: d.args.slice() } : {});
+      mergedDomByKey.set(dk, entry);
+      dedupDom.push(entry);
+      trace.domMutations.push(entry);
+    }
+  }
+  for (const entry of dedupDom) {
+    if (entry.value) entry.value = ValueView.projectValue(entry.value);
+    if (entry.target) entry.target = ValueView.projectValue(entry.target);
+    if (Array.isArray(entry.args)) {
+      for (let ai = 0; ai < entry.args.length; ai++) {
+        if (entry.args[ai]) entry.args[ai] = ValueView.projectValue(entry.args[ai]);
+      }
+    }
+  }
+
+  const seenWalkedKeys = new Set();
+  for (const w of ctx.walkedHtmlSites) {
+    if (w.file && inlineOrigin[w.file]) {
+      w.file = inlineOrigin[w.file];
+    }
+    const wk = (w.file || '') + ':' + (w.pos != null ? w.pos : -1);
+    if (seenWalkedKeys.has(wk)) continue;
+    seenWalkedKeys.add(wk);
+    trace.walkedHtmlSites.push(w);
+  }
+
+  for (const c of dedupCalls) {
+    const calleeId = (c.callee.typeName ? c.callee.typeName + '.' : '') +
+      (c.callee.methodName || c.callee.calleeName || '<anonymous>');
+    if (!trace.callGraph.nodes.some(n => n.id === calleeId)) {
+      trace.callGraph.nodes.push({ id: calleeId, kind: 'callee' });
+    }
+    const callerId = filename;
+    if (!trace.callGraph.nodes.some(n => n.id === callerId)) {
+      trace.callGraph.nodes.push({ id: callerId, kind: 'file' });
+    }
+    trace.callGraph.edges.push({
+      from: callerId,
+      to: calleeId,
+      site: c.site,
+    });
+  }
+}
+
+async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal) {
+  const activeSignal = signal || (options && options.signal) || null;
+  checkAborted(activeSignal);
+  if (!smtSkipped) {
+    await activeSolver.refuteTrace(trace, {
+      timeoutMs: smtTimeoutMs,
+      assumptions,
+      signal: activeSignal,
+    });
+    checkAborted(activeSignal);
+  } else {
+    assumptions.raise(
+      REASONS.SMT_SKIPPED,
+      'Z3 post-pass refutation skipped because consumer accepted smt-skipped',
+      { file: '<solver>', line: 0, col: 0, pos: 0 }
+    );
+  }
+
+  if (watchers && typeof watchers.onFinding === 'function') {
+    for (const flow of trace.taintFlows) {
+      watchers.onFinding(flow);
+    }
+  }
+
+  trace.assumptions = assumptions.snapshot();
+  if (Object.keys(inlineOrigin).length > 0) {
+    trace.assumptions = trace.assumptions.map((a) => {
+      if (!a || !a.location || !inlineOrigin[a.location.file]) return a;
+      const clone = Object.assign({}, a);
+      clone.location = remapLocation(a.location, inlineOrigin);
+      return Object.freeze(clone);
+    });
+  }
+
+  for (const a of trace.assumptions) {
+    if (!accept.has(a.reason)) {
+      trace.rejectedAssumptions.push(a);
+    }
+  }
+  if (trace.rejectedAssumptions.length > 0) {
+    trace.partial = true;
+  }
+
+  // A library does not write to the console. Warnings are data
+  // (`trace.warnings`, each mirrored by a soundness assumption and
+  // `trace.partial`); a consumer that wants them logged passes
+  // `options.logger(warning)`.
+  if (typeof options.logger === 'function') {
+    for (const w of trace.warnings) options.logger(w);
+  }
+
+  return deepFreeze(trace);
+}
+
+module.exports = {
+  mergeUnitIntoTrace,
+  finalizeTrace,
+};

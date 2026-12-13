@@ -24,26 +24,44 @@ internals.
 Source (JS / HTML / CSS / multi-file project)
   │
   ▼
+src/index.js + src/pipeline/     Public facade + 3 explicit catch boundaries:
+  │  ├── pipeline/prepare.js      HTML/script extraction, external loader, ES graph
+  │  ├── pipeline/context.js      Canonical `AnalysisContext` schema & factory
+  │  ├── pipeline/schedule.js     Whole-program callback fixpoint + heap GC
+  │  └── pipeline/finalize.js     Complete Trace projection, Z3 post-pass, filter
+  ▼
 src/lex.js + src/parse.js        Self-contained iterative ES2025 lexer & parser
-  │                               (exact byte spans; zero external parser deps)
+  │  + src/ast-scope.js           Canonical ESTree walker, scope & purity (`api.ast`)
   ▼
-src/ir.js                        Typed SSA IR + CFG (single-file & multi-file
-  │                               script / ES-module projects)
+src/ir.js + src/ir/              Typed SSA IR + CFG (`ops`, `scope`, `control-flow`,
+  │                               `classes-modules`, `expr`)
   ▼
-src/worklist.js                  Iterative B4 multi-variant fixpoint + 5-layer
-  │  ↔ src/transfer.js            reachability cascade + C3 k-CFA summary cache
+src/worklist.js + src/worklist/  Iterative B4 multi-variant fixpoint (`liveness`,
+  │  → src/transfer.js            `refine`) → capability-scoped `TransferRegistry`:
+  │    ├── transfer/primitives.js Bottom-layer TypeDB, Promise, throw & escape helpers
+  │    ├── transfer/frame-env.js  Explicit per-frame dynamic state (push/pop)
+  │    ├── transfer/effects.js    Transitive EffectSummary + epoch snapshots
   │    ├── transfer/operators.js  Pure JS/abstract/SMT operators
+  │    ├── transfer/eval-ops.js   Key enumeration, ToPrimitive, instanceof, BinOp/UnOp
+  │    ├── transfer/typedb-calls.js TypeDB call returns, writes & taint escapes
+  │    ├── transfer/props.js      Property/index/global reads, writes & DOM cells
+  │    ├── transfer/interproc.js  Calls, k-CFA summary cache, promises & callbacks
+  │    ├── transfer/alloc.js      Object/array/class/closure allocation & spread
+  │    ├── transfer/cast.js       `await`, iteration, `forInKeys` & coercion casts
   │    ├── transfer/selectors.js  CSS selector TypeDB resolver, regex & MIME
-  │    ├── transfer/sinks.js      TaintFlow emission, symbols & trace recorders
+  │    ├── transfer/sinks.js      Pure source attribution, TaintFlow & trace recorders
   │    ├── transfer/construct.js  `new` & Web-API constructor models
   │    └── transfer/builtins.js   Dispatcher over per-domain handlers:
   │        └── builtins/{core,array,object,collections,web,string-regexp}.js
-  │  ↔ src/domain.js              Relational lattice, symbolic heap, DOM cells
-  │  ↔ src/default-typedb.js      Declarative sources, sinks & semantic effects
-  │  ↔ src/smt.js + src/z3.js     AST-first SMT formulas + Z3 5.5.0 WASM
-  │                               refutation & witness synthesis
+  │  → src/domain.js + src/domain/ Acyclic stack: `hamt` → `product` → `value` →
+  │                                `heap` → `state` (zero dependency cycles)
+  │  → src/default-typedb.js      Deep-frozen TypeDB + `extendTypeDB` / `createTypeDB`
+  │  → src/smt.js + src/smt-guards.js + src/z3.js
+  │                               AST-first SMT formulas, pure axiom/symbol-graph
+  │                               builders (`api.smt`), and instance-scoped Z3 WASM
+  │                               (`createZ3Solver` / `createAnalyzer`)
   ▼
-Trace (public contract from jsanalyze/index.js)
+Trace + query.value (src/value-view.js)
   ├── taintFlows                  Reachable source→sink flows + SMT formulas
   ├── calls                       Call sites + `resolved.effect` semantic facts
   ├── domMutations                Element property writes & `setAttribute*`
@@ -57,7 +75,9 @@ consumers/  (example usages — import ONLY public API)
   ├── taint-report.js (+ poc-oracle.js)      Exploit PoC synthesis & reproducers
   ├── csp-derive.js                          Minimal Content-Security-Policy
   ├── fetch-trace.js                         Network request & parameter discovery
-  └── dom-convert.js (+ html-templates.js)   Unsafe HTML/sink → safe DOM rewriter
+  └── dom-convert.js                         Unsafe HTML/sink → safe DOM rewriter:
+      ├── dom-convert/{edit-tree,runtime-helpers,html-markup,html-plan,js-emit,security-rewrites}.js
+      └── html-templates.js + html-templates/{scopes,ast-utils,accumulators}.js
 ```
 
 ---
@@ -278,15 +298,47 @@ const rewritten = await convertProject({
 jsanalyze/
 ├── index.js                   Public package entry (`require('./jsanalyze')`)
 ├── src/
+│   ├── immutable.js           Genuinely immutable `FrozenSet` & `freezeSet`
+│   ├── registry.js            Shared capability-scoped module registry (`TransferRegistry` & `IrRegistry`)
 │   ├── lex.js                 Self-contained iterative ES2025 lexer
-│   ├── parse.js               Self-contained iterative ESTree parser
-│   ├── ir.js                  Typed SSA IR + multi-file project builder
-│   ├── domain.js              Abstract domain (Value, State, heap, widening)
-│   ├── transfer.js            Core IR instruction transfer & interproc dispatch
+│   ├── parse.js               Self-contained iterative ESTree parser (standard `TaggedTemplateExpression`)
+│   ├── ast-scope.js           Canonical iterative ESTree walker, scope & purity (`api.ast`)
+│   ├── ir.js                  Typed SSA IR, multi-file builder & capability-scoped `IrRegistry`
+│   ├── ir/
+│   │   ├── ops.js             `OP`/`TERM` enums, `IMPLICIT_ERR_SENTINEL`, `createIrContext`, CFG/SSA builder
+│   │   ├── scope.js           Lexical scopes, hoisting, captures & phi insertion
+│   │   ├── control-flow.js    Statements, loops, try/catch/finally, switch, generators
+│   │   ├── classes-modules.js Classes, private fields, destructuring & ES module linking
+│   │   └── expr.js            Iterative expression, call & operator lowering
+│   ├── domain.js              Pure acyclic abstract-domain facade
+│   ├── domain/
+│   │   ├── kinds.js           Leaf `V` value-kind enum
+│   │   ├── positional-facts.js Pure positional HTML/URL summary merge & lattice order
+│   │   ├── hamt.js            Persistent 32-way bitmap-indexed HAMT overlays (`O(log_32 N)`)
+│   │   ├── product.js         Declarative 25-facet `SEMANTIC_FACETS` + covariant `typeNames`
+│   │   ├── value.js           Value lattice, constructors, refiners, join/widen/leq
+│   │   ├── heap.js            Field-sensitive heap cells with disjoint compartments & denotation
+│   │   └── state.js           `State` lattice, path algebra & `liveStateSubsumes`
+│   ├── pipeline/
+│   │   ├── prepare.js         Input normalization, HTML extraction, external & ES import plan
+│   │   ├── context.js         Canonical `AnalysisContext` schema & factory
+│   │   ├── schedule.js        Whole-program callback fixpoint & heap GC
+│   │   └── finalize.js        Complete `ValueView.projectValue` projection & Z3 post-pass
+│   ├── transfer.js            Core IR instruction dispatcher & scoped `TransferRegistry`
 │   ├── transfer/
+│   │   ├── primitives.js      Bottom-layer TypeDB, Promise, throw & escape helpers
+│   │   ├── cells.js           Lower-layer heap cell writers, collection predicates & DOM pool
+│   │   ├── frame-env.js       Explicit per-frame dynamic state push/pop (`withFrameEnv`)
+│   │   ├── effects.js         Transitive per-function `EffectSummary` & `snapshotEpochs`
+│   │   ├── eval-ops.js        Key enumeration, ToPrimitive, instanceof, BinOp/UnOp
+│   │   ├── typedb-calls.js    TypeDB call returns, writes & taint escapes
+│   │   ├── props.js           Property/index read/write/delete, Proxy traps & DOM mirroring
+│   │   ├── interproc.js       Call dispatch, k-CFA summary cache, Promises & callbacks
+│   │   ├── alloc.js           Object/array/class/closure allocation & spread expansion
+│   │   ├── cast.js            `await`, iteration, `forInKeys` & coercion casts
 │   │   ├── operators.js       JS/abstract/SMT binary & string/array operators
 │   │   ├── selectors.js       CSS selector TypeDB resolver, regex & MIME
-│   │   ├── sinks.js           TaintFlow emission, symbols & trace recorders
+│   │   ├── sinks.js           Pure source attribution, TaintFlow & trace recorders
 │   │   ├── construct.js       `new` & Web-API constructor models
 │   │   ├── builtins.js        Domain handler dispatcher for JS/Web builtins
 │   │   └── builtins/
@@ -296,32 +348,53 @@ jsanalyze/
 │   │       ├── collections.js Map, WeakMap, Set, WeakSet, Generator
 │   │       ├── web.js         URL, URLSearchParams, Headers, FormData, DOMParser, Channels
 │   │       └── string-regexp.js String.prototype, String.raw, RegExp.prototype
-│   ├── worklist.js            Iterative B4 multi-variant fixpoint & 5-layer cascade
-│   ├── typedb.js              TypeDB schema & lookup helpers
-│   ├── default-typedb.js      Browser/DOM TypeDB with semantic `effect` descriptors
+│   ├── value-view.js          Exhaustive public `ValueView` (`query.value`) & `projectValue`
+│   ├── worklist.js            Iterative B4 multi-variant fixpoint driver
+│   ├── worklist/
+│   │   ├── liveness.js        SSA defs, backwards liveness, control-relevance, RPO & phi baking
+│   │   └── refine.js          Branch condition refinement, allowlist & sanitizer guards
+│   ├── typedb.js              TypeDB schema, lookup & immutable `extendTypeDB`/`createTypeDB`
+│   ├── default-typedb.js      Deep-frozen browser/DOM TypeDB with semantic `effect` descriptors
 │   ├── smt.js                 AST-first SMT formulas, rewriters, evaluator & codecs
-│   ├── z3.js                  Z3 5.5.0 WASM driver, Layer 5 refutation & `solveWitness`
-│   ├── html.js                HTML tokenizer, parser & serializer
-│   ├── assumptions.js         Assumption tracker, reason codes & DEFAULT_ACCEPT
-│   ├── query.js               Pure query helpers over Trace (`effects`, `taintFlows`, ...)
-│   └── index.js               Core entry point implementation
+│   ├── smt-guards.js          Pure SMT-LIB axiom, URL-op & symbol-graph builders (`api.smt`)
+│   ├── z3.js                  Instance-scoped Z3 5.5.0 WASM (`createZ3Solver`, `setZ3Init`) & solver bridge
+│   ├── html/
+│   │   ├── entities.js        Element classes, ASCII helpers & WHATWG character references
+│   │   ├── tokenizer.js       Tag scanning, DOCTYPE/quirks, context resolution & streaming driver
+│   │   ├── tree-builder.js    HTML5 tree construction state machine (`tokenize`, `parse`, `endState`)
+│   │   └── serialize.js       URL helpers, token/tree serializers & HTML input sniffer
+│   ├── assumptions.js         Assumption tracker, reason codes & frozen `DEFAULT_ACCEPT`
+│   ├── query.js               Pure query helpers over Trace (`effects`, `domMutations`, `value`, `serializeTrace`, O(1) `reachability`, ...)
+│   └── index.js               Core entry point (`analyze`, `createAnalyzer`, `extendTypeDB`, `ast`)
 ├── consumers/                 Reference example usages (import only public API)
 │   ├── taint-report.js        Taint report + Z3 PoC synthesis & reproducers
-│   ├── poc-oracle.js          HTML & JS execution context oracle
+│   ├── poc-oracle.js          Iterative HTML & JS execution context oracle
 │   ├── csp-derive.js          Content-Security-Policy derivation
 │   ├── fetch-trace.js         Network endpoint & header/query discovery
-│   ├── dom-convert.js         Safe DOM / CSP source-to-source converter
-│   └── html-templates.js      AST span & HTML accumulator template helper for dom-convert
+│   ├── dom-convert.js         Safe DOM / CSP source-to-source converter facade
+│   ├── dom-convert/
+│   │   ├── edit-tree.js       Composable hierarchical `EditTree` & `parenthesizeForSlot`
+│   │   ├── runtime-helpers.js Single canonical URL blocklist & injected runtime helpers
+│   │   ├── html-markup.js     HTML-side CSP conversion & CSS style parser
+│   │   ├── html-plan.js       Declarative HTML/fragment planning & expression slicing
+│   │   ├── js-emit.js         DOM fragment codegen, helper twins & accumulators
+│   │   └── security-rewrites.js Per-file JS security rewrites & EditTree orchestration
+│   ├── html-templates.js      HTML accumulator template facade for dom-convert
+│   └── html-templates/
+│       ├── scopes.js          Iterative static value & markup-freedom inference (reuses `api.ast`)
+│       ├── ast-utils.js       HTML sink & syntax-span extractors
+│       └── accumulators.js    Loop/branch/switch/map-join/push-join template extraction
 ├── vendor/
 │   ├── async-mutex/           Vendored runtime dependency for z3-solver
 │   └── z3-solver/             Vendored Z3 5.5.0 WASM + self-contained browser.esm.js
 ├── scripts/
-│   └── build-bundle.js        Bundles src/ + consumers/ into browser-bundle.js
+│   └── build-bundle.js        Bundles src/ (+ consumers/, or `--core-only`) into browser IIFE
 ├── browser-bundle.js          Self-contained browser IIFE (`globalThis.Jsanalyze`)
 ├── test/
-│   ├── run.js                 Zero-dependency test runner (70 suites, 1,086 tests)
+│   ├── run.js                 Zero-dependency test runner (84 suites, 1,432 tests)
 │   ├── no-caps.test.js        Enforces catch-free, cap-free engine invariants
-│   ├── architecture-boundary.test.js  Enforces D11.1 boundary, zero-acorn & modularity
+│   ├── architecture-boundary.test.js  Enforces D11.1 boundary, acyclic graph, exports & modularity
+│   ├── architecture-design.test.js    Verifies HAMT, ValueView, EffectSummary, SmtSolver, TypeDB, EditTree, immutability
 │   └── *.test.js              Unit, integration, precision & browser-bridge E2E tests
 └── docs/
     ├── API.md
@@ -335,10 +408,11 @@ jsanalyze/
 
 ## Browser Bundle & Web UI
 
-`jsanalyze/scripts/build-bundle.js` bundles every module under `src/` (including
-nested `src/transfer/**`) and `consumers/` into `jsanalyze/browser-bundle.js`,
+`jsanalyze/scripts/build-bundle.js` recursively bundles every module under
+`src/` and `consumers/` into `jsanalyze/browser-bundle.js`,
 exposing `globalThis.Jsanalyze` (with `Jsanalyze.consumers` attached for the
-`/analyzer` browser UI).
+`/analyzer` browser UI). Pass `--core-only` to emit a smaller engine-only
+bundle (`browser-bundle.core.js`) without consumers.
 
 The `/analyzer` web UI loads only:
 1. `analyzer/jsanalyze-z3-browser.js` (Z3 5.5.0 WASM bootstrap)
@@ -352,7 +426,7 @@ No external JS parser script is required.
 ## Development & Testing
 
 ```sh
-# Run the full test suite (70 test files, 1,086 tests; no npm install required)
+# Run the full test suite (84 test files, 1,432 tests; no npm install required)
 node jsanalyze/test/run.js
 
 # Rebuild the browser bundle after editing src/ or consumers/

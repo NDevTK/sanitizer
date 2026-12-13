@@ -108,14 +108,18 @@ const tests = [
     },
   },
   {
-    name: 'smt: nested mergeSorts preserves __conflict',
+    name: 'smt: mergeSorts reports conflict cleanly without __conflict key on sorts',
     fn: () => {
       const a = S.mkCmp('<', S.mkSym('x'), S.mkConst(5));
       const b = S.mkCmp('===', S.mkSym('x', 'String'), S.mkConst('hi'));
       const m1 = S._internals.mergeSorts(a.sorts, b.sorts);
-      assert(m1.__conflict, 'first merge flags conflict');
-      const m2 = S._internals.mergeSorts(m1, S.mkSym('y', 'Int').sorts);
-      assert(m2.__conflict, 'nested merge must preserve __conflict');
+      assert(m1.conflict === true, 'first merge flags conflict');
+      assert(!('__conflict' in m1.sorts), 'sorts map must not carry __conflict sentinel');
+      const f = S.mkAnd(a, b);
+      assert(f.incompatible === true, 'conflicting conjunction must set incompatible');
+      assert(!('__conflict' in f.sorts), 'formula.sorts must stay a pure symbol->sort map');
+      const f2 = S.mkAnd(f, S.mkCmp('<', S.mkSym('y', 'Int'), S.mkConst(3)));
+      assert(f2.incompatible === true, 'nested conjunction must preserve incompatible flag');
     },
   },
   {

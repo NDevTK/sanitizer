@@ -50,9 +50,9 @@
 // trace.assumptions itself.
 //
 // Load order (set by monaco-init.js):
-//   1. analyzer/jsanalyze-z3-browser.js     (registers __htmldomZ3Init)
+//   1. analyzer/jsanalyze-z3-browser.js     (exposes JsanalyzeZ3Browser.init)
 //   2. jsanalyze/browser-bundle.js          (sets globalThis.Jsanalyze)
-//   3. analyzer/jsanalyze-bridge.js         (this file)
+//   3. analyzer/jsanalyze-bridge.js         (registers Z3 init & UI facade)
 
 (function () {
   'use strict';
@@ -63,6 +63,11 @@
   }
 
   var J = globalThis.Jsanalyze;
+  if (globalThis.JsanalyzeZ3Browser &&
+      typeof globalThis.JsanalyzeZ3Browser.init === 'function' &&
+      J.z3 && typeof J.z3.setZ3Init === 'function') {
+    J.z3.setZ3Init(globalThis.JsanalyzeZ3Browser.init);
+  }
 
   // --- HtmldomConvert facade ----------------------------------------
   //
@@ -154,7 +159,9 @@
   // flow.sink.location.file.
   async function analyseAll(files, options) {
     var input = Object.create(null);
-    for (var p in files) input[p] = files[p];
+    for (var p in files) {
+      if (Object.prototype.hasOwnProperty.call(files, p)) input[p] = files[p];
+    }
     var engineOpts = buildAnalyseOptions(options);
     var trace = await J.analyze(input, engineOpts);
     // PoC synthesis lives in the taint-report consumer (D11.1 —
@@ -164,7 +171,7 @@
     // right victim page.
     if (J.consumers && J.consumers.taintReport &&
         typeof J.consumers.taintReport.synthesisePocs === 'function') {
-      await J.consumers.taintReport.synthesisePocs(trace, {
+      trace = await J.consumers.taintReport.synthesisePocs(trace, {
         contextUrl: options && options.contextUrl,
         accept: engineOpts.accept,
         smtTimeoutMs: engineOpts.smtTimeoutMs,
@@ -276,7 +283,7 @@
     var counts = { critical: 0, high: 0, medium: 0, low: 0, total: findings.length };
     for (var k = 0; k < findings.length; k++) {
       var s = findings[k].severity;
-      if (counts[s] != null) counts[s]++;
+      if (Object.prototype.hasOwnProperty.call(counts, s)) counts[s]++;
     }
     var refuted = [];
     var rawRefuted = (trace && trace.refutedFlows) || [];
@@ -350,10 +357,17 @@
         severity: 'error',
         message: 'analysis failed: ' + (e && e.message ? e.message : String(e)),
       }];
+      var baseAccept = engineOpts.accept != null
+        ? Array.from(engineOpts.accept)
+        : Array.from(J.DEFAULT_ACCEPT || []);
+      if (baseAccept.indexOf('smt-skipped') === -1) {
+        baseAccept.push('smt-skipped');
+      }
+      var fallbackOpts = Object.assign({}, engineOpts, { accept: baseAccept });
       var fallbackConverted = {};
       try {
         fallbackConverted = (await J.consumers.domConvert.convertProject(
-          files, engineOpts)) || {};
+          files, fallbackOpts)) || {};
       } catch (ce) {
         console.error('[analyzer] convertProject failed:', ce && (ce.stack || ce.message));
         fallbackWarnings.push({
@@ -369,6 +383,7 @@
         accept:  options.accept || null,
         allAssumptions: [],
         rejectedAssumptions: [],
+        externalScripts: [],
         partial: true,
         warnings: fallbackWarnings,
         error:   e && e.message,

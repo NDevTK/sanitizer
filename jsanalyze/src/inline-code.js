@@ -43,34 +43,187 @@
 
 'use strict';
 
-const { parseModule } = require('./parse.js');
+const { tryParse } = require('./parse.js');
 
 const SKIP_KEYS = new Set(['type', 'loc', 'start', 'end', 'range', 'raw']);
 const GLOBAL_OBJECT_NAMES = new Set(['window', 'self', 'globalThis']);
 const TIMER_NAMES = new Set(['setTimeout', 'setInterval']);
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 
 function isNode(v) {
   return v !== null && typeof v === 'object' && typeof v.type === 'string';
 }
 
+function isModuleAst(ast) {
+  if (ast && ast.sourceType === 'module') return true;
+  if (ast && typeof ast._jsanalyzeFilename === 'string' && /\.mjs$/i.test(ast._jsanalyzeFilename)) return true;
+  const body = (ast && ast.body) || [];
+  for (let i = 0; i < body.length; i++) {
+    const t = body[i] && body[i].type;
+    if (t === 'ImportDeclaration' || t === 'ExportNamedDeclaration' ||
+        t === 'ExportDefaultDeclaration' || t === 'ExportAllDeclaration') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUseStrictDirective(stmts) {
+  if (!Array.isArray(stmts)) return false;
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (!isNode(s) || s.type !== 'ExpressionStatement') break;
+    const e = s.expression;
+    if (!isNode(e) || e.type !== 'Literal' || typeof e.value !== 'string') break;
+    const isUnescaped = e.raw == null || e.raw === "'use strict'" || e.raw === '"use strict"';
+    if (e.value === 'use strict' && isUnescaped) return true;
+  }
+  return false;
+}
+
 function stringLiteral(node) {
   if (!isNode(node)) return null;
   if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node.type === 'TemplateLiteral' &&
+      Array.isArray(node.expressions) && node.expressions.length === 0 &&
+      Array.isArray(node.quasis) && node.quasis.length === 1 &&
+      node.quasis[0] && node.quasis[0].value &&
+      typeof node.quasis[0].value.cooked === 'string') {
+    return node.quasis[0].value.cooked;
+  }
   return null;
 }
 
-// The global function a callee expression names: `eval`,
-// `window.eval`, `globalThis["setTimeout"]` → its name; else null.
-function globalCalleeName(callee) {
-  if (!isNode(callee)) return null;
-  if (callee.type === 'Identifier') return callee.name;
-  if (callee.type === 'MemberExpression' && isNode(callee.object) &&
-      callee.object.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(callee.object.name)) {
-    if (!callee.computed && isNode(callee.property) && callee.property.type === 'Identifier') {
-      return callee.property.name;
+function patternNames(pattern, out) {
+  const stack = [pattern];
+  while (stack.length > 0) {
+    const p = stack.pop();
+    if (!isNode(p)) continue;
+    switch (p.type) {
+      case 'Identifier': out.add(p.name); break;
+      case 'ObjectPattern':
+        for (const prop of p.properties || []) {
+          if (!prop) continue;
+          stack.push(prop.type === 'RestElement' ? prop.argument : prop.value);
+        }
+        break;
+      case 'ArrayPattern':
+        for (const el of p.elements || []) stack.push(el);
+        break;
+      case 'RestElement': stack.push(p.argument); break;
+      case 'AssignmentPattern': stack.push(p.left); break;
+      default: break;
     }
-    if (callee.computed) return stringLiteral(callee.property);
+  }
+}
+
+function collectDirectLexical(stmts, out) {
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (!isNode(s)) continue;
+    if (s.type === 'VariableDeclaration' && s.kind !== 'var') {
+      for (const d of s.declarations || []) {
+        if (d) patternNames(d.id, out);
+      }
+    } else if ((s.type === 'ClassDeclaration' || s.type === 'FunctionDeclaration') &&
+        s.id && s.id.name) {
+      out.add(s.id.name);
+    }
+  }
+}
+
+// Collect hoisted `var`, direct `FunctionDeclaration`, and direct lexical
+// declarations for one Program / Function body / StaticBlock.
+function collectDeclarations(roots, vars, lexical, directFns) {
+  const stack = [];
+  for (let i = roots.length - 1; i >= 0; i--) stack.push({ node: roots[i], direct: true });
+  while (stack.length > 0) {
+    const { node, direct } = stack.pop();
+    if (!isNode(node)) continue;
+    if (node.type === 'FunctionDeclaration') {
+      if (direct && node.id && node.id.name) directFns.add(node.id.name);
+      continue;
+    }
+    if (FUNCTION_TYPES.has(node.type) || node.type === 'StaticBlock') continue;
+    if (node.type === 'VariableDeclaration') {
+      if (node.kind === 'var') {
+        for (const d of node.declarations || []) {
+          if (d) patternNames(d.id, vars);
+        }
+      } else if (direct) {
+        for (const d of node.declarations || []) {
+          if (d) patternNames(d.id, lexical);
+        }
+      }
+      continue;
+    }
+    if (node.type === 'ClassDeclaration') {
+      if (direct && node.id && node.id.name) lexical.add(node.id.name);
+      continue;
+    }
+    if (node.type === 'ImportDeclaration') {
+      if (direct) {
+        for (const s of node.specifiers || []) {
+          if (s && s.local && s.local.name) lexical.add(s.local.name);
+        }
+      }
+      continue;
+    }
+    for (const k in node) {
+      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
+      const v = node[k];
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) stack.push({ node: v[i], direct: false });
+      } else if (isNode(v)) {
+        stack.push({ node: v, direct: false });
+      }
+    }
+  }
+}
+
+function functionScopeInfo(fn) {
+  const paramNames = new Set();
+  for (const p of fn.params || []) patternNames(p, paramNames);
+  if (fn.type === 'FunctionExpression' && fn.id && fn.id.name) paramNames.add(fn.id.name);
+  if (fn.type !== 'ArrowFunctionExpression') paramNames.add('arguments');
+
+  const bodyNames = new Set(paramNames);
+  const existingVars = new Set(paramNames);
+  const body = fn.body;
+  if (isNode(body)) {
+    const roots = body.type === 'BlockStatement' ? (body.body || []) : [body];
+    collectDeclarations(roots, existingVars, bodyNames, existingVars);
+    for (const v of existingVars) bodyNames.add(v);
+  }
+  return { paramNames, bodyNames, existingVars };
+}
+
+function isShadowed(scope, name) {
+  for (let s = scope; s; s = s.parent) {
+    if (s.names.has(name)) return true;
+  }
+  return false;
+}
+
+// The global function a callee expression names: `eval`,
+// `window.eval`, `globalThis["setTimeout"]` → `{ name, indirect }`; else null.
+// Respects local/top-level shadowing of bare names and global object receivers.
+function globalCalleeInfo(callee, scope) {
+  if (!isNode(callee)) return null;
+  if (callee.type === 'Identifier') {
+    if (isShadowed(scope, callee.name)) return null;
+    return { name: callee.name, indirect: false };
+  }
+  if (callee.type === 'MemberExpression' && isNode(callee.object) &&
+      callee.object.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(callee.object.name) &&
+      !isShadowed(scope, callee.object.name)) {
+    if (!callee.computed && isNode(callee.property) && callee.property.type === 'Identifier') {
+      return { name: callee.property.name, indirect: true };
+    }
+    if (callee.computed) {
+      const prop = stringLiteral(callee.property);
+      if (prop !== null) return { name: prop, indirect: true };
+    }
   }
   return null;
 }
@@ -113,13 +266,370 @@ function functionFromBody(params, body, at) {
   }, at);
 }
 
+// Check whether `roots` (statements or expressions) contain any free
+// identifier reference that is shadowed by `localScope`, or (when
+// `checkContext` is true) top-level `this`/`arguments`/`super`/`new.target`
+// or top-level `var`/`function` declarations that would mis-scope when
+// indirect `window.eval` is inlined inside a local function.
+function hasGlobalEvalScopeConflict(roots, localScope, extraBound, opts) {
+  const checkTopVars = !!(opts && opts.checkTopVars);
+  const checkThisArgs = !!(opts && opts.checkThisArgs);
+  const checkSuperMeta = !!(opts && opts.checkSuperMeta);
+
+  const rootBound = new Set(extraBound || []);
+  const rootVars = new Set();
+  const rootFns = new Set();
+  collectDeclarations(roots, rootVars, rootBound, rootFns);
+  if (checkTopVars && (rootVars.size > 0 || rootFns.size > 0)) return true;
+  for (const n of rootVars) rootBound.add(n);
+  for (const n of rootFns) rootBound.add(n);
+
+  const topBound = rootBound.size > 0 ? { names: rootBound, parent: null } : null;
+  const stack = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    if (isNode(roots[i])) {
+      stack.push({ node: roots[i], bound: topBound, inNestedNonArrow: false });
+    }
+  }
+
+  while (stack.length > 0) {
+    const { node, bound, inNestedNonArrow } = stack.pop();
+    if (!isNode(node)) continue;
+
+    if (node.type === 'ThisExpression') {
+      if (checkThisArgs && !inNestedNonArrow) return true;
+      continue;
+    }
+    if (node.type === 'Super' || node.type === 'MetaProperty') {
+      if (checkSuperMeta && !inNestedNonArrow) return true;
+      continue;
+    }
+    if (node.type === 'Identifier') {
+      if (checkThisArgs && !inNestedNonArrow && node.name === 'arguments' && !isShadowed(bound, 'arguments')) {
+        return true;
+      }
+      if (localScope !== null && !isShadowed(bound, node.name) && isShadowed(localScope, node.name)) {
+        return true;
+      }
+      continue;
+    }
+
+    let childBound = bound;
+    let childNonArrow = inNestedNonArrow;
+    if (FUNCTION_TYPES.has(node.type)) {
+      const info = functionScopeInfo(node);
+      childBound = { names: info.bodyNames, parent: bound };
+      if (node.type !== 'ArrowFunctionExpression') childNonArrow = true;
+      // Walk params (default expressions) and body under childBound.
+      const paramBound = { names: info.paramNames, parent: bound };
+      for (const p of node.params || []) {
+        pushPatternExprs(p, paramBound, childNonArrow, stack);
+      }
+      if (isNode(node.body)) stack.push({ node: node.body, bound: childBound, inNestedNonArrow: childNonArrow });
+      continue;
+    }
+    if (node.type === 'ClassExpression' || node.type === 'ClassDeclaration') {
+      if (node.type === 'ClassExpression' && node.id && node.id.name) {
+        childBound = { names: new Set([node.id.name]), parent: bound };
+      }
+      if (isNode(node.superClass)) stack.push({ node: node.superClass, bound: childBound, inNestedNonArrow });
+      if (isNode(node.body)) stack.push({ node: node.body, bound: childBound, inNestedNonArrow });
+      continue;
+    }
+    if (node.type === 'StaticBlock') {
+      const names = new Set();
+      collectDeclarations(node.body || [], names, names, names);
+      const sbBound = names.size > 0 ? { names, parent: bound } : bound;
+      for (let i = (node.body || []).length - 1; i >= 0; i--) {
+        stack.push({ node: node.body[i], bound: sbBound, inNestedNonArrow: true });
+      }
+      continue;
+    }
+    if (node.type === 'PropertyDefinition') {
+      if (node.computed && isNode(node.key)) stack.push({ node: node.key, bound, inNestedNonArrow });
+      if (isNode(node.value)) stack.push({ node: node.value, bound, inNestedNonArrow: true });
+      continue;
+    }
+    if (node.type === 'MethodDefinition') {
+      if (node.computed && isNode(node.key)) stack.push({ node: node.key, bound, inNestedNonArrow });
+      if (isNode(node.value)) stack.push({ node: node.value, bound, inNestedNonArrow });
+      continue;
+    }
+    if (node.type === 'BlockStatement') {
+      const names = new Set();
+      collectDirectLexical(node.body || [], names);
+      if (names.size > 0) childBound = { names, parent: bound };
+    } else if (node.type === 'SwitchStatement') {
+      const names = new Set();
+      for (const c of node.cases || []) {
+        if (c && Array.isArray(c.consequent)) collectDirectLexical(c.consequent, names);
+      }
+      if (names.size > 0) childBound = { names, parent: bound };
+    } else if (node.type === 'ForStatement') {
+      if (isNode(node.init) && node.init.type === 'VariableDeclaration' && node.init.kind !== 'var') {
+        const names = new Set();
+        for (const d of node.init.declarations || []) if (d) patternNames(d.id, names);
+        if (names.size > 0) childBound = { names, parent: bound };
+      }
+    } else if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+      if (isNode(node.left) && node.left.type === 'VariableDeclaration' && node.left.kind !== 'var') {
+        const names = new Set();
+        for (const d of node.left.declarations || []) if (d) patternNames(d.id, names);
+        if (names.size > 0) childBound = { names, parent: bound };
+      }
+    } else if (node.type === 'CatchClause') {
+      if (isNode(node.param)) {
+        const names = new Set();
+        patternNames(node.param, names);
+        if (names.size > 0) childBound = { names, parent: bound };
+        pushPatternExprs(node.param, childBound, inNestedNonArrow, stack);
+      }
+      if (isNode(node.body)) stack.push({ node: node.body, bound: childBound, inNestedNonArrow });
+      continue;
+    } else if (node.type === 'VariableDeclarator') {
+      pushPatternExprs(node.id, bound, inNestedNonArrow, stack);
+      if (isNode(node.init)) stack.push({ node: node.init, bound, inNestedNonArrow });
+      continue;
+    } else if (node.type === 'MemberExpression') {
+      if (isNode(node.object)) stack.push({ node: node.object, bound, inNestedNonArrow });
+      if (node.computed && isNode(node.property)) stack.push({ node: node.property, bound, inNestedNonArrow });
+      continue;
+    } else if (node.type === 'Property') {
+      if (node.computed && isNode(node.key)) stack.push({ node: node.key, bound, inNestedNonArrow });
+      if (isNode(node.value)) stack.push({ node: node.value, bound, inNestedNonArrow });
+      continue;
+    } else if (node.type === 'LabeledStatement') {
+      if (isNode(node.body)) stack.push({ node: node.body, bound, inNestedNonArrow });
+      continue;
+    } else if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') {
+      continue;
+    } else if (node.type === 'ImportDeclaration') {
+      continue;
+    } else if (node.type === 'ExportNamedDeclaration') {
+      if (isNode(node.declaration)) stack.push({ node: node.declaration, bound, inNestedNonArrow });
+      continue;
+    }
+
+    for (const k in node) {
+      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
+      const v = node[k];
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          if (isNode(v[i])) stack.push({ node: v[i], bound: childBound, inNestedNonArrow: childNonArrow });
+        }
+      } else if (isNode(v)) {
+        stack.push({ node: v, bound: childBound, inNestedNonArrow: childNonArrow });
+      }
+    }
+  }
+  return false;
+}
+
+// Push only expression sub-nodes of a binding pattern (defaults & computed keys)
+// onto `stack`, skipping the bound identifier targets themselves.
+function pushPatternExprs(pattern, bound, inNestedNonArrow, outStack) {
+  const pstack = [pattern];
+  while (pstack.length > 0) {
+    const p = pstack.pop();
+    if (!isNode(p)) continue;
+    switch (p.type) {
+      case 'Identifier': break;
+      case 'AssignmentPattern':
+        if (isNode(p.right)) outStack.push({ node: p.right, bound, inNestedNonArrow });
+        pstack.push(p.left);
+        break;
+      case 'RestElement':
+        pstack.push(p.argument);
+        break;
+      case 'ArrayPattern':
+        for (const el of p.elements || []) if (el) pstack.push(el);
+        break;
+      case 'ObjectPattern':
+        for (const prop of p.properties || []) {
+          if (!prop) continue;
+          if (prop.type === 'RestElement') {
+            pstack.push(prop.argument);
+          } else {
+            if (prop.computed && isNode(prop.key)) {
+              outStack.push({ node: prop.key, bound, inNestedNonArrow });
+            }
+            pstack.push(prop.value);
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// Hoist `var` and direct `FunctionDeclaration` bindings from an expression-
+// position `eval` into the enclosing `varHost` (Program / function / static
+// block) so they are visible in the enclosing scope instead of being trapped
+// inside the arrow IIFE. Returns the rewritten statement list and whether the
+// original last statement was an ExpressionStatement.
+function hoistVarsFromEval(stmts, varHost, at) {
+  const hoistedNames = new Set();
+  const varDecls = new Set();
+  const fnDecls = new Set();
+  collectDeclarations(stmts, varDecls, new Set(), fnDecls);
+  for (const n of varDecls) hoistedNames.add(n);
+  for (const n of fnDecls) hoistedNames.add(n);
+
+  const origLastIsExpr = stmts.length > 0 && isNode(stmts[stmts.length - 1]) &&
+    stmts[stmts.length - 1].type === 'ExpressionStatement';
+
+  if (hoistedNames.size === 0 || !varHost) {
+    return { body: stmts.slice(), origLastIsExpr };
+  }
+
+  // Hoist direct top-level FunctionDeclarations to assignments at top of body,
+  // and replace `var` declarations inside `stmts` (outside nested functions /
+  // static blocks) with assignments to the hoisted bindings.
+  const hoistedFnAssigns = [];
+  const body = [];
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (isNode(s) && s.type === 'FunctionDeclaration' && s.id && s.id.name) {
+      const fnExpr = located({
+        type: 'FunctionExpression',
+        id: s.id,
+        params: s.params,
+        body: s.body,
+        async: !!s.async,
+        generator: !!s.generator,
+      }, s);
+      hoistedFnAssigns.push(located({
+        type: 'ExpressionStatement',
+        expression: located({
+          type: 'AssignmentExpression',
+          operator: '=',
+          left: located({ type: 'Identifier', name: s.id.name }, s.id),
+          right: fnExpr,
+        }, s),
+      }, s));
+    } else {
+      body.push(s);
+    }
+  }
+
+  const varDeclToStmt = (decl) => {
+    const assigns = [];
+    for (const d of decl.declarations || []) {
+      if (d && d.init) {
+        assigns.push(located({
+          type: 'AssignmentExpression',
+          operator: '=',
+          left: d.id,
+          right: d.init,
+        }, d));
+      }
+    }
+    if (assigns.length === 0) return located({ type: 'EmptyStatement' }, decl);
+    const expr = assigns.length === 1 ? assigns[0] : sequence(assigns, decl);
+    return located({ type: 'ExpressionStatement', expression: expr }, decl);
+  };
+
+  const varDeclToExpr = (decl) => {
+    const assigns = [];
+    for (const d of decl.declarations || []) {
+      if (d && d.init) {
+        assigns.push(located({
+          type: 'AssignmentExpression',
+          operator: '=',
+          left: d.id,
+          right: d.init,
+        }, d));
+      }
+    }
+    if (assigns.length === 0) return null;
+    return assigns.length === 1 ? assigns[0] : sequence(assigns, decl);
+  };
+
+  // Iterative rewrite of `var` declarations within `body` (skipping nested functions/StaticBlock).
+  const wstack = [];
+  for (let i = 0; i < body.length; i++) {
+    if (isNode(body[i]) && body[i].type === 'VariableDeclaration' && body[i].kind === 'var') {
+      body[i] = varDeclToStmt(body[i]);
+    }
+    if (isNode(body[i])) wstack.push(body[i]);
+  }
+  while (wstack.length > 0) {
+    const cur = wstack.pop();
+    if (!isNode(cur) || FUNCTION_TYPES.has(cur.type) || cur.type === 'StaticBlock') continue;
+    if (cur.type === 'ForStatement' && isNode(cur.init) &&
+        cur.init.type === 'VariableDeclaration' && cur.init.kind === 'var') {
+      cur.init = varDeclToExpr(cur.init);
+    } else if ((cur.type === 'ForInStatement' || cur.type === 'ForOfStatement') &&
+        isNode(cur.left) && cur.left.type === 'VariableDeclaration' && cur.left.kind === 'var') {
+      const d = cur.left.declarations && cur.left.declarations[0];
+      if (d && isNode(d.id)) {
+        cur.left = d.id;
+      }
+    }
+    for (const k in cur) {
+      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
+      const v = cur[k];
+      if (Array.isArray(v)) {
+        for (let i = 0; i < v.length; i++) {
+          let ch = v[i];
+          if (!isNode(ch)) continue;
+          if (ch.type === 'VariableDeclaration' && ch.kind === 'var') {
+            ch = varDeclToStmt(ch);
+            v[i] = ch;
+          }
+          wstack.push(ch);
+        }
+      } else if (isNode(v)) {
+        let ch = v;
+        if (ch.type === 'VariableDeclaration' && ch.kind === 'var') {
+          ch = varDeclToStmt(ch);
+          cur[k] = ch;
+        }
+        wstack.push(ch);
+      }
+    }
+  }
+
+  // Record declarations for newly-introduced var names on the enclosing varHost;
+  // they are flushed onto varHost.host after the AST walk finishes so parent
+  // arrays and concise arrow bodies are never mutated mid-traversal.
+  const toDeclare = [];
+  for (const name of hoistedNames) {
+    if (!varHost.existing.has(name)) {
+      varHost.existing.add(name);
+      toDeclare.push(name);
+    }
+  }
+  if (toDeclare.length > 0) {
+    const hoistedDecl = located({
+      type: 'VariableDeclaration',
+      kind: 'var',
+      declarations: toDeclare.map(name => located({
+        type: 'VariableDeclarator',
+        id: located({ type: 'Identifier', name }, at),
+        init: null,
+      }, at)),
+    }, at);
+    varHost.pendingDecls.push(hoistedDecl);
+    varHost.hostsToFlush.add(varHost);
+  }
+
+  return { body: hoistedFnAssigns.concat(body), origLastIsExpr };
+}
+
 // The value of `eval(lit)`: an arrow called on the spot, its last
 // expression statement turned into the return value.
-function evalValue(stmts, at) {
-  const body = stmts.slice();
-  const last = body.length > 0 ? body[body.length - 1] : null;
-  if (last && last.type === 'ExpressionStatement') {
-    body[body.length - 1] = located({ type: 'ReturnStatement', argument: last.expression }, at);
+function evalValue(stmts, at, hoistTarget) {
+  const { body, origLastIsExpr } = hoistTarget
+    ? hoistVarsFromEval(stmts, hoistTarget, at)
+    : {
+      body: stmts.slice(),
+      origLastIsExpr: stmts.length > 0 && isNode(stmts[stmts.length - 1]) &&
+        stmts[stmts.length - 1].type === 'ExpressionStatement',
+    };
+  if (origLastIsExpr && body.length > 0 && body[body.length - 1].type === 'ExpressionStatement') {
+    body[body.length - 1] = located({ type: 'ReturnStatement', argument: body[body.length - 1].expression }, at);
   }
   const arrow = located({
     type: 'ArrowFunctionExpression',
@@ -130,56 +640,64 @@ function evalValue(stmts, at) {
     generator: false,
     expression: false,
   }, at);
+  arrow._evalWrapper = true;
   return located({ type: 'CallExpression', callee: arrow, arguments: [], optional: false }, at);
 }
 
-// Parameter names of `Function("a", "b, c", body)`; null if any is
-// not a plain identifier list.
-function functionCtorParams(argNodes, at) {
-  const params = [];
-  for (let i = 0; i < argNodes.length - 1; i++) {
-    const text = stringLiteral(argNodes[i]);
-    if (text === null) return null;
-    const parts = text.split(',');
-    for (let j = 0; j < parts.length; j++) {
-      const name = parts[j].trim();
-      if (!IDENTIFIER.test(name)) return null;
-      params.push(located({ type: 'Identifier', name }, at));
-    }
+// Parse `Function(p1, p2, ..., body)` using the real JS parser so empty
+// param strings (`new Function("", "return 1")`) work and reserved words
+// (`new Function("if", "return 1")`) or malformed parameter lists are rejected.
+function parseFunctionCtor(argNodes, filename, stats) {
+  if (!Array.isArray(argNodes) || argNodes.length < 1) return null;
+  const texts = [];
+  for (let i = 0; i < argNodes.length; i++) {
+    const t = stringLiteral(argNodes[i]);
+    if (t === null) return null;
+    texts.push(t);
   }
-  return params;
+  const bodySrc = texts[texts.length - 1];
+  const paramSrc = texts.length > 1 ? texts.slice(0, -1).join(',') : '';
+
+  // Validate parameter list independently first so a param string cannot
+  // inject `){ ... }` to break out into the body.
+  const paramAst = tryParse('(function(' + paramSrc + '\n){})', filename || '<inline>', { sourceType: 'script' });
+  if (!paramAst || !Array.isArray(paramAst.body) || paramAst.body.length !== 1) return null;
+  const pStmt = paramAst.body[0];
+  if (!isNode(pStmt) || pStmt.type !== 'ExpressionStatement') return null;
+  const pFn = pStmt.expression;
+  if (!isNode(pFn) || pFn.type !== 'FunctionExpression' || !pFn.body || pFn.body.body.length !== 0) return null;
+
+  const fullAst = tryParse('(function(' + paramSrc + '\n){\n' + bodySrc + '\n})', filename || '<inline>', { sourceType: 'script' });
+  if (!fullAst || !Array.isArray(fullAst.body) || fullAst.body.length !== 1) return null;
+  const fStmt = fullAst.body[0];
+  if (!isNode(fStmt) || fStmt.type !== 'ExpressionStatement') return null;
+  const fFn = fStmt.expression;
+  if (!isNode(fFn) || fFn.type !== 'FunctionExpression' || !fFn.body || !Array.isArray(fFn.body.body)) return null;
+  if ((fFn.params || []).length !== (pFn.params || []).length) return null;
+
+  if (stats) stats.attempted++;
+  return fFn;
 }
 
 // --- Failure handling ----------------------------------------------------------
 //
 // A code string may not parse (it would be a SyntaxError at run time
 // too), or may use a construct the IR cannot lower. Neither may cost
-// the analysis of the file it sits in. The parser and the IR builder
-// report errors by throwing, and engine code does not handle
-// exceptions outside the driver's boundaries (test/no-caps.test.js),
-// so the recovery lives there: the driver calls `configure(true)`
-// before building a module, and if the build throws while
-// `sitesAttempted() > 0` it rebuilds with `configure(false)`. The
-// sites then stay bare calls and the engine raises `code-from-data`
-// at each — reported, not analysed.
-const session = { enabled: true, attempted: 0 };
-
-function configure(enabled) {
-  session.enabled = !!enabled;
-  session.attempted = 0;
-}
-
-function sitesAttempted() {
-  return session.attempted;
-}
+// the analysis of the file it sits in. Parse failures are handled per
+// site via `tryParse` without throwing so one unparseable literal never
+// disables inlining for other valid sites. For any unexpected lowering
+// failure, the driver passes `{ enabled: true, stats }` into the module
+// builder, and if the build throws while `stats.attempted > 0` it rebuilds
+// with `{ enabled: false }`. The sites then stay bare calls and the engine
+// raises `code-from-data` at each — reported, not analysed.
 
 // Statement nodes of `source` (of a function body when
 // `asFunctionBody`), or null when it is not a statement list.
-function parseStatements(source, filename, asFunctionBody) {
-  session.attempted++;
+function parseStatements(source, filename, asFunctionBody, stats) {
   const text = asFunctionBody ? '(function(){' + source + '\n})' : source;
-  const ast = parseModule(text, filename || '<inline>', { sourceType: 'script' });
+  const ast = tryParse(text, filename || '<inline>', { sourceType: 'script' });
   if (!ast || !Array.isArray(ast.body)) return null;
+  if (stats) stats.attempted++;
   if (!asFunctionBody) return ast.body;
   const expr = ast.body.length === 1 && ast.body[0].type === 'ExpressionStatement' ? ast.body[0].expression : null;
   return (expr && expr.type === 'FunctionExpression' && expr.body && Array.isArray(expr.body.body))
@@ -191,75 +709,368 @@ function siteKey(file, node) {
   return (file || '') + ':' + (node.start || 0);
 }
 
-// inlineLiteralCode(asts) → Set of `file:pos` keys, one per call whose
+// inlineLiteralCode(asts, opts?) → Set of `file:pos` keys, one per call whose
 // literal code was placed beside it. Mutates the ASTs in place. Does
-// nothing (empty set) while inlining is switched off.
-function inlineLiteralCode(asts) {
+// nothing (empty set) when `opts.enabled === false`.
+function inlineLiteralCode(asts, opts) {
   const sites = new Set();
-  if (!session.enabled) return sites;
+  if (opts && opts.enabled === false) return sites;
+  const stats = (opts && opts.stats && typeof opts.stats === 'object') ? opts.stats : null;
+
+  const hostsToFlush = new Set();
+
+  // Classic scripts share a top-level global scope; modules keep their own.
+  const sharedScriptTopNames = new Set();
+  const sharedScriptVars = new Set();
+  const astMeta = new Map();
+  for (let i = 0; i < asts.length; i++) {
+    const ast = asts[i];
+    if (!ast || !Array.isArray(ast.body)) continue;
+    const isMod = isModuleAst(ast);
+    const vars = new Set();
+    const lex = new Set();
+    const fns = new Set();
+    collectDeclarations(ast.body, vars, lex, fns);
+    if (!isMod) {
+      for (const n of vars) { sharedScriptTopNames.add(n); sharedScriptVars.add(n); }
+      for (const n of fns) { sharedScriptTopNames.add(n); sharedScriptVars.add(n); }
+      for (const n of lex) sharedScriptTopNames.add(n);
+      astMeta.set(ast, {
+        isMod: false,
+        topScope: { names: sharedScriptTopNames, parent: null },
+        varHost: { host: ast, existing: sharedScriptVars, pendingDecls: [], hostsToFlush },
+        inStrict: hasUseStrictDirective(ast.body),
+      });
+    } else {
+      const modNames = new Set();
+      const modVars = new Set();
+      for (const n of vars) { modNames.add(n); modVars.add(n); }
+      for (const n of fns) { modNames.add(n); modVars.add(n); }
+      for (const n of lex) modNames.add(n);
+      astMeta.set(ast, {
+        isMod: true,
+        topScope: { names: modNames, parent: null },
+        varHost: { host: ast, existing: modVars, pendingDecls: [], hostsToFlush },
+        inStrict: true,
+      });
+    }
+  }
+
   const stack = [];
   for (let i = asts.length - 1; i >= 0; i--) {
-    if (asts[i]) stack.push({ node: asts[i], file: asts[i]._jsanalyzeFilename || null });
+    const ast = asts[i];
+    if (!ast) continue;
+    const m = astMeta.get(ast) || {
+      isMod: false,
+      topScope: { names: new Set(), parent: null },
+      varHost: { host: ast, existing: new Set(), pendingDecls: [], hostsToFlush },
+      inStrict: false,
+    };
+    stack.push({
+      node: ast,
+      file: ast._jsanalyzeFilename || null,
+      scope: m.topScope,
+      topScope: m.topScope,
+      localScope: null,
+      varHost: m.varHost,
+      inFunction: false,
+      inNonArrow: false,
+      inStrict: m.inStrict,
+      isModule: m.isMod,
+    });
   }
+
   while (stack.length > 0) {
-    const { node, file } = stack.pop();
+    const frame = stack.pop();
+    const {
+      node, file, scope, topScope, localScope,
+      varHost, inFunction, inNonArrow, inStrict, isModule,
+    } = frame;
+
+    let bodyScope = scope;
+    let bodyLocalScope = localScope;
+    let bodyVarHost = varHost;
+    let bodyInFunction = inFunction;
+    let bodyInNonArrow = inNonArrow;
+    let bodyInStrict = inStrict;
+    let paramScope = scope;
+    let paramLocalScope = localScope;
+    let mode = 'all';
+
+    if (FUNCTION_TYPES.has(node.type)) {
+      if (node._evalWrapper) {
+        // An expression-position eval wrapper arrow inherits the enclosing
+        // varHost so nested direct evals hoist to the real enclosing scope.
+        const names = new Set();
+        if (isNode(node.body) && node.body.type === 'BlockStatement') {
+          collectDirectLexical(node.body.body || [], names);
+        }
+        if (names.size > 0) {
+          bodyScope = { names, parent: scope };
+          bodyLocalScope = { names, parent: localScope };
+        }
+        mode = 'fn';
+      } else {
+        const info = functionScopeInfo(node);
+        paramScope = { names: info.paramNames, parent: scope };
+        paramLocalScope = { names: info.paramNames, parent: localScope };
+        bodyScope = { names: info.bodyNames, parent: scope };
+        bodyLocalScope = { names: info.bodyNames, parent: localScope };
+        bodyVarHost = {
+          host: isNode(node.body) && node.body.type === 'BlockStatement' ? node.body : node,
+          existing: info.existingVars,
+          pendingDecls: [],
+          hostsToFlush,
+        };
+        bodyInFunction = true;
+        bodyInNonArrow = node.type !== 'ArrowFunctionExpression';
+        bodyInStrict = inStrict || (isNode(node.body) && node.body.type === 'BlockStatement' &&
+          hasUseStrictDirective(node.body.body));
+        mode = 'fn';
+      }
+    } else if (node.type === 'ClassExpression' || node.type === 'ClassDeclaration') {
+      bodyInStrict = true;
+      if (node.type === 'ClassExpression' && node.id && node.id.name) {
+        const clsNames = new Set([node.id.name]);
+        bodyScope = { names: clsNames, parent: scope };
+        bodyLocalScope = { names: clsNames, parent: localScope };
+      }
+      mode = 'class';
+    } else if (node.type === 'PropertyDefinition') {
+      mode = 'propdef';
+    } else if (node.type === 'StaticBlock') {
+      const names = new Set();
+      const sbVars = new Set();
+      collectDeclarations(node.body || [], sbVars, names, sbVars);
+      for (const v of sbVars) names.add(v);
+      if (names.size > 0) {
+        bodyScope = { names, parent: scope };
+        bodyLocalScope = { names, parent: localScope };
+      }
+      bodyVarHost = { host: node, existing: sbVars, pendingDecls: [], hostsToFlush };
+      bodyInFunction = true;
+      bodyInNonArrow = true;
+      bodyInStrict = true;
+    } else if (node.type === 'BlockStatement') {
+      const names = new Set();
+      collectDirectLexical(node.body || [], names);
+      if (names.size > 0) {
+        bodyScope = { names, parent: scope };
+        bodyLocalScope = { names, parent: localScope };
+      }
+    } else if (node.type === 'SwitchStatement') {
+      const names = new Set();
+      for (const c of node.cases || []) {
+        if (c && Array.isArray(c.consequent)) collectDirectLexical(c.consequent, names);
+      }
+      if (names.size > 0) {
+        bodyScope = { names, parent: scope };
+        bodyLocalScope = { names, parent: localScope };
+      }
+    } else if (node.type === 'ForStatement') {
+      if (isNode(node.init) && node.init.type === 'VariableDeclaration' && node.init.kind !== 'var') {
+        const names = new Set();
+        for (const d of node.init.declarations || []) if (d) patternNames(d.id, names);
+        if (names.size > 0) {
+          bodyScope = { names, parent: scope };
+          bodyLocalScope = { names, parent: localScope };
+        }
+      }
+    } else if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+      if (isNode(node.left) && node.left.type === 'VariableDeclaration' && node.left.kind !== 'var') {
+        const names = new Set();
+        for (const d of node.left.declarations || []) if (d) patternNames(d.id, names);
+        if (names.size > 0) {
+          bodyScope = { names, parent: scope };
+          bodyLocalScope = { names, parent: localScope };
+        }
+      }
+    } else if (node.type === 'CatchClause') {
+      if (isNode(node.param)) {
+        const names = new Set();
+        patternNames(node.param, names);
+        if (names.size > 0) {
+          bodyScope = { names, parent: scope };
+          bodyLocalScope = { names, parent: localScope };
+        }
+      }
+    }
+
     for (const k in node) {
       if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
       const v = node[k];
       const list = Array.isArray(v) ? v : null;
       const count = list ? list.length : 1;
+
+      let cScope = bodyScope;
+      let cLocalScope = bodyLocalScope;
+      let cVarHost = bodyVarHost;
+      let cInFunction = bodyInFunction;
+      let cInNonArrow = bodyInNonArrow;
+      let cInStrict = bodyInStrict;
+      if (mode === 'fn') {
+        if (k === 'params') {
+          cScope = paramScope;
+          cLocalScope = paramLocalScope;
+          cVarHost = null;
+        } else if (k !== 'body') {
+          cScope = scope;
+          cLocalScope = localScope;
+          cVarHost = varHost;
+          cInFunction = inFunction;
+          cInNonArrow = inNonArrow;
+          cInStrict = inStrict;
+        }
+      } else if (mode === 'class') {
+        if (k !== 'superClass' && k !== 'body') {
+          cScope = scope;
+          cLocalScope = localScope;
+          cInStrict = inStrict;
+        }
+      } else if (mode === 'propdef') {
+        if (k === 'value') {
+          cInNonArrow = true;
+          cVarHost = null;
+        }
+      }
+
+      const ctx = {
+        file,
+        scope: cScope,
+        topScope,
+        localScope: cLocalScope,
+        varHost: cVarHost,
+        inFunction: cInFunction,
+        inNonArrow: cInNonArrow,
+        inStrict: cInStrict,
+        isModule,
+        stats,
+      };
+
       for (let i = count - 1; i >= 0; i--) {
         let child = list ? list[i] : v;
         if (!isNode(child)) continue;
-        const replacement = inlineSite(child, file, sites);
+        const replacement = inlineSite(child, ctx, sites);
         if (replacement) {
           child = replacement;
           if (list) list[i] = child; else node[k] = child;
         }
         // Inlined code is walked too: a string may evaluate a string.
-        stack.push({ node: child, file });
+        stack.push({
+          node: child,
+          file,
+          scope: cScope,
+          topScope,
+          localScope: cLocalScope,
+          varHost: cVarHost,
+          inFunction: cInFunction,
+          inNonArrow: cInNonArrow,
+          inStrict: cInStrict,
+          isModule,
+        });
       }
     }
   }
+
+  for (const vh of hostsToFlush) {
+    if (vh.pendingDecls.length === 0) continue;
+    if (vh.host.type === 'ArrowFunctionExpression' &&
+        vh.host.body && vh.host.body.type !== 'BlockStatement') {
+      vh.host.body = located({
+        type: 'BlockStatement',
+        body: vh.pendingDecls.concat([
+          located({ type: 'ReturnStatement', argument: vh.host.body }, vh.host),
+        ]),
+      }, vh.host);
+      vh.host.expression = false;
+    } else if (Array.isArray(vh.host.body)) {
+      vh.host.body.unshift.apply(vh.host.body, vh.pendingDecls);
+    }
+  }
+
   return sites;
 }
 
 // Returns the node that replaces `node`, or null when it stays (a
 // timer call is edited in place).
-function inlineSite(node, file, sites) {
+function inlineSite(node, ctx, sites) {
+  const { file, scope, topScope, localScope, varHost, inFunction, inNonArrow, inStrict, isModule, stats } = ctx;
+
   // Statement `eval("…");` — the code, in place, in the same scope.
   if (node.type === 'ExpressionStatement' && isNode(node.expression) &&
       node.expression.type === 'CallExpression' && !node.expression.codeInlined) {
     const call = node.expression;
-    if (globalCalleeName(call.callee) !== 'eval' || call.arguments.length < 1) return null;
+    const info = globalCalleeInfo(call.callee, scope);
+    if (!info || info.name !== 'eval' || call.arguments.length < 1) return null;
     const src = stringLiteral(call.arguments[0]);
-    const stmts = src === null ? null : parseStatements(src, file, false);
+    const stmts = src === null ? null : parseStatements(src, file, false, stats);
     if (!stmts) return null;
+    if (info.indirect) {
+      if (hasGlobalEvalScopeConflict(stmts, localScope, null, {
+        checkTopVars: inFunction || isModule,
+        checkThisArgs: inNonArrow,
+        checkSuperMeta: inFunction,
+      })) {
+        return null;
+      }
+    }
     call.codeInlined = true;
     sites.add(siteKey(file, call));
     return located({ type: 'BlockStatement', body: [node].concat(relocate(stmts, call)) }, node);
   }
   if ((node.type !== 'CallExpression' && node.type !== 'NewExpression') || node.codeInlined) return null;
-  const name = globalCalleeName(node.callee);
+  const info = globalCalleeInfo(node.callee, scope);
+  if (!info) return null;
+  const name = info.name;
   const args = node.arguments || [];
   if (node.type === 'CallExpression' && name === 'eval' && args.length >= 1) {
     const src = stringLiteral(args[0]);
-    const stmts = src === null ? null : parseStatements(src, file, false);
+    const stmts = src === null ? null : parseStatements(src, file, false, stats);
     if (!stmts) return null;
+    if (info.indirect) {
+      if (hasGlobalEvalScopeConflict(stmts, localScope, null, {
+        checkTopVars: inFunction || isModule,
+        checkThisArgs: inNonArrow,
+        checkSuperMeta: inFunction,
+      })) {
+        return null;
+      }
+    }
+    const evalStrict = hasUseStrictDirective(stmts);
+    const shouldHoist = !evalStrict && (info.indirect ? (!inFunction && !isModule) : !inStrict);
     node.codeInlined = true;
     sites.add(siteKey(file, node));
-    return sequence([node, evalValue(relocate(stmts, node), node)], node);
+    return sequence([node, evalValue(relocate(stmts, node), node, shouldHoist ? varHost : null)], node);
   }
   if (node.type === 'CallExpression' && TIMER_NAMES.has(name) && args.length >= 1) {
     const src = stringLiteral(args[0]);
-    const stmts = src === null ? null : parseStatements(src, file, false);
+    if (src === null) return null;
+    // Respect shadowing of `queueMicrotask` used for timer scheduling.
+    let qmCallee = null;
+    if (!isShadowed(scope, 'queueMicrotask')) {
+      qmCallee = located({ type: 'Identifier', name: 'queueMicrotask' }, node);
+    } else if (!isShadowed(topScope, 'queueMicrotask') && !isShadowed(scope, 'globalThis')) {
+      qmCallee = located({
+        type: 'MemberExpression',
+        object: located({ type: 'Identifier', name: 'globalThis' }, node),
+        property: located({ type: 'Identifier', name: 'queueMicrotask' }, node),
+        computed: false,
+        optional: false,
+      }, node);
+    } else {
+      return null;
+    }
+    const stmts = parseStatements(src, file, false, stats);
     if (!stmts) return null;
+    if (localScope !== null && hasGlobalEvalScopeConflict(stmts, localScope, null, null)) {
+      return null;
+    }
     node.codeInlined = true;
     sites.add(siteKey(file, node));
     const literal = args[0];
     const schedule = located({
       type: 'CallExpression',
-      callee: located({ type: 'Identifier', name: 'queueMicrotask' }, node),
+      callee: qmCallee,
       arguments: [functionFromBody([], relocate(stmts, node), node)],
       optional: false,
     }, node);
@@ -267,15 +1078,27 @@ function inlineSite(node, file, sites) {
     return null;
   }
   if (name === 'Function' && args.length >= 1) {
-    const body = stringLiteral(args[args.length - 1]);
-    const params = body === null ? null : functionCtorParams(args, node);
-    const stmts = params ? parseStatements(body, file, true) : null;
-    if (!stmts) return null;
+    const fnExpr = parseFunctionCtor(args, file, stats);
+    if (!fnExpr) return null;
+    if (localScope !== null) {
+      const ownParams = new Set();
+      for (const p of fnExpr.params || []) patternNames(p, ownParams);
+      // Check both parameter defaults and body for shadowed local references.
+      const paramDefaultRoots = [];
+      for (const p of fnExpr.params || []) {
+        if (isNode(p) && p.type === 'AssignmentPattern' && isNode(p.right)) paramDefaultRoots.push(p.right);
+      }
+      if ((paramDefaultRoots.length > 0 && hasGlobalEvalScopeConflict(paramDefaultRoots, localScope, ownParams, null)) ||
+          hasGlobalEvalScopeConflict(fnExpr.body.body, localScope, ownParams, null)) {
+        return null;
+      }
+    }
     node.codeInlined = true;
     sites.add(siteKey(file, node));
-    return sequence([node, functionFromBody(params, relocate(stmts, node), node)], node);
+    relocate([fnExpr], node);
+    return sequence([node, fnExpr], node);
   }
   return null;
 }
 
-module.exports = { inlineLiteralCode, configure, sitesAttempted };
+module.exports = { inlineLiteralCode };

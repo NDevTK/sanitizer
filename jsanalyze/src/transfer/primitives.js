@@ -1,0 +1,602 @@
+// transfer/primitives.js — bottom-layer transfer helpers and constants
+//
+// Pure / context-only primitives shared across transfer submodules
+// (TypeDB lookups, label sets, Promise unwrapping, heap taint collection,
+// class prototype / accessor lookup, environment/allocation site IDs,
+// throw markers, and escape tracking). Depends ONLY on `ir.js`,
+// `domain.js`, and `transfer/operators.js` — zero dependency on
+// `transfer.js`, `worklist.js`, or any higher transfer submodule.
+
+'use strict';
+
+const D = require('../domain.js');
+const { isStringLikeValue } = require('./operators.js');
+
+const ERROR_CTORS = new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError',
+  'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
+]);
+
+// A class's methods live on the class cell (`protoFields` / `protoGetters` /
+// `protoSetters` / `protoSymbols` / `protoPrivates`, copied onto each
+// instance at construction). `C.prototype` is a separate heap object,
+// `<classObjId>:proto`, that holds whatever code adds to the prototype
+// afterwards — `C.prototype.m = f`, `Object.defineProperty(C.prototype, …)`
+// — and is consulted by every instance of `C` and of its subclasses.
+const CLASS_PROTO_SUFFIX = ':proto';
+
+// Method name under which `x[Symbol.iterator]` of a built-in iterable
+// is dispatched to the built-in models. Not a valid identifier, so it
+// cannot collide with a real method.
+const DEFAULT_ITERATOR_METHOD = '@@iterator';
+
+// HTML5 §13.3 raw-text / script-data elements whose `innerHTML` serializer
+// emits text children literally without escaping `&`, `<`, or `>`.
+const RAW_TEXT_DOM_TYPES = new Set([
+  'HTMLStyleElement', 'HTMLScriptElement', 'HTMLIFrameElement',
+]);
+const RAW_TEXT_TAG_NAMES = new Set([
+  'style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript',
+]);
+
+const GUARANTEED_NON_NULL_TYPES = new Set([
+  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance',
+  'Crypto', 'Math', 'JSON', 'Reflect', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
+  'Array', 'Object', 'Function', 'Map', 'Set', 'RegExp', 'Date', 'URL', 'URLSearchParams',
+  'Headers', 'Request', 'Response', 'FormData', 'Promise', 'Error',
+]);
+
+// --- Prototype-safe TypeDB helpers --------------------------------------
+
+function hasOwn(obj, key) {
+  return obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function dbRoot(db, name) {
+  return (db && db.roots && typeof name === 'string' && hasOwn(db.roots, name))
+    ? db.roots[name]
+    : null;
+}
+
+function dbType(db, name) {
+  return (db && db.types && typeof name === 'string' && hasOwn(db.types, name))
+    ? db.types[name]
+    : null;
+}
+
+function dbEvent(db, name) {
+  return (db && db.eventMap && typeof name === 'string' && hasOwn(db.eventMap, name))
+    ? db.eventMap[name]
+    : null;
+}
+
+function mergeLabelSets(a, b) {
+  const la = a || D.EMPTY_LABELS;
+  const lb = b || D.EMPTY_LABELS;
+  if (la.size === 0) return lb;
+  if (lb.size === 0) return la;
+  if (la === lb) return la;
+  const out = new Set(la);
+  for (const x of lb) out.add(x);
+  return D.freezeSet(out);
+}
+
+// --- Promise unwrapping -------------------------------------------------
+
+// Iteratively unwrap `async` function Promise wrappers when code
+// accesses properties or invokes an awaited value (since `await`
+// passes through at the AST level). Preserves Promise wrappers
+// when calling Promise methods (`then`, `catch`, `finally`).
+function unwrapPromiseVariant(v) {
+  let cur = v;
+  const seen = new Set();
+  while (cur && !seen.has(cur)) {
+    // A promise can carry a value known at creation (`resolutionValue`)
+    // and one delivered through its resolver functions (`_promiseBox`,
+    // see "Promise boxes" in interproc.js); what it resolves to is their join.
+    const boxed = cur._promiseBox ? cur._promiseBox.value : null;
+    if (cur.resolutionValue || boxed) {
+      seen.add(cur);
+      cur = (cur.resolutionValue && boxed)
+        ? D.join(cur.resolutionValue, boxed)
+        : (cur.resolutionValue || boxed);
+      continue;
+    }
+    if (cur.kind === D.V.OPAQUE && cur.typeName === 'Promise' && cur.innerType) {
+      let unwrapped = D.opaque(
+        cur.assumptionIds || [], cur.innerType,
+        cur.provenance && cur.provenance[0], cur.labels
+      );
+      if (cur.formula) unwrapped = D.withFormula(unwrapped, cur.formula);
+      if (cur.sanitizedFor && cur.labels && cur.labels.size > 0) {
+        unwrapped = D.withSanitizedFor(unwrapped, cur.sanitizedFor);
+      }
+      if (cur.jsonDecoded) {
+        unwrapped = Object.freeze(Object.assign({}, unwrapped, { jsonDecoded: true }));
+      }
+      return unwrapped;
+    }
+    break;
+  }
+  return cur;
+}
+
+function unwrapPromiseValue(val) {
+  if (!val || val.kind === D.V.BOTTOM) return val;
+  if (val.kind === D.V.DISJUNCT) {
+    let changed = false;
+    const out = val.variants.map(v => {
+      const u = unwrapPromiseVariant(v);
+      if (u !== v) changed = true;
+      return u;
+    });
+    return changed ? D.disjunct(out, val.provenance) : val;
+  }
+  return unwrapPromiseVariant(val);
+}
+
+// --- Reachable heap taint -----------------------------------------------
+
+// Collect taint labels and assumption chains reachable from a
+// list of Values through heap objects and DOM cells (cycle-safe).
+function collectReachableHeapTaint(state, values) {
+  let labels = D.EMPTY_LABELS;
+  const chainSet = new Set();
+  const chainIds = [];
+  const visitedCells = new Set();
+  const work = [];
+  for (const v of values) {
+    if (v) work.push(v);
+  }
+  while (work.length > 0) {
+    const cur = work.pop();
+    if (!cur || cur.kind === D.V.BOTTOM) continue;
+    if (cur.kind === D.V.DISJUNCT) {
+      for (const variant of cur.variants) work.push(variant);
+      continue;
+    }
+    if (cur.labels && cur.labels.size > 0) {
+      labels = mergeLabelSets(labels, cur.labels);
+    }
+    if (cur.assumptionIds) {
+      for (const id of cur.assumptionIds) {
+        if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
+      }
+    }
+    if (cur.resolutionValue) {
+      work.push(cur.resolutionValue);
+    }
+    if (cur.kind === D.V.OBJECT && cur.objId && !visitedCells.has(cur.objId)) {
+      visitedCells.add(cur.objId);
+      const cell = D.overlayGet(state.heap, cur.objId);
+      if (cell) {
+        D.forEachCellValue(cell, (fv, mapName, k) => {
+          if (mapName === 'fields' && k === 'length' && cell.kind === 'Array') return;
+          if (fv) work.push(fv);
+        });
+      }
+    } else if (cur.kind === D.V.OPAQUE && cur.domCell && !visitedCells.has(cur.domCell)) {
+      visitedCells.add(cur.domCell);
+      const cell = D.overlayGet(state.heap, cur.domCell);
+      if (cell) {
+        D.forEachCellValue(cell, (fv) => {
+          if (fv) work.push(fv);
+        });
+      }
+    }
+  }
+  return { labels, chainIds };
+}
+
+// --- Interprocedural hook -----------------------------------------------
+
+// Interprocedural function analysis callback injected onto `ctx` by the
+// worklist / pipeline scheduler, breaking the `transfer.js` <-> `worklist.js`
+// dependency cycle cleanly.
+function getAnalyseFunction(ctx) {
+  if (ctx && typeof ctx._analyseFunction === 'function') {
+    return ctx._analyseFunction;
+  }
+  throw new Error('jsanalyze: analysis context is missing `_analyseFunction`');
+}
+
+// --- Class prototype & accessor lookup ----------------------------------
+
+// The materialised prototype cells of an instance's classes, most
+// derived first. Empty for anything that is not a class instance.
+function classPrototypeCells(state, instCell) {
+  const out = [];
+  if (!instCell || !Array.isArray(instCell.classChain)) return out;
+  for (let i = instCell.classChain.length - 1; i >= 0; i--) {
+    const pc = D.overlayGet(state.heap, instCell.classChain[i] + CLASS_PROTO_SUFFIX);
+    if (pc) out.push(pc);
+  }
+  return out;
+}
+
+// A member declared in the class body, read through `C.prototype`.
+function classBodyMember(state, protoObjId, prop, mapName) {
+  if (typeof protoObjId !== 'string' || !protoObjId.endsWith(CLASS_PROTO_SUFFIX)) return undefined;
+  const targetMap = mapName || 'protoFields';
+  let cls = D.overlayGet(state.heap, protoObjId.slice(0, -CLASS_PROTO_SUFFIX.length));
+  const seen = new Set();
+  while (cls && cls.kind === 'Class' && !seen.has(cls)) {
+    seen.add(cls);
+    const v = D.cellMapGet(cls, targetMap, prop);
+    if (v !== undefined) return v;
+    const parent = D.cellMeta(cls, 'parent');
+    cls = (parent && parent.kind === D.V.OBJECT && parent.objId)
+      ? D.overlayGet(state.heap, parent.objId)
+      : null;
+  }
+  return undefined;
+}
+
+// Find all accessor closures for `prop` on a receiver (supporting
+// multi-variant Disjunct accessors). An own data property of the
+// same name wins: a class that assigns `this.v = …` in its
+// constructor has shadowed the prototype accessor, which is what
+// JS does too.
+//
+// `kind` is `'get'` or `'set'`. `namespace` is `'field'` (default),
+// `'symbol'`, or `'private'`.
+//
+// The accessor may live on the object itself or anywhere up its
+// prototype chain (`Object.defineProperty(Ctor.prototype, 'v',
+// { get })`, the shape every compiled class has): the first object
+// along the chain that defines `prop` — as data or as an accessor —
+// decides.
+function accessorClosures(state, obj, kind, prop, namespace) {
+  if (!obj || obj.kind !== D.V.OBJECT || !prop) return [];
+  const closuresOf = (fn) => {
+    if (!fn) return [];
+    if (fn.kind === D.V.CLOSURE && fn.functionId) return [fn];
+    if (fn.kind === D.V.DISJUNCT) {
+      const out = [];
+      for (const v of fn.variants) {
+        if (v && v.kind === D.V.CLOSURE && v.functionId) out.push(v);
+      }
+      return out;
+    }
+    return [];
+  };
+  const ownCell = D.overlayGet(state.heap, obj.objId);
+  if (!ownCell) return [];
+  if (namespace === 'private') {
+    const accMap = kind === 'set' ? 'privateSetters' : 'privateGetters';
+    const v = D.cellMapGet(ownCell, accMap, prop);
+    return v !== undefined ? closuresOf(v) : [];
+  }
+  const dataMap = namespace === 'symbol' ? 'symbols' : 'fields';
+  const accMap = namespace === 'symbol'
+    ? (kind === 'set' ? 'symbolSetters' : 'symbolGetters')
+    : (kind === 'set' ? 'setters' : 'getters');
+  const seen = new Set();
+  const work = [obj.objId];
+  const foundClosures = [];
+  const seenFnIds = new Set();
+  while (work.length > 0) {
+    const curId = work.pop();
+    if (!curId || seen.has(curId)) continue;
+    seen.add(curId);
+    const cell = curId === obj.objId ? ownCell : D.overlayGet(state.heap, curId);
+    if (!cell) continue;
+    if (D.cellMapGet(cell, dataMap, prop) !== undefined) continue;
+    const accVal = D.cellMapGet(cell, accMap, prop);
+    if (accVal !== undefined) {
+      const cls = closuresOf(accVal);
+      for (let ci = 0; ci < cls.length; ci++) {
+        const key = cls[ci].functionId || cls[ci];
+        if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+      }
+      continue;
+    }
+    const nextProtos = D.cellProtoIds(cell);
+    for (let pi = 0; pi < nextProtos.length; pi++) {
+      if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
+    }
+  }
+  if (foundClosures.length > 0) return foundClosures;
+  if (D.cellMapGet(ownCell, dataMap, prop) !== undefined) return [];
+  // Instance of a user class: its classes' prototype objects.
+  const protoCells = classPrototypeCells(state, ownCell);
+  for (let i = 0; i < protoCells.length; i++) {
+    const pc = protoCells[i];
+    if (D.cellMapGet(pc, dataMap, prop) !== undefined) return [];
+    const accVal = D.cellMapGet(pc, accMap, prop);
+    if (accVal !== undefined) return closuresOf(accVal);
+  }
+  return [];
+}
+
+// The call-site record for a call the source does not spell out (an
+// accessor, a coercion method, an iterator step): it happens AT the
+// instruction currently being applied, so it shares that
+// instruction's identity and its view of the live captured slots.
+function implicitCallInstr(ctx, tag) {
+  const cur = ctx._currentInstr || null;
+  return {
+    _id: (cur && cur._id != null ? cur._id : 'x') + ':' + tag,
+    calleeName: null,
+    methodName: null,
+    args: [],
+    spreadAt: null,
+    liveBindings: (cur && cur.liveBindings) || null,
+  };
+}
+
+// iteratedElementType — the type a typed iterable yields when
+// indexed or iterated, declared as `iteratesType` on the
+// TypeDB's type descriptor (NodeList → HTMLElement,
+// HTMLCollection → HTMLElement, FileList → File). Returns null
+// for anything that doesn't declare one, which leaves the read
+// untyped exactly as before.
+function iteratedElementType(ctx, typeName) {
+  const desc = dbType(ctx.typeDB, typeName);
+  return (desc && desc.iteratesType) || null;
+}
+
+function iteratedElementTypeForValue(ctx, v) {
+  if (!v) return null;
+  if (v.innerType && dbType(ctx.typeDB, v.innerType)) return v.innerType;
+  return v.typeName ? iteratedElementType(ctx, v.typeName) : null;
+}
+
+// --- Generator, capture, and allocation-site helpers --------------------
+
+// What a generator's body throws reaches whoever consumes it.
+function raiseGeneratorThrow(state, cell) {
+  const t = D.cellMeta(cell, 'genThrown');
+  if (!t || t.kind === D.V.BOTTOM) return state;
+  return D.addPendingThrown(state, t);
+}
+
+function getCapturedSlotKeySet(ctx) {
+  if (!ctx || !ctx.module) return null;
+  if (ctx.module._capturedSlotKeys) return ctx.module._capturedSlotKeys;
+  const set = new Set();
+  const fns = ctx.module.functions || [];
+  for (let i = 0; i < fns.length; i++) {
+    const f = fns[i];
+    if (!f || !Array.isArray(f.captures)) continue;
+    for (let j = 0; j < f.captures.length; j++) {
+      const c = f.captures[j];
+      if (c && c.slotKey) set.add(c.slotKey);
+    }
+  }
+  ctx.module._capturedSlotKeys = set;
+  return set;
+}
+
+function siteContextSuffix(state, includeRoot) {
+  let cs = '';
+  if (!state || !state.callStack || state.callStack.length === 0) return cs;
+  const top = state.callStack[state.callStack.length - 1];
+  const topCs = (top && top.callSiteId != null && !String(top.callSiteId).startsWith('cb:'))
+    ? top.callSiteId : null;
+  if (topCs != null) cs = '@c' + topCs;
+  if (!includeRoot) return cs;
+  let inCallback = false;
+  let rootCs = null;
+  for (let i = 0; i < state.callStack.length; i++) {
+    const f = state.callStack[i];
+    if (!f || f.callSiteId == null) continue;
+    if (String(f.callSiteId).startsWith('cb:')) {
+      inCallback = true;
+      break;
+    }
+    if (rootCs == null && !f.isRecursive) rootCs = f.callSiteId;
+  }
+  if (!inCallback && rootCs != null && rootCs !== topCs) {
+    cs += '@r' + rootCs;
+  }
+  return cs;
+}
+
+function currentEnvCellId(state, fnId) {
+  return 'env:' + fnId + siteContextSuffix(state, true);
+}
+
+// --- Site-keyed object id allocator (1-CFA) -----------------------------
+//
+// Per ABSTRACT-DOMAIN.md, ObjIds are stable per allocation site +
+// immediate call site (1-CFA) rather than monotonically incremented per
+// execution or unboundedly suffixed with the full call stack. Repeated
+// iterations of a loop or whole-program callback fixpoint reuse the same
+// ObjId (finite heap height), distinct direct call sites to a factory
+// function (`makeObj()` at line 10 vs line 20) still get distinct ObjIds,
+// and calling a shared UI/helper function (`renderTaint()`) from 40
+// different event handlers does not mint 40 redundant copies of every
+// internal allocation and registered callback.
+function siteObjId(ctx, state, instr, tag) {
+  const site = (instr && instr._id != null)
+    ? ('i' + instr._id)
+    : ('u' + (++ctx.nextObjId));
+  const includeRoot = (tag !== 'fn' && tag !== 'args');
+  return 'O:' + (tag || 'a') + ':' + site + siteContextSuffix(state, includeRoot);
+}
+
+function nextObjId(ctx) {
+  ctx.nextObjId = (ctx.nextObjId || 0) + 1;
+  return 'O' + ctx.nextObjId;
+}
+
+// --- Throw & nullishness classification ---------------------------------
+
+function isGuaranteedNonNullOpaqueType(typeName) {
+  if (!typeName) return false;
+  return GUARANTEED_NON_NULL_TYPES.has(typeName) || typeName.startsWith('Global');
+}
+
+function markMayThrow(state) {
+  return D.setMayThrow(state, true);
+}
+
+function markDefiniteThrow(ctx, state, errVal, loc) {
+  const ev = errVal || D.opaque([], 'Error', loc);
+  state = D.addPendingThrown(state, ev);
+  state = D.setDefiniteThrow(state, true);
+  ctx._instrThrew = true;
+  return state;
+}
+
+// Classify nullishness of a member-access receiver for runtime TypeError checks:
+// returns 'definite' (always null/undefined), 'may' (nullable opaque/disjunct/top), or null.
+// Strictly iterative over nested Disjunct trees.
+function receiverNullishThrowKind(val) {
+  if (!val || val.kind === D.V.BOTTOM) return null;
+  const stack = [val];
+  let anyNull = false;
+  let allDef = true;
+  let sawLeaf = false;
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || cur.kind === D.V.BOTTOM) {
+      allDef = false;
+      continue;
+    }
+    if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
+      if (cur.variants.length === 0) {
+        allDef = false;
+      } else {
+        for (let i = cur.variants.length - 1; i >= 0; i--) {
+          stack.push(cur.variants[i]);
+        }
+      }
+      continue;
+    }
+    sawLeaf = true;
+    if (cur.kind === D.V.CONCRETE) {
+      if (cur.value === null || cur.value === undefined) anyNull = true;
+      else allDef = false;
+    } else if (cur.kind === D.V.TOP) {
+      anyNull = true;
+      allDef = false;
+    } else if (cur.kind === D.V.OPAQUE) {
+      allDef = false;
+      if (!isGuaranteedNonNullOpaqueType(cur.typeName)) anyNull = true;
+    } else if (cur.kind === D.V.ONE_OF && Array.isArray(cur.values)) {
+      let localAnyNull = false;
+      let localAllNull = cur.values.length > 0;
+      for (let i = 0; i < cur.values.length; i++) {
+        if (cur.values[i] === null || cur.values[i] === undefined) localAnyNull = true;
+        else localAllNull = false;
+      }
+      if (localAnyNull) anyNull = true;
+      if (!localAllNull) allDef = false;
+    } else {
+      allDef = false;
+    }
+  }
+  if (!sawLeaf) return null;
+  if (allDef) return 'definite';
+  if (anyNull) return 'may';
+  return null;
+}
+
+// --- Escape tracking ----------------------------------------------------
+
+function markEscapedObjIds(ctx, val) {
+  if (!val || !ctx || typeof val !== 'object') return;
+  if (val.kind === D.V.OBJECT && val.objId) {
+    if (!ctx._escapedObjIds) ctx._escapedObjIds = new Set();
+    ctx._escapedObjIds.add(val.objId);
+    return;
+  }
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    for (let i = 0; i < val.variants.length; i++) {
+      const v = val.variants[i];
+      if (v && v.kind === D.V.OBJECT && v.objId) {
+        if (!ctx._escapedObjIds) ctx._escapedObjIds = new Set();
+        ctx._escapedObjIds.add(v.objId);
+      }
+    }
+  }
+}
+
+function stateRegsMentionObjId(state, objId) {
+  if (!state || !state.regs) return false;
+  for (const [, v] of D.overlayEntries(state.regs)) {
+    if (!v) continue;
+    if (v.kind === D.V.OBJECT && v.objId === objId) return true;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) {
+        if (v.variants[i] && v.variants[i].kind === D.V.OBJECT && v.variants[i].objId === objId) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function markEscapedArgsValue(ctx, val) {
+  if (!val || !ctx) return;
+  markEscapedObjIds(ctx, val);
+  if (val.kind === D.V.OBJECT && val.objId && val.objId.startsWith('O:args:')) {
+    if (!ctx._escapedArgsIds) ctx._escapedArgsIds = new Set();
+    ctx._escapedArgsIds.add(val.objId);
+    return;
+  }
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    for (let i = 0; i < val.variants.length; i++) {
+      const v = val.variants[i];
+      if (v && v.kind === D.V.OBJECT && v.objId && v.objId.startsWith('O:args:')) {
+        if (!ctx._escapedArgsIds) ctx._escapedArgsIds = new Set();
+        ctx._escapedArgsIds.add(v.objId);
+      }
+    }
+  }
+}
+
+// Extract all concrete string candidates from a Value (CONCRETE, ONE_OF,
+// or DISJUNCT of those) for conditional call-arg sink matching.
+function extractStringCandidates(val) {
+  const out = [];
+  if (!val || val.kind === D.V.BOTTOM) return out;
+  for (const v of D.disjunctVariants(val)) {
+    if (!v) continue;
+    if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+      out.push(v.value);
+    } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
+      for (let i = 0; i < v.values.length; i++) {
+        if (typeof v.values[i] === 'string') out.push(v.values[i]);
+      }
+    }
+  }
+  return out;
+}
+
+module.exports = {
+  ERROR_CTORS,
+  CLASS_PROTO_SUFFIX,
+  DEFAULT_ITERATOR_METHOD,
+  RAW_TEXT_DOM_TYPES,
+  RAW_TEXT_TAG_NAMES,
+  isStringLikeValue,
+  extractStringCandidates,
+  hasOwn,
+  dbRoot,
+  dbType,
+  dbEvent,
+  mergeLabelSets,
+  unwrapPromiseVariant,
+  unwrapPromiseValue,
+  collectReachableHeapTaint,
+  getAnalyseFunction,
+  accessorClosures,
+  classPrototypeCells,
+  classBodyMember,
+  implicitCallInstr,
+  iteratedElementType,
+  iteratedElementTypeForValue,
+  raiseGeneratorThrow,
+  getCapturedSlotKeySet,
+  currentEnvCellId,
+  siteObjId,
+  nextObjId,
+  markMayThrow,
+  markDefiniteThrow,
+  receiverNullishThrowKind,
+  markEscapedObjIds,
+  stateRegsMentionObjId,
+  markEscapedArgsValue,
+};

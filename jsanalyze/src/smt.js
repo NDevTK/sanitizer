@@ -24,15 +24,24 @@
 // --- Helpers -----------------------------------------------------------
 
 // SMT-LIB quoted symbol name. Z3 accepts pipe-quoted symbols
-// containing arbitrary characters except `|` and `\`. Encode
-// `~`, `|`, and `\` injectively so ordinary names (like
+// containing arbitrary printable characters except `|` and `\`,
+// while Emscripten passes C strings terminated by NUL (`\x00`).
+// Encode `~`, `|`, `\`, C0 controls (`\x00-\x1f`), DEL (`\x7f`),
+// and UTF-16 surrogates injectively so ordinary names (like
 // `Location.hash_1`) pass through unchanged while arbitrary
-// names never collide or break SMT-LIB lexing.
+// names never collide, truncate, or break SMT-LIB lexing.
 function quoteName(s) {
-  const escaped = String(s)
-    .replace(/~/g, '~t')
-    .replace(/\|/g, '~p')
-    .replace(/\\/g, '~b');
+  const escaped = String(s).replace(/[~|\\]|[\x00-\x1f\x7f\uD800-\uDFFF]/g, (ch) => {
+    if (ch === '~') return '~t';
+    if (ch === '|') return '~p';
+    if (ch === '\\') return '~b';
+    const cc = ch.charCodeAt(0);
+    if (cc <= 0x7f) {
+      const hex = cc.toString(16);
+      return hex.length === 1 ? '~x0' + hex : '~x' + hex;
+    }
+    return '~u' + cc.toString(16).padStart(4, '0');
+  });
   return '|' + escaped + '|';
 }
 
@@ -41,7 +50,10 @@ function unquoteName(s) {
   if (str.length >= 2 && str[0] === '|' && str[str.length - 1] === '|') {
     str = str.slice(1, -1);
   }
-  return str.replace(/~([tpb])/g, (_, c) => (c === 'p' ? '|' : c === 'b' ? '\\' : '~'));
+  return str.replace(/~(?:([tpb])|x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4}))/g, (_, c, hex2, hex4) => {
+    if (c) return c === 'p' ? '|' : c === 'b' ? '\\' : '~';
+    return String.fromCharCode(parseInt(hex2 || hex4, 16));
+  });
 }
 
 // SMT-LIB v2.6 string literal.
@@ -69,18 +81,17 @@ function quoteString(s) {
   return out + '"';
 }
 
-// Merge two sort tables. Propagates `__conflict` even through
-// nested `mergeSorts` calls (since `__conflict` is non-enumerable).
+// Merge two sort tables. Returns `{ sorts, conflict }` without ever storing
+// sentinel metadata keys inside the `sorts` map itself.
 function mergeSorts(a, b) {
   const out = Object.create(null);
-  let conflict = !!((a && a.__conflict) || (b && b.__conflict));
+  let conflict = false;
   if (a) for (const k in a) out[k] = a[k];
   if (b) for (const k in b) {
     if (out[k] && out[k] !== b[k]) conflict = true;
     out[k] = (out[k] === 'String' || b[k] === 'String') ? 'String' : (out[k] || b[k]);
   }
-  if (conflict) Object.defineProperty(out, '__conflict', { value: true });
-  return out;
+  return { sorts: out, conflict };
 }
 
 // True iff `o` denotes a String-sorted value: a string literal,
@@ -135,8 +146,9 @@ function resolveOperandSorts(specs) {
       }
       incompatible = true;
     }
-    sorts = mergeSorts(sorts, f.sorts);
-    if (sorts.__conflict) conflict = true;
+    const merged = mergeSorts(sorts, f.sorts);
+    sorts = merged.sorts;
+    if (merged.conflict) conflict = true;
   }
 
   // Pass 2: install upgraded bare-sym sorts, flagging a conflict
@@ -151,10 +163,7 @@ function resolveOperandSorts(specs) {
     }
   }
 
-  if (conflict) {
-    Object.defineProperty(sorts, '__conflict', { value: true });
-    incompatible = true;
-  }
+  if (conflict) incompatible = true;
   return { sorts, incompatible };
 }
 
@@ -221,36 +230,38 @@ function astEquals(a, b) {
   return true;
 }
 
-// Construct a Formula record backed by an AST node with a lazy, memoized
-// enumerable `.expr` getter.
+// Construct a frozen Formula record backed by an AST node with a lazy,
+// closure-memoized enumerable `.expr` getter (safe on frozen objects).
 function _mkFormula(ast, sorts, isBool, extra) {
+  if (sorts && typeof sorts === 'object' && !Object.isFrozen(sorts)) {
+    Object.freeze(sorts);
+  }
   const out = {
     ast,
     sorts,
     isBool: !!isBool,
   };
   if (extra) {
-    if (extra.value !== undefined) out.value = extra.value;
+    if (extra.value !== undefined) {
+      out.value = (extra.value && typeof extra.value === 'object' && !Object.isFrozen(extra.value))
+        ? Object.freeze(extra.value)
+        : extra.value;
+    }
     if (extra.symName !== undefined) out.symName = extra.symName;
     if (extra.stringResult) out.stringResult = true;
     if (extra.incompatible) out.incompatible = true;
     if (extra._indexOfZero) out._indexOfZero = extra._indexOfZero;
   }
+  let cachedExpr = null;
   Object.defineProperty(out, 'expr', {
     enumerable: true,
-    configurable: true,
+    configurable: false,
     get() {
-      const s = serializeSmtAst(ast);
-      Object.defineProperty(this, 'expr', {
-        value: s,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-      return s;
+      if (cachedExpr === null) cachedExpr = serializeSmtAst(ast);
+      return cachedExpr;
     },
   });
-  return out;
+  return Object.freeze(out);
 }
 
 function toBoolAst(o) {
@@ -347,10 +358,11 @@ function mkApp(op, argFormulas, opts) {
     const f = argFormulas[i];
     if (!f) return null;
     if (f.incompatible) incompat = true;
-    sorts = mergeSorts(sorts, f.sorts);
+    const merged = mergeSorts(sorts, f.sorts);
+    sorts = merged.sorts;
+    if (merged.conflict) incompat = true;
     args.push(astOf(f));
   }
-  if (sorts.__conflict) incompat = true;
   const o = opts || {};
   return _mkFormula({ op, args }, sorts, !!o.isBool, {
     stringResult: !!o.stringResult,
@@ -362,7 +374,7 @@ function mkNot(o) {
   if (!o) return null;
   if (o.value) return mkConst(!concreteTruthiness(o.value));
   const b = toBoolAst(o);
-  const incompat = !!(o.incompatible || (o.sorts && o.sorts.__conflict));
+  const incompat = !!o.incompatible;
   // Double-negation elimination: `(not (not X))` ≡ `X` for boolean ASTs.
   if (b && b.op === 'not' && b.args && b.args.length === 1) {
     return _mkFormula(b.args[0], o.sorts, true, { incompatible: incompat });
@@ -386,10 +398,10 @@ function mkAnd(a, b) {
     if (concreteTruthiness(b.value)) return a;
     return b.value.kind === 'bool' ? b : mkConst(false);
   }
-  const sorts = mergeSorts(a.sorts, b.sorts);
+  const { sorts, conflict } = mergeSorts(a.sorts, b.sorts);
   const ta = toBoolAst(a);
   const tb = toBoolAst(b);
-  const incompat = !!(a.incompatible || b.incompatible || sorts.__conflict);
+  const incompat = !!(a.incompatible || b.incompatible || conflict);
   if (!incompat) {
     if (astEquals(ta, tb)) return _mkFormula(ta, sorts, true);
     if ((ta.op === 'not' && ta.args && ta.args.length === 1 && astEquals(ta.args[0], tb)) ||
@@ -461,10 +473,10 @@ function mkOr(a, b) {
     if (concreteTruthiness(b.value)) return b.value.kind === 'bool' ? b : mkConst(true);
     return a;
   }
-  const sorts = mergeSorts(a.sorts, b.sorts);
+  const { sorts, conflict } = mergeSorts(a.sorts, b.sorts);
   const ta = toBoolAst(a);
   const tb = toBoolAst(b);
-  const incompat = !!(a.incompatible || b.incompatible || sorts.__conflict);
+  const incompat = !!(a.incompatible || b.incompatible || conflict);
   if (!incompat && astEquals(ta, tb)) {
     return _mkFormula(ta, sorts, true);
   }
@@ -693,14 +705,45 @@ function mkIndexOf(haystack, needle, offset) {
     { formula: needle, targetSort: 'String' },
     { formula: off, targetSort: 'Int' },
   ]);
+  const hayAst = astOf(haystack);
+  const needleAst = astOf(needle);
+  const offAst = astOf(off);
+  const offIsConcreteNonNeg = !!(off.value && off.value.kind === 'int' && off.value.val >= 0);
+  const offIsConcreteZero = !!(off.value && off.value.kind === 'int' && off.value.val === 0);
+  const effOffAst = offIsConcreteNonNeg
+    ? offAst
+    : { op: 'ite', args: [{ op: '<', args: [offAst, _AST_ZERO] }, _AST_ZERO, offAst] };
+  const needleIsConcrete = !!(needle.value && needle.value.kind === 'str');
+  const needleIsEmpty = needleIsConcrete && needle.value.val === '';
+  const lenAst = { op: 'str.len', args: [hayAst] };
+
+  let ast;
+  if (needleIsEmpty) {
+    // JS `s.indexOf("", off)` returns `Math.min(Math.max(0, off), s.length)`
+    // (never -1), whereas SMT-LIB `(str.indexof s "" off)` returns -1 when `off > s.length`.
+    const clampHi = { op: 'ite', args: [{ op: '>', args: [offAst, lenAst] }, lenAst, offAst] };
+    ast = offIsConcreteNonNeg
+      ? clampHi
+      : { op: 'ite', args: [{ op: '<', args: [offAst, _AST_ZERO] }, _AST_ZERO, clampHi] };
+  } else if (!needleIsConcrete && !offIsConcreteZero) {
+    const emptyBranch = { op: 'ite', args: [{ op: '<', args: [effOffAst, lenAst] }, effOffAst, lenAst] };
+    ast = {
+      op: 'ite',
+      args: [
+        { op: '=', args: [needleAst, _AST_EMPTY] },
+        emptyBranch,
+        { op: 'str.indexof', args: [hayAst, needleAst, effOffAst] },
+      ],
+    };
+  } else {
+    ast = { op: 'str.indexof', args: [hayAst, needleAst, effOffAst] };
+  }
+
   const extra = { incompatible };
-  if (!incompatible && off.value && off.value.kind === 'int' && off.value.val === 0) {
+  if (!incompatible && offIsConcreteZero) {
     extra._indexOfZero = { haystack, needle };
   }
-  return _mkFormula(
-    { op: 'str.indexof', args: [astOf(haystack), astOf(needle), astOf(off)] },
-    sorts, false, extra
-  );
+  return _mkFormula(ast, sorts, false, extra);
 }
 
 function mkReplace(s, from, to) {
@@ -750,7 +793,7 @@ function mkToLower(s) {
     { formula: s, targetSort: 'String' },
   ]);
   return _mkFormula(
-    { op: 'str.to_lower', args: [astOf(s)] },
+    { op: 'js.toLowerCase', args: [astOf(s)] },
     sorts, false, { stringResult: true, incompatible }
   );
 }
@@ -762,7 +805,7 @@ function mkToUpper(s) {
     { formula: s, targetSort: 'String' },
   ]);
   return _mkFormula(
-    { op: 'str.to_upper', args: [astOf(s)] },
+    { op: 'js.toUpperCase', args: [astOf(s)] },
     sorts, false, { stringResult: true, incompatible }
   );
 }
@@ -782,7 +825,7 @@ function mkIte(cond, thenF, elseF) {
     if (thenF.value.val === true && elseF.value.val === false) {
       if (cond.isBool) return cond;
       return _mkFormula(toBoolAst(cond), cond.sorts, true, {
-        incompatible: !!(cond.incompatible || (cond.sorts && cond.sorts.__conflict)),
+        incompatible: !!cond.incompatible,
       });
     }
     if (thenF.value.val === false && elseF.value.val === true) {
@@ -823,8 +866,8 @@ function mkArith(op, l, r) {
       case '+': return mkConst(l.value.val + r.value.val);
       case '-': return mkConst(l.value.val - r.value.val);
       case '*': return mkConst(l.value.val * r.value.val);
-      case '/': if (r.value.val !== 0) return mkConst(Math.trunc(l.value.val / r.value.val)); break;
-      case '%': if (r.value.val !== 0) return mkConst(l.value.val % r.value.val); break;
+      case '/': if (r.value.val !== 0) { const q = Math.trunc(l.value.val / r.value.val); return mkConst(q === 0 ? 0 : q); } break;
+      case '%': if (r.value.val !== 0) { const rem = l.value.val % r.value.val; return mkConst(rem === 0 ? 0 : rem); } break;
     }
   }
   const smtOp = op === '/' ? 'div' : op === '%' ? 'mod' : op;
@@ -835,9 +878,14 @@ function mkArith(op, l, r) {
     { formula: l, targetSort: 'Int' },
     { formula: r, targetSort: 'Int' },
   ]);
+  // JS `/` is IEEE-754 float division and JS `%` is truncated remainder
+  // (plus `/ 0` and `% 0` yield Infinity/NaN), which diverge from SMT-LIB
+  // total Euclidean `div`/`mod` on non-exact or negative operands. Mark
+  // symbolic `div`/`mod` incompatible so Z3 never falsely refutes a path.
+  const divModIncompat = (smtOp === 'div' || smtOp === 'mod');
   return _mkFormula(
     { op: smtOp, args: [astOf(l), astOf(r)] },
-    sorts, false, { incompatible }
+    sorts, false, { incompatible: incompatible || divModIncompat }
   );
 }
 
@@ -846,7 +894,6 @@ function mkArith(op, l, r) {
 function hasSym(o) {
   if (!o || !o.sorts) return false;
   for (const k in o.sorts) {
-    if (k === '__conflict') continue;
     return true;
   }
   return false;
@@ -859,7 +906,6 @@ function emitDeclarations(formula) {
   if (!formula || !formula.sorts) return '';
   const lines = [];
   for (const k in formula.sorts) {
-    if (k === '__conflict') continue;
     lines.push('(declare-const ' + quoteName(k) + ' ' + formula.sorts[k] + ')');
   }
   return lines.join('\n');
@@ -871,11 +917,18 @@ function emitDeclarations(formula) {
 // (eliminates duplicated s-expression parsers across poc-oracle, csp-derive,
 // and fetch-trace). Strictly iterative and catch-free.
 
+function _isSmtAtomDelim(ch) {
+  return ch === ' ' || ch === ')' || ch === '(' ||
+    ch === '\n' || ch === '\t' || ch === '\r' ||
+    ch === '"' || ch === '|';
+}
+
 function decodeSmtEscapes(raw) {
   if (raw.indexOf('\\u') < 0) return raw;
-  return raw.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (m, hex) => {
+  return raw.replace(/\\u\{([0-9a-fA-F]{1,5})\}/g, (m, hex) => {
     const cp = parseInt(hex, 16);
-    return cp <= 0x10FFFF ? String.fromCodePoint(cp) : m;
+    if (cp > 0x2FFFF) return m;
+    return cp <= 0xFFFF ? String.fromCharCode(cp) : String.fromCodePoint(cp);
   });
 }
 
@@ -886,19 +939,25 @@ function parseSmtStringLit(tok) {
   let out = '';
   for (let i = 1; i < tok.length - 1; i++) {
     const ch = tok[i];
-    if (ch === '"' && i + 1 < tok.length - 1 && tok[i + 1] === '"') {
-      out += '"';
-      i++;
-      continue;
+    if (ch === '"') {
+      if (i + 1 < tok.length - 1 && tok[i + 1] === '"') {
+        out += '"';
+        i++;
+        continue;
+      }
+      return null;
     }
     if (ch === '\\' && tok[i + 1] === 'u' && tok[i + 2] === '{') {
       const end = tok.indexOf('}', i + 3);
       if (end > i + 3 && end < tok.length - 1) {
-        const cp = parseInt(tok.slice(i + 3, end), 16);
-        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
-          out += String.fromCodePoint(cp);
-          i = end;
-          continue;
+        const hex = tok.slice(i + 3, end);
+        if (/^[0-9a-fA-F]{1,5}$/.test(hex)) {
+          const cp = parseInt(hex, 16);
+          if (cp >= 0 && cp <= 0x2FFFF) {
+            out += cp <= 0xFFFF ? String.fromCharCode(cp) : String.fromCodePoint(cp);
+            i = end;
+            continue;
+          }
         }
       }
     }
@@ -968,15 +1027,14 @@ function readSmtSexp(str, start) {
     }
     return null;
   }
-  while (i < str.length && str[i] !== ' ' && str[i] !== ')' && str[i] !== '(' &&
-         str[i] !== '\n' && str[i] !== '\t' && str[i] !== '\r') i++;
+  while (i < str.length && !_isSmtAtomDelim(str[i])) i++;
   return { expr: str.slice(s, i), next: i };
 }
 
 const _smtTreeCache = new Map();
 
 // Strictly iterative SMT-LIB s-expression AST parser.
-// Returns `{ lit } | { int } | { bool } | { sym } | { op, args }` or null.
+// Returns deeply frozen `{ lit } | { int } | { bool } | { sym } | { op, args }` or null.
 function parseSmtExpr(expr) {
   if (typeof expr !== 'string') return null;
   if (_smtTreeCache.has(expr)) return _smtTreeCache.get(expr);
@@ -1008,17 +1066,37 @@ function parseSmtExpr(expr) {
       if (frames.length === 0) { ok = false; break; }
       const done = frames.pop();
       i++;
-      pushVal(done);
+      if (done.op === '-' && done.args.length === 1 &&
+          done.args[0] && done.args[0].int !== undefined && done.args[0].int >= 0) {
+        const neg = done.args[0].int === 0 ? 0 : -done.args[0].int;
+        pushVal(neg === 0 ? _AST_ZERO : Object.freeze({ int: neg }));
+      } else {
+        Object.freeze(done.args);
+        Object.freeze(done);
+        pushVal(done);
+      }
       continue;
     }
     if (ch === '(') {
       i++;
       skipWs();
-      if (i >= n || expr[i] === '(' || expr[i] === ')') { ok = false; break; }
+      if (i >= n || expr[i] === ')' || expr[i] === '"') { ok = false; break; }
       let op = '';
-      while (i < n && expr[i] !== ' ' && expr[i] !== ')' && expr[i] !== '(' &&
-             expr[i] !== '\n' && expr[i] !== '\t' && expr[i] !== '\r') {
-        op += expr[i++];
+      if (expr[i] === '(') {
+        const head = readSmtSexp(expr, i);
+        if (!head) { ok = false; break; }
+        op = head.expr;
+        i = head.next;
+      } else if (expr[i] === '|') {
+        const end = expr.indexOf('|', i + 1);
+        if (end < 0) { ok = false; break; }
+        op = expr.slice(i, end + 1);
+        i = end + 1;
+      } else {
+        while (i < n && !_isSmtAtomDelim(expr[i])) {
+          op += expr[i++];
+        }
+        if (!op) { ok = false; break; }
       }
       frames.push({ op, args: [] });
       continue;
@@ -1037,24 +1115,29 @@ function parseSmtExpr(expr) {
         out += expr[i++];
       }
       if (!closed) { ok = false; break; }
-      pushVal({ lit: decodeSmtEscapes(out) });
+      const decoded = decodeSmtEscapes(out);
+      pushVal(decoded === '' ? _AST_EMPTY : Object.freeze({ lit: decoded }));
       continue;
     }
     if (ch === '|') {
       const end = expr.indexOf('|', i + 1);
       if (end < 0) { ok = false; break; }
-      pushVal({ sym: expr.slice(i + 1, end), piped: true });
+      pushVal(Object.freeze({ sym: expr.slice(i + 1, end), piped: true }));
       i = end + 1;
       continue;
     }
     let j = i;
-    while (j < n && expr[j] !== ' ' && expr[j] !== ')' && expr[j] !== '(' &&
-           expr[j] !== '\n' && expr[j] !== '\t' && expr[j] !== '\r') j++;
+    while (j < n && !_isSmtAtomDelim(expr[j])) j++;
     const atom = expr.slice(i, j);
     i = j;
-    if (/^\d+$/.test(atom)) pushVal({ int: Number(atom) });
-    else if (atom === 'true' || atom === 'false') pushVal({ bool: atom === 'true' });
-    else pushVal({ sym: atom });
+    if (/^\d+$/.test(atom)) {
+      const numVal = Number(atom);
+      pushVal(numVal === 0 ? _AST_ZERO : Object.freeze({ int: numVal }));
+    } else if (atom === 'true' || atom === 'false') {
+      pushVal(atom === 'true' ? _AST_TRUE : _AST_FALSE);
+    } else {
+      pushVal(Object.freeze({ sym: atom }));
+    }
   }
 
   const parsed = (ok && frames.length === 0 && root !== null) ? root : null;
@@ -1165,10 +1248,12 @@ function encodeBase64Latin1(raw) {
 function decodeBase64Latin1(raw) {
   if (typeof raw !== 'string') return null;
   const s = raw.replace(/[\t\n\f\r ]+/g, '');
-  if (s.length % 4 === 1) return null;
   let clean = s;
-  if (clean.endsWith('==')) clean = clean.slice(0, -2);
-  else if (clean.endsWith('=')) clean = clean.slice(0, -1);
+  if (clean.length % 4 === 0) {
+    if (clean.endsWith('==')) clean = clean.slice(0, -2);
+    else if (clean.endsWith('=')) clean = clean.slice(0, -1);
+  }
+  if (clean.length % 4 === 1) return null;
   if (clean.indexOf('=') >= 0) return null;
   let out = '';
   let buf = 0;
@@ -1311,7 +1396,7 @@ function evalSmtString(formulaOrExpr, witness) {
   const root = astOf(formulaOrExpr);
   if (!root) return null;
 
-  const stack = [{ node: root, idx: 0, vals: null }];
+  const stack = [{ node: root, idx: 0, vals: null, sawUnsupported: false }];
   let lastVal = _EVAL_UNSUPPORTED;
 
   while (stack.length > 0) {
@@ -1322,15 +1407,81 @@ function evalSmtString(formulaOrExpr, witness) {
     if (n.int !== undefined) { lastVal = n.int; stack.pop(); continue; }
     if (n.bool !== undefined) { lastVal = n.bool; stack.pop(); continue; }
     if (n.sym !== undefined) {
-      if (Object.prototype.hasOwnProperty.call(witness, n.sym)) {
-        lastVal = witness[n.sym];
-      } else {
+      if (n.piped) {
         const unq = unquoteName(n.sym);
-        lastVal = Object.prototype.hasOwnProperty.call(witness, unq) ? witness[unq] : _EVAL_UNSUPPORTED;
+        lastVal = Object.prototype.hasOwnProperty.call(witness, unq)
+          ? witness[unq]
+          : _EVAL_UNSUPPORTED;
+      } else {
+        lastVal = Object.prototype.hasOwnProperty.call(witness, n.sym)
+          ? witness[n.sym]
+          : _EVAL_UNSUPPORTED;
       }
       stack.pop();
       continue;
     }
+    if (!Array.isArray(n.args)) { lastVal = _EVAL_UNSUPPORTED; stack.pop(); continue; }
+
+    // Short-circuiting iterative evaluation for `ite`, `and`, `or`, `=>`.
+    if (n.op === 'ite') {
+      if (n.args.length !== 3) { lastVal = _EVAL_UNSUPPORTED; stack.pop(); continue; }
+      if (f.idx === 0) {
+        f.idx = 1;
+        stack.push({ node: n.args[0], idx: 0, vals: null, sawUnsupported: false });
+        continue;
+      }
+      if (typeof lastVal !== 'boolean') { lastVal = _EVAL_UNSUPPORTED; stack.pop(); continue; }
+      stack[stack.length - 1] = {
+        node: lastVal ? n.args[1] : n.args[2],
+        idx: 0,
+        vals: null,
+        sawUnsupported: false,
+      };
+      continue;
+    }
+    if (n.op === 'and' || n.op === 'or') {
+      const shortVal = n.op === 'and' ? false : true;
+      if (f.idx > 0) {
+        if (lastVal === shortVal) {
+          lastVal = shortVal;
+          stack.pop();
+          continue;
+        }
+        if (lastVal === _EVAL_UNSUPPORTED) {
+          f.sawUnsupported = true;
+        } else if (typeof lastVal !== 'boolean') {
+          lastVal = _EVAL_UNSUPPORTED;
+          stack.pop();
+          continue;
+        }
+      }
+      if (f.idx < n.args.length) {
+        stack.push({ node: n.args[f.idx++], idx: 0, vals: null, sawUnsupported: false });
+        continue;
+      }
+      lastVal = f.sawUnsupported ? _EVAL_UNSUPPORTED : !shortVal;
+      stack.pop();
+      continue;
+    }
+    if (n.op === '=>') {
+      if (n.args.length !== 2) { lastVal = _EVAL_UNSUPPORTED; stack.pop(); continue; }
+      if (f.idx === 0) {
+        f.idx = 1;
+        stack.push({ node: n.args[0], idx: 0, vals: null, sawUnsupported: false });
+        continue;
+      }
+      if (f.idx === 1) {
+        if (lastVal === false) { lastVal = true; stack.pop(); continue; }
+        if (lastVal !== true) { lastVal = _EVAL_UNSUPPORTED; stack.pop(); continue; }
+        f.idx = 2;
+        stack.push({ node: n.args[1], idx: 0, vals: null, sawUnsupported: false });
+        continue;
+      }
+      lastVal = typeof lastVal === 'boolean' ? lastVal : _EVAL_UNSUPPORTED;
+      stack.pop();
+      continue;
+    }
+
     if (!f.vals) f.vals = [];
     if (f.idx > 0) {
       if (lastVal === _EVAL_UNSUPPORTED) {
@@ -1341,7 +1492,7 @@ function evalSmtString(formulaOrExpr, witness) {
     }
     if (f.idx < n.args.length) {
       const child = n.args[f.idx++];
-      stack.push({ node: child, idx: 0, vals: null });
+      stack.push({ node: child, idx: 0, vals: null, sawUnsupported: false });
       continue;
     }
     stack.pop();
@@ -1402,12 +1553,19 @@ function evalSmtString(formulaOrExpr, witness) {
       case '>': res = (num(0) && num(1)) ? args[0] > args[1] : _EVAL_UNSUPPORTED; break;
       case '>=': res = (num(0) && num(1)) ? args[0] >= args[1] : _EVAL_UNSUPPORTED; break;
       case 'not': res = typeof args[0] === 'boolean' ? !args[0] : _EVAL_UNSUPPORTED; break;
-      case 'and': res = args.every(x => typeof x === 'boolean') ? args.every(Boolean) : _EVAL_UNSUPPORTED; break;
-      case 'or': res = args.every(x => typeof x === 'boolean') ? args.some(Boolean) : _EVAL_UNSUPPORTED; break;
-      case '=>': res = (typeof args[0] === 'boolean' && typeof args[1] === 'boolean') ? (!args[0] || args[1]) : _EVAL_UNSUPPORTED; break;
-      case 'ite': res = typeof args[0] === 'boolean' ? (args[0] ? args[1] : args[2]) : _EVAL_UNSUPPORTED; break;
-      case 'div': res = (num(0) && num(1) && args[1] !== 0) ? Math.floor(args[0] / args[1]) : _EVAL_UNSUPPORTED; break;
-      case 'mod': res = (num(0) && num(1) && args[1] !== 0) ? (((args[0] % args[1]) + Math.abs(args[1])) % Math.abs(args[1])) : _EVAL_UNSUPPORTED; break;
+      case 'div':
+        if (num(0) && num(1) && args[1] !== 0) {
+          const q = args[1] > 0 ? Math.floor(args[0] / args[1]) : Math.ceil(args[0] / args[1]);
+          res = q === 0 ? 0 : q;
+        }
+        break;
+      case 'mod':
+        if (num(0) && num(1) && args[1] !== 0) {
+          const q = args[1] > 0 ? Math.floor(args[0] / args[1]) : Math.ceil(args[0] / args[1]);
+          const r = args[0] - args[1] * q;
+          res = r === 0 ? 0 : r;
+        }
+        break;
       case 'str.to_lower':
       case 'js.toLowerCase': res = str(0) ? args[0].toLowerCase() : _EVAL_UNSUPPORTED; break;
       case 'str.to_upper':
@@ -1518,32 +1676,89 @@ function rewriteSmtAst(root, visitor) {
 // Rename symbols of a Formula. `map` is a Map from symbol name to new
 // symbol name; symbols not in the map are kept. Returns the same Formula
 // object when no symbol of it is renamed. The result has the same sort
-// / value / flag metadata with the sort table re-keyed.
+// / value / flag metadata with the sort table re-keyed, flagging a sort
+// conflict (and `incompatible: true`) if two distinct source keys with
+// differing sorts map to the same destination key.
 function renameSymbols(f, map) {
   if (!f || !f.sorts || !map || map.size === 0) return f;
-  let hit = false;
-  for (const k in f.sorts) { if (map.has(k)) { hit = true; break; } }
-  if (!hit) return f;
+  let rootHit = false;
+  for (const k in f.sorts) { if (map.has(k)) { rootHit = true; break; } }
+  if (!rootHit && !f._indexOfZero) return f;
+
   const quoted = new Map();
   for (const [from, to] of map) {
     quoted.set(quoteName(from).slice(1, -1), quoteName(to).slice(1, -1));
   }
-  const ast = rewriteSmtAst(astOf(f), (n) => {
-    if (n && n.sym !== undefined && n.piped && quoted.has(n.sym)) {
-      return { sym: quoted.get(n.sym), piped: true };
+
+  const done = new Map();
+  const stack = [f];
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    if (!cur || !cur.sorts || done.has(cur)) { stack.pop(); continue; }
+    if (cur._indexOfZero) {
+      let pushed = false;
+      const h = cur._indexOfZero.haystack;
+      const nd = cur._indexOfZero.needle;
+      if (h && !done.has(h)) { stack.push(h); pushed = true; }
+      if (nd && !done.has(nd)) { stack.push(nd); pushed = true; }
+      if (pushed) continue;
     }
-    return n;
-  });
-  const sorts = Object.create(null);
-  for (const k in f.sorts) sorts[map.has(k) ? map.get(k) : k] = f.sorts[k];
-  if (f.sorts.__conflict) Object.defineProperty(sorts, '__conflict', { value: true });
-  return _mkFormula(ast, sorts, f.isBool, {
-    value: f.value,
-    symName: f.symName !== undefined ? (map.has(f.symName) ? map.get(f.symName) : f.symName) : undefined,
-    stringResult: f.stringResult,
-    incompatible: f.incompatible,
-    _indexOfZero: f._indexOfZero,
-  });
+    stack.pop();
+
+    let curHit = false;
+    for (const k in cur.sorts) { if (map.has(k)) { curHit = true; break; } }
+    const nextIo = cur._indexOfZero
+      ? {
+          haystack: done.get(cur._indexOfZero.haystack) || cur._indexOfZero.haystack,
+          needle: done.get(cur._indexOfZero.needle) || cur._indexOfZero.needle,
+        }
+      : undefined;
+    const ioChanged = !!(cur._indexOfZero && (
+      nextIo.haystack !== cur._indexOfZero.haystack ||
+      nextIo.needle !== cur._indexOfZero.needle
+    ));
+    if (!curHit && !ioChanged) {
+      done.set(cur, cur);
+      continue;
+    }
+
+    const ast = curHit
+      ? rewriteSmtAst(astOf(cur), (n) => {
+          if (!n || n.sym === undefined) return n;
+          if (n.piped && quoted.has(n.sym)) {
+            return { sym: quoted.get(n.sym), piped: true };
+          }
+          if (!n.piped && map.has(n.sym) && Object.prototype.hasOwnProperty.call(cur.sorts, n.sym)) {
+            return { sym: quoteName(map.get(n.sym)).slice(1, -1), piped: true };
+          }
+          return n;
+        })
+      : astOf(cur);
+
+    const sorts = Object.create(null);
+    let conflict = false;
+    for (const k in cur.sorts) {
+      const dest = map.has(k) ? map.get(k) : k;
+      const sort = cur.sorts[k];
+      if (sorts[dest] && sorts[dest] !== sort) {
+        conflict = true;
+        sorts[dest] = (sorts[dest] === 'String' || sort === 'String') ? 'String' : sorts[dest];
+      } else {
+        sorts[dest] = sort;
+      }
+    }
+
+    const out = _mkFormula(ast, sorts, cur.isBool, {
+      value: cur.value,
+      symName: cur.symName !== undefined ? (map.has(cur.symName) ? map.get(cur.symName) : cur.symName) : undefined,
+      stringResult: cur.stringResult,
+      incompatible: !!(cur.incompatible || conflict),
+      _indexOfZero: (cur.incompatible || conflict) ? undefined : nextIo,
+    });
+    done.set(cur, out);
+  }
+
+  return done.get(f) || f;
 }
 
 // AST-based no-op reduction for `(str.replace_all INNER NEEDLE REPL)`:
@@ -1571,6 +1786,7 @@ function reduceReplaceAllNoOp(formula) {
   return {
     formula: _mkFormula(rewritten, formula.sorts, formula.isBool, {
       stringResult: formula.stringResult,
+      incompatible: formula.incompatible,
     }),
     guards,
   };

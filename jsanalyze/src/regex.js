@@ -134,15 +134,130 @@ const CS_SPACE = Object.freeze(csNormalize([
 const CS_LINE_TERMINATORS = Object.freeze(csNormalize([[0x0A, 0x0A], [0x0D, 0x0D], [0x2028, 0x2029]]));
 const CS_ALL = Object.freeze([[0, MAX_CP]]);
 
-// Close a set under the case-insensitive matching relation. The result
-// is a SUPERSET of what `/[set]/i` can match, exact on ASCII: both cases
-// of every ASCII letter, plus the two non-ASCII code points that
-// case-fold onto ASCII letters in Unicode mode (U+017F ſ ~ s, U+212A K ~ k).
+// Binary search for the first index in sorted `keys` with `keys[i] >= target`.
+function _lowerBound(keys, target) {
+  let lo = 0, hi = keys.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (keys[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Lazy exact non-Unicode `/i` case-equivalence table over non-ASCII BMP
+// code units (0x80..0xFFFF) per ECMA-262 Canonicalize(ch).
+let _nonUniCaseTable = null;
+function _getNonUnicodeCaseTable() {
+  if (_nonUniCaseTable) return _nonUniCaseTable;
+  const buckets = new Map();
+  for (let cp = 0x80; cp <= 0xFFFF; cp++) {
+    const u = String.fromCharCode(cp).toUpperCase();
+    if (u.length !== 1) continue;
+    const cu = u.charCodeAt(0);
+    if (cu < 0x80 || cu === cp) continue;
+    let b = buckets.get(cu);
+    if (!b) { b = [cu]; buckets.set(cu, b); }
+    b.push(cp);
+  }
+  const map = new Map();
+  const keys = [];
+  for (const b of buckets.values()) {
+    for (let i = 0; i < b.length; i++) {
+      map.set(b[i], b);
+      keys.push(b[i]);
+    }
+  }
+  keys.sort((x, y) => x - y);
+  _nonUniCaseTable = { map, keys };
+  return _nonUniCaseTable;
+}
+
+// Lazy exact Unicode `/iu` simple case-folding equivalence table over
+// 0x00..0x10FFFF, verified against the host RegExp `/iu` matcher.
+let _uniCaseTable = null;
+function _getUnicodeCaseTable() {
+  if (_uniCaseTable) return _uniCaseTable;
+  const cased = [];
+  const re = /[\p{Changes_When_Casefolded}\p{Cased}]/gu;
+  for (let base = 0; base <= 0x100000; base += 0x10000) {
+    let buf = '';
+    const end = Math.min(base + 0x10000, 0x110000);
+    if (base === 0) {
+      for (let cp = 0; cp < 0xD800; cp++) buf += String.fromCharCode(cp);
+      for (let cp = 0xE000; cp < 0x10000; cp++) buf += String.fromCharCode(cp);
+    } else {
+      for (let cp = base; cp < end; cp++) buf += String.fromCodePoint(cp);
+    }
+    if (!re.test(buf)) continue;
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(buf)) !== null) cased.push(m[0].codePointAt(0));
+  }
+  const parent = new Map();
+  const find = (x) => {
+    let r = x;
+    while (parent.has(r) && parent.get(r) !== r) r = parent.get(r);
+    while (x !== r) { const nx = parent.get(x); parent.set(x, r); x = nx; }
+    return r;
+  };
+  const tryUnion = (a, b) => {
+    if (a === b) return;
+    const ra = find(a), rb = find(b);
+    if (ra === rb) return;
+    const testRe = new RegExp('^\\u{' + a.toString(16) + '}$', 'iu');
+    if (testRe.test(String.fromCodePoint(b))) parent.set(ra, rb);
+  };
+  const byFoldKey = new Map();
+  const addFold = (k, cp) => {
+    let list = byFoldKey.get(k);
+    if (!list) { list = []; byFoldKey.set(k, list); }
+    list.push(cp);
+  };
+  for (let i = 0; i < cased.length; i++) {
+    const cp = cased[i];
+    const s = String.fromCodePoint(cp);
+    addFold('L:' + s.toLowerCase(), cp);
+    addFold('U:' + s.toUpperCase(), cp);
+  }
+  for (const list of byFoldKey.values()) {
+    if (list.length < 2) continue;
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) tryUnion(list[i], list[j]);
+    }
+  }
+  const buckets = new Map();
+  for (let i = 0; i < cased.length; i++) {
+    const cp = cased[i];
+    const r = find(cp);
+    let b = buckets.get(r);
+    if (!b) { b = []; buckets.set(r, b); }
+    b.push(cp);
+  }
+  const map = new Map();
+  const keys = [];
+  for (const b of buckets.values()) {
+    if (b.length < 2) continue;
+    for (let i = 0; i < b.length; i++) {
+      map.set(b[i], b);
+      keys.push(b[i]);
+    }
+  }
+  keys.sort((x, y) => x - y);
+  _uniCaseTable = { map, keys };
+  return _uniCaseTable;
+}
+
+// Close a set under the ECMAScript case-insensitive matching relation
+// (exact on ASCII and non-ASCII in both `/i` and `/iu` modes).
 function csCaseClose(a, unicode) {
   if (a === null) return null;
+  if (a === CS_DIGIT || a === CS_SPACE || a === CS_LINE_TERMINATORS || a === CS_ALL) return a;
   const extra = [];
+  let hasNonAscii = false;
   for (let i = 0; i < a.length; i++) {
     const lo = a[i][0], hi = a[i][1];
+    if (hi >= 0x80) hasNonAscii = true;
     // Upper-case ASCII overlap -> add lower-case.
     const ulo = Math.max(lo, 0x41), uhi = Math.min(hi, 0x5A);
     if (ulo <= uhi) extra.push([ulo + 32, uhi + 32]);
@@ -154,6 +269,25 @@ function csCaseClose(a, unicode) {
     if (csHas(a, 0x6B) || csHas(a, 0x4B)) extra.push([0x212A, 0x212A]);
     if (csHas(a, 0x17F)) { extra.push([0x73, 0x73]); extra.push([0x53, 0x53]); }
     if (csHas(a, 0x212A)) { extra.push([0x6B, 0x6B]); extra.push([0x4B, 0x4B]); }
+  }
+  if (hasNonAscii) {
+    const tbl = unicode ? _getUnicodeCaseTable() : _getNonUnicodeCaseTable();
+    const keys = tbl.keys;
+    const map = tbl.map;
+    const maxCp = unicode ? MAX_CP : 0xFFFF;
+    for (let i = 0; i < a.length; i++) {
+      const lo = Math.max(a[i][0], 0x80);
+      const hi = Math.min(a[i][1], maxCp);
+      if (lo > hi) continue;
+      let idx = _lowerBound(keys, lo);
+      while (idx < keys.length && keys[idx] <= hi) {
+        const partners = map.get(keys[idx]);
+        for (let p = 0; p < partners.length; p++) {
+          extra.push([partners[p], partners[p]]);
+        }
+        idx++;
+      }
+    }
   }
   return extra.length === 0 ? a : csNormalize(a.concat(extra));
 }
@@ -283,12 +417,12 @@ function parseRegex(pattern, flags) {
     const ch = src[i + 1];
     let j = i + 2;
     switch (ch) {
-      case 'd': return { kind: 'set', set: CS_DIGIT, next: j };
-      case 'D': return { kind: 'set', set: csNegate(CS_DIGIT), next: j };
-      case 'w': return { kind: 'set', set: CS_WORD, word: true, next: j };
-      case 'W': return { kind: 'set', set: csNegate(CS_WORD), nword: true, next: j };
-      case 's': return { kind: 'set', set: CS_SPACE, next: j };
-      case 'S': return { kind: 'set', set: csNegate(CS_SPACE), next: j };
+      case 'd': return { kind: 'set', set: CS_DIGIT, negated: false, next: j };
+      case 'D': return { kind: 'set', set: CS_DIGIT, negated: true, next: j };
+      case 'w': return { kind: 'set', set: CS_WORD, negated: false, word: true, next: j };
+      case 'W': return { kind: 'set', set: CS_WORD, negated: true, nword: true, next: j };
+      case 's': return { kind: 'set', set: CS_SPACE, negated: false, next: j };
+      case 'S': return { kind: 'set', set: CS_SPACE, negated: true, next: j };
       case 't': return { kind: 'cp', cp: 0x09, next: j };
       case 'n': return { kind: 'cp', cp: 0x0A, next: j };
       case 'v': return { kind: 'cp', cp: 0x0B, next: j };
@@ -355,7 +489,7 @@ function parseRegex(pattern, flags) {
         const body = src.slice(j + 1, close);
         if (!/^[A-Za-z0-9_]+(=[A-Za-z0-9_]+)?$/.test(body)) return { error: 'invalid property escape' };
         // The property's membership is not enumerated here: unknown set.
-        return { kind: 'set', set: null, next: close + 1 };
+        return { kind: 'set', set: null, negated: false, next: close + 1 };
       }
       case 'k': {
         if (inClass) return unicode ? { error: 'invalid class escape' } : { kind: 'cp', cp: 0x6B, next: j };
@@ -423,7 +557,13 @@ function parseRegex(pattern, flags) {
     let negate = false;
     if (src[j] === '^') { negate = true; j++; }
     let ranges = [];
+    const negBases = [];
     let unknown = false;
+    const addSetAtom = (set, isNeg) => {
+      if (set === null) { unknown = true; return; }
+      if (isNeg) negBases.push(set);
+      else ranges = ranges.concat(set);
+    };
     // Pending single-code-point atom that may start a range.
     let first = true;
     while (true) {
@@ -432,12 +572,13 @@ function parseRegex(pattern, flags) {
       // Read one class atom.
       let atomCp = -1;
       let atomSet = null;
+      let atomSetNeg = false;
       let atomIsSet = false;
       if (src[j] === '\\') {
         const e = parseEscape(j, true);
         if (e.error) return e;
         if (e.kind === 'cp') atomCp = e.cp;
-        else if (e.kind === 'set') { atomIsSet = true; atomSet = e.set; }
+        else if (e.kind === 'set') { atomIsSet = true; atomSet = e.set; atomSetNeg = !!e.negated; }
         else return { error: 'invalid class escape' };
         j = e.next;
       } else {
@@ -451,12 +592,13 @@ function parseRegex(pattern, flags) {
         let hiCp = -1;
         let hiIsSet = false;
         let hiSet = null;
+        let hiSetNeg = false;
         let k = j + 1;
         if (src[k] === '\\') {
           const e = parseEscape(k, true);
           if (e.error) return e;
           if (e.kind === 'cp') hiCp = e.cp;
-          else if (e.kind === 'set') { hiIsSet = true; hiSet = e.set; }
+          else if (e.kind === 'set') { hiIsSet = true; hiSet = e.set; hiSetNeg = !!e.negated; }
           else return { error: 'invalid class escape' };
           k = e.next;
         } else {
@@ -468,10 +610,10 @@ function parseRegex(pattern, flags) {
           // `[\d-x]`: a SyntaxError in Unicode mode; in Annex B the three
           // atoms are members on their own.
           if (unicode) return { error: 'invalid class range' };
-          if (atomIsSet) { if (atomSet === null) unknown = true; else ranges = ranges.concat(atomSet); }
+          if (atomIsSet) addSetAtom(atomSet, atomSetNeg);
           else ranges.push([atomCp, atomCp]);
           ranges.push([0x2D, 0x2D]);
-          if (hiIsSet) { if (hiSet === null) unknown = true; else ranges = ranges.concat(hiSet); }
+          if (hiIsSet) addSetAtom(hiSet, hiSetNeg);
           else ranges.push([hiCp, hiCp]);
           j = k;
           continue;
@@ -482,16 +624,20 @@ function parseRegex(pattern, flags) {
         continue;
       }
       if (atomIsSet) {
-        if (atomSet === null) unknown = true;
-        else ranges = ranges.concat(atomSet);
+        addSetAtom(atomSet, atomSetNeg);
       } else {
         ranges.push([atomCp, atomCp]);
       }
     }
     void first;
     if (unknown) return { node: { type: 'class', set: null, negated: negate }, next: j };
-    let set = csNormalize(ranges);
-    return { node: { type: 'class', set, negated: negate }, next: j };
+    const posSet = csNormalize(ranges);
+    if (negBases.length === 0) {
+      return { node: { type: 'class', set: posSet, negated: negate }, next: j };
+    }
+    let rawSet = posSet;
+    for (let k = 0; k < negBases.length; k++) rawSet = csUnion(rawSet, csNegate(negBases[k]));
+    return { node: { type: 'class', set: rawSet, posSet, negBases, negated: negate }, next: j };
   };
 
   // Try to read a quantifier at `i`. Returns null when there is none,
@@ -612,7 +758,7 @@ function parseRegex(pattern, flags) {
     }
     if (ch === '.') {
       i++;
-      const err = pushAtom({ type: 'class', set: fl.s ? CS_ALL : csNegate(CS_LINE_TERMINATORS), dot: true }, true);
+      const err = pushAtom({ type: 'class', set: fl.s ? CS_ALL : CS_LINE_TERMINATORS, negated: !fl.s, dot: true }, true);
       if (err) return fail(err);
       continue;
     }
@@ -631,7 +777,7 @@ function parseRegex(pattern, flags) {
       let node;
       let quantifiable = true;
       if (e.kind === 'cp') node = { type: 'char', cp: e.cp };
-      else if (e.kind === 'set') node = { type: 'class', set: e.set, negated: false };
+      else if (e.kind === 'set') node = { type: 'class', set: e.set, negated: !!e.negated };
       else { node = e.node; quantifiable = node.type !== 'assert'; }
       const err = pushAtom(node, quantifiable);
       if (err) return fail(err);
@@ -684,16 +830,32 @@ function pushChildren(node, stack) {
 }
 
 // Effective set of code points a `char` / `class` node can match under
-// the given flags (case-insensitivity closed; negation applied).
+// the given flags (case-insensitivity closed before negation).
 function atomSet(node, flags) {
-  let set;
-  if (node.type === 'char') set = [[node.cp, node.cp]];
-  else if (node.type === 'class') set = node.set;
-  else return null;
-  if (set === null) return null;
   const unicode = !!(flags && (flags.u || flags.v));
-  if (flags && flags.i) set = csCaseClose(set, unicode);
-  if (node.type === 'class' && node.negated) set = csNegate(set);
+  const ignoreCase = !!(flags && flags.i);
+  if (node.type === 'char') {
+    let set = [[node.cp, node.cp]];
+    if (ignoreCase) set = csCaseClose(set, unicode);
+    return set;
+  }
+  if (node.type !== 'class') return null;
+  if (node.set === null) return null;
+  let set;
+  if (node.negBases && node.negBases.length > 0) {
+    // Character class containing negated escapes (`\W`, `\D`, `\S`): close
+    // positive items and each negated escape's base BEFORE applying inner
+    // negation, then apply outer class negation last.
+    set = ignoreCase ? csCaseClose(node.posSet, unicode) : node.posSet;
+    for (let k = 0; k < node.negBases.length; k++) {
+      const base = ignoreCase ? csCaseClose(node.negBases[k], unicode) : node.negBases[k];
+      set = csUnion(set, csNegate(base));
+    }
+  } else {
+    set = node.set;
+    if (ignoreCase && !node.dot) set = csCaseClose(set, unicode);
+  }
+  if (node.negated) set = csNegate(set);
   return set;
 }
 
@@ -876,6 +1038,7 @@ function lengthRange(node) {
 // when the language is infinite or uses constructs whose language this
 // module does not enumerate (multi-member classes are counted by size).
 function finiteLanguageBound(node, flags) {
+  const fl = flags || null;
   const results = new Map();
   const stack = [{ node, visited: false }];
   while (stack.length > 0) {
@@ -892,13 +1055,9 @@ function finiteLanguageBound(node, flags) {
     let r;
     switch (cur.type) {
       case 'empty': r = 1; break;
-      case 'char': r = 1; break;
+      case 'char':
       case 'class': {
-        // Size of the RAW class: case variants are handled by the caller
-        // (it canonicalises the subject instead of enumerating variants).
-        let set = cur.set;
-        if (set !== null && cur.negated) set = csNegate(set);
-        r = csSize(set);
+        r = csSize(atomSet(cur, fl));
         break;
       }
       case 'group': r = results.get(cur.body); break;
@@ -928,17 +1087,17 @@ function finiteLanguageBound(node, flags) {
     if (Number.isNaN(r)) r = Infinity;
     results.set(cur, r);
   }
-  void flags;
   return results.get(node);
 }
 
-// Enumerate the exact finite language of `node`. The caller must have
-// checked `finiteLanguageBound(node) <= limit` first; this function
-// re-checks while building and returns null if `limit` is exceeded or
-// the pattern is not enumerable. Case-insensitive patterns enumerate the
-// pattern text as written (callers canonicalise the subject).
-function enumerateLanguage(node, limit) {
-  if (finiteLanguageBound(node) > limit) return null;
+// Enumerate the exact finite language of `node` under optional `flags`
+// (defaulting to null for raw pattern text). The caller must have checked
+// `finiteLanguageBound(node, flags) <= limit` first; this function re-checks
+// while building and returns null if `limit` is exceeded or the pattern is
+// not enumerable.
+function enumerateLanguage(node, limit, flags) {
+  const fl = flags || null;
+  if (finiteLanguageBound(node, fl) > limit) return null;
   const results = new Map();
   const stack = [{ node, visited: false }];
   while (stack.length > 0) {
@@ -955,10 +1114,9 @@ function enumerateLanguage(node, limit) {
     let r;
     switch (cur.type) {
       case 'empty': r = ['']; break;
-      case 'char': r = [String.fromCodePoint(cur.cp)]; break;
+      case 'char':
       case 'class': {
-        let set = cur.set;
-        if (set !== null && cur.negated) set = csNegate(set);
+        const set = atomSet(cur, fl);
         if (set === null || csSize(set) > limit) return null;
         r = [];
         for (let a = 0; a < set.length; a++) {
@@ -1368,15 +1526,13 @@ module.exports = {
   parseFlags,
   regexSourceOf,
   // character sets
-  csNormalize, csFromChars, csUnion, csNegate, csHas, csIsEmpty, csSize, csIntersects, csSubset, csCaseClose,
-  CS_DIGIT, CS_WORD, CS_SPACE, CS_ALL, CS_LINE_TERMINATORS,
+  csNormalize, csFromChars, csUnion, csNegate, csHas, csSize, csIntersects, csSubset,
+  CS_DIGIT, CS_WORD,
   // queries
   atomSet,
-  splitAnchors,
   topAlternatives,
   containsKind,
   alphabet,
-  lengthRange,
   finiteLanguageBound,
   enumerateLanguage,
   buildNfa,

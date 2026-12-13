@@ -402,13 +402,13 @@ const tests = [
         Promise, Map, Set, WeakMap, WeakSet, Symbol, Proxy, Reflect,
         Math, Date, RegExp, JSON, Object, Array, String, Number, Boolean, Error, TypeError, RangeError, SyntaxError,
         parseInt, parseFloat, isNaN, isFinite, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent,
-        __htmldomZ3Init: () => z3Solver.init(),
       };
       sandbox.globalThis = sandbox;
       sandbox.window = sandbox;
       sandbox.self = sandbox;
       vm.createContext(sandbox);
       vm.runInContext(bundleSrc, sandbox, { filename: 'browser-bundle.js' });
+      sandbox.Jsanalyze.z3.setZ3Init(() => z3Solver.init());
       vm.runInContext(bridgeSrc, sandbox, { filename: 'jsanalyze-bridge.js' });
 
       const res = await sandbox.__runAllConsumers(presets['trusted-types'].files);

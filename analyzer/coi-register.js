@@ -49,10 +49,36 @@
     return;
   }
 
+  function safeSessionGet(key) {
+    try {
+      return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function safeSessionSet(key, value) {
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(key, value);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function safeSessionRemove(key) {
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(key);
+      }
+    } catch (_) {}
+  }
+
   if (window.crossOriginIsolated) {
     // Already isolated — SW must have taken effect on a previous
     // load. Clear any leftover reload flag.
-    sessionStorage.removeItem('__coiReloaded');
+    safeSessionRemove('__coiReloaded');
     return;
   }
 
@@ -61,7 +87,7 @@
   // can't put us in a reload loop.
   function reloadUnderServiceWorker() {
     if (window.crossOriginIsolated) return;
-    if (sessionStorage.getItem('__coiReloaded')) {
+    if (safeSessionGet('__coiReloaded')) {
       // Already reloaded under SW control and still not isolated —
       // the browser doesn't honour the headers. Give up quietly;
       // jsanalyze's _initZ3 surfaces a clear error when the walker
@@ -70,7 +96,14 @@
         'still not cross-origin isolated; Z3 will be unavailable.');
       return;
     }
-    sessionStorage.setItem('__coiReloaded', '1');
+    if (!safeSessionSet('__coiReloaded', '1')) {
+      // Cannot persist the anti-loop guard (strict privacy mode or
+      // sandboxed frame). Skip automatic reload rather than risking
+      // an infinite reload loop.
+      console.warn('coi-serviceworker: sessionStorage is unavailable; skipping automatic ' +
+        'reload to avoid a reload loop.');
+      return;
+    }
     window.location.reload();
   }
 

@@ -3,9 +3,27 @@
   "version": "0.1.0",
   "description": "Whole-program static analysis library for JavaScript, designed for precision, explicit assumption tracking, and iterative analysis.",
   "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./src/index.js": "./src/index.js",
+    "./consumers/dom-convert": "./consumers/dom-convert.js",
+    "./consumers/dom-convert.js": "./consumers/dom-convert.js",
+    "./consumers/csp-derive": "./consumers/csp-derive.js",
+    "./consumers/csp-derive.js": "./consumers/csp-derive.js",
+    "./consumers/fetch-trace": "./consumers/fetch-trace.js",
+    "./consumers/fetch-trace.js": "./consumers/fetch-trace.js",
+    "./consumers/taint-report": "./consumers/taint-report.js",
+    "./consumers/taint-report.js": "./consumers/taint-report.js",
+    "./consumers/html-templates": "./consumers/html-templates.js",
+    "./consumers/html-templates.js": "./consumers/html-templates.js",
+    "./consumers/poc-oracle": "./consumers/poc-oracle.js",
+    "./consumers/poc-oracle.js": "./consumers/poc-oracle.js",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "test": "node test/run.js",
-    "build": "node scripts/build-bundle.js"
+    "build": "node scripts/build-bundle.js",
+    "build:core": "node scripts/build-bundle.js --core-only"
   },
   "author": "",
   "license": "MIT"

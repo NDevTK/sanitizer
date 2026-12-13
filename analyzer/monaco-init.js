@@ -628,11 +628,45 @@
     });
 
     window._monacoIn = editor;
-    window._monacoOut = { setValue: function() {}, getValue: function() { return ''; } };
+
+    function hasOwn(obj, key) {
+      return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+    }
+
+    function toNullProtoMap(obj) {
+      var out = Object.create(null);
+      if (!obj || typeof obj !== 'object') return out;
+      var keys = Object.keys(obj);
+      for (var i = 0; i < keys.length; i++) {
+        out[keys[i]] = obj[keys[i]];
+      }
+      return out;
+    }
+
+    function copyTextToClipboard(text, btn, defaultLabel) {
+      function showFailed() {
+        btn.textContent = 'Copy failed';
+        setTimeout(function () { btn.textContent = defaultLabel; }, 1500);
+      }
+      if (typeof navigator !== 'undefined' &&
+          navigator.clipboard &&
+          navigator.clipboard.writeText) {
+        try {
+          Promise.resolve(navigator.clipboard.writeText(text)).then(function () {
+            btn.textContent = 'Copied!';
+            setTimeout(function () { btn.textContent = defaultLabel; }, 1200);
+          }, showFailed);
+        } catch (e) {
+          showFailed();
+        }
+      } else {
+        showFailed();
+      }
+    }
 
     // --- State -----------------------------------------------------------
-    var folderFiles = { 'example.html': defaultInput };
-    var outputFiles = {};
+    var folderFiles = Object.assign(Object.create(null), { 'example.html': defaultInput });
+    var outputFiles = Object.create(null);
     var dirHandle = null;
     var currentFolderLabel = '';
     var activeFile = null;          // { path: string, source: 'input' | 'output' }
@@ -730,7 +764,7 @@
 
     // --- Folder reader --------------------------------------------------
     async function readFolder(dirHandle, prefix) {
-      var files = {};
+      var files = Object.create(null);
       for await (var entry of dirHandle.values()) {
         var path = prefix ? prefix + '/' + entry.name : entry.name;
         if (entry.kind === 'file' && /\.(html?|m?js|css)$/i.test(entry.name)) {
@@ -1061,7 +1095,7 @@
               : false,
           };
           var all = await globalThis.__runAllConsumers(folderFiles, opts);
-          outputFiles         = all.convertedFiles || {};
+          outputFiles         = toNullProtoMap(all.convertedFiles);
           taintResults        = all.taint  || { findings: [], summary: { total: 0 } };
           cspResults          = all.csp    || null;
           fetchResults        = all.fetches || [];
@@ -1071,7 +1105,7 @@
           analysisPartial     = !!all.partial;
           analysisWarnings    = all.warnings || [];
         } else {
-          outputFiles = {};
+          outputFiles = Object.create(null);
           externalScriptsList = [];
         }
         var elapsedMs = Math.max(0, Math.round(
@@ -1259,7 +1293,7 @@
         warnings: analysisWarnings,
       };
       var findings = (src.taint && src.taint.findings) ? src.taint.findings : [];
-      var rulesMap = {};
+      var rulesMap = Object.create(null);
       var rules = [];
       var results = [];
 
@@ -1364,7 +1398,7 @@
           tool: {
             driver: {
               name: 'jsanalyze',
-              informationUri: 'https://github.com/NDevTK/website',
+              informationUri: 'https://github.com/NDevTK/sanitizer',
               rules: rules,
             },
           },
@@ -1462,7 +1496,7 @@
             row.appendChild(rCond);
           }
           row.addEventListener('click', function () {
-            if (rf.file && folderFiles[rf.file]) {
+            if (rf.file && hasOwn(folderFiles, rf.file)) {
               selectFile(rf.file, 'input');
               if (rf.location && rf.location.line) {
                 editor.revealLineInCenter(rf.location.line);
@@ -1486,9 +1520,8 @@
         container.replaceChildren();
         if (banner) {
           container.appendChild(banner);
-          return;
         }
-        if (taintResults) {
+        if (taintResults || banner) {
           var emptyBar = document.createElement('div');
           emptyBar.className = 'panel-toolbar';
           if (refutedList.length > 0) {
@@ -1512,11 +1545,13 @@
             container.appendChild(buildRefutedBox(refutedList));
           }
         }
-        var hint = document.createElement('div');
-        hint.className = 'empty-hint';
-        hint.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
-        hint.textContent = 'No security issues found';
-        container.appendChild(hint);
+        if (!banner) {
+          var hint = document.createElement('div');
+          hint.className = 'empty-hint';
+          hint.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
+          hint.textContent = 'No security issues found';
+          container.appendChild(hint);
+        }
         return;
       }
       var allFindings = taintResults.findings;
@@ -1529,11 +1564,11 @@
       container.replaceChildren();
       if (banner) container.appendChild(banner);
 
-      var sevCounts = { critical: 0, high: 0, medium: 0, low: 0 };
+      var sevCounts = Object.assign(Object.create(null), { critical: 0, high: 0, medium: 0, low: 0 });
       var pocReadyCount = 0;
       for (var ci = 0; ci < allFindings.length; ci++) {
         var cs = allFindings[ci].severity || 'medium';
-        if (sevCounts[cs] != null) sevCounts[cs]++;
+        if (hasOwn(sevCounts, cs)) sevCounts[cs]++;
         if (allFindings[ci].poc && allFindings[ci].poc.verdict === 'synthesised') {
           pocReadyCount++;
         }
@@ -1763,12 +1798,7 @@
             });
             copyBtn.addEventListener('click', function (ev) {
               ev.stopPropagation();
-              navigator.clipboard.writeText(reproText).then(function () {
-                copyBtn.textContent = 'Copied!';
-                setTimeout(function () { copyBtn.textContent = 'Copy PoC'; }, 1200);
-              }, function () {
-                copyBtn.textContent = 'Copy failed';
-              });
+              copyTextToClipboard(reproText, copyBtn, 'Copy PoC');
             });
             actionsBar.appendChild(copyBtn);
             actionsBar.appendChild(showBtn);
@@ -1780,12 +1810,7 @@
               copyUrlBtn.title = 'Copy direct exploit URL: ' + exploitUrl;
               copyUrlBtn.addEventListener('click', function (ev) {
                 ev.stopPropagation();
-                navigator.clipboard.writeText(exploitUrl).then(function () {
-                  copyUrlBtn.textContent = 'Copied!';
-                  setTimeout(function () { copyUrlBtn.textContent = 'Copy Exploit URL'; }, 1200);
-                }, function () {
-                  copyUrlBtn.textContent = 'Copy failed';
-                });
+                copyTextToClipboard(exploitUrl, copyUrlBtn, 'Copy Exploit URL');
               });
               actionsBar.appendChild(copyUrlBtn);
             }
@@ -1823,7 +1848,7 @@
             }
             stepRow.addEventListener('click', function (ev) {
               ev.stopPropagation();
-              if (st.location && st.location.file && folderFiles[st.location.file]) {
+              if (st.location && st.location.file && hasOwn(folderFiles, st.location.file)) {
                 selectFile(st.location.file, 'input');
                 if (st.location.line) {
                   editor.revealLineInCenter(st.location.line);
@@ -1906,7 +1931,7 @@
 
         (function (fi) {
           el.addEventListener('click', function () {
-            if (fi.file && folderFiles[fi.file]) {
+            if (fi.file && hasOwn(folderFiles, fi.file)) {
               selectFile(fi.file, 'input');
               if (fi.location && fi.location.line) {
                 editor.revealLineInCenter(fi.location.line);
@@ -1936,6 +1961,27 @@
       return out.join('; ');
     }
 
+    // Directives disallowed in <meta http-equiv="Content-Security-Policy">
+    // per CSP3 §4.1.2 (browsers ignore them and log console errors).
+    var META_UNSUPPORTED_CSP_DIRECTIVES = Object.assign(Object.create(null), {
+      'frame-ancestors': true,
+      'report-uri': true,
+      'sandbox': true,
+    });
+
+    function formatCspMetaContent(headerStr) {
+      if (!headerStr) return '';
+      return String(headerStr)
+        .split(';')
+        .map(function (part) { return part.trim(); })
+        .filter(function (part) {
+          if (!part) return false;
+          var name = part.split(/\s+/)[0].toLowerCase();
+          return !META_UNSUPPORTED_CSP_DIRECTIVES[name];
+        })
+        .join('; ');
+    }
+
     function renderCsp() {
       var container = document.getElementById('panelCsp');
       if (!cspResults) {
@@ -1959,29 +2005,22 @@
         copyCspBtn.className = 'copy-exploit';
         copyCspBtn.textContent = 'Copy CSP Header';
         copyCspBtn.addEventListener('click', function () {
-          navigator.clipboard.writeText(headerStr).then(function () {
-            copyCspBtn.textContent = 'Copied!';
-            setTimeout(function () { copyCspBtn.textContent = 'Copy CSP Header'; }, 1200);
-          }, function () {
-            copyCspBtn.textContent = 'Copy failed';
-          });
+          copyTextToClipboard(headerStr, copyCspBtn, 'Copy CSP Header');
         });
         bar.appendChild(copyCspBtn);
-        const metaTag = '<meta http-equiv="Content-Security-Policy" content="' +
-          headerStr.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '">';
-        const copyMetaBtn = document.createElement('button');
-        copyMetaBtn.className = 'copy-exploit';
-        copyMetaBtn.textContent = 'Copy <meta> Tag';
-        copyMetaBtn.title = 'Copy HTML <meta http-equiv="Content-Security-Policy"> tag';
-        copyMetaBtn.addEventListener('click', function () {
-          navigator.clipboard.writeText(metaTag).then(function () {
-            copyMetaBtn.textContent = 'Copied!';
-            setTimeout(function () { copyMetaBtn.textContent = 'Copy <meta> Tag'; }, 1200);
-          }, function () {
-            copyMetaBtn.textContent = 'Copy failed';
+        var metaHeaderStr = formatCspMetaContent(headerStr);
+        if (metaHeaderStr) {
+          const metaTag = '<meta http-equiv="Content-Security-Policy" content="' +
+            metaHeaderStr.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '">';
+          const copyMetaBtn = document.createElement('button');
+          copyMetaBtn.className = 'copy-exploit';
+          copyMetaBtn.textContent = 'Copy <meta> Tag';
+          copyMetaBtn.title = 'Copy HTML <meta http-equiv="Content-Security-Policy"> tag (excludes frame-ancestors, report-uri, sandbox)';
+          copyMetaBtn.addEventListener('click', function () {
+            copyTextToClipboard(metaTag, copyMetaBtn, 'Copy <meta> Tag');
           });
-        });
-        bar.appendChild(copyMetaBtn);
+          bar.appendChild(copyMetaBtn);
+        }
         container.appendChild(bar);
       }
       var directives = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
@@ -2045,8 +2084,10 @@
       }
       if (!urls.length) return null;
       var baseParts = ['curl'];
-      var method = (req.method || 'GET').toUpperCase();
-      if (method !== 'GET') baseParts.push('-X', method);
+      var method = String(req.method || 'GET').toUpperCase();
+      if (method !== 'GET') {
+        baseParts.push('-X', /^[A-Z0-9_-]+$/.test(method) ? method : shellSingleQuote(method));
+      }
       if (req.headers && typeof req.headers === 'object') {
         var hKeys = Object.keys(req.headers);
         for (var hi = 0; hi < hKeys.length; hi++) {
@@ -2111,16 +2152,7 @@
             cBtn.title = 'Copy this discovered request as a cURL command';
             cBtn.addEventListener('click', function (ev) {
               ev.stopPropagation();
-              if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(cmd).then(function () {
-                  cBtn.textContent = 'Copied!';
-                  setTimeout(function () { cBtn.textContent = 'Copy cURL'; }, 1200);
-                }, function () {
-                  cBtn.textContent = 'Copy failed';
-                });
-              } else {
-                cBtn.textContent = 'Copy failed';
-              }
+              copyTextToClipboard(cmd, cBtn, 'Copy cURL');
             });
             head.appendChild(cBtn);
           })(curlCmd);
@@ -2169,7 +2201,7 @@
         if (loc && loc.file) {
           (function (lc) {
             el.addEventListener('click', function () {
-              if (folderFiles[lc.file]) {
+              if (hasOwn(folderFiles, lc.file)) {
                 selectFile(lc.file, 'input');
                 if (lc.line) editor.revealLineInCenter(lc.line);
               }
@@ -2218,7 +2250,7 @@
         }
         (function (ai) {
           el.addEventListener('click', function () {
-            if (ai.location && ai.location.file && folderFiles[ai.location.file]) {
+            if (ai.location && ai.location.file && hasOwn(folderFiles, ai.location.file)) {
               selectFile(ai.location.file, 'input');
               if (ai.location.line) editor.revealLineInCenter(ai.location.line);
             }
@@ -2302,7 +2334,7 @@
         }
         if (f.assumptions && f.assumptions.length) {
           var reasons = [];
-          var seen = {};
+          var seen = Object.create(null);
           for (var ri = 0; ri < f.assumptions.length; ri++) {
             var rr = f.assumptions[ri].reason;
             if (!seen[rr]) { seen[rr] = 1; reasons.push(escapeMarkdownText(rr)); }
@@ -2507,15 +2539,15 @@
     // --- Curated Demo Presets & Reset Demo ------------------------------
     var demoPresetSelect = document.getElementById('demoPreset');
     function loadDemoPreset(key) {
-      var preset = DEMO_PRESETS[key] || DEMO_PRESETS['default'];
+      var preset = hasOwn(DEMO_PRESETS, key) ? DEMO_PRESETS[key] : DEMO_PRESETS['default'];
       dirHandle = null;
-      var filesCopy = {};
+      var filesCopy = Object.create(null);
       var keys = Object.keys(preset.files);
       for (var i = 0; i < keys.length; i++) {
         filesCopy[keys[i]] = preset.files[keys[i]];
       }
       loadProjectFiles(filesCopy, preset.label || '');
-      if (preset.primary && filesCopy[preset.primary] != null) {
+      if (preset.primary && hasOwn(filesCopy, preset.primary)) {
         selectFile(preset.primary, 'input');
       }
     }
@@ -2535,13 +2567,42 @@
     // --- Context URL (PoC target) --------------------------------------
     var contextUrlInput = document.getElementById('contextUrl');
     var applyContextBtn = document.getElementById('applyContextUrl');
+    function parseValidContextUrl(raw) {
+      var v = String(raw == null ? '' : raw).trim();
+      if (!v) return '';
+      try {
+        var u = new URL(v);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        return u.href;
+      } catch (e) {
+        return null;
+      }
+    }
     function applyContextUrl() {
       var v = contextUrlInput.value.trim();
-      if (v === contextUrl) return;
-      contextUrl = v;
+      var validated = parseValidContextUrl(v);
+      if (validated === null) {
+        if (typeof contextUrlInput.setCustomValidity === 'function') {
+          contextUrlInput.setCustomValidity('PoC target must be a valid http:// or https:// URL');
+        }
+        if (typeof contextUrlInput.reportValidity === 'function') {
+          contextUrlInput.reportValidity();
+        }
+        return;
+      }
+      if (typeof contextUrlInput.setCustomValidity === 'function') {
+        contextUrlInput.setCustomValidity('');
+      }
+      if (validated === contextUrl) return;
+      contextUrl = validated;
       convertAll();
     }
     applyContextBtn.addEventListener('click', applyContextUrl);
+    contextUrlInput.addEventListener('input', function () {
+      if (typeof contextUrlInput.setCustomValidity === 'function') {
+        contextUrlInput.setCustomValidity('');
+      }
+    });
     contextUrlInput.addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter') { ev.preventDefault(); applyContextUrl(); }
     });
@@ -2578,7 +2639,7 @@
         hideNewFileRow();
         return;
       }
-      if (folderFiles[raw] == null) {
+      if (!hasOwn(folderFiles, raw)) {
         if (/\.html?$/i.test(raw)) {
           folderFiles[raw] = '<!DOCTYPE html>\n<html>\n<body>\n  <div id="app"></div>\n  <script>\n    \n  </script>\n</body>\n</html>\n';
         } else {
@@ -2640,8 +2701,8 @@
     // --- Shared project loader -----------------------------------------
     async function loadProjectFiles(filesMap, label) {
       if (diffMode) setDiffMode(false);
-      folderFiles = filesMap;
-      outputFiles = {};
+      folderFiles = toNullProtoMap(filesMap);
+      outputFiles = Object.create(null);
       activeSeverityFilter = 'all';
       activeFileOnly = false;
       activePocOnly = false;
@@ -2675,7 +2736,7 @@
     }
 
     async function loadFileList(fileList, label) {
-      var loaded = {};
+      var loaded = Object.create(null);
       for (var i = 0; i < fileList.length; i++) {
         var file = fileList[i];
         var relPath = file.webkitRelativePath || file.name;
@@ -2746,7 +2807,7 @@
 
     // --- Downloads ------------------------------------------------------
     document.getElementById('downloadCurrent').addEventListener('click', function () {
-      if (!activeFile || outputFiles[activeFile.path] == null) return;
+      if (!activeFile || !hasOwn(outputFiles, activeFile.path)) return;
       downloadFile(activeFile.path, outputFiles[activeFile.path]);
     });
 
@@ -2807,13 +2868,8 @@
       setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     }
 
-    document.getElementById('copy').addEventListener('click', async function () {
-      try {
-        await navigator.clipboard.writeText(editor.getValue());
-        this.textContent = 'Copied!';
-        var btn = this;
-        setTimeout(function () { btn.textContent = 'Copy'; }, 1200);
-      } catch (e) {}
+    document.getElementById('copy').addEventListener('click', function () {
+      copyTextToClipboard(editor.getValue(), this, 'Copy');
     });
 
     // --- Auto-reconvert on edit -----------------------------------------

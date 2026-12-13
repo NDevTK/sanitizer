@@ -16,8 +16,8 @@
 //   * no ChainExpression wrapper: `optional: true` sits on the link that
 //     carries the `?.`, and a parenthesised sub-expression is marked with
 //     the non-enumerable `_paren` property;
-//   * a tagged template is a CallExpression whose first argument is an
-//     ArrayExpression of the cooked strings carrying `_templateRaw`;
+//   * tagged templates produce standard ESTree `TaggedTemplateExpression`
+//     nodes (`{ type: 'TaggedTemplateExpression', tag, quasi }`);
 //   * `import(x)` is a CallExpression with callee Identifier `import`;
 //   * private names are Identifiers named `#x` (PrivateIdentifier only
 //     for the `#x in obj` brand check);
@@ -26,7 +26,7 @@
 
 'use strict';
 
-const { createTokenizer, PUNCT_TYPES } = require('./lex.js');
+const { createTokenizer, PUNCT_TYPES, KEYWORDS } = require('./lex.js');
 
 // --- Span helpers -----------------------------------------------------
 //
@@ -376,8 +376,25 @@ function parse(source, filename, options) {
     return la2;
   }
   function is(label) { return cur.type.label === label; }
-  function isName(value) { return cur.type.label === 'name' && cur.value === value; }
+  function isWord(t, value) { return t.type.label === 'name' && !t.hasEscape && t.value === value; }
+  function isName(value) { return isWord(cur, value); }
   function eat(label) { return cur.type.label === label ? next() : null; }
+
+  function checkIdent(t) {
+    if (t.hasEscape && KEYWORDS.has(t.value)) {
+      fail('Keyword `' + t.value + '` must not contain escaped characters', t.start);
+      return false;
+    }
+    if (inGenerator && t.value === 'yield') {
+      fail('`yield` is not allowed here', t.start);
+      return false;
+    }
+    if ((inAsync || (isModule && !inFunction)) && t.value === 'await') {
+      fail('`await` is not allowed here', t.start);
+      return false;
+    }
+    return true;
+  }
 
   function describe(t) {
     const l = t.type.label;
@@ -426,6 +443,7 @@ function parse(source, filename, options) {
   let inAsync = false;      // [+Await]
   let inGenerator = false;  // [+Yield]
   let inFunction = false;   // inside any function / class element body
+  let inParams = false;     // inside a function's formal parameter list
   let noReturn = false;     // directly inside a class static block
   let classDepth = 0;       // enclosing class bodies (private names need one)
 
@@ -434,8 +452,12 @@ function parse(source, filename, options) {
   // recorded here and removed when a pattern claims it; anything left
   // at the end of the parse is a syntax error.
   const coverInits = new Set();
-  // Array literals written with a comma after a final spread element
-  // (`[...a,]`): fine as an array, never as a pattern.
+  // Duplicate non-computed `__proto__: v` properties are legal in
+  // destructuring patterns (`({ __proto__: a, __proto__: b } = o)`) but
+  // forbidden in object literals; recorded here and cleared by patterns.
+  const dupProtos = new Map();
+  // Array/object literals written with a comma after a final spread
+  // element (`[...a,]`, `{...a,}`): fine as literals, never as patterns.
   const restCommas = new Set();
 
   // `break` / `continue` targets of the function being parsed.
@@ -460,18 +482,13 @@ function parse(source, filename, options) {
     return false;
   }
 
-  function isTaggedTemplateCall(node) {
-    const a0 = node.arguments[0];
-    return !!(a0 && a0._templateRaw);
-  }
-
   // Simple assignment target. A plain call is admitted because engines
   // accept `f() = 1` in sloppy code and fail only when it runs.
   function isSimpleTarget(node, allowCall) {
     if (node.type === 'Identifier') return true;
     if (node.type === 'MemberExpression') return !inOptionalChain(node);
     if (allowCall && node.type === 'CallExpression') {
-      return !inOptionalChain(node) && !isTaggedTemplateCall(node) &&
+      return !inOptionalChain(node) &&
         node.callee.type !== 'Super' &&
         !(node.callee.type === 'Identifier' && node.callee.name === 'import' && !node.callee._paren);
     }
@@ -489,6 +506,7 @@ function parse(source, filename, options) {
     while (stack.length > 0) {
       const n = stack.pop();
       const isArray = n.type === 'ArrayExpression';
+      if (!isArray) dupProtos.delete(n);
       const items = isArray ? n.elements : n.properties;
       for (let i = 0; i < items.length; i++) {
         let el = items[i];
@@ -496,7 +514,16 @@ function parse(source, filename, options) {
         if (el.type === 'SpreadElement') {
           if (i !== items.length - 1 || restCommas.has(n)) return fail('Rest element must be last', el);
           el = el.argument;
+          if (el.type === 'AssignmentExpression' || el.type === 'AssignmentPattern') {
+            return fail('Rest element may not have a default initializer', el);
+          }
           if (!isArray && !isSimpleTarget(el, false)) return fail('Invalid rest target', el);
+          if (isSimpleTarget(el, false)) continue;
+          if (!el._paren && (el.type === 'ArrayExpression' || el.type === 'ObjectExpression')) {
+            stack.push(el);
+            continue;
+          }
+          return fail('Invalid rest target', el);
         } else if (!isArray) {
           if (el.method || el.kind !== 'init') return fail('Invalid destructuring target', el);
           el = el.value;
@@ -505,9 +532,11 @@ function parse(source, filename, options) {
             continue;
           }
         }
-        // `target = default`: the target was validated when the
-        // assignment itself was parsed.
-        if (el.type === 'AssignmentExpression' && el.operator === '=' && !el._paren) continue;
+        // `target = default`: unwrap and validate the target side without
+        // permitting sloppy call targets (`[f() = 1] = []` is invalid).
+        if (el.type === 'AssignmentExpression' && el.operator === '=' && !el._paren) {
+          el = el.left;
+        }
         if (isSimpleTarget(el, false)) continue;
         if (!el._paren && (el.type === 'ArrayExpression' || el.type === 'ObjectExpression')) {
           stack.push(el);
@@ -530,6 +559,53 @@ function parse(source, filename, options) {
     fail('Invalid assignment target', node);
   }
 
+  // Check default/computed expressions inside arrow formal parameters for
+  // disallowed `yield` (always) or `await` (for async arrows), iteratively
+  // without descending into nested functions or class bodies.
+  function checkArrowParamExpr(expr, forbidAwait) {
+    const stack = [expr];
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (!n || typeof n !== 'object') continue;
+      if (n.type === 'FunctionExpression' || n.type === 'FunctionDeclaration' ||
+          n.type === 'ArrowFunctionExpression' || n.type === 'StaticBlock') {
+        continue;
+      }
+      if (n.type === 'YieldExpression') {
+        return fail('`yield` expression is not allowed in formal parameters', n);
+      }
+      if (forbidAwait && n.type === 'AwaitExpression') {
+        return fail('`await` expression is not allowed in formal parameters', n);
+      }
+      if (forbidAwait && n.type === 'Identifier' && n.name === 'await') {
+        return fail('`await` is not allowed in async arrow parameters', n);
+      }
+      if (n.type === 'MemberExpression') {
+        stack.push(n.object);
+        if (n.computed) stack.push(n.property);
+        continue;
+      }
+      if (n.type === 'Property') {
+        if (n.computed) stack.push(n.key);
+        stack.push(n.value);
+        continue;
+      }
+      if (n.type === 'MethodDefinition' || n.type === 'PropertyDefinition') {
+        if (n.computed) stack.push(n.key);
+        continue;
+      }
+      for (const k in n) {
+        if (k === 'type' || k === 'loc' || k === 'start' || k === 'end' || k === 'raw') continue;
+        const v = n[k];
+        if (Array.isArray(v)) {
+          for (let i = 0; i < v.length; i++) stack.push(v[i]);
+        } else if (v && typeof v === 'object' && typeof v.type === 'string') {
+          stack.push(v);
+        }
+      }
+    }
+  }
+
   // toParams — reinterpret expressions parsed under the parenthesised
   // cover grammar as formal parameters, so `({a: x = 1, ...rest}) => …`
   // yields real ObjectPattern / AssignmentPattern / RestElement nodes.
@@ -537,7 +613,14 @@ function parse(source, filename, options) {
   // Rewrites node types in place, driven by an explicit work stack
   // rather than recursion: a pattern can nest arbitrarily deep
   // (`([[[[x]]]]) => 0`).
-  function toParams(items) {
+  function toParams(items, isAsyncArrow) {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if ((it.type === 'SpreadElement' || it.type === 'RestElement') && i !== items.length - 1) {
+        fail('Rest parameter must be last formal parameter', it);
+        return items;
+      }
+    }
     const stack = [];
     for (let i = items.length - 1; i >= 0; i--) stack.push(items[i]);
     while (stack.length > 0) {
@@ -548,6 +631,11 @@ function parse(source, filename, options) {
       }
       switch (n.type) {
         case 'Identifier':
+          if (isAsyncArrow && n.name === 'await') {
+            fail('`await` is not allowed as an async arrow parameter name', n);
+            return items;
+          }
+          break;
         case 'ObjectPattern':
         case 'ArrayPattern':
           break;
@@ -564,12 +652,17 @@ function parse(source, filename, options) {
           }
           break;
         case 'ObjectExpression':
+          dupProtos.delete(n);
           n.type = 'ObjectPattern';
           for (let i = n.properties.length - 1; i >= 0; i--) {
             const pr = n.properties[i];
             if (pr.type === 'SpreadElement') {
-              if (i !== n.properties.length - 1) {
+              if (i !== n.properties.length - 1 || restCommas.has(n)) {
                 fail('Rest element must be last', pr);
+                return items;
+              }
+              if (pr.argument.type !== 'Identifier' || pr.argument._paren) {
+                fail('Object rest parameter must be an identifier', pr.argument);
                 return items;
               }
               stack.push(pr);
@@ -579,15 +672,27 @@ function parse(source, filename, options) {
               fail('Invalid parameter', pr);
               return items;
             }
+            if (pr.computed) {
+              checkArrowParamExpr(pr.key, !!isAsyncArrow);
+              if (error !== null) return items;
+            }
             coverInits.delete(pr);
             stack.push(pr.value);
           }
           break;
         case 'SpreadElement':
+          if (n.argument.type === 'AssignmentExpression' || n.argument.type === 'AssignmentPattern') {
+            fail('Rest parameter may not have a default initializer', n.argument);
+            return items;
+          }
           n.type = 'RestElement';
           stack.push(n.argument);
           break;
         case 'RestElement':
+          if (n.argument.type === 'AssignmentExpression' || n.argument.type === 'AssignmentPattern') {
+            fail('Rest parameter may not have a default initializer', n.argument);
+            return items;
+          }
           stack.push(n.argument);
           break;
         // `(a = 1) => …`: an assignment in parameter position is a
@@ -597,10 +702,14 @@ function parse(source, filename, options) {
             fail('Invalid parameter', n);
             return items;
           }
+          checkArrowParamExpr(n.right, !!isAsyncArrow);
+          if (error !== null) return items;
           n.type = 'AssignmentPattern';
           stack.push(n.left);
           break;
         case 'AssignmentPattern':
+          checkArrowParamExpr(n.right, !!isAsyncArrow);
+          if (error !== null) return items;
           stack.push(n.left);
           break;
         default:
@@ -628,7 +737,8 @@ function parse(source, filename, options) {
   // LineTerminator between `using` and the binding identifier;
   // `using of` is left to the `for (using of …)` reading).
   function isUsingBinding(n) {
-    return n.type.label === 'name' && !n.nl && n.value !== 'of';
+    return n.type.label === 'name' && !n.nl && !isWord(n, 'of') &&
+      !(n.hasEscape && KEYWORDS.has(n.value));
   }
 
   // Whether `await` (the current token) is the unary operator.
@@ -649,7 +759,7 @@ function parse(source, filename, options) {
     if (l === '(' || l === '+' || l === '-' || l === '/' || l === '/=' || l === '++/--' || l === '`') {
       return false;
     }
-    if (l === 'name' && n.value === 'of') return false;   // `for (await of xs)`
+    if (isWord(n, 'of')) return false;   // `for (await of xs)`
     return STARTS_EXPR.has(l);
   }
 
@@ -687,6 +797,7 @@ function parse(source, filename, options) {
     f.sAsync = inAsync;
     f.sGen = inGenerator;
     f.sFn = inFunction;
+    f.sParams = inParams;
     f.sLabels = labels;
     f.sBreak = breakDepth;
     f.sLoop = loopDepth;
@@ -695,6 +806,7 @@ function parse(source, filename, options) {
     inAsync = isAsync;
     inGenerator = isGenerator;
     inFunction = true;
+    inParams = false;
     labels = [];
     breakDepth = 0;
     loopDepth = 0;
@@ -703,6 +815,7 @@ function parse(source, filename, options) {
     inAsync = f.sAsync;
     inGenerator = f.sGen;
     inFunction = f.sFn;
+    inParams = f.sParams;
     labels = f.sLabels;
     breakDepth = f.sBreak;
     loopDepth = f.sLoop;
@@ -758,7 +871,8 @@ function parse(source, filename, options) {
   }
 
   function startAssign() {
-    if (inGenerator && cur.type.label === 'name' && cur.value === 'yield') {
+    if (inGenerator && isWord(cur, 'yield')) {
+      if (inParams) return fail('`yield` expression is not allowed in formal parameters');
       const tok = next();
       // `yield` takes an operand only if one starts on the same line.
       if (cur.nl || (cur.type.label !== '*' && !STARTS_EXPR.has(cur.type.label))) {
@@ -933,7 +1047,8 @@ function parse(source, filename, options) {
         next();
         continue;
       }
-      if (l === 'name' && t.value === 'await' && awaitIsOperator()) {
+      if (isWord(t, 'await') && awaitIsOperator()) {
+        if (inParams) return fail('`await` expression is not allowed in formal parameters');
         if (prefixes === null) prefixes = [];
         prefixes.push({ kind: 'await', op: 'await', tok: t });
         next();
@@ -1134,7 +1249,7 @@ function parse(source, filename, options) {
       if (!arrowPositionOk(cur)) return;
       if (f.restComma !== null) return fail('A rest parameter must be last', f.restComma);
       next();
-      const params = toParams(f.args);
+      const params = toParams(f.args, true);
       if (error !== null) return;
       startArrowBody(params, f.asyncTok, true);
       return;
@@ -1143,20 +1258,15 @@ function parse(source, filename, options) {
     postfix(op);
   }
 
-  // A tagged template is lowered to a call: `` tag`a${x}b` `` becomes
-  // tag(["a", "b"], x), the strings array carrying the raw strings.
+  // Standard ESTree TaggedTemplateExpression: `` tag`a${x}b` ``.
   function onTagged(f, tpl) {
     frames.pop();
     const op = top();
-    const strings = span({
-      type: 'ArrayExpression',
-      elements: tpl.quasis.map(q => {
-        const cooked = q.value.cooked === null ? undefined : q.value.cooked;
-        return mkLiteral(cooked, cooked === undefined ? 'undefined' : JSON.stringify(cooked), q);
-      }),
-    }, tpl, tpl);
-    strings._templateRaw = tpl.quasis.map(q => q.value.raw);
-    op.base = mkCall(op.base, [strings].concat(tpl.expressions), tpl);
+    op.base = span({
+      type: 'TaggedTemplateExpression',
+      tag: op.base,
+      quasi: tpl,
+    }, op.base, tpl);
     postfix(op);
   }
 
@@ -1229,7 +1339,7 @@ function parse(source, filename, options) {
     switch (l) {
       case 'name': {
         const op = top();
-        if (t.value === 'async') {
+        if (isWord(t, 'async')) {
           const n = peek2();
           if (!n.nl) {
             const nl = n.type.label;
@@ -1242,6 +1352,10 @@ function parse(source, filename, options) {
               if (!arrowPositionOk(t)) return;
               next();
               const paramTok = next();
+              if (!checkIdent(paramTok)) return;
+              if (paramTok.value === 'await') {
+                return fail('`await` is not allowed as an async arrow parameter name', paramTok.start);
+              }
               if (cur.type.label !== '=>' || cur.nl) return unexpected();
               next();
               startArrowBody([mkIdentifier(paramTok.value, paramTok)], t, true);
@@ -1259,12 +1373,13 @@ function parse(source, filename, options) {
         const n = peek2();
         if (n.type.label === '=>' && !n.nl) {
           if (!arrowPositionOk(n)) return;
+          if (!checkIdent(t)) return;
           next();
           next();
           startArrowBody([mkIdentifier(t.value, t)], t, false);
           return;
         }
-        if (inGenerator && t.value === 'yield') return fail('`yield` is not allowed here');
+        if (!checkIdent(t)) return;
         next();
         val = mkIdentifier(t.value, t);
         return;
@@ -1295,6 +1410,12 @@ function parse(source, filename, options) {
         next();
         const nl = cur.type.label;
         if (nl !== '(' && nl !== '.' && nl !== '[') return fail('`super` must be followed by `(`, `.` or `[`');
+        if (nl === '(') {
+          const op = top();
+          if (op.news !== null && op.news.length > 0) {
+            return fail('Cannot use `new` with `super()`', t);
+          }
+        }
         val = span({ type: 'Super' }, t, t);
         return;
       }
@@ -1313,6 +1434,10 @@ function parse(source, filename, options) {
           return;
         }
         if (cur.type.label !== '(') return unexpected();
+        const op = top();
+        if (op.news !== null && op.news.length > 0) {
+          return fail('Cannot use `new` with `import()`', t);
+        }
         val = mkIdentifier('import', t);
         return;
       }
@@ -1357,7 +1482,8 @@ function parse(source, filename, options) {
       }
       case '{': {
         const f = {
-          h: onObject, openTok: next(), properties: [], st: 0, pm: null, sNoIn: noIn,
+          h: onObject, openTok: next(), properties: [], st: 0, pm: null,
+          restComma: false, hasProto: false, dupProto: null, sNoIn: noIn,
         };
         frames.push(f);
         noIn = false;
@@ -1405,7 +1531,7 @@ function parse(source, filename, options) {
     if (cur.type.label === '=>' && !cur.nl) {
       if (!arrowPositionOk(cur)) return;
       next();
-      const params = toParams(f.items);
+      const params = toParams(f.items, false);
       if (error !== null) return;
       startArrowBody(params, f.openTok, false);
       return;
@@ -1457,9 +1583,13 @@ function parse(source, filename, options) {
   }
 
   // ---- object literal ----
-  function objectSeparator() {
-    if (cur.type.label === ',') next();
-    else if (cur.type.label !== '}') fail('Expected `,` or `}` in object literal but found ' + describe(cur));
+  function objectSeparator(f, wasSpread) {
+    if (cur.type.label === ',') {
+      next();
+      if (wasSpread && cur.type.label === '}') f.restComma = true;
+    } else if (cur.type.label !== '}') {
+      fail('Expected `,` or `}` in object literal but found ' + describe(cur));
+    }
   }
   function objectNext(f) {
     for (;;) {
@@ -1468,7 +1598,10 @@ function parse(source, filename, options) {
         const closeTok = next();
         noIn = f.sNoIn;
         frames.pop();
-        val = span({ type: 'ObjectExpression', properties: f.properties }, f.openTok, closeTok);
+        const node = span({ type: 'ObjectExpression', properties: f.properties }, f.openTok, closeTok);
+        if (f.restComma) restCommas.add(node);
+        if (f.dupProto !== null) dupProtos.set(node, f.dupProto);
+        val = node;
         return;
       }
       // Spread: `...expr`
@@ -1552,6 +1685,7 @@ function parse(source, filename, options) {
       unexpected();
       return false;
     }
+    if (!checkIdent(pm.keyTok)) return false;
     if (cur.type.label === '=') {
       next();
       f.st = 5;
@@ -1559,11 +1693,12 @@ function parse(source, filename, options) {
       return false;
     }
     f.properties.push(mkProperty(pm.key, pm.key, 'init', true, false, false, pm.keyTok));
-    objectSeparator();
+    objectSeparator(f, false);
     return true;
   }
   function onObject(f, v) {
     const pm = f.pm;
+    const wasSpread = f.st === 1;
     switch (f.st) {
       case 1:   // spread argument
         f.properties.push(mkSpreadElement(v, pm.tok));
@@ -1593,9 +1728,20 @@ function parse(source, filename, options) {
         }
         break;
       }
-      case 4:   // `key: value`
-        f.properties.push(mkProperty(pm.key, v, 'init', false, pm.computed, false, pm.tok));
+      case 4: { // `key: value`
+        const prop = mkProperty(pm.key, v, 'init', false, pm.computed, false, pm.tok);
+        if (!pm.computed &&
+            ((pm.key.type === 'Identifier' && pm.key.name === '__proto__') ||
+             (pm.key.type === 'Literal' && pm.key.value === '__proto__'))) {
+          if (f.hasProto) {
+            if (f.dupProto === null) f.dupProto = prop;
+          } else {
+            f.hasProto = true;
+          }
+        }
+        f.properties.push(prop);
         break;
+      }
       default: { // cover-initialised shorthand: `({ a = 1 }) => a`, `({ a = 1 } = o)`
         const prop = mkProperty(pm.key, mkAssignmentPattern(pm.key, v), 'init', true, false, false, pm.keyTok);
         coverInits.add(prop);
@@ -1603,7 +1749,7 @@ function parse(source, filename, options) {
       }
     }
     f.pm = null;
-    objectSeparator();
+    objectSeparator(f, wasSpread);
     objectNext(f);
   }
 
@@ -1619,6 +1765,15 @@ function parse(source, filename, options) {
     let id = null;
     if (cur.type.label === 'name') {
       const idTok = next();
+      if (!checkIdent(idTok)) return;
+      if (isExpression) {
+        if (asyncTok !== null && idTok.value === 'await') {
+          return fail('`await` is not allowed as an async function name', idTok.start);
+        }
+        if (isGenerator && idTok.value === 'yield') {
+          return fail('`yield` is not allowed as a generator function name', idTok.start);
+        }
+      }
       id = mkIdentifier(idTok.value, idTok);
     } else if (!isExpression && !nameOptional) {
       return fail('Expected a function name but found ' + describe(cur));
@@ -1633,17 +1788,19 @@ function parse(source, filename, options) {
     const f = {
       h: onFunction, st: 0, type, id, startRef, isAsync, isGenerator,
       params: [], rest: null, target: null, sNoIn: noIn,
-      sAsync: false, sGen: false, sFn: false, sLabels: null, sBreak: 0, sLoop: 0, sNoReturn: false,
+      sAsync: false, sGen: false, sFn: false, sParams: false, sLabels: null, sBreak: 0, sLoop: 0, sNoReturn: false,
     };
     expect('(');
     frames.push(f);
     enterFunction(f, isAsync, isGenerator);
+    inParams = true;
     noIn = false;
     functionParamNext(f);
   }
   function functionParamNext(f) {
     if (cur.type.label === ')') {
       next();
+      inParams = false;
       f.st = 2;
       mode = M_BLOCK;
       return;
@@ -1694,6 +1851,7 @@ function parse(source, filename, options) {
     let id = null;
     if (cur.type.label === 'name') {
       const idTok = next();
+      if (!checkIdent(idTok)) return;
       id = mkIdentifier(idTok.value, idTok);
     } else if (!isExpression && !nameOptional) {
       return fail('Expected a class name but found ' + describe(cur));
@@ -1702,7 +1860,7 @@ function parse(source, filename, options) {
       h: onClass, st: 0, classTok, id, superClass: null,
       type: (isExpression || id === null) ? 'ClassExpression' : 'ClassDeclaration',
       openTok: null, members: [], m: null, sNoIn: noIn,
-      sAsync: false, sGen: false, sFn: false, sLabels: null, sBreak: 0, sLoop: 0, sNoReturn: false,
+      sAsync: false, sGen: false, sFn: false, sParams: false, sLabels: null, sBreak: 0, sLoop: 0, sNoReturn: false,
     };
     frames.push(f);
     if (cur.type.label === 'extends') {
@@ -1817,6 +1975,12 @@ function parse(source, filename, options) {
   function classAfterKey(f, m) {
     f.m = m;
     if (cur.type.label === '(') {
+      if (!m.isStatic && !m.computed && m.nameTok.type.label !== 'privateId' &&
+          String(m.nameTok.value) === 'constructor' &&
+          (m.isAsync || m.isGenerator || m.accessorKind !== null)) {
+        fail('Class constructor may not be an async method, generator, getter, or setter', m.startTok);
+        return false;
+      }
       f.st = 3;
       pushFunction('FunctionExpression', null, cur, m.isAsync, m.isGenerator);
       return false;
@@ -1837,14 +2001,22 @@ function parse(source, filename, options) {
     return true;
   }
   // Private members: lex.js tokenises `#name` as a single `privateId`
-  // token with value = the bare name. We prefix it with `#` and treat
-  // it as a normal identifier for all subsequent stages.
+  // token with value = the bare name. We prefix it with `#` on an
+  // Identifier node; quoted string / numeric member names stay Literal
+  // nodes so `"#x"` can never collide with private `#x`.
   function classMemberName(nameTok) {
     return (nameTok.type.label === 'privateId' ? '#' : '') + String(nameTok.value);
   }
+  function mkClassMemberKey(nameTok) {
+    const l = nameTok.type.label;
+    if (l === 'string' || l === 'num' || l === 'bigint') {
+      return mkLiteral(nameTok.value, src.slice(nameTok.start, nameTok.end), nameTok);
+    }
+    return mkIdentifier(classMemberName(nameTok), nameTok);
+  }
   function classField(f, m, init) {
     const endRef = semicolon() || init || last;
-    const key = m.computed ? m.key : mkIdentifier(classMemberName(m.nameTok), m.nameTok);
+    const key = m.computed ? m.key : mkClassMemberKey(m.nameTok);
     f.members.push(mkFieldDefinition(key, init, m.isStatic, m.startTok, m.computed, endRef));
   }
   function onClass(f, v) {
@@ -1876,11 +2048,11 @@ function parse(source, filename, options) {
           // property's own name (ESTree); the IR decides how accessors
           // are stored.
           f.members.push(mkMethodDefinition(
-            mkIdentifier(classMemberName(m.nameTok), m.nameTok), v, accessorKind, m.isStatic, m.startTok));
+            mkClassMemberKey(m.nameTok), v, accessorKind, m.isStatic, m.startTok));
         } else {
           const name = classMemberName(m.nameTok);
           f.members.push(mkMethodDefinition(
-            mkIdentifier(name, m.nameTok), v,
+            mkClassMemberKey(m.nameTok), v,
             name === 'constructor' && !m.isStatic ? 'constructor' : 'method',
             m.isStatic, m.startTok));
         }
@@ -1908,6 +2080,7 @@ function parse(source, filename, options) {
     const t = cur;
     const l = t.type.label;
     if (l === 'name') {
+      if (!checkIdent(t)) return;
       next();
       val = mkIdentifier(t.value, t);
       return;
@@ -1988,6 +2161,7 @@ function parse(source, filename, options) {
       }
       // Shorthand `{ a }` / `{ a = 1 }` binds the name itself.
       if (l !== 'name') return unexpected();
+      if (!checkIdent(t)) return;
       const target = mkIdentifier(t.value, t);
       if (cur.type.label === '=') {
         next();
@@ -2002,6 +2176,7 @@ function parse(source, filename, options) {
   function onObjectPattern(f, v) {
     switch (f.st) {
       case 1:   // rest
+        if (v.type !== 'Identifier') return fail('Object rest element must be an identifier', v);
         f.properties.push(mkRestElement(v, f.keyTok));
         if (cur.type.label !== '}') return fail('A rest element must be last in an object pattern');
         break;
@@ -2137,46 +2312,49 @@ function parse(source, filename, options) {
         return;
       case 'name': {
         const v = t.value;
-        if (v === 'let') {
-          if (declCtx === DECL_ALL) {
-            if (isLetDeclarationStart()) {
+        if (!t.hasEscape) {
+          if (v === 'let') {
+            if (declCtx === DECL_ALL) {
+              if (isLetDeclarationStart()) {
+                next();
+                startVarDeclaration('let', t, false);
+                return;
+              }
+            } else if (peek2().type.label === '[') {
+              return fail('A lexical declaration is not allowed in a single-statement context');
+            }
+          } else if (v === 'using') {
+            if (declCtx === DECL_ALL && isUsingBinding(peek2())) {
               next();
-              startVarDeclaration('let', t, false);
+              startVarDeclaration('using', t, false);
               return;
             }
-          } else if (peek2().type.label === '[') {
-            return fail('A lexical declaration is not allowed in a single-statement context');
-          }
-        } else if (v === 'using') {
-          if (declCtx === DECL_ALL && isUsingBinding(peek2())) {
-            next();
-            startVarDeclaration('using', t, false);
-            return;
-          }
-        } else if (v === 'await') {
-          if (declCtx === DECL_ALL && (inAsync || !inFunction)) {
+          } else if (v === 'await') {
+            if (declCtx === DECL_ALL && (inAsync || !inFunction)) {
+              const n = peek2();
+              if (isWord(n, 'using') && !n.nl && isUsingBinding(peek3())) {
+                next();
+                next();
+                startVarDeclaration('await using', t, false);
+                return;
+              }
+            }
+          } else if (v === 'async') {
+            // `async function f() { … }` in statement position.
             const n = peek2();
-            if (n.type.label === 'name' && n.value === 'using' && !n.nl && isUsingBinding(peek3())) {
+            if (n.type.label === 'function' && !n.nl) {
+              if (declCtx !== DECL_ALL) {
+                return fail('An async function declaration is not allowed in a single-statement context');
+              }
               next();
-              next();
-              startVarDeclaration('await using', t, false);
+              startFunction('FunctionDeclaration', t, false, false);
               return;
             }
-          }
-        } else if (v === 'async') {
-          // `async function f() { … }` in statement position.
-          const n = peek2();
-          if (n.type.label === 'function' && !n.nl) {
-            if (declCtx !== DECL_ALL) {
-              return fail('An async function declaration is not allowed in a single-statement context');
-            }
-            next();
-            startFunction('FunctionDeclaration', t, false, false);
-            return;
           }
         }
         // Labeled statement (`label: stmt`).
         if (peek2().type.label === ':') {
+          if (!checkIdent(t)) return;
           for (let i = 0; i < labels.length; i++) {
             if (labels[i].name === v) return fail('Label `' + v + '` is already declared');
           }
@@ -2256,6 +2434,7 @@ function parse(source, filename, options) {
         // Per spec `[no LineTerminator here]` before optional label.
         if (cur.type.label === 'name' && !cur.nl) {
           const labelTok = next();
+          if (!checkIdent(labelTok)) return;
           label = mkIdentifier(labelTok.value, labelTok);
           let target = null;
           for (let i = labels.length - 1; i >= 0 && target === null; i--) {
@@ -2542,10 +2721,38 @@ function parse(source, filename, options) {
       if (d.id.type !== 'Identifier') return fail('Missing initializer in destructuring declaration', d);
     }
   }
+  function checkLexicalBoundNames(root) {
+    const stack = [root];
+    while (stack.length > 0) {
+      const p = stack.pop();
+      if (!p) continue;
+      switch (p.type) {
+        case 'Identifier':
+          if (p.name === 'let') return fail('`let` is disallowed as a lexically bound name', p);
+          break;
+        case 'ArrayPattern':
+          for (let i = 0; i < p.elements.length; i++) stack.push(p.elements[i]);
+          break;
+        case 'ObjectPattern':
+          for (let i = 0; i < p.properties.length; i++) {
+            const pr = p.properties[i];
+            stack.push(pr.type === 'RestElement' ? pr.argument : pr.value);
+          }
+          break;
+        case 'RestElement': stack.push(p.argument); break;
+        case 'AssignmentPattern': stack.push(p.left); break;
+        default: break;
+      }
+    }
+  }
   function onVar(f, v) {
     let init = null;
     if (f.st === 0) {
       f.id = v;
+      if (f.kind !== 'var') {
+        checkLexicalBoundNames(f.id);
+        if (error !== null) return;
+      }
       if (cur.type.label === '=') {
         next();
         f.st = 1;
@@ -2606,7 +2813,7 @@ function parse(source, filename, options) {
       startVarDeclaration(l, t, true);
       return;
     }
-    if (l === 'name') {
+    if (l === 'name' && !t.hasEscape) {
       if (t.value === 'let' && isLetDeclarationStart()) {
         next();
         startVarDeclaration('let', t, true);
@@ -2619,7 +2826,7 @@ function parse(source, filename, options) {
       }
       if (t.value === 'await' && (inAsync || !inFunction)) {
         const n = peek2();
-        if (n.type.label === 'name' && n.value === 'using' && !n.nl && isUsingBinding(peek3())) {
+        if (isWord(n, 'using') && !n.nl && isUsingBinding(peek3())) {
           next();
           next();
           startVarDeclaration('await using', t, true);
@@ -2760,6 +2967,7 @@ function parse(source, filename, options) {
   function bindingName() {
     if (cur.type.label !== 'name') fail('Expected a binding name but found ' + describe(cur));
     const t = next();
+    checkIdent(t);
     return mkIdentifier(t.value, t);
   }
 
@@ -2823,6 +3031,8 @@ function parse(source, filename, options) {
             } else {
               if (importedTok.type.label !== 'name') {
                 fail('Expected `as` after import name but found ' + describe(cur));
+              } else {
+                checkIdent(importedTok);
               }
               local = mkIdentifier(importedTok.value, importedTok);
             }
@@ -2895,9 +3105,12 @@ function parse(source, filename, options) {
     if (l === '{') {
       next();
       const specifiers = [];
+      const localToks = [];
       while (cur.type.label !== '}') {
         if (error !== null) return;
+        const localTok = cur;
         const local = moduleExportName();
+        localToks.push(localTok);
         let exported = local;
         if (isName('as')) {
           next();
@@ -2916,6 +3129,14 @@ function parse(source, filename, options) {
         next();
         source = stringLiteral();
         attributes = importAttributes();
+      } else {
+        for (let i = 0; i < localToks.length; i++) {
+          const lt = localToks[i];
+          if (lt.type.label !== 'name') {
+            return fail('Expected a local binding name in export specifier', lt.start);
+          }
+          if (!checkIdent(lt)) return;
+        }
       }
       const endRef = last;
       val = span({
@@ -2924,7 +3145,7 @@ function parse(source, filename, options) {
       return;
     }
     const isDeclaration = l === 'var' || l === 'const' || l === 'function' || l === 'class' ||
-      (l === 'name' && (t.value === 'let' || t.value === 'async' || t.value === 'using' || t.value === 'await'));
+      (l === 'name' && !t.hasEscape && (t.value === 'let' || t.value === 'async' || t.value === 'using' || t.value === 'await'));
     if (!isDeclaration) return unexpected();
     frames.push({ h: onExportNamed, startTok });
     mode = M_STMT;
@@ -2995,6 +3216,13 @@ function parse(source, filename, options) {
     }
     fail('Shorthand property with an initializer is only valid in a destructuring pattern', first);
   }
+  if (error === null && dupProtos.size > 0) {
+    let first = null;
+    for (const p of dupProtos.values()) {
+      if (first === null || p.start < first.start) first = p;
+    }
+    fail('Duplicate `__proto__` fields are not allowed in object literals', first);
+  }
 
   if (error !== null) return { program: null, error, tokens: sink };
   if (sink !== null) sink.push(cur);
@@ -3019,6 +3247,12 @@ function parseModule(source, filename, options) {
   const result = parse(source, filename, options);
   if (result.error !== null) throw result.error;
   return result.program;
+}
+
+// tryParse: non-throwing parse entry point returning Program or null.
+function tryParse(source, filename, options) {
+  const result = parse(source, filename, options);
+  return result.error === null ? result.program : null;
 }
 
 // createTokenStream: the tokens of `source` exactly as the grammar
@@ -3063,6 +3297,7 @@ function parseAuto(source, filename) {
 
 module.exports = {
   parseModule,
+  tryParse,
   parseAuto,
   locFromNode,
   createTokenStream,

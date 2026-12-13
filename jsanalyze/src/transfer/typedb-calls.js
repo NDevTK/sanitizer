@@ -1,0 +1,673 @@
+// transfer/typedb-calls.js — TypeDB-driven call return resolution, call-effect
+// writes, taint-escape recording, code-from-data assumptions, and value-to-SMT
+// formula / string-candidate extraction.
+//
+// Extracted from `src/transfer.js` and wired via the shared frozen
+// `TransferRegistry` view (`deps`). Strictly iterative; zero catch clauses.
+
+'use strict';
+
+const D = require('../domain.js');
+const TDB = require('../typedb.js');
+const TF = require('../taint-facts.js');
+const { REASONS } = require('../assumptions.js');
+const { formulaOf, applySmtCallOp } = require('./operators.js');
+
+function createTypedbCalls(deps) {
+  const {
+    RAW_TEXT_TAG_NAMES,
+    EPHEMERAL_SOURCE_LABELS,
+    hasOwn,
+    dbType,
+    mergeLabelSets,
+    unwrapPromiseValue,
+    collectReachableHeapTaint,
+    iteratedElementTypeForValue,
+    siteObjId,
+    resolveDomIndexTagSet,
+    intersectTagSets,
+    resolveSelectorElementTypes,
+    allocSourceSym,
+    recordSourceDelivery,
+    sourceDeliveryForLabel,
+    domCellKey,
+    domStateField,
+    domCellRead,
+    readTypeToSort,
+    sourceLabelToReason,
+    extractValueFormula,
+    attributeTaintSources,
+    resolveCallDescriptor,
+    isClosedShapeCell,
+    writeHeapField,
+    domPoolWrite,
+    domAttrFallbackRead,
+    canonicalDomCell,
+  } = deps;
+
+  // --- Taint escapes -------------------------------------------------------
+  //
+  // A tainted value handed to code the analysis cannot see — an
+  // unresolved callee, a function from a module that was not provided,
+  // a property of an object of unknown origin — has LEFT the analysed
+  // program. Whether it reaches a sink there is unknowable, so it is
+  // neither a finding nor nothing: it is recorded as a first-class
+  // `TaintEscape` on the trace (`trace.taintEscapes`), tied to the
+  // soundness assumption raised at the same site.
+  //
+  // One record per (site, role, argument index); later arrivals at the
+  // same site merge their sources and disjoin their path.
+  function describeCallee(instr, callee, thisValue) {
+    if (instr && instr.calleeName) return instr.calleeName;
+    const m = (instr && instr.methodName) || (callee && callee.unknownMemberName) || null;
+    if (m) {
+      const recv = thisValue
+        ? (thisValue.globalName || thisValue.typeName || null)
+        : null;
+      return (recv ? recv : '<expr>') + '.' + m;
+    }
+    if (callee && callee.globalName) return callee.globalName;
+    return '<expr>';
+  }
+
+  function recordTaintEscape(ctx, state, loc, spec) {
+    if (ctx.taintEnabled === false || !ctx.taintEscapes) return;
+    const raw = spec.value;
+    if (!raw || raw.kind === D.V.BOTTOM) return;
+    // The value itself, or — for a container — an Opaque summarising
+    // every label reachable through it.
+    let carrier = unwrapPromiseValue(raw);
+    if (!carrier.labels || carrier.labels.size === 0 ||
+        carrier.kind === D.V.OBJECT || carrier.kind === D.V.DISJUNCT) {
+      const reached = collectReachableHeapTaint(state, [raw]);
+      if (reached.labels.size === 0) return;
+      carrier = D.opaque(reached.chainIds, null,
+        (raw.provenance && raw.provenance.length > 0) ? raw.provenance : loc, reached.labels);
+    }
+    // Pure source attribution (label, location, delivery, handler context)
+    // without allocating a flow or mutating `ctx.taintFlows`.
+    const proto = attributeTaintSources(ctx, loc, carrier);
+    if (!proto) return;
+    const key = (loc && loc.file ? loc.file : '') + ':' + (loc && loc.pos != null ? loc.pos : -1) +
+      '|' + spec.role + '|' + (spec.argIndex != null ? spec.argIndex : '');
+    if (!ctx._taintEscapesByKey) ctx._taintEscapesByKey = new Map();
+    const prev = ctx._taintEscapesByKey.get(key);
+    if (prev) {
+      const seen = new Set(prev.source.map(s => s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '')));
+      for (const s of proto.source) {
+        const k = s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '');
+        if (!seen.has(k)) { seen.add(k); prev.source.push(s); }
+      }
+      prev.pathFormula = D.joinPaths(prev.pathFormula, proto.pathFormula);
+      const ids = new Set(prev.assumptionIds);
+      for (const id of proto.assumptionIds) ids.add(id);
+      if (spec.assumptionId != null) ids.add(spec.assumptionId);
+      prev.assumptionIds = Array.from(ids);
+      return;
+    }
+    const ids = proto.assumptionIds.slice();
+    if (spec.assumptionId != null && ids.indexOf(spec.assumptionId) === -1) ids.push(spec.assumptionId);
+    const rec = {
+      id: ctx.taintEscapes.length + 1,
+      source: proto.source,
+      callee: spec.callee,
+      role: spec.role,
+      argIndex: spec.argIndex != null ? spec.argIndex : null,
+      site: loc,
+      reason: spec.reason,
+      assumptionId: spec.assumptionId != null ? spec.assumptionId : null,
+      assumptionIds: ids,
+      pathFormula: proto.pathFormula,
+    };
+    ctx._taintEscapesByKey.set(key, rec);
+    ctx.taintEscapes.push(rec);
+  }
+
+  // Record every tainted argument (and a tainted object receiver) of a
+  // call whose callee is outside the analysed code.
+  function recordCallTaintEscapes(ctx, state, instr, loc, callee, thisValue, args, reason, assumptionId) {
+    if (ctx.taintEnabled === false || !ctx.taintEscapes) return;
+    const name = describeCallee(instr, callee, thisValue);
+    for (let i = 0; i < args.length; i++) {
+      recordTaintEscape(ctx, state, loc, {
+        value: args[i], role: 'argument', argIndex: i, callee: name, reason, assumptionId,
+      });
+    }
+    // `this`: only a heap object the unknown function can read from.
+    const recv = thisValue ? unwrapPromiseValue(thisValue) : null;
+    if (recv && D.disjunctVariants(recv).some(v => v && v.kind === D.V.OBJECT)) {
+      recordTaintEscape(ctx, state, loc, {
+        value: recv, role: 'receiver', argIndex: null, callee: name, reason, assumptionId,
+      });
+    }
+  }
+
+  // Which assumption explains why `callee` is not analysable?
+  // `external-module` when the callee value was bound by an import the
+  // driver could not resolve (the import statement's site is in
+  // `ctx.externalImportSites`); `opaque-call` otherwise.
+  function unresolvedCalleeReason(ctx, callee) {
+    if (callee && callee.assumptionIds && ctx.assumptions && typeof ctx.assumptions.recordOf === 'function') {
+      for (let i = 0; i < callee.assumptionIds.length; i++) {
+        const a = ctx.assumptions.recordOf(callee.assumptionIds[i]);
+        if (!a) continue;
+        if (a.reason === REASONS.EXTERNAL_MODULE) return REASONS.EXTERNAL_MODULE;
+        if (ctx.externalImportSites && a.location &&
+            ctx.externalImportSites.has(a.location.file + ':' + a.location.pos)) {
+          return REASONS.EXTERNAL_MODULE;
+        }
+      }
+    }
+    return REASONS.OPAQUE_CALL;
+  }
+
+  // Is `callee` precisely known to be a non-function at this call?
+  function isDefinitelyNotCallable(ctx, state, instr, callee, thisValue) {
+    if (!callee || callee.kind !== D.V.CONCRETE) return false;
+    if (!instr.methodName || !thisValue) return true;
+    const variants = D.disjunctVariants(thisValue);
+    if (variants.length === 0) return false;
+    for (let i = 0; i < variants.length; i++) {
+      const tv = variants[i];
+      if (!tv) return false;
+      if (tv.kind === D.V.CLOSURE || tv.kind === D.V.BOUND_METHOD) continue;
+      if (tv.kind === D.V.KEY_LIST) continue;
+      if (tv.kind !== D.V.OBJECT || !tv.objId) return false;
+      const cell = D.overlayGet(state.heap, tv.objId);
+      if (!cell) continue;
+      if (cell.kind === 'Class' || cell.proto === null || cell.nullProto) continue;
+      if (cell.fields && hasOwn(cell.fields, instr.methodName)) continue;
+      if (!isClosedShapeCell(ctx, state, tv, cell)) return false;
+    }
+    return true;
+  }
+
+  // --- Code from data ------------------------------------------------------
+  function codeEvaluatorOf(ctx, callee) {
+    if (!callee) return null;
+    if (callee.kind === D.V.BOUND_METHOD && callee.ownerType === 'Window') {
+      if (callee.methodName === 'eval') return 'eval';
+      if (callee.methodName === 'setTimeout' || callee.methodName === 'setInterval') return 'timer';
+      return null;
+    }
+    if (callee.kind !== D.V.OPAQUE || !callee.typeName) return null;
+    if (callee.typeName === 'GlobalEval') return 'eval';
+    if (callee.typeName === 'GlobalSetTimeout' || callee.typeName === 'GlobalSetInterval') return 'timer';
+    return (callee.typeName === 'GlobalFunctionCtor' || TDB.builtinNameOf(ctx.typeDB, callee) === 'Function')
+      ? 'Function'
+      : null;
+  }
+
+  function noteCodeFromData(ctx, callee, args, loc) {
+    const kind = codeEvaluatorOf(ctx, callee);
+    if (!kind || !args || args.length === 0) return null;
+    // The literal at this call was inlined beside it: nothing unseen runs.
+    const inlinedSites = ctx.module && ctx.module._inlinedCodeSites;
+    if (inlinedSites && loc && inlinedSites.has((loc.file || '') + ':' + (loc.pos || 0))) return null;
+    const code = unwrapPromiseValue(kind === 'Function' ? args[args.length - 1] : args[0]);
+    if (!code || code.kind === D.V.BOTTOM) return null;
+    const variants = D.disjunctVariants(code);
+    let sawString = false;
+    let allConcrete = true;
+    for (const v of variants) {
+      if (!v) continue;
+      if (v.kind === D.V.CONCRETE) {
+        if (typeof v.value === 'string') sawString = true;
+        continue;
+      }
+      // A timer's first argument is normally a function; only a value
+      // known to be a string is code. `eval` / `Function` evaluate
+      // whatever string they are given.
+      if (kind === 'timer') {
+        if (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.strPattern)) { sawString = true; allConcrete = false; }
+        continue;
+      }
+      if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) continue;
+      sawString = true;
+      allConcrete = false;
+    }
+    if (!sawString) return null;
+    const what = kind === 'eval' ? '`eval`' : (kind === 'Function' ? 'the `Function` constructor' : 'a string timer');
+    return ctx.assumptions.raise(
+      REASONS.CODE_FROM_DATA,
+      allConcrete
+        ? what + ' runs a code string that is known but not written as a literal at the call ' +
+          '(computed, or reached through an alias) — that code is not analysed'
+        : what + ' runs a code string built at run time — the code it runs is not analysed',
+      loc
+    );
+  }
+
+  // --- TypeDB call return & write-effect modelling -------------------------
+  function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, callee, isConstruct) {
+    const db = ctx.typeDB;
+    if (!db) return null;
+
+    // Resolve the descriptor — same logic as the sink classifier.
+    const resolved = resolveCallDescriptor(db, instr, callee, thisValue, !!isConstruct);
+    if (!resolved) return null;
+    const desc = resolved.desc;
+
+    // Compute the return type. Concrete-string args feed
+    // dynamic `fromArg` mappings so `createElement('iframe')`
+    // returns `HTMLIFrameElement` not the default `HTMLElement`.
+    const argStrings = argValues.map(v => {
+      if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') return v.value;
+      return null;
+    });
+    let returnType = TDB.resolveReturnType(desc, argStrings);
+
+    // Selector, HTML-schema, & tag-name narrowing for DOM queries:
+    const callName = resolved.prop || instr.methodName || instr.calleeName || '';
+    const domIdx = ctx.htmlDomIndex || null;
+    let multiReturnTypes = null;
+    let inferredInnerTypes = null;
+    if ((callName === 'querySelector' || callName === 'closest') &&
+        returnType === 'HTMLElement' && argStrings[0]) {
+      const selTypes = resolveSelectorElementTypes(db, argStrings[0], domIdx);
+      if (selTypes.length === 1) {
+        returnType = selTypes[0];
+      } else if (selTypes.length > 1) {
+        multiReturnTypes = selTypes;
+      }
+    } else if (callName === 'getElementById' && returnType === 'HTMLElement' &&
+        argStrings[0] && domIdx && domIdx.byId) {
+      const tagSet = domIdx.byId.get(argStrings[0]);
+      const idTypes = resolveDomIndexTagSet(db, tagSet);
+      if (idTypes.length === 1) returnType = idTypes[0];
+      else if (idTypes.length > 1) multiReturnTypes = idTypes;
+    } else if (callName === 'querySelectorAll' && returnType === 'NodeList' && argStrings[0]) {
+      const selTypes = resolveSelectorElementTypes(db, argStrings[0], domIdx);
+      if (selTypes.length > 0) inferredInnerTypes = selTypes;
+    } else if (callName === 'getElementsByClassName' && returnType === 'HTMLCollection' &&
+        argStrings[0] && domIdx && domIdx.byClass) {
+      const classes = argStrings[0].trim().split(/\s+/).filter(Boolean);
+      const sets = [];
+      for (const cls of classes) {
+        const ts = domIdx.byClass.get(cls);
+        if (ts && ts.size > 0) sets.push(ts);
+      }
+      if (sets.length > 0) {
+        const clsTypes = resolveDomIndexTagSet(db, intersectTagSets(sets));
+        if (clsTypes.some(t => t !== 'HTMLElement')) inferredInnerTypes = clsTypes;
+      }
+    } else if (callName === 'getElementsByName' && returnType === 'NodeList' &&
+        argStrings[0] && domIdx && domIdx.byName) {
+      const tagSet = domIdx.byName.get(argStrings[0]);
+      const nameTypes = resolveDomIndexTagSet(db, tagSet);
+      if (nameTypes.some(t => t !== 'HTMLElement')) inferredInnerTypes = nameTypes;
+    } else if ((callName === 'getElementsByTagName' || callName === 'getElementsByTagNameNS') &&
+        returnType === 'HTMLCollection') {
+      const tagArg = callName === 'getElementsByTagNameNS' ? argStrings[1] : argStrings[0];
+      const tagType = tagArg && db.tagMap ? db.tagMap[tagArg.toLowerCase()] : null;
+      if (tagType && dbType(db, tagType)) inferredInnerTypes = [tagType];
+    } else if ((callName === 'item' || callName === 'namedItem') && returnType === 'HTMLElement' && thisValue) {
+      const itemTypes = [];
+      const seenItem = new Set();
+      for (const tv of D.disjunctVariants(thisValue)) {
+        const it = iteratedElementTypeForValue(ctx, tv);
+        if (it && !seenItem.has(it)) {
+          seenItem.add(it);
+          itemTypes.push(it);
+        }
+      }
+      if (itemTypes.length === 1) returnType = itemTypes[0];
+      else if (itemTypes.length > 1) multiReturnTypes = itemTypes;
+    }
+
+    // Named DOM-state accessor (`el.getAttribute("data-x")`): when
+    // analyzed code wrote that key through the matching writer, the
+    // call returns what was written — labels, formula and all —
+    // rather than an opaque `dom-state` read.
+    let trackedDomAcc = null;
+    let hasUntrackedDom = false;
+    if (desc.domStateRead && thisValue) {
+      const field = domStateField(desc.domStateRead, argStrings);
+      if (field) {
+        const rawDomVariants = D.disjunctVariants(thisValue);
+        const nonNullDomVariants = rawDomVariants.filter(
+          v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+        );
+        const variants = nonNullDomVariants.length > 0 ? nonNullDomVariants : rawDomVariants;
+        for (const variant of variants) {
+          let tracked = domCellRead(state, variant.domCell, field);
+          // The same state through its other face (the reflecting
+          // property, `dataset`) or through another access path.
+          if (!tracked && field.startsWith('attr:')) {
+            tracked = domAttrFallbackRead(ctx, state, variant, field.slice('attr:'.length), loc);
+          }
+          if (tracked) {
+            trackedDomAcc = trackedDomAcc ? D.join(trackedDomAcc, tracked, db) : tracked;
+          } else {
+            hasUntrackedDom = true;
+          }
+        }
+        if (trackedDomAcc && !hasUntrackedDom) {
+          return { value: trackedDomAcc, desc: desc, chainIds: [] };
+        }
+      }
+    }
+
+    // Compute the labels and context-scoped `sanitizedFor` set that
+    // propagate to the return value.
+    let resultLabels = D.EMPTY_LABELS;
+    let resultSanitizedFor = null;
+    const chainIds = [];
+
+    if (desc.sanitizer === true) {
+      if (Array.isArray(desc.sanitizes) && desc.sanitizes.length > 0) {
+        for (const arg of argValues) {
+          if (arg && arg.labels && arg.labels.size > 0) {
+            resultLabels = mergeLabelSets(resultLabels, arg.labels);
+          }
+          if (arg && arg.assumptionIds) {
+            for (const id of arg.assumptionIds) chainIds.push(id);
+          }
+        }
+        if (thisValue && thisValue.labels && thisValue.labels.size > 0) {
+          resultLabels = mergeLabelSets(resultLabels, thisValue.labels);
+        }
+        if (thisValue && thisValue.assumptionIds) {
+          for (const id of thisValue.assumptionIds) chainIds.push(id);
+        }
+        if (resultLabels.size > 0) {
+          resultSanitizedFor = desc.sanitizes;
+        }
+      }
+    } else {
+      const sanContributors = [];
+      if (desc.preservesLabelsFromReceiver === true && thisValue) {
+        if (thisValue.labels && thisValue.labels.size > 0) {
+          resultLabels = mergeLabelSets(resultLabels, thisValue.labels);
+        }
+        if (thisValue.assumptionIds) {
+          for (const id of thisValue.assumptionIds) chainIds.push(id);
+        }
+        sanContributors.push(thisValue);
+      }
+      if (desc.preservesLabelsFromArgs === true) {
+        for (const arg of argValues) {
+          if (!arg) continue;
+          if (arg.labels && arg.labels.size > 0) {
+            resultLabels = mergeLabelSets(resultLabels, arg.labels);
+          }
+          if (arg.assumptionIds) {
+            for (const id of arg.assumptionIds) chainIds.push(id);
+          }
+          sanContributors.push(arg);
+        }
+      }
+      if (typeof desc.preservesLabelsFromArg === 'number') {
+        const arg = argValues[desc.preservesLabelsFromArg];
+        if (arg && (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT)) {
+          const reached = collectReachableHeapTaint(state, [arg]);
+          if (reached.labels.size > 0) {
+            resultLabels = mergeLabelSets(resultLabels, reached.labels);
+          }
+          for (const id of reached.chainIds) chainIds.push(id);
+        } else {
+          if (arg && arg.labels && arg.labels.size > 0) {
+            resultLabels = mergeLabelSets(resultLabels, arg.labels);
+          }
+          if (arg && arg.assumptionIds) {
+            for (const id of arg.assumptionIds) chainIds.push(id);
+          }
+        }
+        // Note: decoders (`decodeURIComponent`, `decodeURI`, `atob`)
+        // intentionally drop `sanitizedFor` because decoding undoes
+        // prior escaping.
+      } else if (sanContributors.length > 0 && resultLabels.size > 0) {
+        // Intersect `sanitizedFor` across all tainted contributors so
+        // `"safe-".concat(encodeURIComponent(h))` stays safe for html
+        // while `encodeURIComponent(h).replace("a", rawHash)` drops it.
+        let carrier = null;
+        for (const c of sanContributors) {
+          if (!c || !c.labels || c.labels.size === 0) continue;
+          if (!carrier) {
+            carrier = c;
+          } else {
+            const mergedSan = D.mergeSanitizedFor(carrier, c, db);
+            carrier = mergedSan
+              ? D.withSanitizedFor(D.opaque([], null, loc, resultLabels), mergedSan)
+              : D.opaque([], null, loc, resultLabels);
+          }
+        }
+        // Facts survive a call only as far as the TypeDB method descriptor
+        // declares (`facts: 'identity' | 'case' | 'trim' | 'repeat' | 'substring'`);
+        // the default is to drop them.
+        if (carrier && carrier.sanitizedFor && carrier.sanitizedFor.size > 0) {
+          let factMode = desc.facts || null;
+          if (factMode === 'repeat' && argValues.length >= 1 &&
+              argValues[0] && argValues[0].kind === D.V.CONCRETE &&
+              Number(argValues[0].value) === 1) {
+            factMode = 'identity';
+          }
+          resultSanitizedFor = TF.propagate(factMode, TF.factsOfValue(carrier));
+        }
+      }
+    }
+
+    let sourceSym = null;
+    if (desc.source) {
+      const reason = sourceLabelToReason(desc.source);
+      const srcCallName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
+      const assumption = ctx.assumptions.raise(
+        reason,
+        'call result of `' + srcCallName + '` carries source label `' + desc.source + '`',
+        loc,
+        { chain: chainIds.length > 0 ? chainIds : undefined }
+      );
+      chainIds.push(assumption.id);
+      resultLabels = mergeLabelSets(resultLabels, D.freezeSet([desc.source]));
+      if (desc.delivery) {
+        recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id);
+      }
+      const keyArg0 = argStrings && argStrings[0] ? ':' + argStrings[0] : '';
+      const disc = (resolved.targetType ? resolved.targetType + '.' : '') + srcCallName + keyArg0;
+      const scope = desc.sourceScope != null
+        ? desc.sourceScope
+        : (EPHEMERAL_SOURCE_LABELS.has(desc.source) ? 'call' : 'page');
+      const symMeta = {
+        delivery: desc.delivery || null,
+        typeName: resolved.targetType || null,
+        prop: srcCallName,
+      };
+      if ((desc.delivery === 'localStorage' || desc.delivery === 'sessionStorage') &&
+          argStrings && argStrings[0]) {
+        symMeta.storageKey = argStrings[0];
+      }
+      if (desc.jsonDecoded) {
+        symMeta.jsonEncoded = true;
+      }
+      sourceSym = allocSourceSym(
+        ctx, desc.source, loc, disc,
+        readTypeToSort(returnType), scope, symMeta
+      );
+      // Fresh untrusted source is never pre-sanitized.
+      resultSanitizedFor = null;
+    }
+
+    let result = D.opaque(chainIds, returnType, loc, resultLabels);
+    if (resultSanitizedFor && resultLabels.size > 0) {
+      result = D.withSanitizedFor(result, resultSanitizedFor);
+    }
+    if (sourceSym && !desc.smtOp) {
+      result = D.withFormula(result, sourceSym);
+    }
+
+    if (desc.innerType || desc.jsonDecoded) {
+      const extra = {};
+      if (desc.innerType) extra.innerType = desc.innerType;
+      if (desc.jsonDecoded) extra.jsonDecoded = true;
+      result = Object.freeze(Object.assign({}, result, extra));
+    }
+
+    if (desc.domIdentity) {
+      const cell = domCellKey(desc.domIdentity,
+        (thisValue && thisValue.typeName) || resolved.targetType || instr.calleeName || '',
+        resolved.prop || instr.methodName || instr.calleeName || '',
+        argStrings,
+        thisValue && thisValue.domCell);
+      const canonCell = canonicalDomCell(cell, resolved.prop || instr.methodName || instr.calleeName || '',
+        argStrings, thisValue && thisValue.domCell);
+      if (canonCell) result = D.withDomCell(result, canonCell);
+    } else if ((instr.methodName === 'createElement' || instr.methodName === 'createElementNS') &&
+        thisValue && (thisValue.typeName === 'Document' || thisValue.typeName === 'HTMLDocument' || thisValue.typeName === 'XMLDocument')) {
+      const tagArg = instr.methodName === 'createElementNS' ? argStrings[1] : argStrings[0];
+      const isRawTag = !tagArg || RAW_TEXT_TAG_NAMES.has(tagArg.toLowerCase());
+      const cellPrefix = isRawTag ? 'cel:raw:' : 'cel:';
+      result = D.withDomCell(result, cellPrefix + siteObjId(ctx, state, instr, 'cel'));
+    }
+
+    if (desc.smtOp) {
+      const recvFormula = formulaForValue(ctx, thisValue, loc);
+      const argFormulas = argValues.map(v => formulaForValue(ctx, v, loc));
+      const upstreamHadFormula =
+        !!recvFormula || argFormulas.some(f => !!f);
+      if (upstreamHadFormula) {
+        const derived = applySmtCallOp(desc.smtOp, recvFormula, argFormulas);
+        if (derived) {
+          result = D.withFormula(result, derived);
+        } else {
+          const smtCallName = resolved.prop || instr.methodName || instr.calleeName || '<call>';
+          const opLabel = desc.smtOp.indexOf('unmodelled:') === 0
+            ? desc.smtOp.slice('unmodelled:'.length)
+            : desc.smtOp;
+          const a = ctx.assumptions.raise(
+            REASONS.UNSOLVABLE_MATH,
+            'SMT model for `' + smtCallName + '` (op: ' + opLabel + ') ' +
+            'not yet implemented; downstream PoC synthesis on this ' +
+            'value will fall back to the demo payload for its sink kind',
+            loc,
+            { chain: chainIds.length > 0 ? chainIds : undefined }
+          );
+          chainIds.push(a.id);
+          // Preserve innerType, domCell, and sanitizedFor on `result`.
+          result = D.withAssumptionIds(result, [a.id]);
+        }
+      }
+    }
+
+    if (multiReturnTypes && multiReturnTypes.length > 1) {
+      result = D.disjunct(
+        multiReturnTypes.map(tn => Object.freeze(Object.assign({}, result, { typeName: tn }))),
+        loc,
+        db
+      );
+    } else if (inferredInnerTypes && inferredInnerTypes.length === 1 && !result.innerType) {
+      result = Object.freeze(Object.assign({}, result, { innerType: inferredInnerTypes[0] }));
+    } else if (inferredInnerTypes && inferredInnerTypes.length > 1 && !result.innerType) {
+      result = D.disjunct(
+        inferredInnerTypes.map(it => Object.freeze(Object.assign({}, result, { innerType: it }))),
+        loc,
+        db
+      );
+    }
+
+    if (trackedDomAcc && hasUntrackedDom) {
+      result = D.join(trackedDomAcc, result, db);
+    }
+    if (desc.nullable === true) {
+      result = D.disjunct([result, D.concrete(null, 'null', loc)], loc, db);
+    }
+
+    return { value: result, desc: desc, chainIds: chainIds };
+  }
+
+  function applyCallWrites(ctx, state, thisValue, argValues, desc, loc) {
+    if (!desc) return state;
+    const db = ctx.typeDB;
+    if (desc.domStateWrite && thisValue) {
+      const argStrings = argValues.map(v =>
+        (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value : null);
+      const field = domStateField(desc.domStateWrite, argStrings);
+      const written = argValues[desc.domStateWrite.valueArg];
+      if (field && written) {
+        const variants = D.disjunctVariants(thisValue);
+        const weak = variants.length > 1;
+        for (const variant of variants) {
+          if (variant.domCell) {
+            const prev = weak ? domCellRead(state, variant.domCell, field) : null;
+            const nextVal = prev ? D.join(prev, written, db) : written;
+            state = writeHeapField(state, variant.domCell, field, nextVal);
+          }
+        }
+        if (field.startsWith('attr:')) state = domPoolWrite(ctx, state, field.toLowerCase(), written);
+      }
+    }
+    if (!desc.writes || desc.writes.length === 0) return state;
+    for (const w of desc.writes) {
+      let targetValue = null;
+      if (w.target === 'self') {
+        targetValue = thisValue;
+      } else if (typeof w.target === 'string' && w.target.indexOf('arg:') === 0) {
+        const idx = Number(w.target.slice(4));
+        if (!Number.isNaN(idx)) targetValue = argValues[idx];
+      }
+      if (!targetValue || targetValue.kind === D.V.BOTTOM) continue;
+      let labels = D.EMPTY_LABELS;
+      const chainIds = [];
+      if (w.source) {
+        labels = D.freezeSet([w.source]);
+      }
+      if (typeof w.taintFromArg === 'number') {
+        const src = argValues[w.taintFromArg];
+        if (src && src.labels && src.labels.size > 0) {
+          labels = mergeLabelSets(labels, src.labels);
+        }
+        if (src && src.assumptionIds) {
+          for (const id of src.assumptionIds) chainIds.push(id);
+        }
+      }
+      const newVal = D.opaque(chainIds, null, loc, labels);
+      const targetVariants = D.disjunctVariants(targetValue);
+      const weak = targetVariants.length > 1;
+      for (const tv of targetVariants) {
+        if (!tv || tv.kind !== D.V.OBJECT || !tv.objId) continue;
+        if (weak) {
+          const cell = D.overlayGet(state.heap, tv.objId);
+          const prev = cell && cell.fields && hasOwn(cell.fields, w.field) ? cell.fields[w.field] : null;
+          state = writeHeapField(state, tv.objId, w.field, prev ? D.join(prev, newVal, db) : newVal);
+        } else {
+          state = writeHeapField(state, tv.objId, w.field, newVal);
+        }
+      }
+    }
+    return state;
+  }
+
+  // formulaForValue — coerce a Value to its SMT formula.
+  function formulaForValue(ctx, value, loc) {
+    if (!value) return null;
+    const directF = extractValueFormula(value);
+    if (directF) return directF;
+    const concrete = formulaOf(value);
+    if (concrete) return concrete;
+    if (value.kind === D.V.OPAQUE && value.labels && value.labels.size > 0) {
+      for (const lab of value.labels) {
+        const reason = sourceLabelToReason(lab);
+        if (reason) {
+          const scope = EPHEMERAL_SOURCE_LABELS.has(lab) ? 'call' : 'page';
+          return allocSourceSym(ctx, lab, loc, lab, 'String', scope,
+            { delivery: sourceDeliveryForLabel(ctx, lab) });
+        }
+      }
+    }
+    return null;
+  }
+
+  return {
+    describeCallee,
+    recordTaintEscape,
+    recordCallTaintEscapes,
+    unresolvedCalleeReason,
+    isDefinitelyNotCallable,
+    codeEvaluatorOf,
+    noteCodeFromData,
+    resolveCallReturnViaDB,
+    applyCallWrites,
+    formulaForValue,
+  };
+}
+
+module.exports = { createTypedbCalls };

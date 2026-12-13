@@ -44,6 +44,7 @@ function isNode(v) {
 }
 
 function isModuleAst(ast) {
+  if (ast && ast.sourceType === 'module') return true;
   if (ast && typeof ast._jsanalyzeFilename === 'string' && /\.mjs$/i.test(ast._jsanalyzeFilename)) return true;
   const body = (ast && ast.body) || [];
   for (let i = 0; i < body.length; i++) {
@@ -80,12 +81,30 @@ function patternNames(pattern, out) {
   }
 }
 
+// Direct lexical bindings declared directly in a statement list (a
+// block or switch body), without descending into nested blocks.
+function collectDirectLexical(stmts, out) {
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (!isNode(s)) continue;
+    if (s.type === 'VariableDeclaration' && s.kind !== 'var') {
+      for (const d of s.declarations || []) {
+        if (d) patternNames(d.id, out);
+      }
+    } else if ((s.type === 'ClassDeclaration' || s.type === 'FunctionDeclaration') &&
+        s.id && s.id.name) {
+      out.add(s.id.name);
+    }
+  }
+}
+
 // Declarations made by the statements of one function body (or one
-// program), not looking into nested functions. `vars` receives `var`
-// names; `lexical` receives everything else that binds a name there
-// (let / const / class / catch parameters / import bindings, and
-// function declarations nested in blocks). `directFns` receives the
-// function declarations that are direct children of `roots`.
+// program), not looking into nested functions or class static blocks.
+// `vars` receives all hoisted `var` names; `lexical` receives only
+// DIRECT lexical declarations (let / const / using / class / import)
+// so block-scoped declarations in nested `{ ... }` or `catch` clauses
+// do not pollute the enclosing scope; `directFns` receives function
+// declarations that are direct children of `roots`.
 function collectDeclarations(roots, vars, lexical, directFns) {
   const stack = [];
   for (let i = roots.length - 1; i >= 0; i--) stack.push({ node: roots[i], direct: true });
@@ -93,24 +112,31 @@ function collectDeclarations(roots, vars, lexical, directFns) {
     const { node, direct } = stack.pop();
     if (!isNode(node)) continue;
     if (node.type === 'FunctionDeclaration') {
-      if (node.id && node.id.name) (direct ? directFns : lexical).add(node.id.name);
+      if (direct && node.id && node.id.name) directFns.add(node.id.name);
       continue;
     }
-    if (FUNCTION_TYPES.has(node.type)) continue;
+    if (FUNCTION_TYPES.has(node.type) || node.type === 'StaticBlock') continue;
     if (node.type === 'VariableDeclaration') {
-      const into = node.kind === 'var' ? vars : lexical;
-      for (const d of node.declarations || []) {
-        if (!d) continue;
-        patternNames(d.id, into);
-        if (d.init) stack.push({ node: d.init, direct: false });
+      if (node.kind === 'var') {
+        for (const d of node.declarations || []) {
+          if (d) patternNames(d.id, vars);
+        }
+      } else if (direct) {
+        for (const d of node.declarations || []) {
+          if (d) patternNames(d.id, lexical);
+        }
       }
       continue;
     }
-    if (node.type === 'ClassDeclaration' && node.id && node.id.name) lexical.add(node.id.name);
-    if (node.type === 'CatchClause' && node.param) patternNames(node.param, lexical);
+    if (node.type === 'ClassDeclaration') {
+      if (direct && node.id && node.id.name) lexical.add(node.id.name);
+      continue;
+    }
     if (node.type === 'ImportDeclaration') {
-      for (const s of node.specifiers || []) {
-        if (s && s.local && s.local.name) lexical.add(s.local.name);
+      if (direct) {
+        for (const s of node.specifiers || []) {
+          if (s && s.local && s.local.name) lexical.add(s.local.name);
+        }
       }
       continue;
     }
@@ -170,9 +196,9 @@ function aliasGlobalObjectVars(asts) {
   globalVars.published = published;
   if (globalVars.size === 0) return globalVars;
 
-  // Walk every script; `scope` is the chain of enclosing FUNCTION
-  // scopes (the top level contributes its lexical names only — its
-  // `var`s are the aliases themselves).
+  // Walk every script; `scope` is the chain of enclosing function and
+  // lexical scopes (the top level contributes its direct lexical names
+  // only — its `var`s are the aliases themselves).
   const topScope = { names: topLexical, parent: null };
   const stack = [];
   for (let i = scripts.length - 1; i >= 0; i--) {
@@ -182,12 +208,59 @@ function aliasGlobalObjectVars(asts) {
     const { node, scope, thisIsGlobal } = stack.pop();
     let childScope = scope;
     let childThis = thisIsGlobal;
+    let scopeKeys = null;
+    let thisKeys = null;
+
     if (FUNCTION_TYPES.has(node.type)) {
       childScope = { names: functionScopeNames(node), parent: scope };
-      if (node.type !== 'ArrowFunctionExpression') childThis = false;
-    } else if (node.type === 'ClassBody') {
+      scopeKeys = 'fn';
+      if (node.type !== 'ArrowFunctionExpression') {
+        childThis = false;
+        thisKeys = 'fn';
+      }
+    } else if (node.type === 'ClassExpression') {
+      if (node.id && node.id.name) {
+        childScope = { names: new Set([node.id.name]), parent: scope };
+        scopeKeys = 'class';
+      }
+    } else if (node.type === 'PropertyDefinition') {
       childThis = false;
+      thisKeys = 'value';
+    } else if (node.type === 'StaticBlock') {
+      const names = new Set();
+      collectDeclarations(node.body || [], names, names, names);
+      if (names.size > 0) childScope = { names, parent: scope };
+      childThis = false;
+    } else if (node.type === 'BlockStatement') {
+      const names = new Set();
+      collectDirectLexical(node.body || [], names);
+      if (names.size > 0) childScope = { names, parent: scope };
+    } else if (node.type === 'SwitchStatement') {
+      const names = new Set();
+      for (const c of node.cases || []) {
+        if (c && Array.isArray(c.consequent)) collectDirectLexical(c.consequent, names);
+      }
+      if (names.size > 0) childScope = { names, parent: scope };
+    } else if (node.type === 'ForStatement') {
+      if (isNode(node.init) && node.init.type === 'VariableDeclaration' && node.init.kind !== 'var') {
+        const names = new Set();
+        for (const d of node.init.declarations || []) if (d) patternNames(d.id, names);
+        if (names.size > 0) childScope = { names, parent: scope };
+      }
+    } else if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+      if (isNode(node.left) && node.left.type === 'VariableDeclaration' && node.left.kind !== 'var') {
+        const names = new Set();
+        for (const d of node.left.declarations || []) if (d) patternNames(d.id, names);
+        if (names.size > 0) childScope = { names, parent: scope };
+      }
+    } else if (node.type === 'CatchClause') {
+      if (isNode(node.param)) {
+        const names = new Set();
+        patternNames(node.param, names);
+        if (names.size > 0) childScope = { names, parent: scope };
+      }
     }
+
     for (const k in node) {
       if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
       const v = node[k];
@@ -196,10 +269,18 @@ function aliasGlobalObjectVars(asts) {
       for (let i = count - 1; i >= 0; i--) {
         const child = list ? list[i] : v;
         if (!isNode(child)) continue;
-        // A function's own name and parameters belong to ITS scope.
-        const inFnScope = childScope !== scope && (k === 'params' || k === 'body');
-        const cScope = inFnScope ? childScope : scope;
-        const cThis = inFnScope || node.type === 'ClassBody' ? childThis : thisIsGlobal;
+        // Function params/body belong to the function's scope; named
+        // ClassExpression id shadows inside superClass and body.
+        let useChildScope = childScope !== scope;
+        if (scopeKeys === 'fn') useChildScope = (k === 'params' || k === 'body');
+        else if (scopeKeys === 'class') useChildScope = (k === 'superClass' || k === 'body');
+        const cScope = useChildScope ? childScope : scope;
+
+        let useChildThis = childThis !== thisIsGlobal;
+        if (thisKeys === 'fn') useChildThis = (k === 'params' || k === 'body');
+        else if (thisKeys === 'value') useChildThis = (k === 'value');
+        const cThis = useChildThis ? childThis : thisIsGlobal;
+
         if (child.type === 'MemberExpression' &&
             !(node.type === 'UnaryExpression' && node.operator === 'delete')) {
           const alias = aliasFor(child, cScope, cThis, globalVars);

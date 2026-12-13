@@ -42,22 +42,20 @@ async function walk(code) {
   return { module, ctx, result };
 }
 
-// Find the pathCond expression for the block containing a
-// specific instruction (matched by source-position substring).
-// Returns null if not found.
-function pathCondAtPos(walked, posSubstr) {
-  for (const [bid, block] of walked.module.top.cfg.blocks) {
-    for (const instr of block.instructions) {
-      const loc = walked.module.sourceMap.get(instr._id);
-      if (loc && loc.pos != null) {
-        const src = walked.module.name; // not the source itself; need indexable form
-        // Match by finding the substring in the original source slice
-        // is awkward without the source on hand — instead, look for
-        // the inner source slice via the sourceText we passed in.
-      }
+// Compute the per-block path-condition disjunction directly from B4 `blockVariants`.
+function blockPathConds(result) {
+  const out = new Map();
+  for (const [bid, list] of result.blockVariants) {
+    let disj = null;
+    let anyNull = false;
+    for (const v of list) {
+      if (!v) continue;
+      if (v.path == null) { anyNull = true; break; }
+      disj = disj ? D.joinPaths(disj, v.path) : v.path;
     }
+    out.set(bid, anyNull ? null : disj);
   }
-  return null;
+  return out;
 }
 
 const tests = [
@@ -65,9 +63,9 @@ const tests = [
     name: 'B3: entry block is unconditionally reachable (pathCond = null/top)',
     fn: async () => {
       const w = await walk('var x = 1;');
-      // Entry block should have pathCond = null (top).
+      const pcs = blockPathConds(w.result);
       const entry = w.module.top.cfg.entry;
-      const pc = w.result.pathConds.get(entry);
+      const pc = pcs.get(entry);
       assertEqual(pc, null, 'entry pathCond must be null/top');
     },
   },
@@ -75,7 +73,7 @@ const tests = [
     name: 'B3: linear (no branch) program → all blocks have null pathCond',
     fn: async () => {
       const w = await walk('var x = location.hash; var y = x + "a";');
-      for (const [bid, pc] of w.result.pathConds) {
+      for (const [bid, pc] of blockPathConds(w.result)) {
         assertEqual(pc, null, 'block ' + bid + ' should have top pathCond');
       }
     },
@@ -84,18 +82,16 @@ const tests = [
     name: 'B3: simple if-else produces conjoined branch conditions',
     fn: async () => {
       const w = await walk('var x = location.hash; if (x === "admin") { var y = 1; } else { var z = 2; }');
-      // Find blocks with non-null pathConds. There should be a
-      // true branch with `(= |Location.hash_N| "admin")` and a
-      // false branch with `(not (= ...))`.
+      const pcs = blockPathConds(w.result);
       let trueExpr = null, falseExpr = null;
-      for (const [bid, pc] of w.result.pathConds) {
+      for (const [bid, pc] of pcs) {
         if (!pc) continue;
         const e = pc.expr;
         if (/^\(= \|Location\.hash_\d+\| "admin"\)$/.test(e)) trueExpr = e;
         if (/^\(not \(= \|Location\.hash_\d+\| "admin"\)\)$/.test(e)) falseExpr = e;
       }
       assert(trueExpr, 'expected true-edge formula, got: ' +
-        JSON.stringify(Array.from(w.result.pathConds.values()).map(p => p && p.expr)));
+        JSON.stringify(Array.from(pcs.values()).map(p => p && p.expr)));
       assert(falseExpr, 'expected false-edge formula');
     },
   },
@@ -105,9 +101,9 @@ const tests = [
       const w = await walk(
         'var x = location.hash; var y = location.search; ' +
         'if (x === "admin") { if (y === "secret") { var z = x; } }');
-      // Look for an `(and (= ... "admin") (= ... "secret"))` formula.
+      const pcs = blockPathConds(w.result);
       let conjunction = null;
-      for (const [bid, pc] of w.result.pathConds) {
+      for (const [bid, pc] of pcs) {
         if (!pc) continue;
         const e = pc.expr;
         if (e.indexOf('"admin"') !== -1 && e.indexOf('"secret"') !== -1 &&
@@ -117,7 +113,7 @@ const tests = [
         }
       }
       assert(conjunction, 'expected nested conjunction, got: ' +
-        JSON.stringify(Array.from(w.result.pathConds.values()).map(p => p && p.expr)));
+        JSON.stringify(Array.from(pcs.values()).map(p => p && p.expr)));
     },
   },
   {
@@ -125,11 +121,9 @@ const tests = [
     fn: async () => {
       const w = await walk(
         'var x = location.hash; if (x === "admin") { var a = 1; } else { var b = 2; } var c = 3;');
-      // The block containing `var c = 3` is a join successor and
-      // should have pathCond = (or (= ...) (not (= ...))). That's
-      // logically equivalent to `true` but we don't simplify.
+      const pcs = blockPathConds(w.result);
       let joinExpr = null;
-      for (const [bid, pc] of w.result.pathConds) {
+      for (const [bid, pc] of pcs) {
         if (!pc) continue;
         const e = pc.expr;
         if (e.startsWith('(or ') && e.indexOf('"admin"') !== -1) {
@@ -138,22 +132,15 @@ const tests = [
         }
       }
       assert(joinExpr, 'expected disjunctive join, got: ' +
-        JSON.stringify(Array.from(w.result.pathConds.values()).map(p => p && p.expr)));
+        JSON.stringify(Array.from(pcs.values()).map(p => p && p.expr)));
     },
   },
   {
     name: 'B3: concrete-true if collapses to single successor (no pathCond growth)',
     fn: async () => {
-      // `if (true)` — the false branch should never be enqueued.
       const w = await walk('var x = location.hash; if (true) { var y = x; } var z = 0;');
-      // No block should have a pathCond mentioning `true` — the
-      // truthiness check short-circuits before formula construction.
-      for (const [bid, pc] of w.result.pathConds) {
+      for (const [bid, pc] of blockPathConds(w.result)) {
         if (!pc) continue;
-        // A non-null pathCond is suspicious for a concrete-true branch.
-        // (Tolerated only if the formula is a tautology / trivial.)
-        // We DO expect all pathConds to be null since no branch
-        // contributed a non-trivial cond.
         assertEqual(pc, null, 'concrete-true should not record a pathCond, got: ' + pc.expr);
       }
     },

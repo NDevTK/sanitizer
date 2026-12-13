@@ -26,7 +26,7 @@
 
 const KEYWORDS = new Set([
   'break', 'case', 'catch', 'continue', 'debugger', 'default', 'do', 'else',
-  'finally', 'for', 'function', 'if', 'return', 'switch', 'throw', 'try',
+  'enum', 'finally', 'for', 'function', 'if', 'return', 'switch', 'throw', 'try',
   'var', 'const', 'while', 'with', 'new', 'this', 'super', 'class', 'extends',
   'export', 'import', 'null', 'true', 'false', 'in', 'instanceof', 'typeof',
   'void', 'delete',
@@ -454,7 +454,9 @@ function createTokenizer(source, filename, options) {
     if (!hasEscape && KEYWORDS.has(word)) {
       return mkToken(KEYWORD_TYPES[word], word, startPos, startLoc);
     }
-    return mkToken(T_NAME, word, startPos, startLoc);
+    const tok = mkToken(T_NAME, word, startPos, startLoc);
+    if (hasEscape) tok.hasEscape = true;
+    return tok;
   }
 
   // Reads a run of digits accepted by `isDigitOk`, with numeric
@@ -837,4 +839,4 @@ function createTokenizer(source, filename, options) {
   return { next, rescanRegExp, readTemplateSpan, errorAt };
 }
 
-module.exports = { createTokenizer, PUNCT_TYPES };
+module.exports = { createTokenizer, PUNCT_TYPES, KEYWORDS };

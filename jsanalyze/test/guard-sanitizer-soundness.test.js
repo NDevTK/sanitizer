@@ -876,8 +876,8 @@ const tests = [
       const path = require('path');
       const BOUNDS = require('../src/bounds.js');
       assertEqual(Object.keys(BOUNDS).sort().join(','),
-        'CONCRETE_STRING_FOLD_LIMIT,NATIVE_REGEX_STEP_BUDGET,REGEX_FINITE_LANGUAGE_LIMIT,' +
-        'SPLIT_SYMBOLIC_PIECES,WITNESS_DECODER_NESTING_LIMIT');
+        'CONCRETE_STRING_FOLD_LIMIT,NATIVE_REGEX_STEP_BUDGET,ONEOF_PRODUCT_LIMIT,' +
+        'REGEX_FINITE_LANGUAGE_LIMIT,SPLIT_SYMBOLIC_PIECES,WITNESS_DECODER_NESTING_LIMIT');
       assert(Object.isFrozen(BOUNDS), 'bounds are constants');
       const doc = fs.readFileSync(path.join(__dirname, '..', 'docs', 'DESIGN-DECISIONS.md'), 'utf8');
       for (const name of Object.keys(BOUNDS)) {

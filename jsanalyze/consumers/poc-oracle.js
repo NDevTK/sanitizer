@@ -29,11 +29,10 @@
 
 const { html: HTML, smt: SMT, parse: parseJs } = require('../src/index.js');
 
-// Delegate SMT-LIB s-expression AST parsing, canonical keying, and concrete
-// evaluation to the engine's canonical `SMT` module (zero parser duplication).
+// Delegate SMT-LIB s-expression AST parsing and canonical keying to the
+// engine's canonical `SMT` module (zero parser duplication).
 const parseSmtTree = SMT.parseSmtExpr;
 const nodeKey = SMT.nodeKey;
-const evalSmtString = SMT.evalSmtString;
 
 // --- 1. Sound segment-alphabet infeasibility --------------------------------
 
@@ -66,78 +65,83 @@ function addForbiddenChar(out, targetNode, ch) {
   out.get(k).add(ch);
 }
 
-function collectCharGuards(pathNode, out) {
-  if (!pathNode || !pathNode.op) return;
-  if (pathNode.op === 'and') {
-    for (const a of pathNode.args) collectCharGuards(a, out);
-    return;
-  }
-  if (pathNode.op === '=' && pathNode.args.length === 2) {
-    const [a0, a1] = pathNode.args;
-    // `(= (str.contains T "c") false)` or symmetric
-    const cNode = (a0.op === 'str.contains' && a1.bool === false) ? a0
-      : ((a1.op === 'str.contains' && a0.bool === false) ? a1 : null);
-    if (cNode && cNode.args.length === 2 &&
-        cNode.args[1].lit !== undefined && cNode.args[1].lit.length === 1) {
-      addForbiddenChar(out, cNode.args[0], cNode.args[1].lit);
-      return;
+function collectCharGuards(rootNode, out) {
+  if (!rootNode) return;
+  const stack = [rootNode];
+  while (stack.length > 0) {
+    const pathNode = stack.pop();
+    if (!pathNode || !pathNode.op) continue;
+    if (pathNode.op === 'and') {
+      for (let i = pathNode.args.length - 1; i >= 0; i--) stack.push(pathNode.args[i]);
+      continue;
     }
-    // `(= (str.indexof T "c" 0) (- 1))` or symmetric
-    const io0 = indexOfZeroSingleChar(a0);
-    if (io0 && smtIntVal(a1) === -1) { addForbiddenChar(out, io0.target, io0.ch); return; }
-    const io1 = indexOfZeroSingleChar(a1);
-    if (io1 && smtIntVal(a0) === -1) { addForbiddenChar(out, io1.target, io1.ch); return; }
-    return;
-  }
-  if ((pathNode.op === '<' || pathNode.op === '<=' || pathNode.op === '>' || pathNode.op === '>=') &&
-      pathNode.args.length === 2) {
-    const [a0, a1] = pathNode.args;
-    const io0 = indexOfZeroSingleChar(a0);
-    const io1 = indexOfZeroSingleChar(a1);
-    const v0 = smtIntVal(a0);
-    const v1 = smtIntVal(a1);
-    if (io0 && v1 !== null &&
-        ((pathNode.op === '<' && v1 <= 0) || (pathNode.op === '<=' && v1 < 0))) {
-      addForbiddenChar(out, io0.target, io0.ch);
-      return;
-    }
-    if (io1 && v0 !== null &&
-        ((pathNode.op === '>' && v0 <= 0) || (pathNode.op === '>=' && v0 < 0))) {
-      addForbiddenChar(out, io1.target, io1.ch);
-      return;
-    }
-    return;
-  }
-  if (pathNode.op === 'not' && pathNode.args.length === 1) {
-    const inner = pathNode.args[0];
-    const addNegated = (t) => {
-      if (!t || !t.op) return;
-      if (t.op === 'str.contains' && t.args.length === 2 &&
-          t.args[1].lit !== undefined && t.args[1].lit.length === 1) {
-        addForbiddenChar(out, t.args[0], t.args[1].lit);
-        return;
+    if (pathNode.op === '=' && pathNode.args.length === 2) {
+      const [a0, a1] = pathNode.args;
+      // `(= (str.contains T "c") false)` or symmetric
+      const cNode = (a0.op === 'str.contains' && a1.bool === false) ? a0
+        : ((a1.op === 'str.contains' && a0.bool === false) ? a1 : null);
+      if (cNode && cNode.args.length === 2 &&
+          cNode.args[1].lit !== undefined && cNode.args[1].lit.length === 1) {
+        addForbiddenChar(out, cNode.args[0], cNode.args[1].lit);
+        continue;
       }
-      if ((t.op === '>=' || t.op === '>' || t.op === '<=' || t.op === '<') && t.args.length === 2) {
-        const io0 = indexOfZeroSingleChar(t.args[0]);
-        const io1 = indexOfZeroSingleChar(t.args[1]);
-        const v0 = smtIntVal(t.args[0]);
-        const v1 = smtIntVal(t.args[1]);
-        if (io0 && v1 !== null &&
-            ((t.op === '>=' && v1 <= 0) || (t.op === '>' && v1 < 0))) {
-          addForbiddenChar(out, io0.target, io0.ch);
+      // `(= (str.indexof T "c" 0) (- 1))` or symmetric
+      const io0 = indexOfZeroSingleChar(a0);
+      if (io0 && smtIntVal(a1) === -1) { addForbiddenChar(out, io0.target, io0.ch); continue; }
+      const io1 = indexOfZeroSingleChar(a1);
+      if (io1 && smtIntVal(a0) === -1) { addForbiddenChar(out, io1.target, io1.ch); continue; }
+      continue;
+    }
+    if ((pathNode.op === '<' || pathNode.op === '<=' || pathNode.op === '>' || pathNode.op === '>=') &&
+        pathNode.args.length === 2) {
+      const [a0, a1] = pathNode.args;
+      const io0 = indexOfZeroSingleChar(a0);
+      const io1 = indexOfZeroSingleChar(a1);
+      const v0 = smtIntVal(a0);
+      const v1 = smtIntVal(a1);
+      if (io0 && v1 !== null &&
+          ((pathNode.op === '<' && v1 <= 0) || (pathNode.op === '<=' && v1 < 0))) {
+        addForbiddenChar(out, io0.target, io0.ch);
+        continue;
+      }
+      if (io1 && v0 !== null &&
+          ((pathNode.op === '>' && v0 <= 0) || (pathNode.op === '>=' && v0 < 0))) {
+        addForbiddenChar(out, io1.target, io1.ch);
+        continue;
+      }
+      continue;
+    }
+    if (pathNode.op === 'not' && pathNode.args.length === 1) {
+      const inner = pathNode.args[0];
+      const addNegated = (t) => {
+        if (!t || !t.op) return;
+        if (t.op === 'str.contains' && t.args.length === 2 &&
+            t.args[1].lit !== undefined && t.args[1].lit.length === 1) {
+          addForbiddenChar(out, t.args[0], t.args[1].lit);
           return;
         }
-        if (io1 && v0 !== null &&
-            ((t.op === '<=' && v0 <= 0) || (t.op === '<' && v0 < 0))) {
-          addForbiddenChar(out, io1.target, io1.ch);
-          return;
+        if ((t.op === '>=' || t.op === '>' || t.op === '<=' || t.op === '<') && t.args.length === 2) {
+          const io0 = indexOfZeroSingleChar(t.args[0]);
+          const io1 = indexOfZeroSingleChar(t.args[1]);
+          const v0 = smtIntVal(t.args[0]);
+          const v1 = smtIntVal(t.args[1]);
+          if (io0 && v1 !== null &&
+              ((t.op === '>=' && v1 <= 0) || (t.op === '>' && v1 < 0))) {
+            addForbiddenChar(out, io0.target, io0.ch);
+            return;
+          }
+          if (io1 && v0 !== null &&
+              ((t.op === '<=' && v0 <= 0) || (t.op === '<' && v0 < 0))) {
+            addForbiddenChar(out, io1.target, io1.ch);
+            return;
+          }
         }
+      };
+      if (inner.op === 'or') {
+        for (const d of inner.args) addNegated(d);
+      } else {
+        addNegated(inner);
       }
-    };
-    if (inner.op === 'or') {
-      for (const d of inner.args) addNegated(d);
-    } else {
-      addNegated(inner);
     }
   }
 }
@@ -156,97 +160,200 @@ function intersectSets(a, b) {
 
 // Characters the string term `n` can NEVER contain (sound under-approximation
 // of the true forbidden set; empty set = "no knowledge").
-function forbiddenChars(n, guards) {
-  const own = guards.get(nodeKey(n));
-  let base = new Set();
-  if (n && n.op) {
-    const a = n.args;
-    switch (n.op) {
-      case 'str.substr':
-      case 'str.at':
-      case 'js.trim':
-      case 'js.trimStart':
-      case 'js.trimEnd':
-        base = forbiddenChars(a[0], guards);
-        break;
-      case 'js.toLowerCase':
-      case 'js.toUpperCase':
-      case 'str.to_lower':
-      case 'str.to_upper': {
-        // Case mapping never produces a caseless character from a cased one,
-        // so caseless forbidden characters stay forbidden.
-        for (const ch of forbiddenChars(a[0], guards)) {
+function forbiddenChars(rootNode, guards) {
+  let finalResult = new Set();
+  const stack = [{
+    kind: 'eval',
+    node: rootNode,
+    deliver: (s) => { finalResult = s; },
+  }];
+  const mergeOwn = (n, base) => {
+    const own = guards.get(nodeKey(n));
+    if (own) for (const ch of own) base.add(ch);
+    return base;
+  };
+  while (stack.length > 0) {
+    const fr = stack.pop();
+    if (fr.kind === 'eval') {
+      const n = fr.node;
+      if (!n || !n.op) {
+        fr.deliver(mergeOwn(n, new Set()));
+        continue;
+      }
+      const a = n.args;
+      switch (n.op) {
+        case 'str.substr':
+        case 'str.at':
+        case 'js.trim':
+        case 'js.trimStart':
+        case 'js.trimEnd': {
+          const finish = { kind: 'unary', mode: 'id', node: n, child: null, deliver: fr.deliver };
+          stack.push(finish);
+          stack.push({ kind: 'eval', node: a[0], deliver: (s) => { finish.child = s; } });
+          break;
+        }
+        case 'js.toLowerCase':
+        case 'js.toUpperCase':
+        case 'str.to_lower':
+        case 'str.to_upper': {
+          // Case mapping never produces a caseless character from a cased one,
+          // so caseless forbidden characters stay forbidden.
+          const finish = { kind: 'unary', mode: 'caseless', node: n, child: null, deliver: fr.deliver };
+          stack.push(finish);
+          stack.push({ kind: 'eval', node: a[0], deliver: (s) => { finish.child = s; } });
+          break;
+        }
+        case 'str.replace_all':
+        case 'str.replace': {
+          if (a.length === 3 && a[1].lit !== undefined && a[2].lit !== undefined) {
+            const finish = {
+              kind: 'replace',
+              node: n,
+              needle: a[1].lit,
+              repl: a[2].lit,
+              isAll: n.op === 'str.replace_all',
+              child: null,
+              deliver: fr.deliver,
+            };
+            stack.push(finish);
+            stack.push({ kind: 'eval', node: a[0], deliver: (s) => { finish.child = s; } });
+          } else {
+            fr.deliver(mergeOwn(n, new Set()));
+          }
+          break;
+        }
+        case 'str.++': {
+          let litChars = '';
+          const nonLits = [];
+          for (let i = 0; i < a.length; i++) {
+            if (a[i].lit !== undefined) litChars += a[i].lit;
+            else nonLits.push(a[i]);
+          }
+          if (nonLits.length === 0) {
+            fr.deliver(mergeOwn(n, new Set()));
+          } else {
+            const finish = {
+              kind: 'concat',
+              node: n,
+              litChars,
+              acc: null,
+              deliver: fr.deliver,
+            };
+            stack.push(finish);
+            for (let i = nonLits.length - 1; i >= 0; i--) {
+              stack.push({
+                kind: 'eval',
+                node: nonLits[i],
+                deliver: (s) => {
+                  finish.acc = finish.acc === null ? s : intersectSets(finish.acc, s);
+                },
+              });
+            }
+          }
+          break;
+        }
+        case 'js.encodeURIComponent': {
+          // RFC 3986 encodeURIComponent NEVER emits HTML/JS/URL delimiters other
+          // than [A-Za-z0-9\-_.!~*'()%]; notably `'` `(` `)` `-` ARE emitted!
+          const base = new Set();
+          for (const ch of '<>"\\;/:=&?#$`{}[] \t\n\r\f\v') base.add(ch);
+          fr.deliver(mergeOwn(n, base));
+          break;
+        }
+        case 'js.encodeURI': {
+          // RFC 3986 encodeURI preserves URL syntax (`:/?#[]@!$&'()*+,;=`) while
+          // always percent-encoding `<>"\`{}[]` and ASCII whitespace.
+          const base = new Set();
+          for (const ch of '<>"\\`{}[] \t\n\r\f\v') base.add(ch);
+          fr.deliver(mergeOwn(n, base));
+          break;
+        }
+        case 'js.jsonStringifyInner': {
+          // JSON string bodies always escape raw control characters `\n`, `\r`, `\t`.
+          const base = new Set();
+          for (const ch of '\n\r\t\f\b') base.add(ch);
+          fr.deliver(mergeOwn(n, base));
+          break;
+        }
+        case 'ite': {
+          if (a.length === 3) {
+            const tLit = a[1].lit !== undefined ? a[1].lit : null;
+            const eLit = a[2].lit !== undefined ? a[2].lit : null;
+            if (tLit !== null && eLit !== null) {
+              fr.deliver(mergeOwn(n, new Set()));
+            } else {
+              const finish = {
+                kind: 'ite',
+                node: n,
+                tLit,
+                eLit,
+                tSet: null,
+                eSet: null,
+                deliver: fr.deliver,
+              };
+              stack.push(finish);
+              if (eLit === null) {
+                stack.push({ kind: 'eval', node: a[2], deliver: (s) => { finish.eSet = s; } });
+              }
+              if (tLit === null) {
+                stack.push({ kind: 'eval', node: a[1], deliver: (s) => { finish.tSet = s; } });
+              }
+            }
+          } else {
+            fr.deliver(mergeOwn(n, new Set()));
+          }
+          break;
+        }
+        default:
+          fr.deliver(mergeOwn(n, new Set()));
+          break;
+      }
+    } else if (fr.kind === 'unary') {
+      let base;
+      if (fr.mode === 'caseless') {
+        base = new Set();
+        for (const ch of fr.child) {
           if (ch.toLowerCase() === ch && ch.toUpperCase() === ch) base.add(ch);
         }
-        break;
+      } else {
+        base = new Set(fr.child);
       }
-      case 'str.replace_all':
-      case 'str.replace': {
-        if (a.length === 3 && a[1].lit !== undefined && a[2].lit !== undefined) {
-          const needle = a[1].lit;
-          const repl = a[2].lit;
-          base = setMinusChars(forbiddenChars(a[0], guards), repl);
-          if (n.op === 'str.replace_all' && needle.length === 1 && repl.indexOf(needle) < 0) {
-            base.add(needle);
-          }
-        }
-        break;
+      fr.deliver(mergeOwn(fr.node, base));
+    } else if (fr.kind === 'replace') {
+      const base = setMinusChars(fr.child, fr.repl);
+      if (fr.isAll && fr.needle.length === 1 && fr.repl.indexOf(fr.needle) < 0) {
+        base.add(fr.needle);
       }
-      case 'str.++': {
-        let acc = null;
-        let litChars = '';
-        for (const part of a) {
-          if (part.lit !== undefined) { litChars += part.lit; continue; }
-          const f = forbiddenChars(part, guards);
-          acc = acc === null ? f : intersectSets(acc, f);
-        }
-        base = acc === null ? new Set() : setMinusChars(acc, litChars);
-        break;
-      }
-      case 'js.encodeURIComponent': {
-        // RFC 3986 encodeURIComponent NEVER emits HTML/JS/URL delimiters other
-        // than [A-Za-z0-9\-_.!~*'()%]; notably `'` `(` `)` `-` ARE emitted!
-        for (const ch of '<>"\\;/:=&?#$`{}[] \t\n\r\f\v') base.add(ch);
-        break;
-      }
-      case 'js.encodeURI': {
-        // RFC 3986 encodeURI preserves URL syntax (`:/?#[]@!$&'()*+,;=`) while
-        // always percent-encoding `<>"\`{}[]` and ASCII whitespace.
-        for (const ch of '<>"\\`{}[] \t\n\r\f\v') base.add(ch);
-        break;
-      }
-      case 'js.jsonStringifyInner': {
-        // JSON string bodies always escape raw control characters `\n`, `\r`, `\t`.
-        for (const ch of '\n\r\t\f\b') base.add(ch);
-        break;
-      }
-      case 'ite':
-        if (a.length === 3) {
-          const t = a[1].lit !== undefined ? null : forbiddenChars(a[1], guards);
-          const e = a[2].lit !== undefined ? null : forbiddenChars(a[2], guards);
-          if (t && e) base = intersectSets(t, e);
-          else if (t) base = setMinusChars(t, a[2].lit);
-          else if (e) base = setMinusChars(e, a[1].lit);
-        }
-        break;
-      default:
-        break;
+      fr.deliver(mergeOwn(fr.node, base));
+    } else if (fr.kind === 'concat') {
+      const base = fr.acc === null ? new Set() : setMinusChars(fr.acc, fr.litChars);
+      fr.deliver(mergeOwn(fr.node, base));
+    } else if (fr.kind === 'ite') {
+      let base = new Set();
+      if (fr.tSet && fr.eSet) base = intersectSets(fr.tSet, fr.eSet);
+      else if (fr.tSet) base = setMinusChars(fr.tSet, fr.eLit);
+      else if (fr.eSet) base = setMinusChars(fr.eSet, fr.tLit);
+      fr.deliver(mergeOwn(fr.node, base));
     }
   }
-  if (own) for (const ch of own) base.add(ch);
-  return base;
+  return finalResult;
 }
 
-function flattenSegments(n, guards, out) {
-  if (n.lit !== undefined) {
-    if (n.lit.length) out.push({ lit: n.lit });
-    return;
+function flattenSegments(rootNode, guards, out) {
+  const stack = [rootNode];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.lit !== undefined) {
+      if (n.lit.length) out.push({ lit: n.lit });
+      continue;
+    }
+    if (n.op === 'str.++') {
+      for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
+      continue;
+    }
+    out.push({ forbid: forbiddenChars(n, guards) });
   }
-  if (n.op === 'str.++') {
-    for (const p of n.args) flattenSegments(p, guards, out);
-    return;
-  }
-  out.push({ forbid: forbiddenChars(n, guards) });
 }
 
 // NFA simulation: can `payload` occur in some string matching `segments`?
@@ -354,11 +461,16 @@ function viableOpaqueSegments(valExpr, payload, pathExpr) {
     if (pathNode) collectCharGuards(pathNode, guards);
   }
   const parts = [];
-  const walk = (n) => {
-    if (n.op === 'str.++') { for (const p of n.args) walk(p); return; }
+  const stack = [valNode];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.op === 'str.++') {
+      for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
+      continue;
+    }
     if (n.lit === undefined) parts.push(n);
-  };
-  walk(valNode);
+  }
   const out = [];
   const seen = new Set();
   for (const p of parts) {
@@ -382,11 +494,13 @@ function singleReplaceSegments(valExpr) {
   if (!valNode) return [];
   const out = [];
   const seen = new Set();
-  const walk = (n) => {
-    if (!n) return;
+  const stack = [valNode];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
     if (n.op === 'str.++') {
-      for (const p of n.args) walk(p);
-      return;
+      for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
+      continue;
     }
     if (n.op === 'str.replace' && n.args.length === 3 &&
         n.args[1].lit !== undefined && n.args[1].lit.length > 0 &&
@@ -403,8 +517,7 @@ function singleReplaceSegments(valExpr) {
         });
       }
     }
-  };
-  walk(valNode);
+  }
   return out;
 }
 
@@ -418,11 +531,13 @@ function replaceAllSegments(valExpr) {
   if (!valNode) return [];
   const out = [];
   const seen = new Set();
-  const walk = (n) => {
-    if (!n) return;
+  const stack = [valNode];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
     if (n.op === 'str.++') {
-      for (const p of n.args) walk(p);
-      return;
+      for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
+      continue;
     }
     if (n.op === 'str.replace_all') {
       const ops = [];
@@ -442,8 +557,7 @@ function replaceAllSegments(valExpr) {
         }
       }
     }
-  };
-  walk(valNode);
+  }
   return out;
 }
 
@@ -451,12 +565,22 @@ function replaceAllSegments(valExpr) {
 
 // --- 3. HTML execution oracle -----------------------------------------------
 
-const CANARY = 'alert(1)';
-
 // Event handlers that fire WITHOUT user interaction for a given element.
 const AUTO_ERROR_TAGS = new Set(['img', 'image', 'video', 'audio', 'source', 'input', 'object', 'track']);
 const AUTO_LOAD_TAGS = new Set(['svg', 'body', 'iframe', 'frameset', 'object', 'embed', 'style', 'link']);
 const ANIMATION_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion']);
+
+const EXECUTABLE_SCRIPT_TYPES = new Set([
+  '', 'module',
+  'text/javascript', 'application/javascript', 'application/ecmascript',
+  'application/x-ecmascript', 'application/x-javascript', 'text/ecmascript',
+  'text/javascript1.0', 'text/javascript1.1', 'text/javascript1.2',
+  'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5',
+  'text/jscript', 'text/livescript', 'text/x-ecmascript', 'text/x-javascript',
+]);
+
+const DATA_IFRAME_MIMES = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml']);
+const DATA_OBJECT_MIMES = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml']);
 
 function attrMap(tok) {
   const m = Object.create(null);
@@ -466,8 +590,35 @@ function attrMap(tok) {
   return m;
 }
 
+function isFocusableElement(tag, attrs) {
+  if ('tabindex' in attrs && String(attrs.tabindex).trim() !== '' && /^-?\d+$/.test(String(attrs.tabindex).trim())) {
+    return true;
+  }
+  if ('contenteditable' in attrs && String(attrs.contenteditable).trim().toLowerCase() !== 'false') {
+    return true;
+  }
+  if (tag === 'input') {
+    return String(attrs.type || '').trim().toLowerCase() !== 'hidden' && !('disabled' in attrs);
+  }
+  if (tag === 'select' || tag === 'textarea' || tag === 'button') {
+    return !('disabled' in attrs);
+  }
+  if (tag === 'a' || tag === 'area') {
+    return 'href' in attrs;
+  }
+  if (tag === 'audio' || tag === 'video') {
+    return 'controls' in attrs;
+  }
+  if (tag === 'iframe' || tag === 'summary') {
+    return true;
+  }
+  return false;
+}
+
 function handlerAutoFires(tag, event, attrs) {
-  if ((event === 'onfocus' || event === 'onfocusin') && 'autofocus' in attrs) return true;
+  if ((event === 'onfocus' || event === 'onfocusin') && 'autofocus' in attrs) {
+    return isFocusableElement(tag, attrs);
+  }
   if (event === 'onerror') {
     if (tag === 'img') return 'src' in attrs || 'srcset' in attrs;
     if (tag === 'image') return 'href' in attrs || 'xlink:href' in attrs || 'src' in attrs;
@@ -476,55 +627,167 @@ function handlerAutoFires(tag, event, attrs) {
     if (tag === 'video' || tag === 'audio' || tag === 'source' || tag === 'track') return 'src' in attrs;
     return false;
   }
-  if (event === 'onload' && AUTO_LOAD_TAGS.has(tag)) return true;
+  if (event === 'onload') {
+    if (tag === 'link') {
+      return 'rel' in attrs && attrs.rel.trim() !== '' && 'href' in attrs && attrs.href.trim() !== '';
+    }
+    return AUTO_LOAD_TAGS.has(tag);
+  }
   if (event === 'onbegin' && ANIMATION_TAGS.has(tag)) return true;
   if (event === 'ontoggle' && tag === 'details' && 'open' in attrs) return true;
+  if (event === 'onstart' && tag === 'marquee') return true;
+  if (event === 'oncontentvisibilityautostatechange') return true;
+  if (event === 'onanimationstart') return true;
   return false;
 }
 
-function isJavascriptUrl(v) {
-  // Browsers strip leading C0 controls/space and ASCII tab/newline anywhere.
-  const cleaned = String(v).replace(/[\t\n\r]/g, '').replace(/^[\u0000-\u0020]+/, '').toLowerCase();
-  return cleaned.startsWith('javascript:') && cleaned.indexOf(CANARY) >= 0;
+function isExecutableScriptType(attrs) {
+  if (!('type' in attrs)) return true;
+  const raw = String(attrs.type || '').split(';')[0].trim().toLowerCase();
+  return EXECUTABLE_SCRIPT_TYPES.has(raw);
+}
+
+function isJavascriptUrlExecutes(v) {
+  const body = HTML.javascriptUrlBody(v);
+  if (body === null) return false;
+  return jsCodePocExecutes(body) === true;
+}
+
+function decodeDataUrl(v, allowedMimes) {
+  const cleaned = String(v == null ? '' : v)
+    .replace(/[\t\n\r]/g, '')
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  if (cleaned.length < 5 || cleaned.slice(0, 5).toLowerCase() !== 'data:') return null;
+  const comma = cleaned.indexOf(',');
+  if (comma < 0) return null;
+  const meta = cleaned.slice(5, comma);
+  const rawPayload = cleaned.slice(comma + 1);
+  const metaParts = meta.split(';');
+  const mime = (metaParts[0] || '').trim().toLowerCase();
+  if (!allowedMimes.has(mime)) return null;
+  const isBase64 = metaParts.slice(1).some(p => p.trim().toLowerCase() === 'base64');
+  if (isBase64) {
+    const pctDec = rawPayload.indexOf('%') >= 0 ? (SMT.decodePercentUtf8(rawPayload, false) || rawPayload) : rawPayload;
+    return SMT.decodeBase64Latin1(pctDec.replace(/\s+/g, ''));
+  }
+  const decoded = SMT.decodePercentUtf8(rawPayload, false);
+  return decoded !== null ? decoded : rawPayload;
 }
 
 // Does `html` (assigned via `exploitName`'s sink) execute the alert(1) canary?
-//   'html-innerHTML'      — fragment parsing; <script> is inert.
+//   'html-innerHTML'      — fragment parsing; <script>, <body>/<head>/<html> are inert.
 //   'html-document-write' — streaming parser; <script> executes.
-function htmlPocExecutes(html, exploitName, depth) {
-  if (typeof html !== 'string') return null;
-  const scriptsRun = exploitName !== 'html-innerHTML';
-  const tokens = HTML.tokenize(html);
-  for (let k = 0; k < tokens.length; k++) {
-    const tok = tokens[k];
-    if (tok.type !== 'start' && tok.type !== 'self') continue;
-    const tag = tok.tagName;
-    const attrs = attrMap(tok);
-    if (tag === 'script' && scriptsRun && !('src' in attrs)) {
-      const body = tokens[k + 1];
-      if (body && body.type === 'text' && String(body.value).indexOf(CANARY) >= 0) return true;
-    }
-    for (const name of Object.keys(attrs)) {
-      if (name.startsWith('on') && attrs[name].indexOf(CANARY) >= 0 &&
-          handlerAutoFires(tag, name, attrs) &&
-          jsCodePocExecutes(attrs[name])) {
-        return true;
+function htmlPocExecutes(rootHtml, rootExploitName, rootDepth) {
+  if (typeof rootHtml !== 'string') return null;
+  const worklist = [{ html: rootHtml, exploitName: rootExploitName, depth: rootDepth || 0 }];
+  while (worklist.length > 0) {
+    const cur = worklist.pop();
+    const html = cur.html;
+    const exploitName = cur.exploitName;
+    const depth = cur.depth;
+    if (typeof html !== 'string') continue;
+    const isFragment = exploitName === 'html-innerHTML' ||
+      exploitName === 'innerHTML' ||
+      exploitName === 'outerHTML' ||
+      exploitName === 'insertAdjacentHTML';
+    const scriptsRun = !isFragment;
+    const tokens = HTML.tokenize(html, { context: scriptsRun ? '#document' : 'div' });
+    let templateDepth = 0;
+    let inSelect = false;
+
+    for (let k = 0; k < tokens.length; k++) {
+      const tok = tokens[k];
+      if (tok.type === 'end') {
+        if (tok.tagName === 'template' && templateDepth > 0) templateDepth--;
+        if (tok.tagName === 'select' && templateDepth === 0) inSelect = false;
+        continue;
+      }
+      if (tok.type !== 'start' && tok.type !== 'self') continue;
+      const tag = tok.tagName;
+      if (tag === 'template') {
+        if (tok.type === 'start' && !tok.ignored && !tok.inert) templateDepth++;
+        continue;
+      }
+      if (templateDepth > 0 || tok.inert || tok.ignored) continue;
+      if (isFragment && (tag === 'body' || tag === 'head' || tag === 'html')) continue;
+
+      if (inSelect) {
+        if (tag === 'select') {
+          inSelect = false;
+          continue;
+        }
+        if (tag === 'input' || tag === 'keygen' || tag === 'textarea') {
+          inSelect = false;
+        } else if (tag !== 'script' && tag !== 'option' && tag !== 'optgroup' && tag !== 'hr') {
+          continue;
+        }
+      }
+
+      const attrs = attrMap(tok);
+      if (tag === 'script' && scriptsRun) {
+        const hasExternalSrc = tok.ns === 'svg'
+          ? ('href' in attrs || 'xlink:href' in attrs)
+          : ('src' in attrs);
+        if (!hasExternalSrc && isExecutableScriptType(attrs)) {
+          let bodyText = '';
+          for (let j = k + 1; j < tokens.length; j++) {
+            const nt = tokens[j];
+            if (nt.type === 'end' && nt.tagName === 'script') break;
+            if (nt.type === 'text' || nt.type === 'cdata') bodyText += String(nt.value || '');
+          }
+          if (bodyText && jsCodePocExecutes(bodyText) === true) return true;
+        }
+      }
+      for (const name of Object.keys(attrs)) {
+        if (name.startsWith('on') && attrs[name].indexOf('alert') >= 0 &&
+            handlerAutoFires(tag, name, attrs) &&
+            jsCodePocExecutes(attrs[name]) === true) {
+          return true;
+        }
+      }
+      if (tag === 'iframe' && 'srcdoc' in attrs && depth < 3) {
+        worklist.push({ html: attrs.srcdoc, exploitName: 'html-document-write', depth: depth + 1 });
+      }
+      if ((tag === 'iframe' || tag === 'frame' || tag === 'embed') && 'src' in attrs) {
+        if (isJavascriptUrlExecutes(attrs.src)) return true;
+        if (depth < 3) {
+          const dataDoc = decodeDataUrl(attrs.src, DATA_IFRAME_MIMES);
+          if (dataDoc !== null) {
+            worklist.push({ html: dataDoc, exploitName: 'html-document-write', depth: depth + 1 });
+          }
+        }
+      }
+      if (tag === 'object' && 'data' in attrs) {
+        if (isJavascriptUrlExecutes(attrs.data)) return true;
+        if (depth < 3) {
+          const dataDoc = decodeDataUrl(attrs.data, DATA_OBJECT_MIMES);
+          if (dataDoc !== null) {
+            worklist.push({ html: dataDoc, exploitName: 'html-document-write', depth: depth + 1 });
+          }
+        }
+      }
+      if (tag === 'select' && tok.type === 'start') {
+        inSelect = true;
       }
     }
-    if (tag === 'iframe' && 'srcdoc' in attrs && (depth || 0) < 3 &&
-        htmlPocExecutes(attrs.srcdoc, 'html-document-write', (depth || 0) + 1)) {
-      return true;
-    }
-    if ((tag === 'iframe' || tag === 'frame' || tag === 'embed') && 'src' in attrs &&
-        isJavascriptUrl(attrs.src)) {
-      return true;
-    }
-    if (tag === 'object' && 'data' in attrs && isJavascriptUrl(attrs.data)) return true;
   }
   return false;
 }
 
-const HTML_ORACLE_EXPLOITS = new Set(['html-innerHTML', 'html-document-write', 'svg-xml']);
+function _freezeSet(items) {
+  const s = new Set(items);
+  const reject = () => { throw new TypeError('Cannot mutate a frozen Set'); };
+  Object.defineProperties(s, {
+    add: { value: reject, enumerable: false, configurable: false, writable: false },
+    delete: { value: reject, enumerable: false, configurable: false, writable: false },
+    clear: { value: reject, enumerable: false, configurable: false, writable: false },
+  });
+  return Object.freeze(s);
+}
+
+const _HTML_ORACLE_EXPLOIT_LIST = Object.freeze(['html-innerHTML', 'html-document-write', 'svg-xml']);
+const HTML_ORACLE_EXPLOITS = new Set(_HTML_ORACLE_EXPLOIT_LIST);
+const PUBLIC_HTML_ORACLE_EXPLOITS = _freezeSet(_HTML_ORACLE_EXPLOIT_LIST);
 
 // --- 4. Static HTML slot context classification & attempt ordering ----------
 //
@@ -543,21 +806,23 @@ function buildTemplateWithSlots(valNode) {
   const parts = [];
   const slotNodes = [];
   let hasLit = false;
-  const walk = (n) => {
+  const stack = [valNode];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
     if (n.lit !== undefined) {
       if (n.lit.length) hasLit = true;
       parts.push(n.lit);
-      return;
+      continue;
     }
     if (n.op === 'str.++') {
-      for (const p of n.args) walk(p);
-      return;
+      for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
+      continue;
     }
     const idx = slotNodes.length;
     slotNodes.push(n);
     parts.push(SLOT_MARKER_PREFIX + idx + 'end');
-  };
-  walk(valNode);
+  }
   return { templateStr: parts.join(''), slotNodes, hasLit };
 }
 
@@ -740,66 +1005,129 @@ function prioritizeHtmlAttempts(attempts, valExpr) {
 // actually exists (rejecting syntax errors, code trapped inside string
 // literals/comments, and uninvoked function declarations).
 
-const JS_ORACLE_EXPLOITS = new Set(['js-expression']);
+const _JS_ORACLE_EXPLOIT_LIST = Object.freeze(['js-expression']);
+const JS_ORACLE_EXPLOITS = new Set(_JS_ORACLE_EXPLOIT_LIST);
+const PUBLIC_JS_ORACLE_EXPLOITS = _freezeSet(_JS_ORACLE_EXPLOIT_LIST);
 
-function isAlertCanaryCall(node) {
-  if (!node || node.type !== 'CallExpression') return false;
-  const callee = node.callee;
-  let isAlert = false;
-  if (callee && callee.type === 'Identifier' && callee.name === 'alert') {
-    isAlert = true;
-  } else if (callee && callee.type === 'MemberExpression' && !callee.computed &&
-             callee.property && callee.property.type === 'Identifier' && callee.property.name === 'alert' &&
-             callee.object && callee.object.type === 'Identifier' &&
-             (callee.object.name === 'window' || callee.object.name === 'self' || callee.object.name === 'globalThis')) {
-    isAlert = true;
+const GLOBAL_ALERT_HOSTS = new Set(['window', 'self', 'globalThis', 'top', 'parent']);
+
+function unwrapSequenceCallee(expr) {
+  let cur = expr;
+  while (cur && cur.type === 'SequenceExpression' &&
+         Array.isArray(cur.expressions) && cur.expressions.length > 0) {
+    cur = cur.expressions[cur.expressions.length - 1];
   }
-  if (!isAlert) return false;
-  const args = node.arguments || [];
-  return args.length >= 1 && args[0] && args[0].type === 'Literal' && args[0].value === 1;
+  return cur;
 }
 
-// Does `code` parse as valid JavaScript and execute `alert(1)`?
-// Uses the engine's own iterative JS parser (`parseJs` from `src/index.js`).
-// Returns `true` if valid and executes `alert(1)`, `false` otherwise.
-function jsCodePocExecutes(code, opts) {
-  if (typeof code !== 'string') return null;
-  if (typeof parseJs !== 'function') return null;
-  const allowReturn = !!(opts && opts.allowReturn);
-  let ast = null;
-  try {
-    ast = parseJs(code, '<poc>.js');
-  } catch (_) {
-    return false;
+function memberPropName(node) {
+  if (!node || node.type !== 'MemberExpression') return null;
+  if (!node.computed && node.property && node.property.type === 'Identifier') {
+    return node.property.name;
   }
-  if (!ast) return false;
-
-  // Iterative AST walk over executed regions. Bodies of uninvoked
-  // FunctionDeclaration / FunctionExpression / ArrowFunctionExpression are
-  // NOT entered unless the function is immediately invoked as an IIFE.
-  let foundAlert = false;
-  const stack = [{ node: ast, inFunc: false }];
-  while (stack.length > 0) {
-    const item = stack.pop();
-    const node = item.node;
-    if (!node || typeof node !== 'object') continue;
-    if (!allowReturn && !item.inFunc && node.type === 'ReturnStatement') return false;
-    if (isAlertCanaryCall(node)) foundAlert = true;
-
-    if (node.type === 'CallExpression' && node.callee &&
-        (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression')) {
-      if (node.callee.body) stack.push({ node: node.callee.body, inFunc: true });
-      if (Array.isArray(node.arguments)) {
-        for (let i = 0; i < node.arguments.length; i++) stack.push({ node: node.arguments[i], inFunc: item.inFunc });
-      }
-      continue;
+  if (node.computed && node.property) {
+    if (node.property.type === 'Literal' && typeof node.property.value === 'string') {
+      return node.property.value;
     }
+    if (node.property.type === 'TemplateLiteral' &&
+        Array.isArray(node.property.expressions) && node.property.expressions.length === 0 &&
+        Array.isArray(node.property.quasis) && node.property.quasis.length === 1) {
+      const q = node.property.quasis[0];
+      return q && q.value ? (q.value.cooked != null ? q.value.cooked : q.value.raw) : null;
+    }
+  }
+  return null;
+}
+
+function isNamedGlobalCallee(callee, name) {
+  const c = unwrapSequenceCallee(callee);
+  if (!c) return false;
+  if (c.type === 'Identifier' && c.name === name) return true;
+  if (c.type === 'MemberExpression' &&
+      c.object && c.object.type === 'Identifier' &&
+      GLOBAL_ALERT_HOSTS.has(c.object.name) &&
+      memberPropName(c) === name) {
+    return true;
+  }
+  return false;
+}
+
+function inspectAlertCanaryCall(node) {
+  if (!node) return null;
+  if (node.type === 'TaggedTemplateExpression') {
+    if (!isNamedGlobalCallee(node.tag, 'alert')) return null;
+    const quasis = node.quasi && node.quasi.quasis;
+    if (Array.isArray(quasis) && quasis.length >= 1 && quasis[0] && quasis[0].value) {
+      const raw = quasis[0].value.cooked != null ? quasis[0].value.cooked : quasis[0].value.raw;
+      return String(raw) === '1' ? 'hit' : null;
+    }
+    return null;
+  }
+  if (node.type !== 'CallExpression') return null;
+  const callee = node.callee;
+  const args = node.arguments || [];
+  if (isNamedGlobalCallee(callee, 'alert')) {
+    if (args.length >= 1 && args[0] &&
+        args[0].type === 'Literal' && (args[0].value === 1 || args[0].value === '1')) {
+      return 'hit';
+    }
+    return null;
+  }
+  // `Function("alert(1)")()` / `new Function("alert(1)")()` / `window.Function("alert(1)")()`
+  if (callee &&
+      (callee.type === 'CallExpression' || callee.type === 'NewExpression') &&
+      isNamedGlobalCallee(callee.callee, 'Function')) {
+    const fArgs = callee.arguments || [];
+    const bodyArg = fArgs.length > 0 ? fArgs[fArgs.length - 1] : null;
+    if (bodyArg && bodyArg.type === 'Literal' && typeof bodyArg.value === 'string') {
+      return { code: bodyArg.value, allowReturn: true };
+    }
+  }
+  // Direct `eval("alert(1)")`
+  if (isNamedGlobalCallee(callee, 'eval') &&
+      args.length >= 1 && args[0] && args[0].type === 'Literal' && typeof args[0].value === 'string') {
+    return { code: args[0].value, allowReturn: false };
+  }
+  return null;
+}
+
+function constTruthiness(rootExpr) {
+  let expr = rootExpr;
+  let negate = false;
+  while (expr && typeof expr === 'object' && expr.type === 'UnaryExpression' && expr.operator === '!') {
+    negate = !negate;
+    expr = expr.argument;
+  }
+  if (!expr || typeof expr !== 'object') return null;
+  let val = null;
+  if (expr.type === 'Literal') {
+    val = expr.regex ? true : Boolean(expr.value);
+  } else if (expr.type === 'Identifier' && expr.name === 'undefined') {
+    val = false;
+  } else if (expr.type === 'UnaryExpression' && expr.operator === 'void') {
+    // Only side-effect-free literals can be safely folded without skipping operand execution.
+    if (expr.argument && expr.argument.type === 'Literal') val = false;
+  }
+  return val === null ? null : (negate ? !val : val);
+}
+
+function isDefinitelyNonNullishConst(expr) {
+  if (!expr || typeof expr !== 'object') return false;
+  if (expr.type === 'Literal') return expr.value !== null && expr.value !== undefined;
+  return false;
+}
+
+function hasTopLevelReturn(ast) {
+  const stack = [ast];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (node.type === 'ReturnStatement') return true;
     if (node.type === 'FunctionDeclaration' ||
         node.type === 'FunctionExpression' ||
         node.type === 'ArrowFunctionExpression') {
       continue;
     }
-
     const keys = Object.keys(node);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
@@ -808,18 +1136,208 @@ function jsCodePocExecutes(code, opts) {
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let j = 0; j < v.length; j++) {
-          if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push({ node: v[j], inFunc: item.inFunc });
+          if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push(v[j]);
         }
       } else if (v.type) {
-        stack.push({ node: v, inFunc: item.inFunc });
+        stack.push(v);
       }
     }
   }
-  return foundAlert;
+  return false;
+}
+
+function isAbruptTerminator(stmt) {
+  if (!stmt) return false;
+  return stmt.type === 'ReturnStatement' ||
+    stmt.type === 'ThrowStatement' ||
+    stmt.type === 'BreakStatement' ||
+    stmt.type === 'ContinueStatement';
+}
+
+// Does `code` parse as valid JavaScript and execute `alert(1)`?
+// Uses the engine's own iterative JS parser (`parseJs` from `src/index.js`).
+// Returns `true` if valid and executes `alert(1)`, `false` otherwise.
+// Strictly iterative: nested `eval("...")` / `Function("...")()` bodies are
+// queued onto an explicit work stack rather than recursing on the JS call stack.
+function jsCodePocExecutes(code, opts) {
+  if (typeof code !== 'string') return null;
+  if (typeof parseJs !== 'function') return null;
+  const pending = [{ code, allowReturn: !!(opts && opts.allowReturn) }];
+  const seen = new Set();
+
+  while (pending.length > 0) {
+    const cur = pending.pop();
+    const visitKey = (cur.allowReturn ? '1:' : '0:') + cur.code;
+    if (seen.has(visitKey)) continue;
+    seen.add(visitKey);
+    let ast = null;
+    try {
+      ast = parseJs(cur.code, '<poc>.js');
+    } catch (_) {
+      continue;
+    }
+    if (!ast) continue;
+    if (!cur.allowReturn && hasTopLevelReturn(ast)) continue;
+
+    // Iterative AST walk over reachable executed regions. Bodies of uninvoked
+    // FunctionDeclaration / FunctionExpression / ArrowFunctionExpression are
+    // NOT entered unless immediately invoked as an IIFE; obviously dead branches
+    // (`if (false) ...`, `false && ...`, statements after `return`/`throw`) are skipped.
+    const stack = [{ node: ast, inFunc: false }];
+    while (stack.length > 0) {
+      const item = stack.pop();
+      const node = item.node;
+      if (!node || typeof node !== 'object') continue;
+      if (!cur.allowReturn && !item.inFunc && node.type === 'ReturnStatement') break;
+      const canary = inspectAlertCanaryCall(node);
+      if (canary === 'hit') return true;
+      if (canary && typeof canary === 'object') {
+        pending.push(canary);
+      }
+
+      if (node.type === 'Program' || node.type === 'BlockStatement') {
+        const list = Array.isArray(node.body) ? node.body : [];
+        let endIdx = list.length;
+        for (let i = 0; i < list.length; i++) {
+          if (isAbruptTerminator(list[i])) {
+            endIdx = i + 1;
+            break;
+          }
+        }
+        for (let i = endIdx - 1; i >= 0; i--) {
+          if (list[i] && typeof list[i] === 'object' && list[i].type) {
+            stack.push({ node: list[i], inFunc: item.inFunc });
+          }
+        }
+        continue;
+      }
+
+      if (node.type === 'SwitchCase') {
+        if (node.test && node.test.type) stack.push({ node: node.test, inFunc: item.inFunc });
+        const list = Array.isArray(node.consequent) ? node.consequent : [];
+        let endIdx = list.length;
+        for (let i = 0; i < list.length; i++) {
+          if (isAbruptTerminator(list[i])) {
+            endIdx = i + 1;
+            break;
+          }
+        }
+        for (let i = endIdx - 1; i >= 0; i--) {
+          if (list[i] && typeof list[i] === 'object' && list[i].type) {
+            stack.push({ node: list[i], inFunc: item.inFunc });
+          }
+        }
+        continue;
+      }
+
+      if (node.type === 'IfStatement' || node.type === 'ConditionalExpression') {
+        const tv = constTruthiness(node.test);
+        if (tv !== true && node.alternate && node.alternate.type) {
+          stack.push({ node: node.alternate, inFunc: item.inFunc });
+        }
+        if (tv !== false && node.consequent && node.consequent.type) {
+          stack.push({ node: node.consequent, inFunc: item.inFunc });
+        }
+        if (node.test && node.test.type) {
+          stack.push({ node: node.test, inFunc: item.inFunc });
+        }
+        continue;
+      }
+
+      if (node.type === 'WhileStatement') {
+        const tv = constTruthiness(node.test);
+        if (tv !== false && node.body && node.body.type) {
+          stack.push({ node: node.body, inFunc: item.inFunc });
+        }
+        if (node.test && node.test.type) {
+          stack.push({ node: node.test, inFunc: item.inFunc });
+        }
+        continue;
+      }
+
+      if (node.type === 'ForStatement') {
+        const tv = node.test ? constTruthiness(node.test) : null;
+        if (tv !== false) {
+          if (node.update && node.update.type) stack.push({ node: node.update, inFunc: item.inFunc });
+          if (node.body && node.body.type) stack.push({ node: node.body, inFunc: item.inFunc });
+        }
+        if (node.test && node.test.type) stack.push({ node: node.test, inFunc: item.inFunc });
+        if (node.init && node.init.type) stack.push({ node: node.init, inFunc: item.inFunc });
+        continue;
+      }
+
+      if (node.type === 'LogicalExpression') {
+        const lv = constTruthiness(node.left);
+        let visitRight = true;
+        if (node.operator === '&&' && lv === false) visitRight = false;
+        else if (node.operator === '||' && lv === true) visitRight = false;
+        else if (node.operator === '??' && isDefinitelyNonNullishConst(node.left)) visitRight = false;
+        if (visitRight && node.right && node.right.type) {
+          stack.push({ node: node.right, inFunc: item.inFunc });
+        }
+        if (node.left && node.left.type) {
+          stack.push({ node: node.left, inFunc: item.inFunc });
+        }
+        continue;
+      }
+
+      if (node.type === 'CallExpression' && node.callee &&
+          (node.callee.type === 'FunctionExpression' || node.callee.type === 'ArrowFunctionExpression')) {
+        if (node.callee.body) stack.push({ node: node.callee.body, inFunc: true });
+        if (Array.isArray(node.arguments)) {
+          for (let i = 0; i < node.arguments.length; i++) stack.push({ node: node.arguments[i], inFunc: item.inFunc });
+        }
+        continue;
+      }
+      if (node.type === 'FunctionDeclaration' ||
+          node.type === 'FunctionExpression' ||
+          node.type === 'ArrowFunctionExpression') {
+        continue;
+      }
+
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue;
+        const v = node[k];
+        if (!v || typeof v !== 'object') continue;
+        if (Array.isArray(v)) {
+          for (let j = 0; j < v.length; j++) {
+            if (v[j] && typeof v[j] === 'object' && v[j].type) stack.push({ node: v[j], inFunc: item.inFunc });
+          }
+        } else if (v.type) {
+          stack.push({ node: v, inFunc: item.inFunc });
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'typeof', 'void', 'delete',
+  'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else', 'do',
+]);
+
+const STMT_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+const REGEX_PRECEDING_PUNCT = new Set([
+  ';', '(', ',', '=', ':', '[', '{', '?', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>',
+]);
+
+function isJsIdentStart(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+
+function isJsIdentPart(ch) {
+  const c = ch.charCodeAt(0);
+  return isJsIdentStart(ch) || (c >= 48 && c <= 57);
 }
 
 // Classify the JS lexical context(s) of every symbolic slot in `valExpr`.
-// Used only to prioritize context-matching breakout attempts first (sound).
+// Tracks strings, templates, comments, AND JS RegExp literals `/.../` (with
+// character classes `[...]` and previous-token disambiguation vs division).
 function classifyJsContexts(valExpr) {
   if (typeof valExpr !== 'string') return [];
   const valNode = parseSmtTree(valExpr);
@@ -828,9 +1346,14 @@ function classifyJsContexts(valExpr) {
   if (!hasLit || slotNodes.length === 0) return [{ kind: 'top', inCall: false }];
 
   const contexts = [];
-  let state = 'code'; // 'code' | 'dquote' | 'squote' | 'template' | 'line-comment' | 'block-comment'
+  let state = 'code'; // 'code' | 'dquote' | 'squote' | 'template' | 'line-comment' | 'block-comment' | 'regex'
+  let inRegexClass = false;
+  let expectExpr = true;
+  let afterDot = false;
+  let lastIdent = null;
   let parenDepth = 0;
-  let tplBraceStack = [];
+  const parenHeaderStack = [];
+  const tplBraceStack = [];
   let braceDepth = 0;
   let i = 0;
   const n = templateStr.length;
@@ -844,7 +1367,13 @@ function classifyJsContexts(valExpr) {
         else if (state === 'template') contexts.push({ kind: 'template', inCall: parenDepth > 0 });
         else if (state === 'line-comment') contexts.push({ kind: 'line-comment', inCall: parenDepth > 0 });
         else if (state === 'block-comment') contexts.push({ kind: 'block-comment', inCall: parenDepth > 0 });
-        else contexts.push({ kind: parenDepth > 0 ? 'expr' : 'top', inCall: parenDepth > 0 });
+        else if (state === 'regex') contexts.push({ kind: 'regex', inCall: parenDepth > 0 });
+        else {
+          contexts.push({ kind: parenDepth > 0 ? 'expr' : 'top', inCall: parenDepth > 0 });
+          expectExpr = false;
+          afterDot = false;
+          lastIdent = null;
+        }
         i += m[0].length;
         continue;
       }
@@ -853,23 +1382,32 @@ function classifyJsContexts(valExpr) {
     const nx = i + 1 < n ? templateStr[i + 1] : '';
     if (state === 'dquote') {
       if (ch === '\\') { i += 2; continue; }
-      if (ch === '"' || ch === '\n' || ch === '\r') state = 'code';
+      if (ch === '"' || ch === '\n' || ch === '\r') {
+        state = 'code';
+        expectExpr = false;
+      }
       i++;
       continue;
     }
     if (state === 'squote') {
       if (ch === '\\') { i += 2; continue; }
-      if (ch === "'" || ch === '\n' || ch === '\r') state = 'code';
+      if (ch === "'" || ch === '\n' || ch === '\r') {
+        state = 'code';
+        expectExpr = false;
+      }
       i++;
       continue;
     }
     if (state === 'template') {
       if (ch === '\\') { i += 2; continue; }
-      if (ch === '`') { state = 'code'; i++; continue; }
+      if (ch === '`') { state = 'code'; expectExpr = false; i++; continue; }
       if (ch === '$' && nx === '{') {
         tplBraceStack.push(braceDepth);
         braceDepth++;
         state = 'code';
+        expectExpr = true;
+        afterDot = false;
+        lastIdent = null;
         i += 2;
         continue;
       }
@@ -886,23 +1424,150 @@ function classifyJsContexts(valExpr) {
       i++;
       continue;
     }
-    if (ch === '"') { state = 'dquote'; i++; continue; }
-    if (ch === "'") { state = 'squote'; i++; continue; }
-    if (ch === '`') { state = 'template'; i++; continue; }
+    if (state === 'regex') {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '\n' || ch === '\r') {
+        state = 'code';
+        inRegexClass = false;
+        expectExpr = true;
+        i++;
+        continue;
+      }
+      if (inRegexClass) {
+        if (ch === ']') inRegexClass = false;
+        i++;
+        continue;
+      }
+      if (ch === '[') { inRegexClass = true; i++; continue; }
+      if (ch === '/') {
+        i++;
+        while (i < n && /[a-zA-Z]/.test(templateStr[i])) i++;
+        state = 'code';
+        expectExpr = false;
+        afterDot = false;
+        lastIdent = null;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    // state === 'code'
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+      i++;
+      continue;
+    }
+    if (ch === '"') { state = 'dquote'; afterDot = false; lastIdent = null; i++; continue; }
+    if (ch === "'") { state = 'squote'; afterDot = false; lastIdent = null; i++; continue; }
+    if (ch === '`') { state = 'template'; afterDot = false; lastIdent = null; i++; continue; }
     if (ch === '/' && nx === '/') { state = 'line-comment'; i += 2; continue; }
     if (ch === '/' && nx === '*') { state = 'block-comment'; i += 2; continue; }
-    if (ch === '(') { parenDepth++; i++; continue; }
-    if (ch === ')') { if (parenDepth > 0) parenDepth--; i++; continue; }
-    if (ch === '{') { braceDepth++; i++; continue; }
+    if (ch === '/') {
+      if (expectExpr) {
+        state = 'regex';
+        inRegexClass = false;
+        afterDot = false;
+        lastIdent = null;
+        i++;
+        continue;
+      }
+      expectExpr = true;
+      afterDot = false;
+      lastIdent = null;
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      parenHeaderStack.push(lastIdent !== null && STMT_HEADER_KEYWORDS.has(lastIdent));
+      expectExpr = true;
+      afterDot = false;
+      lastIdent = null;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      const wasHeader = parenHeaderStack.length > 0 ? parenHeaderStack.pop() : false;
+      expectExpr = wasHeader;
+      afterDot = false;
+      lastIdent = null;
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      expectExpr = true;
+      afterDot = false;
+      lastIdent = null;
+      i++;
+      continue;
+    }
     if (ch === '}') {
       if (braceDepth > 0) braceDepth--;
       if (tplBraceStack.length > 0 && tplBraceStack[tplBraceStack.length - 1] === braceDepth) {
         tplBraceStack.pop();
         state = 'template';
+      } else {
+        expectExpr = true;
       }
+      afterDot = false;
+      lastIdent = null;
       i++;
       continue;
     }
+    if (ch === ']') {
+      expectExpr = false;
+      afterDot = false;
+      lastIdent = null;
+      i++;
+      continue;
+    }
+    if (ch === '.') {
+      expectExpr = false;
+      afterDot = true;
+      lastIdent = null;
+      i++;
+      continue;
+    }
+    if ((ch === '+' && nx === '+') || (ch === '-' && nx === '-')) {
+      afterDot = false;
+      lastIdent = null;
+      i += 2;
+      continue;
+    }
+    if (REGEX_PRECEDING_PUNCT.has(ch)) {
+      expectExpr = true;
+      afterDot = false;
+      lastIdent = null;
+      i++;
+      continue;
+    }
+    if (isJsIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < n && isJsIdentPart(templateStr[i])) i++;
+      const word = templateStr.slice(start, i);
+      if (afterDot) {
+        expectExpr = false;
+        lastIdent = null;
+      } else {
+        expectExpr = REGEX_PRECEDING_KEYWORDS.has(word);
+        lastIdent = word;
+      }
+      afterDot = false;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      i++;
+      while (i < n && /[0-9a-zA-Z_.]/.test(templateStr[i])) i++;
+      expectExpr = false;
+      afterDot = false;
+      lastIdent = null;
+      continue;
+    }
+    afterDot = false;
+    lastIdent = null;
     i++;
   }
   return contexts;
@@ -966,9 +1631,10 @@ function prioritizeJsAttempts(attempts, valExpr) {
 //   (a) `quote` is strictly forbidden in `slotNode` (e.g. `replace(/"/g, '')` or
 //       `not(contains(T, "\""))`) AND `\\` is strictly forbidden (so it cannot
 //       escape the closing literal quote to merge two string literals!), OR
-//   (b) `slotNode` is a `str.replace_all` chain that escapes `\\` -> `\\\\`
-//       BEFORE escaping `quote` -> `\\` + `quote`, with no later replacement
-//       re-introducing `\\` or `quote`.
+//   (b) `slotNode` is a `str.replace_all` chain preserving the invariant that
+//       every `quote` is escaped by an odd number of `\\` and no trailing odd
+//       run of `\\` exists (accounting for any later op that strips/alters `\\`
+//       or re-escapes `quote`).
 function slotCannotBreakJsString(slotNode, quote, guards) {
   if (slotNode && slotNode.op === 'js.jsonStringifyInner' && quote === '"') {
     // JSON.stringify(str) always escapes `\\` -> `\\\\`, `"` -> `\\"`,
@@ -987,26 +1653,72 @@ function slotCannotBreakJsString(slotNode, quote, guards) {
       ops.unshift({ needle: cur.args[1].lit, repl: cur.args[2].lit });
       cur = cur.args[0];
     }
-    let bsDoubled = false;
-    let quoteEscaped = false;
+    const baseForbid = forbiddenChars(cur, guards);
+    let noQuote = baseForbid.has(quote);
+    let noBs = baseForbid.has('\\');
+    let onlyEvenBs = noBs;
+    let safe = noQuote && noBs;
+
     for (let i = 0; i < ops.length; i++) {
       const { needle, repl } = ops[i];
-      if (needle === '\\' && repl === '\\\\') {
-        bsDoubled = true;
-        // Re-doubling backslashes after quote escaping would turn `\"` into `\\"`.
-        quoteEscaped = false;
-      } else if (needle === '\\' && repl.indexOf('\\') < 0 && repl.indexOf(quote) < 0) {
-        bsDoubled = true;
-      } else if (needle === quote && repl === '\\' + quote && bsDoubled) {
-        quoteEscaped = true;
-      } else if (needle === quote && repl.indexOf(quote) < 0 && repl.indexOf('\\') < 0) {
-        quoteEscaped = true;
+      const needleHasBs = needle.indexOf('\\') >= 0;
+      const needleHasQ = needle.indexOf(quote) >= 0;
+      const replHasBs = repl.indexOf('\\') >= 0;
+      const replHasQ = repl.indexOf(quote) >= 0;
+
+      if (!needleHasBs && !needleHasQ && !replHasBs && !replHasQ) {
+        continue;
+      }
+      if (needle === '\\') {
+        if (noBs) continue;
+        if (repl === '\\\\') {
+          // Doubling backslashes pairs all `\\` runs, but turns `\"` into `\\"`
+          // unless no `quote` characters exist at all.
+          onlyEvenBs = true;
+          safe = noQuote;
+        } else if (!replHasBs && !replHasQ) {
+          // Stripping/replacing `\\` destroys any prior `\"` escaping!
+          noBs = true;
+          onlyEvenBs = true;
+          safe = noQuote;
+        } else {
+          noBs = !replHasBs;
+          if (replHasQ) noQuote = false;
+          onlyEvenBs = noBs;
+          safe = noQuote && noBs;
+        }
+      } else if (needle === quote) {
+        if (noQuote) continue;
+        if (repl === '\\' + quote) {
+          if (onlyEvenBs) {
+            safe = true;
+            noQuote = false;
+            noBs = false;
+            onlyEvenBs = false;
+          } else {
+            safe = false;
+            noQuote = false;
+            noBs = false;
+            onlyEvenBs = false;
+          }
+        } else if (!replHasQ && !replHasBs) {
+          // Removing `quote` is only safe if no unpaired `\\` (e.g. from prior `\"`) remains!
+          noQuote = true;
+          safe = onlyEvenBs;
+        } else {
+          noQuote = !replHasQ;
+          if (replHasBs) noBs = false;
+          onlyEvenBs = noBs;
+          safe = noQuote && noBs;
+        }
       } else {
-        if (repl.indexOf('\\') >= 0) bsDoubled = false;
-        if (repl.indexOf(quote) >= 0) quoteEscaped = false;
+        if (replHasBs) { noBs = false; onlyEvenBs = false; safe = false; }
+        if (replHasQ) { noQuote = false; safe = false; }
+        if (needleHasBs) { onlyEvenBs = noBs; safe = noQuote && noBs; }
+        if (needleHasQ) { safe = noQuote && onlyEvenBs; }
       }
     }
-    if (bsDoubled && quoteEscaped) return true;
+    return safe;
   }
   return false;
 }
@@ -1053,22 +1765,20 @@ function jsSlotsProvablyInert(valExpr, pathExpr, exploitName, opts) {
   return true;
 }
 
-module.exports = {
-  parseSmtTree,
+module.exports = Object.freeze({
   segmentAlphabetForbidsPayload,
   payloadCanOccur,
   viableOpaqueSegments,
   singleReplaceSegments,
   replaceAllSegments,
-  evalSmtString,
   htmlPocExecutes,
   classifyHtmlContexts,
   htmlSlotsProvablyInert,
   prioritizeHtmlAttempts,
-  HTML_ORACLE_EXPLOITS,
+  HTML_ORACLE_EXPLOITS: PUBLIC_HTML_ORACLE_EXPLOITS,
   jsCodePocExecutes,
   classifyJsContexts,
   jsSlotsProvablyInert,
   prioritizeJsAttempts,
-  JS_ORACLE_EXPLOITS,
-};
+  JS_ORACLE_EXPLOITS: PUBLIC_JS_ORACLE_EXPLOITS,
+});

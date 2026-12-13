@@ -1,0 +1,2595 @@
+// transfer/interproc.js — interprocedural call dispatch, k-CFA summary caching
+// (keyed by EffectSummary + structured ctx epoch snapshots), Promise boxes,
+// channels, callbacks, and entry-point registration.
+//
+// Strictly iterative, zero silent catches, zero circular requires (wired via
+// createInterproc(deps) from transfer.js).
+
+'use strict';
+
+const { OP } = require('../ir.js');
+const D = require('../domain.js');
+const { REASONS } = require('../assumptions.js');
+const TDB = require('../typedb.js');
+const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
+const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
+
+function createInterproc(deps) {
+  const {
+    hasOwn, dbType, dbEvent, mergeLabelSets, unwrapPromiseVariant, unwrapPromiseValue,
+    collectReachableHeapTaint, getAnalyseFunction, iteratedElementTypeForValue,
+    getCapturedSlotKeySet, currentEnvCellId, evalObjectHasKey,
+    markMayThrow, markDefiniteThrow, markEscapedObjIds, markEscapedArgsValue,
+    recordCallTaintEscapes, unresolvedCalleeReason, resolveCallReturnViaDB,
+    applyCallWrites, siteObjId, applyConstructCore, allocRestArray, writeHeapCell,
+    recordSourceDelivery, sourceLabelToReason, maybeEmitSinkFlowForCall,
+    resolveCallDescriptor, isDomMutationType,
+    isArrayCell, allocArrayFromValues, applyBuiltinMethodCall,
+    resolveProxyChain, propLookupForVariant, writeHeapMeta,
+    implicitCallInstr,
+  } = deps;
+
+  // --- SetProp / SetIndex / SetGlobal -------------------------------------
+
+  function channelKeyForTarget(state, targetVal) {
+    if (!state || !state.heap || !targetVal || targetVal.kind !== D.V.OBJECT || !targetVal.objId) {
+      return null;
+    }
+    const cell = D.overlayGet(state.heap, targetVal.objId);
+    if (!cell) return null;
+    if (cell.kind === 'MessagePort') {
+      return { key: 'port:' + targetVal.objId, isBroadcast: false, ownerObjId: targetVal.objId };
+    }
+    if (cell.kind === 'BroadcastChannel') {
+      const cn = D.cellMeta(cell, 'channelName');
+      if (cn && cn.kind === D.V.CONCRETE && typeof cn.value === 'string') {
+        return { key: 'bc:' + cn.value, isBroadcast: true, ownerObjId: targetVal.objId };
+      }
+    }
+    return null;
+  }
+
+  // --- Callable resolution ---------------------------------------------------
+  //
+  // Every place the platform accepts "a function to call later"
+  // (event listeners, `on*` handlers, timers, observers, promise
+  // reactions, callbacks handed to unanalysed code) goes through
+  // `resolveCallableTargets`, so they all agree on what counts as
+  // callable:
+  //
+  //   * a closure;
+  //   * a `.bind()` result — unwrapped to its target with the bound
+  //     `this` and the bound leading arguments;
+  //   * an EventListener object (`{ handleEvent(e) {…} }`) where the
+  //     API takes one — the method, with the object as `this`;
+  //   * a promise resolver / rejecter (`setTimeout(resolve, 10)`);
+  //   * a Disjunct of the above — each variant.
+  //
+  // Each target is `{ closure | native, thisValue, boundArgs, hasBoundThis }`.
+  // `unknown` is true when some variant may be a function the engine
+  // cannot see into (an untyped Opaque, a value from unanalysed
+  // code): the caller reports that the callback body is unanalysed.
+  function resolveCallableTargets(ctx, state, value, loc, opts) {
+    const targets = [];
+    let unknown = false;
+    const acceptListenerObject = !!(opts && opts.listenerObject);
+    const seenObjs = new Set();
+    const work = [{ v: value, thisValue: null, boundArgs: [], hasBoundThis: false }];
+    while (work.length > 0) {
+      const item = work.pop();
+      let v = item.v;
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let i = v.variants.length - 1; i >= 0; i--) {
+          work.push({ v: v.variants[i], thisValue: item.thisValue, boundArgs: item.boundArgs, hasBoundThis: item.hasBoundThis });
+        }
+        continue;
+      }
+      let thisValue = item.thisValue;
+      let boundArgs = item.boundArgs;
+      let hasBoundThis = item.hasBoundThis;
+      if (v.boundCall) {
+        const b = unwrapBoundCall(v, null, []);
+        // A bound function ignores the `this` it is called with.
+        thisValue = b.thisValue;
+        hasBoundThis = true;
+        boundArgs = (b.args || []).concat(boundArgs);
+        v = b.callee;
+        if (!v) continue;
+        if (v.kind === D.V.DISJUNCT) {
+          work.push({ v, thisValue, boundArgs, hasBoundThis });
+          continue;
+        }
+      }
+      if (v.kind === D.V.CLOSURE && v.functionId) {
+        targets.push({ closure: v, native: null, thisValue, boundArgs, hasBoundThis });
+        continue;
+      }
+      if (v._promiseResolveToken || v._promiseRejectToken) {
+        targets.push({ closure: null, native: v, thisValue, boundArgs, hasBoundThis });
+        continue;
+      }
+      if (v.kind === D.V.BOUND_METHOD) continue;          // native method: nothing to walk
+      if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+          v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST) {
+        continue;                                          // not a function
+      }
+      if (v.kind === D.V.OBJECT && v.objId) {
+        const cell = D.overlayGet(state.heap, v.objId);
+        const pt = cell && cell.kind === 'Proxy' ? D.cellMeta(cell, 'proxyTarget') : null;
+        if (pt) {
+          if (!seenObjs.has(v.objId)) {
+            seenObjs.add(v.objId);
+            work.push({ v: pt, thisValue, boundArgs, hasBoundThis });
+          }
+          continue;
+        }
+        if (acceptListenerObject && !seenObjs.has(v.objId)) {
+          seenObjs.add(v.objId);
+          const he = propLookupForVariant(ctx, state, v, { propName: 'handleEvent' }, loc);
+          if (he && he.kind !== D.V.BOTTOM && !(he.kind === D.V.CONCRETE && he.value == null)) {
+            work.push({ v: he, thisValue: v, boundArgs: [], hasBoundThis: true });
+          }
+        }
+        continue;
+      }
+      if (v.kind === D.V.OPAQUE) {
+        // A typed platform value that is not a function type is not callable.
+        const td = v.typeName ? dbType(ctx.typeDB, v.typeName) : null;
+        if (td && !td.call && !td.construct) continue;
+        if (td && (td.call || td.construct)) continue;    // native callable: nothing to walk
+        if (v.typeName && v.typeName !== 'Function' && v.typeName !== 'Object') continue;
+        unknown = true;
+        continue;
+      }
+      if (v.kind === D.V.TOP) unknown = true;
+    }
+    return { targets, unknown };
+  }
+
+  async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue) {
+    if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
+    if (!ctx._channelListeners) ctx._channelListeners = new Map();
+    let list = ctx._channelListeners.get(chanInfo.key);
+    if (!list) { list = []; ctx._channelListeners.set(chanInfo.key, list); }
+    if (!list.some(item => item.cb.functionId === cb.functionId && item.ownerObjId === chanInfo.ownerObjId)) {
+      list.push({ cb, loc, instr: instr || null, thisValue: thisValue || null, ownerObjId: chanInfo.ownerObjId });
+    }
+    if (ctx._channelMessages && ctx._channelMessages.has(chanInfo.key)) {
+      if (!ctx._channelFired) ctx._channelFired = new Set();
+      const msgs = ctx._channelMessages.get(chanInfo.key);
+      for (let mi = 0; mi < msgs.length; mi++) {
+        const msg = msgs[mi];
+        if (chanInfo.isBroadcast && msg.senderObjId === chanInfo.ownerObjId) continue;
+        const fireKey = chanInfo.key + ':' + cb.functionId + ':' + msg.fp;
+        if (ctx._channelFired.has(fireKey)) continue;
+        ctx._channelFired.add(fireKey);
+        const r = await invokeCalleeValue(
+          ctx, state, instr || { _id: 'ch_ev' }, cb,
+          thisValue || D.concrete(undefined, undefined, loc),
+          [msg.evRef], loc
+        );
+        state = r.state;
+      }
+    }
+    return state;
+  }
+
+  // Register `on*` event handler assignments (e.g. `window.onmessage = fn`,
+  // `el.onclick = fn`, `onmessage = fn`) on the callback fixpoint queue.
+  // Returns true if at least one closure handler was registered.
+  async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
+    if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
+      return false;
+    }
+    // `el.onclick = f` calls `f` with `this` = `el`. Bound functions
+    // and promise resolvers are callable handlers too; an EventListener
+    // object is NOT (an `on*` property ignores non-callables).
+    const resolvedCb = resolveCallableTargets(ctx, state, val, loc, { listenerObject: false });
+    if (resolvedCb.targets.length === 0) {
+      if (resolvedCb.unknown && targetTypeName && isDomMutationType(ctx, targetTypeName)) {
+        ctx.assumptions.raise(
+          REASONS.OPAQUE_CALL,
+          'handler assigned to `' + targetTypeName + '.' + propName +
+            '` is not a function the analysis can resolve — its body is not analysed',
+          loc
+        );
+      }
+      return false;
+    }
+    const db = ctx.typeDB;
+    const evName = propName.slice(2).toLowerCase();
+    const mapped = dbEvent(db, evName);
+    let firstParamType = (mapped && dbType(db, mapped)) ? mapped : null;
+    if (!firstParamType && targetTypeName) {
+      firstParamType = defaultEventTypeFor(db, targetTypeName, evName);
+    }
+    const handlerContext = {
+      event: evName,
+      registrationSite: loc,
+      calleeName: (targetTypeName ? targetTypeName + '.' : '') + propName,
+    };
+    const chanInfo = evName === 'message' ? channelKeyForTarget(state, targetVal) : null;
+    // The global object's handlers (`window.onmessage = f`, bare
+    // `onmessage = f`) run with `this` = window, which is the default.
+    const targetIsGlobal = !!(targetVal && targetVal.domCell === 'dom:global:window');
+    const platformThis = (targetVal && !targetIsGlobal) ? targetVal : null;
+    for (const target of resolvedCb.targets) {
+      const callOpts = {
+        native: target.native,
+        thisValue: target.hasBoundThis ? target.thisValue : platformThis,
+        boundArgs: target.boundArgs,
+        eventTarget: targetVal || null,
+      };
+      if (chanInfo && target.closure) {
+        await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal);
+      }
+      await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
+    }
+    return true;
+  }
+
+
+  // --- Wave 12b: trace-enrichment recorders -------------------------------
+  //
+  // Every observation the consumers need flows into a
+  // dedicated trace field. Consumers read these arrays via the
+  // query.* functions. Records are generic and consumer-
+  // agnostic: a single record can serve multiple consumers.
+
+
+
+
+  // walkCallbackArgs — interprocedural walk of callback
+  // arguments to registration APIs (addEventListener, setTimeout,
+  // setInterval, requestAnimationFrame, queueMicrotask, etc.).
+  //
+  // The TypeDB's method descriptor declares `callbackArgs: [N, ...]`
+  // listing argument indices that receive a function value the
+  // runtime will invoke later.
+  async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, callee) {
+    const db = ctx.typeDB;
+    if (!db) return;
+    const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
+    for (const tv of thisVariants) {
+      const resolved = resolveCallDescriptor(db, instr, callee, tv, false);
+      const desc = resolved && resolved.desc;
+      if (!desc || !Array.isArray(desc.callbackArgs) || desc.callbackArgs.length === 0) continue;
+
+      // Infer the typeName of the callback's first parameter
+      // when the descriptor declares `callbackEventNameArg`.
+      let firstParamType = null;
+      let eventName = null;
+      if (typeof desc.callbackEventNameArg === 'number' && db.eventMap) {
+        const evNameVal = argValues[desc.callbackEventNameArg];
+        if (evNameVal && evNameVal.kind === D.V.CONCRETE &&
+            typeof evNameVal.value === 'string') {
+          eventName = evNameVal.value;
+          const mapped = dbEvent(db, eventName);
+          if (mapped && dbType(db, mapped)) {
+            firstParamType = mapped;
+          }
+        }
+      }
+
+      const handlerContext = eventName
+        ? { event: eventName, registrationSite: loc, calleeName: resolved.prop || instr.methodName || instr.calleeName || null }
+        : null;
+
+      // Promise resolution (`p.then(cb)`).
+      let firstParamValue = null;
+      if (desc.callbackResolvesReceiver && tv) {
+        if (tv.resolutionValue) {
+          firstParamValue = tv.resolutionValue;
+          if (!firstParamType && firstParamValue.typeName) {
+            firstParamType = firstParamValue.typeName;
+          }
+        }
+        const inner = firstParamValue ? null : (tv.innerType || null);
+        if (inner && dbType(db, inner)) {
+          firstParamType = inner;
+          firstParamValue = D.opaque(tv.assumptionIds || [], inner, loc,
+            tv.labels);
+          if (tv.formula) firstParamValue = D.withFormula(firstParamValue, tv.formula);
+          if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+            firstParamValue = D.withSanitizedFor(firstParamValue, tv.sanitizedFor);
+          }
+          if (tv.jsonDecoded) {
+            firstParamValue = Object.freeze(Object.assign({}, firstParamValue, { jsonDecoded: true }));
+          }
+        } else if (!firstParamValue && tv.kind !== D.V.BOTTOM) {
+          firstParamValue = tv;
+          if (!firstParamType && tv.typeName) firstParamType = tv.typeName;
+        }
+      }
+
+      // Headers / URLSearchParams / FormData `.forEach((value, key) => ...)`:
+      // supply the collection's tainted (or stored heap) value parameter.
+      let skipEmptyLiveForEach = false;
+      if (!firstParamValue && tv &&
+          (tv.typeName === 'Headers' || tv.typeName === 'URLSearchParams' || tv.typeName === 'FormData')) {
+        firstParamType = 'String';
+        const srcLabel = tv.typeName === 'URLSearchParams' ? 'url'
+          : (tv.typeName === 'FormData' ? 'postMessage' : 'network');
+        if (tv.kind === D.V.OBJECT && tv.objId) {
+          const spCell = D.overlayGet(state.heap, tv.objId);
+          let joinedV = null;
+          if (spCell) {
+            if (spCell.entries) {
+              for (const k in spCell.entries) {
+                const fv = spCell.entries[k];
+                if (fv) joinedV = joinedV ? D.join(joinedV, fv) : fv;
+              }
+            }
+            const anyV = D.cellMeta(spCell, 'any');
+            if (anyV) joinedV = joinedV ? D.join(joinedV, anyV) : anyV;
+            if (D.cellMeta(spCell, 'tainted')) {
+              const uv = D.opaque(tv.assumptionIds || [], 'String', loc,
+                mergeLabelSets(tv.labels, D.freezeSet([srcLabel])));
+              joinedV = joinedV ? D.join(joinedV, uv) : uv;
+            }
+          }
+          if (joinedV) {
+            firstParamValue = joinedV;
+          } else if (spCell && !D.cellMeta(spCell, 'tainted')) {
+            skipEmptyLiveForEach = true;
+          }
+        }
+        if (!firstParamValue && !skipEmptyLiveForEach) {
+          const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+          if (tv.typeName === 'URLSearchParams') {
+            const a = ctx.assumptions.raise(
+              sourceLabelToReason('url'),
+              'URLSearchParams.forEach yields attacker-controlled query values',
+              loc,
+              { chain: chainIds.length > 0 ? chainIds : undefined }
+            );
+            chainIds.push(a.id);
+            recordSourceDelivery(ctx, 'url', 'location-search', a.id);
+          }
+          firstParamValue = D.opaque(chainIds, 'String', loc,
+            mergeLabelSets(tv.labels, D.freezeSet([srcLabel])));
+        }
+      }
+      if (skipEmptyLiveForEach) continue;
+
+      const extraCbArgs = (typeof desc.callbackExtraArgsFrom === 'number' &&
+        argValues.length > desc.callbackExtraArgsFrom)
+        ? argValues.slice(desc.callbackExtraArgsFrom)
+        : null;
+
+      const msgChanInfo = eventName === 'message' ? channelKeyForTarget(state, tv) : null;
+      for (const idx of desc.callbackArgs) {
+        if (typeof idx !== 'number') continue;
+        const cbValue = argValues[idx];
+        if (!cbValue) continue;
+        let cbParamType = firstParamType;
+        let cbParamVal = firstParamValue;
+        if (desc.callbackRejectArg === idx) {
+          // Definitely-fulfilled Promise (e.g. `Promise.resolve(x)`) cannot reject.
+          if (tv && tv.typeName === 'Promise' && tv.resolutionValue && !tv.rejectionValue && !tv._promiseBox) {
+            continue;
+          }
+          cbParamVal = (tv && tv.rejectionValue) ? tv.rejectionValue : null;
+          cbParamType = (cbParamVal && cbParamVal.typeName) ? cbParamVal.typeName : null;
+        } else if (tv && tv.typeName === 'Promise' && tv.rejectionValue && !tv.resolutionValue && !tv._promiseBox &&
+                   instr.methodName === 'then' && idx === 0) {
+          // Definitely-rejected Promise (e.g. `Promise.reject(e)`) cannot fulfill.
+          continue;
+        }
+        // Typed iterable callback (`NodeList.forEach(el => ...)`):
+        // prefer the receiver's selector-narrowed `innerType` before
+        // falling back to generic `iteratesType` (e.g. `HTMLElement`).
+        if (!cbParamType && desc.args && desc.args[idx] &&
+            desc.args[idx].usesReceiverIteratesType && tv) {
+          const iterType = iteratedElementTypeForValue(ctx, tv);
+          if (iterType) cbParamType = iterType;
+        }
+        // An event listener runs with `this` = the EventTarget it was
+        // added to (`event.currentTarget`); every other callback API
+        // calls with `this` undefined (the global object in sloppy code).
+        const isListenerApi = typeof desc.callbackEventNameArg === 'number';
+        const platformThis = isListenerApi ? (tv || null) : null;
+        // An untyped target (`es.addEventListener('update', …)` on an
+        // EventSource) still delivers its type's default event.
+        if (isListenerApi && !cbParamType && tv && tv.typeName) {
+          const dflt = defaultEventTypeFor(db, tv.typeName, eventName);
+          if (dflt) cbParamType = dflt;
+        }
+        const resolvedCb = resolveCallableTargets(ctx, state, cbValue, loc, { listenerObject: isListenerApi });
+        if (resolvedCb.unknown) {
+          ctx.assumptions.raise(
+            REASONS.OPAQUE_CALL,
+            'callback passed to `' + (resolved.prop || instr.methodName || instr.calleeName || 'call') +
+              '` is not a function the analysis can resolve — its body is not analysed',
+            loc
+          );
+        }
+        for (const target of resolvedCb.targets) {
+          const v = target.closure;
+          const callOpts = {
+            native: target.native,
+            thisValue: target.hasBoundThis ? target.thisValue : platformThis,
+            boundArgs: target.boundArgs,
+            eventTarget: isListenerApi ? (tv || null) : null,
+          };
+          // A reaction on a boxed promise reads its argument from the box
+          // every time it is walked, and its result settles the promise
+          // `.then()` returned.
+          if (tv && tv._promiseBox && (instr.methodName === 'then' || instr.methodName === 'catch')) {
+            callOpts.promiseBox = tv._promiseBox;
+            callOpts.promiseReject = desc.callbackRejectArg === idx;
+            callOpts.derivedBox = derivedPromiseBox(ctx, tv._promiseBox, instr);
+          }
+          if (!v) {
+            // Promise resolver used directly as the callback.
+            await walkCallback(ctx, state, null, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
+            continue;
+          }
+          {
+            if (msgChanInfo) {
+              await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv);
+            }
+            if (eventName) {
+              if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
+              let list = ctx._customEventListeners.get(eventName);
+              if (!list) { list = []; ctx._customEventListeners.set(eventName, list); }
+              if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
+                list.push({ cb: v, loc, instr, thisValue: callOpts.thisValue || tv || null });
+              }
+              if (!cbParamVal && ctx._dispatchedEvents && ctx._dispatchedEvents.has(eventName)) {
+                cbParamVal = ctx._dispatchedEvents.get(eventName);
+                if (!cbParamType && cbParamVal && cbParamVal.typeName) {
+                  cbParamType = cbParamVal.typeName;
+                }
+              }
+            }
+            // For `Promise.prototype.then/catch`, `builtins/core.js` already walks
+            // settled callbacks synchronously and hooks pending deferred boxes via
+            // `box.onFulfilled`/`box.onRejected`. Skip redundant post-top
+            // re-registration when any continuation passed to this `.then(a, u)`
+            // is already active on the call stack (mutually-recursive async step
+            // pairs like `_asyncToGenerator`'s `Promise.resolve(s).then(a, u)`).
+            if (tv && tv.typeName === 'Promise' &&
+                (instr.methodName === 'then' || instr.methodName === 'catch') &&
+                state.callStack && state.callStack.length > 0) {
+              let anyCbOnStack = false;
+              for (const cidx of desc.callbackArgs) {
+                if (typeof cidx !== 'number' || !argValues[cidx]) continue;
+                for (const cv of D.disjunctVariants(argValues[cidx])) {
+                  if (cv && cv.kind === D.V.CLOSURE && cv.functionId &&
+                      state.callStack.some(f => f.funcId === cv.functionId)) {
+                    anyCbOnStack = true;
+                    break;
+                  }
+                }
+                if (anyCbOnStack) break;
+              }
+              if (anyCbOnStack) continue;
+            }
+            await walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
+          }
+        }
+      }
+    }
+  }
+
+  // Event type a target delivers for an event name the global
+  // `eventMap` does not classify, declared on the target's type as
+  // `eventTypes: { '*': 'MessageEvent', open: 'Event', … }`.
+  function defaultEventTypeFor(db, typeName, eventName) {
+    const seen = new Set();
+    let cur = typeName;
+    while (typeof cur === 'string' && cur && !seen.has(cur)) {
+      seen.add(cur);
+      const td = dbType(db, cur);
+      if (!td) return null;
+      if (td.eventTypes) {
+        const et = (eventName != null && hasOwn(td.eventTypes, eventName))
+          ? td.eventTypes[eventName]
+          : (hasOwn(td.eventTypes, '*') ? td.eventTypes['*'] : null);
+        if (et && dbType(db, et)) return et;
+        if (et) return null;
+      }
+      cur = td.extends || null;
+    }
+    return null;
+  }
+
+  // walkCallback — REGISTRATION ONLY (post-fixpoint redesign).
+  //
+  // Records the callback on `ctx._registeredCallbacks` so the
+  // whole-program fixpoint driver (src/index.js) can re-walk it
+  // against the accumulated post-top heap.
+  // Resolve a single closure capture entry against the live caller
+  // state (preferring exact call-site `liveBindings[slotKey]`, then
+  // live enclosing call-stack `_liveSlots[slotKey]`, then creation-time
+  // snapshot `c.value`, and finally direct `c.outerReg` for legacy
+  // closures without a `slotKey`).
+  function resolveCaptureValue(ctx, state, instr, c) {
+    if (!c || c.innerReg == null) return null;
+    if (c.slotKey) {
+      if (instr && instr.liveBindings && instr.liveBindings[c.slotKey] != null) {
+        const live = D.getReg(state, instr.liveBindings[c.slotKey]);
+        if (live && live.kind !== D.V.BOTTOM) return live;
+      }
+      if (ctx._liveSlots && ctx._liveSlots[c.slotKey] != null) {
+        const ancestorVal = ctx._liveSlots[c.slotKey];
+        if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) return ancestorVal;
+      }
+      // Escaped closure reading a hoisted or reassigned outer lexical binding
+      // (e.g. UMD/IIFE factory `var e = {}; e = function() { new e.Req(); }; e.Req = R; return e;`):
+      // consult the persisted lexical environment cell on the heap once the
+      // declaring function has exited.
+      const isMutatedOrHoisted = !c.value || c.value.kind === D.V.BOTTOM ||
+        (c.finalOuterReg != null && c.finalOuterReg !== c.outerReg);
+      if (isMutatedOrHoisted && c.envCellId && state && state.heap) {
+        const ec = D.overlayGet(state.heap, c.envCellId);
+        if (ec && ec.fields && ec.fields[c.slotKey] && ec.fields[c.slotKey].kind !== D.V.BOTTOM) {
+          return ec.fields[c.slotKey];
+        }
+      }
+      if (c.value && c.value.kind !== D.V.BOTTOM) return c.value;
+      if (c.outerReg != null) {
+        const live = D.getReg(state, c.outerReg);
+        if (live && live.kind !== D.V.BOTTOM) return live;
+      }
+      return null;
+    }
+    if (c.outerReg != null) {
+      const live = D.getReg(state, c.outerReg);
+      if (live && live.kind !== D.V.BOTTOM) return live;
+    }
+    if (c.value && c.value.kind !== D.V.BOTTOM) return c.value;
+    return null;
+  }
+
+  // Build merged live-slot values map for a call site so nested
+  // helper calls inside a closure's defining function still observe
+  // the defining function's live mutated bindings.
+  function buildMergedLiveSlots(ctx, state, instr) {
+    const prev = ctx._liveSlots || null;
+    let curFn = null;
+    if (ctx && ctx.module && ctx._currentFnId) {
+      if (!ctx.module._fnById) {
+        const m = new Map();
+        for (const f of ctx.module.functions || []) m.set(f.id, f);
+        if (ctx.module.top) m.set(ctx.module.top.id, ctx.module.top);
+        ctx.module._fnById = m;
+      }
+      curFn = ctx.module._fnById.get(ctx._currentFnId) || null;
+    }
+    const hasFinalSlots = !!(curFn && curFn._finalSlotRegs);
+    const hasLiveBindings = !!(instr && instr.liveBindings);
+    if (!hasLiveBindings && !hasFinalSlots) return prev;
+    const merged = prev ? Object.assign(Object.create(null), prev) : Object.create(null);
+    // Include captured slots from exited lexical blocks or earlier ES module
+    // frames within the active function (e.g. an ES module's `const p = () => b()`
+    // called later from an importing module after `module_exit` popped `b`'s frame).
+    if (hasFinalSlots) {
+      const capturedKeys = getCapturedSlotKeySet(ctx);
+      for (const sk in curFn._finalSlotRegs) {
+        if (capturedKeys && !capturedKeys.has(sk)) continue;
+        if (hasLiveBindings && instr.liveBindings[sk] != null) continue;
+        const v = D.getReg(state, curFn._finalSlotRegs[sk]);
+        if (v && v.kind !== D.V.BOTTOM) merged[sk] = v;
+      }
+    }
+    if (hasLiveBindings) {
+      for (const slotKey in instr.liveBindings) {
+        const reg = instr.liveBindings[slotKey];
+        const v = D.getReg(state, reg);
+        if (v && v.kind !== D.V.BOTTOM) merged[slotKey] = v;
+      }
+    }
+    return merged;
+  }
+
+  // registerCallable — the single registration entry point. Resolves
+  // `value` to its callable targets and queues each for the
+  // whole-program fixpoint with the platform's calling convention:
+  //
+  //   spec.thisValue     the `this` the platform supplies (the
+  //                      EventTarget for a listener); a bound
+  //                      function's own `this` takes precedence and
+  //                      arrow functions ignore both.
+  //   spec.eventTarget   the object the event is dispatched on, used
+  //                      to type `event.currentTarget` (and `target`
+  //                      when the target cannot have descendants).
+  //   spec.listenerObject accept `{ handleEvent }` objects.
+  //
+  // Returns the number of targets registered. A callable the engine
+  // cannot resolve raises a soundness assumption: its body, and any
+  // sink in it, is not analysed.
+  async function registerCallable(ctx, state, value, loc, spec) {
+    const res = resolveCallableTargets(ctx, state, value, loc, { listenerObject: !!spec.listenerObject });
+    for (const t of res.targets) {
+      await walkCallback(
+        ctx, state, t.closure, loc, spec.firstParamType || null, spec.handlerContext || null,
+        spec.firstParamValue || null, spec.extraArgs || null, !!spec.opaqueFallback,
+        {
+          native: t.native,
+          thisValue: t.hasBoundThis ? t.thisValue : (spec.thisValue || null),
+          boundArgs: t.boundArgs,
+          eventTarget: spec.eventTarget || null,
+        }
+      );
+    }
+    if (res.unknown && !spec.silentUnknown) {
+      ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'callback registered with `' + (spec.calleeLabel || 'a platform API') +
+          '` is not a function the analysis can resolve — its body is not analysed',
+        loc
+      );
+    }
+    return res.targets.length;
+  }
+
+  // --- Entry points ------------------------------------------------------------
+  //
+  // A function the analysed code never calls can still run: an
+  // `export`ed binding is called by whoever imports the module, and a
+  // function stored on the global object (`window.render = r`) by any
+  // other script on the page. Those are entry points. Each is queued
+  // for the whole-program fixpoint like a registered callback and
+  // walked with UNKNOWN arguments — opaque, untainted placeholders.
+  //
+  // Unknown, not attacker-controlled: an entry point's caller is other
+  // trusted code, so `export function show(el, h) { el.innerHTML = h }`
+  // alone is not a finding; a source read inside the function, or
+  // state the program itself tainted, is.
+  //
+  // A class is entered through an instance: the constructor runs once
+  // with unknown arguments and every prototype method is queued with
+  // that instance as `this` (static methods with the class). A plain
+  // object's function-valued properties are queued with the object as
+  // `this`. `registerEntryPoints` returns the state after any
+  // construction it performed.
+  async function registerEntryPoints(ctx, state, entries) {
+    for (const entry of entries) {
+      const value = entryPointValue(state, entry.value);
+      if (!value) continue;
+      for (const v of D.disjunctVariants(unwrapPromiseValue(value))) {
+        if (!v) continue;
+        if (v.kind === D.V.CLOSURE || v.boundCall) {
+          await registerEntryCallable(ctx, state, v, entry.name, null, entry.onlyIfUncalled);
+          continue;
+        }
+        if (v.kind !== D.V.OBJECT || !v.objId) continue;
+        const cell = D.overlayGet(state.heap, v.objId);
+        if (!cell) continue;
+        if (cell.kind === 'Class' || D.cellMeta(cell, 'ctor')) {
+          state = await registerEntryClass(ctx, state, v, cell, entry.name, entry.onlyIfUncalled);
+          continue;
+        }
+        if (cell.kind !== 'Object' && cell.kind !== 'object') continue;
+        if (cell.fields) {
+          for (const k in cell.fields) {
+            const fv = entryPointValue(state, cell.fields[k]);
+            if (fv) await registerEntryCallable(ctx, state, fv, entry.name + '.' + k, v, entry.onlyIfUncalled);
+          }
+        }
+      }
+    }
+    return state;
+  }
+
+  // A binding assigned from a nested function is held in a ClosureCell.
+  function entryPointValue(state, v) {
+    if (!v || v.kind === D.V.BOTTOM) return null;
+    if (v.kind === D.V.OBJECT && v.typeName === 'ClosureCell' && v.objId) {
+      const cc = D.overlayGet(state.heap, v.objId);
+      return (cc && cc.fields && cc.fields.v && cc.fields.v.kind !== D.V.BOTTOM) ? cc.fields.v : null;
+    }
+    return v;
+  }
+
+  function entryPointLoc(ctx, closure) {
+    const fn = closure && closure.functionId
+      ? ctx.module.functions.find(f => f.id === closure.functionId)
+      : null;
+    return (fn && (fn.location || fn.loc)) ||
+      (closure && closure.provenance && closure.provenance[0]) ||
+      { file: ctx.module.name, line: 0, col: 0, pos: 0 };
+  }
+
+  async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {
+    const res = resolveCallableTargets(ctx, state, value, null, { listenerObject: false });
+    for (const t of res.targets) {
+      if (!t.closure) continue;
+      await walkCallback(ctx, state, t.closure, entryPointLoc(ctx, t.closure), null, null, null, null, true, {
+        thisValue: t.hasBoundThis ? t.thisValue : (thisValue || null),
+        boundArgs: t.boundArgs,
+        entryPoint: name,
+        onlyIfUncalled: !!onlyIfUncalled,
+      });
+    }
+  }
+
+  async function registerEntryClass(ctx, state, classRef, classCell, name, onlyIfUncalled) {
+    if (!ctx._entryClassesDone) ctx._entryClassesDone = new Set();
+    if (ctx._entryClassesDone.has(classRef.objId)) return state;
+    ctx._entryClassesDone.add(classRef.objId);
+    // Construct one instance with unknown arguments.
+    const ctorVal = D.cellMeta(classCell, 'ctor');
+    const ctorFn = (ctorVal && ctorVal.kind === D.V.CLOSURE && ctorVal.functionId)
+      ? ctx.module.functions.find(f => f.id === ctorVal.functionId)
+      : null;
+    // Published on the global object and already instantiated by the
+    // analysed code: its callers are visible.
+    if (onlyIfUncalled && ctorFn && ctx._invokedFns && ctx._invokedFns.has(ctorFn.id)) return state;
+    const loc = entryPointLoc(ctx, ctorVal) || { file: ctx.module.name, line: 0, col: 0, pos: 0 };
+    const nParams = (ctorFn && ctorFn.params) ? ctorFn.params.length : 0;
+    const args = [];
+    for (let i = 0; i < nParams; i++) args.push(D.opaque([], null, loc));
+    const destReg = '%entry:' + name;
+    const synthInstr = {
+      op: OP.NEW, _id: 'entry:' + classRef.objId, dest: destReg, ctor: null, args: [], spreadAt: null,
+      calleeName: null,
+    };
+    const savedPath = ctx.currentPath;
+    ctx.currentPath = null;
+    let working = D.unfreezeState(D.freezeState(state));
+    const savedThrew = ctx._instrThrew;
+    working = await applyConstructCore(ctx, working, synthInstr, classRef, args, loc);
+    ctx._instrThrew = savedThrew;
+    ctx.currentPath = savedPath;
+    const instance = D.getReg(working, destReg);
+    working = clearThrowRegs(D.setReg(working, destReg, D.bottom()));
+    state = D.freezeState(working);
+    const thisForMethods = (instance && instance.kind !== D.V.BOTTOM) ? instance : null;
+    // Prototype methods and accessors (own and inherited) with the instance as `this`.
+    const seen = new Set();
+    let cls = classCell;
+    while (cls && !seen.has(cls)) {
+      seen.add(cls);
+      const protoMaps = [cls.protoFields, cls.protoGetters, cls.protoSetters, cls.protoSymbols];
+      for (let pi = 0; pi < protoMaps.length; pi++) {
+        const pm = protoMaps[pi];
+        if (!pm) continue;
+        for (const k in pm) {
+          const mv = pm[k];
+          if (mv) await registerEntryCallable(ctx, state, mv, name + '.prototype.' + k, thisForMethods, onlyIfUncalled);
+        }
+      }
+      const parent = D.cellMeta(cls, 'parent');
+      cls = (parent && parent.kind === D.V.OBJECT && parent.objId) ? D.overlayGet(state.heap, parent.objId) : null;
+    }
+    // Static methods with the class as `this`.
+    if (classCell.fields) {
+      for (const k in classCell.fields) {
+        const sv = classCell.fields[k];
+        if (sv && (sv.kind === D.V.CLOSURE || sv.boundCall)) {
+          await registerEntryCallable(ctx, state, sv, name + '.' + k, classRef, onlyIfUncalled);
+        }
+      }
+    }
+    return state;
+  }
+
+  function clearThrowRegs(state) {
+    return D.clearThrows(state);
+  }
+
+  async function walkCallback(ctx, state, closureValue, loc, firstParamType, handlerContext,
+                              firstParamValue, extraArgs, opaqueFallback, callOpts) {
+    const nativeCallee = (callOpts && callOpts.native) || null;
+    const calleeFn = closureValue
+      ? ctx.module.functions.find(f => f.id === closureValue.functionId)
+      : null;
+    if (!nativeCallee && (!calleeFn || !calleeFn.cfg)) return;
+    const cbThis = (callOpts && callOpts.thisValue) || null;
+    const boundArgs = (callOpts && callOpts.boundArgs && callOpts.boundArgs.length > 0)
+      ? callOpts.boundArgs.slice() : null;
+    const eventTarget = (callOpts && callOpts.eventTarget) || null;
+    const promiseBox = (callOpts && callOpts.promiseBox) || null;
+    const promiseReject = !!(callOpts && callOpts.promiseReject);
+    const derivedBox = (callOpts && callOpts.derivedBox) || null;
+
+    // Snapshot captures (preferring live slot value at registration
+    // time, falling back to the closure's applyFunc-time snapshot).
+    const closureCaptures = (closureValue && closureValue.captures) || [];
+    const resolvedCaptures = [];
+    for (const c of closureCaptures) {
+      if (!c || c.innerReg == null) continue;
+      const val = resolveCaptureValue(ctx, state, ctx._currentCallInstr || null, c);
+      if (val) resolvedCaptures.push({ innerReg: c.innerReg, value: val });
+    }
+
+    if (!ctx._registeredCallbacks) ctx._registeredCallbacks = [];
+    if (!ctx._registeredCallbackBySite) ctx._registeredCallbackBySite = new Map();
+    const capFp = resolvedCaptures.length > 0
+      ? resolvedCaptures.map(rc => rc.innerReg + '=' + D.valueFingerprint(rc.value)).join(',')
+      : '';
+    const extraFp = (extraArgs && extraArgs.length > 0)
+      ? '|x=' + extraArgs.map(D.valueFingerprint).join(',')
+      : '';
+    const bindFp = (cbThis ? '|t=' + D.valueFingerprint(cbThis) : '') +
+      (boundArgs ? '|b=' + boundArgs.map(D.valueFingerprint).join(',') : '') +
+      (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
+    const paramFp = (firstParamType || '') + '|' +
+      (firstParamValue ? D.valueFingerprint(firstParamValue) : '') + extraFp + bindFp;
+    const evKey = (handlerContext && handlerContext.event) || '';
+    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const calleeKey = calleeFn
+      ? (calleeFn.id || 0)
+      : ('native:' + (nativeCallee._promiseResolveToken || nativeCallee._promiseRejectToken || ''));
+    const key = calleeKey + '@' +
+      (loc && loc.file ? loc.file : '') + ':' +
+      (loc && loc.pos != null ? loc.pos : 0) +
+      '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp;
+    if (!ctx._registeredCallbackKeys) ctx._registeredCallbackKeys = new Set();
+    if (ctx._registeredCallbackKeys.has(key)) return;
+    ctx._registeredCallbackKeys.add(key);
+
+    // Merge re-registrations of the exact same `(fn, site, event, firstParamType,
+    // path, taintSig)` in place (joining captures/args) rather than appending
+    // redundant copies that differ only in untainted assumption chains or
+    // iteration-specific sibling values. Because `taintSig` includes every
+    // taint label and symbolic formula expression across captures/args, clean
+    // vs tainted registrations and distinct symbolic witnesses always stay
+    // completely separate.
+    const collectTaintSig = (v, lbls, forms) => {
+      if (!v) return;
+      if (v.labels && v.labels.size > 0) {
+        for (const l of v.labels) lbls.add(l);
+      }
+      if (v.formula && v.formula.sorts) {
+        for (const _ in v.formula.sorts) { forms.add(v.formula.expr); break; }
+      }
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let i = 0; i < v.variants.length; i++) collectTaintSig(v.variants[i], lbls, forms);
+      }
+    };
+    const sigLbls = new Set();
+    const sigForms = new Set();
+    collectTaintSig(firstParamValue, sigLbls, sigForms);
+    if (extraArgs) {
+      for (let i = 0; i < extraArgs.length; i++) collectTaintSig(extraArgs[i], sigLbls, sigForms);
+    }
+    for (let i = 0; i < resolvedCaptures.length; i++) {
+      collectTaintSig(resolvedCaptures[i].value, sigLbls, sigForms);
+    }
+    const taintSig = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
+      (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
+    if (cbThis) collectTaintSig(cbThis, sigLbls, sigForms);
+    if (boundArgs) {
+      for (let i = 0; i < boundArgs.length; i++) collectTaintSig(boundArgs[i], sigLbls, sigForms);
+    }
+    const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
+      (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
+    const siteKey = calleeKey + '@' +
+      (loc && loc.file ? loc.file : '') + ':' +
+      (loc && loc.pos != null ? loc.pos : 0) +
+      '|e=' + evKey + '|t=' + (firstParamType || '') + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig) +
+      '|bn=' + (boundArgs ? boundArgs.length : 0) +
+      (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
+    const prev = ctx._registeredCallbackBySite.get(siteKey);
+    if (prev) {
+      if (cbThis) prev.thisValue = prev.thisValue ? D.join(prev.thisValue, cbThis) : cbThis;
+      if (eventTarget) prev.eventTarget = prev.eventTarget ? D.join(prev.eventTarget, eventTarget) : eventTarget;
+      if (boundArgs && prev.boundArgs) {
+        for (let i = 0; i < boundArgs.length; i++) {
+          prev.boundArgs[i] = prev.boundArgs[i] ? D.join(prev.boundArgs[i], boundArgs[i]) : boundArgs[i];
+        }
+      }
+      prev.registrationPath = D.joinPaths(prev.registrationPath, ctx.currentPath || null);
+      const byReg = new Map();
+      for (let i = 0; i < prev.resolvedCaptures.length; i++) {
+        byReg.set(prev.resolvedCaptures[i].innerReg, prev.resolvedCaptures[i]);
+      }
+      for (let i = 0; i < resolvedCaptures.length; i++) {
+        const rc = resolvedCaptures[i];
+        const ex = byReg.get(rc.innerReg);
+        if (ex) ex.value = D.join(ex.value, rc.value);
+        else { prev.resolvedCaptures.push(rc); byReg.set(rc.innerReg, rc); }
+      }
+      if (firstParamValue) {
+        prev.firstParamValue = prev.firstParamValue
+          ? D.join(prev.firstParamValue, firstParamValue)
+          : firstParamValue;
+      }
+      if (extraArgs && extraArgs.length > 0) {
+        if (!prev.extraArgs) prev.extraArgs = extraArgs.slice();
+        else {
+          for (let i = 0; i < extraArgs.length; i++) {
+            prev.extraArgs[i] = prev.extraArgs[i]
+              ? D.join(prev.extraArgs[i], extraArgs[i])
+              : extraArgs[i];
+          }
+        }
+      }
+      return;
+    }
+    const entry = {
+      fn: calleeFn,
+      resolvedCaptures,
+      rawCaptures: closureCaptures,
+      firstParamType,
+      firstParamValue: firstParamValue || null,
+      extraArgs: extraArgs || null,
+      handlerContext,
+      registrationLoc: loc,
+      registrationPath: ctx.currentPath || null,
+      opaqueFallback: !!opaqueFallback,
+      native: nativeCallee,
+      thisValue: cbThis,
+      boundArgs,
+      eventTarget,
+      promiseBox,
+      promiseReject,
+      derivedBox,
+      entryPoint: (callOpts && callOpts.entryPoint) || null,
+      onlyIfUncalled: !!(callOpts && callOpts.onlyIfUncalled),
+    };
+    ctx._registeredCallbackBySite.set(siteKey, entry);
+    ctx._registeredCallbacks.push(entry);
+  }
+
+  // The Event object a listener receives, as far as the registration
+  // tells us: `currentTarget` is the object the listener sits on. For
+  // a target that cannot have descendants (XHR, WebSocket, FileReader,
+  // a Worker, `window` …) the event is dispatched AT it, so `target`
+  // and `srcElement` are the same object. A DOM Node may receive an
+  // event bubbling up from a descendant, so those stay unknown.
+  function refineEventParam(ctx, evVal, cb) {
+    const tgt = cb.eventTarget;
+    if (!tgt || !evVal || evVal.kind !== D.V.OPAQUE) return evVal;
+    const props = Object.assign(Object.create(null), evVal.refinedProps || null);
+    if (!hasOwn(props, 'currentTarget')) props.currentTarget = tgt;
+    let canBubbleFromDescendant = false;
+    for (const tv of D.disjunctVariants(tgt)) {
+      const tn = tv && tv.typeName;
+      if (!tn || D.typeChainIncludes(ctx.typeDB, tn, 'Node') || tn === 'Window') {
+        canBubbleFromDescendant = true;
+        break;
+      }
+    }
+    if (!canBubbleFromDescendant) {
+      if (!hasOwn(props, 'target')) props.target = tgt;
+      if (!hasOwn(props, 'srcElement')) props.srcElement = tgt;
+    }
+    return Object.freeze(Object.assign({}, evVal, { refinedProps: Object.freeze(props) }));
+  }
+
+  function buildCallbackInitState(ctx, cb, persistedState) {
+    let init = D.createStateSharingHeap(persistedState);
+    for (const rc of cb.resolvedCaptures) {
+      init = D.setReg(init, rc.innerReg, rc.value);
+    }
+    // For module-top-level or persisted-env captured variables initialized or
+    // updated after callback registration (e.g. `addEventListener('click', fn);
+    // const s = location.hash; function fn() { innerHTML = s; }`),
+    // pick up the live post-initialization value from `persistedState`.
+    if (cb.rawCaptures && cb.rawCaptures.length > 0 && persistedState) {
+      for (const c of cb.rawCaptures) {
+        if (!c || c.innerReg == null) continue;
+        if (c.isTopSlot && c.finalOuterReg != null) {
+          const postTopVal = D.getReg(persistedState, c.finalOuterReg);
+          if (postTopVal && postTopVal.kind !== D.V.BOTTOM) {
+            init = D.setReg(init, c.innerReg, postTopVal);
+            continue;
+          }
+        }
+        const isMutatedOrHoisted = !c.value || c.value.kind === D.V.BOTTOM ||
+          (c.finalOuterReg != null && c.finalOuterReg !== c.outerReg);
+        if (isMutatedOrHoisted && c.slotKey && c.envCellId && persistedState.heap) {
+          const ec = D.overlayGet(persistedState.heap, c.envCellId);
+          if (ec && ec.fields && ec.fields[c.slotKey] && ec.fields[c.slotKey].kind !== D.V.BOTTOM) {
+            init = D.setReg(init, c.innerReg, ec.fields[c.slotKey]);
+          }
+        }
+      }
+    }
+    // Lexical `this` register: nested arrow functions read the
+    // handler's `this` through it.
+    if (cb.fn.thisReg != null) {
+      init = D.setReg(init, cb.fn.thisReg, cb.thisValue ||
+        D.withDomCell(D.opaque([], 'Window', cb.registrationLoc), 'dom:global:window'));
+    }
+    const params = cb.fn.params || [];
+    const nBound = cb.boundArgs ? cb.boundArgs.length : 0;
+    if (!ctx._calledParamAssumptions) ctx._calledParamAssumptions = new Set();
+    for (let ppi = 0; ppi < params.length; ppi++) {
+      const paramReg = params[ppi];
+      // Arguments fixed by `.bind(thisArg, a, b)` come first; the
+      // runtime-supplied ones (event, timer args) follow.
+      if (ppi < nBound) {
+        init = D.setReg(init, paramReg, cb.boundArgs[ppi] || D.concrete(undefined, undefined, cb.registrationLoc));
+        continue;
+      }
+      const pi = ppi - nBound;
+      if (cb.extraArgs && pi < cb.extraArgs.length && cb.extraArgs[pi]) {
+        init = D.setReg(init, paramReg, cb.extraArgs[pi]);
+        continue;
+      }
+      const typeName = (pi === 0 && cb.firstParamType) ? cb.firstParamType : null;
+      const paramKey = cb.fn.id + ':' + paramReg;
+      let aId;
+      if (!ctx._calledParamAssumptions.has(paramKey)) {
+        // An entry point's caller is code outside the analysis: what it
+        // passes is unknown, and walking with an untainted placeholder
+        // can miss a flow that depends on it — a soundness assumption.
+        const a = cb.entryPoint
+          ? ctx.assumptions.raise(
+            REASONS.EXTERNAL_MODULE,
+            'parameter of entry point `' + cb.entryPoint + '` is supplied by a caller outside the analysed code — ' +
+              'walked with an unknown, untainted placeholder; a flow that depends on what the caller passes is not reported',
+            cb.registrationLoc,
+            { severity: 'soundness' }
+          )
+          : ctx.assumptions.raise(
+            REASONS.UI_INTERACTION,
+            'callback argument is supplied by the runtime — walking with an Opaque placeholder' +
+              (typeName ? ' typed as ' + typeName : ''),
+            cb.registrationLoc
+          );
+        aId = a.id;
+        ctx._calledParamAssumptions.add(paramKey);
+        ctx._calledParamAssumptionIds = ctx._calledParamAssumptionIds || Object.create(null);
+        ctx._calledParamAssumptionIds[paramKey] = aId;
+      } else {
+        aId = (ctx._calledParamAssumptionIds && ctx._calledParamAssumptionIds[paramKey]) || null;
+      }
+      // A known resolution value (see walkCallbackArgs) replaces
+      // the opaque placeholder for the first parameter, so taint
+      // carried by the promise reaches the handler body.
+      const p0 = pi === 0 ? callbackFirstArg(cb) : null;
+      if (p0) {
+        init = D.setReg(init, paramReg, p0);
+        continue;
+      }
+      let pv = D.opaque(aId != null ? [aId] : [], typeName, cb.registrationLoc);
+      if (pi === 0 && cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+      init = D.setReg(init, paramReg, pv);
+    }
+    if (cb.registrationPath) init = D.withPath(init, cb.registrationPath);
+    return init;
+  }
+
+  // First runtime-supplied argument of a registered callback when it
+  // is known: the value recorded at registration, joined — for a
+  // promise reaction — with whatever the promise's box holds NOW, so
+  // a resolution that happened after registration is seen on the next
+  // fixpoint pass.
+  function callbackFirstArg(cb) {
+    let p0 = cb.firstParamValue || null;
+    if (cb.promiseBox) {
+      const bv = cb.promiseReject ? cb.promiseBox.rejected : cb.promiseBox.value;
+      if (bv) {
+        // A registration-time value that is the still-pending promise
+        // itself says nothing beyond what the box now says.
+        p0 = (p0 && !p0._promiseBox) ? D.join(p0, bv) : bv;
+      }
+    }
+    return p0;
+  }
+
+  // The runtime-supplied argument list of a registered callback, for
+  // targets that are not closures (promise resolvers).
+  function callbackRuntimeArgs(ctx, cb) {
+    const out = cb.boundArgs ? cb.boundArgs.slice() : [];
+    if (cb.extraArgs && cb.extraArgs.length > 0) {
+      for (let i = 0; i < cb.extraArgs.length; i++) {
+        out.push(cb.extraArgs[i] || D.concrete(undefined, undefined, cb.registrationLoc));
+      }
+      return out;
+    }
+    const p0 = callbackFirstArg(cb);
+    if (p0) {
+      out.push(p0);
+    } else {
+      let pv = D.opaque([], cb.firstParamType || null, cb.registrationLoc);
+      if (cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+      out.push(pv);
+    }
+    return out;
+  }
+
+  // walkRegisteredCallback — walks one registered callback against
+  // a supplied persisted state, returning the callback's exit
+  // state (or null when recursion-guarded). Used by the fixpoint
+  // driver to iterate callbacks with the growing persisted heap.
+  async function walkRegisteredCallback(ctx, cb, persistedState) {
+    if (cb.native) {
+      // A native callable registered as a callback (a promise resolver
+      // handed to a timer or used as an event handler): "calling" it
+      // settles its promise with the runtime-supplied argument.
+      let st = D.createStateSharingHeap(persistedState);
+      if (cb.registrationPath) st = D.withPath(st, cb.registrationPath);
+      const savedNativeFrame = pushFrameEnv(ctx, {
+        currentPath: cb.registrationPath || null,
+        _currentHandlerContext: cb.handlerContext || null,
+      });
+      try {
+        const r = await invokeCalleeValue(
+          ctx, st, { _id: 'cbn' }, cb.native,
+          cb.thisValue || D.concrete(undefined, undefined, cb.registrationLoc),
+          callbackRuntimeArgs(ctx, cb), cb.registrationLoc
+        );
+        const end = D.freezeState(r.state);
+        return { exitState: end, exitVariants: [end], thrownStates: [] };
+      } finally {
+        popFrameEnv(ctx, savedNativeFrame);
+      }
+    }
+    if (!cb.fn || !cb.fn.cfg) return null;
+    let init = buildCallbackInitState(ctx, cb, persistedState);
+    const cbThis = cb.fn.isArrow ? null : (cb.thisValue || null);
+    const fp = buildArgsFingerprint(cb.fn, init, cb.fn.captures || [], cbThis);
+    const frame = { funcId: cb.fn.id, argsFp: fp, callSiteId: 'cb:' + cb.fn.id };
+    if (D.callStackContains(init, frame)) return null;
+    init = D.pushCallStack(init, frame);
+
+    // `arguments` inside the callback: the values bound to its
+    // parameters, then any further runtime-supplied arguments.
+    const runtimeArgs = callbackRuntimeArgs(ctx, cb);
+    const cbParams = cb.fn.params || [];
+    const restAt = cb.fn.restParamIndex != null ? cb.fn.restParamIndex : -1;
+    const effArgs = [];
+    for (let ai = 0; ai < Math.max(runtimeArgs.length, restAt >= 0 ? 0 : cbParams.length); ai++) {
+      const pv = (ai < cbParams.length && ai !== restAt && (restAt < 0 || ai < restAt))
+        ? D.getReg(init, cbParams[ai])
+        : null;
+      effArgs.push((pv && pv.kind !== D.V.BOTTOM) ? pv : (runtimeArgs[ai] || D.concrete(undefined, undefined, cb.registrationLoc)));
+    }
+    const savedCbFrame = pushFrameEnv(ctx, {
+      _currentThisValue: cbThis,
+      _currentHandlerContext: cb.handlerContext || null,
+      _currentEffectiveArgs: effArgs,
+      _frameArgsIds: null,
+    });
+    try {
+      const analyse = getAnalyseFunction(ctx);
+      const result = await analyse(ctx.module, cb.fn, init, ctx);
+      // A promise reaction's outcome settles the promise that `then` /
+      // `catch` returned: its return value fulfils it, an uncaught
+      // throw rejects it. (An async reaction's own Promise is adopted.)
+      if (cb.derivedBox && result) {
+        let st = D.freezeState(result.exitState || init);
+        let rv = result.returnValue || null;
+        const tv = result.thrownValue || null;
+        if (cb.fn.isAsync && (rv || tv)) {
+          rv = wrapPromiseValue(result.alwaysThrows ? null : rv, cb.registrationLoc, tv);
+        }
+        if (rv && rv.kind !== D.V.BOTTOM && !(result.alwaysThrows && !cb.fn.isAsync)) {
+          st = await settlePromiseBox(ctx, st, { _id: 'cbr' }, cb.derivedBox, false, rv, cb.registrationLoc);
+        }
+        if (!cb.fn.isAsync && tv && tv.kind !== D.V.BOTTOM) {
+          st = await settlePromiseBox(ctx, st, { _id: 'cbr' }, cb.derivedBox, true, tv, cb.registrationLoc);
+        }
+      }
+      return result;
+    } finally {
+      popFrameEnv(ctx, savedCbFrame);
+    }
+  }
+
+
+
+
+
+  function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, includeHeap, effectiveArgs, ignoreAssumptions) {
+    const parts = [];
+    const paramCount = calleeFn.params ? calleeFn.params.length : 0;
+    if (calleeFn.params) {
+      parts.push('p=');
+      for (const paramReg of calleeFn.params) {
+        const v = D.getReg(calleeInit, paramReg);
+        parts.push(D.valueFingerprint(v, ignoreAssumptions));
+        parts.push(',');
+      }
+    }
+    if (effectiveArgs && effectiveArgs.length > paramCount) {
+      parts.push('|ea=');
+      for (let i = paramCount; i < effectiveArgs.length; i++) {
+        parts.push(D.valueFingerprint(effectiveArgs[i], ignoreAssumptions));
+        parts.push(',');
+      }
+    }
+    if (closureCaptures && closureCaptures.length > 0) {
+      parts.push('|c=');
+      for (const c of closureCaptures) {
+        if (!c) continue;
+        const v = c.innerReg != null ? D.getReg(calleeInit, c.innerReg) : null;
+        parts.push(D.valueFingerprint(v, ignoreAssumptions));
+        parts.push(',');
+      }
+    }
+    if (thisValue) {
+      parts.push('|t=');
+      parts.push(D.valueFingerprint(thisValue, ignoreAssumptions));
+    }
+    if (includeHeap) {
+      parts.push('|h=');
+      parts.push(heapIdentityTag(calleeInit.heap));
+    }
+    return parts.join('');
+  }
+
+  // Assign a stable, process-unique id + in-place mutation epoch to
+  // each heap overlay object. Unfrozen intra-block mutations bump
+  // `o._ver`, so a heap write between two calls in the same basic
+  // block always invalidates the summary cache key.
+  const _heapIdMap = new WeakMap();
+  let _nextHeapId = 1;
+  function heapIdentityTag(heap) {
+    if (!heap) return '0';
+    if (heap._trie !== undefined) {
+      if (heap._mutable && heap.own && heap.own.size > 0) {
+        let id = _heapIdMap.get(heap);
+        if (id == null) { id = _nextHeapId++; _heapIdMap.set(heap, id); }
+        return 'm' + id + ':' + (heap._ver || 0);
+      }
+      const keyObj = heap._trie || heap;
+      let id = _heapIdMap.get(keyObj);
+      if (id == null) { id = _nextHeapId++; _heapIdMap.set(keyObj, id); }
+      return id + ':0';
+    }
+    let o = heap;
+    while (o && o.own && o.own.size === 0 && o.parent) o = o.parent;
+    if (!o) return '0';
+    let id = _heapIdMap.get(o);
+    if (id == null) {
+      id = _nextHeapId++;
+      _heapIdMap.set(o, id);
+    }
+    return id + ':' + (o._ver || 0);
+  }
+
+  // True iff `candidate` adds no writes over `base` —
+  // i.e. same persistent trie root (and empty mutable overlays).
+  function isEmptyOverlayOver(candidate, base) {
+    if (candidate === base) return true;
+    if (!candidate || !base) return false;
+    if (candidate._trie !== undefined && base._trie !== undefined) {
+      return candidate._trie === base._trie &&
+        (!candidate.own || candidate.own.size === 0) &&
+        (!base.own || base.own.size === 0);
+    }
+    let o = candidate;
+    while (o && o !== base) {
+      if (o.own && o.own.size > 0) return false;
+      o = o.parent;
+    }
+    return o === base;
+  }
+
+  // Lexical-scope-safe fallback lookup for hoisted or free-reference
+  // user functions. Walks from `ctx._currentFnId` up its `parentId`
+  // chain to `module.top`, preventing nested functions inside
+  // unrelated scopes from hijacking globals or sibling calls.
+  function resolveUserFunctionByName(ctx, name) {
+    if (!name || !ctx || !ctx.module || !ctx.module.functions) return null;
+    const fns = ctx.module.functions;
+    const topId = ctx.module.top ? ctx.module.top.id : null;
+    const ancestors = [];
+    const seen = new Set();
+    let curId = ctx._currentFnId != null ? ctx._currentFnId : topId;
+    while (curId != null && !seen.has(curId)) {
+      seen.add(curId);
+      ancestors.push(curId);
+      const curFn = fns.find(f => f.id === curId);
+      curId = (curFn && curFn.parentId != null) ? curFn.parentId : null;
+    }
+    if (topId != null && !seen.has(topId)) ancestors.push(topId);
+    for (const parentId of ancestors) {
+      for (const f of fns) {
+        if (f.name === name && f.parentId === parentId) return f;
+      }
+    }
+    for (const f of fns) {
+      if (f.name === name && f.parentId == null && f !== ctx.module.top) return f;
+    }
+    return null;
+  }
+
+  // Unwrap chained `.bind()` wrappers (`f.bind(a, 1).bind(b, 2)(3)`).
+  // Outermost bind's `thisArg` wins (JS spec) and bound args prepend
+  // from innermost to outermost.
+  function unwrapBoundCall(callee, thisValue, args) {
+    if (!callee || !callee.boundCall) {
+      return { callee, thisValue, args };
+    }
+    let cur = callee;
+    let boundThis = thisValue;
+    let effectiveArgs = args;
+    const seen = new Set();
+    while (cur && cur.boundCall && !seen.has(cur.boundCall)) {
+      seen.add(cur.boundCall);
+      const bc = cur.boundCall;
+      if (bc.args && bc.args.length > 0) {
+        effectiveArgs = bc.args.concat(effectiveArgs);
+      }
+      boundThis = bc.thisArg;
+      cur = bc.target;
+    }
+    return { callee: cur, thisValue: boundThis, args: effectiveArgs };
+  }
+
+  function wrapPromiseValue(val, loc, rejVal) {
+    if (!val && rejVal) {
+      const wrapped = D.opaque(rejVal.assumptionIds || [], 'Promise', loc);
+      return Object.freeze(Object.assign({}, wrapped, { rejectionValue: rejVal }));
+    }
+    const v = val || D.concrete(undefined, undefined, loc);
+    if (v.typeName === 'Promise' && (v.resolutionValue || v.rejectionValue || v.innerType)) {
+      if (rejVal) {
+        const nextRej = v.rejectionValue ? D.join(v.rejectionValue, rejVal) : rejVal;
+        return Object.freeze(Object.assign({}, v, { rejectionValue: nextRej }));
+      }
+      return v;
+    }
+    let wrapped = D.opaque(v.assumptionIds || [], 'Promise', loc, v.labels);
+    if (v.formula) wrapped = D.withFormula(wrapped, v.formula);
+    if (v.sanitizedFor && v.labels && v.labels.size > 0) {
+      wrapped = D.withSanitizedFor(wrapped, v.sanitizedFor);
+    }
+    const extra = { resolutionValue: v };
+    if (rejVal) extra.rejectionValue = rejVal;
+    return Object.freeze(Object.assign({}, wrapped, extra));
+  }
+
+  // --- Promise boxes -----------------------------------------------------------
+  //
+  // A promise created by `new Promise(executor)` (or
+  // `Promise.withResolvers()`, or `.then()` on such a promise) is
+  // settled by calling its resolver functions — and those are
+  // first-class values: stored, passed to `setTimeout`, called from an
+  // XHR `onload` three callbacks later. The value the promise resolves
+  // to is therefore not known where the promise is created.
+  //
+  // Each such promise owns a BOX, keyed by its allocation site so that
+  // re-walking the site (loop, callback fixpoint) finds the same box.
+  // The box holds the JOIN of every value any call of its resolve /
+  // reject function has passed, wherever that call happened. That is a
+  // flow-insensitive summary, sound because it only grows. The promise
+  // value and both resolver values point at the box, and reads of the
+  // promise (`await`, `.then` reactions, property access through
+  // `unwrapPromiseValue`) consult it at the time of the read.
+  //
+  // Late resolution is handled by the whole-program fixpoint:
+  //   * a `.then` / `.catch` reaction is a registered callback whose
+  //     parameter is read from the box each time it is walked;
+  //   * the callback's return value settles the DERIVED promise's box,
+  //     so chains propagate;
+  //   * `ctx._promiseEpoch` counts box growth, and the driver keeps
+  //     iterating while it changes (and re-walks the top level when a
+  //     top-level `await` read a box that later grew).
+  function promiseBoxFor(ctx, key) {
+    if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
+    let box = ctx._promiseResolveBoxes.get(key);
+    if (!box) {
+      box = {
+        key,
+        value: null,
+        rejected: null,
+        onFulfilled: [],
+        onRejected: [],
+        fired: new Set(),
+        passFulfil: [],     // boxes that adopt this box's fulfilment unchanged
+        passReject: [],     // boxes that adopt this box's rejection unchanged
+      };
+      ctx._promiseResolveBoxes.set(key, box);
+    }
+    return box;
+  }
+
+  function promiseResolverValues(box, loc) {
+    const resolveFn = Object.freeze(Object.assign({},
+      D.opaque([], 'Function', loc),
+      { _promiseResolveToken: box.key, entityId: 'pres:' + box.key }
+    ));
+    const rejectFn = Object.freeze(Object.assign({},
+      D.opaque([], 'Function', loc),
+      { _promiseRejectToken: box.key, entityId: 'prej:' + box.key }
+    ));
+    return { resolveFn, rejectFn };
+  }
+
+  // Attach `box` to a promise value (each variant of a Disjunct).
+  function withPromiseBox(val, box, loc) {
+    const attach = (v) => {
+      const base = (v && v.kind === D.V.OPAQUE && v.typeName === 'Promise')
+        ? v
+        : wrapPromiseValue(v, loc);
+      return Object.freeze(Object.assign({}, base, { _promiseBox: box, entityId: 'pbox:' + box.key }));
+    };
+    if (!val || val.kind === D.V.BOTTOM) return attach(D.opaque([], 'Promise', loc));
+    if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+      let acc = null;
+      for (const v of val.variants) {
+        const a = attach(v);
+        acc = acc ? D.join(acc, a) : a;
+      }
+      return acc;
+    }
+    return attach(val);
+  }
+
+  // The box a `then` / `catch` call on a boxed promise
+  // settles: one per (parent box, call site).
+  function derivedPromiseBox(ctx, parentBox, instr) {
+    return promiseBoxFor(ctx, 'then:' + parentBox.key + '@' + (instr && instr._id != null ? instr._id : '?'));
+  }
+
+  function linkPromisePassThrough(ctx, from, to, kind) {
+    const list = kind === 'reject' ? from.passReject : from.passFulfil;
+    if (from === to || list.indexOf(to) !== -1) return;
+    list.push(to);
+  }
+
+  // The user-defined `then` method of a heap object (a "thenable"), or
+  // null. Promises of the engine's own are not heap objects.
+  function userThenOf(ctx, state, v, loc) {
+    if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
+    const cell = D.overlayGet(state.heap, v.objId);
+    if (!cell || !cell.fields) return null;
+    const thenVal = propLookupForVariant(ctx, state, v, { propName: 'then' }, loc);
+    if (!thenVal) return null;
+    const callables = D.disjunctVariants(thenVal).filter(x => x && (x.kind === D.V.CLOSURE || x.boundCall));
+    if (callables.length === 0) return null;
+    return callables.length === 1 ? callables[0] : D.disjunct(callables, loc);
+  }
+
+  // A promise resolved with `value` where `value` is, or may be, a user
+  // thenable (`Promise.resolve(th)`, `return th` from an async
+  // function): the promise adopts the thenable — its `then` is called
+  // with the promise's resolving functions. Returns `{ state, value }`
+  // with a boxed promise, or null when no variant of `value` is a
+  // thenable and the ordinary representation applies.
+  async function promiseResolvedWith(ctx, state, instr, value, loc, tag) {
+    if (!value || value.kind === D.V.BOTTOM) return null;
+    if (!D.disjunctVariants(value).some(v => userThenOf(ctx, state, v, loc))) return null;
+    const box = promiseBoxFor(ctx, siteObjId(ctx, state, instr, tag || 'thn'));
+    state = await settlePromiseBox(ctx, state, instr, box, false, value, loc);
+    return { state, value: withPromiseBox(null, box, loc) };
+  }
+
+  // settlePromiseBox — record that `box` may be resolved (or rejected)
+  // with `val`, then run whatever is already waiting on it. Returns
+  // the state after any reactions it ran. Resolving with a promise
+  // adopts that promise's own outcome.
+  async function settlePromiseBox(ctx, state, instr, box, isReject, val, loc) {
+    const work = [{ box, isReject, val }];
+    const linked = new Set();
+    while (work.length > 0) {
+      const item = work.pop();
+      const b = item.box;
+      let v = item.val || D.concrete(undefined, undefined, loc);
+      if (!item.isReject) {
+        // Adoption: `resolve(otherPromise)`.
+        const pvs = D.disjunctVariants(v);
+        let plain = null;
+        let adopted = false;
+        for (const pv of pvs) {
+          if (pv && pv.kind === D.V.OPAQUE && pv.typeName === 'Promise' &&
+              (pv.resolutionValue || pv.rejectionValue || pv._promiseBox || pv.innerType)) {
+            adopted = true;
+            if (pv.resolutionValue) work.push({ box: b, isReject: false, val: pv.resolutionValue });
+            if (pv.rejectionValue) work.push({ box: b, isReject: true, val: pv.rejectionValue });
+            if (pv._promiseBox && pv._promiseBox !== b) {
+              const src = pv._promiseBox;
+              linkPromisePassThrough(ctx, src, b, 'fulfil');
+              linkPromisePassThrough(ctx, src, b, 'reject');
+              if (src.value) work.push({ box: b, isReject: false, val: src.value });
+              if (src.rejected) work.push({ box: b, isReject: true, val: src.rejected });
+            }
+            if (!pv.resolutionValue && !pv._promiseBox && pv.innerType) {
+              work.push({ box: b, isReject: false, val: unwrapPromiseVariant(pv) });
+            }
+          } else if (pv && userThenOf(ctx, state, pv, loc)) {
+            // Adoption of a user thenable: `resolve({ then(res, rej) {…} })`
+            // calls its `then` with this promise's resolving functions.
+            adopted = true;
+            const thenKey = b.key + '|' + pv.objId;
+            if (!linked.has(thenKey)) {
+              linked.add(thenKey);
+              const fns = promiseResolverValues(b, loc);
+              const tr = await invokeCalleeValue(ctx, state, instr, userThenOf(ctx, state, pv, loc), pv,
+                [fns.resolveFn, fns.rejectFn], loc);
+              state = tr.state;
+            }
+          } else if (pv) {
+            plain = plain ? D.join(plain, pv) : pv;
+          }
+        }
+        if (adopted) {
+          if (!plain) continue;
+          v = plain;
+        }
+      }
+      const slot = item.isReject ? 'rejected' : 'value';
+      const prev = b[slot];
+      const next = prev ? D.join(prev, v) : v;
+      if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
+        b[slot] = next;
+        ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+      }
+      // Reactions registered before this settlement run now, in the
+      // settling job's state (their own walk as registered callbacks
+      // covers the rest).
+      const waiters = item.isReject ? b.onRejected : b.onFulfilled;
+      if (waiters && waiters.length > 0) {
+        const vfp = D.valueFingerprint(b[slot]);
+        for (let wi = 0; wi < waiters.length; wi++) {
+          const w = waiters[wi];
+          const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
+          if (b.fired.has(fireKey)) continue;
+          b.fired.add(fireKey);
+          const r = await invokeCalleeValue(
+            ctx, state, w.instr || instr, w.cb,
+            D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
+          );
+          state = r.state;
+        }
+      }
+      const pass = item.isReject ? b.passReject : b.passFulfil;
+      for (let pi = 0; pi < pass.length; pi++) {
+        const lk = b.key + '>' + pass[pi].key + ':' + slot + ':' + D.valueFingerprint(b[slot]);
+        if (linked.has(lk)) continue;
+        linked.add(lk);
+        work.push({ box: pass[pi], isReject: item.isReject, val: b[slot] });
+      }
+    }
+    return state;
+  }
+
+  // An `await` (which cannot be re-run on its own) read `box`. Remember
+  // what it saw while the top-level job was being walked, so the driver
+  // can tell whether a later settlement made that read stale.
+  function promiseBoxFingerprint(box) {
+    return (box.value ? D.valueFingerprint(box.value) : '-') + '/' +
+      (box.rejected ? D.valueFingerprint(box.rejected) : '-');
+  }
+
+  function noteAwaitRead(ctx, box) {
+    if (!ctx._inTopLevelWalk) return;
+    if (!ctx._awaitReads) ctx._awaitReads = new Map();
+    ctx._awaitReads.set(box, promiseBoxFingerprint(box));
+  }
+
+  // True when some promise box awaited during the top-level walk has
+  // since been settled with more than that `await` saw.
+  function hasStaleAwaitReads(ctx) {
+    if (!ctx._awaitReads) return false;
+    for (const [box, fp] of ctx._awaitReads) {
+      if (promiseBoxFingerprint(box) !== fp) return true;
+    }
+    return false;
+  }
+
+  // Values the promise boxes keep alive (heap GC roots for the driver).
+  function promiseBoxRoots(ctx) {
+    const out = [];
+    if (!ctx._promiseResolveBoxes) return out;
+    for (const box of ctx._promiseResolveBoxes.values()) {
+      if (box.value) out.push(box.value);
+      if (box.rejected) out.push(box.rejected);
+      for (const w of box.onFulfilled) if (w.cb) out.push(w.cb);
+      for (const w of box.onRejected) if (w.cb) out.push(w.cb);
+    }
+    return out;
+  }
+
+  // invokeAccessor — run an accessor body and return its value.
+  //
+  // Returns `{ state, value }`: the state carries any heap writes the
+  // accessor performed (a setter's whole purpose) and, like any call,
+  // whatever it threw (`state.throws.pending`, a definite throw aborts
+  // the instruction so an enclosing `catch` sees it).
+  //
+  // An accessor call is an ordinary function call that happens to have
+  // no call syntax, so it goes through `invokeUserFunction`: captured
+  // variables resolve through the same live-binding path explicit
+  // calls use (the property-access instruction being applied carries
+  // `liveBindings` just like a `Call`), `arguments` is the argument
+  // list, recursion is guarded, and the summary cache applies.
+  async function invokeAccessor(ctx, state, closureValue, thisValue, args, loc) {
+    const fn = closureValue && closureValue.functionId
+      ? ctx.module.functions.find(f => f.id === closureValue.functionId)
+      : null;
+    if (!fn || !fn.cfg) return { state, value: null };
+    return await invokeUserFunction(
+      ctx, state, implicitCallInstr(ctx, 'acc:' + fn.id), closureValue, fn,
+      thisValue || null, args || [], loc
+    );
+  }
+
+
+
+
+  // Walk a resolved user function with the given `thisValue` and
+  // expanded `effectiveArgs`, returning `{ state, value }`.
+  async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc) {
+    let calleeInit = D.createStateSharingHeap(state);
+    // Interprocedural path-sensitivity (Phase D / Wave 11):
+    // seed the callee's initial `path` with the caller's
+    // current `path`. As the callee branches, every split
+    // refines this by conjoining the local branch formula, so
+    // any sink fired anywhere inside the callee carries the
+    // FULL path from the outermost function entry down to the
+    // sink — including all caller-side branches. Without this
+    // seeding, the callee analyses under an empty `path` and
+    // the Z3 refutation layer cannot use caller-side
+    // constraints to prove infeasibility.
+    const callerPath = ctx.currentPath || null;
+    if (callerPath) {
+      calleeInit = D.withPath(calleeInit, callerPath);
+    }
+    // Closure captures: bind each captured register in the
+    // callee's init state. We prefer the caller's CURRENT
+    // state over the applyFunc-time snapshot:
+    //
+    //   * If the caller's state has a value for the capture's
+    //     outerReg, use it. This gives correct semantics when
+    //     the outer variable was reassigned between closure
+    //     creation and the current call (the closure sees the
+    //     latest value, matching JS live-environment
+    //     semantics).
+    //
+    //   * Otherwise, fall back to the applyFunc-time snapshot.
+    //     This is what ESCAPED closures need: the closure was
+    //     returned from an outer function whose state is no
+    //     longer available, so the snapshot is the only record
+    //     of the captured value.
+    //
+    // The fixup pass at IR build time ensures outerReg is
+    // the register the declaring function bound LAST for the
+    // name — so when we check caller state, we check the
+    // latest register.
+    const closureCaptures = (calleeVariant && calleeVariant.captures) || [];
+    for (const c of closureCaptures) {
+      if (!c || c.innerReg == null) continue;
+      const val = resolveCaptureValue(ctx, state, instr, c);
+      if (val) {
+        calleeInit = D.setReg(calleeInit, c.innerReg, val);
+      }
+    }
+    // Named FunctionExpression self-reference register.
+    if (calleeFn.selfReg != null && calleeVariant) {
+      calleeInit = D.setReg(calleeInit, calleeFn.selfReg, calleeVariant);
+    }
+    // Lexical `this` and `new.target` registers (captured by nested arrow functions).
+    if (calleeFn.thisReg != null) {
+      calleeInit = D.setReg(calleeInit, calleeFn.thisReg, thisValue || D.opaque([], null, loc));
+    }
+    const isSuperCtorCall = !!(instr && instr.isSuperCtorCall);
+    const callNewTarget = isSuperCtorCall
+      ? (ctx._currentNewTarget || D.concrete(undefined, undefined, loc))
+      : D.concrete(undefined, undefined, loc);
+    if (calleeFn.newTargetReg != null) {
+      calleeInit = D.setReg(calleeInit, calleeFn.newTargetReg, callNewTarget);
+    }
+    const restIdx = calleeFn.restParamIndex != null ? calleeFn.restParamIndex : -1;
+    const normalParamCount = restIdx >= 0 ? restIdx : calleeFn.params.length;
+    for (let i = 0; i < normalParamCount && i < calleeFn.params.length; i++) {
+      const paramReg = calleeFn.params[i];
+      const argValue = effectiveArgs[i] || D.concrete(undefined, undefined, loc);
+      calleeInit = D.setReg(calleeInit, paramReg, argValue);
+    }
+    if (restIdx >= 0 && restIdx < calleeFn.params.length) {
+      // Collect the remaining args into a fresh Array object.
+      const restParamReg = calleeFn.params[restIdx];
+      const tailArgs = effectiveArgs.slice(restIdx);
+      const restObj = allocRestArray(ctx, state, instr, tailArgs, loc);
+      calleeInit = writeHeapCell(calleeInit, restObj.objId, restObj.cell);
+      calleeInit = D.setReg(calleeInit, restParamReg, restObj.ref);
+    }
+
+    const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
+    let liveSlotsKey = '';
+    if (mergedLiveSlots) {
+      const ks = Object.keys(mergedLiveSlots).sort();
+      if (ks.length > 0) {
+        liveSlotsKey = ks.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k])).join(',');
+      }
+    }
+
+    // Interprocedural call-stack back-edge widening (the exact dual of loop-header
+    // widening): when `calleeFn.id` is already active on `state.callStack` as a
+    // recursive frame (or at the exact same call site `instr._id`), widen incoming
+    // parameters/args against that ancestor frame so recursive functions with
+    // monotonically growing indices (`walk(arr, i + 1)`) or multi-site mutual
+    // recursion (`merge@A -> merge@B -> merge@A`) converge in finite lattice
+    // height with zero magic depth caps.
+    let anySameFnFrame = null;
+    let prevRecFrame = null;
+    if (state.callStack && state.callStack.length > 0) {
+      for (let si = state.callStack.length - 1; si >= 0; si--) {
+        const f = state.callStack[si];
+        if (f.funcId !== calleeFn.id) continue;
+        if (!anySameFnFrame) anySameFnFrame = f;
+        if (f.isRecursive || (instr && instr._id != null && f.callSiteId === instr._id)) {
+          prevRecFrame = f;
+          break;
+        }
+      }
+    }
+    const isRecursive = anySameFnFrame !== null;
+    let effArgsForCall = effectiveArgs;
+    if (prevRecFrame && prevRecFrame.argVals) {
+      const prevArgs = prevRecFrame.argVals;
+      const maxLen = Math.max(prevArgs.length, effectiveArgs ? effectiveArgs.length : 0);
+      const widenedArgs = [];
+      let didWidenAny = false;
+      const isScalarWideningCandidate = (v) => !!(v && (
+        v.kind === D.V.INTERVAL ||
+        (v.kind === D.V.CONCRETE && typeof v.value === 'number') ||
+        (v.kind === D.V.ONE_OF && (v.typeName === 'number' || v.typeName === 'string'))
+      ));
+      for (let ai = 0; ai < maxLen; ai++) {
+        const pa = prevArgs[ai] || D.concrete(undefined, undefined, loc);
+        const ca = (effectiveArgs && effectiveArgs[ai]) || D.concrete(undefined, undefined, loc);
+        // Only widen scalar numeric/string induction arguments (`walk(arr, i + 1)`
+        // or `build(s + 'x')`) across recursive call-stack back-edges; never
+        // widen distinct `ObjectRef`s together, or a higher-order helper
+        // (`forEach(childObj, cb)` nested inside `forEach(parentObj, cb)`) would
+        // inherit `parentObj` and re-traverse the parent forever!
+        if (isScalarWideningCandidate(pa) && isScalarWideningCandidate(ca) && !D.equals(pa, ca)) {
+          widenedArgs.push(D.widen(pa, ca, ctx.typeDB));
+          didWidenAny = true;
+        } else {
+          widenedArgs.push(ca);
+        }
+      }
+      if (didWidenAny) {
+        effArgsForCall = widenedArgs;
+        const restIdxW = calleeFn.restParamIndex != null ? calleeFn.restParamIndex : -1;
+        const normCountW = restIdxW >= 0 ? restIdxW : (calleeFn.params ? calleeFn.params.length : 0);
+        for (let pi = 0; pi < normCountW && calleeFn.params && pi < calleeFn.params.length; pi++) {
+          calleeInit = D.setReg(calleeInit, calleeFn.params[pi], widenedArgs[pi] || D.concrete(undefined, undefined, loc));
+        }
+      }
+    }
+
+    const argsFingerprint = buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, false, effArgsForCall);
+    const recFp = buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, false, effArgsForCall, true);
+    const recParamsFp = buildArgsFingerprint(calleeFn, calleeInit, null, thisValue, false, effArgsForCall, true);
+    let hasOpaqueArg = false;
+    const concParts = [];
+    const inspectArgForRec = (v) => {
+      if (!v) return;
+      if (v.kind === D.V.OPAQUE || v.kind === D.V.TOP) {
+        hasOpaqueArg = true;
+      } else if (v.kind === D.V.CONCRETE) {
+        concParts.push(typeof v.value + ':' + String(v.value));
+      } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          const vv = v.variants[vi];
+          if (vv && (vv.kind === D.V.OPAQUE || vv.kind === D.V.TOP)) hasOpaqueArg = true;
+        }
+      }
+    };
+    if (effArgsForCall) {
+      for (let ai = 0; ai < effArgsForCall.length; ai++) inspectArgForRec(effArgsForCall[ai]);
+    }
+    const baseObjSite = (objId) => {
+      if (typeof objId !== 'string') return null;
+      const m = /^O:[^:]+:(i\d+|u\d+)/.exec(objId);
+      return m ? m[1] : null;
+    };
+    let objCtx = null;
+    if (thisValue && thisValue.kind === D.V.OBJECT && thisValue.objId) {
+      objCtx = baseObjSite(thisValue.objId);
+    }
+    if (!objCtx && effArgsForCall && effArgsForCall.length > 0) {
+      for (let ai = effArgsForCall.length - 1; ai >= 0; ai--) {
+        const av = effArgsForCall[ai];
+        if (av && av.kind === D.V.OBJECT && av.objId) {
+          objCtx = baseObjSite(av.objId);
+          if (objCtx) break;
+        } else if (av && av.kind === D.V.DISJUNCT && Array.isArray(av.variants)) {
+          for (let vi = 0; vi < av.variants.length; vi++) {
+            const vv = av.variants[vi];
+            if (vv && vv.kind === D.V.OBJECT && vv.objId) {
+              objCtx = baseObjSite(vv.objId);
+              if (objCtx) break;
+            }
+          }
+          if (objCtx) break;
+        }
+      }
+    }
+    const argObjIds = new Set();
+    const argObjSites = new Set();
+    const argScalars = new Set();
+    const collectArgIdentity = (v) => {
+      if (!v) return;
+      if (v.kind === D.V.OBJECT && v.objId) {
+        argObjIds.add(v.objId);
+        const bs = baseObjSite(v.objId);
+        if (bs) argObjSites.add(bs);
+      } else if (v.kind === D.V.CONCRETE && v.value !== undefined && v.value !== null) {
+        argScalars.add(typeof v.value + ':' + String(v.value));
+      } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          const vv = v.variants[vi];
+          if (vv && vv.kind === D.V.OBJECT && vv.objId) {
+            argObjIds.add(vv.objId);
+            const bs = baseObjSite(vv.objId);
+            if (bs) argObjSites.add(bs);
+          } else if (vv && vv.kind === D.V.CONCRETE && vv.value !== undefined && vv.value !== null) {
+            argScalars.add(typeof vv.value + ':' + String(vv.value));
+          }
+        }
+      }
+    };
+    if (effArgsForCall) {
+      for (let ai = 0; ai < effArgsForCall.length; ai++) collectArgIdentity(effArgsForCall[ai]);
+    }
+    const recursionFrame = {
+      funcId: calleeFn.id,
+      argsFp: argsFingerprint,
+      recFp,
+      recParamsFp,
+      isRecursive,
+      widenedRec: prevRecFrame !== null,
+      callSiteId: instr._id,
+      objCtx,
+      hasOpaqueArg,
+      concreteArgsKey: concParts.join(','),
+      argObjIds,
+      argObjSites,
+      argScalars,
+      argVals: effArgsForCall ? effArgsForCall.slice() : [],
+      thisVal: thisValue || null,
+    };
+    if (D.callStackContains(state, recursionFrame)) {
+      const a = ctx.assumptions.raise(
+        REASONS.UNIMPLEMENTED,
+        'recursive call to `' + (calleeFn.name || calleeFn.id) +
+          '` with the same argument fingerprint already on the call stack — return value conservatively inherits all argument labels',
+        loc
+      );
+      const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
+      const recChain = [a.id, ...reached.chainIds];
+      state = markMayThrow(state);
+      return { state, value: D.opaque(recChain, null, loc, reached.labels) };
+    }
+    effectiveArgs = effArgsForCall;
+
+    // --- C3 (D7): state-correlated function summary cache ---
+    const cacheAllowed = !calleeFn.isGenerator &&
+      (ctx.accept == null || ctx.accept.has(REASONS.SUMMARY_REUSED));
+    if (!calleeFn._summaryCache) calleeFn._summaryCache = new Map();
+    // Consult the module's transitive EffectSummary to determine whether this
+    // call can possibly read from the caller's heap or closure slots: if no
+    // param, capture, `this`, or liveSlot holds an ObjectRef/domCell and the
+    // callee never transitively accesses global heap, its result is
+    // heap-independent and can cache across arbitrary heap tags.
+    const eff = effectSummaryOf(ctx, calleeFn);
+    const valueHasHeapHandle = (root) => {
+      if (!root) return false;
+      const stack = [root];
+      const seen = new Set();
+      while (stack.length > 0) {
+        const v = stack.pop();
+        if (!v || seen.has(v)) continue;
+        seen.add(v);
+        if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
+            v.domCell || v.entityId || v.boundCall || v._promiseBox) {
+          return true;
+        }
+        if (v.resolutionValue) stack.push(v.resolutionValue);
+        if (v.rejectionValue) stack.push(v.rejectionValue);
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let i = 0; i < v.variants.length; i++) {
+            if (v.variants[i]) stack.push(v.variants[i]);
+          }
+        }
+      }
+      return false;
+    };
+    let heapIndependentInputs = !eff.readsGlobalHeap && !ctx._builtinProtoTouched &&
+      (!eff.usesThis || !valueHasHeapHandle(thisValue));
+    if (heapIndependentInputs && calleeFn.params) {
+      for (let i = 0; i < calleeFn.params.length; i++) {
+        if (valueHasHeapHandle(D.getReg(calleeInit, calleeFn.params[i]))) {
+          heapIndependentInputs = false;
+          break;
+        }
+      }
+    }
+    if (heapIndependentInputs && effectiveArgs) {
+      for (let i = 0; i < effectiveArgs.length; i++) {
+        if (valueHasHeapHandle(effectiveArgs[i])) {
+          heapIndependentInputs = false;
+          break;
+        }
+      }
+    }
+    if (heapIndependentInputs && closureCaptures) {
+      for (let i = 0; i < closureCaptures.length; i++) {
+        const c = closureCaptures[i];
+        if (c && c.innerReg != null && valueHasHeapHandle(D.getReg(calleeInit, c.innerReg))) {
+          heapIndependentInputs = false;
+          break;
+        }
+      }
+    }
+    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const heapTag = heapIdentityTag(calleeInit.heap);
+    const effLiveSlotsKey = (closureCaptures && closureCaptures.length > 0) ||
+      eff.hasNestedFunc || eff.readsClosureSlots
+      ? liveSlotsKey : '';
+    const pureArgsFp = (heapIndependentInputs && !eff.usesThis && thisValue)
+      ? buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, null, false, effectiveArgs)
+      : argsFingerprint;
+    // Structured snapshot of every non-heap side-channel mutation epoch on `ctx`.
+    const epochKey = epochCacheTag(snapshotEpochs(ctx));
+    const pureCacheKey = heapIndependentInputs
+      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey)
+      : null;
+    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
+    const siteCacheKey = baseCacheKey + '|cs=' + instr._id;
+    let calleeResult = cacheAllowed
+      ? ((pureCacheKey && calleeFn._summaryCache.get(pureCacheKey)) ||
+         calleeFn._summaryCache.get(baseCacheKey) ||
+         calleeFn._summaryCache.get(siteCacheKey) || null)
+      : null;
+    let cacheHit = !!calleeResult;
+    if (cacheHit) {
+      ctx.assumptions.raise(
+        REASONS.SUMMARY_REUSED,
+        'call to `' + (calleeFn.name || calleeFn.id) + '` replayed from summary cache instead of walking fresh',
+        loc
+      );
+    }
+
+    if ((!calleeFn.params || calleeFn.params.length === 0) &&
+        (!effectiveArgs || effectiveArgs.length === 0)) {
+      if (!ctx._syncInvokedZeroArgFns) ctx._syncInvokedZeroArgFns = new Set();
+      ctx._syncInvokedZeroArgFns.add(calleeFn.id);
+    }
+    // Functions the analysed code itself calls (see entry points: a
+    // function published on the global object is an entry point only
+    // while nothing analysed calls it).
+    if (!ctx._invokedFns) ctx._invokedFns = new Set();
+    ctx._invokedFns.add(calleeFn.id);
+    calleeInit = D.pushCallStack(calleeInit, recursionFrame);
+
+    const calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
+    const nextEnvCells = Object.assign(Object.create(null), ctx._envCells || null);
+    if (closureCaptures && closureCaptures.length > 0) {
+      for (let ci = 0; ci < closureCaptures.length; ci++) {
+        const cap = closureCaptures[ci];
+        if (cap && cap.slotKey && cap.envCellId) {
+          const colonIdx = cap.slotKey.indexOf(':');
+          if (colonIdx > 0) nextEnvCells[cap.slotKey.slice(0, colonIdx)] = cap.envCellId;
+        }
+      }
+    }
+    nextEnvCells[calleeFn.id] = calleeEnvCellId;
+    const genYieldBag = calleeFn.isGenerator ? { items: [], exact: true } : null;
+    if (!cacheHit) {
+      // An arrow function has no `this` of its own: one that reads
+      // `this` directly (rather than through its host's lexical
+      // register) sits at the top level, where `this` is the global.
+      const framePatch = {
+        _currentThisValue: calleeFn.isArrow ? null : (thisValue || null),
+        _currentNewTarget: callNewTarget,
+        _liveSlots: mergedLiveSlots,
+        _envCells: nextEnvCells,
+        _currentEffectiveArgs: effectiveArgs,
+        _frameArgsIds: null,
+      };
+      if (calleeFn.isGenerator) framePatch._currentGeneratorYields = genYieldBag;
+      const savedCallFrame = pushFrameEnv(ctx, framePatch);
+      const flowsBefore = ctx._flowEmitCount || 0;
+      try {
+        const analyse = getAnalyseFunction(ctx);
+        calleeResult = await analyse(ctx.module, calleeFn, calleeInit, ctx);
+      } finally {
+        popFrameEnv(ctx, savedCallFrame);
+      }
+      const flowsAfter = ctx._flowEmitCount || 0;
+      let freshEnvSnapshot = null;
+      if (calleeResult && calleeResult.exitState && calleeFn._finalSlotRegs) {
+        const capturedKeys = getCapturedSlotKeySet(ctx);
+        for (const sk in calleeFn._finalSlotRegs) {
+          if (capturedKeys && !capturedKeys.has(sk)) continue;
+          const v = D.getReg(calleeResult.exitState, calleeFn._finalSlotRegs[sk]);
+          if (v && v.kind !== D.V.BOTTOM) {
+            if (!freshEnvSnapshot) freshEnvSnapshot = Object.create(null);
+            freshEnvSnapshot[sk] = v;
+          }
+        }
+      }
+      if (cacheAllowed && calleeResult && calleeResult.exitState && flowsAfter === flowsBefore) {
+        const heapClean = isEmptyOverlayOver(calleeResult.exitState.heap, state.heap) &&
+          (!calleeResult.thrownHeap || isEmptyOverlayOver(calleeResult.thrownHeap, state.heap));
+        // Cross-call-site caching is alias-safe whenever the callee does not
+        // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
+        // payload referencing call-site-scoped state (factory functions still
+        // cache per-call-site via siteCacheKey).
+        const rv = calleeResult.returnValue;
+        let returnsObjRef = false;
+        if (rv) {
+          const rvStack = [rv];
+          const rvSeen = new Set();
+          while (rvStack.length > 0) {
+            const v = rvStack.pop();
+            if (!v || rvSeen.has(v)) continue;
+            rvSeen.add(v);
+            if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
+                v.domCell || v.entityId || v.boundCall || v._promiseBox ||
+                v.resolutionValue || v.rejectionValue) {
+              returnsObjRef = true;
+              break;
+            }
+            if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+              for (let vi = 0; vi < v.variants.length; vi++) {
+                if (v.variants[vi]) rvStack.push(v.variants[vi]);
+              }
+            }
+          }
+        }
+        const storeKey = (pureCacheKey && heapClean && !returnsObjRef)
+          ? pureCacheKey
+          : ((heapClean || !returnsObjRef) ? baseCacheKey : siteCacheKey);
+        const thrownClean = !calleeResult.thrownHeap || isEmptyOverlayOver(calleeResult.thrownHeap, state.heap);
+        calleeFn._summaryCache.set(storeKey, {
+          exitHeap: heapClean ? null : calleeResult.exitState.heap,
+          envSnapshot: freshEnvSnapshot,
+          returnValue: calleeResult.returnValue,
+          thrownValue: calleeResult.thrownValue || null,
+          thrownHeap: thrownClean ? null : calleeResult.thrownHeap,
+          alwaysThrows: !!calleeResult.alwaysThrows,
+          mayThrow: !!calleeResult.mayThrow,
+          heapClean,
+        });
+      }
+      if (calleeResult) {
+        calleeResult = Object.assign({}, calleeResult, {
+          exitHeap: calleeResult.exitState ? calleeResult.exitState.heap : null,
+          envSnapshot: freshEnvSnapshot,
+        });
+      }
+    }
+    // Adopt the callee's heap writes so method-body side
+    // effects on `this` are visible to the caller. We only
+    // replace the heap if the callee actually wrote something
+    // — if the callee's exit heap is an empty overlay whose
+    // parent is the caller's original heap (or a heapClean
+    // pure cache hit), there are no new writes and we keep
+    // the caller's heap reference unchanged.
+    const preCallHeap = state.heap;
+    if (calleeResult && !calleeResult.heapClean) {
+      const calleeExitHeap = calleeResult.exitHeap || (calleeResult.exitState && calleeResult.exitState.heap) || null;
+      if (calleeExitHeap && !isEmptyOverlayOver(calleeExitHeap, state.heap)) {
+        state = D.withHeap(state, calleeExitHeap);
+      }
+    }
+    // Persist final values of any lexical slots in `calleeFn` that are captured
+    // by inner closures, so closures that escape `calleeFn` (UMD/IIFE factories,
+    // hoisted functions capturing later declarations, or reassigned bindings)
+    // observe the live post-initialization lexical environment on `state.heap`.
+    if (calleeResult && calleeResult.envSnapshot) {
+      const existingEnv = D.overlayGet(state.heap, calleeEnvCellId);
+      const envFields = existingEnv && existingEnv.fields
+        ? Object.assign(Object.create(null), existingEnv.fields)
+        : Object.create(null);
+      for (const sk in calleeResult.envSnapshot) {
+        const v = calleeResult.envSnapshot[sk];
+        envFields[sk] = envFields[sk] ? D.join(envFields[sk], v) : v;
+      }
+      const envCell = Object.freeze({
+        kind: 'Env',
+        fields: Object.freeze(envFields),
+        typeName: null,
+        origin: loc,
+      });
+      state = writeHeapCell(state, calleeEnvCellId, envCell);
+    }
+    // Merge only cells/fields that were actually created or modified along the
+    // callee's throw path (relative to `preCallHeap`) so thrown error objects
+    // and pre-throw mutations stay visible to enclosing `catch` blocks without
+    // reverting strong updates performed along the callee's normal return path.
+    if (calleeResult && calleeResult.thrownHeap &&
+        !isEmptyOverlayOver(calleeResult.thrownHeap, preCallHeap)) {
+      const tDelta = D.overlaysDelta(calleeResult.thrownHeap, preCallHeap);
+      let nextHeap = state.heap;
+      for (const k of tDelta.keys) {
+        const tc = D.overlayGet(calleeResult.thrownHeap, k);
+        if (!tc) continue;
+        const pc = D.overlayGet(preCallHeap, k);
+        if (tc === pc) continue;
+        const sc = D.overlayGet(nextHeap, k);
+        if (!pc || !sc) {
+          const merged = sc ? D.joinObject(sc, tc) : tc;
+          if (merged !== sc) nextHeap = D.overlaySet(nextHeap, k, merged);
+          continue;
+        }
+        if (!tc.fields) continue;
+        let nf = null;
+        for (const f in tc.fields) {
+          const tv = tc.fields[f];
+          const pv = pc.fields ? pc.fields[f] : undefined;
+          if (tv === pv || (tv && pv && D.equals(tv, pv))) continue;
+          const sv = sc.fields ? sc.fields[f] : undefined;
+          const jv = (sv && tv) ? D.join(sv, tv) : (tv || sv);
+          if (jv !== sv) {
+            if (!nf) nf = Object.assign(Object.create(null), sc.fields || null);
+            nf[f] = jv;
+          }
+        }
+        if (nf) {
+          const updated = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nf) }));
+          nextHeap = D.overlaySet(nextHeap, k, updated);
+        }
+      }
+      if (nextHeap !== state.heap) state = D.withHeap(state, nextHeap);
+    }
+
+    // Generator functions return an iterable Generator object carrying all
+    // yielded (and `yield*`-delegated) values, its exact step cursor, and its
+    // return value; `ctx._generatorMeta` retains invocation context so two-way
+    // `gen.next(arg)` / `gen.throw(err)` can re-walk with consumer-supplied values.
+    if (calleeFn.isGenerator) {
+      let genRet = (calleeResult && calleeResult.returnValue) || null;
+      if (!genRet && calleeFn.returns && calleeFn.returns.length > 0 && calleeResult && calleeResult.exitState) {
+        for (const retReg of calleeFn.returns) {
+          const v = D.getReg(calleeResult.exitState, retReg);
+          if (v) genRet = genRet ? D.join(genRet, v) : v;
+        }
+      }
+      const genId = siteObjId(ctx, state, instr, 'gen');
+      const gEntries = Object.create(null);
+      const items = genYieldBag ? genYieldBag.items : [];
+      for (let i = 0; i < items.length; i++) {
+        gEntries[String(i)] = items[i];
+      }
+      const gMeta = Object.create(null);
+      gMeta.genCursor = D.concrete(0, 'number', loc);
+      if (genRet && genRet.kind !== D.V.BOTTOM) gMeta.genReturn = genRet;
+      // The body runs when the generator is CONSUMED, so what it throws
+      // surfaces at `next()` / `for…of` / spread, not at this call.
+      const genThrown = calleeResult && calleeResult.thrownValue;
+      if (genThrown && genThrown.kind !== D.V.BOTTOM) gMeta.genThrown = genThrown;
+      if (genYieldBag && !genYieldBag.exact) {
+        gMeta.widened = D.concrete(true, 'boolean', loc);
+      }
+      const genCellObj = {
+        kind: 'Generator',
+        fields: Object.freeze(Object.create(null)),
+        meta: Object.freeze(gMeta),
+        typeName: 'Generator',
+        origin: loc,
+      };
+      if (items.length > 0) genCellObj.entries = Object.freeze(gEntries);
+      state = writeHeapCell(state, genId, Object.freeze(genCellObj));
+      if (!ctx._generatorMeta) ctx._generatorMeta = new Map();
+      ctx._generatorMeta.set(genId, {
+        callee: calleeVariant,
+        calleeFn,
+        thisValue: thisValue || D.concrete(undefined, undefined, loc),
+        args: effectiveArgs ? effectiveArgs.slice() : [],
+        nextArg: null,
+        throwArg: null,
+        loc,
+      });
+      return { state, value: D.objectRef(genId, 'Generator', loc) };
+    }
+
+    // Pull the return value from the callee's exit state.
+    // `fn.returns` is the list of registers that flow into
+    // explicit `return` statements; their values from the
+    // exit state are joined to produce the call's result.
+    // If the function has no explicit returns (only the
+    // implicit `return undefined`), fn.returns may be empty
+    // or contain the synthesized undef register — either way,
+    // we fall back to `undefined`.
+    let returnValue = (calleeResult && calleeResult.returnValue) || null;
+    if (!returnValue && calleeFn.returns && calleeFn.returns.length > 0 && calleeResult.exitState) {
+      for (const retReg of calleeFn.returns) {
+        const v = D.getReg(calleeResult.exitState, retReg);
+        if (v) {
+          returnValue = returnValue ? D.join(returnValue, v) : v;
+        }
+      }
+    }
+    const thrownValue = (calleeResult && calleeResult.thrownValue) || null;
+    const alwaysThrows = !!(calleeResult && calleeResult.alwaysThrows);
+    const calleeMayThrow = !!(calleeResult && calleeResult.mayThrow);
+    // An async function returns a Promise: `resolutionValue` carries what
+    // the body returned and `rejectionValue` carries any uncaught `throw`.
+    // A synchronous function propagates its uncaught `thrownValue` into
+    // `state.throws.pending` so an enclosing try/catch handler binds it.
+    if (calleeFn.isAsync && (returnValue || thrownValue)) {
+      const adopted = (!alwaysThrows && !thrownValue)
+        ? await promiseResolvedWith(ctx, state, instr, returnValue, loc, 'athn')
+        : null;
+      if (adopted) {
+        state = adopted.state;
+        returnValue = adopted.value;
+      } else {
+        returnValue = wrapPromiseValue(alwaysThrows ? null : returnValue, loc, thrownValue);
+      }
+    } else if (!calleeFn.isAsync && alwaysThrows && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
+      state = markDefiniteThrow(ctx, state, thrownValue, loc);
+    } else if (!calleeFn.isAsync && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
+      state = D.addPendingThrown(state, thrownValue);
+    } else if (!calleeFn.isAsync && calleeMayThrow) {
+      state = markMayThrow(state);
+    }
+    if (!returnValue) {
+      returnValue = D.concrete(undefined, undefined, loc);
+    }
+    markEscapedArgsValue(ctx, returnValue);
+    if (thrownValue) markEscapedObjIds(ctx, thrownValue);
+    return { state, value: returnValue };
+  }
+
+  // Invoke a dynamic callee Value (used by Function.prototype.call/apply,
+  // Array higher-order methods, Promise.then chaining, and Disjunct
+  // callee fan-out). Returns `{ state, value }`.
+  function objectToStringTagSingle(state, val, db) {
+    const target = unwrapPromiseValue(val);
+    if (!target || (target.kind === D.V.CONCRETE && target.value === undefined)) return 'Undefined';
+    if (target.kind === D.V.CONCRETE && target.value === null) return 'Null';
+    if (target.kind === D.V.CONCRETE) {
+      if (target.value instanceof RegExp ||
+          (typeof target.value === 'object' && target.value && typeof target.value.pattern === 'string')) {
+        return 'RegExp';
+      }
+      const tv = typeof target.value;
+      if (tv === 'string') return 'String';
+      if (tv === 'number') return 'Number';
+      if (tv === 'boolean') return 'Boolean';
+      return null;
+    }
+    if (target.kind === D.V.ONE_OF) {
+      if (target.typeName === 'string') return 'String';
+      if (target.typeName === 'number') return 'Number';
+      if (target.typeName === 'boolean') return 'Boolean';
+      return null;
+    }
+    if (target.kind === D.V.INTERVAL) return 'Number';
+    if (target.kind === D.V.STR_PATTERN) return 'String';
+    if (target.kind === D.V.CLOSURE || target.kind === D.V.BOUND_METHOD || target.boundCall) return 'Function';
+    if (target.kind === D.V.KEY_LIST) return 'Array';
+    if (target.kind === D.V.OBJECT && target.objId) {
+      const c = D.overlayGet(state.heap, target.objId);
+      if (c && (c.kind === 'Array' || target.typeName === 'Array')) return 'Array';
+      if (c && (c.kind === 'RegExp' || target.typeName === 'RegExp')) return 'RegExp';
+      if (c && (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'Date' || c.kind === 'Error')) return c.kind;
+      return 'Object';
+    }
+    if (target.kind === D.V.OPAQUE && target.typeName) {
+      if (target.typeName === 'String') return 'String';
+      if (target.typeName === 'Boolean') return 'Boolean';
+      if (target.typeName === 'Number') return 'Number';
+      if (target.typeName === 'Function') return 'Function';
+      if (target.typeName === 'Document') return 'HTMLDocument';
+      if (db && dbType(db, target.typeName)) {
+        const td = dbType(db, target.typeName);
+        if (td && (td.call || td.construct)) return 'Function';
+        if (td && td.builtinName) return td.builtinName;
+        return target.typeName;
+      }
+    }
+    return null;
+  }
+
+  function objectToStringTag(state, val, db) {
+    const target = unwrapPromiseValue(val);
+    if (target && target.kind === D.V.DISJUNCT && Array.isArray(target.variants) && target.variants.length > 0) {
+      let common = null;
+      for (let i = 0; i < target.variants.length; i++) {
+        const t = objectToStringTagSingle(state, target.variants[i], db);
+        if (!t) return null;
+        if (common === null) common = t;
+        else if (common !== t) return null;
+      }
+      return common;
+    }
+    return objectToStringTagSingle(state, target, db);
+  }
+
+  async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
+    if (!effCallee || effCallee.kind !== D.V.BOUND_METHOD) return null;
+    if (effCallee.namespaceName && effCallee.methodName) {
+      const nsRecv = D.opaque([], effCallee.ownerType, loc);
+      const nsInstr = {
+        _id: instr._id,
+        calleeName: null,
+        methodName: effCallee.methodName,
+        args: [],
+        spreadAt: null,
+      };
+      const res = await applyBuiltinMethodCall(ctx, state, nsInstr, nsRecv, effArgs, loc, effCallee);
+      if (res) return res;
+      return null;
+    }
+    if (effCallee.ownerType === 'Function' && effCallee.methodName === 'toString') {
+      const target = unwrapPromiseValue(effThis);
+      const bn = TDB.builtinNameOf(ctx.typeDB, target);
+      if (bn) {
+        return { state, value: D.concrete('function ' + bn + '() { [native code] }', 'string', loc) };
+      }
+      if (target && target.kind === D.V.BOUND_METHOD && target.methodName) {
+        return { state, value: D.concrete('function ' + target.methodName + '() { [native code] }', 'string', loc) };
+      }
+      return { state, value: D.opaque([], 'String', loc) };
+    }
+    if (effCallee.ownerType === 'Object' && effCallee.methodName === 'toString') {
+      const vars = D.disjunctVariants(unwrapPromiseValue(effThis));
+      let acc = null;
+      let allKnown = vars.length > 0;
+      for (let i = 0; i < vars.length; i++) {
+        const tag = objectToStringTag(state, vars[i], ctx.typeDB);
+        if (!tag) { allKnown = false; break; }
+        const v = D.concrete('[object ' + tag + ']', 'string', loc);
+        acc = acc ? D.join(acc, v) : v;
+      }
+      if (allKnown && acc) {
+        return { state, value: acc };
+      }
+      return { state, value: D.opaque([], 'String', loc) };
+    }
+    // `Object.prototype.valueOf` returns its receiver unchanged.
+    if (effCallee.ownerType === 'Object' && effCallee.methodName === 'valueOf' && effThis) {
+      const recv = unwrapPromiseValue(effThis);
+      if (recv && recv.kind !== D.V.BOTTOM &&
+          !(recv.kind === D.V.CONCRETE && (recv.value === null || recv.value === undefined))) {
+        return { state, value: recv };
+      }
+    }
+    if (effCallee.ownerType === 'Object' && effCallee.methodName === 'hasOwnProperty') {
+      const recv = unwrapPromiseValue(effThis);
+      const rc = (recv && recv.kind === D.V.OBJECT && recv.objId) ? D.overlayGet(state.heap, recv.objId) : null;
+      if (!(rc && rc.kind === 'Proxy')) {
+        const res = evalObjectHasKey(state, effThis, effArgs[0], false, loc, ctx.typeDB);
+        if (res) return { state, value: res };
+        return { state, value: D.opaque([], 'Boolean', loc) };
+      }
+    }
+    // Any other detached prototype method (`Array.prototype.slice.call(x)`,
+    // `String.prototype.trim.call(s)`, `Number.prototype.toFixed.call(n, 2)`):
+    // run the receiver-typed built-in model with the explicit `this`.
+    if (effThis && effCallee.methodName && effCallee.ownerType !== 'Function') {
+      const detachedInstr = {
+        _id: instr._id,
+        calleeName: null,
+        methodName: effCallee.methodName,
+        args: [],
+        spreadAt: null,
+      };
+      // An Array method borrowed for an array-LIKE object
+      // (`[].slice.call({0: x, length: 1})`) reads `length` and the
+      // index properties: run the Array model on that view.
+      if (effCallee.ownerType === 'Array') {
+        const view = arrayLikeView(ctx, state, detachedInstr, effThis, loc);
+        if (view) {
+          const vRes = await applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);
+          if (vRes) return vRes;
+        }
+      }
+      const bmRes = await applyBuiltinMethodCall(ctx, state, detachedInstr, effThis, effArgs, loc, effCallee);
+      if (bmRes) return bmRes;
+    }
+    return null;
+  }
+
+  // arrayLikeView — the Array an Array.prototype method sees when its
+  // receiver is a plain object with a `length` and index properties.
+  // Returns `{ state, value }` (a fresh Array holding the indexed
+  // elements; exact when `length` is a known integer, otherwise a
+  // widened one), or null when the receiver is not such an object —
+  // real arrays, `arguments` and typed collections keep their own models.
+  function arrayLikeView(ctx, state, instr, recv, loc) {
+    const v = unwrapPromiseValue(recv);
+    // A host list (`NodeList`, `HTMLCollection`, `FileList`): unknown
+    // length, elements of the type the TypeDB says it iterates.
+    if (v && v.kind === D.V.OPAQUE && v.typeName && v.typeName !== 'Array') {
+      const elemType = iteratedElementTypeForValue(ctx, v);
+      if (!elemType) return null;
+      const elem = D.opaque(v.assumptionIds || [], elemType, loc, v.labels);
+      const hostRes = allocArrayFromValues(ctx, state, instr, 'alv', [elem], null, loc);
+      return { state: hostRes.state, value: hostRes.ref };
+    }
+    if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
+    const cell = D.overlayGet(state.heap, v.objId);
+    if (!cell || !cell.fields || (cell.kind !== 'Object' && cell.kind !== 'object')) return null;
+    if (isArrayCell(v, cell) || cell.fields.length === undefined) return null;
+    const lenV = cell.fields.length;
+    const exact = (lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
+      Number.isInteger(lenV.value) && lenV.value >= 0) ? lenV.value : null;
+    const items = [];
+    if (exact !== null) {
+      for (let i = 0; i < exact; i++) {
+        const fv = cell.fields[String(i)];
+        items.push(fv !== undefined ? fv : D.concrete(undefined, undefined, loc));
+      }
+    } else {
+      let joined = null;
+      for (const k in cell.fields) {
+        if (!/^\d+$/.test(k)) continue;
+        joined = joined ? D.join(joined, cell.fields[k]) : cell.fields[k];
+      }
+      const dyn = D.cellMeta(cell, 'any') || D.cellMeta(cell, 'opaqueSource') || null;
+      if (dyn) joined = joined ? D.join(joined, dyn) : dyn;
+      if (joined) items.push(joined);
+    }
+    const res = allocArrayFromValues(ctx, state, instr, 'alv', items, exact, loc);
+    return { state: res.state, value: res.ref };
+  }
+
+  async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc) {
+    const unwrapped = unwrapPromiseValue(calleeVal);
+    if (!unwrapped || unwrapped.kind === D.V.BOTTOM) {
+      return { state, value: D.concrete(undefined, undefined, loc) };
+    }
+    if (unwrapped.kind === D.V.DISJUNCT) {
+      let outState = null;
+      let outVal = null;
+      for (const variant of unwrapped.variants) {
+        const r = await invokeCalleeValue(ctx, state, instr, variant, thisVal, args, loc);
+        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+      }
+      return {
+        state: outState || state,
+        value: outVal || D.concrete(undefined, undefined, loc),
+      };
+    }
+    const bound = unwrapBoundCall(unwrapped, thisVal, args);
+    const effCallee = bound.callee;
+    const effThis = bound.thisValue;
+    const effArgs = bound.args;
+    if (effCallee && effCallee._proxyRevokeTarget) {
+      state = writeHeapMeta(state, effCallee._proxyRevokeTarget, 'revoked', D.concrete(true, 'boolean', loc));
+      return { state, value: D.concrete(undefined, undefined, loc) };
+    }
+    if (effCallee && effCallee.kind === D.V.OBJECT && effCallee.objId) {
+      const pCell = D.overlayGet(state.heap, effCallee.objId);
+      if (pCell && pCell.kind === 'Proxy') {
+        const chain = resolveProxyChain(state, effCallee, 'apply');
+        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (chain.revoked) state = markMayThrow(state);
+        let outState = null;
+        let outVal = null;
+        for (const tr of chain.traps) {
+          const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
+          const r = await invokeCalleeValue(
+            ctx, argArr.state, instr, tr.trap, tr.handler,
+            [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
+          );
+          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        for (const tgt of chain.targets) {
+          const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
+          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        if (outState) {
+          return { state: outState, value: outVal || D.concrete(undefined, undefined, loc) };
+        }
+        const reached = collectReachableHeapTaint(state, effArgs);
+        return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
+      }
+    }
+    if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx._promiseResolveBoxes) {
+      const isReject = !effCallee._promiseResolveToken;
+      const box = ctx._promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
+      if (box) {
+        state = await settlePromiseBox(ctx, state, instr, box, isReject,
+          effArgs[0] || D.concrete(undefined, undefined, loc), loc);
+      }
+      return { state, value: D.concrete(undefined, undefined, loc) };
+    }
+    const syntheticInstr = {
+      _id: instr._id,
+      calleeName: null,
+      methodName: (effCallee && effCallee.kind === D.V.BOUND_METHOD) ? effCallee.methodName : null,
+      args: [],
+      spreadAt: null,
+    };
+    maybeEmitSinkFlowForCall(ctx, syntheticInstr, effThis, effArgs, loc, effCallee, false);
+
+    if (effCallee && effCallee.kind === D.V.CLOSURE && effCallee.functionId) {
+      const fn = ctx.module.functions.find(f => f.id === effCallee.functionId);
+      if (fn && fn.cfg) {
+        return await invokeUserFunction(ctx, state, instr, effCallee, fn, effThis, effArgs, loc);
+      }
+    }
+    // Detached Object.prototype.toString / hasOwnProperty, Function.prototype.toString,
+    // Array.prototype.*, and TypeDB static namespace methods (`Object.getPrototypeOf`, `Array.isArray`, ...).
+    if (effCallee && effCallee.kind === D.V.BOUND_METHOD) {
+      const bmRes = await dispatchBuiltinBoundMethod(ctx, state, syntheticInstr, effCallee, effThis, effArgs, loc);
+      if (bmRes) return bmRes;
+    }
+    const tdbRes = resolveCallReturnViaDB(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee, false);
+    if (tdbRes) {
+      // A TypeDB-described method reached indirectly
+      // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
+      // invokes / registers its callback arguments just as a direct call does.
+      if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
+        await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+      }
+      const nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc);
+      return { state: nextState, value: tdbRes.value };
+    }
+    const reached = collectReachableHeapTaint(state, effThis ? [effThis, ...effArgs] : effArgs);
+    // A callee value the analysis cannot see into, invoked indirectly
+    // (`f.call(x, v)`, a stored callback): same contract as a direct
+    // unresolved call.
+    const chain = reached.chainIds.slice();
+    const isUnknownCallable = !!(effCallee && (effCallee.kind === D.V.TOP ||
+      (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
+       (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
+    if (isUnknownCallable) {
+      const a = ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
+        loc,
+        { chain: chain.length > 0 ? chain : undefined }
+      );
+      chain.push(a.id);
+      recordCallTaintEscapes(ctx, state, syntheticInstr, loc, effCallee, effThis, effArgs,
+        unresolvedCalleeReason(ctx, effCallee), a.id);
+    }
+    return { state, value: D.opaque(chain, null, loc, reached.labels) };
+  }
+
+
+
+
+
+  return {
+    channelKeyForTarget,
+    resolveCallableTargets,
+    registerChannelListener,
+    maybeRegisterOnEventHandler,
+    walkCallbackArgs,
+    defaultEventTypeFor,
+    resolveCaptureValue,
+    buildMergedLiveSlots,
+    registerCallable,
+    registerEntryPoints,
+    entryPointValue,
+    entryPointLoc,
+    registerEntryCallable,
+    registerEntryClass,
+    clearThrowRegs,
+    walkCallback,
+    refineEventParam,
+    buildCallbackInitState,
+    callbackFirstArg,
+    callbackRuntimeArgs,
+    walkRegisteredCallback,
+    buildArgsFingerprint,
+    heapIdentityTag,
+    isEmptyOverlayOver,
+    resolveUserFunctionByName,
+    unwrapBoundCall,
+    wrapPromiseValue,
+    promiseBoxFor,
+    promiseResolverValues,
+    withPromiseBox,
+    derivedPromiseBox,
+    linkPromisePassThrough,
+    userThenOf,
+    promiseResolvedWith,
+    settlePromiseBox,
+    promiseBoxFingerprint,
+    noteAwaitRead,
+    hasStaleAwaitReads,
+    promiseBoxRoots,
+    invokeAccessor,
+    invokeUserFunction,
+    objectToStringTagSingle,
+    objectToStringTag,
+    dispatchBuiltinBoundMethod,
+    arrayLikeView,
+    invokeCalleeValue,
+  };
+}
+
+module.exports = { createInterproc };

@@ -27,6 +27,14 @@ definition.
 
 ## Module structure
 
+The IR builder is organized as an acyclic submodule DAG under `src/ir/`:
+- `src/ir/ops.js` — `OP` / `TERM` enums, `IMPLICIT_ERR_SENTINEL`, `Builder`, and CFG/SSA primitives
+- `src/ir/scope.js` — lexical scopes, hoisting, closure captures, and SSA phi insertion
+- `src/ir/control-flow.js` — statement, loop, try/catch/finally, switch, and generator/async lowering
+- `src/ir/classes-modules.js` — ES classes, private fields, destructuring, and ES module import/export linking
+- `src/ir/expr.js` — iterative expression, call, template, and operator lowering
+- `src/ir.js` — public facade (`buildModule`, `buildProjectModule`, `OP`, `TERM`, `IMPLICIT_ERR_SENTINEL`)
+
 ```
 Module = {
   name: string,
@@ -360,14 +368,18 @@ from the parameter register. Parameter reads and writes are then
 ### Accessor properties
 
 `get name() {}` / `set name(v) {}` arrive from the parser as ESTree
-`kind: 'get' | 'set'` members under the property's own name. In the
-object model an accessor closure is stored in the object's field table
-under the reserved key `accessorFieldKey(kind, name)` (`ACCESSOR_KEYS`
-in `ir.js`: `"__get:" + name + "__"`, `"__set:" + name + "__"`; a class
-prototype accessor is `"__proto_" +` that key). The key contains a `:`,
-so no identifier-named property can spell it; a quoted property name
-inside the namespace raises an assumption at lowering time. Computed
-accessor keys use `accessorKind` on the `Alloc` entry / `SetIndex`.
+`kind: 'get' | 'set'` members under the property's own name (with quoted
+string / numeric class keys preserved as `Literal` nodes so `"#x"` never
+collides with private `#x`). In the IR and heap model, accessors never share
+the `fields` namespace with ordinary data properties: object-literal `Alloc`
+instructions carry disjoint `getters` / `setters` maps under raw property
+names, and class/static/prototype/private accessors emit `SetProp` with an
+explicit `propKind` tag (`'getter'`, `'setter'`, `'protoGetter'`,
+`'protoSetter'`, `'privateGetter'`, `'privateSetter'`, `'protoPrivateGetter'`,
+`'protoPrivateSetter'`). Computed accessor keys use `accessorKind` on the
+`Alloc` entry / `SetIndex`. Arbitrary quoted property names (such as
+`"__get:x__"` or `"__tainted__"`) are ordinary data properties and never
+collide with accessors.
 
 ### `with`
 

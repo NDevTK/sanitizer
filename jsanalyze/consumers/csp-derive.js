@@ -58,129 +58,639 @@
 'use strict';
 
 const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const V = query.value;
+
+const TRUSTED_TYPE_POLICY_RE = /^[A-Za-z0-9\-#=_/@.%]+$/;
+const UNSAFE_CSP_ORIGIN_RE = /[\u0000-\u0020\u007f;,'"`\\]/;
+const ALLOWED_NETWORK_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:']);
+
+const CSS_URL_STYLE_PROPS = new Set([
+  'background', 'backgroundimage', 'background-image',
+  'liststyle', 'liststyleimage', 'list-style', 'list-style-image',
+  'mask', 'maskimage', 'mask-image', 'webkitmaskimage', '-webkit-mask-image',
+  'borderimage', 'borderimagesource', 'border-image', 'border-image-source',
+  'cursor', 'shapeoutside', 'shape-outside',
+]);
+
+const TEXT_INSERT_METHODS = new Set([
+  'appendChild', 'insertBefore', 'replaceChild',
+  'append', 'prepend', 'replaceChildren', 'insertAdjacentText',
+]);
 
 function isDefinitelyCallableValue(v) {
-  if (!v) return false;
-  if (v.kind === 'closure') return true;
-  if (v.kind === 'boundMethod' || v.boundCall) return true;
-  if (v.typeName === 'Function') return true;
-  if (v.kind === 'disjunct' && Array.isArray(v.variants) && v.variants.length > 0) {
-    return v.variants.every(isDefinitelyCallableValue);
-  }
-  return false;
+  return V.isAlwaysCallable(v);
 }
 
-function extractCssImports(cssText) {
+function mayBeStringCodeArg(v) {
+  return V.mayBeStringCode(v);
+}
+
+function isIdentCharCode(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) || c === 45 || c === 95 || c >= 128;
+}
+
+// Iterative CSS lexer extracting `@import` targets and `url(...)` resources
+// while ignoring CSS comments, ignoring `url(...)` inside CSS string property
+// values (e.g. `content: "url(...)"`), handling quoted URLs containing `)` in
+// both `@import` and `url()`, and tracking `@font-face` blocks so extensionless
+// font URLs route to `font-src`.
+function extractCssResources(cssText) {
+  const s = String(cssText || '');
+  const n = s.length;
   const imports = [];
-  // Strip CSS block comments before scanning @import / url().
-  const stripped = String(cssText || '').replace(/\/\*[\s\S]*?\*\//g, '');
-  const re = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)|"([^"]*)"|'([^']*)')/gi;
-  let m;
-  while ((m = re.exec(stripped)) !== null) {
-    const u = m[1] || m[2] || m[3] || m[4] || m[5];
-    if (u) imports.push(u.trim());
+  const urls = [];
+  let i = 0;
+  let braceDepth = 0;
+  let pendingFontFace = false;
+  let fontFaceDepth = null;
+
+  function skipWsAndComments() {
+    while (i < n) {
+      const ch = s[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+        i++;
+        continue;
+      }
+      if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+        const end = s.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      break;
+    }
   }
-  return imports;
+
+  function readCssString() {
+    const quote = s[i++];
+    let out = '';
+    while (i < n) {
+      const ch = s[i++];
+      if (ch === '\\') {
+        if (i < n) out += s[i++];
+        continue;
+      }
+      if (ch === quote) break;
+      out += ch;
+    }
+    return out;
+  }
+
+  function readUrlArg() {
+    // Assumes caller already positioned right after `url(`.
+    skipWsAndComments();
+    if (i >= n) return null;
+    let raw = '';
+    if (s[i] === '"' || s[i] === "'") {
+      raw = readCssString();
+      skipWsAndComments();
+      if (i < n && s[i] === ')') i++;
+      else {
+        const closeIdx = s.indexOf(')', i);
+        i = closeIdx < 0 ? n : closeIdx + 1;
+      }
+    } else {
+      while (i < n) {
+        const ch = s[i];
+        if (ch === ')') { i++; break; }
+        if (ch === '\\' && i + 1 < n) { raw += s[i + 1]; i += 2; continue; }
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+          skipWsAndComments();
+          if (i < n && s[i] === ')') i++;
+          break;
+        }
+        raw += ch;
+        i++;
+      }
+    }
+    const trimmed = raw.trim();
+    return trimmed || null;
+  }
+
+  while (i < n) {
+    const ch = s[i];
+    if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    // Consume standalone CSS string literals so `content: "url(...)"` is ignored.
+    if (ch === '"' || ch === "'") {
+      readCssString();
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      if (pendingFontFace) {
+        fontFaceDepth = braceDepth;
+        pendingFontFace = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (fontFaceDepth !== null && braceDepth === fontFaceDepth) {
+        fontFaceDepth = null;
+      }
+      if (braceDepth > 0) braceDepth--;
+      pendingFontFace = false;
+      i++;
+      continue;
+    }
+    if (ch === ';') {
+      pendingFontFace = false;
+      i++;
+      continue;
+    }
+    if (ch === '@') {
+      const start = i + 1;
+      let j = start;
+      while (j < n && isIdentCharCode(s.charCodeAt(j))) j++;
+      const atName = s.slice(start, j).toLowerCase();
+      i = j;
+      if (atName === 'font-face') {
+        pendingFontFace = true;
+        continue;
+      }
+      if (atName === 'import') {
+        skipWsAndComments();
+        if (i < n && (s[i] === '"' || s[i] === "'")) {
+          const imp = readCssString().trim();
+          if (imp) imports.push(imp);
+        } else if (i + 4 <= n && s.slice(i, i + 4).toLowerCase() === 'url(') {
+          i += 4;
+          const imp = readUrlArg();
+          if (imp) imports.push(imp);
+        }
+        continue;
+      }
+      continue;
+    }
+    if ((ch === 'u' || ch === 'U') &&
+        i + 4 <= n &&
+        s.slice(i, i + 4).toLowerCase() === 'url(' &&
+        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
+      i += 4;
+      const u = readUrlArg();
+      if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      continue;
+    }
+    i++;
+  }
+  return { imports, urls };
 }
 
-function extractCssUrls(cssText) {
-  const urls = [];
-  // Strip CSS block comments and @import directives so @import url(...) isn't misclassified as img-src.
-  const stripped = String(cssText || '')
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*')[^;]*;?/gi, '');
-  const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
-  let m;
-  while ((m = re.exec(stripped)) !== null) {
-    const u = m[1] || m[2] || m[3];
-    if (u) urls.push(u.trim());
+function collectConcreteStrings(v, out) {
+  const { values } = V.concreteStrings(v);
+  for (let i = 0; i < values.length; i++) out.push(values[i]);
+}
+
+function inspectHtmlStringForInline(htmlStr, isDocWrite) {
+  const s = String(htmlStr || '');
+  const hasStyle = /<style\b/i.test(s) || /(?:^|[\s"'/])style\s*=/i.test(s);
+  const hasHandler = /(?:^|[\s"'/])on[a-z]+\s*=/i.test(s);
+  const hasJsUrl = /\b(?:href|src|action|formaction|xlink:href|data)\s*=\s*(?:["'][\u0000-\u0020]*|[\u0000-\u0020]*)javascript:/i.test(s);
+  const hasSrcdoc = /(?:^|[\s"'/])srcdoc\s*=/i.test(s);
+  const hasInlineScript = !!isDocWrite && /<script\b(?![^>]*\bsrc\s*=)/i.test(s);
+  return {
+    script: hasInlineScript || hasHandler || hasJsUrl || hasSrcdoc,
+    style: hasStyle,
+  };
+}
+
+function inspectHtmlValueForInline(v, isDocWrite) {
+  if (!v) return { script: true, style: true };
+  const prims = V.concretePrimitives(v);
+  if (!prims.complete) {
+    // Dynamic / opaque / strPattern / top HTML writes can inject arbitrary markup.
+    return { script: true, style: true };
   }
-  return urls;
+  let script = false;
+  let style = false;
+  for (let i = 0; i < prims.values.length; i++) {
+    const x = prims.values[i];
+    if (typeof x === 'string') {
+      const r = inspectHtmlStringForInline(x, isDocWrite);
+      if (r.script) script = true;
+      if (r.style) style = true;
+    }
+  }
+  return { script, style };
+}
+
+function parseSrcsetUrls(srcsetStr) {
+  const s = String(srcsetStr || '').trim();
+  if (!s) return [];
+  const out = [];
+  // WHATWG srcset candidate splitting: each candidate is `<url> [descriptor]`,
+  // separated by commas; a URL itself may contain internal commas when followed
+  // by non-whitespace (e.g. CDN transform params `w_100,h_100/a.jpg 1x, b.jpg 2x`).
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === ',')) i++;
+    if (i >= n) break;
+    const urlStart = i;
+    while (i < n && s[i] !== ' ' && s[i] !== '\t' && s[i] !== '\n' && s[i] !== '\r') {
+      if (s[i] === ',') {
+        // Trailing comma terminates a descriptor-less candidate if followed by whitespace or end.
+        if (i + 1 >= n || /\s/.test(s[i + 1])) break;
+      }
+      i++;
+    }
+    let url = s.slice(urlStart, i);
+    while (url.endsWith(',')) url = url.slice(0, -1);
+    if (url) out.push(url);
+    // Skip optional descriptor until the next comma.
+    while (i < n && s[i] !== ',') i++;
+    if (i < n && s[i] === ',') i++;
+  }
+  return out;
+}
+
+function resolveDocumentBaseHref(trace, contextUrl) {
+  const hr = trace && trace.htmlResources;
+  if (!hr || !Array.isArray(hr.directives)) return null;
+  for (const d of hr.directives) {
+    if (d && d.directive === 'base-uri' && typeof d.url === 'string' && d.url.trim()) {
+      const raw = d.url.replace(/[\t\n\r]+/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+      if (!raw) continue;
+      const baseForBase = contextUrl ? tryParseUrl(contextUrl) : null;
+      let parsed = null;
+      if (raw.startsWith('//')) {
+        if (raw.length > 2 && raw[2] !== '/' && raw[2] !== '\\') {
+          const scheme = (baseForBase && ALLOWED_NETWORK_SCHEMES.has(baseForBase.protocol))
+            ? baseForBase.protocol : 'https:';
+          parsed = tryParseUrl(scheme + raw);
+        }
+      } else {
+        parsed = baseForBase ? tryParseUrl(raw, baseForBase.href) : tryParseUrl(raw);
+      }
+      if (parsed && ALLOWED_NETWORK_SCHEMES.has(parsed.protocol) && parsed.origin && parsed.origin !== 'null') {
+        return parsed.href;
+      }
+      break;
+    }
+  }
+  return null;
+}
+
+function normalizeOriginOpts(baseOrOpts) {
+  if (!baseOrOpts) return { contextUrl: null, baseHref: null };
+  if (typeof baseOrOpts === 'string') return { contextUrl: baseOrOpts, baseHref: null };
+  return {
+    contextUrl: typeof baseOrOpts.contextUrl === 'string' ? baseOrOpts.contextUrl : null,
+    baseHref: typeof baseOrOpts.baseHref === 'string' ? baseOrOpts.baseHref : null,
+  };
 }
 
 async function derive(input, options) {
+  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+    throw new TypeError('csp-derive.derive: options must be a plain object');
+  }
   options = options || {};
   const trace = options.trace || await analyze(input, {
     typeDB: options.typeDB || TDB,
     accept: options.accept,
     watchers: options.watchers,
     smtTimeoutMs: options.smtTimeoutMs,
+    z3: options.z3,
+    solver: options.solver,
+    signal: options.signal,
+    sourceType: options.sourceType,
+    inputType: options.inputType,
+    project: options.project,
     contextUrl: options.contextUrl,
     fetchExternal: options.fetchExternal,
     loadExternal: options.loadExternal,
+    logger: options.logger,
+    onCall: options.onCall,
+    onFlow: options.onFlow,
   });
 
-  const defaultSrc = new Set(["'self'"]);
-  const scriptSrc  = new Set();
-  const connectSrc = new Set();
-  const frameSrc   = new Set();
-  const workerSrc  = new Set();
-  const imgSrc     = new Set();
-  const styleSrc   = new Set();
-  const mediaSrc   = new Set();
-  const fontSrc    = new Set();
-  const objectSrc  = new Set();
-  const baseUri    = new Set(["'self'"]);
-  const formAction = new Set(["'self'"]);
-  const trustedTypes = new Set();
+  const contextUrl = typeof options.contextUrl === 'string' ? options.contextUrl : null;
+  const baseHref = resolveDocumentBaseHref(trace, contextUrl);
+  const originOpts = { contextUrl, baseHref };
+  const baseUriOriginOpts = { contextUrl, baseHref: null };
+
+  const defaultSrc     = new Set(["'self'"]);
+  const scriptSrc      = new Set();
+  const connectSrc     = new Set();
+  const frameSrc       = new Set();
+  const workerSrc      = new Set();
+  const imgSrc         = new Set();
+  const styleSrc       = new Set();
+  const mediaSrc       = new Set();
+  const fontSrc        = new Set();
+  const objectSrc      = new Set();
+  const baseUri        = new Set(["'self'"]);
+  const formAction     = new Set(["'self'"]);
+  const frameAncestors = new Set(["'self'"]);
+  const trustedTypes   = new Set();
 
   const sources = {
-    'default-src': [],
-    'script-src':  [],
-    'connect-src': [],
-    'frame-src':   [],
-    'worker-src':  [],
-    'img-src':     [],
-    'style-src':   [],
-    'media-src':   [],
-    'font-src':    [],
-    'object-src':  [],
-    'base-uri':    [],
-    'form-action': [],
-    'trusted-types': [],
+    'default-src':     [],
+    'script-src':      [],
+    'connect-src':     [],
+    'frame-src':       [],
+    'worker-src':      [],
+    'img-src':         [],
+    'style-src':       [],
+    'media-src':       [],
+    'font-src':        [],
+    'object-src':      [],
+    'base-uri':        [],
+    'form-action':     [],
+    'frame-ancestors': [],
+    'trusted-types':   [],
   };
 
-  let needsUnsafeInline = (trace.innerHtmlAssignments || []).length > 0;
-  let needsUnsafeEval = false;
+  let needsUnsafeInlineScript = false;
+  let needsUnsafeInlineStyle  = false;
+  let hasLegacyHtmlWrite      = false;
+  let needsUnsafeEval         = false;
 
-  function addStaticOrigin(rawUrl, set, list, site) {
-    const origin = originOf(rawUrl);
+  for (const ih of trace.innerHtmlAssignments || []) {
+    hasLegacyHtmlWrite = true;
+    const flags = inspectHtmlValueForInline(ih && ih.value, false);
+    if (flags.script) needsUnsafeInlineScript = true;
+    if (flags.style)  needsUnsafeInlineStyle  = true;
+  }
+
+  function addStaticOrigin(rawUrl, set, list, site, optsOverride) {
+    const origin = originOf(rawUrl, optsOverride || originOpts);
     if (origin) {
       set.add(origin);
       list.push({ origin, site, source: 'html' });
     }
   }
 
-  function routeElementUrl(targetType, attrName, val, site) {
+  function addSrcsetValue(val, site) {
+    if (!val) return;
+    for (const vr of V.variants(val)) {
+      const strs = V.concreteStrings(vr);
+      if (strs.complete) {
+        for (const s of strs.values) {
+          for (const u of parseSrcsetUrls(s)) {
+            const origin = originOf(u, originOpts);
+            if (origin) {
+              imgSrc.add(origin);
+              sources['img-src'].push({ origin, site, source: 'srcset' });
+            }
+          }
+        }
+        continue;
+      }
+      // Dynamic srcset: check any leading static candidate, and if the dynamic
+      // slot can introduce a new candidate (after comma/whitespace) or unlocked host, widen to `*`.
+      const pat = V.concatPattern(vr);
+      let prefix = pat ? pat.prefix : '';
+      if (!prefix) {
+        const fExpr = V.formulaExpr(vr);
+        if (fExpr) prefix = SMT.extractStaticPrefix(fExpr);
+      }
+      if (prefix) {
+        const cands = parseSrcsetUrls(prefix);
+        for (let ci = 0; ci < cands.length - 1; ci++) {
+          const origin = originOf(cands[ci], originOpts);
+          if (origin) {
+            imgSrc.add(origin);
+            sources['img-src'].push({ origin, site, source: 'srcset' });
+          }
+        }
+        if (!/[,\s]/.test(prefix)) {
+          const locked = extractLockedOriginFromPrefix(prefix, originOpts);
+          if (locked) {
+            if (locked !== "'self'") {
+              imgSrc.add(locked);
+              sources['img-src'].push({ origin: locked, site, source: 'srcset.prefix' });
+            }
+            // Dynamic tail could still append `, https://evil/...`, so conservatively allow `*`.
+          }
+        }
+      }
+      imgSrc.add('*');
+      sources['img-src'].push({ origin: '*', site, source: 'srcset.dynamic', labels: V.labels(vr) });
+    }
+  }
+
+  function addCssTextOrigins(cssText, site, sourceLabel, forceFont) {
+    const srcTag = sourceLabel || 'css';
+    const { imports, urls } = extractCssResources(cssText);
+    for (const imp of imports) {
+      const origin = originOf(imp, originOpts);
+      if (origin) {
+        styleSrc.add(origin);
+        sources['style-src'].push({ origin, site, source: srcTag });
+      }
+    }
+    for (const item of urls) {
+      const origin = originOf(item.url, originOpts);
+      if (!origin) continue;
+      if (forceFont || item.inFontFace || /\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(item.url)) {
+        fontSrc.add(origin);
+        sources['font-src'].push({ origin, site, source: srcTag });
+      } else {
+        imgSrc.add(origin);
+        sources['img-src'].push({ origin, site, source: srcTag });
+      }
+    }
+  }
+
+  function addCssValueOrigins(cssVal, site, sourceLabel, opts) {
+    if (!cssVal) return;
+    const forceFont = !!(opts && opts.forceFont);
+    const urlProp = !!(opts && opts.urlProp);
+    const fullRule = !!(opts && opts.fullRule);
+    const srcTag = sourceLabel || 'css-api';
+
+    for (const vr of V.variants(cssVal)) {
+      const prims = V.concretePrimitives(vr);
+      if (prims.complete) {
+        for (const x of prims.values) {
+          if (typeof x === 'string') addCssTextOrigins(x, site, srcTag, forceFont);
+        }
+        continue;
+      }
+
+      // Dynamic CSS value (`strPattern`, `opaque`, `top`).
+      const pat = V.concatPattern(vr);
+      let prefix = pat ? pat.prefix : '';
+      const suffix = pat ? pat.suffix : '';
+      if (!prefix) {
+        const fExpr = V.formulaExpr(vr);
+        if (fExpr) prefix = SMT.extractStaticPrefix(fExpr);
+      }
+
+      if (prefix) addCssTextOrigins(prefix, site, srcTag, forceFont);
+      if (suffix) addCssTextOrigins(suffix, site, srcTag, forceFont);
+
+      // Inspect an unclosed `@import ...` or `url(...` right before the dynamic slot.
+      const unclosedImport = prefix.match(/@import\s+(?:url\(\s*)?["']?([^"')\s;]*)$/i);
+      if (unclosedImport) {
+        const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
+        if (locked) {
+          if (locked !== "'self'") {
+            styleSrc.add(locked);
+            sources['style-src'].push({ origin: locked, site, source: srcTag + '.prefix' });
+          }
+        } else {
+          styleSrc.add('*');
+          sources['style-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        }
+        continue;
+      }
+      const unclosedUrl = prefix.match(/url\(\s*["']?([^"')\s]*)$/i);
+      if (unclosedUrl) {
+        const inFontFace = forceFont || /@font-face\b[^}]*$/i.test(prefix);
+        const targetSet = inFontFace ? fontSrc : imgSrc;
+        const targetKey = inFontFace ? 'font-src' : 'img-src';
+        const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
+        if (locked) {
+          if (locked !== "'self'") {
+            targetSet.add(locked);
+            sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix' });
+          }
+        } else {
+          targetSet.add('*');
+          sources[targetKey].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        }
+        continue;
+      }
+
+      if (forceFont) {
+        fontSrc.add('*');
+        sources['font-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+      } else if (urlProp) {
+        imgSrc.add('*');
+        sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+      } else if (fullRule && !prefix) {
+        // Completely dynamic CSS rule text (e.g. `sheet.replaceSync(userCss)`).
+        imgSrc.add('*');
+        sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        styleSrc.add('*');
+        sources['style-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+      }
+    }
+  }
+
+  // Pre-scan trace.domMutations to collect `rel` and `as` metadata on each
+  // `HTMLLinkElement` instance (keyed by domCell/objId) so `<link href=...>`
+  // routes accurately instead of unconditionally landing in `style-src`.
+  const linkMetaByKey = new Map();
+  function targetKeyOf(target) {
+    if (!target || typeof target !== 'object') return null;
+    return target.domCell || target.objId || null;
+  }
+  function recordLinkAttr(target, attrName, val) {
+    const key = targetKeyOf(target);
+    if (!key) return;
+    const a = String(attrName || '').toLowerCase();
+    if (a !== 'rel' && a !== 'as') return;
+    const vals = [];
+    collectConcreteStrings(val, vals);
+    if (vals.length === 0) return;
+    let rec = linkMetaByKey.get(key);
+    if (!rec) { rec = { rels: new Set(), ases: new Set() }; linkMetaByKey.set(key, rec); }
+    for (const s of vals) {
+      if (a === 'rel') {
+        for (const tok of s.toLowerCase().split(/\s+/)) {
+          if (tok) rec.rels.add(tok);
+        }
+      } else {
+        const t = s.trim().toLowerCase();
+        if (t) rec.ases.add(t);
+      }
+    }
+  }
+  for (const m of trace.domMutations || []) {
+    if (!/Link/i.test(m.targetType || '')) continue;
+    if (m.category === 'property-set' && (m.kind === 'rel' || m.kind === 'as')) {
+      recordLinkAttr(m.target, m.kind, m.args && m.args[0]);
+    } else if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
+      const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
+      const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
+      const attrStr = V.asConcrete(attrArg);
+      if (typeof attrStr === 'string') {
+        recordLinkAttr(m.target, attrStr, valArg);
+      }
+    }
+  }
+
+  function routeLinkHref(val, site, target) {
+    const key = targetKeyOf(target);
+    const meta = key ? linkMetaByKey.get(key) : null;
+    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0)) {
+      addOrigins(val, styleSrc, sources['style-src'], site, originOpts);
+      return;
+    }
+    const dirs = new Set();
+    for (const asVal of meta.ases) {
+      if (asVal === 'script') dirs.add('script-src');
+      else if (asVal === 'font') dirs.add('font-src');
+      else if (asVal === 'style') dirs.add('style-src');
+      else if (asVal === 'image') dirs.add('img-src');
+      else if (asVal === 'audio' || asVal === 'video' || asVal === 'track') dirs.add('media-src');
+      else if (asVal === 'fetch') dirs.add('connect-src');
+      else if (asVal === 'worker') dirs.add('worker-src');
+      else if (asVal === 'document') dirs.add('frame-src');
+      else if (asVal === 'object' || asVal === 'embed') dirs.add('object-src');
+    }
+    for (const relVal of meta.rels) {
+      if (relVal === 'stylesheet') dirs.add('style-src');
+      else if (relVal === 'modulepreload') dirs.add('script-src');
+      else if (relVal === 'icon' || relVal === 'apple-touch-icon' || relVal === 'mask-icon') dirs.add('img-src');
+    }
+    for (const dir of dirs) {
+      const targetSet = directiveSets[dir];
+      const targetList = sources[dir];
+      if (targetSet && targetList) {
+        addOrigins(val, targetSet, targetList, site, originOpts);
+      }
+    }
+  }
+
+  function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
     const t = targetType || '';
-    const attr = String(attrName || '').toLowerCase();
+    const rawAttr = String(attrName || '').toLowerCase();
+    const colonIdx = rawAttr.indexOf(':');
+    const attr = colonIdx >= 0 ? rawAttr.slice(colonIdx + 1) : rawAttr;
+    const isXlink = (colonIdx >= 0 && rawAttr.slice(0, colonIdx) === 'xlink') ||
+      nsUri === 'http://www.w3.org/1999/xlink';
+
     if (attr === 'src') {
-      if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site);
-      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site);
-      else if (/Img|Image/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site);
-      else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site);
-      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site);
+      if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
+      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts);
+      else if (/Img|Image/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
+      else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site, originOpts);
+      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts);
+      return;
+    }
+    if (attr === 'srcset') {
+      addSrcsetValue(val, site);
       return;
     }
     if (attr === 'href') {
-      if (/Link/i.test(t)) addOrigins(val, styleSrc, sources['style-src'], site);
-      else if (/Base/i.test(t)) addOrigins(val, baseUri, sources['base-uri'], site);
+      if (/Link/i.test(t)) routeLinkHref(val, site, target);
+      else if (/Base/i.test(t)) addOrigins(val, baseUri, sources['base-uri'], site, baseUriOriginOpts);
+      else if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
+      else if (isXlink || /Img|Image/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       return;
     }
     if (attr === 'data' && /Object/i.test(t)) {
-      addOrigins(val, objectSrc, sources['object-src'], site);
+      addOrigins(val, objectSrc, sources['object-src'], site, originOpts);
       return;
     }
     if ((attr === 'action' || attr === 'formaction') && /Form|Input|Button/i.test(t)) {
-      addOrigins(val, formAction, sources['form-action'], site);
+      addOrigins(val, formAction, sources['form-action'], site, originOpts);
       return;
     }
     if (attr === 'poster' && /Video/i.test(t)) {
-      addOrigins(val, imgSrc, sources['img-src'], site);
+      addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       return;
     }
     if (attr === 'srcdoc' && /Iframe|Frame/i.test(t)) {
-      needsUnsafeInline = true;
+      needsUnsafeInlineScript = true;
     }
   }
 
@@ -196,27 +706,20 @@ async function derive(input, options) {
     'object-src': objectSrc,
   };
 
-  // --- 1. Call sites: purely semantic-effect driven via `query.effects(trace)` ---
+  // --- 1. Call sites: semantic-effect driven via `query.effects(trace)` + FontFace / Audio ctors ---
   for (const c of query.effects(trace)) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
 
     if (eff.kind === 'network-request' && !eff.xhrOp && typeof eff.urlArg === 'number') {
       const arg = c.args && c.args[eff.urlArg];
-      if (arg && arg.kind === 'object' && arg.typeName === 'Request') {
-        const props = arg.props || arg.fields || null;
-        addOrigins(props && props.url ? props.url : arg, connectSrc, sources['connect-src'], c.site);
-      } else if (arg && arg.kind === 'disjunct' && Array.isArray(arg.variants)) {
-        for (const v of arg.variants) {
-          if (v && v.kind === 'object' && v.typeName === 'Request') {
-            const props = v.props || v.fields || null;
-            addOrigins(props && props.url ? props.url : v, connectSrc, sources['connect-src'], c.site);
-          } else {
-            addOrigins(v, connectSrc, sources['connect-src'], c.site);
-          }
+      for (const v of V.variants(arg)) {
+        if (V.hasType(v, 'Request')) {
+          const reqUrl = V.prop(v, 'url');
+          addOrigins(reqUrl || v, connectSrc, sources['connect-src'], c.site, originOpts);
+        } else {
+          addOrigins(v, connectSrc, sources['connect-src'], c.site, originOpts);
         }
-      } else {
-        addOrigins(arg, connectSrc, sources['connect-src'], c.site);
       }
       continue;
     }
@@ -229,38 +732,46 @@ async function derive(input, options) {
       const targetSources = dir ? sources[dir] : null;
       if (targetSet && targetSources) {
         if (eff.allArgs) {
-          for (const sArg of c.args || []) addOrigins(sArg, targetSet, targetSources, c.site);
+          for (const sArg of c.args || []) addOrigins(sArg, targetSet, targetSources, c.site, originOpts);
         } else if (typeof eff.urlArg === 'number') {
-          addOrigins(c.args && c.args[eff.urlArg], targetSet, targetSources, c.site);
+          addOrigins(c.args && c.args[eff.urlArg], targetSet, targetSources, c.site, originOpts);
         }
       }
       continue;
     }
 
     if (eff.kind === 'html-write') {
-      if (eff.inlineHtml) needsUnsafeInline = true;
+      if (eff.inlineHtml) {
+        hasLegacyHtmlWrite = true;
+        const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
+        const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
+        const flags = inspectHtmlValueForInline(htmlArg, isDocWrite);
+        if (flags.script) needsUnsafeInlineScript = true;
+        if (flags.style)  needsUnsafeInlineStyle  = true;
+      }
       continue;
     }
 
     if (eff.kind === 'trusted-types-policy' && typeof eff.nameArg === 'number') {
       const nameArg = c.args && c.args[eff.nameArg];
-      if (nameArg && nameArg.kind === 'concrete' && typeof nameArg.value === 'string' && nameArg.value.trim()) {
-        const pname = nameArg.value.trim();
-        trustedTypes.add(pname);
-        sources['trusted-types'].push({ origin: pname, site: c.site, source: 'trusted-types' });
+      const names = [];
+      collectConcreteStrings(nameArg, names);
+      for (const pname of names) {
+        if (TRUSTED_TYPE_POLICY_RE.test(pname)) {
+          trustedTypes.add(pname);
+          sources['trusted-types'].push({ origin: pname, site: c.site, source: 'trusted-types' });
+        }
       }
       continue;
     }
 
     if (eff.kind === 'css-rule-write') {
-      // Constructable Stylesheets (`CSSStyleSheet.replaceSync` / `insertRule`)
+      // Constructable Stylesheets (`CSSStyleSheet.replaceSync` / `replace` / `insertRule`)
       // do not require `'unsafe-inline'` under CSP3 `style-src 'self'`, though
       // `url(...)` and `@import` rules inside them still govern resource origins.
       if (typeof eff.cssTextArg === 'number') {
         const cssArg = c.args && c.args[eff.cssTextArg];
-        if (cssArg && cssArg.kind === 'concrete' && typeof cssArg.value === 'string') {
-          addCssTextOrigins(cssArg.value, c.site, 'css-api');
-        }
+        addCssValueOrigins(cssArg, c.site, 'css-api', { fullRule: true });
       }
       continue;
     }
@@ -270,67 +781,101 @@ async function derive(input, options) {
         needsUnsafeEval = true;
       } else if (eff.form === 'timer' && typeof eff.codeArg === 'number') {
         const arg0 = c.args && c.args[eff.codeArg];
-        if (arg0 && !isDefinitelyCallableValue(arg0)) {
-          if ((arg0.kind === 'concrete' && typeof arg0.value === 'string') ||
-              arg0.kind === 'strPattern' ||
-              arg0.kind === 'oneOf' ||
-              arg0.kind === 'opaque' ||
-              arg0.kind === 'top') {
-            needsUnsafeEval = true;
-          }
+        if (mayBeStringCodeArg(arg0)) {
+          needsUnsafeEval = true;
         }
       }
     }
   }
 
-  function addCssTextOrigins(cssText, site, sourceLabel) {
-    const srcTag = sourceLabel || 'css';
-    for (const imp of extractCssImports(cssText)) {
-      const origin = originOf(imp);
-      if (origin) {
-        styleSrc.add(origin);
-        sources['style-src'].push({ origin, site, source: srcTag });
-      }
-    }
-    for (const u of extractCssUrls(cssText)) {
-      const origin = originOf(u);
-      if (!origin) continue;
-      if (/\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(u)) {
-        fontSrc.add(origin);
-        sources['font-src'].push({ origin, site, source: srcTag });
-      } else {
-        imgSrc.add(origin);
-        sources['img-src'].push({ origin, site, source: srcTag });
-      }
+  // Additional unmodeled global resource constructors (`new FontFace(...)`, `new Audio(...)`).
+  // Guard with `!c.resolved.isUserClosure` so shadowed user functions produce zero FPs.
+  for (const c of trace.calls || []) {
+    if (!c || !c.isConstruct) continue;
+    if (c.resolved && c.resolved.isUserClosure) continue;
+    if (c.reachability === 'unreachable') continue;
+    const cname = (c.callee && (c.callee.calleeName || c.callee.text)) || '';
+    if (cname === 'FontFace') {
+      const srcArg = c.args && c.args[1];
+      if (srcArg) addCssValueOrigins(srcArg, c.site, 'font-face', { forceFont: true });
+    } else if (cname === 'Audio') {
+      const urlArg = c.args && c.args[0];
+      if (urlArg) addOrigins(urlArg, mediaSrc, sources['media-src'], c.site, originOpts);
     }
   }
 
-  // --- 2. DOM property writes & setAttribute/setAttributeNS calls via trace.domMutations
+  // --- 2. DOM property writes & setAttribute/setAttributeNS/style/node-insert calls via trace.domMutations
   for (const m of trace.domMutations || []) {
     const t = m.targetType || '';
     if (m.category === 'property-set') {
       const prop = m.kind;
       const val = m.args && m.args[0];
-      if (prop === 'src' || prop === 'href' || prop === 'data' ||
-          prop === 'action' || prop === 'formaction' || prop === 'poster' || prop === 'srcdoc') {
-        routeElementUrl(t, prop, val, m.site);
-      } else if ((prop === 'textContent' || prop === 'text' || prop === 'innerText') &&
-                 (/Script|Style/i.test(t))) {
-        needsUnsafeInline = true;
+      if (prop === 'src' || prop === 'srcset' || prop === 'href' || prop === 'data' ||
+          prop === 'action' || prop === 'formaction' || prop === 'formAction' ||
+          prop === 'poster' || prop === 'srcdoc') {
+        routeElementUrl(t, prop, val, m.site, m.target, null);
+      } else if (prop === 'textContent' || prop === 'text' || prop === 'innerText') {
+        if (/Script/i.test(t)) {
+          needsUnsafeInlineScript = true;
+        } else if (/Style/i.test(t)) {
+          needsUnsafeInlineStyle = true;
+          addCssValueOrigins(val, m.site, 'dom-style-el', { fullRule: false });
+        }
+      } else if (t === 'CSSStyleDeclaration') {
+        const lowerProp = String(prop || '').toLowerCase();
+        if (lowerProp === 'csstext') {
+          addCssValueOrigins(val, m.site, 'dom-style', { urlProp: false, fullRule: false });
+        } else if (CSS_URL_STYLE_PROPS.has(lowerProp)) {
+          addCssValueOrigins(val, m.site, 'dom-style', { urlProp: true });
+        }
       }
       continue;
     }
     if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
+      const nsArg = m.kind === 'setAttributeNS' ? (m.args && m.args[0]) : null;
+      const nsConc = V.asConcrete(nsArg);
+      const nsUri = typeof nsConc === 'string' ? nsConc : null;
       const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
       const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
-      if (attrArg && attrArg.kind === 'concrete' && typeof attrArg.value === 'string') {
-        const attrName = attrArg.value.toLowerCase();
-        if (attrName.length > 2 && attrName.slice(0, 2) === 'on') {
-          needsUnsafeInline = true;
-        } else if (attrName === 'style') {
-          needsUnsafeInline = true;
+      const attrNames = [];
+      collectConcreteStrings(attrArg, attrNames);
+      for (const rawName of attrNames) {
+        const attrName = rawName.toLowerCase();
+        const colonIdx = attrName.indexOf(':');
+        const localName = colonIdx >= 0 ? attrName.slice(colonIdx + 1) : attrName;
+        if (localName.length > 2 && localName.slice(0, 2) === 'on') {
+          needsUnsafeInlineScript = true;
+        } else if (localName === 'style') {
+          needsUnsafeInlineStyle = true;
+          addCssValueOrigins(valArg, m.site, 'dom-style-attr', { urlProp: false, fullRule: false });
         } else {
-          routeElementUrl(t, attrName, valArg, m.site);
+          routeElementUrl(t, attrName, valArg, m.site, m.target, nsUri);
+        }
+      }
+      continue;
+    }
+    if (m.category === 'method' && t === 'CSSStyleDeclaration' && m.kind === 'setProperty') {
+      const propArg = m.args && m.args[0];
+      const valArg = m.args && m.args[1];
+      const propNames = [];
+      collectConcreteStrings(propArg, propNames);
+      for (const pn of propNames) {
+        if (CSS_URL_STYLE_PROPS.has(pn.toLowerCase())) {
+          addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
+        }
+      }
+      continue;
+    }
+    if (m.category === 'method' && TEXT_INSERT_METHODS.has(m.kind)) {
+      if (/Script/i.test(t)) {
+        needsUnsafeInlineScript = true;
+      } else if (/Style/i.test(t)) {
+        needsUnsafeInlineStyle = true;
+        for (const arg of m.args || []) {
+          const argStr = V.asConcrete(arg);
+          if (typeof argStr === 'string') {
+            addCssTextOrigins(argStr, m.site, 'dom-style-el', false);
+          }
         }
       }
     }
@@ -343,24 +888,28 @@ async function derive(input, options) {
   }, directiveSets);
   const hr = trace.htmlResources || null;
   if (hr) {
-    if (hr.hasInlineScript || hr.hasInlineStyle || hr.hasInlineHandler ||
-        hr.hasJavascriptUrl || hr.hasSrcdoc) {
-      needsUnsafeInline = true;
+    if (hr.hasInlineScript || hr.hasInlineHandler || hr.hasJavascriptUrl || hr.hasSrcdoc) {
+      needsUnsafeInlineScript = true;
+    }
+    if (hr.hasInlineStyle) {
+      needsUnsafeInlineStyle = true;
     }
     for (const d of hr.directives || []) {
       const targetSet = allDirectiveSets[d.directive];
       const targetList = sources[d.directive];
       if (targetSet && targetList) {
-        addStaticOrigin(d.url, targetSet, targetList, d.site);
+        const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
+        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir);
       }
     }
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
-        for (const u of extractCssUrls(c.css)) {
-          addStaticOrigin(u, imgSrc, sources['img-src'], c.site);
+        const { urls } = extractCssResources(c.css);
+        for (const item of urls) {
+          addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
         }
       } else {
-        addCssTextOrigins(c.css, c.site, c.source || 'css');
+        addCssTextOrigins(c.css, c.site, c.source || 'css', false);
       }
     }
   }
@@ -374,115 +923,146 @@ async function derive(input, options) {
   fontSrc.add("'self'");
   if (objectSrc.size === 0) objectSrc.add("'none'");
 
+  const needsUnsafeInline = needsUnsafeInlineScript || needsUnsafeInlineStyle || hasLegacyHtmlWrite;
+
   const policy = {
     schemaVersion: '1',
-    'default-src': Array.from(defaultSrc).sort(),
-    'script-src':  Array.from(scriptSrc).sort(),
-    'connect-src': Array.from(connectSrc).sort(),
-    'frame-src':   Array.from(frameSrc).sort(),
-    'worker-src':  Array.from(workerSrc).sort(),
-    'img-src':     Array.from(imgSrc).sort(),
-    'style-src':   Array.from(styleSrc).sort(),
-    'media-src':   Array.from(mediaSrc).sort(),
-    'font-src':    Array.from(fontSrc).sort(),
-    'object-src':  Array.from(objectSrc).sort(),
-    'base-uri':    Array.from(baseUri).sort(),
-    'form-action': Array.from(formAction).sort(),
-    'report-unsafe-inline': needsUnsafeInline,
-    'report-unsafe-eval':   needsUnsafeEval,
+    'default-src':     Array.from(defaultSrc).sort(),
+    'script-src':      Array.from(scriptSrc).sort(),
+    'connect-src':     Array.from(connectSrc).sort(),
+    'frame-src':       Array.from(frameSrc).sort(),
+    'worker-src':      Array.from(workerSrc).sort(),
+    'img-src':         Array.from(imgSrc).sort(),
+    'style-src':       Array.from(styleSrc).sort(),
+    'media-src':       Array.from(mediaSrc).sort(),
+    'font-src':        Array.from(fontSrc).sort(),
+    'object-src':      Array.from(objectSrc).sort(),
+    'base-uri':        Array.from(baseUri).sort(),
+    'form-action':     Array.from(formAction).sort(),
+    'frame-ancestors': Array.from(frameAncestors).sort(),
+    'report-unsafe-inline':        needsUnsafeInline,
+    'report-unsafe-inline-script': needsUnsafeInlineScript,
+    'report-unsafe-inline-style':  needsUnsafeInlineStyle,
+    'report-unsafe-eval':          needsUnsafeEval,
     meta: { sources },
     partial:  trace.partial,
     warnings: trace.warnings,
   };
   if (trustedTypes.size > 0) {
     policy['trusted-types'] = Array.from(trustedTypes).sort();
+    policy['require-trusted-types-for'] = ["'script'"];
   }
   return policy;
 }
 
-function addOrigins(value, set, sources, site) {
-  if (!value) return;
-  if (value.kind === 'concrete' && typeof value.value === 'string') {
-    const origin = originOf(value.value);
-    if (origin) {
-      set.add(origin);
-      sources.push({ origin, site, source: 'concrete' });
+function addOrigins(rootValue, set, sources, site, originOpts) {
+  if (!rootValue) return;
+  const worklist = [rootValue];
+  const seenObjs = new Set();
+  while (worklist.length > 0) {
+    const value = worklist.pop();
+    if (!value) continue;
+    for (const v of V.variants(value)) {
+      V.match(v, {
+        concrete: (x) => {
+          if (typeof x.value !== 'string') return;
+          const origin = originOf(x.value, originOpts);
+          if (origin) {
+            set.add(origin);
+            sources.push({ origin, site, source: 'concrete' });
+          }
+        },
+        oneOf: (x) => {
+          for (const s of V.concreteStrings(x).values) {
+            const origin = originOf(s, originOpts);
+            if (origin) {
+              set.add(origin);
+              sources.push({ origin, site, source: 'oneOf' });
+            }
+          }
+        },
+        strPattern: (x) => {
+          const pat = V.concatPattern(x);
+          const prefix = pat ? pat.prefix : '';
+          if (prefix) {
+            const locked = extractLockedOriginFromPrefix(prefix, originOpts);
+            if (locked) {
+              if (locked !== "'self'") {
+                set.add(locked);
+                sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+              }
+              return;
+            }
+          }
+          set.add('*');
+          sources.push({ origin: '*', site, source: 'strPattern.unlocked', labels: V.labels(x) });
+        },
+        top: (x) => {
+          set.add('*');
+          sources.push({ origin: '*', site, source: 'top', labels: V.labels(x) });
+        },
+        opaque: (x) => {
+          const pat = V.concatPattern(x);
+          if (pat && pat.prefix) {
+            const locked = extractLockedOriginFromPrefix(pat.prefix, originOpts);
+            if (locked) {
+              if (locked !== "'self'") {
+                set.add(locked);
+                sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+              }
+              return;
+            }
+          }
+          const fExpr = V.formulaExpr(x);
+          if (fExpr) {
+            const locked = extractLockedOriginFromFormula(fExpr, originOpts);
+            if (locked) {
+              if (locked !== "'self'") {
+                set.add(locked);
+                sources.push({ origin: locked, site, source: 'formula.prefix' });
+              }
+              return;
+            }
+          }
+          set.add('*');
+          sources.push({ origin: '*', site, source: 'opaque', labels: V.labels(x) });
+        },
+        object: (x) => {
+          if (seenObjs.has(x)) return;
+          seenObjs.add(x);
+          if (V.hasType(x, 'URL')) {
+            const href = V.prop(x, 'href');
+            if (href) worklist.push(href);
+          } else if (V.hasType(x, 'Request')) {
+            const url = V.prop(x, 'url');
+            if (url) worklist.push(url);
+          }
+        },
+        _: () => {},
+      });
     }
-    return;
-  }
-  if (value.kind === 'oneOf' && Array.isArray(value.values)) {
-    for (const v of value.values) {
-      if (typeof v === 'string') {
-        const origin = originOf(v);
-        if (origin) {
-          set.add(origin);
-          sources.push({ origin, site, source: 'oneOf' });
-        }
-      }
-    }
-    return;
-  }
-  if (value.kind === 'strPattern' && value.prefix) {
-    const origin = originOf(value.prefix);
-    if (origin) {
-      set.add(origin);
-      sources.push({ origin, site, source: 'strPattern.prefix' });
-    }
-    return;
-  }
-  if (value.kind === 'opaque') {
-    if (value.strPattern && typeof value.strPattern.prefix === 'string' && value.strPattern.prefix) {
-      const locked = extractLockedOriginFromPrefix(value.strPattern.prefix);
-      if (locked) {
-        if (locked !== "'self'") {
-          set.add(locked);
-          sources.push({ origin: locked, site, source: 'strPattern.prefix' });
-        }
-        return;
-      }
-    }
-    if (value.formula && typeof value.formula.expr === 'string') {
-      const locked = extractLockedOriginFromFormula(value.formula.expr);
-      if (locked) {
-        if (locked !== "'self'") {
-          set.add(locked);
-          sources.push({ origin: locked, site, source: 'formula.prefix' });
-        }
-        return;
-      }
-    }
-    set.add('*');
-    sources.push({ origin: '*', site, source: 'opaque', labels: Array.from(value.labels || []) });
-    return;
-  }
-  if (value.kind === 'object') {
-    const props = value.props || value.fields || null;
-    if (value.typeName === 'URL' && props && props.href) {
-      addOrigins(props.href, set, sources, site);
-      return;
-    }
-    if (value.typeName === 'Request' && props && props.url) {
-      addOrigins(props.url, set, sources, site);
-      return;
-    }
-    return;
-  }
-  if (value.kind === 'disjunct' && Array.isArray(value.variants)) {
-    for (const v of value.variants) addOrigins(v, set, sources, site);
-    return;
   }
 }
 
-function extractLockedOriginFromPrefix(prefix) {
-  const trimmed = String(prefix || '').replace(/[\t\n\r]+/g, '').trim();
-  if (!trimmed) return null;
-  if (/^(?:data|blob|filesystem|mediastream):/i.test(trimmed)) {
-    return originOf(trimmed);
+function extractLockedOriginFromPrefix(prefix, originOpts) {
+  const cleaned = String(prefix || '')
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\u0000-\u0020]+/, '');
+  if (!cleaned) return null;
+  if (/^(?:data|blob|filesystem|mediastream):/i.test(cleaned)) {
+    return originOf(cleaned, originOpts);
   }
-  if (/^(?:https?|wss?|ftp):\/\/[^/?#\\@]+[/?#]/i.test(trimmed)) {
-    return originOf(trimmed);
+  if (/^(?:https?|wss?|ftp):\/\/[^/?#\\@]+[/?#]/i.test(cleaned)) {
+    return originOf(cleaned, originOpts);
   }
-  if (trimmed.length >= 2 && trimmed[0] === '/' && trimmed[1] !== '/' && trimmed[1] !== '\\') {
+  if (/^\/\/[^/?#\\@]+[/?#]/.test(cleaned)) {
+    return originOf(cleaned, originOpts);
+  }
+  if (cleaned.length >= 2 && cleaned[0] === '/' && cleaned[1] !== '/' && cleaned[1] !== '\\') {
+    if (originOpts && originOpts.baseHref) {
+      const resolved = originOf(cleaned, originOpts);
+      return resolved || "'self'";
+    }
     return "'self'";
   }
   return null;
@@ -494,26 +1074,33 @@ function extractLockedOriginFromPrefix(prefix) {
 // or a non-protocol-relative path starting with `/x` where `x` is neither
 // `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
 // same-origin paths); otherwise return null so the caller falls back to `*`.
-function extractLockedOriginFromFormula(expr) {
-  return extractLockedOriginFromPrefix(SMT.extractStaticPrefix(expr));
+function extractLockedOriginFromFormula(expr, originOpts) {
+  return extractLockedOriginFromPrefix(SMT.extractStaticPrefix(expr), originOpts);
 }
 
-// originOf(url) → 'https://example.com' | 'data:' | 'blob:' | ... | null.
-// Rejects non-network/dangerous schemes (`javascript:`, `vbscript:`, `about:`,
+// originOf(url, baseOrOpts?) → 'https://example.com' | 'data:' | 'blob:' | ... | null.
+// Strips ASCII tabs/newlines and leading/trailing C0 controls per WHATWG URL,
+// rejects non-network/dangerous schemes (`javascript:`, `vbscript:`, `about:`,
 // `mailto:`, `tel:`), handles case-insensitive special schemes (`DATA:`,
-// `BLOB:`), and resolves protocol-relative URLs (`//cdn.example.com/...`).
-function originOf(url) {
+// `BLOB:`), resolves protocol-relative URLs (`//cdn.example.com/...`) against
+// `contextUrl`/`baseHref` scheme, resolves relative URLs against `<base href>`
+// when present, and parses strictly with WHATWG `URL` (zero regex fallback)
+// rejecting any CSP-unsafe characters to prevent directive/header injection.
+function originOf(url, baseOrOpts) {
   if (typeof url !== 'string') return null;
-  const trimmed = url.replace(/[\t\n\r]+/g, '').trim();
-  if (!trimmed) return null;
-  const lower = trimmed.toLowerCase();
+  const cleaned = url
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
 
-  // Explicitly reject non-origin/dangerous schemes BEFORE any URL or regex parse.
+  // Explicitly reject non-origin/dangerous schemes BEFORE any URL parse.
   if (lower.startsWith('javascript:') ||
       lower.startsWith('vbscript:') ||
       lower.startsWith('about:') ||
       lower.startsWith('mailto:') ||
-      lower.startsWith('tel:')) {
+      lower.startsWith('tel:') ||
+      lower.startsWith('file:')) {
     return null;
   }
 
@@ -523,42 +1110,53 @@ function originOf(url) {
   if (lower.startsWith('filesystem:')) return 'filesystem:';
   if (lower.startsWith('mediastream:')) return 'mediastream:';
 
-  // Protocol-relative URL (`//cdn.example.com/lib.js`).
-  let candidate = trimmed;
-  if (trimmed.startsWith('//')) {
-    if (trimmed.length <= 2 || trimmed[2] === '/') return null;
-    candidate = 'https:' + trimmed;
-  }
+  const opts = normalizeOriginOpts(baseOrOpts);
+  const parsedContext = opts.contextUrl ? tryParseUrl(opts.contextUrl) : null;
+  const contextOrigin = (parsedContext && ALLOWED_NETWORK_SCHEMES.has(parsedContext.protocol) &&
+    parsedContext.origin && parsedContext.origin !== 'null') ? parsedContext.origin : null;
+  const parsedBase = opts.baseHref ? tryParseUrl(opts.baseHref) : null;
 
-  const schemeIdx = candidate.indexOf(':');
-  if (schemeIdx < 0) return null;   // relative path → 'self'
-
-  // Only allow network schemes (`http:`, `https:`, `ws:`, `wss:`, `ftp:`).
-  const scheme = candidate.slice(0, schemeIdx).toLowerCase();
-  if (scheme !== 'http' && scheme !== 'https' && scheme !== 'ws' &&
-      scheme !== 'wss' && scheme !== 'ftp') {
-    return null;
-  }
-
-  if (typeof URL === 'function') {
-    // eslint-disable-next-line no-undef
-    const u = tryParseUrl(candidate);
-    if (u && u.origin && u.origin !== 'null') {
-      return u.origin;
+  let u = null;
+  if (cleaned.startsWith('//')) {
+    if (cleaned.length <= 2 || cleaned[2] === '/' || cleaned[2] === '\\') return null;
+    let scheme = 'https:';
+    if (parsedBase && ALLOWED_NETWORK_SCHEMES.has(parsedBase.protocol)) {
+      scheme = parsedBase.protocol;
+    } else if (parsedContext && ALLOWED_NETWORK_SCHEMES.has(parsedContext.protocol)) {
+      scheme = parsedContext.protocol;
     }
+    u = tryParseUrl(scheme + cleaned);
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    const scheme = cleaned.slice(0, cleaned.indexOf(':') + 1).toLowerCase();
+    if (!ALLOWED_NETWORK_SCHEMES.has(scheme)) return null;
+    u = tryParseUrl(cleaned);
+  } else {
+    // Relative path: only resolves to an explicit origin when a `<base href>` is present.
+    if (!parsedBase || !ALLOWED_NETWORK_SCHEMES.has(parsedBase.protocol)) return null;
+    u = tryParseUrl(cleaned, parsedBase.href);
+    if (u && contextOrigin && u.origin === contextOrigin) return null;
   }
-  const m = candidate.match(/^((?:https?|wss?|ftp):\/\/[^/?#]+)/i);
-  return m ? m[1] : null;
+
+  if (!u || !ALLOWED_NETWORK_SCHEMES.has(u.protocol)) return null;
+  if (!u.origin || u.origin === 'null') return null;
+  if (UNSAFE_CSP_ORIGIN_RE.test(u.origin)) return null;
+  return u.origin;
 }
 
-function tryParseUrl(url) {
-  try { return new URL(url); } catch (_) { return null; }
+function tryParseUrl(url, base) {
+  if (typeof URL !== 'function') return null;
+  try {
+    return base !== undefined ? new URL(url, base) : new URL(url);
+  } catch (_) {
+    return null;
+  }
 }
 
 const CSP_DIRECTIVE_ORDER = [
   'default-src', 'script-src', 'style-src', 'img-src', 'connect-src',
   'frame-src', 'worker-src', 'font-src', 'media-src', 'object-src',
-  'base-uri', 'form-action', 'frame-ancestors', 'trusted-types',
+  'base-uri', 'form-action', 'frame-ancestors',
+  'trusted-types', 'require-trusted-types-for',
 ];
 
 function format(policy) {
@@ -573,8 +1171,8 @@ function format(policy) {
   return parts.join('; ');
 }
 
-module.exports = {
+module.exports = Object.freeze({
   derive,
   format,
   originOf,
-};
+});

@@ -23,7 +23,7 @@
 const { assert, assertEqual } = require('./run.js');
 const { analyze, query } = require('../src/index.js');
 const { parseModule } = require('../src/parse.js');
-const { buildModule, OP, ACCESSOR_KEYS, accessorFieldKey } = require('../src/ir.js');
+const { buildModule, OP } = require('../src/ir.js');
 
 // Analyse each `[label, input, expectedFlows]` row; `input` is a source
 // string or a `{ filename: source }` project. Reports every row that
@@ -749,7 +749,7 @@ const tests = [
     },
   },
   {
-    name: 'I5: accessors stay structural from the parser to the IR and use the reserved field key',
+    name: 'I5: accessors stay structural from the parser to the IR in disjoint compartments',
     fn: () => {
       // Parser: ESTree `kind` with the property's own name.
       const obj = parseModule('({ get x(){ return 1 }, set x(v){}, get "a b"(){ return 2 } });', 'acc.js')
@@ -759,39 +759,43 @@ const tests = [
         .body[0];
       assertEqual(cls.body.body.map(m => m.kind + ':' + m.key.name).join(','), 'get:x,set:y,get:#p,method:m');
 
-      // The reserved key cannot be an identifier-named property.
-      assertEqual(accessorFieldKey('get', 'x'), ACCESSOR_KEYS.GETTER_PREFIX + 'x' + ACCESSOR_KEYS.ACCESSOR_SUFFIX);
-      assertEqual(accessorFieldKey('set', 'x'), ACCESSOR_KEYS.SETTER_PREFIX + 'x' + ACCESSOR_KEYS.ACCESSOR_SUFFIX);
-      for (const key of [accessorFieldKey('get', 'x'), accessorFieldKey('set', 'x')]) {
-        assert(!/^[A-Za-z_$][\w$]*$/.test(key), 'accessor key must not be an identifier: ' + key);
-      }
-
-      // IR: the object literal stores the closures under those keys, and
-      // a property spelled `__get_x__` is just that property.
-      const fieldsOf = (src) => {
+      // IR: object literal stores data properties in `alloc.fields` and accessors
+      // in disjoint `alloc.getters` / `alloc.setters` maps under raw property names.
+      const allocShapeOf = (src) => {
         const alloc = allInstrs(buildModule(src, 'acc.js')).find(i => i.op === OP.ALLOC && i.kind === 'Object');
-        return Array.from(alloc.fields.keys()).join(',');
+        return {
+          fields: Array.from(alloc.fields.keys()).join(','),
+          getters: alloc.getters ? Array.from(alloc.getters.keys()).join(',') : '',
+          setters: alloc.setters ? Array.from(alloc.setters.keys()).join(',') : '',
+        };
       };
-      assertEqual(fieldsOf('var o = { get x(){ return 1 }, set x(v){} };'),
-        accessorFieldKey('get', 'x') + ',' + accessorFieldKey('set', 'x'));
-      assertEqual(fieldsOf('var o = { __get_x__: 1, __set_x__: 2 };'), '__get_x__,__set_x__');
+      const both = allocShapeOf('var o = { get x(){ return 1 }, set x(v){} };');
+      assertEqual(both.fields, '');
+      assertEqual(both.getters, 'x');
+      assertEqual(both.setters, 'x');
+      const dunder = allocShapeOf('var o = { __get_x__: 1, __set_x__: 2, "__get:x__": 3, "__tainted__": 4 };');
+      assertEqual(dunder.fields, '__get_x__,__set_x__,__get:x__,__tainted__');
+      assertEqual(dunder.getters, '');
+      assertEqual(dunder.setters, '');
       // Later definition of the other sort replaces the earlier one.
-      assertEqual(fieldsOf('var o = { x: 1, get x(){ return 2 } };'), accessorFieldKey('get', 'x'));
-      assertEqual(fieldsOf('var o = { get x(){ return 2 }, x: 1 };'), 'x');
+      const accAfterData = allocShapeOf('var o = { x: 1, get x(){ return 2 } };');
+      assertEqual(accAfterData.fields, '');
+      assertEqual(accAfterData.getters, 'x');
+      const dataAfterAcc = allocShapeOf('var o = { get x(){ return 2 }, x: 1 };');
+      assertEqual(dataAfterAcc.fields, 'x');
+      assertEqual(dataAfterAcc.getters, '');
 
-      // Class members: prototype accessor, static accessor, private accessor.
+      // Class members emit explicit `propKind` tags with raw names (no `__proto_` / `__priv_` prefixes).
       const setProps = allInstrs(buildModule(
         'class A { get x(){ return 1 } static set y(v){} get #p(){ return 2 } }', 'acc.js'
-      )).filter(i => i.op === OP.SET_PROP).map(i => i.propName);
-      assert(setProps.includes('__proto_' + accessorFieldKey('get', 'x')), 'prototype getter key: ' + setProps);
-      assert(setProps.includes(accessorFieldKey('set', 'y')), 'static setter key: ' + setProps);
-      assert(setProps.some(p => p.startsWith('__proto_' + ACCESSOR_KEYS.GETTER_PREFIX + '__priv_') && p.endsWith('#p' + ACCESSOR_KEYS.ACCESSOR_SUFFIX)),
-        'private getter key: ' + setProps);
+      )).filter(i => i.op === OP.SET_PROP).map(i => (i.propKind || 'field') + ':' + i.propName);
+      assert(setProps.includes('protoGetter:x'), 'prototype getter propKind: ' + setProps);
+      assert(setProps.includes('setter:y'), 'static setter propKind: ' + setProps);
+      assert(setProps.some(p => p.startsWith('protoPrivateGetter:') && p.endsWith(':#p')),
+        'private getter propKind: ' + setProps);
 
-      // A quoted key inside the reserved namespace is surfaced, not silently merged.
-      const collide = buildModule('var o = { ' + JSON.stringify(accessorFieldKey('get', 'x')) + ': function(){} };', 'acc.js');
-      assert(collide.assumptions.some(a => /reserved for accessor/.test(a.details)),
-        'expected an assumption for a quoted key in the accessor namespace');
+      // Arbitrary quoted property names never collide with accessors and raise zero assumptions.
+      assertEqual(buildModule('var o = { "__get:x__": function(){}, get x(){ return 1 } };', 'acc.js').assumptions.length, 0);
       assertEqual(buildModule('var o = { get x(){ return 1 } };', 'acc.js').assumptions.length, 0);
     },
   },

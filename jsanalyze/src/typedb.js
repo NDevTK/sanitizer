@@ -261,19 +261,44 @@ function classifySinkViaDB(db, propName, elementTag) {
 // a flat `{attrName: sinkKind}` map. The map is shared with
 // `Element.methods.setAttribute.args[0].sinkIfArgEquals.values`
 // so attribute classification has exactly one source of truth.
-function classifyAttrSinkViaDB(db, attrName) {
+function classifyAttrSinkViaDB(db, attrName, targetType) {
   if (!db || !attrName || !db.attrSinks) return null;
   const lower = String(attrName).toLowerCase();
-  if (!hasOwn(db.attrSinks, lower)) return null;
-  const sinkKind = db.attrSinks[lower];
-  if (!sinkKind) return null;
-  const severity = defaultSinkSeverity(sinkKind);
-  if (severity === 'safe') return null;
-  const out = { type: sinkKind, severity, prop: attrName };
-  if (sinkKind === 'code') out.exploit = 'js-expression';
-  else if (sinkKind === 'url') out.exploit = 'url-javascript-scheme';
-  else if (sinkKind === 'html') out.exploit = 'html-document-write';
-  return out;
+  if (hasOwn(db.attrSinks, lower)) {
+    const sinkKind = db.attrSinks[lower];
+    if (!sinkKind) return null;
+    const severity = defaultSinkSeverity(sinkKind);
+    if (severity === 'safe') return null;
+    const out = { type: sinkKind, severity, prop: attrName };
+    if (sinkKind === 'code') out.exploit = 'js-expression';
+    else if (sinkKind === 'url') out.exploit = 'url-javascript-scheme';
+    else if (sinkKind === 'html') out.exploit = 'html-document-write';
+    else if (sinkKind === 'css') out.exploit = 'css-injection';
+    return out;
+  }
+  if (lower.length > 2 && /^on[a-z]+$/.test(lower)) {
+    return {
+      type: 'code',
+      severity: defaultSinkSeverity('code'),
+      prop: attrName,
+      exploit: 'js-expression',
+    };
+  }
+  if (lower === 'content' && targetType === 'HTMLMetaElement') {
+    const desc = lookupProp(db, targetType, 'content');
+    if (desc && desc.sink) {
+      const severity = desc.severity || defaultSinkSeverity(desc.sink);
+      if (severity !== 'safe') {
+        return {
+          type: desc.sink,
+          severity,
+          prop: attrName,
+          exploit: desc.exploit || 'meta-refresh',
+        };
+      }
+    }
+  }
+  return null;
 }
 
 // --- Dotted-expression splitter (respects balanced brackets) --------------
@@ -839,6 +864,192 @@ function builtinNameOf(db, val) {
   return val.globalName || null;
 }
 
+// --- Immutable TypeDB builders --------------------------------------------
+//
+// `deepFreezeTypeDB`, `extendTypeDB`, and `createTypeDB` let callers construct
+// isolated, immutable TypeDBs without mutating `DEFAULT_TYPEDB` in place.
+// Strictly iterative (explicit work stacks); zero recursion.
+
+function isPlainMergeObject(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  if (v instanceof RegExp || v instanceof Set || v instanceof Map) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function deepFreezeTypeDB(db) {
+  if (!db || typeof db !== 'object') return db;
+  const seen = new WeakSet();
+  const stack = [db];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) {
+        const item = cur[i];
+        if (item && typeof item === 'object' && !seen.has(item)) stack.push(item);
+      }
+      if (!Object.isFrozen(cur)) Object.freeze(cur);
+    } else if (isPlainMergeObject(cur)) {
+      const keys = Object.keys(cur);
+      for (let i = 0; i < keys.length; i++) {
+        const val = cur[keys[i]];
+        if (val && typeof val === 'object' && !seen.has(val)) stack.push(val);
+      }
+      if (!Object.isFrozen(cur)) Object.freeze(cur);
+    }
+  }
+  return db;
+}
+
+function cloneTypeDBValue(root) {
+  if (!root || typeof root !== 'object') return root;
+  if (!Array.isArray(root) && !isPlainMergeObject(root)) return root;
+  const copies = new WeakMap();
+  const makeShell = (src) => {
+    if (Array.isArray(src)) return new Array(src.length);
+    return Object.getPrototypeOf(src) === null ? Object.create(null) : {};
+  };
+  const rootCopy = makeShell(root);
+  copies.set(root, rootCopy);
+  const stack = [{ src: root, dst: rootCopy }];
+  while (stack.length > 0) {
+    const { src, dst } = stack.pop();
+    if (Array.isArray(src)) {
+      for (let i = 0; i < src.length; i++) {
+        const v = src[i];
+        if (v && typeof v === 'object' && (Array.isArray(v) || isPlainMergeObject(v))) {
+          let c = copies.get(v);
+          if (!c) {
+            c = makeShell(v);
+            copies.set(v, c);
+            stack.push({ src: v, dst: c });
+          }
+          dst[i] = c;
+        } else {
+          dst[i] = v;
+        }
+      }
+    } else {
+      const keys = Object.keys(src);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = src[k];
+        if (v && typeof v === 'object' && (Array.isArray(v) || isPlainMergeObject(v))) {
+          let c = copies.get(v);
+          if (!c) {
+            c = makeShell(v);
+            copies.set(v, c);
+            stack.push({ src: v, dst: c });
+          }
+          dst[k] = c;
+        } else {
+          dst[k] = v;
+        }
+      }
+    }
+  }
+  return rootCopy;
+}
+
+function mergePlainInto(dst, src) {
+  if (!isPlainMergeObject(dst) || !isPlainMergeObject(src)) return;
+  const stack = [{ dst, src }];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    const keys = Object.keys(cur.src);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      const sv = cur.src[k];
+      const dv = hasOwn(cur.dst, k) ? cur.dst[k] : undefined;
+      if (isPlainMergeObject(sv) && isPlainMergeObject(dv)) {
+        stack.push({ dst: dv, src: sv });
+      } else {
+        cur.dst[k] = cloneTypeDBValue(sv);
+      }
+    }
+  }
+}
+
+function syncDerivedTypeDBMaps(db) {
+  if (!db || !db.types) return db;
+  if (db.tagMap && db.types.Document && db.types.Document.methods) {
+    const ce = db.types.Document.methods.createElement;
+    if (ce && ce.returnType && ce.returnType.map) {
+      for (const tag in db.tagMap) {
+        if (hasOwn(db.tagMap, tag)) ce.returnType.map[tag] = db.tagMap[tag];
+      }
+    }
+    const ceNS = db.types.Document.methods.createElementNS;
+    if (ceNS && ceNS.returnType && ceNS.returnType.map) {
+      for (const tag in db.tagMap) {
+        if (hasOwn(db.tagMap, tag)) ceNS.returnType.map[tag] = db.tagMap[tag];
+      }
+    }
+  }
+  if (db.attrSinks && db.types.Element && db.types.Element.methods) {
+    const sa = db.types.Element.methods.setAttribute;
+    if (sa && Array.isArray(sa.args) && sa.args[0] && sa.args[0].sinkIfArgEquals) {
+      sa.args[0].sinkIfArgEquals.values = db.attrSinks;
+    }
+    const saNS = db.types.Element.methods.setAttributeNS;
+    if (saNS && Array.isArray(saNS.args) && saNS.args[1] && saNS.args[1].sinkIfArgEquals) {
+      saNS.args[1].sinkIfArgEquals.values = db.attrSinks;
+    }
+  }
+  return db;
+}
+
+/**
+ * Derive an immutable TypeDB by deeply cloning `base` and applying `patch`.
+ * Never mutates `base` or `patch`; re-syncs `tagMap` and `attrSinks` pointers.
+ *
+ * @param {object} base
+ * @param {object} [patch]
+ * @returns {object}
+ */
+function extendTypeDB(base, patch) {
+  if (base !== undefined && !isPlainMergeObject(base)) {
+    throw new TypeError('extendTypeDB: base must be a plain TypeDB object');
+  }
+  if (patch !== undefined && !isPlainMergeObject(patch)) {
+    throw new TypeError('extendTypeDB: patch must be a plain object');
+  }
+  const out = cloneTypeDBValue(base || { roots: {}, types: {}, tagMap: {}, eventMap: {}, attrSinks: {}, exploits: {} });
+  if (patch) {
+    mergePlainInto(out, patch);
+  }
+  syncDerivedTypeDBMaps(out);
+  return deepFreezeTypeDB(out);
+}
+
+/**
+ * Construct a standalone minimal immutable TypeDB from a partial specification.
+ *
+ * @param {object} [spec]
+ * @returns {object}
+ */
+function createTypeDB(spec) {
+  if (spec !== undefined && !isPlainMergeObject(spec)) {
+    throw new TypeError('createTypeDB: spec must be a plain object');
+  }
+  const base = {
+    roots: {},
+    types: {},
+    tagMap: {},
+    eventMap: {},
+    attrSinks: {},
+    exploits: {},
+  };
+  if (spec) {
+    mergePlainInto(base, spec);
+  }
+  syncDerivedTypeDBMaps(base);
+  return deepFreezeTypeDB(base);
+}
+
 module.exports = {
   lookupProp,
   lookupMethod,
@@ -859,4 +1070,7 @@ module.exports = {
   resolveExprTypeViaDB,
   resolveInnerTypeViaDB,
   typeLUB,
+  deepFreezeTypeDB,
+  extendTypeDB,
+  createTypeDB,
 };

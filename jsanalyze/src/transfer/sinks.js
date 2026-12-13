@@ -12,7 +12,10 @@ const TF = require('../taint-facts.js');
 const GEN = require('../generations.js');
 
 function createSinks(deps) {
-  const { hasOwn, dbRoot, dbType, unwrapPromiseValue, extractStringCandidates, classifyBlobMime } = deps;
+  const {
+    hasOwn, dbRoot, dbType, unwrapPromiseValue,
+    extractStringCandidates, classifyBlobMime,
+  } = deps;
 
   // Allocate (or look up) an SMT symbolic name for a source read.
   // The name is tagged with the source label so a consumer that
@@ -233,22 +236,37 @@ function createSinks(deps) {
     if (!ctx._symCache) ctx._symCache = new Map();
     // A field of a STORED per-invocation value (an instance symbol, see
     // src/generations.js) is the instance, at the same location, of the
-    // corresponding field of the base symbol.
-    if (GEN.isInstance(ctx, parentName)) {
-      const baseParent = GEN.baseOf(ctx, parentName);
-      const baseFull = fullName.startsWith(parentName)
-        ? baseParent + fullName.slice(parentName.length)
+    // corresponding field of the base symbol. Unwind iteratively.
+    const instLocs = [];
+    const seenParents = new Set();
+    let curParent = parentName;
+    let curFull = fullName;
+    while (GEN.isInstance(ctx, curParent) && !seenParents.has(curParent)) {
+      seenParents.add(curParent);
+      instLocs.push(GEN.locationOf(curParent));
+      const baseParent = GEN.baseOf(ctx, curParent);
+      curFull = curFull.startsWith(curParent)
+        ? baseParent + curFull.slice(curParent.length)
         : baseParent + '.' + prop;
-      const baseChild = allocChildSym(ctx, baseFull, baseParent, prop, scope, meta);
-      return SMT.mkSym(GEN.instanceFor(ctx, baseChild.symName, GEN.locationOf(parentName)), 'String');
+      curParent = baseParent;
     }
+    parentName = curParent;
+    fullName = curFull;
+    const wrapInstanceSym = (sym) => {
+      if (instLocs.length === 0) return sym;
+      let symName = sym.symName;
+      for (let i = instLocs.length - 1; i >= 0; i--) {
+        symName = GEN.instanceFor(ctx, symName, instLocs[i]);
+      }
+      return SMT.mkSym(symName, 'String');
+    };
     // A parent that may have been mutated: each read site is a new
     // version of the field (src/generations.js markOpaqueMutated).
     const key = 'child:' + parentName + '::' + prop +
       (scope === 'call' ? ':call' : '') +
       (GEN.isMutatedSym(ctx, parentName) ? '@site:' + (ctx._curInstrId != null ? ctx._curInstrId : '?') : '');
     let entry = ctx._symCache.get(key);
-    if (entry) return SMT.mkSym(entry.name, entry.sort);
+    if (entry) return wrapInstanceSym(SMT.mkSym(entry.name, entry.sort));
     if (ctx.nextSymId == null) ctx.nextSymId = 1;
     const name = fullName + '_' + (ctx.nextSymId++);
     const sort = 'String';
@@ -282,7 +300,7 @@ function createSinks(deps) {
       prop,
       location:   parentMeta ? parentMeta.location : null,
     }, meta || {}));
-    return SMT.mkSym(name, sort);
+    return wrapInstanceSym(SMT.mkSym(name, sort));
   }
 
   // recordSymChild — stash the (parent → [{name, prop}]) map on
@@ -349,21 +367,24 @@ function createSinks(deps) {
     return ctx._deliveryByLabel[label] || null;
   }
 
+  const _tagByTypeMemo = new WeakMap();
+
   // resolveTagFromType — reverse the TypeDB's tagMap from
   // `IDL-interface-name → tagName` so taint flows can surface
-  // `<iframe>` as well as `HTMLIFrameElement`. Cached on the
-  // TypeDB object so the lookup is O(1) per flow.
+  // `<iframe>` as well as `HTMLIFrameElement`. Memoized in a WeakMap
+  // keyed by `ctx.typeDB` so lookups are O(1) without mutating frozen DBs.
   function resolveTagFromType(ctx, typeName) {
     if (!typeName || !ctx.typeDB || !ctx.typeDB.tagMap) return null;
-    if (!ctx.typeDB._tagByType) {
-      const rev = Object.create(null);
+    let rev = _tagByTypeMemo.get(ctx.typeDB);
+    if (!rev) {
+      rev = Object.create(null);
       for (const tag in ctx.typeDB.tagMap) {
         if (!hasOwn(ctx.typeDB.tagMap, tag)) continue;
         rev[ctx.typeDB.tagMap[tag]] = tag;
       }
-      ctx.typeDB._tagByType = rev;
+      _tagByTypeMemo.set(ctx.typeDB, rev);
     }
-    return ctx.typeDB._tagByType[typeName] || null;
+    return rev[typeName] || null;
   }
 
   // Look up the source location for an instruction, falling back to
@@ -667,6 +688,81 @@ function createSinks(deps) {
     return result.get(root) === true;
   }
 
+  // Pure source attribution: resolve `{ source, assumptionIds, pathFormula, deliveriesByLabel }`
+  // for a tainted Value at `loc` without mutating `ctx.taintFlows`, dedup maps, or flow ids.
+  // Returns `null` when `value` has no taint labels or is proven from a trusted origin.
+  function attributeTaintSources(ctx, loc, value, precomputedFormula) {
+    if (!value || !value.labels || value.labels.size === 0) return null;
+    if (isFromTrustedOrigin(ctx, value)) return null;
+    const vf = precomputedFormula !== undefined ? precomputedFormula : extractValueFormula(value);
+    const deliveriesByLabel = Object.create(null);
+    function addLabelDelivery(lbl, deliv, queryParam) {
+      if (!lbl || !deliv) return;
+      if (!deliveriesByLabel[lbl]) deliveriesByLabel[lbl] = [];
+      const qp = queryParam || null;
+      if (!deliveriesByLabel[lbl].some(e => e.delivery === deliv && e.queryParam === qp)) {
+        deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp });
+      }
+    }
+    if (vf && vf.sorts && ctx._symbolTable) {
+      for (const symName in vf.sorts) {
+        const meta = ctx._symbolTable[symName];
+        if (meta && meta.label && meta.delivery) {
+          addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null);
+        }
+      }
+    }
+    if (value.assumptionIds && ctx._deliveryByAssumptionId) {
+      for (let i = 0; i < value.assumptionIds.length; i++) {
+        const rec = ctx._deliveryByAssumptionId[value.assumptionIds[i]];
+        if (rec && rec.label && rec.delivery) {
+          addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null);
+        }
+      }
+    }
+    const prov = (value.provenance && value.provenance.length > 0) ? value.provenance : [loc];
+    const source = [];
+    for (const label of value.labels) {
+      const delivs = deliveriesByLabel[label];
+      if (delivs && delivs.length > 0) {
+        for (const d of delivs) {
+          const srcEntry = {
+            label,
+            location: prov[prov.length - 1] || loc,
+            delivery: d.delivery,
+            handlerContext: ctx._currentHandlerContext || null,
+          };
+          if (d.queryParam) srcEntry.queryParam = d.queryParam;
+          source.push(srcEntry);
+        }
+      } else {
+        source.push({
+          label,
+          location: prov[prov.length - 1] || loc,
+          delivery: sourceDeliveryForLabel(ctx, label),
+          handlerContext: ctx._currentHandlerContext || null,
+        });
+      }
+    }
+    const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
+    const blockIds = (ctx._stateAssumptionIds && ctx._stateAssumptionIds.length)
+      ? ctx._stateAssumptionIds
+      : [];
+    const assumptionIds = valueIds.slice();
+    if (blockIds.length > 0) {
+      const seen = new Set(assumptionIds);
+      for (const id of blockIds) {
+        if (!seen.has(id)) { seen.add(id); assumptionIds.push(id); }
+      }
+    }
+    return {
+      source,
+      assumptionIds,
+      pathFormula: ctx.currentPath || null,
+      deliveriesByLabel,
+    };
+  }
+
   function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     if (!ctx.taintFlows) return;
     if (ctx.taintEnabled === false) return;
@@ -714,44 +810,36 @@ function createSinks(deps) {
         valueFormula = blobInfo.contentFormula || null;
       }
     }
-    // Extract per-label deliveries (and optional queryParam) for this value.
-    // Prefer exact metadata recorded on symbols in `valueFormula` and on
-    // `value.assumptionIds` (NOT `ctx._stateAssumptionIds`, which belong to
-    // control-flow guards) so reading `location.hash` later in the file never
-    // clobbers an earlier `location.search` flow whose formula was widened.
-    const deliveriesByLabel = Object.create(null);
-    function addLabelDelivery(lbl, deliv, queryParam) {
-      if (!lbl || !deliv) return;
-      if (!deliveriesByLabel[lbl]) deliveriesByLabel[lbl] = [];
-      const qp = queryParam || null;
-      if (!deliveriesByLabel[lbl].some(e => e.delivery === deliv && e.queryParam === qp)) {
-        deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp });
-      }
-    }
-    if (valueFormula && valueFormula.sorts && ctx._symbolTable) {
-      for (const symName in valueFormula.sorts) {
-        if (symName === '__conflict') continue;
-        const meta = ctx._symbolTable[symName];
-        if (meta && meta.label && meta.delivery) {
-          addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null);
-        }
-      }
-    }
-    if (value.assumptionIds && ctx._deliveryByAssumptionId) {
-      for (let i = 0; i < value.assumptionIds.length; i++) {
-        const rec = ctx._deliveryByAssumptionId[value.assumptionIds[i]];
-        if (rec && rec.label && rec.delivery) {
-          addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null);
-        }
-      }
-    }
-  
+    const attributed = attributeTaintSources(ctx, sinkLoc, value, valueFormula);
+    if (!attributed) return;
+    const { source: sources, assumptionIds: flowIds, deliveriesByLabel } = attributed;
+
+    const unconstrained = ctx._unconstrainedFlows || (ctx._unconstrainedFlows = new WeakSet());
     const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
     if (existingFlow) {
+      ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
+      const oldPath = existingFlow.pathFormula || null;
       const newPath = ctx.currentPath || null;
-      existingFlow.pathFormula = D.joinPaths(existingFlow.pathFormula, newPath);
-      if (!existingFlow.valueFormula && valueFormula) {
-        existingFlow.valueFormula = valueFormula;
+      existingFlow.pathFormula = D.joinPaths(oldPath, newPath);
+      const oldF = existingFlow.valueFormula || null;
+      const newF = valueFormula || null;
+      if (unconstrained.has(existingFlow) || !newF) {
+        existingFlow.valueFormula = null;
+        unconstrained.add(existingFlow);
+      } else if (!oldF) {
+        unconstrained.add(existingFlow);
+      } else if (oldF.expr !== newF.expr) {
+        if (oldPath && newPath && oldPath.expr !== newPath.expr && oldF.sort === newF.sort) {
+          existingFlow.valueFormula = SMT.mkIte(newPath, newF, oldF);
+        } else {
+          // Two distinct values reach the same sink on unconditional or
+          // indistinguishable paths (e.g. Disjunct variants): clear
+          // valueFormula rather than pinning to the first variant (which
+          // could be unexploitable like `h.slice(0, 0)` and falsely refute
+          // a real second variant `h`).
+          existingFlow.valueFormula = null;
+          unconstrained.add(existingFlow);
+        }
       }
       const idSet = new Set(existingFlow.assumptionIds || []);
       if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
@@ -794,45 +882,7 @@ function createSinks(deps) {
       }
       return;
     }
-  
-    const prov = (value.provenance && value.provenance.length > 0)
-      ? value.provenance
-      : [sinkLoc];
-    const sources = [];
-    for (const label of value.labels) {
-      const delivs = deliveriesByLabel[label];
-      if (delivs && delivs.length > 0) {
-        for (const d of delivs) {
-          const srcEntry = {
-            label,
-            location: prov[prov.length - 1] || sinkLoc,
-            delivery: d.delivery,
-            handlerContext: ctx._currentHandlerContext || null,
-          };
-          if (d.queryParam) srcEntry.queryParam = d.queryParam;
-          sources.push(srcEntry);
-        }
-      } else {
-        sources.push({
-          label,
-          location: prov[prov.length - 1] || sinkLoc,
-          delivery: sourceDeliveryForLabel(ctx, label),
-          handlerContext: ctx._currentHandlerContext || null,
-        });
-      }
-    }
-    const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
-    const blockIds = (ctx._stateAssumptionIds &&
-                      ctx._stateAssumptionIds.length)
-      ? ctx._stateAssumptionIds
-      : [];
-    const flowIds = valueIds.slice();
-    if (blockIds.length > 0) {
-      const seen = new Set(flowIds);
-      for (const id of blockIds) {
-        if (!seen.has(id)) { seen.add(id); flowIds.push(id); }
-      }
-    }
+
     const tagName = resolveTagFromType(ctx, targetType);
     const flow = {
       id: ctx.nextFlowId++,
@@ -847,13 +897,14 @@ function createSinks(deps) {
         fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
       },
       severity: sinkInfo.severity,
-      pathConditions: [],            // legacy human-readable list — unused in B3
       pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability
       valueFormula: valueFormula || null,    // SMT formula for the value at the sink
       assumptionIds: flowIds,
     };
+    if (!valueFormula) unconstrained.add(flow);
     ctx._emittedFlowsByKey.set(sinkKey, flow);
     ctx.taintFlows.push(flow);
+    ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
   }
 
   // --- Sink classification helpers -----------------------------------------
@@ -865,19 +916,103 @@ function createSinks(deps) {
   //   - The value has no taint labels.
   // Otherwise emits a TaintFlow via emitTaintFlow.
   function maybeEmitSinkFlowForWrite(ctx, obj, propName, val, loc) {
-    if (!ctx.typeDB || !obj || !obj.typeName) return;
-    // Writing a property that is itself a taint source (`location.hash`,
-    // `document.cookie`, `window.name`) changes what later reads of that
-    // source return.
-    const writtenDesc = TDB.lookupProp(ctx.typeDB, obj.typeName, propName);
-    if (writtenDesc && writtenDesc.source) GEN.invalidateSource(ctx, writtenDesc.source);
+    if (!ctx.typeDB || !obj) return;
+    const typeNames = (obj.typeNames && obj.typeNames.size > 0)
+      ? D.allTypeNames(obj)
+      : (obj.typeName ? [obj.typeName] : null);
+    if (!typeNames) return;
+    for (const tn of typeNames) {
+      // Writing a property that is itself a taint source (`location.hash`,
+      // `document.cookie`, `window.name`) changes what later reads of that
+      // source return.
+      const writtenDesc = TDB.lookupProp(ctx.typeDB, tn, propName);
+      if (writtenDesc && writtenDesc.source) GEN.invalidateSource(ctx, writtenDesc.source);
+    }
     if (val && (val._promiseBox || val.resolutionValue)) {
       val = unwrapPromiseValue(val);
     }
     if (!val || !val.labels || val.labels.size === 0) return;
-    const sinkInfo = TDB.classifySinkByTypeViaDB(ctx.typeDB, obj.typeName, propName);
-    if (!sinkInfo) return;
-    emitTaintFlow(ctx, sinkInfo, loc, val, obj.typeName);
+    let emitted = null;
+    for (const tn of typeNames) {
+      const sinkInfo = TDB.classifySinkByTypeViaDB(ctx.typeDB, tn, propName);
+      if (!sinkInfo) continue;
+      if (obj.typeNames && obj.typeNames.size > 1) {
+        const dedupKey = sinkInfo.type + '|' + sinkInfo.severity + '|' + (sinkInfo.prop || '') + '|' + (sinkInfo.exploit || '');
+        if (!emitted) emitted = new Set();
+        if (emitted.has(dedupKey)) continue;
+        emitted.add(dedupKey);
+      }
+      emitTaintFlow(ctx, sinkInfo, loc, val, tn);
+    }
+  }
+
+  // Conservative sink check for dynamic property writes onto a typed
+  // `V.OPAQUE` DOM object (`el[dynKey] = tainted`, `Reflect.set(el, dynKey, tainted)`,
+  // `Object.assign(el, opaqueTainted)`). Walks each nominal type in
+  // `D.allTypeNames(target)`'s TypeDB inheritance chain iteratively and emits a
+  // single flow for the highest-priority writable sink property where `val` is
+  // not provably inert.
+  const SINK_KIND_PRIORITY = Object.freeze({
+    code: 5,
+    html: 4,
+    url: 3,
+    navigation: 3,
+    css: 2,
+    origin: 1,
+  });
+
+  function maybeEmitDynamicDomWriteSink(ctx, target, val, loc, propLabel) {
+    if (!ctx.typeDB || !target) return false;
+    const typeNames = (target.typeNames && target.typeNames.size > 0)
+      ? D.allTypeNames(target)
+      : (target.typeName ? [target.typeName] : null);
+    if (!typeNames) return false;
+    if (val && (val._promiseBox || val.resolutionValue)) {
+      val = unwrapPromiseValue(val);
+    }
+    if (!val || !val.labels || val.labels.size === 0) return false;
+    const seenTypes = new Set();
+    const seenProps = new Set();
+    let best = null;
+    let bestType = target.typeName || null;
+    let bestScore = -1;
+    for (const startType of typeNames) {
+      let cur = startType;
+      while (cur && !seenTypes.has(cur)) {
+        seenTypes.add(cur);
+        const td = dbType(ctx.typeDB, cur);
+        if (!td) break;
+        if (td.props) {
+          for (const pName of Object.keys(td.props)) {
+            const pKey = cur + ':' + pName;
+            if (seenProps.has(pKey)) continue;
+            seenProps.add(pKey);
+            const pDesc = td.props[pName];
+            if (!pDesc || !pDesc.sink) continue;
+            const severity = pDesc.severity || TDB.defaultSinkSeverity(pDesc.sink);
+            if (severity === 'safe') continue;
+            const candidate = {
+              type: pDesc.sink,
+              severity,
+              prop: propLabel || pName,
+              exploit: pDesc.exploit || null,
+            };
+            if (TF.isInertAtSink(ctx.typeDB, candidate, startType, val)) continue;
+            let score = (SINK_KIND_PRIORITY[pDesc.sink] || 0) * 10;
+            if (pDesc.exploit === 'url-script') score += 5;
+            if (score > bestScore) {
+              bestScore = score;
+              best = candidate;
+              bestType = startType;
+            }
+          }
+        }
+        cur = td.extends || null;
+      }
+    }
+    if (!best) return false;
+    emitTaintFlow(ctx, best, loc, val, bestType);
+    return true;
   }
 
   // --- Sink classification for call sites ----------------------------------
@@ -971,11 +1106,13 @@ function createSinks(deps) {
               for (const attrName of attrCandidates) {
                 const lower = attrName.toLowerCase();
                 const isGenericAttrTable = !rule.values || rule.values === db.attrSinks;
-                if (isGenericAttrTable && targetType &&
-                    targetType !== 'Element' && targetType !== 'HTMLElement' &&
-                    targetType !== 'SVGElement' && targetType !== 'Node' &&
-                    !lower.startsWith('on') && lower !== 'srcdoc' && lower !== 'formaction') {
-                  const elemProp = TDB.lookupProp(db, targetType, lower);
+                const isConcreteElem = !!(isGenericAttrTable && targetType &&
+                  targetType !== 'Element' && targetType !== 'HTMLElement' &&
+                  targetType !== 'SVGElement' && targetType !== 'Node');
+                const elemProp = isConcreteElem ? TDB.lookupProp(db, targetType, lower) : null;
+                if (isConcreteElem &&
+                    !lower.startsWith('on') && lower !== 'srcdoc' &&
+                    lower !== 'formaction' && lower !== 'style') {
                   if (elemProp && !elemProp.sink) continue;
                 }
                 let attrSink = null;
@@ -990,7 +1127,17 @@ function createSinks(deps) {
                   }
                 }
                 if (!attrSink && isGenericAttrTable) {
-                  attrSink = TDB.classifyAttrSinkViaDB(db, attrName);
+                  attrSink = TDB.classifyAttrSinkViaDB(db, attrName, targetType);
+                }
+                // Adopt the concrete element's own sink / exploit descriptor
+                // (e.g. `script.setAttribute('src', u)` enforces `exploit: 'url-script'`,
+                // `base.setAttribute('href', u)` enforces `exploit: 'url-script'`).
+                if (attrSink && elemProp && elemProp.sink) {
+                  attrSink = {
+                    type: elemProp.sink,
+                    severity: elemProp.severity || TDB.defaultSinkSeverity(elemProp.sink),
+                    exploit: elemProp.exploit || attrSink.exploit || null,
+                  };
                 }
                 if (attrSink && attrSink.severity !== 'safe') {
                   emitTaintFlow(ctx, {
@@ -1087,107 +1234,241 @@ function createSinks(deps) {
   // the IR's calleeName / methodName hints. `callee.typeName`
   // is set when the receiver has a TypeDB type, so consumers
   // can filter by receiver type without re-classifying.
-  // snapshotCallArg — resolve heap fields on ObjectRef call arguments (with
-  // linear DAG memoization + cycle protection via `inProgress`/`memo`) so
+  // snapshotCallArg — iteratively resolve heap fields on ObjectRef call arguments
+  // (with linear DAG memoization + cycle protection via `inProgress`/`memo`) so
   // trace consumers like fetch-trace can inspect `init.method`, `init.headers`,
-  // and `init.body` off `trace.calls` without exponential tree unrolling.
-  function snapshotCallArg(state, val, inProgress, memo) {
-    if (!state || !state.heap || !val) return val;
-    if (val.kind === D.V.OBJECT && val.objId != null) {
-      if (memo.has(val.objId)) return memo.get(val.objId);
-      if (inProgress.has(val.objId)) return val;
-      const cell = D.overlayGet(state.heap, val.objId);
-      if (!cell || !cell.fields) return val;
-      inProgress.add(val.objId);
-      const props = Object.create(null);
-      let entries = null;
-      const pairPrefix = cell.kind === 'Headers' ? 'h:'
-        : (cell.kind === 'FormData' ? 'f:'
-          : (cell.kind === 'URLSearchParams' ? 'p:' : null));
-      if (pairPrefix) entries = [];
-      for (const k in cell.fields) {
-        if (k.startsWith('__proto_') || k === '__parent__' || k === '__ownerUrl__' ||
-            k === '__tainted__' || k === '__proxyTarget__' || k === '__proxyHandler__' ||
-            k === '__any__' || k === '__keys__' || k === '__peerPort__' || k === '__channelName__' ||
-            k === '__urlParamsBacked__' || k === '__opaqueSource__' || k === '__restOmit__' ||
-            k === '__splitSource__' || k === '__splitSep__' || k === '__blobContent__' ||
-            k === '__blobMimeKnown__') continue;
-        const snappedVal = snapshotCallArg(state, cell.fields[k], inProgress, memo);
-        if (pairPrefix && k.startsWith(pairPrefix)) {
-          const cleanKey = k.slice(pairPrefix.length);
-          entries.push(Object.freeze({ key: cleanKey, value: snappedVal }));
-        } else {
-          props[k] = snappedVal;
+  // and `init.body` off `trace.calls` without exponential tree unrolling or
+  // call-stack recursion.
+  function snapshotCallArg(state, rootVal, inProgress, memo) {
+    if (!state || !state.heap || !rootVal) return rootVal;
+    const active = inProgress || new Set();
+    const cache = memo || new Map();
+    let finalResult = rootVal;
+    const stack = [{
+      kind: 'eval',
+      val: rootVal,
+      deliver: (v) => { finalResult = v; },
+    }];
+    while (stack.length > 0) {
+      const fr = stack.pop();
+      if (fr.kind === 'eval') {
+        const val = fr.val;
+        if (!val) { fr.deliver(val); continue; }
+        if (val.kind === D.V.OBJECT && val.objId != null) {
+          if (cache.has(val.objId)) { fr.deliver(cache.get(val.objId)); continue; }
+          if (active.has(val.objId)) { fr.deliver(val); continue; }
+          const cell = D.overlayGet(state.heap, val.objId);
+          if (!cell || (!cell.fields && !cell.entries)) { fr.deliver(val); continue; }
+          active.add(val.objId);
+          const isPairKind = cell.kind === 'Headers' || cell.kind === 'FormData' || cell.kind === 'URLSearchParams';
+          const fieldKeys = cell.fields ? Object.keys(cell.fields) : [];
+          const entryKeys = (isPairKind && cell.entries) ? Object.keys(cell.entries) : [];
+          const props = Object.create(null);
+          const entries = isPairKind ? [] : null;
+          stack.push({
+            kind: 'obj_finish',
+            val,
+            props,
+            entries,
+            deliver: fr.deliver,
+          });
+          for (let i = entryKeys.length - 1; i >= 0; i--) {
+            const k = entryKeys[i];
+            stack.push({
+              kind: 'eval',
+              val: cell.entries[k],
+              deliver: (snappedVal) => { entries.push(Object.freeze({ key: k, value: snappedVal })); },
+            });
+          }
+          for (let i = fieldKeys.length - 1; i >= 0; i--) {
+            const k = fieldKeys[i];
+            stack.push({
+              kind: 'eval',
+              val: cell.fields[k],
+              deliver: (snappedVal) => { props[k] = snappedVal; },
+            });
+          }
+          continue;
         }
+        if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+          const next = new Array(val.variants.length);
+          const disjState = { changed: false };
+          stack.push({
+            kind: 'disj_finish',
+            val,
+            next,
+            disjState,
+            deliver: fr.deliver,
+          });
+          for (let i = val.variants.length - 1; i >= 0; i--) {
+            const idx = i;
+            const origV = val.variants[idx];
+            stack.push({
+              kind: 'eval',
+              val: origV,
+              deliver: (s) => {
+                if (s !== origV) disjState.changed = true;
+                next[idx] = s;
+              },
+            });
+          }
+          continue;
+        }
+        fr.deliver(val);
+      } else if (fr.kind === 'obj_finish') {
+        active.delete(fr.val.objId);
+        const extra = { props: Object.freeze(fr.props) };
+        if (fr.entries) extra.entries = Object.freeze(fr.entries);
+        const out = Object.freeze(Object.assign({}, fr.val, extra));
+        cache.set(fr.val.objId, out);
+        fr.deliver(out);
+      } else if (fr.kind === 'disj_finish') {
+        const out = fr.disjState.changed
+          ? Object.freeze(Object.assign({}, fr.val, { variants: Object.freeze(fr.next) }))
+          : fr.val;
+        fr.deliver(out);
       }
-      inProgress.delete(val.objId);
-      const extra = { props: Object.freeze(props) };
-      if (entries) extra.entries = Object.freeze(entries);
-      const out = Object.freeze(Object.assign({}, val, extra));
-      memo.set(val.objId, out);
-      return out;
     }
-    if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
-      let changed = false;
-      const next = val.variants.map(v => {
-        const s = snapshotCallArg(state, v, inProgress, memo);
-        if (s !== v) changed = true;
-        return s;
-      });
-      if (!changed) return val;
-      return Object.freeze(Object.assign({}, val, { variants: Object.freeze(next) }));
-    }
-    return val;
+    return finalResult;
   }
 
-  function joinCallArgWithProps(a, b) {
-    if (a === b) return a;
-    if (!a) return b;
-    if (!b) return a;
-    if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId) {
-      const joined = D.join(a, b);
-      if (a.props || b.props) {
-        const mergedProps = Object.create(null);
-        if (a.props) for (const k in a.props) mergedProps[k] = a.props[k];
-        if (b.props) {
-          for (const k in b.props) {
-            mergedProps[k] = mergedProps[k] !== undefined
-              ? joinCallArgWithProps(mergedProps[k], b.props[k])
-              : b.props[k];
+  function joinCallArgWithProps(rootA, rootB) {
+    if (rootA === rootB) return rootA;
+    if (!rootA) return rootB;
+    if (!rootB) return rootA;
+    let finalResult = null;
+    const stack = [{
+      kind: 'join',
+      a: rootA,
+      b: rootB,
+      deliver: (v) => { finalResult = v; },
+    }];
+    while (stack.length > 0) {
+      const fr = stack.pop();
+      if (fr.kind === 'join') {
+        const a = fr.a;
+        const b = fr.b;
+        if (a === b) { fr.deliver(a); continue; }
+        if (!a) { fr.deliver(b); continue; }
+        if (!b) { fr.deliver(a); continue; }
+        if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId) {
+          const joined = D.join(a, b);
+          if (a.props || b.props) {
+            const mergedProps = Object.create(null);
+            if (a.props) {
+              for (const k in a.props) mergedProps[k] = a.props[k];
+            }
+            const overlapKeys = [];
+            if (b.props) {
+              for (const k in b.props) {
+                if (mergedProps[k] !== undefined) {
+                  overlapKeys.push(k);
+                } else {
+                  mergedProps[k] = b.props[k];
+                }
+              }
+            }
+            stack.push({
+              kind: 'obj_finish',
+              joined,
+              mergedProps,
+              entries: a.entries || b.entries || null,
+              deliver: fr.deliver,
+            });
+            for (let i = overlapKeys.length - 1; i >= 0; i--) {
+              const k = overlapKeys[i];
+              stack.push({
+                kind: 'join',
+                a: mergedProps[k],
+                b: b.props[k],
+                deliver: (v) => { mergedProps[k] = v; },
+              });
+            }
+            continue;
+          }
+          fr.deliver(joined);
+          continue;
+        }
+        if (a.kind === D.V.DISJUNCT || b.kind === D.V.DISJUNCT) {
+          const aVars = D.disjunctVariants(a);
+          const bVars = D.disjunctVariants(b);
+          const groups = new Map();
+          const nonObj = [];
+          for (let i = 0; i < aVars.length + bVars.length; i++) {
+            const v = i < aVars.length ? aVars[i] : bVars[i - aVars.length];
+            if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries)) {
+              let g = groups.get(v.objId);
+              if (!g) { g = []; groups.set(v.objId, g); }
+              g.push(v);
+            } else if (v) {
+              nonObj.push(v);
+            }
+          }
+          if (groups.size > 0) {
+            const groupLists = Array.from(groups.values());
+            const folded = new Array(groupLists.length);
+            stack.push({
+              kind: 'disj_finish',
+              folded,
+              nonObj,
+              deliver: fr.deliver,
+            });
+            for (let gi = groupLists.length - 1; gi >= 0; gi--) {
+              const list = groupLists[gi];
+              if (list.length === 1) {
+                folded[gi] = list[0];
+              } else {
+                const idx = gi;
+                stack.push({
+                  kind: 'fold_group',
+                  list,
+                  pos: 1,
+                  acc: list[0],
+                  deliver: (v) => { folded[idx] = v; },
+                });
+              }
+            }
+            continue;
           }
         }
-        const extra = { props: Object.freeze(mergedProps) };
-        if (a.entries || b.entries) {
-          extra.entries = a.entries || b.entries;
+        fr.deliver(D.join(a, b));
+      } else if (fr.kind === 'fold_group') {
+        if (fr.pos >= fr.list.length) {
+          fr.deliver(fr.acc);
+          continue;
         }
-        return Object.freeze(Object.assign({}, joined, extra));
-      }
-      return joined;
-    }
-    if (a.kind === D.V.DISJUNCT || b.kind === D.V.DISJUNCT) {
-      const aVars = D.disjunctVariants(a);
-      const bVars = D.disjunctVariants(b);
-      const byObj = new Map();
-      const nonObj = [];
-      for (const v of aVars.concat(bVars)) {
-        if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries)) {
-          const prev = byObj.get(v.objId);
-          byObj.set(v.objId, prev ? joinCallArgWithProps(prev, v) : v);
-        } else if (v) {
-          nonObj.push(v);
-        }
-      }
-      if (byObj.size > 0) {
+        const nextFrame = {
+          kind: 'fold_group',
+          list: fr.list,
+          pos: fr.pos + 1,
+          acc: null,
+          deliver: fr.deliver,
+        };
+        stack.push(nextFrame);
+        stack.push({
+          kind: 'join',
+          a: fr.acc,
+          b: fr.list[fr.pos],
+          deliver: (v) => { nextFrame.acc = v; },
+        });
+      } else if (fr.kind === 'obj_finish') {
+        const extra = { props: Object.freeze(fr.mergedProps) };
+        if (fr.entries) extra.entries = fr.entries;
+        fr.deliver(Object.freeze(Object.assign({}, fr.joined, extra)));
+      } else if (fr.kind === 'disj_finish') {
         let nonObjJoined = null;
-        for (const v of nonObj) nonObjJoined = nonObjJoined ? D.join(nonObjJoined, v) : v;
-        const outVars = Array.from(byObj.values());
-        if (nonObjJoined) {
-          for (const v of D.disjunctVariants(nonObjJoined)) outVars.push(v);
+        for (let i = 0; i < fr.nonObj.length; i++) {
+          nonObjJoined = nonObjJoined ? D.join(nonObjJoined, fr.nonObj[i]) : fr.nonObj[i];
         }
-        return outVars.length === 1 ? outVars[0] : D.disjunct(outVars);
+        const outVars = fr.folded.slice();
+        if (nonObjJoined) {
+          const nv = D.disjunctVariants(nonObjJoined);
+          for (let i = 0; i < nv.length; i++) outVars.push(nv[i]);
+        }
+        fr.deliver(outVars.length === 1 ? outVars[0] : D.disjunct(outVars));
       }
     }
-    return D.join(a, b);
+    return finalResult;
   }
 
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
@@ -1363,13 +1644,20 @@ function createSinks(deps) {
   // from applySetProp.
   function recordDomMutation(ctx, instr, thisValue, argValues, loc) {
     if (!ctx.domMutations) return;
-    if (!thisValue || !thisValue.typeName) return;
-    if (!instr.methodName) return;
-    if (!isDomMutationType(ctx, thisValue.typeName)) return;
+    if (!thisValue || !instr.methodName) return;
+    const typeNames = (thisValue.typeNames && thisValue.typeNames.size > 0)
+      ? D.allTypeNames(thisValue)
+      : (thisValue.typeName ? [thisValue.typeName] : null);
+    if (!typeNames) return;
+    let domType = null;
+    for (const tn of typeNames) {
+      if (isDomMutationType(ctx, tn)) { domType = tn; break; }
+    }
+    if (!domType) return;
     ctx.domMutations.push({
       kind: instr.methodName,
       category: 'method',
-      targetType: thisValue.typeName,
+      targetType: domType,
       target: thisValue,
       args: argValues.slice(),
       site: loc,
@@ -1384,13 +1672,21 @@ function createSinks(deps) {
   // don't have to dedupe.
   function recordDomMutationForWrite(ctx, obj, propName, val, loc) {
     if (!ctx.domMutations) return;
-    if (!obj || !obj.typeName) return;
-    if (!isDomMutationType(ctx, obj.typeName)) return;
+    if (!obj) return;
     if (propName === 'innerHTML' || propName === 'outerHTML') return;
+    const typeNames = (obj.typeNames && obj.typeNames.size > 0)
+      ? D.allTypeNames(obj)
+      : (obj.typeName ? [obj.typeName] : null);
+    if (!typeNames) return;
+    let domType = null;
+    for (const tn of typeNames) {
+      if (isDomMutationType(ctx, tn)) { domType = tn; break; }
+    }
+    if (!domType) return;
     ctx.domMutations.push({
       kind: propName,
       category: 'property-set',
-      targetType: obj.typeName,
+      targetType: domType,
       target: obj,
       args: [val],
       site: loc,
@@ -1487,15 +1783,23 @@ function createSinks(deps) {
   // distinguish innerHTML from outerHTML check this field.
   function maybeRecordInnerHtmlAssignment(ctx, obj, propName, val, loc) {
     if (!ctx.innerHtmlAssignments) return;
-    if (!ctx.typeDB || !obj || !obj.typeName) return;
-    const sinkInfo = TDB.classifySinkByTypeViaDB(ctx.typeDB, obj.typeName, propName);
-    if (!sinkInfo || sinkInfo.type !== 'html') return;
+    if (!ctx.typeDB || !obj) return;
+    const typeNames = (obj.typeNames && obj.typeNames.size > 0)
+      ? D.allTypeNames(obj)
+      : (obj.typeName ? [obj.typeName] : null);
+    if (!typeNames) return;
+    let htmlType = null;
+    for (const tn of typeNames) {
+      const sinkInfo = TDB.classifySinkByTypeViaDB(ctx.typeDB, tn, propName);
+      if (sinkInfo && sinkInfo.type === 'html') { htmlType = tn; break; }
+    }
+    if (!htmlType) return;
     const labels = val && val.labels
       ? Array.from(val.labels).sort()
       : [];
     ctx.innerHtmlAssignments.push({
       kind: propName,
-      targetType: obj.typeName,
+      targetType: htmlType,
       value: val,
       location: loc,
       labels,
@@ -1521,8 +1825,10 @@ function createSinks(deps) {
     readTypeToSort,
     sourceLabelToReason,
     extractValueFormula,
+    attributeTaintSources,
     emitTaintFlow,
     maybeEmitSinkFlowForWrite,
+    maybeEmitDynamicDomWriteSink,
     maybeEmitSinkFlowForCall,
     resolveCallDescriptor,
     snapshotCallArg,

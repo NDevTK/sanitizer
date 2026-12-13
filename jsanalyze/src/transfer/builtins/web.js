@@ -6,26 +6,16 @@
 const { REASONS } = require('../../assumptions.js');
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
-const TDB = require('../../typedb.js');
 
 function createWebBuiltins(deps) {
   const {
-    ERROR_CTORS, GETTER_PREFIX, SETTER_PREFIX, ACCESSOR_SUFFIX, PROMISE_METHODS,
-    hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
-    collectReachableHeapTaint, allocSourceSym, allocChildSym, recordSourceDelivery,
-    extractValueFormula, formulaForValue, extractStringCandidates, isStringLikeValue,
-    iteratedElementType, iteratedElementTypeForValue,
-    parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
-    evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
-    writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
-    mergeOpaqueSourceIntoFields, collectWebPairEntries,
-    invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
-    expandSpreadArgs, applyConstructCore, siteObjId, serializeUrlSearchParamsValue,
-    hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
+    hasOwn, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
+    collectReachableHeapTaint, allocSourceSym, recordSourceDelivery,
+    formulaForValue, classifyBlobMime,
+    writeHeapField, replaceHeapCell, writeHeapCell,
+    collectWebPairEntries, invokeCalleeValue, siteObjId,
+    serializeUrlSearchParamsValue, allocArrayFromValues, isCallableValue,
   } = deps;
-  const {
-    allocArrayFromValues, isCallableValue,
-  } = deps.shared;
 
 function isSafeBaseUrlArg(ctx, baseArg) {
     if (!baseArg) return false;
@@ -68,25 +58,29 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   
     const urlId = siteObjId(ctx, state, instr, 'nurl');
     const spId = siteObjId(ctx, state, instr, 'nusp');
-    const spFields = Object.create(null);
-    spFields.__ownerUrl__ = D.concrete(urlId, 'string', loc);
+    const spMeta = Object.create(null);
+    spMeta.ownerUrl = D.concrete(urlId, 'string', loc);
+    let spEntries = null;
     if (isConcreteUrl && parsedUrl && parsedUrl.searchParams) {
       for (const [pk, pv] of parsedUrl.searchParams) {
-        const slot = 'p:' + pk;
-        if (!hasOwn(spFields, slot)) {
-          spFields[slot] = D.concrete(pv, 'string', loc);
+        if (!spEntries) spEntries = Object.create(null);
+        if (!hasOwn(spEntries, pk)) {
+          spEntries[pk] = D.concrete(pv, 'string', loc);
         }
       }
     }
     if (isInputTainted || !isConcreteUrl) {
-      spFields.__tainted__ = D.concrete(true, 'boolean', loc);
+      spMeta.tainted = D.concrete(true, 'boolean', loc);
     }
-    const spCell = Object.freeze({
+    const spCellObj = {
       kind: 'URLSearchParams',
-      fields: Object.freeze(spFields),
+      fields: Object.freeze(Object.create(null)),
+      meta: Object.freeze(spMeta),
       typeName: 'URLSearchParams',
       origin: loc,
-    });
+    };
+    if (spEntries) spCellObj.entries = Object.freeze(spEntries);
+    const spCell = Object.freeze(spCellObj);
     state = writeHeapCell(state, spId, spCell);
     let spRef = D.objectRef(spId, 'URLSearchParams', loc);
     if (isInputTainted) {
@@ -110,26 +104,74 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
     } else {
       const urlLabels = isInputTainted
         ? reached.labels
-        : Object.freeze(new Set(['url']));
+        : D.freezeSet(['url']);
       const rawF = urlArg ? formulaForValue(ctx, urlArg, loc) : null;
+      const staticPref = rawF ? SMT.extractStaticPrefix(rawF) : '';
+      const hasBase = !!(baseArg && !(baseArg.kind === D.V.CONCRETE && baseArg.value === undefined));
+      const isProvenAbsolute = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(staticPref);
       let hrefVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let protoVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let originVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let hostnameVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let hostVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
+      let resolvedF = null;
       if (rawF && rawF.stringResult) {
-        hrefVal = D.withFormula(hrefVal, rawF);
-        protoVal = D.withFormula(protoVal, SMT.mkApp('js.urlProtocol', [rawF], { stringResult: true }));
-        originVal = D.withFormula(originVal, SMT.mkApp('js.urlOrigin', [rawF], { stringResult: true }));
-        hostnameVal = D.withFormula(hostnameVal, SMT.mkApp('js.urlHostname', [rawF], { stringResult: true }));
-        hostVal = D.withFormula(hostVal, SMT.mkApp('js.urlHost', [rawF], { stringResult: true }));
+        if (!hasBase || isProvenAbsolute) {
+          resolvedF = rawF;
+        } else {
+          // `new URL(rel, base)` resolves relative paths against `base` while
+          // leaving absolute-scheme URLs unchanged; do NOT attach `rawF`
+          // verbatim to `u.href` (which would make `rel.startsWith("/") &&
+          // u.href.startsWith("https://...")` UNSAT).
+          let baseOriginF = null;
+          let baseDirF = null;
+          if (baseArg.kind === D.V.CONCRETE && typeof baseArg.value === 'string' &&
+              typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(baseArg.value)) {
+            const parsedBase = new URL(baseArg.value);
+            if (parsedBase.origin && parsedBase.origin !== 'null') {
+              baseOriginF = SMT.mkConst(parsedBase.origin);
+              const basePath = parsedBase.pathname || '/';
+              const slashIdx = basePath.lastIndexOf('/');
+              const dirPath = slashIdx >= 0 ? basePath.slice(0, slashIdx + 1) : '/';
+              baseDirF = SMT.mkConst(parsedBase.origin + dirPath);
+            }
+          } else if (isSafeBaseUrlArg(ctx, baseArg)) {
+            // Safe page origin (`location.href` / `location.origin`): always
+            // `http:` or `https:`, so prefixing a plain standalone symbol with
+            // `"http"` covers both `http://...` and `https://...` without nesting
+            // a second `js.urlOrigin(...)` UF or attaching child fields to `Location`.
+            const seq = (ctx._baseUrlSymSeq = (ctx._baseUrlSymSeq || 0) + 1);
+            const restSym = SMT.mkSym('__urlBaseRest_' + seq, 'String');
+            baseOriginF = SMT.mkConcat(SMT.mkConst('http'), restSym);
+            baseDirF = SMT.mkConcat(baseOriginF, SMT.mkConst('/'));
+          }
+          if (baseOriginF && baseDirF) {
+            const isRootRel = SMT.mkAnd(
+              SMT.mkPrefixOf(SMT.mkConst('/'), rawF),
+              SMT.mkNot(SMT.mkPrefixOf(SMT.mkConst('//'), rawF))
+            );
+            const hasScheme = SMT.mkContains(rawF, SMT.mkConst(':'));
+            const isProtoRel = SMT.mkPrefixOf(SMT.mkConst('//'), rawF);
+            const rootResolved = SMT.mkConcat(baseOriginF, rawF);
+            const bareResolved = SMT.mkConcat(baseDirF, rawF);
+            const nonRootF = SMT.mkIte(SMT.mkOr(hasScheme, isProtoRel), rawF, bareResolved);
+            const fullIte = SMT.mkIte(isRootRel, rootResolved, nonRootF);
+            if (fullIte && !fullIte.incompatible) resolvedF = fullIte;
+          }
+        }
+      }
+      if (resolvedF && resolvedF.stringResult) {
+        hrefVal = D.withFormula(hrefVal, resolvedF);
+        protoVal = D.withFormula(protoVal, SMT.mkApp('js.urlProtocol', [resolvedF], { stringResult: true }));
+        originVal = D.withFormula(originVal, SMT.mkApp('js.urlOrigin', [resolvedF], { stringResult: true }));
+        hostnameVal = D.withFormula(hostnameVal, SMT.mkApp('js.urlHostname', [resolvedF], { stringResult: true }));
+        hostVal = D.withFormula(hostVal, SMT.mkApp('js.urlHost', [resolvedF], { stringResult: true }));
       }
       // Relative-path / http(s)-prefix URL scheme soundness:
       //   - `new URL('/items/' + x, location.origin)` (prefix `/[^/\\]` or `[?#]`
       //     with a safe `http:`/`https:` base) is guaranteed to inherit the base's
       //     `http:`/`https:` scheme and cannot ever produce `javascript:`/`data:`.
       //   - `new URL('https://...' + x)` is already `http:`/`https:`.
-      const staticPref = rawF ? SMT.extractStaticPrefix(rawF) : '';
       const safePrefixScheme = /^https?:\/\//i.test(staticPref) ||
         ((/^\/[^/\\]/.test(staticPref) || /^[?#]/.test(staticPref)) && isSafeBaseUrlArg(ctx, baseArg));
       if (safePrefixScheme && urlLabels && urlLabels.size > 0) {
@@ -210,13 +252,13 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       const chCell = D.overlayGet(state.heap, tv.objId);
       let targetChanKey = null;
       let isBroadcast = false;
-      if (chCell && chCell.kind === 'MessagePort' && chCell.fields && chCell.fields.__peerPort__) {
-        const peer = chCell.fields.__peerPort__;
+      const peer = chCell && chCell.kind === 'MessagePort' ? D.cellMeta(chCell, 'peerPort') : null;
+      const cn = chCell && chCell.kind === 'BroadcastChannel' ? D.cellMeta(chCell, 'channelName') : null;
+      if (peer) {
         if (peer.kind === D.V.CONCRETE && typeof peer.value === 'string') {
           targetChanKey = 'port:' + peer.value;
         }
-      } else if (chCell && chCell.kind === 'BroadcastChannel' && chCell.fields && chCell.fields.__channelName__) {
-        const cn = chCell.fields.__channelName__;
+      } else if (cn) {
         if (cn.kind === D.V.CONCRETE && typeof cn.value === 'string') {
           targetChanKey = 'bc:' + cn.value;
           isBroadcast = true;
@@ -297,45 +339,147 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         return { state, value: hrefVal };
       }
 
+      // --- 4d3a. Live Request / Response body readers (`text`, `json`, `blob`, `arrayBuffer`, `formData`, `bytes`) ---
+      if (mCell && (mCell.kind === 'Request' || mCell.kind === 'Response') &&
+          (m === 'text' || m === 'json' || m === 'blob' || m === 'arrayBuffer' || m === 'formData' || m === 'bytes')) {
+        const bodyVal = mCell.fields && mCell.fields.body;
+        let textVal;
+        if (!bodyVal || (bodyVal.kind === D.V.CONCRETE && (bodyVal.value === undefined || bodyVal.value === null))) {
+          textVal = D.concrete('', 'string', loc);
+        } else if (bodyVal.kind === D.V.OBJECT && bodyVal.objId) {
+          const bc = D.overlayGet(state.heap, bodyVal.objId);
+          if (bc && bc.kind === 'Blob') {
+            textVal = D.cellMeta(bc, 'blobContent') || D.opaque(bodyVal.assumptionIds || [], 'String', loc, bodyVal.labels);
+          } else {
+            const reached = collectReachableHeapTaint(state, [bodyVal]);
+            textVal = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+          }
+        } else if ((bodyVal.kind === D.V.CONCRETE && typeof bodyVal.value === 'string') ||
+            bodyVal.typeName === 'String' || bodyVal.kind === D.V.STR_PATTERN || bodyVal.kind === D.V.ONE_OF) {
+          textVal = bodyVal;
+        } else {
+          const reached = collectReachableHeapTaint(state, [bodyVal]);
+          textVal = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+        }
+        if (m === 'text') {
+          return { state, value: wrapPromiseValue(textVal, loc) };
+        }
+        if (m === 'blob') {
+          const blobId = siteObjId(ctx, state, instr, 'rqb');
+          const bFields = Object.create(null);
+          bFields.type = D.concrete('', 'string', loc);
+          bFields.size = (textVal.kind === D.V.CONCRETE && typeof textVal.value === 'string')
+            ? D.concrete(textVal.value.length, 'number', loc)
+            : D.interval(0, Infinity, loc, undefined, true);
+          const bMeta = Object.create(null);
+          bMeta.blobContent = textVal;
+          bMeta.blobType = D.concrete('', 'string', loc);
+          state = writeHeapCell(state, blobId, Object.freeze({
+            kind: 'Blob',
+            fields: Object.freeze(bFields),
+            meta: Object.freeze(bMeta),
+            typeName: 'Blob',
+            origin: loc,
+          }));
+          let blobRef = D.objectRef(blobId, 'Blob', loc);
+          if (textVal.labels && textVal.labels.size > 0) {
+            blobRef = D.withLabels(blobRef, textVal.labels);
+            if (textVal.assumptionIds && textVal.assumptionIds.length > 0) {
+              blobRef = D.withAssumptionIds(blobRef, textVal.assumptionIds);
+            }
+          }
+          return { state, value: wrapPromiseValue(blobRef, loc) };
+        }
+        const inner = m === 'json' ? 'Object'
+          : (m === 'arrayBuffer' ? 'ArrayBuffer'
+            : (m === 'formData' ? 'FormData' : 'Uint8Array'));
+        const reached = collectReachableHeapTaint(state, bodyVal ? [bodyVal] : []);
+        return { state, value: wrapPromiseValue(D.opaque(reached.chainIds, inner, loc, reached.labels), loc) };
+      }
+
+      // --- 4d3a2. Live AbortController / AbortSignal instance methods ---
+      if (mCell && (mCell.kind === 'AbortController' || tv.typeName === 'AbortController') && m === 'abort') {
+        const arg0 = effectiveArgs.length >= 1 ? effectiveArgs[0] : null;
+        const reasonVal = (arg0 && arg0.kind !== D.V.BOTTOM &&
+            !(arg0.kind === D.V.CONCRETE && arg0.value === undefined))
+          ? arg0
+          : D.opaque([], 'DOMException', loc);
+        const sigRef = mCell.fields && mCell.fields.signal;
+        if (sigRef && sigRef.kind === D.V.OBJECT && sigRef.objId) {
+          const sc = D.overlayGet(state.heap, sigRef.objId);
+          if (sc) {
+            const nf = Object.assign(Object.create(null), sc.fields || {});
+            nf.aborted = weak ? D.opaque([], 'Boolean', loc) : D.concrete(true, 'boolean', loc);
+            nf.reason = (weak && nf.reason) ? D.join(nf.reason, reasonVal) : reasonVal;
+            state = replaceHeapCell(state, sigRef.objId, Object.freeze(Object.assign({}, sc, {
+              fields: Object.freeze(nf),
+            })), weak);
+          }
+        }
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
+      if (mCell && (mCell.kind === 'AbortSignal' || tv.typeName === 'AbortSignal') && m === 'throwIfAborted') {
+        const abortedVal = mCell.fields && mCell.fields.aborted;
+        const reasonVal = (mCell.fields && mCell.fields.reason) || D.opaque([], 'DOMException', loc);
+        if (abortedVal && abortedVal.kind === D.V.CONCRETE && abortedVal.value === true) {
+          return { state, threw: true, thrownValue: reasonVal };
+        }
+        if (abortedVal && abortedVal.kind === D.V.CONCRETE && abortedVal.value === false) {
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+      }
+
       // --- 4d3b. Live TrustedTypePolicy instance methods (`createHTML`, `createScript`, `createScriptURL`) ---
       if (mCell && (mCell.kind === 'TrustedTypePolicy' || tv.typeName === 'TrustedTypePolicy') &&
           (m === 'createHTML' || m === 'createScript' || m === 'createScriptURL')) {
-        const cbKey = '__' + m + '__';
-        const cb = mCell.fields && mCell.fields[cbKey];
+        const cb = D.cellMeta(mCell, m);
         if (cb && isCallableValue(ctx, cb)) {
           const r = await invokeCalleeValue(ctx, state, instr, cb, tv, effectiveArgs, loc);
           return { state: r.state, value: r.value };
         }
-        if (mCell.fields && mCell.fields.__hasRules__) {
+        if (D.cellMeta(mCell, 'hasRules')) {
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
       }
 
       // --- 4d4. Live URLSearchParams instance mutations (`set`, `append`, `delete`, `toString`) ---
       if (mCell && (mCell.kind === 'URLSearchParams' || tv.typeName === 'URLSearchParams')) {
+        const prevEntries = mCell.entries || Object.create(null);
+        const isTainted = !!D.cellMeta(mCell, 'tainted');
+        const prevAny = D.cellMeta(mCell, 'any');
         if (m === 'set' || m === 'append') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
           const valArg = effectiveArgs[1] || D.concrete('', 'string', loc);
-          const nf = Object.assign(Object.create(null), mCell.fields || Object.create(null));
-          const slot = (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null)
-            ? 'p:' + String(keyArg.value)
-            : '__any__';
-          if (m === 'set' && !weak && slot !== '__any__') {
-            nf[slot] = valArg;
-          } else if (m === 'append' && slot !== '__any__' && !hasOwn(nf, slot) && nf.__tainted__) {
-            const priorTaint = D.opaque(tv.assumptionIds || [], 'String', loc,
-              mergeLabelSets(tv.labels, Object.freeze(new Set(['url']))));
-            nf[slot] = D.join(priorTaint, valArg);
+          const patch = {};
+          const metaPatch = {};
+          let hasMetaPatch = false;
+          if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+            const rawKey = String(keyArg.value);
+            let nextVal;
+            if (m === 'set' && !weak) {
+              nextVal = valArg;
+            } else if (m === 'append' && !hasOwn(prevEntries, rawKey) && isTainted) {
+              const priorTaint = D.opaque(tv.assumptionIds || [], 'String', loc,
+                mergeLabelSets(tv.labels, D.freezeSet(['url'])));
+              nextVal = D.join(priorTaint, valArg);
+            } else {
+              nextVal = prevEntries[rawKey] ? D.join(prevEntries[rawKey], valArg) : valArg;
+            }
+            patch.entries = { [rawKey]: nextVal };
           } else {
-            nf[slot] = nf[slot] ? D.join(nf[slot], valArg) : valArg;
+            metaPatch.any = prevAny ? D.join(prevAny, valArg) : valArg;
+            hasMetaPatch = true;
           }
           if (valArg && valArg.labels && valArg.labels.size > 0) {
-            nf.__any__ = nf.__any__ ? D.join(nf.__any__, valArg) : valArg;
+            const curAny = metaPatch.any || prevAny;
+            metaPatch.any = curAny ? D.join(curAny, valArg) : valArg;
+            hasMetaPatch = true;
           }
-          const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+          if (hasMetaPatch) patch.meta = metaPatch;
+          const nc = D.cellPatchMaps(mCell, patch);
           state = replaceHeapCell(state, tv.objId, nc, weak);
           // Propagate taint from `u.searchParams.set/append(...)` back to the owning `URL` object.
-          const ownerIdVal = nf.__ownerUrl__;
+          const ownerIdVal = D.cellMeta(mCell, 'ownerUrl');
           if (ownerIdVal && ownerIdVal.kind === D.V.CONCRETE && typeof ownerIdVal.value === 'string') {
             const ownerCell = D.overlayGet(state.heap, ownerIdVal.value);
             if (ownerCell && ownerCell.fields) {
@@ -354,11 +498,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         if (m === 'delete') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
           if (!weak && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
-            const slot = 'p:' + String(keyArg.value);
-            if (mCell.fields && hasOwn(mCell.fields, slot)) {
-              const nf = Object.assign(Object.create(null), mCell.fields);
-              delete nf[slot];
-              const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+            const rawKey = String(keyArg.value);
+            if (hasOwn(prevEntries, rawKey)) {
+              const nc = D.cellDeleteMap(mCell, 'entries', rawKey);
               state = replaceHeapCell(state, tv.objId, nc, false);
             }
           }
@@ -367,11 +509,11 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         if (m === 'has') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
-            const slot = 'p:' + String(keyArg.value);
-            if (mCell.fields && hasOwn(mCell.fields, slot)) {
+            const rawKey = String(keyArg.value);
+            if (hasOwn(prevEntries, rawKey)) {
               return { state, value: D.concrete(true, 'boolean', loc) };
             }
-            if (!mCell.fields || (!mCell.fields.__tainted__ && !mCell.fields.__any__)) {
+            if (!isTainted && !prevAny) {
               return { state, value: D.concrete(false, 'boolean', loc) };
             }
           }
@@ -383,15 +525,11 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             if (ser) return { state, value: ser };
           }
           const vals = [tv];
-          if (mCell.fields) {
-            for (const k in mCell.fields) {
-              if (k === '__ownerUrl__') continue;
-              vals.push(mCell.fields[k]);
-            }
-          }
+          for (const k in prevEntries) vals.push(prevEntries[k]);
+          if (prevAny) vals.push(prevAny);
           const reached = collectReachableHeapTaint(state, vals);
-          if (mCell.fields && mCell.fields.__tainted__) {
-            const labels = mergeLabelSets(reached.labels, Object.freeze(new Set(['url'])));
+          if (isTainted) {
+            const labels = mergeLabelSets(reached.labels, D.freezeSet(['url']));
             return { state, value: D.opaque(reached.chainIds, 'String', loc, labels) };
           }
           return { state, value: D.opaque(reached.chainIds, 'String', loc, reached.labels) };
@@ -401,41 +539,42 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       // --- 4d5. Live Headers & FormData instance methods ---
       if (mCell && (mCell.kind === 'Headers' || mCell.kind === 'FormData')) {
         const isHeaders = mCell.kind === 'Headers';
-        const prefix = isHeaders ? 'h:' : 'f:';
         const fallbackLabel = isHeaders ? 'network' : 'postMessage';
-        const fields = mCell.fields || Object.create(null);
+        const entries = mCell.entries || Object.create(null);
+        const anyVal = D.cellMeta(mCell, 'any');
+        const isTainted = !!D.cellMeta(mCell, 'tainted');
         const findSlot = (rawName) => {
-          const direct = prefix + rawName;
-          if (hasOwn(fields, direct)) return direct;
+          if (hasOwn(entries, rawName)) return rawName;
           if (!isHeaders) return null;
           const lower = rawName.toLowerCase();
-          for (const k in fields) {
-            if (k.startsWith('h:') && k.slice(2).toLowerCase() === lower) return k;
+          for (const k in entries) {
+            if (k.toLowerCase() === lower) return k;
           }
           return null;
         };
         if (m === 'set' || m === 'append') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
           const valArg = effectiveArgs[1] || D.concrete('', 'string', loc);
-          const nf = Object.assign(Object.create(null), fields);
+          let nc;
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const rawKey = String(keyArg.value);
             const existing = findSlot(rawKey);
-            const slot = existing || (prefix + rawKey);
+            const slot = existing || rawKey;
+            const entryPatch = Object.create(null);
             if (m === 'set' && !weak) {
-              if (existing && existing !== prefix + rawKey) delete nf[existing];
-              nf[prefix + rawKey] = valArg;
+              if (existing && existing !== rawKey) entryPatch[existing] = undefined;
+              entryPatch[rawKey] = valArg;
             } else if (m === 'append' && isHeaders && !weak && existing &&
-                nf[existing] && nf[existing].kind === D.V.CONCRETE && typeof nf[existing].value === 'string' &&
+                entries[existing] && entries[existing].kind === D.V.CONCRETE && typeof entries[existing].value === 'string' &&
                 valArg && valArg.kind === D.V.CONCRETE && typeof valArg.value === 'string') {
-              nf[existing] = D.concrete(nf[existing].value + ', ' + valArg.value, 'string', loc);
+              entryPatch[existing] = D.concrete(entries[existing].value + ', ' + valArg.value, 'string', loc);
             } else {
-              nf[slot] = nf[slot] ? D.join(nf[slot], valArg) : valArg;
+              entryPatch[slot] = entries[slot] ? D.join(entries[slot], valArg) : valArg;
             }
+            nc = D.cellPatchMaps(mCell, { entries: entryPatch });
           } else {
-            nf.__any__ = nf.__any__ ? D.join(nf.__any__, valArg) : valArg;
+            nc = D.cellWithMeta(mCell, 'any', anyVal ? D.join(anyVal, valArg) : valArg);
           }
-          const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
           state = replaceHeapCell(state, tv.objId, nc, weak);
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
@@ -444,9 +583,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           if (!weak && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const existing = findSlot(String(keyArg.value));
             if (existing) {
-              const nf = Object.assign(Object.create(null), fields);
-              delete nf[existing];
-              const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+              const nc = D.cellDeleteMap(mCell, 'entries', existing);
               state = replaceHeapCell(state, tv.objId, nc, false);
             }
           }
@@ -457,7 +594,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const existing = findSlot(String(keyArg.value));
             if (existing) return { state, value: D.concrete(true, 'boolean', loc) };
-            if (!fields.__tainted__ && !fields.__any__) {
+            if (!isTainted && !anyVal) {
               return { state, value: D.concrete(false, 'boolean', loc) };
             }
           }
@@ -468,17 +605,30 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           let res = null;
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const existing = findSlot(String(keyArg.value));
-            if (existing) res = fields[existing];
-            if (fields.__any__) res = res ? D.join(res, fields.__any__) : fields.__any__;
-          } else {
-            for (const k in fields) {
-              if (k !== '__any__' && !k.startsWith(prefix)) continue;
-              res = res ? D.join(res, fields[k]) : fields[k];
+            if (existing) res = entries[existing];
+            if (anyVal) res = res ? D.join(res, anyVal) : anyVal;
+            const guaranteedPresent = !!(existing && !weak);
+            if (isTainted) {
+              const fallback = D.opaque(tv.assumptionIds || [], 'String', loc,
+                mergeLabelSets(tv.labels, D.freezeSet([fallbackLabel])));
+              res = res ? D.join(res, fallback) : fallback;
             }
+            if (m === 'getAll') {
+              const elems = res ? [res] : [];
+              const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, elems.length, loc);
+              return { state: arr.state, value: arr.ref };
+            }
+            if (!res) return { state, value: D.concrete(null, 'null', loc) };
+            return { state, value: guaranteedPresent ? res : D.disjunct([res, D.concrete(null, 'null', loc)], loc) };
+          } else {
+            for (const k in entries) {
+              res = res ? D.join(res, entries[k]) : entries[k];
+            }
+            if (anyVal) res = res ? D.join(res, anyVal) : anyVal;
           }
-          if (fields.__tainted__) {
+          if (isTainted) {
             const fallback = D.opaque(tv.assumptionIds || [], 'String', loc,
-              mergeLabelSets(tv.labels, Object.freeze(new Set([fallbackLabel]))));
+              mergeLabelSets(tv.labels, D.freezeSet([fallbackLabel])));
             res = res ? D.join(res, fallback) : fallback;
           }
           if (m === 'getAll') {
@@ -486,7 +636,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, elems.length, loc);
             return { state: arr.state, value: arr.ref };
           }
-          return { state, value: res || D.concrete(null, 'null', loc) };
+          return { state, value: res ? D.disjunct([res, D.concrete(null, 'null', loc)], loc) : D.concrete(null, 'null', loc) };
         }
         if (m === 'toString' && mCell.kind === 'URLSearchParams' && serializeUrlSearchParamsValue) {
           const ser = serializeUrlSearchParamsValue(state, tv, loc);
@@ -494,10 +644,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         if (m === 'keys' || m === 'values' || m === 'entries') {
           const items = [];
-          for (const k in fields) {
-            if (!k.startsWith(prefix)) continue;
-            const kVal = D.concrete(k.slice(prefix.length), 'string', loc);
-            const vVal = fields[k];
+          for (const k in entries) {
+            const kVal = D.concrete(k, 'string', loc);
+            const vVal = entries[k];
             if (m === 'keys') items.push(kVal);
             else if (m === 'values') items.push(vVal);
             else {
@@ -506,20 +655,19 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               items.push(pair.ref);
             }
           }
-          if (fields.__any__) {
+          if (anyVal) {
             const anyK = D.opaque([], 'String', loc);
-            const anyV = fields.__any__;
             if (m === 'keys') items.push(anyK);
-            else if (m === 'values') items.push(anyV);
+            else if (m === 'values') items.push(anyVal);
             else {
-              const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [anyK, anyV], 2, loc);
+              const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [anyK, anyVal], 2, loc);
               state = pair.state;
               items.push(pair.ref);
             }
           }
-          if (fields.__tainted__) {
+          if (isTainted) {
             const tvVal = D.opaque(tv.assumptionIds || [], 'String', loc,
-              mergeLabelSets(tv.labels, Object.freeze(new Set([fallbackLabel]))));
+              mergeLabelSets(tv.labels, D.freezeSet([fallbackLabel])));
             if (m === 'keys' || m === 'values') items.push(tvVal);
             else {
               const pair = allocArrayFromValues(ctx, state, instr, 'hfe', [tvVal, tvVal], 2, loc);
@@ -568,9 +716,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         let isFromSafeHeap = false;
         if (tv.kind === D.V.OBJECT && tv.objId) {
           const spCell = D.overlayGet(state.heap, tv.objId);
-          if (spCell && spCell.fields) {
-            storedVal = spCell.fields['p:' + paramName] || null;
-            if (!spCell.fields.__tainted__) {
+          if (spCell) {
+            storedVal = D.cellMapGet(spCell, 'entries', paramName);
+            if (!D.cellMeta(spCell, 'tainted')) {
               isFromSafeHeap = true;
             }
           }
@@ -608,7 +756,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           const arr = allocArrayFromValues(ctx, state, instr, 'spga', [out], null, loc);
           return { state: arr.state, value: arr.ref };
         }
-        return { state, value: out };
+        return { state, value: D.disjunct([out, D.concrete(null, 'null', loc)], loc) };
       }
     }
     return null;
@@ -623,23 +771,27 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         const polId = siteObjId(ctx, state, instr, 'ttp');
         const polFields = Object.create(null);
         polFields.name = nameArg || D.concrete('', 'string', loc);
+        let polMeta = null;
         if (rulesArg && rulesArg.kind === D.V.OBJECT && rulesArg.objId) {
           const rCell = D.overlayGet(state.heap, rulesArg.objId);
           if (rCell && rCell.fields) {
-            polFields.__hasRules__ = D.concrete(true, 'boolean', loc);
+            polMeta = Object.create(null);
+            polMeta.hasRules = D.concrete(true, 'boolean', loc);
             for (const k of ['createHTML', 'createScript', 'createScriptURL']) {
               if (hasOwn(rCell.fields, k) && rCell.fields[k]) {
-                polFields['__' + k + '__'] = rCell.fields[k];
+                polMeta[k] = rCell.fields[k];
               }
             }
           }
         }
-        const polCell = Object.freeze({
+        const polCellObj = {
           kind: 'TrustedTypePolicy',
           fields: Object.freeze(polFields),
           typeName: 'TrustedTypePolicy',
           origin: loc,
-        });
+        };
+        if (polMeta) polCellObj.meta = Object.freeze(polMeta);
+        const polCell = Object.freeze(polCellObj);
         state = writeHeapCell(state, polId, polCell);
         return { state, value: D.objectRef(polId, 'TrustedTypePolicy', loc) };
       }
@@ -665,10 +817,10 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         const blobUrlFormula = SMT.mkConcat(SMT.mkConst('blob:'), blobUrlSym);
         if (blobArg && blobArg.kind === D.V.OBJECT && blobArg.objId) {
           const bCell = D.overlayGet(state.heap, blobArg.objId);
-          if (bCell && bCell.kind === 'Blob' && bCell.fields) {
-            const contentVal = bCell.fields.__blobContent__;
-            const mimeVal = bCell.fields.type;
-            const mimeKnown = bCell.fields.__blobMimeKnown__;
+          if (bCell && bCell.kind === 'Blob') {
+            const contentVal = D.cellMeta(bCell, 'blobContent');
+            const mimeVal = bCell.fields && bCell.fields.type;
+            const mimeKnown = D.cellMeta(bCell, 'blobMimeKnown');
             if (!contentVal || !contentVal.labels || contentVal.labels.size === 0) {
               return { state, value: D.withFormula(D.opaque([], 'String', loc), blobUrlFormula) };
             }
@@ -762,6 +914,105 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         return { state, value: D.opaque([], 'Boolean', loc) };
       }
+    }
+    if (tv.typeName === 'GlobalAbortSignalCtor' || tv.globalName === 'AbortSignal') {
+      if (m === 'abort') {
+        const arg0 = effectiveArgs.length >= 1 ? effectiveArgs[0] : null;
+        const reasonVal = (arg0 && arg0.kind !== D.V.BOTTOM &&
+            !(arg0.kind === D.V.CONCRETE && arg0.value === undefined))
+          ? arg0
+          : D.opaque([], 'DOMException', loc);
+        const sigId = siteObjId(ctx, state, instr, 'asab');
+        const sigFields = Object.create(null);
+        sigFields.aborted = D.concrete(true, 'boolean', loc);
+        sigFields.reason = reasonVal;
+        state = writeHeapCell(state, sigId, Object.freeze({
+          kind: 'AbortSignal',
+          fields: Object.freeze(sigFields),
+          typeName: 'AbortSignal',
+          origin: loc,
+        }));
+        const reached = collectReachableHeapTaint(state, [reasonVal]);
+        let sigRef = D.objectRef(sigId, 'AbortSignal', loc);
+        if (reached.labels.size > 0) {
+          sigRef = D.withLabels(sigRef, reached.labels);
+          if (reached.chainIds.length > 0) sigRef = D.withAssumptionIds(sigRef, reached.chainIds);
+        }
+        return { state, value: sigRef };
+      }
+      if (m === 'any') {
+        const listArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        const sigId = siteObjId(ctx, state, instr, 'asan');
+        let anyAborted = false;
+        let allAbortedKnownFalse = true;
+        let joinedReason = null;
+        if (listArg && listArg.kind === D.V.OBJECT && listArg.objId) {
+          const lc = D.overlayGet(state.heap, listArg.objId);
+          if (lc && lc.fields) {
+            for (const k in lc.fields) {
+              if (k === 'length') continue;
+              const sv = unwrapPromiseValue(lc.fields[k]);
+              for (const v of D.disjunctVariants(sv)) {
+                if (!v || v.kind !== D.V.OBJECT || !v.objId) { allAbortedKnownFalse = false; continue; }
+                const sc = D.overlayGet(state.heap, v.objId);
+                if (!sc || !sc.fields) { allAbortedKnownFalse = false; continue; }
+                const ab = sc.fields.aborted;
+                if (ab && ab.kind === D.V.CONCRETE && ab.value === true) {
+                  anyAborted = true;
+                  if (sc.fields.reason) joinedReason = joinedReason ? D.join(joinedReason, sc.fields.reason) : sc.fields.reason;
+                } else if (!(ab && ab.kind === D.V.CONCRETE && ab.value === false)) {
+                  allAbortedKnownFalse = false;
+                  if (sc.fields.reason) joinedReason = joinedReason ? D.join(joinedReason, sc.fields.reason) : sc.fields.reason;
+                }
+              }
+            }
+          }
+        } else {
+          allAbortedKnownFalse = false;
+        }
+        const sigFields = Object.create(null);
+        sigFields.aborted = anyAborted
+          ? D.concrete(true, 'boolean', loc)
+          : (allAbortedKnownFalse ? D.concrete(false, 'boolean', loc) : D.opaque([], 'Boolean', loc));
+        sigFields.reason = joinedReason || D.concrete(undefined, undefined, loc);
+        state = writeHeapCell(state, sigId, Object.freeze({
+          kind: 'AbortSignal',
+          fields: Object.freeze(sigFields),
+          typeName: 'AbortSignal',
+          origin: loc,
+        }));
+        const reached = collectReachableHeapTaint(state, joinedReason ? [joinedReason] : []);
+        let sigRef = D.objectRef(sigId, 'AbortSignal', loc);
+        if (reached.labels.size > 0) {
+          sigRef = D.withLabels(sigRef, reached.labels);
+          if (reached.chainIds.length > 0) sigRef = D.withAssumptionIds(sigRef, reached.chainIds);
+        }
+        return { state, value: sigRef };
+      }
+    }
+    if ((tv.typeName === 'GlobalResponseCtor' || tv.globalName === 'Response') && m === 'json') {
+      const dataArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const reached = collectReachableHeapTaint(state, dataArg ? [dataArg] : []);
+      const resId = siteObjId(ctx, state, instr, 'resj');
+      const resFields = Object.create(null);
+      resFields.body = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+      resFields.status = D.concrete(200, 'number', loc);
+      resFields.statusText = D.concrete('', 'string', loc);
+      resFields.ok = D.concrete(true, 'boolean', loc);
+      resFields.redirected = D.concrete(false, 'boolean', loc);
+      resFields.bodyUsed = D.concrete(false, 'boolean', loc);
+      state = writeHeapCell(state, resId, Object.freeze({
+        kind: 'Response',
+        fields: Object.freeze(resFields),
+        typeName: 'Response',
+        origin: loc,
+      }));
+      let resRef = D.objectRef(resId, 'Response', loc);
+      if (reached.labels.size > 0) {
+        resRef = D.withLabels(resRef, reached.labels);
+        if (reached.chainIds.length > 0) resRef = D.withAssumptionIds(resRef, reached.chainIds);
+      }
+      return { state, value: resRef };
     }
     return null;
   }

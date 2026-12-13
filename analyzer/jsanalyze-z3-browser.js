@@ -1,9 +1,8 @@
 // jsanalyze-z3-browser.js
 //
-// Browser bootstrap for z3-solver. Must be loaded BEFORE the
-// jsanalyze browser bundle so that src/z3.js's `_initZ3` can
-// pick up the pre-registered `globalThis.__htmldomZ3Init` hook
-// on its first branch.
+// Browser bootstrap for z3-solver. Exposes `JsanalyzeZ3Browser.init`
+// and registers it with `Jsanalyze.z3.setZ3Init(...)` (or lets
+// `analyzer/jsanalyze-bridge.js` register it once the bundle loads).
 //
 // This file does three things that z3-solver's browser build
 // requires and doesn't do itself:
@@ -39,9 +38,9 @@
 //      window.initZ3 via step 1 + 2) and wires it into the
 //      low-level loader, returning { Z3, Context, Solver, ... }.
 //
-// After all three steps, we expose a single function on
-// `globalThis.__htmldomZ3Init` that jsanalyze/src/z3.js's
-// _initZ3 picks up on its first branch. The function is lazy —
+// After all three steps, we expose `JsanalyzeZ3Browser.init` and
+// register it via `Jsanalyze.z3.setZ3Init(...)` so `src/z3.js` uses
+// it cleanly without reading `globalThis`. The function is lazy —
 // the bootstrap work only runs when the walker first needs Z3,
 // not at page load, so an analyzer session that never hits an
 // SMT path avoids the 33 MB wasm download entirely.
@@ -59,21 +58,36 @@
     return;
   }
 
-  // Where the vendor files live. This path is relative to
-  // the page that loads this script (index.html in the
-  // analyzer/ directory). We point at the single canonical
-  // vendor copy under jsanalyze/vendor/z3-solver/ so we're
-  // not duplicating the 33 MB wasm.
+  // Capture this script's own URL synchronously at load time so
+  // relative vendor URLs resolve against analyzer/jsanalyze-z3-browser.js
+  // even when the host page is served at a subpath without a trailing
+  // slash (e.g. /sanitizer/analyzer).
+  var SCRIPT_URL = (typeof document !== 'undefined' &&
+    document.currentScript &&
+    document.currentScript.src)
+    ? document.currentScript.src
+    : null;
+
+  // Where the vendor files live, relative to this script's directory
+  // (analyzer/). We point at the single canonical vendor copy under
+  // jsanalyze/vendor/z3-solver/ so we're not duplicating the 33 MB wasm.
   var VENDOR_DIR = '../jsanalyze/vendor/z3-solver/';
 
   // Cached promise for the init function. Cleared on error or
   // watchdog timeout so transient failures can recover on retry.
   var _initPromise = null;
 
+  // Latest fetched Blob of z3-built.js's source. Held in closure state
+  // so that if an earlier fetch failed transiently and the watchdog
+  // resets Z3, a subsequent retry populates it and the already-installed
+  // window.initZ3 wrapper picks up the new Blob.
+  var _z3BuiltBlob = null;
+
   // Baseline per-check wall-clock budget for a single Z3 `async_call`.
-  // Dynamically extended when the caller asks for a larger
-  // `smtTimeoutMs` (published on `globalThis.__jsanalyzeZ3TimeoutMs`).
+  // Dynamically extended via the per-runtime `onSetTimeout(ms)` callback
+  // invoked by `src/z3.js` while holding the runtime lock.
   var WATCHDOG_MS = 15000;
+  var _activeTimeoutMs = 0;
 
   function loadClassicScript(src) {
     return new Promise(function (resolve, reject) {
@@ -130,19 +144,20 @@
   // would collide with it. We therefore latch `instanceWedged`
   // on the dead module instance, best-effort terminate its
   // pthreads, clear `_initPromise`, and invoke
-  // `globalThis.__jsanalyzeResetZ3()` so the NEXT analysis boots
+  // `Jsanalyze.z3.resetZ3Instance()` so the NEXT analysis boots
   // a fresh WASM instance rather than locking out the page.
   //
   // Idempotent via a sentinel flag.
   function installInitZ3Wrapper(z3BuiltBlob) {
-    if (window.__htmldomZ3InitWrapped) return;
-    window.__htmldomZ3InitWrapped = true;
+    _z3BuiltBlob = z3BuiltBlob || _z3BuiltBlob;
+    if (window.__jsanalyzeZ3InitWrapped) return;
+    window.__jsanalyzeZ3InitWrapped = true;
     var origInitZ3 = window.initZ3;
     window.initZ3 = function (moduleArg) {
       moduleArg = moduleArg || {};
       var instanceWedged = null;
-      if (z3BuiltBlob && !moduleArg.mainScriptUrlOrBlob) {
-        moduleArg.mainScriptUrlOrBlob = z3BuiltBlob;
+      if (_z3BuiltBlob && !moduleArg.mainScriptUrlOrBlob) {
+        moduleArg.mainScriptUrlOrBlob = _z3BuiltBlob;
       }
       // Surface emscripten's own abort/assertion output — these
       // are the only signals we get when a WASM trap fires, and
@@ -169,11 +184,7 @@
         moduleArg.async_call = function (f) {
           var args = Array.prototype.slice.call(arguments, 1);
           if (instanceWedged) return Promise.reject(instanceWedged);
-          var requestedMs = (typeof globalThis !== 'undefined' &&
-            typeof globalThis.__jsanalyzeZ3TimeoutMs === 'number' &&
-            globalThis.__jsanalyzeZ3TimeoutMs > 0)
-            ? globalThis.__jsanalyzeZ3TimeoutMs
-            : 0;
+          var requestedMs = (_activeTimeoutMs > 0) ? _activeTimeoutMs : 0;
           var budgetMs = Math.max(WATCHDOG_MS, requestedMs + 10000);
           return new Promise(function (resolve, reject) {
             var watchdog = setTimeout(function () {
@@ -188,8 +199,10 @@
               } catch (_) {}
               _initPromise = null;
               if (typeof globalThis !== 'undefined' &&
-                  typeof globalThis.__jsanalyzeResetZ3 === 'function') {
-                globalThis.__jsanalyzeResetZ3();
+                  globalThis.Jsanalyze &&
+                  globalThis.Jsanalyze.z3 &&
+                  typeof globalThis.Jsanalyze.z3.resetZ3Instance === 'function') {
+                globalThis.Jsanalyze.z3.resetZ3Instance();
               }
               reject(instanceWedged);
             }, budgetMs);
@@ -238,9 +251,11 @@
     }
 
     // Step 2: load z3-built.js so it populates window.initZ3.
-    // Resolve against document.baseURI so this works regardless
-    // of whether the page is served at the site root or a subpath.
-    var z3BuiltUrl = new URL(VENDOR_DIR + 'z3-built.js', document.baseURI).href;
+    // Resolve against SCRIPT_URL (when captured synchronously at load
+    // time) falling back to document.baseURI, so vendor URLs resolve
+    // cleanly even on subpath pages served without a trailing slash.
+    var baseUrl = SCRIPT_URL || document.baseURI;
+    var z3BuiltUrl = new URL(VENDOR_DIR + 'z3-built.js', baseUrl).href;
     var blobPromise = fetchZ3BuiltBlob(z3BuiltUrl);
     if (typeof window.initZ3 !== 'function') {
       await loadClassicScript(z3BuiltUrl);
@@ -257,10 +272,10 @@
     // not a URL — which means a bare-looking string like
     // 'vendor/z3-solver/browser.esm.js' is rejected with
     // "Failed to resolve module specifier". We build an absolute
-    // URL from the current document's base URI so the path is
+    // URL from SCRIPT_URL || document.baseURI so the path is
     // unambiguous regardless of how the page is served (subpath,
     // dev server, production, etc.).
-    var esmUrl = new URL(VENDOR_DIR + 'browser.esm.js', document.baseURI).href;
+    var esmUrl = new URL(VENDOR_DIR + 'browser.esm.js', baseUrl).href;
     var mod = await import(esmUrl);
     // The esbuild bundle uses `export default require_browser()`
     // so `mod.default` is the z3-solver browser.js module object.
@@ -273,12 +288,13 @@
     return browserModule.init;
   }
 
-  // Lazily expose on globalThis. jsanalyze.js's _initZ3 checks
-  // `typeof globalThis.__htmldomZ3Init === 'function'` first; we
-  // satisfy that check by registering a wrapper that defers the
-  // actual bootstrap until it's called. Failed loads clear
-  // `_initPromise` so a transient network/WASM error can retry.
-  globalThis.__htmldomZ3Init = async function () {
+  function setActiveTimeout(ms) {
+    _activeTimeoutMs = (typeof ms === 'number' && ms > 0) ? Math.floor(ms) : 0;
+  }
+
+  // Expose lazy Z3 browser bootstrapper and register it with `Jsanalyze.z3`
+  // when already loaded (otherwise `jsanalyze-bridge.js` registers it on boot).
+  async function lazyBrowserZ3Init() {
     if (!_initPromise) {
       _initPromise = initZ3Browser().catch(function (err) {
         _initPromise = null;
@@ -287,10 +303,23 @@
     }
     var init = await _initPromise;
     try {
-      return await init();
+      var api = await init();
+      return Object.assign({}, api, {
+        onSetTimeout: setActiveTimeout,
+      });
     } catch (err) {
       _initPromise = null;
       throw err;
     }
-  };
+  }
+
+  globalThis.JsanalyzeZ3Browser = Object.freeze({
+    init: lazyBrowserZ3Init,
+    setTimeout: setActiveTimeout,
+  });
+  if (globalThis.Jsanalyze &&
+      globalThis.Jsanalyze.z3 &&
+      typeof globalThis.Jsanalyze.z3.setZ3Init === 'function') {
+    globalThis.Jsanalyze.z3.setZ3Init(lazyBrowserZ3Init);
+  }
 })();

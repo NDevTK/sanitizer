@@ -1,6 +1,7 @@
 'use strict';
 
 const { assert, assertEqual } = require('./run.js');
+const { smt } = require('../src/index.js');
 const taintReport = require('../consumers/taint-report.js');
 const Oracle = require('../consumers/poc-oracle.js');
 
@@ -45,11 +46,11 @@ const tests = [
   {
     name: 'M26: concrete SMT evaluator + HTML execution oracle classify contexts correctly',
     fn() {
-      const v = Oracle.evalSmtString(
+      const v = smt.evalSmtString(
         '(str.++ "<b>" (str.replace_all (str.substr |h| 1 (- (str.len |h|) 1)) "<" "&lt;"))',
         { h: '#a<b' });
       assertEqual(v, '<b>a&lt;b');
-      assertEqual(Oracle.evalSmtString('(str.++ "a" |missing|)', {}), null, 'missing symbol must skip oracle');
+      assertEqual(smt.evalSmtString('(str.++ "a" |missing|)', {}), null, 'missing symbol must skip oracle');
 
       const ex = (h, k) => Oracle.htmlPocExecutes(h, k || 'html-innerHTML');
       assert(ex('<img src=x onerror=alert(1)>'), 'img onerror fires');

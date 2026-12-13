@@ -11,25 +11,17 @@ const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
 const BOUNDS = require('../../bounds.js');
 const { computeBinOp } = require('../operators.js');
+const { effectSummaryOf, snapshotEpochs, epochsChanged } = require('../effects.js');
 
 function createStringRegexpBuiltins(deps) {
   const {
-    ERROR_CTORS, GETTER_PREFIX, SETTER_PREFIX, ACCESSOR_SUFFIX, PROMISE_METHODS,
-    hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
-    collectReachableHeapTaint, allocSourceSym, allocChildSym, recordSourceDelivery,
-    extractValueFormula, formulaForValue, extractStringCandidates, isStringLikeValue,
-    iteratedElementType, iteratedElementTypeForValue,
-    parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
-    evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
-    writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
-    mergeOpaqueSourceIntoFields, collectWebPairEntries,
-    invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
-    expandSpreadArgs, applyConstructCore, siteObjId,
-    hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
-  } = deps;
-  const {
+    mergeLabelSets, unwrapPromiseValue,
+    allocSourceSym, allocChildSym,
+    extractValueFormula, formulaForValue, parseSimpleCaptureRegex,
+    writeHeapField, writeHeapCell,
+    invokeCalleeValue, siteObjId,
     inspectArrayCell, allocArrayFromValues, isCallableValue,
-  } = deps.shared;
+  } = deps;
 
   // --- Native evaluation of program regexes (ReDoS gate) -------------------
   //
@@ -127,7 +119,6 @@ function createStringRegexpBuiltins(deps) {
     const flags = parsed.flags;
     if (flags.g || flags.y || flags.m) return null;
     const ci = flags.i;
-    const targetF = ci ? SMT.mkApp('js.toLowerCase', [strF], { stringResult: true }) : strF;
     const alts = RX.topAlternatives(parsed.ast, flags);
     // `^[^chars]*$` / `^[set]+$` whose complement is a small set: "contains
     // none of the excluded characters".
@@ -154,8 +145,39 @@ function createStringRegexpBuiltins(deps) {
         }
       }
     }
+    // First attempt exact finite-language enumeration WITH `flags` so `/i`
+    // and `/iu` case-folding (including U+017F 'ſ', U+212A 'K', non-ASCII
+    // letters) is emitted as exact disjunctions directly over `strF`.
     let total = 0;
     let pred = null;
+    let exactOk = true;
+    for (let i = 0; i < alts.length; i++) {
+      const alt = alts[i];
+      const lang = RX.enumerateLanguage(alt.body, RX.REGEX_FINITE_LANGUAGE_LIMIT, flags);
+      if (!lang) { exactOk = false; break; }
+      total += lang.length;
+      if (total > RX.REGEX_FINITE_LANGUAGE_LIMIT) { exactOk = false; break; }
+      for (let k = 0; k < lang.length; k++) {
+        const litF = SMT.mkConst(lang[k]);
+        let p;
+        if (alt.start && alt.end) p = SMT.mkCmp('===', strF, litF);
+        else if (alt.start) p = SMT.mkPrefixOf(litF, strF);
+        else if (alt.end) p = SMT.mkSuffixOf(litF, strF);
+        else p = SMT.mkContains(strF, litF);
+        if (!p || p.incompatible) return null;
+        pred = pred ? SMT.mkOr(pred, p) : p;
+      }
+    }
+    if (exactOk) return pred;
+    // Fallback for ASCII non-Unicode `/i` patterns whose case expansion
+    // exceeds `REGEX_FINITE_LANGUAGE_LIMIT` (e.g. `/^javascript:/i`):
+    // ECMA-262 non-Unicode `/i` never folds non-ASCII to ASCII, matching
+    // `js.toLowerCase`. Under `/iu` or `/iv`, U+017F ('ſ') folds to 's'
+    // and U+212A ('K') folds to 'k', so `js.toLowerCase` is unsound.
+    if (!ci || flags.u || flags.v) return null;
+    const targetF = SMT.mkApp('js.toLowerCase', [strF], { stringResult: true });
+    total = 0;
+    pred = null;
     for (let i = 0; i < alts.length; i++) {
       const alt = alts[i];
       const lang = RX.enumerateLanguage(alt.body, RX.REGEX_FINITE_LANGUAGE_LIMIT);
@@ -164,12 +186,8 @@ function createStringRegexpBuiltins(deps) {
       if (total > RX.REGEX_FINITE_LANGUAGE_LIMIT) return null;
       for (let k = 0; k < lang.length; k++) {
         let lit = lang[k];
-        if (ci) {
-          // Case-insensitive matching is modelled by lower-casing the
-          // subject; only exact for ASCII pattern text.
-          if (/[^\x00-\x7f]/.test(lit)) return null;
-          lit = lit.toLowerCase();
-        }
+        if (/[^\x00-\x7f]/.test(lit)) return null;
+        lit = lit.toLowerCase();
         const litF = SMT.mkConst(lit);
         let p;
         if (alt.start && alt.end) p = SMT.mkCmp('===', targetF, litF);
@@ -229,7 +247,7 @@ function createStringRegexpBuiltins(deps) {
           m === 'trimLeft' || m === 'trimRight' ||
           m === 'toLowerCase' || m === 'toUpperCase') {
         const resStr = tv.value[m]();
-        return { state, value: wrapConcStr(resStr, null, null, (m === 'toLowerCase' || m === 'toUpperCase') ? 'case' : 'identity') };
+        return { state, value: wrapConcStr(resStr, null, null, (m === 'toLowerCase' || m === 'toUpperCase') ? 'case' : 'trim') };
       }
       if (m === 'slice' || m === 'substring' || m === 'substr') {
         const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
@@ -320,12 +338,22 @@ function createStringRegexpBuiltins(deps) {
         if (cntArg && cntArg.kind === D.V.CONCRETE && typeof cntArg.value === 'number' &&
             Number.isFinite(cntArg.value) && cntArg.value >= 0 &&
             withinFoldLimit(ctx, loc, Math.trunc(cntArg.value) * tv.value.length)) {
-          let out = D.concrete(tv.value.repeat(Math.trunc(cntArg.value)), 'string', loc, tv.labels);
+          const cnt = Math.trunc(cntArg.value);
+          let out = D.concrete(tv.value.repeat(cnt), 'string', loc, tv.labels);
           if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
-          if (tv.sanitizedFor) out = D.withSanitizedFor(out, tv.sanitizedFor);
+          if (tv.sanitizedFor) out = D.withSanitizedFor(out, TF.propagate(cnt === 1 ? 'identity' : 'repeat', tv.sanitizedFor));
           return { state, value: out };
         }
       }
+    }
+
+    // --- 8a. String.prototype.at on non-concrete string/index: may be OOB (undefined) ---
+    if (m === 'at' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
+      let charVal = D.opaque(tv.assumptionIds ? tv.assumptionIds.slice() : [], 'String', loc, tv.labels);
+      if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+        charVal = D.withSanitizedFor(charVal, TF.propagate('substring', tv.sanitizedFor));
+      }
+      return { state, value: D.disjunct([charVal, D.concrete(undefined, 'undefined', loc)], loc) };
     }
 
     // --- 8b. String.prototype.concat with a non-concrete operand: the
@@ -338,7 +366,7 @@ function createStringRegexpBuiltins(deps) {
         const u = unwrapPromiseValue(a);
         if (!u || u.kind === D.V.BOTTOM || u.kind === D.V.OBJECT || u.kind === D.V.DISJUNCT ||
             u.kind === D.V.CLOSURE || u.kind === D.V.BOUND_METHOD) { ok = false; break; }
-        acc = computeBinOp('+', acc, u, loc, ctx.typeDB);
+        acc = computeBinOp('+', acc, u, loc, ctx.typeDB, ctx);
       }
       if (ok) return { state, value: acc };
     }
@@ -401,13 +429,10 @@ function createStringRegexpBuiltins(deps) {
         // `str.split(needle).join(repl)` folds soundly to `SMT.mkReplaceAll`.
         if (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined)) {
           const sc = D.overlayGet(state.heap, res.ref.objId);
-          if (sc && sc.fields) {
-            const nf = Object.assign(Object.create(null), sc.fields);
-            nf.__splitSource__ = tv;
-            nf.__splitSep__ = sepArg;
-            state = writeHeapCell(state, res.ref.objId, Object.freeze(Object.assign({}, sc, {
-              fields: Object.freeze(nf),
-            })));
+          if (sc) {
+            state = writeHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {
+              meta: { splitSource: tv, splitSep: sepArg },
+            }));
           }
         }
         return { state, value: res.ref };
@@ -589,35 +614,75 @@ function createStringRegexpBuiltins(deps) {
             (replNoDollar || (replArg.kind === D.V.CLOSURE && classIsEscaperLike))) {
           const replByChar = new Map();          // char -> string[] of possible replacements
           let allKnown = true;
+          let postCbState = state;
           if (replNoDollar) {
             for (const ch of classStr) replByChar.set(ch, [replArg.value]);
           } else {
-            let curState = state;
-            for (const ch of classStr) {
-              const r = await invokeCalleeValue(
-                ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
-                [D.concrete(ch, 'string', loc), D.interval(0, Infinity, loc, undefined, true), tv], loc
-              );
-              curState = r.state;
-              const rv = r.value;
-              const variants = (rv && rv.kind !== D.V.BOTTOM && !(rv.labels && rv.labels.size > 0))
-                ? D.disjunctVariants(rv) : [];
-              const texts = [];
-              for (const v of variants) {
-                if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') texts.push(v.value);
-                else if (v && v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.every(x => typeof x === 'string')) {
-                  for (const x of v.values) texts.push(x);
-                } else { texts.length = 0; break; }
+            const replFn = (replArg.functionId && ctx.module && ctx.module.functions)
+              ? ctx.module.functions.find(f => f && f.id === replArg.functionId)
+              : null;
+            const replEff = replFn ? effectSummaryOf(ctx, replFn) : null;
+            if (replEff && (replEff.writesGlobalHeap || replEff.writesClosureSlots)) {
+              // Statically known to mutate globals or captured closure slots:
+              // fast-reject without pretending it is a pure per-char escaper.
+              allKnown = false;
+            } else {
+              const baseRegs = D.overlayFlatten(state.regs);
+              const baseHeap = D.overlayFlatten(state.heap);
+              const callbackMutated = (afterState, preEp) => {
+                if (epochsChanged(preEp, snapshotEpochs(ctx))) return true;
+                if (state.regs !== afterState.regs) {
+                  for (const [k, bv] of baseRegs) {
+                    if (D.overlayGet(afterState.regs, k) !== bv) return true;
+                  }
+                }
+                if (state.heap !== afterState.heap) {
+                  for (const [k, bc] of baseHeap) {
+                    if (D.overlayGet(afterState.heap, k) !== bc) return true;
+                  }
+                  const aHeap = D.overlayFlatten(afterState.heap);
+                  for (const [k] of aHeap) {
+                    if (!baseHeap.has(k) && (k.startsWith('dom:') || k.startsWith('env:'))) return true;
+                  }
+                }
+                return false;
+              };
+              let curState = state;
+              for (const ch of classStr) {
+                const preEp = snapshotEpochs(ctx);
+                const r = await invokeCalleeValue(
+                  ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+                  [D.concrete(ch, 'string', loc), D.interval(0, Infinity, loc, undefined, true), tv], loc
+                );
+                curState = r.state;
+                if (callbackMutated(curState, preEp)) {
+                  // Stateful callback (e.g. counter/flag toggling after the
+                  // first match): cannot be certified as a pure per-character
+                  // escaper; fall through to the conservative callback path.
+                  allKnown = false;
+                  break;
+                }
+                const rv = r.value;
+                const variants = (rv && rv.kind !== D.V.BOTTOM && !(rv.labels && rv.labels.size > 0))
+                  ? D.disjunctVariants(rv) : [];
+                const texts = [];
+                for (const v of variants) {
+                  if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') texts.push(v.value);
+                  else if (v && v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.every(x => typeof x === 'string')) {
+                    for (const x of v.values) texts.push(x);
+                  } else { texts.length = 0; break; }
+                }
+                if (variants.length === 0 || texts.length === 0) {
+                  allKnown = false;
+                  break;
+                }
+                replByChar.set(ch, texts);
               }
-              if (variants.length === 0 || texts.length === 0) {
-                allKnown = false;
-                break;
-              }
-              replByChar.set(ch, texts);
+              postCbState = curState;
             }
-            state = curState;
           }
           if (allKnown) {
+            state = postCbState;
             const labels = tv.labels || D.EMPTY_LABELS;
             const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
             let single = true;
@@ -742,15 +807,20 @@ function createStringRegexpBuiltins(deps) {
           const rp = replArg.strPattern.prefix || '';
           const rs = replArg.strPattern.suffix || '';
           const pre = rp.indexOf('$') === -1 ? (before + rp) : before;
-          const suf = rs.indexOf('$') === -1 ? (rs + after) : after;
+          const rsSafe = rs.indexOf('$') === -1 && (rs.length === 0 || !/^[&`'$<0-9]/.test(rs));
+          const suf = rsSafe ? (rs + after) : after;
           const outLbls = mergeLabelSets(tv.labels, replArg.labels);
           const outChain = (tv.assumptionIds || []).concat(replArg.assumptionIds || []);
           let outVal = Object.freeze(Object.assign({},
             D.opaque(outChain, 'String', loc, outLbls),
             (pre || suf) ? { strPattern: Object.freeze({ prefix: pre, suffix: suf }) } : {}
           ));
-          // The result is `before + replacement + after`: a concatenation.
-          if (outLbls.size > 0 && !(tv.labels && tv.labels.size > 0)) {
+          // The result is `before + replacement + after` ONLY when `replArg`
+          // is provably free of `$` substitution sequences (`$&`, `` $` ``,
+          // `$'`, `$1`), which can splice template markup out of context.
+          const replFacts = TF.factsOfValue(replArg);
+          const replDollarFree = !!(replFacts && replFacts.has(TF.T_NUM));
+          if (replDollarFree && outLbls.size > 0 && !(tv.labels && tv.labels.size > 0)) {
             outVal = D.withSanitizedFor(outVal, TF.concatAllFacts(ctx.typeDB, [
               D.concrete(before, 'string', loc), replArg, D.concrete(after, 'string', loc),
             ], null));
@@ -948,26 +1018,54 @@ if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kin
         const keyMatch = rePattern.match(/(?:^|\)\s*|\[\^;\]\*|\\b|\s|;)([A-Za-z0-9_.-]+)=\(/);
         if (keyMatch && keyMatch[1]) {
           const cookieKey = keyMatch[1];
-          const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
-          const capSym = allocSourceSym(
-            ctx, 'cookie', loc, 'Document.cookie:' + cookieKey, 'String', 'page',
-            { delivery: 'cookie', cookieKey, typeName: 'Document', prop: 'cookie' }
-          );
-          const capVal = D.withFormula(D.opaque(chainIds, 'String', loc, strVal.labels), capSym);
-          const fullVal = D.opaque(chainIds, 'String', loc, strVal.labels);
-          const arr = allocArrayFromValues(ctx, state, instr, 'cm', [fullVal, capVal], 2, loc);
-          state = arr.state;
-          const namedMatch = rePattern.match(/\(\?<([A-Za-z_$][A-Za-z0-9_$]*)>/);
-          if (namedMatch && namedMatch[1]) {
-            const gId = siteObjId(ctx, state, instr, 'cmg');
-            const gFields = Object.create(null);
-            gFields[namedMatch[1]] = capVal;
-            state = writeHeapCell(state, gId, Object.freeze({
-              kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
-            }));
-            state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+          // Compute the actual 1-based capturing group index of the `(` immediately
+          // following `cookieKey=`, skipping escapes, character classes, and
+          // non-capturing `(?:...)` / lookaround / modifier groups.
+          const openParenPos = keyMatch.index + keyMatch[0].length - 1;
+          let targetGroupIdx = 0;
+          let capCountBefore = 0;
+          let inClass = false;
+          for (let pi = 0; pi <= openParenPos; pi++) {
+            const ch = rePattern[pi];
+            if (ch === '\\') { pi++; continue; }
+            if (inClass) { if (ch === ']') inClass = false; continue; }
+            if (ch === '[') { inClass = true; continue; }
+            if (ch === '(') {
+              const isNonCap = rePattern[pi + 1] === '?' &&
+                (rePattern[pi + 2] !== '<' || rePattern[pi + 3] === '=' || rePattern[pi + 3] === '!');
+              if (!isNonCap) {
+                capCountBefore++;
+                if (pi === openParenPos) targetGroupIdx = capCountBefore;
+              }
+            }
           }
-          return { state, value: arr.ref };
+          if (targetGroupIdx >= 1) {
+            const namedAfter = rePattern.slice(openParenPos).match(/^\(\?<([A-Za-z_$][A-Za-z0-9_$]*)>/);
+            const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
+            const capSym = allocSourceSym(
+              ctx, 'cookie', loc, 'Document.cookie:' + cookieKey, 'String', 'page',
+              { delivery: 'cookie', cookieKey, typeName: 'Document', prop: 'cookie' }
+            );
+            const capVal = D.withFormula(D.opaque(chainIds, 'String', loc, strVal.labels), capSym);
+            const fullVal = D.opaque(chainIds, 'String', loc, strVal.labels);
+            const elems = [fullVal];
+            for (let gi = 1; gi < targetGroupIdx; gi++) {
+              elems.push(D.opaque(chainIds, 'String', loc, strVal.labels));
+            }
+            elems.push(capVal);
+            const arr = allocArrayFromValues(ctx, state, instr, 'cm', elems, elems.length, loc);
+            state = arr.state;
+            if (namedAfter && namedAfter[1]) {
+              const gId = siteObjId(ctx, state, instr, 'cmg');
+              const gFields = Object.create(null);
+              gFields[namedAfter[1]] = capVal;
+              state = writeHeapCell(state, gId, Object.freeze({
+                kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
+              }));
+              state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+            }
+            return { state, value: D.disjunct([arr.ref, D.concrete(null, 'null', loc)], loc) };
+          }
         }
       }
       // (b) Concrete folding when string & RegExp are both concrete (skip stateful g/y exec).

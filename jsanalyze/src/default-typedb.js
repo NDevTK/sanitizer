@@ -224,11 +224,11 @@ const DEFAULT_TYPE_DB = {
       selfSource: 'storage',
       delivery: 'localStorage',
       methods: {
-        getItem:    { source: 'storage', returnType: 'String', delivery: 'localStorage' },
+        getItem:    { source: 'storage', returnType: 'String', nullable: true, delivery: 'localStorage' },
         setItem:    { invalidatesSource: ['storage'] },
         removeItem: { invalidatesSource: ['storage'] },
         clear:      { invalidatesSource: ['storage'] },
-        key:        { source: 'storage', returnType: 'String', delivery: 'localStorage' },
+        key:        { source: 'storage', returnType: 'String', nullable: true, delivery: 'localStorage' },
       },
     },
     SessionStorage: {
@@ -236,8 +236,8 @@ const DEFAULT_TYPE_DB = {
       selfSource: 'storage',
       delivery: 'sessionStorage',
       methods: {
-        getItem:    { source: 'storage', returnType: 'String', delivery: 'sessionStorage' },
-        key:        { source: 'storage', returnType: 'String', delivery: 'sessionStorage' },
+        getItem:    { source: 'storage', returnType: 'String', nullable: true, delivery: 'sessionStorage' },
+        key:        { source: 'storage', returnType: 'String', nullable: true, delivery: 'sessionStorage' },
       },
     },
     Document: {
@@ -278,12 +278,12 @@ const DEFAULT_TYPE_DB = {
         createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
         createDocumentFragment: { returnType: 'DocumentFragment' },
         createRange:       { returnType: 'Range' },
-        getElementById:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
+        getElementById:    { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
         getElementsByTagName: { returnType: 'HTMLCollection' },
         getElementsByTagNameNS: { returnType: 'HTMLCollection' },
         getElementsByClassName: { returnType: 'HTMLCollection' },
         getElementsByName: { returnType: 'NodeList' },
-        querySelector:     { returnType: 'HTMLElement', domIdentity: 'arg:0' },
+        querySelector:     { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
         querySelectorAll:  { returnType: 'NodeList' },
         parseHTMLUnsafe:   { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },
         execCommand: {
@@ -507,10 +507,14 @@ const DEFAULT_TYPE_DB = {
         // HTMLStyleElement) override with stronger sinks. Carrying
         // sink:'text' here means unknown-tag writes resolve to the
         // safe baseline rather than scanning every subtype.
-        textContent:   { sink: 'text', severity: 'safe' },
-        ownerDocument: { readType: 'Document' },
-        parentElement: { readType: 'HTMLElement' },
-        parentNode:    { readType: 'Node' },
+        textContent:     { sink: 'text', severity: 'safe' },
+        ownerDocument:   { readType: 'Document' },
+        parentElement:   { readType: 'HTMLElement', nullable: true },
+        parentNode:      { readType: 'Node', nullable: true },
+        firstChild:      { readType: 'Node', nullable: true },
+        lastChild:       { readType: 'Node', nullable: true },
+        nextSibling:     { readType: 'Node', nullable: true },
+        previousSibling: { readType: 'Node', nullable: true },
       },
       methods: {
         appendChild:  { args: [{}] },
@@ -535,8 +539,8 @@ const DEFAULT_TYPE_DB = {
           args: [{ sink: 'html', exploit: 'html-innerHTML' }],
           effect: { kind: 'html-write', method: 'setHTMLUnsafe', htmlArg: 0, inlineHtml: true },
         },
-        getElementById:   { returnType: 'HTMLElement', domIdentity: 'arg:0' },
-        querySelector:    { returnType: 'HTMLElement', domIdentity: 'arg:0' },
+        getElementById:   { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
+        querySelector:    { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
         querySelectorAll: { returnType: 'NodeList' },
       },
     },
@@ -565,10 +569,10 @@ const DEFAULT_TYPE_DB = {
         dataset:    { readType: 'DOMStringMap', domIdentity: 'derived' },
         shadowRoot: { readType: 'ShadowRoot' },
         style:      { readType: 'CSSStyleDeclaration' },
-        firstElementChild:      { readType: 'HTMLElement' },
-        lastElementChild:       { readType: 'HTMLElement' },
-        nextElementSibling:     { readType: 'HTMLElement' },
-        previousElementSibling: { readType: 'HTMLElement' },
+        firstElementChild:      { readType: 'HTMLElement', nullable: true },
+        lastElementChild:       { readType: 'HTMLElement', nullable: true },
+        nextElementSibling:     { readType: 'HTMLElement', nullable: true },
+        previousElementSibling: { readType: 'HTMLElement', nullable: true },
       },
       methods: {
         insertAdjacentHTML: {
@@ -599,7 +603,7 @@ const DEFAULT_TYPE_DB = {
         },
         removeAttribute: { args: [{}] },
         getAttribute:    {
-          args: [{}], returnType: 'String',
+          args: [{}], returnType: 'String', nullable: true,
           // Attributes are DOM state: a value written by
           // analyzed code via setAttribute is read back here
           // exactly, instead of degrading to an opaque
@@ -609,12 +613,12 @@ const DEFAULT_TYPE_DB = {
         // DOM queries on an element return NodeList /
         // HTMLCollection — same typed-iterable semantics as
         // the Document-level equivalents.
-        querySelector:     { returnType: 'HTMLElement', domIdentity: 'arg:0' },
+        querySelector:     { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
         querySelectorAll:  { returnType: 'NodeList' },
         getElementsByTagName:   { returnType: 'HTMLCollection' },
         getElementsByTagNameNS: { returnType: 'HTMLCollection' },
         getElementsByClassName: { returnType: 'HTMLCollection' },
-        closest:           { returnType: 'HTMLElement' },
+        closest:           { returnType: 'HTMLElement', nullable: true },
         matches:           { args: [{}] },
         getBoundingClientRect: {},
       },
@@ -649,16 +653,17 @@ const DEFAULT_TYPE_DB = {
         append:          { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
         prepend:         { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
         replaceChildren: { args: [{ sink: 'code', exploit: 'js-expression' }], restSink: { sink: 'code', exploit: 'js-expression' } },
+        insertAdjacentText: { args: [{}, { sink: 'code', exploit: 'js-expression' }] },
       },
     },
     HTMLEmbedElement: {
       extends: 'HTMLElement',
-      props: { src: { sink: 'url', exploit: 'url-javascript-scheme' } },
+      props: { src: { sink: 'url', exploit: 'url-script' } },
     },
     HTMLObjectElement: {
       extends: 'HTMLElement',
       props: {
-        data:            { sink: 'url', exploit: 'url-javascript-scheme' },
+        data:            { sink: 'url', exploit: 'url-script' },
         contentWindow:   { readType: 'Window' },
         contentDocument: { readType: 'Document' },
       },
@@ -684,11 +689,11 @@ const DEFAULT_TYPE_DB = {
     },
     HTMLBaseElement: {
       extends: 'HTMLElement',
-      props: { href: { sink: 'url', exploit: 'url-javascript-scheme' } },
+      props: { href: { sink: 'url', exploit: 'url-script' } },
     },
     HTMLLinkElement: {
       extends: 'HTMLElement',
-      props: { href: { sink: 'url', exploit: 'url-javascript-scheme' } },
+      props: { href: { sink: 'url', exploit: 'url-script' } },
     },
     HTMLMetaElement: {
       extends: 'HTMLElement',
@@ -806,6 +811,10 @@ const DEFAULT_TYPE_DB = {
         hasOwnProperty:       { args: [{}], returnType: 'Boolean' },
         isPrototypeOf:        { args: [{}], returnType: 'Boolean' },
         propertyIsEnumerable: { args: [{}], returnType: 'Boolean' },
+        __defineGetter__:     { args: [{}, {}], returnType: 'Undefined' },
+        __defineSetter__:     { args: [{}, {}], returnType: 'Undefined' },
+        __lookupGetter__:     { args: [{}], returnType: 'Function' },
+        __lookupSetter__:     { args: [{}], returnType: 'Function' },
       },
     },
     Function: {
@@ -884,10 +893,28 @@ const DEFAULT_TYPE_DB = {
     WeakRef: { extends: 'Object' },
     ArrayBuffer: { extends: 'Object' },
     DataView:    { extends: 'Object' },
-    Boolean: {},
-    Number:  {},
+    Boolean: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
+        valueOf:  { returnType: 'Boolean', preservesLabelsFromReceiver: true, facts: 'identity' },
+      },
+    },
+    Number: {
+      methods: {
+        toString:      { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
+        toFixed:       { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
+        toExponential: { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
+        toPrecision:   { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
+        valueOf:       { returnType: 'Number', preservesLabelsFromReceiver: true, facts: 'identity' },
+      },
+    },
     Symbol:  {},
-    BigInt:  {},
+    BigInt: {
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
+        valueOf:  { returnType: 'BigInt', preservesLabelsFromReceiver: true, facts: 'identity' },
+      },
+    },
     XMLHttpRequest: {
       extends: 'EventTarget',
       props: {
@@ -921,7 +948,7 @@ const DEFAULT_TYPE_DB = {
           args: [{}, {}],
           effect: { kind: 'network-request', transport: 'XMLHttpRequest', xhrOp: 'setRequestHeader' },
         },
-        getResponseHeader: { args: [{}], returnType: 'String' },
+        getResponseHeader: { args: [{}], returnType: 'String', nullable: true },
         abort:           {},
       },
     },
@@ -952,9 +979,10 @@ const DEFAULT_TYPE_DB = {
     // `unsolvable-math` assumption naming the unmodelled op.
     // `facts` declares which sanitizer / guard facts of the receiver
     // still hold for the result (src/taint-facts.js `propagate`):
-    //   'identity'  same string (also trim*: the URL parser strips the
-    //               same leading whitespace; repeat)
-    //   'case'      ASCII case mapping
+    //   'identity'  same string (`toString`, `repeat(1)`)
+    //   'case'      ASCII case mapping (drops non-ASCII-decided URL states)
+    //   'trim'      strips Unicode whitespace (drops non-ASCII-decided URL states)
+    //   'repeat'    0 or >= 2 copies (drops positional HTML/URL states)
     //   'substring' any contiguous part of the receiver
     // A method without `facts` DROPS them — `replace`, `concat`, the
     // `pad*` methods get precise handling in the string builtins;
@@ -966,15 +994,15 @@ const DEFAULT_TYPE_DB = {
         substr:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substr', facts: 'substring' },
         toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToLowerCase', facts: 'case' },
         toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToUpperCase', facts: 'case' },
-        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim', facts: 'identity' },
-        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'identity' },
-        trimLeft:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'identity' },
-        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'identity' },
-        trimRight:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'identity' },
+        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim', facts: 'trim' },
+        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'trim' },
+        trimLeft:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'trim' },
+        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'trim' },
+        trimRight:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'trim' },
         charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt', facts: 'substring' },
         at:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'at', facts: 'substring' },
         concat:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'concat'      },
-        repeat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat', facts: 'identity' },
+        repeat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat', facts: 'repeat' },
         replace:     { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replace'     },
         replaceAll:  { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replaceAll'  },
         padStart:    { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'unmodelled:padStart' },
@@ -1126,7 +1154,7 @@ const DEFAULT_TYPE_DB = {
     // values produces url-labelled strings.
     URLSearchParams: {
       methods: {
-        get:      { source: 'url', returnType: 'String', delivery: 'location-search' },
+        get:      { source: 'url', returnType: 'String', nullable: true, delivery: 'location-search' },
         getAll:   { source: 'url', delivery: 'location-search' },
         keys:     {},
         values:   { source: 'url', delivery: 'location-search' },
@@ -1164,7 +1192,7 @@ const DEFAULT_TYPE_DB = {
     // FormData: form submission payload.
     FormData: {
       methods: {
-        get:    { source: 'postMessage', returnType: 'String' },
+        get:    { source: 'postMessage', returnType: 'String', nullable: true },
         getAll: { source: 'postMessage' },
         has:    {},
         keys:   {},
@@ -1181,7 +1209,7 @@ const DEFAULT_TYPE_DB = {
     // server-controlled data so they're network-labelled.
     Headers: {
       methods: {
-        get:    { source: 'network', returnType: 'String' },
+        get:    { source: 'network', returnType: 'String', nullable: true },
         has:    {},
         keys:   {},
         values: { source: 'network' },
@@ -1259,75 +1287,73 @@ const DEFAULT_TYPE_DB = {
       call: { returnType: 'String', preservesLabelsFromArg: 0 },
     },
     // Context-scoped sanitizers: `sanitizer: true` marks known
-    // sanitizers, and `sanitizes` lists the FACTS their output carries
-    // (or `'all'` for numeric/boolean casts, whose result is not a
-    // string at all). An entry starting with '@' names a fact bundle of
-    // src/taint-facts.js — the encoder's exact output alphabet — from
-    // which the engine derives, per insertion context, whether the
-    // value is inert: `encodeURIComponent` output contains `'` `(` `)`
-    // (unsafe in a single-quoted attribute, as code, or after
-    // `javascript:`), `encodeURI` output additionally `: / & = ; #`.
+    // sanitizers, and `sanitizes` lists the FACTS their output carries.
+    // An entry starting with '@' names a fact bundle of
+    // src/taint-facts.js — the encoder's exact output alphabet (or
+    // `@number` for numeric/boolean casts, which are inert everywhere
+    // EXCEPT URL host/origin position where decimal IPv4 addresses can
+    // select an attacker origin, or immediately after `<` in tagopen).
     GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] } },
     GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] } },
     GlobalEscape:             { call: { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] } },
     GlobalBtoa:               { call: { returnType: 'String', sanitizer: true, sanitizes: ['@base64'] } },
-    GlobalParseInt:           { call: { sanitizer: true, sanitizes: 'all' } },
-    GlobalParseFloat:         { call: { sanitizer: true, sanitizes: 'all' } },
-    GlobalIsNaN:              { call: { sanitizer: true, sanitizes: 'all' } },
-    GlobalIsFinite:           { call: { sanitizer: true, sanitizes: 'all' } },
-    GlobalBigInt:             { builtinName: 'BigInt', call: { sanitizer: true, sanitizes: 'all' } },
+    GlobalParseInt:           { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
+    GlobalParseFloat:         { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
+    GlobalIsNaN:              { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
+    GlobalIsFinite:           { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
+    GlobalBigInt:             { builtinName: 'BigInt', call: { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] } },
     GlobalNumber: {
       builtinName: 'Number',
-      call: { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
+      call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
       construct: { returnType: 'Number' },
       methods: {
-        parseInt:      { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        parseFloat:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        isFinite:      { returnType: 'Boolean', sanitizer: true, sanitizes: 'all' },
-        isInteger:     { returnType: 'Boolean', sanitizer: true, sanitizes: 'all' },
-        isNaN:         { returnType: 'Boolean', sanitizer: true, sanitizes: 'all' },
-        isSafeInteger: { returnType: 'Boolean', sanitizer: true, sanitizes: 'all' },
+        parseInt:      { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        parseFloat:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        isFinite:      { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
+        isInteger:     { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
+        isNaN:         { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
+        isSafeInteger: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
       },
     },
-    GlobalBoolean:            { builtinName: 'Boolean', call: { returnType: 'Boolean', sanitizer: true, sanitizes: 'all' }, construct: { returnType: 'Boolean' } },
+    GlobalBoolean:            { builtinName: 'Boolean', call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] }, construct: { returnType: 'Boolean' } },
     GlobalMath: {
       builtinName: 'Math',
       methods: {
-        abs:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        acos:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        acosh:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        asin:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        asinh:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        atan:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        atan2:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        atanh:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        cbrt:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        ceil:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        clz32:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        cos:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        cosh:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        exp:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        expm1:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        floor:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        fround: { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        hypot:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        imul:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        log:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        log1p:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        log2:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        log10:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        max:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        min:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        pow:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        random: { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        round:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        sign:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        sin:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        sinh:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        sqrt:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        tan:    { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        tanh:   { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
-        trunc:  { returnType: 'Number', sanitizer: true, sanitizes: 'all' },
+        abs:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        acos:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        acosh:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        asin:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        asinh:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        atan:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        atan2:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        atanh:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        cbrt:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        ceil:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        clz32:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        cos:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        cosh:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        exp:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        expm1:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        floor:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        fround: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        hypot:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        imul:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        log:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        log1p:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        log2:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        log10:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        max:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        min:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        pow:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        random: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        round:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        sign:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        sin:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        sinh:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        sqrt:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        tan:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        tanh:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
+        trunc:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
       },
     },
     GlobalObjectCtor: {
@@ -2036,5 +2062,11 @@ const DEFAULT_TYPE_DB = {
   DEFAULT_TYPE_DB.types.Element.methods.setAttribute.args[0].sinkIfArgEquals.values = DEFAULT_TYPE_DB.attrSinks;
   DEFAULT_TYPE_DB.types.Element.methods.setAttributeNS.args[1].sinkIfArgEquals.values = DEFAULT_TYPE_DB.attrSinks;
 })();
+
+// Complete the default TypeDB with the ECMAScript built-in member catalogue
+// (additive and idempotent; hand-written entries win), then deep-freeze it so
+// no caller can silently corrupt shared engine state across `analyze()` runs.
+require('./typedb-es-builtins.js').install(DEFAULT_TYPE_DB);
+require('./typedb.js').deepFreezeTypeDB(DEFAULT_TYPE_DB);
 
 module.exports = DEFAULT_TYPE_DB;

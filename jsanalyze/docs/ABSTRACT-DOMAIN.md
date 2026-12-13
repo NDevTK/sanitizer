@@ -7,31 +7,34 @@ fixpoint algorithm.
 
 ## No hidden caps
 
-The engine contains **zero arbitrary numeric thresholds**. Things
-that a typical static analyzer hides behind a tunable constant —
-widening after `k` lattice joins, flattening after `d` overlay
-layers, capping OneOf cardinality at `n` elements, limiting the
-fixpoint to `m` iterations — are **not present here**. Every
-approximation is either:
+The engine contains **zero hidden arbitrary numeric thresholds**.
+Things that a typical static analyzer hides behind a tunable
+constant — flattening after `d` overlay layers, capping OneOf
+cardinality at `n` elements, limiting the fixpoint to `m`
+iterations (`maxIterations`, `WIDEN_AT`) — are **not present here**
+(see `DESIGN-DECISIONS.md` §D14). Every approximation is either:
 
 1. a principled lattice operation (Concrete → OneOf → Top, with
-   joins always computing the exact least upper bound), or
+   joins computing the exact least upper bound and back-edge
+   interval widening via `widen()` in `src/domain.js`), or
 2. a visible `Assumption` record with a reason code, consumable
    via `query.assumptions(trace)`.
 
-If the engine takes exponential time on an adversarial input,
-that is a documented complexity characteristic of the algorithm,
-not a cap to be tuned. If the fixpoint fails to converge, the
-analysis hangs — it does not silently return a truncated result
-and pretend success. If an operand set blows up to a million
-entries, it is tracked as a million-entry OneOf; downstream
-analyses decide how to handle it.
+A small set of **named bounds** genuinely needed to keep host time
+and memory finite (native backtracking regex step budget, finite
+regex language expansion, concrete string materialization length,
+leading symbolic `split` pieces, witness decoder nesting) live
+exclusively in `src/bounds.js` (see §D25). Hitting any named bound
+falls back to the conservative result and surfaces visibly via an
+`Assumption` naming the constant (or an `unknown` solver status for
+PoC witness synthesis, without ever dropping a flow).
 
-The only exceptions the engine catches are the two
-analysis-boundary catches in `src/index.js`, and each of those
-raises an explicit `unimplemented` soundness assumption so the
-caught error is visible both in `trace.warnings` and in
-`trace.assumptions`.
+The only exceptions the engine catches are the **three**
+analysis-boundary catches in `src/index.js` — parse/IR build,
+module-top worklist walk, and per-callback fixpoint walk — and each
+sets `trace.partial = true`, records a warning in `trace.warnings`,
+and raises an explicit `unimplemented` soundness `Assumption`
+(enforced structurally by `test/no-caps.test.js`).
 
 ## Abstract values
 
@@ -68,18 +71,54 @@ The join `⊔_Value` computes the least upper bound:
 - `Interval(a, b) ⊔ Interval(c, d) = Interval(min(a,c), max(b,d))`
 - Any mismatch (string vs number, concrete vs interval, …) is joined at `Type` if a common type exists, else `⊤`.
 
-**No widening.** The may-be lattice has no artificial size cap.
-Termination is guaranteed by the IR structure (finite blocks,
-finite registers) plus a monotone convergence check on the work-
-list.
+**Principled widening (no iteration cap).** The may-be lattice has
+no artificial cardinality or iteration cap. To guarantee fixpoint
+termination on unbounded numeric loops without a magic iteration
+limit, back-edge arrivals at loop headers apply the widening
+operator `widen()` (`widenStates` in `src/domain.js`, see §D14):
+growing interval bounds extrapolate to `±Infinity` in one step
+(leaving four finite meta-states `[lo, hi]`, `[-∞, hi]`,
+`[lo, +∞]`, `[-∞, +∞]`), raising a `loop-widening` assumption.
+Subsequent branch refinement (`refineNumericRange`) narrows the
+widened interval back to a finite bound whenever the loop guard
+is concrete, and callers that reject `'loop-widening'` in
+`options.accept` opt into exact per-iteration walking.
+
+### Reduced-product semantic facets & covariant nominal types
+
+Implementation is modularized under `src/domain/`:
+- `src/domain/hamt.js` — persistent 32-way bitmap-indexed HAMT overlays (`O(log_32 N)` lookup/update/delete/diff/equality)
+- `src/domain/product.js` — declarative 25-facet `SEMANTIC_FACETS` registry (`labels`, `assumptionIds`, `provenance`, `sanitizedFor`, `formula`, `strPattern`, `typeNames`, etc.), uniform `mergeProductFacets` / `productFacetsLeq`, and covariant nominal type sets (`allTypeNames`, `withTypeNames`, `mergeTypeNames`)
+- `src/domain/heap.js` — field-sensitive heap cells and symbolic denotations
+- `src/domain/state.js` — `State` lattice, path algebra, variant merging, and `liveStateSubsumes`
+- `src/domain.js` — public domain facade and value lattice operators
+
+Every semantic facet on `Value` declares its own join/subsumption semantics in `SEMANTIC_FACETS` rather than scattering ad-hoc side-channel copying across lattice arms. Nominal TypeDB types accumulate covariantly in `typeNames` (queried via `allTypeNames(v)`), so joining or widening distinct subtypes (e.g. `HTMLAnchorElement` and `HTMLScriptElement`) retains both subtype sink obligations instead of silently erasing them to a supertype. All `join`, `widen`, `leq`, `joinStates`, and `gather*States` operations thread the active `typeDB` explicitly (with `taint-facts.js` caching attribute-sink indices in a `WeakMap` keyed by `typeDB`) so concurrent `createAnalyzer({ typeDB })` instances never share mutable global TypeDB state or mutate frozen caller TypeDBs.
 
 ## Heap model
 
 ```
-Heap ::= Map<ObjId, Object>
-Object ::= { kind, fields: Map<FieldKey, Value>, typeName: Type, origin: Location }
-FieldKey ::= string | number | '__proto__' | '__symbol_iterator' | ...
+Heap ::= HAMT<ObjId, HeapCell>
+HeapCell ::= {
+  kind,
+  fields: Map<string, Value>,       // own string-keyed page JS properties ONLY
+  meta?: Map<string, Value>,        // engine metadata (ctor, parent, proxyTarget, tainted, any, ...)
+  getters?: Map<string, Value>,     // own string-keyed getter closures
+  setters?: Map<string, Value>,     // own string-keyed setter closures
+  symbols?: Map<string, Value>,     // own Symbol-keyed data properties (+ symbolGetters/symbolSetters)
+  privates?: Map<string, Value>,    // own #private fields/methods (+ privateGetters/privateSetters)
+  protoFields?: Map<string, Value>, // class prototype members (+ protoGetters/Setters/Symbols/Privates)
+  entries?: Map<string, Value>,     // Map/Set/Generator/Headers/FormData/URLSearchParams entries
+  typeName: Type,
+  origin: Location,
+}
 ```
+
+Every `HeapCell` keeps real page JavaScript properties (`fields`) strictly
+disjoint from analyzer metadata (`meta`), accessors, symbol properties, private
+members, class prototype tables, and collection/web-pair entries. No page JS
+property name (such as `__tainted__`, `__any__`, `__proto_m`, or `"#x"`) can
+collide with or overwrite analyzer internals.
 
 Every allocation (`Alloc`, `Func`, `New`) produces a fresh `ObjId`
 at a specific source location. The ObjId is stable — distinct
@@ -120,8 +159,8 @@ the analyser knows they may be invalidated by the opaque world.
 
 ```
 State ::= {
-  regs: Map<Register, Value>,        -- SSA register values
-  heap: Heap,                         -- current heap snapshot
+  regs: HAMT<Register, Value>,        -- SSA register values (32-way persistent HAMT)
+  heap: Heap,                         -- current heap snapshot (32-way persistent HAMT)
   path: Formula,                      -- accumulated path condition (SMT-LIB AST)
   effects: List<Effect>,              -- writes made on this path
   assumptions: Set<AssumptionId>,     -- assumptions accumulated on this path
@@ -357,12 +396,14 @@ Variant merging at a block obeys two rules:
 
 2. **Loop-header widening**: when a variant arrives via a
    back-edge (the fromBlock has a higher reverse-postorder
-   index than the target, indicating a loop header), pointwise-
-   join it with any existing back-edge variant for the same
-   fromBlock. This collapses per-iteration variants into a
-   single widened variant so loops converge at the value
-   lattice level rather than spawning a fresh variant per
-   iteration count. Forward-edge variants stay distinct.
+   index than the target, indicating a loop header), merge it
+   with any existing back-edge variant for the same fromBlock
+   using `widenStates` (D14 interval widening when
+   `'loop-widening'` is accepted). This collapses per-iteration
+   variants into a single widened variant so loops converge at
+   the value lattice level without an iteration cap rather than
+   spawning a fresh variant per iteration count. Forward-edge
+   variants stay distinct.
 
 Phi instructions are **eagerly resolved at enqueue time**: when
 a variant arrives at a target block, its `fromBlock` identifies

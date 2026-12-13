@@ -37,6 +37,24 @@ given a fixed input, TypeDB, and precision setting.
 
 - `options?: AnalyzeOptions`
 
+Passing a malformed `input` (anything other than a `string` or plain object map) or malformed `options` (`options` non-object, `accept` not an iterable of strings / raw string, `z3` non-boolean, `smtTimeoutMs` negative/`NaN`/non-number, `project` non-string-array, malformed `typeDB`/`solver`/`signal`, invalid `sourceType`/`inputType`, or non-function `watchers.*`/`onCall`/`logger`) rejects eagerly with `TypeError`.
+
+### `createAnalyzer(defaults?) → AnalyzerInstance`
+
+Creates a frozen, isolated analyzer instance bound to default `AnalyzeOptions` (including an optional instance-scoped `solver` created by `createZ3Solver()` or any custom `SmtSolver`). Both `defaults` and per-call `overrides` are strictly validated (`TypeError` on non-object values or invalid option types). Calling `analyzer.analyze(input, overrides?)` merges `defaults` with per-call overrides; `analyzer.resetCache()` and `analyzer.release()` manage the bound solver's lifecycle without touching global state.
+
+### `createZ3Solver(options?) → SmtSolver`
+
+Creates a frozen, isolated Z3 WASM solver instance with its own `Context`, FIFO mutex, and LRU cache (validating `options` with `TypeError`). Pass it via `options.solver` (or `createAnalyzer({ solver })`) so concurrent analyses, tests, or custom solver mocks stay completely isolated. In browser bundles, register the Z3 WASM initializer explicitly via `z3.setZ3Init(initFn)` (instead of mutating `globalThis`). All public module exports and exported constant sets (`DEFAULT_ACCEPT`, `html.*_ELEMENTS`, `query.value.INTERNAL_VALUE_KEYS`) are frozen (`FrozenSet`) and isolated from engine internals.
+
+### `extendTypeDB(patch)` / `extendTypeDB(base, patch) → TypeDB` & `createTypeDB(spec?) → TypeDB`
+
+`defaultTypeDB` is deep-frozen at load time so callers cannot accidentally mutate shared state across analyses. Use `extendTypeDB(patch)` to derive a fresh, deep-frozen TypeDB extending `defaultTypeDB` with custom `roots`, `types`, `tagMap`, `attrSinks`, or `exploits` (automatically re-syncing `Document.createElement*` tag maps and `Element.setAttribute*` sink tables), or `createTypeDB(spec)` for a minimal standalone TypeDB. Non-plain-object arguments throw `TypeError`.
+
+### `ast` (`src/ast-scope.js`)
+
+Canonical iterative ESTree utilities over `parse()` ASTs: `traverse`, `analyzeScopes`, `isSingleAssignment`, `isFunctionNode`, `usesFunctionContext`, `isPureExpr`, `collectPatternIdentifiers`, `hasUseStrictDirective`, `isAstNode`, and `memberName`. Shared by consumers (`html-templates`) and external tools.
+
 ### `AnalyzeOptions`
 
 ```ts
@@ -44,7 +62,29 @@ type AnalyzeOptions = {
   // How to read a bare-string `input`: 'html' or 'js'. Omitted: decided
   // from the text (see `input` above). Ignored for an object input,
   // where the file name decides (`.html` / `.htm` files are HTML).
+  // Passing any value other than `'html'` or `'js'` throws `TypeError`.
   inputType?: 'html' | 'js';
+
+  // Explicit JS parse mode (`'script'` or `'module'`) forwarded to
+  // `buildModule` / `buildProjectModule`. Enables top-level `await`
+  // and ES module semantics even on bare string inputs without `import`/`export`.
+  // Passing any value other than `'script'` or `'module'` throws `TypeError`.
+  sourceType?: 'script' | 'module';
+
+  // Convenience flag to disable Z3 SMT checking (`z3: false`).
+  // Equivalent to adding `'smt-skipped'` to `options.accept` so Layer 5
+  // and the post-pass refutation are skipped without populating
+  // `trace.rejectedAssumptions`. Default: true.
+  z3?: boolean;
+
+  // Cooperative cancellation signal (standard `AbortSignal`).
+  // Checked at pipeline stage boundaries, per unit, inside the worklist
+  // fixpoint loop, callback fixpoint passes, and before/after Z3 calls.
+  // Rejects with an `AbortError` (`err.name === 'AbortError'`,
+  // `err.code === 'ABORT_ERR'`) that propagates out of all fault-isolation
+  // catch boundaries instead of becoming a warning.
+  // Passing a non-AbortSignal object throws `TypeError`.
+  signal?: AbortSignal;
 
   // Explicit file evaluation order for a multi-file input.
   // Must be a subset of the input object's keys. The engine
@@ -59,9 +99,16 @@ type AnalyzeOptions = {
   // (see `src/default-typedb.js` for the canonical schema).
   typeDB?: TypeDB;
 
+  // Instance-scoped pluggable SMT solver (e.g. `createZ3Solver()` or
+  // a custom object implementing `checkPathSat`, `getModelWithStatus`,
+  // `solveWitness`, and `refuteTrace`). Overrides the default Z3 singleton
+  // for Layer 5 branch refutation, post-pass `refuteTrace`, and `trace.solveWitness`.
+  // Passing an object that does not satisfy `SmtSolver` throws `TypeError`.
+  solver?: SmtSolver;
+
   // Soft cap per SMT call in milliseconds. Exceeded calls
   // return 'unknown' and raise an `unsolvable-math` assumption.
-  // Default: 5000. Plumbed through to z3.checkPathSat on every
+  // Default: 5000. Plumbed through to the active solver on every
   // Layer 5 invocation and to the post-pass refutation.
   smtTimeoutMs?: number;
 
@@ -222,13 +269,12 @@ type Trace = {
   taintFlows: TaintFlow[];
 
   // Flows that the Z3 post-pass refutation moved out of
-  // `taintFlows`. Present only when the post-pass found at
-  // least one refutable flow (when the consumer has
-  // accepted 'smt-skipped' Z3 never runs and this field is
-  // never populated). Consumers that want to audit which
-  // flows were dropped inspect this list; consumers that
-  // only want surviving flows ignore it.
-  refutedFlows?: TaintFlow[];
+  // `taintFlows`. Always initialized to an array (`[]` when no
+  // flow was refuted or when `'smt-skipped'` is accepted).
+  // Consumers that want to audit which flows were dropped
+  // inspect this list; consumers that only want surviving flows
+  // ignore it.
+  refutedFlows: TaintFlow[];
 
   // Tainted values handed to code OUTSIDE the analysis: an
   // argument (or `this`) of an unresolved / external callee, or a
@@ -274,9 +320,11 @@ type Trace = {
     edges: CallGraphEdge[];
   };
 
-  // Reachability map: for every block in the program, the
-  // analyser's verdict.
-  reachability: Map<Location, 'reachable' | 'unreachable' | 'unknown'>;
+  // Reachability map (FrozenMap): for every block in the program,
+  // the analyser's verdict. Returned Trace is deeply frozen (including
+  // nested arrays, Location/Flow/Call records, Formula AST/sorts, and
+  // the reachability FrozenMap).
+  reachability: FrozenMap<Location, 'reachable' | 'unreachable' | 'unknown'>;
 
   // Every assumption raised during analysis.
   assumptions: Assumption[];
@@ -360,8 +408,8 @@ type StringPattern = {
 // regardless of whether the value is tainted.
 //
 // When the assigned value is a concrete string, the trace
-// EAGERLY parses it via the vendored HTML parser
-// (src/html.js) and attaches:
+// EAGERLY parses it via the self-contained HTML parser
+// (src/html/) and attaches:
 //   * `concrete`     — the raw string source
 //   * `parsedHtml`   — the parsed HTML fragment tree
 //   * `htmlTokens`   — the flat token stream for source-
@@ -514,12 +562,37 @@ type Location = {
 type Path = string; // dotted path like "user.name" or "results[0].url"
 ```
 
-See `docs/ASSUMPTIONS.md` for the catalogue of reason codes.
+See `docs/ASSUMPTIONS.md` for the catalogue of reason codes. The package also
+exports `AssumptionTracker`, `REASONS`, and `DEFAULT_ACCEPT` for consumers and
+UIs that construct custom assumption policies or filter reason codes directly.
 
 ## Query namespace
 
 All query functions are **pure functions over a Trace**. They
 never re-walk the source and are safe to call multiple times.
+
+### `query.value` (`ValueView`)
+
+Exhaustive, strictly iterative query and projection API over abstract `Value`
+records on a `Trace` (`src/value-view.js`). Consumers should inspect abstract
+values through `query.value` rather than manually switching on raw internal
+`Value.kind` fields:
+
+- `variants(v)` — iteratively flattens nested `disjunct`s, omitting `bottom`
+- `isUnknown(v, opts?)` — true iff `v` is absent or any leaf variant is `opaque` or `top`
+- `asConcrete(v)` — single concrete primitive value, or `undefined`
+- `concretePrimitives(v)` / `concreteStrings(v)` — `{ values, complete }` across `concrete`, `oneOf`, and `disjunct`
+- `labels(v)` / `isTainted(v)` — deduplicated taint labels across all variants
+- `typeNames(v)` / `hasType(v, targetType, typeDB?)` — covariant nominal types (walking `typeDB` `extends` / `interfaces`)
+- `formulaExpr(v)` / `concatPattern(v)` / `entries(v)` — SMT expression, concat literal pattern, and clean `Headers`/`FormData`/`URLSearchParams` entries
+- `prop(v, name)` / `props(v)` — read a named property or merged own-property dictionary across `object` and `disjunct` variants (every key is a real page JavaScript property)
+- `isAlwaysCallable(v)` / `mayBeStringCode(v, opts?)` — exhaustive code-evaluation checks for timers and dynamic callees
+- `match(v, handlers)` — exhaustive discriminator over `Value.kind` (throws if a kind is unhandled and `_` is absent)
+- `projectValue(v)` — strips private engine fields (`INTERNAL_VALUE_KEYS`) from `Trace` values
+
+Top-level convenience helpers on `query` also include `query.asConcrete(v)`,
+`query.enumerate(v)` (finite concrete string/primitive list, or `null`), and
+`query.typeName(v)` (nominal type name, or `null`).
 
 ### `query.calls(trace, filter?) → CallInfo[]`
 
@@ -532,7 +605,6 @@ type CallInfo = {
   thisArg?: Value;
   site: Location;
   reachability: 'reachable' | 'unreachable' | 'unknown';
-  pathConditions: string[];
 };
 
 type CallsFilter = {
@@ -542,6 +614,13 @@ type CallsFilter = {
   site?: (loc: Location) => boolean;     // arbitrary site filter
 };
 ```
+
+### `query.effects(trace, filter?) → CallInfo[]`
+
+Every call site whose resolved TypeDB descriptor carries a semantic `effect`
+(e.g. `query.effects(trace, 'network-request')`,
+`query.effects(trace, { kind: 'code-eval', form: 'eval' })`, or a predicate
+function over the effect descriptor).
 
 ### `query.taintFlows(trace, filter?) → TaintFlow[]`
 
@@ -554,13 +633,13 @@ type TaintFlow = {
   sink:   { kind: string; prop: string; location: Location;
             targetType?: string; elementTag?: string };
   severity: 'info' | 'low' | 'medium' | 'high' | 'critical';
-  pathConditions: string[];
   pathFormula:  Formula | null;   // SMT reachability formula
   valueFormula: Formula | null;   // SMT formula for the value at the sink
   assumptionIds: number[];
 
-  // Attached by consumers/taint-report.js via synthesisePocs.
-  // Absent when PoC synthesis wasn't run on this trace.
+  // Present on enriched flow copies returned by consumers/taint-report.js
+  // (`synthesisePocs(trace, opts)` returns a new frozen Trace without mutating
+  // the caller's Trace). Absent on raw engine Trace flows.
   poc?: {
     verdict: 'synthesised' | 'trivial' | 'infeasible'
            | 'unsolvable' | 'no-constraint';
@@ -636,6 +715,11 @@ synthesised for an escape.
 Every `el.innerHTML = …`, `el.outerHTML = …`, `document.write(…)`
 site, resolved to a `Value`.
 
+### `query.domMutations(trace, filter?) → DomMutation[]`
+
+Filter `trace.domMutations` by `{ kind?, category?, targetType?, file?, site? }`
+(`category`: `'method' | 'property-set'`, `site`: predicate on `Location`).
+
 ### `query.stringLiterals(trace, filter?) → LiteralObservation[]`
 
 String literals observed in specific contexts — e.g. assigned to
@@ -665,7 +749,18 @@ type AssumptionsFilter = {
 
 ### `query.reachability(trace, location) → 'reachable' | 'unreachable' | 'unknown'`
 
-The analyser's verdict on a specific source location.
+The analyser's verdict on a specific source location. Accepts both live
+`Trace` objects (`Map<Location, verdict>`) and JSON-deserialized `Trace`
+objects (`Array<{ location, status }>`).
+
+### `query.serializeTrace(trace) → SerializedTrace` (also `trace.toJSON()`)
+
+Iteratively converts a `Trace` into a deterministic, lossless plain-JSON
+snapshot suitable for `JSON.stringify(trace)` — encoding `reachability` as a
+sorted `Array<{ location, status }>`, converting `Set` fields (`Value.labels`,
+`typeNames`, `sanitizedFor`) to sorted arrays and `Map` fields (`Formula.sorts`)
+to plain objects, and omitting non-serializable methods such as `solveWitness`.
+All `query.*` and `query.value.*` helpers continue to work on the parsed JSON.
 
 ### `query.pathTo(trace, finding) → Path`
 

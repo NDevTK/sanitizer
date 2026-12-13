@@ -13,57 +13,26 @@ const { createCollectionBuiltins } = require('./builtins/collections.js');
 const { createWebBuiltins } = require('./builtins/web.js');
 const { createStringRegexpBuiltins } = require('./builtins/string-regexp.js');
 
-function hexNibble(code) {
-  if (code >= 48 && code <= 57) return code - 48;
-  if (code >= 65 && code <= 70) return code - 55;
-  if (code >= 97 && code <= 102) return code - 87;
-  return -1;
-}
-
 function decodeBase64Strict(raw) { return SMT.decodeBase64Latin1(raw); }
 function encodeBase64Latin1(raw) { return SMT.encodeBase64Latin1(raw); }
 function decodeUriSafe(raw, isComponent) { return SMT.decodePercentUtf8(raw, !isComponent); }
 
 function createBuiltins(deps) {
   const {
-    unwrapPromiseValue, resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
+    resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
   } = deps;
-  const shared = Object.create(null);
-  const fullDeps = Object.assign({}, deps, {
-    hexNibble,
+  const baseDeps = Object.assign(Object.create(deps), {
     decodeBase64Strict,
     encodeBase64Latin1,
     decodeUriSafe,
-    shared,
   });
 
-  // Forward-bind shared cross-domain helpers through `shared` so each
-  // domain module can invoke helpers from siblings without circular requires.
-  let _array = null;
-  let _collections = null;
-  let _core = null;
-  let _web = null;
-
-  shared.isArrayCell = (tv, cell) => _array.isArrayCell(tv, cell);
-  shared.inspectArrayCell = (cell) => _array.inspectArrayCell(cell);
-  shared.allocArrayFromValues = (ctx, state, instr, tag, values, exactLen, loc) =>
-    _array.allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc);
-  shared.isMapCell = (tv, cell) => _collections.isMapCell(tv, cell);
-  shared.isSetCell = (tv, cell) => _collections.isSetCell(tv, cell);
-  shared.isGeneratorCell = (tv, cell) => _collections.isGeneratorCell(tv, cell);
-  shared.mapKeyForValue = (k) => _collections.mapKeyForValue(k);
-  shared.collectSetElements = (c) => _collections.collectSetElements(c);
-  shared.collectMapEntries = (c, loc) => _collections.collectMapEntries(c, loc);
-  shared.isCallableValue = (ctx, v) => _core.isCallableValue(ctx, v);
-  shared.constructLiveUrl = (ctx, state, instr, urlArg, baseArg, loc, isParse) =>
-    _web.constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse);
-
-  _core = createCoreBuiltins(fullDeps);
-  _array = createArrayBuiltins(fullDeps);
-  const _object = createObjectBuiltins(fullDeps);
-  _collections = createCollectionBuiltins(fullDeps);
-  _web = createWebBuiltins(fullDeps);
-  const _stringRegexp = createStringRegexpBuiltins(fullDeps);
+  const _web = createWebBuiltins(baseDeps);
+  const _core = createCoreBuiltins(baseDeps);
+  const _array = createArrayBuiltins(baseDeps);
+  const _object = createObjectBuiltins(baseDeps);
+  const _collections = createCollectionBuiltins(baseDeps);
+  const _stringRegexp = createStringRegexpBuiltins(baseDeps);
 
   const handlers = [
     _core.handleFunctionAndPromise,
@@ -111,19 +80,19 @@ function createBuiltins(deps) {
       const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
       if (r) {
         anyHandled = true;
-        outState = outState ? D.joinStates(outState, r.state) : r.state;
-        outVal = outVal ? D.join(outVal, r.value) : r.value;
+        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
       } else {
         const tdbRes = resolveCallReturnViaDB(ctx, state, instr, tv, effectiveArgs, loc, callee, false);
         if (tdbRes) {
           const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc);
-          outState = outState ? D.joinStates(outState, s2) : s2;
-          outVal = outVal ? D.join(outVal, tdbRes.value) : tdbRes.value;
+          outState = outState ? D.joinStates(outState, s2, ctx.typeDB) : s2;
+          outVal = outVal ? D.join(outVal, tdbRes.value, ctx.typeDB) : tdbRes.value;
         } else {
-          outState = outState ? D.joinStates(outState, state) : state;
+          outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
           const reached = collectReachableHeapTaint(state, [tv, ...effectiveArgs]);
           const v2 = D.opaque(reached.chainIds, null, loc, reached.labels);
-          outVal = outVal ? D.join(outVal, v2) : v2;
+          outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
         }
       }
     }
@@ -132,16 +101,6 @@ function createBuiltins(deps) {
   }
 
   return {
-    isArrayCell: _array.isArrayCell,
-    isMapCell: _collections.isMapCell,
-    isSetCell: _collections.isSetCell,
-    isGeneratorCell: _collections.isGeneratorCell,
-    mapKeyForValue: _collections.mapKeyForValue,
-    collectSetElements: _collections.collectSetElements,
-    collectMapEntries: _collections.collectMapEntries,
-    inspectArrayCell: _array.inspectArrayCell,
-    allocArrayFromValues: _array.allocArrayFromValues,
-    isCallableValue: _core.isCallableValue,
     applyBuiltinOnVariant,
     deepCloneValue: _core.deepCloneValue,
     serializeConcreteHeapJson: _core.serializeConcreteHeapJson,

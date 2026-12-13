@@ -1,0 +1,1162 @@
+// domain/product.js — Declarative Reduced Product Domain & Covariant Type Sets
+//
+// Centralizes EVERY auxiliary semantic facet carried by an abstract `Value`
+// into a single declarative registry (`SEMANTIC_FACETS`) and provides uniform
+// product-domain combinators (`mergeProductFacets`, `productFacetsLeq`,
+// `attachProductFacets`) plus covariant nominal type-set helpers
+// (`allTypeNames`, `withTypeNames`, `mergeTypeNames`).
+//
+// Pure data + pure functions; strictly iterative; zero catch clauses.
+
+'use strict';
+
+const { canonicalTypeName, typeLUB } = require('../typedb.js');
+const { freezeSet } = require('../immutable.js');
+const { V } = require('./kinds.js');
+const { mergePositional, leqPositional } = require('./positional-facts.js');
+
+// --- Shared empty frozen sentinels ----------------------------------------
+
+const EMPTY_LABELS = freezeSet();
+const EMPTY_IDS = Object.freeze([]);
+const EMPTY_PROVENANCE = Object.freeze([]);
+const EMPTY_TYPE_NAMES = freezeSet();
+
+const UNDEFINED_CONCRETE = Object.freeze({
+  kind: V.CONCRETE,
+  value: undefined,
+  typeName: 'undefined',
+  provenance: EMPTY_PROVENANCE,
+  labels: EMPTY_LABELS,
+});
+
+// --- Taint labels facet helpers -------------------------------------------
+
+function freezeLabels(labels) {
+  if (!labels) return EMPTY_LABELS;
+  if (labels === EMPTY_LABELS) return labels;
+  if (labels instanceof Set) {
+    if (labels.size === 0) return EMPTY_LABELS;
+    return freezeSet(labels);
+  }
+  if (Array.isArray(labels)) {
+    if (labels.length === 0) return EMPTY_LABELS;
+    return freezeSet(labels);
+  }
+  return EMPTY_LABELS;
+}
+
+function unionLabels(a, b) {
+  const la = (a && a.labels) || EMPTY_LABELS;
+  const lb = (b && b.labels) || EMPTY_LABELS;
+  if (la.size === 0) return lb;
+  if (lb.size === 0) return la;
+  if (la === lb) return la;
+  const out = new Set(la);
+  for (const x of lb) out.add(x);
+  return freezeSet(out);
+}
+
+function labelsLeq(a, b) {
+  const la = a && a.labels;
+  if (!la || la.size === 0) return true;
+  const lb = b && b.labels;
+  if (!lb || lb.size === 0) return false;
+  if (la === lb) return true;
+  if (la.size > lb.size) return false;
+  for (const l of la) {
+    if (!lb.has(l)) return false;
+  }
+  return true;
+}
+
+function labelsEqual(a, b) {
+  const la = a && a.labels;
+  const lb = b && b.labels;
+  const sa = la ? la.size : 0;
+  const sb = lb ? lb.size : 0;
+  if (sa !== sb) return false;
+  if (sa === 0) return true;
+  if (la === lb) return true;
+  for (const x of la) if (!lb.has(x)) return false;
+  return true;
+}
+
+// --- Assumption IDs facet helpers -----------------------------------------
+
+function cmpIds(a, b) {
+  if (a === b) return 0;
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  return String(a) < String(b) ? -1 : 1;
+}
+
+function unionAssumptionIds(a, b) {
+  const ia = (a && a.assumptionIds) || null;
+  const ib = (b && b.assumptionIds) || null;
+  if (!ia || ia.length === 0) return ib || null;
+  if (!ib || ib.length === 0) return ia || null;
+  if (ia === ib) return ia;
+  if (ia.length === 1 && ib.length === 1) {
+    if (ia[0] === ib[0]) return ia;
+    return cmpIds(ia[0], ib[0]) <= 0 ? [ia[0], ib[0]] : [ib[0], ia[0]];
+  }
+  if (ib.length <= 2) {
+    let allIn = true;
+    for (let i = 0; i < ib.length; i++) {
+      if (ia.indexOf(ib[i]) < 0) { allIn = false; break; }
+    }
+    if (allIn) return ia;
+  }
+  const seen = new Set(ia);
+  const out = ia.slice();
+  for (let i = 0; i < ib.length; i++) {
+    const id = ib[i];
+    if (!seen.has(id)) { seen.add(id); out.push(id); }
+  }
+  out.sort(cmpIds);
+  return out;
+}
+
+function idsSubsetSorted(aIds, bIds) {
+  if (!aIds || aIds.length === 0) return true;
+  if (aIds === bIds) return true;
+  if (!bIds || aIds.length > bIds.length) return false;
+  if (aIds.length === 1) return bIds.indexOf(aIds[0]) >= 0;
+  let i = 0;
+  let j = 0;
+  const al = aIds.length;
+  const bl = bIds.length;
+  while (i < al && j < bl) {
+    const c = cmpIds(aIds[i], bIds[j]);
+    if (c === 0) { i++; j++; }
+    else if (c > 0) { j++; }
+    else break;
+  }
+  if (i === al) return true;
+  for (; i < al; i++) {
+    if (bIds.indexOf(aIds[i]) < 0) return false;
+  }
+  return true;
+}
+
+function arraysShallowEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+// --- Provenance facet helpers ---------------------------------------------
+
+function freezeProvenance(p) {
+  if (!p) return EMPTY_PROVENANCE;
+  if (Array.isArray(p)) {
+    if (p.length === 0) return EMPTY_PROVENANCE;
+    if (Object.isFrozen(p)) return p;
+    return Object.freeze(p.slice());
+  }
+  return Object.freeze([p]);
+}
+
+function mergeProvenance(a, b) {
+  const pa = (a && a.provenance) || EMPTY_PROVENANCE;
+  const pb = (b && b.provenance) || EMPTY_PROVENANCE;
+  if (pa.length === 0) return pb;
+  if (pb.length === 0) return pa;
+  if (pa === pb) return pa;
+  if (pa.length === 1 && pb.length === 1) {
+    const p0 = pa[0], p1 = pb[0];
+    if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
+    return Object.freeze([p0, p1]);
+  }
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < pa.length; i++) {
+    const p = pa[i];
+    const k = p.pos + ':' + p.file;
+    if (!seen.has(k)) { seen.add(k); out.push(p); }
+  }
+  let added = false;
+  for (let i = 0; i < pb.length; i++) {
+    const p = pb[i];
+    const k = p.pos + ':' + p.file;
+    if (!seen.has(k)) { seen.add(k); out.push(p); added = true; }
+  }
+  if (!added && out.length === pa.length && Object.isFrozen(pa)) return pa;
+  return Object.freeze(out);
+}
+
+// Which values keep a `sanitizedFor` set: tainted ones, and untainted
+// strings the lattice no longer knows the text of.
+function carriesFacts(value, labels) {
+  if (labels && labels.size > 0) return true;
+  return !!(value && (value.kind === V.OPAQUE || value.kind === V.TOP));
+}
+
+function freezeSanitizedFor(s) {
+  if (!s) return null;
+  if (s instanceof Set) {
+    if (s.size === 0) return null;
+    return freezeSet(s);
+  }
+  if (Array.isArray(s)) {
+    if (s.length === 0) return null;
+    return freezeSet(s);
+  }
+  return null;
+}
+
+function mergeTaintFacts(a, b) {
+  const hasLA = !!(a && a.labels && a.labels.size > 0);
+  const hasLB = !!(b && b.labels && b.labels.size > 0);
+  if (!hasLA && !hasLB) return null;
+  if (hasLA && !hasLB) {
+    return (a.sanitizedFor && a.sanitizedFor.size > 0) ? a.sanitizedFor : null;
+  }
+  if (!hasLA && hasLB) {
+    return (b.sanitizedFor && b.sanitizedFor.size > 0) ? b.sanitizedFor : null;
+  }
+  const sa = a.sanitizedFor;
+  const sb = b.sanitizedFor;
+  if (!sa || sa.size === 0 || !sb || sb.size === 0) return null;
+  if (sa === sb) return sa;
+  const out = new Set();
+  for (const x of sa) {
+    if (sb.has(x)) out.add(x);
+  }
+  return out.size > 0 ? freezeSet(out) : null;
+}
+
+function mergeSanitizedFor(a, b, db) {
+  const base = mergeTaintFacts(a, b);
+  return mergePositional(a, b, base, db);
+}
+
+function sanitizedForEqual(sa, sb) {
+  const aEmpty = !sa || sa.size === 0;
+  const bEmpty = !sb || sb.size === 0;
+  if (aEmpty && bEmpty) return true;
+  if (aEmpty !== bEmpty) return false;
+  if (sa === sb) return true;
+  if (sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
+}
+
+function sanitizedForLeq(a, b, db) {
+  if (!leqPositional(a, b, db)) return false;
+  // If `a` carries no taint labels, `a` can fire on zero sinks,
+  // so it is below `b` regardless of `b.sanitizedFor`.
+  if (!a || !a.labels || a.labels.size === 0) return true;
+  const sb = b && b.sanitizedFor;
+  if (!sb || sb.size === 0) return true;
+  const sa = a.sanitizedFor;
+  if (!sa || sa.size === 0) return false;
+  if (sa === sb) return true;
+  if (sb.size > sa.size) return false;
+  for (const x of sb) {
+    if (!sa.has(x)) return false;
+  }
+  return true;
+}
+
+// --- Covariant nominal type sets ------------------------------------------
+//
+// `v.typeName` remains the primary nominal TypeDB type for full backwards
+// compatibility. `v.typeNames` is an optional frozen Set<string> preserving
+// ALL nominal types merged into `v` (e.g. widening `HTMLScriptElement` +
+// `HTMLElement` keeps `typeName: 'HTMLElement'` AND `typeNames:
+// Set{'HTMLElement', 'HTMLScriptElement'}` so subtype sinks are never lost).
+
+function typeChainIncludes(db, typeName, ctorName) {
+  if (!typeName || !ctorName) return false;
+  if (typeName === ctorName) return true;
+  if (!db || !db.types) return false;
+  const seen = new Set();
+  let cur = typeName;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur === ctorName) return true;
+    if (!Object.prototype.hasOwnProperty.call(db.types, cur)) return false;
+    const desc = db.types[cur];
+    if (!desc) return false;
+    if (desc.interfaces) {
+      for (let i = 0; i < desc.interfaces.length; i++) {
+        if (desc.interfaces[i] === ctorName) return true;
+      }
+    }
+    cur = desc.extends || null;
+  }
+  return false;
+}
+
+function typeNameToTypeof(typeName, db) {
+  if (!typeName || typeof typeName !== 'string') return null;
+  const cn = canonicalTypeName(typeName);
+  if (cn === 'String')    return 'string';
+  if (cn === 'Number')    return 'number';
+  if (cn === 'Boolean')   return 'boolean';
+  if (cn === 'undefined') return 'undefined';
+  if (cn === 'Function')  return 'function';
+  if (cn === 'BigInt' || cn === 'bigint') return 'bigint';
+  if (cn === 'Symbol' || cn === 'symbol') return 'symbol';
+  if (cn === 'null')      return 'object';
+  if (cn === 'unknown' || cn === 'any') return null;
+  if (cn.startsWith('class:')) return 'function';
+  if (db && db.types) {
+    if (Object.prototype.hasOwnProperty.call(db.types, cn)) {
+      const td = db.types[cn];
+      if (td && (td.call || td.construct)) return 'function';
+      return 'object';
+    }
+    if (cn.startsWith('Global')) {
+      return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect') ? 'object' : 'function';
+    }
+    if (cn === 'Object' || cn === 'Array' || cn === 'RegExp' ||
+        cn === 'Date' || cn === 'Map' || cn === 'Set' ||
+        cn === 'Error' || cn === 'Promise') {
+      return 'object';
+    }
+    return null;
+  }
+  if (cn.startsWith('Global')) {
+    return (cn === 'GlobalMath' || cn === 'GlobalJSON' || cn === 'GlobalReflect') ? 'object' : 'function';
+  }
+  return 'object';
+}
+
+function isPrimitiveTypeName(tn) {
+  const cn = canonicalTypeName(tn);
+  return cn === 'String' || cn === 'Number' || cn === 'Boolean' ||
+         cn === 'undefined' || cn === 'null' ||
+         cn === 'BigInt' || cn === 'bigint' ||
+         cn === 'Symbol' || cn === 'symbol';
+}
+
+function hasTypeInDB(db, name) {
+  return !!(db && db.types && typeof name === 'string' &&
+    Object.prototype.hasOwnProperty.call(db.types, name));
+}
+
+function normalizeTypeNamesInput(names) {
+  if (!names) return null;
+  const out = new Set();
+  if (typeof names === 'string') {
+    const cn = canonicalTypeName(names);
+    if (cn) out.add(cn);
+  } else if (names instanceof Set || Array.isArray(names)) {
+    for (const n of names) {
+      if (typeof n === 'string' && n.length > 0) {
+        const cn = canonicalTypeName(n) || n;
+        out.add(cn);
+      }
+    }
+  }
+  return out.size > 0 ? out : null;
+}
+
+// Return a frozen ReadonlySet<string> of EVERY nominal type carried by `v`.
+// Strictly iterative across Disjuncts.
+function allTypeNames(v) {
+  if (!v || v.kind === V.BOTTOM || v.kind === V.TOP) return EMPTY_TYPE_NAMES;
+  if (v.kind === V.DISJUNCT) {
+    if (v.typeNames && v.typeNames.size > 0) return v.typeNames;
+    const acc = new Set();
+    const stack = [v];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || cur.kind === V.BOTTOM || cur.kind === V.TOP) continue;
+      if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+        continue;
+      }
+      if (cur.typeName) acc.add(cur.typeName);
+      if (cur.typeNames && cur.typeNames.size > 0) {
+        for (const t of cur.typeNames) acc.add(t);
+      }
+    }
+    return acc.size > 0 ? freezeSet(acc) : EMPTY_TYPE_NAMES;
+  }
+  if (v.typeNames && v.typeNames.size > 0) {
+    if (!v.typeName || v.typeNames.has(v.typeName)) return v.typeNames;
+    const combined = new Set(v.typeNames);
+    combined.add(v.typeName);
+    return freezeSet(combined);
+  }
+  if (v.typeName) {
+    return freezeSet([v.typeName]);
+  }
+  return EMPTY_TYPE_NAMES;
+}
+
+function setEquals(sa, sb) {
+  if (sa === sb) return true;
+  if (!sa || !sb || sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
+}
+
+function withTypeNames(v, names) {
+  if (!v || v.kind === V.BOTTOM || v.kind === V.TOP) return v;
+  const norm = normalizeTypeNamesInput(names);
+  if (v.typeName) {
+    const primary = canonicalTypeName(v.typeName) || v.typeName;
+    if (!norm) {
+      if (!v.typeNames) return v;
+      const copy = Object.assign({}, v);
+      delete copy.typeNames;
+      return Object.freeze(copy);
+    }
+    norm.add(primary);
+    if (norm.size === 1 && norm.has(primary)) {
+      if (!v.typeNames) return v;
+      const copy = Object.assign({}, v);
+      delete copy.typeNames;
+      return Object.freeze(copy);
+    }
+  }
+  if (!norm || norm.size === 0) {
+    if (!v.typeNames) return v;
+    const copy = Object.assign({}, v);
+    delete copy.typeNames;
+    return Object.freeze(copy);
+  }
+  if (v.typeNames && setEquals(v.typeNames, norm)) return v;
+  const copy = Object.assign({}, v);
+  copy.typeNames = freezeSet(norm);
+  return Object.freeze(copy);
+}
+
+// Compute the covariant nominal type set merging `a` and `b`.
+// When `db` is supplied and both carry distinct `typeName`s with a common
+// TypeDB ancestor, the LUB supertype is also included so both the common
+// supertype and every concrete subtype are preserved.
+function mergeTypeNames(a, b, db) {
+  const ta = allTypeNames(a);
+  const tb = allTypeNames(b);
+  const typeDB = (db && db.types) ? db : ((db && db.typeDB) ? db.typeDB : null);
+  let lub = null;
+  if (typeDB && a && b && a.typeName && b.typeName && a.typeName !== b.typeName) {
+    lub = typeLUB(typeDB, a.typeName, b.typeName);
+  }
+  if (ta.size === 0 && tb.size === 0 && !lub) return EMPTY_TYPE_NAMES;
+  if (ta.size === 0 && !lub) return tb;
+  if (tb.size === 0 && !lub) return ta;
+  if (ta === tb && (!lub || ta.has(lub))) return ta;
+  const out = new Set(ta);
+  for (const t of tb) out.add(t);
+  if (lub) out.add(lub);
+  return freezeSet(out);
+}
+
+// Product-lattice ordering on (primary typeName, covariant typeNames):
+//   a ⊑ b iff:
+//     1. Primary type: on OPAQUE, untyped never subsumes typed, and
+//        a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
+//     2. Covariant set: if `a.typeNames` is present, `a.typeNames ⊆ b.typeNames`.
+function typeNamesLeq(a, b, db) {
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
+    if (a.typeName && !b.typeName) return false;
+    if (b.typeName && a.typeName !== b.typeName) {
+      if (!(db && a.typeName && typeChainIncludes(db, a.typeName, b.typeName))) return false;
+    }
+  }
+  const sa = a.typeNames;
+  if (!sa || sa.size === 0) return true;
+  const sb = b.typeNames;
+  if (!sb || sa.size > sb.size) return false;
+  if (sa === sb) return true;
+  for (const t of sa) {
+    if (!sb.has(t)) return false;
+  }
+  return true;
+}
+
+// --- Formula & strPattern facet helpers -----------------------------------
+
+function formulaHasSym(f) {
+  if (!f || !f.sorts) return false;
+  for (const _ in f.sorts) return true;
+  return false;
+}
+
+function valueFormula(value) {
+  if (!value) return null;
+  if (value.formula) return value.formula;
+  return null;
+}
+
+function mergeStrPattern(a, b, mode) {
+  const spa = a && a.strPattern;
+  const spb = b && b.strPattern;
+  if (!spa || !spb) return null;
+  if (spa === spb) return spa;
+
+  const pa = spa.prefix || '';
+  const pb = spb.prefix || '';
+  let preLen = 0;
+  const maxPre = Math.min(pa.length, pb.length);
+  while (preLen < maxPre && pa.charCodeAt(preLen) === pb.charCodeAt(preLen)) preLen++;
+  const prefix = pa.slice(0, preLen);
+
+  const sa = spa.suffix || '';
+  const sb = spb.suffix || '';
+  let sufLen = 0;
+  const maxSuf = Math.min(sa.length, sb.length);
+  while (sufLen < maxSuf &&
+         sa.charCodeAt(sa.length - 1 - sufLen) === sb.charCodeAt(sb.length - 1 - sufLen)) {
+    sufLen++;
+  }
+  const suffix = sufLen > 0 ? sa.slice(sa.length - sufLen) : '';
+
+  // Optional `contains` substring intersection.
+  let contains = null;
+  if (spa.contains && spb.contains) {
+    const bList = Array.isArray(spb.contains) ? spb.contains : Array.from(spb.contains);
+    const bSet = new Set(bList);
+    const inter = [];
+    const aList = Array.isArray(spa.contains) ? spa.contains : Array.from(spa.contains);
+    for (let i = 0; i < aList.length; i++) {
+      if (bSet.has(aList[i])) inter.push(aList[i]);
+    }
+    if (inter.length > 0) contains = Object.freeze(inter);
+  }
+
+  // Optional length interval lattice (`exactLength`, `minLength`, `maxLength`).
+  const aHasLen = spa.exactLength !== undefined || spa.minLength !== undefined || spa.maxLength !== undefined;
+  const bHasLen = spb.exactLength !== undefined || spb.minLength !== undefined || spb.maxLength !== undefined;
+  let exactLength;
+  let minLength;
+  let maxLength;
+  if (aHasLen && bHasLen) {
+    const aMin = spa.exactLength !== undefined ? spa.exactLength : (spa.minLength !== undefined ? spa.minLength : 0);
+    const bMin = spb.exactLength !== undefined ? spb.exactLength : (spb.minLength !== undefined ? spb.minLength : 0);
+    const aMax = spa.exactLength !== undefined ? spa.exactLength : (spa.maxLength !== undefined ? spa.maxLength : Number.POSITIVE_INFINITY);
+    const bMax = spb.exactLength !== undefined ? spb.exactLength : (spb.maxLength !== undefined ? spb.maxLength : Number.POSITIVE_INFINITY);
+    let mLo;
+    let mHi;
+    if (mode === 'widen') {
+      mLo = bMin < aMin ? 0 : aMin;
+      mHi = bMax > aMax ? Number.POSITIVE_INFINITY : aMax;
+    } else {
+      mLo = Math.min(aMin, bMin);
+      mHi = Math.max(aMax, bMax);
+    }
+    if (mLo === mHi && Number.isFinite(mLo)) {
+      exactLength = mLo;
+    } else {
+      if (mLo > 0) minLength = mLo;
+      if (Number.isFinite(mHi)) maxLength = mHi;
+    }
+  }
+
+  if (!prefix && !suffix && !contains && exactLength === undefined && minLength === undefined && maxLength === undefined) {
+    return null;
+  }
+  const out = { prefix, suffix };
+  if (contains) out.contains = contains;
+  if (exactLength !== undefined) out.exactLength = exactLength;
+  if (minLength !== undefined) out.minLength = minLength;
+  if (maxLength !== undefined) out.maxLength = maxLength;
+  return Object.freeze(out);
+}
+
+function strPatternLeq(a, b) {
+  const spb = b && b.strPattern;
+  if (!spb) return true;
+  const bp = spb.prefix || '';
+  const bs = spb.suffix || '';
+  const hasBContains = !!(spb.contains && (Array.isArray(spb.contains) ? spb.contains.length > 0 : spb.contains.size > 0));
+  const hasBLen = spb.exactLength !== undefined || spb.minLength !== undefined || spb.maxLength !== undefined;
+  if (!bp && !bs && !hasBContains && !hasBLen) return true;
+
+  const spa = a && a.strPattern;
+  if (!spa) return false;
+  if (spa === spb) return true;
+  const ap = spa.prefix || '';
+  const as = spa.suffix || '';
+  if (bp && !ap.startsWith(bp)) return false;
+  if (bs && !as.endsWith(bs)) return false;
+  if (hasBContains) {
+    const aContains = spa.contains ? new Set(spa.contains) : null;
+    for (const sub of spb.contains) {
+      if (!(aContains && aContains.has(sub)) && ap.indexOf(sub) < 0 && as.indexOf(sub) < 0) {
+        return false;
+      }
+    }
+  }
+  if (hasBLen) {
+    const bMin = spb.exactLength !== undefined ? spb.exactLength : (spb.minLength !== undefined ? spb.minLength : 0);
+    const bMax = spb.exactLength !== undefined ? spb.exactLength : (spb.maxLength !== undefined ? spb.maxLength : Number.POSITIVE_INFINITY);
+    const aMin = spa.exactLength !== undefined ? spa.exactLength : (spa.minLength !== undefined ? spa.minLength : Math.max(ap.length, as.length));
+    const aMax = spa.exactLength !== undefined ? spa.exactLength : (spa.maxLength !== undefined ? spa.maxLength : Number.POSITIVE_INFINITY);
+    if (aMin < bMin || aMax > bMax) return false;
+  }
+  return true;
+}
+
+// --- BlobInfo, BoundCall, RefinedProps facet helpers ----------------------
+
+function mergeBlobInfo(a, b) {
+  const ba = a && a.blobInfo;
+  const bb = b && b.blobInfo;
+  if (!ba && !bb) return null;
+  if (ba && bb) {
+    if (ba === bb) return ba;
+    if (ba.kind === bb.kind) {
+      const cf = (ba.contentFormula && bb.contentFormula &&
+          ba.contentFormula.expr === bb.contentFormula.expr)
+        ? ba.contentFormula
+        : null;
+      return Object.freeze({ kind: ba.kind, contentFormula: cf });
+    }
+    return Object.freeze({ kind: 'unknown', contentFormula: null });
+  }
+  if (ba && a.labels && a.labels.size > 0 && !(b && b.labels && b.labels.size > 0)) {
+    return ba;
+  }
+  if (bb && b.labels && b.labels.size > 0 && !(a && a.labels && a.labels.size > 0)) {
+    return bb;
+  }
+  return null;
+}
+
+function mergeBoundCall(a, b, combineVal) {
+  const ba = a && a.boundCall;
+  const bb = b && b.boundCall;
+  if (!ba && !bb) return null;
+  if (!ba) return bb;
+  if (!bb) return ba;
+  if (ba === bb) return ba;
+  const comb = combineVal || ((x) => x);
+  const aArgs = ba.args || EMPTY_IDS;
+  const bArgs = bb.args || EMPTY_IDS;
+  const maxArgs = Math.max(aArgs.length, bArgs.length);
+  const argsJ = new Array(maxArgs);
+  for (let i = 0; i < maxArgs; i++) {
+    const xa = i < aArgs.length ? aArgs[i] : UNDEFINED_CONCRETE;
+    const xb = i < bArgs.length ? bArgs[i] : UNDEFINED_CONCRETE;
+    argsJ[i] = xa === xb ? xa : comb(xa, xb);
+  }
+  return Object.freeze({
+    target: ba.target === bb.target ? ba.target : comb(ba.target, bb.target),
+    thisArg: (ba.thisArg && bb.thisArg)
+      ? (ba.thisArg === bb.thisArg ? ba.thisArg : comb(ba.thisArg, bb.thisArg))
+      : (ba.thisArg || bb.thisArg || null),
+    args: Object.freeze(argsJ),
+  });
+}
+
+function mergeRefinedProps(a, b, combineVal) {
+  const ra = a && a.refinedProps;
+  const rb = b && b.refinedProps;
+  if (!ra || !rb) return null;
+  if (ra === rb) return ra;
+  const comb = combineVal || ((x) => x);
+  const out = Object.create(null);
+  let count = 0;
+  for (const k in ra) {
+    if (!Object.prototype.hasOwnProperty.call(rb, k)) continue;
+    const va = ra[k];
+    const vb = rb[k];
+    out[k] = va === vb ? va : comb(va, vb);
+    count++;
+  }
+  return count > 0 ? Object.freeze(out) : null;
+}
+
+// --- Declarative SEMANTIC_FACETS registry ---------------------------------
+//
+// Every auxiliary semantic facet attached to a Value is declared here once.
+// `mergeProductFacets`, `productFacetsLeq`, and `attachProductFacets` are
+// strictly driven by this registry so join, widen, disjunct, dedup, and leq
+// can never drift out of sync or drop a facet.
+
+function makeIdentityFacet(name, scope, checkLeqOnOpaque) {
+  return Object.freeze({
+    name,
+    kind: 'identity',
+    scope,
+    merge(a, b) {
+      const va = a && a[name];
+      const vb = b && b[name];
+      return (va && vb && va === vb) ? va : null;
+    },
+    leq(a, b) {
+      if (!checkLeqOnOpaque) return true;
+      const vb = b && b[name];
+      if (!vb) return true;
+      return (a && a[name]) === vb;
+    },
+    attach(out, val) {
+      if (val) {
+        if (out[name] === val) return false;
+        out[name] = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, name)) {
+        delete out[name];
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+function makeMustFlagFacet(name) {
+  return Object.freeze({
+    name,
+    kind: 'must-flag',
+    scope: 'meta-only',
+    merge(a, b) {
+      return !!(a && a[name] && b && b[name]);
+    },
+    leq() {
+      return true;
+    },
+    attach(out, val) {
+      if (val) {
+        if (out[name] === true) return false;
+        out[name] = true;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, name)) {
+        delete out[name];
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+function makeRecursiveValueFacet(name) {
+  return Object.freeze({
+    name,
+    kind: 'recursive-val',
+    scope: 'opaque',
+    merge(a, b, _mode, _db, combineVal) {
+      const va = a && a[name];
+      const vb = b && b[name];
+      if (!va && !vb) return null;
+      if (va && vb) {
+        if (va === vb) return va;
+        return combineVal ? combineVal(va, vb) : va;
+      }
+      return va || vb;
+    },
+    leq(a, b, db, leqVal) {
+      const va = a && a[name];
+      if (!va) return true;
+      const vb = b && b[name];
+      if (!vb) return false;
+      if (va === vb) return true;
+      return leqVal ? !!leqVal(va, vb, db) : false;
+    },
+    attach(out, val) {
+      if (val) {
+        if (out[name] === val) return false;
+        out[name] = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, name)) {
+        delete out[name];
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+const SEMANTIC_FACETS = Object.freeze({
+  // Order note: `labels` precedes `sanitizedFor` so `attachProductFacets`
+  // evaluates `carriesFacts(out, out.labels)` against the merged label set.
+  labels: Object.freeze({
+    name: 'labels',
+    kind: 'join-set',
+    scope: 'all',
+    merge(a, b) { return unionLabels(a, b); },
+    leq(a, b) { return labelsLeq(a, b); },
+    attach(out, val) {
+      const next = freezeLabels(val);
+      if (out.labels === next) return false;
+      out.labels = next;
+      return true;
+    },
+  }),
+
+  sanitizedFor: Object.freeze({
+    name: 'sanitizedFor',
+    kind: 'meet-set',
+    scope: 'all',
+    merge(a, b, _mode, db) { return mergeSanitizedFor(a, b, db); },
+    leq(a, b, db) { return sanitizedForLeq(a, b, db); },
+    attach(out, val) {
+      const san = freezeSanitizedFor(val);
+      if (san && carriesFacts(out, out.labels)) {
+        if (out.sanitizedFor === san) return false;
+        out.sanitizedFor = san;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'sanitizedFor')) {
+        delete out.sanitizedFor;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  typeNames: Object.freeze({
+    name: 'typeNames',
+    kind: 'covariant-types',
+    scope: 'opaque-or-object',
+    merge(a, b, _mode, db) { return mergeTypeNames(a, b, db); },
+    leq(a, b, db) { return typeNamesLeq(a, b, db); },
+    attach(out, val) {
+      if (out.kind === V.TOP || out.kind === V.BOTTOM) {
+        if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
+          delete out.typeNames;
+          return true;
+        }
+        return false;
+      }
+      const norm = normalizeTypeNamesInput(val);
+      if (!norm || norm.size === 0) {
+        if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
+          delete out.typeNames;
+          return true;
+        }
+        return false;
+      }
+      // Canonical normal form: omit `typeNames` when it carries only the
+      // value's own single `typeName`.
+      if (norm.size === 1 && out.typeName && norm.has(out.typeName)) {
+        if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
+          delete out.typeNames;
+          return true;
+        }
+        return false;
+      }
+      if (out.typeNames && setEquals(out.typeNames, norm)) return false;
+      out.typeNames = Object.freeze(norm);
+      return true;
+    },
+  }),
+
+  assumptionIds: Object.freeze({
+    name: 'assumptionIds',
+    kind: 'join-set',
+    scope: 'id-bearing',
+    merge(a, b) { return unionAssumptionIds(a, b); },
+    leq(a, b) { return idsSubsetSorted(a && a.assumptionIds, b && b.assumptionIds); },
+    attach(out, val) {
+      if (!val || val.length === 0) {
+        if (out.kind === V.OPAQUE || out.kind === V.TOP || out.kind === V.BOUND_METHOD ||
+            out.kind === V.KEY_LIST || out.kind === V.DISJUNCT) {
+          if (out.assumptionIds && out.assumptionIds.length === 0) return false;
+          out.assumptionIds = EMPTY_IDS;
+          return true;
+        }
+        return false;
+      }
+      const existing = out.assumptionIds;
+      if (existing && arraysShallowEqual(existing, val)) return false;
+      out.assumptionIds = Object.isFrozen(val) ? val : Object.freeze(val.slice());
+      return true;
+    },
+  }),
+
+  provenance: Object.freeze({
+    name: 'provenance',
+    kind: 'join-set',
+    scope: 'meta-only',
+    merge(a, b) { return mergeProvenance(a, b); },
+    leq() { return true; },
+    attach(out, val) {
+      const next = freezeProvenance(val);
+      if (out.provenance === next) return false;
+      out.provenance = next;
+      return true;
+    },
+  }),
+
+  formula: Object.freeze({
+    name: 'formula',
+    kind: 'identity',
+    scope: 'meta-only',
+    merge(a, b) {
+      if (a && a.formula && b && b.formula && a.formula.expr === b.formula.expr) {
+        return a.formula;
+      }
+      return null;
+    },
+    leq() { return true; },
+    attach(out, val) {
+      if (val) {
+        if (out.formula === val) return false;
+        out.formula = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'formula')) {
+        delete out.formula;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  strPattern: Object.freeze({
+    name: 'strPattern',
+    kind: 'lcp-lcs',
+    scope: 'opaque',
+    merge(a, b, mode) { return mergeStrPattern(a, b, mode); },
+    leq(a, b) { return strPatternLeq(a, b); },
+    attach(out, val) {
+      if (val) {
+        if (out.strPattern === val) return false;
+        out.strPattern = Object.isFrozen(val) ? val : Object.freeze(Object.assign({}, val));
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'strPattern')) {
+        delete out.strPattern;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  entityId: Object.freeze({
+    name: 'entityId',
+    kind: 'identity',
+    scope: 'opaque',
+    merge(a, b) {
+      return (a && a.entityId && b && b.entityId && a.entityId === b.entityId) ? a.entityId : null;
+    },
+    leq(a, b) {
+      return ((a && a.entityId) || null) === ((b && b.entityId) || null);
+    },
+    attach(out, val) {
+      if (val) {
+        if (out.entityId === val) return false;
+        out.entityId = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'entityId')) {
+        delete out.entityId;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  domCell:      makeIdentityFacet('domCell', 'opaque', true),
+  globalName:   makeIdentityFacet('globalName', 'opaque', true),
+  innerType:    makeIdentityFacet('innerType', 'opaque', true),
+  prototypeTag: makeIdentityFacet('prototypeTag', 'opaque', true),
+  symbolName:   makeIdentityFacet('symbolName', 'opaque', true),
+
+  boundCall: Object.freeze({
+    name: 'boundCall',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b, _mode, _db, combineVal) { return mergeBoundCall(a, b, combineVal); },
+    leq() { return true; },
+    attach(out, val) {
+      if (val) {
+        if (out.boundCall === val) return false;
+        out.boundCall = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'boundCall')) {
+        delete out.boundCall;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  jsonDecoded:   makeMustFlagFacet('jsonDecoded'),
+  staticDataUrl: makeMustFlagFacet('staticDataUrl'),
+
+  blobInfo: Object.freeze({
+    name: 'blobInfo',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) { return mergeBlobInfo(a, b); },
+    leq() { return true; },
+    attach(out, val) {
+      if (val) {
+        if (out.blobInfo === val) return false;
+        out.blobInfo = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'blobInfo')) {
+        delete out.blobInfo;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  resolutionValue: makeRecursiveValueFacet('resolutionValue'),
+  rejectionValue:  makeRecursiveValueFacet('rejectionValue'),
+
+  refinedProps: Object.freeze({
+    name: 'refinedProps',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b, _mode, _db, combineVal) { return mergeRefinedProps(a, b, combineVal); },
+    leq() { return true; },
+    attach(out, val) {
+      if (val) {
+        if (out.refinedProps === val) return false;
+        out.refinedProps = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'refinedProps')) {
+        delete out.refinedProps;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  fnCell: Object.freeze({
+    name: 'fnCell',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) {
+      const fa = a && a.fnCell;
+      const fb = b && b.fnCell;
+      return (fa && fa === fb) ? fa : (fa || fb || null);
+    },
+    leq() { return true; },
+    attach(out, val) {
+      if (val) {
+        if (out.fnCell === val) return false;
+        out.fnCell = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'fnCell')) {
+        delete out.fnCell;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
+  _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
+  _promiseRejectToken:  makeIdentityFacet('_promiseRejectToken', 'meta-only', false),
+  _proxyRevokeTarget:   makeIdentityFacet('_proxyRevokeTarget', 'meta-only', false),
+});
+
+// Precomputed flat arrays from `SEMANTIC_FACETS` for zero-overhead iteration.
+const FACET_LIST = Object.freeze(Object.values(SEMANTIC_FACETS));
+const UNIVERSAL_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f => f.scope === 'all'));
+const OPAQUE_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f =>
+  f.scope === 'opaque' || f.scope === 'opaque-or-object' || f.scope === 'id-bearing'
+));
+
+// --- Uniform Reduced Product combinators ----------------------------------
+
+function resolveTypeDB(ctxOrDb) {
+  if (!ctxOrDb) return null;
+  if (ctxOrDb.types) return ctxOrDb;
+  if (ctxOrDb.typeDB && ctxOrDb.typeDB.types) return ctxOrDb.typeDB;
+  return null;
+}
+
+// Single source of truth for merging all auxiliary semantic facets across
+// `join`, `widen`, `disjunct`, and `mergeDuplicateVariant`.
+function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
+  const m = mode || 'join';
+  const db = resolveTypeDB(ctxOrDb);
+  const out = {};
+  for (let i = 0; i < FACET_LIST.length; i++) {
+    const f = FACET_LIST[i];
+    out[f.name] = f.merge(a, b, m, db, joinValFn);
+  }
+  return out;
+}
+
+// Single source of truth for checking all auxiliary semantic facets in `leq`.
+function productFacetsLeq(a, b, db, leqValFn) {
+  if (!a || a.kind === V.BOTTOM) return true;
+  if (!b || b.kind === V.BOTTOM) return false;
+  for (let i = 0; i < UNIVERSAL_LEQ_FACETS.length; i++) {
+    if (!UNIVERSAL_LEQ_FACETS[i].leq(a, b, db, leqValFn)) return false;
+  }
+  if (b.kind === V.TOP) return true;
+  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
+    for (let i = 0; i < OPAQUE_LEQ_FACETS.length; i++) {
+      if (!OPAQUE_LEQ_FACETS[i].leq(a, b, db, leqValFn)) return false;
+    }
+    return true;
+  }
+  if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
+    return SEMANTIC_FACETS.typeNames.leq(a, b, db, leqValFn);
+  }
+  if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
+    return SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
+  }
+  if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF) &&
+      b.kind === V.OPAQUE && b.typeName === 'BigInt') {
+    return SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
+  }
+  return true;
+}
+
+// Clean frozen immutable builder applying all facets specified in `facets`
+// onto `baseVal`. Returns `baseVal` unchanged if no facet differs.
+function attachProductFacets(baseVal, facets) {
+  if (!baseVal || baseVal.kind === V.BOTTOM || !facets) return baseVal;
+  const out = Object.assign({}, baseVal);
+  let changed = false;
+  for (let i = 0; i < FACET_LIST.length; i++) {
+    const f = FACET_LIST[i];
+    if (!Object.prototype.hasOwnProperty.call(facets, f.name)) continue;
+    if (f.attach(out, facets[f.name])) changed = true;
+  }
+  return changed ? Object.freeze(out) : baseVal;
+}
+
+module.exports = {
+  V,
+  freezeSet,
+  EMPTY_LABELS,
+  EMPTY_IDS,
+  EMPTY_TYPE_NAMES,
+  // Labels
+  freezeLabels,
+  unionLabels,
+  labelsLeq,
+  labelsEqual,
+  // Assumption IDs
+  cmpIds,
+  unionAssumptionIds,
+  // Provenance
+  freezeProvenance,
+  mergeProvenance,
+  // Sanitizer / positional facts
+  carriesFacts,
+  freezeSanitizedFor,
+  mergeSanitizedFor,
+  sanitizedForEqual,
+  sanitizedForLeq,
+  // Covariant nominal type sets & TypeDB type helpers
+  typeChainIncludes,
+  typeNameToTypeof,
+  isPrimitiveTypeName,
+  hasTypeInDB,
+  allTypeNames,
+  withTypeNames,
+  mergeTypeNames,
+  // Formula
+  formulaHasSym,
+  valueFormula,
+  // Reduced product registry & combinators
+  SEMANTIC_FACETS,
+  mergeProductFacets,
+  productFacetsLeq,
+  attachProductFacets,
+};

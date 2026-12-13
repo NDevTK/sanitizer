@@ -71,28 +71,30 @@ function createBrowserSandbox(opts) {
     Uint8Array,
     setTimeout,
     clearTimeout,
-    __htmldomZ3Init: async function () {
-      z3InitCalls++;
-      if (opts.forbidZ3) {
-        throw new Error('Z3 must not be initialized in Fast mode');
-      }
-      const realApi = await getSharedNodeZ3Api();
-      return {
-        Context: function (name) {
-          const ctx = realApi.Context(name);
-          const RealSolver = ctx.Solver;
-          function WrappedSolver() {
-            const solver = new RealSolver();
-            const origCheck = solver.check.bind(solver);
-            solver.check = function () {
-              z3CheckCalls++;
-              return origCheck.apply(solver, arguments);
-            };
-            return solver;
-          }
-          return Object.assign(Object.create(ctx), { Solver: WrappedSolver });
-        },
-      };
+    JsanalyzeZ3Browser: {
+      init: async function () {
+        z3InitCalls++;
+        if (opts.forbidZ3) {
+          throw new Error('Z3 must not be initialized in Fast mode');
+        }
+        const realApi = await getSharedNodeZ3Api();
+        return {
+          Context: function (name) {
+            const ctx = realApi.Context(name);
+            const RealSolver = ctx.Solver;
+            function WrappedSolver() {
+              const solver = new RealSolver();
+              const origCheck = solver.check.bind(solver);
+              solver.check = function () {
+                z3CheckCalls++;
+                return origCheck.apply(solver, arguments);
+              };
+              return solver;
+            }
+            return Object.assign(Object.create(ctx), { Solver: WrappedSolver });
+          },
+        };
+      },
     },
   };
   sandbox.window = sandbox;
@@ -103,6 +105,9 @@ function createBrowserSandbox(opts) {
   const bundleSrc = fs.readFileSync(BUNDLE_PATH, 'utf8');
   const bridgeSrc = fs.readFileSync(BRIDGE_PATH, 'utf8');
   vm.runInContext(bundleSrc, ctx, { filename: 'browser-bundle.js' });
+  if (typeof opts.wrapJsanalyze === 'function') {
+    sandbox.Jsanalyze = opts.wrapJsanalyze(sandbox.Jsanalyze);
+  }
   vm.runInContext(bridgeSrc, ctx, { filename: 'jsanalyze-bridge.js' });
 
   return {
@@ -223,13 +228,15 @@ const tests = [
   {
     name: 'M6: __runAllConsumers shares a single Trace (1 analyze() call, not 4x) for JS & external-script HTML',
     async fn() {
-      const { sandbox } = createBrowserSandbox();
       let analyzeCalls = 0;
-      const origAnalyze = sandbox.Jsanalyze.analyze;
-      sandbox.Jsanalyze.analyze = function () {
-        analyzeCalls++;
-        return origAnalyze.apply(this, arguments);
-      };
+      const { sandbox } = createBrowserSandbox({
+        wrapJsanalyze: (orig) => Object.assign({}, orig, {
+          analyze() {
+            analyzeCalls++;
+            return orig.analyze.apply(this, arguments);
+          },
+        }),
+      });
 
       // Case 1: pure JS project
       const jsRes = await sandbox.__runAllConsumers({
@@ -290,24 +297,26 @@ const tests = [
   {
     name: 'M6: __runAllConsumers surfaces consumer errors in warnings/partial and counts critical severity',
     async fn() {
-      const { sandbox } = createBrowserSandbox();
-      const origCsp = sandbox.Jsanalyze.consumers.cspDerive.derive;
-      const origFetch = sandbox.Jsanalyze.consumers.fetchTrace.trace;
-      sandbox.Jsanalyze.consumers.cspDerive.derive = async () => { throw new Error('csp exploded'); };
-      sandbox.Jsanalyze.consumers.fetchTrace.trace = async () => { throw new Error('fetch exploded'); };
-      try {
-        const res = await sandbox.__runAllConsumers({ 'a.js': 'eval(location.hash);' });
-        assertEqual(res.partial, true, 'consumer failure must set partial: true');
-        const msgs = (res.warnings || []).map(w => w.message).join(' | ');
-        assert(msgs.includes('cspDerive failed: csp exploded'),
-          'warnings must include cspDerive error, got: ' + msgs);
-        assert(msgs.includes('fetchTrace failed: fetch exploded'),
-          'warnings must include fetchTrace error, got: ' + msgs);
-        assert('critical' in res.taint.summary, 'taint.summary must include critical counter');
-      } finally {
-        sandbox.Jsanalyze.consumers.cspDerive.derive = origCsp;
-        sandbox.Jsanalyze.consumers.fetchTrace.trace = origFetch;
-      }
+      const { sandbox } = createBrowserSandbox({
+        wrapJsanalyze: (orig) => Object.assign({}, orig, {
+          consumers: Object.assign({}, orig.consumers, {
+            cspDerive: Object.assign({}, orig.consumers.cspDerive, {
+              derive: async () => { throw new Error('csp exploded'); },
+            }),
+            fetchTrace: Object.assign({}, orig.consumers.fetchTrace, {
+              trace: async () => { throw new Error('fetch exploded'); },
+            }),
+          }),
+        }),
+      });
+      const res = await sandbox.__runAllConsumers({ 'a.js': 'eval(location.hash);' });
+      assertEqual(res.partial, true, 'consumer failure must set partial: true');
+      const msgs = (res.warnings || []).map(w => w.message).join(' | ');
+      assert(msgs.includes('cspDerive failed: csp exploded'),
+        'warnings must include cspDerive error, got: ' + msgs);
+      assert(msgs.includes('fetchTrace failed: fetch exploded'),
+        'warnings must include fetchTrace error, got: ' + msgs);
+      assert('critical' in res.taint.summary, 'taint.summary must include critical counter');
     },
   },
 
@@ -442,8 +451,7 @@ const tests = [
         fetch: async () => ({ ok: true, blob: async () => ({ _fakeBlob: true }) }),
         setTimeout: (cb, ms) => { scheduledCb = cb; scheduledDelay = ms; return 1; },
         clearTimeout: () => {},
-        __jsanalyzeZ3TimeoutMs: 25000,
-        __jsanalyzeResetZ3: () => { resetCalls++; },
+        Jsanalyze: { z3: { resetZ3Instance: () => { resetCalls++; } } },
       };
       fakeEnv.window = fakeEnv;
       fakeEnv.globalThis = fakeEnv;
@@ -467,7 +475,8 @@ const tests = [
       };
 
       vm.runInNewContext(src, fakeEnv, { filename: 'jsanalyze-z3-browser.js' });
-      assertEqual(typeof fakeEnv.__htmldomZ3Init, 'function', '__htmldomZ3Init registered');
+      assertEqual(typeof fakeEnv.JsanalyzeZ3Browser.init, 'function', 'JsanalyzeZ3Browser.init registered');
+      assertEqual(typeof fakeEnv.JsanalyzeZ3Browser.setTimeout, 'function', 'JsanalyzeZ3Browser.setTimeout registered');
 
       // Exercise the wrapper directly via a synthetic initZ3 trigger:
       // Invoke the internal wrapper path by checking source guarantees + testing wrapped initZ3
@@ -476,7 +485,7 @@ const tests = [
       // helper extracted from installInitZ3Wrapper's live behavior + testing init retry on failure.
       let firstErr = null;
       try {
-        await fakeEnv.__htmldomZ3Init();
+        await fakeEnv.JsanalyzeZ3Browser.init();
       } catch (e) {
         firstErr = e;
       }
@@ -484,9 +493,10 @@ const tests = [
       // so a second call does not get stuck on a stale rejected promise AND installInitZ3Wrapper
       // already ran before step 3!
       assert(firstErr !== null, 'expected import error in vm without ESM loader');
-      assertEqual(fakeEnv.__htmldomZ3InitWrapped, true, 'window.initZ3 wrapper installed');
+      assertEqual(fakeEnv.__jsanalyzeZ3InitWrapped, true, 'window.initZ3 wrapper installed');
 
-      // Now exercise the wrapped window.initZ3 directly!
+      // Now exercise the wrapped window.initZ3 directly with per-runtime timeout hook!
+      fakeEnv.JsanalyzeZ3Browser.setTimeout(25000);
       const mod1 = await fakeEnv.initZ3({});
       const hungPromise = mod1.async_call(() => {});
       assertEqual(scheduledDelay, 35000,
@@ -502,7 +512,7 @@ const tests = [
       }
       assert(watchdogErr && /timed out/i.test(watchdogErr.message), 'hung call rejected by watchdog');
       assertEqual(terminatedPthreads, 1, 'watchdog terminated wedged pthreads');
-      assertEqual(resetCalls, 1, 'watchdog invoked __jsanalyzeResetZ3 for clean recovery');
+      assertEqual(resetCalls, 1, 'watchdog invoked Jsanalyze.z3.resetZ3Instance for clean recovery');
 
       // A second call on the dead mod1 rejects immediately, while a fresh mod2 succeeds!
       let secondOnDeadErr = null;

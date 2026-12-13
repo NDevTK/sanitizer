@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { assert, assertEqual } = require('./run.js');
-const { analyze, parse } = require('../src/index.js');
+const { analyze, parse, smt } = require('../src/index.js');
 const taintReport = require('../consumers/taint-report.js');
 const Oracle = require('../consumers/poc-oracle.js');
 const domConvert = require('../consumers/dom-convert.js');
@@ -57,7 +57,7 @@ const tests = [
         const { flow, poc } = await singlePoc(code);
         assertEqual(poc.verdict, 'synthesised', label + ' must synthesise PoC');
         assertEqual(poc.attempt, expectedAttempt, label + ' attempt mismatch');
-        const concrete = Oracle.evalSmtString(flow.valueFormula.expr, poc.witness);
+        const concrete = smt.evalSmtString(flow.valueFormula.expr, poc.witness);
         assert(Oracle.jsCodePocExecutes(concrete, { allowReturn }),
           label + ' concrete JS must parse and call alert(1): ' + concrete);
       }
@@ -243,13 +243,13 @@ const tests = [
         Promise, Map, Set, WeakMap, WeakSet, Symbol, Proxy, Reflect,
         Math, Date, RegExp, JSON, Object, Array, String, Number, Boolean, Error, TypeError, RangeError, SyntaxError,
         parseInt, parseFloat, isNaN, isFinite, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent,
-        __htmldomZ3Init: () => z3Solver.init(),
       };
       sandbox.globalThis = sandbox;
       sandbox.window = sandbox;
       sandbox.self = sandbox;
       vm.createContext(sandbox);
       vm.runInContext(bundleSrc, sandbox, { filename: 'browser-bundle.js' });
+      sandbox.Jsanalyze.z3.setZ3Init(() => z3Solver.init());
       vm.runInContext(bridgeSrc, sandbox, { filename: 'jsanalyze-bridge.js' });
 
       const res = await sandbox.__runAllConsumers(presets['eval-and-svg'].files);

@@ -231,13 +231,13 @@ const tests = [
         parseInt, parseFloat, isNaN, isFinite, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent,
         btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
         atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
-        __htmldomZ3Init: () => z3Node.init(),
       };
       sandbox.globalThis = sandbox;
       sandbox.window = sandbox;
       sandbox.self = sandbox;
       vm.createContext(sandbox);
       vm.runInContext(bundleSrc, sandbox, { filename: 'browser-bundle.js' });
+      sandbox.Jsanalyze.z3.setZ3Init(() => z3Node.init());
       vm.runInContext(bridgeSrc, sandbox, { filename: 'jsanalyze-bridge.js' });
 
       const res = await sandbox.__runAllConsumers(preset.files, {

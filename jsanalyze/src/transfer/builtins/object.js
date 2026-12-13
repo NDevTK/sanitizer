@@ -7,34 +7,28 @@ const { REASONS } = require('../../assumptions.js');
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
+const { accessorClosures } = require('../primitives.js');
 
 function createObjectBuiltins(deps) {
   const {
-    ERROR_CTORS, GETTER_PREFIX, SETTER_PREFIX, ACCESSOR_SUFFIX, PROMISE_METHODS,
-    hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
-    collectReachableHeapTaint, allocSourceSym, allocChildSym, recordSourceDelivery,
-    extractValueFormula, formulaForValue, extractStringCandidates, isStringLikeValue,
-    iteratedElementType, iteratedElementTypeForValue,
-    parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
+    hasOwn, mergeLabelSets, unwrapPromiseValue,
+    collectReachableHeapTaint, extractStringCandidates,
     evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
-    writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
+    writePropCore, replaceHeapCell, writeHeapCell,
     mergeOpaqueSourceIntoFields, collectWebPairEntries, enumerableOwnEntries,
-    invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
-    expandSpreadArgs, applyConstructCore, siteObjId, isInternalFieldKey,
-    getProxyTrap, markMayThrow, markDefiniteThrow,
-    hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
-  } = deps;
-  const {
+    invokeCalleeValue, expandSpreadArgs, applyConstructCore, siteObjId,
+    materializeCustomIterable, resolveProxyChain, markMayThrow, markDefiniteThrow,
+    maybeEmitDynamicDomWriteSink,
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries,
     inspectArrayCell, allocArrayFromValues, isCallableValue,
-  } = deps.shared;
+  } = deps;
 
   // Install a property descriptor onto `target` per ECMA-262 §10.1.6.3:
   // tracks `value`/`get`/`set`, `enumerable` (defaults `false` on new own
   // properties), `writable` (defaults `false` on new data properties), and
   // forwards through `Proxy.defineProperty` traps.
-  async function definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w) {
+  async function definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, isSymbol) {
     if (!tgt) return state;
     // A function object's own properties live in its `fnCell`
     // (`Object.defineProperty(Ctor, 'create', …)` — static members).
@@ -51,26 +45,37 @@ function createObjectBuiltins(deps) {
       origin: loc,
     });
     if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
-    if (tc0.kind === 'Proxy' && tc0.fields) {
-      if (tc0.fields.__revoked__ && tc0.fields.__revoked__.kind === D.V.CONCRETE && tc0.fields.__revoked__.value === true) {
+    if (tc0.kind === 'Proxy') {
+      const chain = resolveProxyChain(state, tgt, 'defineProperty');
+      if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
         return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
       }
-      const pTarget = tc0.fields.__proxyTarget__;
-      const pHandler = tc0.fields.__proxyHandler__;
-      const dpTrap = getProxyTrap(state, pHandler, 'defineProperty');
-      if (dpTrap) {
+      if (chain.revoked) state = markMayThrow(state);
+      const multi = w || (chain.traps.length + chain.targets.length > 1);
+      for (const tr of chain.traps) {
+        const keyArg = isSymbol
+          ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: ks }))
+          : D.concrete(ks, 'string', loc);
         const r = await invokeCalleeValue(
-          ctx, state, instr, dpTrap, pHandler,
-          [pTarget, D.concrete(ks, 'string', loc), descVal || D.concrete(undefined, undefined, loc)], loc
+          ctx, state, instr, tr.trap, tr.handler,
+          [tr.target, keyArg, descVal || D.concrete(undefined, undefined, loc)], loc
         );
-        return r.state;
+        state = r.state;
       }
-      if (pTarget) return await definePropertyOnTarget(ctx, state, instr, pTarget, ks, descVal, loc, w);
+      for (const nextTgt of chain.targets) {
+        state = await definePropertyOnTarget(ctx, state, instr, nextTgt, ks, descVal, loc, multi, isSymbol);
+      }
       return state;
     }
-    const existingOwn = !!(tc0.fields && (hasOwn(tc0.fields, ks) ||
-      hasOwn(tc0.fields, GETTER_PREFIX + ks + ACCESSOR_SUFFIX) ||
-      hasOwn(tc0.fields, SETTER_PREFIX + ks + ACCESSOR_SUFFIX)));
+    const valMap = isSymbol ? 'symbols' : 'fields';
+    const getMap = isSymbol ? 'symbolGetters' : 'getters';
+    const setMap = isSymbol ? 'symbolSetters' : 'setters';
+    const prevVals = tc0[valMap];
+    const existingOwn = !!(
+      (prevVals && hasOwn(prevVals, ks)) ||
+      (tc0[getMap] && hasOwn(tc0[getMap], ks)) ||
+      (tc0[setMap] && hasOwn(tc0[setMap], ks))
+    );
     if (tc0.frozen || (tc0.nonExtensible && !existingOwn)) {
       return markMayThrow(state);
     }
@@ -93,9 +98,10 @@ function createObjectBuiltins(deps) {
       }
     }
     const isAccessor = !!(getterFn || setterFn);
-    const nf = Object.assign(Object.create(null), tc0.fields || null);
+    const mapPatch = Object.create(null);
     const descResolved = !!(descVal && descVal.kind === D.V.OBJECT && descVal.objId &&
       D.overlayGet(state.heap, descVal.objId));
+    const prevVal = prevVals && hasOwn(prevVals, ks) ? prevVals[ks] : undefined;
     if (!descResolved && descVal && descVal.kind !== D.V.CONCRETE && descVal.kind !== D.V.BOTTOM) {
       // A descriptor the analysis cannot see into may define anything:
       // the property becomes an unknown value carrying whatever taint
@@ -109,66 +115,75 @@ function createObjectBuiltins(deps) {
         { affects: ks, chain: reached.chainIds.length > 0 ? reached.chainIds : undefined }
       );
       const unk = D.opaque(reached.chainIds.concat([a.id]), null, loc, reached.labels);
-      nf[ks] = nf[ks] !== undefined ? D.join(nf[ks], unk) : unk;
+      mapPatch[valMap] = { [ks]: prevVal !== undefined ? D.join(prevVal, unk) : unk };
     } else if (isAccessor) {
-      if (!w) delete nf[ks];
-      if (getterFn) nf[GETTER_PREFIX + ks + ACCESSOR_SUFFIX] = getterFn;
-      if (setterFn) nf[SETTER_PREFIX + ks + ACCESSOR_SUFFIX] = setterFn;
+      if (!w) mapPatch[valMap] = { [ks]: undefined };
+      if (getterFn) mapPatch[getMap] = { [ks]: getterFn };
+      if (setterFn) mapPatch[setMap] = { [ks]: setterFn };
     } else if (hasValue) {
-      nf[ks] = (w && nf[ks] !== undefined) ? D.join(nf[ks], propVal) : propVal;
+      mapPatch[valMap] = { [ks]: (w && prevVal !== undefined) ? D.join(prevVal, propVal) : propVal };
       if (!w) {
-        delete nf[GETTER_PREFIX + ks + ACCESSOR_SUFFIX];
-        delete nf[SETTER_PREFIX + ks + ACCESSOR_SUFFIX];
+        mapPatch[getMap] = { [ks]: undefined };
+        mapPatch[setMap] = { [ks]: undefined };
       }
     } else if (!existingOwn) {
-      nf[ks] = D.concrete(undefined, undefined, loc);
+      mapPatch[valMap] = { [ks]: D.concrete(undefined, undefined, loc) };
     }
-    let nextNonEnum = tc0.nonEnum ? new Set(tc0.nonEnum) : null;
-    const finalEnum = hasEnum ? enumTruth : (existingOwn ? null : false);
-    if (finalEnum === false) {
-      if (!nextNonEnum) nextNonEnum = new Set();
-      nextNonEnum.add(ks);
-    } else if (finalEnum === true && nextNonEnum) {
-      nextNonEnum.delete(ks);
-    }
-    let nextNonWritable = tc0.nonWritable ? new Set(tc0.nonWritable) : null;
-    if (!isAccessor) {
-      const finalWritable = hasWritable ? writableTruth : (existingOwn ? null : false);
-      if (finalWritable === false) {
-        if (!nextNonWritable) nextNonWritable = new Set();
-        nextNonWritable.add(ks);
-      } else if (finalWritable === true && nextNonWritable) {
-        nextNonWritable.delete(ks);
+    let nextCell = D.cellPatchMaps(tc0, mapPatch);
+    if (!isSymbol) {
+      let nextNonEnum = tc0.nonEnum ? new Set(tc0.nonEnum) : null;
+      const finalEnum = hasEnum ? enumTruth : (existingOwn ? null : false);
+      if (finalEnum === false) {
+        if (!nextNonEnum) nextNonEnum = new Set();
+        nextNonEnum.add(ks);
+      } else if (finalEnum === true && nextNonEnum) {
+        nextNonEnum.delete(ks);
       }
+      let nextNonWritable = tc0.nonWritable ? new Set(tc0.nonWritable) : null;
+      if (!isAccessor) {
+        const finalWritable = hasWritable ? writableTruth : (existingOwn ? null : false);
+        if (finalWritable === false) {
+          if (!nextNonWritable) nextNonWritable = new Set();
+          nextNonWritable.add(ks);
+        } else if (finalWritable === true && nextNonWritable) {
+          nextNonWritable.delete(ks);
+        }
+      }
+      const nextObj = Object.assign({}, nextCell);
+      if (nextNonEnum && nextNonEnum.size > 0) nextObj.nonEnum = D.freezeSet(nextNonEnum);
+      else delete nextObj.nonEnum;
+      if (nextNonWritable && nextNonWritable.size > 0) nextObj.nonWritable = D.freezeSet(nextNonWritable);
+      else delete nextObj.nonWritable;
+      nextCell = Object.freeze(nextObj);
     }
-    const nextObj = Object.assign({}, tc0, { fields: Object.freeze(nf) });
-    if (nextNonEnum && nextNonEnum.size > 0) nextObj.nonEnum = Object.freeze(nextNonEnum);
-    else delete nextObj.nonEnum;
-    if (nextNonWritable && nextNonWritable.size > 0) nextObj.nonWritable = Object.freeze(nextNonWritable);
-    else delete nextObj.nonWritable;
-    return replaceHeapCell(state, tgt.objId, Object.freeze(nextObj), w);
+    return replaceHeapCell(state, tgt.objId, nextCell, w);
   }
 
-  function buildDescriptorObj(ctx, state, instr, cell, ks, tag, loc) {
-    if (!cell || !cell.fields) return { state, value: D.concrete(undefined, undefined, loc) };
-    const gKey = GETTER_PREFIX + ks + ACCESSOR_SUFFIX;
-    const sKey = SETTER_PREFIX + ks + ACCESSOR_SUFFIX;
-    const hasGet = hasOwn(cell.fields, gKey);
-    const hasSet = hasOwn(cell.fields, sKey);
-    const hasVal = hasOwn(cell.fields, ks);
+  function buildDescriptorObj(ctx, state, instr, cell, ks, tag, loc, isSymbol) {
+    if (!cell) return { state, value: D.concrete(undefined, undefined, loc) };
+    const valMap = isSymbol ? 'symbols' : 'fields';
+    const getMap = isSymbol ? 'symbolGetters' : 'getters';
+    const setMap = isSymbol ? 'symbolSetters' : 'setters';
+    const hasGet = !!(cell[getMap] && hasOwn(cell[getMap], ks));
+    const hasSet = !!(cell[setMap] && hasOwn(cell[setMap], ks));
+    const hasVal = !!(cell[valMap] && hasOwn(cell[valMap], ks));
     if (!hasVal && !hasGet && !hasSet) {
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
-    const isEnum = !(cell.nonEnum && cell.nonEnum.has(ks)) && !(cell.kind === 'Array' && ks === 'length');
+    const isEnum = isSymbol
+      ? true
+      : (!(cell.nonEnum && cell.nonEnum.has(ks)) && !(cell.kind === 'Array' && ks === 'length'));
     const isConfig = !cell.frozen && !cell.sealed;
     const dId = siteObjId(ctx, state, instr, tag);
     const df = Object.create(null);
     if (hasGet || hasSet) {
-      df.get = hasGet ? cell.fields[gKey] : D.concrete(undefined, undefined, loc);
-      df.set = hasSet ? cell.fields[sKey] : D.concrete(undefined, undefined, loc);
+      df.get = hasGet ? cell[getMap][ks] : D.concrete(undefined, undefined, loc);
+      df.set = hasSet ? cell[setMap][ks] : D.concrete(undefined, undefined, loc);
     } else {
-      const isWrit = !cell.frozen && !(cell.nonWritable && cell.nonWritable.has(ks));
-      df.value = cell.fields[ks];
+      const isWrit = isSymbol
+        ? !cell.frozen
+        : (!cell.frozen && !(cell.nonWritable && cell.nonWritable.has(ks)));
+      df.value = cell[valMap][ks];
       df.writable = D.withFormula(D.concrete(isWrit, 'boolean', loc), SMT.mkConst(isWrit));
     }
     df.enumerable = D.withFormula(D.concrete(isEnum, 'boolean', loc), SMT.mkConst(isEnum));
@@ -200,8 +215,8 @@ function createObjectBuiltins(deps) {
             for (const sv of srcVariants) {
               if (sv && sv.kind === D.V.OBJECT && sv.objId) {
                 const sc = D.overlayGet(state.heap, sv.objId);
-                if (sc && sc.fields) {
-                  // [[Get]] on the source (getters run), [[Set]] on the target.
+                if (sc && (sc.fields || sc.kind === 'Proxy')) {
+                  // [[Get]] on the source (getters & Proxy traps run), [[Set]] on the target.
                   const own = await enumerableOwnEntries(ctx, state, sv, sc, loc);
                   state = own.state;
                   for (const ent of own.entries) {
@@ -209,15 +224,25 @@ function createObjectBuiltins(deps) {
                       state = await writePropCore(ctx, state, tgt, ent.key, ent.value, loc, srcWeak);
                     }
                   }
-                  if (sc.fields.__opaqueSource__) {
+                  const opaqueList = Array.isArray(own.opaqueSources) && own.opaqueSources.length > 0
+                    ? own.opaqueSources
+                    : (D.cellMeta(sc, 'opaqueSource')
+                        ? [{ value: D.cellMeta(sc, 'opaqueSource'), omit: D.cellMeta(sc, 'restOmit') }]
+                        : []);
+                  for (const os of opaqueList) {
+                    const scOpaque = os.value;
+                    const scOmit = os.omit;
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
                         const tc = D.overlayGet(state.heap, tgt.objId);
                         if (tc && tc.fields) {
                           const nf = Object.assign(Object.create(null), tc.fields);
-                          mergeOpaqueSourceIntoFields(ctx, state, nf, sc.fields.__opaqueSource__, loc, sc.fields.__restOmit__);
-                          state = replaceHeapCell(state, tgt.objId, Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) })), srcWeak);
+                          const nMeta = Object.assign(Object.create(null), tc.meta || null);
+                          mergeOpaqueSourceIntoFields(ctx, state, nf, nMeta, scOpaque, loc, scOmit);
+                          state = replaceHeapCell(state, tgt.objId, D.cellPatchMaps(tc, { fields: nf, meta: nMeta }), srcWeak);
                         }
+                      } else if (tgt && tgt.kind === D.V.OPAQUE && tgt.typeName && maybeEmitDynamicDomWriteSink) {
+                        maybeEmitDynamicDomWriteSink(ctx, tgt, scOpaque, loc, 'Object.assign');
                       }
                     }
                   }
@@ -228,9 +253,12 @@ function createObjectBuiltins(deps) {
                     const tc = D.overlayGet(state.heap, tgt.objId);
                     if (tc && tc.fields) {
                       const nf = Object.assign(Object.create(null), tc.fields);
-                      mergeOpaqueSourceIntoFields(ctx, state, nf, sv, loc);
-                      state = replaceHeapCell(state, tgt.objId, Object.freeze(Object.assign({}, tc, { fields: Object.freeze(nf) })), srcWeak);
+                      const nMeta = Object.assign(Object.create(null), tc.meta || null);
+                      mergeOpaqueSourceIntoFields(ctx, state, nf, nMeta, sv, loc);
+                      state = replaceHeapCell(state, tgt.objId, D.cellPatchMaps(tc, { fields: nf, meta: nMeta }), srcWeak);
                     }
+                  } else if (tgt && tgt.kind === D.V.OPAQUE && tgt.typeName && maybeEmitDynamicDomWriteSink) {
+                    maybeEmitDynamicDomWriteSink(ctx, tgt, sv, loc, 'Object.assign');
                   }
                 }
               }
@@ -243,27 +271,121 @@ function createObjectBuiltins(deps) {
         case 'values':
         case 'entries': {
           const isKeyListOp = (m === 'keys' || m === 'getOwnPropertyNames');
-          const arg = unwrapPromiseValue(effectiveArgs[0]);
+          let arg = unwrapPromiseValue(effectiveArgs[0]);
           if (!arg || arg.kind === D.V.BOTTOM) {
             const res = allocArrayFromValues(ctx, state, instr, 'ov', [], 0, loc);
             return { state: res.state, value: res.ref };
           }
-          // Proxy `ownKeys` trap dispatch (single-variant Proxy receiver):
+          // Proxy `ownKeys` + `get` trap dispatch for `keys`, `getOwnPropertyNames`, `values`, `entries`:
           if (arg.kind === D.V.OBJECT && arg.objId) {
             const pc = D.overlayGet(state.heap, arg.objId);
-            if (pc && pc.kind === 'Proxy' && pc.fields) {
-              if (pc.fields.__revoked__ && pc.fields.__revoked__.kind === D.V.CONCRETE && pc.fields.__revoked__.value === true) {
+            if (pc && pc.kind === 'Proxy') {
+              const origProxy = arg;
+              const chain = resolveProxyChain(state, arg, 'ownKeys');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
                 return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
               }
-              const pTarget = pc.fields.__proxyTarget__;
-              const pHandler = pc.fields.__proxyHandler__;
-              const ownKeysTrap = getProxyTrap(state, pHandler, 'ownKeys');
-              if (ownKeysTrap && isKeyListOp) {
-                const r = await invokeCalleeValue(ctx, state, instr, ownKeysTrap, pHandler, [pTarget], loc);
-                return { state: r.state, value: r.value };
+              if (chain.revoked) state = markMayThrow(state);
+              if (chain.traps.length > 0 && chain.targets.length === 0) {
+                let trapVal = null;
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                  state = r.state;
+                  trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
+                }
+                if (isKeyListOp) {
+                  return { state, value: trapVal || D.opaque([], 'Array', loc) };
+                }
+                // `Object.values(proxy)` / `Object.entries(proxy)`: read each key from `ownKeys` via `get` trap / target.
+                const keyVals = [];
+                let exactKeys = true;
+                for (const kv of D.disjunctVariants(trapVal)) {
+                  if (kv && kv.kind === D.V.OBJECT && kv.objId) {
+                    const kc = D.overlayGet(state.heap, kv.objId);
+                    if (kc && isArrayCell(kv, kc)) {
+                      const info = inspectArrayCell(kc);
+                      if (info.exactLen !== null) {
+                        for (let ki = 0; ki < info.exactLen; ki++) {
+                          if (hasOwn(info.fields, String(ki))) keyVals.push(info.fields[String(ki)]);
+                        }
+                      } else {
+                        exactKeys = false;
+                        if (info.joinedElems) keyVals.push(info.joinedElems);
+                      }
+                      continue;
+                    }
+                  }
+                  exactKeys = false;
+                }
+                const getChain = resolveProxyChain(state, origProxy, 'get');
+                const outElems = [];
+                for (let ki = 0; ki < keyVals.length; ki++) {
+                  const kVal = keyVals[ki];
+                  const kStrs = extractStringCandidates(kVal);
+                  let readVal = null;
+                  for (const tr of getChain.traps) {
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler,
+                      [tr.target, kVal, origProxy], loc);
+                    state = r.state;
+                    readVal = readVal ? D.join(readVal, r.value, ctx.typeDB) : r.value;
+                  }
+                  for (const pt of getChain.targets) {
+                    if (kStrs.length > 0) {
+                      for (const ks of kStrs) {
+                        const pv = propLookupForVariant(ctx, state, pt, { propName: ks }, loc);
+                        readVal = readVal ? D.join(readVal, pv, ctx.typeDB) : pv;
+                      }
+                    } else {
+                      const reached = collectReachableHeapTaint(state, [pt]);
+                      const pv = D.opaque(reached.chainIds, null, loc, reached.labels);
+                      readVal = readVal ? D.join(readVal, pv, ctx.typeDB) : pv;
+                    }
+                  }
+                  const fv = readVal || D.concrete(undefined, undefined, loc);
+                  if (m === 'values') {
+                    outElems.push(fv);
+                  } else {
+                    const pair = allocArrayFromValues(ctx, state, instr, 'ope' + ki, [kVal, fv], 2, loc);
+                    state = pair.state;
+                    outElems.push(pair.ref);
+                  }
+                }
+                const res = allocArrayFromValues(ctx, state, instr, 'opv', outElems, exactKeys ? outElems.length : null, loc);
+                return { state: res.state, value: res.ref };
               }
-              if (pTarget && pTarget !== arg) {
-                return await handle(ctx, state, instr, tv, [pTarget], loc, weak, m);
+              if (chain.targets.length > 0) {
+                const getChain = !isKeyListOp ? resolveProxyChain(state, origProxy, 'get') : null;
+                if (getChain && getChain.traps.length > 0) {
+                  // No `ownKeys` trap, but a `get` trap exists: read target's enumerable keys through `get` trap.
+                  const outElems = [];
+                  let exactAll = true;
+                  for (const pt of chain.targets) {
+                    const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+                    if (!ptc) { exactAll = false; continue; }
+                    const own = await enumerableOwnEntries(ctx, state, pt, ptc, loc, { keysOnly: true });
+                    state = own.state;
+                    for (let ei = 0; ei < own.entries.length; ei++) {
+                      const kVal = D.concrete(own.entries[ei].key, 'string', loc);
+                      let readVal = null;
+                      for (const tr of getChain.traps) {
+                        const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler,
+                          [tr.target, kVal, origProxy], loc);
+                        state = r.state;
+                        readVal = readVal ? D.join(readVal, r.value, ctx.typeDB) : r.value;
+                      }
+                      const fv = readVal || D.concrete(undefined, undefined, loc);
+                      if (m === 'values') outElems.push(fv);
+                      else {
+                        const pair = allocArrayFromValues(ctx, state, instr, 'opg' + ei, [kVal, fv], 2, loc);
+                        state = pair.state;
+                        outElems.push(pair.ref);
+                      }
+                    }
+                  }
+                  const res = allocArrayFromValues(ctx, state, instr, 'opv', outElems, exactAll ? outElems.length : null, loc);
+                  return { state: res.state, value: res.ref };
+                }
+                arg = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
               }
             }
           }
@@ -311,7 +433,7 @@ function createObjectBuiltins(deps) {
                   valByKey.set(k, D.join(valByKey.get(k), ent.value));
                 }
               }
-              const ds = c.fields.__opaqueSource__ || c.fields.__any__ || null;
+              const ds = D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any') || null;
               if (ds && ds.labels && ds.labels.size > 0) {
                 dynSrc = dynSrc ? D.join(dynSrc, ds) : ds;
               }
@@ -381,6 +503,7 @@ function createObjectBuiltins(deps) {
           const arg = unwrapPromiseValue(effectiveArgs[0]);
           const objId = siteObjId(ctx, state, instr, 'of');
           const fields = Object.create(null);
+          let meta = null;
           let objLabels = D.EMPTY_LABELS;
           let objChainIds = [];
           const web = collectWebPairEntries(ctx, state, arg, loc);
@@ -396,13 +519,29 @@ function createObjectBuiltins(deps) {
             if (web.hasTainted) {
               if (web.chainIds.length > 0) objChainIds = web.chainIds;
               if (web.kind === 'URLSearchParams') {
-                fields.__urlParamsBacked__ = D.concrete(true, 'boolean', loc);
+                meta = Object.create(null);
+                meta.urlParamsBacked = D.concrete(true, 'boolean', loc);
               } else {
                 objLabels = mergeLabelSets(objLabels, web.taintedLabels);
               }
             }
           } else if (arg && arg.kind === D.V.OBJECT && arg.objId) {
             const c = D.overlayGet(state.heap, arg.objId);
+            const absorbPairEntry = (entry) => {
+              if (entry && entry.kind === D.V.OBJECT && entry.objId) {
+                const ec = D.overlayGet(state.heap, entry.objId);
+                if (ec && ec.fields) {
+                  const ek = ec.fields['0'];
+                  const ev = ec.fields['1'] || D.concrete(undefined, undefined, loc);
+                  if (ek && ek.kind === D.V.CONCRETE && ek.value != null) {
+                    const ks = String(ek.value);
+                    fields[ks] = fields[ks] ? D.join(fields[ks], ev) : ev;
+                  } else if (ev && ev.labels && ev.labels.size > 0) {
+                    objLabels = mergeLabelSets(objLabels, ev.labels);
+                  }
+                }
+              }
+            };
             if (isMapCell(arg, c)) {
               const me = collectMapEntries(c, loc);
               for (const ent of me.entries) {
@@ -416,23 +555,25 @@ function createObjectBuiltins(deps) {
               if (me.hasDynamic && me.joinedVals && me.joinedVals.labels && me.joinedVals.labels.size > 0) {
                 objLabels = mergeLabelSets(objLabels, me.joinedVals.labels);
               }
-            } else if (c && c.fields) {
+            } else if (c && (isGeneratorCell(arg, c) || isSetCell(arg, c))) {
+              if (c.entries) {
+                for (const k in c.entries) absorbPairEntry(c.entries[k]);
+              }
+              const anyItem = D.cellMeta(c, 'any');
+              if (anyItem) absorbPairEntry(anyItem);
+            } else if (c && isArrayCell(arg, c) && c.fields) {
               for (const k in c.fields) {
                 if (k === 'length' && c.kind === 'Array') continue;
-                if (k === '__widened__' && c.kind === 'Generator') continue;
-                const entry = c.fields[k];
-                if (entry && entry.kind === D.V.OBJECT && entry.objId) {
-                  const ec = D.overlayGet(state.heap, entry.objId);
-                  if (ec && ec.fields) {
-                    const ek = ec.fields['0'];
-                    const ev = ec.fields['1'] || D.concrete(undefined, undefined, loc);
-                    if (ek && ek.kind === D.V.CONCRETE && ek.value != null) {
-                      const ks = String(ek.value);
-                      fields[ks] = fields[ks] ? D.join(fields[ks], ev) : ev;
-                    } else if (ev && ev.labels && ev.labels.size > 0) {
-                      objLabels = mergeLabelSets(objLabels, ev.labels);
-                    }
-                  }
+                absorbPairEntry(c.fields[k]);
+              }
+            } else if (c) {
+              const customIt = await materializeCustomIterable(ctx, state, instr, arg, false, loc);
+              if (customIt) {
+                state = customIt.state;
+                for (let ci = 0; ci < customIt.items.length; ci++) absorbPairEntry(customIt.items[ci]);
+              } else if (c.fields) {
+                for (const k in c.fields) {
+                  absorbPairEntry(c.fields[k]);
                 }
               }
             }
@@ -443,9 +584,11 @@ function createObjectBuiltins(deps) {
               return { state, value: D.opaque(reached.chainIds, 'Object', loc, objLabels) };
             }
           }
-          const cell = Object.freeze({
+          const cellObj = {
             kind: 'object', fields: Object.freeze(fields), typeName: null, origin: loc,
-          });
+          };
+          if (meta) cellObj.meta = Object.freeze(meta);
+          const cell = Object.freeze(cellObj);
           state = writeHeapCell(state, objId, cell);
           let ref = D.objectRef(objId, null, loc);
           if (objLabels.size > 0) ref = D.withLabels(ref, objLabels);
@@ -455,27 +598,66 @@ function createObjectBuiltins(deps) {
         case 'hasOwn': {
           const objArg = unwrapPromiseValue(effectiveArgs[0]);
           const keyArg = unwrapPromiseValue(effectiveArgs[1]);
+          if (objArg && objArg.kind === D.V.OBJECT && objArg.objId) {
+            const pc = D.overlayGet(state.heap, objArg.objId);
+            if (pc && pc.kind === 'Proxy') {
+              const chain = resolveProxyChain(state, objArg, 'getOwnPropertyDescriptor');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (chain.revoked) state = markMayThrow(state);
+              let trapKey = keyArg || D.concrete(undefined, undefined, loc);
+              if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string') {
+                let sk = D.concrete(String(trapKey.value), 'string', loc, trapKey.labels);
+                if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
+                  sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+                }
+                trapKey = sk;
+              }
+              let acc = null;
+              for (const tr of chain.traps) {
+                const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+                state = r.state;
+                for (const dv of D.disjunctVariants(r.value)) {
+                  if (!dv || dv.kind === D.V.BOTTOM) continue;
+                  const b = (dv.kind === D.V.CONCRETE && dv.value === undefined)
+                    ? D.concrete(false, 'boolean', loc)
+                    : (dv.kind === D.V.OBJECT ? D.concrete(true, 'boolean', loc) : D.opaque([], 'Boolean', loc));
+                  acc = acc ? D.join(acc, b) : b;
+                }
+              }
+              for (const pt of chain.targets) {
+                const tv2 = evalObjectHasKey(state, pt, keyArg, false, loc, ctx.typeDB) || D.opaque([], 'Boolean', loc);
+                acc = acc ? D.join(acc, tv2) : tv2;
+              }
+              return { state, value: acc || D.opaque([], 'Boolean', loc) };
+            }
+          }
           const resVal = evalObjectHasKey(state, objArg, keyArg, false, loc, ctx.typeDB);
           return { state, value: resVal || D.opaque([], 'Boolean', loc) };
         }
         case 'getPrototypeOf': {
           ctx._builtinProtoTouched = true;
-          const arg = unwrapPromiseValue(effectiveArgs[0]);
+          let arg = unwrapPromiseValue(effectiveArgs[0]);
           if (arg && arg.kind === D.V.OBJECT && arg.objId) {
             const pc = D.overlayGet(state.heap, arg.objId);
-            if (pc && pc.kind === 'Proxy' && pc.fields) {
-              if (pc.fields.__revoked__ && pc.fields.__revoked__.kind === D.V.CONCRETE && pc.fields.__revoked__.value === true) {
+            if (pc && pc.kind === 'Proxy') {
+              const chain = resolveProxyChain(state, arg, 'getPrototypeOf');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
                 return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
               }
-              const pTarget = pc.fields.__proxyTarget__;
-              const pHandler = pc.fields.__proxyHandler__;
-              const gpTrap = getProxyTrap(state, pHandler, 'getPrototypeOf');
-              if (gpTrap) {
-                const r = await invokeCalleeValue(ctx, state, instr, gpTrap, pHandler, [pTarget], loc);
-                return { state: r.state, value: r.value };
+              if (chain.revoked) state = markMayThrow(state);
+              if (chain.traps.length > 0 && chain.targets.length === 0) {
+                let trapVal = null;
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                  state = r.state;
+                  trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
+                }
+                return { state, value: trapVal || D.opaque([], 'Object', loc) };
               }
-              if (pTarget && pTarget !== arg) {
-                return await handle(ctx, state, instr, tv, [pTarget], loc, weak, m);
+              if (chain.targets.length > 0) {
+                arg = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
               }
             }
           }
@@ -512,11 +694,22 @@ function createObjectBuiltins(deps) {
                 return D.objectRef('builtin:Object.prototype', 'Object', loc);
               }
               const c = D.overlayGet(state.heap, v.objId);
-              if (c && (c.proto === null || c.nullProto)) {
-                return D.concrete(null, 'null', loc);
-              }
-              if (c && typeof c.proto === 'string') {
-                return D.objectRef(c.proto, 'Object', loc);
+              if (c) {
+                const protos = D.cellProtos(c);
+                if (protos.length > 0) {
+                  let pAcc = null;
+                  for (let pi = 0; pi < protos.length; pi++) {
+                    const pVal = protos[pi] === null
+                      ? D.concrete(null, 'null', loc)
+                      : D.objectRef(protos[pi], 'Object', loc);
+                    pAcc = pAcc ? D.join(pAcc, pVal, ctx.typeDB) : pVal;
+                  }
+                  if (c.protoUnknown) {
+                    const defP = D.objectRef('builtin:Object.prototype', 'Object', loc);
+                    pAcc = pAcc ? D.join(pAcc, defP, ctx.typeDB) : defP;
+                  }
+                  return pAcc;
+                }
               }
               if (c && (c.kind === 'Array' || v.typeName === 'Array')) {
                 const protoId = 'builtin:Array.prototype';
@@ -549,7 +742,7 @@ function createObjectBuiltins(deps) {
           let acc = null;
           for (let i = 0; i < vars.length; i++) {
             const p = getProtoSingle(vars[i]);
-            acc = acc ? D.join(acc, p) : p;
+            acc = acc ? D.join(acc, p, ctx.typeDB) : p;
           }
           if (acc && acc.kind === D.V.BOTTOM) {
             return { state, value: D.bottom(), threw: true };
@@ -557,70 +750,96 @@ function createObjectBuiltins(deps) {
           return { state, value: acc || D.opaque([], 'Object', loc) };
         }
         case 'setPrototypeOf': {
-          const target = unwrapPromiseValue(effectiveArgs[0]);
+          const origTarget = unwrapPromiseValue(effectiveArgs[0]);
           const proto = unwrapPromiseValue(effectiveArgs[1]);
-          if (target && target.kind === D.V.OBJECT && target.objId) {
-            const tc = D.overlayGet(state.heap, target.objId);
-            if (tc && tc.kind === 'Proxy' && tc.fields) {
-              if (tc.fields.__revoked__ && tc.fields.__revoked__.kind === D.V.CONCRETE && tc.fields.__revoked__.value === true) {
+          const protoSet = new Set();
+          let protoUnknown = false;
+          for (const pv of D.disjunctVariants(proto)) {
+            if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+              protoSet.add(null);
+            } else if (pv && pv.kind === D.V.OBJECT && pv.objId) {
+              protoSet.add(pv.objId);
+            } else if (pv && pv.kind !== D.V.BOTTOM) {
+              protoUnknown = true;
+            }
+          }
+          const tVars = D.disjunctVariants(origTarget);
+          const isMultiTarget = weak || tVars.length > 1;
+          for (let ti = 0; ti < tVars.length; ti++) {
+            let target = tVars[ti];
+            if (!target || target.kind !== D.V.OBJECT || !target.objId) continue;
+            let tc = D.overlayGet(state.heap, target.objId);
+            if (tc && tc.kind === 'Proxy') {
+              const chain = resolveProxyChain(state, target, 'setPrototypeOf');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
                 return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
               }
-              const pTarget = tc.fields.__proxyTarget__;
-              const pHandler = tc.fields.__proxyHandler__;
-              const spTrap = getProxyTrap(state, pHandler, 'setPrototypeOf');
-              if (spTrap) {
-                const r = await invokeCalleeValue(ctx, state, instr, spTrap, pHandler, [pTarget, proto], loc);
-                return { state: r.state, value: target };
+              if (chain.revoked) state = markMayThrow(state);
+              for (const tr of chain.traps) {
+                const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, proto], loc);
+                state = r.state;
               }
-              if (pTarget && pTarget !== target) {
-                const fr = await handle(ctx, state, instr, tv, [pTarget, proto], loc, weak, m);
-                return { state: fr.state, value: target };
+              const subWeak = isMultiTarget || chain.targets.length > 1 || chain.traps.length > 0;
+              for (let ci = 0; ci < chain.targets.length; ci++) {
+                const nextTgt = chain.targets[ci];
+                if (!nextTgt || nextTgt.kind !== D.V.OBJECT || !nextTgt.objId) continue;
+                const ntc = D.overlayGet(state.heap, nextTgt.objId);
+                if (!ntc) continue;
+                if (ntc.nonExtensible) { state = markMayThrow(state); continue; }
+                const nextCellObj = Object.assign({}, ntc);
+                D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
+                state = replaceHeapCell(state, nextTgt.objId, Object.freeze(nextCellObj), subWeak);
               }
+              continue;
             }
             if (tc && tc.nonExtensible) {
-              return { state: markMayThrow(state), value: target };
+              state = markMayThrow(state);
+              continue;
             }
             if (tc) {
-              const isNullP = !!(proto && proto.kind === D.V.CONCRETE && proto.value === null);
-              const nextProto = isNullP
-                ? null
-                : ((proto && proto.kind === D.V.OBJECT && proto.objId) ? proto.objId : undefined);
-              const nextCell = Object.freeze(Object.assign({}, tc, {
-                proto: nextProto,
-                nullProto: isNullP,
-              }));
-              state = replaceHeapCell(state, target.objId, nextCell, false);
+              const nextCellObj = Object.assign({}, tc);
+              D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
+              state = replaceHeapCell(state, target.objId, Object.freeze(nextCellObj), isMultiTarget);
             }
-            return { state, value: target };
           }
-          return { state, value: target || D.opaque([], 'Object', loc) };
+          return { state, value: origTarget || D.opaque([], 'Object', loc) };
         }
         case 'create': {
           const proto = unwrapPromiseValue(effectiveArgs[0]);
           const propsArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
           const objId = siteObjId(ctx, state, instr, 'oc');
           const fields = Object.create(null);
-          const isNullProto = !!(proto && proto.kind === D.V.CONCRETE && proto.value === null);
-          const protoId = isNullProto
-            ? null
-            : ((proto && proto.kind === D.V.OBJECT && proto.objId) ? proto.objId : undefined);
+          const protoSet = new Set();
+          let protoUnknown = false;
+          for (const pv of D.disjunctVariants(proto)) {
+            if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+              protoSet.add(null);
+            } else if (pv && pv.kind === D.V.OBJECT && pv.objId) {
+              protoSet.add(pv.objId);
+            } else if (pv && pv.kind !== D.V.BOTTOM) {
+              protoUnknown = true;
+            }
+          }
           const cellObj = {
             kind: 'object',
             fields: Object.freeze(fields),
             typeName: 'Object',
             origin: loc,
           };
-          if (protoId !== undefined) cellObj.proto = protoId;
-          if (isNullProto) cellObj.nullProto = true;
+          D.applyProtoSet(cellObj, protoSet, protoUnknown);
           state = writeHeapCell(state, objId, Object.freeze(cellObj));
           const createdRef = D.objectRef(objId, 'Object', loc);
           if (propsArg && propsArg.kind === D.V.OBJECT && propsArg.objId) {
             const pc = D.overlayGet(state.heap, propsArg.objId);
             if (pc && pc.fields) {
               for (const ks in pc.fields) {
-                if (isInternalFieldKey(ks)) continue;
                 if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
-                state = await definePropertyOnTarget(ctx, state, instr, createdRef, ks, unwrapPromiseValue(pc.fields[ks]), loc, false);
+                state = await definePropertyOnTarget(ctx, state, instr, createdRef, ks, unwrapPromiseValue(pc.fields[ks]), loc, false, false);
+              }
+            }
+            if (pc && pc.symbols) {
+              for (const sk in pc.symbols) {
+                state = await definePropertyOnTarget(ctx, state, instr, createdRef, sk, unwrapPromiseValue(pc.symbols[sk]), loc, false, true);
               }
             }
           }
@@ -676,14 +895,20 @@ function createObjectBuiltins(deps) {
           const arg = unwrapPromiseValue(effectiveArgs[0]);
           if (arg && arg.kind === D.V.OBJECT && arg.objId) {
             const c = D.overlayGet(state.heap, arg.objId);
-            if (c && c.fields) {
+            if (c) {
+              const seen = new Set();
               const syms = [];
-              for (const k in c.fields) {
-                if (k.startsWith('__sym:')) {
-                  const symName = k.slice('__sym:'.length);
-                  syms.push(Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: symName })));
+              const collectSymMap = (mp) => {
+                if (!mp) return;
+                for (const k in mp) {
+                  if (seen.has(k)) continue;
+                  seen.add(k);
+                  syms.push(Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: k })));
                 }
-              }
+              };
+              collectSymMap(c.symbols);
+              collectSymMap(c.symbolGetters);
+              collectSymMap(c.symbolSetters);
               const res = allocArrayFromValues(ctx, state, instr, 'osym', syms, syms.length, loc);
               return { state: res.state, value: res.ref };
             }
@@ -694,31 +919,37 @@ function createObjectBuiltins(deps) {
         case 'getOwnPropertyDescriptor': {
           const arg = unwrapPromiseValue(effectiveArgs[0]);
           const keyVal = unwrapPromiseValue(effectiveArgs[1]);
-          const keyCands = (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol')
-            ? ['__sym:' + (keyVal.symbolName || 'any')]
+          const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+          const keyCands = isSymKey
+            ? [keyVal.symbolName || 'any']
             : extractStringCandidates(keyVal);
           if (arg && arg.kind === D.V.OBJECT && arg.objId && keyCands.length === 1) {
-            const c = D.overlayGet(state.heap, arg.objId);
-            if (c && c.kind === 'Proxy' && c.fields) {
-              if (c.fields.__revoked__ && c.fields.__revoked__.kind === D.V.CONCRETE && c.fields.__revoked__.value === true) {
+            let c = D.overlayGet(state.heap, arg.objId);
+            if (c && c.kind === 'Proxy') {
+              const chain = resolveProxyChain(state, arg, 'getOwnPropertyDescriptor');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
                 return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
               }
-              const pTarget = c.fields.__proxyTarget__;
-              const pHandler = c.fields.__proxyHandler__;
-              const gopdTrap = getProxyTrap(state, pHandler, 'getOwnPropertyDescriptor');
-              if (gopdTrap) {
-                const r = await invokeCalleeValue(
-                  ctx, state, instr, gopdTrap, pHandler,
-                  [pTarget, keyVal || D.concrete(keyCands[0], 'string', loc)], loc
-                );
-                return { state: r.state, value: r.value };
+              if (chain.revoked) state = markMayThrow(state);
+              if (chain.traps.length > 0 && chain.targets.length === 0) {
+                let trapVal = null;
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(
+                    ctx, state, instr, tr.trap, tr.handler,
+                    [tr.target, keyVal || D.concrete(keyCands[0], 'string', loc)], loc
+                  );
+                  state = r.state;
+                  trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
+                }
+                return { state, value: trapVal || D.opaque([], 'Object', loc) };
               }
-              if (pTarget && pTarget !== arg) {
-                return await handle(ctx, state, instr, tv, [pTarget, keyVal], loc, weak, m);
-              }
+              const nextTgt = chain.targets[0];
+              c = (nextTgt && nextTgt.kind === D.V.OBJECT && nextTgt.objId)
+                ? D.overlayGet(state.heap, nextTgt.objId)
+                : null;
             }
-            if (c && c.fields) {
-              return buildDescriptorObj(ctx, state, instr, c, keyCands[0], 'gopd', loc);
+            if (c) {
+              return buildDescriptorObj(ctx, state, instr, c, keyCands[0], 'gopd', loc, isSymKey);
             }
           }
           return { state, value: D.opaque([], 'Object', loc) };
@@ -731,33 +962,138 @@ function createObjectBuiltins(deps) {
             : ((variants.length === 1 && variants[0].kind === D.V.CLOSURE && variants[0].fnCell)
               ? variants[0].fnCell : null);
           if (cid) {
-            const c = D.overlayGet(state.heap, cid);
-            if (c && c.fields) {
+            let c = D.overlayGet(state.heap, cid);
+            if (c && c.kind === 'Proxy') {
+              const origProxy = variants[0];
+              const ownChain = resolveProxyChain(state, origProxy, 'ownKeys');
+              if (ownChain.revoked && ownChain.traps.length === 0 && ownChain.targets.length === 0) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (ownChain.revoked) state = markMayThrow(state);
+              const descChain = resolveProxyChain(state, origProxy, 'getOwnPropertyDescriptor');
               const outFields = Object.create(null);
+              let outSymbols = null;
               let dIdx = 0;
               const seenKeys = new Set();
-              for (const k in c.fields) {
-                let realKey = null;
-                if (k.startsWith(GETTER_PREFIX) && k.endsWith(ACCESSOR_SUFFIX)) {
-                  realKey = k.slice(GETTER_PREFIX.length, -ACCESSOR_SUFFIX.length);
-                } else if (k.startsWith(SETTER_PREFIX) && k.endsWith(ACCESSOR_SUFFIX)) {
-                  realKey = k.slice(SETTER_PREFIX.length, -ACCESSOR_SUFFIX.length);
-                } else if (!isInternalFieldKey(k)) {
-                  realKey = k;
+              const addDescForKey = async (kStr, isSym, rawKeyVal) => {
+                if (seenKeys.has((isSym ? 'S:' : 'P:') + kStr)) return;
+                seenKeys.add((isSym ? 'S:' : 'P:') + kStr);
+                let dVal = null;
+                for (const tr of descChain.traps) {
+                  const trapKey = rawKeyVal || (isSym
+                    ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: kStr }))
+                    : D.concrete(kStr, 'string', loc));
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+                  state = r.state;
+                  dVal = dVal ? D.join(dVal, r.value, ctx.typeDB) : r.value;
                 }
-                if (!realKey || seenKeys.has(realKey)) continue;
-                seenKeys.add(realKey);
-                const bd = buildDescriptorObj(ctx, state, instr, c, realKey, 'gpd' + (dIdx++), loc);
-                state = bd.state;
-                outFields[realKey] = bd.value;
+                for (const pt of descChain.targets) {
+                  const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+                  if (ptc) {
+                    const bd = buildDescriptorObj(ctx, state, instr, ptc, kStr, 'gpd' + (dIdx++), loc, isSym);
+                    state = bd.state;
+                    dVal = dVal ? D.join(dVal, bd.value, ctx.typeDB) : bd.value;
+                  }
+                }
+                if (dVal && !(dVal.kind === D.V.CONCRETE && dVal.value === undefined)) {
+                  if (isSym) {
+                    if (!outSymbols) outSymbols = Object.create(null);
+                    outSymbols[kStr] = dVal;
+                  } else {
+                    outFields[kStr] = dVal;
+                  }
+                }
+              };
+              if (ownChain.traps.length > 0 && ownChain.targets.length === 0) {
+                for (const tr of ownChain.traps) {
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                  state = r.state;
+                  for (const kv of D.disjunctVariants(r.value)) {
+                    if (kv && kv.kind === D.V.OBJECT && kv.objId) {
+                      const kc = D.overlayGet(state.heap, kv.objId);
+                      if (kc && isArrayCell(kv, kc)) {
+                        const info = inspectArrayCell(kc);
+                        const len = info.exactLen !== null ? info.exactLen : info.numKeys.length;
+                        for (let ki = 0; ki < len; ki++) {
+                          const el = info.fields[String(ki)];
+                          if (!el) continue;
+                          if (el.kind === D.V.OPAQUE && el.typeName === 'Symbol') {
+                            await addDescForKey(el.symbolName || 'any', true, el);
+                          } else {
+                            for (const ks of extractStringCandidates(el)) {
+                              await addDescForKey(ks, false, el);
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                for (const pt of ownChain.targets) {
+                  const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+                  if (!ptc) continue;
+                  for (const mp of [ptc.fields, ptc.getters, ptc.setters]) {
+                    if (mp) for (const k in mp) await addDescForKey(k, false, null);
+                  }
+                  for (const mp of [ptc.symbols, ptc.symbolGetters, ptc.symbolSetters]) {
+                    if (mp) for (const k in mp) await addDescForKey(k, true, null);
+                  }
+                }
               }
               const resId = siteObjId(ctx, state, instr, 'gpds');
-              const resCell = Object.freeze({
+              const resCellObj = {
                 kind: 'Object',
                 fields: Object.freeze(outFields),
                 typeName: 'Object',
                 origin: loc,
-              });
+              };
+              if (outSymbols) resCellObj.symbols = Object.freeze(outSymbols);
+              state = replaceHeapCell(state, resId, Object.freeze(resCellObj), false);
+              return { state, value: D.objectRef(resId, 'Object', loc) };
+            }
+            if (c) {
+              const outFields = Object.create(null);
+              let outSymbols = null;
+              let dIdx = 0;
+              const seenKeys = new Set();
+              const addStringKeys = (mp) => {
+                if (!mp) return;
+                for (const k in mp) {
+                  if (seenKeys.has(k)) continue;
+                  seenKeys.add(k);
+                  const bd = buildDescriptorObj(ctx, state, instr, c, k, 'gpd' + (dIdx++), loc, false);
+                  state = bd.state;
+                  outFields[k] = bd.value;
+                }
+              };
+              addStringKeys(c.fields);
+              addStringKeys(c.getters);
+              addStringKeys(c.setters);
+              const seenSyms = new Set();
+              const addSymKeys = (mp) => {
+                if (!mp) return;
+                for (const k in mp) {
+                  if (seenSyms.has(k)) continue;
+                  seenSyms.add(k);
+                  const bd = buildDescriptorObj(ctx, state, instr, c, k, 'gpd' + (dIdx++), loc, true);
+                  state = bd.state;
+                  if (!outSymbols) outSymbols = Object.create(null);
+                  outSymbols[k] = bd.value;
+                }
+              };
+              addSymKeys(c.symbols);
+              addSymKeys(c.symbolGetters);
+              addSymKeys(c.symbolSetters);
+              const resId = siteObjId(ctx, state, instr, 'gpds');
+              const resCellObj = {
+                kind: 'Object',
+                fields: Object.freeze(outFields),
+                typeName: 'Object',
+                origin: loc,
+              };
+              if (outSymbols) resCellObj.symbols = Object.freeze(outSymbols);
+              const resCell = Object.freeze(resCellObj);
               state = replaceHeapCell(state, resId, resCell, false);
               return { state, value: D.objectRef(resId, 'Object', loc) };
             }
@@ -774,14 +1110,15 @@ function createObjectBuiltins(deps) {
           if (target.kind === D.V.CONCRETE && (target.value === null || typeof target.value !== 'object')) {
             return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
           }
-          const keyCands = (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol')
-            ? ['__sym:' + (keyVal.symbolName || 'any')]
+          const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+          const keyCands = isSymKey
+            ? [keyVal.symbolName || 'any']
             : extractStringCandidates(keyVal);
           const targetVariants = D.disjunctVariants(target);
           const w = targetVariants.length > 1 || keyCands.length > 1;
           for (const ks of keyCands) {
             for (const tgt of targetVariants) {
-              state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w);
+              state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, isSymKey);
             }
           }
           return { state, value: target };
@@ -797,15 +1134,22 @@ function createObjectBuiltins(deps) {
           }
           if (propsObj && propsObj.kind === D.V.OBJECT && propsObj.objId) {
             const pc = D.overlayGet(state.heap, propsObj.objId);
+            const targetVariants = D.disjunctVariants(target);
+            const w = targetVariants.length > 1;
             if (pc && pc.fields) {
-              const targetVariants = D.disjunctVariants(target);
-              const w = targetVariants.length > 1;
               for (const ks in pc.fields) {
-                if (isInternalFieldKey(ks)) continue;
                 if (pc.nonEnum && pc.nonEnum.has(ks)) continue;
                 const descVal = unwrapPromiseValue(pc.fields[ks]);
                 for (const tgt of targetVariants) {
-                  state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w);
+                  state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, false);
+                }
+              }
+            }
+            if (pc && pc.symbols) {
+              for (const sk in pc.symbols) {
+                const descVal = unwrapPromiseValue(pc.symbols[sk]);
+                for (const tgt of targetVariants) {
+                  state = await definePropertyOnTarget(ctx, state, instr, tgt, sk, descVal, loc, w, true);
                 }
               }
             }
@@ -817,6 +1161,7 @@ function createObjectBuiltins(deps) {
           const cb = effectiveArgs[1];
           const objId = siteObjId(ctx, state, instr, 'ogb');
           const fields = Object.create(null);
+          let meta = null;
           const groupBuckets = new Map();
           const addBucket = (kStr, elem) => {
             let arr = groupBuckets.get(kStr);
@@ -853,6 +1198,45 @@ function createObjectBuiltins(deps) {
                   dynamicElems = info.joinedElems;
                 }
               }
+            } else if (ic) {
+              let iterItems = null;
+              let iterExact = false;
+              if (isSetCell(itemsArg, ic) || isGeneratorCell(itemsArg, ic)) {
+                const se = collectSetElements(ic);
+                iterItems = se.items;
+                iterExact = se.exact;
+              } else if (isMapCell(itemsArg, ic)) {
+                const me = collectMapEntries(ic, loc);
+                iterExact = !me.hasDynamic;
+                iterItems = [];
+                for (let i = 0; i < me.entries.length; i++) {
+                  const pair = allocArrayFromValues(ctx, state, instr, 'ogbm' + i, [me.entries[i].key, me.entries[i].val], 2, loc);
+                  state = pair.state;
+                  iterItems.push(pair.ref);
+                }
+              } else {
+                const customIt = await materializeCustomIterable(ctx, state, instr, itemsArg, false, loc);
+                if (customIt) {
+                  state = customIt.state;
+                  iterItems = customIt.items;
+                  iterExact = customIt.exact;
+                }
+              }
+              if (iterItems) {
+                for (let i = 0; i < iterItems.length; i++) {
+                  const elem = iterItems[i];
+                  const idxVal = iterExact ? D.concrete(i, 'number', loc) : D.interval(0, Infinity, loc, undefined, true);
+                  if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+                    const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, idxVal], loc);
+                    state = r.state;
+                    const kc = extractStringCandidates(r.value);
+                    if (kc.length === 1) addBucket(kc[0], elem);
+                    else dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+                  } else {
+                    dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+                  }
+                }
+              }
             }
           } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP)) {
             const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
@@ -877,11 +1261,14 @@ function createObjectBuiltins(deps) {
           if (dynamicElems) {
             const dArr = allocArrayFromValues(ctx, state, instr, 'ogbd', [dynamicElems], null, loc);
             state = dArr.state;
-            fields.__any__ = dArr.ref;
+            meta = Object.create(null);
+            meta.any = dArr.ref;
           }
-          state = writeHeapCell(state, objId, Object.freeze({
+          const cellObj = {
             kind: 'Object', fields: Object.freeze(fields), typeName: null, origin: loc,
-          }));
+          };
+          if (meta) cellObj.meta = Object.freeze(meta);
+          state = writeHeapCell(state, objId, Object.freeze(cellObj));
           const reached = collectReachableHeapTaint(state, itemsArg ? [itemsArg] : []);
           let ref = D.objectRef(objId, null, loc);
           if (reached.labels.size > 0) ref = D.withLabels(ref, reached.labels);
@@ -897,11 +1284,15 @@ function createObjectBuiltins(deps) {
       const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
       const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
       const proxyId = siteObjId(ctx, state, instr, 'prxp');
-      const pFields = Object.create(null);
-      pFields.__proxyTarget__ = pTarget;
-      pFields.__proxyHandler__ = pHandler;
+      const pMeta = Object.create(null);
+      pMeta.proxyTarget = pTarget;
+      pMeta.proxyHandler = pHandler;
       state = writeHeapCell(state, proxyId, Object.freeze({
-        kind: 'Proxy', fields: Object.freeze(pFields), typeName: pTarget.typeName || null, origin: loc,
+        kind: 'Proxy',
+        fields: Object.freeze(Object.create(null)),
+        meta: Object.freeze(pMeta),
+        typeName: pTarget.typeName || null,
+        origin: loc,
       }));
       let proxyRef = D.objectRef(proxyId, pTarget.typeName || null, loc);
       if (pTarget.labels && pTarget.labels.size > 0) proxyRef = D.withLabels(proxyRef, pTarget.labels);
@@ -923,40 +1314,62 @@ function createObjectBuiltins(deps) {
       if (m === 'get') {
         const target = unwrapPromiseValue(effectiveArgs[0]);
         const keyVal = unwrapPromiseValue(effectiveArgs[1]);
+        const hasReceiver = effectiveArgs.length >= 3;
+        const receiverVal = hasReceiver ? unwrapPromiseValue(effectiveArgs[2]) : target;
         if (!target || target.kind === D.V.BOTTOM) {
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
-        const keyCands = extractStringCandidates(keyVal);
+        const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+        const keyCands = isSymKey
+          ? [keyVal.symbolName || 'any']
+          : extractStringCandidates(keyVal);
         if (keyCands.length > 0) {
           let joined = null;
+          const accNs = isSymKey ? 'symbol' : 'field';
           for (const ks of keyCands) {
-            for (const tgt of D.disjunctVariants(target)) {
-              if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
-                const tc = D.overlayGet(state.heap, tgt.objId);
-                if (tc && tc.kind === 'Proxy' && tc.fields) {
-                  if (tc.fields.__revoked__ && tc.fields.__revoked__.kind === D.V.CONCRETE && tc.fields.__revoked__.value === true) {
-                    return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-                  }
-                  const pTarget = tc.fields.__proxyTarget__;
-                  const pHandler = tc.fields.__proxyHandler__;
-                  const getTrap = getProxyTrap(state, pHandler, 'get');
-                  if (getTrap) {
-                    const receiver = effectiveArgs.length >= 3 ? effectiveArgs[2] : tgt;
-                    const r = await invokeCalleeValue(ctx, state, instr, getTrap, pHandler,
-                      [pTarget, D.concrete(ks, 'string', loc), receiver], loc);
-                    state = r.state;
-                    joined = joined ? D.join(joined, r.value) : r.value;
-                    continue;
-                  }
-                  if (pTarget) {
-                    const pv = propLookupForVariant(ctx, state, pTarget, { propName: ks }, loc);
-                    joined = joined ? D.join(joined, pv) : pv;
-                    continue;
+            const lookupInstr = isSymKey ? { propName: ks, propKind: 'symbol' } : { propName: ks };
+            const readOne = async (tgtObj, rcv) => {
+              const getters = accessorClosures(state, tgtObj, 'get', ks, accNs);
+              if (getters.length > 0) {
+                let gOut = null;
+                for (let gi = 0; gi < getters.length; gi++) {
+                  const r = await invokeCalleeValue(ctx, state, instr, getters[gi], rcv, [], loc);
+                  state = r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    gOut = gOut ? D.join(gOut, r.value, ctx.typeDB) : r.value;
                   }
                 }
+                return gOut || D.concrete(undefined, undefined, loc);
               }
-              const v = propLookupForVariant(ctx, state, tgt, { propName: ks }, loc);
-              joined = joined ? D.join(joined, v) : v;
+              return propLookupForVariant(ctx, state, tgtObj, lookupInstr, loc);
+            };
+            for (const tgt of D.disjunctVariants(target)) {
+              const effRcv = hasReceiver ? receiverVal : tgt;
+              if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                const tc = D.overlayGet(state.heap, tgt.objId);
+                if (tc && tc.kind === 'Proxy') {
+                  const chain = resolveProxyChain(state, tgt, 'get');
+                  if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                    return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  }
+                  if (chain.revoked) state = markMayThrow(state);
+                  for (const tr of chain.traps) {
+                    const trapRcv = hasReceiver ? receiverVal : tr.proxy;
+                    const trapKey = isSymKey ? keyVal : D.concrete(ks, 'string', loc);
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler,
+                      [tr.target, trapKey, trapRcv], loc);
+                    state = r.state;
+                    joined = joined ? D.join(joined, r.value, ctx.typeDB) : r.value;
+                  }
+                  for (const pt of chain.targets) {
+                    const pv = await readOne(pt, effRcv);
+                    joined = joined ? D.join(joined, pv, ctx.typeDB) : pv;
+                  }
+                  continue;
+                }
+              }
+              const v = await readOne(tgt, effRcv);
+              joined = joined ? D.join(joined, v, ctx.typeDB) : v;
             }
           }
           return { state, value: joined || D.concrete(undefined, undefined, loc) };
@@ -968,75 +1381,118 @@ function createObjectBuiltins(deps) {
         const target = unwrapPromiseValue(effectiveArgs[0]);
         const keyVal = unwrapPromiseValue(effectiveArgs[1]);
         const val = effectiveArgs[2] || D.concrete(undefined, undefined, loc);
-        const keyCands = extractStringCandidates(keyVal);
+        const receiver = effectiveArgs.length >= 4 ? unwrapPromiseValue(effectiveArgs[3]) : undefined;
+        const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+        const keyCands = isSymKey
+          ? [keyVal.symbolName || 'any']
+          : extractStringCandidates(keyVal);
         if (target && target.kind !== D.V.BOTTOM && keyCands.length > 0) {
           const targetVariants = D.disjunctVariants(target);
           const w = targetVariants.length > 1 || keyCands.length > 1;
           for (const ks of keyCands) {
             for (const tgt of targetVariants) {
-              state = await writePropCore(ctx, state, tgt, ks, val, loc, w);
+              state = await writePropCore(ctx, state, tgt, ks, val, loc, w, isSymKey ? 'symbol' : undefined, receiver);
+            }
+          }
+        } else if (target && target.kind !== D.V.BOTTOM) {
+          const writeTgt = receiver || target;
+          const targetVariants = D.disjunctVariants(writeTgt);
+          for (const tgt of targetVariants) {
+            if (tgt && tgt.kind === D.V.OPAQUE && tgt.typeName && maybeEmitDynamicDomWriteSink) {
+              maybeEmitDynamicDomWriteSink(ctx, tgt, val, loc, 'Reflect.set(<dynamic>)');
+            } else if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+              const tc = D.overlayGet(state.heap, tgt.objId);
+              if (tc && !tc.frozen) {
+                const prevCw = D.cellMeta(tc, 'computedWrite');
+                const nextCw = prevCw ? D.join(prevCw, val) : val;
+                state = replaceHeapCell(state, tgt.objId, D.cellWithMeta(tc, 'computedWrite', nextCw), true);
+              }
             }
           }
         }
         return { state, value: D.opaque([], 'Boolean', loc) };
       }
       if (m === 'has') {
-        const target = unwrapPromiseValue(effectiveArgs[0]);
+        let target = unwrapPromiseValue(effectiveArgs[0]);
         const keyVal = unwrapPromiseValue(effectiveArgs[1]);
         if (target && target.kind === D.V.OBJECT && target.objId) {
           const tc = D.overlayGet(state.heap, target.objId);
-          if (tc && tc.kind === 'Proxy' && tc.fields) {
-            if (tc.fields.__revoked__ && tc.fields.__revoked__.kind === D.V.CONCRETE && tc.fields.__revoked__.value === true) {
+          if (tc && tc.kind === 'Proxy') {
+            const chain = resolveProxyChain(state, target, 'has');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
               return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
-            const pTarget = tc.fields.__proxyTarget__;
-            const pHandler = tc.fields.__proxyHandler__;
-            const hasTrap = getProxyTrap(state, pHandler, 'has');
-            if (hasTrap) {
-              const r = await invokeCalleeValue(ctx, state, instr, hasTrap, pHandler, [pTarget, keyVal], loc);
+            if (chain.revoked) state = markMayThrow(state);
+            let trapOut = null;
+            for (const trEntry of chain.traps) {
+              const r = await invokeCalleeValue(ctx, state, instr, trEntry.trap, trEntry.handler, [trEntry.target, keyVal], loc);
+              state = r.state;
               const tr = D.truthiness(r.value);
-              return {
-                state: r.state,
-                value: tr !== null ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr)) : D.opaque([], 'Boolean', loc),
-              };
+              const outB = tr !== null ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr)) : D.opaque([], 'Boolean', loc);
+              trapOut = trapOut ? D.join(trapOut, outB, ctx.typeDB) : outB;
             }
-            if (pTarget) {
-              const hr = evalObjectHasKey(state, pTarget, keyVal, true, loc, ctx.typeDB);
-              if (hr) return { state, value: hr };
+            if (chain.targets.length === 0) {
+              return { state, value: trapOut || D.opaque([], 'Boolean', loc) };
             }
+            target = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
+            const hr = evalObjectHasKey(state, target, keyVal, true, loc, ctx.typeDB);
+            const finalVal = trapOut && hr ? D.join(trapOut, hr, ctx.typeDB) : (hr || trapOut || D.opaque([], 'Boolean', loc));
+            return { state, value: finalVal };
           }
         }
         const hr = evalObjectHasKey(state, target, keyVal, true, loc, ctx.typeDB);
         return { state, value: hr || D.opaque([], 'Boolean', loc) };
       }
       if (m === 'ownKeys') {
-        const target = unwrapPromiseValue(effectiveArgs[0]);
+        let target = unwrapPromiseValue(effectiveArgs[0]);
         if (target && target.kind === D.V.OBJECT && target.objId) {
-          const tc = D.overlayGet(state.heap, target.objId);
-          if (tc && tc.kind === 'Proxy' && tc.fields) {
-            if (tc.fields.__revoked__ && tc.fields.__revoked__.kind === D.V.CONCRETE && tc.fields.__revoked__.value === true) {
+          let tc = D.overlayGet(state.heap, target.objId);
+          if (tc && tc.kind === 'Proxy') {
+            const chain = resolveProxyChain(state, target, 'ownKeys');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
               return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
-            const pTarget = tc.fields.__proxyTarget__;
-            const pHandler = tc.fields.__proxyHandler__;
-            const okTrap = getProxyTrap(state, pHandler, 'ownKeys');
-            if (okTrap) {
-              const r = await invokeCalleeValue(ctx, state, instr, okTrap, pHandler, [pTarget], loc);
-              return { state: r.state, value: r.value };
+            if (chain.revoked) state = markMayThrow(state);
+            if (chain.traps.length > 0 && chain.targets.length === 0) {
+              let trapVal = null;
+              for (const tr of chain.traps) {
+                const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                state = r.state;
+                trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
+              }
+              return { state, value: trapVal || D.opaque([], 'Array', loc) };
             }
-            if (pTarget && pTarget !== target) {
-              return await handle(ctx, state, instr, tv, [pTarget], loc, weak, 'ownKeys');
-            }
+            const nextTgt = chain.targets[0];
+            tc = (nextTgt && nextTgt.kind === D.V.OBJECT && nextTgt.objId)
+              ? D.overlayGet(state.heap, nextTgt.objId)
+              : null;
           }
-          if (tc && tc.fields) {
+          if (tc) {
             const items = [];
-            for (const k in tc.fields) {
-              if (k.startsWith('__sym:')) {
-                items.push(Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: k.slice('__sym:'.length) })));
-              } else if (!isInternalFieldKey(k)) {
+            const seenStr = new Set();
+            const collectStr = (mp) => {
+              if (!mp) return;
+              for (const k in mp) {
+                if (seenStr.has(k)) continue;
+                seenStr.add(k);
                 items.push(D.concrete(k, 'string', loc));
               }
-            }
+            };
+            collectStr(tc.fields);
+            collectStr(tc.getters);
+            collectStr(tc.setters);
+            const seenSym = new Set();
+            const collectSym = (mp) => {
+              if (!mp) return;
+              for (const k in mp) {
+                if (seenSym.has(k)) continue;
+                seenSym.add(k);
+                items.push(Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: k })));
+              }
+            };
+            collectSym(tc.symbols);
+            collectSym(tc.symbolGetters);
+            collectSym(tc.symbolSetters);
             const res = allocArrayFromValues(ctx, state, instr, 'rok', items, items.length, loc);
             return { state: res.state, value: res.ref };
           }
@@ -1048,12 +1504,13 @@ function createObjectBuiltins(deps) {
         const target = unwrapPromiseValue(effectiveArgs[0]);
         const keyVal = unwrapPromiseValue(effectiveArgs[1]);
         const descVal = unwrapPromiseValue(effectiveArgs[2]);
-        const keyCands = (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol')
-          ? ['__sym:' + (keyVal.symbolName || 'any')]
+        const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+        const keyCands = isSymKey
+          ? [keyVal.symbolName || 'any']
           : extractStringCandidates(keyVal);
         if (target && target.kind === D.V.OBJECT && keyCands.length > 0) {
           for (const ks of keyCands) {
-            state = await definePropertyOnTarget(ctx, state, instr, target, ks, descVal, loc, keyCands.length > 1);
+            state = await definePropertyOnTarget(ctx, state, instr, target, ks, descVal, loc, keyCands.length > 1, isSymKey);
           }
           return { state, value: D.concrete(true, 'boolean', loc) };
         }
@@ -1080,42 +1537,61 @@ function createObjectBuiltins(deps) {
         const fnVal = effectiveArgs[0];
         const thisArg = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
         const arrArg = effectiveArgs[2];
-        const callArgs = arrArg ? expandSpreadArgs(state, [arrArg], [0], loc) : [];
+        let callArgs = [];
+        if (arrArg) {
+          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc);
+          state = exp.state;
+          callArgs = exp.args;
+        }
         return await invokeCalleeValue(ctx, state, instr, fnVal, thisArg, callArgs, loc);
       }
       if (m === 'construct') {
         const ctorVal = unwrapPromiseValue(effectiveArgs[0]);
         const arrArg = effectiveArgs[1];
         const newTargetVal = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
-        const callArgs = arrArg ? expandSpreadArgs(state, [arrArg], [0], loc) : [];
+        let callArgs = [];
+        if (arrArg) {
+          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc);
+          state = exp.state;
+          callArgs = exp.args;
+        }
         const nextState = await applyConstructCore(ctx, state, instr, ctorVal, callArgs, loc, newTargetVal);
         return { state: nextState, value: D.getReg(nextState, instr.dest) };
       }
       if (m === 'deleteProperty') {
         const target = unwrapPromiseValue(effectiveArgs[0]);
         const keyVal = unwrapPromiseValue(effectiveArgs[1]);
-        const keyCands = extractStringCandidates(keyVal);
+        const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+        const keyCands = isSymKey
+          ? [keyVal.symbolName || 'any']
+          : extractStringCandidates(keyVal);
         if (target && target.kind === D.V.OBJECT && target.objId && keyCands.length === 1) {
           const tc = D.overlayGet(state.heap, target.objId);
-          if (tc && tc.kind === 'Proxy' && tc.fields) {
-            if (tc.fields.__revoked__ && tc.fields.__revoked__.kind === D.V.CONCRETE && tc.fields.__revoked__.value === true) {
+          if (tc && tc.kind === 'Proxy') {
+            const chain = resolveProxyChain(state, target, 'deleteProperty');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
               return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
-            const pTarget = tc.fields.__proxyTarget__;
-            const pHandler = tc.fields.__proxyHandler__;
-            const delTrap = getProxyTrap(state, pHandler, 'deleteProperty');
-            if (delTrap) {
-              const r = await invokeCalleeValue(ctx, state, instr, delTrap, pHandler, [pTarget, D.concrete(keyCands[0], 'string', loc)], loc);
-              return { state: r.state, value: r.value };
+            if (chain.revoked) state = markMayThrow(state);
+            let trapVal = null;
+            for (const tr of chain.traps) {
+              const trapKey = isSymKey ? keyVal : D.concrete(keyCands[0], 'string', loc);
+              const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+              state = r.state;
+              trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
             }
-            if (pTarget && pTarget.kind === D.V.OBJECT) {
-              state = deletePropFromObjectCell(state, pTarget, keyCands[0], false, loc);
-              return { state, value: D.concrete(true, 'boolean', loc) };
+            const multi = chain.traps.length + chain.targets.length > 1;
+            for (const pt of chain.targets) {
+              if (pt && pt.kind === D.V.OBJECT) {
+                state = deletePropFromObjectCell(state, pt, keyCands[0], multi, loc, isSymKey ? 'symbol' : undefined);
+              }
             }
+            return { state, value: trapVal || D.concrete(true, 'boolean', loc) };
           }
-          state = deletePropFromObjectCell(state, target, keyCands[0], false, loc);
+          state = deletePropFromObjectCell(state, target, keyCands[0], false, loc, isSymKey ? 'symbol' : undefined);
           const afterCell = D.overlayGet(state.heap, target.objId);
-          const ok = !(afterCell && (afterCell.frozen || afterCell.sealed) && afterCell.fields && hasOwn(afterCell.fields, keyCands[0]));
+          const checkMap = isSymKey ? (afterCell && afterCell.symbols) : (afterCell && afterCell.fields);
+          const ok = !(afterCell && (afterCell.frozen || afterCell.sealed) && checkMap && hasOwn(checkMap, keyCands[0]));
           return { state, value: D.concrete(ok, 'boolean', loc) };
         }
         return { state, value: D.opaque([], 'Boolean', loc) };
@@ -1124,8 +1600,100 @@ function createObjectBuiltins(deps) {
 
     // --- 4b1. Object.prototype.hasOwnProperty (`obj.hasOwnProperty(k)`) ---
     if (m === 'hasOwnProperty' && effectiveArgs.length >= 1) {
+      if (tv && tv.kind === D.V.OBJECT && tv.objId) {
+        const pc = D.overlayGet(state.heap, tv.objId);
+        if (pc && pc.kind === 'Proxy') {
+          return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), [tv, effectiveArgs[0]], loc, weak, 'hasOwn');
+        }
+      }
       const resVal = evalObjectHasKey(state, tv, effectiveArgs[0], false, loc);
       if (resVal) return { state, value: resVal };
+    }
+    // --- 4b2. Annex B Object.prototype.__defineGetter__ / __defineSetter__ ---
+    if ((m === '__defineGetter__' || m === '__defineSetter__') && effectiveArgs.length >= 2) {
+      const keyVal = unwrapPromiseValue(effectiveArgs[0]);
+      const fnVal = unwrapPromiseValue(effectiveArgs[1]);
+      const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+      const keyCands = isSymKey ? [keyVal.symbolName || 'any'] : extractStringCandidates(keyVal);
+      const tVars = D.disjunctVariants(tv);
+      const isMulti = weak || tVars.length > 1 || keyCands.length > 1;
+      const accMap = m === '__defineGetter__'
+        ? (isSymKey ? 'symbolGetters' : 'getters')
+        : (isSymKey ? 'symbolSetters' : 'setters');
+      const dataMap = isSymKey ? 'symbols' : 'fields';
+      if (fnVal && fnVal.kind !== D.V.BOTTOM && keyCands.length > 0) {
+        for (const t of tVars) {
+          if (!t || t.kind !== D.V.OBJECT || !t.objId) continue;
+          const cell0 = D.overlayGet(state.heap, t.objId);
+          if (!cell0) continue;
+          if (cell0.frozen || cell0.nonExtensible) {
+            state = markMayThrow(state);
+            continue;
+          }
+          for (const ks of keyCands) {
+            const cur = D.overlayGet(state.heap, t.objId);
+            const prevFn = D.cellMapGet(cur, accMap, ks);
+            const nextFn = (isMulti && prevFn !== undefined) ? D.join(prevFn, fnVal, ctx.typeDB) : fnVal;
+            const patch = Object.create(null);
+            patch[accMap] = Object.create(null);
+            patch[accMap][ks] = nextFn;
+            if (!isMulti && cur && cur[dataMap] && hasOwn(cur[dataMap], ks)) {
+              patch[dataMap] = Object.create(null);
+              patch[dataMap][ks] = undefined;
+            }
+            state = replaceHeapCell(state, t.objId, D.cellPatchMaps(cur, patch), isMulti);
+          }
+        }
+      }
+      return { state, value: D.concrete(undefined, undefined, loc) };
+    }
+    // --- 4b3. Annex B Object.prototype.__lookupGetter__ / __lookupSetter__ ---
+    if ((m === '__lookupGetter__' || m === '__lookupSetter__') && effectiveArgs.length >= 1) {
+      const keyVal = unwrapPromiseValue(effectiveArgs[0]);
+      const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+      const keyCands = isSymKey ? [keyVal.symbolName || 'any'] : extractStringCandidates(keyVal);
+      const accMap = m === '__lookupGetter__'
+        ? (isSymKey ? 'symbolGetters' : 'getters')
+        : (isSymKey ? 'symbolSetters' : 'setters');
+      const otherAccMap = m === '__lookupGetter__'
+        ? (isSymKey ? 'symbolSetters' : 'setters')
+        : (isSymKey ? 'symbolGetters' : 'getters');
+      const dataMap = isSymKey ? 'symbols' : 'fields';
+      if (keyCands.length > 0) {
+        let joined = null;
+        for (const t of D.disjunctVariants(tv)) {
+          if (!t || t.kind !== D.V.OBJECT || !t.objId) continue;
+          for (const ks of keyCands) {
+            const seen = new Set();
+            const stack = [t.objId];
+            let foundAny = false;
+            while (stack.length > 0) {
+              const cid = stack.pop();
+              if (!cid || seen.has(cid)) continue;
+              seen.add(cid);
+              const c = D.overlayGet(state.heap, cid);
+              if (!c) continue;
+              const hit = D.cellMapGet(c, accMap, ks);
+              if (hit !== undefined) {
+                foundAny = true;
+                joined = joined ? D.join(joined, hit, ctx.typeDB) : hit;
+                continue;
+              }
+              if (D.cellMapGet(c, otherAccMap, ks) !== undefined ||
+                  D.cellMapGet(c, dataMap, ks) !== undefined) {
+                continue;
+              }
+              const pids = D.cellProtoIds(c);
+              for (let pi = pids.length - 1; pi >= 0; pi--) stack.push(pids[pi]);
+            }
+            if (!foundAny && joined) {
+              joined = D.join(joined, D.concrete(undefined, undefined, loc), ctx.typeDB);
+            }
+          }
+        }
+        return { state, value: joined || D.concrete(undefined, undefined, loc) };
+      }
+      return { state, value: D.concrete(undefined, undefined, loc) };
     }
     return null;
   }

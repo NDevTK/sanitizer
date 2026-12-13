@@ -9,7 +9,7 @@
 
 'use strict';
 
-const html = require('../src/html.js');
+const html = require('../src/index.js').html;
 const { analyze, query } = require('../src/index.js');
 const TDB = require('../src/default-typedb.js');
 const { assert, assertEqual } = require('./run.js');

@@ -3,7 +3,6 @@
 
 'use strict';
 
-const { REASONS } = require('../../assumptions.js');
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
@@ -11,105 +10,15 @@ const TDB = require('../../typedb.js');
 function createCollectionBuiltins(deps) {
   const {
     DEFAULT_ITERATOR_METHOD,
-    ERROR_CTORS, GETTER_PREFIX, SETTER_PREFIX, ACCESSOR_SUFFIX, PROMISE_METHODS,
-    hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
-    collectReachableHeapTaint, allocSourceSym, allocChildSym, recordSourceDelivery,
-    extractValueFormula, formulaForValue, extractStringCandidates, isStringLikeValue,
-    iteratedElementType, iteratedElementTypeForValue,
-    parseSimpleCaptureRegex, classifyBlobMime, buildConcreteRegExpValue,
-    evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
-    writePropCore, writeHeapField, replaceHeapCell, writeHeapCell,
-    mergeOpaqueSourceIntoFields, collectWebPairEntries, raiseGeneratorThrow,
-    invokeCalleeValue, resolveCallReturnViaDB, applyCallWrites,
-    expandSpreadArgs, applyConstructCore, siteObjId,
-    invokeUserFunction, materializeCustomIterable,
-    hexNibble, decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
-  } = deps;
-  const {
+    hasOwn, unwrapPromiseValue,
+    collectReachableHeapTaint, formulaForValue,
+    propLookupForVariant, replaceHeapCell, writeHeapCell,
+    raiseGeneratorThrow, invokeCalleeValue, siteObjId,
+    invokeUserFunction, materializeCustomIterable, resolveProxyChain,
+    isMapCell, isSetCell, isGeneratorCell, mapKeyForValue,
+    collectSetElements, collectMapEntries,
     isArrayCell, inspectArrayCell, allocArrayFromValues, isCallableValue,
-  } = deps.shared;
-
-function isMapCell(tv, cell) {
-    return !!(cell && (cell.kind === 'Map' || cell.kind === 'WeakMap' ||
-      cell.typeName === 'Map' || cell.typeName === 'WeakMap' ||
-      (tv && (tv.typeName === 'Map' || tv.typeName === 'WeakMap'))));
-  }
-
-function isSetCell(tv, cell) {
-    return !!(cell && (cell.kind === 'Set' || cell.typeName === 'Set' || (tv && tv.typeName === 'Set')));
-  }
-
-function isGeneratorCell(tv, cell) {
-    return !!(cell && (cell.kind === 'Generator' || cell.kind === 'Iterator' ||
-      cell.typeName === 'Generator' || cell.typeName === 'Iterator' ||
-      (tv && (tv.typeName === 'Generator' || tv.typeName === 'Iterator'))));
-  }
-
-function mapKeyForValue(keyVal) {
-    if (!keyVal) return null;
-    if (keyVal.kind === D.V.CONCRETE) {
-      return 'k:' + (typeof keyVal.value) + ':' + String(keyVal.value);
-    }
-    if (keyVal.kind === D.V.OBJECT && keyVal.objId) {
-      return 'o:' + keyVal.objId;
-    }
-    return null;
-  }
-
-function collectSetElements(cell) {
-    const fields = (cell && cell.fields) || Object.create(null);
-    const items = [];
-    let joined = null;
-    const numKeys = [];
-    for (const k in fields) {
-      if (k === 'size' || k === '__widened__') continue;
-      if (/^\d+$/.test(k)) numKeys.push(Number(k));
-    }
-    numKeys.sort((a, b) => a - b);
-    for (let i = 0; i < numKeys.length; i++) {
-      const v = fields[String(numKeys[i])];
-      if (!v) continue;
-      items.push(v);
-      joined = joined ? D.join(joined, v) : v;
-    }
-    if (fields.__any__) {
-      items.push(fields.__any__);
-      joined = joined ? D.join(joined, fields.__any__) : fields.__any__;
-    }
-    const exact = !fields.__any__ && !fields.__widened__;
-    return { items, joined, exact };
-  }
-
-function collectMapEntries(cell, loc) {
-    const fields = (cell && cell.fields) || Object.create(null);
-    const entries = [];
-    let joinedVals = null;
-    let joinedKeys = fields.__keys__ || null;
-    for (const k in fields) {
-      if (k === 'size' || k === '__keys__' || k === '__any__') continue;
-      const v = fields[k];
-      if (!v) continue;
-      let keyVal = null;
-      if (k.startsWith('k:string:')) {
-        keyVal = D.concrete(k.slice('k:string:'.length), 'string', loc);
-      } else if (k.startsWith('k:number:')) {
-        keyVal = D.concrete(Number(k.slice('k:number:'.length)), 'number', loc);
-      } else if (k.startsWith('k:boolean:')) {
-        keyVal = D.concrete(k.slice('k:boolean:'.length) === 'true', 'boolean', loc);
-      } else {
-        keyVal = joinedKeys || D.opaque([], null, loc);
-      }
-      entries.push({ key: keyVal, val: v, slot: k });
-      joinedVals = joinedVals ? D.join(joinedVals, v) : v;
-      joinedKeys = joinedKeys ? D.join(joinedKeys, keyVal) : keyVal;
-    }
-    if (fields.__any__) {
-      const anyKey = fields.__keys__ || D.opaque([], null, loc);
-      entries.push({ key: anyKey, val: fields.__any__, slot: '__any__' });
-      joinedVals = joinedVals ? D.join(joinedVals, fields.__any__) : fields.__any__;
-    }
-    return { entries, joinedVals, joinedKeys, hasDynamic: !!fields.__any__ };
-  }
+  } = deps;
 
   // The sequence an iterable yields, as far as the heap shows it:
   // `{ state, items, exact }`. `exact` is false when the elements are
@@ -123,7 +32,7 @@ function collectMapEntries(cell, loc) {
         const sc = D.overlayGet(state.heap, srcArg.objId);
         if (sc && isArrayCell(srcArg, sc)) {
           const info = inspectArrayCell(sc);
-          if (info.exactLen !== null && !info.fields.__widened__) {
+          if (info.exactLen !== null && !D.cellMeta(sc, 'widened')) {
             for (let i = 0; i < info.exactLen; i++) {
               items.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
             }
@@ -165,13 +74,20 @@ function collectMapEntries(cell, loc) {
 
   function allocIteratorCell(ctx, state, instr, tag, items, exact, loc) {
       const itId = siteObjId(ctx, state, instr, tag);
-      const itFields = Object.create(null);
-      for (let i = 0; i < items.length; i++) itFields[String(i)] = items[i];
-      itFields.__genCursor__ = D.concrete(0, 'number', loc);
-      if (!exact) itFields.__widened__ = D.concrete(true, 'boolean', loc);
-      state = writeHeapCell(state, itId, Object.freeze({
-        kind: 'Iterator', fields: Object.freeze(itFields), typeName: 'Iterator', origin: loc,
-      }));
+      const itEntries = Object.create(null);
+      for (let i = 0; i < items.length; i++) itEntries[String(i)] = items[i];
+      const itMeta = Object.create(null);
+      itMeta.genCursor = D.concrete(0, 'number', loc);
+      if (!exact) itMeta.widened = D.concrete(true, 'boolean', loc);
+      const cellObj = {
+        kind: 'Iterator',
+        fields: Object.freeze(Object.create(null)),
+        meta: Object.freeze(itMeta),
+        typeName: 'Iterator',
+        origin: loc,
+      };
+      if (items.length > 0) cellObj.entries = Object.freeze(itEntries);
+      state = writeHeapCell(state, itId, Object.freeze(cellObj));
       return { state, value: D.objectRef(itId, 'Iterator', loc) };
   }
 
@@ -185,7 +101,12 @@ function collectMapEntries(cell, loc) {
     if (!isDefault && m !== 'values' && m !== 'keys' && m !== 'entries') return null;
     const cell = (tv.kind === D.V.OBJECT && tv.objId) ? D.overlayGet(state.heap, tv.objId) : null;
     if (isDefault && cell && isGeneratorCell(tv, cell)) return { state, value: tv };
-    const isArr = !!(cell && isArrayCell(tv, cell));
+    let isArr = !!(cell && isArrayCell(tv, cell));
+    if (!isArr && cell && cell.kind === 'Proxy') {
+      const chain = resolveProxyChain(state, tv, null);
+      isArr = chain.targets.some(pt => pt && pt.kind === D.V.OBJECT && pt.objId &&
+        isArrayCell(pt, D.overlayGet(state.heap, pt.objId)));
+    }
     if (!isDefault && !isArr) return null;
     const col = await collectIterableItems(ctx, state, instr, tv, loc);
     state = col.state;
@@ -216,6 +137,8 @@ function collectMapEntries(cell, loc) {
       const cb = effectiveArgs[1];
       const mapId = siteObjId(ctx, state, instr, 'mgb');
       const fields = Object.create(null);
+      const entries = Object.create(null);
+      const meta = Object.create(null);
       const groupBuckets = new Map();
       let dynamicElems = null;
       const addBucket = (slotKey, kVal, elem) => {
@@ -246,6 +169,18 @@ function collectMapEntries(cell, loc) {
           } else if (info.joinedElems) {
             await processElem(info.joinedElems, D.interval(0, Infinity, loc, undefined, true));
           }
+        } else if (ic) {
+          const col = await collectIterableItems(ctx, state, instr, itemsArg, loc);
+          state = col.state;
+          if (col.exact) {
+            for (let i = 0; i < col.items.length; i++) {
+              await processElem(col.items[i], D.concrete(i, 'number', loc));
+            }
+          } else {
+            for (let i = 0; i < col.items.length; i++) {
+              await processElem(col.items[i], D.interval(0, Infinity, loc, undefined, true));
+            }
+          }
         }
       } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP)) {
         const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
@@ -258,21 +193,24 @@ function collectMapEntries(cell, loc) {
       for (const [slot, b] of groupBuckets.entries()) {
         const arr = allocArrayFromValues(ctx, state, instr, 'mgba' + (bIdx++), b.elems, dynamicElems ? null : b.elems.length, loc);
         state = arr.state;
-        fields[slot] = arr.ref;
+        entries[slot] = arr.ref;
         joinedKeys = joinedKeys ? D.join(joinedKeys, b.kVal) : b.kVal;
       }
-      if (joinedKeys) fields.__keys__ = joinedKeys;
+      if (joinedKeys) meta.keys = joinedKeys;
       if (dynamicElems) {
         const dArr = allocArrayFromValues(ctx, state, instr, 'mgbd', [dynamicElems], null, loc);
         state = dArr.state;
-        fields.__any__ = dArr.ref;
+        meta.any = dArr.ref;
       }
       fields.size = dynamicElems
         ? D.interval(groupBuckets.size, Infinity, loc, undefined, true)
         : D.concrete(groupBuckets.size, 'number', loc);
-      state = writeHeapCell(state, mapId, Object.freeze({
+      const cellObj = {
         kind: 'Map', fields: Object.freeze(fields), typeName: 'Map', origin: loc,
-      }));
+      };
+      if (Object.keys(entries).length > 0) cellObj.entries = Object.freeze(entries);
+      if (Object.keys(meta).length > 0) cellObj.meta = Object.freeze(meta);
+      state = writeHeapCell(state, mapId, Object.freeze(cellObj));
       return { state, value: D.objectRef(mapId, 'Map', loc) };
     }
     return null;
@@ -281,23 +219,33 @@ function collectMapEntries(cell, loc) {
   async function handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (tv.kind === D.V.OBJECT && tv.objId) {
       let mCell = D.overlayGet(state.heap, tv.objId);
-if (isMapCell(tv, mCell)) {
-        const fields = (mCell && mCell.fields) || Object.create(null);
+      if (isMapCell(tv, mCell)) {
+        const entries = (mCell && mCell.entries) || Object.create(null);
+        const anyVal = D.cellMeta(mCell, 'any');
         switch (m) {
           case 'set': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const val = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
-            const nf = Object.assign(Object.create(null), fields);
             const slot = mapKeyForValue(keyVal);
+            const entryPatch = Object.create(null);
+            const metaPatch = Object.create(null);
+            let hasEntry = false, hasMeta = false;
             if (slot) {
-              nf[slot] = (weak && nf[slot]) ? D.join(nf[slot], val) : val;
+              entryPatch[slot] = (weak && hasOwn(entries, slot)) ? D.join(entries[slot], val) : val;
+              hasEntry = true;
             } else {
-              nf.__any__ = nf.__any__ ? D.join(nf.__any__, val) : val;
+              metaPatch.any = anyVal ? D.join(anyVal, val) : val;
+              hasMeta = true;
             }
             if (keyVal) {
-              nf.__keys__ = nf.__keys__ ? D.join(nf.__keys__, keyVal) : keyVal;
+              const prevKeys = D.cellMeta(mCell, 'keys');
+              metaPatch.keys = prevKeys ? D.join(prevKeys, keyVal) : keyVal;
+              hasMeta = true;
             }
-            const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+            const updates = {};
+            if (hasEntry) updates.entries = entryPatch;
+            if (hasMeta) updates.meta = metaPatch;
+            const nc = D.cellPatchMaps(mCell, updates);
             state = replaceHeapCell(state, tv.objId, nc, weak);
             return { state, value: tv };
           }
@@ -306,13 +254,13 @@ if (isMapCell(tv, mCell)) {
             const slot = mapKeyForValue(keyVal);
             const undef = D.concrete(undefined, undefined, loc);
             if (slot) {
-              if (hasOwn(fields, slot)) {
-                const exact = fields[slot];
-                const res = fields.__any__ ? D.join(exact, fields.__any__) : exact;
+              if (hasOwn(entries, slot)) {
+                const exact = entries[slot];
+                const res = anyVal ? D.join(exact, anyVal) : exact;
                 return { state, value: res };
               }
-              if (fields.__any__) {
-                return { state, value: D.join(fields.__any__, undef) };
+              if (anyVal) {
+                return { state, value: D.join(anyVal, undef) };
               }
               return { state, value: undef };
             }
@@ -325,10 +273,10 @@ if (isMapCell(tv, mCell)) {
           case 'has': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const slot = mapKeyForValue(keyVal);
-            if (slot && !fields.__any__) {
-              return { state, value: D.concrete(hasOwn(fields, slot), 'boolean', loc) };
+            if (slot && !anyVal) {
+              return { state, value: D.concrete(hasOwn(entries, slot), 'boolean', loc) };
             }
-            if (!fields.__any__) {
+            if (!anyVal) {
               const argF = keyVal ? formulaForValue(ctx, keyVal, loc) : null;
               if (argF && argF.expr && !argF.incompatible) {
                 const info = collectMapEntries(mCell, loc);
@@ -356,17 +304,18 @@ if (isMapCell(tv, mCell)) {
           case 'delete': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const slot = mapKeyForValue(keyVal);
-            if (!weak && slot && hasOwn(fields, slot)) {
-              const nf = Object.assign(Object.create(null), fields);
-              delete nf[slot];
-              const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+            if (!weak && slot && hasOwn(entries, slot)) {
+              const nc = D.cellDeleteMap(mCell, 'entries', slot);
               state = replaceHeapCell(state, tv.objId, nc, false);
             }
             return { state, value: D.opaque([], 'Boolean', loc) };
           }
           case 'clear': {
             if (!weak) {
-              const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(Object.create(null)) }));
+              const nc = D.cellPatchMaps(mCell, {
+                entries: null,
+                meta: { any: undefined, keys: undefined, widened: undefined },
+              });
               state = replaceHeapCell(state, tv.objId, nc, false);
             }
             return { state, value: D.concrete(undefined, undefined, loc) };
@@ -409,21 +358,28 @@ if (isMapCell(tv, mCell)) {
 
       // --- 4d. Set instance methods ---
       if (isSetCell(tv, mCell)) {
-        const fields = (mCell && mCell.fields) || Object.create(null);
         switch (m) {
           case 'add': {
             const val = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
-            const nf = Object.assign(Object.create(null), fields);
             const se = collectSetElements(mCell);
+            let nc;
             if (!weak && se.exact) {
-              nf[String(se.items.length)] = val;
-              nf.size = D.concrete(se.items.length + 1, 'number', loc);
+              const entryPatch = Object.create(null);
+              entryPatch[String(se.items.length)] = val;
+              nc = D.cellPatchMaps(mCell, {
+                entries: entryPatch,
+                fields: { size: D.concrete(se.items.length + 1, 'number', loc) },
+              });
             } else {
-              nf.__any__ = nf.__any__ ? D.join(nf.__any__, val) : val;
-              nf.__widened__ = D.concrete(true, 'boolean', loc);
-              nf.size = D.interval(0, Infinity, loc, undefined, true);
+              const prevAny = D.cellMeta(mCell, 'any');
+              let anyVal = prevAny ? D.join(prevAny, val) : val;
+              if (se.joined) anyVal = D.join(anyVal, se.joined);
+              nc = D.cellPatchMaps(mCell, {
+                entries: null,
+                meta: { any: anyVal, widened: D.concrete(true, 'boolean', loc) },
+                fields: { size: D.interval(0, Infinity, loc, undefined, true) },
+              });
             }
-            const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
             state = replaceHeapCell(state, tv.objId, nc, weak);
             return { state, value: tv };
           }
@@ -463,9 +419,11 @@ if (isMapCell(tv, mCell)) {
             return { state, value: D.opaque([], 'Boolean', loc) };
           case 'clear': {
             if (!weak) {
-              const nf = Object.create(null);
-              nf.size = D.concrete(0, 'number', loc);
-              const nc = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) }));
+              const nc = D.cellPatchMaps(mCell, {
+                entries: null,
+                meta: { any: undefined, widened: undefined },
+                fields: { size: D.concrete(0, 'number', loc) },
+              });
               state = replaceHeapCell(state, tv.objId, nc, false);
             }
             return { state, value: D.concrete(undefined, undefined, loc) };
@@ -523,18 +481,22 @@ if (isMapCell(tv, mCell)) {
             const allocSet = (items, exact, tag) => {
               const sid = siteObjId(ctx, state, instr, tag);
               const sf = Object.create(null);
+              const sEntries = Object.create(null);
+              const sMeta = Object.create(null);
               if (exact) {
-                for (let i = 0; i < items.length; i++) sf[String(i)] = items[i];
+                for (let i = 0; i < items.length; i++) sEntries[String(i)] = items[i];
                 sf.size = D.concrete(items.length, 'number', loc);
               } else {
                 let joined = null;
                 for (const it of items) joined = joined ? D.join(joined, it) : it;
-                if (joined) sf.__any__ = joined;
-                sf.__widened__ = D.concrete(true, 'boolean', loc);
+                if (joined) sMeta.any = joined;
+                sMeta.widened = D.concrete(true, 'boolean', loc);
                 sf.size = D.interval(0, Infinity, loc, undefined, true);
               }
-              const sc = Object.freeze({ kind: 'Set', fields: Object.freeze(sf), typeName: 'Set', origin: loc });
-              state = writeHeapCell(state, sid, sc);
+              const cellObj = { kind: 'Set', fields: Object.freeze(sf), typeName: 'Set', origin: loc };
+              if (Object.keys(sEntries).length > 0) cellObj.entries = Object.freeze(sEntries);
+              if (Object.keys(sMeta).length > 0) cellObj.meta = Object.freeze(sMeta);
+              state = writeHeapCell(state, sid, Object.freeze(cellObj));
               return D.objectRef(sid, 'Set', loc);
             };
             if (m === 'isSubsetOf' || m === 'isSupersetOf' || m === 'isDisjointFrom') {
@@ -603,8 +565,18 @@ if (isMapCell(tv, mCell)) {
 
       // --- 4d2. Generator instance methods (`next(arg)`, `return(val)`, `throw(err)`) ---
       if (isGeneratorCell(tv, mCell) && (m === 'next' || m === 'return' || m === 'throw')) {
-        const fields = (mCell && mCell.fields) || Object.create(null);
+        const origCursor = D.cellMeta(mCell, 'genCursor');
         const meta = ctx._generatorMeta && tv.objId ? ctx._generatorMeta.get(tv.objId) : null;
+        const mergeReRunGen = (updatedGen) => {
+          const nextMeta = Object.assign(Object.create(null), updatedGen.meta || null);
+          if (origCursor) nextMeta.genCursor = origCursor;
+          const out = Object.assign({}, mCell, {
+            meta: Object.freeze(nextMeta),
+          });
+          if (updatedGen.entries) out.entries = updatedGen.entries;
+          else delete out.entries;
+          return Object.freeze(out);
+        };
         if (m === 'next' && effectiveArgs.length > 0 && meta) {
           const passedArg = effectiveArgs[0];
           const isRealArg = !!(passedArg && passedArg.kind !== D.V.BOTTOM &&
@@ -622,10 +594,8 @@ if (isMapCell(tv, mCell)) {
                 state = reRes.state;
                 if (reRes.value && reRes.value.kind === D.V.OBJECT && reRes.value.objId) {
                   const updatedGen = D.overlayGet(state.heap, reRes.value.objId);
-                  if (updatedGen && updatedGen.fields) {
-                    const mergedFields = Object.assign(Object.create(null), updatedGen.fields);
-                    if (fields.__genCursor__) mergedFields.__genCursor__ = fields.__genCursor__;
-                    mCell = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(mergedFields) }));
+                  if (updatedGen) {
+                    mCell = mergeReRunGen(updatedGen);
                     state = replaceHeapCell(state, tv.objId, mCell, weak);
                   }
                 }
@@ -647,10 +617,8 @@ if (isMapCell(tv, mCell)) {
               state = reRes.state;
               if (reRes.value && reRes.value.kind === D.V.OBJECT && reRes.value.objId) {
                 const updatedGen = D.overlayGet(state.heap, reRes.value.objId);
-                if (updatedGen && updatedGen.fields) {
-                  const mergedFields = Object.assign(Object.create(null), updatedGen.fields);
-                  if (fields.__genCursor__) mergedFields.__genCursor__ = fields.__genCursor__;
-                  mCell = Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(mergedFields) }));
+                if (updatedGen) {
+                  mCell = mergeReRunGen(updatedGen);
                   state = replaceHeapCell(state, tv.objId, mCell, weak);
                 }
               }
@@ -659,14 +627,11 @@ if (isMapCell(tv, mCell)) {
             }
           }
         }
-        const curFields = (mCell && mCell.fields) || Object.create(null);
         const se = collectSetElements(mCell);
         if (m === 'return') {
           const retArg = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
-          const nf = Object.assign(Object.create(null), curFields);
-          nf.__genCursor__ = D.concrete(se.items.length + 1, 'number', loc);
           state = replaceHeapCell(state, tv.objId,
-            Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) })), weak);
+            D.cellWithMeta(mCell, 'genCursor', D.concrete(se.items.length + 1, 'number', loc)), weak);
           const resId = siteObjId(ctx, state, instr, 'gnr');
           const resCell = Object.freeze({
             kind: 'object',
@@ -676,11 +641,13 @@ if (isMapCell(tv, mCell)) {
           state = writeHeapCell(state, resId, resCell);
           return { state, value: D.objectRef(resId, null, loc) };
         }
-        const cursorVal = curFields.__genCursor__;
+        const cursorVal = D.cellMeta(mCell, 'genCursor');
+        const genReturn = D.cellMeta(mCell, 'genReturn');
+        const genThrown = D.cellMeta(mCell, 'genThrown');
         // A step may run the part of the body that throws — any step up
         // to the one that finishes the generator (where in the body the
         // throw sits relative to the yields is not tracked).
-        if (m === 'next' && curFields.__genThrown__ &&
+        if (m === 'next' && genThrown &&
             !(se.exact && cursorVal && cursorVal.kind === D.V.CONCRETE &&
               typeof cursorVal.value === 'number' && cursorVal.value > se.items.length)) {
           state = raiseGeneratorThrow(state, mCell);
@@ -689,14 +656,12 @@ if (isMapCell(tv, mCell)) {
         if (se.exact && cursorVal && cursorVal.kind === D.V.CONCRETE &&
             typeof cursorVal.value === 'number' && Number.isInteger(cursorVal.value)) {
           const idx = cursorVal.value;
-          const nf = Object.assign(Object.create(null), curFields);
-          nf.__genCursor__ = D.concrete(idx + 1, 'number', loc);
           state = replaceHeapCell(state, tv.objId,
-            Object.freeze(Object.assign({}, mCell, { fields: Object.freeze(nf) })), weak);
+            D.cellWithMeta(mCell, 'genCursor', D.concrete(idx + 1, 'number', loc)), weak);
           const isDone = idx >= se.items.length;
           const stepVal = !isDone
             ? se.items[idx]
-            : ((idx === se.items.length && curFields.__genReturn__) || D.concrete(undefined, undefined, loc));
+            : ((idx === se.items.length && genReturn) || D.concrete(undefined, undefined, loc));
           const resCell = Object.freeze({
             kind: 'object',
             fields: Object.freeze({
@@ -709,7 +674,7 @@ if (isMapCell(tv, mCell)) {
           return { state, value: D.objectRef(resId, null, loc) };
         }
         const resFields = Object.freeze({
-          value: se.joined || curFields.__genReturn__ || D.concrete(undefined, undefined, loc),
+          value: se.joined || genReturn || D.concrete(undefined, undefined, loc),
           done: D.opaque([], 'Boolean', loc),
         });
         const resCell = Object.freeze({
@@ -724,22 +689,12 @@ if (isMapCell(tv, mCell)) {
           (m === 'map' || m === 'filter' || m === 'take' || m === 'drop' ||
            m === 'flatMap' || m === 'toArray' || m === 'forEach' ||
            m === 'reduce' || m === 'some' || m === 'every' || m === 'find')) {
-        const curFields = (mCell && mCell.fields) || Object.create(null);
         const se = collectSetElements(mCell);
-        const curCursor = (curFields.__genCursor__ && curFields.__genCursor__.kind === D.V.CONCRETE &&
-          typeof curFields.__genCursor__.value === 'number') ? curFields.__genCursor__.value : 0;
+        const curCursorVal = D.cellMeta(mCell, 'genCursor');
+        const curCursor = (curCursorVal && curCursorVal.kind === D.V.CONCRETE &&
+          typeof curCursorVal.value === 'number') ? curCursorVal.value : 0;
         const remaining = se.exact ? se.items.slice(curCursor) : se.items.slice();
-        const allocIter = (vals, isExact, tag) => {
-          const id = siteObjId(ctx, state, instr, tag);
-          const f = Object.create(null);
-          for (let i = 0; i < vals.length; i++) f[String(i)] = vals[i];
-          f.__genCursor__ = D.concrete(0, 'number', loc);
-          if (!isExact) f.__widened__ = D.concrete(true, 'boolean', loc);
-          state = writeHeapCell(state, id, Object.freeze({
-            kind: 'Iterator', fields: Object.freeze(f), typeName: 'Iterator', origin: loc,
-          }));
-          return { state, value: D.objectRef(id, 'Iterator', loc) };
-        };
+        const allocIter = (vals, isExact, tag) => allocIteratorCell(ctx, state, instr, tag, vals, isExact, loc);
         if (m === 'toArray') {
           const res = allocArrayFromValues(ctx, state, instr, 'ita', remaining, se.exact ? remaining.length : null, loc);
           return { state: res.state, value: res.ref };
@@ -868,12 +823,6 @@ if (isMapCell(tv, mCell)) {
   }
 
   return {
-    isMapCell,
-    isSetCell,
-    isGeneratorCell,
-    mapKeyForValue,
-    collectSetElements,
-    collectMapEntries,
     handleDefaultIterators,
     handleGroupBy,
     handleInstances,

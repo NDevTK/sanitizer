@@ -1,0 +1,678 @@
+// worklist/liveness.js — SSA def-map, backwards liveness, control-relevance,
+// Bourdoncle/Tarjan SCC-first reverse postorder, and eager phi baking.
+//
+// Strictly iterative; zero catch clauses; depends only on ir.js and domain.js.
+
+"use strict";
+
+const { OP } = require("../ir.js");
+const D = require("../domain.js");
+
+// Build (or reuse) the function's def map: register → instruction
+// that writes it. SSA gives us the invariant that every register
+// has at most one def, so this is a simple map. Cached on the
+// function so we only build it once.
+function buildDefs(fn) {
+  if (fn._defs) return fn._defs;
+  const defs = new Map();
+  for (const [, block] of fn.cfg.blocks) {
+    for (const instr of block.instructions) {
+      if (instr.dest != null) defs.set(instr.dest, instr);
+    }
+  }
+  fn._defs = defs;
+  return defs;
+}
+
+// Compute (and cache) exact backward register liveness (`liveAfterPhis`)
+// for every block in `fn.cfg`. A register `r` is in `liveAfterPhis.get(B)`
+// iff `r` may be read by any instruction, terminator, branch-refinement
+// def-slice, closure capture, or successor PHI reachable from `B` (after
+// `B`'s own PHIs have been baked at edge-enqueue time).
+//
+// Strictly iterative fixed point; zero precision loss — dead registers
+// cannot affect any downstream computation.
+function computeBlockLiveIn(fn, defs) {
+  if (fn._liveAfterPhis) return fn._liveAfterPhis;
+  const cfg = fn.cfg;
+
+  const addReg = (set, r) => {
+    if (typeof r === 'string') set.add(r);
+  };
+
+  // Detect any capture `outerReg` that was NOT already defined earlier
+  // in the same block as its `OP.FUNC` (e.g. hoisted function declarations
+  // or legacy captures without `slotKey`). Those registers can be read
+  // directly from caller `state.regs` at later CALL/NEW/GET_PROP/SET_PROP
+  // sites if `c.value` was absent at `OP.FUNC` time.
+  const hoistedCaptureRegs = new Set();
+  for (const [, block] of cfg.blocks) {
+    const seenInBlock = new Set();
+    for (const instr of block.instructions) {
+      if (instr.op === OP.FUNC && instr.captures) {
+        for (const c of instr.captures) {
+          if (!c) continue;
+          if (typeof c.outerReg === 'string' && (!c.slotKey || !seenInBlock.has(c.outerReg))) {
+            hoistedCaptureRegs.add(c.outerReg);
+          }
+          if (typeof c.finalOuterReg === 'string' && c.finalOuterReg !== c.outerReg) {
+            hoistedCaptureRegs.add(c.finalOuterReg);
+          }
+        }
+      }
+      if (instr.dest != null) seenInBlock.add(instr.dest);
+    }
+  }
+
+  const bodyUse = new Map();
+  const bodyDef = new Map();
+  const phiDefs = new Map();
+  const blockPhis = new Map();   // blockId -> Array<PhiInstr>
+  const branchPhiPredUses = new Map(); // predBlockId -> Set<reg> (for BRANCH short-circuit PHI slices)
+
+  for (const [bid, block] of cfg.blocks) {
+    const use = new Set();
+    const def = new Set();
+    const pDef = new Set();
+    const phis = [];
+
+    for (const instr of block.instructions) {
+      if (instr.op === OP.PHI) {
+        if (instr.dest != null) pDef.add(instr.dest);
+        phis.push(instr);
+        continue;
+      }
+
+      const ops = [];
+      switch (instr.op) {
+        case OP.YIELD:
+          ops.push(instr.value);
+          break;
+        case OP.BIN_OP:
+          ops.push(instr.left, instr.right);
+          break;
+        case OP.UN_OP:
+          ops.push(instr.operand);
+          break;
+        case OP.GET_PROP:
+          ops.push(instr.object, instr.superFallbackThis);
+          for (const r of hoistedCaptureRegs) ops.push(r);
+          break;
+        case OP.GET_INDEX:
+          ops.push(instr.object, instr.key, instr.superFallbackThis);
+          for (const r of hoistedCaptureRegs) ops.push(r);
+          break;
+        case OP.SET_PROP:
+          ops.push(instr.object, instr.value);
+          for (const r of hoistedCaptureRegs) ops.push(r);
+          break;
+        case OP.SET_INDEX:
+          ops.push(instr.object, instr.key, instr.value);
+          for (const r of hoistedCaptureRegs) ops.push(r);
+          break;
+        case OP.SET_GLOBAL:
+          ops.push(instr.value);
+          break;
+        case OP.DELETE_PROP:
+          ops.push(instr.object);
+          break;
+        case OP.DELETE_INDEX:
+          ops.push(instr.object, instr.key);
+          break;
+        case OP.ALLOC:
+          if (instr.entries) {
+            for (const e of instr.entries) {
+              ops.push(e.valReg, e.keyReg, e.reg);
+            }
+          }
+          if (instr.fields) {
+            for (const pair of instr.fields) {
+              if (Array.isArray(pair)) ops.push(pair[1]);
+            }
+          }
+          if (instr.getters) {
+            for (const pair of instr.getters) {
+              if (Array.isArray(pair)) ops.push(pair[1]);
+            }
+          }
+          if (instr.setters) {
+            for (const pair of instr.setters) {
+              if (Array.isArray(pair)) ops.push(pair[1]);
+            }
+          }
+          if (instr.meta) {
+            for (const pair of instr.meta) {
+              if (Array.isArray(pair)) ops.push(pair[1]);
+            }
+          }
+          if (instr.spreads) {
+            for (const sp of instr.spreads) {
+              if (typeof sp === 'string') ops.push(sp);
+              else if (sp && sp.reg) ops.push(sp.reg);
+            }
+          }
+          if (instr.computed) {
+            for (const pair of instr.computed) {
+              ops.push(pair.keyReg, pair.valReg);
+            }
+          }
+          ops.push(instr.restSource);
+          break;
+        case OP.FUNC:
+          if (instr.captures) {
+            for (const c of instr.captures) {
+              if (c) ops.push(c.outerReg, c.finalOuterReg);
+            }
+          }
+          break;
+        case OP.CALL:
+          ops.push(instr.callee, instr.thisArg);
+          if (instr.args) for (const a of instr.args) ops.push(a);
+          if (instr.liveBindings) {
+            for (const k in instr.liveBindings) ops.push(instr.liveBindings[k]);
+          }
+          for (const r of hoistedCaptureRegs) ops.push(r);
+          break;
+        case OP.NEW:
+          ops.push(instr.ctor);
+          if (instr.args) for (const a of instr.args) ops.push(a);
+          if (instr.liveBindings) {
+            for (const k in instr.liveBindings) ops.push(instr.liveBindings[k]);
+          }
+          for (const r of hoistedCaptureRegs) ops.push(r);
+          break;
+        case OP.CAST:
+          ops.push(instr.source, instr.catchFallbackReg);
+          break;
+        case OP.OPAQUE:
+          ops.push(instr.catchFallbackReg, instr.savedThrowReg, instr.savedDefReg);
+          break;
+        default:
+          break;
+      }
+
+      for (let i = 0; i < ops.length; i++) {
+        const r = ops[i];
+        if (typeof r === 'string' && !def.has(r)) use.add(r);
+      }
+      if (instr.dest != null) def.add(instr.dest);
+    }
+
+    const term = block.terminator;
+    if (term) {
+      if (term.op === OP.RETURN || term.op === OP.THROW) {
+        if (typeof term.value === 'string' && !def.has(term.value)) use.add(term.value);
+      } else if (term.op === OP.BRANCH && typeof term.cond === 'string') {
+        // Include the backward def-slice of `term.cond` so
+        // `refineForBranch` can inspect operand registers even when
+        // those operands aren't directly read after the branch.
+        // Route PHI incoming operands to `branchPhiPredUses[inc.pred]`
+        // so registers defined only on one short-circuit branch never
+        // leak backwards into sibling branches.
+        const visited = new Set([term.cond]);
+        const stack = [term.cond];
+        while (stack.length > 0) {
+          const r = stack.pop();
+          if (!def.has(r)) use.add(r);
+          const d = defs.get(r);
+          if (!d) continue;
+          if (d.op === OP.PHI) {
+            for (const inc of d.incoming || []) {
+              if (inc && inc.pred != null && typeof inc.value === 'string') {
+                let ps = branchPhiPredUses.get(inc.pred);
+                if (!ps) { ps = new Set(); branchPhiPredUses.set(inc.pred, ps); }
+                if (!ps.has(inc.value)) {
+                  const pVisited = new Set([inc.value]);
+                  const pStack = [inc.value];
+                  while (pStack.length > 0) {
+                    const pr = pStack.pop();
+                    ps.add(pr);
+                    const pd = defs.get(pr);
+                    if (!pd || pd.op === OP.PHI) continue;
+                    const pNext = [];
+                    if (pd.op === OP.UN_OP) pNext.push(pd.operand);
+                    else if (pd.op === OP.BIN_OP) pNext.push(pd.left, pd.right);
+                    else if (pd.op === OP.GET_PROP) pNext.push(pd.object);
+                    else if (pd.op === OP.GET_INDEX) pNext.push(pd.object, pd.key);
+                    else if (pd.op === OP.CALL) {
+                      pNext.push(pd.callee, pd.thisArg);
+                      if (pd.args) for (const a of pd.args) pNext.push(a);
+                    }
+                    for (let pi = 0; pi < pNext.length; pi++) {
+                      const nr = pNext[pi];
+                      if (typeof nr === 'string' && !pVisited.has(nr)) {
+                        pVisited.add(nr);
+                        pStack.push(nr);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          const next = [];
+          if (d.op === OP.UN_OP) {
+            next.push(d.operand);
+          } else if (d.op === OP.BIN_OP) {
+            next.push(d.left, d.right);
+          } else if (d.op === OP.GET_PROP) {
+            next.push(d.object);
+          } else if (d.op === OP.GET_INDEX) {
+            next.push(d.object, d.key);
+          } else if (d.op === OP.CALL) {
+            next.push(d.callee, d.thisArg);
+            if (d.args) for (const a of d.args) next.push(a);
+          }
+          for (let i = 0; i < next.length; i++) {
+            const nr = next[i];
+            if (typeof nr === 'string' && !visited.has(nr)) {
+              visited.add(nr);
+              stack.push(nr);
+            }
+          }
+        }
+      }
+    }
+
+    bodyUse.set(bid, use);
+    bodyDef.set(bid, def);
+    phiDefs.set(bid, pDef);
+    blockPhis.set(bid, phis);
+  }
+
+  // Backward worklist fixed point with DEMAND-DRIVEN PHI liveness:
+  // a PHI `dest = Phi((p1, v1), (p2, v2))` in successor `S` ONLY
+  // marks `v_i` live-out of `p_i` when `dest` is actually in
+  // `liveAfterPhis(S)`. Dead loop-header PHI cycles (e.g. function-
+  // scoped `var`s declared inside an `if` inside a `for` loop and
+  // never read outside the `if`) stay dead and never bloat variants.
+  const liveAfterPhis = new Map();
+  const wl = [];
+  const inWl = new Set();
+  for (const [bid] of cfg.blocks) {
+    liveAfterPhis.set(bid, new Set(bodyUse.get(bid)));
+    wl.push(bid);
+    inWl.add(bid);
+  }
+
+  while (wl.length > 0) {
+    const bid = wl.pop();
+    inWl.delete(bid);
+    const block = cfg.blocks.get(bid);
+    if (!block) continue;
+    const cur = liveAfterPhis.get(bid);
+    const def = bodyDef.get(bid);
+    let grew = false;
+
+    const bUses = branchPhiPredUses.get(bid);
+    if (bUses) {
+      for (const r of bUses) {
+        if (!def.has(r) && !cur.has(r)) { cur.add(r); grew = true; }
+      }
+    }
+    for (const succId of block.succs || []) {
+      const sLive = liveAfterPhis.get(succId);
+      if (!sLive) continue;
+      const sPhiDefs = phiDefs.get(succId);
+      for (const r of sLive) {
+        if (sPhiDefs && sPhiDefs.has(r)) continue;
+        if (!def.has(r) && !cur.has(r)) { cur.add(r); grew = true; }
+      }
+      const sPhis = blockPhis.get(succId);
+      if (sPhis && sPhis.length > 0) {
+        for (let pi = 0; pi < sPhis.length; pi++) {
+          const phi = sPhis[pi];
+          if (!phi || phi.dest == null || !sLive.has(phi.dest)) continue;
+          for (const inc of phi.incoming || []) {
+            if (inc && inc.pred === bid && typeof inc.value === 'string') {
+              if (!def.has(inc.value) && !cur.has(inc.value)) {
+                cur.add(inc.value);
+                grew = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (grew) {
+      for (const predId of block.preds || []) {
+        if (!inWl.has(predId)) {
+          inWl.add(predId);
+          wl.push(predId);
+        }
+      }
+    }
+  }
+
+  // Ensure every block's own PHI-defined registers stay live if used in that block
+  // (already in bodyUse/liveOut, guaranteed by equations above; also check empty sets).
+  fn._liveAfterPhis = liveAfterPhis;
+  return liveAfterPhis;
+}
+
+// Compute per-block control-relevant live registers (`ctrlRegs`: registers
+// that can flow into a downstream BRANCH condition, CALL callee, NEW ctor, or
+// GET_INDEX computed key) and control-relevant property names (`ctrlProps`).
+// Used for trace-partitioned variant merging: variants that agree on `path`,
+// every control-relevant register/property, taint labels, formulas, and
+// ObjectRef/Closure identities can merge without losing branch correlation.
+function computeControlRelevant(fn, defs) {
+  if (fn._controlRelevant) return fn._controlRelevant;
+  const cfg = fn.cfg;
+  const seed = new Map();     // BlockId -> Set<Reg>
+  const bodyDef = new Map();  // BlockId -> Set<Reg>
+  const phiDefs = new Map();  // BlockId -> Set<Reg>
+  const blockPhis = new Map();
+  const ctrlProps = new Set();
+
+  for (const [bid, block] of cfg.blocks) {
+    const def = new Set();
+    const pDefs = new Set();
+    const phis = [];
+    const roots = [];
+    for (const instr of block.instructions) {
+      if (instr.op === OP.PHI) {
+        if (instr.dest != null) pDefs.add(instr.dest);
+        phis.push(instr);
+        continue;
+      }
+      if (instr.op === OP.CALL && typeof instr.callee === 'string') roots.push(instr.callee);
+      else if (instr.op === OP.NEW && typeof instr.ctor === 'string') roots.push(instr.ctor);
+      else if (instr.op === OP.GET_INDEX && typeof instr.key === 'string') roots.push(instr.key);
+      if (instr.dest != null) def.add(instr.dest);
+    }
+    if (block.terminator && block.terminator.op === OP.BRANCH && typeof block.terminator.cond === 'string') {
+      roots.push(block.terminator.cond);
+    }
+    const s = new Set();
+    const seen = new Set();
+    const stk = roots.slice();
+    while (stk.length > 0) {
+      const r = stk.pop();
+      if (seen.has(r)) continue;
+      seen.add(r);
+      if (!def.has(r)) s.add(r);
+      const d = defs.get(r);
+      if (!d || d.op === OP.PHI) continue;
+      if (d.op === OP.GET_PROP && typeof d.propName === 'string') {
+        ctrlProps.add(d.propName);
+      }
+      const next = [];
+      if (d.op === OP.UN_OP) next.push(d.operand);
+      else if (d.op === OP.BIN_OP) next.push(d.left, d.right);
+      else if (d.op === OP.GET_PROP) next.push(d.object);
+      else if (d.op === OP.GET_INDEX) next.push(d.object, d.key);
+      else if (d.op === OP.CAST) next.push(d.source);
+      else if (d.op === OP.CALL) {
+        next.push(d.callee, d.thisArg);
+        if (d.args) for (let i = 0; i < d.args.length; i++) next.push(d.args[i]);
+      }
+      for (let i = 0; i < next.length; i++) {
+        const nr = next[i];
+        if (typeof nr === 'string' && !seen.has(nr)) stk.push(nr);
+      }
+    }
+    seed.set(bid, s);
+    bodyDef.set(bid, def);
+    phiDefs.set(bid, pDefs);
+    blockPhis.set(bid, phis);
+  }
+
+  const ctrlAfterPhis = new Map();
+  const wl = [];
+  const inWl = new Set();
+  for (const [bid] of cfg.blocks) {
+    ctrlAfterPhis.set(bid, new Set(seed.get(bid)));
+    wl.push(bid);
+    inWl.add(bid);
+  }
+  const addBackwardSlice = (cur, def, reg) => {
+    let added = false;
+    const stk = [reg];
+    const seen = new Set();
+    while (stk.length > 0) {
+      const r = stk.pop();
+      if (seen.has(r)) continue;
+      seen.add(r);
+      if (!def.has(r)) {
+        if (!cur.has(r)) { cur.add(r); added = true; }
+        continue;
+      }
+      const d = defs.get(r);
+      if (!d || d.op === OP.PHI) continue;
+      if (d.op === OP.GET_PROP && typeof d.propName === 'string') {
+        ctrlProps.add(d.propName);
+      }
+      const next = [];
+      if (d.op === OP.UN_OP) next.push(d.operand);
+      else if (d.op === OP.BIN_OP) next.push(d.left, d.right);
+      else if (d.op === OP.GET_PROP) next.push(d.object);
+      else if (d.op === OP.GET_INDEX) next.push(d.object, d.key);
+      else if (d.op === OP.CAST) next.push(d.source);
+      else if (d.op === OP.CALL) {
+        next.push(d.callee, d.thisArg);
+        if (d.args) for (let i = 0; i < d.args.length; i++) next.push(d.args[i]);
+      }
+      for (let i = 0; i < next.length; i++) {
+        const nr = next[i];
+        if (typeof nr === 'string' && !seen.has(nr)) stk.push(nr);
+      }
+    }
+    return added;
+  };
+  while (wl.length > 0) {
+    const bid = wl.pop();
+    inWl.delete(bid);
+    const block = cfg.blocks.get(bid);
+    if (!block) continue;
+    const cur = ctrlAfterPhis.get(bid);
+    const def = bodyDef.get(bid);
+    let grew = false;
+    for (const succId of block.succs || []) {
+      const sCtrl = ctrlAfterPhis.get(succId);
+      if (!sCtrl) continue;
+      const sPhiDefs = phiDefs.get(succId);
+      for (const r of sCtrl) {
+        if (sPhiDefs && sPhiDefs.has(r)) continue;
+        if (addBackwardSlice(cur, def, r)) grew = true;
+      }
+      const sPhis = blockPhis.get(succId);
+      if (sPhis && sPhis.length > 0) {
+        for (let pi = 0; pi < sPhis.length; pi++) {
+          const phi = sPhis[pi];
+          if (!phi || phi.dest == null || !sCtrl.has(phi.dest)) continue;
+          for (const inc of phi.incoming || []) {
+            if (inc && inc.pred === bid && typeof inc.value === 'string') {
+              if (addBackwardSlice(cur, def, inc.value)) grew = true;
+            }
+          }
+        }
+      }
+    }
+    if (grew) {
+      for (const predId of block.preds || []) {
+        if (!inWl.has(predId)) {
+          inWl.add(predId);
+          wl.push(predId);
+        }
+      }
+    }
+  }
+  const res = { ctrlAfterPhis, ctrlProps };
+  fn._controlRelevant = res;
+  return res;
+}
+
+// Add `newState` to the variant list for `blockId`. Returns a
+// descriptor: { added: boolean, variantIdx: number }.
+//
+// The equivalence check is on (regs, heap, fromBlock). Two
+// variants that arrived from different predecessors keep
+// separate entries even if their post-predecessor shapes happen
+// to match, because their phis resolve against different
+// incoming edges. Once phis are resolved and the state enters
+// the block body, `fromBlock` is immaterial — we still use it
+
+// Bourdoncle / Tarjan SCC-first reverse postorder:
+// Every strongly connected component (loop) is scheduled strictly BEFORE
+// any block reachable only after exiting that loop, and within each SCC
+// blocks follow reverse-succs RPO (so loop headers come first and nested
+// loop bodies come before nested loop exits). This guarantees every loop
+// converges to its widened fixpoint before its exit block executes even
+// once — allowing subsumption at loop exits to collapse stale pre-widening
+// variants in place instead of re-running the rest of the function per
+// iteration. Strictly iterative (zero recursion).
+function computeReversePostorder(cfg) {
+  // 1. Iterative Tarjan SCC from cfg.entry (visiting succs in reverse so
+  //    false/exit edges finish before true/body edges).
+  let nextIndex = 0;
+  const index = new Map();
+  const lowlink = new Map();
+  const onStack = new Set();
+  const tarjanStack = [];
+  const sccsRev = []; // Tarjan emits SCCs in reverse topological order
+
+  const dfs = [{ blockId: cfg.entry, childIndex: -1, succs: null }];
+  while (dfs.length > 0) {
+    const frame = dfs[dfs.length - 1];
+    const bid = frame.blockId;
+    if (frame.childIndex === -1) {
+      index.set(bid, nextIndex);
+      lowlink.set(bid, nextIndex);
+      nextIndex++;
+      tarjanStack.push(bid);
+      onStack.add(bid);
+      const blk = cfg.blocks.get(bid);
+      frame.succs = (blk && blk.succs) ? blk.succs : [];
+      frame.childIndex = frame.succs.length;
+    }
+    if (frame.childIndex > 0) {
+      const next = frame.succs[--frame.childIndex];
+      if (!index.has(next)) {
+        dfs.push({ blockId: next, childIndex: -1, succs: null });
+      } else if (onStack.has(next)) {
+        const nl = index.get(next);
+        if (nl < lowlink.get(bid)) lowlink.set(bid, nl);
+      }
+      continue;
+    }
+    // Finished all children of `bid`.
+    dfs.pop();
+    if (dfs.length > 0) {
+      const parentId = dfs[dfs.length - 1].blockId;
+      const cl = lowlink.get(bid);
+      if (cl < lowlink.get(parentId)) lowlink.set(parentId, cl);
+    }
+    if (lowlink.get(bid) === index.get(bid)) {
+      const comp = [];
+      while (true) {
+        const w = tarjanStack.pop();
+        onStack.delete(w);
+        comp.push(w);
+        if (w === bid) break;
+      }
+      sccsRev.push(comp);
+    }
+  }
+
+  // 2. Process SCCs in topological order (reverse of sccsRev). For any
+  //    multi-block SCC (a loop), order its internal blocks via reverse-
+  //    succs RPO starting from its entry header (the block with smallest
+  //    Tarjan discovery index, i.e. the loop header first entered from
+  //    outside the SCC).
+  const order = new Map();
+  let nextOrd = 0;
+  for (let si = sccsRev.length - 1; si >= 0; si--) {
+    const comp = sccsRev[si];
+    if (comp.length === 1) {
+      order.set(comp[0], nextOrd++);
+      continue;
+    }
+    const compSet = new Set(comp);
+    let header = comp[0];
+    let minIdx = index.get(header);
+    for (let i = 1; i < comp.length; i++) {
+      const idx = index.get(comp[i]);
+      if (idx < minIdx) { minIdx = idx; header = comp[i]; }
+    }
+    const post = [];
+    const vis = new Set([header]);
+    const st = [{ blockId: header, succs: null, ci: -1 }];
+    while (st.length > 0) {
+      const f = st[st.length - 1];
+      if (f.ci === -1) {
+        const blk = cfg.blocks.get(f.blockId);
+        f.succs = (blk && blk.succs) ? blk.succs : [];
+        f.ci = f.succs.length;
+      }
+      if (f.ci > 0) {
+        const nxt = f.succs[--f.ci];
+        if (compSet.has(nxt) && !vis.has(nxt)) {
+          vis.add(nxt);
+          st.push({ blockId: nxt, succs: null, ci: -1 });
+        }
+        continue;
+      }
+      post.push(f.blockId);
+      st.pop();
+    }
+    for (let i = post.length - 1; i >= 0; i--) {
+      order.set(post[i], nextOrd++);
+    }
+    for (let i = 0; i < comp.length; i++) {
+      if (!order.has(comp[i])) order.set(comp[i], nextOrd++);
+    }
+  }
+
+  for (const [blockId] of cfg.blocks) {
+    if (!order.has(blockId)) order.set(blockId, nextOrd++);
+  }
+  return order;
+}
+
+// bakePhis — eagerly resolve the target block's phis using the
+// predecessor variant's state, writing the phi dest registers
+// into the outgoing state. Called at terminator time so each
+// enqueued successor variant carries its own correlated phi
+// values. Phi resolution therefore happens exactly once, on the
+// predecessor side of the edge — the block body skips PHI
+// instructions entirely.
+//
+// The phi's `incoming` list is keyed by predecessor block id;
+// we pick the entry whose `pred` matches `fromBlock` and read
+// the source register from `predState` (the outgoing state of
+// the predecessor, NOT from any pooled variantOutStates list).
+// This is exactly the semantics of SSA phi resolution at the
+// predecessor side of the edge, and it preserves cross-register
+// correlation because every variant carries its own register
+// map into the target block.
+//
+// If no incoming matches the predecessor (shouldn't happen for
+// a well-formed CFG, but we stay total just in case), the phi
+// dest is left unchanged — the target's existing value (if any)
+// is preserved.
+function bakePhis(targetBlock, predState, fromBlock) {
+  let state = predState;
+  for (const instr of targetBlock.instructions) {
+    if (instr.op !== OP.PHI) break;
+    let selected = null;
+    for (const { pred, value } of instr.incoming) {
+      if (pred !== fromBlock) continue;
+      const v = D.getReg(predState, value);
+      selected = selected == null ? v : D.join(selected, v);
+    }
+    if (selected != null) {
+      state = D.setReg(state, instr.dest, selected);
+    }
+  }
+  return state;
+}
+
+module.exports = {
+  buildDefs,
+  computeBlockLiveIn,
+  computeControlRelevant,
+  computeReversePostorder,
+  bakePhis,
+};
