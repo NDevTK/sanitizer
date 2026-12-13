@@ -415,6 +415,28 @@ function createObjectBuiltins(deps) {
                       }
                     }
                   }
+                  const srcCw = own.computedWrite || D.cellMeta(sc, 'computedWrite');
+                  if (srcCw) {
+                    for (const tgt of targetVariants) {
+                      if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                        const tc = D.overlayGet(state.heap, tgt.objId);
+                        if (tc && tc.fields) {
+                          const nf = Object.assign(Object.create(null), tc.fields);
+                          for (const k in nf) {
+                            nf[k] = D.join(nf[k], srcCw);
+                          }
+                          const prevCw = D.cellMeta(tc, 'computedWrite');
+                          const nextCw = prevCw ? D.join(prevCw, srcCw) : srcCw;
+                          state = replaceHeapCell(state, tgt.objId, D.cellPatchMaps(tc, {
+                            fields: nf,
+                            meta: { computedWrite: nextCw },
+                          }), true);
+                        }
+                      } else if (tgt && tgt.kind === D.V.OPAQUE && tgt.typeName && maybeEmitDynamicDomWriteSink) {
+                        maybeEmitDynamicDomWriteSink(ctx, tgt, srcCw, loc, 'Object.assign');
+                      }
+                    }
+                  }
                 }
               } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {
                 for (const tgt of targetVariants) {

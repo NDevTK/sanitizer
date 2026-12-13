@@ -811,6 +811,19 @@ function createProps(deps) {
             }
           }
         }
+        const computedW = cell ? D.cellMeta(cell, 'computedWrite') : null;
+        if (computedW && computedW.kind !== D.V.BOTTOM &&
+            typeof instr.propName === 'string' && instr.propName.length > 0) {
+          const omitVal = D.cellMeta(cell, 'restOmit');
+          if (!(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
+                omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1)) {
+            let cwOut = D.join(computedW, D.concrete(undefined, undefined, loc));
+            if (obj.labels && obj.labels.size > 0) {
+              cwOut = D.join(cwOut, D.opaque(obj.assumptionIds || [], null, loc, obj.labels));
+            }
+            return cwOut;
+          }
+        }
         if (obj.labels && obj.labels.size > 0) {
           return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
         }
@@ -2818,13 +2831,18 @@ function createProps(deps) {
           cur = writeHeapField(cur, variant.objId, k, D.join(cell.fields[k], val));
           wroteAny = true;
         }
-        if (!wroteAny) {
-          if (isArr) {
-            cur = writeHeapField(cur, variant.objId, '0', val);
-          } else {
-            const prevCw = D.cellMeta(cell, 'computedWrite');
-            cur = writeHeapMeta(cur, variant.objId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
-          }
+        if (isArr) {
+          if (!wroteAny) cur = writeHeapField(cur, variant.objId, '0', val);
+          const prevAny = D.cellMeta(cell, 'any');
+          cur = writeHeapMeta(cur, variant.objId, 'any', prevAny ? D.join(prevAny, val) : val);
+          const curLen = cell.fields.length;
+          const minLen = (curLen && curLen.kind === D.V.CONCRETE && typeof curLen.value === 'number' && curLen.value >= 0)
+            ? curLen.value
+            : ((curLen && curLen.kind === D.V.INTERVAL && Number.isFinite(curLen.lo) && curLen.lo >= 0) ? curLen.lo : 0);
+          cur = writeHeapField(cur, variant.objId, 'length', D.interval(minLen, Infinity, loc, undefined, true));
+        } else {
+          const prevCw = D.cellMeta(cell, 'computedWrite');
+          cur = writeHeapMeta(cur, variant.objId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
         }
       }
     }

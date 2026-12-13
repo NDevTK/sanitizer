@@ -115,8 +115,13 @@ async function trace(input, options) {
   for (const c of networkCalls) {
     const eff = c && c.resolved && c.resolved.effect;
     if (!eff || eff.transport !== 'XMLHttpRequest') continue;
-    const objId = c.thisArg && c.thisArg.kind === V.KINDS.OBJECT ? c.thisArg.objId : null;
-    if (!objId) continue;
+    const objIds = [];
+    for (const tv of V.variants(c.thisArg)) {
+      if (tv && tv.kind === V.KINDS.OBJECT && tv.objId && objIds.indexOf(tv.objId) < 0) {
+        objIds.push(tv.objId);
+      }
+    }
+    if (objIds.length === 0) continue;
     const args = Array.isArray(c.args) ? c.args : [];
     if (!eff.xhrOp) {
       const epoch = {
@@ -125,22 +130,26 @@ async function trace(input, options) {
         body: null,
       };
       xhrEpochByOpenCall.set(c, epoch);
-      activeXhrEpochByObjId.set(objId, epoch);
+      for (const oid of objIds) activeXhrEpochByObjId.set(oid, epoch);
       continue;
     }
-    const epoch = activeXhrEpochByObjId.get(objId);
-    if (!epoch) continue;
-    if (eff.xhrOp === 'setRequestHeader') {
-      const k = concreteString(args[0]);
-      const vStr = formatFieldValue(args[1], false);
-      if (k != null && vStr != null) {
-        appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
-      }
-    } else if (eff.xhrOp === 'send') {
-      if (args.length > 0 && args[0]) {
-        const prim = V.concretePrimitives(args[0]);
-        const isOnlyNullish = prim.complete && prim.values.every(x => x === null || x === undefined);
-        if (!isOnlyNullish) epoch.body = args[0];
+    const seenEpochs = new Set();
+    for (const oid of objIds) {
+      const epoch = activeXhrEpochByObjId.get(oid);
+      if (!epoch || seenEpochs.has(epoch)) continue;
+      seenEpochs.add(epoch);
+      if (eff.xhrOp === 'setRequestHeader') {
+        const k = concreteString(args[0]);
+        const vStr = formatFieldValue(args[1], false);
+        if (k != null && vStr != null) {
+          appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+        }
+      } else if (eff.xhrOp === 'send') {
+        if (args.length > 0 && args[0]) {
+          const prim = V.concretePrimitives(args[0]);
+          const isOnlyNullish = prim.complete && prim.values.every(x => x === null || x === undefined);
+          if (!isOnlyNullish) epoch.body = args[0];
+        }
       }
     }
   }

@@ -19,6 +19,7 @@ const {
   remapHandlerContext,
   remapFlowLocations,
   remapLocationField,
+  collectHtmlResources,
 } = require('./prepare.js');
 const { checkAborted } = require('./context.js');
 
@@ -399,6 +400,62 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   }
 }
 
+function collectDynamicHtmlWriteResources(trace) {
+  const hr = trace && trace.htmlResources;
+  if (!hr) return;
+  const ingestHtmlValue = (val, isFragment, site, sourceLabel, preTokenizedStr, preTokens) => {
+    if (!val) {
+      hr.hasDynamicHtmlWrite = true;
+      return;
+    }
+    const prims = ValueView.concretePrimitives(val);
+    if (!prims.complete) {
+      hr.hasDynamicHtmlWrite = true;
+      return;
+    }
+    const file = (site && site.file) || '<dynamic>';
+    for (let i = 0; i < prims.values.length; i++) {
+      const x = prims.values[i];
+      if (typeof x !== 'string' || !x) continue;
+      const tokens = (preTokens && preTokenizedStr === x && isFragment)
+        ? preTokens
+        : HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
+      collectHtmlResources(file, tokens, hr, {
+        isFragment,
+        siteOverride: site || null,
+        sourceLabel,
+      });
+    }
+  };
+
+  for (const ih of trace.innerHtmlAssignments || []) {
+    ingestHtmlValue(ih && ih.value, true, ih && ih.location, 'innerHTML', ih && ih.concrete, ih && ih.htmlTokens);
+  }
+  for (const c of trace.calls || []) {
+    if (!c || c.reachability === 'unreachable') continue;
+    const eff = c.resolved && c.resolved.effect;
+    if (!eff || eff.kind !== 'html-write' || !eff.inlineHtml) continue;
+    const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
+    const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
+    ingestHtmlValue(htmlArg, !isDocWrite, c.site, eff.method || 'html-write', null, null);
+  }
+  for (const m of trace.domMutations || []) {
+    if (!m || !/Iframe|Frame/i.test(m.targetType || '')) continue;
+    if (m.category === 'property-set' && m.kind === 'srcdoc') {
+      hr.hasSrcdoc = true;
+      ingestHtmlValue(m.args && m.args[0], false, m.site, 'srcdoc', null, null);
+    } else if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
+      const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
+      const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
+      const { values } = ValueView.concreteStrings(attrArg);
+      if (values.some(a => a.toLowerCase() === 'srcdoc')) {
+        hr.hasSrcdoc = true;
+        ingestHtmlValue(valArg, false, m.site, 'srcdoc', null, null);
+      }
+    }
+  }
+}
+
 async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal) {
   const activeSignal = signal || (options && options.signal) || null;
   checkAborted(activeSignal);
@@ -416,6 +473,8 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
       { file: '<solver>', line: 0, col: 0, pos: 0 }
     );
   }
+
+  collectDynamicHtmlWriteResources(trace);
 
   if (watchers && typeof watchers.onFinding === 'function') {
     for (const flow of trace.taintFlows) {

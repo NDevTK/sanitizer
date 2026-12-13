@@ -154,9 +154,9 @@ function createAlloc(deps) {
   // cells, dispatches `ownKeys`, `getOwnPropertyDescriptor`, and `get` traps
   // (or unwraps transparent targets).
   //
-  // Returns `{ state, entries: [{ key, value, isSymbol? }], opaqueSources: [{ value, omit }] }`.
+  // Returns `{ state, entries: [{ key, value, isSymbol? }], opaqueSources: [{ value, omit }], computedWrite }`.
   async function enumerableOwnEntries(ctx, state, objVal, cell, loc, opts) {
-    if (!cell) return { state, entries: [], opaqueSources: [] };
+    if (!cell) return { state, entries: [], opaqueSources: [], computedWrite: null };
     if (cell.kind !== 'Proxy') {
       const res = await readPlainCellOwnEntries(ctx, state, objVal, cell, loc, opts);
       const op = D.cellMeta(cell, 'opaqueSource');
@@ -164,6 +164,7 @@ function createAlloc(deps) {
         state: res.state,
         entries: res.entries,
         opaqueSources: op ? [{ value: op, omit: D.cellMeta(cell, 'restOmit') }] : [],
+        computedWrite: D.cellMeta(cell, 'computedWrite') || null,
       };
     }
 
@@ -173,7 +174,7 @@ function createAlloc(deps) {
     const ownChain = resolveProxyChain(state, objVal, 'ownKeys');
     if (ownChain.revoked && ownChain.traps.length === 0 && ownChain.targets.length === 0) {
       state = markMayThrow(state);
-      return { state, entries: [], opaqueSources: [] };
+      return { state, entries: [], opaqueSources: [], computedWrite: null };
     }
     if (ownChain.revoked) state = markMayThrow(state);
     const getChain = keysOnly ? null : resolveProxyChain(state, objVal, 'get');
@@ -181,6 +182,7 @@ function createAlloc(deps) {
     const hasGetTrap = !!(getChain && getChain.traps.length > 0);
     const hasGopdTrap = gopdChain.traps.length > 0;
     const opaqueSources = [];
+    let computedWrite = null;
 
     // Fast path: transparent Proxy (no ownKeys/getOwnPropertyDescriptor/get traps).
     if (ownChain.traps.length === 0 && !hasGetTrap && !hasGopdTrap) {
@@ -205,6 +207,8 @@ function createAlloc(deps) {
             }
             const ptOp = D.cellMeta(ptc, 'opaqueSource');
             if (ptOp) opaqueSources.push({ value: ptOp, omit: D.cellMeta(ptc, 'restOmit') });
+            const ptCw = D.cellMeta(ptc, 'computedWrite');
+            if (ptCw) computedWrite = computedWrite ? D.join(computedWrite, ptCw) : ptCw;
           }
         } else if (pt.kind === D.V.OPAQUE || pt.kind === D.V.TOP) {
           opaqueSources.push({ value: pt, omit: null });
@@ -213,7 +217,7 @@ function createAlloc(deps) {
       const entries = keyOrder.map(it => it.isSymbol
         ? { key: it.key, isSymbol: true, value: valByKey.get(it.mapK) }
         : { key: it.key, value: valByKey.get(it.mapK) });
-      return { state, entries, opaqueSources };
+      return { state, entries, opaqueSources, computedWrite };
     }
 
     // Collect candidate own keys from `ownKeys` traps and unwrapped targets.
@@ -273,6 +277,8 @@ function createAlloc(deps) {
           for (const ent of sub.entries) addKey(ent.key, !!ent.isSymbol);
           const ptOp = D.cellMeta(ptc, 'opaqueSource');
           if (ptOp) opaqueSources.push({ value: ptOp, omit: D.cellMeta(ptc, 'restOmit') });
+          const ptCw = D.cellMeta(ptc, 'computedWrite');
+          if (ptCw) computedWrite = computedWrite ? D.join(computedWrite, ptCw) : ptCw;
         }
       } else if (pt.kind === D.V.OPAQUE || pt.kind === D.V.TOP) {
         opaqueSources.push({ value: pt, omit: null });
@@ -343,7 +349,7 @@ function createAlloc(deps) {
         ? { key: k, isSymbol: true, value: readVal || D.concrete(undefined, undefined, loc) }
         : { key: k, value: readVal || D.concrete(undefined, undefined, loc) });
     }
-    return { state, entries, opaqueSources };
+    return { state, entries, opaqueSources, computedWrite };
   }
 
   async function applyObjectSpreadIntoFields(ctx, state, fields, meta, srcVal, metaOut, loc, symbolsOut) {
@@ -375,6 +381,13 @@ function createAlloc(deps) {
                 : []);
           for (const os of opaqueList) {
             mergeOpaqueSourceIntoFields(ctx, state, fields, meta, os.value, loc, os.omit);
+          }
+          const srcCw = own.computedWrite || D.cellMeta(srcCell, 'computedWrite');
+          if (srcCw) {
+            for (const k in fields) {
+              fields[k] = D.join(fields[k], srcCw);
+            }
+            meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, srcCw) : srcCw;
           }
         }
         if (sv.labels && sv.labels.size > 0) {
@@ -547,7 +560,7 @@ function createAlloc(deps) {
         } else if (entry.kind === 'spread') {
           state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc, symbols);
           if (allocMeta.hasSymbols) hasSymbols = true;
-          if (meta.opaqueSource || meta.any || meta.restOmit) hasMeta = true;
+          if (meta.opaqueSource || meta.any || meta.computedWrite || meta.restOmit) hasMeta = true;
         }
       }
     } else {
@@ -584,7 +597,7 @@ function createAlloc(deps) {
           state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc, symbols);
         }
         if (allocMeta.hasSymbols) hasSymbols = true;
-        if (meta.opaqueSource || meta.any || meta.restOmit) hasMeta = true;
+        if (meta.opaqueSource || meta.any || meta.computedWrite || meta.restOmit) hasMeta = true;
         for (const k in staticFields) {
           fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
         }
@@ -646,6 +659,12 @@ function createAlloc(deps) {
                   if (ok) omit.add(ok);
                 }
               }
+            }
+            const srcCw = own.computedWrite || D.cellMeta(srcCell, 'computedWrite');
+            if (srcCw) {
+              hasOpaqueRest = true;
+              meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, srcCw) : srcCw;
+              hasMeta = true;
             }
           }
         } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {

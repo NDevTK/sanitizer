@@ -213,11 +213,19 @@ function createCoreBuiltins(deps) {
             if (cell.fields && hasOwn(cell.fields, k) && cell.fields[k]) work.push(cell.fields[k]);
             if (cell.getters && hasOwn(cell.getters, k) && cell.getters[k]) work.push(cell.getters[k]);
           }
-          if (cell.proto && cell.proto.kind === D.V.OBJECT && cell.proto.objId) {
-            work.push(cell.proto);
+          if (typeof cell.proto === 'string' && !visitedCells.has(cell.proto)) {
+            work.push(D.objectRef(cell.proto, null, null));
+          }
+          if (Array.isArray(cell.protos)) {
+            for (let pi = 0; pi < cell.protos.length; pi++) {
+              const pid = cell.protos[pi];
+              if (typeof pid === 'string' && !visitedCells.has(pid)) {
+                work.push(D.objectRef(pid, null, null));
+              }
+            }
           }
           if (propWhitelist.size > 0) {
-            const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || null;
+            const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
             if (dyn) work.push(dyn);
           }
         } else if (cell.kind === 'Object' || cell.kind === 'object') {
@@ -359,7 +367,7 @@ function createCoreBuiltins(deps) {
           }
         }
         if (propWhitelist.size > 0) {
-          const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || null;
+          const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
           if (dyn) absorb(state, dyn);
         }
         continue;
@@ -375,7 +383,7 @@ function createCoreBuiltins(deps) {
       if (Array.isArray(own.opaqueSources)) {
         for (const os of own.opaqueSources) absorb(state, os.value);
       }
-      const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || null;
+      const dyn = own.computedWrite || D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
       if (dyn) absorb(state, dyn);
     }
     return { state, ran, labels, chainIds };
@@ -564,7 +572,9 @@ function deepCloneValue(ctx, state, instr, rootVal, loc, cloneMap) {
       if (active.has(v.objId)) return null;
       const cell = D.overlayGet(state.heap, v.objId);
       if (!cell || !cell.fields) return null;
-      if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'urlParamsBacked')) {
+      if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') ||
+          D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'widened') ||
+          D.cellMeta(cell, 'urlParamsBacked')) {
         return null;
       }
       if (isArrayCell(v, cell)) {
@@ -587,7 +597,7 @@ function deepCloneValue(ctx, state, instr, rootVal, loc, cloneMap) {
         for (const k of propWhitelist) {
           if (cell.getters && hasOwn(cell.getters, k)) return null;
           if (!hasOwn(cell.fields, k)) {
-            if (cell.proto) return null;
+            if (cell.proto || (Array.isArray(cell.protos) && cell.protos.length > 0)) return null;
             continue;
           }
           const fv = unwrapPromiseValue(cell.fields[k]);
@@ -919,11 +929,31 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       const sanList = isComponent ? ['@encodeURIComponent'] : ['@encodeURI'];
       const arg = unwrapPromiseValue(effectiveArgs[0]);
       if (!arg || arg.kind === D.V.BOTTOM) {
-        return { state, value: D.opaque([], 'String', loc) };
+        return { state, value: D.opaque([], 'String', loc), mayThrow: true };
       }
-      // Concrete folding (guard against lone UTF-16 surrogates without try/catch — D13).
-      if (arg.kind === D.V.CONCRETE && typeof arg.value === 'string' && !/[\uD800-\uDFFF]/.test(arg.value)) {
-        const encoded = isComponent ? encodeURIComponent(arg.value) : encodeURI(arg.value);
+      // Concrete folding: validate UTF-16 surrogates directly (D13).
+      if (arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
+        let hasLoneSurrogate = false;
+        const sv = arg.value;
+        for (let si = 0; si < sv.length; si++) {
+          const cu = sv.charCodeAt(si);
+          if (cu >= 0xD800 && cu <= 0xDBFF) {
+            if (si + 1 < sv.length) {
+              const nextCu = sv.charCodeAt(si + 1);
+              if (nextCu >= 0xDC00 && nextCu <= 0xDFFF) { si++; continue; }
+            }
+            hasLoneSurrogate = true;
+            break;
+          }
+          if (cu >= 0xDC00 && cu <= 0xDFFF) {
+            hasLoneSurrogate = true;
+            break;
+          }
+        }
+        if (hasLoneSurrogate) {
+          return { state, threw: true, thrownValue: D.opaque([], 'URIError', loc) };
+        }
+        const encoded = isComponent ? encodeURIComponent(sv) : encodeURI(sv);
         let out = D.concrete(encoded, 'string', loc, arg.labels);
         if (arg.assumptionIds && arg.assumptionIds.length > 0) {
           out = D.withAssumptionIds(out, arg.assumptionIds);
@@ -942,7 +972,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       if (argF && argF.stringResult) {
         out = D.withFormula(out, SMT.mkApp('js.' + opName, [argF], { stringResult: true }));
       }
-      return { state, value: out };
+      return { state, value: out, mayThrow: true };
     }
   
     if ((callee && callee.typeName === 'GlobalBtoa') || (effectiveName === 'btoa' && isWinThis)) {
@@ -957,8 +987,14 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           out = D.withSanitizedFor(out, ['@base64']);
           return { state, value: out };
         }
+        return { state, threw: true, thrownValue: D.opaque([], 'DOMException', loc) };
       }
-      return null;
+      const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
+      let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+      if (reached.labels && reached.labels.size > 0) {
+        out = D.withSanitizedFor(out, ['@base64']);
+      }
+      return { state, value: out, mayThrow: true };
     }
   
     if (effectiveName === 'RegExp' && isWinThis) {
@@ -1278,6 +1314,16 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         }
         const reached = collectJsonReachableTaint(state, arg ? [arg] : [], propWhitelist);
         const allowConcreteFold = !hasSpace && (!hasCustomReplacer || propWhitelist !== null);
+        if (!hasCustomReplacer || propWhitelist !== null) {
+          if (!arg || (arg.kind === D.V.CONCRETE && arg.value === undefined) ||
+              arg.kind === D.V.CLOSURE || arg.kind === D.V.BOUND_METHOD ||
+              (arg.kind === D.V.OPAQUE && arg.typeName === 'Symbol')) {
+            return { state, value: D.concrete(undefined, undefined, loc) };
+          }
+          if (arg.kind === D.V.CONCRETE && typeof arg.value === 'bigint') {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+        }
         if (allowConcreteFold && arg && arg.kind === D.V.CONCRETE &&
             (typeof arg.value === 'string' || typeof arg.value === 'number' ||
              typeof arg.value === 'boolean' || arg.value === null)) {
@@ -1326,14 +1372,25 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         }
         const parseSingleJsonVariant = (curState, v, variantIdx) => {
           const reached = collectReachableHeapTaint(curState, v ? [v] : []);
-          if (v && v.kind === D.V.CONCRETE) {
+          if (!v || (v.kind === D.V.CONCRETE && v.value === undefined)) {
+            return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+          }
+          if (v.kind === D.V.CONCRETE) {
             if (v.value === null) {
               let nv = D.concrete(null, 'null', loc, v.labels);
               if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
               return { state: curState, value: nv, mayThrow: false };
             }
-            if (typeof v.value === 'number' || typeof v.value === 'boolean') {
-              let pv = D.withFormula(D.concrete(v.value, typeof v.value, loc, v.labels), SMT.mkConst(v.value));
+            if (typeof v.value === 'boolean') {
+              let pv = D.withFormula(D.concrete(v.value, 'boolean', loc, v.labels), SMT.mkConst(v.value));
+              if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
+              return { state: curState, value: pv, mayThrow: false };
+            }
+            if (typeof v.value === 'number') {
+              if (!Number.isFinite(v.value)) {
+                return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+              }
+              let pv = D.withFormula(D.concrete(v.value, 'number', loc, v.labels), SMT.mkConst(v.value));
               if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
               return { state: curState, value: pv, mayThrow: false };
             }
@@ -1494,6 +1551,24 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     }
 
     if ((tvBuiltin === 'Number' || tv.typeName === 'GlobalNumber') && typeof Number[m] === 'function') {
+      const isPred = m === 'isNaN' || m === 'isFinite' || m === 'isInteger' || m === 'isSafeInteger';
+      if (isPred) {
+        const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+        if (a0 && a0.kind === D.V.CONCRETE) {
+          const res = Number[m](a0.value);
+          return { state, value: wrapNumResult(D.withFormula(D.concrete(res, 'boolean', loc), SMT.mkConst(res)), [a0]) };
+        }
+        if (a0 && a0.kind === D.V.INTERVAL) {
+          let b = null;
+          if (m === 'isNaN') b = false;
+          else if (m === 'isFinite' && Number.isFinite(a0.lo) && Number.isFinite(a0.hi)) b = true;
+          else if (m === 'isInteger' && a0.isInt !== false && Number.isFinite(a0.lo) && Number.isFinite(a0.hi)) b = true;
+          else if (m === 'isSafeInteger' && a0.isInt !== false && Number.isSafeInteger(a0.lo) && Number.isSafeInteger(a0.hi)) b = true;
+          if (b !== null) {
+            return { state, value: wrapNumResult(D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b)), [a0]) };
+          }
+        }
+      }
       const allPrim = effectiveArgs.every(a => {
         const u = unwrapPromiseValue(a);
         return u && u.kind === D.V.CONCRETE && (typeof u.value === 'number' || typeof u.value === 'string' || typeof u.value === 'boolean');

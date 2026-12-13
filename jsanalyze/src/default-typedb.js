@@ -519,6 +519,9 @@ const DEFAULT_TYPE_DB = {
         DOMParser:      { readType: 'GlobalDOMParserCtor' },
         CSSStyleSheet:  { readType: 'GlobalCSSStyleSheetCtor' },
         CSS:            { readType: 'GlobalCSS' },
+        FontFace:       { readType: 'GlobalFontFaceCtor' },
+        Image:          { readType: 'GlobalImageCtor' },
+        Audio:          { readType: 'GlobalAudioCtor' },
         AudioContext:   { readType: 'GlobalAudioContextCtor' },
         Uint8Array:     { readType: 'GlobalUint8ArrayCtor' },
         ArrayBuffer:    { readType: 'GlobalArrayBufferCtor' },
@@ -2018,6 +2021,29 @@ const DEFAULT_TYPE_DB = {
     GlobalImageCtor: {
       construct: { returnType: 'HTMLImageElement' },
     },
+    GlobalAudioCtor: {
+      construct: {
+        returnType: 'HTMLAudioElement',
+        effect: { kind: 'resource-load', resourceType: 'media', urlArg: 0 },
+      },
+    },
+    FontFace: {
+      extends: 'Object',
+      props: {
+        family:  { readType: 'String' },
+        status:  { readType: 'String' },
+        loaded:  { readType: 'Promise', innerType: 'FontFace' },
+      },
+      methods: {
+        load: { returnType: 'Promise', innerType: 'FontFace' },
+      },
+    },
+    GlobalFontFaceCtor: {
+      construct: {
+        returnType: 'FontFace',
+        effect: { kind: 'resource-load', resourceType: 'font', cssUrlArg: 1 },
+      },
+    },
     Request: {
       extends: 'Object',
       props: {
@@ -2174,6 +2200,8 @@ const DEFAULT_TYPE_DB = {
     AbortController:'GlobalAbortControllerCtor',
     AbortSignal:    'GlobalAbortSignalCtor',
     Image:          'GlobalImageCtor',
+    Audio:          'GlobalAudioCtor',
+    FontFace:       'GlobalFontFaceCtor',
     Blob:           'GlobalBlobCtor',
     File:           'GlobalFileCtor',
     Document:       'GlobalDocumentCtor',

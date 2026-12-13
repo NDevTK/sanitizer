@@ -76,13 +76,26 @@ function createBuiltins(deps) {
     let anyHandled = false;
     let outState = null;
     let outVal = null;
+    let anyThrew = false;
+    let allThrew = true;
+    let anyMayThrow = false;
+    let thrownAcc = null;
     for (const tv of variants) {
       const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
       if (r) {
         anyHandled = true;
         outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        if (r.threw) {
+          anyThrew = true;
+          const tvErr = r.thrownValue || D.opaque([], 'Error', loc);
+          thrownAcc = thrownAcc ? D.join(thrownAcc, tvErr, ctx.typeDB) : tvErr;
+        } else {
+          allThrew = false;
+          if (r.mayThrow) anyMayThrow = true;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
       } else {
+        allThrew = false;
         const tdbRes = resolveCallReturnViaDB(ctx, state, instr, tv, effectiveArgs, loc, callee, false);
         if (tdbRes) {
           const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc);
@@ -97,7 +110,18 @@ function createBuiltins(deps) {
       }
     }
     if (!anyHandled) return null;
-    return { state: outState || state, value: outVal || D.concrete(undefined, undefined, loc) };
+    if (anyThrew && allThrew) {
+      return { state: outState || state, threw: true, thrownValue: thrownAcc || D.opaque([], 'Error', loc) };
+    }
+    let finalState = outState || state;
+    if (anyThrew && thrownAcc) {
+      finalState = D.addPendingThrown(finalState, thrownAcc);
+    }
+    return {
+      state: finalState,
+      value: outVal || D.concrete(undefined, undefined, loc),
+      mayThrow: anyThrew || anyMayThrow,
+    };
   }
 
   return {

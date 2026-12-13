@@ -16,6 +16,7 @@ const {
   urlScheme: htmlUrlScheme,
   isJavascriptUrl: htmlIsJavascriptUrl,
   javascriptUrlBody: htmlJavascriptUrlBody,
+  parseSrcsetUrls: htmlParseSrcsetUrls,
   sniffHtml: htmlSniffHtml,
 } = require('../html/serialize.js');
 const HTML = {
@@ -23,6 +24,7 @@ const HTML = {
   urlScheme: htmlUrlScheme,
   isJavascriptUrl: htmlIsJavascriptUrl,
   javascriptUrlBody: htmlJavascriptUrlBody,
+  parseSrcsetUrls: htmlParseSrcsetUrls,
   sniffHtml: htmlSniffHtml,
 };
 const { createExternalLoader } = require('../external.js');
@@ -442,22 +444,25 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
   }
 }
 
-function collectHtmlResources(initialFile, initialTokens, htmlResources) {
-  const htmlQueue = [{ file: initialFile, tokens: initialTokens }];
+function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
+  const isInitialFragment = !!(opts && opts.isFragment);
+  const siteOverride = (opts && opts.siteOverride) || null;
+  const srcLabel = (opts && opts.sourceLabel) || 'html';
+  const htmlQueue = [{ file: initialFile, tokens: initialTokens, isFragment: isInitialFragment }];
   // Nested srcdoc documents are walked however deep they go: each is
   // strictly smaller than the attribute that holds it, and a document
   // already queued is not queued again.
   const queuedSrcdocs = new Set();
   for (let qi = 0; qi < htmlQueue.length; qi++) {
     const hf = htmlQueue[qi];
-    const tokens = hf.tokens || HTML.tokenize(hf.content, { context: '#document' });
+    const tokens = hf.tokens || HTML.tokenize(hf.content, { context: hf.isFragment ? 'div' : '#document' });
     for (let ti = 0; ti < tokens.length; ti++) {
       const tok = tokens[ti];
       if (tok.type !== 'start' && tok.type !== 'self') continue;
       // Dropped tags and inert `<template>` contents (without valid
       // `shadowrootmode`) never execute or load resources in browsers.
       if (tok.ignored || tok.inert) continue;
-      const site = { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
+      const site = siteOverride || { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
       const attrs = Object.create(null);
       for (const a of tok.attrs || []) {
         const aname = a.name ? a.name.toLowerCase() : '';
@@ -470,24 +475,30 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
           if (a.value) {
             htmlResources.cssTexts.push({ css: String(a.value), site, source: 'html-inline-style' });
           }
-        } else if ((aname === 'href' || aname === 'action' || aname === 'formaction') &&
-                   HTML.isJavascriptUrl(a.value)) {
-          htmlResources.hasJavascriptUrl = true;
+        } else {
+          for (const cand of scriptUrlCandidates(tok, aname, a.value)) {
+            if (HTML.isJavascriptUrl(cand)) {
+              htmlResources.hasJavascriptUrl = true;
+              break;
+            }
+          }
         }
       }
       const tag = tok.tagName ? tok.tagName.toLowerCase() : '';
       if (tag === 'script') {
-        // An SVG <script> is loaded from (xlink:)href, not src.
-        const scriptUrl = tok.ns === 'svg' ? (attrs.href || attrs['xlink:href']) : attrs.src;
-        if (scriptUrl) {
-          htmlResources.directives.push({ directive: 'script-src', url: scriptUrl, site, source: 'html' });
-        } else if (tok.type === 'start' && isExecutableScriptAttrs(tok.attrs)) {
-          let body = '';
-          for (let k = ti + 1; k < tokens.length; k++) {
-            if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'script') break;
-            if (tokens[k].type === 'text') body += tokens[k].value;
+        if (!hf.isFragment) {
+          // An SVG <script> is loaded from (xlink:)href, not src.
+          const scriptUrl = tok.ns === 'svg' ? (attrs.href || attrs['xlink:href']) : attrs.src;
+          if (scriptUrl) {
+            htmlResources.directives.push({ directive: 'script-src', url: scriptUrl, site, source: srcLabel });
+          } else if (tok.type === 'start' && isExecutableScriptAttrs(tok.attrs)) {
+            let body = '';
+            for (let k = ti + 1; k < tokens.length; k++) {
+              if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'script') break;
+              if (tokens[k].type === 'text') body += tokens[k].value;
+            }
+            if (body.trim().length > 0) htmlResources.hasInlineScript = true;
           }
-          if (body.trim().length > 0) htmlResources.hasInlineScript = true;
         }
       } else if (tag === 'style') {
         let body = '';
@@ -505,82 +516,83 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources) {
         const asAttr = String(attrs.as || '').toLowerCase();
         if (attrs.href) {
           if (asAttr === 'font') {
-            htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: srcLabel });
           } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
-            htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: srcLabel });
           } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
-            htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: srcLabel });
           } else if (relTokens.includes('modulepreload') || asAttr === 'script') {
-            htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: srcLabel });
           } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
-            htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: srcLabel });
           } else if (asAttr === 'fetch') {
-            htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: 'html' });
-          } else if (asAttr === 'worker') {
-            htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: srcLabel });
+          } else if (asAttr === 'worker' || asAttr === 'sharedworker') {
+            htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: srcLabel });
           } else if (asAttr === 'document') {
-            htmlResources.directives.push({ directive: 'frame-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'frame-src', url: attrs.href, site, source: srcLabel });
           } else if (asAttr === 'object' || asAttr === 'embed') {
-            htmlResources.directives.push({ directive: 'object-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'object-src', url: attrs.href, site, source: srcLabel });
           } else if (relTokens.includes('manifest')) {
-            htmlResources.directives.push({ directive: 'manifest-src', url: attrs.href, site, source: 'html' });
+            htmlResources.directives.push({ directive: 'manifest-src', url: attrs.href, site, source: srcLabel });
           }
         }
         if (attrs.imagesrcset && asAttr === 'image') {
-          for (const cand of attrs.imagesrcset.split(',')) {
-            const urlPart = cand.trim().split(/\s+/)[0];
-            if (urlPart) {
-              htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: 'html' });
-            }
+          for (const urlPart of HTML.parseSrcsetUrls(attrs.imagesrcset)) {
+            htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: srcLabel });
           }
         }
       } else if (tag === 'img') {
         if (attrs.src) {
-          htmlResources.directives.push({ directive: 'img-src', url: attrs.src, site, source: 'html' });
+          htmlResources.directives.push({ directive: 'img-src', url: attrs.src, site, source: srcLabel });
         }
         if (attrs.srcset) {
-          for (const cand of attrs.srcset.split(',')) {
-            const urlPart = cand.trim().split(/\s+/)[0];
-            if (urlPart) {
-              htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: 'html' });
-            }
+          for (const urlPart of HTML.parseSrcsetUrls(attrs.srcset)) {
+            htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: srcLabel });
           }
+        }
+      } else if ((tag === 'image' || tag === 'feimage') && tok.ns === 'svg') {
+        const imgUrl = attrs.href || attrs['xlink:href'];
+        if (imgUrl) {
+          htmlResources.directives.push({ directive: 'img-src', url: imgUrl, site, source: srcLabel });
         }
       } else if (tag === 'iframe' || tag === 'frame') {
         if (attrs.src) {
-          htmlResources.directives.push({ directive: 'frame-src', url: attrs.src, site, source: 'html' });
+          htmlResources.directives.push({ directive: 'frame-src', url: attrs.src, site, source: srcLabel });
         }
         if ('srcdoc' in attrs) {
           htmlResources.hasSrcdoc = true;
           if (attrs.srcdoc && !queuedSrcdocs.has(String(attrs.srcdoc))) {
             queuedSrcdocs.add(String(attrs.srcdoc));
-            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null });
+            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, isFragment: false });
           }
         }
       } else if (tag === 'object' && attrs.data) {
-        htmlResources.directives.push({ directive: 'object-src', url: attrs.data, site, source: 'html' });
+        htmlResources.directives.push({ directive: 'object-src', url: attrs.data, site, source: srcLabel });
       } else if (tag === 'embed' && attrs.src) {
-        htmlResources.directives.push({ directive: 'object-src', url: attrs.src, site, source: 'html' });
+        htmlResources.directives.push({ directive: 'object-src', url: attrs.src, site, source: srcLabel });
       } else if (tag === 'form' && attrs.action) {
-        htmlResources.directives.push({ directive: 'form-action', url: attrs.action, site, source: 'html' });
-      } else if ((tag === 'button' || tag === 'input') && attrs.formaction) {
-        htmlResources.directives.push({ directive: 'form-action', url: attrs.formaction, site, source: 'html' });
+        htmlResources.directives.push({ directive: 'form-action', url: attrs.action, site, source: srcLabel });
+      } else if (tag === 'button' || tag === 'input') {
+        if (attrs.formaction) {
+          htmlResources.directives.push({ directive: 'form-action', url: attrs.formaction, site, source: srcLabel });
+        }
+        if (tag === 'input' && String(attrs.type || '').trim().toLowerCase() === 'image' && attrs.src) {
+          htmlResources.directives.push({ directive: 'img-src', url: attrs.src, site, source: srcLabel });
+        }
       } else if (tag === 'base' && attrs.href) {
-        htmlResources.directives.push({ directive: 'base-uri', url: attrs.href, site, source: 'html' });
+        htmlResources.directives.push({ directive: 'base-uri', url: attrs.href, site, source: srcLabel });
       } else if (tag === 'audio' || tag === 'video' || tag === 'source' || tag === 'track') {
         if (attrs.src) {
-          htmlResources.directives.push({ directive: 'media-src', url: attrs.src, site, source: 'html' });
+          htmlResources.directives.push({ directive: 'media-src', url: attrs.src, site, source: srcLabel });
         }
         if (tag === 'source' && attrs.srcset) {
-          for (const cand of attrs.srcset.split(',')) {
-            const urlPart = cand.trim().split(/\s+/)[0];
-            if (urlPart) {
-              htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: 'html' });
-            }
+          for (const urlPart of HTML.parseSrcsetUrls(attrs.srcset)) {
+            htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: srcLabel });
           }
         }
         if (attrs.poster) {
-          htmlResources.directives.push({ directive: 'img-src', url: attrs.poster, site, source: 'html' });
+          htmlResources.directives.push({ directive: 'img-src', url: attrs.poster, site, source: srcLabel });
         }
       }
     }
@@ -1198,6 +1210,7 @@ module.exports = {
   remapHandlerContext,
   remapFlowLocations,
   remapLocationField,
+  collectHtmlResources,
   extractStaticModuleDeps,
   normalizeInputFiles,
   prepareAnalysis,

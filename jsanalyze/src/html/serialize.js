@@ -643,10 +643,39 @@ function sniffHtml(text) {
   return isAsciiAlpha(c) || c === 33 /* ! */ || c === 47 /* / */ || c === 63 /* ? */;
 }
 
+function parseSrcsetUrls(srcsetStr) {
+  const s = String(srcsetStr == null ? '' : srcsetStr).trim();
+  if (!s) return [];
+  const out = [];
+  // WHATWG srcset candidate splitting: each candidate is `<url> [descriptor]`,
+  // separated by commas; a URL itself may contain internal commas when followed
+  // by non-whitespace (e.g. CDN transform params `w_100,h_100/a.jpg 1x, b.jpg 2x`).
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === ',')) i++;
+    if (i >= n) break;
+    const urlStart = i;
+    while (i < n && s[i] !== ' ' && s[i] !== '\t' && s[i] !== '\n' && s[i] !== '\r') {
+      if (s[i] === ',') {
+        if (i + 1 >= n || /\s/.test(s[i + 1])) break;
+      }
+      i++;
+    }
+    let url = s.slice(urlStart, i);
+    while (url.endsWith(',')) url = url.slice(0, -1);
+    if (url) out.push(url);
+    while (i < n && s[i] !== ',') i++;
+    if (i < n && s[i] === ',') i++;
+  }
+  return out;
+}
+
 module.exports = {
   urlScheme,
   isJavascriptUrl,
   javascriptUrlBody,
+  parseSrcsetUrls,
   serializeTokens,
   serialize,
   sniffHtml,

@@ -3349,6 +3349,114 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 39: unified engine HTML/dynamic-write CSP extraction, fetch-trace disjunct XHR, URL/AbortSignal/TrustedTypes/Headers/Response.json, JSON/encoding precision & computedWrite propagation',
+    async fn() {
+      const api = require('../src/index.js');
+      const csp = require('../consumers/csp-derive.js');
+      const ft = require('../consumers/fetch-trace.js');
+
+      // 1. Unified HTML5 tokenization & dynamic HTML write resource extraction (prepare.js + finalize.js -> csp-derive.js).
+      {
+        const rPlain = await csp.derive('document.body.innerHTML = "<div>hello <!-- <script>alert(1)</script> --></div>";');
+        assertEqual(rPlain['report-unsafe-inline-script'], false, 'HTML comment inside innerHTML must not flag unsafe-inline-script');
+        assertEqual(rPlain['report-unsafe-inline-style'], false, 'plain markup in innerHTML must not flag unsafe-inline-style');
+
+        const rDyn = await csp.derive(
+          'document.body.innerHTML = "<a href=\\"&#106;avascript:alert(1)\\">x</a><img src=\\"https://img.example/a.png\\"><iframe src=\\"https://frame.example/b\\"></iframe><style>@import url(https://css.example/s.css);</style>";'
+        );
+        assertEqual(rDyn['report-unsafe-inline-script'], true, 'entity-encoded javascript: URL in innerHTML must flag unsafe-inline-script');
+        assertEqual(rDyn['report-unsafe-inline-style'], true, '<style> in innerHTML must flag unsafe-inline-style');
+        assert((rDyn['img-src'] || []).includes('https://img.example'), 'innerHTML img-src origin extracted');
+        assert((rDyn['frame-src'] || []).includes('https://frame.example'), 'innerHTML frame-src origin extracted');
+        assert((rDyn['style-src'] || []).includes('https://css.example'), 'innerHTML @import style-src origin extracted');
+
+        const rDocWrite = await csp.derive('document.write("<script src=\\"https://cdn.example/app.js\\"></script>");');
+        assert((rDocWrite['script-src'] || []).includes('https://cdn.example'), 'document.write external script extracted');
+
+        const rSrcdoc = await csp.derive('const f = document.createElement("iframe"); f.srcdoc = "<style>body{color:red}</style><img src=\\"https://sd.example/p.png\\"><script>1</script>";');
+        assert((rSrcdoc['img-src'] || []).includes('https://sd.example'), 'srcdoc img-src origin extracted');
+        assertEqual(rSrcdoc['report-unsafe-inline-style'], true, 'srcdoc style flags unsafe-inline-style');
+        assertEqual(rSrcdoc['report-unsafe-inline-script'], true, 'srcdoc script flags unsafe-inline-script');
+
+        const rCtor = await csp.derive(
+          'const FF = FontFace; new FF("F", "url(https://fonts.example/a.woff2)"); const A = Audio; new A("https://media.example/a.mp3"); const a2 = new Audio(); a2.src = "https://media2.example/b.mp3";'
+        );
+        assert((rCtor['font-src'] || []).includes('https://fonts.example'), 'aliased FontFace font-src extracted');
+        assert((rCtor['media-src'] || []).includes('https://media.example'), 'aliased Audio constructor media-src extracted');
+        assert((rCtor['media-src'] || []).includes('https://media2.example'), 'new Audio().src media-src extracted');
+
+        const rHtml = await csp.derive({
+          'index.html':
+            '<img srcset="https://cdn.example/a,b.png 1x, https://cdn2.example/c,d.png 2x">' +
+            '<iframe src="javascript:alert(1)"></iframe>' +
+            '<svg><image href="https://svg.example/i.png"></image></svg>' +
+            '<input type="image" src="https://inp.example/btn.png">' +
+            '<link rel="preload" as="sharedworker" href="https://sw.example/w.js">',
+        });
+        assert((rHtml['img-src'] || []).includes('https://cdn.example'), 'comma-containing srcset URL 1 extracted');
+        assert((rHtml['img-src'] || []).includes('https://cdn2.example'), 'comma-containing srcset URL 2 extracted');
+        assert((rHtml['img-src'] || []).includes('https://svg.example'), 'SVG <image href> extracted');
+        assert((rHtml['img-src'] || []).includes('https://inp.example'), '<input type="image" src> extracted');
+        assert((rHtml['worker-src'] || []).includes('https://sw.example'), 'preload as="sharedworker" routed to worker-src');
+        assertEqual(rHtml['report-unsafe-inline-script'], true, '<iframe src="javascript:..."> flags unsafe-inline-script');
+
+        const dynTrace = await api.analyze('document.body.innerHTML = location.hash;', { z3: false });
+        assertEqual(dynTrace.htmlResources.hasDynamicHtmlWrite, true, 'non-concrete innerHTML sets htmlResources.hasDynamicHtmlWrite');
+        const rPrecomputed = await csp.derive(null, { trace: dynTrace });
+        assertEqual(rPrecomputed['report-unsafe-inline-script'], true, 'precomputed trace dynamic HTML write flags unsafe-inline-script');
+        assertEqual(rPrecomputed['report-unsafe-inline-style'], true, 'precomputed trace dynamic HTML write flags unsafe-inline-style');
+      }
+
+      // 2. fetch-trace disjunct XMLHttpRequest receiver correlation.
+      {
+        const reqs = await ft.trace(
+          'const x = cond ? new XMLHttpRequest() : new XMLHttpRequest(); x.open("POST", "https://api.example/x"); x.setRequestHeader("X-Tok", "abc"); x.send("body1");',
+          { z3: false }
+        );
+        assertEqual(reqs.length, 1, 'disjunct XHR emits 1 request');
+        assertEqual(reqs[0].headers['X-Tok'], 'abc', 'disjunct XHR preserves request header');
+        assertEqual(reqs[0].body, 'body1', 'disjunct XHR preserves request body');
+      }
+
+      // 3. Engine soundness & precision: URL, AbortSignal, TrustedTypes, Headers/USP/Response.json, JSON/codecs, computedWrite.
+      for (const [label, code, want] of [
+        ['url-invalid-definite-throw', 'try { new URL("not-a-url"); eval(location.hash); } catch (e) { eval(e.name + location.hash); }', 1],
+        ['url-nonconcrete-maythrow', 'try { new URL(location.hash); } catch (e) { eval(location.hash); }', 1],
+        ['url-parse-nonconcrete-null', 'const u = URL.parse(location.hash); if (u === null) eval(location.hash);', 1],
+        ['url-concrete-port-user-pass', 'const u = new URL("https://alice:secret@example.com:8443/p"); if (u.port === "8443" && u.username === "alice" && u.password === "secret") eval(location.hash);', 1],
+        ['url-canParse-concrete', 'if (URL.canParse("https://example.com")) eval(location.hash);', 1],
+        ['abortsignal-throwIfAborted-cond', 'const c = new AbortController(); if (cond) c.abort("boom"); try { c.signal.throwIfAborted(); } catch (e) { eval(location.hash); }', 1],
+        ['abortsignal-any-widened-list', 'const list = [new AbortController().signal]; list[idx] = AbortSignal.abort(); const s = AbortSignal.any(list); if (s.aborted) eval(location.hash);', 1],
+        ['trustedtypes-nominal-isHTML', 'const p = trustedTypes.createPolicy("p", { createHTML: s => s }); const v = p.createHTML(location.hash); if (trustedTypes.isHTML(v) && !trustedTypes.isScript(v)) eval(location.hash);', 1],
+        ['trustedtypes-missing-cb-throw', 'const p = trustedTypes.createPolicy("p", { createHTML: s => s }); try { p.createScript("x"); eval(location.hash); } catch (e) { eval(location.hash); }', 1],
+        ['headers-ci-merge', 'const h = new Headers({ "X-A": "1", "x-a": "2" }); if (h.get("X-A") === "1, 2") eval(location.hash);', 1],
+        ['headers-ctor-computedWrite', 'const o = {}; o[window.k] = location.hash; const h = new Headers(o); eval(h.get("x"));', 1],
+        ['usp-ctor-computedWrite', 'const o = {}; o[window.k] = location.hash; const sp = new URLSearchParams(o); eval(sp.get("x"));', 1],
+        ['usp-clone-maybeAbsent', 'const sp = new URLSearchParams("a=1"); sp.delete(window.k); const sp2 = new URLSearchParams(sp); if (sp2.get("a") === null) eval(location.hash);', 1],
+        ['response-json-init', 'const r = Response.json({ a: 1 }, { status: 201, statusText: "Created" }); if (r.status === 201 && r.statusText === "Created") eval(location.hash);', 1],
+        ['json-stringify-proto-whitelist', 'const proto = { a: location.hash }; const o = Object.create(proto); eval(JSON.stringify(o, ["a"]));', 1],
+        ['json-stringify-undef-fn', 'if (JSON.stringify(undefined) === undefined && JSON.stringify(() => {}) === undefined) eval(location.hash);', 1],
+        ['json-stringify-bigint-throw', 'try { JSON.stringify(1n); eval(location.hash); } catch (e) { eval(location.hash); }', 1],
+        ['json-parse-undef-throw', 'try { JSON.parse(undefined); eval(location.hash); } catch (e) { eval(location.hash); }', 1],
+        ['btoa-nonlatin1-throw', 'try { btoa("\\u2603"); eval(location.hash); } catch (e) { eval(location.hash); }', 1],
+        ['encodeURIComponent-lone-surrogate', 'try { encodeURIComponent("\\uD800"); eval(location.hash); } catch (e) { eval(location.hash); }', 1],
+        ['encodeURIComponent-surrogate-pair-and-num', 'if (encodeURIComponent("😀") === "%F0%9F%98%80" && !Number.isNaN(undefined) && !Number.isInteger(null)) eval(location.hash);', 1],
+        ['computedWrite-nonempty-obj', 'const o = { b: 1 }; o[window.k] = location.hash; eval(o.a);', 1],
+        ['computedWrite-literal-key', 'const o = { [window.k]: location.hash }; eval(o.a);', 1],
+        ['computedWrite-array-dyn', 'const a = [1, 2]; a[window.i] = location.hash; eval(a[1]);', 1],
+        ['computedWrite-spread', 'const o = {}; o[window.k] = location.hash; const c = { ...o }; eval(c.a);', 1],
+        ['computedWrite-assign', 'const o = {}; o[window.k] = location.hash; const t = Object.assign({}, o); eval(t.a);', 1],
+        ['computedWrite-rest-non-omitted', 'const o = {}; o[window.k] = location.hash; const { omit, ...rest } = o; eval(rest.a);', 1],
+        ['computedWrite-rest-omitted-safe', 'const o = {}; o[window.k] = location.hash; const { omit, ...rest } = o; eval(rest.omit);', 0],
+        ['computedWrite-json-whitelist', 'const o = {}; o[window.k] = location.hash; eval(JSON.stringify(o, ["a"]));', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

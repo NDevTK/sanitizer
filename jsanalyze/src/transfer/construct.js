@@ -971,13 +971,32 @@ function createConstruct(deps) {
       if (baseBody) reqFields.body = baseBody;
       const isDefVal = (v) => !!(v && v.kind !== D.V.BOTTOM &&
         !(v.kind === D.V.CONCRETE && v.value === undefined));
-      if (initArg && initArg.kind === D.V.OBJECT && initArg.objId) {
-        const ic = D.overlayGet(state.heap, initArg.objId);
-        if (ic && ic.fields) {
-          if (isDefVal(ic.fields.method)) reqFields.method = ic.fields.method;
-          if (isDefVal(ic.fields.headers)) reqFields.headers = ic.fields.headers;
-          if (isDefVal(ic.fields.body)) reqFields.body = ic.fields.body;
+      if (initArg && initArg.kind !== D.V.BOTTOM) {
+        const ivs = D.disjunctVariants(initArg);
+        let initMethod = null, initHeaders = null, initBody = null;
+        for (let i = 0; i < ivs.length; i++) {
+          const iv = ivs[i];
+          if (iv && iv.kind === D.V.OBJECT && iv.objId) {
+            const ic = D.overlayGet(state.heap, iv.objId);
+            if (ic && ic.fields) {
+              const mv = isDefVal(ic.fields.method) ? ic.fields.method : reqFields.method;
+              initMethod = initMethod ? D.join(initMethod, mv) : mv;
+              if (isDefVal(ic.fields.headers)) {
+                initHeaders = initHeaders ? D.join(initHeaders, ic.fields.headers) : ic.fields.headers;
+              } else if (baseHeaders) {
+                initHeaders = initHeaders ? D.join(initHeaders, baseHeaders) : baseHeaders;
+              }
+              if (isDefVal(ic.fields.body)) {
+                initBody = initBody ? D.join(initBody, ic.fields.body) : ic.fields.body;
+              } else if (baseBody) {
+                initBody = initBody ? D.join(initBody, baseBody) : baseBody;
+              }
+            }
+          }
         }
+        if (initMethod) reqFields.method = initMethod;
+        if (initHeaders) reqFields.headers = initHeaders;
+        if (initBody) reqFields.body = initBody;
       }
       const reqCell = Object.freeze({
         kind: 'Request',
@@ -1007,20 +1026,33 @@ function createConstruct(deps) {
       const isDefVal = (v) => !!(v && v.kind !== D.V.BOTTOM &&
         !(v.kind === D.V.CONCRETE && (v.value === undefined || v.value === null)));
       if (isDefVal(bodyArg)) resFields.body = bodyArg;
-      let statusVal = D.concrete(200, 'number', loc);
-      let statusTextVal = D.concrete('', 'string', loc);
-      if (initArg && initArg.kind === D.V.OBJECT && initArg.objId) {
-        const ic = D.overlayGet(state.heap, initArg.objId);
-        if (ic && ic.fields) {
-          if (isDefVal(ic.fields.status)) statusVal = ic.fields.status;
-          if (isDefVal(ic.fields.statusText)) statusTextVal = ic.fields.statusText;
-          if (isDefVal(ic.fields.headers)) resFields.headers = ic.fields.headers;
+      let statusVal = null;
+      let statusTextVal = null;
+      let headersVal = null;
+      if (initArg && initArg.kind !== D.V.BOTTOM) {
+        const ivs = D.disjunctVariants(initArg);
+        for (let i = 0; i < ivs.length; i++) {
+          const iv = ivs[i];
+          if (iv && iv.kind === D.V.OBJECT && iv.objId) {
+            const ic = D.overlayGet(state.heap, iv.objId);
+            if (ic && ic.fields) {
+              const st = isDefVal(ic.fields.status) ? ic.fields.status : D.concrete(200, 'number', loc);
+              const stt = isDefVal(ic.fields.statusText) ? ic.fields.statusText : D.concrete('', 'string', loc);
+              statusVal = statusVal ? D.join(statusVal, st) : st;
+              statusTextVal = statusTextVal ? D.join(statusTextVal, stt) : stt;
+              if (isDefVal(ic.fields.headers)) {
+                headersVal = headersVal ? D.join(headersVal, ic.fields.headers) : ic.fields.headers;
+              }
+            }
+          }
         }
       }
-      resFields.status = statusVal;
-      resFields.statusText = statusTextVal;
-      resFields.ok = (statusVal.kind === D.V.CONCRETE && typeof statusVal.value === 'number')
-        ? D.concrete(statusVal.value >= 200 && statusVal.value < 300, 'boolean', loc)
+      resFields.status = statusVal || D.concrete(200, 'number', loc);
+      resFields.statusText = statusTextVal || D.concrete('', 'string', loc);
+      if (headersVal) resFields.headers = headersVal;
+      resFields.ok = (resFields.status.kind === D.V.CONCRETE && typeof resFields.status.value === 'number')
+        ? D.withFormula(D.concrete(resFields.status.value >= 200 && resFields.status.value < 300, 'boolean', loc),
+            SMT.mkConst(resFields.status.value >= 200 && resFields.status.value < 300))
         : D.opaque([], 'Boolean', loc);
       resFields.redirected = D.concrete(false, 'boolean', loc);
       resFields.bodyUsed = D.concrete(false, 'boolean', loc);
@@ -1164,8 +1196,34 @@ function createConstruct(deps) {
       const initArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
       const hId = siteObjId(ctx, state, instr, 'nhdr');
       const hEntries = Object.create(null);
+      const lowerToSlot = Object.create(null);
       const hMeta = Object.create(null);
+      const hMaybeAbsent = new Set();
       let initTainted = false;
+      const initVars = (initArg && initArg.kind !== D.V.BOTTOM &&
+          !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null)))
+        ? D.disjunctVariants(initArg) : [];
+      const multiInit = initVars.length > 1;
+      const addHeaderEntry = (rawKey, vVal, isMaybeAbsent) => {
+        const lk = rawKey.toLowerCase();
+        const existingSlot = lowerToSlot[lk] || null;
+        const slot = existingSlot || rawKey;
+        if (!existingSlot) lowerToSlot[lk] = slot;
+        if (existingSlot && hEntries[existingSlot]) {
+          const prev = hEntries[existingSlot];
+          if (!multiInit && !isMaybeAbsent && !hMaybeAbsent.has(existingSlot) &&
+              prev.kind === D.V.CONCRETE && typeof prev.value === 'string' &&
+              vVal && vVal.kind === D.V.CONCRETE && typeof vVal.value === 'string') {
+            hEntries[existingSlot] = D.concrete(prev.value + ', ' + vVal.value, 'string', loc,
+              mergeLabelSets(prev.labels, vVal.labels));
+          } else {
+            hEntries[existingSlot] = D.join(prev, vVal);
+          }
+        } else {
+          hEntries[slot] = vVal;
+          if (multiInit || isMaybeAbsent) hMaybeAbsent.add(slot);
+        }
+      };
       const addPairItem = async (entry) => {
         if (!entry || entry.kind !== D.V.OBJECT || !entry.objId) return;
         const ec = D.overlayGet(state.heap, entry.objId);
@@ -1184,49 +1242,63 @@ function createConstruct(deps) {
         }
         vVal = vVal || D.concrete('', 'string', loc);
         if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
-          const slot = String(kVal.value);
-          hEntries[slot] = hEntries[slot] ? D.join(hEntries[slot], vVal) : vVal;
+          addHeaderEntry(String(kVal.value), vVal, false);
         } else {
           hMeta.any = hMeta.any ? D.join(hMeta.any, vVal) : vVal;
         }
       };
-      if (initArg && initArg.kind !== D.V.BOTTOM &&
-          !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null))) {
-        for (const iv of D.disjunctVariants(initArg)) {
-          if (iv && iv.kind === D.V.OBJECT && iv.objId) {
-            const ic = D.overlayGet(state.heap, iv.objId);
-            if (ic && ic.kind === 'Headers') {
-              if (D.cellMeta(ic, 'tainted')) initTainted = true;
-              const icAny = D.cellMeta(ic, 'any');
-              if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
-              if (ic.entries) {
-                for (const k in ic.entries) {
-                  hEntries[k] = hEntries[k] ? D.join(hEntries[k], ic.entries[k]) : ic.entries[k];
-                }
-              }
-            } else if (ic && isArrayCell(iv, ic) && ic.fields) {
-              for (const idx in ic.fields) {
-                if (!/^\d+$/.test(idx)) continue;
-                await addPairItem(ic.fields[idx]);
-              }
-            } else {
-              const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
-              if (cust) {
-                state = cust.state;
-                for (let ci = 0; ci < cust.items.length; ci++) {
-                  await addPairItem(cust.items[ci]);
-                }
-              } else if (ic && ic.fields) {
-                for (const k in ic.fields) {
-                  hEntries[k] = hEntries[k] ? D.join(hEntries[k], ic.fields[k]) : ic.fields[k];
-                }
-              } else {
-                initTainted = true;
+      for (const iv of initVars) {
+        if (!iv || iv.kind === D.V.BOTTOM ||
+            (iv.kind === D.V.CONCRETE && (iv.value === undefined || iv.value === null))) {
+          continue;
+        }
+        if (iv.kind === D.V.OBJECT && iv.objId) {
+          const ic = D.overlayGet(state.heap, iv.objId);
+          if (ic && ic.kind === 'Headers') {
+            if (D.cellMeta(ic, 'tainted')) initTainted = true;
+            const icAny = D.cellMeta(ic, 'any');
+            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+            if (ic.entries) {
+              for (const k in ic.entries) {
+                const ma = !!(ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k));
+                addHeaderEntry(k, ic.entries[k], ma);
               }
             }
+          } else if (ic && isArrayCell(iv, ic) && ic.fields) {
+            const icAny = D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource');
+            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+            for (const idx in ic.fields) {
+              if (!/^\d+$/.test(idx)) continue;
+              await addPairItem(ic.fields[idx]);
+            }
           } else {
-            initTainted = true;
+            const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
+            if (cust) {
+              state = cust.state;
+              for (let ci = 0; ci < cust.items.length; ci++) {
+                await addPairItem(cust.items[ci]);
+              }
+            } else if (ic && ic.fields) {
+              const icAny = D.cellMeta(ic, 'any');
+              const icOpaque = D.cellMeta(ic, 'opaqueSource');
+              const icComputed = D.cellMeta(ic, 'computedWrite');
+              if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+              if (icOpaque) hMeta.any = hMeta.any ? D.join(hMeta.any, icOpaque) : icOpaque;
+              if (icComputed) hMeta.any = hMeta.any ? D.join(hMeta.any, icComputed) : icComputed;
+              if (D.cellMeta(ic, 'widened') && !hMeta.any) {
+                hMeta.any = D.opaque([], 'String', loc);
+              }
+              for (const k in ic.fields) {
+                if (ic.nonEnum && ic.nonEnum.has(k)) continue;
+                const ma = !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
+                addHeaderEntry(k, ic.fields[k], ma);
+              }
+            } else {
+              initTainted = true;
+            }
           }
+        } else {
+          initTainted = true;
         }
       }
       if (initTainted) {
@@ -1240,6 +1312,7 @@ function createConstruct(deps) {
       };
       if (Object.keys(hEntries).length > 0) hCellObj.entries = Object.freeze(hEntries);
       if (Object.keys(hMeta).length > 0) hCellObj.meta = Object.freeze(hMeta);
+      if (hMaybeAbsent.size > 0) hCellObj.maybeAbsentEntries = D.freezeSet(hMaybeAbsent);
       state = writeHeapCell(state, hId, Object.freeze(hCellObj));
       let hRef = D.objectRef(hId, 'Headers', loc);
       const reached = collectReachableHeapTaint(state, effectiveArgs);
@@ -1285,17 +1358,22 @@ function createConstruct(deps) {
       const spId = siteObjId(ctx, state, instr, 'nusp');
       const spEntries = Object.create(null);
       const spMeta = Object.create(null);
+      const spMaybeAbsent = new Set();
       let initTainted = false;
       let sizeExact = true;
       let pairCount = 0;
       let hasDupKeys = false;
-      const recordEntry = (slot, vVal) => {
+      const initVars = initArg ? D.disjunctVariants(initArg) : [];
+      const multiInit = initVars.length > 1;
+      if (multiInit) sizeExact = false;
+      const recordEntry = (slot, vVal, isMaybeAbsent) => {
         pairCount++;
         if (hasOwn(spEntries, slot)) {
           hasDupKeys = true;
           spEntries[slot] = D.join(spEntries[slot], vVal);
         } else {
           spEntries[slot] = vVal;
+          if (multiInit || isMaybeAbsent) spMaybeAbsent.add(slot);
         }
       };
       const addSpPairItem = async (entry) => {
@@ -1320,14 +1398,12 @@ function createConstruct(deps) {
         }
         vVal = vVal || D.concrete('', 'string', loc);
         if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
-          recordEntry(String(kVal.value), vVal);
+          recordEntry(String(kVal.value), vVal, false);
         } else {
           sizeExact = false;
           spMeta.any = spMeta.any ? D.join(spMeta.any, vVal) : vVal;
         }
       };
-      const initVars = initArg ? D.disjunctVariants(initArg) : [];
-      if (initVars.length > 1) sizeExact = false;
       for (let ivi = 0; ivi < initVars.length; ivi++) {
         const iv = initVars[ivi];
         if (!iv || iv.kind === D.V.BOTTOM ||
@@ -1342,7 +1418,7 @@ function createConstruct(deps) {
             if (iv.assumptionIds && iv.assumptionIds.length > 0) {
               v = D.withAssumptionIds(v, iv.assumptionIds);
             }
-            recordEntry(slot, v);
+            recordEntry(slot, v, false);
           }
         } else if (iv.kind === D.V.OBJECT && iv.objId) {
           const ic = D.overlayGet(state.heap, iv.objId);
@@ -1359,14 +1435,18 @@ function createConstruct(deps) {
             }
             if (ic.entries) {
               for (const k in ic.entries) {
+                const ma = !!(ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k));
+                if (ma) { spMaybeAbsent.add(k); sizeExact = false; }
                 spEntries[k] = spEntries[k] ? D.join(spEntries[k], ic.entries[k]) : ic.entries[k];
+                if (multiInit) spMaybeAbsent.add(k);
               }
             }
           } else if (ic && isArrayCell(iv, ic)) {
             const info = inspectArrayCell(ic);
-            if (info.exactLen === null || info.numKeys.length !== info.exactLen ||
-                D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource')) {
+            const icAny = D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource');
+            if (info.exactLen === null || info.numKeys.length !== info.exactLen || icAny) {
               sizeExact = false;
+              if (icAny) spMeta.any = spMeta.any ? D.join(spMeta.any, icAny) : icAny;
             }
             for (const k in info.fields) {
               if (k === 'length') continue;
@@ -1381,10 +1461,30 @@ function createConstruct(deps) {
                 await addSpPairItem(cust.items[ci]);
               }
             } else if (ic && ic.fields) {
-              if (D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource')) sizeExact = false;
+              const icAny = D.cellMeta(ic, 'any');
+              const icOpaque = D.cellMeta(ic, 'opaqueSource');
+              const icComputed = D.cellMeta(ic, 'computedWrite');
+              if (icAny) {
+                sizeExact = false;
+                spMeta.any = spMeta.any ? D.join(spMeta.any, icAny) : icAny;
+              }
+              if (icOpaque) {
+                sizeExact = false;
+                spMeta.any = spMeta.any ? D.join(spMeta.any, icOpaque) : icOpaque;
+              }
+              if (icComputed) {
+                sizeExact = false;
+                spMeta.any = spMeta.any ? D.join(spMeta.any, icComputed) : icComputed;
+              }
+              if (D.cellMeta(ic, 'widened')) {
+                sizeExact = false;
+                if (!spMeta.any) spMeta.any = D.opaque([], 'String', loc);
+              }
               for (const k in ic.fields) {
                 if (ic.nonEnum && ic.nonEnum.has(k)) continue;
-                recordEntry(k, ic.fields[k]);
+                const ma = !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
+                if (ma) sizeExact = false;
+                recordEntry(k, ic.fields[k], ma);
               }
             } else {
               initTainted = true;
@@ -1414,6 +1514,7 @@ function createConstruct(deps) {
       };
       if (Object.keys(spEntries).length > 0) spCellObj.entries = Object.freeze(spEntries);
       if (Object.keys(spMeta).length > 0) spCellObj.meta = Object.freeze(spMeta);
+      if (spMaybeAbsent.size > 0) spCellObj.maybeAbsentEntries = D.freezeSet(spMaybeAbsent);
       state = writeHeapCell(state, spId, Object.freeze(spCellObj));
       let spRef = D.objectRef(spId, 'URLSearchParams', loc);
       const reached = collectReachableHeapTaint(state, effectiveArgs);

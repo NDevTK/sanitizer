@@ -57,7 +57,7 @@
 
 'use strict';
 
-const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const { analyze, query, defaultTypeDB: TDB, smt: SMT, html: HTML } = require('../src/index.js');
 const V = query.value;
 
 const TRUSTED_TYPE_POLICY_RE = /^[A-Za-z0-9\-#=_/@.%]+$/;
@@ -241,69 +241,6 @@ function collectConcreteStrings(v, out) {
   for (let i = 0; i < values.length; i++) out.push(values[i]);
 }
 
-function inspectHtmlStringForInline(htmlStr, isDocWrite) {
-  const s = String(htmlStr || '');
-  const hasStyle = /<style\b/i.test(s) || /(?:^|[\s"'/])style\s*=/i.test(s);
-  const hasHandler = /(?:^|[\s"'/])on[a-z]+\s*=/i.test(s);
-  const hasJsUrl = /\b(?:href|src|action|formaction|xlink:href|data)\s*=\s*(?:["'][\u0000-\u0020]*|[\u0000-\u0020]*)javascript:/i.test(s);
-  const hasSrcdoc = /(?:^|[\s"'/])srcdoc\s*=/i.test(s);
-  const hasInlineScript = !!isDocWrite && /<script\b(?![^>]*\bsrc\s*=)/i.test(s);
-  return {
-    script: hasInlineScript || hasHandler || hasJsUrl || hasSrcdoc,
-    style: hasStyle,
-  };
-}
-
-function inspectHtmlValueForInline(v, isDocWrite) {
-  if (!v) return { script: true, style: true };
-  const prims = V.concretePrimitives(v);
-  if (!prims.complete) {
-    // Dynamic / opaque / strPattern / top HTML writes can inject arbitrary markup.
-    return { script: true, style: true };
-  }
-  let script = false;
-  let style = false;
-  for (let i = 0; i < prims.values.length; i++) {
-    const x = prims.values[i];
-    if (typeof x === 'string') {
-      const r = inspectHtmlStringForInline(x, isDocWrite);
-      if (r.script) script = true;
-      if (r.style) style = true;
-    }
-  }
-  return { script, style };
-}
-
-function parseSrcsetUrls(srcsetStr) {
-  const s = String(srcsetStr || '').trim();
-  if (!s) return [];
-  const out = [];
-  // WHATWG srcset candidate splitting: each candidate is `<url> [descriptor]`,
-  // separated by commas; a URL itself may contain internal commas when followed
-  // by non-whitespace (e.g. CDN transform params `w_100,h_100/a.jpg 1x, b.jpg 2x`).
-  let i = 0;
-  const n = s.length;
-  while (i < n) {
-    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === ',')) i++;
-    if (i >= n) break;
-    const urlStart = i;
-    while (i < n && s[i] !== ' ' && s[i] !== '\t' && s[i] !== '\n' && s[i] !== '\r') {
-      if (s[i] === ',') {
-        // Trailing comma terminates a descriptor-less candidate if followed by whitespace or end.
-        if (i + 1 >= n || /\s/.test(s[i + 1])) break;
-      }
-      i++;
-    }
-    let url = s.slice(urlStart, i);
-    while (url.endsWith(',')) url = url.slice(0, -1);
-    if (url) out.push(url);
-    // Skip optional descriptor until the next comma.
-    while (i < n && s[i] !== ',') i++;
-    if (i < n && s[i] === ',') i++;
-  }
-  return out;
-}
-
 function resolveDocumentBaseHref(trace, contextUrl) {
   const hr = trace && trace.htmlResources;
   if (!hr || !Array.isArray(hr.directives)) return null;
@@ -408,18 +345,28 @@ async function derive(input, options) {
   let hasLegacyHtmlWrite      = false;
   let needsUnsafeEval         = false;
 
-  for (const ih of trace.innerHtmlAssignments || []) {
-    hasLegacyHtmlWrite = true;
-    const flags = inspectHtmlValueForInline(ih && ih.value, false);
-    if (flags.script) needsUnsafeInlineScript = true;
-    if (flags.style)  needsUnsafeInlineStyle  = true;
-  }
+  const directiveSets = {
+    'script-src': scriptSrc,
+    'connect-src': connectSrc,
+    'worker-src': workerSrc,
+    'frame-src': frameSrc,
+    'img-src': imgSrc,
+    'style-src': styleSrc,
+    'font-src': fontSrc,
+    'media-src': mediaSrc,
+    'object-src': objectSrc,
+    'manifest-src': manifestSrc,
+  };
+  const allDirectiveSets = Object.assign({
+    'base-uri': baseUri,
+    'form-action': formAction,
+  }, directiveSets);
 
-  function addStaticOrigin(rawUrl, set, list, site, optsOverride) {
+  function addStaticOrigin(rawUrl, set, list, site, optsOverride, sourceLabel) {
     const origin = originOf(rawUrl, optsOverride || originOpts);
     if (origin) {
       set.add(origin);
-      list.push({ origin, site, source: 'html' });
+      list.push({ origin, site, source: sourceLabel || 'html' });
     }
   }
 
@@ -429,7 +376,7 @@ async function derive(input, options) {
       const strs = V.concreteStrings(vr);
       if (strs.complete) {
         for (const s of strs.values) {
-          for (const u of parseSrcsetUrls(s)) {
+          for (const u of HTML.parseSrcsetUrls(s)) {
             const origin = originOf(u, originOpts);
             if (origin) {
               imgSrc.add(origin);
@@ -448,7 +395,7 @@ async function derive(input, options) {
         if (fExpr) prefix = SMT.extractStaticPrefix(fExpr);
       }
       if (prefix) {
-        const cands = parseSrcsetUrls(prefix);
+        const cands = HTML.parseSrcsetUrls(prefix);
         for (let ci = 0; ci < cands.length - 1; ci++) {
           const origin = originOf(cands[ci], originOpts);
           if (origin) {
@@ -630,7 +577,7 @@ async function derive(input, options) {
       else if (asVal === 'image') dirs.add('img-src');
       else if (asVal === 'audio' || asVal === 'video' || asVal === 'track') dirs.add('media-src');
       else if (asVal === 'fetch') dirs.add('connect-src');
-      else if (asVal === 'worker') dirs.add('worker-src');
+      else if (asVal === 'worker' || asVal === 'sharedworker') dirs.add('worker-src');
       else if (asVal === 'document') dirs.add('frame-src');
       else if (asVal === 'object' || asVal === 'embed') dirs.add('object-src');
     }
@@ -647,6 +594,10 @@ async function derive(input, options) {
         addOrigins(val, targetSet, targetList, site, originOpts);
       }
     }
+  }
+
+  if ((trace.innerHtmlAssignments || []).length > 0) {
+    hasLegacyHtmlWrite = true;
   }
 
   function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
@@ -693,20 +644,7 @@ async function derive(input, options) {
     }
   }
 
-  const directiveSets = {
-    'script-src': scriptSrc,
-    'connect-src': connectSrc,
-    'worker-src': workerSrc,
-    'frame-src': frameSrc,
-    'img-src': imgSrc,
-    'style-src': styleSrc,
-    'font-src': fontSrc,
-    'media-src': mediaSrc,
-    'object-src': objectSrc,
-    'manifest-src': manifestSrc,
-  };
-
-  // --- 1. Call sites: semantic-effect driven via `query.effects(trace)` + FontFace / Audio ctors ---
+  // --- 1. Call sites: semantic-effect driven via `query.effects(trace)` ---
   for (const c of query.effects(trace)) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
@@ -725,8 +663,14 @@ async function derive(input, options) {
     }
 
     if (eff.kind === 'resource-load') {
+      if (eff.resourceType === 'font' && typeof eff.cssUrlArg === 'number') {
+        const srcArg = c.args && c.args[eff.cssUrlArg];
+        if (srcArg) addCssValueOrigins(srcArg, c.site, 'font-face', { forceFont: true });
+        continue;
+      }
       const dir = eff.resourceType === 'script' ? 'script-src'
         : eff.resourceType === 'worker' ? 'worker-src'
+        : eff.resourceType === 'media' ? 'media-src'
         : null;
       const targetSet = dir ? directiveSets[dir] : null;
       const targetSources = dir ? sources[dir] : null;
@@ -743,11 +687,6 @@ async function derive(input, options) {
     if (eff.kind === 'html-write') {
       if (eff.inlineHtml) {
         hasLegacyHtmlWrite = true;
-        const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
-        const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
-        const flags = inspectHtmlValueForInline(htmlArg, isDocWrite);
-        if (flags.script) needsUnsafeInlineScript = true;
-        if (flags.style)  needsUnsafeInlineStyle  = true;
       }
       continue;
     }
@@ -785,22 +724,6 @@ async function derive(input, options) {
           needsUnsafeEval = true;
         }
       }
-    }
-  }
-
-  // Additional unmodeled global resource constructors (`new FontFace(...)`, `new Audio(...)`).
-  // Guard with `!c.resolved.isUserClosure` so shadowed user functions produce zero FPs.
-  for (const c of trace.calls || []) {
-    if (!c || !c.isConstruct) continue;
-    if (c.resolved && c.resolved.isUserClosure) continue;
-    if (c.reachability === 'unreachable') continue;
-    const cname = (c.callee && (c.callee.calleeName || c.callee.text)) || '';
-    if (cname === 'FontFace') {
-      const srcArg = c.args && c.args[1];
-      if (srcArg) addCssValueOrigins(srcArg, c.site, 'font-face', { forceFont: true });
-    } else if (cname === 'Audio') {
-      const urlArg = c.args && c.args[0];
-      if (urlArg) addOrigins(urlArg, mediaSrc, sources['media-src'], c.site, originOpts);
     }
   }
 
@@ -881,17 +804,13 @@ async function derive(input, options) {
     }
   }
 
-  // --- 3. Static HTML & CSS resources pre-extracted on trace.htmlResources ---
-  const allDirectiveSets = Object.assign({
-    'base-uri': baseUri,
-    'form-action': formAction,
-  }, directiveSets);
+  // --- 3. Static & dynamic HTML & CSS resources pre-extracted on trace.htmlResources ---
   const hr = trace.htmlResources || null;
   if (hr) {
-    if (hr.hasInlineScript || hr.hasInlineHandler || hr.hasJavascriptUrl || hr.hasSrcdoc) {
+    if (hr.hasInlineScript || hr.hasInlineHandler || hr.hasJavascriptUrl || hr.hasSrcdoc || hr.hasDynamicHtmlWrite) {
       needsUnsafeInlineScript = true;
     }
-    if (hr.hasInlineStyle) {
+    if (hr.hasInlineStyle || hr.hasDynamicHtmlWrite) {
       needsUnsafeInlineStyle = true;
     }
     for (const d of hr.directives || []) {
@@ -899,7 +818,7 @@ async function derive(input, options) {
       const targetList = sources[d.directive];
       if (targetSet && targetList) {
         const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
-        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir);
+        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html');
       }
     }
     for (const s of hr.scripts || []) {
