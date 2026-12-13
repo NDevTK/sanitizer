@@ -137,10 +137,15 @@ function collectCharGuards(rootNode, out) {
           }
         }
       };
-      if (inner.op === 'or') {
-        for (const d of inner.args) addNegated(d);
-      } else {
-        addNegated(inner);
+      const negStack = [inner];
+      while (negStack.length > 0) {
+        const cur = negStack.pop();
+        if (!cur || !cur.op) continue;
+        if (cur.op === 'or' && Array.isArray(cur.args)) {
+          for (let i = cur.args.length - 1; i >= 0; i--) negStack.push(cur.args[i]);
+          continue;
+        }
+        addNegated(cur);
       }
     }
   }
@@ -438,12 +443,32 @@ function smtStringLit(s) {
   return out + '"';
 }
 
-function nodeToSmt(n) {
-  if (n.lit !== undefined) return smtStringLit(n.lit);
-  if (n.int !== undefined) return String(n.int);
-  if (n.bool !== undefined) return String(n.bool);
-  if (n.sym !== undefined) return '|' + n.sym + '|';
-  return '(' + n.op + (n.args.length ? ' ' + n.args.map(nodeToSmt).join(' ') : '') + ')';
+function nodeToSmt(root) {
+  if (!root) return '';
+  const out = [];
+  const stack = [{ kind: 'node', node: root }];
+  while (stack.length > 0) {
+    const fr = stack.pop();
+    if (fr.kind === 'lit') {
+      out.push(fr.text);
+      continue;
+    }
+    const n = fr.node;
+    if (!n) continue;
+    if (n.lit !== undefined) { out.push(smtStringLit(n.lit)); continue; }
+    if (n.int !== undefined) { out.push(String(n.int)); continue; }
+    if (n.bool !== undefined) { out.push(String(n.bool)); continue; }
+    if (n.sym !== undefined) { out.push('|' + n.sym + '|'); continue; }
+    out.push('(' + n.op);
+    stack.push({ kind: 'lit', text: ')' });
+    if (Array.isArray(n.args)) {
+      for (let i = n.args.length - 1; i >= 0; i--) {
+        stack.push({ kind: 'node', node: n.args[i] });
+        stack.push({ kind: 'lit', text: ' ' });
+      }
+    }
+  }
+  return out.join('');
 }
 
 // SMT text of every top-level opaque segment of `valExpr` that could hold the
@@ -566,7 +591,6 @@ function replaceAllSegments(valExpr) {
 // --- 3. HTML execution oracle -----------------------------------------------
 
 // Event handlers that fire WITHOUT user interaction for a given element.
-const AUTO_ERROR_TAGS = new Set(['img', 'image', 'video', 'audio', 'source', 'input', 'object', 'track']);
 const AUTO_LOAD_TAGS = new Set(['svg', 'body', 'iframe', 'frameset', 'object', 'embed', 'style', 'link']);
 const ANIMATION_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion']);
 
@@ -615,7 +639,7 @@ function isFocusableElement(tag, attrs) {
   return false;
 }
 
-function handlerAutoFires(tag, event, attrs) {
+function handlerAutoFires(tag, event, attrs, scriptsRun) {
   if ((event === 'onfocus' || event === 'onfocusin') && 'autofocus' in attrs) {
     return isFocusableElement(tag, attrs);
   }
@@ -625,6 +649,7 @@ function handlerAutoFires(tag, event, attrs) {
     if (tag === 'input') return String(attrs.type || '').toLowerCase() === 'image' && 'src' in attrs;
     if (tag === 'object') return 'data' in attrs;
     if (tag === 'video' || tag === 'audio' || tag === 'source' || tag === 'track') return 'src' in attrs;
+    if (tag === 'script' && scriptsRun) return 'src' in attrs;
     return false;
   }
   if (event === 'onload') {
@@ -740,7 +765,7 @@ function htmlPocExecutes(rootHtml, rootExploitName, rootDepth) {
       }
       for (const name of Object.keys(attrs)) {
         if (name.startsWith('on') && attrs[name].indexOf('alert') >= 0 &&
-            handlerAutoFires(tag, name, attrs) &&
+            handlerAutoFires(tag, name, attrs, scriptsRun) &&
             jsCodePocExecutes(attrs[name]) === true) {
           return true;
         }

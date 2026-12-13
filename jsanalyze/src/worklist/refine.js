@@ -207,7 +207,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     const objVal = D.getReg(state, def.object);
     const allowedKeys = extractExactConcreteObjectKeys(state, objVal, { truthyOnly: true, includeProto: true });
     if (allowedKeys !== null) {
-      return refineByConcreteAllowlist(state, defs, def.key, allowedKeys);
+      return refineByConcreteAllowlist(state, defs, def.key, allowedKeys, { coerceToString: true });
     }
     return state;
   }
@@ -217,12 +217,17 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (objVal && objVal.kind === D.V.OBJECT && objVal.objId && state.heap &&
         keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
       const cell = D.overlayGet(state.heap, objVal.objId);
-      if (cell && cell.fields) {
+      if (cell && cell.fields && cell.kind !== 'Proxy' &&
+          !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'widened') &&
+          !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'computedWrite')) {
         const kept = [];
         for (let i = 0; i < keyVal.values.length; i++) {
           const kv = keyVal.values[i];
-          const fv = cell.fields[String(kv)];
-          if (fv !== undefined && D.truthiness(fv) === true) continue;
+          const ks = String(kv);
+          const isMaybeAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(ks));
+          const hasGetter = !!(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, ks));
+          const fv = Object.prototype.hasOwnProperty.call(cell.fields, ks) ? cell.fields[ks] : undefined;
+          if (!isMaybeAbsent && !hasGetter && fv !== undefined && D.truthiness(fv) === true) continue;
           kept.push(kv);
         }
         if (kept.length !== keyVal.values.length) {
@@ -324,7 +329,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         state, D.getReg(state, hasOwnObjReg), { includeProto: false }
       );
       if (ownKeys !== null) {
-        return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys);
+        return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys, { coerceToString: true });
       }
     }
     // 4. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
@@ -348,7 +353,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       state, D.getReg(state, def.right), { includeProto: true }
     );
     if (allowedKeys !== null) {
-      return refineByConcreteAllowlist(state, defs, def.left, allowedKeys);
+      return refineByConcreteAllowlist(state, defs, def.left, allowedKeys, { coerceToString: true });
     }
     return state;
   }
@@ -427,7 +432,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
         (idxDef.methodName === 'indexOf' || idxDef.methodName === 'lastIndexOf') &&
         idxDef.thisArg != null && idxDef.args && idxDef.args.length >= 1) {
-      const allowed = calleeIsUserFunction(state, idxDef)
+      const allowed = (calleeIsUserFunction(state, idxDef) || builtinMethodTampered(ctx, state, idxDef))
         ? null
         : extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), idxDef.methodName);
       if (allowed !== null) {
@@ -500,7 +505,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       (varDef.methodName === 'indexOf' || varDef.methodName === 'lastIndexOf') &&
       varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
       lit === -1 && ((isNeq && taken) || (isEq && !taken))) {
-    const allowed = calleeIsUserFunction(state, varDef)
+    const allowed = (calleeIsUserFunction(state, varDef) || builtinMethodTampered(ctx, state, varDef))
       ? null
       : extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg), varDef.methodName);
     if (allowed !== null) {
@@ -545,7 +550,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       state, D.getReg(state, varDef.object), { equalsLit: lit, includeProto: false, includeCustomProto: true }
     );
     if (allowedKeys !== null) {
-      state = refineByConcreteAllowlist(state, defs, varDef.key, allowedKeys);
+      state = refineByConcreteAllowlist(state, defs, varDef.key, allowedKeys, { coerceToString: true });
     }
   }
 
@@ -581,11 +586,23 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         const vv = recvVal.variants[vi];
         if (vv && vv.kind === D.V.OBJECT && vv.objId) {
           const cell = D.overlayGet(state.heap, vv.objId);
-          if (cell && cell.fields && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+          const hasGetter = !!(cell && cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, varDef.propName));
+          if (cell && cell.fields && cell.kind !== 'Proxy' && !hasGetter &&
+              !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource') &&
+              !D.cellMeta(cell, 'computedWrite') && !D.cellMeta(cell, 'widened')) {
             const hasField = Object.prototype.hasOwnProperty.call(cell.fields, varDef.propName);
-            const fv = hasField
-              ? cell.fields[varDef.propName]
-              : (!cell.proto && !cell.protos ? D.concrete(undefined, undefined, null) : null);
+            const isMaybeAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(varDef.propName));
+            let fv = null;
+            if (hasField) {
+              fv = cell.fields[varDef.propName];
+              if (isMaybeAbsent) {
+                fv = (!cell.proto && !cell.protos)
+                  ? D.join(fv, D.concrete(undefined, undefined, null))
+                  : null;
+              }
+            } else if (!cell.proto && !cell.protos) {
+              fv = D.concrete(undefined, undefined, null);
+            }
             if (fv) {
               const r = wantEq ? D.refineEq(fv, lit) : D.refineNeq(fv, lit);
               if (r && r.kind === D.V.BOTTOM) continue;
@@ -663,7 +680,10 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       return D.withHeap(state, D.overlaySet(state.heap, recvVal.objId, nextCell));
     }
     if ((cell.kind === 'Object' || cell.kind === 'object') &&
-        !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+        Object.prototype.hasOwnProperty.call(cell.fields, d.propName) &&
+        !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName)) &&
+        !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, d.propName)) &&
+        !D.cellMeta(cell, 'widened')) {
       const nf = Object.assign(Object.create(null), cell.fields);
       nf[d.propName] = refinedVal;
       const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
@@ -671,8 +691,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     return state;
   }
-  if (recvVal.kind === D.V.OPAQUE &&
-      !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+  if (recvVal.kind === D.V.OPAQUE) {
     const rctx = defs._ctx || null;
     const prevMap = GEN.refinementLive(rctx, recvVal.refinedProps) ? recvVal.refinedProps : null;
     const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [d.propName]: refinedVal }));
@@ -909,7 +928,7 @@ function isSafeUrlProtocolRegex(reVal) {
   if (!parsed) return false;
   const g = RX.guardSummary(parsed);
   if (!g.wholeString) return false;
-  const lang = RX.enumerateLanguage(g.body, RX.REGEX_FINITE_LANGUAGE_LIMIT);
+  const lang = RX.enumerateLanguage(g.body, RX.REGEX_FINITE_LANGUAGE_LIMIT, parsed.flags);
   if (!lang || lang.length === 0) return false;
   for (let i = 0; i < lang.length; i++) {
     const l = lang[i].toLowerCase();
@@ -929,9 +948,10 @@ function isSafeUrlProtocolRegex(reVal) {
 function extractExactConcreteCollectionValues(state, recvVal, methodName) {
   if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
   const cell = D.overlayGet(state.heap, recvVal.objId);
-  if (!cell || !cell.fields) return null;
+  if (!cell || !cell.fields || cell.kind === 'Proxy') return null;
   const fields = cell.fields;
   if (Object.prototype.hasOwnProperty.call(fields, methodName)) return null;
+  if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, methodName)) return null;
   const isArrayCell = cell.kind === 'Array' || recvVal.typeName === 'Array';
   const isSetCell = !isArrayCell && (cell.kind === 'Set' || recvVal.typeName === 'Set');
   const isMapCell = !isArrayCell && !isSetCell && (cell.kind === 'Map' || recvVal.typeName === 'Map');
@@ -942,13 +962,16 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName) {
     (typeof v.value !== 'object' || v.value === null);
 
   if (cell.kind === 'Array' || recvVal.typeName === 'Array') {
-    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened')) return null;
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
+    if (cell.proto || cell.protos || cell.protoUnknown) return null;
     const lenV = fields.length;
     if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
         !Number.isInteger(lenV.value) || lenV.value < 0) return null;
     const out = [];
     for (let i = 0; i < lenV.value; i++) {
       const k = String(i);
+      if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, k)) return null;
       if (!Object.prototype.hasOwnProperty.call(fields, k)) return null;
       if (!isCleanPrim(fields[k])) return null;
       out.push(fields[k].value);
@@ -956,7 +979,8 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName) {
     return out;
   }
   if (cell.kind === 'Set' || recvVal.typeName === 'Set') {
-    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened')) return null;
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'opaqueSource')) return null;
     const szV = fields.size;
     if (!szV || szV.kind !== D.V.CONCRETE || typeof szV.value !== 'number' ||
         !Number.isInteger(szV.value) || szV.value < 0) return null;
@@ -976,9 +1000,24 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName) {
     return out;
   }
   if (cell.kind === 'Map' || recvVal.typeName === 'Map') {
-    if (D.cellMeta(cell, 'any')) return null;
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'opaqueSource')) return null;
     const keysMeta = D.cellMeta(cell, 'keys');
-    if (keysMeta && keysMeta.labels && keysMeta.labels.size > 0) return null;
+    if (keysMeta) {
+      if (keysMeta.labels && keysMeta.labels.size > 0) return null;
+      const kvs = D.disjunctVariants(keysMeta);
+      for (let i = 0; i < kvs.length; i++) {
+        const kv = kvs[i];
+        if (!kv) return null;
+        if (kv.kind === D.V.CONCRETE) {
+          if (typeof kv.value === 'object' && kv.value !== null) return null;
+        } else if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+          if (kv.values.some(x => typeof x === 'object' && x !== null)) return null;
+        } else {
+          return null;
+        }
+      }
+    }
     const entries = cell.entries || Object.create(null);
     const out = [];
     for (const k in entries) {
@@ -1003,16 +1042,21 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
   if (D.disjunctVariants(objVal).length !== 1) return null;
   const cell = D.overlayGet(state.heap, objVal.objId);
   if (!cell || !cell.fields || (cell.kind !== 'object' && cell.kind !== 'Object')) return null;
-  const fields = cell.fields;
   if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
       D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
   const keys = [];
+  const keySet = new Set();
   const shadowed = new Set();
   const hasEqFilter = opts && Object.prototype.hasOwnProperty.call(opts, 'equalsLit');
-  const collectFields = (flds) => {
+  const pushKey = (k) => {
+    if (!keySet.has(k)) { keySet.add(k); keys.push(k); }
+  };
+  const collectCellKeys = (c) => {
+    const flds = c.fields;
+    const maybeAbs = c.maybeAbsentFields || null;
     for (const k in flds) {
       if (shadowed.has(k)) continue;
-      shadowed.add(k);
+      if (!maybeAbs || !maybeAbs.has(k)) shadowed.add(k);
       const v = flds[k];
       if (opts && opts.truthyOnly) {
         if (v && v.kind === D.V.CONCRETE && !v.value) continue;
@@ -1020,10 +1064,25 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
       if (hasEqFilter) {
         if (v && v.kind === D.V.CONCRETE && v.value !== opts.equalsLit) continue;
       }
-      keys.push(k);
+      pushKey(k);
+    }
+    if (c.getters) {
+      for (const k in c.getters) {
+        if (shadowed.has(k)) continue;
+        shadowed.add(k);
+        // Getters can return arbitrary values, so never filter them out by truthyOnly/equalsLit.
+        pushKey(k);
+      }
+    }
+    if (c.setters && !(opts && opts.truthyOnly) && !hasEqFilter) {
+      for (const k in c.setters) {
+        if (shadowed.has(k)) continue;
+        shadowed.add(k);
+        pushKey(k);
+      }
     }
   };
-  collectFields(fields);
+  collectCellKeys(cell);
   if (opts && (opts.includeProto || opts.includeCustomProto)) {
     if (cell.protoUnknown || cell.classChain) return null;
     const wantObjectProto = !!opts.includeProto;
@@ -1031,9 +1090,7 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
       if (!wantObjectProto) return;
       for (let i = 0; i < OBJECT_PROTO_KEYS.length; i++) {
         const pk = OBJECT_PROTO_KEYS[i];
-        if (!shadowed.has(pk) && keys.indexOf(pk) === -1) {
-          keys.push(pk);
-        }
+        if (!shadowed.has(pk)) pushKey(pk);
       }
     };
     const startProtos = D.cellProtos(cell);
@@ -1058,7 +1115,7 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
         if (D.cellMeta(pCell, 'any') || D.cellMeta(pCell, 'widened') || D.cellMeta(pCell, 'urlParamsBacked') ||
             D.cellMeta(pCell, 'opaqueSource') || D.cellMeta(pCell, 'computedWrite') ||
             pCell.protoUnknown || pCell.classChain) return null;
-        collectFields(pCell.fields);
+        collectCellKeys(pCell);
         if (pCell.nullProto) continue;
         const nextProtos = D.cellProtos(pCell);
         if (nextProtos.length === 0) {
@@ -1075,13 +1132,18 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
   return keys;
 }
 
-function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
+function refineByConcreteAllowlist(state, defs, targetReg, allowedVals, opts) {
   if (targetReg == null || !Array.isArray(allowedVals)) return state;
   const targetVal = D.getReg(state, targetReg);
   if (!targetVal) return state;
   if (allowedVals.length === 0) {
     return D.setReg(state, targetReg, D.bottom());
   }
+  const coerceToString = !!(opts && opts.coerceToString);
+  const valMatchesAllowed = (val) => allowedVals.some(v =>
+    v === val || (Number.isNaN(v) && Number.isNaN(val)) ||
+    (coerceToString && typeof v === 'string' && typeof val !== 'symbol' && v === String(val))
+  );
   const tDef = defs.get(targetReg);
   if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol') {
     // WHATWG URL.protocol always ends with ':'; non-colon Object.prototype
@@ -1101,13 +1163,10 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
     }
   }
   if (targetVal.kind === D.V.CONCRETE) {
-    const match = allowedVals.some(v => v === targetVal.value || (Number.isNaN(v) && Number.isNaN(targetVal.value)));
-    return match ? state : D.setReg(state, targetReg, D.bottom());
+    return valMatchesAllowed(targetVal.value) ? state : D.setReg(state, targetReg, D.bottom());
   }
   if (targetVal.kind === D.V.ONE_OF) {
-    const kept = targetVal.values.filter(val =>
-      allowedVals.some(a => a === val || (Number.isNaN(a) && Number.isNaN(val)))
-    );
+    const kept = targetVal.values.filter(valMatchesAllowed);
     if (kept.length === 0) return D.setReg(state, targetReg, D.bottom());
     let narrowed = kept.length === 1
       ? D.concrete(kept[0], targetVal.typeName, targetVal.provenance, targetVal.labels)

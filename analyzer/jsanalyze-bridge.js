@@ -138,6 +138,12 @@
     if (options && typeof options.loadExternal === 'function') {
       opts.loadExternal = options.loadExternal;
     }
+    if (options && typeof options.z3 === 'boolean') {
+      opts.z3 = options.z3;
+    }
+    if (options && options.signal) {
+      opts.signal = options.signal;
+    }
     return opts;
   }
 
@@ -166,15 +172,16 @@
     var trace = await J.analyze(input, engineOpts);
     // PoC synthesis lives in the taint-report consumer (D11.1 —
     // exploit shapes are consumer output, not engine knowledge).
-    // Forward `contextUrl`, `accept`, and `smtTimeoutMs` so Fast
-    // mode skips Z3 end-to-end and the reproducer targets the
-    // right victim page.
+    // Forward `contextUrl`, `accept`, `smtTimeoutMs`, and `signal` so Fast
+    // mode skips Z3 end-to-end, cancellation aborts promptly, and the
+    // reproducer targets the right victim page.
     if (J.consumers && J.consumers.taintReport &&
         typeof J.consumers.taintReport.synthesisePocs === 'function') {
       trace = await J.consumers.taintReport.synthesisePocs(trace, {
         contextUrl: options && options.contextUrl,
         accept: engineOpts.accept,
         smtTimeoutMs: engineOpts.smtTimeoutMs,
+        signal: engineOpts.signal,
       });
     }
     return trace;

@@ -76,8 +76,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
   'location-fragment': (value) => ({
     urlHash: value,
   }),
-  'location-search': (value) => ({
-    urlSearch: value,
+  'location-search': (value, ctx) => ({
+    urlSearch: (ctx && ctx.queryParam)
+      ? (encodeURIComponent(String(ctx.queryParam)) + '=' +
+         encodeURIComponent(typeof value === 'string' ? value : JSON.stringify(value)))
+      : value,
   }),
   'location-pathname': (value) => ({
     urlPath: value,
@@ -202,6 +205,7 @@ function acceptsSmtSkipped(options) {
 
 async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable) {
   const timeoutMs = options.smtTimeoutMs != null ? options.smtTimeoutMs : 5000;
+  const signal = (options && options.signal) || null;
   const val = flow.valueFormula;
 
   // Concrete-literal flow: no solving needed.
@@ -279,11 +283,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     : Z3;
   const basePath = flow.pathFormula || null;
   if (basePath) {
+    _checkAborted(signal);
     const baseReGuards = SMT.addRegexCaptureGuards(basePath, symbolTable);
     if (baseReGuards && typeof activeSolver.getModelWithStatus === 'function') {
       const pathCheck = SMT.mkAnd(basePath, baseReGuards);
       if (pathCheck && !pathCheck.incompatible) {
-        const pr = await activeSolver.getModelWithStatus(pathCheck, timeoutMs);
+        const pr = await activeSolver.getModelWithStatus(pathCheck, timeoutMs, signal ? { signal } : undefined);
         if (pr && pr.status === 'unsat') {
           return {
             verdict: 'infeasible',
@@ -352,7 +357,6 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         ? PocOracle.htmlPocExecutes(c, exploitName)
         : PocOracle.jsCodePocExecutes(c, { allowReturn: isFunctionSink }))
     : null;
-  const signal = (options && options.signal) || null;
   for (const attempt of orderedAttempts) {
     _checkAborted(signal);
     const trig = TRIGGERS[attempt.trigger];
@@ -1038,7 +1042,7 @@ function buildReproducer(flow, pocRecord, db, options) {
   assertPlainOptions('buildReproducer', options);
   if (!pocRecord || pocRecord.payload == null) return null;
   options = options || {};
-  const emitters = Object.assign({}, DEFAULT_DELIVERY_EMITTERS,
+  const emitters = Object.assign(Object.create(null), DEFAULT_DELIVERY_EMITTERS,
     options.deliveryEmitters || {});
   const contextUrl = options.contextUrl || 'https://example.com/';
 
@@ -1068,15 +1072,8 @@ function buildReproducer(flow, pocRecord, db, options) {
         '`: attacker must supply ' + jsRepr(value));
       return;
     }
-    if (deliveryCode === 'location-search' && queryParam) {
-      urlSearchParts.push(
-        encodeURIComponent(String(queryParam)) + '=' +
-        encodeURIComponent(typeof value === 'string' ? value : JSON.stringify(value))
-      );
-      return;
-    }
     const emit = emitters[deliveryCode];
-    if (!emit) {
+    if (typeof emit !== 'function') {
       notes.push('// no emitter for delivery `' + deliveryCode +
         '` (source `' + label + '`); value = ' + jsRepr(value));
       return;
@@ -1141,7 +1138,9 @@ function buildReproducer(flow, pocRecord, db, options) {
   const url = urlFull != null
     ? urlFull
     : assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash);
-  pocRecord.exploitUrl = hasUrlDelivery ? url : null;
+  if (!Object.isFrozen(pocRecord)) {
+    pocRecord.exploitUrl = hasUrlDelivery ? url : null;
+  }
 
   const openCall = windowName != null
     ? 'window.open(' + jsRepr(url) + ', ' + jsRepr(windowName) + ')'
@@ -1360,9 +1359,9 @@ async function analyzeReport(input, options) {
     escapes,
     grouped: { bySource, bySink, bySeverity, byFile },
     counts,
-    partial:  trace.partial,
-    warnings: trace.warnings,
-    trace: options.includeTrace ? trace : undefined,
+    partial:  enrichedTrace.partial,
+    warnings: enrichedTrace.warnings,
+    trace: options.includeTrace ? enrichedTrace : undefined,
   };
 }
 
@@ -1391,7 +1390,7 @@ function render(report, opts) {
     severity: { label: 'severity', buckets: report.grouped && report.grouped.bySeverity },
     file:     { label: 'file',     buckets: report.grouped && report.grouped.byFile },
   };
-  const chosen = groupMap[groupBy] || groupMap.source;
+  const chosen = Object.prototype.hasOwnProperty.call(groupMap, groupBy) ? groupMap[groupBy] : groupMap.source;
   const buckets = chosen.buckets || {};
   for (const key of Object.keys(buckets).sort()) {
     lines.push('');

@@ -129,14 +129,6 @@ function normalizeUrlSchemeCandidate(val) {
     .replace(/^[\x00-\x20]+/, '');
 }
 
-function extractJsSchemeBody(val) {
-  const norm = normalizeUrlSchemeCandidate(val);
-  if (norm.slice(0, 11).toLowerCase() === 'javascript:') {
-    return norm.slice(11);
-  }
-  return null;
-}
-
 // Single canonical URL blocklist & raster-image data: allowlist shared by
 // both static conversion checks (`isDangerousStaticUrl`) and every injected
 // runtime helper (`__safeUrl`, `__jsaHtml`).
@@ -377,7 +369,6 @@ module.exports = {
   isEventAttr,
   isJsScriptTag,
   jsSingleQuote,
-  extractJsSchemeBody,
   isDangerousStaticUrl,
   isValidHandlerBody,
   RUNTIME_HELPERS,

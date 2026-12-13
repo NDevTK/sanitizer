@@ -1012,6 +1012,37 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     });
   }
 
+  // Priority 2b: Static/untainted `iframe.srcdoc = ...` property writes
+  // observed in `trace.domMutations` (consistent with `setAttribute("srcdoc")`
+  // and static `<iframe srcdoc="...">` stripping under strict CSP).
+  for (const dm of trace.domMutations || []) {
+    if (!dm || dm.category !== 'property-set' || dm.kind !== 'srcdoc') continue;
+    if (!dm.site || !matchesFile(dm.site) || inHelper(dm.site.pos)) continue;
+    if (dm.targetType && dm.targetType !== 'HTMLIFrameElement' && dm.targetType !== 'HTMLFrameElement') continue;
+    const span = { start: dm.site.pos, end: dm.site.endPos };
+    secOps.push({
+      start: span.start,
+      end: span.end,
+      priority: 2,
+      run() {
+        const spanKey = span.start + ':' + span.end;
+        if (handledSinkSpans.has(spanKey)) return;
+        const n = spanNode(span);
+        if (!n || n.type !== 'AssignmentExpression') return;
+        const repSpan = exprSpanOf(span);
+        const mark = fc.diagnostics.length;
+        handledSinkSpans.add(spanKey);
+        fc.diag('blocked', 'srcdoc', span, 'iframe.srcdoc assignment removed', { sink: 'srcdoc' });
+        pushSecRep({
+          start: repSpan.start,
+          end: repSpan.end,
+          replacement: '/* [blocked: unsafe dynamic srcdoc] */ void 0',
+          blocksAll: true,
+        }, mark);
+      },
+    });
+  }
+
   // Priority 3: Uncalled/exported `el.setAttribute('style', ...)` fallback.
   const astStyleAttrs = HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache);
   for (const sc of astStyleAttrs) {

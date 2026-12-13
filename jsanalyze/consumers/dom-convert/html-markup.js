@@ -18,7 +18,6 @@ const {
   isEventAttr,
   isJsScriptTag,
   jsSingleQuote,
-  extractJsSchemeBody,
   isDangerousStaticUrl,
   isValidHandlerBody,
 } = require('./runtime-helpers.js');
@@ -237,11 +236,36 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     return false;
   }
 
+  // WHATWG HTML §4.2.5.3 (Shared declarative refresh steps): after optional
+  // leading whitespace and a numeric delay, the URL may be separated by `;`,
+  // `,`, or ASCII whitespace (e.g. `0;url=...`, `0, url=...`, `0 url=...`).
   function extractMetaRefreshUrl(content) {
-    const s = String(content || '').trim();
-    const semi = s.indexOf(';');
-    if (semi < 0) return null;
-    let rest = s.slice(semi + 1).trim();
+    const s = String(content || '');
+    const n = s.length;
+    let i = 0;
+    while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    const numStart = i;
+    while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    if (i < n && s[i] === '.') {
+      i++;
+      while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    if (i === numStart) return null;
+    const afterNum = i;
+    while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    if (i >= n) return null;
+    if (s[i] === ';' || s[i] === ',') {
+      i++;
+      while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    } else if (i === afterNum) {
+      // No whitespace, `;`, or `,` after the delay — skip trailing garbage
+      // until `;` or `,`, matching WHATWG step 11.
+      while (i < n && s[i] !== ';' && s[i] !== ',') i++;
+      if (i >= n) return null;
+      i++;
+      while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    }
+    let rest = s.slice(i).trim();
     if (!rest) return null;
     if (/^url\s*=/i.test(rest)) {
       rest = rest.replace(/^url\s*=\s*/i, '').trim();
@@ -537,7 +561,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         continue;
       }
       if (attr.name === 'href') {
-        const jsBody = extractJsSchemeBody(attr.value);
+        const jsBody = html.javascriptUrlBody(attr.value);
         if (jsBody !== null) {
           if (tok.tagName !== 'a' && tok.tagName !== 'area') {
             report('blocked', 'script-url', tok,
@@ -557,7 +581,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
               { attribute: 'href' });
             continue;
           }
-          rawJsHref = { attr, body: decodeJsUrlBody(jsBody) };
+          rawJsHref = { attr, body: jsBody };
           continue;
         }
         if (isDangerousStaticUrl(attr.value)) {
@@ -567,7 +591,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         }
       }
       if (attr.name === 'action' || attr.name === 'formaction') {
-        const jsBody = extractJsSchemeBody(attr.value);
+        const jsBody = html.javascriptUrlBody(attr.value);
         if (jsBody !== null) {
           if (inInertTemplate) {
             report('unconverted', 'template-content', tok,
@@ -582,7 +606,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
               { attribute: attr.name });
             continue;
           }
-          rawJsAction = { attr: attr.name, body: decodeJsUrlBody(jsBody) };
+          rawJsAction = { attr: attr.name, body: jsBody };
           continue;
         }
         if (isDangerousStaticUrl(attr.value)) {
@@ -621,24 +645,29 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       keepAttrs.push(attr);
     }
 
-    if (hadScriptRef && !existingId &&
+    if (hadScriptRef &&
         !keepAttrs.some(a => a.name === 'src' || a.name === 'href' || a.name === 'xlink:href')) {
+      // A `<script>` that originally carried `src`/`href`/`xlink:href` never executed
+      // its inline text body. If the unsafe URL attribute was stripped, ALWAYS clear
+      // any fallback text body so dead text is never promoted to a live inline script
+      // (and remove the element entirely when it has no `id`).
       if (tok.type === 'self') {
-        tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
-        continue;
-      }
-      const closeIdx = findRawClose(ti, 'script');
-      if (closeIdx >= 0) {
-        let body = '';
-        for (let k = ti + 1; k < closeIdx; k++) {
-          if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
+        if (!existingId) {
+          tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+          continue;
         }
-        if (!body.trim()) {
-          for (let k = ti; k <= closeIdx; k++) {
+      } else {
+        const closeIdx = findRawClose(ti, 'script');
+        if (closeIdx >= 0) {
+          for (let k = ti + 1; k < closeIdx; k++) {
             tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
           }
-          ti = closeIdx;
-          continue;
+          if (!existingId) {
+            tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+            tokens[closeIdx] = { type: 'text', value: '', start: 0, end: 0 };
+            ti = closeIdx;
+            continue;
+          }
         }
       }
     }
@@ -898,16 +927,6 @@ const WINDOW_REFLECTING_EVENTS = new Set(('blur error focus load resize scroll a
   'popstate rejectionhandled storage unhandledrejection unload pagereveal pageswap').split(' '));
 const FORM_ASSOCIATED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
 
-// The body of a javascript: URL is percent-decoded before it is evaluated.
-function decodeJsUrlBody(body) {
-  if (body.indexOf('%') < 0) return body;
-  try {
-    return decodeURIComponent(body);
-  } catch (_) {
-    return body.replace(/%([0-9A-Fa-f]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
-  }
-}
-
 function freshIn(code, base) {
   let name = base;
   for (let i = 1; code.indexOf(name) >= 0; i++) name = base + i;
@@ -980,17 +999,22 @@ function jsUrlListenerLines(ref, eventName, code) {
 }
 
 
-const SVG_HTML_INTEGRATION_TAGS = new Set(['foreignobject', 'desc', 'title']);
-const MATHML_TEXT_INTEGRATION_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
-
 // Elements with an id, per page: { id: { tag, ns } }. Ids that occur twice
 // with different element types are dropped. Tracks SVG HTML integration points
-// (`foreignObject`, `desc`, `title`) and MathML text integration points on the
-// top of the foreign-element stack.
+// (`foreignObject`, `desc`, `title`), MathML text integration points on the
+// top of the foreign-element stack, and skips inert `<template>` contents
+// (which are not matched by `document.getElementById`).
 function collectPageElements(htmlSource, into) {
   const foreign = [];
+  let tplDepth = 0;
   for (const tok of html.tokenize(htmlSource)) {
     if (tok.type === 'end') {
+      const topEnd = foreign.length ? foreign[foreign.length - 1] : null;
+      const inHtmlEnd = !topEnd || topEnd.htmlInside;
+      if (tok.tagName === 'template' && inHtmlEnd && tplDepth > 0) {
+        tplDepth--;
+        continue;
+      }
       for (let i = foreign.length - 1; i >= 0; i--) {
         if (foreign[i].tag === tok.tagName) {
           foreign.length = i;
@@ -1002,16 +1026,20 @@ function collectPageElements(htmlSource, into) {
     if (tok.type !== 'start' && tok.type !== 'self') continue;
     const top = foreign.length ? foreign[foreign.length - 1] : null;
     const parentNs = !top ? null : (top.htmlInside ? null : top.ns);
+    if (tok.type === 'start' && tok.tagName === 'template' && parentNs === null) {
+      tplDepth++;
+      continue;
+    }
+    if (tplDepth > 0 || tok.inert || tok.ignored) continue;
     let ns = parentNs;
     if (parentNs === null) {
       if (tok.tagName === 'svg') ns = SVG_NS;
       else if (tok.tagName === 'math') ns = MATHML_NS;
     }
     if (tok.type === 'start') {
-      if (ns === SVG_NS && (tok.tagName === 'svg' || SVG_HTML_INTEGRATION_TAGS.has(tok.tagName))) {
+      if (ns === SVG_NS && (tok.tagName === 'svg' || SVG_HTML_INTEGRATION.has(tok.tagName))) {
         foreign.push({ tag: tok.tagName, ns: SVG_NS, htmlInside: tok.tagName !== 'svg' });
-      } else if (ns === MATHML_NS && (tok.tagName === 'math' || MATHML_TEXT_INTEGRATION_TAGS.has(tok.tagName) ||
-          tok.tagName === 'annotation-xml')) {
+      } else if (ns === MATHML_NS && (tok.tagName === 'math' || MATHML_TEXT_INTEGRATION.has(tok.tagName))) {
         let htmlInside = tok.tagName !== 'math';
         if (tok.tagName === 'annotation-xml') {
           const enc = (tok.attrs || []).find(a => a.name === 'encoding');

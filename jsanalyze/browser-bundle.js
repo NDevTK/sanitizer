@@ -77422,7 +77422,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     const objVal = D.getReg(state, def.object);
     const allowedKeys = extractExactConcreteObjectKeys(state, objVal, { truthyOnly: true, includeProto: true });
     if (allowedKeys !== null) {
-      return refineByConcreteAllowlist(state, defs, def.key, allowedKeys);
+      return refineByConcreteAllowlist(state, defs, def.key, allowedKeys, { coerceToString: true });
     }
     return state;
   }
@@ -77432,12 +77432,17 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (objVal && objVal.kind === D.V.OBJECT && objVal.objId && state.heap &&
         keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
       const cell = D.overlayGet(state.heap, objVal.objId);
-      if (cell && cell.fields) {
+      if (cell && cell.fields && cell.kind !== 'Proxy' &&
+          !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'widened') &&
+          !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'computedWrite')) {
         const kept = [];
         for (let i = 0; i < keyVal.values.length; i++) {
           const kv = keyVal.values[i];
-          const fv = cell.fields[String(kv)];
-          if (fv !== undefined && D.truthiness(fv) === true) continue;
+          const ks = String(kv);
+          const isMaybeAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(ks));
+          const hasGetter = !!(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, ks));
+          const fv = Object.prototype.hasOwnProperty.call(cell.fields, ks) ? cell.fields[ks] : undefined;
+          if (!isMaybeAbsent && !hasGetter && fv !== undefined && D.truthiness(fv) === true) continue;
           kept.push(kv);
         }
         if (kept.length !== keyVal.values.length) {
@@ -77539,7 +77544,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         state, D.getReg(state, hasOwnObjReg), { includeProto: false }
       );
       if (ownKeys !== null) {
-        return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys);
+        return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys, { coerceToString: true });
       }
     }
     // 4. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
@@ -77563,7 +77568,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       state, D.getReg(state, def.right), { includeProto: true }
     );
     if (allowedKeys !== null) {
-      return refineByConcreteAllowlist(state, defs, def.left, allowedKeys);
+      return refineByConcreteAllowlist(state, defs, def.left, allowedKeys, { coerceToString: true });
     }
     return state;
   }
@@ -77642,7 +77647,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
         (idxDef.methodName === 'indexOf' || idxDef.methodName === 'lastIndexOf') &&
         idxDef.thisArg != null && idxDef.args && idxDef.args.length >= 1) {
-      const allowed = calleeIsUserFunction(state, idxDef)
+      const allowed = (calleeIsUserFunction(state, idxDef) || builtinMethodTampered(ctx, state, idxDef))
         ? null
         : extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), idxDef.methodName);
       if (allowed !== null) {
@@ -77715,7 +77720,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       (varDef.methodName === 'indexOf' || varDef.methodName === 'lastIndexOf') &&
       varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
       lit === -1 && ((isNeq && taken) || (isEq && !taken))) {
-    const allowed = calleeIsUserFunction(state, varDef)
+    const allowed = (calleeIsUserFunction(state, varDef) || builtinMethodTampered(ctx, state, varDef))
       ? null
       : extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg), varDef.methodName);
     if (allowed !== null) {
@@ -77760,7 +77765,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       state, D.getReg(state, varDef.object), { equalsLit: lit, includeProto: false, includeCustomProto: true }
     );
     if (allowedKeys !== null) {
-      state = refineByConcreteAllowlist(state, defs, varDef.key, allowedKeys);
+      state = refineByConcreteAllowlist(state, defs, varDef.key, allowedKeys, { coerceToString: true });
     }
   }
 
@@ -77796,11 +77801,23 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         const vv = recvVal.variants[vi];
         if (vv && vv.kind === D.V.OBJECT && vv.objId) {
           const cell = D.overlayGet(state.heap, vv.objId);
-          if (cell && cell.fields && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+          const hasGetter = !!(cell && cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, varDef.propName));
+          if (cell && cell.fields && cell.kind !== 'Proxy' && !hasGetter &&
+              !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource') &&
+              !D.cellMeta(cell, 'computedWrite') && !D.cellMeta(cell, 'widened')) {
             const hasField = Object.prototype.hasOwnProperty.call(cell.fields, varDef.propName);
-            const fv = hasField
-              ? cell.fields[varDef.propName]
-              : (!cell.proto && !cell.protos ? D.concrete(undefined, undefined, null) : null);
+            const isMaybeAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(varDef.propName));
+            let fv = null;
+            if (hasField) {
+              fv = cell.fields[varDef.propName];
+              if (isMaybeAbsent) {
+                fv = (!cell.proto && !cell.protos)
+                  ? D.join(fv, D.concrete(undefined, undefined, null))
+                  : null;
+              }
+            } else if (!cell.proto && !cell.protos) {
+              fv = D.concrete(undefined, undefined, null);
+            }
             if (fv) {
               const r = wantEq ? D.refineEq(fv, lit) : D.refineNeq(fv, lit);
               if (r && r.kind === D.V.BOTTOM) continue;
@@ -77878,7 +77895,10 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       return D.withHeap(state, D.overlaySet(state.heap, recvVal.objId, nextCell));
     }
     if ((cell.kind === 'Object' || cell.kind === 'object') &&
-        !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+        Object.prototype.hasOwnProperty.call(cell.fields, d.propName) &&
+        !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName)) &&
+        !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, d.propName)) &&
+        !D.cellMeta(cell, 'widened')) {
       const nf = Object.assign(Object.create(null), cell.fields);
       nf[d.propName] = refinedVal;
       const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
@@ -77886,8 +77906,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     return state;
   }
-  if (recvVal.kind === D.V.OPAQUE &&
-      !(d.propName.startsWith('__') && d.propName.endsWith('__'))) {
+  if (recvVal.kind === D.V.OPAQUE) {
     const rctx = defs._ctx || null;
     const prevMap = GEN.refinementLive(rctx, recvVal.refinedProps) ? recvVal.refinedProps : null;
     const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [d.propName]: refinedVal }));
@@ -78124,7 +78143,7 @@ function isSafeUrlProtocolRegex(reVal) {
   if (!parsed) return false;
   const g = RX.guardSummary(parsed);
   if (!g.wholeString) return false;
-  const lang = RX.enumerateLanguage(g.body, RX.REGEX_FINITE_LANGUAGE_LIMIT);
+  const lang = RX.enumerateLanguage(g.body, RX.REGEX_FINITE_LANGUAGE_LIMIT, parsed.flags);
   if (!lang || lang.length === 0) return false;
   for (let i = 0; i < lang.length; i++) {
     const l = lang[i].toLowerCase();
@@ -78144,9 +78163,10 @@ function isSafeUrlProtocolRegex(reVal) {
 function extractExactConcreteCollectionValues(state, recvVal, methodName) {
   if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
   const cell = D.overlayGet(state.heap, recvVal.objId);
-  if (!cell || !cell.fields) return null;
+  if (!cell || !cell.fields || cell.kind === 'Proxy') return null;
   const fields = cell.fields;
   if (Object.prototype.hasOwnProperty.call(fields, methodName)) return null;
+  if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, methodName)) return null;
   const isArrayCell = cell.kind === 'Array' || recvVal.typeName === 'Array';
   const isSetCell = !isArrayCell && (cell.kind === 'Set' || recvVal.typeName === 'Set');
   const isMapCell = !isArrayCell && !isSetCell && (cell.kind === 'Map' || recvVal.typeName === 'Map');
@@ -78157,13 +78177,16 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName) {
     (typeof v.value !== 'object' || v.value === null);
 
   if (cell.kind === 'Array' || recvVal.typeName === 'Array') {
-    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened')) return null;
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
+    if (cell.proto || cell.protos || cell.protoUnknown) return null;
     const lenV = fields.length;
     if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
         !Number.isInteger(lenV.value) || lenV.value < 0) return null;
     const out = [];
     for (let i = 0; i < lenV.value; i++) {
       const k = String(i);
+      if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, k)) return null;
       if (!Object.prototype.hasOwnProperty.call(fields, k)) return null;
       if (!isCleanPrim(fields[k])) return null;
       out.push(fields[k].value);
@@ -78171,7 +78194,8 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName) {
     return out;
   }
   if (cell.kind === 'Set' || recvVal.typeName === 'Set') {
-    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened')) return null;
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'opaqueSource')) return null;
     const szV = fields.size;
     if (!szV || szV.kind !== D.V.CONCRETE || typeof szV.value !== 'number' ||
         !Number.isInteger(szV.value) || szV.value < 0) return null;
@@ -78191,9 +78215,24 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName) {
     return out;
   }
   if (cell.kind === 'Map' || recvVal.typeName === 'Map') {
-    if (D.cellMeta(cell, 'any')) return null;
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'opaqueSource')) return null;
     const keysMeta = D.cellMeta(cell, 'keys');
-    if (keysMeta && keysMeta.labels && keysMeta.labels.size > 0) return null;
+    if (keysMeta) {
+      if (keysMeta.labels && keysMeta.labels.size > 0) return null;
+      const kvs = D.disjunctVariants(keysMeta);
+      for (let i = 0; i < kvs.length; i++) {
+        const kv = kvs[i];
+        if (!kv) return null;
+        if (kv.kind === D.V.CONCRETE) {
+          if (typeof kv.value === 'object' && kv.value !== null) return null;
+        } else if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+          if (kv.values.some(x => typeof x === 'object' && x !== null)) return null;
+        } else {
+          return null;
+        }
+      }
+    }
     const entries = cell.entries || Object.create(null);
     const out = [];
     for (const k in entries) {
@@ -78218,16 +78257,21 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
   if (D.disjunctVariants(objVal).length !== 1) return null;
   const cell = D.overlayGet(state.heap, objVal.objId);
   if (!cell || !cell.fields || (cell.kind !== 'object' && cell.kind !== 'Object')) return null;
-  const fields = cell.fields;
   if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
       D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
   const keys = [];
+  const keySet = new Set();
   const shadowed = new Set();
   const hasEqFilter = opts && Object.prototype.hasOwnProperty.call(opts, 'equalsLit');
-  const collectFields = (flds) => {
+  const pushKey = (k) => {
+    if (!keySet.has(k)) { keySet.add(k); keys.push(k); }
+  };
+  const collectCellKeys = (c) => {
+    const flds = c.fields;
+    const maybeAbs = c.maybeAbsentFields || null;
     for (const k in flds) {
       if (shadowed.has(k)) continue;
-      shadowed.add(k);
+      if (!maybeAbs || !maybeAbs.has(k)) shadowed.add(k);
       const v = flds[k];
       if (opts && opts.truthyOnly) {
         if (v && v.kind === D.V.CONCRETE && !v.value) continue;
@@ -78235,10 +78279,25 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
       if (hasEqFilter) {
         if (v && v.kind === D.V.CONCRETE && v.value !== opts.equalsLit) continue;
       }
-      keys.push(k);
+      pushKey(k);
+    }
+    if (c.getters) {
+      for (const k in c.getters) {
+        if (shadowed.has(k)) continue;
+        shadowed.add(k);
+        // Getters can return arbitrary values, so never filter them out by truthyOnly/equalsLit.
+        pushKey(k);
+      }
+    }
+    if (c.setters && !(opts && opts.truthyOnly) && !hasEqFilter) {
+      for (const k in c.setters) {
+        if (shadowed.has(k)) continue;
+        shadowed.add(k);
+        pushKey(k);
+      }
     }
   };
-  collectFields(fields);
+  collectCellKeys(cell);
   if (opts && (opts.includeProto || opts.includeCustomProto)) {
     if (cell.protoUnknown || cell.classChain) return null;
     const wantObjectProto = !!opts.includeProto;
@@ -78246,9 +78305,7 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
       if (!wantObjectProto) return;
       for (let i = 0; i < OBJECT_PROTO_KEYS.length; i++) {
         const pk = OBJECT_PROTO_KEYS[i];
-        if (!shadowed.has(pk) && keys.indexOf(pk) === -1) {
-          keys.push(pk);
-        }
+        if (!shadowed.has(pk)) pushKey(pk);
       }
     };
     const startProtos = D.cellProtos(cell);
@@ -78273,7 +78330,7 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
         if (D.cellMeta(pCell, 'any') || D.cellMeta(pCell, 'widened') || D.cellMeta(pCell, 'urlParamsBacked') ||
             D.cellMeta(pCell, 'opaqueSource') || D.cellMeta(pCell, 'computedWrite') ||
             pCell.protoUnknown || pCell.classChain) return null;
-        collectFields(pCell.fields);
+        collectCellKeys(pCell);
         if (pCell.nullProto) continue;
         const nextProtos = D.cellProtos(pCell);
         if (nextProtos.length === 0) {
@@ -78290,13 +78347,18 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
   return keys;
 }
 
-function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
+function refineByConcreteAllowlist(state, defs, targetReg, allowedVals, opts) {
   if (targetReg == null || !Array.isArray(allowedVals)) return state;
   const targetVal = D.getReg(state, targetReg);
   if (!targetVal) return state;
   if (allowedVals.length === 0) {
     return D.setReg(state, targetReg, D.bottom());
   }
+  const coerceToString = !!(opts && opts.coerceToString);
+  const valMatchesAllowed = (val) => allowedVals.some(v =>
+    v === val || (Number.isNaN(v) && Number.isNaN(val)) ||
+    (coerceToString && typeof v === 'string' && typeof val !== 'symbol' && v === String(val))
+  );
   const tDef = defs.get(targetReg);
   if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol') {
     // WHATWG URL.protocol always ends with ':'; non-colon Object.prototype
@@ -78316,13 +78378,10 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals) {
     }
   }
   if (targetVal.kind === D.V.CONCRETE) {
-    const match = allowedVals.some(v => v === targetVal.value || (Number.isNaN(v) && Number.isNaN(targetVal.value)));
-    return match ? state : D.setReg(state, targetReg, D.bottom());
+    return valMatchesAllowed(targetVal.value) ? state : D.setReg(state, targetReg, D.bottom());
   }
   if (targetVal.kind === D.V.ONE_OF) {
-    const kept = targetVal.values.filter(val =>
-      allowedVals.some(a => a === val || (Number.isNaN(a) && Number.isNaN(val)))
-    );
+    const kept = targetVal.values.filter(valMatchesAllowed);
     if (kept.length === 0) return D.setReg(state, targetReg, D.bottom());
     let narrowed = kept.length === 1
       ? D.concrete(kept[0], targetVal.typeName, targetVal.provenance, targetVal.labels)
@@ -81137,10 +81196,15 @@ function collectCharGuards(rootNode, out) {
           }
         }
       };
-      if (inner.op === 'or') {
-        for (const d of inner.args) addNegated(d);
-      } else {
-        addNegated(inner);
+      const negStack = [inner];
+      while (negStack.length > 0) {
+        const cur = negStack.pop();
+        if (!cur || !cur.op) continue;
+        if (cur.op === 'or' && Array.isArray(cur.args)) {
+          for (let i = cur.args.length - 1; i >= 0; i--) negStack.push(cur.args[i]);
+          continue;
+        }
+        addNegated(cur);
       }
     }
   }
@@ -81438,12 +81502,32 @@ function smtStringLit(s) {
   return out + '"';
 }
 
-function nodeToSmt(n) {
-  if (n.lit !== undefined) return smtStringLit(n.lit);
-  if (n.int !== undefined) return String(n.int);
-  if (n.bool !== undefined) return String(n.bool);
-  if (n.sym !== undefined) return '|' + n.sym + '|';
-  return '(' + n.op + (n.args.length ? ' ' + n.args.map(nodeToSmt).join(' ') : '') + ')';
+function nodeToSmt(root) {
+  if (!root) return '';
+  const out = [];
+  const stack = [{ kind: 'node', node: root }];
+  while (stack.length > 0) {
+    const fr = stack.pop();
+    if (fr.kind === 'lit') {
+      out.push(fr.text);
+      continue;
+    }
+    const n = fr.node;
+    if (!n) continue;
+    if (n.lit !== undefined) { out.push(smtStringLit(n.lit)); continue; }
+    if (n.int !== undefined) { out.push(String(n.int)); continue; }
+    if (n.bool !== undefined) { out.push(String(n.bool)); continue; }
+    if (n.sym !== undefined) { out.push('|' + n.sym + '|'); continue; }
+    out.push('(' + n.op);
+    stack.push({ kind: 'lit', text: ')' });
+    if (Array.isArray(n.args)) {
+      for (let i = n.args.length - 1; i >= 0; i--) {
+        stack.push({ kind: 'node', node: n.args[i] });
+        stack.push({ kind: 'lit', text: ' ' });
+      }
+    }
+  }
+  return out.join('');
 }
 
 // SMT text of every top-level opaque segment of `valExpr` that could hold the
@@ -81566,7 +81650,6 @@ function replaceAllSegments(valExpr) {
 // --- 3. HTML execution oracle -----------------------------------------------
 
 // Event handlers that fire WITHOUT user interaction for a given element.
-const AUTO_ERROR_TAGS = new Set(['img', 'image', 'video', 'audio', 'source', 'input', 'object', 'track']);
 const AUTO_LOAD_TAGS = new Set(['svg', 'body', 'iframe', 'frameset', 'object', 'embed', 'style', 'link']);
 const ANIMATION_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion']);
 
@@ -81615,7 +81698,7 @@ function isFocusableElement(tag, attrs) {
   return false;
 }
 
-function handlerAutoFires(tag, event, attrs) {
+function handlerAutoFires(tag, event, attrs, scriptsRun) {
   if ((event === 'onfocus' || event === 'onfocusin') && 'autofocus' in attrs) {
     return isFocusableElement(tag, attrs);
   }
@@ -81625,6 +81708,7 @@ function handlerAutoFires(tag, event, attrs) {
     if (tag === 'input') return String(attrs.type || '').toLowerCase() === 'image' && 'src' in attrs;
     if (tag === 'object') return 'data' in attrs;
     if (tag === 'video' || tag === 'audio' || tag === 'source' || tag === 'track') return 'src' in attrs;
+    if (tag === 'script' && scriptsRun) return 'src' in attrs;
     return false;
   }
   if (event === 'onload') {
@@ -81740,7 +81824,7 @@ function htmlPocExecutes(rootHtml, rootExploitName, rootDepth) {
       }
       for (const name of Object.keys(attrs)) {
         if (name.startsWith('on') && attrs[name].indexOf('alert') >= 0 &&
-            handlerAutoFires(tag, name, attrs) &&
+            handlerAutoFires(tag, name, attrs, scriptsRun) &&
             jsCodePocExecutes(attrs[name]) === true) {
           return true;
         }
@@ -82864,8 +82948,11 @@ const DEFAULT_DELIVERY_EMITTERS = {
   'location-fragment': (value) => ({
     urlHash: value,
   }),
-  'location-search': (value) => ({
-    urlSearch: value,
+  'location-search': (value, ctx) => ({
+    urlSearch: (ctx && ctx.queryParam)
+      ? (encodeURIComponent(String(ctx.queryParam)) + '=' +
+         encodeURIComponent(typeof value === 'string' ? value : JSON.stringify(value)))
+      : value,
   }),
   'location-pathname': (value) => ({
     urlPath: value,
@@ -82990,6 +83077,7 @@ function acceptsSmtSkipped(options) {
 
 async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable) {
   const timeoutMs = options.smtTimeoutMs != null ? options.smtTimeoutMs : 5000;
+  const signal = (options && options.signal) || null;
   const val = flow.valueFormula;
 
   // Concrete-literal flow: no solving needed.
@@ -83067,11 +83155,12 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     : Z3;
   const basePath = flow.pathFormula || null;
   if (basePath) {
+    _checkAborted(signal);
     const baseReGuards = SMT.addRegexCaptureGuards(basePath, symbolTable);
     if (baseReGuards && typeof activeSolver.getModelWithStatus === 'function') {
       const pathCheck = SMT.mkAnd(basePath, baseReGuards);
       if (pathCheck && !pathCheck.incompatible) {
-        const pr = await activeSolver.getModelWithStatus(pathCheck, timeoutMs);
+        const pr = await activeSolver.getModelWithStatus(pathCheck, timeoutMs, signal ? { signal } : undefined);
         if (pr && pr.status === 'unsat') {
           return {
             verdict: 'infeasible',
@@ -83140,7 +83229,6 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         ? PocOracle.htmlPocExecutes(c, exploitName)
         : PocOracle.jsCodePocExecutes(c, { allowReturn: isFunctionSink }))
     : null;
-  const signal = (options && options.signal) || null;
   for (const attempt of orderedAttempts) {
     _checkAborted(signal);
     const trig = TRIGGERS[attempt.trigger];
@@ -83826,7 +83914,7 @@ function buildReproducer(flow, pocRecord, db, options) {
   assertPlainOptions('buildReproducer', options);
   if (!pocRecord || pocRecord.payload == null) return null;
   options = options || {};
-  const emitters = Object.assign({}, DEFAULT_DELIVERY_EMITTERS,
+  const emitters = Object.assign(Object.create(null), DEFAULT_DELIVERY_EMITTERS,
     options.deliveryEmitters || {});
   const contextUrl = options.contextUrl || 'https://example.com/';
 
@@ -83856,15 +83944,8 @@ function buildReproducer(flow, pocRecord, db, options) {
         '`: attacker must supply ' + jsRepr(value));
       return;
     }
-    if (deliveryCode === 'location-search' && queryParam) {
-      urlSearchParts.push(
-        encodeURIComponent(String(queryParam)) + '=' +
-        encodeURIComponent(typeof value === 'string' ? value : JSON.stringify(value))
-      );
-      return;
-    }
     const emit = emitters[deliveryCode];
-    if (!emit) {
+    if (typeof emit !== 'function') {
       notes.push('// no emitter for delivery `' + deliveryCode +
         '` (source `' + label + '`); value = ' + jsRepr(value));
       return;
@@ -83929,7 +84010,9 @@ function buildReproducer(flow, pocRecord, db, options) {
   const url = urlFull != null
     ? urlFull
     : assembleVictimUrl(contextUrl, urlPath, urlSearch, urlHash);
-  pocRecord.exploitUrl = hasUrlDelivery ? url : null;
+  if (!Object.isFrozen(pocRecord)) {
+    pocRecord.exploitUrl = hasUrlDelivery ? url : null;
+  }
 
   const openCall = windowName != null
     ? 'window.open(' + jsRepr(url) + ', ' + jsRepr(windowName) + ')'
@@ -84148,9 +84231,9 @@ async function analyzeReport(input, options) {
     escapes,
     grouped: { bySource, bySink, bySeverity, byFile },
     counts,
-    partial:  trace.partial,
-    warnings: trace.warnings,
-    trace: options.includeTrace ? trace : undefined,
+    partial:  enrichedTrace.partial,
+    warnings: enrichedTrace.warnings,
+    trace: options.includeTrace ? enrichedTrace : undefined,
   };
 }
 
@@ -84179,7 +84262,7 @@ function render(report, opts) {
     severity: { label: 'severity', buckets: report.grouped && report.grouped.bySeverity },
     file:     { label: 'file',     buckets: report.grouped && report.grouped.byFile },
   };
-  const chosen = groupMap[groupBy] || groupMap.source;
+  const chosen = Object.prototype.hasOwnProperty.call(groupMap, groupBy) ? groupMap[groupBy] : groupMap.source;
   const buckets = chosen.buckets || {};
   for (const key of Object.keys(buckets).sort()) {
     lines.push('');
@@ -84561,7 +84644,6 @@ const {
   isEventAttr,
   isJsScriptTag,
   jsSingleQuote,
-  extractJsSchemeBody,
   isDangerousStaticUrl,
   isValidHandlerBody,
 } = require('./runtime-helpers.js');
@@ -84780,11 +84862,36 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     return false;
   }
 
+  // WHATWG HTML §4.2.5.3 (Shared declarative refresh steps): after optional
+  // leading whitespace and a numeric delay, the URL may be separated by `;`,
+  // `,`, or ASCII whitespace (e.g. `0;url=...`, `0, url=...`, `0 url=...`).
   function extractMetaRefreshUrl(content) {
-    const s = String(content || '').trim();
-    const semi = s.indexOf(';');
-    if (semi < 0) return null;
-    let rest = s.slice(semi + 1).trim();
+    const s = String(content || '');
+    const n = s.length;
+    let i = 0;
+    while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    const numStart = i;
+    while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    if (i < n && s[i] === '.') {
+      i++;
+      while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    if (i === numStart) return null;
+    const afterNum = i;
+    while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    if (i >= n) return null;
+    if (s[i] === ';' || s[i] === ',') {
+      i++;
+      while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    } else if (i === afterNum) {
+      // No whitespace, `;`, or `,` after the delay — skip trailing garbage
+      // until `;` or `,`, matching WHATWG step 11.
+      while (i < n && s[i] !== ';' && s[i] !== ',') i++;
+      if (i >= n) return null;
+      i++;
+      while (i < n && /[\t\n\f\r ]/.test(s[i])) i++;
+    }
+    let rest = s.slice(i).trim();
     if (!rest) return null;
     if (/^url\s*=/i.test(rest)) {
       rest = rest.replace(/^url\s*=\s*/i, '').trim();
@@ -85080,7 +85187,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         continue;
       }
       if (attr.name === 'href') {
-        const jsBody = extractJsSchemeBody(attr.value);
+        const jsBody = html.javascriptUrlBody(attr.value);
         if (jsBody !== null) {
           if (tok.tagName !== 'a' && tok.tagName !== 'area') {
             report('blocked', 'script-url', tok,
@@ -85100,7 +85207,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
               { attribute: 'href' });
             continue;
           }
-          rawJsHref = { attr, body: decodeJsUrlBody(jsBody) };
+          rawJsHref = { attr, body: jsBody };
           continue;
         }
         if (isDangerousStaticUrl(attr.value)) {
@@ -85110,7 +85217,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         }
       }
       if (attr.name === 'action' || attr.name === 'formaction') {
-        const jsBody = extractJsSchemeBody(attr.value);
+        const jsBody = html.javascriptUrlBody(attr.value);
         if (jsBody !== null) {
           if (inInertTemplate) {
             report('unconverted', 'template-content', tok,
@@ -85125,7 +85232,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
               { attribute: attr.name });
             continue;
           }
-          rawJsAction = { attr: attr.name, body: decodeJsUrlBody(jsBody) };
+          rawJsAction = { attr: attr.name, body: jsBody };
           continue;
         }
         if (isDangerousStaticUrl(attr.value)) {
@@ -85164,24 +85271,29 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       keepAttrs.push(attr);
     }
 
-    if (hadScriptRef && !existingId &&
+    if (hadScriptRef &&
         !keepAttrs.some(a => a.name === 'src' || a.name === 'href' || a.name === 'xlink:href')) {
+      // A `<script>` that originally carried `src`/`href`/`xlink:href` never executed
+      // its inline text body. If the unsafe URL attribute was stripped, ALWAYS clear
+      // any fallback text body so dead text is never promoted to a live inline script
+      // (and remove the element entirely when it has no `id`).
       if (tok.type === 'self') {
-        tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
-        continue;
-      }
-      const closeIdx = findRawClose(ti, 'script');
-      if (closeIdx >= 0) {
-        let body = '';
-        for (let k = ti + 1; k < closeIdx; k++) {
-          if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
+        if (!existingId) {
+          tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+          continue;
         }
-        if (!body.trim()) {
-          for (let k = ti; k <= closeIdx; k++) {
+      } else {
+        const closeIdx = findRawClose(ti, 'script');
+        if (closeIdx >= 0) {
+          for (let k = ti + 1; k < closeIdx; k++) {
             tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
           }
-          ti = closeIdx;
-          continue;
+          if (!existingId) {
+            tokens[ti] = { type: 'text', value: '', start: 0, end: 0 };
+            tokens[closeIdx] = { type: 'text', value: '', start: 0, end: 0 };
+            ti = closeIdx;
+            continue;
+          }
         }
       }
     }
@@ -85441,16 +85553,6 @@ const WINDOW_REFLECTING_EVENTS = new Set(('blur error focus load resize scroll a
   'popstate rejectionhandled storage unhandledrejection unload pagereveal pageswap').split(' '));
 const FORM_ASSOCIATED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
 
-// The body of a javascript: URL is percent-decoded before it is evaluated.
-function decodeJsUrlBody(body) {
-  if (body.indexOf('%') < 0) return body;
-  try {
-    return decodeURIComponent(body);
-  } catch (_) {
-    return body.replace(/%([0-9A-Fa-f]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
-  }
-}
-
 function freshIn(code, base) {
   let name = base;
   for (let i = 1; code.indexOf(name) >= 0; i++) name = base + i;
@@ -85523,17 +85625,22 @@ function jsUrlListenerLines(ref, eventName, code) {
 }
 
 
-const SVG_HTML_INTEGRATION_TAGS = new Set(['foreignobject', 'desc', 'title']);
-const MATHML_TEXT_INTEGRATION_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
-
 // Elements with an id, per page: { id: { tag, ns } }. Ids that occur twice
 // with different element types are dropped. Tracks SVG HTML integration points
-// (`foreignObject`, `desc`, `title`) and MathML text integration points on the
-// top of the foreign-element stack.
+// (`foreignObject`, `desc`, `title`), MathML text integration points on the
+// top of the foreign-element stack, and skips inert `<template>` contents
+// (which are not matched by `document.getElementById`).
 function collectPageElements(htmlSource, into) {
   const foreign = [];
+  let tplDepth = 0;
   for (const tok of html.tokenize(htmlSource)) {
     if (tok.type === 'end') {
+      const topEnd = foreign.length ? foreign[foreign.length - 1] : null;
+      const inHtmlEnd = !topEnd || topEnd.htmlInside;
+      if (tok.tagName === 'template' && inHtmlEnd && tplDepth > 0) {
+        tplDepth--;
+        continue;
+      }
       for (let i = foreign.length - 1; i >= 0; i--) {
         if (foreign[i].tag === tok.tagName) {
           foreign.length = i;
@@ -85545,16 +85652,20 @@ function collectPageElements(htmlSource, into) {
     if (tok.type !== 'start' && tok.type !== 'self') continue;
     const top = foreign.length ? foreign[foreign.length - 1] : null;
     const parentNs = !top ? null : (top.htmlInside ? null : top.ns);
+    if (tok.type === 'start' && tok.tagName === 'template' && parentNs === null) {
+      tplDepth++;
+      continue;
+    }
+    if (tplDepth > 0 || tok.inert || tok.ignored) continue;
     let ns = parentNs;
     if (parentNs === null) {
       if (tok.tagName === 'svg') ns = SVG_NS;
       else if (tok.tagName === 'math') ns = MATHML_NS;
     }
     if (tok.type === 'start') {
-      if (ns === SVG_NS && (tok.tagName === 'svg' || SVG_HTML_INTEGRATION_TAGS.has(tok.tagName))) {
+      if (ns === SVG_NS && (tok.tagName === 'svg' || SVG_HTML_INTEGRATION.has(tok.tagName))) {
         foreign.push({ tag: tok.tagName, ns: SVG_NS, htmlInside: tok.tagName !== 'svg' });
-      } else if (ns === MATHML_NS && (tok.tagName === 'math' || MATHML_TEXT_INTEGRATION_TAGS.has(tok.tagName) ||
-          tok.tagName === 'annotation-xml')) {
+      } else if (ns === MATHML_NS && (tok.tagName === 'math' || MATHML_TEXT_INTEGRATION.has(tok.tagName))) {
         let htmlInside = tok.tagName !== 'math';
         if (tok.tagName === 'annotation-xml') {
           const enc = (tok.attrs || []).find(a => a.name === 'encoding');
@@ -89410,14 +89521,6 @@ function normalizeUrlSchemeCandidate(val) {
     .replace(/^[\x00-\x20]+/, '');
 }
 
-function extractJsSchemeBody(val) {
-  const norm = normalizeUrlSchemeCandidate(val);
-  if (norm.slice(0, 11).toLowerCase() === 'javascript:') {
-    return norm.slice(11);
-  }
-  return null;
-}
-
 // Single canonical URL blocklist & raster-image data: allowlist shared by
 // both static conversion checks (`isDangerousStaticUrl`) and every injected
 // runtime helper (`__safeUrl`, `__jsaHtml`).
@@ -89658,7 +89761,6 @@ module.exports = {
   isEventAttr,
   isJsScriptTag,
   jsSingleQuote,
-  extractJsSchemeBody,
   isDangerousStaticUrl,
   isValidHandlerBody,
   RUNTIME_HELPERS,
@@ -90679,6 +90781,37 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
             }
           }
         }
+      },
+    });
+  }
+
+  // Priority 2b: Static/untainted `iframe.srcdoc = ...` property writes
+  // observed in `trace.domMutations` (consistent with `setAttribute("srcdoc")`
+  // and static `<iframe srcdoc="...">` stripping under strict CSP).
+  for (const dm of trace.domMutations || []) {
+    if (!dm || dm.category !== 'property-set' || dm.kind !== 'srcdoc') continue;
+    if (!dm.site || !matchesFile(dm.site) || inHelper(dm.site.pos)) continue;
+    if (dm.targetType && dm.targetType !== 'HTMLIFrameElement' && dm.targetType !== 'HTMLFrameElement') continue;
+    const span = { start: dm.site.pos, end: dm.site.endPos };
+    secOps.push({
+      start: span.start,
+      end: span.end,
+      priority: 2,
+      run() {
+        const spanKey = span.start + ':' + span.end;
+        if (handledSinkSpans.has(spanKey)) return;
+        const n = spanNode(span);
+        if (!n || n.type !== 'AssignmentExpression') return;
+        const repSpan = exprSpanOf(span);
+        const mark = fc.diagnostics.length;
+        handledSinkSpans.add(spanKey);
+        fc.diag('blocked', 'srcdoc', span, 'iframe.srcdoc assignment removed', { sink: 'srcdoc' });
+        pushSecRep({
+          start: repSpan.start,
+          end: repSpan.end,
+          replacement: '/* [blocked: unsafe dynamic srcdoc] */ void 0',
+          blocksAll: true,
+        }, mark);
       },
     });
   }

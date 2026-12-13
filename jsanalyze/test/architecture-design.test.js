@@ -3457,6 +3457,92 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 40: refine.js allowlist/discriminated-union/phantom-ownProp soundness, dom-convert script-fallback/meta-refresh/static-srcdoc fixes, taint-report frozen-PoC/includeTrace & iterative poc-oracle',
+    async fn() {
+      const api = require('../src/index.js');
+      const domConvert = require('../consumers/dom-convert.js');
+      const taintReport = require('../consumers/taint-report.js');
+      const pocOracle = require('../consumers/poc-oracle.js');
+
+      // 1. dom-convert HTML security & static iframe.srcdoc property blocking.
+      {
+        const r1 = domConvert.convertHtmlMarkup('<script src="javascript:alert(1)">alert(2)</script>', 'index.html');
+        assertEqual(r1.html, '', 'stripping unsafe <script src> must remove fallback body so dead text never becomes live inline script');
+        const r2 = domConvert.convertHtmlMarkup('<script id="s" src="javascript:alert(1)">alert(2)</script>', 'index.html');
+        assert(!r2.html.includes('alert(2)'), 'id <script> with stripped unsafe src must still clear fallback body');
+        const r3 = domConvert.convertHtmlMarkup('<meta http-equiv="refresh" content="0, url=javascript:alert(1)">', 'index.html');
+        assertEqual(r3.html, '', 'comma-delimited meta refresh javascript: URL must be blocked');
+        const r3b = domConvert.convertHtmlMarkup('<meta http-equiv="refresh" content="0 url=javascript:alert(1)">', 'index.html');
+        assertEqual(r3b.html, '', 'whitespace-delimited meta refresh javascript: URL must be blocked');
+        const r4 = domConvert.convertHtmlMarkup('<a href="javascript:alert(1)#frag">go</a>', 'index.html');
+        assert(r4.html.includes('href="#"') && r4.handlers && r4.handlers.content.includes('alert(1)'),
+          'javascript: URL with #fragment must strip fragment and convert cleanly');
+        const r5 = await domConvert.convertProjectDetailed({
+          'a.js': 'var f = document.createElement("iframe"); f.srcdoc = "<script>alert(1)</script>";',
+        });
+        assert(r5.files['a.js'] && r5.files['a.js'].includes('blocked: unsafe dynamic srcdoc'),
+          'static iframe.srcdoc property write must be blocked');
+      }
+
+      // 2. taint-report includeTrace enrichment, frozen pocRecord safety, custom location-search emitter, prototype-safe groupBy.
+      {
+        const rep = await taintReport.analyze('document.body.innerHTML = location.hash;', {
+          includeTrace: true,
+          accept: ['smt-skipped'],
+        });
+        assertEqual(rep.trace.taintFlows[0].poc, rep.flows[0].poc, 'includeTrace must return enriched trace with poc');
+        const rep2 = await taintReport.analyze('document.body.innerHTML = location.hash;', { z3: false });
+        const repro = taintReport.buildReproducer(rep2.flows[0], rep2.flows[0].poc, api.defaultTypeDB, {
+          contextUrl: 'https://target.test/',
+        });
+        assert(repro.includes('https://target.test/'), 'buildReproducer must succeed on frozen flow.poc');
+        const rendered = taintReport.render(rep2, { groupBy: 'toString' });
+        assert(rendered.includes('taint report:'), 'render must guard Object.prototype groupBy names');
+        const customRepro = taintReport.buildReproducer(
+          { source: [{ label: 'url', delivery: 'location-search' }], sink: { prop: 'innerHTML' } },
+          { payload: 'x', deliveries: [{ label: 'url', delivery: 'location-search', queryParam: 'q', value: 'v' }] },
+          api.defaultTypeDB,
+          { deliveryEmitters: { 'location-search': (v, ctx) => ({ urlSearch: 'custom_' + ctx.queryParam + '=' + v }) } }
+        );
+        assert(customRepro.includes('custom_q=v'), 'custom location-search deliveryEmitter must override queryParam formatting');
+      }
+
+      // 3. poc-oracle strictly iterative nodeToSmt & document.write <script src onerror>.
+      {
+        assertEqual(pocOracle.htmlPocExecutes('<script src="x" onerror="alert(1)"></script>', 'html-document-write'), true,
+          'document.write <script src onerror> executes');
+        assertEqual(pocOracle.htmlPocExecutes('<script src="x" onerror="alert(1)"></script>', 'html-innerHTML'), false,
+          'innerHTML <script src onerror> does not execute');
+        let deep = '|x|';
+        for (let i = 0; i < 3000; i++) deep = '(str.replace ' + deep + ' "a" "b")';
+        assertEqual(pocOracle.singleReplaceSegments(deep).length, 1, 'iterative nodeToSmt must handle 3000-deep SMT AST');
+      }
+
+      // 4. refine.js branch, discriminated-union, allowlist, tampered indexOf & phantom own-property soundness.
+      for (const [label, code, want] of [
+        ['disc-union-computedWrite-missing-field', 'const o1 = { p: location.hash }; o1[window.k] = "b"; const o2 = { type: "b", p: "safe" }; const x = [o1, o2][window.i]; if (x.type === "b") document.body.innerHTML = x.p;', 1],
+        ['disc-union-maybeAbsent-joined', 'const o1 = { p: location.hash }; for (let i = 0; i < window.n; i++) { if (i === 1) o1.type = "a"; } const o2 = { type: "b", p: "safe" }; const x = [o1, o2][window.i]; if (x.type === undefined) document.body.innerHTML = x.p;', 1],
+        ['disc-union-getter-joined', 'const o1 = { get type() { return "a"; }, p: location.hash }; const o2 = { type: "b", p: "safe" }; const x = [o1, o2][window.i]; if (x.type === "a") document.body.innerHTML = x.p;', 1],
+        ['disc-union-proxy-joined', 'const o1 = new Proxy({ p: location.hash }, { get(t, k) { return k === "type" ? "a" : t[k]; } }); const o2 = { type: "b", p: "safe" }; const x = [o1, o2][window.i]; if (x.type === "a") document.body.innerHTML = x.p;', 1],
+        ['proxy-map-has-empty', 'const h = location.hash; const p = new Proxy(new Map([["safe", 1]]), { get(t, k) { return window.fn; } }); if (p.has(h)) document.body.innerHTML = h;', 1],
+        ['dict-getter-in-h', 'const h = location.hash; const OK = { safe: 1, get "<img src=x onerror=alert(1)>"() { return 1; } }; if (h in OK) document.body.innerHTML = h;', 1],
+        ['dict-getter-hasOwn-h', 'const h = location.hash; const OK = { safe: 1, get "<img src=x onerror=alert(1)>"() { return 1; } }; if (Object.hasOwn(OK, h)) document.body.innerHTML = h;', 1],
+        ['dict-getter-idx-h', 'const h = location.hash; const OK = { safe: 1, get "<img src=x onerror=alert(1)>"() { return true; } }; if (OK[h]) document.body.innerHTML = h;', 1],
+        ['dict-maybeAbsent-proto-joined', 'const h = location.hash; const p = { "<img src=x onerror=alert(1)>": true }; const o = Object.create(p); o.safe = true; for (let i = 0; i < window.n; i++) { if (i === 1) o["<img src=x onerror=alert(1)>"] = false; } if (o[h]) document.body.innerHTML = h;', 1],
+        ['dict-numeric-key-hasOwn-var', 'const OK = { 0: true, 1: true }; const k = cond ? 0 : 1; if (Object.hasOwn(OK, k)) document.body.innerHTML = location.hash;', 1],
+        ['dict-numeric-key-in-var', 'const OK = { 0: true, 1: true }; const k = cond ? 0 : 1; if (k in OK) document.body.innerHTML = location.hash;', 1],
+        ['indexOf-tampered-nonclosure', 'const h = location.hash; Array.prototype.indexOf = window.fn; if (["safe"].indexOf(h) >= 0) document.body.innerHTML = h;', 1],
+        ['indexOf-neq-tampered-nonclosure', 'const h = location.hash; Array.prototype.indexOf = window.fn; if (["safe"].indexOf(h) !== -1) document.body.innerHTML = h;', 1],
+        ['lastIndexOf-tampered-nonclosure', 'const h = location.hash; Array.prototype.lastIndexOf = window.fn; if (["safe"].lastIndexOf(h) !== -1) document.body.innerHTML = h;', 1],
+        ['refineClosureCell-ownProp-phantom', 'const o = Object.create({ x: cond ? "a" : "b" }); if (o.x === "a") { if (Object.hasOwn(o, "x")) eval(location.hash); }', 0],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };
