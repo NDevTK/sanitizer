@@ -138,8 +138,13 @@ const TYPES = {
       each(['toLocaleLowerCase', 'toLocaleUpperCase', 'toWellFormed', 'valueOf'], strR),
       // A code unit IS the string's content in another encoding:
       // `String.fromCharCode(s.charCodeAt(i))` rebuilds it, so the
-      // number stays labelled. A comparison result or an index does not.
-      each(['charCodeAt', 'codePointAt'], numR),
+      // number stays labelled, while `@number` records that its direct
+      // stringification is numeric (`0`-`1114111` / `NaN`). A comparison
+      // result or an index carries no content.
+      each(['charCodeAt', 'codePointAt'], {
+        returnType: 'Number', preservesLabelsFromReceiver: true,
+        sanitizer: true, sanitizes: ['@number'],
+      }),
       each(['localeCompare', 'search'], num),
       {
         isWellFormed: bool,

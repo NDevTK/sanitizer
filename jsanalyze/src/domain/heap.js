@@ -55,6 +55,44 @@ const CELL_VALUE_MAPS = Object.freeze([
   'entries',
 ]);
 
+const MAYBE_ABSENT_ENTRY_KINDS = new Set([
+  'Map', 'WeakMap', 'WeakSet', 'URLSearchParams', 'Headers', 'FormData',
+]);
+const MAYBE_ABSENT_FIELD_KINDS = new Set([
+  'Object', 'object', 'Array',
+]);
+
+function hasOwnProp(obj, key) {
+  return !!(obj && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+function cellHasOwnField(cell, key) {
+  return hasOwnProp(cell && cell.fields, key) ||
+    hasOwnProp(cell && cell.getters, key) ||
+    hasOwnProp(cell && cell.setters, key);
+}
+
+function removeKeyFromSet(set, key) {
+  if (!set || !set.has(key)) return set;
+  if (set.size === 1) return undefined;
+  const next = new Set(set);
+  next.delete(key);
+  return freezeSet(next);
+}
+
+function removeKeysFromSet(set, keys) {
+  if (!set || !keys || keys.length === 0) return set;
+  let next = null;
+  for (let i = 0; i < keys.length; i++) {
+    if (set.has(keys[i])) {
+      if (!next) next = new Set(set);
+      next.delete(keys[i]);
+    }
+  }
+  if (!next) return set;
+  return next.size > 0 ? freezeSet(next) : undefined;
+}
+
 // --- Disjoint HeapCell compartment accessors & updaters -------------------
 
 function cellMapGet(cell, mapName, key) {
@@ -71,14 +109,22 @@ function cellMeta(cell, key) {
 function cellWithMap(cell, mapName, key, value) {
   if (!cell) return cell;
   const prev = cell[mapName];
-  if (prev && Object.prototype.hasOwnProperty.call(prev, key) && prev[key] === value) {
+  const absentProp = mapName === 'fields' ? 'maybeAbsentFields'
+    : (mapName === 'entries' ? 'maybeAbsentEntries' : null);
+  const hadAbsent = !!(absentProp && cell[absentProp] && cell[absentProp].has(key));
+  if (!hadAbsent && prev && Object.prototype.hasOwnProperty.call(prev, key) && prev[key] === value) {
     return cell;
   }
   const next = Object.assign(Object.create(null), prev || null);
   next[key] = value;
-  const patch = Object.create(null);
-  patch[mapName] = Object.freeze(next);
-  return Object.freeze(Object.assign({}, cell, patch));
+  const out = Object.assign({}, cell);
+  out[mapName] = Object.freeze(next);
+  if (hadAbsent) {
+    const cleaned = removeKeyFromSet(cell[absentProp], key);
+    if (cleaned) out[absentProp] = cleaned;
+    else delete out[absentProp];
+  }
+  return Object.freeze(out);
 }
 
 function cellWithMeta(cell, key, value) {
@@ -88,17 +134,30 @@ function cellWithMeta(cell, key, value) {
 function cellDeleteMap(cell, mapName) {
   if (!cell || !cell[mapName]) return cell;
   const prev = cell[mapName];
+  const absentProp = mapName === 'fields' ? 'maybeAbsentFields'
+    : (mapName === 'entries' ? 'maybeAbsentEntries' : null);
   let any = false;
+  const delKeys = [];
   for (let i = 2; i < arguments.length; i++) {
-    if (Object.prototype.hasOwnProperty.call(prev, arguments[i])) { any = true; break; }
+    const k = arguments[i];
+    delKeys.push(k);
+    if (Object.prototype.hasOwnProperty.call(prev, k) ||
+        (absentProp && cell[absentProp] && cell[absentProp].has(k))) {
+      any = true;
+    }
   }
   if (!any) return cell;
   const next = Object.assign(Object.create(null), prev);
-  for (let i = 2; i < arguments.length; i++) delete next[arguments[i]];
+  for (let i = 0; i < delKeys.length; i++) delete next[delKeys[i]];
   const patch = Object.create(null);
   patch[mapName] = (mapName === 'fields' || Object.keys(next).length > 0) ? Object.freeze(next) : undefined;
   const out = Object.assign({}, cell, patch);
   if (patch[mapName] === undefined) delete out[mapName];
+  if (absentProp && out[absentProp]) {
+    const cleaned = removeKeysFromSet(out[absentProp], delKeys);
+    if (cleaned) out[absentProp] = cleaned;
+    else delete out[absentProp];
+  }
   return Object.freeze(out);
 }
 
@@ -120,9 +179,12 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
       const mName = CELL_VALUE_MAPS[mi];
       if (!Object.prototype.hasOwnProperty.call(mapUpdates, mName)) continue;
       const upd = mapUpdates[mName];
+      const absentProp = mName === 'fields' ? 'maybeAbsentFields'
+        : (mName === 'entries' ? 'maybeAbsentEntries' : null);
       if (upd === null) {
         if (mName === 'fields') out.fields = Object.freeze(Object.create(null));
         else delete out[mName];
+        if (absentProp) delete out[absentProp];
         continue;
       }
       if (!upd) continue;
@@ -137,6 +199,11 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
         out[mName] = Object.freeze(next);
       } else {
         delete out[mName];
+      }
+      if (absentProp && out[absentProp]) {
+        const cleaned = removeKeysFromSet(out[absentProp], keys);
+        if (cleaned) out[absentProp] = cleaned;
+        else delete out[absentProp];
       }
     }
   }
@@ -221,16 +288,23 @@ function withDomCell(value, cellId) {
 function cloneHeapCell(cell, fieldUpdates) {
   if (!cell) return cell;
   const nf = Object.assign(Object.create(null), cell.fields || null);
+  let updKeys = null;
   if (fieldUpdates) {
-    const keys = Object.keys(fieldUpdates);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
+    updKeys = Object.keys(fieldUpdates);
+    for (let i = 0; i < updKeys.length; i++) {
+      const k = updKeys[i];
       nf[k] = fieldUpdates[k];
     }
   }
-  return Object.freeze(Object.assign({}, cell, {
+  const out = Object.assign({}, cell, {
     fields: Object.freeze(nf),
-  }));
+  });
+  if (updKeys && out.maybeAbsentFields) {
+    const cleaned = removeKeysFromSet(out.maybeAbsentFields, updKeys);
+    if (cleaned) out.maybeAbsentFields = cleaned;
+    else delete out.maybeAbsentFields;
+  }
+  return Object.freeze(out);
 }
 
 // --- Symbolic heap values -------------------------------------------------
@@ -417,6 +491,21 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       if (mergedMap) cell[mName] = mergedMap;
     }
   }
+  // `splitSource` / `splitSep` are must-provenance ("array is guaranteed equal
+  // to `splitSource.split(splitSep)`"): if either side invalidated them via
+  // mutation, drop them from the joined cell so stale split-join sanitization
+  // can never be resurrected across joins.
+  if (cell.meta && (hasOwnProp(cell.meta, 'splitSource') || hasOwnProp(cell.meta, 'splitSep'))) {
+    const bothSplit = hasOwnProp(a.meta, 'splitSource') && hasOwnProp(b.meta, 'splitSource') &&
+      hasOwnProp(a.meta, 'splitSep') && hasOwnProp(b.meta, 'splitSep');
+    if (!bothSplit) {
+      const nextMeta = Object.assign(Object.create(null), cell.meta);
+      delete nextMeta.splitSource;
+      delete nextMeta.splitSep;
+      if (Object.keys(nextMeta).length > 0) cell.meta = Object.freeze(nextMeta);
+      else delete cell.meta;
+    }
+  }
   const pa = cellProtos(a);
   const pb = cellProtos(b);
   const protoSet = new Set();
@@ -487,6 +576,36 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     }
     if (mergedNC.size > 0) cell.nonConfig = freezeSet(mergedNC);
   }
+  if (a.isDomCell || b.isDomCell) cell.isDomCell = true;
+  const trackEntries = MAYBE_ABSENT_ENTRY_KINDS.has(cell.kind) ||
+    MAYBE_ABSENT_ENTRY_KINDS.has(a.kind) || MAYBE_ABSENT_ENTRY_KINDS.has(b.kind);
+  if (trackEntries && cell.entries) {
+    const mergedMAE = new Set();
+    for (const k in cell.entries) {
+      if ((a.maybeAbsentEntries && a.maybeAbsentEntries.has(k)) ||
+          (b.maybeAbsentEntries && b.maybeAbsentEntries.has(k)) ||
+          !hasOwnProp(a.entries, k) || !hasOwnProp(b.entries, k)) {
+        mergedMAE.add(k);
+      }
+    }
+    if (mergedMAE.size > 0) cell.maybeAbsentEntries = freezeSet(mergedMAE);
+  }
+  const trackFields = !cell.isDomCell &&
+    (MAYBE_ABSENT_FIELD_KINDS.has(cell.kind) ||
+     MAYBE_ABSENT_FIELD_KINDS.has(a.kind) || MAYBE_ABSENT_FIELD_KINDS.has(b.kind));
+  if (trackFields && cell.fields) {
+    const mergedMAF = new Set();
+    const isArr = cell.kind === 'Array' || a.kind === 'Array' || b.kind === 'Array';
+    for (const k in cell.fields) {
+      if (isArr && k === 'length') continue;
+      if ((a.maybeAbsentFields && a.maybeAbsentFields.has(k)) ||
+          (b.maybeAbsentFields && b.maybeAbsentFields.has(k)) ||
+          !cellHasOwnField(a, k) || !cellHasOwnField(b, k)) {
+        mergedMAF.add(k);
+      }
+    }
+    if (mergedMAF.size > 0) cell.maybeAbsentFields = freezeSet(mergedMAF);
+  }
   if (a.frozen && b.frozen) cell.frozen = true;
   if (a.sealed && b.sealed) cell.sealed = true;
   if (a.nonExtensible && b.nonExtensible) cell.nonExtensible = true;
@@ -550,8 +669,61 @@ function objectCellLeq(ca, cb, db) {
       }
     }
   }
+  const trackEntries = MAYBE_ABSENT_ENTRY_KINDS.has(ca.kind) || MAYBE_ABSENT_ENTRY_KINDS.has(cb.kind);
+  if (trackEntries) {
+    if (ca.maybeAbsentEntries) {
+      for (const k of ca.maybeAbsentEntries) {
+        if (hasOwnProp(ca.entries, k) && !(cb.maybeAbsentEntries && cb.maybeAbsentEntries.has(k))) {
+          return false;
+        }
+      }
+    }
+    if (cb.entries) {
+      for (const k in cb.entries) {
+        if (!hasOwnProp(ca.entries, k) && !(cb.maybeAbsentEntries && cb.maybeAbsentEntries.has(k))) {
+          return false;
+        }
+      }
+    }
+  }
+  const trackFields = !ca.isDomCell && !cb.isDomCell &&
+    (MAYBE_ABSENT_FIELD_KINDS.has(ca.kind) || MAYBE_ABSENT_FIELD_KINDS.has(cb.kind));
+  if (trackFields) {
+    const isArr = ca.kind === 'Array' || cb.kind === 'Array';
+    if (ca.maybeAbsentFields) {
+      for (const k of ca.maybeAbsentFields) {
+        if (hasOwnProp(ca.fields, k) && !(cb.maybeAbsentFields && cb.maybeAbsentFields.has(k))) {
+          return false;
+        }
+      }
+    }
+    if (cb.fields) {
+      for (const k in cb.fields) {
+        if (isArr && k === 'length') continue;
+        if (!cellHasOwnField(ca, k) && !(cb.maybeAbsentFields && cb.maybeAbsentFields.has(k))) {
+          return false;
+        }
+      }
+    }
+  }
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
+    if (mName === 'meta') {
+      const ma = ca.meta;
+      const mb = cb.meta;
+      if (mb && (hasOwnProp(mb, 'splitSource') || hasOwnProp(mb, 'splitSep'))) {
+        if (!ma || !hasOwnProp(ma, 'splitSource') || !hasOwnProp(ma, 'splitSep')) return false;
+      }
+      if (ma && ma !== mb) {
+        for (const f in ma) {
+          if ((f === 'splitSource' || f === 'splitSep') && (!mb || !hasOwnProp(mb, f))) continue;
+          const va = ma[f] || bottom();
+          const vb = (mb && mb[f]) || bottom();
+          if (!leq(va, vb, db)) return false;
+        }
+      }
+      continue;
+    }
     if (!valueMapLeq(ca[mName], cb[mName], db)) return false;
   }
   return true;

@@ -582,6 +582,7 @@ function deepCloneValue(ctx, state, instr, rootVal, loc, cloneMap) {
       }
       if (cell.kind !== 'Object' && cell.kind !== 'object') return null;
       const keys = [];
+      if (cell.maybeAbsentFields && cell.maybeAbsentFields.size > 0) return null;
       if (propWhitelist) {
         for (const k of propWhitelist) {
           if (cell.getters && hasOwn(cell.getters, k)) return null;
@@ -1502,6 +1503,54 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         const res = Number[m].apply(Number, rawArgs);
         const typeTag = typeof res === 'boolean' ? 'boolean' : 'number';
         return { state, value: wrapNumResult(D.withFormula(D.concrete(res, typeTag, loc), SMT.mkConst(res)), effectiveArgs) };
+      }
+    }
+
+    if (tvBuiltin === 'Symbol') {
+      if (m === 'for') {
+        const arg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+        if (arg && arg.kind === D.V.OPAQUE && arg.typeName === 'Symbol') {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (arg && arg.kind === D.V.CONCRETE &&
+            (arg.value === null || arg.value === undefined ||
+             typeof arg.value === 'string' || typeof arg.value === 'number' ||
+             typeof arg.value === 'boolean' || typeof arg.value === 'bigint')) {
+          const keyStr = String(arg.value);
+          const sym = Object.freeze(Object.assign(
+            {},
+            D.opaque(arg.assumptionIds || [], 'Symbol', loc, arg.labels),
+            { symbolName: 'for:' + keyStr }
+          ));
+          return { state, value: sym };
+        }
+        const reached = collectReachableHeapTaint(state, arg ? [arg] : []);
+        return { state, value: D.opaque(reached.chainIds, 'Symbol', loc, reached.labels) };
+      }
+      if (m === 'keyFor') {
+        const arg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+        if (arg && (arg.kind === D.V.CONCRETE || arg.kind === D.V.INTERVAL ||
+            arg.kind === D.V.STR_PATTERN || arg.kind === D.V.OBJECT || arg.kind === D.V.CLOSURE)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (arg && arg.kind === D.V.OPAQUE && arg.typeName === 'Symbol') {
+          if (arg.symbolName && arg.symbolName.startsWith('for:')) {
+            const keyStr = arg.symbolName.slice(4);
+            let out = D.withFormula(D.concrete(keyStr, 'string', loc, arg.labels), SMT.mkConst(keyStr));
+            if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+            return { state, value: out };
+          }
+          if (arg.symbolName && arg.symbolName !== 'any') {
+            return { state, value: D.withFormula(D.concrete(undefined, undefined, loc), SMT.mkConst(undefined)) };
+          }
+          return {
+            state,
+            value: D.disjunct([
+              D.opaque(arg.assumptionIds || [], 'String', loc, arg.labels),
+              D.concrete(undefined, undefined, loc),
+            ], loc),
+          };
+        }
       }
     }
 

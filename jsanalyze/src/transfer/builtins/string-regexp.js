@@ -18,7 +18,7 @@ function createStringRegexpBuiltins(deps) {
     mergeLabelSets, unwrapPromiseValue,
     allocSourceSym, allocChildSym,
     extractValueFormula, formulaForValue, parseSimpleCaptureRegex,
-    writeHeapField, writeHeapCell,
+    writeHeapField, writeHeapCell, replaceHeapCell,
     invokeCalleeValue, siteObjId, propLookupForVariant,
     resolveProxyChain, markMayThrow,
     inspectArrayCell, allocArrayFromValues, isCallableValue,
@@ -635,9 +635,9 @@ function createStringRegexpBuiltins(deps) {
         if (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined)) {
           const sc = D.overlayGet(state.heap, res.ref.objId);
           if (sc) {
-            state = writeHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {
+            state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {
               meta: { splitSource: tv, splitSep: sepArg },
-            }));
+            }), false);
           }
         }
         return { state, value: res.ref };

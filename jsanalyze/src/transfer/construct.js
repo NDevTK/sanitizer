@@ -21,8 +21,9 @@ function createConstruct(deps) {
     recordCallSite, recordStringLiteralArgs, maybeEmitSinkFlowForCall,
     resolveCallReturnViaDB, applyCallWrites, invokeCalleeValue, unwrapBoundCall,
     buildConcreteRegExpValue, constructLiveUrl,
-    isArrayCell, isMapCell, isSetCell, isGeneratorCell, mapKeyForValue,
-    collectSetElements, collectMapEntries, inspectArrayCell, allocArrayFromValues,
+    isArrayCell, isMapCell, isSetCell, isGeneratorCell, mapKeyForValue, weakKeyForValue,
+    collectSetElements, collectMapEntries, collectWebPairEntries,
+    inspectArrayCell, allocArrayFromValues,
     siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
     recordCallTaintEscapes, unresolvedCalleeReason, replaceHeapCell,
@@ -370,70 +371,123 @@ function createConstruct(deps) {
       const objId = siteObjId(ctx, state, instr, kind === 'Map' ? 'nm' : 'nwm');
       const entries = Object.create(null);
       const meta = Object.create(null);
-      const initArg = unwrapPromiseValue(effectiveArgs[0]);
-      if (initArg && initArg.kind === D.V.OBJECT && initArg.objId) {
-        const ic = D.overlayGet(state.heap, initArg.objId);
-        if (ic && ic.kind === 'Map') {
-          if (ic.entries) Object.assign(entries, ic.entries);
-          const icAny = D.cellMeta(ic, 'any');
-          const icKeys = D.cellMeta(ic, 'keys');
-          if (icAny) meta.any = icAny;
-          if (icKeys) meta.keys = icKeys;
-        } else if (ic && isArrayCell(initArg, ic) && ic.fields) {
-          for (const k in ic.fields) {
-            if (k === 'length' && ic.kind === 'Array') continue;
-            const entry = ic.fields[k];
-            if (entry && entry.kind === D.V.OBJECT && entry.objId) {
-              const ec = D.overlayGet(state.heap, entry.objId);
-              if (ec && ec.fields) {
-                const ek = ec.fields['0'];
-                const ev = ec.fields['1'] || D.concrete(undefined, undefined, loc);
-                const slot = mapKeyForValue(ek);
-                if (slot) entries[slot] = entries[slot] ? D.join(entries[slot], ev) : ev;
-                else meta.any = meta.any ? D.join(meta.any, ev) : ev;
-                if (ek) meta.keys = meta.keys ? D.join(meta.keys, ek) : ek;
-              }
-            }
+      let maybeAbsent = null;
+      const addEntry = (ek, ev, isMaybe) => {
+        const slot = mapKeyForValue(ek);
+        if (slot) {
+          entries[slot] = entries[slot] ? D.join(entries[slot], ev) : ev;
+          if (isMaybe) {
+            if (!maybeAbsent) maybeAbsent = new Set();
+            maybeAbsent.add(slot);
           }
-        } else if (ic) {
-          const customIt = await materializeCustomIterable(ctx, state, instr, initArg, false, loc);
-          if (customIt) {
-            state = customIt.state;
-            for (let ci = 0; ci < customIt.items.length; ci++) {
-              const entry = customIt.items[ci];
-              if (entry && entry.kind === D.V.OBJECT && entry.objId) {
-                const ec = D.overlayGet(state.heap, entry.objId);
-                if (ec && ec.fields) {
-                  const ek = ec.fields['0'];
-                  const ev = ec.fields['1'] || D.concrete(undefined, undefined, loc);
-                  const slot = mapKeyForValue(ek);
-                  if (slot) entries[slot] = entries[slot] ? D.join(entries[slot], ev) : ev;
-                  else meta.any = meta.any ? D.join(meta.any, ev) : ev;
-                  if (ek) meta.keys = meta.keys ? D.join(meta.keys, ek) : ek;
-                }
+        } else {
+          meta.any = meta.any ? D.join(meta.any, ev) : ev;
+        }
+        if (ek) meta.keys = meta.keys ? D.join(meta.keys, ek) : ek;
+      };
+      const absorbPairValue = (entry, isMaybe) => {
+        if (!entry || entry.kind === D.V.BOTTOM) return;
+        const pVars = D.disjunctVariants(entry);
+        const multiP = isMaybe || pVars.length > 1;
+        for (let pi = 0; pi < pVars.length; pi++) {
+          let pv = pVars[pi];
+          if (!pv || pv.kind !== D.V.OBJECT || !pv.objId) {
+            const reached = collectReachableHeapTaint(state, [pv]);
+            if (reached.labels.size > 0) {
+              const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
+              meta.any = meta.any ? D.join(meta.any, unk) : unk;
+            }
+            continue;
+          }
+          let ec = D.overlayGet(state.heap, pv.objId);
+          if (ec && ec.kind === 'Proxy') {
+            const ch = resolveProxyChain(state, pv, null);
+            if (ch.revoked) state = markMayThrow(state);
+            const tMulti = multiP || ch.targets.length > 1;
+            for (let ti = 0; ti < ch.targets.length; ti++) {
+              const pt = ch.targets[ti];
+              const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+              if (ptc && ptc.fields) {
+                addEntry(ptc.fields['0'], ptc.fields['1'] || D.concrete(undefined, undefined, loc), tMulti);
               }
             }
-          } else if (ic.fields) {
-            for (const k in ic.fields) {
-              const entry = ic.fields[k];
-              if (entry && entry.kind === D.V.OBJECT && entry.objId) {
-                const ec = D.overlayGet(state.heap, entry.objId);
-                if (ec && ec.fields) {
-                  const ek = ec.fields['0'];
-                  const ev = ec.fields['1'] || D.concrete(undefined, undefined, loc);
-                  const slot = mapKeyForValue(ek);
-                  if (slot) entries[slot] = entries[slot] ? D.join(entries[slot], ev) : ev;
-                  else meta.any = meta.any ? D.join(meta.any, ev) : ev;
-                  if (ek) meta.keys = meta.keys ? D.join(meta.keys, ek) : ek;
-                }
-              }
-            }
+            continue;
+          }
+          if (ec && ec.fields) {
+            addEntry(ec.fields['0'], ec.fields['1'] || D.concrete(undefined, undefined, loc), multiP);
           }
         }
-      } else if (initArg && initArg.kind !== D.V.BOTTOM && !(initArg.kind === D.V.CONCRETE && initArg.value == null)) {
-        const reached = collectReachableHeapTaint(state, [initArg]);
-        if (reached.labels.size > 0) {
-          meta.any = D.opaque(reached.chainIds, null, loc, reached.labels);
+      };
+      const initArg = unwrapPromiseValue(effectiveArgs[0]);
+      const initVars = initArg ? D.disjunctVariants(initArg) : [];
+      const multiInit = initVars.length > 1;
+      for (let vi = 0; vi < initVars.length; vi++) {
+        const iv = initVars[vi];
+        if (!iv || iv.kind === D.V.BOTTOM || (iv.kind === D.V.CONCRETE && iv.value == null)) continue;
+        const web = collectWebPairEntries(ctx, state, iv, loc);
+        if (web) {
+          const wc = (iv.kind === D.V.OBJECT && iv.objId) ? D.overlayGet(state.heap, iv.objId) : null;
+          for (let wi = 0; wi < web.entries.length; wi++) {
+            const ent = web.entries[wi];
+            const kName = (ent.key && ent.key.kind === D.V.CONCRETE && typeof ent.key.value === 'string') ? ent.key.value : null;
+            const entMaybe = multiInit || !!(wc && kName && wc.maybeAbsentEntries && wc.maybeAbsentEntries.has(kName));
+            addEntry(ent.key, ent.val, entMaybe);
+          }
+          if (web.hasTainted) {
+            const tv = D.opaque(web.chainIds, 'String', loc, web.taintedLabels);
+            meta.any = meta.any ? D.join(meta.any, tv) : tv;
+            meta.keys = meta.keys ? D.join(meta.keys, tv) : tv;
+          }
+          continue;
+        }
+        if (iv.kind === D.V.OBJECT && iv.objId) {
+          const ic = D.overlayGet(state.heap, iv.objId);
+          if (ic && ic.kind === 'Map') {
+            if (ic.entries) {
+              for (const k in ic.entries) {
+                entries[k] = entries[k] ? D.join(entries[k], ic.entries[k]) : ic.entries[k];
+                if (multiInit || (ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k))) {
+                  if (!maybeAbsent) maybeAbsent = new Set();
+                  maybeAbsent.add(k);
+                }
+              }
+            }
+            const icAny = D.cellMeta(ic, 'any');
+            const icKeys = D.cellMeta(ic, 'keys');
+            if (icAny) meta.any = meta.any ? D.join(meta.any, icAny) : icAny;
+            if (icKeys) meta.keys = meta.keys ? D.join(meta.keys, icKeys) : icKeys;
+          } else if (ic && isArrayCell(iv, ic) && ic.fields) {
+            for (const k in ic.fields) {
+              if (k === 'length' && ic.kind === 'Array') continue;
+              const isMaybe = multiInit || !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
+              absorbPairValue(ic.fields[k], isMaybe);
+            }
+            const arrAny = D.cellMeta(ic, 'any');
+            if (arrAny) absorbPairValue(arrAny, true);
+          } else if (ic && (isSetCell(iv, ic) || isGeneratorCell(iv, ic))) {
+            const se = collectSetElements(ic);
+            for (let si = 0; si < se.items.length; si++) {
+              absorbPairValue(se.items[si], multiInit || !se.exact);
+            }
+          } else if (ic) {
+            const customIt = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
+            if (customIt) {
+              state = customIt.state;
+              for (let ci = 0; ci < customIt.items.length; ci++) {
+                absorbPairValue(customIt.items[ci], multiInit || !customIt.exact);
+              }
+            } else if (ic.fields) {
+              for (const k in ic.fields) {
+                absorbPairValue(ic.fields[k], multiInit);
+              }
+            }
+          }
+        } else {
+          const reached = collectReachableHeapTaint(state, [iv]);
+          if (reached.labels.size > 0) {
+            const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
+            meta.any = meta.any ? D.join(meta.any, unk) : unk;
+          }
         }
       }
       const cellObj = {
@@ -441,6 +495,7 @@ function createConstruct(deps) {
       };
       if (Object.keys(entries).length > 0) cellObj.entries = Object.freeze(entries);
       if (Object.keys(meta).length > 0) cellObj.meta = Object.freeze(meta);
+      if (maybeAbsent && maybeAbsent.size > 0) cellObj.maybeAbsentEntries = D.freezeSet(maybeAbsent);
       state = writeHeapCell(state, objId, Object.freeze(cellObj));
       return D.setReg(state, instr.dest, D.objectRef(objId, kind, loc));
     }
@@ -500,11 +555,32 @@ function createConstruct(deps) {
       const initArg = unwrapPromiseValue(effectiveArgs[0]);
       let exact = true;
       let count = 0;
-      if (initArg && initArg.kind === D.V.OBJECT && initArg.objId) {
+      const web = collectWebPairEntries(ctx, state, initArg, loc);
+      if (web) {
+        for (let i = 0; i < web.entries.length; i++) {
+          const pair = allocArrayFromValues(
+            ctx, state, instr, 'swp' + i, [web.entries[i].key, web.entries[i].val], 2, loc
+          );
+          state = pair.state;
+          entries[String(count++)] = pair.ref;
+        }
+        if (web.hasTainted) {
+          exact = false;
+          const tv = D.opaque(web.chainIds, 'String', loc, web.taintedLabels);
+          const pair = allocArrayFromValues(ctx, state, instr, 'swpt', [tv, tv], 2, loc);
+          state = pair.state;
+          meta.any = pair.ref;
+        }
+        const wc = (initArg && initArg.kind === D.V.OBJECT && initArg.objId)
+          ? D.overlayGet(state.heap, initArg.objId) : null;
+        if (wc && ((wc.maybeAbsentEntries && wc.maybeAbsentEntries.size > 0) || D.cellMeta(wc, 'any'))) {
+          exact = false;
+        }
+      } else if (initArg && initArg.kind === D.V.OBJECT && initArg.objId) {
         const ic = D.overlayGet(state.heap, initArg.objId);
         if (isArrayCell(initArg, ic)) {
           const info = inspectArrayCell(ic);
-          if (info.exactLen !== null) {
+          if (info.exactLen !== null && !(ic.maybeAbsentFields && ic.maybeAbsentFields.size > 0)) {
             for (let i = 0; i < info.exactLen; i++) {
               entries[String(count++)] = hasOwn(info.fields, String(i))
                 ? info.fields[String(i)]
@@ -518,6 +594,16 @@ function createConstruct(deps) {
           const se = collectSetElements(ic);
           exact = se.exact;
           for (let i = 0; i < se.items.length; i++) entries[String(count++)] = se.items[i];
+        } else if (isMapCell(initArg, ic)) {
+          const me = collectMapEntries(ic, loc);
+          if (me.hasDynamic || (ic.maybeAbsentEntries && ic.maybeAbsentEntries.size > 0)) exact = false;
+          for (let i = 0; i < me.entries.length; i++) {
+            const pair = allocArrayFromValues(
+              ctx, state, instr, 'smp' + i, [me.entries[i].key, me.entries[i].val], 2, loc
+            );
+            state = pair.state;
+            entries[String(count++)] = pair.ref;
+          }
         } else {
           const customIt = await materializeCustomIterable(ctx, state, instr, initArg, false, loc);
           if (customIt) {
@@ -556,6 +642,98 @@ function createConstruct(deps) {
       if (Object.keys(meta).length > 0) cellObj.meta = Object.freeze(meta);
       state = writeHeapCell(state, objId, Object.freeze(cellObj));
       return D.setReg(state, instr.dest, D.objectRef(objId, 'Set', loc));
+    }
+
+    // Builtin `new WeakSet(iterable?)`.
+    if (ctorBuiltin === 'WeakSet') {
+      const objId = siteObjId(ctx, state, instr, 'nws');
+      const entries = Object.create(null);
+      const meta = Object.create(null);
+      let maybeAbsent = null;
+      const isPrimWeakItem = (v) => !!(v && (
+        v.kind === D.V.CONCRETE || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+        (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) ||
+        (v.kind === D.V.OPAQUE && (
+          v.typeName === 'String' || v.typeName === 'Number' ||
+          v.typeName === 'Boolean' || v.typeName === 'BigInt' ||
+          (v.typeName === 'Symbol' && v.symbolName && v.symbolName.startsWith('for:'))
+        ))
+      ));
+      let definiteThrow = false;
+      const absorbWeakItem = (rawItem, isMaybe) => {
+        const item = unwrapPromiseValue(rawItem);
+        if (!item || item.kind === D.V.BOTTOM) return;
+        const vars = D.disjunctVariants(item);
+        const multiV = isMaybe || vars.length > 1;
+        let allInvalid = vars.length > 0;
+        for (let i = 0; i < vars.length; i++) {
+          const v = vars[i];
+          if (isPrimWeakItem(v)) {
+            state = markMayThrow(state);
+            continue;
+          }
+          allInvalid = false;
+          const slot = weakKeyForValue(v);
+          if (slot) {
+            entries[slot] = D.concrete(true, 'boolean', loc);
+            if (multiV) {
+              if (!maybeAbsent) maybeAbsent = new Set();
+              maybeAbsent.add(slot);
+            }
+          } else {
+            meta.any = D.concrete(true, 'boolean', loc);
+          }
+        }
+        if (allInvalid && !isMaybe) definiteThrow = true;
+      };
+      const initArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (initArg && initArg.kind === D.V.OBJECT && initArg.objId) {
+        const ic = D.overlayGet(state.heap, initArg.objId);
+        if (ic && isArrayCell(initArg, ic)) {
+          const info = inspectArrayCell(ic);
+          if (info.exactLen !== null) {
+            for (let i = 0; i < info.exactLen; i++) {
+              const k = String(i);
+              const isMaybe = !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
+              const ev = hasOwn(info.fields, k) ? info.fields[k] : D.concrete(undefined, undefined, loc);
+              absorbWeakItem(ev, isMaybe);
+            }
+          } else {
+            meta.any = D.concrete(true, 'boolean', loc);
+          }
+        } else if (ic && (isSetCell(initArg, ic) || isGeneratorCell(initArg, ic))) {
+          const se = collectSetElements(ic);
+          for (let i = 0; i < se.items.length; i++) absorbWeakItem(se.items[i], !se.exact);
+          if (!se.exact) meta.any = D.concrete(true, 'boolean', loc);
+        } else if (ic) {
+          const customIt = await materializeCustomIterable(ctx, state, instr, initArg, false, loc);
+          if (customIt) {
+            state = customIt.state;
+            for (let i = 0; i < customIt.items.length; i++) absorbWeakItem(customIt.items[i], !customIt.exact);
+            if (!customIt.exact) meta.any = D.concrete(true, 'boolean', loc);
+          } else {
+            meta.any = D.concrete(true, 'boolean', loc);
+          }
+        }
+      } else if (initArg && initArg.kind !== D.V.BOTTOM && !(initArg.kind === D.V.CONCRETE && initArg.value == null)) {
+        if (initArg.kind === D.V.CONCRETE && typeof initArg.value === 'string' && initArg.value.length > 0) {
+          definiteThrow = true;
+        } else {
+          meta.any = D.concrete(true, 'boolean', loc);
+        }
+      }
+      if (definiteThrow) {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return D.setReg(state, instr.dest, D.bottom());
+      }
+      const cellObj = {
+        kind: 'WeakSet', fields: Object.freeze(Object.create(null)), typeName: 'WeakSet', origin: loc,
+      };
+      if (Object.keys(entries).length > 0) cellObj.entries = Object.freeze(entries);
+      if (Object.keys(meta).length > 0) cellObj.meta = Object.freeze(meta);
+      if (maybeAbsent && maybeAbsent.size > 0) cellObj.maybeAbsentEntries = D.freezeSet(maybeAbsent);
+      state = writeHeapCell(state, objId, Object.freeze(cellObj));
+      return D.setReg(state, instr.dest, D.objectRef(objId, 'WeakSet', loc));
     }
   
     // Builtin `new Promise((resolve, reject) => ...)`.
@@ -1559,7 +1737,7 @@ function createConstruct(deps) {
           if (protoNonEnum && protoNonEnum.size > 0) extra.nonEnum = D.freezeSet(protoNonEnum);
           if (classChainIds && classChainIds.length > 0) extra.classChain = Object.freeze(classChainIds);
           const updatedCell = D.cellPatchMaps(instCell, anyMapUpdate ? mapUpdates : null, extra);
-          newState = writeHeapCell(newState, objId, updatedCell);
+          newState = replaceHeapCell(newState, objId, updatedCell, existedBefore);
         }
       }
     }

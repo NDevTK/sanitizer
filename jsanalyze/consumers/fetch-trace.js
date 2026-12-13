@@ -166,7 +166,7 @@ async function trace(input, options) {
         anyUnwrapped = true;
         const u = readInitFieldRaw(rv, 'url');
         if (u) unwrappedUrls.push(u);
-        const rm = readInitField(rv, 'method');
+        const rm = extractMethodString(readInitFieldRaw(rv, 'method'));
         if (rm && typeof rm === 'string') {
           for (const part of rm.split(' | ')) {
             const up = part.trim().toUpperCase();
@@ -392,12 +392,6 @@ function extractQueryKeysForValue(url, urlValue) {
     }
   }
   return Array.from(all).sort();
-}
-
-function readInitField(initValue, fieldName) {
-  const raw = readInitFieldRaw(initValue, fieldName);
-  const c = V.asConcrete(raw);
-  return c !== undefined ? c : null;
 }
 
 function readInitFieldRaw(initValue, fieldName) {

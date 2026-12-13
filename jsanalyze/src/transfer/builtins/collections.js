@@ -15,8 +15,8 @@ function createCollectionBuiltins(deps) {
     propLookupForVariant, replaceHeapCell, writeHeapCell,
     raiseGeneratorThrow, invokeCalleeValue, siteObjId,
     invokeUserFunction, materializeCustomIterable, resolveProxyChain,
-    isMapCell, isSetCell, isGeneratorCell, mapKeyForValue,
-    collectSetElements, collectMapEntries,
+    isMapCell, isSetCell, isWeakSetCell, isGeneratorCell, mapKeyForValue, weakKeyForValue,
+    collectSetElements, collectMapEntries, collectWebPairEntries,
     isArrayCell, inspectArrayCell, allocArrayFromValues, isCallableValue,
   } = deps;
 
@@ -26,6 +26,29 @@ function createCollectionBuiltins(deps) {
   async function collectIterableItems(ctx, state, instr, srcArg, loc) {
       const items = [];
       let exact = true;
+      const web = collectWebPairEntries(ctx, state, srcArg, loc);
+      if (web) {
+        for (let i = 0; i < web.entries.length; i++) {
+          const pair = allocArrayFromValues(
+            ctx, state, instr, 'ifw' + i, [web.entries[i].key, web.entries[i].val], 2, loc
+          );
+          state = pair.state;
+          items.push(pair.ref);
+        }
+        if (web.hasTainted) {
+          exact = false;
+          const tv = D.opaque(web.chainIds, 'String', loc, web.taintedLabels);
+          const pair = allocArrayFromValues(ctx, state, instr, 'ifwt', [tv, tv], 2, loc);
+          state = pair.state;
+          items.push(pair.ref);
+        }
+        const wc = (srcArg && srcArg.kind === D.V.OBJECT && srcArg.objId)
+          ? D.overlayGet(state.heap, srcArg.objId) : null;
+        if (wc && ((wc.maybeAbsentEntries && wc.maybeAbsentEntries.size > 0) || D.cellMeta(wc, 'any'))) {
+          exact = false;
+        }
+        return { state, items, exact };
+      }
       if (srcArg && srcArg.kind === D.V.CONCRETE && typeof srcArg.value === 'string') {
         for (const ch of Array.from(srcArg.value)) items.push(D.concrete(ch, 'string', loc, srcArg.labels));
       } else if (srcArg && srcArg.kind === D.V.OBJECT && srcArg.objId) {
@@ -46,7 +69,7 @@ function createCollectionBuiltins(deps) {
           for (const it of se.items) items.push(it);
         } else if (sc && isMapCell(srcArg, sc)) {
           const me = collectMapEntries(sc, loc);
-          exact = !me.hasDynamic;
+          exact = !me.hasDynamic && !(sc.maybeAbsentEntries && sc.maybeAbsentEntries.size > 0);
           for (let i = 0; i < me.entries.length; i++) {
             const pair = allocArrayFromValues(ctx, state, instr, 'ifm' + i, [me.entries[i].key, me.entries[i].val], 2, loc);
             state = pair.state;
@@ -255,8 +278,11 @@ function createCollectionBuiltins(deps) {
             const undef = D.concrete(undefined, undefined, loc);
             if (slot) {
               if (hasOwn(entries, slot)) {
-                const exact = entries[slot];
-                const res = anyVal ? D.join(exact, anyVal) : exact;
+                let res = entries[slot];
+                if (anyVal) res = D.join(res, anyVal);
+                if (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot)) {
+                  res = D.join(res, undef);
+                }
                 return { state, value: res };
               }
               if (anyVal) {
@@ -275,7 +301,8 @@ function createCollectionBuiltins(deps) {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const slot = mapKeyForValue(keyVal);
             const hasExact = !!(slot && hasOwn(entries, slot));
-            if (hasExact && !weak && !anyVal) {
+            const isMaybeAbsent = !!(slot && mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
+            if (hasExact && !weak && !anyVal && !isMaybeAbsent) {
               return { state, value: entries[slot] };
             }
             let insVal;
@@ -328,9 +355,15 @@ function createCollectionBuiltins(deps) {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const slot = mapKeyForValue(keyVal);
             if (slot && !anyVal) {
-              return { state, value: D.concrete(hasOwn(entries, slot), 'boolean', loc) };
+              if (!hasOwn(entries, slot)) {
+                return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+              }
+              if (!(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot))) {
+                return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+              }
+              return { state, value: D.opaque([], 'Boolean', loc) };
             }
-            if (!anyVal) {
+            if (!anyVal && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0)) {
               const argF = keyVal ? formulaForValue(ctx, keyVal, loc) : null;
               if (argF && argF.expr && !argF.incompatible) {
                 const info = collectMapEntries(mCell, loc);
@@ -358,9 +391,15 @@ function createCollectionBuiltins(deps) {
           case 'delete': {
             const keyVal = unwrapPromiseValue(effectiveArgs[0]);
             const slot = mapKeyForValue(keyVal);
-            if (!weak && slot && hasOwn(entries, slot)) {
+            if (slot && hasOwn(entries, slot)) {
+              const wasMust = !weak && !anyVal && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
               const nc = D.cellDeleteMap(mCell, 'entries', slot);
-              state = replaceHeapCell(state, tv.objId, nc, false);
+              state = replaceHeapCell(state, tv.objId, nc, weak);
+              if (wasMust) {
+                return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+              }
+            } else if (slot && !anyVal && !hasOwn(entries, slot)) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             }
             return { state, value: D.opaque([], 'Boolean', loc) };
           }
@@ -389,7 +428,8 @@ function createCollectionBuiltins(deps) {
                 out.push(pair.ref);
               }
             }
-            const res = allocArrayFromValues(ctx, state, instr, 'mv', out, info.hasDynamic ? null : out.length, loc);
+            const hasDyn = info.hasDynamic || !!(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0);
+            const res = allocArrayFromValues(ctx, state, instr, 'mv', out, hasDyn ? null : out.length, loc);
             return { state: res.state, value: res.ref };
           }
           case 'forEach': {
@@ -404,6 +444,75 @@ function createCollectionBuiltins(deps) {
               }
             }
             return { state, value: D.concrete(undefined, undefined, loc) };
+          }
+          default:
+            break;
+        }
+      }
+
+      // --- 4c2. WeakSet instance methods (`add`, `has`, `delete`) ---
+      if (isWeakSetCell(tv, mCell)) {
+        const entries = (mCell && mCell.entries) || Object.create(null);
+        const anyVal = D.cellMeta(mCell, 'any');
+        const isInvalidWeakKey = (v) => {
+          if (!v || v.kind === D.V.BOTTOM) return false;
+          if (v.kind === D.V.CONCRETE || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
+          if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) return true;
+          if (v.kind === D.V.OPAQUE) {
+            if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt') {
+              return true;
+            }
+            if (v.typeName === 'Symbol' && v.symbolName && v.symbolName.startsWith('for:')) return true;
+          }
+          return false;
+        };
+        const keyArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+        switch (m) {
+          case 'add': {
+            if (isInvalidWeakKey(keyArg)) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            const slot = weakKeyForValue(keyArg);
+            let nc;
+            if (slot) {
+              nc = D.cellPatchMaps(mCell, { entries: { [slot]: D.concrete(true, 'boolean', loc) } });
+            } else {
+              nc = D.cellWithMeta(mCell, 'any', D.concrete(true, 'boolean', loc));
+            }
+            state = replaceHeapCell(state, tv.objId, nc, weak);
+            return { state, value: tv };
+          }
+          case 'has': {
+            if (isInvalidWeakKey(keyArg)) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+            const slot = weakKeyForValue(keyArg);
+            if (slot && !anyVal) {
+              if (!hasOwn(entries, slot)) {
+                return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+              }
+              if (!(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot))) {
+                return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+              }
+            }
+            return { state, value: D.opaque([], 'Boolean', loc) };
+          }
+          case 'delete': {
+            if (isInvalidWeakKey(keyArg)) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+            const slot = weakKeyForValue(keyArg);
+            if (slot && hasOwn(entries, slot)) {
+              const wasMust = !weak && !anyVal && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
+              const nc = D.cellDeleteMap(mCell, 'entries', slot);
+              state = replaceHeapCell(state, tv.objId, nc, weak);
+              if (wasMust) {
+                return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+              }
+            } else if (slot && !anyVal && !hasOwn(entries, slot)) {
+              return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+            }
+            return { state, value: D.opaque([], 'Boolean', loc) };
           }
           default:
             break;

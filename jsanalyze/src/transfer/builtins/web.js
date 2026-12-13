@@ -671,6 +671,9 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const rawKey = String(keyArg.value);
             if (hasOwn(prevEntries, rawKey)) {
+              if (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(rawKey)) {
+                return { state, value: D.opaque([], 'Boolean', loc) };
+              }
               return { state, value: D.concrete(true, 'boolean', loc) };
             }
             if (!isTainted && !prevAny) {
@@ -725,6 +728,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               if (existing && existing !== rawKey) entryPatch[existing] = undefined;
               entryPatch[rawKey] = valArg;
             } else if (m === 'append' && isHeaders && !weak && existing &&
+                !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(existing)) &&
                 entries[existing] && entries[existing].kind === D.V.CONCRETE && typeof entries[existing].value === 'string' &&
                 valArg && valArg.kind === D.V.CONCRETE && typeof valArg.value === 'string') {
               entryPatch[existing] = D.concrete(entries[existing].value + ', ' + valArg.value, 'string', loc);
@@ -740,11 +744,11 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         if (m === 'delete') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
-          if (!weak && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const existing = findSlot(String(keyArg.value));
             if (existing) {
               const nc = D.cellDeleteMap(mCell, 'entries', existing);
-              state = replaceHeapCell(state, tv.objId, nc, false);
+              state = replaceHeapCell(state, tv.objId, nc, weak);
             }
           }
           return { state, value: D.concrete(undefined, undefined, loc) };
@@ -753,7 +757,12 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const existing = findSlot(String(keyArg.value));
-            if (existing) return { state, value: D.concrete(true, 'boolean', loc) };
+            if (existing) {
+              if (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(existing)) {
+                return { state, value: D.opaque([], 'Boolean', loc) };
+              }
+              return { state, value: D.concrete(true, 'boolean', loc) };
+            }
             if (!isTainted && !anyVal) {
               return { state, value: D.concrete(false, 'boolean', loc) };
             }
@@ -767,7 +776,8 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             const existing = findSlot(String(keyArg.value));
             if (existing) res = entries[existing];
             if (anyVal) res = res ? D.join(res, anyVal) : anyVal;
-            const guaranteedPresent = !!(existing && !weak);
+            const guaranteedPresent = !!(existing && !weak &&
+              !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(existing)));
             if (isTainted) {
               const fallback = D.opaque(tv.assumptionIds || [], 'String', loc,
                 mergeLabelSets(tv.labels, D.freezeSet([fallbackLabel])));
@@ -775,7 +785,8 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             }
             if (m === 'getAll') {
               const elems = res ? [res] : [];
-              const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, elems.length, loc);
+              const exactLen = (guaranteedPresent && !anyVal && !isTainted) ? elems.length : null;
+              const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, exactLen, loc);
               return { state: arr.state, value: arr.ref };
             }
             if (!res) return { state, value: D.concrete(null, 'null', loc) };
@@ -793,7 +804,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           }
           if (m === 'getAll') {
             const elems = res ? [res] : [];
-            const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, elems.length, loc);
+            const arr = allocArrayFromValues(ctx, state, instr, 'fdga', elems, null, loc);
             return { state: arr.state, value: arr.ref };
           }
           return { state, value: res ? D.disjunct([res, D.concrete(null, 'null', loc)], loc) : D.concrete(null, 'null', loc) };
@@ -835,7 +846,8 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               items.push(pair.ref);
             }
           }
-          const arr = allocArrayFromValues(ctx, state, instr, 'hfi', items, items.length, loc);
+          const hasDyn = !!(anyVal || isTainted || (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0));
+          const arr = allocArrayFromValues(ctx, state, instr, 'hfi', items, hasDyn ? null : items.length, loc);
           return { state: arr.state, value: arr.ref };
         }
       }
@@ -873,24 +885,36 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       if (keyArg && keyArg.kind === D.V.CONCRETE && typeof keyArg.value === 'string' && keyArg.value.length > 0) {
         const paramName = keyArg.value;
         let storedVal = null;
+        let maybeAbsent = false;
+        let spAny = null;
         let isFromSafeHeap = false;
         if (tv.kind === D.V.OBJECT && tv.objId) {
           const spCell = D.overlayGet(state.heap, tv.objId);
           if (spCell) {
             storedVal = D.cellMapGet(spCell, 'entries', paramName);
+            maybeAbsent = !!(spCell.maybeAbsentEntries && spCell.maybeAbsentEntries.has(paramName));
+            spAny = D.cellMeta(spCell, 'any') || null;
             if (!D.cellMeta(spCell, 'tainted')) {
               isFromSafeHeap = true;
             }
           }
         }
         if (storedVal) {
+          const valOut = spAny ? D.join(storedVal, spAny) : storedVal;
           if (m === 'getAll') {
-            const arr = allocArrayFromValues(ctx, state, instr, 'spga', [storedVal], 1, loc);
+            const arr = allocArrayFromValues(ctx, state, instr, 'spga', [valOut], (maybeAbsent || spAny) ? null : 1, loc);
             return { state: arr.state, value: arr.ref };
           }
-          return { state, value: storedVal };
+          return { state, value: maybeAbsent ? D.disjunct([valOut, D.concrete(null, 'null', loc)], loc) : valOut };
         }
         if (isFromSafeHeap) {
+          if (spAny) {
+            if (m === 'getAll') {
+              const arr = allocArrayFromValues(ctx, state, instr, 'spga', [spAny], null, loc);
+              return { state: arr.state, value: arr.ref };
+            }
+            return { state, value: D.disjunct([spAny, D.concrete(null, 'null', loc)], loc) };
+          }
           if (m === 'getAll') {
             const arr = allocArrayFromValues(ctx, state, instr, 'spga', [], 0, loc);
             return { state: arr.state, value: arr.ref };

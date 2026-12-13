@@ -110,6 +110,7 @@ function createEvalOps(deps) {
       proto: cell.proto,
       protos,
       protoUnknown: !!cell.protoUnknown,
+      maybeAbsentFields: cell.maybeAbsentFields || null,
     };
   }
 
@@ -285,6 +286,7 @@ function createEvalOps(deps) {
     if (!info) return null;
     const ownKeys = info.isArray ? info.keys.concat(['length']) : info.keys;
     let allKeys = ownKeys;
+    let protoKeysAll = [];
     if (includeProto && !info.nullProto) {
       let endsAtNull = false;
       let protoKeys = [];
@@ -294,9 +296,8 @@ function createEvalOps(deps) {
         protoKeys = pInfo.keys;
         endsAtNull = pInfo.endsAtNull && !info.protoUnknown;
       }
-      allKeys = endsAtNull
-        ? ownKeys.concat(protoKeys)
-        : ownKeys.concat(protoKeys, OBJECT_PROTO_KEYS);
+      protoKeysAll = endsAtNull ? protoKeys : protoKeys.concat(OBJECT_PROTO_KEYS);
+      allKeys = ownKeys.concat(protoKeysAll);
     }
     const kv = unwrapPromiseValue(keyVal);
     if (kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' &&
@@ -306,6 +307,10 @@ function createEvalOps(deps) {
     if (kv && kv.kind === D.V.CONCRETE && kv.value != null &&
         (typeof kv.value === 'string' || typeof kv.value === 'number' || typeof kv.value === 'boolean')) {
       const ks = String(kv.value);
+      if (info.maybeAbsentFields && info.maybeAbsentFields.has(ks) &&
+          (!includeProto || protoKeysAll.indexOf(ks) === -1)) {
+        return null;
+      }
       let has = allKeys.indexOf(ks) !== -1;
       if (!has && includeProto) {
         // `allKeys` lists enumerable own keys plus Object.prototype. An
@@ -322,7 +327,7 @@ function createEvalOps(deps) {
       return out;
     }
     const keyF = extractValueFormula(kv);
-    if (keyF && !keyF.incompatible) {
+    if (keyF && !keyF.incompatible && !(info.maybeAbsentFields && info.maybeAbsentFields.size > 0)) {
       if (allKeys.length === 0) {
         return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
       }
@@ -356,7 +361,7 @@ function createEvalOps(deps) {
     }
     const anyVal = D.cellMeta(cell, 'any');
     const taintedVal = D.cellMeta(cell, 'tainted');
-    const hasDyn = !!(anyVal || taintedVal);
+    const hasDyn = !!(anyVal || taintedVal || (cell.maybeAbsentEntries && cell.maybeAbsentEntries.size > 0));
     if (anyVal) {
       if (anyVal.labels && anyVal.labels.size > 0) {
         allLabels = mergeLabelSets(allLabels, anyVal.labels);
@@ -747,7 +752,7 @@ function createEvalOps(deps) {
           } else if (isMapCell(pt, ptc)) {
             matched = true;
             const me = collectMapEntries(ptc, loc);
-            if (me.hasDynamic) exact = false;
+            if (me.hasDynamic || (ptc.maybeAbsentEntries && ptc.maybeAbsentEntries.size > 0)) exact = false;
             for (let i = 0; i < me.entries.length; i++) {
               const pair = allocArrayFromValues(
                 ctx, state, instr, 'pmi' + i, [me.entries[i].key, me.entries[i].val], 2, loc
@@ -755,6 +760,40 @@ function createEvalOps(deps) {
               state = pair.state;
               items.push(pair.ref);
             }
+          } else if (ptc.kind === 'URLSearchParams' || ptc.kind === 'Headers' || ptc.kind === 'FormData') {
+            matched = true;
+            const fbLabel = ptc.kind === 'URLSearchParams' ? 'url'
+              : (ptc.kind === 'FormData' ? 'postMessage' : 'network');
+            let wi = 0;
+            if (ptc.entries) {
+              for (const k in ptc.entries) {
+                const pair = allocArrayFromValues(
+                  ctx, state, instr, 'pwi' + (wi++),
+                  [D.concrete(k, 'string', loc), ptc.entries[k]], 2, loc
+                );
+                state = pair.state;
+                items.push(pair.ref);
+              }
+            }
+            const ptAny = D.cellMeta(ptc, 'any');
+            if (ptAny) {
+              exact = false;
+              const pair = allocArrayFromValues(
+                ctx, state, instr, 'pwi' + (wi++),
+                [D.opaque([], 'String', loc), ptAny], 2, loc
+              );
+              state = pair.state;
+              items.push(pair.ref);
+            }
+            if (D.cellMeta(ptc, 'tainted')) {
+              exact = false;
+              const tv = D.opaque(pt.assumptionIds || [], 'String', loc,
+                mergeLabelSets(pt.labels, D.freezeSet([fbLabel])));
+              const pair = allocArrayFromValues(ctx, state, instr, 'pwi' + (wi++), [tv, tv], 2, loc);
+              state = pair.state;
+              items.push(pair.ref);
+            }
+            if (ptc.maybeAbsentEntries && ptc.maybeAbsentEntries.size > 0) exact = false;
           }
         }
         return matched ? { state, items, exact } : null;

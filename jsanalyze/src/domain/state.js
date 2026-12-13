@@ -958,6 +958,16 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
         if (isDom || !ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
           return false;
         }
+        const setsEq = (sa, sb) => {
+          if (sa === sb) return true;
+          if (!sa || !sb || sa.size !== sb.size) return false;
+          for (const x of sa) if (!sb.has(x)) return false;
+          return true;
+        };
+        if (!setsEq(ca.maybeAbsentFields, cb.maybeAbsentFields) ||
+            !setsEq(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) {
+          return false;
+        }
         for (let mi = 1; mi < CELL_VALUE_MAPS.length; mi++) {
           const mName = CELL_VALUE_MAPS[mi];
           if (!valueMapEquivalentForMerge(ca[mName], cb[mName])) return false;
@@ -1000,6 +1010,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
         const seenF = new Set();
         for (const f in fa) {
           seenF.add(f);
+          if (!Object.prototype.hasOwnProperty.call(fb, f)) return false;
           const va = fa[f] || bottom();
           const vb = fb[f] || bottom();
           if (va === vb) continue;
@@ -1009,11 +1020,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
         }
         for (const f in fb) {
           if (seenF.has(f)) continue;
-          const va = bottom();
-          const vb = fb[f] || bottom();
-          if (!valueEquivalentForMerge(va, vb)) {
-            if (!recordFieldDiff({ cellKey: k, field: f, va, vb, ca })) return false;
-          }
+          return false;
         }
         return true;
       });

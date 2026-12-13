@@ -563,7 +563,8 @@ function createProps(deps) {
         if (instr.propName === 'iterator' && !endsAtNullProto && cell &&
             (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray' ||
              cell.kind === 'Map' || cell.kind === 'Set' || cell.kind === 'Generator' ||
-             cell.kind === 'Iterator' || builtinType === 'Array')) {
+             cell.kind === 'Iterator' || cell.kind === 'URLSearchParams' ||
+             cell.kind === 'Headers' || cell.kind === 'FormData' || builtinType === 'Array')) {
           return D.boundMethod(builtinType === 'Object' ? 'Array' : builtinType, DEFAULT_ITERATOR_METHOD,
             loc, obj.labels, obj.assumptionIds);
         }
@@ -586,6 +587,12 @@ function createProps(deps) {
         if (obj.typeName) {
           const userDef = lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName, 'symbols');
           if (userDef !== undefined) return userDef;
+          if (instr.propName === 'iterator' &&
+              (obj.typeName === 'URLSearchParams' || obj.typeName === 'Headers' ||
+               obj.typeName === 'FormData' || obj.typeName === 'Array' ||
+               obj.typeName === 'Set' || obj.typeName === 'Map' || obj.typeName === 'String')) {
+            return D.boundMethod(obj.typeName, DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds);
+          }
         }
         return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
       }
@@ -648,8 +655,204 @@ function createProps(deps) {
           if (pf && pf[instr.propName] !== undefined) return pf[instr.propName];
         }
       }
+      const lookupAfterOwn = () => {
+        // `C.prototype` of a class, and class-body members read through it.
+        if (cell && cell.kind === 'Class' && instr.propName === 'prototype') {
+          return D.objectRef(obj.objId + CLASS_PROTO_SUFFIX, 'Object', loc);
+        }
+        const viaClassBody = classBodyMember(state, obj.objId, instr.propName, 'protoFields');
+        if (viaClassBody !== undefined) return viaClassBody;
+        // Walk live `cell.proto` / `cell.protos` prototype DAG (`Object.create(p)`,
+        // `new UserCtor()`, `Object.setPrototypeOf(o, p)`) before built-in prototype methods.
+        // `builtin:Object.prototype` has `proto: null` (top of the prototype chain),
+        // yet its own built-in `Object.prototype.*` methods still resolve via TypeDB.
+        let endsAtNullProto = !!(cell && cell.nullProto && !cell.protoUnknown && obj.objId !== 'builtin:Object.prototype');
+        const fieldProtos = cell ? D.cellProtos(cell) : [];
+        if (cell && !endsAtNullProto && fieldProtos.length > 0) {
+          const protoHit = lookupInProtoChain(state, fieldProtos, instr.propName, 'fields', ctx, loc);
+          if (protoHit.found) return protoHit.value;
+          if (protoHit.endsAtNull && !cell.protoUnknown) endsAtNullProto = true;
+        }
+        // The built-in type whose prototype this object inherits from.
+        const db = ctx.typeDB;
+        const isClassCell = !!(cell && cell.kind === 'Class');
+        const builtinType = isClassCell ? 'Function'
+          : ((cell && cell.builtinBase) ? cell.builtinBase
+            : (((cell && cell.kind === 'Array') || obj.typeName === 'Array') ? 'Array'
+              : ((obj.typeName && dbType(db, obj.typeName)) ? obj.typeName
+                : ((cell && cell.kind && cell.kind !== 'object' && dbType(db, cell.kind)) ? cell.kind : 'Object'))));
+        if (!endsAtNullProto) {
+          const userDef = lookupUserBuiltinProto(ctx, state, builtinType, instr.propName);
+          if (userDef !== undefined) return userDef;
+        }
+        // Static members a class inherits from a built-in parent
+        // (`class Q extends Array {}; Q.from(x)`, `class P extends Promise {}; P.resolve(v)`).
+        if (isClassCell) {
+          const seenCls = new Set([obj.objId]);
+          let parent = D.cellMeta(cell, 'parent') || null;
+          while (parent && parent.kind === D.V.OBJECT && parent.objId && !seenCls.has(parent.objId)) {
+            seenCls.add(parent.objId);
+            const pc = D.overlayGet(state.heap, parent.objId);
+            parent = D.cellMeta(pc, 'parent') || null;
+          }
+          if (parent && parent.kind !== D.V.OBJECT && parent.kind !== D.V.BOTTOM &&
+              TDB.builtinNameOf(db, parent)) {
+            const inherited = propLookupForVariant(ctx, state, parent, instr, loc);
+            if (inherited && !inherited.unknownMemberOf &&
+                !(inherited.kind === D.V.CONCRETE && inherited.value === undefined)) {
+              return inherited;
+            }
+          }
+        }
+        // If the heap object carries a known non-plain TypeDB type
+        // (e.g. a host instance subclass), consult the TypeDB before
+        // falling back to `undefined`.
+        if (db && obj.typeName && obj.typeName !== 'Object' && obj.typeName !== 'Array' &&
+            dbType(db, obj.typeName)) {
+          const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
+          if (desc) {
+            return propLookupForVariant(ctx, state,
+              D.opaque(obj.assumptionIds || [], obj.typeName, loc, obj.labels), instr, loc);
+          }
+          const mdesc = TDB.lookupMethod(db, obj.typeName, instr.propName);
+          if (mdesc) {
+            return D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds);
+          }
+        }
+        if (cell && D.cellMeta(cell, 'urlParamsBacked') &&
+            typeof instr.propName === 'string' && instr.propName.length > 0 &&
+            instr.propName !== '__proto__') {
+          const paramName = instr.propName;
+          const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+          const assumption = ctx.assumptions.raise(
+            REASONS.ATTACKER_INPUT,
+            'Object.fromEntries(URLSearchParams).' + paramName + ' reads attacker-controlled query parameter',
+            loc,
+            { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
+          );
+          chainIds.push(assumption.id);
+          recordSourceDelivery(ctx, 'url', 'location-search', assumption.id, paramName);
+          const sym = allocSourceSym(
+            ctx, 'url', loc, 'URLSearchParams.get:' + paramName, 'String', 'page',
+            { delivery: 'location-search', queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
+          );
+          return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
+        }
+        const anyVal = D.cellMeta(cell, 'any');
+        if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
+          let taAny = anyVal;
+          if (cell.kind === 'TypedArray' &&
+              cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+            const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+            const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
+            if (bAny) taAny = taAny ? D.join(taAny, bAny) : bAny;
+          }
+          if (taAny) return taAny;
+        }
+        const opaqueSrc = D.cellMeta(cell, 'opaqueSource');
+        if (opaqueSrc && typeof instr.propName === 'string' && instr.propName.length > 0) {
+          const omitVal = D.cellMeta(cell, 'restOmit');
+          if (omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
+              omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1) {
+            return D.concrete(undefined, undefined, loc);
+          }
+          // Unwrap opaqueSource chains iteratively with a visited objId set so
+          // loop-merged `{ ...o }` self-cycles never recurse infinitely.
+          const seenOpaque = new Set([obj.objId]);
+          const opStack = D.disjunctVariants(opaqueSrc).slice().reverse();
+          let opJoined = null;
+          while (opStack.length > 0) {
+            const curSrc = opStack.pop();
+            if (!curSrc || curSrc.kind === D.V.BOTTOM) continue;
+            if (curSrc.kind === D.V.OBJECT && curSrc.objId) {
+              if (seenOpaque.has(curSrc.objId)) continue;
+              seenOpaque.add(curSrc.objId);
+              const sc = D.overlayGet(state.heap, curSrc.objId);
+              const nextOs = D.cellMeta(sc, 'opaqueSource');
+              if (nextOs && (!sc || !sc.fields || !hasOwn(sc.fields, instr.propName))) {
+                const nv = D.disjunctVariants(nextOs);
+                for (let ni = nv.length - 1; ni >= 0; ni--) opStack.push(nv[ni]);
+                continue;
+              }
+            }
+            const v = propLookupForVariant(ctx, state, curSrc, instr, loc);
+            if (v && v.kind !== D.V.BOTTOM) opJoined = opJoined ? D.join(opJoined, v) : v;
+          }
+          return opJoined || D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
+        }
+        // Standard prototype method lookup via TypeDB (`Object.prototype.*`,
+        // `Array.prototype.*` inheriting from `Object` via `extends`), skipped
+        // for null-prototype objects (`Object.create(null)`).
+        if (!endsAtNullProto && db) {
+          const isArr = !!((cell && cell.kind === 'Array') || obj.typeName === 'Array');
+          if (isArr && TDB.lookupMethod(db, 'Array', instr.propName)) {
+            const owner = (dbType(db, 'Array') && dbType(db, 'Array').methods &&
+              hasOwn(dbType(db, 'Array').methods, instr.propName)) ? 'Array' : 'Object';
+            return D.boundMethod(owner, instr.propName, loc, obj.labels, obj.assumptionIds);
+          }
+          if (TDB.lookupMethod(db, 'Object', instr.propName)) {
+            return D.boundMethod('Object', instr.propName, loc, obj.labels, obj.assumptionIds);
+          }
+          // Members of the built-in base the object inherits from
+          // (`class Q extends Array`, class constructors → Function).
+          if (builtinType !== 'Object' && builtinType !== 'Array' && builtinType !== obj.typeName) {
+            const bdesc = TDB.lookupProp(db, builtinType, instr.propName);
+            if (bdesc) {
+              return D.opaque(obj.assumptionIds || [], bdesc.readType || null, loc, obj.labels);
+            }
+            if (TDB.lookupMethod(db, builtinType, instr.propName)) {
+              return D.boundMethod(builtinType, instr.propName, loc, obj.labels, obj.assumptionIds);
+            }
+          }
+        }
+        if (obj.labels && obj.labels.size > 0) {
+          return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
+        }
+        if (endsAtNullProto) return D.concrete(undefined, undefined, loc);
+        if (instr.propName === 'constructor') {
+          // Instance of a user class: the class object itself.
+          if (cell && Array.isArray(cell.classChain) && cell.classChain.length > 0) {
+            const clsId = cell.classChain[cell.classChain.length - 1];
+            const clsCell = D.overlayGet(state.heap, clsId);
+            return D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
+          }
+          // Instance of a user constructor function (`cell.proto` / `cell.protos`
+          // holds its prototype object): not tracked back to the closure.
+          const userMade = !!(cell && D.cellProtoIds(cell).some(p => !p.startsWith('builtin:')));
+          const ctorVal = userMade ? null : builtinCtorValue(ctx, builtinType, loc);
+          if (ctorVal) return ctorVal;
+          return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
+        }
+        // An element index of an array / typed array. When the array's
+        // length is exact, a missing index is a hole. When it is not (the
+        // array was built in a loop, filtered by an undecidable predicate,
+        // widened), the elements are only known as a set: any index may
+        // hold any of them.
+        if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
+          const lenV = cell.fields ? cell.fields.length : null;
+          const exactLen = !!(lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number');
+          if (cell.fields && (!exactLen || D.cellMeta(cell, 'widened'))) {
+            let any = anyVal || null;
+            for (const k in cell.fields) {
+              if (/^\d+$/.test(k)) any = any ? D.join(any, cell.fields[k]) : cell.fields[k];
+            }
+            if (any) return D.join(any, D.concrete(undefined, undefined, loc));
+          }
+          return D.concrete(undefined, undefined, loc);
+        }
+        // No cell at all: an object the engine never saw initialised
+        // (an empty prototype object, a lazily created function cell).
+        if (!cell) return D.concrete(undefined, undefined, loc);
+        if (isClassCell || isClosedShapeCell(ctx, state, obj, cell)) {
+          return D.concrete(undefined, undefined, loc);
+        }
+        // A built-in instance (Map, Date, Error, DOM object …) or an
+        // object with a built-in base: the name has no model, which is
+        // not the same as the property being absent.
+        return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
+      };
       if (cell && cell.fields && cell.fields[instr.propName] !== undefined) {
-        const fv = cell.fields[instr.propName];
+        let fv = cell.fields[instr.propName];
         if (cell.kind === 'TypedArray' && /^\d+$/.test(instr.propName) &&
             cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
           const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
@@ -658,209 +861,29 @@ function createProps(deps) {
             const bWriter = D.cellMeta(bc, 'writer');
             const exclusiveSelf = !!(bWriter && bWriter.kind === D.V.CONCRETE && bWriter.value === obj.objId);
             if (!exclusiveSelf && bAny && bAny.labels && bAny.labels.size > 0) {
-              return D.join(fv, bAny);
+              fv = D.join(fv, bAny);
             }
           }
+        }
+        if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(instr.propName)) {
+          const fb = lookupAfterOwn();
+          return fb && fb.kind !== D.V.BOTTOM ? D.join(fv, fb, ctx.typeDB) : fv;
         }
         return fv;
       }
-      // `C.prototype` of a class, and class-body members read through it.
-      if (cell && cell.kind === 'Class' && instr.propName === 'prototype') {
-        return D.objectRef(obj.objId + CLASS_PROTO_SUFFIX, 'Object', loc);
-      }
-      const viaClassBody = classBodyMember(state, obj.objId, instr.propName, 'protoFields');
-      if (viaClassBody !== undefined) return viaClassBody;
-      // Walk live `cell.proto` / `cell.protos` prototype DAG (`Object.create(p)`,
-      // `new UserCtor()`, `Object.setPrototypeOf(o, p)`) before built-in prototype methods.
-      // `builtin:Object.prototype` has `proto: null` (top of the prototype chain),
-      // yet its own built-in `Object.prototype.*` methods still resolve via TypeDB.
-      let endsAtNullProto = !!(cell && cell.nullProto && !cell.protoUnknown && obj.objId !== 'builtin:Object.prototype');
-      const fieldProtos = cell ? D.cellProtos(cell) : [];
-      if (cell && !endsAtNullProto && fieldProtos.length > 0) {
-        const protoHit = lookupInProtoChain(state, fieldProtos, instr.propName, 'fields', ctx, loc);
-        if (protoHit.found) return protoHit.value;
-        if (protoHit.endsAtNull && !cell.protoUnknown) endsAtNullProto = true;
-      }
-      // The built-in type whose prototype this object inherits from.
-      const db = ctx.typeDB;
-      const isClassCell = !!(cell && cell.kind === 'Class');
-      const builtinType = isClassCell ? 'Function'
-        : ((cell && cell.builtinBase) ? cell.builtinBase
-          : (((cell && cell.kind === 'Array') || obj.typeName === 'Array') ? 'Array'
-            : ((obj.typeName && dbType(db, obj.typeName)) ? obj.typeName
-              : ((cell && cell.kind && cell.kind !== 'object' && dbType(db, cell.kind)) ? cell.kind : 'Object'))));
-      if (!endsAtNullProto) {
-        const userDef = lookupUserBuiltinProto(ctx, state, builtinType, instr.propName);
-        if (userDef !== undefined) return userDef;
-      }
-      // Static members a class inherits from a built-in parent
-      // (`class Q extends Array {}; Q.from(x)`, `class P extends Promise {}; P.resolve(v)`).
-      if (isClassCell) {
-        const seenCls = new Set([obj.objId]);
-        let parent = D.cellMeta(cell, 'parent') || null;
-        while (parent && parent.kind === D.V.OBJECT && parent.objId && !seenCls.has(parent.objId)) {
-          seenCls.add(parent.objId);
-          const pc = D.overlayGet(state.heap, parent.objId);
-          parent = D.cellMeta(pc, 'parent') || null;
-        }
-        if (parent && parent.kind !== D.V.OBJECT && parent.kind !== D.V.BOTTOM &&
-            TDB.builtinNameOf(db, parent)) {
-          const inherited = propLookupForVariant(ctx, state, parent, instr, loc);
-          if (inherited && !inherited.unknownMemberOf &&
-              !(inherited.kind === D.V.CONCRETE && inherited.value === undefined)) {
-            return inherited;
-          }
-        }
-      }
-      // If the heap object carries a known non-plain TypeDB type
-      // (e.g. a host instance subclass), consult the TypeDB before
-      // falling back to `undefined`.
-      if (db && obj.typeName && obj.typeName !== 'Object' && obj.typeName !== 'Array' &&
-          dbType(db, obj.typeName)) {
-        const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
-        if (desc) {
-          return propLookupForVariant(ctx, state,
-            D.opaque(obj.assumptionIds || [], obj.typeName, loc, obj.labels), instr, loc);
-        }
-        const mdesc = TDB.lookupMethod(db, obj.typeName, instr.propName);
-        if (mdesc) {
-          return D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds);
-        }
-      }
-      if (cell && D.cellMeta(cell, 'urlParamsBacked') &&
-          typeof instr.propName === 'string' && instr.propName.length > 0 &&
-          instr.propName !== '__proto__') {
-        const paramName = instr.propName;
-        const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
-        const assumption = ctx.assumptions.raise(
-          REASONS.ATTACKER_INPUT,
-          'Object.fromEntries(URLSearchParams).' + paramName + ' reads attacker-controlled query parameter',
-          loc,
-          { affects: paramName, chain: chainIds.length > 0 ? chainIds : undefined }
-        );
-        chainIds.push(assumption.id);
-        recordSourceDelivery(ctx, 'url', 'location-search', assumption.id, paramName);
-        const sym = allocSourceSym(
-          ctx, 'url', loc, 'URLSearchParams.get:' + paramName, 'String', 'page',
-          { delivery: 'location-search', queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
-        );
-        return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
-      }
-      const anyVal = D.cellMeta(cell, 'any');
-      if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
-        let taAny = anyVal;
-        if (cell.kind === 'TypedArray' &&
-            cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
-          const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
-          const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
-          if (bAny) taAny = taAny ? D.join(taAny, bAny) : bAny;
-        }
-        if (taAny) return taAny;
-      }
-      const opaqueSrc = D.cellMeta(cell, 'opaqueSource');
-      if (opaqueSrc && typeof instr.propName === 'string' && instr.propName.length > 0) {
-        const omitVal = D.cellMeta(cell, 'restOmit');
-        if (omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
-            omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1) {
-          return D.concrete(undefined, undefined, loc);
-        }
-        // Unwrap opaqueSource chains iteratively with a visited objId set so
-        // loop-merged `{ ...o }` self-cycles never recurse infinitely.
-        const seenOpaque = new Set([obj.objId]);
-        const opStack = D.disjunctVariants(opaqueSrc).slice().reverse();
-        let opJoined = null;
-        while (opStack.length > 0) {
-          const curSrc = opStack.pop();
-          if (!curSrc || curSrc.kind === D.V.BOTTOM) continue;
-          if (curSrc.kind === D.V.OBJECT && curSrc.objId) {
-            if (seenOpaque.has(curSrc.objId)) continue;
-            seenOpaque.add(curSrc.objId);
-            const sc = D.overlayGet(state.heap, curSrc.objId);
-            const nextOs = D.cellMeta(sc, 'opaqueSource');
-            if (nextOs && (!sc || !sc.fields || !hasOwn(sc.fields, instr.propName))) {
-              const nv = D.disjunctVariants(nextOs);
-              for (let ni = nv.length - 1; ni >= 0; ni--) opStack.push(nv[ni]);
-              continue;
-            }
-          }
-          const v = propLookupForVariant(ctx, state, curSrc, instr, loc);
-          if (v && v.kind !== D.V.BOTTOM) opJoined = opJoined ? D.join(opJoined, v) : v;
-        }
-        return opJoined || D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
-      }
-      // Standard prototype method lookup via TypeDB (`Object.prototype.*`,
-      // `Array.prototype.*` inheriting from `Object` via `extends`), skipped
-      // for null-prototype objects (`Object.create(null)`).
-      if (!endsAtNullProto && db) {
-        const isArr = !!((cell && cell.kind === 'Array') || obj.typeName === 'Array');
-        if (isArr && TDB.lookupMethod(db, 'Array', instr.propName)) {
-          const owner = (dbType(db, 'Array') && dbType(db, 'Array').methods &&
-            hasOwn(dbType(db, 'Array').methods, instr.propName)) ? 'Array' : 'Object';
-          return D.boundMethod(owner, instr.propName, loc, obj.labels, obj.assumptionIds);
-        }
-        if (TDB.lookupMethod(db, 'Object', instr.propName)) {
-          return D.boundMethod('Object', instr.propName, loc, obj.labels, obj.assumptionIds);
-        }
-        // Members of the built-in base the object inherits from
-        // (`class Q extends Array`, class constructors → Function).
-        if (builtinType !== 'Object' && builtinType !== 'Array' && builtinType !== obj.typeName) {
-          const bdesc = TDB.lookupProp(db, builtinType, instr.propName);
-          if (bdesc) {
-            return D.opaque(obj.assumptionIds || [], bdesc.readType || null, loc, obj.labels);
-          }
-          if (TDB.lookupMethod(db, builtinType, instr.propName)) {
-            return D.boundMethod(builtinType, instr.propName, loc, obj.labels, obj.assumptionIds);
-          }
-        }
-      }
-      if (obj.labels && obj.labels.size > 0) {
-        return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
-      }
-      if (endsAtNullProto) return D.concrete(undefined, undefined, loc);
-      if (instr.propName === 'constructor') {
-        // Instance of a user class: the class object itself.
-        if (cell && Array.isArray(cell.classChain) && cell.classChain.length > 0) {
-          const clsId = cell.classChain[cell.classChain.length - 1];
-          const clsCell = D.overlayGet(state.heap, clsId);
-          return D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
-        }
-        // Instance of a user constructor function (`cell.proto` / `cell.protos`
-        // holds its prototype object): not tracked back to the closure.
-        const userMade = !!(cell && D.cellProtoIds(cell).some(p => !p.startsWith('builtin:')));
-        const ctorVal = userMade ? null : builtinCtorValue(ctx, builtinType, loc);
-        if (ctorVal) return ctorVal;
-        return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
-      }
-      // An element index of an array / typed array. When the array's
-      // length is exact, a missing index is a hole. When it is not (the
-      // array was built in a loop, filtered by an undecidable predicate,
-      // widened), the elements are only known as a set: any index may
-      // hold any of them.
-      if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
-        const lenV = cell.fields ? cell.fields.length : null;
-        const exactLen = !!(lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number');
-        if (cell.fields && (!exactLen || D.cellMeta(cell, 'widened'))) {
-          let any = anyVal || null;
-          for (const k in cell.fields) {
-            if (/^\d+$/.test(k)) any = any ? D.join(any, cell.fields[k]) : cell.fields[k];
-          }
-          if (any) return D.join(any, D.concrete(undefined, undefined, loc));
-        }
-        return D.concrete(undefined, undefined, loc);
-      }
-      // No cell at all: an object the engine never saw initialised
-      // (an empty prototype object, a lazily created function cell).
-      if (!cell) return D.concrete(undefined, undefined, loc);
-      if (isClassCell || isClosedShapeCell(ctx, state, obj, cell)) {
-        return D.concrete(undefined, undefined, loc);
-      }
-      // A built-in instance (Map, Date, Error, DOM object …) or an
-      // object with a built-in base: the name has no model, which is
-      // not the same as the property being absent.
-      return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
+      return lookupAfterOwn();
     }
     if (obj.kind === D.V.OPAQUE) {
       const db = ctx.typeDB;
+      if (obj.typeName === 'Symbol' && instr.propName === 'description' &&
+          obj.symbolName && obj.symbolName !== 'any') {
+        const descStr = obj.symbolName.startsWith('for:')
+          ? obj.symbolName.slice(4)
+          : ('Symbol.' + obj.symbolName);
+        let dv = D.withFormula(D.concrete(descStr, 'string', loc, obj.labels), SMT.mkConst(descStr));
+        if (obj.assumptionIds && obj.assumptionIds.length > 0) dv = D.withAssumptionIds(dv, obj.assumptionIds);
+        return dv;
+      }
       if (obj.boundCall && obj.fnCell) {
         const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
         if (fnHeapCell && fnHeapCell.fields && fnHeapCell.fields[instr.propName] !== undefined) {
@@ -2035,12 +2058,12 @@ function createProps(deps) {
         if (!useWeak && (propKind === 'getter' || propKind === 'setter')) {
           const nowCell = D.overlayGet(newState.heap, objId);
           if (nowCell && nowCell.fields && hasOwn(nowCell.fields, propName)) {
-            newState = writeHeapCell(newState, objId, D.cellDeleteMap(nowCell, 'fields', propName));
+            newState = replaceHeapCell(newState, objId, D.cellDeleteMap(nowCell, 'fields', propName), false);
           }
         } else if (!useWeak && (propKind === 'symbolGetter' || propKind === 'symbolSetter')) {
           const nowCell = D.overlayGet(newState.heap, objId);
           if (nowCell && nowCell.symbols && hasOwn(nowCell.symbols, propName)) {
-            newState = writeHeapCell(newState, objId, D.cellDeleteMap(nowCell, 'symbols', propName));
+            newState = replaceHeapCell(newState, objId, D.cellDeleteMap(nowCell, 'symbols', propName), false);
           }
         }
       }
@@ -2357,7 +2380,7 @@ function createProps(deps) {
           if (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep')) {
             const curCell = D.overlayGet(newState.heap, variant.objId);
             if (curCell) {
-              newState = writeHeapCell(newState, variant.objId, D.cellDeleteMeta(curCell, 'splitSource', 'splitSep'));
+              newState = replaceHeapCell(newState, variant.objId, D.cellDeleteMeta(curCell, 'splitSource', 'splitSep'), false);
             }
           }
           // `arr.length = n` truncates: elements at index >= n cease to

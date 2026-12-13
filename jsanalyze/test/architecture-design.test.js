@@ -3110,6 +3110,91 @@ const tests = [
       assert(workletCsp['connect-src'].includes('https://api.example'), 'mutated URL fetch must retain static origin in connect-src');
     },
   },
+  {
+    name: 'design 35: HeapCell must/may presence & split-provenance lattice, web-pair/Proxy Map/Set iterables, WeakSet, charCodeAt @number, Object.is & Symbol.for/keyFor',
+    async fn() {
+      const api = require('../src/index.js');
+      const D = require('../src/domain.js');
+
+      // 1. Direct lattice-law checks for maybeAbsentFields, maybeAbsentEntries, and must-provenance splitSource.
+      const emptyObj = Object.freeze({ kind: 'object', fields: Object.freeze(Object.create(null)), typeName: null, origin: null });
+      const withK = Object.freeze({ kind: 'object', fields: Object.freeze({ k: D.concrete(1, 'number') }), typeName: null, origin: null });
+      assertEqual(D.objectCellLeq(emptyObj, withK), false, 'absent field cell must NOT be <= must-present field cell');
+      const joinedObj = D.joinObject(emptyObj, withK);
+      assert(joinedObj.maybeAbsentFields && joinedObj.maybeAbsentFields.has('k'), 'joining absent and present field must mark k maybeAbsent');
+      assertEqual(D.objectCellLeq(emptyObj, joinedObj), true, 'absent field cell <= joined may-present cell');
+      assertEqual(D.objectCellLeq(withK, joinedObj), true, 'must-present field cell <= joined may-present cell');
+      assertEqual(D.objectCellLeq(joinedObj, withK), false, 'may-present field cell must NOT be <= must-present cell');
+
+      const emptyMap = Object.freeze({ kind: 'Map', fields: Object.freeze(Object.create(null)), typeName: 'Map', origin: null });
+      const mapWithK = Object.freeze({ kind: 'Map', fields: Object.freeze(Object.create(null)), entries: Object.freeze({ 'string:k': D.concrete(1, 'number') }), typeName: 'Map', origin: null });
+      assertEqual(D.objectCellLeq(emptyMap, mapWithK), false, 'empty Map must NOT be <= Map with must-present entry');
+      const joinedMap = D.joinObject(emptyMap, mapWithK);
+      assert(joinedMap.maybeAbsentEntries && joinedMap.maybeAbsentEntries.has('string:k'), 'joined Map must mark k maybeAbsentEntries');
+      assertEqual(D.objectCellLeq(emptyMap, joinedMap), true, 'empty Map <= joined Map');
+      assertEqual(D.objectCellLeq(mapWithK, joinedMap), true, 'must-present Map <= joined Map');
+
+      const splitArr = Object.freeze({
+        kind: 'Array',
+        fields: Object.freeze({ length: D.opaque([], 'Number') }),
+        meta: Object.freeze({ splitSource: D.opaque([], 'String'), splitSep: D.concrete('<', 'string') }),
+        typeName: 'Array',
+        origin: null,
+      });
+      const mutArr = D.cellDeleteMeta(splitArr, 'splitSource', 'splitSep');
+      assertEqual(D.objectCellLeq(mutArr, splitArr), false, 'mutated split array must NOT be <= unmutated split array');
+      assertEqual(D.objectCellLeq(splitArr, mutArr), true, 'unmutated split array <= mutated array');
+      const joinedArr = D.joinObject(splitArr, mutArr);
+      assertEqual(D.cellMeta(joinedArr, 'splitSource'), undefined, 'joining unmutated and mutated split array must drop splitSource');
+
+      // 2. End-to-end soundness and precision assertions across all D49 features.
+      for (const [label, code, want] of [
+        ['map-cond-set-not-has', 'const m = new Map(); if (window.cond) m.set("k", 1); if (!m.has("k")) document.body.innerHTML = location.hash;', 1],
+        ['map-cond-delete-not-has', 'const m = new Map([["k", 1]]); if (window.cond) m.delete("k"); if (!m.has("k")) document.body.innerHTML = location.hash;', 1],
+        ['map-cond-clear-not-has', 'const m = new Map([["k", 1]]); if (window.cond) m.clear(); if (!m.has("k")) document.body.innerHTML = location.hash;', 1],
+        ['map-cond-set-get-undef', 'const m = new Map(); if (window.cond) m.set("k", 1); if (m.get("k") === undefined) document.body.innerHTML = location.hash;', 1],
+        ['map-getOrInsert-cond-set', 'const m = new Map(); if (window.cond) m.set("k", "safe"); document.body.innerHTML = m.getOrInsert("k", location.hash);', 1],
+        ['weakmap-cond-set-not-has', 'const m = new WeakMap(); const k = {}; if (window.cond) m.set(k, 1); if (!m.has(k)) document.body.innerHTML = location.hash;', 1],
+        ['weakset-cond-add-not-has', 'const ws = new WeakSet(); const k = {}; if (window.cond) ws.add(k); if (!ws.has(k)) document.body.innerHTML = location.hash;', 1],
+        ['obj-cond-prop-not-in', 'const o = {}; if (window.cond) o.k = 1; if (!("k" in o)) document.body.innerHTML = location.hash;', 1],
+        ['obj-cond-prop-eq-undef', 'const o = {}; if (window.cond) o.k = 1; if (o.k === undefined) document.body.innerHTML = location.hash;', 1],
+        ['obj-cond-delete-not-in', 'const o = { k: 1 }; if (window.cond) delete o.k; if (!("k" in o)) document.body.innerHTML = location.hash;', 1],
+        ['obj-cond-delete-eq-undef', 'const o = { k: 1 }; if (window.cond) delete o.k; if (o.k === undefined) document.body.innerHTML = location.hash;', 1],
+        ['headers-cond-set-not-has', 'const h = new Headers(); if (window.cond) h.set("x", "1"); if (!h.has("x")) document.body.innerHTML = location.hash;', 1],
+        ['usp-cond-set-not-has', 'const p = new URLSearchParams(); if (window.cond) p.set("a", "1"); if (!p.has("a")) document.body.innerHTML = location.hash;', 1],
+        ['usp-dyn-set-get', 'const p = new URLSearchParams(); p.set(window.k, location.hash); document.body.innerHTML = p.get("foo");', 1],
+        ['split-join-mutated-vuln', 'let s = location.hash.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/>/g, "&gt;"); const p = s.split("<"); p[0] = location.hash; document.body.innerHTML = p.join("&lt;");', 1],
+        ['split-join-unmutated-safe', 'let s = location.hash.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/>/g, "&gt;"); const p = s.split("<"); document.body.innerHTML = p.join("&lt;");', 0],
+        ['new-map-usp', 'const m = new Map(new URLSearchParams({ a: location.hash })); document.body.innerHTML = m.get("a");', 1],
+        ['new-map-headers', 'const m = new Map(new Headers([["x-a", location.hash]])); document.body.innerHTML = m.get("x-a");', 1],
+        ['new-map-formdata', 'const fd = new FormData(); fd.append("a", location.hash); const m = new Map(fd); document.body.innerHTML = m.get("a");', 1],
+        ['new-map-proxy-usp', 'const p = new Proxy(new URLSearchParams({ a: location.hash }), {}); const m = new Map(p); document.body.innerHTML = m.get("a");', 1],
+        ['new-map-generator', 'function* g() { yield ["a", location.hash]; } const m = new Map(g()); document.body.innerHTML = m.get("a");', 1],
+        ['new-map-set', 'const s = new Set([["a", location.hash]]); const m = new Map(s); document.body.innerHTML = m.get("a");', 1],
+        ['iterator-from-usp', 'const arr = Iterator.from(new URLSearchParams({ a: location.hash })).toArray(); document.body.innerHTML = arr[0][1];', 1],
+        ['charCodeAt-string-safe', 'document.body.innerHTML = String(location.hash.charCodeAt(0));', 0],
+        ['codePointAt-string-safe', 'document.body.innerHTML = String(location.hash.codePointAt(0));', 0],
+        ['fromCharCode-charCodeAt-vuln', 'document.body.innerHTML = String.fromCharCode(location.hash.charCodeAt(0));', 1],
+        ['fromCodePoint-codePointAt-vuln', 'document.body.innerHTML = String.fromCodePoint(location.hash.codePointAt(0));', 1],
+        ['object-is-nan-true', 'if (!Object.is(NaN, NaN)) document.body.innerHTML = location.hash;', 0],
+        ['object-is-zero-sign-false', 'if (Object.is(+0, -0)) document.body.innerHTML = location.hash;', 0],
+        ['object-is-smt-guard', 'const h = location.hash; if (Object.is(h, "ok")) { if (h !== "ok") document.body.innerHTML = h; }', 0],
+        ['symbol-for-same', 'if (Symbol.for("k") !== Symbol.for("k")) document.body.innerHTML = location.hash;', 0],
+        ['symbol-for-diff', 'if (Symbol.for("a") === Symbol.for("b")) document.body.innerHTML = location.hash;', 0],
+        ['symbol-for-vs-wellknown', 'if (Symbol.for("iterator") === Symbol.iterator) document.body.innerHTML = location.hash;', 0],
+        ['symbol-keyFor-registered', 'if (Symbol.keyFor(Symbol.for("abc")) !== "abc") document.body.innerHTML = location.hash;', 0],
+        ['symbol-keyFor-wellknown', 'if (Symbol.keyFor(Symbol.iterator) !== undefined) document.body.innerHTML = location.hash;', 0],
+        ['symbol-for-description', 'if (Symbol.for("xyz").description !== "xyz") document.body.innerHTML = location.hash;', 0],
+        ['weakset-add-has-delete', 'const ws = new WeakSet(); const k = {}; const k2 = {}; ws.add(k); if (!ws.has(k) || ws.has(k2)) document.body.innerHTML = location.hash; ws.delete(k); if (ws.has(k)) document.body.innerHTML = location.hash;', 0],
+        ['weakset-ctor-array', 'const k = {}; const ws = new WeakSet([k]); if (!ws.has(k)) document.body.innerHTML = location.hash;', 0],
+        ['weakset-add-prim-throws', 'const ws = new WeakSet(); try { ws.add(1); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

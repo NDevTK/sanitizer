@@ -571,8 +571,10 @@ function createObjectBuiltins(deps) {
             const keyOrder = [];
             const valByKey = new Map();
             let dynSrc = null;
+            let hasMaybeAbsent = false;
             for (let ci = 0; ci < resolvedCells.length; ci++) {
               const c = resolvedCells[ci];
+              if (c && c.maybeAbsentFields && c.maybeAbsentFields.size > 0) hasMaybeAbsent = true;
               // Accessor properties are keys too; `values` / `entries`
               // read them (the getter runs), the key lists do not.
               const own = await enumerableOwnEntries(ctx, state, resolvedVals[ci], c, loc, {
@@ -633,7 +635,8 @@ function createObjectBuiltins(deps) {
               }
             }
             const ovTag = 'ov' + srcTagSuf;
-            const res = allocArrayFromValues(ctx, state, instr, ovTag, items, items.length, loc);
+            const exactLen = (dynSrc || hasMaybeAbsent) ? null : items.length;
+            const res = allocArrayFromValues(ctx, state, instr, ovTag, items, exactLen, loc);
             return { state: res.state, value: res.ref };
           }
           const reached = collectReachableHeapTaint(state, [arg]);
@@ -1108,6 +1111,124 @@ function createObjectBuiltins(deps) {
             acc = acc ? D.join(acc, bv) : bv;
           }
           return { state, value: acc || D.opaque([], 'Boolean', loc) };
+        }
+        case 'is': {
+          const a = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+          const b = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(undefined, undefined, loc);
+          const expandAtoms = (v) => {
+            const out = [];
+            for (const dv of D.disjunctVariants(v)) {
+              if (!dv || dv.kind === D.V.BOTTOM) continue;
+              if (dv.kind === D.V.ONE_OF && Array.isArray(dv.values)) {
+                for (let i = 0; i < dv.values.length; i++) {
+                  out.push(D.concrete(dv.values[i], typeof dv.values[i], loc));
+                }
+              } else {
+                out.push(dv);
+              }
+            }
+            return out;
+          };
+          const sameValueAtom = (x, y) => {
+            if (x.kind === D.V.CONCRETE && y.kind === D.V.CONCRETE) {
+              return Object.is(x.value, y.value);
+            }
+            if (x.kind === D.V.OBJECT && y.kind === D.V.OBJECT && x.objId && y.objId) {
+              if (x.objId !== y.objId) return false;
+              if (x.objId.startsWith('builtin:') ||
+                  (x.typeName && x.typeName.startsWith('class:') && !x.objId.includes('@'))) {
+                return true;
+              }
+              return null;
+            }
+            if (x.kind === D.V.CLOSURE && y.kind === D.V.CLOSURE &&
+                x.functionId && y.functionId && x.functionId !== y.functionId) {
+              return false;
+            }
+            const xSym = x.kind === D.V.OPAQUE && x.typeName === 'Symbol';
+            const ySym = y.kind === D.V.OPAQUE && y.typeName === 'Symbol';
+            if (xSym && ySym) {
+              if (x.symbolName && y.symbolName && x.symbolName !== 'any' && y.symbolName !== 'any') {
+                return x.symbolName === y.symbolName;
+              }
+              return null;
+            }
+            const checkConcreteVsOther = (c, o) => {
+              const cv = c.value;
+              if (o.kind === D.V.OBJECT || o.kind === D.V.CLOSURE ||
+                  o.kind === D.V.BOUND_METHOD || o.kind === D.V.KEY_LIST) {
+                return false;
+              }
+              if (o.kind === D.V.OPAQUE && o.typeName === 'Symbol') return false;
+              if (o.kind === D.V.INTERVAL) {
+                if (typeof cv !== 'number') return false;
+                if (!Number.isNaN(cv) && (cv < o.lo || cv > o.hi)) return false;
+                return null;
+              }
+              if (o.kind === D.V.STR_PATTERN) {
+                if (typeof cv !== 'string') return false;
+                if (o.prefix && !cv.startsWith(o.prefix)) return false;
+                if (o.suffix && !cv.endsWith(o.suffix)) return false;
+                return null;
+              }
+              if (o.kind === D.V.OPAQUE && o.typeName) {
+                const tn = o.typeName;
+                if (cv === null || cv === undefined) {
+                  if (tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+                      tn === 'BigInt' || tn === 'Function' || tn.startsWith('Global')) {
+                    return false;
+                  }
+                } else if (typeof cv === 'string' && tn !== 'String' && tn !== 'Object') {
+                  if (tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Function') return false;
+                } else if (typeof cv === 'number' && tn !== 'Number' && tn !== 'Object') {
+                  if (tn === 'String' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Function') return false;
+                } else if (typeof cv === 'boolean' && tn !== 'Boolean' && tn !== 'Object') {
+                  if (tn === 'String' || tn === 'Number' || tn === 'BigInt' || tn === 'Function') return false;
+                }
+              }
+              return null;
+            };
+            if (x.kind === D.V.CONCRETE) return checkConcreteVsOther(x, y);
+            if (y.kind === D.V.CONCRETE) return checkConcreteVsOther(y, x);
+            return null;
+          };
+          const aAtoms = expandAtoms(a);
+          const bAtoms = expandAtoms(b);
+          if (aAtoms.length > 0 && bAtoms.length > 0) {
+            let sawTrue = false;
+            let sawFalse = false;
+            let undecidable = false;
+            for (let ai = 0; ai < aAtoms.length && !undecidable; ai++) {
+              for (let bi = 0; bi < bAtoms.length; bi++) {
+                const r = sameValueAtom(aAtoms[ai], bAtoms[bi]);
+                if (r === null) { undecidable = true; break; }
+                if (r) sawTrue = true;
+                else sawFalse = true;
+                if (sawTrue && sawFalse) { undecidable = true; break; }
+              }
+            }
+            if (!undecidable && (sawTrue !== sawFalse)) {
+              return { state, value: D.withFormula(D.concrete(sawTrue, 'boolean', loc), SMT.mkConst(sawTrue)) };
+            }
+          }
+          // When SameValue agrees with `===` (non-zero non-NaN numbers, strings,
+          // booleans, null/undefined), attach the SMT equality formula so branch
+          // refinement (`if (Object.is(location.hash, "safe"))`) stays precise.
+          const isStrictEqSafeConc = (v) => !!(v && v.kind === D.V.CONCRETE &&
+            (typeof v.value === 'string' || typeof v.value === 'boolean' ||
+             v.value === null || v.value === undefined ||
+             (typeof v.value === 'number' && v.value !== 0 && !Number.isNaN(v.value))));
+          const fa = a && (a.formula || (isStrictEqSafeConc(a) ? SMT.mkConst(a.value) : null));
+          const fb = b && (b.formula || (isStrictEqSafeConc(b) ? SMT.mkConst(b.value) : null));
+          if (fa && fb && !fa.incompatible && !fb.incompatible &&
+              (isStrictEqSafeConc(a) || isStrictEqSafeConc(b) ||
+               (fa.sort === 'String' && fb.sort === 'String'))) {
+            const eqF = SMT.mkCmp('===', fa, fb);
+            if (eqF && !eqF.incompatible) {
+              return { state, value: D.withFormula(D.opaque([], 'Boolean', loc), eqF) };
+            }
+          }
+          return { state, value: D.opaque([], 'Boolean', loc) };
         }
         case 'getOwnPropertySymbols': {
           const arg = unwrapPromiseValue(effectiveArgs[0]);

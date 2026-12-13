@@ -113,6 +113,7 @@ module.exports = {
   cellProtoIds: heapMod.cellProtoIds,
   applyProtoSet: heapMod.applyProtoSet,
   cellProtosEqual: heapMod.cellProtosEqual,
+  isDomCellKey: heapMod.isDomCellKey,
   forEachCellValue: heapMod.forEachCellValue,
   mapCellValues: heapMod.mapCellValues,
   joinPaths: stateMod.joinPaths,

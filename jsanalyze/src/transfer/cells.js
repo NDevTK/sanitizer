@@ -40,8 +40,11 @@ function createCells(deps) {
   // --- Heap cell mutation primitives --------------------------------------
 
   function writeHeapCell(state, objId, cell) {
+    const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
+      ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
+      : cell;
     const existing = D.overlayGet(state.heap, objId);
-    const finalCell = existing ? D.joinObject(existing, cell, null, null, null, D.join) : cell;
+    const finalCell = existing ? D.joinObject(existing, tagged, null, null, null, D.join) : tagged;
     if (!state._frozen) {
       state.heap.own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
@@ -54,33 +57,43 @@ function createCells(deps) {
   function initHeapCell(state, objId, typeName) {
     const existing = D.overlayGet(state.heap, objId);
     if (existing) return state;
-    const emptyCell = Object.freeze({
+    const base = {
       kind: 'object',
       fields: Object.freeze(Object.create(null)),
       typeName: typeName || null,
       origin: null,
-    });
+    };
+    if (D.isDomCellKey(objId)) base.isDomCell = true;
+    const emptyCell = Object.freeze(base);
     return writeHeapCell(state, objId, emptyCell);
   }
 
   function replaceHeapCell(state, objId, cell, weak) {
     if (weak) return writeHeapCell(state, objId, cell);
+    const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
+      ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
+      : cell;
     if (!state._frozen) {
-      state.heap.own.set(objId, cell);
+      state.heap.own.set(objId, tagged);
       state.heap._ver = (state.heap._ver || 0) + 1;
       return state;
     }
-    const newHeap = D.overlaySet(state.heap, objId, cell);
+    const newHeap = D.overlaySet(state.heap, objId, tagged);
     return D.deriveState(state, { heap: newHeap });
   }
 
   function writeHeapMap(state, objId, mapName, key, value) {
-    const cell = D.overlayGet(state.heap, objId) || Object.freeze({
-      kind: 'object',
-      fields: Object.freeze(Object.create(null)),
-      typeName: null,
-      origin: null,
-    });
+    let cell = D.overlayGet(state.heap, objId);
+    if (!cell) {
+      const base = {
+        kind: 'object',
+        fields: Object.freeze(Object.create(null)),
+        typeName: null,
+        origin: null,
+      };
+      if (D.isDomCellKey(objId)) base.isDomCell = true;
+      cell = Object.freeze(base);
+    }
     const newCell = D.cellWithMap(cell, mapName, key, value);
     if (!state._frozen) {
       state.heap.own.set(objId, newCell);
@@ -171,6 +184,10 @@ function createCells(deps) {
     return !!(cell && cell.kind !== 'Proxy' && (cell.kind === 'Set' || cell.typeName === 'Set' || (tv && tv.typeName === 'Set')));
   }
 
+  function isWeakSetCell(tv, cell) {
+    return !!(cell && cell.kind !== 'Proxy' && (cell.kind === 'WeakSet' || cell.typeName === 'WeakSet' || (tv && tv.typeName === 'WeakSet')));
+  }
+
   function isGeneratorCell(tv, cell) {
     return !!(cell && cell.kind !== 'Proxy' && (cell.kind === 'Generator' || cell.kind === 'Iterator' ||
       cell.typeName === 'Generator' || cell.typeName === 'Iterator' ||
@@ -180,10 +197,34 @@ function createCells(deps) {
   function mapKeyForValue(keyVal) {
     if (!keyVal) return null;
     if (keyVal.kind === D.V.CONCRETE) {
+      if (typeof keyVal.value === 'number' && Object.is(keyVal.value, -0)) return 'number:0';
       return (typeof keyVal.value) + ':' + String(keyVal.value);
     }
     if (keyVal.kind === D.V.OBJECT && keyVal.objId) {
       return 'obj:' + keyVal.objId;
+    }
+    if ((keyVal.kind === D.V.CLOSURE || keyVal.boundCall) && keyVal.fnCell) {
+      return 'fn:' + keyVal.fnCell;
+    }
+    if (keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol' &&
+        keyVal.symbolName && keyVal.symbolName !== 'any') {
+      return 'sym:' + keyVal.symbolName;
+    }
+    return null;
+  }
+
+  function weakKeyForValue(keyVal) {
+    if (!keyVal) return null;
+    if (keyVal.kind === D.V.OBJECT && keyVal.objId) {
+      return 'obj:' + keyVal.objId;
+    }
+    if ((keyVal.kind === D.V.CLOSURE || keyVal.boundCall) && keyVal.fnCell) {
+      return 'fn:' + keyVal.fnCell;
+    }
+    if (keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol' &&
+        keyVal.symbolName && keyVal.symbolName !== 'any' &&
+        !keyVal.symbolName.startsWith('for:')) {
+      return 'sym:' + keyVal.symbolName;
     }
     return null;
   }
@@ -591,8 +632,10 @@ function createCells(deps) {
     allocArrayFromValues,
     isMapCell,
     isSetCell,
+    isWeakSetCell,
     isGeneratorCell,
     mapKeyForValue,
+    weakKeyForValue,
     collectSetElements,
     collectMapEntries,
     isCallableValue,
