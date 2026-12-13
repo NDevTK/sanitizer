@@ -167,6 +167,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _builtinProtoTouched: false,
     _tamperedMethodNames: new Set(),
     _tamperedReceivers: new Set(),
+    _mutatedLastIndexRegexes: new Set(),
     _symbolTable: Object.create(null),
     _symCache: new Map(),
     _symChildren: Object.create(null),

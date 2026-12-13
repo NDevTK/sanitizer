@@ -1506,6 +1506,43 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       }
     }
 
+    if (tvBuiltin === 'Date') {
+      if (m === 'parse') {
+        const arg0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        if (arg0 && arg0.kind === D.V.CONCRETE &&
+            (typeof arg0.value === 'string' || typeof arg0.value === 'number' || typeof arg0.value === 'boolean')) {
+          const ts = Date.parse(String(arg0.value));
+          return { state, value: wrapNumResult(D.withFormula(D.concrete(ts, 'number', loc), SMT.mkConst(ts)), [arg0]) };
+        }
+      }
+      if (m === 'UTC' && effectiveArgs.length >= 1) {
+        const allNum = effectiveArgs.every(a => {
+          const u = unwrapPromiseValue(a);
+          return u && u.kind === D.V.CONCRETE && (typeof u.value === 'number' || typeof u.value === 'string' || typeof u.value === 'boolean');
+        });
+        if (allNum) {
+          const numArgs = effectiveArgs.map(a => Number(unwrapPromiseValue(a).value));
+          const ts = Date.UTC.apply(Date, numArgs);
+          return { state, value: wrapNumResult(D.withFormula(D.concrete(ts, 'number', loc), SMT.mkConst(ts)), effectiveArgs) };
+        }
+      }
+    }
+
+    if (tvBuiltin === 'BigInt' && (m === 'asUintN' || m === 'asIntN')) {
+      const bitsArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const valArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      if (bitsArg && bitsArg.kind === D.V.CONCRETE && typeof bitsArg.value === 'number') {
+        const b = Number.isNaN(bitsArg.value) ? 0 : Math.trunc(bitsArg.value);
+        if (!Number.isFinite(b) || b < 0 || b > 9007199254740991) {
+          return { state, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+        }
+        if (valArg && valArg.kind === D.V.CONCRETE && typeof valArg.value === 'bigint' && b <= 0x1fffff) {
+          const res = BigInt[m](b, valArg.value);
+          return { state, value: wrapNumResult(D.concrete(res, 'bigint', loc), [bitsArg, valArg]) };
+        }
+      }
+    }
+
     if (tvBuiltin === 'Symbol') {
       if (m === 'for') {
         const arg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);

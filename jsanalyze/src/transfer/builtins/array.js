@@ -778,8 +778,11 @@ function createArrayBuiltins(deps) {
             const idxArg = unwrapPromiseValue(effectiveArgs[0]);
             const valArg = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(0, 'number', loc);
             if (curLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
-              let idx = Math.trunc(idxArg.value);
-              if (idx < 0) idx = curLen + idx;
+              const rawIdx = Number.isNaN(idxArg.value) ? 0 : Math.trunc(idxArg.value);
+              const idx = rawIdx < 0 ? curLen + rawIdx : rawIdx;
+              if (!Number.isFinite(idx) || idx < 0 || idx >= curLen) {
+                return { state, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+              }
               for (let i = 0; i < curLen; i++) {
                 nf[String(i)] = i === idx
                   ? valArg
@@ -794,6 +797,49 @@ function createArrayBuiltins(deps) {
               const srcKey = String(curLen - 1 - i);
               const sv = hasOwn(cell.fields, srcKey) ? cell.fields[srcKey] : (cellAny || D.concrete(0, 'number', loc));
               nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i))) ? D.join(cell.fields[String(i)], sv) : sv;
+            }
+          } else if ((m === 'sort' || m === 'toSorted') && curLen !== null && curLen <= 256 && !cellAny &&
+                     (!effectiveArgs[0] || effectiveArgs[0].kind === D.V.BOTTOM ||
+                      (effectiveArgs[0].kind === D.V.CONCRETE && effectiveArgs[0].value === undefined))) {
+            const concElems = [];
+            let allConcNum = true;
+            for (let i = 0; i < curLen; i++) {
+              const ev = hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : D.concrete(0, 'number', loc);
+              if (!ev || ev.kind !== D.V.CONCRETE ||
+                  (typeof ev.value !== 'number' && typeof ev.value !== 'bigint')) {
+                allConcNum = false;
+                break;
+              }
+              concElems.push(ev);
+            }
+            if (allConcNum) {
+              concElems.sort((a, b) => {
+                const x = a.value;
+                const y = b.value;
+                if (typeof x === 'bigint' && typeof y === 'bigint') {
+                  return x < y ? -1 : (x > y ? 1 : 0);
+                }
+                const nx = Number(x);
+                const ny = Number(y);
+                if (Number.isNaN(nx) && Number.isNaN(ny)) return 0;
+                if (Number.isNaN(nx)) return 1;
+                if (Number.isNaN(ny)) return -1;
+                if (nx < ny) return -1;
+                if (nx > ny) return 1;
+                if (Object.is(nx, -0) && Object.is(ny, 0)) return -1;
+                if (Object.is(nx, 0) && Object.is(ny, -0)) return 1;
+                return 0;
+              });
+              for (let i = 0; i < curLen; i++) {
+                nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i)))
+                  ? D.join(cell.fields[String(i)], concElems[i])
+                  : concElems[i];
+              }
+            } else if (allJoined) {
+              for (const k in cell.fields) {
+                if (/^\d+$/.test(k)) nf[k] = allJoined;
+              }
+              outAny = allJoined;
             }
           } else if (allJoined) {
             for (const k in cell.fields) {
@@ -1490,8 +1536,11 @@ function createArrayBuiltins(deps) {
               ? effectiveArgs[1]
               : D.concrete(undefined, undefined, loc);
             if (info.exactLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
-              let idx = Math.trunc(idxArg.value);
-              if (idx < 0) idx = info.exactLen + idx;
+              const rawIdx = Number.isNaN(idxArg.value) ? 0 : Math.trunc(idxArg.value);
+              const idx = rawIdx < 0 ? info.exactLen + rawIdx : rawIdx;
+              if (!Number.isFinite(idx) || idx < 0 || idx >= info.exactLen) {
+                return { state, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+              }
               const outElems = [];
               for (let i = 0; i < info.exactLen; i++) {
                 if (i === idx) {
@@ -2030,7 +2079,10 @@ function createArrayBuiltins(deps) {
               if (!hasInit) {
                 while (startIdx !== endIdx && !hasOwn(info.fields, String(startIdx))) startIdx += step;
                 if (startIdx === endIdx) {
-                  return { state, value: D.concrete(undefined, undefined, loc) };
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(String(startIdx))) {
+                  state = markMayThrow(state);
                 }
                 acc = info.fields[String(startIdx)];
                 startIdx += step;

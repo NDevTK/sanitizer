@@ -264,8 +264,109 @@ function createStringRegexpBuiltins(deps) {
     'trim', 'trimStart', 'trimEnd', 'trimLeft', 'trimRight',
     'toLowerCase', 'toUpperCase', 'slice', 'substring', 'substr',
     'startsWith', 'endsWith', 'includes', 'indexOf', 'lastIndexOf',
-    'charAt', 'charCodeAt', 'at', 'repeat', 'padStart', 'padEnd',
+    'charAt', 'charCodeAt', 'at', 'repeat', 'padStart', 'padEnd', 'normalize',
   ]);
+  const VALID_NORM_FORMS = new Set(['NFC', 'NFD', 'NFKC', 'NFKD']);
+
+  function allocRegExpIterator(ctx, state, instr, tag, items, exact, loc) {
+    const itId = siteObjId(ctx, state, instr, tag);
+    const itEntries = Object.create(null);
+    for (let i = 0; i < items.length; i++) itEntries[String(i)] = items[i];
+    const itMeta = Object.create(null);
+    itMeta.genCursor = D.concrete(0, 'number', loc);
+    if (!exact) itMeta.widened = D.concrete(true, 'boolean', loc);
+    const cellObj = {
+      kind: 'Iterator',
+      fields: Object.freeze(Object.create(null)),
+      meta: Object.freeze(itMeta),
+      typeName: 'Iterator',
+      origin: loc,
+    };
+    if (items.length > 0) cellObj.entries = Object.freeze(itEntries);
+    state = writeHeapCell(state, itId, Object.freeze(cellObj));
+    return { state, value: D.objectRef(itId, 'Iterator', loc) };
+  }
+
+  function attachMatchMetadata(ctx, state, instr, tag, arrRef, resMatch, strVal, loc) {
+    if (typeof resMatch.index === 'number') {
+      state = writeHeapField(
+        state, arrRef.objId, 'index',
+        D.withFormula(D.concrete(resMatch.index, 'number', loc), SMT.mkConst(resMatch.index))
+      );
+      state = writeHeapField(state, arrRef.objId, 'input', strVal);
+    }
+    if (resMatch.groups && typeof resMatch.groups === 'object') {
+      const gId = siteObjId(ctx, state, instr, tag + 'g');
+      const gFields = Object.create(null);
+      for (const gk of Object.keys(resMatch.groups)) {
+        const gv = resMatch.groups[gk];
+        let ev = gv === undefined
+          ? D.concrete(undefined, 'undefined', loc)
+          : D.concrete(gv, 'string', loc, strVal.labels);
+        if (strVal.assumptionIds && strVal.assumptionIds.length > 0 && gv !== undefined) {
+          ev = D.withAssumptionIds(ev, strVal.assumptionIds);
+        }
+        if (strVal.sanitizedFor && gv !== undefined) {
+          ev = D.withSanitizedFor(ev, TF.propagate('substring', strVal.sanitizedFor));
+        }
+        gFields[gk] = ev;
+      }
+      state = writeHeapCell(state, gId, Object.freeze({
+        kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
+      }));
+      state = writeHeapField(state, arrRef.objId, 'groups', D.objectRef(gId, null, loc));
+    }
+    if (Array.isArray(resMatch.indices)) {
+      const indElems = [];
+      for (let ii = 0; ii < resMatch.indices.length; ii++) {
+        const span = resMatch.indices[ii];
+        if (!span) {
+          indElems.push(D.concrete(undefined, 'undefined', loc));
+        } else {
+          const pair = allocArrayFromValues(
+            ctx, state, instr, tag + 'i' + ii,
+            [
+              D.withFormula(D.concrete(span[0], 'number', loc), SMT.mkConst(span[0])),
+              D.withFormula(D.concrete(span[1], 'number', loc), SMT.mkConst(span[1])),
+            ],
+            2, loc
+          );
+          state = pair.state;
+          indElems.push(pair.ref);
+        }
+      }
+      const indArr = allocArrayFromValues(ctx, state, instr, tag + 'ind', indElems, indElems.length, loc);
+      state = indArr.state;
+      if (resMatch.indices.groups && typeof resMatch.indices.groups === 'object') {
+        const igId = siteObjId(ctx, state, instr, tag + 'ig');
+        const igFields = Object.create(null);
+        let igIdx = 0;
+        for (const gk of Object.keys(resMatch.indices.groups)) {
+          const span = resMatch.indices.groups[gk];
+          if (!span) {
+            igFields[gk] = D.concrete(undefined, 'undefined', loc);
+          } else {
+            const pair = allocArrayFromValues(
+              ctx, state, instr, tag + 'ig' + (igIdx++),
+              [
+                D.withFormula(D.concrete(span[0], 'number', loc), SMT.mkConst(span[0])),
+                D.withFormula(D.concrete(span[1], 'number', loc), SMT.mkConst(span[1])),
+              ],
+              2, loc
+            );
+            state = pair.state;
+            igFields[gk] = pair.ref;
+          }
+        }
+        state = writeHeapCell(state, igId, Object.freeze({
+          kind: 'Object', fields: Object.freeze(igFields), typeName: null, origin: loc,
+        }));
+        state = writeHeapField(state, indArr.ref.objId, 'groups', D.objectRef(igId, null, loc));
+      }
+      state = writeHeapField(state, arrRef.objId, 'indices', indArr.ref);
+    }
+    return state;
+  }
 
   async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // Unwrap Proxy-wrapped RegExp targets for `exec` / `test`.
@@ -382,6 +483,18 @@ function createStringRegexpBuiltins(deps) {
           m === 'toLowerCase' || m === 'toUpperCase') {
         const resStr = tv.value[m]();
         return { state, value: wrapConcStr(resStr, null, null, (m === 'toLowerCase' || m === 'toUpperCase') ? 'case' : 'trim') };
+      }
+      if (m === 'normalize') {
+        const formArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        if (!formArg || (formArg.kind === D.V.CONCRETE && formArg.value === undefined)) {
+          return { state, value: wrapConcStr(tv.value.normalize('NFC'), null, null, null) };
+        }
+        if (formArg.kind === D.V.CONCRETE && typeof formArg.value === 'string') {
+          if (!VALID_NORM_FORMS.has(formArg.value)) {
+            return { state, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+          }
+          return { state, value: wrapConcStr(tv.value.normalize(formArg.value), formArg.labels, formArg.assumptionIds, null) };
+        }
       }
       if (m === 'slice' || m === 'substring' || m === 'substr') {
         const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
@@ -582,6 +695,11 @@ function createStringRegexpBuiltins(deps) {
         tv.typeName === 'String')) {
       const sepArg = unwrapPromiseValue(effectiveArgs[0]);
       const limArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      if (limArg && limArg.kind === D.V.CONCRETE && typeof limArg.value === 'number' &&
+          (limArg.value >>> 0) === 0) {
+        const res = allocArrayFromValues(ctx, state, instr, 'sp0', [], 0, loc);
+        return { state: res.state, value: res.ref };
+      }
       const sepReValue = regexValueOf(sepArg);
       const sepRe = (sepReValue && tv.kind === D.V.CONCRETE && typeof tv.value === 'string')
         ? nativeRegexFor(ctx, sepReValue, tv.value, loc)
@@ -701,7 +819,8 @@ function createStringRegexpBuiltins(deps) {
         (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
       const patArg = unwrapPromiseValue(effectiveArgs[0]);
       const replArg = unwrapPromiseValue(effectiveArgs[1]);
-      const hasHeapRePat = !!(patArg && collectRegExpHeapCells(state, patArg));
+      const heapReEntries = patArg ? collectRegExpHeapCells(state, patArg) : null;
+      const hasHeapRePat = !!heapReEntries;
       if (hasHeapRePat) {
         state = updateRegExpCellLastIndex(ctx, state, patArg, m, weak, loc);
       }
@@ -710,8 +829,28 @@ function createStringRegexpBuiltins(deps) {
       const reInfo = patParsed && patParsed.source
         ? { pattern: patParsed.source.pattern, flags: patParsed.source.flags }
         : null;
+      if (m === 'replaceAll') {
+        if (reInfo && reInfo.flags.indexOf('g') === -1) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (heapReEntries) {
+          const allNonGlobal = heapReEntries.every(e =>
+            e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+            e.cell.fields.global.value === false
+          );
+          if (allNonGlobal) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          const anyNonGlobal = heapReEntries.some(e =>
+            !(e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+              e.cell.fields.global.value === true)
+          );
+          if (anyNonGlobal) state = markMayThrow(state);
+        }
+      }
       const reOk = !!(patParsed && patParsed.ok);
       const patIsString = !!(patArg && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string');
+      const patReTampered = !!(patReValue && ctx._tamperedReceivers && ctx._tamperedReceivers.has(patReValue));
       const tvFacts = TF.factsOfValue(tv);
       const tvTainted = !!(tv.labels && tv.labels.size > 0);
       // Concrete receiver + concrete string/RegExp pattern:
@@ -730,9 +869,9 @@ function createStringRegexpBuiltins(deps) {
             const outLbls = mergeLabelSets(tv.labels, replArg.labels);
             return { state, value: D.concrete(folded, 'string', loc, outLbls) };
           }
-        } else if (patReValue) {
+        } else if (patReValue && !patReTampered) {
           const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
-          if (reObj) {
+          if (reObj && !(reObj.sticky && !reObj.global)) {
             const matched = reObj.test(tv.value);
             reObj.lastIndex = 0;
             if (!matched) {
@@ -1066,7 +1205,7 @@ function createStringRegexpBuiltins(deps) {
       // `strPattern` (per ECMA-262 GetSubstitution: segments without `$` in
       // `prefix`/`suffix` are emitted verbatim around the match span).
       if (tv && tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
-          reOk && !patParsed.flags.g &&
+          reOk && !patParsed.flags.g && !patParsed.flags.y && !patReTampered &&
           replArg && replArg.kind === D.V.OPAQUE && replArg.strPattern &&
           !(replArg && isCallableValue(ctx, replArg))) {
         const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
@@ -1146,6 +1285,10 @@ function createStringRegexpBuiltins(deps) {
     if (m === 'test' && regexValueOf(tv)) {
       const parsed = RX.parseValue(tv.value);
       const strArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (parsed && parsed.ok && RX.isStateful(parsed.flags)) {
+        if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
+        ctx._mutatedLastIndexRegexes.add(tv.value);
+      }
       // The program replaced `test` (on this regex or on the prototype;
       // recorded by the worklist): the builtin's meaning does not apply.
       if ((ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('test')) ||
@@ -1265,9 +1408,9 @@ function createStringRegexpBuiltins(deps) {
       }
     }
 
-    // --- 10. RegExp.prototype.exec / String.prototype.match:
+    // --- 10. RegExp.prototype.exec / String.prototype.match / matchAll:
     //     (a) Exact cookie-name extraction from `document.cookie`,
-    //     (b) Concrete folding for constant string + RegExp,
+    //     (b) Concrete folding for constant string + RegExp (with .index/.input/.indices),
     //     (c) Symbolic capture-group virtual decoder (`__re_<id>`) with sound
     //         character-class sanitization and named `.groups` support. ---
     const regexInfoOf = (v) => {
@@ -1277,7 +1420,7 @@ function createStringRegexpBuiltins(deps) {
       return { pattern: src.pattern, flags: src.flags, value: rv };
     };
 
-const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
+    const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
 
     if (m === 'exec' && !tvReInfo && collectRegExpHeapCells(state, tv)) {
       const strArg = unwrapPromiseValue(effectiveArgs[0]);
@@ -1289,9 +1432,34 @@ const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
       return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
     }
 
-    if (m === 'match' && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
+    if ((m === 'match' || m === 'matchAll') &&
+        (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) {
       const matchReArg = unwrapPromiseValue(effectiveArgs[0]);
-      if (matchReArg && collectRegExpHeapCells(state, matchReArg)) {
+      const heapMatchRes = matchReArg ? collectRegExpHeapCells(state, matchReArg) : null;
+      if (heapMatchRes) {
+        if (m === 'matchAll') {
+          const allNonGlobal = heapMatchRes.every(e =>
+            e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+            e.cell.fields.global.value === false
+          );
+          if (allNonGlobal) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          const anyNonGlobal = heapMatchRes.some(e =>
+            !(e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+              e.cell.fields.global.value === true)
+          );
+          if (anyNonGlobal) state = markMayThrow(state);
+          const strLabels = tv.labels || D.EMPTY_LABELS;
+          const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+          let fullVal = D.opaque(chainIds, 'String', loc, strLabels);
+          if (strLabels.size > 0) fullVal = D.withSanitizedFor(fullVal, TF.propagate('substring', TF.factsOfValue(tv)));
+          const arr = allocArrayFromValues(ctx, state, instr, 'hrm', [fullVal], null, loc);
+          state = arr.state;
+          state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+          state = writeHeapField(state, arr.ref.objId, 'input', tv);
+          return allocRegExpIterator(ctx, state, instr, 'hrma', [arr.ref], false, loc);
+        }
         state = updateRegExpCellLastIndex(ctx, state, matchReArg, 'match', weak, loc);
         const strLabels = tv.labels || D.EMPTY_LABELS;
         const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
@@ -1301,13 +1469,23 @@ const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
       }
     }
 
-if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
+    if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string'))) ||
         (m === 'exec' && tvReInfo !== null)) {
       const strVal = (m === 'match' || m === 'matchAll') ? tv : unwrapPromiseValue(effectiveArgs[0]);
       const reInfo = (m === 'match' || m === 'matchAll') ? regexInfoOf(unwrapPromiseValue(effectiveArgs[0])) : tvReInfo;
       const rePattern = reInfo ? reInfo.pattern : null;
       const reFlags = reInfo ? reInfo.flags : '';
       const isMatchAll = m === 'matchAll';
+      if (isMatchAll && reInfo && reFlags.indexOf('g') === -1) {
+        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      if (m === 'exec' && tvReInfo !== null && (reFlags.indexOf('g') !== -1 || reFlags.indexOf('y') !== -1)) {
+        if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
+        ctx._mutatedLastIndexRegexes.add(tv.value);
+      }
+      const reTampered = !!(reInfo && ctx._tamperedReceivers && ctx._tamperedReceivers.has(reInfo.value));
+      const reLastIndexMutated = reTampered ||
+        !!(reInfo && ctx._mutatedLastIndexRegexes && ctx._mutatedLastIndexRegexes.has(reInfo.value));
       // Host RegExp for concrete folding (ReDoS-gated); null when the
       // subject is not concrete or the pattern may not be run natively.
       const reNative = (reInfo && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string')
@@ -1361,6 +1539,10 @@ if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kin
             elems.push(capVal);
             const arr = allocArrayFromValues(ctx, state, instr, 'cm', elems, elems.length, loc);
             state = arr.state;
+            if (m === 'exec' || reFlags.indexOf('g') === -1) {
+              state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+              state = writeHeapField(state, arr.ref.objId, 'input', strVal);
+            }
             if (namedAfter && namedAfter[1]) {
               const gId = siteObjId(ctx, state, instr, 'cmg');
               const gFields = Object.create(null);
@@ -1374,8 +1556,19 @@ if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kin
           }
         }
       }
-      // (b) Concrete folding when string & RegExp are both concrete (skip stateful g/y exec).
+      // (b) Concrete folding when string & RegExp are both concrete (skip stateful/tampered).
       if (isMatchAll && reNative && reNative.global) {
+        if (reLastIndexMutated) {
+          const strLabels = strVal.labels || D.EMPTY_LABELS;
+          const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
+          let fullVal = D.opaque(chainIds, 'String', loc, strLabels);
+          if (strLabels.size > 0) fullVal = D.withSanitizedFor(fullVal, TF.propagate('substring', TF.factsOfValue(strVal)));
+          const arr = allocArrayFromValues(ctx, state, instr, 'rmaw', [fullVal], null, loc);
+          state = arr.state;
+          state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+          state = writeHeapField(state, arr.ref.objId, 'input', strVal);
+          return allocRegExpIterator(ctx, state, instr, 'rmallw', [arr.ref], false, loc);
+        }
         const matches = Array.from(strVal.value.matchAll(reNative));
         reNative.lastIndex = 0;
         const matchRefs = [];
@@ -1395,30 +1588,14 @@ if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kin
             elems.push(ev);
           }
           const arr = allocArrayFromValues(ctx, state, instr, 'rma' + mi, elems, elems.length, loc);
-          state = arr.state;
-          if (resMatch.groups && typeof resMatch.groups === 'object') {
-            const gId = siteObjId(ctx, state, instr, 'rmag' + mi);
-            const gFields = Object.create(null);
-            for (const gk of Object.keys(resMatch.groups)) {
-              const gv = resMatch.groups[gk];
-              let ev = gv === undefined
-                ? D.concrete(undefined, 'undefined', loc)
-                : D.concrete(gv, 'string', loc, strVal.labels);
-              if (strVal.sanitizedFor && gv !== undefined) ev = D.withSanitizedFor(ev, TF.propagate('substring', strVal.sanitizedFor));
-              gFields[gk] = ev;
-            }
-            state = writeHeapCell(state, gId, Object.freeze({
-              kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
-            }));
-            state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
-          }
+          state = attachMatchMetadata(ctx, arr.state, instr, 'rma' + mi, arr.ref, resMatch, strVal, loc);
           matchRefs.push(arr.ref);
         }
-        const outerArr = allocArrayFromValues(ctx, state, instr, 'rmall', matchRefs, matchRefs.length, loc);
-        return { state: outerArr.state, value: outerArr.ref };
+        return allocRegExpIterator(ctx, state, instr, 'rmall', matchRefs, true, loc);
       }
-      if (!isMatchAll && reNative &&
-          !(m === 'exec' && (reNative.global || reNative.sticky))) {
+      if (!isMatchAll && reNative && !reTampered &&
+          !(m === 'exec' && (reNative.global || reNative.sticky)) &&
+          !(m === 'match' && !reNative.global && reNative.sticky)) {
         const resMatch = m === 'match' ? strVal.value.match(reNative) : reNative.exec(strVal.value);
         reNative.lastIndex = 0;
         if (resMatch === null) {
@@ -1438,23 +1615,7 @@ if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kin
           elems.push(ev);
         }
         const arr = allocArrayFromValues(ctx, state, instr, 'rm', elems, elems.length, loc);
-        state = arr.state;
-        if (resMatch.groups && typeof resMatch.groups === 'object') {
-          const gId = siteObjId(ctx, state, instr, 'rmg');
-          const gFields = Object.create(null);
-          for (const gk of Object.keys(resMatch.groups)) {
-            const gv = resMatch.groups[gk];
-            let ev = gv === undefined
-              ? D.concrete(undefined, 'undefined', loc)
-              : D.concrete(gv, 'string', loc, strVal.labels);
-            if (strVal.sanitizedFor && gv !== undefined) ev = D.withSanitizedFor(ev, TF.propagate('substring', strVal.sanitizedFor));
-            gFields[gk] = ev;
-          }
-          state = writeHeapCell(state, gId, Object.freeze({
-            kind: 'Object', fields: Object.freeze(gFields), typeName: null, origin: loc,
-          }));
-          state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
-        }
+        state = attachMatchMetadata(ctx, arr.state, instr, 'rm', arr.ref, resMatch, strVal, loc);
         return { state, value: arr.ref };
       }
       // (c) Symbolic capture-group virtual decoder (`__re_<id>`).
@@ -1545,6 +1706,8 @@ if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kin
           elems[0] = fullVal;
           const arr = allocArrayFromValues(ctx, state, instr, 're', elems, elems.length, loc);
           state = arr.state;
+          state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+          state = writeHeapField(state, arr.ref.objId, 'input', strVal);
           if (hasNamed) {
             const gId = siteObjId(ctx, state, instr, 'reg');
             state = writeHeapCell(state, gId, Object.freeze({
@@ -1553,8 +1716,7 @@ if (((m === 'match' || m === 'matchAll') && (tv.typeName === 'String' || (tv.kin
             state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
           }
           if (isMatchAll) {
-            const iterArr = allocArrayFromValues(ctx, state, instr, 'remall', [arr.ref], null, loc);
-            return { state: iterArr.state, value: iterArr.ref };
+            return allocRegExpIterator(ctx, state, instr, 'remall', [arr.ref], false, loc);
           }
           return { state, value: D.join(arr.ref, D.concrete(null, 'null', loc)) };
         }

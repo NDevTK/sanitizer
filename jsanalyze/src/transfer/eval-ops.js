@@ -804,7 +804,7 @@ function createEvalOps(deps) {
       const iterObj = unwrapPromiseValue(itRes.value);
       if (!iterObj || iterObj.kind !== D.V.OBJECT || !iterObj.objId) return null;
       const iterCell = D.overlayGet(state.heap, iterObj.objId);
-      if (iterCell && iterCell.kind === 'Generator') {
+      if (iterCell && (iterCell.kind === 'Generator' || iterCell.kind === 'Iterator')) {
         const se = collectSetElements(iterCell);
         return { state, items: se.items.slice(), exact: se.exact };
       }

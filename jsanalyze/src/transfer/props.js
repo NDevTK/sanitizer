@@ -72,6 +72,12 @@ function createProps(deps) {
       if (hasSet) patch[setMap] = { [propName]: undefined };
     }
     let nextCell = D.cellPatchMaps(cell, patch);
+    if (!weak && isSym && cell.nonEnumSymbols && cell.nonEnumSymbols.has(propName)) {
+      const nextObj = Object.assign({}, nextCell);
+      const s = new Set(cell.nonEnumSymbols); s.delete(propName);
+      if (s.size > 0) nextObj.nonEnumSymbols = D.freezeSet(s); else delete nextObj.nonEnumSymbols;
+      nextCell = Object.freeze(nextObj);
+    }
     if (!weak && !isSym && ((cell.nonEnum && cell.nonEnum.has(propName)) ||
         (cell.nonWritable && cell.nonWritable.has(propName)))) {
       const nextObj = Object.assign({}, nextCell);
@@ -1697,7 +1703,7 @@ function createProps(deps) {
         // an unbounded Interval. Handle Set and Map iteration
         // cleanly, and otherwise join every data field as a sound
         // over-approximation.
-        if (cell.kind === 'Set' || cell.kind === 'Generator') {
+        if (cell.kind === 'Set' || cell.kind === 'Generator' || cell.kind === 'Iterator') {
           const elems = collectSetElements(cell);
           if (elems.joined) {
             return D.setReg(state, instr.dest, elems.joined);

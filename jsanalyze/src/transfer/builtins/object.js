@@ -309,6 +309,19 @@ function createObjectBuiltins(deps) {
       if (nextNonConfig && nextNonConfig.size > 0) nextObj.nonConfig = D.freezeSet(nextNonConfig);
       else delete nextObj.nonConfig;
       nextCell = Object.freeze(nextObj);
+    } else {
+      let nextNonEnumSymbols = tc0.nonEnumSymbols ? new Set(tc0.nonEnumSymbols) : null;
+      const finalEnum = hasEnum ? enumTruth : (existingOwn ? null : false);
+      if (finalEnum === false) {
+        if (!nextNonEnumSymbols) nextNonEnumSymbols = new Set();
+        nextNonEnumSymbols.add(ks);
+      } else if (finalEnum === true && nextNonEnumSymbols) {
+        nextNonEnumSymbols.delete(ks);
+      }
+      const nextObj = Object.assign({}, nextCell);
+      if (nextNonEnumSymbols && nextNonEnumSymbols.size > 0) nextObj.nonEnumSymbols = D.freezeSet(nextNonEnumSymbols);
+      else delete nextObj.nonEnumSymbols;
+      nextCell = Object.freeze(nextObj);
     }
     return replaceHeapCell(state, tgt.objId, nextCell, w);
   }
@@ -325,7 +338,7 @@ function createObjectBuiltins(deps) {
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
     const isEnum = isSymbol
-      ? true
+      ? !(cell.nonEnumSymbols && cell.nonEnumSymbols.has(ks))
       : (!(cell.nonEnum && cell.nonEnum.has(ks)) && !(cell.kind === 'Array' && ks === 'length'));
     const isConfig = !cell.frozen && !cell.sealed &&
       !(isSymbol ? false : (cell.nonConfig && cell.nonConfig.has(ks))) &&
@@ -2020,6 +2033,10 @@ function createObjectBuiltins(deps) {
         if (pc && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value !== undefined) {
           const ks = String(keyArg.value);
           if (pc.nonEnum && pc.nonEnum.has(ks)) {
+            return { state, value: D.concrete(false, 'boolean', loc) };
+          }
+        } else if (pc && keyArg && keyArg.kind === D.V.OPAQUE && keyArg.typeName === 'Symbol' && keyArg.symbolName) {
+          if (pc.nonEnumSymbols && pc.nonEnumSymbols.has(keyArg.symbolName)) {
             return { state, value: D.concrete(false, 'boolean', loc) };
           }
         }

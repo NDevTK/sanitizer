@@ -331,7 +331,7 @@ function createCast(deps) {
         let joinedItem = null;
         let curState = state;
         if (cell) {
-          if (cell.kind === 'Set' || cell.kind === 'Generator') {
+          if (cell.kind === 'Set' || cell.kind === 'Generator' || cell.kind === 'Iterator') {
             const elems = collectSetElements(cell);
             joinedItem = elems.joined || D.opaque(src.assumptionIds || [], null, loc, src.labels);
           } else if (cell.kind === 'Map' || cell.kind === 'WeakMap') {

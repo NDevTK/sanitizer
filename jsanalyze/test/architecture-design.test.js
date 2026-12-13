@@ -3248,6 +3248,60 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 37: RegExp match/exec/matchAll metadata & Iterator/sticky/non-global semantics, Iterator for-of/spread, split(sep,0), Array/TypedArray throws & numeric sort, nonEnumSymbols, normalize, Date.parse/UTC & BigInt.asUintN/asIntN',
+    async fn() {
+      const api = require('../src/index.js');
+      for (const [label, code, want] of [
+        // 1. RegExp match/exec/matchAll .index, .input, /d .indices, sticky /y, non-global throws, and Iterator protocol.
+        ['match-concrete-index', 'const m = "abc".match(/b/); if (m.index !== 1) document.body.innerHTML = location.hash;', 0],
+        ['match-concrete-input', 'const m = "abc".match(/b/); if (m.input !== "abc") document.body.innerHTML = location.hash;', 0],
+        ['match-d-indices', 'const m = "abc".match(/(b)/d); if (m.indices[1][0] !== 1 || m.indices[1][1] !== 2) document.body.innerHTML = location.hash;', 0],
+        ['match-d-indices-groups', 'const m = "abc".match(/(?<x>b)/d); if (m.indices.groups.x[0] !== 1 || m.indices.groups.x[1] !== 2) document.body.innerHTML = location.hash;', 0],
+        ['match-symbolic-input-taint', 'const m = location.hash.match(/x=(.+)/); if (m) document.body.innerHTML = m.input;', 1],
+        ['match-symbolic-index-nonneg', 'const m = location.hash.match(/x=(.+)/); if (m && m.index < 0) document.body.innerHTML = m[1];', 0],
+        ['cookie-match-input-taint', 'const m = document.cookie.match(/sid=([^;]+)/); if (m) document.body.innerHTML = m.input;', 1],
+        ['match-sticky-y-sound', 'const r = /a/y; r.lastIndex = 1; if ("ba".match(r)) document.body.innerHTML = location.hash;', 1],
+        ['replace-sticky-y-sound', 'const r = /a/y; r.lastIndex = 1; if ("ba".replace(r, "X") === "bX") document.body.innerHTML = location.hash;', 1],
+        ['replaceAll-nonglobal-throws', 'try { "x".replaceAll(/a/, "b"); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['matchAll-nonglobal-throws', 'try { "x".matchAll(/a/); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['matchAll-concrete-next', 'const it = "aba".matchAll(/a/g); const a = it.next().value; const b = it.next().value; if (a.index !== 0 || b.index !== 2 || !it.next().done) document.body.innerHTML = location.hash;', 0],
+        ['matchAll-symbolic-next', 'const it = location.hash.matchAll(/x=(.+)/g); const n = it.next(); if (!n.done) document.body.innerHTML = n.value[1];', 1],
+        ['matchAll-mutated-lastIndex-sound', 'const r = /a/g; r.lastIndex = 2; if ([..."aba".matchAll(r)].length === 1) document.body.innerHTML = location.hash;', 1],
+        ['matchAll-post-test-lastIndex-sound', 'const r = /a/g; r.test("a"); if ([..."aba".matchAll(r)].length === 1) document.body.innerHTML = location.hash;', 1],
+        // 2. Iterator cell for-of/custom-iterable soundness & array spread exactness/soundness.
+        ['iterator-from-for-of', 'for (const x of Iterator.from(location.hash)) document.body.innerHTML = x;', 1],
+        ['custom-iter-returning-values', 'const o = { [Symbol.iterator]() { return [location.hash].values(); } }; document.body.innerHTML = [...o][0];', 1],
+        ['spread-concrete-string', 'const a = [..."abc"]; if (a.length !== 3 || a[1] !== "b") document.body.innerHTML = location.hash;', 0],
+        ['spread-opaque-length-sound', 'const a = [...location.hash]; if (a.length > 1) document.body.innerHTML = location.hash;', 1],
+        // 3. String.prototype.split(sep, 0) & String.prototype.normalize.
+        ['split-limit-0-empty', 'const a = location.hash.split(",", 0); if (a.length > 0) document.body.innerHTML = location.hash;', 0],
+        ['split-limit-0-safe-elem', 'const a = location.hash.split(",", 0); document.body.innerHTML = a[0];', 0],
+        ['string-normalize-concrete', 'if ("\\u00e9".normalize("NFD").length !== 2) document.body.innerHTML = location.hash;', 0],
+        ['string-normalize-invalid-throws', 'try { "a".normalize("BAD"); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        // 4. Array reduce/reduceRight/with throws & TypedArray numeric sort/with.
+        ['array-reduce-empty-throws', 'try { [].reduce((a, b) => a + b); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['array-reduceRight-empty-throws', 'try { [].reduceRight((a, b) => a + b); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['array-with-oob-throws', 'try { [1].with(5, 9); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['typedarray-with-oob-throws', 'try { new Uint8Array([1]).with(5, 9); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+        ['typedarray-sort-numeric', 'const u = new Uint8Array([10, 2, 1]); u.sort(); if (u[0] !== 1 || u[1] !== 2 || u[2] !== 10) document.body.innerHTML = location.hash;', 0],
+        ['typedarray-toSorted-numeric', 'const u = new Uint8Array([10, 2, 1]).toSorted(); if (u[1] !== 2) document.body.innerHTML = location.hash;', 0],
+        // 5. HeapCell.nonEnumSymbols, Date.parse/UTC, & BigInt.asUintN/asIntN.
+        ['symbol-non-enum-assign', 'const s = Symbol.for("k"); const o = {}; Object.defineProperty(o, s, { value: location.hash, enumerable: false }); document.body.innerHTML = Object.assign({}, o)[s];', 0],
+        ['symbol-non-enum-spread', 'const s = Symbol.for("k"); const o = {}; Object.defineProperty(o, s, { value: location.hash, enumerable: false }); document.body.innerHTML = ({ ...o })[s];', 0],
+        ['symbol-non-enum-propIsEnum', 'const s = Symbol.for("k"); const o = {}; Object.defineProperty(o, s, { value: 1, enumerable: false }); if (o.propertyIsEnumerable(s)) document.body.innerHTML = location.hash;', 0],
+        ['date-parse-concrete', 'if (Date.parse("1970-01-01T00:00:00.000Z") !== 0) document.body.innerHTML = location.hash;', 0],
+        ['date-utc-concrete', 'if (Date.UTC(1970, 0, 1) !== 0) document.body.innerHTML = location.hash;', 0],
+        ['bigint-asUintN-concrete', 'if (BigInt.asUintN(8, 257n) !== 1n) document.body.innerHTML = location.hash;', 0],
+        ['bigint-asIntN-concrete', 'if (BigInt.asIntN(8, 255n) !== -1n) document.body.innerHTML = location.hash;', 0],
+        ['bigint-asUintN-neg-throws', 'try { BigInt.asUintN(-1, 1n); } catch (e) { document.body.innerHTML = location.hash; }', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

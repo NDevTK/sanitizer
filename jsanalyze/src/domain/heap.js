@@ -540,6 +540,25 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     }
     if (mergedNE.size > 0) cell.nonEnum = freezeSet(mergedNE);
   }
+  if (a.nonEnumSymbols || b.nonEnumSymbols) {
+    const hasSym = (c, k) => hasOwnProp(c.symbols, k) || hasOwnProp(c.symbolGetters, k) || hasOwnProp(c.symbolSetters, k);
+    const mergedNES = new Set();
+    if (a.nonEnumSymbols) {
+      for (const k of a.nonEnumSymbols) {
+        if ((b.nonEnumSymbols && b.nonEnumSymbols.has(k)) || !hasSym(b, k)) {
+          mergedNES.add(k);
+        }
+      }
+    }
+    if (b.nonEnumSymbols) {
+      for (const k of b.nonEnumSymbols) {
+        if ((a.nonEnumSymbols && a.nonEnumSymbols.has(k)) || !hasSym(a, k)) {
+          mergedNES.add(k);
+        }
+      }
+    }
+    if (mergedNES.size > 0) cell.nonEnumSymbols = freezeSet(mergedNES);
+  }
   if (a.nonWritable || b.nonWritable) {
     const mergedNW = new Set();
     if (a.nonWritable) {
@@ -665,6 +684,14 @@ function objectCellLeq(ca, cb, db) {
     for (const k of cb.nonEnum) {
       if (!(ca.nonEnum && ca.nonEnum.has(k)) &&
           fa && Object.prototype.hasOwnProperty.call(fa, k)) {
+        return false;
+      }
+    }
+  }
+  if (cb.nonEnumSymbols) {
+    for (const k of cb.nonEnumSymbols) {
+      if (!(ca.nonEnumSymbols && ca.nonEnumSymbols.has(k)) &&
+          (hasOwnProp(ca.symbols, k) || hasOwnProp(ca.symbolGetters, k) || hasOwnProp(ca.symbolSetters, k))) {
         return false;
       }
     }

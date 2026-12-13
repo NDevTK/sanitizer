@@ -1466,7 +1466,14 @@ const DEFAULT_TYPE_DB = {
     GlobalParseFloat:         { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
     GlobalIsNaN:              { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
     GlobalIsFinite:           { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
-    GlobalBigInt:             { builtinName: 'BigInt', call: { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] } },
+    GlobalBigInt: {
+      builtinName: 'BigInt',
+      call: { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] },
+      methods: {
+        asUintN: { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] },
+        asIntN:  { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] },
+      },
+    },
     GlobalNumber: {
       builtinName: 'Number',
       call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },

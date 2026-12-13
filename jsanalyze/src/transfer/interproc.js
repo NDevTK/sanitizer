@@ -2280,7 +2280,7 @@ function createInterproc(deps) {
       if (c.kind === 'Arguments') return 'Arguments';
       if (c.kind === 'Map' || c.kind === 'Set' || c.kind === 'Date' || c.kind === 'Error' ||
           c.kind === 'WeakMap' || c.kind === 'WeakSet' || c.kind === 'WeakRef' ||
-          c.kind === 'Generator' || c.kind === 'URL' || c.kind === 'URLSearchParams' ||
+          c.kind === 'Generator' || c.kind === 'Iterator' || c.kind === 'URL' || c.kind === 'URLSearchParams' ||
           c.kind === 'Headers' || c.kind === 'FormData' || c.kind === 'Request' ||
           c.kind === 'Response' || c.kind === 'AbortController' || c.kind === 'AbortSignal' ||
           c.kind === 'MessagePort' || c.kind === 'BroadcastChannel' || c.kind === 'TrustedTypePolicy') {
