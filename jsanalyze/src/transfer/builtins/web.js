@@ -59,23 +59,36 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   
     const urlId = siteObjId(ctx, state, instr, 'nurl');
     const spId = siteObjId(ctx, state, instr, 'nusp');
+    const spFields = Object.create(null);
     const spMeta = Object.create(null);
     spMeta.ownerUrl = D.concrete(urlId, 'string', loc);
     let spEntries = null;
+    let pairCount = 0;
+    let hasDupKeys = false;
     if (isConcreteUrl && parsedUrl && parsedUrl.searchParams) {
       for (const [pk, pv] of parsedUrl.searchParams) {
+        pairCount++;
         if (!spEntries) spEntries = Object.create(null);
         if (!hasOwn(spEntries, pk)) {
           spEntries[pk] = D.concrete(pv, 'string', loc);
+        } else {
+          hasDupKeys = true;
+          spEntries[pk] = D.join(spEntries[pk], D.concrete(pv, 'string', loc));
         }
       }
+      spFields.size = D.withFormula(D.concrete(pairCount, 'number', loc), SMT.mkConst(pairCount));
+    } else {
+      spFields.size = D.interval(0, Infinity, loc, undefined, true);
+    }
+    if (hasDupKeys) {
+      spMeta.dupKeys = D.concrete(true, 'boolean', loc);
     }
     if (isInputTainted || !isConcreteUrl) {
       spMeta.tainted = D.concrete(true, 'boolean', loc);
     }
     const spCellObj = {
       kind: 'URLSearchParams',
-      fields: Object.freeze(Object.create(null)),
+      fields: Object.freeze(spFields),
       meta: Object.freeze(spMeta),
       typeName: 'URLSearchParams',
       origin: loc,
@@ -368,8 +381,11 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           if (bc && bc.kind === 'ArrayBuffer') {
             const bPrevAny = D.cellMeta(bc, 'any');
             const bNextAny = bPrevAny ? D.join(bPrevAny, byteVal) : byteVal;
+            const wVal = D.concrete(dv.objId, 'string', loc);
+            const bPrevW = D.cellMeta(bc, 'writer');
+            const bNextW = bPrevW ? D.join(bPrevW, wVal) : wVal;
             state = replaceHeapCell(state, bufRef.objId, D.cellPatchMaps(bc, {
-              meta: { any: bNextAny },
+              meta: { any: bNextAny, writer: bNextW },
             }), true);
           }
         }
@@ -559,18 +575,24 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         const prevEntries = mCell.entries || Object.create(null);
         const isTainted = !!D.cellMeta(mCell, 'tainted');
         const prevAny = D.cellMeta(mCell, 'any');
+        const prevDup = !!D.cellMeta(mCell, 'dupKeys');
+        const prevSize = mCell.fields && mCell.fields.size;
+        const exactPrevSize = (prevSize && prevSize.kind === D.V.CONCRETE && typeof prevSize.value === 'number')
+          ? prevSize.value : null;
         if (m === 'set' || m === 'append') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
           const valArg = effectiveArgs[1] || D.concrete('', 'string', loc);
           const patch = {};
           const metaPatch = {};
           let hasMetaPatch = false;
+          let nextSizeVal = D.interval(0, Infinity, loc, undefined, true);
           if (keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const rawKey = String(keyArg.value);
+            const existed = hasOwn(prevEntries, rawKey);
             let nextVal;
             if (m === 'set' && !weak) {
               nextVal = valArg;
-            } else if (m === 'append' && !hasOwn(prevEntries, rawKey) && isTainted) {
+            } else if (m === 'append' && !existed && isTainted) {
               const priorTaint = D.opaque(tv.assumptionIds || [], 'String', loc,
                 mergeLabelSets(tv.labels, D.freezeSet(['url'])));
               nextVal = D.join(priorTaint, valArg);
@@ -578,6 +600,21 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               nextVal = prevEntries[rawKey] ? D.join(prevEntries[rawKey], valArg) : valArg;
             }
             patch.entries = { [rawKey]: nextVal };
+            if (m === 'append' && existed) {
+              metaPatch.dupKeys = D.concrete(true, 'boolean', loc);
+              hasMetaPatch = true;
+            }
+            if (!weak && exactPrevSize !== null) {
+              if (m === 'append') {
+                const n = exactPrevSize + 1;
+                nextSizeVal = D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n));
+              } else if (!existed) {
+                const n = exactPrevSize + 1;
+                nextSizeVal = D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n));
+              } else if (!prevDup) {
+                nextSizeVal = D.withFormula(D.concrete(exactPrevSize, 'number', loc), SMT.mkConst(exactPrevSize));
+              }
+            }
           } else {
             metaPatch.any = prevAny ? D.join(prevAny, valArg) : valArg;
             hasMetaPatch = true;
@@ -587,6 +624,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             metaPatch.any = curAny ? D.join(curAny, valArg) : valArg;
             hasMetaPatch = true;
           }
+          patch.fields = { size: nextSizeVal };
           if (hasMetaPatch) patch.meta = metaPatch;
           const nc = D.cellPatchMaps(mCell, patch);
           state = replaceHeapCell(state, tv.objId, nc, weak);
@@ -609,12 +647,21 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         if (m === 'delete') {
           const keyArg = unwrapPromiseValue(effectiveArgs[0]);
-          if (!weak && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
+          const hasValueFilter = effectiveArgs.length >= 2 &&
+            !(effectiveArgs[1] && effectiveArgs[1].kind === D.V.CONCRETE && effectiveArgs[1].value === undefined);
+          if (!weak && !hasValueFilter && keyArg && keyArg.kind === D.V.CONCRETE && keyArg.value != null) {
             const rawKey = String(keyArg.value);
             if (hasOwn(prevEntries, rawKey)) {
-              const nc = D.cellDeleteMap(mCell, 'entries', rawKey);
+              let nc = D.cellDeleteMap(mCell, 'entries', rawKey);
+              const nextSize = (exactPrevSize !== null && !prevDup)
+                ? D.withFormula(D.concrete(Math.max(0, exactPrevSize - 1), 'number', loc), SMT.mkConst(Math.max(0, exactPrevSize - 1)))
+                : D.interval(0, Infinity, loc, undefined, true);
+              nc = D.cellPatchMaps(nc, { fields: { size: nextSize } });
               state = replaceHeapCell(state, tv.objId, nc, false);
             }
+          } else {
+            const nc = D.cellPatchMaps(mCell, { fields: { size: D.interval(0, Infinity, loc, undefined, true) } });
+            state = replaceHeapCell(state, tv.objId, nc, true);
           }
           return { state, value: D.concrete(undefined, undefined, loc) };
         }

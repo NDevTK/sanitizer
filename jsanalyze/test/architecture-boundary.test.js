@@ -461,13 +461,33 @@ const tests = [
         }
         return used;
       };
+      const ALLOWED_FREE_GLOBALS = new Set([
+        'require', 'module', 'exports', '__dirname', '__filename',
+        'globalThis', 'global', 'window', 'self', 'process', 'console', 'Buffer',
+        'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'queueMicrotask',
+        'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'AbortController', 'AbortSignal', 'DOMException',
+        'Blob', 'File', 'FormData', 'Headers', 'Request', 'Response', 'fetch', 'atob', 'btoa', 'structuredClone',
+        'Object', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt', 'Function', 'Math', 'JSON', 'Date', 'RegExp',
+        'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
+        'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'Proxy', 'Reflect', 'Intl', 'Iterator',
+        'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Uint8Array', 'Int8Array', 'Uint8ClampedArray',
+        'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+        'BigInt64Array', 'BigUint64Array',
+        'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI', 'decodeURI', 'encodeURIComponent', 'decodeURIComponent',
+        'escape', 'unescape', 'Infinity', 'NaN', 'undefined', 'arguments', 'WebAssembly', 'performance', 'crypto',
+      ]);
       const unusedTopRequires = [];
       const unusedFactoryDeps = [];
       const deadLocalFns = [];
+      const unresolvedFreeIdents = [];
       for (const gf of graphFiles) {
         const rel = path.relative(pkgRoot, gf);
         const src = fs.readFileSync(gf, 'utf8');
         const ast = api.parse(src, rel);
+        const scopeInfo = api.ast.analyzeScopes(ast);
+        for (const [name] of scopeInfo.unresolved) {
+          if (!ALLOWED_FREE_GLOBALS.has(name)) unresolvedFreeIdents.push(rel + '::' + name);
+        }
         const reqSkip = new Set();
         const reqNames = [];
         for (const stmt of ast.body) {
@@ -545,6 +565,8 @@ const tests = [
         'src/transfer/ and src/ir/ factories must not destructure unused deps/hooks: ' + unusedFactoryDeps.join(', '));
       assertEqual(deadLocalFns.length, 0,
         'src/ and consumers/ must not carry dead local function declarations: ' + deadLocalFns.join(', '));
+      assertEqual(unresolvedFreeIdents.length, 0,
+        'src/ and consumers/ must not carry undeclared free identifiers: ' + unresolvedFreeIdents.join(', '));
 
       // Zero unused internal module.exports across src/ (excluding public API re-exports).
       const publicApiKeys = new Set();

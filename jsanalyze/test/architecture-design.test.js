@@ -2804,6 +2804,92 @@ const tests = [
       assertEqual(lioPos.taintFlows.length, 1, 'non-presence lastIndexOf("a") === 2 must stay soundly opaque');
     },
   },
+  {
+    name: 'design 31: String.replace named capture groups, URLSearchParams.size, DOM attr/dataset delete+sync, ArrayBuffer cross-view aliasing/DataView/setFromBase64 & html-markup AST scope',
+    async fn() {
+      const api = require('../src/index.js');
+      const dc = require('../consumers/dom-convert.js');
+
+      // 1. String.prototype.replace / replaceAll exact callback arity & named capture `groups`.
+      for (const [label, code, want] of [
+        ['replace-named-group', 'const s = location.hash.replace(/(?<v>.+)/, (m, p1, off, str, groups) => groups.v); document.body.innerHTML = s;', 1],
+        ['replace-named-digits-safe', 'let out = ""; location.hash.replace(/(?<n>\\d+)/, (m, p1, off, str, groups) => { out = groups.n; return ""; }); document.body.innerHTML = out;', 0],
+        ['replaceAll-named-group', 'const s = location.hash.replaceAll(/(?<k>[^=]+)=(?<v>[^&]+)/g, (m, k, v, off, str, groups) => groups.v); document.body.innerHTML = s;', 1],
+        ['replace-zero-captures-str', 'const s = location.hash.replace(/foo/, (m, off, str) => str); document.body.innerHTML = s;', 1],
+        ['replace-2-captures-offset-safe', 'let out = ""; location.hash.replace(/(a)(b)/, (m, p1, p2, off, str) => { out = String(off); return ""; }); document.body.innerHTML = out;', 0],
+        ['replace-2-captures-p1-safe', 'let a = ""; location.hash.replace(/(\\d+)(.+)/, (m, p1, p2) => { a = p1; return ""; }); document.body.innerHTML = a;', 0],
+        ['replace-2-captures-p2-unsafe', 'let b = ""; location.hash.replace(/(\\d+)(.+)/, (m, p1, p2) => { b = p2; return ""; }); document.body.innerHTML = b;', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      // 2. URLSearchParams.size across ctor, URL.searchParams, append, set, delete.
+      for (const [label, code, want] of [
+        ['usp-ctor-size', 'const p = new URLSearchParams({ a: "1", b: "2" }); if (p.size !== 2) document.body.innerHTML = location.hash;', 0],
+        ['usp-mutations-size', 'const p = new URLSearchParams("a=1"); p.append("b", "2"); p.set("c", "3"); p.delete("a"); if (p.size !== 2) document.body.innerHTML = location.hash;', 0],
+        ['usp-dup-keys-size', 'const p = new URLSearchParams("a=1&a=2"); if (p.size !== 2) document.body.innerHTML = location.hash;', 0],
+        ['url-searchParams-size', 'const u = new URL("https://example.com/?x=1&y=2"); if (u.searchParams.size !== 2) document.body.innerHTML = location.hash;', 0],
+        ['usp-tainted-size', 'const p = new URLSearchParams(location.search); if (p.size !== 2) document.body.innerHTML = location.hash;', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      // 3. DOM removeAttribute / delete dataset / bidirectional sync / HTML case-insensitivity.
+      for (const [label, code, want] of [
+        ['removeAttr-clears-getAttr', 'const d = document.createElement("div"); d.setAttribute("data-x", location.hash); d.removeAttribute("data-x"); document.body.innerHTML = d.getAttribute("data-x") || "";', 0],
+        ['removeAttr-clears-dataset', 'const d = document.createElement("div"); d.dataset.x = location.hash; d.removeAttribute("data-x"); document.body.innerHTML = d.dataset.x || "";', 0],
+        ['delete-dataset-clears-dataset', 'const d = document.createElement("div"); d.dataset.x = location.hash; delete d.dataset.x; document.body.innerHTML = d.dataset.x || "";', 0],
+        ['delete-dataset-clears-getAttr', 'const d = document.createElement("div"); d.setAttribute("data-x", location.hash); delete d.dataset.x; document.body.innerHTML = d.getAttribute("data-x") || "";', 0],
+        ['delete-dataset-bracket', 'const d = document.createElement("div"); d.setAttribute("data-foo-bar", location.hash); delete d.dataset["fooBar"]; document.body.innerHTML = d.getAttribute("data-foo-bar") || "";', 0],
+        ['setAttr-overwrites-dataset', 'const d = document.createElement("div"); d.dataset.x = location.hash; d.setAttribute("data-x", "safe"); document.body.innerHTML = d.dataset.x;', 0],
+        ['dataset-overwrites-setAttr', 'const d = document.createElement("div"); d.setAttribute("data-x", location.hash); d.dataset.x = "safe"; document.body.innerHTML = d.getAttribute("data-x");', 0],
+        ['case-insensitive-attr-remove', 'const d = document.createElement("div"); d.setAttribute("DATA-X", location.hash); d.removeAttribute("data-x"); document.body.innerHTML = d.getAttribute("Data-X") || "";', 0],
+        ['attr-to-dataset-flows', 'const d = document.createElement("div"); d.setAttribute("data-x", location.hash); document.body.innerHTML = d.dataset.x;', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      // 4. Binary buffer / ArrayBuffer cross-view aliasing, DataView, & ES2025 setFromBase64/setFromHex.
+      for (const [label, code, want] of [
+        ['setFromBase64-decode', 'const u = new Uint8Array(32); u.setFromBase64(location.hash); document.body.innerHTML = new TextDecoder().decode(u);', 1],
+        ['setFromHex-decode', 'const u = new Uint8Array(32); u.setFromHex(location.hash); document.body.innerHTML = new TextDecoder().decode(u);', 1],
+        ['setFromBase64-toBase64', 'const u = new Uint8Array(32); u.setFromBase64(location.hash); document.body.innerHTML = u.toBase64();', 1],
+        ['dataview-set-decode', 'const ab = new ArrayBuffer(8); new DataView(ab).setUint8(0, location.hash.charCodeAt(0)); document.body.innerHTML = new TextDecoder().decode(ab);', 1],
+        ['dataview-set-get', 'const ab = new ArrayBuffer(8); const dv = new DataView(ab); dv.setUint8(0, location.hash.charCodeAt(0)); document.body.innerHTML = String.fromCharCode(dv.getUint8(0));', 1],
+        ['ta-index-to-ab-decode', 'const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); u[0] = location.hash.charCodeAt(0); document.body.innerHTML = new TextDecoder().decode(ab);', 1],
+        ['ta-set-to-ab-decode', 'const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); u.set([location.hash.charCodeAt(0)]); document.body.innerHTML = new TextDecoder().decode(ab);', 1],
+        ['ta-fill-to-ab-decode', 'const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); u.fill(location.hash.charCodeAt(0)); document.body.innerHTML = new TextDecoder().decode(ab);', 1],
+        ['cross-view-u1-to-u2', 'const ab = new ArrayBuffer(8); const u1 = new Uint8Array(ab); const u2 = new Uint8Array(ab); u1[0] = location.hash.charCodeAt(0); document.body.innerHTML = String.fromCharCode(u2[0]);', 1],
+        ['cross-view-overwrites-u2', 'const ab = new ArrayBuffer(8); const u1 = new Uint8Array(ab); const u2 = new Uint8Array(ab); u2[0] = 0; u1[0] = location.hash.charCodeAt(0); document.body.innerHTML = String.fromCharCode(u2[0]);', 1],
+        ['single-view-clean-slot', 'const u = new Uint8Array(8); u[0] = location.hash.charCodeAt(0); u[1] = 65; document.body.innerHTML = String.fromCharCode(u[1]);', 0],
+        ['ab-slice-preserves-taint', 'const ab = new ArrayBuffer(8); const u = new Uint8Array(ab); u[0] = location.hash.charCodeAt(0); document.body.innerHTML = new TextDecoder().decode(ab.slice(0));', 1],
+        ['ta-ctor-array-to-buffer', 'const u = new Uint8Array([location.hash.charCodeAt(0)]); document.body.innerHTML = new TextDecoder().decode(u.buffer);', 1],
+        ['safe-dataview-clean', 'const ab = new ArrayBuffer(8); new DataView(ab).setUint8(0, 65); document.body.innerHTML = new TextDecoder().decode(ab);', 0],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      // 5. html-markup.js inline-script AST scope analysis (no ReferenceError fallback to raw regex).
+      const mStr = dc.convertHtmlMarkup(
+        '<html><body><script>const msg = "el";</script><button onclick="alert(1)" onmouseover="alert(2)">Go</button></body></html>',
+        'index.html', null
+      );
+      assert(mStr.handlers && /var el = document\.querySelector/.test(mStr.handlers.content),
+        'string literal "el" in inline script must not falsely reserve identifier el');
+      const mId = dc.convertHtmlMarkup(
+        '<html><body><script>const el = 1;</script><button onclick="alert(1)" onmouseover="alert(2)">Go</button></body></html>',
+        'index.html', null
+      );
+      assert(mId.handlers && /var __jsaEl = document\.querySelector/.test(mId.handlers.content),
+        'real identifier el in inline script must still trigger __jsaEl renaming');
+    },
+  },
 ];
 
 module.exports = { tests };

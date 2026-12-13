@@ -399,7 +399,12 @@ function createCells(deps) {
     if (obj.domCell) {
       if (obj.typeName === 'DOMStringMap' && obj.domCell.endsWith('.dataset')) {
         const viaAttr = domCellRead(state, obj.domCell.slice(0, -'.dataset'.length), 'attr:' + attrOfDatasetKey(propName));
-        if (viaAttr) return viaAttr;
+        if (viaAttr) {
+          if (viaAttr.kind === D.V.CONCRETE && viaAttr.value === null) {
+            return D.concrete(undefined, undefined, loc);
+          }
+          return viaAttr;
+        }
       } else if (!DOM_TEXT_WRITE_PROPS.has(propName)) {
         const viaAttr = domCellRead(state, obj.domCell, 'attr:' + domAttrOfProp(propName));
         if (viaAttr) return viaAttr;
@@ -418,11 +423,90 @@ function createCells(deps) {
       const dsKey = datasetKeyOfAttr(attrName);
       if (dsKey) {
         const viaDataset = domCellRead(state, obj.domCell + '.dataset', dsKey);
-        if (viaDataset) return viaDataset;
+        if (viaDataset) {
+          if (viaDataset.kind === D.V.CONCRETE && viaDataset.value === undefined) {
+            return D.concrete(null, 'null', loc);
+          }
+          return viaDataset;
+        }
       }
     }
     if (!isDomStateHolder(ctx, obj)) return null;
     return domPoolRead(ctx, state, obj, 'attr:' + attrName.toLowerCase(), loc);
+  }
+
+  // Keep the `.dataset` face coherent when `setAttribute("data-x", v)` runs.
+  function domCellSyncAttrWrite(state, cellId, attrName, written, weak, db) {
+    if (!cellId || typeof attrName !== 'string') return state;
+    const dsKey = datasetKeyOfAttr(attrName);
+    if (dsKey) {
+      const dsCellId = cellId + '.dataset';
+      const prevDs = weak ? domCellRead(state, dsCellId, dsKey) : null;
+      const nextDs = prevDs ? D.join(prevDs, written, db) : written;
+      state = writeHeapField(state, dsCellId, dsKey, nextDs);
+    }
+    const reflProp = domPropOfAttr(attrName);
+    if (reflProp && !DOM_TEXT_WRITE_PROPS.has(reflProp)) {
+      const prevProp = domCellRead(state, cellId, reflProp);
+      if (prevProp) {
+        const nextProp = weak ? D.join(prevProp, written, db) : written;
+        state = writeHeapField(state, cellId, reflProp, nextProp);
+      }
+    }
+    return state;
+  }
+
+  // `el.removeAttribute(attrName)` / `el.removeAttributeNS(ns, attrName)`:
+  // clear `attr:<lower>` to `null`, its `.dataset` mirror to `undefined`, and
+  // any tracked reflecting property (joining when `weak`).
+  function domCellDeleteAttr(state, cellId, attrName, weak, loc, db) {
+    if (!cellId || typeof attrName !== 'string') return state;
+    const field = 'attr:' + attrName.toLowerCase();
+    const nullVal = D.concrete(null, 'null', loc);
+    const prevAttr = weak ? domCellRead(state, cellId, field) : null;
+    state = writeHeapField(state, cellId, field, prevAttr ? D.join(prevAttr, nullVal, db) : nullVal);
+    const dsKey = datasetKeyOfAttr(attrName);
+    if (dsKey) {
+      const dsCellId = cellId + '.dataset';
+      const undefVal = D.concrete(undefined, undefined, loc);
+      const prevDs = weak ? domCellRead(state, dsCellId, dsKey) : null;
+      state = writeHeapField(state, dsCellId, dsKey, prevDs ? D.join(prevDs, undefVal, db) : undefVal);
+    }
+    const reflProp = domPropOfAttr(attrName);
+    if (reflProp && !DOM_TEXT_WRITE_PROPS.has(reflProp)) {
+      const prevProp = domCellRead(state, cellId, reflProp);
+      if (prevProp) {
+        const emptyStr = D.concrete('', 'string', loc);
+        state = writeHeapField(state, cellId, reflProp, weak ? D.join(prevProp, emptyStr, db) : emptyStr);
+      }
+    }
+    return state;
+  }
+
+  // Keep parent `attr:data-*` coherent when `el.dataset.x = v` runs.
+  function domCellSyncDatasetWrite(state, datasetCellId, propName, written, weak, db) {
+    if (!datasetCellId || !datasetCellId.endsWith('.dataset') || typeof propName !== 'string') return state;
+    const parentId = datasetCellId.slice(0, -'.dataset'.length);
+    const field = 'attr:' + attrOfDatasetKey(propName);
+    const prevAttr = weak ? domCellRead(state, parentId, field) : null;
+    return writeHeapField(state, parentId, field, prevAttr ? D.join(prevAttr, written, db) : written);
+  }
+
+  // `delete el.dataset.x`: clear `.dataset[x]` to `undefined` and parent
+  // `attr:data-x` to `null` (joining when `weak`).
+  function domCellDeleteDatasetKey(state, datasetCellId, propName, weak, loc, db) {
+    if (!datasetCellId || typeof propName !== 'string') return state;
+    const undefVal = D.concrete(undefined, undefined, loc);
+    const prevDs = weak ? domCellRead(state, datasetCellId, propName) : null;
+    state = writeHeapField(state, datasetCellId, propName, prevDs ? D.join(prevDs, undefVal, db) : undefVal);
+    if (datasetCellId.endsWith('.dataset')) {
+      const parentId = datasetCellId.slice(0, -'.dataset'.length);
+      const field = 'attr:' + attrOfDatasetKey(propName);
+      const nullVal = D.concrete(null, 'null', loc);
+      const prevAttr = weak ? domCellRead(state, parentId, field) : null;
+      state = writeHeapField(state, parentId, field, prevAttr ? D.join(prevAttr, nullVal, db) : nullVal);
+    }
+    return state;
   }
 
   // `querySelector("#id")` on the document denotes the element
@@ -527,6 +611,10 @@ function createCells(deps) {
     domPoolRead,
     domStateFallbackRead,
     domAttrFallbackRead,
+    domCellSyncAttrWrite,
+    domCellDeleteAttr,
+    domCellSyncDatasetWrite,
+    domCellDeleteDatasetKey,
     canonicalDomCell,
   };
 }

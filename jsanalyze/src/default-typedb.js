@@ -638,7 +638,8 @@ const DEFAULT_TYPE_DB = {
           domStateWrite: { nameArg: 1, valueArg: 2, prefix: 'attr:' },
           effect: { kind: 'dom-attr-write', ns: true, attrArg: 1, valueArg: 2 },
         },
-        removeAttribute: { args: [{}] },
+        removeAttribute:   { args: [{}], domStateDelete: { nameArg: 0, prefix: 'attr:' } },
+        removeAttributeNS: { args: [{}, {}], domStateDelete: { nameArg: 1, prefix: 'attr:' } },
         getAttribute:    {
           args: [{}], returnType: 'String', nullable: true,
           // Attributes are DOM state: a value written by
@@ -646,6 +647,10 @@ const DEFAULT_TYPE_DB = {
           // exactly, instead of degrading to an opaque
           // `dom-state` read.
           domStateRead: { nameArg: 0, prefix: 'attr:' },
+        },
+        getAttributeNS: {
+          args: [{}, {}], returnType: 'String', nullable: true,
+          domStateRead: { nameArg: 1, prefix: 'attr:' },
         },
         // DOM queries on an element return NodeList /
         // HTMLCollection — same typed-iterable semantics as
@@ -1194,6 +1199,9 @@ const DEFAULT_TYPE_DB = {
     // URLSearchParams: iterating / reading query-string
     // values produces url-labelled strings.
     URLSearchParams: {
+      props: {
+        size: { readType: 'Number' },
+      },
       methods: {
         get:      { source: 'url', returnType: 'String', nullable: true, delivery: 'location-search' },
         getAll:   { source: 'url', delivery: 'location-search' },

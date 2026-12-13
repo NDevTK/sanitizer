@@ -6,7 +6,7 @@
 
 'use strict';
 
-const { html, ast: AST } = require('../../src/index.js');
+const { html, ast: AST, parse } = require('../../src/index.js');
 const {
   SVG_NS,
   MATHML_NS,

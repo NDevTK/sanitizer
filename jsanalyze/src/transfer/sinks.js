@@ -434,7 +434,8 @@ function createSinks(deps) {
     if (!accessor) return null;
     const name = argStrings && argStrings[accessor.nameArg];
     if (typeof name !== 'string') return null;
-    return (accessor.prefix || '') + name;
+    const key = accessor.prefix === 'attr:' ? name.toLowerCase() : name;
+    return (accessor.prefix || '') + key;
   }
 
   // Read a field previously written into a DOM cell by analyzed

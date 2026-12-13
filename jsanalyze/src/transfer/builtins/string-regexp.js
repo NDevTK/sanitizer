@@ -842,17 +842,63 @@ function createStringRegexpBuiltins(deps) {
       }
 
       // Fallback when replacement argument is a callback function (`str.replace(pat, fn)` /
-      // `str.replaceAll(pat, fn)`): invoke `fn` synchronously so sinks / outer-variable
-      // mutations inside `fn` are walked and taint returned by `fn` propagates to the result.
-      // The callback's text is unknown here, so the result carries no facts.
+      // `str.replaceAll(pat, fn)`): invoke `fn` synchronously with the exact ECMA-262
+      // argument list `(match, p1, ..., pN, offset, string[, groups])` so sinks,
+      // outer-variable mutations, positional captures, and named `groups` objects
+      // all propagate cleanly.
       if (replArg && replArg.kind !== D.V.BOTTOM && isCallableValue(ctx, replArg)) {
         const matchArg = D.withSanitizedFor(
           D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
           tvTainted ? TF.propagate('substring', tvFacts) : null
         );
+        const offsetArg = D.interval(0, Infinity, loc, undefined, true);
+        let cbArgs;
+        if (reOk && patParsed && patParsed.ast) {
+          const grpNodes = RX.captureGroups(patParsed.ast);
+          const capCount = patParsed.groupCount || 0;
+          cbArgs = [matchArg];
+          const namedFields = Object.create(null);
+          let hasNamed = false;
+          for (let gi = 1; gi <= capCount; gi++) {
+            const gNode = grpNodes[gi];
+            let capVal = matchArg;
+            if (gNode && gNode.body && tvTainted) {
+              const gFacts = TF.unionFacts(
+                TF.factsFromRegexNode(gNode.body, patParsed.flags) || null,
+                TF.propagate('substring', tvFacts)
+              );
+              if (gFacts) {
+                capVal = D.withSanitizedFor(
+                  D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
+                  gFacts
+                );
+              }
+            }
+            cbArgs.push(capVal);
+            if (gNode && gNode.name) {
+              namedFields[gNode.name] = capVal;
+              hasNamed = true;
+            }
+          }
+          cbArgs.push(offsetArg, tv);
+          if (hasNamed) {
+            const grpId = siteObjId(ctx, state, instr, 'rcg');
+            state = writeHeapCell(state, grpId, Object.freeze({
+              kind: 'Object',
+              fields: Object.freeze(namedFields),
+              typeName: null,
+              origin: loc,
+            }));
+            cbArgs.push(D.objectRef(grpId, null, loc));
+          }
+        } else if (patIsString) {
+          cbArgs = [matchArg, offsetArg, tv];
+        } else {
+          cbArgs = [matchArg, matchArg, offsetArg, tv];
+        }
         const r = await invokeCalleeValue(
           ctx, state, instr, replArg, D.concrete(undefined, undefined, loc),
-          [matchArg, matchArg, D.interval(0, Infinity, loc, undefined, true), tv], loc
+          cbArgs, loc
         );
         state = r.state;
         const rv = r.value;

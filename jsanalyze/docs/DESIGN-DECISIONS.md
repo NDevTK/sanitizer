@@ -1412,6 +1412,19 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
 - **Bridge cleanup (`analyzer/jsanalyze-bridge.js`).**
   Removed the unused backwards-compatibility `__traceTaint` global alias and dead `all` variable in `__buildAcceptSet`.
 
+### D45. `String.replace` named capture groups, `URLSearchParams.size`, DOM attribute/`dataset` delete & sync, `ArrayBuffer` cross-view aliasing, & zero unresolved free identifiers
+
+- **Zero unresolved free identifiers across `src/` + `consumers/` (`consumers/dom-convert/html-markup.js`, `test/architecture-boundary.test.js`).**
+  Imported the missing `parse` binding in `html-markup.js` (previously throwing `ReferenceError` on every HTML page with inline `<script>` and silently degrading to a raw identifier regex that matched string literals/comments), and added a permanent AST scope guard in `test/architecture-boundary.test.js` (`AST.analyzeScopes(ast).unresolved`) prohibiting undeclared free identifiers across all of `src/` and `consumers/`.
+- **ECMA-262 `String.prototype.replace` / `replaceAll` callback arity & named capture `groups` (`builtins/string-regexp.js`).**
+  Replaced the hardcoded 4-argument callback invocation with exact ECMA-262 `(match, p1..pN, offset, string[, groups])` construction driven by `RX.captureGroups(patParsed.ast)` + per-capture `TF.factsFromRegexNode` taint facts and a live `groups` heap cell whenever named captures are present.
+- **`URLSearchParams.prototype.size` (`construct.js`, `builtins/web.js`, `transfer/props.js`, `default-typedb.js`).**
+  Declared `size: { readType: 'Number' }` on `URLSearchParams`, tracked exact pair counts (with SMT constants) and `meta.dupKeys` across `new URLSearchParams(...)`, `new URL(...).searchParams`, `.append()`, `.set()`, `.delete()`, and reset `.size` conservatively when `url.href` / `url.search` is mutated.
+- **DOM `removeAttribute` / `delete el.dataset.x` & bidirectional attribute/`dataset` coherence (`transfer/cells.js`, `transfer/typedb-calls.js`, `transfer/props.js`, `transfer/sinks.js`, `default-typedb.js`).**
+  Added `domStateDelete` on `removeAttribute` / `removeAttributeNS`, `getAttributeNS`, HTML-spec ASCII case-insensitive attribute normalization in `domStateField`, bidirectional `setAttribute` <-> `dataset` sync (`domCellSyncAttrWrite`, `domCellSyncDatasetWrite`), and `removeAttribute` / `delete el.dataset[k]` clearing (`domCellDeleteAttr`, `domCellDeleteDatasetKey`).
+- **`ArrayBuffer` cross-view aliasing, `DataView`, & ES2025 `Uint8Array` base64/hex (`builtins/array.js`, `builtins/web.js`, `transfer/construct.js`, `transfer/props.js`).**
+  Propagated writes from `TypedArray` numeric indices, `.set()`, `.fill()`, `.setFromBase64()`, `.setFromHex()`, `DataView.prototype.set*`, and `TextEncoder.prototype.encodeInto` into the backing `ArrayBuffer` cell's `meta.any` + `meta.writer` so sibling `TypedArray`/`DataView` views, `TextDecoder.decode(ab)`, `ArrayBuffer.prototype.slice`, and `toBase64`/`toHex` preserve taint without losing single-view element precision.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

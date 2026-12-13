@@ -1023,7 +1023,8 @@ const {
   'domStateField', 'domCellRead', 'readTypeToSort', 'sourceLabelToReason',
   'extractValueFormula', 'attributeTaintSources', 'resolveCallDescriptor',
   'isClosedShapeCell', 'writeHeapField', 'domPoolWrite',
-  'domAttrFallbackRead', 'canonicalDomCell',
+  'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
+  'canonicalDomCell',
 ])));
 
 const {
@@ -1064,6 +1065,7 @@ const {
   'allocArrayFromValues', 'isClosedShapeCell', 'writeHeapMap',
   'writeHeapField', 'writeHeapMeta', 'isDomStateHolder',
   'domPoolKindOfProp', 'domPoolWrite', 'domStateFallbackRead',
+  'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId',
 ])));

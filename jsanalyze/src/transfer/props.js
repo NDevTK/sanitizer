@@ -32,6 +32,7 @@ function createProps(deps) {
     isArrayCell, collectSetElements, collectMapEntries, allocArrayFromValues,
     isClosedShapeCell, writeHeapMap, writeHeapField, writeHeapMeta,
     isDomStateHolder, domPoolKindOfProp, domPoolWrite, domStateFallbackRead,
+    domCellSyncDatasetWrite, domCellDeleteDatasetKey,
     resolveProxyChain,
     maybeRegisterOnEventHandler, replaceHeapCell, invokeCalleeValue, siteObjId,
   } = deps;
@@ -104,6 +105,9 @@ function createProps(deps) {
     for (const v of variants) {
       if (v && v.kind === D.V.OBJECT) {
         nextState = await deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
+      } else if (v && v.kind === D.V.OPAQUE && v.domCell && v.typeName === 'DOMStringMap' &&
+          instr.propKind !== 'symbol') {
+        nextState = domCellDeleteDatasetKey(nextState, v.domCell, instr.propName, weak, loc, ctx.typeDB);
       }
     }
     return nextState;
@@ -160,6 +164,10 @@ function createProps(deps) {
       if (v && v.kind === D.V.OBJECT) {
         for (const pn of propNames) {
           nextState = await deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
+        }
+      } else if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell && v.typeName === 'DOMStringMap') {
+        for (const pn of propNames) {
+          nextState = domCellDeleteDatasetKey(nextState, v.domCell, pn, weak, loc, ctx.typeDB);
         }
       }
     }
@@ -561,7 +569,20 @@ function createProps(deps) {
         }
       }
       if (cell && cell.fields && cell.fields[instr.propName] !== undefined) {
-        return cell.fields[instr.propName];
+        const fv = cell.fields[instr.propName];
+        if (cell.kind === 'TypedArray' && /^\d+$/.test(instr.propName) &&
+            cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+          const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+          if (bc && bc.kind === 'ArrayBuffer') {
+            const bAny = D.cellMeta(bc, 'any');
+            const bWriter = D.cellMeta(bc, 'writer');
+            const exclusiveSelf = !!(bWriter && bWriter.kind === D.V.CONCRETE && bWriter.value === obj.objId);
+            if (!exclusiveSelf && bAny && bAny.labels && bAny.labels.size > 0) {
+              return D.join(fv, bAny);
+            }
+          }
+        }
+        return fv;
       }
       // `C.prototype` of a class, and class-body members read through it.
       if (cell && cell.kind === 'Class' && instr.propName === 'prototype') {
@@ -646,8 +667,15 @@ function createProps(deps) {
         return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
       }
       const anyVal = D.cellMeta(cell, 'any');
-      if (anyVal && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
-        return anyVal;
+      if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
+        let taAny = anyVal;
+        if (cell.kind === 'TypedArray' &&
+            cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+          const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+          const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
+          if (bAny) taAny = taAny ? D.join(taAny, bAny) : bAny;
+        }
+        if (taAny) return taAny;
       }
       const opaqueSrc = D.cellMeta(cell, 'opaqueSource');
       if (opaqueSrc && typeof instr.propName === 'string' && instr.propName.length > 0) {
@@ -2213,6 +2241,23 @@ function createProps(deps) {
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, variant.objId, propName, writeVal);
+        // Propagate numeric index writes on a TypedArray into its backing
+        // ArrayBuffer cell (`meta.any` + `meta.writer`) so aliased views and
+        // `TextDecoder.decode(buf)` observe the written bytes.
+        if (cell && cell.kind === 'TypedArray' && /^\d+$/.test(propName) &&
+            cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+          const bc = D.overlayGet(newState.heap, cell.fields.buffer.objId);
+          if (bc && bc.kind === 'ArrayBuffer') {
+            const bPrevAny = D.cellMeta(bc, 'any');
+            const bNextAny = bPrevAny ? D.join(bPrevAny, val) : val;
+            const wVal = D.concrete(variant.objId, 'string', loc);
+            const bPrevW = D.cellMeta(bc, 'writer');
+            const bNextW = bPrevW ? D.join(bPrevW, wVal) : wVal;
+            newState = replaceHeapCell(newState, cell.fields.buffer.objId, D.cellPatchMaps(bc, {
+              meta: { any: bNextAny, writer: bNextW },
+            }), true);
+          }
+        }
         // Maintain `.length` (and invalidate any cached split-source metadata)
         // when writing an integer index or `length` to an Array cell.
         if (cell && (cell.kind === 'Array' || variant.typeName === 'Array')) {
@@ -2299,6 +2344,7 @@ function createProps(deps) {
               }
               if (nf.searchParams && nf.searchParams.kind === D.V.OBJECT && nf.searchParams.objId) {
                 newState = writeHeapMeta(newState, nf.searchParams.objId, 'tainted', D.concrete(true, 'boolean', loc));
+                newState = writeHeapField(newState, nf.searchParams.objId, 'size', D.interval(0, Infinity, loc, undefined, true));
                 if (vLabels.size > 0) {
                   let spRef = D.withLabels(nf.searchParams, mergeLabelSets(nf.searchParams.labels, vLabels));
                   if (vIds.length > 0) spRef = D.withAssumptionIds(spRef, vIds);
@@ -2322,6 +2368,7 @@ function createProps(deps) {
               } else if (propName === 'search' && nf.searchParams &&
                   nf.searchParams.kind === D.V.OBJECT && nf.searchParams.objId) {
                 newState = writeHeapMeta(newState, nf.searchParams.objId, 'tainted', D.concrete(true, 'boolean', loc));
+                newState = writeHeapField(newState, nf.searchParams.objId, 'size', D.interval(0, Infinity, loc, undefined, true));
                 if (vLabels.size > 0) {
                   let spRef = D.withLabels(nf.searchParams, mergeLabelSets(nf.searchParams.labels, vLabels));
                   if (vIds.length > 0) spRef = D.withAssumptionIds(spRef, vIds);
@@ -2346,6 +2393,9 @@ function createProps(deps) {
           const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
           newState = writeHeapField(newState, variant.domCell, propName, writeVal);
+          if (variant.typeName === 'DOMStringMap') {
+            newState = domCellSyncDatasetWrite(newState, variant.domCell, propName, val, useWeak, ctx.typeDB);
+          }
           // HTML5 text-node serialization (`el.textContent = s; return el.innerHTML`):
           // escapes `&`, `<`, `>` ONLY on normal elements — does NOT escape `"` or `'`,
           // and does NOT escape AT ALL on raw-text / script-data elements (`style`,

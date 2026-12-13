@@ -42,6 +42,8 @@ function createTypedbCalls(deps) {
     writeHeapField,
     domPoolWrite,
     domAttrFallbackRead,
+    domCellSyncAttrWrite,
+    domCellDeleteAttr,
     canonicalDomCell,
   } = deps;
 
@@ -590,9 +592,27 @@ function createTypedbCalls(deps) {
             const prev = weak ? domCellRead(state, variant.domCell, field) : null;
             const nextVal = prev ? D.join(prev, written, db) : written;
             state = writeHeapField(state, variant.domCell, field, nextVal);
+            if (field.startsWith('attr:')) {
+              state = domCellSyncAttrWrite(state, variant.domCell, field.slice(5), written, weak, db);
+            }
           }
         }
         if (field.startsWith('attr:')) state = domPoolWrite(ctx, state, field.toLowerCase(), written);
+      }
+    }
+    if (desc.domStateDelete && thisValue) {
+      const argStrings = argValues.map(v =>
+        (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value : null);
+      const field = domStateField(desc.domStateDelete, argStrings);
+      if (field && field.startsWith('attr:')) {
+        const attrName = field.slice(5);
+        const variants = D.disjunctVariants(thisValue);
+        const weak = variants.length > 1;
+        for (const variant of variants) {
+          if (variant && variant.domCell) {
+            state = domCellDeleteAttr(state, variant.domCell, attrName, weak, loc, db);
+          }
+        }
       }
     }
     if (!desc.writes || desc.writes.length === 0) return state;
