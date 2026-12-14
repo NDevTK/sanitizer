@@ -343,24 +343,8 @@ function extractBlockLoop(stmts, varName, receiverNode) {
   const openLit = isPureStringLiteral(openStmt.expression.right);
   const closeLit = closeStmt ? literalOfAccumAssign(closeStmt) : null;
 
-  let outer = null;
-  if (openLit.length > 0) {
-    const openTree = html.parse(openLit);
-    let outerElem = null;
-    for (const c of openTree.children) {
-      if (c.type === 'element') { outerElem = c; break; }
-    }
-    if (outerElem == null) return null;
-    if (closeLit == null) return null;
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
-    if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) return null;
-    outer = {
-      tag: outerElem.tag,
-      attrList: outerElem.attrList || [],
-    };
-  } else if (closeLit != null && closeLit.length > 0) {
-    return null;
-  }
+  const outer = parseOuterWrapperPair(openLit, closeLit);
+  if (outer === false) return null;
 
   const accumSites = [];
   if (!collectAccumAppends(loopStmt.body, varName, accumSites)) return null;
@@ -684,31 +668,9 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
 
   // Resolve outer wrapper: shape A has `<tag>` + `</tag>`,
   // shape B has empty open literal and no close.
-  let outer = null;
-  if (openLit.length > 0) {
-    const openTree = html.parse(openLit);
-    let outerElem = null;
-    for (const c of openTree.children) {
-      if (c.type === 'element') { outerElem = c; break; }
-    }
-    if (outerElem == null) {
-      return { kind: 'opaque', targetProp: prop, reason: 'open literal has no element' };
-    }
-    if (closeLit == null) {
-      return { kind: 'opaque', targetProp: prop, reason: 'wrapper open without close' };
-    }
-    const closeMatch = closeLit.match(/<\/([a-z][a-z0-9-]*)\s*>/i);
-    if (!closeMatch || closeMatch[1].toLowerCase() !== outerElem.tag) {
-      return { kind: 'opaque', targetProp: prop, reason: 'wrapper tag mismatch' };
-    }
-    outer = {
-      tag: outerElem.tag,
-      attrList: outerElem.attrList || [],
-    };
-  } else {
-    if (closeLit != null && closeLit.length > 0) {
-      return { kind: 'opaque', targetProp: prop, reason: 'empty open with non-empty close' };
-    }
+  const outer = parseOuterWrapperPair(openLit, closeLit);
+  if (outer === false) {
+    return { kind: 'opaque', targetProp: prop, reason: 'wrapper open/close mismatch or extra markup' };
   }
 
   const accumSites = [];
@@ -1355,6 +1317,9 @@ function parseReduceCall(callNode) {
   const accParam = cb.params[0];
   if (!accParam || accParam.type !== 'Identifier') return null;
   const accName = accParam.name;
+  for (let pi = 1; pi < cb.params.length; pi++) {
+    if (referencesIdentifier(cb.params[pi], accName)) return null;
+  }
 
   let retExpr = null;
   let prefixRange = null;

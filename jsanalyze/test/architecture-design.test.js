@@ -3734,6 +3734,150 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 43: D57 crashes, XSS sanitizer bypasses, HTML5/srcset, dom-convert, html-templates, CSP, fetch-trace, & analyzer UI',
+    async fn() {
+      const api = require('../src/index.js');
+      const { tryParse } = require('../src/parse.js');
+      const domConvert = require('../consumers/dom-convert.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+      const fetchTrace = require('../consumers/fetch-trace.js');
+
+      // 1. Uncaught crashes & XSS sanitizer bypasses in engine builtins + tryParse.
+      assertEqual(tryParse('/(?<)/', '<test>.js'), null, 'tryParse must return null without throwing on malformed regex');
+      for (const [label, code, want] of [
+        ['isnan-bigint-throws', 'try { isNaN(1n); } catch (e) { eval(location.hash); }', 1],
+        ['isfinite-bigint-throws', 'try { isFinite(1n); } catch (e) { eval(location.hash); }', 1],
+        ['parseint-bigint-radix-throws', 'try { parseInt("10", 10n); } catch (e) { eval(location.hash); }', 1],
+        ['eval-bad-regex-no-crash', 'eval("/(?<)/");', 0],
+        ['replace-capture-group-bypass', 'document.body.innerHTML = location.hash.replace(/([<>&"\'])/g, (m, g1) => typeof g1 === "string" ? m : "X");', 1],
+        ['replace-named-group-bypass', 'document.body.innerHTML = location.hash.replace(/(?<c>[<>&"\'])/g, (m, g1, off, s, g) => g && g.c === m ? m : "X");', 1],
+        ['replace-capture-group-safe', 'document.body.innerHTML = location.hash.replace(/([<>&"\'])/g, (m, g1) => typeof g1 === "string" ? "X" : m);', 0],
+        ['split-join-safe', 'const p = location.hash.replace(/[&>"\']/g, "").split("<"); document.body.innerHTML = p.join("&lt;");', 0],
+        ['split-push-xss-bypass', 'const p = location.hash.replace(/[&>"\']/g, "").split("<"); p.push(location.hash); document.body.innerHTML = p.join("&lt;");', 1],
+        ['split-unshift-xss-bypass', 'const p = location.hash.replace(/[&>"\']/g, "").split("<"); p.unshift(location.hash); document.body.innerHTML = p.join("&lt;");', 1],
+        ['split-dyn-idx-xss-bypass', 'const p = location.hash.replace(/[&>"\']/g, "").split("<"); p[window.i] = location.hash; document.body.innerHTML = p.join("&lt;");', 1],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assertEqual(res.taintFlows.length, want, label + ' expected ' + want + ' flows');
+      }
+
+      // 2. HTML5 serializer selfClosing sync & WHATWG parseSrcsetUrls.
+      assertEqual(
+        JSON.stringify(api.html.parseSrcsetUrls('a.jpg (foo,bar) 1x, b.jpg 2x')),
+        JSON.stringify(['a.jpg', 'b.jpg']),
+        'parseSrcsetUrls must ignore commas inside parenthesized descriptors'
+      );
+      assertEqual(
+        JSON.stringify(api.html.parseSrcsetUrls('a.jpg,\fb.jpg')),
+        JSON.stringify(['a.jpg', 'b.jpg']),
+        'parseSrcsetUrls must treat form feed U+000C as ASCII whitespace'
+      );
+      assertEqual(
+        JSON.stringify(api.html.parseSrcsetUrls('a.jpg\u00A0b.jpg 1x')),
+        JSON.stringify(['a.jpg\u00A0b.jpg']),
+        'parseSrcsetUrls must not split on non-ASCII NBSP'
+      );
+      const serOut = api.html.serializeTokens([
+        { type: 'start', tagName: 'svg', attrs: [] },
+        { type: 'start', tagName: 'style', selfClosing: true, attrs: [] },
+        { type: 'text', value: '<img src=x>' },
+        { type: 'end', tagName: 'svg' },
+      ]);
+      assert(serOut.includes('<style />'), 'serializeTokens must emit /> when selfClosing is true: ' + serOut);
+      assert(serOut.includes('&lt;img src=x&gt;'), 'serializeTokens shadow builder must stay synced with emitted />: ' + serOut);
+
+      // 3. dom-convert & html-templates security & soundness.
+      const svgMetaOut = await domConvert.convertProject({
+        'index.html': '<svg><meta http-equiv="refresh" content="0;url=javascript:alert(1)"></svg>',
+      });
+      assert(!svgMetaOut['index.html'].includes('javascript:'), 'foreign-breakout <svg><meta refresh> must be blocked: ' + svgMetaOut['index.html']);
+
+      const svgBreakScript = await domConvert.convertProject({
+        'index.html': '<svg><p><script>window.x = 1;</script></svg>',
+      });
+      assert(/<script\s+src="/.test(svgBreakScript['index.html']), 'HTML breakout <svg><p><script> must use src=, not href=: ' + svgBreakScript['index.html']);
+
+      const formShadowOut = await domConvert.convertProject({
+        'index.html': '<form><input name="event"><input name="__r"><button id="b" onclick="return event.type === \'click\'">Go</button></form>',
+      });
+      const hJs = formShadowOut['index.handlers.js'] || '';
+      assert(hJs.includes('return function(event)'), 'inlineHandlerLines must return closure from with() chain: ' + hJs);
+      assert(!/with\s*\([^)]*\)\s*\{[^}]*__r\s*=/.test(hJs), '__r must stay outside with() blocks: ' + hJs);
+
+      const plusAssignOut = await domConvert.convertProject({
+        'app.js': 'location.href += location.hash; const sc = document.createElement("script"); sc.textContent += location.hash;',
+      });
+      assert(plusAssignOut['app.js'].includes('__safeNav'), 'location.href += tainted must be guarded: ' + plusAssignOut['app.js']);
+      assert(plusAssignOut['app.js'].includes('blocked: unsafe dynamic script body'), 'script.textContent += tainted must be blocked: ' + plusAssignOut['app.js']);
+
+      const animSetAttrOut = await domConvert.convertProject({
+        'app.js': 'const a = document.createElementNS("http://www.w3.org/2000/svg", "animate"); a.setAttribute("attributeName", "href");',
+      });
+      assert(animSetAttrOut['app.js'].includes('blocked: unsafe setAttribute SVG animation'), 'SVG animate setAttribute(attributeName, href) must be blocked: ' + animSetAttrOut['app.js']);
+
+      const hoistedVarOut = await domConvert.convertProject({
+        'app.js': 'function f(c, xs) { if (c) { var h = "<ul>"; for (const x of xs) h += "<li>" + x + "</li>"; h += "</ul>"; document.body.innerHTML = h; } console.log(h); }',
+      });
+      assert(hoistedVarOut['app.js'].includes('var h ='), 'accumulator var referenced outside block must not be deleted: ' + hoistedVarOut['app.js']);
+
+      const headerFooterOut = await domConvert.convertProject({
+        'app.js': 'function f(xs) { var h = "<h1>Title</h1><ul>"; for (const x of xs) h += "<li>" + x + "</li>"; h += "</ul><footer>End</footer>"; document.body.innerHTML = h; }',
+      });
+      assert(headerFooterOut['app.js'].includes('Title') && headerFooterOut['app.js'].includes('End'),
+        'header/footer markup in openLit/closeLit must not be dropped by loop accumulator: ' + headerFooterOut['app.js']);
+
+      // 4. CSP derivation & prepare.js completeness.
+      const csp1 = await cspDerive.derive(
+        'const st = document.createElement("style"); st.textContent = location.hash; ' +
+        'const sh = new CSSStyleSheet(); sh.replaceSync("body { " + location.hash + " }"); ' +
+        'document.body.style.filter = "url(https://flt.example/f.svg#x)"; ' +
+        'WebAssembly.instantiate(new Uint8Array(4)); ' +
+        'const inp = document.createElement("input"); inp.type = "image"; inp.src = "https://inp.example/i.png";'
+      );
+      assert(csp1['img-src'].includes('*') && csp1['style-src'].includes('*') && csp1['font-src'].includes('*'),
+        'dynamic style.textContent / replaceSync must widen img-src, style-src, and font-src to *');
+      assert(csp1['img-src'].includes('https://flt.example'), 'style.filter url() must populate img-src');
+      assert(csp1['img-src'].includes('https://inp.example'), 'DOM input.src must populate img-src');
+      assert(csp1['script-src'].includes("'wasm-unsafe-eval'"), 'WebAssembly.instantiate must add wasm-unsafe-eval to script-src');
+
+      const csp2 = await cspDerive.derive(
+        '<style>.a { background-image: image-set("https://is1.example/a.png" 1x, "https://is2.example/b.avif" type("image/avif") 2x); }</style>' +
+        '<a href="/go" ping="https://ping.example/p">go</a>' +
+        '<svg><use href="https://use.example/s.svg#icon"></use></svg>' +
+        '<link rel="preload" as="audioworklet" href="https://aw.example/w.js">'
+      );
+      assert(csp2['img-src'].includes('https://is1.example') && csp2['img-src'].includes('https://is2.example'),
+        'CSS image-set() bare string URLs must populate img-src');
+      assert(csp2['connect-src'].includes('https://ping.example'), '<a ping> must populate connect-src');
+      assert(csp2['img-src'].includes('https://use.example'), 'SVG <use href> must populate img-src');
+      assert(csp2['script-src'].includes('https://aw.example'), '<link preload as=audioworklet> must populate script-src');
+
+      // 5. fetch-trace.js fixes.
+      const ft1 = await fetchTrace.trace(
+        'const x = new XMLHttpRequest(); x.open(window.m, "https://api.example/x#frag?fake=1"); ' +
+        'if (location.hash === "#a") x.setRequestHeader("X-Mode", "a"); else x.setRequestHeader("X-Mode", "b"); x.send(); ' +
+        'const req = new Request("https://api.example/y", { headers: { "X-Old": "1" } }); fetch(req, { headers: {} });'
+      );
+      const xhrReq = ft1.find(r => r.api === 'XMLHttpRequest');
+      const fetchReq = ft1.find(r => r.api === 'fetch');
+      assert(xhrReq && fetchReq, 'expected XMLHttpRequest and fetch records');
+      assertEqual(xhrReq.method, '<dynamic>', 'dynamic XHR method must report <dynamic>, not GET');
+      assertEqual(JSON.stringify(xhrReq.queryKeys), '[]', '#fragment must be stripped before searching for ?');
+      assertEqual(xhrReq.headers['X-Mode'], 'a | b', 'mutually exclusive XHR header branches must merge with |');
+      assertEqual(fetchReq.headers, null, 'fetch(req, { headers: {} }) must clear inherited Request headers');
+
+      // 6. Analyzer UI security hardening checks (monaco-init.js & jsanalyze-bridge.js).
+      const monacoSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'analyzer', 'monaco-init.js'), 'utf8');
+      const bridgeSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'analyzer', 'jsanalyze-bridge.js'), 'utf8');
+      assert(monacoSrc.includes("'--form-string'") && !monacoSrc.includes("push('-F'"), 'buildCurlCommand must use --form-string, never -F');
+      assert(monacoSrc.includes("['--', shellSingleQuote(urls[ui])]"), 'buildCurlCommand must place -- before URLs');
+      assert(monacoSrc.includes("req.api === 'WebTransport'"), 'buildCurlCommand must skip WebTransport');
+      assert(monacoSrc.includes("k !== 'warnings'"), 'CSP tab count must exclude warnings array');
+      assert(bridgeSrc.includes("e.name === 'AbortError'"), 'jsanalyze-bridge must rethrow AbortError');
+    },
+  },
 ];
 
 module.exports = { tests };

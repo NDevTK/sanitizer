@@ -16,7 +16,7 @@ const {
   isUrlAttr,
   isActiveCodeUrlSink,
   isEventAttr,
-  isDangerousStaticUrl,
+  isDangerousStaticAttrUrl,
   RUNTIME_HELPERS,
   untrustedSchemeClause,
   helperSource,
@@ -454,7 +454,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           (sinkKind === 'url' && (
             sinkProp === 'src' || sinkProp === 'href' ||
             sinkProp === 'action' || sinkProp === 'formaction' ||
-            sinkProp === 'formAction' || sinkProp === 'data' || isAnySetAttr
+            sinkProp === 'formAction' || sinkProp === 'data' ||
+            sinkProp === 'srcset' || sinkProp === 'poster' ||
+            sinkProp === 'ping' || sinkProp === 'background' || isAnySetAttr
           ));
         const isEventSetAttr = sinkKind === 'code' && isAnySetAttr;
         const isTaintedSrcdoc = sinkKind === 'html' &&
@@ -482,7 +484,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
             { sink: sinkProp || sinkKind });
           return;
         }
-        const isAssign = syn.kind === 'assign' && syn.operator === '=';
+        const isAssign = syn.kind === 'assign' && (syn.operator === '=' || syn.operator === '+=');
+        const isPlusAssign = syn.kind === 'assign' && syn.operator === '+=';
         const isCall = syn.kind === 'call';
         const repSpan = exprSpanOf(span);
         const mark = fc.diagnostics.length;
@@ -658,11 +661,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           return;
         }
 
-        // Case 2c: assignment (`location.href = rhs`, `document.querySelector("a").href = rhs`,
-        // `el.src = rhs`, `window.location = rhs`, `script.src = rhs`, `base.href = rhs`, etc.).
+        // Case 2c: assignment (`location.href = rhs`, `location.href += rhs`,
+        // `document.querySelector("a").href = rhs`, `el.src = rhs`, `window.location = rhs`,
+        // `script.src = rhs`, `base.href = rhs`, etc.).
         if (isNav && isAssign && syn.left && syn.right) {
           const target = sliceSynExpr(fc, syn.left);
-          if (syn.rightIsStringLiteral && !isDangerousStaticUrl(syn.rightStringValue)) {
+          if (!isPlusAssign && syn.rightIsStringLiteral && !isDangerousStaticAttrUrl(sinkProp, syn.rightStringValue)) {
             return;
           }
           if (!movable(span)) {
@@ -688,7 +692,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
               const propImpure = computed && !AST.isPureExpr(propNode);
               let objExpr = fc.text(objNode, sliceFn);
               let hoisted = false;
-              if (!isSimpleRef(objNode) && (!isPureDomLookup(fc, objNode) || !rhsPure || propImpure)) {
+              if (!isSimpleRef(objNode) && (isPlusAssign || !isPureDomLookup(fc, objNode) || !rhsPure || propImpure)) {
                 const R = fc.fixed('__r');
                 preDecls.push(R + '=' + objExpr);
                 objExpr = R;
@@ -702,7 +706,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
                 lhsText = computed ? objExpr + '[' + fc.text(propNode, sliceFn) + ']' : objExpr + '.' + propNode.name;
               }
             }
-            return guardIife(rhsText, u => lhsText + '=' + u, {
+            const urlExpr = isPlusAssign ? ('String(' + lhsText + ')+(' + rhsText + ')') : rhsText;
+            return guardIife(urlExpr, u => lhsText + '=' + u, {
               helperKind,
               wantAssignValue,
               preDecls,
@@ -938,10 +943,34 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
               }
               return;
             }
+            const isSvgAnim = elemTag === 'animate' || elemTag === 'set' || elemTag === 'animatetransform' ||
+              targetType === 'SVGAnimateElement' || targetType === 'SVGSetElement' ||
+              targetType === 'SVGAnimateTransformElement';
+            if (isSvgAnim && (attrName === 'attributename' || attrName === 'to' || attrName === 'values' || attrName === 'from')) {
+              const _animConc = V.asConcrete(valArg);
+              const isDangerousAnim = attrName === 'attributename'
+                ? (typeof _animConc === 'string' ? /^\s*(?:xlink:)?href\s*$/i.test(_animConc) : hasLabels(valArg))
+                : (typeof _animConc === 'string'
+                  ? _animConc.split(';').some(seg => isDangerousStaticAttrUrl('href', seg))
+                  : hasLabels(valArg));
+              if (isDangerousAnim) {
+                handledSinkSpans.add(spanKey);
+                fc.diag('blocked', 'unsafe-animation', span,
+                  method + '(' + JSON.stringify(attrName) + ', …) on SVG animation element removed',
+                  { sink: method, attribute: attrName });
+                pushSecRep({
+                  start: repSpan.start,
+                  end: repSpan.end,
+                  replacement: '/* [blocked: unsafe ' + method + ' SVG animation] */ void 0',
+                  blocksAll: true,
+                }, mark);
+                return;
+              }
+            }
             if (isUrlAttr(attrName)) {
               const _urlConc = V.asConcrete(valArg);
               if (typeof _urlConc === 'string') {
-                if (isDangerousStaticUrl(_urlConc)) {
+                if (isDangerousStaticAttrUrl(attrName, _urlConc)) {
                   handledSinkSpans.add(spanKey);
                   fc.diag('blocked', 'script-url', span, method + ' of a script-scheme URL removed',
                     { sink: method, attribute: attrName });

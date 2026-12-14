@@ -15,11 +15,12 @@ const {
   isUrlAttr,
   isActiveCodeUrlSink,
   isEventAttr,
-  isDangerousStaticUrl,
+  isDangerousStaticAttrUrl,
   RUNTIME_HELPERS,
 } = require('./runtime-helpers.js');
 const {
   exprNeedsParens,
+  parenthesizeForSlot,
   applyEditsToSpan,
 } = require('./edit-tree.js');
 const applyReplacements = applyEditsToSpan;
@@ -170,7 +171,7 @@ function emitAttr(E, tpl, v, el, attr) {
     return;
   }
   if (isStatic) {
-    if (isUrlAttr(name) && isDangerousStaticUrl(staticValue)) {
+    if (isUrlAttr(name) && isDangerousStaticAttrUrl(name, staticValue)) {
       E.sanitized = true;
       E.push('/* [blocked: unsafe URL attribute ' + JSON.stringify(name) + '] */');
       fc.diag('blocked', 'script-url', where, name + ' attribute with a script-scheme URL removed',
@@ -255,7 +256,13 @@ function emitTemplate(E, tpl, parentVar, isRoot) {
       if (n.parts.length === 1 && onlyDyn) {
         const part = tpl.dyn[n.parts[0].dyn];
         if (staticMayBeEmpty(part.sv) || part.cls === 'untrusted') E.needNormalize = true;
-        if (part.coerce && part.coerce !== 'concat' && !nonNullProven(part) && !part.tempOf && !part.pre) {
+        if (part.coerce && part.coerce !== 'concat' && !nonNullProven(part)) {
+          if (part.tempOf || part.pre) {
+            const t = partSource(E, part);
+            E.push(P + '.appendChild(document.createTextNode(' + t +
+              (part.coerce === 'join' ? ' == null' : ' === null') + ' ? "" : ' + t + '));');
+            continue;
+          }
           const t = E.temp('__t');
           E.push('const ' + t + ' = ' + fc.text(part.node) + ';');
           E.push(P + '.appendChild(document.createTextNode(' + t +
@@ -448,7 +455,7 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
   }
   if (part.k === 'loop') {
     const arr = fc.text(part.array);
-    const recv = exprNeedsParens(part.array) ? '(' + arr + ')' : arr;
+    const recv = parenthesizeForSlot(part.array, arr, 'member');
     const body = sub.body;
     if (part.helper) {
       const a = E.temp('__a');
@@ -1291,7 +1298,16 @@ function appendsCompose(fc, tpls, chain, anyContext) {
 
 function emitAccumOuter(E, outer, target, ctx) {
   if (!outer) return { parent: target, chain: ctx.chain, isRoot: ctx.isRoot };
-  if (outer.tag === 'script' || outer.tag === 'style' || RAW_TEXT_TAGS.has(outer.tag)) return null;
+  const tagLower = String(outer.tag || '').toLowerCase();
+  if (tagLower === 'script' || tagLower === 'style' || tagLower === 'base' || RAW_TEXT_TAGS.has(tagLower)) return null;
+  if (tagLower === 'meta') {
+    const he = (outer.attrList || []).find(a => a && String(a.name || '').toLowerCase() === 'http-equiv');
+    if (he && /^\s*refresh\s*$/i.test(he.value || '')) return null;
+  }
+  if (tagLower === 'animate' || tagLower === 'set' || tagLower === 'animatetransform') {
+    const an = (outer.attrList || []).find(a => a && String(a.name || '').toLowerCase() === 'attributename');
+    if (an && /^\s*(?:xlink:)?href\s*$/i.test(an.value || '')) return null;
+  }
   const rootNs = ctx.chain.length ? (ctx.chain[ctx.chain.length - 1].ns || null) : null;
   const probe = checkedParse('<' + outer.tag + '></' + outer.tag + '>', ctx.chain);
   if (probe.hazard) {
@@ -1306,9 +1322,10 @@ function emitAccumOuter(E, outer, target, ctx) {
   E.push('const ' + v + ' = ' + createElementCall(el.tag, el.tag, el.ns) + ';');
   for (const a of el.attrs) emitAttr(E, { dyn: [] }, v, el, a);
   E.push(target + '.appendChild(' + v + ');');
+  const isHtmlTemplate = el.tag === 'template' && !el.ns;
   return {
-    parent: v,
-    chain: ctx.chain.concat([{ tag: el.tag, ns: childNsFor(el.tag, el.ns) }]),
+    parent: isHtmlTemplate ? (v + '.content') : v,
+    chain: ctx.chain.concat([{ tag: el.tag, ns: childNsFor(el.tag, el.ns, el.attrs) }]),
     isRoot: false,
   };
 }
@@ -1326,6 +1343,10 @@ function emitAccumLoop(E, tmpl, target, ctx) {
     const tpl = buildTemplateAssuming(fc, flattenHtmlExpr(fc, site.exprNode, { mode: 'concat' }), K,
       ctx.tainted && o.isRoot && !ctx.assumed);
     if (tpl.fail) return false;
+    if (tpl.wrapTbody) {
+      ctx.wrapTbody = true;
+      K.chain = o.chain = ctx.chain = K.chain.concat([{ tag: 'tbody', ns: null }]);
+    }
     if (tpl.assumed) {
       ctx.assumed = tpl.assumed;
       K.chain = o.chain = ctx.chain = [{ tag: tpl.assumed, ns: null }];
@@ -1375,14 +1396,19 @@ function emitAccumMapLoop(E, tmpl, target, ctx) {
   const K = { chain: o.chain, tainted: ctx.tainted, sub: true, coerce: 'concat', scripts: ctx.scripts };
   const tpl = buildTemplateAssuming(fc, parts, K, ctx.tainted && o.isRoot && !ctx.assumed);
   if (tpl.fail) return false;
+  if (tpl.wrapTbody) {
+    ctx.wrapTbody = true;
+    o.chain = ctx.chain = K.chain.concat([{ tag: 'tbody', ns: null }]);
+  }
   if (tpl.assumed) {
     ctx.assumed = tpl.assumed;
     o.chain = ctx.chain = [{ tag: tpl.assumed, ns: null }];
   }
   if (!appendsCompose(fc, [tpl], o.chain, false)) return false;
   const rawArraySrc = sliceSynExpr(fc, tmpl.arrayExpr);
-  const arraySrc = (!tmpl.arrayExpr.isSeq && tmpl.arrayExpr.node && exprNeedsParens(tmpl.arrayExpr.node))
-    ? '(' + rawArraySrc + ')' : rawArraySrc;
+  const arraySrc = (!tmpl.arrayExpr.isSeq && tmpl.arrayExpr.node)
+    ? parenthesizeForSlot(tmpl.arrayExpr.node, rawArraySrc, 'member')
+    : rawArraySrc;
   const paramList = (tmpl.params || []).map(p => fc.slice(p.start, p.end)).join(', ');
   E.push(arraySrc + '.forEach(' + (tmpl.isArrow ? '(' + paramList + ') => {' : 'function(' + paramList + ') {'));
   E.depth++;
@@ -1425,6 +1451,10 @@ function emitAccumArm(E, rootT, target, ctx) {
         : flattenHtmlExpr(fc, t.exprNode, { mode: 'value' });
       const tpl = buildTemplateAssuming(fc, parts, K, ctx.tainted && ctx.isRoot && !ctx.assumed);
       if (tpl.fail) return false;
+      if (tpl.wrapTbody) {
+        ctx.wrapTbody = true;
+        ctx.chain = K.chain.concat([{ tag: 'tbody', ns: null }]);
+      }
       if (tpl.assumed) {
         ctx.assumed = tpl.assumed;
         ctx.chain = [{ tag: tpl.assumed, ns: null }];
@@ -1510,13 +1540,32 @@ function convertAccumulatorSite(fc, site, tmpl) {
   const where = enclosingStatement(fc, site.node);
   if (!where) return null;
   // The rewritten statements move into one block: nothing declared in
-  // between may be needed after it.
+  // between may be needed after it, and any accumulator `var` we eliminate
+  // must have ZERO references outside `[tmpl.rangeStart, tmpl.rangeEnd]`
+  // (e.g. outer-block reads of a hoisted `var h`).
   for (const st of where.list) {
     if (st.start < tmpl.rangeStart || st.end > tmpl.rangeEnd || st === where.stmt) continue;
     if (st.type === 'ClassDeclaration' || st.type === 'FunctionDeclaration') return null;
     // The first statement of the range declares the accumulator itself,
-    // which disappears.
-    if (st.type === 'VariableDeclaration' && st.kind !== 'var' && st.start !== tmpl.rangeStart) return null;
+    // which disappears: verify its lexical binding is never used outside.
+    if (st.type === 'VariableDeclaration' && st.start === tmpl.rangeStart) {
+      for (const d of st.declarations || []) {
+        if (!d || !d.id || d.id.type !== 'Identifier') continue;
+        const b = fc.scopes.lookupFrom(d.id, d.id.name);
+        if (b) {
+          if (b.declCount > 1) return null;
+          if (Array.isArray(b.refs)) {
+            for (const ref of b.refs) {
+              if (ref && ref.node && (ref.node.start < tmpl.rangeStart || ref.node.end > tmpl.rangeEnd)) {
+                return null;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (st.type === 'VariableDeclaration' && st.kind !== 'var') return null;
   }
   // How is the call's value bound (`const frag = range.createContextualFragment(h)`)?
   let bind = null;
@@ -1538,6 +1587,10 @@ function convertAccumulatorSite(fc, site, tmpl) {
   if (site.kind === 'innerHTML' || site.kind === 'setHTMLUnsafe' ||
       (site.kind === 'insertAdjacentHTML' && (site.position === 'afterbegin' || site.position === 'beforeend'))) {
     chain = chainForElement(recvInfo);
+    if (recvInfo && recvInfo.tag === 'template' && !recvInfo.ns) {
+      site.templateContent = site.kind !== 'insertAdjacentHTML';
+      chain = [{ tag: 'template', ns: null }];
+    }
   }
   const F = fc.fixed('__f');
   const recvSrc = site.recvNode ? fc.text(site.recvNode) : null;
@@ -1565,27 +1618,46 @@ function convertAccumulatorSite(fc, site, tmpl) {
   }
   const lines = ['const ' + F + ' = document.createDocumentFragment();'].concat(E.lines);
   if (E.needNormalize) lines.push(F + '.normalize();');
-  if (ctx.assumed) {
-    if (ctx.assumed === 'tbody' && recvSrc !== null && simple) {
-      const w = E.temp('__w');
-      lines.push('if (' + contextExprFor(site, recvSrc) + '.localName === "table") { const ' + w +
-        ' = document.createElement("tbody"); ' + w + '.appendChild(' + F + '); ' + F + '.appendChild(' + w + '); }');
-    }
-    fc.diag('converted', 'assumed-context', site.node,
-      sinkName + ': the element type of the receiver is unknown; the markup starts with a table part, so the ' +
-      'receiver is assumed to be a <' + ctx.assumed + '>',
-      { sink: sinkName, assumedContext: ctx.assumed });
+  if (ctx.wrapTbody) {
+    const w = E.temp('__w');
+    lines.push('const ' + w + ' = document.createElement("tbody");');
+    lines.push(w + '.appendChild(' + F + ');');
+    lines.push(F + '.appendChild(' + w + ');');
   }
   if (isWrite) {
+    if (ctx.assumed) {
+      fc.diag('converted', 'assumed-context', site.node,
+        sinkName + ': the element type of the receiver is unknown; the markup starts with a table part, so the ' +
+        'receiver is assumed to be a <' + ctx.assumed + '>',
+        { sink: sinkName, assumedContext: ctx.assumed });
+    }
     lines.push(fc.helper('write') + '(' + F + ');');
   } else if (site.kind === 'createContextualFragment') {
+    if (ctx.assumed) {
+      fc.diag('converted', 'assumed-context', site.node,
+        sinkName + ': the element type of the receiver is unknown; the markup starts with a table part, so the ' +
+        'receiver is assumed to be a <' + ctx.assumed + '>',
+        { sink: sinkName, assumedContext: ctx.assumed });
+    }
     if (bind && bind.name) lines.push(bind.name + ' = ' + F + ';');
     else if (bind) lines.push(bind.target + ' = ' + F + ';');
   } else {
     let R = recvSrc;
-    if (!simple && receiverUses(site) > 1) {
+    const needHoistR = !simple && (receiverUses(site) > 1 || ctx.assumed === 'tbody');
+    if (needHoistR) {
       R = fc.fixed('__r');
       lines.push('const ' + R + ' = ' + recvSrc + ';');
+    }
+    if (ctx.assumed) {
+      if (ctx.assumed === 'tbody' && R !== null) {
+        const w = E.temp('__w');
+        lines.push('if (' + contextExprFor(site, R) + '.localName === "table") { const ' + w +
+          ' = document.createElement("tbody"); ' + w + '.appendChild(' + F + '); ' + F + '.appendChild(' + w + '); }');
+      }
+      fc.diag('converted', 'assumed-context', site.node,
+        sinkName + ': the element type of the receiver is unknown; the markup starts with a table part, so the ' +
+        'receiver is assumed to be a <' + ctx.assumed + '>',
+        { sink: sinkName, assumedContext: ctx.assumed });
     }
     for (const l of commitLines(site, R, F, false)) lines.push(l);
   }

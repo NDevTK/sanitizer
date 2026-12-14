@@ -24,6 +24,8 @@
 
 'use strict';
 
+const RX = require('./regex.js');
+
 const KEYWORDS = new Set([
   'break', 'case', 'catch', 'continue', 'debugger', 'default', 'do', 'else',
   'enum', 'finally', 'for', 'function', 'if', 'return', 'switch', 'throw', 'try',
@@ -134,6 +136,7 @@ function createTokenizer(source, filename, options) {
   const fname = filename || '<input>.js';
   const htmlComments = !(options && options.module);
   const compileRegExp = !(options && options.compileRegExp === false);
+  const validateRegExp = !!(options && options.validateRegExp === true);
 
   let pos = 0;
   let curLine = 1;
@@ -741,6 +744,11 @@ function createTokenizer(source, filename, options) {
         ok = true;
       } finally {
         if (!ok) throw errorAt('Invalid regular expression: /' + pattern + '/' + flags, startPos);
+      }
+    } else if (validateRegExp && lexError === null) {
+      const pr = RX.parseRegex(pattern, flags);
+      if (!pr.ok && typeof pr.error === 'string' && !pr.error.startsWith('unsupported')) {
+        bad('Invalid regular expression: /' + pattern + '/' + flags, startPos);
       }
     }
     return finish(mkToken(T_REGEXP, { pattern, flags, value: compiled }, startPos, startLoc));

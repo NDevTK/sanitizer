@@ -834,8 +834,8 @@ const tests = [
         body: null,
         bodyFields: { role: 'viewer', note: "it's ok" },
       });
-      assert(fdCmd.includes("-F 'role=viewer'") && fdCmd.includes("-F 'note=it'\\''s ok'"),
-        'FormData bodyFields emitted as shell-escaped -F flags: ' + fdCmd);
+      assert(fdCmd.includes("--form-string 'role=viewer'") && fdCmd.includes("--form-string 'note=it'\\''s ok'"),
+        'FormData bodyFields emitted as shell-escaped --form-string flags: ' + fdCmd);
       assert(monacoSrc.includes('activeFileOnly') && monacoSrc.includes('s.urlPattern'),
         'M17 per-file finding filter and urlPattern rendering present in analyzer/monaco-init.js');
       assert(htmlSrc.includes('id="fetchExternalScripts"') &&

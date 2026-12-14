@@ -1026,6 +1026,11 @@ function createArrayBuiltins(deps) {
             const nf = Object.assign(Object.create(null), info.fields);
             let retLen;
             let nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : null;
+            if (nextMeta) {
+              delete nextMeta.splitSource;
+              delete nextMeta.splitSep;
+              if (Object.keys(nextMeta).length === 0) nextMeta = null;
+            }
             if (info.exactLen !== null && !weak) {
               for (let i = 0; i < effectiveArgs.length; i++) {
                 nf[String(info.exactLen + i)] = effectiveArgs[i];
@@ -1050,6 +1055,7 @@ function createArrayBuiltins(deps) {
               origin: cell.origin,
             });
             if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
+            else delete cellBase.meta;
             const newCell = Object.freeze(cellBase);
             return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: retLen };
           }
@@ -1067,14 +1073,20 @@ function createArrayBuiltins(deps) {
                 if (k !== lastKey) nf[k] = info.fields[k];
               }
               nf.length = D.concrete(info.exactLen - 1, 'number', loc);
-              const newCell = Object.freeze({
-                kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
-              });
+              const newCell = D.cellDeleteMeta(
+                Object.freeze(Object.assign({}, cell, {
+                  kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+                })),
+                'splitSource', 'splitSep'
+              );
               return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: popped };
             }
             const popped = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
               : D.concrete(undefined, undefined, loc);
+            if (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep')) {
+              state = replaceHeapCell(state, tv.objId, D.cellDeleteMeta(cell, 'splitSource', 'splitSep'), false);
+            }
             return { state, value: popped };
           }
           case 'shift': {
@@ -1096,20 +1108,32 @@ function createArrayBuiltins(deps) {
                 }
               }
               nf.length = D.concrete(info.exactLen - 1, 'number', loc);
-              const newCell = Object.freeze({
-                kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
-              });
+              const newCell = D.cellDeleteMeta(
+                Object.freeze(Object.assign({}, cell, {
+                  kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+                })),
+                'splitSource', 'splitSep'
+              );
               return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: shifted };
             }
             const shifted = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
               : D.concrete(undefined, undefined, loc);
+            if (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep')) {
+              state = replaceHeapCell(state, tv.objId, D.cellDeleteMeta(cell, 'splitSource', 'splitSep'), false);
+            }
             return { state, value: shifted };
           }
           case 'unshift': {
             const nf = Object.create(null);
             const kShift = effectiveArgs.length;
             let retLen;
+            let nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : null;
+            if (nextMeta) {
+              delete nextMeta.splitSource;
+              delete nextMeta.splitSep;
+              if (Object.keys(nextMeta).length === 0) nextMeta = null;
+            }
             if (info.exactLen !== null && !weak) {
               for (const k in info.fields) {
                 if (k === 'length') continue;
@@ -1123,17 +1147,26 @@ function createArrayBuiltins(deps) {
               retLen = D.concrete(info.exactLen + kShift, 'number', loc);
             } else {
               for (const k in info.fields) nf[k] = info.fields[k];
-              let acc = nf['0'] || null;
+              let acc = info.joinedElems || nf['0'] || null;
               for (let i = 0; i < kShift; i++) {
                 acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
               }
               if (acc) nf['0'] = acc;
               retLen = D.interval(0, Infinity, loc, undefined, true);
+              if (!nextMeta) nextMeta = Object.create(null);
+              if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
+              nextMeta.widened = D.concrete(true, 'boolean', loc);
             }
             nf.length = retLen;
-            const newCell = Object.freeze({
-              kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+            const cellBase = Object.assign({}, cell, {
+              kind: 'Array',
+              fields: Object.freeze(nf),
+              typeName: 'Array',
+              origin: cell.origin,
             });
+            if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
+            else delete cellBase.meta;
+            const newCell = Object.freeze(cellBase);
             return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: retLen };
           }
           case 'join':
@@ -1516,10 +1549,15 @@ function createArrayBuiltins(deps) {
                 if (hasOwn(info.fields, String(i))) nf[String(rev)] = info.fields[String(i)];
               }
               nf.length = D.concrete(info.exactLen, 'number', loc);
-              const newCell = Object.freeze({
-                kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
-              });
+              const newCell = D.cellDeleteMeta(
+                Object.freeze(Object.assign({}, cell, {
+                  kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+                })),
+                'splitSource', 'splitSep'
+              );
               state = replaceHeapCell(state, tv.objId, newCell, false);
+            } else if (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep')) {
+              state = replaceHeapCell(state, tv.objId, D.cellDeleteMeta(cell, 'splitSource', 'splitSep'), false);
             }
             return { state, value: tv };
           }

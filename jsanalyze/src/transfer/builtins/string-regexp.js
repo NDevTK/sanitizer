@@ -153,11 +153,19 @@ function createStringRegexpBuiltins(deps) {
   }
 
   // If `node` matches exactly one character from a known set (possibly
-  // through groups), return that set as a string of its characters when
-  // it is small; else null.
+  // through groups), return `{ chars, captureCount, namedGroups }` when the
+  // character set is small; else null.
   function singleCharSetOf(parsed) {
     let node = parsed.ast;
-    while (node.type === 'group') node = node.body;
+    let captureCount = 0;
+    const namedGroups = [];
+    while (node.type === 'group') {
+      if (node.capture) {
+        captureCount++;
+        if (node.name) namedGroups.push(node.name);
+      }
+      node = node.body;
+    }
     if (node.type !== 'char' && node.type !== 'class') return null;
     const set = RX.atomSet(node, parsed.flags);
     if (set === null || RX.csSize(set) > RX.REGEX_FINITE_LANGUAGE_LIMIT) return null;
@@ -165,7 +173,7 @@ function createStringRegexpBuiltins(deps) {
     for (let i = 0; i < set.length; i++) {
       for (let cp = set[i][0]; cp <= set[i][1]; cp++) out += String.fromCodePoint(cp);
     }
-    return out;
+    return { chars: out, captureCount, namedGroups };
   }
 
   // SMT predicate equivalent to `re.test(s)` for a NON-stateful regex,
@@ -972,7 +980,8 @@ function createStringRegexpBuiltins(deps) {
         // character, an UNKNOWN offset and the subject — so a callback whose
         // result depends on the offset is not mistaken for an escaper.
         // (`singleCharSetOf` already closes the class under the `i` flag.)
-        const classStr = (reOk && literalNeedle === null) ? singleCharSetOf(patParsed) : null;
+        const classInfo = (reOk && literalNeedle === null) ? singleCharSetOf(patParsed) : null;
+        const classStr = classInfo ? classInfo.chars : null;
         const classIsEscaperLike = classStr !== null &&
           TF.CHAR_TOKENS.some(c => classStr.indexOf(c) !== -1);
         if (classStr !== null && classStr.length > 0 &&
@@ -1015,9 +1024,28 @@ function createStringRegexpBuiltins(deps) {
               let curState = state;
               for (const ch of classStr) {
                 const preEp = snapshotEpochs(ctx);
+                const chVal = D.concrete(ch, 'string', loc);
+                const cbArgs = [chVal];
+                for (let gi = 0; gi < classInfo.captureCount; gi++) cbArgs.push(chVal);
+                cbArgs.push(D.interval(0, Infinity, loc, undefined, true), tv);
+                if (classInfo.namedGroups.length > 0) {
+                  const gId = siteObjId(instr, 'rg:' + ch.codePointAt(0));
+                  const gFields = Object.create(null);
+                  for (let ni = 0; ni < classInfo.namedGroups.length; ni++) {
+                    gFields[classInfo.namedGroups[ni]] = chVal;
+                  }
+                  curState = writeHeapCell(curState, gId, Object.freeze({
+                    kind: 'object',
+                    fields: Object.freeze(gFields),
+                    proto: null,
+                    typeName: null,
+                    origin: null,
+                  }));
+                  cbArgs.push(D.objectRef(gId, null, loc));
+                }
                 const r = await invokeCalleeValue(
                   ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
-                  [D.concrete(ch, 'string', loc), D.interval(0, Infinity, loc, undefined, true), tv], loc
+                  cbArgs, loc
                 );
                 curState = r.state;
                 if (callbackMutated(curState, preEp)) {
@@ -1059,8 +1087,15 @@ function createStringRegexpBuiltins(deps) {
             let outVal = null;
             if (single && tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
               let replaced = '';
-              for (const ch of tv.value) {
-                replaced += replByChar.has(ch) ? replByChar.get(ch)[0] : ch;
+              if (patParsed.flags.u || patParsed.flags.v) {
+                for (const ch of tv.value) {
+                  replaced += replByChar.has(ch) ? replByChar.get(ch)[0] : ch;
+                }
+              } else {
+                for (let ci = 0; ci < tv.value.length; ci++) {
+                  const ch = tv.value[ci];
+                  replaced += replByChar.has(ch) ? replByChar.get(ch)[0] : ch;
+                }
               }
               outVal = D.concrete(replaced, 'string', loc, labels);
               if (chainIds.length > 0) outVal = D.withAssumptionIds(outVal, chainIds);

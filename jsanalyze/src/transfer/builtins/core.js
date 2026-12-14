@@ -801,7 +801,10 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         state = cr.state;
         if (cr.value) arg = cr.value;
       }
-      if (arg.kind === D.V.CONCRETE && typeof arg.value !== 'symbol') {
+      if (arg.kind === D.V.CONCRETE) {
+        if (typeof arg.value === 'symbol') {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         const n = Number(arg.value);
         return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), [arg]) };
       }
@@ -821,24 +824,39 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         if (cr.value) arg0 = cr.value;
       }
       if (effectiveName === 'parseInt') {
-        const radArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        let radArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        if (radArg && (radArg.kind === D.V.OBJECT || radArg.kind === D.V.DISJUNCT)) {
+          const rcr = await coerceObjectToPrimitive(ctx, state, instr, radArg, 'number', loc);
+          state = rcr.state;
+          if (rcr.value) radArg = rcr.value;
+        }
+        if ((arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value === 'symbol') ||
+            (radArg && radArg.kind === D.V.CONCRETE && (typeof radArg.value === 'symbol' || typeof radArg.value === 'bigint'))) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         const srcArgs = radArg ? [arg0, radArg] : [arg0];
-        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol' &&
-            (!radArg || (radArg.kind === D.V.CONCRETE && typeof radArg.value !== 'symbol'))) {
+        if (arg0 && arg0.kind === D.V.CONCRETE &&
+            (!radArg || radArg.kind === D.V.CONCRETE)) {
           const n = radArg ? parseInt(String(arg0.value), Number(radArg.value)) : parseInt(String(arg0.value));
           return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), srcArgs) };
         }
         return { state, value: wrapNumResult(D.opaque([], 'Number', loc), srcArgs) };
       }
       if (effectiveName === 'parseFloat') {
-        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol') {
+        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value === 'symbol') {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (arg0 && arg0.kind === D.V.CONCRETE) {
           const n = parseFloat(String(arg0.value));
           return { state, value: wrapNumResult(D.withFormula(D.concrete(n, 'number', loc), SMT.mkConst(n)), [arg0]) };
         }
         return { state, value: wrapNumResult(D.opaque([], 'Number', loc), [arg0]) };
       }
       if (effectiveName === 'isNaN') {
-        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol') {
+        if (arg0 && arg0.kind === D.V.CONCRETE) {
+          if (typeof arg0.value === 'symbol' || typeof arg0.value === 'bigint') {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
           const b = isNaN(arg0.value);
           return { state, value: wrapNumResult(D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b)), [arg0]) };
         }
@@ -848,7 +866,10 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         return { state, value: wrapNumResult(D.opaque([], 'Boolean', loc), [arg0]) };
       }
       if (effectiveName === 'isFinite') {
-        if (arg0 && arg0.kind === D.V.CONCRETE && typeof arg0.value !== 'symbol') {
+        if (arg0 && arg0.kind === D.V.CONCRETE) {
+          if (typeof arg0.value === 'symbol' || typeof arg0.value === 'bigint') {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
           const b = isFinite(arg0.value);
           return { state, value: wrapNumResult(D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b)), [arg0]) };
         }

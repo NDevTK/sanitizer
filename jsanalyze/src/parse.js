@@ -309,6 +309,7 @@ function parse(source, filename, options) {
   const tz = createTokenizer(src, filename, {
     module: isModule,
     compileRegExp: opts.compileRegExp !== false,
+    validateRegExp: opts.validateRegExp === true,
   });
   // When set, every token is appended as the grammar consumes it.
   const sink = opts.tokens ? [] : null;
@@ -3251,7 +3252,10 @@ function parseModule(source, filename, options) {
 
 // tryParse: non-throwing parse entry point returning Program or null.
 function tryParse(source, filename, options) {
-  const result = parse(source, filename, options);
+  const result = parse(source, filename, Object.assign({}, options, {
+    compileRegExp: false,
+    validateRegExp: true,
+  }));
   return result.error === null ? result.program : null;
 }
 

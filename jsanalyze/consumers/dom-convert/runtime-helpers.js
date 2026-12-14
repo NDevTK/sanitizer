@@ -5,7 +5,7 @@
 
 'use strict';
 
-const { parse } = require('../../src/index.js');
+const { html, parse } = require('../../src/index.js');
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -28,7 +28,10 @@ function lineStartsOf(source) {
 
 // --- Safety & escaping helpers ------------------------------------------
 
-const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'data', 'xlink:href']);
+const URL_ATTRS = new Set([
+  'href', 'src', 'action', 'formaction', 'data', 'xlink:href',
+  'srcset', 'poster', 'ping', 'background',
+]);
 
 const JS_SCRIPT_TYPES = new Set([
   '',
@@ -144,6 +147,22 @@ function isDangerousStaticUrl(val) {
   return false;
 }
 
+// Attribute-aware static URL safety check: handles multi-URL attributes
+// (`srcset` via WHATWG candidate splitting, `ping` via ASCII-whitespace tokens)
+// alongside single-URL attributes (`href`, `src`, `poster`, `background`, ...).
+function isDangerousStaticAttrUrl(attrName, val) {
+  const lower = String(attrName || '').toLowerCase();
+  if (lower === 'srcset') {
+    const urls = html.parseSrcsetUrls(val);
+    return urls.some(u => isDangerousStaticUrl(u));
+  }
+  if (lower === 'ping') {
+    const tokens = String(val == null ? '' : val).split(/[\t\n\f\r ]+/).filter(Boolean);
+    return tokens.some(u => isDangerousStaticUrl(u));
+  }
+  return isDangerousStaticUrl(val);
+}
+
 // Validate an extracted inline handler or javascript: URL body via `parse()`
 // so a single malformed handler never introduces a SyntaxError (or breaks out
 // of its wrapper) in `<page>.handlers.js`.
@@ -217,6 +236,8 @@ const RUNTIME_HELPERS = {
     code: 'function %NAME%(c,h){' +
       'function gp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&o.get)return o.get;p=Object.getPrototypeOf(p)}}' +
       'function mp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&typeof o.value==="function")return o.value;p=Object.getPrototypeOf(p)}}' +
+      'function badU(u){var vn=String(u).replace(/[\\t\\n\\r]+/g,"").replace(/^[\\x00-\\x20]+/,"");' +
+      'return /' + DANGEROUS_SCHEME_PATTERN_SRC + '/i.test(vn)||(/^data:/i.test(vn)&&!/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(vn))}' +
       'var Np=typeof Node==="function"?Node.prototype:null,' +
       'gOd=gp(Np,"ownerDocument"),gNt=gp(Np,"nodeType"),gPn=gp(Np,"parentNode"),' +
       'gLc=gp(Np,"lastChild"),gPs=gp(Np,"previousSibling"),mRc=mp(Np,"replaceChild"),' +
@@ -239,7 +260,7 @@ const RUNTIME_HELPERS = {
       'else{var cn=gLn?gLn.call(c):c.localName,cns=gNs?gNs.call(c):c.namespaceURI;' +
       'ctx=(cns&&doc.createElementNS)?doc.createElementNS(cns,cn):doc.createElement(cn||"div")}' +
       'h=h===null?"":String(h);var r=doc.createRange();r.selectNodeContents(ctx);' +
-      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,k,kl,v,vn,at,al,ai,am,co,st,sg,p2,cm;' +
+      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,k,kl,v,at,al,ai,am,co,st,sg,p2,cm,ps,j;' +
       'while(q.length){n=q.pop();' +
       'if(nt(n)===1){tn=String(gLn?gLn.call(n):n.localName).toLowerCase();' +
       'if(tn==="script"||tn==="style"||tn==="base"||' +
@@ -252,9 +273,9 @@ const RUNTIME_HELPERS = {
       'for(i=(al?al.call(at):at.length)-1;i>=0;i--){a=ai?ai.call(at,i):at[i];' +
       'k=a.name.toLowerCase();kl=k.indexOf(":")>=0?k.slice(k.indexOf(":")+1):k;v=a.value;' +
       'if(k.slice(0,2)==="on"||k==="srcdoc")ra(n,a);' +
-      'else if(kl==="href"||k==="src"||k==="action"||k==="formaction"||k==="data"){' +
-      'vn=v.replace(/[\\t\\n\\r]+/g,"").replace(/^[\\x00-\\x20]+/,"");' +
-      'if(/' + DANGEROUS_SCHEME_PATTERN_SRC + '/i.test(vn)||(/^data:/i.test(vn)&&!/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(vn)))ra(n,a)}' +
+      'else if(kl==="href"||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"){if(badU(v))ra(n,a)}' +
+      'else if(k==="ping"){ps=v.split(/[\\t\\n\\f\\r ]+/);for(j=0;j<ps.length;j++)if(ps[j]&&badU(ps[j])){ra(n,a);break}}' +
+      'else if(k==="srcset"){ps=v.split(",");for(j=0;j<ps.length;j++){var cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&badU(cu)){ra(n,a);break}}}' +
       'else if(k==="style"){ra(n,a);sg=Object.getPrototypeOf?gp(Object.getPrototypeOf(n),"style"):null;st=sg?sg.call(n):n.style;if(st)st.cssText=v}}' +
       'if(tn==="template"){co=null;try{co=gCo?gCo.call(n):n.content}catch(e){}if(co&&nt(co)===11)q.push(co)}}' +
       'for(x=gLc?gLc.call(n):n.lastChild;x;x=gPs?gPs.call(x):x.previousSibling)q.push(x)}' +
@@ -314,11 +335,17 @@ const RUNTIME_HELPERS = {
   setAttr: {
     base: '__jsaSetAttr',
     code: 'function %NAME%(e,ns,a,v,isNs,ug,bs){' +
-      'var s=String(a),l=s.toLowerCase(),k=isNs&&l.indexOf(":")>=0?l.slice(l.indexOf(":")+1):l;' +
+      'var s=String(a),l=s.toLowerCase(),k=isNs&&l.indexOf(":")>=0?l.slice(l.indexOf(":")+1):l,' +
+      'tn=e&&e.localName?String(e.localName).toLowerCase():"";' +
       'if(k.slice(0,2)==="on"||k==="srcdoc")return;' +
+      'if(tn==="animate"||tn==="set"||tn==="animatetransform"){' +
+      'if(k==="attributename"&&/^\\s*(?:xlink:)?href\\s*$/i.test(String(v)))return;' +
+      'if((k==="to"||k==="values"||k==="from")&&/^\\s*(?:xlink:)?href\\s*$/i.test(String((e.getAttribute&&(e.getAttribute("attributeName")||e.getAttribute("attributename")))||"")))return}' +
       'if(k==="style"){if(bs)return;if(e&&e.style)e.style.cssText=String(v);return}' +
-      'if(k==="href"||k==="src"||k==="action"||k==="formaction"||k==="data"||l==="xlink:href"||(l.indexOf(":")>=0&&l.slice(l.indexOf(":")+1)==="href")){' +
+      'if(k==="href"||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"||l==="xlink:href"||(l.indexOf(":")>=0&&l.slice(l.indexOf(":")+1)==="href")){' +
       'v=ug(v);if(v===undefined)return}' +
+      'else if(k==="ping"){var ps=String(v).split(/[\\t\\n\\f\\r ]+/),pi;for(pi=0;pi<ps.length;pi++)if(ps[pi]&&ug(ps[pi])===undefined)return}' +
+      'else if(k==="srcset"){var cs=String(v).split(","),ci;for(ci=0;ci<cs.length;ci++){var cu=cs[ci].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&ug(cu)===undefined)return}}' +
       'if(isNs)e.setAttributeNS(ns,s,v);else e.setAttribute(s,v)}',
   },
   // Scope chain of an inline event handler: element, form owner, document.
@@ -370,6 +397,7 @@ module.exports = {
   isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
+  isDangerousStaticAttrUrl,
   isValidHandlerBody,
   RUNTIME_HELPERS,
   untrustedSchemeClause,

@@ -383,9 +383,15 @@ function parseRegex(pattern, flags) {
       if (src.charCodeAt(i + 1) !== 0x3F) { groupCount++; continue; }
       if (src.charCodeAt(i + 2) === 0x3C && src.charCodeAt(i + 3) !== 0x3D && src.charCodeAt(i + 3) !== 0x21) {
         let j = i + 3;
-        if (j >= n || !isIdStart(src.charCodeAt(j))) return fail('unsupported group name');
+        if (j >= n || !isIdStart(src.charCodeAt(j))) {
+          const ch = j < n ? src.charCodeAt(j) : -1;
+          return fail((ch >= 128 || ch === 0x5C) ? 'unsupported group name' : 'invalid group name');
+        }
         while (j < n && isIdPart(src.charCodeAt(j))) j++;
-        if (src.charCodeAt(j) !== 0x3E) return fail('unsupported group name');
+        if (src.charCodeAt(j) !== 0x3E) {
+          const ch = j < n ? src.charCodeAt(j) : -1;
+          return fail((ch >= 128 || ch === 0x5C) ? 'unsupported group name' : 'invalid group name');
+        }
         const name = src.slice(i + 3, j);
         if (groupNames.indexOf(name) !== -1) return fail('unsupported: duplicate group name');
         groupNames.push(name);

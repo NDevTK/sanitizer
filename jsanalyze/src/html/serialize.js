@@ -181,7 +181,8 @@ function tagMatchesSource(tok, isEnd) {
   if (tag.tagName !== tok.tagName) return false;
   if (tok.tagRaw != null && tok.tagRaw !== tag.tagRaw) return false;
   if (isEnd) return true;
-  if ((tok.type === TOK_SELF) && !tag.selfClosing) return false;
+  const wantSelf = tok.type === TOK_SELF || !!tok.selfClosing;
+  if (wantSelf !== !!tag.selfClosing) return false;
   const attrs = tok.attrs;
   if (!Array.isArray(attrs) || attrs.length !== tag.attrs.length) return false;
   for (let k = 0; k < attrs.length; k++) {
@@ -249,7 +250,7 @@ function writeStartTag(tok) {
       out += ' ' + nameOut + '=' + q + writeAttrValue(value, q) + q;
     }
   }
-  return out + (tok.type === TOK_SELF ? ' />' : '>');
+  return out + ((tok.type === TOK_SELF || !!tok.selfClosing) ? ' />' : '>');
 }
 
 function writeEndTag(tok) {
@@ -643,30 +644,50 @@ function sniffHtml(text) {
   return isAsciiAlpha(c) || c === 33 /* ! */ || c === 47 /* / */ || c === 63 /* ? */;
 }
 
+function isAsciiWhitespaceCode(c) {
+  return c === 0x20 || c === 0x09 || c === 0x0A || c === 0x0C || c === 0x0D;
+}
+
 function parseSrcsetUrls(srcsetStr) {
-  const s = String(srcsetStr == null ? '' : srcsetStr).trim();
-  if (!s) return [];
-  const out = [];
-  // WHATWG srcset candidate splitting: each candidate is `<url> [descriptor]`,
-  // separated by commas; a URL itself may contain internal commas when followed
-  // by non-whitespace (e.g. CDN transform params `w_100,h_100/a.jpg 1x, b.jpg 2x`).
-  let i = 0;
+  const s = String(srcsetStr == null ? '' : srcsetStr);
   const n = s.length;
+  if (n === 0) return [];
+  const out = [];
+  // WHATWG HTML §4.8.4.3.6 "Parsing a srcset attribute":
+  // ASCII whitespace only (TAB, LF, FF, CR, SPACE — never Unicode NBSP),
+  // internal commas preserved unless trailing on the URL, and commas inside
+  // parenthesized descriptors ignored via the descriptor tokenizer state machine.
+  let i = 0;
   while (i < n) {
-    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === ',')) i++;
+    while (i < n && (isAsciiWhitespaceCode(s.charCodeAt(i)) || s.charCodeAt(i) === 0x2C /* , */)) i++;
     if (i >= n) break;
     const urlStart = i;
-    while (i < n && s[i] !== ' ' && s[i] !== '\t' && s[i] !== '\n' && s[i] !== '\r') {
-      if (s[i] === ',') {
-        if (i + 1 >= n || /\s/.test(s[i + 1])) break;
-      }
-      i++;
-    }
+    while (i < n && !isAsciiWhitespaceCode(s.charCodeAt(i))) i++;
     let url = s.slice(urlStart, i);
-    while (url.endsWith(',')) url = url.slice(0, -1);
+    if (url.endsWith(',')) {
+      while (url.endsWith(',')) url = url.slice(0, -1);
+      if (url) out.push(url);
+      continue;
+    }
     if (url) out.push(url);
-    while (i < n && s[i] !== ',') i++;
-    if (i < n && s[i] === ',') i++;
+    while (i < n && isAsciiWhitespaceCode(s.charCodeAt(i))) i++;
+    // Descriptor tokenizer: 0 = in descriptor, 1 = in parens, 2 = after descriptor.
+    let state = 0;
+    while (i < n) {
+      const c = s.charCodeAt(i);
+      if (state === 0) {
+        if (isAsciiWhitespaceCode(c)) { state = 2; i++; }
+        else if (c === 0x2C /* , */) { i++; break; }
+        else if (c === 0x28 /* ( */) { state = 1; i++; }
+        else { i++; }
+      } else if (state === 1) {
+        if (c === 0x29 /* ) */) { state = 0; i++; }
+        else { i++; }
+      } else {
+        if (isAsciiWhitespaceCode(c)) { i++; }
+        else { state = 0; }
+      }
+    }
   }
   return out;
 }

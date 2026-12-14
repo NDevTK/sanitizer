@@ -70,6 +70,7 @@ const CSS_URL_STYLE_PROPS = new Set([
   'mask', 'maskimage', 'mask-image', 'webkitmaskimage', '-webkit-mask-image',
   'borderimage', 'borderimagesource', 'border-image', 'border-image-source',
   'cursor', 'shapeoutside', 'shape-outside',
+  'filter', 'backdropfilter', 'backdrop-filter', 'clippath', 'clip-path', 'content',
 ]);
 
 const TEXT_INSERT_METHODS = new Set([
@@ -86,10 +87,11 @@ function isIdentCharCode(c) {
     (c >= 97 && c <= 122) || c === 45 || c === 95 || c >= 128;
 }
 
-// Iterative CSS lexer extracting `@import` targets and `url(...)` resources
-// while ignoring CSS comments, ignoring `url(...)` inside CSS string property
-// values (e.g. `content: "url(...)"`), handling quoted URLs containing `)` in
-// both `@import` and `url()`, and tracking `@font-face` blocks so extensionless
+// Iterative CSS lexer extracting `@import` targets, `url(...)`, and
+// `image-set(...)` / `-webkit-image-set(...)` resources while ignoring CSS
+// comments, ignoring `url(...)` inside CSS string property values (e.g.
+// `content: "url(...)"`), handling quoted URLs containing `)` in both
+// `@import` and `url()`, and tracking `@font-face` blocks so extensionless
 // font URLs route to `font-src`.
 function extractCssResources(cssText) {
   const s = String(cssText || '');
@@ -163,6 +165,51 @@ function extractCssResources(cssText) {
     return trimmed || null;
   }
 
+  function readImageSetArgs() {
+    // Assumes caller already positioned right after `image-set(` or `-webkit-image-set(`.
+    let depth = 1;
+    while (i < n && depth > 0) {
+      const ch = s[i];
+      if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+        const end = s.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      if (ch === ')') { depth--; i++; continue; }
+      if (ch === '(') { depth++; i++; continue; }
+      if ((ch === 'u' || ch === 'U') && i + 4 <= n &&
+          s.slice(i, i + 4).toLowerCase() === 'url(' &&
+          (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
+        i += 4;
+        const u = readUrlArg();
+        if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+        continue;
+      }
+      if ((ch === 't' || ch === 'T') && i + 5 <= n &&
+          s.slice(i, i + 5).toLowerCase() === 'type(' &&
+          (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
+        // Skip MIME argument of `type("image/avif")` so it is not read as a URL.
+        i += 5;
+        let td = 1;
+        while (i < n && td > 0) {
+          if (s[i] === '"' || s[i] === "'") readCssString();
+          else if (s[i] === '(') { td++; i++; }
+          else if (s[i] === ')') { td--; i++; }
+          else i++;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const str = readCssString().trim();
+        if (depth === 1 && str) {
+          urls.push({ url: str, inFontFace: fontFaceDepth !== null });
+        }
+        continue;
+      }
+      i++;
+    }
+  }
+
   while (i < n) {
     const ch = s[i];
     if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
@@ -229,6 +276,22 @@ function extractCssResources(cssText) {
       i += 4;
       const u = readUrlArg();
       if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      continue;
+    }
+    if ((ch === 'i' || ch === 'I') &&
+        i + 10 <= n &&
+        s.slice(i, i + 10).toLowerCase() === 'image-set(' &&
+        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
+      i += 10;
+      readImageSetArgs();
+      continue;
+    }
+    if (ch === '-' &&
+        i + 18 <= n &&
+        s.slice(i, i + 18).toLowerCase() === '-webkit-image-set(' &&
+        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
+      i += 18;
+      readImageSetArgs();
       continue;
     }
     i++;
@@ -446,6 +509,7 @@ async function derive(input, options) {
     if (!cssVal) return;
     const forceFont = !!(opts && opts.forceFont);
     const urlProp = !!(opts && opts.urlProp);
+    const declList = !!(opts && opts.declList);
     const fullRule = !!(opts && opts.fullRule);
     const srcTag = sourceLabel || 'css-api';
 
@@ -506,15 +570,19 @@ async function derive(input, options) {
       if (forceFont) {
         fontSrc.add('*');
         sources['font-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-      } else if (urlProp) {
+      } else if (urlProp || declList) {
         imgSrc.add('*');
         sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-      } else if (fullRule && !prefix) {
-        // Completely dynamic CSS rule text (e.g. `sheet.replaceSync(userCss)`).
+      } else if (fullRule) {
+        // Dynamic CSS rule text (e.g. `style.textContent = userCss` or
+        // `sheet.replaceSync("body { " + userCss + " }")`) may introduce
+        // arbitrary `url(...)`, `@import`, or `@font-face` fetches.
         imgSrc.add('*');
         sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
         styleSrc.add('*');
         sources['style-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        fontSrc.add('*');
+        sources['font-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
       }
     }
   }
@@ -532,12 +600,11 @@ async function derive(input, options) {
     if (!key) return;
     const a = String(attrName || '').toLowerCase();
     if (a !== 'rel' && a !== 'as') return;
-    const vals = [];
-    collectConcreteStrings(val, vals);
-    if (vals.length === 0) return;
+    const strs = V.concreteStrings(val);
     let rec = linkMetaByKey.get(key);
-    if (!rec) { rec = { rels: new Set(), ases: new Set() }; linkMetaByKey.set(key, rec); }
-    for (const s of vals) {
+    if (!rec) { rec = { rels: new Set(), ases: new Set(), hasDynamicAs: false }; linkMetaByKey.set(key, rec); }
+    if (a === 'as' && !strs.complete) rec.hasDynamicAs = true;
+    for (const s of strs.values) {
       if (a === 'rel') {
         for (const tok of s.toLowerCase().split(/\s+/)) {
           if (tok) rec.rels.add(tok);
@@ -565,20 +632,20 @@ async function derive(input, options) {
   function routeLinkHref(val, site, target) {
     const key = targetKeyOf(target);
     const meta = key ? linkMetaByKey.get(key) : null;
-    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0)) {
+    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0 && !meta.hasDynamicAs)) {
       addOrigins(val, styleSrc, sources['style-src'], site, originOpts);
       return;
     }
     const dirs = new Set();
     for (const asVal of meta.ases) {
-      if (asVal === 'script') dirs.add('script-src');
+      if (asVal === 'script' || asVal === 'audioworklet' || asVal === 'paintworklet') dirs.add('script-src');
       else if (asVal === 'font') dirs.add('font-src');
       else if (asVal === 'style') dirs.add('style-src');
       else if (asVal === 'image') dirs.add('img-src');
       else if (asVal === 'audio' || asVal === 'video' || asVal === 'track') dirs.add('media-src');
       else if (asVal === 'fetch') dirs.add('connect-src');
-      else if (asVal === 'worker' || asVal === 'sharedworker') dirs.add('worker-src');
-      else if (asVal === 'document') dirs.add('frame-src');
+      else if (asVal === 'worker' || asVal === 'sharedworker' || asVal === 'serviceworker') dirs.add('worker-src');
+      else if (asVal === 'document' || asVal === 'iframe') dirs.add('frame-src');
       else if (asVal === 'object' || asVal === 'embed') dirs.add('object-src');
     }
     for (const relVal of meta.rels) {
@@ -587,12 +654,42 @@ async function derive(input, options) {
       else if (relVal === 'icon' || relVal === 'apple-touch-icon' || relVal === 'mask-icon') dirs.add('img-src');
       else if (relVal === 'manifest') dirs.add('manifest-src');
     }
+    if (meta.hasDynamicAs) {
+      dirs.add('script-src');
+      dirs.add('style-src');
+      dirs.add('img-src');
+      dirs.add('font-src');
+      dirs.add('connect-src');
+      dirs.add('media-src');
+    }
     for (const dir of dirs) {
       const targetSet = directiveSets[dir];
       const targetList = sources[dir];
       if (targetSet && targetList) {
         addOrigins(val, targetSet, targetList, site, originOpts);
       }
+    }
+  }
+
+  function addPingValue(val, site) {
+    if (!val) return;
+    for (const vr of V.variants(val)) {
+      const strs = V.concreteStrings(vr);
+      if (strs.complete) {
+        for (const s of strs.values) {
+          for (const tok of s.split(/[\t\n\f\r ]+/)) {
+            if (!tok) continue;
+            const origin = originOf(tok, originOpts);
+            if (origin) {
+              connectSrc.add(origin);
+              sources['connect-src'].push({ origin, site, source: 'ping' });
+            }
+          }
+        }
+        continue;
+      }
+      connectSrc.add('*');
+      sources['connect-src'].push({ origin: '*', site, source: 'ping.dynamic', labels: V.labels(vr) });
     }
   }
 
@@ -611,7 +708,7 @@ async function derive(input, options) {
     if (attr === 'src') {
       if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
       else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts);
-      else if (/Img|Image/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
+      else if (/Img|Image|Input/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site, originOpts);
       else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts);
       return;
@@ -620,11 +717,15 @@ async function derive(input, options) {
       addSrcsetValue(val, site);
       return;
     }
+    if (attr === 'ping') {
+      addPingValue(val, site);
+      return;
+    }
     if (attr === 'href') {
       if (/Link/i.test(t)) routeLinkHref(val, site, target);
       else if (/Base/i.test(t)) addOrigins(val, baseUri, sources['base-uri'], site, baseUriOriginOpts);
       else if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
-      else if (isXlink || /Img|Image/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
+      else if (isXlink || /Img|Image|Use/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       return;
     }
     if (attr === 'data' && /Object/i.test(t)) {
@@ -715,6 +816,12 @@ async function derive(input, options) {
       continue;
     }
 
+    if (eff.kind === 'wasm-compile') {
+      scriptSrc.add("'wasm-unsafe-eval'");
+      sources['script-src'].push({ origin: "'wasm-unsafe-eval'", site: c.site, source: 'wasm' });
+      continue;
+    }
+
     if (eff.kind === 'code-eval') {
       if (eff.form === 'eval' || eff.form === 'function-ctor') {
         needsUnsafeEval = true;
@@ -735,19 +842,19 @@ async function derive(input, options) {
       const val = m.args && m.args[0];
       if (prop === 'src' || prop === 'srcset' || prop === 'href' || prop === 'data' ||
           prop === 'action' || prop === 'formaction' || prop === 'formAction' ||
-          prop === 'poster' || prop === 'srcdoc') {
+          prop === 'poster' || prop === 'ping' || prop === 'srcdoc') {
         routeElementUrl(t, prop, val, m.site, m.target, null);
       } else if (prop === 'textContent' || prop === 'text' || prop === 'innerText') {
         if (/Script/i.test(t)) {
           needsUnsafeInlineScript = true;
         } else if (/Style/i.test(t)) {
           needsUnsafeInlineStyle = true;
-          addCssValueOrigins(val, m.site, 'dom-style-el', { fullRule: false });
+          addCssValueOrigins(val, m.site, 'dom-style-el', { fullRule: true });
         }
       } else if (t === 'CSSStyleDeclaration') {
         const lowerProp = String(prop || '').toLowerCase();
         if (lowerProp === 'csstext') {
-          addCssValueOrigins(val, m.site, 'dom-style', { urlProp: false, fullRule: false });
+          addCssValueOrigins(val, m.site, 'dom-style', { declList: true });
         } else if (CSS_URL_STYLE_PROPS.has(lowerProp)) {
           addCssValueOrigins(val, m.site, 'dom-style', { urlProp: true });
         }
@@ -770,7 +877,7 @@ async function derive(input, options) {
           needsUnsafeInlineScript = true;
         } else if (localName === 'style') {
           needsUnsafeInlineStyle = true;
-          addCssValueOrigins(valArg, m.site, 'dom-style-attr', { urlProp: false, fullRule: false });
+          addCssValueOrigins(valArg, m.site, 'dom-style-attr', { declList: true });
         } else {
           routeElementUrl(t, attrName, valArg, m.site, m.target, nsUri);
         }
@@ -795,10 +902,12 @@ async function derive(input, options) {
       } else if (/Style/i.test(t)) {
         needsUnsafeInlineStyle = true;
         for (const arg of m.args || []) {
-          const argStr = V.asConcrete(arg);
-          if (typeof argStr === 'string') {
-            addCssTextOrigins(argStr, m.site, 'dom-style-el', false);
+          if (!arg) continue;
+          let cssArg = arg;
+          if (V.hasType(arg, 'Text') || V.hasType(arg, 'Node')) {
+            cssArg = V.prop(arg, 'data') || V.prop(arg, 'textContent') || arg;
           }
+          addCssValueOrigins(cssArg, m.site, 'dom-style-el', { fullRule: true });
         }
       }
     }

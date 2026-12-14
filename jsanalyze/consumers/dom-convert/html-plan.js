@@ -66,8 +66,25 @@ function elementNsFor(tag, parentNs) {
   return parentNs || null;
 }
 
-function childNsFor(tag, elemNs) {
+function childNsFor(tag, elemNs, attrs) {
   if (elemNs === SVG_NS && (tag === 'foreignobject' || tag === 'desc' || tag === 'title')) {
+    return null;
+  }
+  if (elemNs === MATHML_NS && MATHML_TEXT_INTEGRATION.has(tag)) {
+    if (tag === 'annotation-xml') {
+      const enc = Array.isArray(attrs)
+        ? attrs.find(a => a && String(a.name || '').toLowerCase() === 'encoding')
+        : null;
+      let encVal = '';
+      if (enc) {
+        if (enc.value != null) encVal = String(enc.value);
+        else if (Array.isArray(enc.parts) && enc.parts.every(p => p.lit !== undefined)) {
+          encVal = enc.parts.map(p => p.lit).join('');
+        }
+      }
+      const norm = encVal.trim().toLowerCase();
+      return (norm === 'text/html' || norm === 'application/xhtml+xml') ? null : elemNs;
+    }
     return null;
   }
   return elemNs;
@@ -518,7 +535,13 @@ function sameShape(a, b) {
 function parseInChain(src, chain) {
   const last = chain && chain.length ? chain[chain.length - 1] : null;
   if (!last) return html.parse(src);
-  if (HTML_CAPS.context) return htmlParseWithContext(src, last.tag);
+  if (HTML_CAPS.context) {
+    if (last.ns) {
+      const ns = last.ns === SVG_NS ? 'svg' : (last.ns === MATHML_NS ? 'mathml' : 'html');
+      return htmlParseWithContext(src, { tag: last.tag, namespace: ns });
+    }
+    return htmlParseWithContext(src, last.tag);
+  }
   if (last.ns) {
     // Foreign content is tokenized differently (self-closing tags, raw
     // text, namespaces): parse inside a foreign root and unwrap it.
@@ -1397,7 +1420,7 @@ function buildTemplateCore(fc, parts, K) {
       const fr = walk.pop();
       for (const n of fr.nodes) {
         if (n.t === 'slot') slotChains[n.index] = fr.chain;
-        else if (n.t === 'el') walk.push({ nodes: n.kids, chain: fr.chain.concat([{ tag: n.tag, ns: childNsFor(n.tag, n.ns) }]) });
+        else if (n.t === 'el') walk.push({ nodes: n.kids, chain: fr.chain.concat([{ tag: n.tag, ns: childNsFor(n.tag, n.ns, n.attrs) }]) });
       }
     }
   }

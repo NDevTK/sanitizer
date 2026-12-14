@@ -91,6 +91,9 @@ function createProps(deps) {
       }
       nextCell = Object.freeze(nextObj);
     }
+    if (!isSym && (D.cellMeta(nextCell, 'splitSource') || D.cellMeta(nextCell, 'splitSep'))) {
+      nextCell = D.cellDeleteMeta(nextCell, 'splitSource', 'splitSep');
+    }
     return { state: replaceHeapCell(state, objVal.objId, nextCell, false), result: D.concrete(true, 'boolean', loc), failed: false };
   }
 
@@ -225,6 +228,8 @@ function createProps(deps) {
             }
           } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
+          } else if (vc && !isSymKey && (D.cellMeta(vc, 'splitSource') || D.cellMeta(vc, 'splitSep'))) {
+            nextState = replaceHeapCell(nextState, v.objId, D.cellDeleteMeta(vc, 'splitSource', 'splitSep'), false);
           }
         }
       }
@@ -2835,6 +2840,12 @@ function createProps(deps) {
       if (!cell || !cell.fields) continue;
       const isArr = cell.kind === 'Array' || variant.typeName === 'Array';
       let wroteAny = false;
+      if (isArr && (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep'))) {
+        const curCell = D.overlayGet(cur.heap, variant.objId);
+        if (curCell) {
+          cur = replaceHeapCell(cur, variant.objId, D.cellDeleteMeta(curCell, 'splitSource', 'splitSep'), false);
+        }
+      }
       if (key && key.kind === D.V.INTERVAL) {
         for (const k in cell.fields) {
           const n = Number(k);

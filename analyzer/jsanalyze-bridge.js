@@ -181,6 +181,7 @@
         contextUrl: options && options.contextUrl,
         accept: engineOpts.accept,
         smtTimeoutMs: engineOpts.smtTimeoutMs,
+        z3: engineOpts.z3,
         signal: engineOpts.signal,
       });
     }
@@ -351,6 +352,7 @@
     try {
       trace = await analyseAll(files, options);
     } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
       console.error('[analyzer] analyse failed:', e && (e.stack || e.message));
       var fallbackWarnings = [{
         severity: 'error',

@@ -384,12 +384,42 @@ function staticValue(rootNode, env) {
                 popFrame((b.kind === 'var' || b.kind === 'let') ? { values: [undefined] } : null);
                 break;
               }
-              // A `var` read textually before its initialiser in the same function
-              // still holds `undefined`.
-              if (b.kind === 'var' && b.declarator && node.start < b.declarator.end &&
+              // A `var` read textually before its initialiser in the same function,
+              // or whose initialiser sits inside a conditional/branching construct
+              // that does not enclose this read, may still hold `undefined`.
+              if (b.kind === 'var' && b.declarator &&
                   env.scopes.enclosingFunction(node) === env.scopes.enclosingFunction(b.declarator)) {
-                popFrame(null);
-                break;
+                if (node.start < b.declarator.end) {
+                  popFrame(null);
+                  break;
+                }
+                const fnNode = env.scopes.enclosingFunction(b.declarator);
+                let conditionalDecl = false;
+                let cur = b.declarator;
+                while (cur && cur !== fnNode) {
+                  const lk = env.scopes.link(cur);
+                  const par = lk && lk.parent;
+                  if (!par) break;
+                  const isBranching =
+                    (par.type === 'IfStatement' && (lk.key === 'consequent' || lk.key === 'alternate')) ||
+                    (par.type === 'SwitchCase' && lk.key === 'consequent') ||
+                    (par.type === 'ForStatement' && (lk.key === 'body' || lk.key === 'update')) ||
+                    ((par.type === 'ForInStatement' || par.type === 'ForOfStatement' ||
+                      par.type === 'WhileStatement') && lk.key === 'body') ||
+                    (par.type === 'CatchClause' && lk.key === 'body') ||
+                    (par.type === 'TryStatement' && lk.key === 'block') ||
+                    (par.type === 'ConditionalExpression' && (lk.key === 'consequent' || lk.key === 'alternate')) ||
+                    (par.type === 'LogicalExpression' && lk.key === 'right');
+                  if (isBranching && !(node.start >= cur.start && node.end <= cur.end)) {
+                    conditionalDecl = true;
+                    break;
+                  }
+                  cur = par;
+                }
+                if (conditionalDecl) {
+                  popFrame(null);
+                  break;
+                }
               }
               if (activeBindings.has(b)) {
                 popFrame(lookupMayBeBinding(b, env));
@@ -423,7 +453,13 @@ function staticValue(rootNode, env) {
               break;
             }
             if (node.computed) {
-              const els = staticArrayElements(node.object, env);
+              const propSv = node.property ? staticValue(node.property, env) : null;
+              const propIsNumeric = !!(propSv && (
+                propSv.type === 'number' ||
+                (Array.isArray(propSv.values) && propSv.values.length > 0 &&
+                  propSv.values.every(v => typeof v === 'number'))
+              ));
+              const els = propIsNumeric ? staticArrayElements(node.object, env) : null;
               if (els) {
                 replaceTop({
                   kind: 'UNION',

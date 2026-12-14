@@ -408,13 +408,11 @@ async function convertProjectDetailed(files, options) {
     const pageScriptList = [];
     const orderedTokens = html.tokenize(result.html);
     let htmlRewrittenForExternal = false;
-    let svgDepth = 0;
     for (const tok of orderedTokens) {
-      if (tok.type === 'start' && tok.tagName === 'svg') { svgDepth++; continue; }
-      if (tok.type === 'end' && tok.tagName === 'svg') { if (svgDepth > 0) svgDepth--; continue; }
       if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
+      if (tok.inert || tok.ignored) continue;
       if (!isJsScriptTag(tok.attrs)) continue;
-      const srcAttr = svgDepth > 0
+      const srcAttr = tok.ns === 'svg'
         ? (tok.attrs || []).find(a => a.name === 'href' || a.name === 'xlink:href' || a.name === 'src')
         : (tok.attrs || []).find(a => a.name === 'src');
       if (!srcAttr) continue;

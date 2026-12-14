@@ -521,15 +521,16 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
             htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: srcLabel });
           } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
             htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: srcLabel });
-          } else if (relTokens.includes('modulepreload') || asAttr === 'script') {
+          } else if (relTokens.includes('modulepreload') || asAttr === 'script' ||
+              asAttr === 'audioworklet' || asAttr === 'paintworklet') {
             htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: srcLabel });
           } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
             htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: srcLabel });
           } else if (asAttr === 'fetch') {
             htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'worker' || asAttr === 'sharedworker') {
+          } else if (asAttr === 'worker' || asAttr === 'sharedworker' || asAttr === 'serviceworker') {
             htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'document') {
+          } else if (asAttr === 'document' || asAttr === 'iframe') {
             htmlResources.directives.push({ directive: 'frame-src', url: attrs.href, site, source: srcLabel });
           } else if (asAttr === 'object' || asAttr === 'embed') {
             htmlResources.directives.push({ directive: 'object-src', url: attrs.href, site, source: srcLabel });
@@ -551,10 +552,18 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
             htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: srcLabel });
           }
         }
-      } else if ((tag === 'image' || tag === 'feimage') && tok.ns === 'svg') {
+      } else if ((tag === 'image' || tag === 'feimage' || tag === 'use') && tok.ns === 'svg') {
         const imgUrl = attrs.href || attrs['xlink:href'];
         if (imgUrl) {
           htmlResources.directives.push({ directive: 'img-src', url: imgUrl, site, source: srcLabel });
+        }
+      } else if (tag === 'a' || tag === 'area') {
+        if (attrs.ping) {
+          for (const pingUrl of String(attrs.ping).split(/[\t\n\f\r ]+/)) {
+            if (pingUrl) {
+              htmlResources.directives.push({ directive: 'connect-src', url: pingUrl, site, source: srcLabel });
+            }
+          }
         }
       } else if (tag === 'iframe' || tag === 'frame') {
         if (attrs.src) {

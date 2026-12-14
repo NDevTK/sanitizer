@@ -10,15 +10,13 @@ const { html, ast: AST, parse } = require('../../src/index.js');
 const {
   SVG_NS,
   MATHML_NS,
-  VOID_TAGS,
-  SVG_HTML_INTEGRATION,
-  MATHML_TEXT_INTEGRATION,
   lineStartsOf,
   isUrlAttr,
   isEventAttr,
   isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
+  isDangerousStaticAttrUrl,
   isValidHandlerBody,
 } = require('./runtime-helpers.js');
 
@@ -196,35 +194,6 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     return -1;
   }
 
-  function advanceNsStack(nsStack, tok) {
-    if (tok.type === 'end') {
-      for (let k = nsStack.length - 1; k >= 0; k--) {
-        if (nsStack[k].tag === tok.tagName) {
-          nsStack.length = k;
-          break;
-        }
-      }
-      return;
-    }
-    if (tok.type !== 'start') return;
-    const top = nsStack.length ? nsStack[nsStack.length - 1] : null;
-    const parentNs = (top && !top.htmlInside) ? top.ns : null;
-    const tag = tok.tagName;
-    if (tag === 'svg' || tag === 'math') {
-      nsStack.push({ tag, ns: tag === 'svg' ? SVG_NS : MATHML_NS, htmlInside: false });
-    } else if (parentNs === SVG_NS && SVG_HTML_INTEGRATION.has(tag)) {
-      nsStack.push({ tag, ns: SVG_NS, htmlInside: true });
-    } else if (parentNs === MATHML_NS && MATHML_TEXT_INTEGRATION.has(tag)) {
-      nsStack.push({ tag, ns: MATHML_NS, htmlInside: true });
-    } else if (top && top.htmlInside && !VOID_TAGS.has(tag)) {
-      nsStack.push({ tag, ns: null, htmlInside: true });
-    }
-  }
-  function currentNs(nsStack) {
-    const top = nsStack.length ? nsStack[nsStack.length - 1] : null;
-    return (top && !top.htmlInside) ? top.ns : null;
-  }
-
   function isShadowRootTemplate(tok) {
     if (!tok || !Array.isArray(tok.attrs)) return false;
     for (const a of tok.attrs) {
@@ -284,30 +253,17 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
   // First walk: extract executable inline <script> and <style> blocks
   // into external files. Non-JS script types (application/json, importmap,
   // application/ld+json, text/template, etc.) are preserved untouched.
-  // Content inside inert <template> is skipped, while live Declarative Shadow
-  // DOM (`<template shadowrootmode="open"|"closed">`) extracts inline scripts
-  // and styles in place so strict CSP is upheld.
-  const nsStack1 = [];
-  const tplStack1 = [];
+  // Content inside inert <template> (`tok.inert`) is skipped, while live
+  // Declarative Shadow DOM (`<template shadowrootmode="open"|"closed">`)
+  // extracts inline scripts and styles in place so strict CSP is upheld.
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
-    if (tok.type === 'end') {
-      if (tok.tagName === 'template' && currentNs(nsStack1) === null && tplStack1.length > 0) tplStack1.pop();
-      advanceNsStack(nsStack1, tok);
-      continue;
-    }
     if (tok.type !== 'start') continue;
-    const curNs = currentNs(nsStack1);
-    if (tok.tagName === 'template' && curNs === null) {
-      const inInert = tplStack1.some(isSh => !isSh);
-      tplStack1.push(!inInert && isShadowRootTemplate(tok));
-      continue;
-    }
 
-    const inInertTpl1 = tplStack1.some(isSh => !isSh);
+    const inInertTpl1 = !!tok.inert;
+    const inSvg = tok.ns === 'svg';
 
     if (tok.tagName === 'script') {
-      const inSvg = curNs === SVG_NS;
       const hasExtRef = inSvg
         ? tok.attrs.some(a => a.name === 'href' || a.name === 'xlink:href')
         : tok.attrs.some(a => a.name === 'src');
@@ -351,7 +307,6 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     }
 
     if (tok.tagName === 'style') {
-      const inSvg = curNs === SVG_NS;
       const closeIdx = findRawClose(ti, 'style');
       if (closeIdx < 0) continue;
       let body = '';
@@ -403,8 +358,6 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       ti = closeIdx;
       continue;
     }
-
-    advanceNsStack(nsStack1, tok);
   }
 
   // Pick free handler filename after scripts/styles have been allocated so they never collide.
@@ -418,20 +371,18 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
   const existingHandlerValues = new Set();
   const existingHandlerCounts = Object.create(null);
   {
-    const scanNs = [];
-    let scanTpl = 0;
+    let scanShadowTpl = 0;
     for (const tok of tokens) {
       if (tok.type === 'end') {
-        if (tok.tagName === 'template' && currentNs(scanNs) === null && scanTpl > 0) scanTpl--;
-        advanceNsStack(scanNs, tok);
+        if (tok.tagName === 'template' && scanShadowTpl > 0) scanShadowTpl--;
         continue;
       }
       if (tok.type !== 'start' && tok.type !== 'self') continue;
-      if (tok.type === 'start' && tok.tagName === 'template' && currentNs(scanNs) === null) {
-        scanTpl++;
+      if (tok.type === 'start' && tok.tagName === 'template' && !tok.ns && !tok.inert) {
+        scanShadowTpl++;
         continue;
       }
-      if (scanTpl === 0 && Array.isArray(tok.attrs)) {
+      if (!tok.inert && !tok.ignored && scanShadowTpl === 0 && Array.isArray(tok.attrs)) {
         const seen = new Set();
         for (const a of tok.attrs) {
           if (seen.has(a.name)) continue;
@@ -444,7 +395,6 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
           }
         }
       }
-      advanceNsStack(scanNs, tok);
     }
   }
 
@@ -464,28 +414,27 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
 
   // Second walk: for each start/self tag, extract inline event handlers +
   // style attributes + javascript: URLs (href, action, formaction, src, data,
-  // xlink:href), strip srcdoc/unsafe data:/vbscript: URLs and SVG href animations.
+  // xlink:href, srcset, poster, ping, background), strip srcdoc/unsafe
+  // data:/vbscript: URLs and SVG href animations.
   let firstResourceHandlerElem = null;
   let lastHandlerElement = null;
-  const nsStack2 = [];
-  const tplStack2 = [];
+  let shadowTplDepth2 = 0;
   for (let ti = 0; ti < tokens.length; ti++) {
     const tok = tokens[ti];
     if (tok.type === 'end') {
-      if (tok.tagName === 'template' && currentNs(nsStack2) === null && tplStack2.length > 0) tplStack2.pop();
-      advanceNsStack(nsStack2, tok);
+      if (tok.tagName === 'template' && shadowTplDepth2 > 0) shadowTplDepth2--;
       continue;
     }
     if (tok.type !== 'start' && tok.type !== 'self') continue;
-    const curNs2 = currentNs(nsStack2);
-    if (tok.type === 'start' && tok.tagName === 'template' && curNs2 === null) {
-      const inInert = tplStack2.some(isSh => !isSh);
-      tplStack2.push(!inInert && isShadowRootTemplate(tok));
+    if (tok.type === 'start' && tok.tagName === 'template' && !tok.ns && !tok.inert && isShadowRootTemplate(tok)) {
+      shadowTplDepth2++;
       continue;
     }
 
     // Block `<meta http-equiv="refresh" content="...;url=javascript:...">` (and unsafe data:/vbscript:).
-    if (tok.tagName === 'meta' && curNs2 === null) {
+    // Note: `!tok.ns` relies on the HTML5 tree builder so foreign-content breakouts
+    // like `<svg><meta http-equiv="refresh" ...></svg>` are correctly seen as HTML.
+    if (tok.tagName === 'meta' && !tok.ns) {
       const heAttr = (tok.attrs || []).find(a => a.name === 'http-equiv');
       const contentAttr = (tok.attrs || []).find(a => a.name === 'content');
       if (heAttr && contentAttr && String(heAttr.value || '').trim().toLowerCase() === 'refresh') {
@@ -520,8 +469,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       }
     }
 
-    const inInertTemplate = tplStack2.some(isSh => !isSh);
-    const inShadowRoot = !inInertTemplate && tplStack2.some(isSh => isSh);
+    const inInertTemplate = !!tok.inert;
+    const inShadowRoot = !inInertTemplate && shadowTplDepth2 > 0;
     const rawEvents = [];
     let styleVal = null;
     let rawJsHref = null;
@@ -617,8 +566,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       }
       if ((attr.name === 'src' || attr.name === 'data' || isUrlAttr(attr.name)) &&
           attr.name !== 'href' && attr.name !== 'action' && attr.name !== 'formaction' &&
-          isDangerousStaticUrl(attr.value)) {
-        // Strip javascript:/vbscript:/unsafe data: from src, data, xlink:href, etc.
+          isDangerousStaticAttrUrl(attr.name, attr.value)) {
+        // Strip javascript:/vbscript:/unsafe data: from src, data, xlink:href, srcset, poster, ping, background, etc.
         report('blocked', 'script-url', tok,
           attr.name + ' with unsafe URL removed from <' + tok.tagName + '>', { attribute: attr.name });
         continue;
@@ -708,8 +657,6 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       }
     }
 
-    advanceNsStack(nsStack2, tok);
-
     if (events.length === 0 && jsHref === null && jsAction === null && !styleVal) {
       tok.attrs = keepAttrs;
       continue;
@@ -723,13 +670,13 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     const elementOps = events.filter(ev => !onWindow(ev)).length +
       (jsHref !== null ? 1 : 0) + (jsAction !== null ? 1 : 0) + styleDecls.length;
 
-    // Build the selector expression with safe JS string escaping.
+    // Build the selector expression with safe JS and CSS string escaping.
     let sel = null;
     if (elementOps > 0) {
       if (existingId && idCounts[existingId] === 1) {
         sel = 'document.getElementById(' + jsSingleQuote(existingId) + ')';
       } else if (existingDataHandler !== null && existingHandlerCounts[existingDataHandler] === 1) {
-        sel = 'document.querySelector(' + jsSingleQuote('[data-handler=' + JSON.stringify(existingDataHandler) + ']') + ')';
+        sel = 'document.querySelector(' + jsSingleQuote('[data-handler=' + cssEscapeAttrString(existingDataHandler) + ']') + ')';
       } else {
         let handlerId;
         do {
@@ -822,8 +769,12 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
   // Insert deferred <link rel="stylesheet"> elements extracted from <svg><style>.
   if (deferredHeadLinks.length > 0) {
     let headAt = -1;
+    let tplDepth = 0;
     for (let ti = 0; ti < tokens.length; ti++) {
-      if (tokens[ti].type === 'end' && tokens[ti].tagName === 'head') { headAt = ti; break; }
+      const t = tokens[ti];
+      if (t.type === 'start' && t.tagName === 'template' && !t.ns) { tplDepth++; continue; }
+      if (t.type === 'end' && t.tagName === 'template' && tplDepth > 0) { tplDepth--; continue; }
+      if (tplDepth === 0 && t.type === 'end' && t.tagName === 'head') { headAt = ti; break; }
     }
     if (headAt < 0) headAt = 0;
     tokens.splice(headAt, 0, ...deferredHeadLinks);
@@ -832,9 +783,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
   // Where the handlers script goes: every element it looks up must exist,
   // and it should run before any later script — a script that follows the
   // last element with a handler may trigger events or add listeners of its
-  // own, and inline handlers come first. So: in front of the first script
-  // after that element; without one, right before </body>; without a
-  // </body>, at the very end.
+  // own, and inline handlers come first. Never insert inside inert <template>
+  // or foreign (<svg>/<math>) subtrees.
   if (jsLines.length) {
     if (usedPaths) usedPaths.add(handlersFull);
     const handlerTokens = [
@@ -847,12 +797,21 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     let at = -1;
     for (let ti = from + 1; from >= 0 && ti < tokens.length; ti++) {
       const t = tokens[ti];
-      if (t.type === 'start' && t.tagName === 'script' && isJsScriptTag(t.attrs)) { at = ti; break; }
+      if (t.type === 'start' && t.tagName === 'script' && !t.inert && !t.ns && isJsScriptTag(t.attrs)) {
+        at = ti;
+        break;
+      }
     }
     if (at < 0) {
-      for (let ti = tokens.length - 1; ti >= 0; ti--) {
-        if (tokens[ti].type === 'end' && tokens[ti].tagName === 'body') { at = ti; break; }
+      let tplDepth = 0;
+      let lastLiveBodyEnd = -1;
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const t = tokens[ti];
+        if (t.type === 'start' && t.tagName === 'template' && !t.ns) { tplDepth++; continue; }
+        if (t.type === 'end' && t.tagName === 'template' && tplDepth > 0) { tplDepth--; continue; }
+        if (tplDepth === 0 && t.type === 'end' && t.tagName === 'body') lastLiveBodyEnd = ti;
       }
+      if (lastLiveBodyEnd >= 0) at = lastLiveBodyEnd;
     }
     if (at < 0) {
       at = tokens.length;
@@ -869,7 +828,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
 
   // onload / onerror of an element may fire while the document is still
   // being parsed, long before the handlers script runs. A tiny recorder
-  // script placed in front of the first such element keeps those events.
+  // script placed in front of the first such element (outside foreign
+  // <svg>/<math> subtrees and inert <template>s) keeps those events.
   let early = null;
   if (firstResourceHandlerElem) {
     const earlySlot = peekName(baseName, '.handlers.early.js');
@@ -878,8 +838,21 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     early = { name: earlySlot.full, relName: earlyRel, content: EARLY_RECORDER_SOURCE };
     const firstIdx = tokens.indexOf(firstResourceHandlerElem);
     let at = firstIdx >= 0 ? firstIdx : 0;
+    if (firstIdx >= 0 && firstResourceHandlerElem.ns) {
+      for (let ti = firstIdx; ti >= 0; ti--) {
+        const t = tokens[ti];
+        if (t.type === 'start' && !t.inert && (t.tagName === 'svg' || t.tagName === 'math')) {
+          at = ti;
+          break;
+        }
+      }
+    }
+    let tplDepth = 0;
     for (let ti = 0; ti < at; ti++) {
-      if (tokens[ti].type === 'end' && tokens[ti].tagName === 'head') { at = ti; break; }
+      const t = tokens[ti];
+      if (t.type === 'start' && t.tagName === 'template' && !t.ns) { tplDepth++; continue; }
+      if (t.type === 'end' && t.tagName === 'template' && tplDepth > 0) { tplDepth--; continue; }
+      if (tplDepth === 0 && t.type === 'end' && t.tagName === 'head') { at = ti; break; }
     }
     tokens.splice(at, 0,
       { type: 'start', tagName: 'script', tagRaw: 'script',
@@ -897,6 +870,22 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     extractedStyles,
     diagnostics,
   };
+}
+
+// Escape a CSS attribute selector quoted string per CSSOM rules so newlines,
+// control characters, quotes, and backslashes round-trip identically.
+function cssEscapeAttrString(s) {
+  const str = String(s == null ? '' : s);
+  let out = '"';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    const cc = str.charCodeAt(i);
+    if (ch === '"' || ch === '\\') out += '\\' + ch;
+    else if (cc === 0) out += '\uFFFD';
+    else if (cc <= 0x1F || cc === 0x7F) out += '\\' + cc.toString(16) + ' ';
+    else out += ch;
+  }
+  return out + '"';
 }
 
 // Records load / error events of subresources until the handlers file has
@@ -945,7 +934,9 @@ function freshIn(code, base) {
 //     event's message, filename, lineno, colno and error;
 //   * its scope chain is: the element, the element's form owner (form
 //     associated elements only), the document, then the global scope — three
-//     nested `with` blocks, so the body text itself stays untouched;
+//     nested `with` blocks returning the closure so neither `event` nor `__r`
+//     is ever looked up inside `with` (immune to `<input name="event">` /
+//     `<input name="__r">` form-control shadowing);
 //   * `this` is the event's current target (the element, or window);
 //   * return value: `false` cancels the event; for window.onerror `true`
 //     cancels; for beforeunload any non-null value cancels and becomes
@@ -956,29 +947,33 @@ function inlineHandlerLines(target, eventName, rawBody, onWindowObject, tagName)
   const body = String(rawBody == null ? '' : rawBody).trim();
   const evLit = jsSingleQuote(eventName);
   const r = freshIn(body, '__r');
+  const eParam = freshIn(body, '__e');
   const windowError = onWindowObject && eventName === 'error';
   const scopeOpen = onWindowObject
     ? 'with (document) { '
     : 'with (document) { ' + (FORM_ASSOCIATED_TAGS.has(tagName) ? 'with (this.form || {}) { ' : '') + 'with (this) { ';
   const scopeClose = onWindowObject ? ' }' : (FORM_ASSOCIATED_TAGS.has(tagName) ? ' } } }' : ' } }');
-  const invoke = windowError
-    ? '(function(event, source, lineno, colno, error) { ' + body + '\n}).apply(this, ' +
-      '(typeof ErrorEvent === \'function\' && ' + freshIn(body, '__e') + ' instanceof ErrorEvent) ? [' +
-      ['message', 'filename', 'lineno', 'colno', 'error'].map(k => freshIn(body, '__e') + '.' + k).join(', ') +
-      '] : [' + freshIn(body, '__e') + '])'
-    : '(function(event) { ' + body + '\n}).call(this, event)';
-  const param = windowError ? freshIn(body, '__e') : 'event';
+  const fnExpr = windowError
+    ? 'function(event, source, lineno, colno, error) { ' + body + '\n}'
+    : 'function(event) { ' + body + '\n}';
+  const param = windowError ? eParam : 'event';
+  const callTail = windowError
+    ? '.apply(this, (typeof ErrorEvent === \'function\' && ' + eParam + ' instanceof ErrorEvent) ? [' +
+      ['message', 'filename', 'lineno', 'colno', 'error'].map(k => eParam + '.' + k).join(', ') +
+      '] : [' + eParam + '])'
+    : '.call(this, ' + param + ')';
+  const invoke = '(function() { ' + scopeOpen + 'return ' + fnExpr + ';' + scopeClose + ' }).call(this)' + callTail;
   if (!/\breturn\b/.test(body)) {
-    return [target + '.addEventListener(' + evLit + ', function(' + param + ') { ' + scopeOpen + invoke + ';' + scopeClose + ' });'];
+    return [target + '.addEventListener(' + evLit + ', function(' + param + ') { ' + invoke + '; });'];
   }
   let after;
   if (windowError) after = 'if (' + r + ' === true) ' + param + '.preventDefault();';
   else if (eventName === 'beforeunload') {
-    after = 'if (' + r + ' != null) { event.preventDefault(); if (event.returnValue === \'\') event.returnValue = ' + r + '; }';
-  } else after = 'if (' + r + ' === false) event.preventDefault();';
+    after = 'if (' + r + ' != null) { ' + param + '.preventDefault(); if (' + param + '.returnValue === \'\') ' + param + '.returnValue = ' + r + '; }';
+  } else after = 'if (' + r + ' === false) ' + param + '.preventDefault();';
   return [
     target + '.addEventListener(' + evLit + ', function(' + param + ') {',
-    '  var ' + r + '; ' + scopeOpen + r + ' = ' + invoke + ';' + scopeClose,
+    '  var ' + r + ' = ' + invoke + ';',
     '  ' + after,
     '});',
   ];
@@ -1000,55 +995,25 @@ function jsUrlListenerLines(ref, eventName, code) {
 
 
 // Elements with an id, per page: { id: { tag, ns } }. Ids that occur twice
-// with different element types are dropped. Tracks SVG HTML integration points
-// (`foreignObject`, `desc`, `title`), MathML text integration points on the
-// top of the foreign-element stack, and skips inert `<template>` contents
-// (which are not matched by `document.getElementById`).
+// with different element types are dropped. Uses the HTML5 tree builder's
+// `tok.ns` and `tok.inert` directly (so foreign-content breakouts, SVG HTML
+// integration points, and MathML `<annotation-xml>` encoding rules are exact),
+// and skips declarative shadow-root `<template>` contents (which are not
+// matched by `document.getElementById`).
 function collectPageElements(htmlSource, into) {
-  const foreign = [];
-  let tplDepth = 0;
+  let shadowTplDepth = 0;
   for (const tok of html.tokenize(htmlSource)) {
     if (tok.type === 'end') {
-      const topEnd = foreign.length ? foreign[foreign.length - 1] : null;
-      const inHtmlEnd = !topEnd || topEnd.htmlInside;
-      if (tok.tagName === 'template' && inHtmlEnd && tplDepth > 0) {
-        tplDepth--;
-        continue;
-      }
-      for (let i = foreign.length - 1; i >= 0; i--) {
-        if (foreign[i].tag === tok.tagName) {
-          foreign.length = i;
-          break;
-        }
-      }
+      if (tok.tagName === 'template' && shadowTplDepth > 0) shadowTplDepth--;
       continue;
     }
     if (tok.type !== 'start' && tok.type !== 'self') continue;
-    const top = foreign.length ? foreign[foreign.length - 1] : null;
-    const parentNs = !top ? null : (top.htmlInside ? null : top.ns);
-    if (tok.type === 'start' && tok.tagName === 'template' && parentNs === null) {
-      tplDepth++;
+    if (tok.type === 'start' && tok.tagName === 'template' && !tok.ns && !tok.inert) {
+      shadowTplDepth++;
       continue;
     }
-    if (tplDepth > 0 || tok.inert || tok.ignored) continue;
-    let ns = parentNs;
-    if (parentNs === null) {
-      if (tok.tagName === 'svg') ns = SVG_NS;
-      else if (tok.tagName === 'math') ns = MATHML_NS;
-    }
-    if (tok.type === 'start') {
-      if (ns === SVG_NS && (tok.tagName === 'svg' || SVG_HTML_INTEGRATION.has(tok.tagName))) {
-        foreign.push({ tag: tok.tagName, ns: SVG_NS, htmlInside: tok.tagName !== 'svg' });
-      } else if (ns === MATHML_NS && (tok.tagName === 'math' || MATHML_TEXT_INTEGRATION.has(tok.tagName))) {
-        let htmlInside = tok.tagName !== 'math';
-        if (tok.tagName === 'annotation-xml') {
-          const enc = (tok.attrs || []).find(a => a.name === 'encoding');
-          const encVal = enc && enc.value ? String(enc.value).trim().toLowerCase() : '';
-          htmlInside = encVal === 'text/html' || encVal === 'application/xhtml+xml';
-        }
-        foreign.push({ tag: tok.tagName, ns: MATHML_NS, htmlInside });
-      }
-    }
+    if (shadowTplDepth > 0 || tok.inert || tok.ignored) continue;
+    const ns = tok.ns === 'svg' ? SVG_NS : (tok.ns === 'mathml' ? MATHML_NS : null);
     const idAttr = (tok.attrs || []).find(a => a.name === 'id');
     if (!idAttr || !idAttr.value) continue;
     const info = { tag: tok.tagName, ns };

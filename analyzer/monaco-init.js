@@ -669,7 +669,7 @@
     var outputFiles = Object.create(null);
     var dirHandle = null;
     var currentFolderLabel = '';
-    var activeFile = null;          // { path: string, source: 'input' | 'output' }
+    var activeFile = { path: 'example.html', source: 'input' }; // { path: string, source: 'input' | 'output' }
     var taintResults = null;
     var cspResults = null;
     var fetchResults = null;
@@ -1156,16 +1156,26 @@
         updateConvertedToggle();
         document.getElementById('downloadAll').disabled = !Object.keys(outputFiles).length;
 
-        // If the active output file disappeared this cycle,
-        // fall back to the input view for that path.
-        if (activeFile && activeFile.source === 'output' &&
-            outputFiles[activeFile.path] == null) {
-          if (folderFiles[activeFile.path] != null) {
-            selectFile(activeFile.path, 'input');
+        // Refresh or fall back the active output file after re-analysis.
+        if (activeFile && activeFile.source === 'output') {
+          if (outputFiles[activeFile.path] == null) {
+            if (folderFiles[activeFile.path] != null) {
+              selectFile(activeFile.path, 'input');
+            } else {
+              activeFile = null;
+              updateConvertedToggle();
+            }
           } else {
-            activeFile = null;
-            updateConvertedToggle();
+            var nextOut = outputFiles[activeFile.path];
+            if (editor.getValue() !== nextOut) {
+              settingEditorValue = true;
+              editor.setValue(nextOut);
+              settingEditorValue = false;
+            }
+            if (diffMode) renderDiff();
           }
+        } else if (diffMode && activeFile) {
+          renderDiff();
         }
       } finally {
         convertAllRunning = false;
@@ -1192,7 +1202,7 @@
     function updateTabCounts() {
       var t = taintResults ? taintResults.findings.length : 0;
       var c = cspResults ? Object.keys(cspResults).filter(function (k) {
-        return !/^report-/.test(k) && Array.isArray(cspResults[k]) && cspResults[k].length;
+        return k !== 'warnings' && !/^report-/.test(k) && Array.isArray(cspResults[k]) && cspResults[k].length;
       }).length : 0;
       var n = fetchResults ? fetchResults.length : 0;
       var r = rejectedAssumptions ? rejectedAssumptions.length : 0;
@@ -1734,7 +1744,7 @@
         arrow.textContent = ' \u2192 ';  // right arrow
         head.appendChild(arrow);
         var sinkSpan = document.createElement('span');
-        var sinkText = finding.sink.prop +
+        var sinkText = (finding.sink.prop || finding.sink.kind || '(unknown)') +
           (finding.sink.elementTag ? ' on <' + finding.sink.elementTag + '>' : '');
         sinkSpan.textContent = sinkText;
         head.appendChild(sinkSpan);
@@ -2083,42 +2093,79 @@
       return "'" + String(str).replace(/'/g, "'\\''") + "'";
     }
 
-    function buildCurlCommand(req) {
-      if (!req) return null;
-      if (req.api === 'WebSocket') return null;
-      var urls = [];
-      if (req.url) {
-        urls.push(req.url);
-      } else if (req.urlValue && req.urlValue.kind === 'oneOf' && Array.isArray(req.urlValue.values)) {
-        for (var ui = 0; ui < req.urlValue.values.length; ui++) {
-          if (typeof req.urlValue.values[ui] === 'string') urls.push(req.urlValue.values[ui]);
+    function collectConcreteUrls(val, out, seen) {
+      if (!val || typeof val !== 'object') return;
+      var stack = [val];
+      while (stack.length) {
+        var cur = stack.pop();
+        if (!cur || typeof cur !== 'object') continue;
+        if (cur.kind === 'concrete' && typeof cur.value === 'string') {
+          if (!seen[cur.value]) { seen[cur.value] = true; out.push(cur.value); }
+        } else if (cur.kind === 'oneOf' && Array.isArray(cur.values)) {
+          for (var i = 0; i < cur.values.length; i++) {
+            var s = cur.values[i];
+            if (typeof s === 'string' && !seen[s]) { seen[s] = true; out.push(s); }
+          }
+        } else if (cur.kind === 'disjunct' && Array.isArray(cur.variants)) {
+          for (var vi = cur.variants.length - 1; vi >= 0; vi--) stack.push(cur.variants[vi]);
         }
       }
-      if (!urls.length) return null;
-      var baseParts = ['curl'];
-      var method = String(req.method || 'GET').toUpperCase();
-      if (method !== 'GET') {
-        baseParts.push('-X', /^[A-Z0-9_-]+$/.test(method) ? method : shellSingleQuote(method));
+    }
+
+    function buildCurlCommand(req) {
+      if (!req) return null;
+      if (req.api === 'WebSocket' || req.api === 'WebTransport') return null;
+      var urls = [];
+      var seenUrls = Object.create(null);
+      if (req.url) {
+        seenUrls[req.url] = true;
+        urls.push(req.url);
+      } else if (req.urlValue) {
+        collectConcreteUrls(req.urlValue, urls, seenUrls);
       }
+      if (!urls.length) return null;
+      var rawMethods = String(req.method || 'GET').split(/\s*\|\s*/);
+      var methods = [];
+      var seenMethods = Object.create(null);
+      for (var mi = 0; mi < rawMethods.length; mi++) {
+        var mClean = rawMethods[mi].trim().toUpperCase();
+        if (!mClean || mClean === '<DYNAMIC>') continue;
+        if (!seenMethods[mClean]) { seenMethods[mClean] = true; methods.push(mClean); }
+      }
+      if (!methods.length) methods.push('');
+      var tailParts = [];
       if (req.headers && typeof req.headers === 'object') {
         var hKeys = Object.keys(req.headers);
         for (var hi = 0; hi < hKeys.length; hi++) {
           var hk = hKeys[hi];
-          baseParts.push('-H', shellSingleQuote(hk + ': ' + req.headers[hk]));
+          tailParts.push('-H', shellSingleQuote(hk + ': ' + req.headers[hk]));
         }
       }
       if (req.body != null) {
-        baseParts.push('--data-raw', shellSingleQuote(req.body));
+        tailParts.push('--data-raw', shellSingleQuote(req.body));
       } else if (req.bodyFields && typeof req.bodyFields === 'object') {
         var fKeys = Object.keys(req.bodyFields);
         for (var fi = 0; fi < fKeys.length; fi++) {
           var fk = fKeys[fi];
-          baseParts.push('-F', shellSingleQuote(fk + '=' + req.bodyFields[fk]));
+          // Use --form-string (never -F) so values starting with @ or < cannot
+          // trigger local file reads in curl.
+          tailParts.push('--form-string', shellSingleQuote(fk + '=' + req.bodyFields[fk]));
         }
       }
-      return urls.map(function (u) {
-        return baseParts.concat([shellSingleQuote(u)]).join(' ');
-      }).join('\n');
+      var cmds = [];
+      for (var mIdx = 0; mIdx < methods.length; mIdx++) {
+        var mCur = methods[mIdx];
+        var parts = ['curl'];
+        if (mCur && mCur !== 'GET') {
+          parts.push('-X', /^[A-Z0-9_-]+$/.test(mCur) ? mCur : shellSingleQuote(mCur));
+        }
+        for (var ti = 0; ti < tailParts.length; ti++) parts.push(tailParts[ti]);
+        for (var ui = 0; ui < urls.length; ui++) {
+          // Always emit `--` before the URL so a leading `-` cannot be parsed as a curl flag.
+          cmds.push(parts.concat(['--', shellSingleQuote(urls[ui])]).join(' '));
+        }
+      }
+      return cmds.join('\n');
     }
 
     function renderFetch() {
@@ -2321,7 +2368,7 @@
         var line = f.location.line;
         if (lineCount > 0 && line > lineCount) line = lineCount;
         var cls = 'taint-decoration-' + f.severity;
-        var sinkLabel = (f.sink.kind ? f.sink.kind + ':' : '') + f.sink.prop +
+        var sinkLabel = (f.sink.kind ? f.sink.kind + ':' : '') + (f.sink.prop || '(unknown)') +
           (f.sink.elementTag ? ' on <' + f.sink.elementTag + '>' : '');
         var summaryMsg = String(f.severity || '').toUpperCase() + ': ' +
           f.sources.join(', ') + ' \u2192 ' + sinkLabel;
@@ -2646,7 +2693,7 @@
     }
     function commitNewFile() {
       if (!newFileNameInput) return;
-      var raw = newFileNameInput.value.trim().replace(/^\/+/, '').replace(/\\/g, '/');
+      var raw = newFileNameInput.value.trim().replace(/\\/g, '/').replace(/^\/+/, '');
       if (!raw || raw.indexOf('..') !== -1 || raw.endsWith('/')) {
         hideNewFileRow();
         return;
@@ -2654,6 +2701,8 @@
       if (!hasOwn(folderFiles, raw)) {
         if (/\.html?$/i.test(raw)) {
           folderFiles[raw] = '<!DOCTYPE html>\n<html>\n<body>\n  <div id="app"></div>\n  <script>\n    \n  </script>\n</body>\n</html>\n';
+        } else if (/\.css$/i.test(raw)) {
+          folderFiles[raw] = '/* ' + raw + ' */\n';
         } else {
           folderFiles[raw] = '// ' + raw + '\n';
         }
@@ -2902,7 +2951,15 @@
       if (globalThis.__runAllConsumers) {
         clearInterval(initTimer);
         initTimer = null;
-        selectFile('example.html', 'input');
+        if (!activeFile) {
+          selectFile('example.html', 'input');
+        } else {
+          if (activeFile.source === 'input' && hasOwn(folderFiles, activeFile.path)) {
+            folderFiles[activeFile.path] = editor.getValue();
+          }
+          renderFileList();
+          updateConvertedToggle();
+        }
         convertAll();
       }
     }, 50);

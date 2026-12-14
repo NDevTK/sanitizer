@@ -519,6 +519,7 @@ const DEFAULT_TYPE_DB = {
         DOMParser:      { readType: 'GlobalDOMParserCtor' },
         CSSStyleSheet:  { readType: 'GlobalCSSStyleSheetCtor' },
         CSS:            { readType: 'GlobalCSS' },
+        WebAssembly:    { readType: 'GlobalWebAssembly' },
         FontFace:       { readType: 'GlobalFontFaceCtor' },
         Image:          { readType: 'GlobalImageCtor' },
         Audio:          { readType: 'GlobalAudioCtor' },
@@ -2164,6 +2165,26 @@ const DEFAULT_TYPE_DB = {
         toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
       },
     },
+    SVGUseElement: {
+      extends: 'Element',
+      props: {
+        href: { readType: 'String' },
+      },
+    },
+    GlobalWebAssemblyModuleCtor: {
+      construct: { returnType: 'Object', effect: { kind: 'wasm-compile' } },
+    },
+    GlobalWebAssembly: {
+      props: {
+        Module: { readType: 'GlobalWebAssemblyModuleCtor' },
+      },
+      methods: {
+        compile:              { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
+        compileStreaming:     { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
+        instantiate:          { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
+        instantiateStreaming: { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
+      },
+    },
   },
 
   // Root name → type. Applied when the name is not shadowed by an
@@ -2215,6 +2236,7 @@ const DEFAULT_TYPE_DB = {
     DOMParser:      'GlobalDOMParserCtor',
     CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
     CSS:            'GlobalCSS',
+    WebAssembly:    'GlobalWebAssembly',
     AudioContext:   'GlobalAudioContextCtor',
     URL:              'GlobalURLCtor',
     URLSearchParams:  'GlobalURLSearchParamsCtor',
@@ -2553,6 +2575,7 @@ const DEFAULT_TYPE_DB = {
     map[tag] = DEFAULT_TYPE_DB.tagMap[tag];
     nsMap[tag] = DEFAULT_TYPE_DB.tagMap[tag];
   }
+  nsMap.use = 'SVGUseElement';
   // Wire Element.setAttribute's sinkIfArgEquals.values to
   // db.attrSinks so attribute classification has exactly one
   // source of truth — the values object — shared by both the

@@ -127,6 +127,7 @@ async function trace(input, options) {
       const epoch = {
         headers: Object.create(null),
         lowerKeyToCanon: Object.create(null),
+        headerPaths: Object.create(null),
         body: null,
       };
       xhrEpochByOpenCall.set(c, epoch);
@@ -142,7 +143,19 @@ async function trace(input, options) {
         const k = concreteString(args[0]);
         const vStr = formatFieldValue(args[1], false);
         if (k != null && vStr != null) {
-          appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+          const lk = k.toLowerCase();
+          const curPath = (c.pathFormula && c.pathFormula.expr) || null;
+          const prevPaths = epoch.headerPaths[lk];
+          const exclusive = !!(curPath && Array.isArray(prevPaths) &&
+            prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
+          if (exclusive && epoch.lowerKeyToCanon[lk]) {
+            const canon = epoch.lowerKeyToCanon[lk];
+            epoch.headers[canon] = mergeDistinctParts(epoch.headers[canon], vStr, ' | ');
+          } else {
+            appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+          }
+          if (!epoch.headerPaths[lk]) epoch.headerPaths[lk] = [];
+          epoch.headerPaths[lk].push(curPath);
         }
       } else if (eff.xhrOp === 'send') {
         if (args.length > 0 && args[0]) {
@@ -167,6 +180,7 @@ async function trace(input, options) {
     const isReqObj = rawVars.some(rv => rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request'));
     let urlValue = rawUrlArg;
     const reqMethods = [];
+    let anyReqDynamicMethod = false;
     let anyUnwrapped = false;
     const unwrappedUrls = [];
     for (let vi = 0; vi < rawVars.length; vi++) {
@@ -175,12 +189,16 @@ async function trace(input, options) {
         anyUnwrapped = true;
         const u = readInitFieldRaw(rv, 'url');
         if (u) unwrappedUrls.push(u);
-        const rm = extractMethodString(readInitFieldRaw(rv, 'method'));
+        const rawRm = readInitFieldRaw(rv, 'method');
+        const rm = extractMethodString(rawRm);
         if (rm && typeof rm === 'string') {
           for (const part of rm.split(' | ')) {
             const up = part.trim().toUpperCase();
             if (up && reqMethods.indexOf(up) === -1) reqMethods.push(up);
           }
+          if (hasDynamicMethodVariant(rawRm)) anyReqDynamicMethod = true;
+        } else if (hasDynamicMethodVariant(rawRm)) {
+          anyReqDynamicMethod = true;
         }
       } else if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'URL')) {
         anyUnwrapped = true;
@@ -204,22 +222,42 @@ async function trace(input, options) {
     const queryKeys = extractQueryKeysForValue(url, urlValue);
     const urlLabels = Array.from(mergedUrlLabelSet).sort();
 
-    let method = reqMethods.length > 0 ? reqMethods.sort().join(' | ') : 'GET';
+    let method;
+    if (reqMethods.length > 0) {
+      const list = reqMethods.slice().sort();
+      if (anyReqDynamicMethod) list.push('<dynamic>');
+      method = list.join(' | ');
+    } else if (anyReqDynamicMethod) {
+      method = '<dynamic>';
+    } else {
+      method = 'GET';
+    }
     if (desc.methodArgIdx != null) {
-      const m = extractMethodString(args[desc.methodArgIdx]);
-      if (m) method = m;
+      const mArg = args[desc.methodArgIdx];
+      const m = extractMethodString(mArg);
+      const dyn = hasDynamicMethodVariant(mArg);
+      if (m) method = dyn ? (m + ' | <dynamic>') : m;
+      else if (dyn) method = '<dynamic>';
     } else if (desc.initArgIdx != null) {
       const init = args[desc.initArgIdx];
       const initVars = V.variants(init);
       const mSet = new Set();
       let anyOmitsMethod = false;
+      let anyDynMethod = false;
       for (let vi = 0; vi < initVars.length; vi++) {
         const iv = initVars[vi];
         const rawM = readInitFieldRaw(iv, 'method');
         const m = extractMethodString(rawM);
+        const dyn = hasDynamicMethodVariant(rawM);
         if (m) {
           for (const part of m.split(' | ')) mSet.add(part);
+          if (dyn) anyDynMethod = true;
           // If the method value itself includes an `undefined` variant, that arm falls back.
+          if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
+            anyOmitsMethod = true;
+          }
+        } else if (dyn) {
+          anyDynMethod = true;
           if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
             anyOmitsMethod = true;
           }
@@ -227,15 +265,17 @@ async function trace(input, options) {
           anyOmitsMethod = true;
         }
       }
-      if (mSet.size > 0) {
+      if (mSet.size > 0 || anyDynMethod) {
         if (anyOmitsMethod) {
           if (reqMethods.length > 0) {
             for (const rm of reqMethods) mSet.add(rm);
-          } else {
+          } else if (!anyReqDynamicMethod) {
             mSet.add('GET');
           }
         }
-        method = Array.from(mSet).sort().join(' | ');
+        const parts = Array.from(mSet).sort();
+        if (anyDynMethod || (anyOmitsMethod && anyReqDynamicMethod)) parts.push('<dynamic>');
+        method = parts.join(' | ');
       }
     }
     if (desc.api === 'Beacon') method = 'POST';
@@ -245,7 +285,18 @@ async function trace(input, options) {
       const init = args[desc.initArgIdx];
       const h = readInitFieldRaw(init, 'headers');
       const parsed = canonicalizeHeaders(h);
-      if (parsed) headers = parsed;
+      if (parsed) {
+        headers = parsed;
+      } else if (h != null) {
+        // Explicit `headers: {}` or `headers: new Headers()` in `fetch(req, init)`
+        // replaces the Request's headers with an empty header set rather than
+        // inheriting `req.headers`.
+        const hVars = V.variants(h);
+        const allExplicitNonNullish = hVars.length > 0 && hVars.every(hv =>
+          hv && hv.kind === V.KINDS.OBJECT
+        );
+        if (allExplicitNonNullish) headers = null;
+      }
     } else if (desc.api === 'XMLHttpRequest') {
       const epoch = xhrEpochByOpenCall.get(c);
       if (epoch && Object.keys(epoch.headers).length > 0) {
@@ -285,6 +336,75 @@ async function trace(input, options) {
   }
 
   return out;
+}
+
+function splitTopConjuncts(expr) {
+  const s = String(expr || '').trim();
+  if (!s.startsWith('(and ') || !s.endsWith(')')) return [s];
+  const inner = s.slice(5, -1).trim();
+  const out = [];
+  let i = 0;
+  const n = inner.length;
+  while (i < n) {
+    while (i < n && inner[i] === ' ') i++;
+    if (i >= n) break;
+    const start = i;
+    if (inner[i] === '(') {
+      let d = 0;
+      let inStr = false;
+      while (i < n) {
+        const ch = inner[i++];
+        if (inStr) {
+          if (ch === '"' && inner[i] === '"') { i++; continue; }
+          if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') inStr = true;
+        else if (ch === '(') d++;
+        else if (ch === ')') { d--; if (d === 0) break; }
+      }
+    } else {
+      while (i < n && inner[i] !== ' ') i++;
+    }
+    out.push(inner.slice(start, i));
+  }
+  return out;
+}
+
+function pathsMutuallyExclusive(exprA, exprB) {
+  if (!exprA || !exprB || exprA === exprB) return false;
+  const ca = splitTopConjuncts(exprA);
+  const cb = splitTopConjuncts(exprB);
+  const setB = new Set(cb);
+  for (let i = 0; i < ca.length; i++) {
+    const a = ca[i];
+    if (setB.has('(not ' + a + ')')) return true;
+    if (a.startsWith('(not ') && a.endsWith(')') && setB.has(a.slice(5, -1).trim())) return true;
+    const eqA = /^\(=\s+(\S+)\s+("[^"]*"|-?\d+(?:\.\d+)?)\)$/.exec(a);
+    if (eqA) {
+      for (let j = 0; j < cb.length; j++) {
+        const eqB = /^\(=\s+(\S+)\s+("[^"]*"|-?\d+(?:\.\d+)?)\)$/.exec(cb[j]);
+        if (eqB && eqB[1] === eqA[1] && eqB[2] !== eqA[2]) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasDynamicMethodVariant(v) {
+  if (!v) return false;
+  const vs = V.variants(v);
+  for (let i = 0; i < vs.length; i++) {
+    const x = vs[i];
+    if (!x || x.kind === V.KINDS.BOTTOM) continue;
+    if (x.kind === V.KINDS.CONCRETE) continue;
+    if (x.kind === V.KINDS.ONE_OF) {
+      if (!V.concreteStrings(x).complete) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function concreteString(v) {
@@ -362,9 +482,10 @@ function safeDecodeURIComponent(s) {
 
 function extractQueryKeys(url) {
   if (!url || typeof url !== 'string') return [];
-  const qIdx = url.indexOf('?');
+  const withoutHash = url.split('#')[0];
+  const qIdx = withoutHash.indexOf('?');
   if (qIdx < 0) return [];
-  const queryStr = url.slice(qIdx + 1).split('#')[0];
+  const queryStr = withoutHash.slice(qIdx + 1);
   const keys = new Set();
   for (const pair of queryStr.split('&')) {
     const eq = pair.indexOf('=');
