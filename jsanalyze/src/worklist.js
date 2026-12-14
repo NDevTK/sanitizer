@@ -610,7 +610,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
 
   // Build the per-edge `path` formula: varPath ∧ cond for
   // the true edge, varPath ∧ ¬cond for the false edge.
-  const condForm = (cond && cond.formula) ? cond.formula : null;
+  const condForm = (cond && cond.formula && !cond.formula.witnessOnly) ? cond.formula : null;
   let trueEdge = varPath, falseEdge = varPath;
   if (condForm) {
     trueEdge = varPath ? SMT.mkAnd(varPath, condForm) : condForm;

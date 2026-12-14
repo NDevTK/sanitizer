@@ -157,14 +157,33 @@ function createCollectionBuiltins(deps) {
       return allocIteratorCell(ctx, col.state, instr, 'itf', col.items, col.exact, loc);
     }
     if (colBuiltin === 'Map' && m === 'groupBy') {
-      const itemsArg = unwrapPromiseValue(effectiveArgs[0]);
-      const cb = effectiveArgs[1];
+      const itemsArg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      const cb = effectiveArgs.length >= 2 ? effectiveArgs[1] : D.concrete(undefined, undefined, loc);
+      const isDefNonIterableGb = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return true;
+        if (v.kind === D.V.CONCRETE) return typeof v.value !== 'string';
+        if (v.kind === D.V.INTERVAL || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
+        if (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol')) return true;
+        return false;
+      };
+      const itemVars = itemsArg ? D.disjunctVariants(itemsArg) : [];
+      if (itemVars.length === 0 || itemVars.every(isDefNonIterableGb)) {
+        return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      const cbVars = cb ? D.disjunctVariants(cb) : [];
+      const cbCanBeCallable = cbVars.some(v => v && (isCallableValue(ctx, v) ||
+        (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Object' || v.typeName === 'any' || v.typeName === 'unknown' || v.typeName === 'Function')) ||
+        (v.kind === D.V.OBJECT && v.objId && (() => { const c = D.overlayGet(state.heap, v.objId); return !!(c && c.kind === 'Proxy'); })())));
+      if (!cbCanBeCallable) {
+        return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
       const mapId = siteObjId(ctx, state, instr, 'mgb');
       const fields = Object.create(null);
       const entries = Object.create(null);
       const meta = Object.create(null);
       const groupBuckets = new Map();
       let dynamicElems = null;
+      let iterExact = true;
       const addBucket = (slotKey, kVal, elem) => {
         let b = groupBuckets.get(slotKey);
         if (!b) { b = { kVal, elems: [] }; groupBuckets.set(slotKey, b); }
@@ -181,21 +200,32 @@ function createCollectionBuiltins(deps) {
           dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
         }
       };
-      if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
+      if (itemsArg && itemsArg.kind === D.V.CONCRETE && typeof itemsArg.value === 'string') {
+        const chars = Array.from(itemsArg.value);
+        for (let i = 0; i < chars.length; i++) {
+          let ch = D.withFormula(D.concrete(chars[i], 'string', loc, itemsArg.labels), SMT.mkConst(chars[i]));
+          if (itemsArg.assumptionIds && itemsArg.assumptionIds.length > 0) ch = D.withAssumptionIds(ch, itemsArg.assumptionIds);
+          await processElem(ch, D.concrete(i, 'number', loc));
+        }
+      } else if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
         const ic = D.overlayGet(state.heap, itemsArg.objId);
         if (ic && isArrayCell(itemsArg, ic)) {
           const info = inspectArrayCell(ic);
           if (info.exactLen !== null) {
             for (let i = 0; i < info.exactLen; i++) {
-              if (!hasOwn(info.fields, String(i))) continue;
-              await processElem(info.fields[String(i)], D.concrete(i, 'number', loc));
+              const elem = hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc);
+              await processElem(elem, D.concrete(i, 'number', loc));
             }
-          } else if (info.joinedElems) {
-            await processElem(info.joinedElems, D.interval(0, Infinity, loc, undefined, true));
+          } else {
+            iterExact = false;
+            if (info.joinedElems) {
+              await processElem(info.joinedElems, D.interval(0, Infinity, loc, undefined, true));
+            }
           }
         } else if (ic) {
           const col = await collectIterableItems(ctx, state, instr, itemsArg, loc);
           state = col.state;
+          if (!col.exact) iterExact = false;
           if (col.exact) {
             for (let i = 0; i < col.items.length; i++) {
               await processElem(col.items[i], D.concrete(i, 'number', loc));
@@ -206,7 +236,8 @@ function createCollectionBuiltins(deps) {
             }
           }
         }
-      } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP)) {
+      } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP || itemsArg.kind === D.V.DISJUNCT)) {
+        iterExact = false;
         const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
           ? propLookupForVariant(ctx, state, itemsArg, { propName: '0' }, loc)
           : D.opaque(itemsArg.assumptionIds || [], null, loc, itemsArg.labels);
@@ -214,8 +245,10 @@ function createCollectionBuiltins(deps) {
       }
       let bIdx = 0;
       let joinedKeys = null;
+      const bucketExact = iterExact && !dynamicElems;
       for (const [slot, b] of groupBuckets.entries()) {
-        const arr = allocArrayFromValues(ctx, state, instr, 'mgba' + (bIdx++), b.elems, dynamicElems ? null : b.elems.length, loc);
+        const finalElems = dynamicElems ? b.elems.concat([dynamicElems]) : b.elems;
+        const arr = allocArrayFromValues(ctx, state, instr, 'mgba' + (bIdx++), finalElems, bucketExact ? finalElems.length : null, loc);
         state = arr.state;
         entries[slot] = arr.ref;
         joinedKeys = joinedKeys ? D.join(joinedKeys, b.kVal) : b.kVal;
@@ -226,8 +259,8 @@ function createCollectionBuiltins(deps) {
         state = dArr.state;
         meta.any = dArr.ref;
       }
-      fields.size = dynamicElems
-        ? D.interval(groupBuckets.size, Infinity, loc, undefined, true)
+      fields.size = (!iterExact || dynamicElems)
+        ? D.interval(iterExact ? groupBuckets.size : 0, Infinity, loc, undefined, true)
         : D.withFormula(D.concrete(groupBuckets.size, 'number', loc), SMT.mkConst(groupBuckets.size));
       const cellObj = {
         kind: 'Map', fields: Object.freeze(fields), typeName: 'Map', origin: loc,

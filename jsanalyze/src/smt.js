@@ -130,6 +130,7 @@ function resolveOperandSorts(specs) {
   let sorts = Object.create(null);
   let conflict = false;
   let incompatible = false;
+  let witnessOnly = false;
 
   // Pass 1: merge sorts from non-upgraded operands first so we know
   // every fixed sort constraint before checking upgrades.
@@ -138,6 +139,7 @@ function resolveOperandSorts(specs) {
     const { formula: f, targetSort } = specs[i];
     if (!f) { incompatible = true; continue; }
     if (f.incompatible) incompatible = true;
+    if (f.witnessOnly) witnessOnly = true;
     const cur = sortOf(f);
     if (targetSort && cur !== targetSort) {
       if (isUpgradableBareSym(f)) {
@@ -164,7 +166,7 @@ function resolveOperandSorts(specs) {
   }
 
   if (conflict) incompatible = true;
-  return { sorts, incompatible };
+  return { sorts, incompatible, witnessOnly };
 }
 
 // Exact JS truthiness of a concrete Formula value record.
@@ -250,6 +252,7 @@ function _mkFormula(ast, sorts, isBool, extra) {
     if (extra.symName !== undefined) out.symName = extra.symName;
     if (extra.stringResult) out.stringResult = true;
     if (extra.incompatible) out.incompatible = true;
+    if (extra.witnessOnly) out.witnessOnly = true;
     if (extra._indexOfZero) out._indexOfZero = extra._indexOfZero;
     if (extra._lastIndexOfZero) out._lastIndexOfZero = extra._lastIndexOfZero;
   }
@@ -263,6 +266,23 @@ function _mkFormula(ast, sorts, isBool, extra) {
     },
   });
   return Object.freeze(out);
+}
+
+// Mark a formula as an under-approximate witness (e.g. a 1-element execution
+// of an unknown-length array `join` / `forEach` / `reduce`). Witness-only
+// formulas are usable for PoC synthesis (any model is a valid execution) but
+// NEVER for branch pruning, path refutation, or origin-check proof.
+function mkWitnessOnly(f) {
+  if (!f || f.witnessOnly) return f;
+  return _mkFormula(astOf(f), f.sorts || Object.create(null), f.isBool, {
+    value: f.value,
+    symName: f.symName,
+    stringResult: f.stringResult,
+    incompatible: f.incompatible,
+    witnessOnly: true,
+    _indexOfZero: f._indexOfZero,
+    _lastIndexOfZero: f._lastIndexOfZero,
+  });
 }
 
 function toBoolAst(o) {
@@ -355,10 +375,12 @@ function mkApp(op, argFormulas, opts) {
   const args = [];
   let sorts = Object.create(null);
   let incompat = false;
+  let witnessOnly = false;
   for (let i = 0; i < argFormulas.length; i++) {
     const f = argFormulas[i];
     if (!f) return null;
     if (f.incompatible) incompat = true;
+    if (f.witnessOnly) witnessOnly = true;
     const merged = mergeSorts(sorts, f.sorts);
     sorts = merged.sorts;
     if (merged.conflict) incompat = true;
@@ -368,6 +390,7 @@ function mkApp(op, argFormulas, opts) {
   return _mkFormula({ op, args }, sorts, !!o.isBool, {
     stringResult: !!o.stringResult,
     incompatible: incompat || !!o.incompatible,
+    witnessOnly: witnessOnly || !!o.witnessOnly,
   });
 }
 
@@ -376,15 +399,16 @@ function mkNot(o) {
   if (o.value) return mkConst(!concreteTruthiness(o.value));
   const b = toBoolAst(o);
   const incompat = !!o.incompatible;
+  const witnessOnly = !!o.witnessOnly;
   // Double-negation elimination: `(not (not X))` ≡ `X` for boolean ASTs.
   if (b && b.op === 'not' && b.args && b.args.length === 1) {
-    return _mkFormula(b.args[0], o.sorts, true, { incompatible: incompat });
+    return _mkFormula(b.args[0], o.sorts, true, { incompatible: incompat, witnessOnly });
   }
   return _mkFormula(
     { op: 'not', args: [b] },
     o.sorts,
     true,
-    { incompatible: incompat }
+    { incompatible: incompat, witnessOnly }
   );
 }
 
@@ -403,11 +427,12 @@ function mkAnd(a, b) {
   const ta = toBoolAst(a);
   const tb = toBoolAst(b);
   const incompat = !!(a.incompatible || b.incompatible || conflict);
+  const witnessOnly = !!(a.witnessOnly || b.witnessOnly);
   if (!incompat) {
-    if (astEquals(ta, tb)) return _mkFormula(ta, sorts, true);
+    if (astEquals(ta, tb)) return _mkFormula(ta, sorts, true, { witnessOnly });
     if ((ta.op === 'not' && ta.args && ta.args.length === 1 && astEquals(ta.args[0], tb)) ||
         (tb.op === 'not' && tb.args && tb.args.length === 1 && astEquals(tb.args[0], ta))) {
-      return mkConst(false);
+      return witnessOnly ? mkWitnessOnly(mkConst(false)) : mkConst(false);
     }
     // Check top-level conjuncts of `ta` against `tb` (and vice versa) so
     // `(and A B) ∧ A ≡ (and A B)` and `(and A B) ∧ (not A) ≡ false` fold
@@ -429,8 +454,8 @@ function mkAnd(a, b) {
     // Strip tautological `(or X (not X))` conjuncts so `(and (or P (not P)) Q)` ≡ `Q`.
     const isTautOr = (n) => !!(n && n.op === 'or' && Array.isArray(n.args) && n.args.length === 2 &&
       isNegOf(n.args[0], n.args[1]));
-    if (isTautOr(ta) && !isTautOr(tb)) return _mkFormula(tb, sorts, true);
-    if (isTautOr(tb) && !isTautOr(ta)) return _mkFormula(ta, sorts, true);
+    if (isTautOr(ta) && !isTautOr(tb)) return _mkFormula(tb, sorts, true, { witnessOnly });
+    if (isTautOr(tb) && !isTautOr(ta)) return _mkFormula(ta, sorts, true, { witnessOnly });
     if (ta.op === 'and' || tb.op === 'and') {
       const ca = [];
       const cb = [];
@@ -438,7 +463,7 @@ function mkAnd(a, b) {
       collectConj(tb, cb);
       for (let i = 0; i < ca.length; i++) {
         for (let j = 0; j < cb.length; j++) {
-          if (isNegOf(ca[i], cb[j])) return mkConst(false);
+          if (isNegOf(ca[i], cb[j])) return witnessOnly ? mkWitnessOnly(mkConst(false)) : mkConst(false);
         }
       }
       // Drop conjuncts in `cb` already implied by `ca`.
@@ -450,17 +475,17 @@ function mkAnd(a, b) {
         }
         if (!dup) extraB.push(cb[j]);
       }
-      if (extraB.length === 0) return _mkFormula(ta, sorts, true);
+      if (extraB.length === 0) return _mkFormula(ta, sorts, true, { witnessOnly });
       if (extraB.length < cb.length) {
         let cur = ta;
         for (let j = 0; j < extraB.length; j++) {
           cur = { op: 'and', args: [cur, extraB[j]] };
         }
-        return _mkFormula(cur, sorts, true);
+        return _mkFormula(cur, sorts, true, { witnessOnly });
       }
     }
   }
-  return _mkFormula({ op: 'and', args: [ta, tb] }, sorts, true, { incompatible: incompat });
+  return _mkFormula({ op: 'and', args: [ta, tb] }, sorts, true, { incompatible: incompat, witnessOnly });
 }
 
 function mkOr(a, b) {
@@ -478,10 +503,11 @@ function mkOr(a, b) {
   const ta = toBoolAst(a);
   const tb = toBoolAst(b);
   const incompat = !!(a.incompatible || b.incompatible || conflict);
+  const witnessOnly = !!(a.witnessOnly || b.witnessOnly);
   if (!incompat && astEquals(ta, tb)) {
-    return _mkFormula(ta, sorts, true);
+    return _mkFormula(ta, sorts, true, { witnessOnly });
   }
-  return _mkFormula({ op: 'or', args: [ta, tb] }, sorts, true, { incompatible: incompat });
+  return _mkFormula({ op: 'or', args: [ta, tb] }, sorts, true, { incompatible: incompat, witnessOnly });
 }
 
 function mkCmp(op, l, r) {
@@ -538,11 +564,13 @@ function mkCmp(op, l, r) {
   if (io !== null && numVal !== null) {
     if (((cmpOp === '===' || cmpOp === '==' || cmpOp === '<=') && numVal === -1) ||
         (cmpOp === '<' && numVal === 0)) {
-      return mkNot(mkContains(io.haystack, io.needle));
+      const res = mkNot(mkContains(io.haystack, io.needle));
+      return (l.witnessOnly || r.witnessOnly) ? mkWitnessOnly(res) : res;
     }
     if (((cmpOp === '!==' || cmpOp === '!=' || cmpOp === '>') && numVal === -1) ||
         (cmpOp === '>=' && numVal === 0)) {
-      return mkContains(io.haystack, io.needle);
+      const res = mkContains(io.haystack, io.needle);
+      return (l.witnessOnly || r.witnessOnly) ? mkWitnessOnly(res) : res;
     }
   }
 
@@ -567,7 +595,7 @@ function mkCmp(op, l, r) {
     }
   }
 
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: l, targetSort },
     { formula: r, targetSort },
   ]);
@@ -577,11 +605,11 @@ function mkCmp(op, l, r) {
   if (op === '!=' || op === '!==') {
     return _mkFormula(
       { op: 'not', args: [{ op: '=', args: [la, ra] }] },
-      sorts, true, { incompatible }
+      sorts, true, { incompatible, witnessOnly }
     );
   }
   const smtOp = (op === '==' || op === '===') ? '=' : op;
-  return _mkFormula({ op: smtOp, args: [la, ra] }, sorts, true, { incompatible });
+  return _mkFormula({ op: smtOp, args: [la, ra] }, sorts, true, { incompatible, witnessOnly });
 }
 
 function coerceConcreteToString(f) {
@@ -598,23 +626,23 @@ function mkConcat(l, r) {
   if (lc.value && lc.value.kind === 'str' && rc.value && rc.value.kind === 'str') {
     return mkConst(lc.value.val + rc.value.val);
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: lc, targetSort: 'String' },
     { formula: rc, targetSort: 'String' },
   ]);
   return _mkFormula(
     { op: 'str.++', args: [astOf(lc), astOf(rc)] },
-    sorts, false, { stringResult: true, incompatible }
+    sorts, false, { stringResult: true, incompatible, witnessOnly }
   );
 }
 
 function mkLength(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.length);
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
   ]);
-  return _mkFormula({ op: 'str.len', args: [astOf(s)] }, sorts, false, { incompatible });
+  return _mkFormula({ op: 'str.len', args: [astOf(s)] }, sorts, false, { incompatible, witnessOnly });
 }
 
 function mkContains(haystack, needle) {
@@ -623,13 +651,13 @@ function mkContains(haystack, needle) {
       needle.value && needle.value.kind === 'str') {
     return mkConst(haystack.value.val.indexOf(needle.value.val) >= 0);
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: haystack, targetSort: 'String' },
     { formula: needle, targetSort: 'String' },
   ]);
   return _mkFormula(
     { op: 'str.contains', args: [astOf(haystack), astOf(needle)] },
-    sorts, true, { incompatible }
+    sorts, true, { incompatible, witnessOnly }
   );
 }
 
@@ -639,13 +667,13 @@ function mkPrefixOf(prefix, full) {
       full.value && full.value.kind === 'str') {
     return mkConst(full.value.val.indexOf(prefix.value.val) === 0);
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: prefix, targetSort: 'String' },
     { formula: full, targetSort: 'String' },
   ]);
   return _mkFormula(
     { op: 'str.prefixof', args: [astOf(prefix), astOf(full)] },
-    sorts, true, { incompatible }
+    sorts, true, { incompatible, witnessOnly }
   );
 }
 
@@ -657,13 +685,13 @@ function mkSuffixOf(suffix, full) {
     const fv = full.value.val;
     return mkConst(fv.length >= sv.length && fv.slice(fv.length - sv.length) === sv);
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: suffix, targetSort: 'String' },
     { formula: full, targetSort: 'String' },
   ]);
   return _mkFormula(
     { op: 'str.suffixof', args: [astOf(suffix), astOf(full)] },
-    sorts, true, { incompatible }
+    sorts, true, { incompatible, witnessOnly }
   );
 }
 
@@ -678,14 +706,14 @@ function mkSubstr(s, start, length) {
     if (a < 0 || len <= 0 || a >= sv.length) return mkConst('');
     return mkConst(sv.slice(a, a + len));
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
     { formula: start, targetSort: 'Int' },
     { formula: length, targetSort: 'Int' },
   ]);
   return _mkFormula(
     { op: 'str.substr', args: [astOf(s), astOf(start), astOf(length)] },
-    sorts, false, { stringResult: true, incompatible }
+    sorts, false, { stringResult: true, incompatible, witnessOnly }
   );
 }
 
@@ -695,13 +723,13 @@ function mkAt(s, i) {
       i.value && i.value.kind === 'int') {
     return mkConst(s.value.val.charAt(i.value.val));
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
     { formula: i, targetSort: 'Int' },
   ]);
   return _mkFormula(
     { op: 'str.at', args: [astOf(s), astOf(i)] },
-    sorts, false, { stringResult: true, incompatible }
+    sorts, false, { stringResult: true, incompatible, witnessOnly }
   );
 }
 
@@ -716,7 +744,7 @@ function mkIndexOf(haystack, needle, offset) {
       off.value && off.value.kind === 'int') {
     return mkConst(haystack.value.val.indexOf(needle.value.val, off.value.val));
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: haystack, targetSort: 'String' },
     { formula: needle, targetSort: 'String' },
     { formula: off, targetSort: 'Int' },
@@ -755,7 +783,7 @@ function mkIndexOf(haystack, needle, offset) {
     ast = { op: 'str.indexof', args: [hayAst, needleAst, effOffAst] };
   }
 
-  const extra = { incompatible };
+  const extra = { incompatible, witnessOnly };
   if (!incompatible && offIsConcreteZero) {
     extra._indexOfZero = { haystack, needle };
   }
@@ -772,11 +800,11 @@ function mkLastIndexOf(haystack, needle) {
       needle.value && needle.value.kind === 'str') {
     return mkConst(haystack.value.val.lastIndexOf(needle.value.val));
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: haystack, targetSort: 'String' },
     { formula: needle, targetSort: 'String' },
   ]);
-  const extra = { incompatible: true };
+  const extra = { incompatible: true, witnessOnly };
   if (!incompatible) {
     extra._lastIndexOfZero = { haystack, needle };
   }
@@ -797,14 +825,14 @@ function mkReplace(s, from, to) {
     const i = sv.indexOf(fv);
     return mkConst(i < 0 ? sv : sv.slice(0, i) + tv + sv.slice(i + fv.length));
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
     { formula: from, targetSort: 'String' },
     { formula: to, targetSort: 'String' },
   ]);
   return _mkFormula(
     { op: 'str.replace', args: [astOf(s), astOf(from), astOf(to)] },
-    sorts, false, { stringResult: true, incompatible }
+    sorts, false, { stringResult: true, incompatible, witnessOnly }
   );
 }
 
@@ -821,7 +849,7 @@ function mkReplaceAll(s, from, to) {
     }
     return mkConst(sv.split(fv).join(tv));
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
     { formula: from, targetSort: 'String' },
     { formula: to, targetSort: 'String' },
@@ -831,31 +859,31 @@ function mkReplaceAll(s, from, to) {
   const emptyOrSymNeedle = !(from.value && from.value.kind === 'str' && from.value.val !== '');
   return _mkFormula(
     { op: 'str.replace_all', args: [astOf(s), astOf(from), astOf(to)] },
-    sorts, false, { stringResult: true, incompatible: incompatible || emptyOrSymNeedle }
+    sorts, false, { stringResult: true, incompatible: incompatible || emptyOrSymNeedle, witnessOnly }
   );
 }
 
 function mkToLower(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.toLowerCase());
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
   ]);
   return _mkFormula(
     { op: 'js.toLowerCase', args: [astOf(s)] },
-    sorts, false, { stringResult: true, incompatible }
+    sorts, false, { stringResult: true, incompatible, witnessOnly }
   );
 }
 
 function mkToUpper(s) {
   if (!s) return null;
   if (s.value && s.value.kind === 'str') return mkConst(s.value.val.toUpperCase());
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: s, targetSort: 'String' },
   ]);
   return _mkFormula(
     { op: 'js.toUpperCase', args: [astOf(s)] },
-    sorts, false, { stringResult: true, incompatible }
+    sorts, false, { stringResult: true, incompatible, witnessOnly }
   );
 }
 
@@ -867,7 +895,7 @@ function mkIte(cond, thenF, elseF) {
   if (thenF === elseF || (astEquals(astOf(thenF), astOf(elseF)) &&
       sortOf(thenF) === sortOf(elseF) &&
       !thenF.incompatible && !elseF.incompatible)) {
-    return thenF;
+    return (cond.witnessOnly || thenF.witnessOnly || elseF.witnessOnly) ? mkWitnessOnly(thenF) : thenF;
   }
   if (thenF.value && thenF.value.kind === 'bool' &&
       elseF.value && elseF.value.kind === 'bool') {
@@ -875,6 +903,7 @@ function mkIte(cond, thenF, elseF) {
       if (cond.isBool) return cond;
       return _mkFormula(toBoolAst(cond), cond.sorts, true, {
         incompatible: !!cond.incompatible,
+        witnessOnly: !!cond.witnessOnly,
       });
     }
     if (thenF.value.val === false && elseF.value.val === true) {
@@ -895,7 +924,7 @@ function mkIte(cond, thenF, elseF) {
     branchSort = ts;
   }
 
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: cond, targetSort: null },
     { formula: thenF, targetSort: branchSort },
     { formula: elseF, targetSort: branchSort },
@@ -904,7 +933,7 @@ function mkIte(cond, thenF, elseF) {
   return _mkFormula(
     { op: 'ite', args: [toBoolAst(cond), astOf(thenF), astOf(elseF)] },
     sorts, branchSort === 'Bool',
-    { stringResult: branchSort === 'String', incompatible }
+    { stringResult: branchSort === 'String', incompatible, witnessOnly }
   );
 }
 
@@ -923,7 +952,7 @@ function mkArith(op, l, r) {
   if (smtOp !== '+' && smtOp !== '-' && smtOp !== '*' && smtOp !== 'div' && smtOp !== 'mod') {
     return null;
   }
-  const { sorts, incompatible } = resolveOperandSorts([
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
     { formula: l, targetSort: 'Int' },
     { formula: r, targetSort: 'Int' },
   ]);
@@ -934,7 +963,7 @@ function mkArith(op, l, r) {
   const divModIncompat = (smtOp === 'div' || smtOp === 'mod');
   return _mkFormula(
     { op: smtOp, args: [astOf(l), astOf(r)] },
-    sorts, false, { incompatible: incompatible || divModIncompat }
+    sorts, false, { incompatible: incompatible || divModIncompat, witnessOnly }
   );
 }
 
@@ -1821,6 +1850,7 @@ function renameSymbols(f, map) {
       symName: cur.symName !== undefined ? (map.has(cur.symName) ? map.get(cur.symName) : cur.symName) : undefined,
       stringResult: cur.stringResult,
       incompatible: !!(cur.incompatible || conflict),
+      witnessOnly: !!cur.witnessOnly,
       _indexOfZero: (cur.incompatible || conflict) ? undefined : nextIo,
       _lastIndexOfZero: conflict ? undefined : nextLio,
     });
@@ -1856,6 +1886,7 @@ function reduceReplaceAllNoOp(formula) {
     formula: _mkFormula(rewritten, formula.sorts, formula.isBool, {
       stringResult: formula.stringResult,
       incompatible: formula.incompatible,
+      witnessOnly: formula.witnessOnly,
     }),
     guards,
   };
@@ -1933,7 +1964,7 @@ module.exports = {
   mkSym, mkConst, mkApp, mkNot, mkAnd, mkOr, mkCmp,
   mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkSubstr,
   mkAt, mkIndexOf, mkLastIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
-  mkArith, mkIte,
+  mkArith, mkIte, mkWitnessOnly,
   hasSym, emitDeclarations,
   // Canonical AST-first SMT primitives, rewriters, prefix/pattern queries, catch-free codecs & evaluator
   astOf, astEquals, parseSmtExpr, serializeSmtAst, rewriteSmtAst, renameSymbols, nodeKey, readSmtSexp, parseSmtStringLit,

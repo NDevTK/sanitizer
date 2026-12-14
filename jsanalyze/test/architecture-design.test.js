@@ -3878,6 +3878,107 @@ const tests = [
       assert(bridgeSrc.includes("e.name === 'AbortError'"), 'jsanalyze-bridge must rethrow AbortError');
     },
   },
+  {
+    name: 'design 44: D58 builtins soundness (string/regexp, array, core/Promise/structuredClone, object/Reflect, Map.groupBy) & witnessOnly SMT formulas',
+    async fn() {
+      const api = require('../src/index.js');
+      const taintReport = require('../consumers/taint-report.js');
+
+      const positiveCases = [
+        ['string-at-NaN', `
+          if ('abc'.at(NaN) === 'a') document.body.innerHTML = location.hash;
+        `],
+        ['string-split-zero-limit', `
+          if ('a,b'.split(',', 0).length === 0) document.body.innerHTML = location.hash;
+        `],
+        ['string-split-maybeAbsent-undef', `
+          const parts = location.hash.slice(1).split(':');
+          if (parts[1] === undefined) document.body.innerHTML = parts[0];
+        `],
+        ['array-isArray-prototype', `
+          if (Array.isArray(Array.prototype)) document.body.innerHTML = location.hash;
+        `],
+        ['array-fromAsync-rejects-throw', `
+          Array.fromAsync(null).catch(() => { document.body.innerHTML = location.hash; });
+        `],
+        ['array-lastIndexOf-undef-fromIndex', `
+          const a = ['x', 'y', 'x'];
+          if (a.lastIndexOf('x', undefined) === 0) document.body.innerHTML = location.hash;
+        `],
+        ['atob-zero-arg-throws', `
+          try { atob(); } catch (e) { document.body.innerHTML = location.hash; }
+        `],
+        ['structuredClone-fn-throws', `
+          try { structuredClone(() => {}); } catch (e) { document.body.innerHTML = location.hash; }
+        `],
+        ['structuredClone-strips-frozen', `
+          const o = Object.freeze({ a: location.hash });
+          const c = structuredClone(o);
+          if (!Object.isFrozen(c)) document.body.innerHTML = c.a;
+        `],
+        ['promise-try-non-callable-rejects', `
+          Promise.try(123).catch(() => { document.body.innerHTML = location.hash; });
+        `],
+        ['promise-any-aggregate-errors', `
+          Promise.any([Promise.reject(location.hash)]).catch(e => {
+            document.body.innerHTML = e.errors[0];
+          });
+        `],
+        ['promise-finally-rejected-propagation', `
+          Promise.resolve('safe').finally(() => Promise.reject(location.hash))
+            .catch(e => { document.body.innerHTML = e; });
+        `],
+        ['object-keys-zero-arg-throws', `
+          try { Object.keys(); } catch (e) { document.body.innerHTML = location.hash; }
+        `],
+        ['object-groupBy-nullProto-and-dynamic', `
+          const g = Object.groupBy([location.hash, 'safe'], (v) => v === 'safe' ? 'ok' : window.dynKey);
+          if (Object.getPrototypeOf(g) === null) document.body.innerHTML = g.ok[0];
+        `],
+        ['map-groupBy-string-iterable', `
+          const m = Map.groupBy('ab', ch => ch);
+          if (m.get('a')[0] === 'a') document.body.innerHTML = location.hash;
+        `],
+        ['reflect-non-object-throws', `
+          try { Reflect.get(1, 'a'); } catch (e) { document.body.innerHTML = location.hash; }
+        `],
+        ['reflect-construct-user-class', `
+          class Box { constructor(v) { this.v = v; } }
+          const b = Reflect.construct(Box, [location.hash]);
+          document.body.innerHTML = b.v;
+        `],
+        ['witnessOnly-no-false-refutation-join', `
+          const items = JSON.parse(location.hash.slice(1));
+          const s = items.map(x => x.a).join(',');
+          if (s === 'x,y') document.body.innerHTML = location.hash;
+        `],
+        ['witnessOnly-no-false-refutation-forEach', `
+          const items = JSON.parse(location.hash.slice(1));
+          let h = '<ul>';
+          items.forEach(x => { h += '<li>' + x.name + '</li>'; });
+          if (h === '<ul>') document.body.innerHTML = location.hash;
+        `],
+      ];
+      for (const [label, code] of positiveCases) {
+        const res = await api.analyze(code, { z3: true });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+
+      // Witness-only formula must still synthesize exact valid JSON PoC while
+      // never classifying a failed witness-only attempt as `infeasible`.
+      const pocRes = await taintReport.analyze(`
+        const items = JSON.parse(location.hash.slice(1));
+        document.body.innerHTML = items.map(x => '<b>' + x.v + '</b>').join('');
+      `, { contextUrl: 'https://example.com/' });
+      assertEqual(pocRes.flows.length, 1);
+      assertEqual(pocRes.flows[0].poc.verdict, 'synthesised');
+      const parsed = JSON.parse(pocRes.flows[0].poc.bindings.url.slice(1));
+      assert(Array.isArray(parsed) && parsed[0] && parsed[0].v.includes('alert(1)'),
+        'witnessOnly join must synthesize valid JSON array PoC');
+    },
+  },
 ];
 
 module.exports = { tests };

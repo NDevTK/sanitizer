@@ -287,7 +287,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     const baseReGuards = SMT.addRegexCaptureGuards(basePath, symbolTable);
     if (baseReGuards && typeof activeSolver.getModelWithStatus === 'function') {
       const pathCheck = SMT.mkAnd(basePath, baseReGuards);
-      if (pathCheck && !pathCheck.incompatible) {
+      if (pathCheck && !pathCheck.incompatible && !pathCheck.witnessOnly) {
         const pr = await activeSolver.getModelWithStatus(pathCheck, timeoutMs, signal ? { signal } : undefined);
         if (pr && pr.status === 'unsat') {
           return {
@@ -305,6 +305,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     }
   }
   const notes = [];
+  const isWitnessOnly = !!(val && val.witnessOnly);
   let hadUnknownOrIncompatible = false;
   let hadContextRejection = false;
   if (val && val.expr && PocOracle.HTML_ORACLE_EXPLOITS.has(exploitName) &&
@@ -722,7 +723,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     };
   }
 
-  if (hadUnknownOrIncompatible || hadContextRejection) {
+  if (hadUnknownOrIncompatible || hadContextRejection || isWitnessOnly) {
     return {
       verdict: 'unsolvable',
       payload: null,
@@ -733,9 +734,11 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       witness: null,
       note: (hadUnknownOrIncompatible
         ? 'solver returned unknown/incompatible for one or more exploit attempts (not proven infeasible): '
-        : 'payloads reach the sink but none execute in the ' +
-          (isJsOracle ? 'parsed JS' : 'rendered HTML') +
-          ' context (not proven infeasible): ') +
+        : (isWitnessOnly
+          ? 'under-approximate witness formula did not yield a PoC (not proven infeasible): '
+          : 'payloads reach the sink but none execute in the ' +
+            (isJsOracle ? 'parsed JS' : 'rendered HTML') +
+            ' context (not proven infeasible): ')) +
         notes.join('; '),
     };
   }

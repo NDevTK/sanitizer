@@ -885,7 +885,9 @@ const SEMANTIC_FACETS = Object.freeze({
     scope: 'meta-only',
     merge(a, b) {
       if (a && a.formula && b && b.formula && a.formula.expr === b.formula.expr) {
-        return a.formula;
+        return (a.formula.witnessOnly || b.formula.witnessOnly)
+          ? (a.formula.witnessOnly ? a.formula : b.formula)
+          : a.formula;
       }
       return null;
     },

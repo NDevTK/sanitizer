@@ -666,7 +666,7 @@ function createProps(deps) {
           if (pf && pf[instr.propName] !== undefined) return pf[instr.propName];
         }
       }
-      const lookupAfterOwn = () => {
+      const lookupAfterOwn = (skipOwnNumericSummary) => {
         // `C.prototype` of a class, and class-body members read through it.
         if (cell && cell.kind === 'Class' && instr.propName === 'prototype') {
           return D.objectRef(obj.objId + CLASS_PROTO_SUFFIX, 'Object', loc);
@@ -852,14 +852,20 @@ function createProps(deps) {
         // length is exact, a missing index is a hole. When it is not (the
         // array was built in a loop, filtered by an undecidable predicate,
         // widened), the elements are only known as a set: any index may
-        // hold any of them.
+        // hold any of them. When looking up the absent fallback of an
+        // explicitly modelled own index on a non-widened array (e.g.
+        // symbolic `split`), absence falls through to `undefined` rather
+        // than smearing unrelated indices into this slot.
         if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
           const lenV = cell.fields ? cell.fields.length : null;
           const exactLen = !!(lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number');
-          if (cell.fields && (!exactLen || D.cellMeta(cell, 'widened'))) {
+          const isWidened = !!D.cellMeta(cell, 'widened');
+          if (cell.fields && (!exactLen || isWidened)) {
             let any = anyVal || null;
-            for (const k in cell.fields) {
-              if (/^\d+$/.test(k)) any = any ? D.join(any, cell.fields[k]) : cell.fields[k];
+            if (!skipOwnNumericSummary || isWidened) {
+              for (const k in cell.fields) {
+                if (/^\d+$/.test(k)) any = any ? D.join(any, cell.fields[k]) : cell.fields[k];
+              }
             }
             if (any) return D.join(any, D.concrete(undefined, undefined, loc));
           }
@@ -891,12 +897,12 @@ function createProps(deps) {
           }
         }
         if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(instr.propName)) {
-          const fb = lookupAfterOwn();
+          const fb = lookupAfterOwn(true);
           return fb && fb.kind !== D.V.BOTTOM ? D.join(fv, fb, ctx.typeDB) : fv;
         }
         return fv;
       }
-      return lookupAfterOwn();
+      return lookupAfterOwn(false);
     }
     if (obj.kind === D.V.OPAQUE) {
       const db = ctx.typeDB;

@@ -939,7 +939,9 @@ function singleVariantKey(v) {
         const lbls = (v.labels && v.labels.size > 0)
           ? Array.from(v.labels).sort().join(',')
           : '';
-        const form = formulaHasSym(v.formula) ? v.formula.expr : '';
+        const form = formulaHasSym(v.formula)
+          ? ((v.formula.witnessOnly ? 'W:' : '') + v.formula.expr)
+          : '';
         return base + ':L[' + lbls + ']:F[' + form + ']';
       }
       return base;
@@ -1047,7 +1049,7 @@ function valueFingerprint(root, ignoreAssumptions) {
       ? ':S[' + Array.from(v.sanitizedFor).sort().join(',') + ']'
       : '';
     const formPart = (v.formula && v.formula.expr)
-      ? ':F[' + v.formula.expr + ']'
+      ? (v.formula.witnessOnly ? ':WF[' : ':F[') + v.formula.expr + ']'
       : '';
     const metaPart = labelPart + sanPart;
     let out;

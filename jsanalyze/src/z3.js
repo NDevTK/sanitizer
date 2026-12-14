@@ -1533,7 +1533,7 @@ function createZ3Solver(options) {
     checkAborted(signal);
     stats.checks++;
     if (!formula) return 'sat';                    // null = top, trivially SAT
-    if (formula.incompatible) {
+    if (formula.incompatible || formula.witnessOnly) {
       return 'unknown';
     }
 

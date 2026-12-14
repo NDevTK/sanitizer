@@ -342,7 +342,9 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         const iv = computeIntervalBinOp(op, aLo, aHi, bLo, bHi);
         if (iv && !(labels && labels.size > 0)) {
           const allInt = a.values.every(Number.isInteger) && b.values.every(Number.isInteger);
-          return attach(D.interval(iv.lo, iv.hi, loc, ids, allInt));
+          let out = D.interval(iv.lo, iv.hi, loc, undefined, allInt);
+          if (ids && ids.length > 0) out = D.withAssumptionIds(out, ids);
+          return attach(out);
         }
       }
       const resType = plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : (isNumericOp ? 'Number' : null));

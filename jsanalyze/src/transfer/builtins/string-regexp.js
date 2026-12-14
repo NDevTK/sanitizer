@@ -16,6 +16,7 @@ const { effectSummaryOf, snapshotEpochs, epochsChanged } = require('../effects.j
 function createStringRegexpBuiltins(deps) {
   const {
     mergeLabelSets, unwrapPromiseValue,
+    collectReachableHeapTaint, coerceObjectToPrimitive,
     allocSourceSym, allocChildSym,
     extractValueFormula, formulaForValue, parseSimpleCaptureRegex,
     writeHeapField, writeHeapCell, replaceHeapCell,
@@ -23,6 +24,108 @@ function createStringRegexpBuiltins(deps) {
     resolveProxyChain, markMayThrow,
     inspectArrayCell, allocArrayFromValues, isCallableValue,
   } = deps;
+
+  function concreteToString(v) {
+    if (!v) return null;
+    if (v.kind === D.V.OPAQUE && v.typeName === 'Symbol') return { threw: true };
+    if (v.kind !== D.V.CONCRETE) return null;
+    if (typeof v.value === 'symbol') return { threw: true };
+    if (v.value && typeof v.value === 'object') {
+      const src = RX.regexSourceOf(v.value);
+      if (src) return { str: '/' + (src.pattern || '(?:)') + '/' + (src.flags || '') };
+      return null;
+    }
+    return { str: String(v.value) };
+  }
+
+  function isSymbolValue(v) {
+    return !!(v && ((v.kind === D.V.CONCRETE && typeof v.value === 'symbol') ||
+      (v.kind === D.V.OPAQUE && v.typeName === 'Symbol')));
+  }
+
+  function isNumericCoercionThrow(v) {
+    return !!(v && (
+      (v.kind === D.V.CONCRETE && (typeof v.value === 'symbol' || typeof v.value === 'bigint')) ||
+      (v.kind === D.V.OPAQUE && (v.typeName === 'Symbol' || v.typeName === 'BigInt'))
+    ));
+  }
+
+  function isCoercionFreeNumericArg(v) {
+    if (!v || v.kind === D.V.BOTTOM) return true;
+    if (v.kind === D.V.INTERVAL) return true;
+    if (v.kind === D.V.CONCRETE) {
+      return typeof v.value !== 'symbol' && typeof v.value !== 'bigint' &&
+        !(v.value && typeof v.value === 'object');
+    }
+    return false;
+  }
+
+  // Strictly iterative AST walk returning the set of 1-based capture group
+  // indices that sit inside an alternation or an optional quantifier (`min === 0`)
+  // and may therefore evaluate to `undefined` on a successful match.
+  function optionalCaptureGroupIndices(ast) {
+    const opt = new Set();
+    if (!ast) return opt;
+    let idx = 0;
+    const stack = [{ node: ast, underOpt: false }];
+    while (stack.length > 0) {
+      const fr = stack.pop();
+      const n = fr.node;
+      if (!n) continue;
+      if (n.type === 'group') {
+        if (n.capture) {
+          idx++;
+          if (fr.underOpt) opt.add(idx);
+        }
+        if (n.body) stack.push({ node: n.body, underOpt: fr.underOpt });
+      } else if (n.type === 'seq' && Array.isArray(n.items)) {
+        for (let i = n.items.length - 1; i >= 0; i--) {
+          stack.push({ node: n.items[i], underOpt: fr.underOpt });
+        }
+      } else if (n.type === 'alt' && Array.isArray(n.branches)) {
+        for (let i = n.branches.length - 1; i >= 0; i--) {
+          stack.push({ node: n.branches[i], underOpt: true });
+        }
+      } else if (n.type === 'quant') {
+        const nextOpt = fr.underOpt || n.min === 0;
+        if (n.body) stack.push({ node: n.body, underOpt: nextOpt });
+      } else if (n.type === 'lookaround') {
+        const nextOpt = fr.underOpt || n.neg;
+        if (n.body) stack.push({ node: n.body, underOpt: nextOpt });
+      }
+    }
+    return opt;
+  }
+
+  // Run `ToString(v)` side effects/throws for a non-callable string argument
+  // before a no-op short-circuit (ECMA-262 evaluates `ToString` prior to match).
+  async function coerceStringArgForNoOp(ctx, state, instr, v, loc) {
+    if (!v || v.kind === D.V.BOTTOM) return { state, ok: true };
+    if (isSymbolValue(v)) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+    if (v.kind === D.V.CONCRETE) {
+      if (v.value && typeof v.value === 'object' && !RX.regexSourceOf(v.value)) {
+        return { state, ok: false };
+      }
+      return { state, ok: true };
+    }
+    if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN || v.kind === D.V.ONE_OF ||
+        (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' ||
+          v.typeName === 'Boolean' || v.typeName === 'BigInt'))) {
+      return { state, ok: true };
+    }
+    if (v.kind === D.V.OBJECT || v.kind === D.V.DISJUNCT) {
+      const cr = await coerceObjectToPrimitive(ctx, state, instr, v, 'string', loc);
+      state = cr.state;
+      if (cr.threw || D.isDefiniteThrow(state)) {
+        return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+      }
+      if (cr.value && isSymbolValue(cr.value)) {
+        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      return { state, ok: true };
+    }
+    return { state, ok: false };
+  }
 
   // --- Native evaluation of program regexes (ReDoS gate) -------------------
   //
@@ -419,36 +522,83 @@ function createStringRegexpBuiltins(deps) {
          tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF) &&
         effectiveArgs.length >= 1) {
       const arg0 = unwrapPromiseValue(effectiveArgs[0]);
-      if (arg0 && arg0.kind === D.V.OBJECT && arg0.objId) {
+      if (arg0 && arg0.kind !== D.V.BOTTOM) {
         const symName = m === 'replaceAll' ? 'replace' : m;
-        const ac0 = D.overlayGet(state.heap, arg0.objId);
-        let symFn = null;
-        if (ac0 && ac0.kind === 'Proxy') {
-          const chain = resolveProxyChain(state, arg0, 'get');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        const argVars = D.disjunctVariants(arg0);
+        const symEntries = [];
+        const nonSymVars = [];
+        for (let vi = 0; vi < argVars.length; vi++) {
+          const av = argVars[vi];
+          let lookupTarget = null;
+          if (av && av.kind === D.V.OBJECT && av.objId) lookupTarget = av;
+          else if (av && (av.kind === D.V.CLOSURE || av.boundCall) && av.fnCell) {
+            lookupTarget = D.objectRef(av.fnCell, 'Object', loc);
           }
-          if (chain.revoked) state = markMayThrow(state);
-          const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: symName }));
-          for (let ti = 0; ti < chain.traps.length; ti++) {
-            const tr = chain.traps[ti];
-            const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, arg0], loc);
-            state = r.state;
+          if (!lookupTarget) {
+            nonSymVars.push(av);
+            continue;
+          }
+          const ac0 = D.overlayGet(state.heap, lookupTarget.objId);
+          let symFn = null;
+          if (ac0 && ac0.kind === 'Proxy') {
+            const chain = resolveProxyChain(state, lookupTarget, 'get');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              if (argVars.length === 1) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              state = markMayThrow(state);
+              continue;
+            }
+            if (chain.revoked) state = markMayThrow(state);
+            const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: symName }));
+            for (let ti = 0; ti < chain.traps.length; ti++) {
+              const tr = chain.traps[ti];
+              const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, lookupTarget], loc);
+              state = r.state;
+              if (r.value && r.value.kind !== D.V.BOTTOM) {
+                symFn = symFn ? D.join(symFn, r.value, ctx.typeDB) : r.value;
+              }
+            }
+            for (let ti = 0; ti < chain.targets.length; ti++) {
+              const v = propLookupForVariant(ctx, state, chain.targets[ti], { propName: symName, propKind: 'symbol' }, loc);
+              if (v && v.kind !== D.V.BOTTOM) symFn = symFn ? D.join(symFn, v, ctx.typeDB) : v;
+            }
+          } else {
+            symFn = propLookupForVariant(ctx, state, lookupTarget, { propName: symName, propKind: 'symbol' }, loc);
+          }
+          if (symFn && symFn.kind !== D.V.BOTTOM && isCallableValue(ctx, symFn)) {
+            symEntries.push({ recv: av, fn: symFn });
+          } else {
+            nonSymVars.push(av);
+          }
+        }
+        if (symEntries.length > 0) {
+          const callArgs = [tv].concat(effectiveArgs.slice(1));
+          let outState = null;
+          let outVal = null;
+          for (let si = 0; si < symEntries.length; si++) {
+            const r = await invokeCalleeValue(ctx, state, instr, symEntries[si].fn, symEntries[si].recv, callArgs, loc);
+            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
             if (r.value && r.value.kind !== D.V.BOTTOM) {
-              symFn = symFn ? D.join(symFn, r.value, ctx.typeDB) : r.value;
+              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
             }
           }
-          for (let ti = 0; ti < chain.targets.length; ti++) {
-            const v = propLookupForVariant(ctx, state, chain.targets[ti], { propName: symName, propKind: 'symbol' }, loc);
-            if (v && v.kind !== D.V.BOTTOM) symFn = symFn ? D.join(symFn, v, ctx.typeDB) : v;
+          for (let ni = 0; ni < nonSymVars.length; ni++) {
+            const subArgs = [nonSymVars[ni]].concat(effectiveArgs.slice(1));
+            const r = await handle(ctx, state, instr, tv, subArgs, loc, true, m);
+            if (r) {
+              outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+              if (r.value && r.value.kind !== D.V.BOTTOM) {
+                outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+              }
+            } else {
+              outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
+              const reached = collectReachableHeapTaint(state, [tv].concat(subArgs));
+              const fv = D.opaque(reached.chainIds, null, loc, reached.labels);
+              outVal = outVal ? D.join(outVal, fv, ctx.typeDB) : fv;
+            }
           }
-        } else {
-          symFn = propLookupForVariant(ctx, state, arg0, { propName: symName, propKind: 'symbol' }, loc);
-        }
-        if (symFn && symFn.kind !== D.V.BOTTOM && isCallableValue(ctx, symFn)) {
-          const callArgs = [tv].concat(effectiveArgs.slice(1));
-          const r = await invokeCalleeValue(ctx, state, instr, symFn, arg0, callArgs, loc);
-          return { state: r.state, value: r.value };
+          return { state: outState || state, value: outVal || D.opaque([], null, loc) };
         }
       }
     }
@@ -544,8 +694,10 @@ function createStringRegexpBuiltins(deps) {
         const extraIds = [];
         for (const a of effectiveArgs) {
           const u = unwrapPromiseValue(a);
-          if (!u || u.kind !== D.V.CONCRETE) { allConc = false; break; }
-          acc += String(u.value);
+          const cs = concreteToString(u);
+          if (!cs) { allConc = false; break; }
+          if (cs.threw) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          acc += cs.str;
           if (u.labels && u.labels.size > 0) {
             extraLabels = extraLabels ? mergeLabelSets(extraLabels, u.labels) : u.labels;
           }
@@ -557,9 +709,12 @@ function createStringRegexpBuiltins(deps) {
       }
       if (m === 'at') {
         const idxArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (isNumericCoercionThrow(idxArg)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
-          ? Math.trunc(idxArg.value)
-          : (effectiveArgs.length === 0 ? 0 : null);
+          ? (Number.isNaN(idxArg.value) ? 0 : Math.trunc(idxArg.value))
+          : ((effectiveArgs.length === 0 || (idxArg && idxArg.kind === D.V.CONCRETE && idxArg.value === undefined)) ? 0 : null);
         if (idx !== null) {
           const realIdx = idx < 0 ? tv.value.length + idx : idx;
           if (realIdx < 0 || realIdx >= tv.value.length) {
@@ -574,26 +729,40 @@ function createStringRegexpBuiltins(deps) {
       if (m === 'padStart' || m === 'padEnd') {
         const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
         const padArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
-        const padIsEmpty = !!(padArg && padArg.kind === D.V.CONCRETE && padArg.value === '');
+        if (isNumericCoercionThrow(lenArg)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         const lenIsNoOp = !lenArg || (lenArg.kind === D.V.CONCRETE && (
           lenArg.value === undefined || lenArg.value === null || lenArg.value === false || lenArg.value === '' ||
           (typeof lenArg.value === 'number' && (Number.isNaN(lenArg.value) || Math.trunc(lenArg.value) <= tv.value.length))
         ));
-        if (lenIsNoOp || padIsEmpty) {
+        if (lenIsNoOp) {
+          return { state, value: tv };
+        }
+        const padIsEmpty = !!(padArg && padArg.kind === D.V.CONCRETE && padArg.value === '');
+        if (padIsEmpty && isCoercionFreeNumericArg(lenArg)) {
           return { state, value: tv };
         }
         if (lenArg && lenArg.kind === D.V.CONCRETE && typeof lenArg.value === 'number' &&
             Number.isFinite(lenArg.value) && lenArg.value >= 0 &&
-            withinFoldLimit(ctx, loc, lenArg.value) &&
-            (!padArg || padArg.kind === D.V.CONCRETE)) {
-          const padStr = (padArg && padArg.value !== undefined) ? String(padArg.value) : ' ';
-          const padded = m === 'padStart'
-            ? tv.value.padStart(lenArg.value, padStr)
-            : tv.value.padEnd(lenArg.value, padStr);
-          const labels = (padArg && padded !== tv.value) ? D.unionLabels(tv, padArg) : tv.labels;
-          let out = D.concrete(padded, 'string', loc, labels);
-          if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
-          return { state, value: out };
+            withinFoldLimit(ctx, loc, lenArg.value)) {
+          let padStr = ' ';
+          let padFoldable = true;
+          if (padArg && !(padArg.kind === D.V.CONCRETE && padArg.value === undefined)) {
+            const ps = concreteToString(padArg);
+            if (!ps) padFoldable = false;
+            else if (ps.threw) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            else padStr = ps.str;
+          }
+          if (padFoldable) {
+            const padded = m === 'padStart'
+              ? tv.value.padStart(lenArg.value, padStr)
+              : tv.value.padEnd(lenArg.value, padStr);
+            const labels = (padArg && padded !== tv.value) ? D.unionLabels(tv, padArg) : tv.labels;
+            let out = D.concrete(padded, 'string', loc, labels);
+            if (tv.assumptionIds) out = D.withAssumptionIds(out, tv.assumptionIds);
+            return { state, value: out };
+          }
         }
       }
       if (m === 'repeat') {
@@ -620,17 +789,26 @@ function createStringRegexpBuiltins(deps) {
       if (m === 'padStart' || m === 'padEnd') {
         const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
         const padArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
-        const padIsEmpty = !!(padArg && padArg.kind === D.V.CONCRETE && padArg.value === '');
+        if (isNumericCoercionThrow(lenArg)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         const lenIsZeroOrLess = !lenArg || (lenArg.kind === D.V.CONCRETE && (
           lenArg.value === undefined || lenArg.value === null || lenArg.value === false || lenArg.value === '' ||
           (typeof lenArg.value === 'number' && (Number.isNaN(lenArg.value) || Math.trunc(lenArg.value) <= 0))
         ));
-        if (lenIsZeroOrLess || padIsEmpty) {
+        if (lenIsZeroOrLess) {
+          return { state, value: tv };
+        }
+        const padIsEmpty = !!(padArg && padArg.kind === D.V.CONCRETE && padArg.value === '');
+        if (padIsEmpty && isCoercionFreeNumericArg(lenArg)) {
           return { state, value: tv };
         }
       } else if (m === 'repeat') {
         if (effectiveArgs.length === 0) return { state, value: emptyStr() };
         const cntArg = unwrapPromiseValue(effectiveArgs[0]);
+        if (isNumericCoercionThrow(cntArg)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         if (cntArg && cntArg.kind === D.V.CONCRETE) {
           if (cntArg.value === undefined || cntArg.value === null || cntArg.value === false || cntArg.value === '') {
             return { state, value: emptyStr() };
@@ -642,7 +820,11 @@ function createStringRegexpBuiltins(deps) {
       } else if (m === 'slice' && effectiveArgs.length >= 2) {
         const a0 = unwrapPromiseValue(effectiveArgs[0]);
         const a1 = unwrapPromiseValue(effectiveArgs[1]);
-        if (a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
+        if (isNumericCoercionThrow(a0) || isNumericCoercionThrow(a1)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (isCoercionFreeNumericArg(a0) &&
+            a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
             (Number.isNaN(a1.value) || Math.trunc(a1.value) === 0)) {
           return { state, value: emptyStr() };
         }
@@ -658,6 +840,9 @@ function createStringRegexpBuiltins(deps) {
       } else if (m === 'substring' && effectiveArgs.length >= 2) {
         const a0 = unwrapPromiseValue(effectiveArgs[0]);
         const a1 = unwrapPromiseValue(effectiveArgs[1]);
+        if (isNumericCoercionThrow(a0) || isNumericCoercionThrow(a1)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         if (a0 && a1 && a0.kind === D.V.CONCRETE && a1.kind === D.V.CONCRETE &&
             typeof a0.value === 'number' && typeof a1.value === 'number') {
           const na = Number.isNaN(a0.value) ? 0 : Math.max(0, Math.trunc(a0.value));
@@ -665,8 +850,13 @@ function createStringRegexpBuiltins(deps) {
           if (na === nb) return { state, value: emptyStr() };
         }
       } else if (m === 'substr' && effectiveArgs.length >= 2) {
+        const a0 = unwrapPromiseValue(effectiveArgs[0]);
         const a1 = unwrapPromiseValue(effectiveArgs[1]);
-        if (a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
+        if (isNumericCoercionThrow(a0) || isNumericCoercionThrow(a1)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (isCoercionFreeNumericArg(a0) &&
+            a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' &&
             (Number.isNaN(a1.value) || Math.trunc(a1.value) <= 0)) {
           return { state, value: emptyStr() };
         }
@@ -690,9 +880,16 @@ function createStringRegexpBuiltins(deps) {
       let ok = true;
       for (const a of effectiveArgs) {
         const u = unwrapPromiseValue(a);
+        if (isSymbolValue(u)) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         if (!u || u.kind === D.V.BOTTOM || u.kind === D.V.OBJECT || u.kind === D.V.DISJUNCT ||
             u.kind === D.V.CLOSURE || u.kind === D.V.BOUND_METHOD) { ok = false; break; }
-        acc = computeBinOp('+', acc, u, loc, ctx.typeDB, ctx);
+        let rhs = u;
+        if (u.kind === D.V.CONCRETE && u.value && typeof u.value === 'object') {
+          const cs = concreteToString(u);
+          if (!cs) { ok = false; break; }
+          rhs = D.concrete(cs.str, 'string', loc, u.labels);
+        }
+        acc = computeBinOp('+', acc, rhs, loc, ctx.typeDB, ctx);
       }
       if (ok) return { state, value: acc };
     }
@@ -703,8 +900,17 @@ function createStringRegexpBuiltins(deps) {
         tv.typeName === 'String')) {
       const sepArg = unwrapPromiseValue(effectiveArgs[0]);
       const limArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      if (isNumericCoercionThrow(limArg)) {
+        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
       if (limArg && limArg.kind === D.V.CONCRETE && typeof limArg.value === 'number' &&
           (limArg.value >>> 0) === 0) {
+        // ECMA-262 §22.1.3.23 Step 5: ToString(separator) runs before returning [] when lim === 0.
+        if (sepArg && !(sepArg.kind === D.V.CONCRETE && sepArg.value === undefined)) {
+          const sc = await coerceStringArgForNoOp(ctx, state, instr, sepArg, loc);
+          state = sc.state;
+          if (sc.threw) return { state, threw: true, thrownValue: sc.thrownValue };
+        }
         const res = allocArrayFromValues(ctx, state, instr, 'sp0', [], 0, loc);
         return { state: res.state, value: res.ref };
       }
@@ -715,11 +921,12 @@ function createStringRegexpBuiltins(deps) {
       if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
           sepArg && sepArg.kind === D.V.CONCRETE &&
           (typeof sepArg.value === 'string' || sepRe) &&
-          (!limArg || (limArg.kind === D.V.CONCRETE && typeof limArg.value === 'number'))) {
-        const lim = limArg ? Math.max(0, Math.trunc(limArg.value)) : undefined;
+          (!limArg || (limArg.kind === D.V.CONCRETE && (limArg.value === undefined || typeof limArg.value === 'number')))) {
+        const lim = (limArg && typeof limArg.value === 'number') ? (limArg.value >>> 0) : undefined;
         const realSep = sepRe || sepArg.value;
         const parts = lim !== undefined ? tv.value.split(realSep, lim) : tv.value.split(realSep);
         const elems = parts.map(p => {
+          if (p === undefined) return D.concrete(undefined, undefined, loc);
           let cv = D.concrete(p, 'string', loc, tv.labels);
           if (tv.assumptionIds && tv.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, tv.assumptionIds);
           if (tv.sanitizedFor) cv = D.withSanitizedFor(cv, TF.propagate('substring', tv.sanitizedFor));
@@ -745,6 +952,7 @@ function createStringRegexpBuiltins(deps) {
           fnId: ctx.currentFn ? ctx.currentFn.id : null,
         };
         const elems = [];
+        const maybeAbsent = [];
         for (let i = 0; i < BOUNDS.SPLIT_SYMBOLIC_PIECES; i++) {
           const childSym = allocChildSym(
             ctx, splitRootName + '.' + i, splitRootName, String(i), 'page',
@@ -753,18 +961,19 @@ function createStringRegexpBuiltins(deps) {
           let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
           ev = D.withSanitizedFor(ev, TF.propagate('substring', TF.factsOfValue(tv)));
           elems.push(ev);
+          if (i >= 1) maybeAbsent.push(String(i));
         }
         const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, null, loc);
         state = res.state;
-        // Record unmutated split provenance (when no `limit` arg is present) so
+        // Pieces 1..N-1 may be absent if `sep` occurs fewer than `i` times;
+        // record unmutated split provenance (when no `limit` arg is present) so
         // `str.split(needle).join(repl)` folds soundly to `SMT.mkReplaceAll`.
-        if (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined)) {
-          const sc = D.overlayGet(state.heap, res.ref.objId);
-          if (sc) {
-            state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {
-              meta: { splitSource: tv, splitSep: sepArg },
-            }), false);
-          }
+        const sc = D.overlayGet(state.heap, res.ref.objId);
+        if (sc) {
+          const noLimit = !limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined);
+          const mapUpd = noLimit ? { meta: { splitSource: tv, splitSep: sepArg } } : null;
+          const extra = maybeAbsent.length > 0 ? { maybeAbsentFields: D.freezeSet(maybeAbsent) } : null;
+          state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, mapUpd, extra), false);
         }
         return { state, value: res.ref };
       }
@@ -862,12 +1071,19 @@ function createStringRegexpBuiltins(deps) {
       const tvFacts = TF.factsOfValue(tv);
       const tvTainted = !!(tv.labels && tv.labels.size > 0);
       // Concrete receiver + concrete string/RegExp pattern:
-      //   1. If pattern does NOT match `tv.value`, return `tv` unchanged even
-      //      when `replArg` is Opaque (e.g. `"https://a/b".replace(/^\/\//, proto + "//")`).
+      //   1. If pattern does NOT match `tv.value`, run `ToString(replArg)` when
+      //      non-callable (ECMA-262 evaluates it before matching) and return `tv`
+      //      unchanged even when `replArg` is Opaque (e.g. `"https://a/b".replace(/^\/\//, proto + "//")`).
       //   2. If pattern matches and `replArg` is also a concrete string, fold directly.
+      const replIsCallable = !!(replArg && replArg.kind !== D.V.BOTTOM && isCallableValue(ctx, replArg));
       if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' && patArg) {
         if (patIsString) {
           if (tv.value.indexOf(patArg.value) === -1) {
+            if (!replIsCallable && replArg) {
+              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+              state = rc.state;
+              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+            }
             return { state, value: tv };
           }
           if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
@@ -883,6 +1099,11 @@ function createStringRegexpBuiltins(deps) {
             const matched = reObj.test(tv.value);
             reObj.lastIndex = 0;
             if (!matched) {
+              if (!replIsCallable && replArg) {
+                const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+                state = rc.state;
+                if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+              }
               return { state, value: tv };
             }
             if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
@@ -918,18 +1139,37 @@ function createStringRegexpBuiltins(deps) {
       // Sound no-op short-circuit for anchored-prefix regexes on strings with a
       // known static prefix (e.g. `("https://api.example.com/" + q).replace(/^\/\//, proto + "//")`):
       // if the prefix already disagrees with `^LIT`, the pattern can never match.
+      // Respect `/iu`/`/iv` Unicode case folding (e.g. `\u017f` 'ſ' -> 's', `\u212a` 'K' -> 'k').
       if (tvStaticPrefix && reOk && !patParsed.flags.m) {
         const alts = RX.topAlternatives(patParsed.ast, patParsed.flags);
         if (alts.length === 1 && alts[0].start && !alts[0].end) {
-          const lang = RX.enumerateLanguage(alts[0].body, 1);
-          const anchoredLit = lang && lang.length === 1 ? lang[0] : null;
-          if (anchoredLit && tvStaticPrefix.length >= anchoredLit.length) {
-            const ci = patParsed.flags.i;
-            const head = ci ? tvStaticPrefix.slice(0, anchoredLit.length).toLowerCase() : tvStaticPrefix.slice(0, anchoredLit.length);
-            const litCmp = ci ? anchoredLit.toLowerCase() : anchoredLit;
-            if (head !== litCmp) {
-              return { state, value: tv };
+          const ci = patParsed.flags.i;
+          const unicodeFold = ci && (patParsed.flags.u || patParsed.flags.v);
+          const lang = RX.enumerateLanguage(alts[0].body, unicodeFold ? RX.REGEX_FINITE_LANGUAGE_LIMIT : 1, unicodeFold ? patParsed.flags : undefined);
+          let provablyDisagrees = false;
+          if (unicodeFold) {
+            if (lang && lang.length > 0 && lang.every(lit => tvStaticPrefix.length >= lit.length && !tvStaticPrefix.startsWith(lit))) {
+              provablyDisagrees = true;
             }
+          } else {
+            const anchoredLit = lang && lang.length === 1 ? lang[0] : null;
+            if (anchoredLit && tvStaticPrefix.length >= anchoredLit.length) {
+              const head = tvStaticPrefix.slice(0, anchoredLit.length);
+              const asciiSafe = !ci || (/^[\x00-\x7f]*$/.test(head) && /^[\x00-\x7f]*$/.test(anchoredLit));
+              if (asciiSafe) {
+                const hCmp = ci ? head.toLowerCase() : head;
+                const lCmp = ci ? anchoredLit.toLowerCase() : anchoredLit;
+                if (hCmp !== lCmp) provablyDisagrees = true;
+              }
+            }
+          }
+          if (provablyDisagrees) {
+            if (!replIsCallable && replArg) {
+              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+              state = rc.state;
+              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+            }
+            return { state, value: tv };
           }
         }
       }
@@ -1176,9 +1416,11 @@ function createStringRegexpBuiltins(deps) {
           tvTainted ? TF.propagate('substring', tvFacts) : null
         );
         const offsetArg = D.interval(0, Infinity, loc, undefined, true);
+        const undefArg = D.concrete(undefined, undefined, loc);
         let cbArgs;
         if (reOk && patParsed && patParsed.ast) {
           const grpNodes = RX.captureGroups(patParsed.ast);
+          const optGroups = optionalCaptureGroupIndices(patParsed.ast);
           const capCount = patParsed.groupCount || 0;
           cbArgs = [matchArg];
           const namedFields = Object.create(null);
@@ -1198,6 +1440,7 @@ function createStringRegexpBuiltins(deps) {
                 );
               }
             }
+            if (optGroups.has(gi)) capVal = D.join(capVal, undefArg);
             cbArgs.push(capVal);
             if (gNode && gNode.name) {
               namedFields[gNode.name] = capVal;
@@ -1210,6 +1453,7 @@ function createStringRegexpBuiltins(deps) {
             state = writeHeapCell(state, grpId, Object.freeze({
               kind: 'Object',
               fields: Object.freeze(namedFields),
+              proto: null,
               typeName: null,
               origin: loc,
             }));
@@ -1218,20 +1462,60 @@ function createStringRegexpBuiltins(deps) {
         } else if (patIsString) {
           cbArgs = [matchArg, offsetArg, tv];
         } else {
-          cbArgs = [matchArg, matchArg, offsetArg, tv];
+          // Unknown/dynamic RegExp may have 0 or more capture groups (and named groups).
+          const p1 = D.join(D.join(matchArg, offsetArg), undefArg);
+          const p2 = D.join(D.join(matchArg, offsetArg), D.join(tv, undefArg));
+          const p3 = D.join(D.join(offsetArg, tv), D.opaque([], 'Object', loc));
+          cbArgs = [matchArg, p1, p2, p3];
         }
-        const r = await invokeCalleeValue(
-          ctx, state, instr, replArg, D.concrete(undefined, undefined, loc),
-          cbArgs, loc
-        );
-        state = r.state;
-        const rv = r.value;
+        const mayRepeat = isGlobalReplace || hasHeapRePat || (!patIsString && !reOk);
+        let curState = state;
+        let rvAcc = null;
+        if (mayRepeat) {
+          let iter = 0;
+          while (true) {
+            const r = await invokeCalleeValue(
+              ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+              cbArgs, loc
+            );
+            const nextRv = rvAcc
+              ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
+              : r.value;
+            const nextState = iter === 0
+              ? D.joinStates(curState, r.state, ctx.typeDB)
+              : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+            const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
+            const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+            rvAcc = nextRv;
+            curState = nextState;
+            if (rvConv && stConv) break;
+            iter++;
+          }
+        } else {
+          const r = await invokeCalleeValue(
+            ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+            cbArgs, loc
+          );
+          curState = r.state;
+          rvAcc = r.value;
+        }
+        state = curState;
+        let rv = rvAcc;
+        if (rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.DISJUNCT)) {
+          const cr = await coerceObjectToPrimitive(ctx, state, instr, rv, 'string', loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+          }
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) rv = cr.value;
+        } else if (isSymbolValue(rv)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
         let outLabels = tv.labels || D.EMPTY_LABELS;
         const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-        if (rv && rv.labels && rv.labels.size > 0) outLabels = mergeLabelSets(outLabels, rv.labels);
-        if (rv && rv.assumptionIds) {
-          for (const id of rv.assumptionIds) outChain.push(id);
-        }
+        const reachedRv = collectReachableHeapTaint(state, rv ? [rv, rvAcc] : (rvAcc ? [rvAcc] : []));
+        if (reachedRv.labels && reachedRv.labels.size > 0) outLabels = mergeLabelSets(outLabels, reachedRv.labels);
+        for (const id of reachedRv.chainIds) if (outChain.indexOf(id) < 0) outChain.push(id);
         return { state, value: D.opaque(outChain, 'String', loc, outLabels) };
       }
 
@@ -1242,7 +1526,7 @@ function createStringRegexpBuiltins(deps) {
       if (tv && tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
           reOk && !patParsed.flags.g && !patParsed.flags.y && !patReTampered &&
           replArg && replArg.kind === D.V.OPAQUE && replArg.strPattern &&
-          !(replArg && isCallableValue(ctx, replArg))) {
+          !replIsCallable) {
         const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
         if (reObj) {
           const match = reObj.exec(tv.value);
@@ -1253,7 +1537,12 @@ function createStringRegexpBuiltins(deps) {
           const rp = replArg.strPattern.prefix || '';
           const rs = replArg.strPattern.suffix || '';
           const pre = rp.indexOf('$') === -1 ? (before + rp) : before;
-          const rsSafe = rs.indexOf('$') === -1 && (rs.length === 0 || !/^[&`'$<0-9]/.test(rs));
+          const hasNamedGroups = RX.captureGroups(patParsed.ast).some(g => g && g.name);
+          // Guard against dynamic middle ending in `$` (`$`+`&`/`0-9`/`<`) OR
+          // ending in `$<` combining with `foo>` in `rs` when named groups exist.
+          const rsSafe = rs.indexOf('$') === -1 &&
+            (rs.length === 0 || !/^[&`'$<0-9]/.test(rs)) &&
+            !(hasNamedGroups && rs.indexOf('>') !== -1);
           const suf = rsSafe ? (rs + after) : after;
           const outLbls = mergeLabelSets(tv.labels, replArg.labels);
           const outChain = (tv.assumptionIds || []).concat(replArg.assumptionIds || []);
@@ -1279,18 +1568,28 @@ function createStringRegexpBuiltins(deps) {
       // mandatory leading literal character cannot appear anywhere inside
       // `tvStaticPrefix` (e.g. stripping `#.*$` from `"https://api.example.com/..." + q`):
       // any match must begin at or after `tvStaticPrefix.length`, so the static
-      // prefix is invariant.
-      if (tvStaticPrefix && reOk && !(replArg && isCallableValue(ctx, replArg))) {
-        let firstChar = null;
+      // prefix is invariant. Uses `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case
+      // folding (`\u017f` 'ſ', `\u212a` 'K') is exact.
+      if (tvStaticPrefix && reOk && !replIsCallable) {
+        let firstSet = null;
         if (patParsed.ast.type !== 'alt') {
           const items = patParsed.ast.type === 'seq' ? patParsed.ast.items : [patParsed.ast];
-          if (items.length > 0 && items[0].type === 'char') firstChar = String.fromCodePoint(items[0].cp);
+          if (items.length > 0 && items[0].type === 'char') {
+            firstSet = RX.atomSet(items[0], patParsed.flags);
+          }
         }
-        if (firstChar) {
-          const ci = patParsed.flags.i;
-          const hay = ci ? tvStaticPrefix.toLowerCase() : tvStaticPrefix;
-          const needle = ci ? firstChar.toLowerCase() : firstChar;
-          if (hay.indexOf(needle) === -1) {
+        if (firstSet !== null) {
+          let prefixCanMatch = false;
+          if (patParsed.flags.u || patParsed.flags.v) {
+            for (const ch of tvStaticPrefix) {
+              if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+            }
+          } else {
+            for (let pi = 0; pi < tvStaticPrefix.length; pi++) {
+              if (RX.csHas(firstSet, tvStaticPrefix.charCodeAt(pi))) { prefixCanMatch = true; break; }
+            }
+          }
+          if (!prefixCanMatch) {
             const outLbls = mergeLabelSets(tv.labels, replArg && replArg.labels);
             const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
             if (replArg && replArg.assumptionIds) {
@@ -1386,33 +1685,51 @@ function createStringRegexpBuiltins(deps) {
           if (info.exactLen !== null && info.numKeys.length === info.exactLen) {
             const seq = [];
             for (let i = 0; i < info.exactLen; i++) {
-              seq.push(info.fields[String(i)] || D.concrete('', 'string', loc));
+              const rawPart = info.fields[String(i)] !== undefined
+                ? info.fields[String(i)]
+                : D.concrete(undefined, undefined, loc);
+              seq.push(rawPart);
               if (i + 1 < info.exactLen && i + 1 < effectiveArgs.length) {
-                seq.push(unwrapPromiseValue(effectiveArgs[i + 1]) || D.concrete('', 'string', loc));
+                const subPart = unwrapPromiseValue(effectiveArgs[i + 1]);
+                seq.push(subPart !== undefined ? subPart : D.concrete(undefined, undefined, loc));
               }
             }
+            const coercedSeq = [];
             let labels = D.EMPTY_LABELS;
             const chainIds = [];
             let allConcrete = true;
             const concreteParts = [];
             let curF = null;
             let allFormulas = true;
-            for (const item of seq) {
-              if (item && item.labels && item.labels.size > 0) {
-                labels = mergeLabelSets(labels, item.labels);
+            for (let si = 0; si < seq.length; si++) {
+              let item = seq[si];
+              if (item && (item.kind === D.V.OBJECT || item.kind === D.V.DISJUNCT)) {
+                const cr = await coerceObjectToPrimitive(ctx, state, instr, item, 'string', loc);
+                state = cr.state;
+                if (cr.threw || D.isDefiniteThrow(state)) {
+                  return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+                }
+                const origReached = collectReachableHeapTaint(state, [item]);
+                if (origReached.labels && origReached.labels.size > 0) labels = mergeLabelSets(labels, origReached.labels);
+                for (const id of origReached.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+                if (cr.value && cr.value.kind !== D.V.BOTTOM) item = cr.value;
               }
-              if (item && item.assumptionIds) {
-                for (const id of item.assumptionIds) chainIds.push(id);
-              }
-              if (item && item.kind === D.V.CONCRETE) {
-                const s = item.value == null ? '' : String(item.value);
-                concreteParts.push(s);
+              const itemReached = collectReachableHeapTaint(state, item ? [item] : []);
+              if (itemReached.labels && itemReached.labels.size > 0) labels = mergeLabelSets(labels, itemReached.labels);
+              for (const id of itemReached.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+              const cs = concreteToString(item);
+              if (cs) {
+                if (cs.threw) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                concreteParts.push(cs.str);
+                const strItem = D.concrete(cs.str, 'string', loc, item.labels);
+                coercedSeq.push(item.sanitizedFor ? D.withSanitizedFor(strItem, item.sanitizedFor) : strItem);
                 if (allFormulas) {
-                  const sf = SMT.mkConst(s);
+                  const sf = SMT.mkConst(cs.str);
                   curF = curF ? SMT.mkConcat(curF, sf) : sf;
                 }
               } else {
                 allConcrete = false;
+                coercedSeq.push(item);
                 const ef = extractValueFormula(item);
                 if (ef && ef.stringResult) {
                   curF = curF ? SMT.mkConcat(curF, ef) : ef;
@@ -1426,9 +1743,7 @@ function createStringRegexpBuiltins(deps) {
             // string-building path.
             const rawFacts = allConcrete && labels.size === 0
               ? null
-              : TF.concatAllFacts(ctx.typeDB, seq.map(it =>
-                  (it && it.kind === D.V.CONCRETE && it.value == null && !(it.labels && it.labels.size > 0))
-                    ? D.concrete('', 'string', loc) : it), null);
+              : TF.concatAllFacts(ctx.typeDB, coercedSeq, null);
             if (allConcrete) {
               let out = D.concrete(concreteParts.join(''), 'string', loc, labels);
               if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
@@ -1533,7 +1848,9 @@ function createStringRegexpBuiltins(deps) {
         return { state, value: D.opaque(strVal.assumptionIds || [], null, loc, strVal.labels) };
       }
       // (a) Cookie-name extraction (kept first for exact cookie delivery).
-      if (!isMatchAll && strVal && strVal.labels && strVal.labels.has('cookie') && rePattern !== null) {
+      // Global `.match(/.../g)` returns full matches only, not capture groups.
+      if (!isMatchAll && (m === 'exec' || reFlags.indexOf('g') === -1) &&
+          strVal && strVal.labels && strVal.labels.has('cookie') && rePattern !== null) {
         const keyMatch = rePattern.match(/(?:^|\)\s*|\[\^;\]\*|\\b|\s|;)([A-Za-z0-9_.-]+)=\(/);
         if (keyMatch && keyMatch[1]) {
           const cookieKey = keyMatch[1];

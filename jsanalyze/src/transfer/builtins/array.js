@@ -7,6 +7,7 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
+const RX = require('../../regex.js');
 
 function createArrayBuiltins(deps) {
   const {
@@ -22,6 +23,63 @@ function createArrayBuiltins(deps) {
     isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries, isCallableValue,
   } = deps;
+
+  function toIntOrZero(n) {
+    return Number.isNaN(n) ? 0 : Math.trunc(n);
+  }
+
+  function normRelIndex(n, len) {
+    const iv = toIntOrZero(n);
+    return iv < 0 ? Math.max(len + iv, 0) : Math.min(iv, len);
+  }
+
+  function concreteToString(v) {
+    if (!v) return null;
+    if (v.kind === D.V.OPAQUE && v.typeName === 'Symbol') return { threw: true };
+    if (v.kind !== D.V.CONCRETE) return null;
+    if (typeof v.value === 'symbol') return { threw: true };
+    if (v.value && typeof v.value === 'object') {
+      const src = RX.regexSourceOf(v.value);
+      if (src) return { str: '/' + (src.pattern || '(?:)') + '/' + (src.flags || '') };
+      return null;
+    }
+    return { str: String(v.value) };
+  }
+
+  function isSymbolValue(v) {
+    return !!(v && ((v.kind === D.V.CONCRETE && typeof v.value === 'symbol') ||
+      (v.kind === D.V.OPAQUE && v.typeName === 'Symbol')));
+  }
+
+  // Returns `'definite'` if every variant is provably non-callable, `'may'` if
+  // some variants are non-callable and others may be callable, or `null`.
+  function nonCallableKind(ctx, state, v) {
+    if (!v || v.kind === D.V.BOTTOM) return null;
+    const vars = D.disjunctVariants(v);
+    if (vars.length === 0) return null;
+    let anyNon = false;
+    let allNon = true;
+    for (let i = 0; i < vars.length; i++) {
+      const x = vars[i];
+      if (!x || x.kind === D.V.BOTTOM) continue;
+      let isNon = false;
+      if (x.kind === D.V.CONCRETE || x.kind === D.V.INTERVAL ||
+          x.kind === D.V.STR_PATTERN || x.kind === D.V.ONE_OF || x.kind === D.V.KEY_LIST) {
+        isNon = true;
+      } else if (x.kind === D.V.OBJECT && x.objId) {
+        const c = D.overlayGet(state.heap, x.objId);
+        if (c && c.kind !== 'Proxy' && !isCallableValue(ctx, x)) isNon = true;
+      } else if (x.kind === D.V.OPAQUE && x.typeName &&
+                 (x.typeName === 'String' || x.typeName === 'Number' || x.typeName === 'Boolean' ||
+                  x.typeName === 'BigInt' || x.typeName === 'Symbol' || x.typeName === 'Array')) {
+        isNon = true;
+      }
+      if (isNon) anyNon = true;
+      else allNon = false;
+    }
+    if (!anyNon) return null;
+    return allNon ? 'definite' : 'may';
+  }
 
   const PROXY_ARRAY_READ_METHODS = new Set([
     'join', 'toString', 'concat', 'slice', 'at', 'toReversed', 'with',
@@ -479,10 +537,11 @@ function createArrayBuiltins(deps) {
         if (curLen !== null) {
           const b0 = effectiveArgs[0] ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(0, 'number', loc);
           const b1 = effectiveArgs[1] ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(curLen, 'number', loc);
-          if (b0 && b0.kind === D.V.CONCRETE && typeof b0.value === 'number' &&
-              b1 && b1.kind === D.V.CONCRETE && typeof b1.value === 'number') {
-            const s = b0.value < 0 ? Math.max(curLen + Math.trunc(b0.value), 0) : Math.min(Math.trunc(b0.value), curLen);
-            const e = b1.value < 0 ? Math.max(curLen + Math.trunc(b1.value), 0) : Math.min(Math.trunc(b1.value), curLen);
+          const b0Ok = b0 && b0.kind === D.V.CONCRETE && (b0.value === undefined || typeof b0.value === 'number');
+          const b1Ok = b1 && b1.kind === D.V.CONCRETE && (b1.value === undefined || typeof b1.value === 'number');
+          if (b0Ok && b1Ok) {
+            const s = (b0.value === undefined) ? 0 : normRelIndex(b0.value, curLen);
+            const e = (b1.value === undefined) ? curLen : normRelIndex(b1.value, curLen);
             outLen = D.concrete(Math.max(e - s, 0), 'number', loc);
           }
         }
@@ -502,7 +561,7 @@ function createArrayBuiltins(deps) {
         if (m === 'set') {
           const src = unwrapPromiseValue(effectiveArgs[0]);
           const offVal = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(0, 'number', loc);
-          const off = (offVal && offVal.kind === D.V.CONCRETE && typeof offVal.value === 'number') ? Math.trunc(offVal.value) : null;
+          const off = (offVal && offVal.kind === D.V.CONCRETE && typeof offVal.value === 'number') ? toIntOrZero(offVal.value) : null;
           const nf = Object.assign(Object.create(null), cell.fields);
           let nextAny = D.cellMeta(cell, 'any') || null;
           let writtenJoined = null;
@@ -595,8 +654,9 @@ function createArrayBuiltins(deps) {
               bufSameWriter = !!(bw && bw.kind === D.V.CONCRETE && bw.value === tv.objId);
             }
           }
-          if (curLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
-            let i = Math.trunc(idxArg.value);
+          const idxOk = !idxArg || (idxArg.kind === D.V.CONCRETE && (idxArg.value === undefined || typeof idxArg.value === 'number'));
+          if (curLen !== null && idxOk) {
+            let i = (idxArg && typeof idxArg.value === 'number') ? toIntOrZero(idxArg.value) : 0;
             if (i < 0) i = curLen + i;
             if (i < 0 || i >= curLen) return { state, value: D.concrete(undefined, undefined, loc) };
             const k = String(i);
@@ -635,10 +695,11 @@ function createArrayBuiltins(deps) {
           if (curLen !== null) {
             const b0 = effectiveArgs[0] ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(0, 'number', loc);
             const b1 = effectiveArgs[1] ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(curLen, 'number', loc);
-            if (b0 && b0.kind === D.V.CONCRETE && typeof b0.value === 'number' &&
-                b1 && b1.kind === D.V.CONCRETE && typeof b1.value === 'number') {
-              const s = b0.value < 0 ? Math.max(curLen + Math.trunc(b0.value), 0) : Math.min(Math.trunc(b0.value), curLen);
-              const e = b1.value < 0 ? Math.max(curLen + Math.trunc(b1.value), 0) : Math.min(Math.trunc(b1.value), curLen);
+            const b0Ok = b0 && b0.kind === D.V.CONCRETE && (b0.value === undefined || typeof b0.value === 'number');
+            const b1Ok = b1 && b1.kind === D.V.CONCRETE && (b1.value === undefined || typeof b1.value === 'number');
+            if (b0Ok && b1Ok) {
+              const s = b0.value === undefined ? 0 : normRelIndex(b0.value, curLen);
+              const e = b1.value === undefined ? curLen : normRelIndex(b1.value, curLen);
               outLen = Math.max(e - s, 0);
               for (let i = 0; i < outLen; i++) {
                 const k = String(s + i);
@@ -679,14 +740,29 @@ function createArrayBuiltins(deps) {
           return { state, value: D.objectRef(subId, tv.typeName || 'Uint8Array', loc, tv.labels) };
         }
         if (m === 'fill') {
+          const curLen = (cell.fields && cell.fields.length && cell.fields.length.kind === D.V.CONCRETE && typeof cell.fields.length.value === 'number')
+            ? cell.fields.length.value : null;
           const fillVal = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(0, 'number', loc);
+          const sArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+          const eArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+          const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
+          const eOk = !eArg || (eArg.kind === D.V.CONCRETE && (eArg.value === undefined || typeof eArg.value === 'number'));
           const nf = Object.assign(Object.create(null), cell.fields);
-          for (const k in nf) {
-            if (/^\d+$/.test(k)) nf[k] = weak ? D.join(nf[k], fillVal) : fillVal;
+          const prevAny = D.cellMeta(cell, 'any') || null;
+          let nextAny = prevAny ? D.join(prevAny, fillVal) : fillVal;
+          if (!weak && curLen !== null && sOk && eOk) {
+            const s = (sArg && typeof sArg.value === 'number') ? normRelIndex(sArg.value, curLen) : 0;
+            const e = (eArg && typeof eArg.value === 'number') ? normRelIndex(eArg.value, curLen) : curLen;
+            for (let i = s; i < e; i++) nf[String(i)] = fillVal;
+            if (s === 0 && e >= curLen) nextAny = fillVal;
+          } else {
+            for (const k in nf) {
+              if (/^\d+$/.test(k)) nf[k] = D.join(nf[k], fillVal);
+            }
           }
           state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, {
             fields: nf,
-            meta: { any: fillVal },
+            meta: { any: nextAny },
           }), weak);
           state = propagateToBackingBuffer(state, cell, tv.objId, fillVal);
           return { state, value: tv };
@@ -705,17 +781,13 @@ function createArrayBuiltins(deps) {
           const tArg = unwrapPromiseValue(effectiveArgs[0]);
           const sArg = unwrapPromiseValue(effectiveArgs[1]);
           const eArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
-          const tOk = tArg && tArg.kind === D.V.CONCRETE && typeof tArg.value === 'number';
-          const sOk = sArg && sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number';
+          const tOk = tArg && tArg.kind === D.V.CONCRETE && (tArg.value === undefined || typeof tArg.value === 'number');
+          const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
           const eOk = !eArg || (eArg.kind === D.V.CONCRETE && (eArg.value === undefined || typeof eArg.value === 'number'));
           if (curLen !== null && tOk && sOk && eOk) {
-            const normIdx = (v) => {
-              const iv = Math.trunc(v);
-              return iv < 0 ? Math.max(curLen + iv, 0) : Math.min(iv, curLen);
-            };
-            const to = normIdx(tArg.value);
-            const from = normIdx(sArg.value);
-            const fin = (eArg && typeof eArg.value === 'number') ? normIdx(eArg.value) : curLen;
+            const to = tArg.value === undefined ? 0 : normRelIndex(tArg.value, curLen);
+            const from = (sArg && typeof sArg.value === 'number') ? normRelIndex(sArg.value, curLen) : 0;
+            const fin = (eArg && typeof eArg.value === 'number') ? normRelIndex(eArg.value, curLen) : curLen;
             const count = Math.min(fin - from, curLen - to);
             const snap = [];
             for (let k = 0; k < count; k++) {
@@ -763,9 +835,16 @@ function createArrayBuiltins(deps) {
           const isInPlace = m === 'reverse' || m === 'sort';
           if (m === 'sort' || m === 'toSorted') {
             const cmp = effectiveArgs[0];
-            if (cmp && cmp.kind !== D.V.BOTTOM && allJoined && isCallableValue(ctx, cmp)) {
-              const r = await invokeCalleeValue(ctx, state, instr, cmp, D.concrete(undefined, undefined, loc), [allJoined, allJoined], loc);
-              state = r.state;
+            if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined)) {
+              const nck = nonCallableKind(ctx, state, cmp);
+              if (nck === 'definite') {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (nck === 'may') state = markMayThrow(state);
+              if (allJoined && isCallableValue(ctx, cmp)) {
+                const r = await invokeCalleeValue(ctx, state, instr, cmp, D.concrete(undefined, undefined, loc), [allJoined, allJoined], loc);
+                state = r.state;
+              }
             }
           }
           const nf = Object.create(null);
@@ -778,7 +857,7 @@ function createArrayBuiltins(deps) {
             const idxArg = unwrapPromiseValue(effectiveArgs[0]);
             const valArg = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(0, 'number', loc);
             if (curLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
-              const rawIdx = Number.isNaN(idxArg.value) ? 0 : Math.trunc(idxArg.value);
+              const rawIdx = toIntOrZero(idxArg.value);
               const idx = rawIdx < 0 ? curLen + rawIdx : rawIdx;
               if (!Number.isFinite(idx) || idx < 0 || idx >= curLen) {
                 return { state, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
@@ -789,6 +868,7 @@ function createArrayBuiltins(deps) {
                   : (hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : (cellAny || D.concrete(0, 'number', loc)));
               }
             } else {
+              state = markMayThrow(state);
               outAny = allJoined ? D.join(allJoined, valArg) : valArg;
             }
             allJoined = allJoined ? D.join(allJoined, valArg) : valArg;
@@ -1173,24 +1253,63 @@ function createArrayBuiltins(deps) {
           case 'toString': {
             let sepVal = m === 'toString'
               ? D.concrete(',', 'string', loc)
-              : (effectiveArgs[0] !== undefined ? effectiveArgs[0] : D.concrete(',', 'string', loc));
-            if (sepVal.kind === D.V.CONCRETE && sepVal.value === undefined) {
+              : (effectiveArgs[0] !== undefined ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(',', 'string', loc));
+            if (!sepVal || (sepVal.kind === D.V.CONCRETE && sepVal.value === undefined)) {
               sepVal = D.concrete(',', 'string', loc);
+            }
+            // ECMA-262 §23.1.3.15: ToString(separator) runs BEFORE checking len === 0.
+            let sepTaint = collectReachableHeapTaint(state, [sepVal]);
+            if (isSymbolValue(sepVal)) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            if (sepVal.kind === D.V.OBJECT || sepVal.kind === D.V.DISJUNCT) {
+              const scr = await coerceObjectToPrimitive(ctx, state, instr, sepVal, 'string', loc);
+              state = scr.state;
+              if (scr.threw || D.isDefiniteThrow(state)) {
+                return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+              }
+              if (scr.value && isSymbolValue(scr.value)) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (scr.value && scr.value.kind !== D.V.BOTTOM) {
+                sepVal = scr.value;
+                const postSepTaint = collectReachableHeapTaint(state, [sepVal]);
+                if (postSepTaint.labels && postSepTaint.labels.size > 0) {
+                  sepTaint = {
+                    labels: mergeLabelSets(sepTaint.labels, postSepTaint.labels),
+                    chainIds: sepTaint.chainIds.concat(postSepTaint.chainIds),
+                  };
+                }
+              }
+            }
+            const sepConcInfo = concreteToString(sepVal);
+            if (sepConcInfo && sepConcInfo.threw) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
             if (info.exactLen === 0) {
               return { state, value: D.concrete('', 'string', loc) };
             }
-            // `join` stringifies each element: an object element
-            // contributes what its `toString` / `Symbol.toPrimitive`
-            // returns (user code, run here). Join the converted array.
+            // `join` stringifies each element: an object element contributes
+            // what its `toString` / `Symbol.toPrimitive` returns (user code,
+            // run here), for both exact-length AND widened arrays.
+            let widenedCoerced = null;
             if (info.exactLen !== null) {
               let changed = false;
               const items = [];
               for (let i = 0; i < info.exactLen; i++) {
                 let ev = hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined;
+                if (ev && isSymbolValue(ev)) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
                 if (ev && D.disjunctVariants(ev).some(x => x && x.kind === D.V.OBJECT && x.objId)) {
                   const cr = await coerceObjectToPrimitive(ctx, state, instr, ev, 'string', loc);
                   state = cr.state;
+                  if (cr.threw || D.isDefiniteThrow(state)) {
+                    return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+                  }
+                  if (cr.value && isSymbolValue(cr.value)) {
+                    return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  }
                   if (cr.value && cr.value.kind !== D.V.BOTTOM && cr.value !== ev) {
                     ev = cr.value;
                     changed = true;
@@ -1202,6 +1321,15 @@ function createArrayBuiltins(deps) {
                 const conv = allocArrayFromValues(ctx, state, instr, 'jcv', items, info.exactLen, loc);
                 return await handleInstances(ctx, conv.state, instr, conv.ref, effectiveArgs, loc, weak, m);
               }
+            } else if (info.joinedElems) {
+              if (isSymbolValue(info.joinedElems)) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (D.disjunctVariants(info.joinedElems).some(x => x && x.kind === D.V.OBJECT && x.objId)) {
+                const cr = await coerceObjectToPrimitive(ctx, state, instr, info.joinedElems, 'string', loc);
+                state = cr.state;
+                if (cr.value && cr.value.kind !== D.V.BOTTOM) widenedCoerced = cr.value;
+              }
             }
             // Idiomatic JS `str.split(needle).join(repl)` is mathematically identical
             // to `str.replaceAll(needle, repl)` (with literal replacement — no `$`
@@ -1212,9 +1340,9 @@ function createArrayBuiltins(deps) {
             const splitSep = D.cellMeta(cell, 'splitSep');
             if (splitSrc && splitSep && splitSep.kind === D.V.CONCRETE &&
                 typeof splitSep.value === 'string' && splitSep.value.length > 0 &&
-                sepVal.kind === D.V.CONCRETE && (!sepVal.labels || sepVal.labels.size === 0)) {
+                sepConcInfo && (!sepTaint.labels || sepTaint.labels.size === 0)) {
               const needle = splitSep.value;
-              const replStr = sepVal.value == null ? 'null' : String(sepVal.value);
+              const replStr = sepConcInfo.str;
               const srcLabels = splitSrc.labels || D.EMPTY_LABELS;
               const srcChain = splitSrc.assumptionIds ? splitSrc.assumptionIds.slice() : [];
               let outVal = D.opaque(srcChain, 'String', loc, srcLabels);
@@ -1230,16 +1358,14 @@ function createArrayBuiltins(deps) {
               }
               return { state, value: outVal };
             }
-            let labels = sepVal.labels || D.EMPTY_LABELS;
-            const chainIds = sepVal.assumptionIds ? sepVal.assumptionIds.slice() : [];
-            for (const ev of info.elemVals) {
-              if (ev && ev.labels && ev.labels.size > 0) {
-                labels = mergeLabelSets(labels, ev.labels);
-              }
-              if (ev && ev.assumptionIds) {
-                for (const id of ev.assumptionIds) chainIds.push(id);
-              }
+            let labels = sepTaint.labels || D.EMPTY_LABELS;
+            const chainIds = sepTaint.chainIds ? sepTaint.chainIds.slice() : [];
+            const taintSeeds = widenedCoerced ? info.elemVals.concat([widenedCoerced]) : info.elemVals;
+            const elemTaint = collectReachableHeapTaint(state, taintSeeds);
+            if (elemTaint.labels && elemTaint.labels.size > 0) {
+              labels = mergeLabelSets(labels, elemTaint.labels);
             }
+            for (const id of elemTaint.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
             // Sanitizer facts of the joined string (src/taint-facts.js): an
             // exact array is a concatenation in program order; otherwise the
             // number of pieces (and separators) is attacker-influenced.
@@ -1253,6 +1379,7 @@ function createArrayBuiltins(deps) {
                 }
               } else {
                 for (const ev of info.elemVals) if (ev) joinParts.push(ev);
+                if (widenedCoerced) joinParts.push(widenedCoerced);
               }
               finalSan = TF.joinFacts(ctx.typeDB, joinParts, sepVal, exactJoin);
             }
@@ -1270,14 +1397,16 @@ function createArrayBuiltins(deps) {
               const ev0 = info.fields['0'];
               const vars0 = D.disjunctVariants(ev0);
               if (vars0.length > 0 && vars0.every(v =>
-                  v && (v.kind === D.V.CONCRETE ||
+                  v && ((v.kind === D.V.CONCRETE && (v.value == null || concreteToString(v) !== null)) ||
                     (v.kind === D.V.OPAQUE && v.typeName === 'String')))) {
                 let acc0 = isZeroOrOneLen ? D.concrete('', 'string', loc) : null;
                 for (let vi = 0; vi < vars0.length; vi++) {
                   const v = vars0[vi];
                   let sv;
                   if (v.kind === D.V.CONCRETE) {
-                    sv = D.concrete(v.value == null ? '' : String(v.value), 'string', loc, v.labels);
+                    const cs = v.value == null ? { str: '' } : concreteToString(v);
+                    if (cs && cs.threw) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    sv = D.concrete(cs ? cs.str : '', 'string', loc, v.labels);
                     if (v.assumptionIds && v.assumptionIds.length > 0) sv = D.withAssumptionIds(sv, v.assumptionIds);
                     if (v.sanitizedFor && v.labels && v.labels.size > 0) sv = D.withSanitizedFor(sv, v.sanitizedFor);
                   } else {
@@ -1289,17 +1418,21 @@ function createArrayBuiltins(deps) {
               }
             }
             // Exact concrete fold when length and every element + separator are concrete.
-            if (info.exactLen !== null && sepVal.kind === D.V.CONCRETE &&
+            if (info.exactLen !== null && sepConcInfo &&
                 info.numKeys.length === info.exactLen) {
               let allConcrete = true;
               const parts = [];
               for (let i = 0; i < info.exactLen; i++) {
                 const ev = info.fields[String(i)];
                 if (!ev || ev.kind !== D.V.CONCRETE) { allConcrete = false; break; }
-                parts.push(ev.value == null ? '' : String(ev.value));
+                if (ev.value == null) { parts.push(''); continue; }
+                const cs = concreteToString(ev);
+                if (!cs) { allConcrete = false; break; }
+                if (cs.threw) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                parts.push(cs.str);
               }
               if (allConcrete) {
-                let out = D.concrete(parts.join(String(sepVal.value)), 'string', loc, labels);
+                let out = D.concrete(parts.join(sepConcInfo.str), 'string', loc, labels);
                 if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
                 if (finalSan && labels.size > 0) out = D.withSanitizedFor(out, finalSan);
                 return { state, value: out };
@@ -1307,9 +1440,9 @@ function createArrayBuiltins(deps) {
             }
             // Symbolic formula concat when length is exact and separator is concrete.
             let formula = null;
-            if (info.exactLen !== null && sepVal.kind === D.V.CONCRETE &&
+            if (info.exactLen !== null && sepConcInfo &&
                 info.numKeys.length === info.exactLen) {
-              const sepStr = String(sepVal.value);
+              const sepStr = sepConcInfo.str;
               const sepF = sepStr.length > 0 ? SMT.mkConst(sepStr) : null;
               let curF = null;
               let allFormulas = true;
@@ -1317,31 +1450,38 @@ function createArrayBuiltins(deps) {
                 const ev = info.fields[String(i)];
                 let ef = extractValueFormula(ev);
                 if (!ef && ev && ev.kind === D.V.CONCRETE) {
-                  ef = SMT.mkConst(ev.value == null ? '' : String(ev.value));
+                  const cs = ev.value == null ? { str: '' } : concreteToString(ev);
+                  if (cs && !cs.threw) ef = SMT.mkConst(cs.str);
                 }
                 if (!ef || !ef.stringResult) { allFormulas = false; break; }
                 if (i > 0 && sepF) curF = SMT.mkConcat(curF, sepF);
                 curF = curF ? SMT.mkConcat(curF, ef) : ef;
               }
               if (allFormulas && curF) formula = curF;
-            } else if (info.exactLen === null && info.elemVals.length === 1 &&
-                sepVal.kind === D.V.CONCRETE && (!sepVal.labels || sepVal.labels.size === 0)) {
-              const ef = extractValueFormula(info.elemVals[0]);
-              if (ef && ef.stringResult) formula = ef;
+            }
+            if (!formula && sepConcInfo && info.exactLen === null && info.numKeys.length === 1) {
+              const ev0 = info.fields[String(info.numKeys[0])];
+              const ef0 = extractValueFormula(ev0);
+              if (ef0 && ef0.stringResult && ev0 && ev0.labels && ev0.labels.size > 0) {
+                formula = SMT.mkWitnessOnly(ef0);
+              }
             }
             let out = D.opaque(chainIds, 'String', loc, labels);
             if (formula) out = D.withFormula(out, formula);
             // Preserve static prefix/suffix across exact-length `arr.join(sep)`
             // so `["q=" + dyn].join("&")` and `["https://host", dyn].join("/")`
             // retain exact query keys and origins.
-            if (info.exactLen !== null && sepVal.kind === D.V.CONCRETE &&
+            if (info.exactLen !== null && sepConcInfo &&
                 info.numKeys.length === info.exactLen) {
-              const sepStr = String(sepVal.value);
+              const sepStr = sepConcInfo.str;
               let pre = '';
               for (let i = 0; i < info.exactLen; i++) {
                 const ev = info.fields[String(i)];
-                if (ev && ev.kind === D.V.CONCRETE) {
-                  pre += (i > 0 ? sepStr : '') + (ev.value == null ? '' : String(ev.value));
+                const cs = (ev && ev.kind === D.V.CONCRETE)
+                  ? (ev.value == null ? { str: '' } : concreteToString(ev))
+                  : null;
+                if (cs && !cs.threw) {
+                  pre += (i > 0 ? sepStr : '') + cs.str;
                 } else {
                   if (ev && ev.strPattern && ev.strPattern.prefix) {
                     pre += (i > 0 ? sepStr : '') + ev.strPattern.prefix;
@@ -1354,8 +1494,11 @@ function createArrayBuiltins(deps) {
               let suf = '';
               for (let i = info.exactLen - 1; i >= 0; i--) {
                 const ev = info.fields[String(i)];
-                if (ev && ev.kind === D.V.CONCRETE) {
-                  suf = (ev.value == null ? '' : String(ev.value)) + (i < info.exactLen - 1 ? sepStr : '') + suf;
+                const cs = (ev && ev.kind === D.V.CONCRETE)
+                  ? (ev.value == null ? { str: '' } : concreteToString(ev))
+                  : null;
+                if (cs && !cs.threw) {
+                  suf = cs.str + (i < info.exactLen - 1 ? sepStr : '') + suf;
                 } else {
                   if (ev && ev.strPattern && ev.strPattern.suffix) {
                     suf = ev.strPattern.suffix + (i < info.exactLen - 1 ? sepStr : '') + suf;
@@ -1377,88 +1520,112 @@ function createArrayBuiltins(deps) {
           case 'concat': {
             let exact = info.exactLen !== null;
             const outElems = [];
-            if (exact) {
-              for (let i = 0; i < info.exactLen; i++) {
-                outElems.push(hasOwn(info.fields, String(i))
-                  ? info.fields[String(i)]
-                  : D.concrete(undefined, undefined, loc));
+            const readIsConcatSpreadable = async (objVal, objCell) => {
+              let spreadSym = null;
+              if (objCell && objCell.kind === 'Proxy') {
+                const getChain = resolveProxyChain(state, objVal, 'get');
+                if (getChain.revoked && getChain.traps.length === 0 && getChain.targets.length === 0) {
+                  return { revoked: true, truth: null, defined: false };
+                }
+                if (getChain.revoked) state = markMayThrow(state);
+                const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'isConcatSpreadable' }));
+                for (let gi = 0; gi < getChain.traps.length; gi++) {
+                  const tr = getChain.traps[gi];
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, objVal], loc);
+                  state = r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    spreadSym = spreadSym ? D.join(spreadSym, r.value, ctx.typeDB) : r.value;
+                  }
+                }
+                for (let ti = 0; ti < getChain.targets.length; ti++) {
+                  const sv = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: 'isConcatSpreadable', propKind: 'symbol' }, loc);
+                  if (sv && sv.kind !== D.V.BOTTOM) spreadSym = spreadSym ? D.join(spreadSym, sv, ctx.typeDB) : sv;
+                }
+              } else {
+                spreadSym = propLookupForVariant(ctx, state, objVal, { propName: 'isConcatSpreadable', propKind: 'symbol' }, loc);
               }
-            } else if (info.joinedElems) {
-              outElems.push(info.joinedElems);
+              if (!spreadSym || spreadSym.kind === D.V.BOTTOM ||
+                  (spreadSym.kind === D.V.CONCRETE && spreadSym.value === undefined)) {
+                return { revoked: false, truth: null, defined: false };
+              }
+              return { revoked: false, truth: D.truthiness(spreadSym), defined: true };
+            };
+            // Check Symbol.isConcatSpreadable on `this` (`tv`) per ECMA-262 §23.1.3.1.
+            const thisSpread = await readIsConcatSpreadable(tv, cell);
+            if (thisSpread.revoked) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
-            for (const arg of effectiveArgs) {
+            if (thisSpread.defined && thisSpread.truth === false) {
+              exact = true;
+              outElems.push(tv);
+            } else {
+              if (thisSpread.defined && thisSpread.truth === null) {
+                exact = false;
+                outElems.push(tv);
+              }
+              if (exact && info.exactLen !== null) {
+                for (let i = 0; i < info.exactLen; i++) {
+                  outElems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined);
+                }
+              } else {
+                exact = false;
+                if (info.joinedElems) outElems.push(info.joinedElems);
+              }
+            }
+            const appendConcatVariant = async (arg, isMultiVariant) => {
+              if (isMultiVariant) exact = false;
               if (arg && arg.kind === D.V.OBJECT && arg.objId) {
                 const ac = D.overlayGet(state.heap, arg.objId);
-                let spreadSym = null;
-                if (ac && ac.kind === 'Proxy') {
-                  const getChain = resolveProxyChain(state, arg, 'get');
-                  if (getChain.revoked && getChain.traps.length === 0 && getChain.targets.length === 0) {
-                    return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-                  }
-                  if (getChain.revoked) state = markMayThrow(state);
-                  const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'isConcatSpreadable' }));
-                  for (let gi = 0; gi < getChain.traps.length; gi++) {
-                    const tr = getChain.traps[gi];
-                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, arg], loc);
-                    state = r.state;
-                    if (r.value && r.value.kind !== D.V.BOTTOM) {
-                      spreadSym = spreadSym ? D.join(spreadSym, r.value, ctx.typeDB) : r.value;
-                    }
-                  }
-                  for (let ti = 0; ti < getChain.targets.length; ti++) {
-                    const sv = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: 'isConcatSpreadable', propKind: 'symbol' }, loc);
-                    if (sv && sv.kind !== D.V.BOTTOM) spreadSym = spreadSym ? D.join(spreadSym, sv, ctx.typeDB) : sv;
-                  }
-                } else {
-                  spreadSym = propLookupForVariant(ctx, state, arg, { propName: 'isConcatSpreadable', propKind: 'symbol' }, loc);
-                }
-                const spreadTruth = (spreadSym && !(spreadSym.kind === D.V.CONCRETE && spreadSym.value === undefined))
-                  ? D.truthiness(spreadSym)
-                  : null;
-                if (spreadTruth === false) {
+                const sp = await readIsConcatSpreadable(arg, ac);
+                if (sp.revoked) return { revoked: true };
+                if (sp.defined && sp.truth === false) {
                   outElems.push(arg);
-                  continue;
+                  return { revoked: false };
+                }
+                const maybeNoSpread = sp.defined && sp.truth === null;
+                if (maybeNoSpread) {
+                  exact = false;
+                  outElems.push(arg);
                 }
                 if (isArrayCell(arg, ac)) {
                   const ai = inspectArrayCell(ac);
                   if (exact && ai.exactLen !== null) {
                     for (let i = 0; i < ai.exactLen; i++) {
-                      outElems.push(hasOwn(ai.fields, String(i))
-                        ? ai.fields[String(i)]
-                        : D.concrete(undefined, undefined, loc));
+                      outElems.push(hasOwn(ai.fields, String(i)) ? ai.fields[String(i)] : undefined);
                     }
                   } else {
                     exact = false;
                     if (ai.joinedElems) outElems.push(ai.joinedElems);
                   }
-                  continue;
+                  return { revoked: false };
                 }
                 if (ac && ac.kind === 'Proxy') {
                   const mat = await materializeProxyArray(ctx, state, instr, arg, loc);
                   if (mat && mat.revoked) {
-                    return { state: mat.state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    state = mat.state;
+                    return { revoked: true };
                   }
                   if (mat) {
                     state = mat.state;
                     if (!mat.exact) exact = false;
                     for (let mi = 0; mi < mat.items.length; mi++) outElems.push(mat.items[mi]);
-                    continue;
+                    return { revoked: false };
                   }
                 }
-                if (spreadTruth === true) {
+                if (sp.defined && (sp.truth === true || sp.truth === null)) {
                   if (ac && ac.kind === 'Proxy') {
                     const lr = await readProxyProp(ctx, state, instr, arg, 'length', loc);
                     state = lr.state;
-                    if (lr.revoked) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    if (lr.revoked) return { revoked: true };
                     if (lr.value && lr.value.kind === D.V.CONCRETE && typeof lr.value.value === 'number' &&
                         Number.isInteger(lr.value.value) && lr.value.value >= 0) {
                       for (let i = 0; i < lr.value.value; i++) {
                         const er = await readProxyProp(ctx, state, instr, arg, String(i), loc);
                         state = er.state;
-                        if (er.revoked) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                        if (er.revoked) return { revoked: true };
                         outElems.push(er.value);
                       }
-                      continue;
+                      return { revoked: false };
                     }
                   } else if (ac && ac.fields) {
                     const lv = ac.fields.length;
@@ -1466,23 +1633,40 @@ function createArrayBuiltins(deps) {
                         Number.isInteger(lv.value) && lv.value >= 0) {
                       for (let i = 0; i < lv.value; i++) {
                         const k = String(i);
-                        outElems.push(hasOwn(ac.fields, k) ? ac.fields[k] : D.concrete(undefined, undefined, loc));
+                        outElems.push(hasOwn(ac.fields, k) ? ac.fields[k] : undefined);
                       }
-                      continue;
+                      return { revoked: false };
                     }
                     exact = false;
                     for (const k in ac.fields) {
                       if (/^\d+$/.test(k)) outElems.push(ac.fields[k]);
                     }
-                    continue;
+                    return { revoked: false };
                   }
                 }
               }
               outElems.push(arg);
+              return { revoked: false };
+            };
+            for (const rawArg of effectiveArgs) {
+              const argVars = D.disjunctVariants(rawArg);
+              if (argVars.length === 0) {
+                outElems.push(rawArg);
+                continue;
+              }
+              for (let vi = 0; vi < argVars.length; vi++) {
+                const ar = await appendConcatVariant(argVars[vi], argVars.length > 1);
+                if (ar.revoked) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+              }
             }
             if (!exact) {
               let joined = null;
-              for (const v of outElems) joined = joined ? D.join(joined, v) : v;
+              for (const v of outElems) {
+                if (v === undefined) continue;
+                joined = joined ? D.join(joined, v) : v;
+              }
               const res = allocArrayFromValues(ctx, state, instr, 'ac', joined ? [joined] : [], null, loc);
               return { state: res.state, value: res.ref };
             }
@@ -1496,17 +1680,12 @@ function createArrayBuiltins(deps) {
             const eOk = !eArg || (eArg.kind === D.V.CONCRETE && (eArg.value === undefined || typeof eArg.value === 'number'));
             if (info.exactLen !== null && sOk && eOk) {
               const len = info.exactLen;
-              let s = (!sArg || sArg.value === undefined) ? 0 : Math.trunc(sArg.value);
-              let e = (!eArg || eArg.value === undefined) ? len : Math.trunc(eArg.value);
-              if (s < 0) s = Math.max(len + s, 0);
-              else if (s > len) s = len;
-              if (e < 0) e = Math.max(len + e, 0);
-              else if (e > len) e = len;
+              const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
+              const e = (!eArg || eArg.value === undefined) ? len : normRelIndex(eArg.value, len);
               const outElems = [];
               for (let i = s; i < e; i++) {
-                outElems.push(hasOwn(info.fields, String(i))
-                  ? info.fields[String(i)]
-                  : D.concrete(undefined, undefined, loc));
+                // Preserve sparse array holes per ECMA-262 §23.1.3.26.
+                outElems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined);
               }
               const srcBaseM = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
               const sliceTag = srcBaseM ? ('as_' + srcBaseM[1]) : 'as';
@@ -1522,8 +1701,9 @@ function createArrayBuiltins(deps) {
           }
           case 'at': {
             const idxArg = unwrapPromiseValue(effectiveArgs[0]);
-            if (info.exactLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
-              let idx = Math.trunc(idxArg.value);
+            const idxOk = !idxArg || (idxArg.kind === D.V.CONCRETE && (idxArg.value === undefined || typeof idxArg.value === 'number'));
+            if (info.exactLen !== null && idxOk) {
+              let idx = (idxArg && typeof idxArg.value === 'number') ? toIntOrZero(idxArg.value) : 0;
               if (idx < 0) idx = info.exactLen + idx;
               if (idx < 0 || idx >= info.exactLen) {
                 return { state, value: D.concrete(undefined, undefined, loc) };
@@ -1583,7 +1763,7 @@ function createArrayBuiltins(deps) {
               ? effectiveArgs[1]
               : D.concrete(undefined, undefined, loc);
             if (info.exactLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
-              const rawIdx = Number.isNaN(idxArg.value) ? 0 : Math.trunc(idxArg.value);
+              const rawIdx = toIntOrZero(idxArg.value);
               const idx = rawIdx < 0 ? info.exactLen + rawIdx : rawIdx;
               if (!Number.isFinite(idx) || idx < 0 || idx >= info.exactLen) {
                 return { state, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
@@ -1601,19 +1781,27 @@ function createArrayBuiltins(deps) {
               const res = allocArrayFromValues(ctx, state, instr, 'aw', outElems, outElems.length, loc);
               return { state: res.state, value: res.ref };
             }
+            state = markMayThrow(state);
             const joined = info.joinedElems ? D.join(info.joinedElems, valArg) : valArg;
             const res = allocArrayFromValues(ctx, state, instr, 'aw', [joined], null, loc);
             return { state: res.state, value: res.ref };
           }
           case 'toSorted': {
             const cmp = effectiveArgs[0];
+            if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined)) {
+              const nck = nonCallableKind(ctx, state, cmp);
+              if (nck === 'definite') {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (nck === 'may') state = markMayThrow(state);
+            }
             const sorted = tryConcreteDefaultSort(info, cell, cmp, loc);
             if (sorted) {
               const vals = sorted.map(it => it.val);
               const res = allocArrayFromValues(ctx, state, instr, 'ts', vals, vals.length, loc);
               return { state: res.state, value: res.ref };
             }
-            if (cmp && cmp.kind !== D.V.BOTTOM && info.joinedElems) {
+            if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined) && info.joinedElems) {
               const r = await invokeCalleeValue(
                 ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
                 [info.joinedElems, info.joinedElems], loc
@@ -1627,8 +1815,20 @@ function createArrayBuiltins(deps) {
               const res = allocArrayFromValues(ctx, state, instr, 'ts', single, single.length, loc);
               return { state: res.state, value: res.ref };
             }
+            const isSparse = info.exactLen !== null && info.numKeys.length < info.exactLen;
+            const elemVal = isSparse
+              ? (info.joinedElems ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc)) : D.concrete(undefined, undefined, loc))
+              : info.joinedElems;
+            if (info.exactLen !== null && info.exactLen <= 256) {
+              const filled = [];
+              for (let i = 0; i < info.exactLen; i++) {
+                filled.push(elemVal || D.concrete(undefined, undefined, loc));
+              }
+              const res = allocArrayFromValues(ctx, state, instr, 'ts', filled, info.exactLen, loc);
+              return { state: res.state, value: res.ref };
+            }
             const res = allocArrayFromValues(
-              ctx, state, instr, 'ts', info.joinedElems ? [info.joinedElems] : [], info.exactLen, loc
+              ctx, state, instr, 'ts', elemVal ? [elemVal] : [], null, loc
             );
             return { state: res.state, value: res.ref };
           }
@@ -1636,14 +1836,14 @@ function createArrayBuiltins(deps) {
             const sArg = unwrapPromiseValue(effectiveArgs[0]);
             const dArg = unwrapPromiseValue(effectiveArgs[1]);
             const items = effectiveArgs.slice(2);
-            const sOk = sArg && sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number';
-            const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && typeof dArg.value === 'number');
+            const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
+            const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && (dArg.value === undefined || typeof dArg.value === 'number'));
             if (info.exactLen !== null && sOk && dOk) {
               const len = info.exactLen;
-              let s = Math.trunc(sArg.value);
-              if (s < 0) s = Math.max(len + s, 0);
-              else if (s > len) s = len;
-              const del = effectiveArgs.length < 2 ? (len - s) : Math.max(0, Math.min(Math.trunc(dArg.value), len - s));
+              const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
+              const del = effectiveArgs.length < 2
+                ? (len - s)
+                : (dArg.value === undefined ? 0 : Math.max(0, Math.min(toIntOrZero(dArg.value), len - s)));
               const cur = [];
               for (let i = 0; i < len; i++) {
                 cur.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
@@ -1658,27 +1858,29 @@ function createArrayBuiltins(deps) {
             return { state: res.state, value: res.ref };
           }
           case 'splice': {
-            const sArg = effectiveArgs[0];
-            const dArg = effectiveArgs[1];
+            const sArg = unwrapPromiseValue(effectiveArgs[0]);
+            const dArg = unwrapPromiseValue(effectiveArgs[1]);
             const items = effectiveArgs.slice(2);
-            const sOk = sArg && sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number';
-            const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && typeof dArg.value === 'number');
+            const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
+            const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && (dArg.value === undefined || typeof dArg.value === 'number'));
             if (info.exactLen !== null && sOk && dOk && !weak) {
               const len = info.exactLen;
-              let s = Math.trunc(sArg.value);
-              if (s < 0) s = Math.max(len + s, 0);
-              else if (s > len) s = len;
-              let del = effectiveArgs.length < 2 ? (len - s) : Math.max(0, Math.min(Math.trunc(dArg.value), len - s));
+              const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
+              const del = effectiveArgs.length < 2
+                ? (len - s)
+                : (dArg.value === undefined ? 0 : Math.max(0, Math.min(toIntOrZero(dArg.value), len - s)));
               const cur = [];
               for (let i = 0; i < len; i++) {
-                cur.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
+                cur.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined);
               }
               const removed = cur.splice(s, del, ...items);
               const nf = Object.create(null);
               for (const k in info.fields) {
                 if (!/^\d+$/.test(k)) nf[k] = info.fields[k];
               }
-              for (let i = 0; i < cur.length; i++) nf[String(i)] = cur[i];
+              for (let i = 0; i < cur.length; i++) {
+                if (cur[i] !== undefined) nf[String(i)] = cur[i];
+              }
               nf.length = D.concrete(cur.length, 'number', loc);
               const newCell = D.cellDeleteMeta(
                 Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
@@ -1690,14 +1892,22 @@ function createArrayBuiltins(deps) {
             }
             const nf = Object.create(null);
             for (const k in info.fields) nf[k] = info.fields[k];
-            let acc = nf['0'] || null;
+            let acc = info.joinedElems || nf['0'] || null;
             for (const it of items) acc = acc ? D.join(acc, it) : it;
-            if (acc) nf['0'] = acc;
+            if (acc) {
+              nf['0'] = acc;
+              for (const k of info.numKeys) nf[String(k)] = acc;
+            }
             nf.length = D.interval(0, Infinity, loc, undefined, true);
-            const newCell = D.cellDeleteMeta(
-              Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
-              'splitSource', 'splitSep'
-            );
+            const nextMeta = Object.assign(Object.create(null), cell.meta || null);
+            delete nextMeta.splitSource;
+            delete nextMeta.splitSep;
+            if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
+            nextMeta.widened = D.concrete(true, 'boolean', loc);
+            const newCell = Object.freeze(Object.assign({}, cell, {
+              fields: Object.freeze(nf),
+              meta: Object.freeze(nextMeta),
+            }));
             state = replaceHeapCell(state, tv.objId, newCell, weak);
             const res = allocArrayFromValues(
               ctx, state, instr, 'sp', info.joinedElems ? [info.joinedElems] : [], null, loc
@@ -1705,11 +1915,30 @@ function createArrayBuiltins(deps) {
             return { state: res.state, value: res.ref };
           }
           case 'flat': {
-            const depthArg = effectiveArgs[0];
-            const depth = (depthArg && depthArg.kind === D.V.CONCRETE && typeof depthArg.value === 'number')
-              ? Math.max(0, Math.trunc(depthArg.value))
-              : 1;
-            let exact = info.exactLen !== null;
+            const depthArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+            let depth = 1;
+            let dynamicDepth = false;
+            if (depthArg && depthArg.kind !== D.V.BOTTOM) {
+              if (depthArg.kind === D.V.CONCRETE) {
+                if (typeof depthArg.value === 'symbol' || typeof depthArg.value === 'bigint') {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (depthArg.value === undefined) depth = 1;
+                else if (typeof depthArg.value === 'number') depth = Math.max(0, toIntOrZero(depthArg.value));
+                else if (depthArg.value === null || depthArg.value === false || depthArg.value === '') depth = 0;
+                else if (depthArg.value === true) depth = 1;
+                else {
+                  const n = Number(depthArg.value);
+                  depth = Math.max(0, toIntOrZero(n));
+                }
+              } else if (depthArg.kind === D.V.OPAQUE && (depthArg.typeName === 'Symbol' || depthArg.typeName === 'BigInt')) {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              } else {
+                dynamicDepth = true;
+                depth = 16;
+              }
+            }
+            let exact = info.exactLen !== null && !dynamicDepth;
             const outElems = [];
             const visited = new Set([tv.objId]);
             let flatRevoked = false;
@@ -1726,12 +1955,15 @@ function createArrayBuiltins(deps) {
                 if (fr.d > 0 && v && v.kind === D.V.OBJECT && v.objId && !visited.has(v.objId)) {
                   const subCell = D.overlayGet(state.heap, v.objId);
                   if (isArrayCell(v, subCell)) {
+                    // Under dynamic depth, flattening might stop before entering `v`.
+                    if (dynamicDepth) outElems.push(v);
                     visited.add(v.objId);
                     const si = inspectArrayCell(subCell);
                     if (si.exactLen !== null) {
                       const subVals = [];
                       for (let i = 0; i < si.exactLen; i++) {
-                        subVals.push(hasOwn(si.fields, String(i)) ? si.fields[String(i)] : D.concrete(undefined, undefined, loc));
+                        // ECMA-262 §23.1.3.11: flat skips empty holes in sparse arrays.
+                        if (hasOwn(si.fields, String(i))) subVals.push(si.fields[String(i)]);
                       }
                       stack.push({ vals: subVals, idx: 0, d: fr.d - 1, leaveId: v.objId });
                       continue;
@@ -1743,6 +1975,7 @@ function createArrayBuiltins(deps) {
                     }
                   }
                   if (subCell && subCell.kind === 'Proxy') {
+                    if (dynamicDepth) outElems.push(v);
                     const mat = await materializeProxyArray(ctx, state, instr, v, loc);
                     if (mat && mat.revoked) {
                       state = mat.state;
@@ -1766,10 +1999,11 @@ function createArrayBuiltins(deps) {
                 outElems.push(v);
               }
             };
-            if (exact) {
+            if (info.exactLen !== null) {
               const topVals = [];
               for (let i = 0; i < info.exactLen; i++) {
-                topVals.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
+                // ECMA-262 §23.1.3.11: flat skips empty holes in sparse arrays.
+                if (hasOwn(info.fields, String(i))) topVals.push(info.fields[String(i)]);
               }
               await flatten(topVals, depth);
             } else if (info.joinedElems) {
@@ -1798,10 +2032,8 @@ function createArrayBuiltins(deps) {
               const sOk = sArg == null || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
               const eOk = eArg == null || (eArg.kind === D.V.CONCRETE && (eArg.value === undefined || typeof eArg.value === 'number'));
               if (sOk && eOk) {
-                let s = (sArg && typeof sArg.value === 'number') ? Math.trunc(sArg.value) : 0;
-                let e = (eArg && typeof eArg.value === 'number') ? Math.trunc(eArg.value) : len;
-                if (s < 0) s = Math.max(len + s, 0); else if (s > len) s = len;
-                if (e < 0) e = Math.max(len + e, 0); else if (e > len) e = len;
+                const s = (sArg && typeof sArg.value === 'number') ? normRelIndex(sArg.value, len) : 0;
+                const e = (eArg && typeof eArg.value === 'number') ? normRelIndex(eArg.value, len) : len;
                 for (let i = s; i < e; i++) nf[String(i)] = fillVal;
               } else {
                 for (let i = 0; i < len; i++) {
@@ -1826,6 +2058,13 @@ function createArrayBuiltins(deps) {
           }
           case 'sort': {
             const cmp = effectiveArgs[0];
+            if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined)) {
+              const nck = nonCallableKind(ctx, state, cmp);
+              if (nck === 'definite') {
+                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (nck === 'may') state = markMayThrow(state);
+            }
             const sorted = tryConcreteDefaultSort(info, cell, cmp, loc);
             if (sorted) {
               const nf = Object.create(null);
@@ -1841,62 +2080,94 @@ function createArrayBuiltins(deps) {
               state = replaceHeapCell(state, tv.objId, newCell, weak);
               return { state, value: tv };
             }
-            if (cmp && cmp.kind !== D.V.BOTTOM && info.joinedElems) {
+            if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined) && info.joinedElems) {
               const r = await invokeCalleeValue(
                 ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
                 [info.joinedElems, info.joinedElems], loc
               );
               state = r.state;
             }
-            if (info.joinedElems) {
+            // Re-read the heap cell after invoking comparator so any mutations
+            // performed inside `cmp` are preserved rather than overwritten.
+            const afterCell = D.overlayGet(state.heap, tv.objId) || cell;
+            const afterInfo = inspectArrayCell(afterCell);
+            const joined = afterInfo.joinedElems && info.joinedElems
+              ? D.join(afterInfo.joinedElems, info.joinedElems)
+              : (afterInfo.joinedElems || info.joinedElems);
+            if (joined) {
               const nf = Object.create(null);
-              for (const k in info.fields) nf[k] = info.fields[k];
-              for (const k of info.numKeys) nf[String(k)] = info.joinedElems;
-              const newCell = D.cellDeleteMeta(
-                Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
-                'splitSource', 'splitSep'
-              );
-              state = replaceHeapCell(state, tv.objId, newCell, weak);
+              for (const k in afterInfo.fields) nf[k] = afterInfo.fields[k];
+              let nextAbsent = afterCell.maybeAbsentFields ? new Set(afterCell.maybeAbsentFields) : null;
+              if (afterInfo.exactLen !== null && afterInfo.exactLen <= 256) {
+                const isSparse = afterInfo.numKeys.length < afterInfo.exactLen;
+                for (let i = 0; i < afterInfo.exactLen; i++) {
+                  nf[String(i)] = joined;
+                  if (isSparse) {
+                    if (!nextAbsent) nextAbsent = new Set();
+                    nextAbsent.add(String(i));
+                  }
+                }
+              } else {
+                for (const k of afterInfo.numKeys) nf[String(k)] = joined;
+                nf['0'] = joined;
+              }
+              const nextMeta = Object.assign(Object.create(null), afterCell.meta || null);
+              delete nextMeta.splitSource;
+              delete nextMeta.splitSep;
+              if (afterInfo.exactLen === null || afterInfo.exactLen > 256) nextMeta.any = joined;
+              const baseObj = Object.assign({}, afterCell, { fields: Object.freeze(nf) });
+              if (Object.keys(nextMeta).length > 0) baseObj.meta = Object.freeze(nextMeta);
+              else delete baseObj.meta;
+              if (nextAbsent && nextAbsent.size > 0) baseObj.maybeAbsentFields = D.freezeSet(nextAbsent);
+              state = replaceHeapCell(state, tv.objId, Object.freeze(baseObj), weak);
             }
             return { state, value: tv };
           }
           case 'copyWithin': {
             const nf = Object.create(null);
             for (const k in info.fields) nf[k] = info.fields[k];
+            let nextAbsent = cell.maybeAbsentFields ? new Set(cell.maybeAbsentFields) : null;
             const tArg = effectiveArgs[0];
             const sArg = effectiveArgs[1];
             const eArg = effectiveArgs[2];
             if (info.exactLen !== null &&
-                tArg && tArg.kind === D.V.CONCRETE && typeof tArg.value === 'number' &&
-                (!sArg || (sArg.kind === D.V.CONCRETE && typeof sArg.value === 'number')) &&
+                tArg && tArg.kind === D.V.CONCRETE && (typeof tArg.value === 'number' || tArg.value === undefined) &&
+                (!sArg || (sArg.kind === D.V.CONCRETE && (typeof sArg.value === 'number' || sArg.value === undefined))) &&
                 (!eArg || (eArg.kind === D.V.CONCRETE && (typeof eArg.value === 'number' || eArg.value === undefined)))) {
               const len = info.exactLen;
-              let to = Math.trunc(tArg.value);
-              let from = sArg ? Math.trunc(sArg.value) : 0;
-              let fin = (eArg && typeof eArg.value === 'number') ? Math.trunc(eArg.value) : len;
-              to = to < 0 ? Math.max(len + to, 0) : Math.min(to, len);
-              from = from < 0 ? Math.max(len + from, 0) : Math.min(from, len);
-              fin = fin < 0 ? Math.max(len + fin, 0) : Math.min(fin, len);
+              const to = tArg.value === undefined ? 0 : normRelIndex(tArg.value, len);
+              const from = (sArg && typeof sArg.value === 'number') ? normRelIndex(sArg.value, len) : 0;
+              const fin = (eArg && typeof eArg.value === 'number') ? normRelIndex(eArg.value, len) : len;
               const count = Math.min(fin - from, len - to);
               const snap = [];
               for (let i = 0; i < count; i++) {
-                snap.push(hasOwn(info.fields, String(from + i))
-                  ? info.fields[String(from + i)]
-                  : D.concrete(undefined, undefined, loc));
+                const sk = String(from + i);
+                snap.push({ present: hasOwn(info.fields, sk), val: info.fields[sk] });
               }
               for (let i = 0; i < count; i++) {
                 const dstKey = String(to + i);
-                nf[dstKey] = weak && hasOwn(nf, dstKey) ? D.join(nf[dstKey], snap[i]) : snap[i];
+                if (!snap[i].present) {
+                  // ECMA-262 §23.1.3.4: copying a sparse hole deletes the destination index.
+                  if (!weak) {
+                    delete nf[dstKey];
+                    if (nextAbsent) nextAbsent.delete(dstKey);
+                  } else if (hasOwn(nf, dstKey)) {
+                    if (!nextAbsent) nextAbsent = new Set();
+                    nextAbsent.add(dstKey);
+                  }
+                } else {
+                  nf[dstKey] = weak && hasOwn(nf, dstKey) ? D.join(nf[dstKey], snap[i].val) : snap[i].val;
+                }
               }
             } else if (info.joinedElems) {
               for (const k of info.numKeys) {
                 nf[String(k)] = D.join(nf[String(k)], info.joinedElems);
               }
             }
-            const newCell = D.cellDeleteMeta(
-              Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
-              'splitSource', 'splitSep'
-            );
+            const baseObj = Object.assign({}, cell, { fields: Object.freeze(nf) });
+            if (nextAbsent && nextAbsent.size > 0) baseObj.maybeAbsentFields = D.freezeSet(nextAbsent);
+            else delete baseObj.maybeAbsentFields;
+            const newCell = D.cellDeleteMeta(Object.freeze(baseObj), 'splitSource', 'splitSep');
             state = replaceHeapCell(state, tv.objId, newCell, weak);
             return { state, value: tv };
           }
@@ -1913,9 +2184,52 @@ function createArrayBuiltins(deps) {
             const cb = effectiveArgs[0];
             const cbThis = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
             if (!cb || cb.kind === D.V.BOTTOM) {
-              return { state, value: D.concrete(undefined, undefined, loc) };
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
+            const cbNck = nonCallableKind(ctx, state, cb);
+            if (cbNck === 'definite') {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            if (cbNck === 'may') state = markMayThrow(state);
+            const isFind = m === 'find' || m === 'findLast' || m === 'findIndex' || m === 'findLastIndex';
             const isReverseFind = m === 'findLast' || m === 'findLastIndex';
+            const flattenOneLevel = async (rv, outList) => {
+              const rvVars = D.disjunctVariants(rv);
+              let allFlatExact = rvVars.length <= 1;
+              for (let vi = 0; vi < rvVars.length; vi++) {
+                const sub = rvVars[vi];
+                if (sub && sub.kind === D.V.OBJECT && sub.objId) {
+                  const subCell = D.overlayGet(state.heap, sub.objId);
+                  if (subCell && isArrayCell(sub, subCell)) {
+                    const subInfo = inspectArrayCell(subCell);
+                    if (subInfo.exactLen !== null) {
+                      for (let si = 0; si < subInfo.exactLen; si++) {
+                        if (hasOwn(subInfo.fields, String(si))) outList.push(subInfo.fields[String(si)]);
+                      }
+                    } else {
+                      allFlatExact = false;
+                      if (subInfo.joinedElems) outList.push(subInfo.joinedElems);
+                    }
+                    continue;
+                  }
+                  if (subCell && subCell.kind === 'Proxy') {
+                    const mat = await materializeProxyArray(ctx, state, instr, sub, loc);
+                    if (mat && mat.revoked) {
+                      state = mat.state;
+                      return { revoked: true, exact: false };
+                    }
+                    if (mat) {
+                      state = mat.state;
+                      if (!mat.exact) allFlatExact = false;
+                      for (let mi = 0; mi < mat.items.length; mi++) outList.push(mat.items[mi]);
+                      continue;
+                    }
+                  }
+                }
+                outList.push(sub);
+              }
+              return { revoked: false, exact: allFlatExact };
+            };
             if (info.exactLen !== null) {
               const mapped = [];
               const flatMapped = [];
@@ -1927,56 +2241,34 @@ function createArrayBuiltins(deps) {
               let boolAllTrue = true;
               let boolAnyTrue = false;
               let boolUnknown = false;
+              let mayHaveExited = false;
               const step = isReverseFind ? -1 : 1;
               const iStart = isReverseFind ? info.exactLen - 1 : 0;
               const iEnd = isReverseFind ? -1 : info.exactLen;
               for (let i = iStart; i !== iEnd; i += step) {
-                if (!hasOwn(info.fields, String(i))) continue;
-                const elem = info.fields[String(i)];
+                // ECMA-262: find/findLast/findIndex/findLastIndex visit sparse holes as undefined;
+                // forEach/map/flatMap/filter/some/every skip sparse holes.
+                if (!isFind && !hasOwn(info.fields, String(i))) continue;
+                const elem = hasOwn(info.fields, String(i))
+                  ? info.fields[String(i)]
+                  : D.concrete(undefined, undefined, loc);
+                const preIterState = state;
                 const r = await invokeCalleeValue(
                   ctx, state, instr, cb, cbThis,
                   [elem, D.concrete(i, 'number', loc), tv], loc
                 );
-                state = r.state;
+                state = mayHaveExited ? D.joinStates(preIterState, r.state, ctx.typeDB) : r.state;
                 if (m === 'map') {
                   mapped[i] = r.value;
                 } else if (m === 'flatMap') {
-                  const rv = r.value;
-                  if (rv && rv.kind === D.V.OBJECT && rv.objId) {
-                    const subCell = D.overlayGet(state.heap, rv.objId);
-                    if (subCell && isArrayCell(rv, subCell)) {
-                      const subInfo = inspectArrayCell(subCell);
-                      if (subInfo.exactLen !== null) {
-                        for (let si = 0; si < subInfo.exactLen; si++) {
-                          if (hasOwn(subInfo.fields, String(si))) flatMapped.push(subInfo.fields[String(si)]);
-                        }
-                      } else {
-                        flatExact = false;
-                        if (subInfo.joinedElems) flatMapped.push(subInfo.joinedElems);
-                      }
-                    } else if (subCell && subCell.kind === 'Proxy') {
-                      const mat = await materializeProxyArray(ctx, state, instr, rv, loc);
-                      if (mat && mat.revoked) {
-                        return { state: mat.state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-                      }
-                      if (mat) {
-                        state = mat.state;
-                        if (!mat.exact) flatExact = false;
-                        for (let mi = 0; mi < mat.items.length; mi++) flatMapped.push(mat.items[mi]);
-                      } else {
-                        flatMapped.push(rv);
-                      }
-                    } else {
-                      flatMapped.push(rv);
-                    }
-                  } else {
-                    flatMapped.push(rv);
-                  }
+                  const fl = await flattenOneLevel(r.value, flatMapped);
+                  if (fl.revoked) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  if (!fl.exact) flatExact = false;
                 } else if (m === 'filter') {
                   const t = D.truthiness(r.value);
                   if (t === true) filtered.push(elem);
                   else if (t === null) { filterExact = false; filtered.push(elem); }
-                } else if ((m === 'find' || m === 'findLast' || m === 'findIndex' || m === 'findLastIndex') && !foundDefinite) {
+                } else if (isFind) {
                   const candidate = (m === 'findIndex' || m === 'findLastIndex')
                     ? D.concrete(i, 'number', loc)
                     : elem;
@@ -1984,14 +2276,19 @@ function createArrayBuiltins(deps) {
                   if (t === true) {
                     foundVal = foundVal ? D.join(foundVal, candidate) : candidate;
                     foundDefinite = true;
+                    break;
                   } else if (t === null) {
                     foundVal = foundVal ? D.join(foundVal, candidate) : candidate;
+                    mayHaveExited = true;
                   }
-                } else if (m === 'some' || m === 'every') {
+                } else if (m === 'some') {
                   const t = D.truthiness(r.value);
-                  if (t === true) boolAnyTrue = true;
-                  else if (t === false) boolAllTrue = false;
-                  else boolUnknown = true;
+                  if (t === true) { boolAnyTrue = true; break; }
+                  else if (t === null) { boolUnknown = true; mayHaveExited = true; }
+                } else if (m === 'every') {
+                  const t = D.truthiness(r.value);
+                  if (t === false) { boolAllTrue = false; break; }
+                  else if (t === null) { boolUnknown = true; mayHaveExited = true; }
                 }
               }
               if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
@@ -2055,38 +2352,45 @@ function createArrayBuiltins(deps) {
                 return { state, value: D.opaque([], 'Boolean', loc) };
               }
             }
-            // Imprecise-length array: invoke callback once on joined elements.
+            // Imprecise-length array: array may have 0, 1, or many elements —
+            // run fixpoint loop starting from pre-call state so 0-element state
+            // is preserved and multi-iteration state mutations converge soundly.
             if (info.joinedElems) {
-              const r = await invokeCalleeValue(
-                ctx, state, instr, cb, cbThis,
-                [info.joinedElems, D.interval(0, Infinity, loc, undefined, true), tv], loc
-              );
-              state = r.state;
+              const idxVal = D.interval(0, Infinity, loc, undefined, true);
+              let curState = state;
+              let rvAcc = null;
+              let iter = 0;
+              while (true) {
+                const r = await invokeCalleeValue(
+                  ctx, curState, instr, cb, cbThis,
+                  [info.joinedElems, idxVal, tv], loc
+                );
+                const nextRv = rvAcc
+                  ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
+                  : r.value;
+                const nextState = iter === 0
+                  ? D.joinStates(curState, r.state, ctx.typeDB)
+                  : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
+                const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                rvAcc = nextRv;
+                curState = nextState;
+                if (rvConv && stConv) break;
+                iter++;
+              }
+              state = curState;
               if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
               if (m === 'map') {
-                const res = allocArrayFromValues(ctx, state, instr, 'am', [r.value], null, loc);
+                const res = allocArrayFromValues(ctx, state, instr, 'am', [rvAcc], null, loc);
                 return { state: res.state, value: res.ref };
               }
               if (m === 'flatMap') {
-                let flatVal = r.value;
-                if (flatVal && flatVal.kind === D.V.OBJECT && flatVal.objId) {
-                  const subCell = D.overlayGet(state.heap, flatVal.objId);
-                  if (subCell && isArrayCell(flatVal, subCell)) {
-                    flatVal = inspectArrayCell(subCell).joinedElems || D.concrete(undefined, undefined, loc);
-                  } else if (subCell && subCell.kind === 'Proxy') {
-                    const mat = await materializeProxyArray(ctx, state, instr, flatVal, loc);
-                    if (mat && mat.revoked) {
-                      return { state: mat.state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-                    }
-                    if (mat) {
-                      state = mat.state;
-                      let j = null;
-                      for (let mi = 0; mi < mat.items.length; mi++) j = j ? D.join(j, mat.items[mi], ctx.typeDB) : mat.items[mi];
-                      flatVal = j || D.concrete(undefined, undefined, loc);
-                    }
-                  }
-                }
-                const res = allocArrayFromValues(ctx, state, instr, 'afm', [flatVal], null, loc);
+                const flatOut = [];
+                const fl = await flattenOneLevel(rvAcc, flatOut);
+                if (fl.revoked) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                let j = null;
+                for (let fi = 0; fi < flatOut.length; fi++) j = j ? D.join(j, flatOut[fi], ctx.typeDB) : flatOut[fi];
+                const res = allocArrayFromValues(ctx, state, instr, 'afm', j ? [j] : [], null, loc);
                 return { state: res.state, value: res.ref };
               }
               if (m === 'filter') {
@@ -2115,8 +2419,13 @@ function createArrayBuiltins(deps) {
             const cb = effectiveArgs[0];
             const hasInit = effectiveArgs.length >= 2;
             if (!cb || cb.kind === D.V.BOTTOM) {
-              return { state, value: hasInit ? effectiveArgs[1] : D.concrete(undefined, undefined, loc) };
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
+            const cbNck = nonCallableKind(ctx, state, cb);
+            if (cbNck === 'definite') {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            if (cbNck === 'may') state = markMayThrow(state);
             if (info.exactLen !== null) {
               const isRight = m === 'reduceRight';
               const step = isRight ? -1 : 1;
@@ -2146,6 +2455,7 @@ function createArrayBuiltins(deps) {
               return { state, value: acc || D.concrete(undefined, undefined, loc) };
             }
             if (info.joinedElems) {
+              if (!hasInit) state = markMayThrow(state);
               const acc0 = hasInit ? effectiveArgs[1] : info.joinedElems;
               const idxVal = D.interval(0, Infinity, loc, undefined, true);
               let curAcc = acc0;
@@ -2171,21 +2481,29 @@ function createArrayBuiltins(deps) {
               }
               return { state: curState, value: curAcc };
             }
-            return { state, value: hasInit ? effectiveArgs[1] : D.concrete(undefined, undefined, loc) };
+            if (!hasInit) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            return { state, value: effectiveArgs[1] };
           }
           case 'includes':
           case 'indexOf':
           case 'lastIndexOf': {
             const searchVal = unwrapPromiseValue(effectiveArgs[0]);
-            const fromArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
-            const hasValidFrom = !fromArg ||
-              (fromArg.kind === D.V.CONCRETE && (fromArg.value === undefined || typeof fromArg.value === 'number'));
-            if (info.exactLen !== null && hasValidFrom) {
+            const hasFromArg = effectiveArgs.length >= 2;
+            const fromArg = hasFromArg ? unwrapPromiseValue(effectiveArgs[1]) : null;
+            const hasValidFrom = !hasFromArg ||
+              (fromArg && fromArg.kind === D.V.CONCRETE && (fromArg.value === undefined || typeof fromArg.value === 'number'));
+            const hasMaybeAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.size > 0);
+            if (info.exactLen !== null && hasValidFrom && !hasMaybeAbsent) {
               const len = info.exactLen;
               const elems = [];
               let allConcretePrim = true;
               if (m === 'lastIndexOf') {
-                let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : (len - 1);
+                // ECMA-262 §23.1.3.18: passed `undefined` coerces to 0; omitted defaults to len - 1.
+                let start = !hasFromArg
+                  ? (len - 1)
+                  : ((fromArg && typeof fromArg.value === 'number') ? toIntOrZero(fromArg.value) : 0);
                 if (start < 0) start = len + start;
                 if (start >= len) start = len - 1;
                 for (let i = start; i >= 0; i--) {
@@ -2197,7 +2515,7 @@ function createArrayBuiltins(deps) {
                   }
                 }
               } else {
-                let start = (fromArg && typeof fromArg.value === 'number') ? Math.trunc(fromArg.value) : 0;
+                let start = (fromArg && typeof fromArg.value === 'number') ? toIntOrZero(fromArg.value) : 0;
                 if (start < 0) start = Math.max(len + start, 0);
                 for (let i = start; i < len; i++) {
                   if (m === 'indexOf' && !hasOwn(info.fields, String(i))) continue;
@@ -2316,7 +2634,9 @@ function createArrayBuiltins(deps) {
         return { state: res.state, value: res.ref };
       }
       if (tvBuiltin === 'Array' && m === 'isArray') {
-        const arg = unwrapPromiseValue(effectiveArgs[0]);
+        // ECMA-262 §23.1.2.2: Array.isArray does NOT unwrap Promises, and
+        // `Array.prototype` IS an Array exotic object (`Array.isArray(Array.prototype) === true`).
+        const arg = effectiveArgs[0];
         if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.concrete(false, 'boolean', loc) };
         let threwRevoked = false;
         let sawNonRevoked = false;
@@ -2324,6 +2644,10 @@ function createArrayBuiltins(deps) {
           if (!v || v.kind === D.V.BOTTOM) return D.concrete(false, 'boolean', loc);
           if (v.kind === D.V.KEY_LIST) { sawNonRevoked = true; return D.concrete(true, 'boolean', loc); }
           if (v.kind === D.V.OBJECT && v.objId) {
+            if (v.objId === 'builtin:Array.prototype') {
+              sawNonRevoked = true;
+              return D.concrete(true, 'boolean', loc);
+            }
             const c = D.overlayGet(state.heap, v.objId);
             if (c && c.kind === 'Proxy') {
               const chain = resolveProxyChain(state, v, null);
@@ -2368,9 +2692,28 @@ function createArrayBuiltins(deps) {
       }
       if (m === 'from' || (!isTypedArrayCtor && m === 'fromAsync')) {
         const isAsync = m === 'fromAsync';
+        const failFrom = (st, errVal) => isAsync
+          ? { state: st, value: wrapPromiseValue(null, loc, errVal) }
+          : { state: st, threw: true, thrownValue: errVal };
         const iter = unwrapPromiseValue(effectiveArgs[0]);
         const mapFn = effectiveArgs[1];
         const mapThis = effectiveArgs[2] || D.concrete(undefined, undefined, loc);
+        // Validate nullish `items` and non-callable `mapFn` per ECMA-262.
+        if (mapFn && mapFn.kind !== D.V.BOTTOM && !(mapFn.kind === D.V.CONCRETE && mapFn.value === undefined)) {
+          const nck = nonCallableKind(ctx, state, mapFn);
+          if (nck === 'definite') return failFrom(state, D.opaque([], 'TypeError', loc));
+          if (nck === 'may' && !isAsync) state = markMayThrow(state);
+        }
+        if (!iter || (iter.kind === D.V.CONCRETE && (iter.value === null || iter.value === undefined))) {
+          return failFrom(state, D.opaque([], 'TypeError', loc));
+        }
+        const iterVars = D.disjunctVariants(iter);
+        if (iterVars.length > 0 && iterVars.every(iv => iv && iv.kind === D.V.CONCRETE && (iv.value === null || iv.value === undefined))) {
+          return failFrom(state, D.opaque([], 'TypeError', loc));
+        }
+        const prevThrows = isAsync ? D.getThrows(state) : null;
+        const prevFlag = isAsync ? ctx._instrThrew : false;
+        if (isAsync) { state = D.clearThrows(state); ctx._instrThrew = false; }
         let elems = [];
         let exact = true;
         const web = collectWebPairEntries(ctx, state, iter, loc);
@@ -2457,7 +2800,7 @@ function createArrayBuiltins(deps) {
         } else if (iter) {
           exact = false;
           let joined = null;
-          for (const iv of D.disjunctVariants(iter)) {
+          for (const iv of iterVars) {
             const iterType = iteratedElementTypeForValue(ctx, iv);
             const reached = collectReachableHeapTaint(state, [iv]);
             const e = D.opaque(reached.chainIds, iterType, loc, reached.labels);
@@ -2470,23 +2813,60 @@ function createArrayBuiltins(deps) {
             elems[i] = unwrapPromiseValue(elems[i]);
           }
         }
-        if (mapFn && mapFn.kind !== D.V.BOTTOM && !(mapFn.kind === D.V.CONCRETE && mapFn.value == null)) {
-          const mapped = [];
-          for (let i = 0; i < elems.length; i++) {
-            const idxVal = exact ? D.concrete(i, 'number', loc) : D.interval(0, Infinity, loc, undefined, true);
-            const r = await invokeCalleeValue(ctx, state, instr, mapFn, mapThis, [elems[i], idxVal], loc);
-            state = r.state;
-            mapped.push(isAsync ? unwrapPromiseValue(r.value) : r.value);
+        if (mapFn && mapFn.kind !== D.V.BOTTOM && !(mapFn.kind === D.V.CONCRETE && mapFn.value === undefined)) {
+          if (exact) {
+            const mapped = [];
+            for (let i = 0; i < elems.length; i++) {
+              const r = await invokeCalleeValue(ctx, state, instr, mapFn, mapThis, [elems[i], D.concrete(i, 'number', loc)], loc);
+              state = r.state;
+              mapped.push(isAsync ? unwrapPromiseValue(r.value) : r.value);
+            }
+            elems = mapped;
+          } else if (elems.length > 0) {
+            let joinedElem = null;
+            for (let i = 0; i < elems.length; i++) joinedElem = joinedElem ? D.join(joinedElem, elems[i], ctx.typeDB) : elems[i];
+            const idxVal = D.interval(0, Infinity, loc, undefined, true);
+            let curState = state;
+            let rvAcc = null;
+            let it = 0;
+            while (true) {
+              const r = await invokeCalleeValue(ctx, curState, instr, mapFn, mapThis, [joinedElem, idxVal], loc);
+              const stepVal = isAsync ? unwrapPromiseValue(r.value) : r.value;
+              const nextRv = rvAcc
+                ? (it === 0 ? D.join(rvAcc, stepVal, ctx.typeDB) : D.widen(rvAcc, stepVal, ctx.typeDB))
+                : stepVal;
+              const nextState = it === 0
+                ? D.joinStates(curState, r.state, ctx.typeDB)
+                : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+              const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
+              const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+              rvAcc = nextRv;
+              curState = nextState;
+              if (rvConv && stConv) break;
+              it++;
+            }
+            state = curState;
+            elems = rvAcc ? [rvAcc] : [];
           }
-          elems = mapped;
+        }
+        if (isAsync) {
+          const thrown = D.pendingThrown(state);
+          const defThrew = ctx._instrThrew || D.isDefiniteThrow(state);
+          ctx._instrThrew = prevFlag;
+          state = D.withThrows(state, prevThrows);
+          if (defThrew && thrown) {
+            return { state, value: wrapPromiseValue(null, loc, thrown) };
+          }
+          const res = allocArrayFromValues(ctx, state, instr, 'afa', elems, exact ? elems.length : null, loc);
+          return { state: res.state, value: wrapPromiseValue(res.ref, loc, thrown || null) };
         }
         if (isTypedArrayCtor) {
           return allocTypedArrayFromValues(
             ctx, state, instr, 'taf', tvBuiltin, TYPED_ARRAY_BPE[tvBuiltin], elems, exact, loc
           );
         }
-        const res = allocArrayFromValues(ctx, state, instr, isAsync ? 'afa' : 'af', elems, exact ? elems.length : null, loc);
-        return { state: res.state, value: isAsync ? wrapPromiseValue(res.ref, loc) : res.ref };
+        const res = allocArrayFromValues(ctx, state, instr, 'af', elems, exact ? elems.length : null, loc);
+        return { state: res.state, value: res.ref };
       }
     }
     return null;
@@ -2530,6 +2910,7 @@ function createArrayBuiltins(deps) {
         const idxVal = D.interval(0, Infinity, loc, undefined, true);
         if (m === 'reduce' || m === 'reduceRight') {
           const hasInit = effectiveArgs.length >= 2;
+          if (!hasInit) state = markMayThrow(state);
           const acc0 = hasInit ? effectiveArgs[1] : elem;
           let curAcc = acc0;
           let curState = state;
@@ -2556,38 +2937,84 @@ function createArrayBuiltins(deps) {
           }
           if (!curAcc.formula && firstRetVal && firstRetVal.formula &&
               firstRetVal.labels && firstRetVal.labels.size > 0) {
-            curAcc = D.withFormula(curAcc, firstRetVal.formula);
+            curAcc = D.withFormula(curAcc, SMT.mkWitnessOnly(firstRetVal.formula));
           }
           return { state: curState, value: curAcc };
         }
         const cbThis = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
-        const r = await invokeCalleeValue(ctx, state, instr, cb, cbThis, [elem, idxVal, tv], loc);
-        state = r.state;
+        let curState = state;
+        let firstIterState = null;
+        let rvAcc = null;
+        let iter = 0;
+        while (true) {
+          const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [elem, idxVal, tv], loc);
+          if (iter === 0) firstIterState = r.state;
+          const nextRv = rvAcc
+            ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
+            : r.value;
+          const nextState = iter === 0
+            ? D.joinStates(curState, r.state, ctx.typeDB)
+            : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+          const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
+          const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+          rvAcc = nextRv;
+          curState = nextState;
+          if (rvConv && stConv) break;
+          iter++;
+        }
+        if (firstIterState && firstIterState.heap) {
+          const delta = D.overlaysDelta(firstIterState.heap, state.heap);
+          for (const bid of delta.keys) {
+            const fc = D.overlayGet(firstIterState.heap, bid);
+            if (!fc || !fc.fields) continue;
+            const cc = D.overlayGet(curState.heap, bid);
+            if (!cc || !cc.fields) continue;
+            let patchedFields = null;
+            for (const fk in fc.fields) {
+              const fVal = fc.fields[fk];
+              const ff = extractValueFormula(fVal);
+              if (!ff || !fVal || !fVal.labels || fVal.labels.size === 0) continue;
+              const cVal = cc.fields[fk];
+              if (!cVal || extractValueFormula(cVal) || !cVal.labels || cVal.labels.size === 0) continue;
+              if (!patchedFields) patchedFields = Object.create(null);
+              patchedFields[fk] = D.withFormula(cVal, SMT.mkWitnessOnly(ff));
+            }
+            if (patchedFields) {
+              curState = replaceHeapCell(curState, bid, D.cellPatchMaps(cc, { fields: patchedFields }), false);
+            }
+          }
+        }
+        state = curState;
         if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
         if (m === 'map') {
-          const res = allocArrayFromValues(ctx, state, instr, 'oam', [r.value], null, loc);
+          const res = allocArrayFromValues(ctx, state, instr, 'oam', [rvAcc], null, loc);
           return { state: res.state, value: res.ref };
         }
         if (m === 'flatMap') {
-          let flatVal = r.value;
-          if (flatVal && flatVal.kind === D.V.OBJECT && flatVal.objId) {
-            const subCell = D.overlayGet(state.heap, flatVal.objId);
-            if (subCell && isArrayCell(flatVal, subCell)) {
-              flatVal = inspectArrayCell(subCell).joinedElems || D.concrete(undefined, undefined, loc);
-            } else if (subCell && subCell.kind === 'Proxy') {
-              const mat = await materializeProxyArray(ctx, state, instr, flatVal, loc);
-              if (mat && mat.revoked) {
-                return { state: mat.state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-              }
-              if (mat) {
-                state = mat.state;
-                let j = null;
-                for (let mi = 0; mi < mat.items.length; mi++) j = j ? D.join(j, mat.items[mi], ctx.typeDB) : mat.items[mi];
-                flatVal = j || D.concrete(undefined, undefined, loc);
+          const flatVars = D.disjunctVariants(rvAcc);
+          let flatJoined = null;
+          for (let vi = 0; vi < flatVars.length; vi++) {
+            let fv = flatVars[vi];
+            if (fv && fv.kind === D.V.OBJECT && fv.objId) {
+              const subCell = D.overlayGet(state.heap, fv.objId);
+              if (subCell && isArrayCell(fv, subCell)) {
+                fv = inspectArrayCell(subCell).joinedElems || D.concrete(undefined, undefined, loc);
+              } else if (subCell && subCell.kind === 'Proxy') {
+                const mat = await materializeProxyArray(ctx, state, instr, fv, loc);
+                if (mat && mat.revoked) {
+                  return { state: mat.state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (mat) {
+                  state = mat.state;
+                  let j = null;
+                  for (let mi = 0; mi < mat.items.length; mi++) j = j ? D.join(j, mat.items[mi], ctx.typeDB) : mat.items[mi];
+                  fv = j || D.concrete(undefined, undefined, loc);
+                }
               }
             }
+            if (fv && fv.kind !== D.V.BOTTOM) flatJoined = flatJoined ? D.join(flatJoined, fv, ctx.typeDB) : fv;
           }
-          const res = allocArrayFromValues(ctx, state, instr, 'oafm', [flatVal], null, loc);
+          const res = allocArrayFromValues(ctx, state, instr, 'oafm', flatJoined ? [flatJoined] : [], null, loc);
           return { state: res.state, value: res.ref };
         }
         if (m === 'filter') {

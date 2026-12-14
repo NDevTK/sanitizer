@@ -587,7 +587,7 @@ function createSinks(deps) {
       any = true;
       for (const l of v.labels) if (l !== oc.label) return false;
       const f = v.formula;
-      if (!f || !f.sorts) return false;
+      if (!f || !f.sorts || f.witnessOnly) return false;
       const events = messageEventsOf(ctx, f, oc);
       if (!events || events.size === 0) return false;
       for (const ev of events) {
