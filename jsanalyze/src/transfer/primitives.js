@@ -200,6 +200,28 @@ function getAnalyseFunction(ctx) {
   throw new Error('jsanalyze: analysis context is missing `_analyseFunction`');
 }
 
+const _moduleFnIndex = new WeakMap();
+
+// O(1) lookup of an IR Function by id within a Module (lazily indexed once per
+// module via a WeakMap, avoiding repeated linear scans of `module.functions`).
+function getFunctionById(mod, fnId) {
+  if (!mod || !fnId) return null;
+  let idx = _moduleFnIndex.get(mod);
+  if (!idx) {
+    idx = new Map();
+    const fns = mod.functions;
+    if (Array.isArray(fns)) {
+      for (let i = 0; i < fns.length; i++) {
+        const f = fns[i];
+        if (f && f.id) idx.set(f.id, f);
+      }
+    }
+    if (mod.top && mod.top.id) idx.set(mod.top.id, mod.top);
+    _moduleFnIndex.set(mod, idx);
+  }
+  return idx.get(fnId) || null;
+}
+
 // --- Class prototype & accessor lookup ----------------------------------
 
 // The materialised prototype cells of an instance's classes, most
@@ -412,8 +434,18 @@ function siteObjId(ctx, state, instr, tag) {
   const site = (instr && instr._id != null)
     ? ('i' + instr._id)
     : ('u' + (++ctx.nextObjId));
-  const includeRoot = (tag !== 'fn' && tag !== 'args');
-  return 'O:' + (tag || 'a') + ':' + site + siteContextSuffix(state, includeRoot);
+  const effTag = tag || 'a';
+  const includeRoot = (effTag !== 'fn' && effTag !== 'args');
+  let keySuffix = '';
+  if (effTag === 'a') {
+    let fk = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
+    if (fk === null && state && state.callStack && state.callStack.length > 0) {
+      const top = state.callStack[state.callStack.length - 1];
+      if (top && typeof top.forInKey === 'string') fk = top.forInKey;
+    }
+    if (fk !== null) keySuffix = '#k:' + fk;
+  }
+  return 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);
 }
 
 function nextObjId(ctx) {
@@ -425,7 +457,10 @@ function nextObjId(ctx) {
 
 function isGuaranteedNonNullOpaqueType(typeName) {
   if (!typeName) return false;
-  return GUARANTEED_NON_NULL_TYPES.has(typeName) || typeName.startsWith('Global');
+  return GUARANTEED_NON_NULL_TYPES.has(typeName) ||
+    typeName.startsWith('Global') ||
+    typeName === 'Event' ||
+    (typeName.endsWith('Event') && typeName.length > 5);
 }
 
 function markMayThrow(state) {
@@ -528,22 +563,27 @@ function stateRegsMentionObjId(state, objId) {
   return false;
 }
 
-function markEscapedArgsValue(ctx, val) {
+function markEscapedArgsValue(ctx, val, onlyInactive) {
   if (!val || !ctx) return;
   markEscapedObjIds(ctx, val);
-  if (val.kind === D.V.OBJECT && val.objId && val.objId.startsWith('O:args:')) {
-    if (!ctx._escapedArgsIds) ctx._escapedArgsIds = new Set();
-    ctx._escapedArgsIds.add(val.objId);
-    return;
-  }
-  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
-    for (let i = 0; i < val.variants.length; i++) {
-      const v = val.variants[i];
-      if (v && v.kind === D.V.OBJECT && v.objId && v.objId.startsWith('O:args:')) {
+  const stack = [val];
+  const seen = new Set();
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (!v || typeof v !== 'object' || seen.has(v)) continue;
+    seen.add(v);
+    if (v.kind === D.V.OBJECT && v.objId && v.objId.startsWith('O:args:')) {
+      if (!onlyInactive || !(ctx._activeArgsCount && ctx._activeArgsCount.get(v.objId) > 0)) {
         if (!ctx._escapedArgsIds) ctx._escapedArgsIds = new Set();
         ctx._escapedArgsIds.add(v.objId);
       }
+      continue;
     }
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) stack.push(v.variants[i]);
+    }
+    if (v.resolutionValue) stack.push(v.resolutionValue);
+    if (v.rejectionValue) stack.push(v.rejectionValue);
   }
 }
 
@@ -568,6 +608,19 @@ function extractStringCandidates(val) {
   return out;
 }
 
+function noteObjectAllocation(ctx, state, objId) {
+  if (!ctx || !objId) return;
+  const existed = !!(state && state.heap && D.overlayGet(state.heap, objId));
+  if (existed) {
+    if (ctx._singletonObjIds) ctx._singletonObjIds.delete(objId);
+    if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
+    ctx._multiAllocObjIds.add(objId);
+  } else if (!(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(objId))) {
+    if (!ctx._singletonObjIds) ctx._singletonObjIds = new Set();
+    ctx._singletonObjIds.add(objId);
+  }
+}
+
 module.exports = {
   ERROR_CTORS,
   CLASS_PROTO_SUFFIX,
@@ -585,6 +638,7 @@ module.exports = {
   unwrapPromiseValue,
   collectReachableHeapTaint,
   getAnalyseFunction,
+  getFunctionById,
   accessorClosures,
   classPrototypeCells,
   classBodyMember,
@@ -602,4 +656,5 @@ module.exports = {
   markEscapedObjIds,
   stateRegsMentionObjId,
   markEscapedArgsValue,
+  noteObjectAllocation,
 };

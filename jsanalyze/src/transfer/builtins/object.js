@@ -677,9 +677,13 @@ function createObjectBuiltins(deps) {
                           }
                           const prevCw = D.cellMeta(tc, 'computedWrite');
                           const nextCw = prevCw ? D.join(prevCw, srcCw) : srcCw;
+                          const cwMeta = { computedWrite: nextCw };
+                          if (D.cellMeta(tc, 'computedWriteKey')) {
+                            cwMeta.computedWriteKey = D.opaque([], 'String', loc);
+                          }
                           state = replaceHeapCell(state, tgt.objId, D.cellPatchMaps(tc, {
                             fields: nf,
-                            meta: { computedWrite: nextCw },
+                            meta: cwMeta,
                           }), true);
                         }
                       } else if (tgt && tgt.kind === D.V.OPAQUE && tgt.typeName && maybeEmitDynamicDomWriteSink) {
@@ -1122,7 +1126,7 @@ function createObjectBuiltins(deps) {
                   }
                 } else {
                   for (const k in c.fields) {
-                    if (k === 'length' && c.kind === 'Array') continue;
+                    if (c.kind === 'Array' && !(/^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 0xffffffff)) continue;
                     absorbPairEntry(c.fields[k], true);
                   }
                   const anyItem = D.cellMeta(c, 'any');
@@ -1302,6 +1306,7 @@ function createObjectBuiltins(deps) {
                   state = writeHeapCell(state, protoId, Object.freeze({
                     kind: 'Object', fields: Object.freeze(pf), typeName: 'Array', origin: null,
                     proto: 'builtin:Object.prototype',
+                    nonEnum: D.freezeSet(['constructor']),
                   }));
                 }
                 return D.objectRef(protoId, 'Array', loc);
@@ -1314,6 +1319,7 @@ function createObjectBuiltins(deps) {
                   state = writeHeapCell(state, protoId, Object.freeze({
                     kind: 'Object', fields: Object.freeze(pf), typeName: 'Object', origin: null,
                     proto: null, nullProto: true,
+                    nonEnum: D.freezeSet(['constructor']),
                   }));
                 }
                 return D.objectRef(protoId, 'Object', loc);
@@ -2256,7 +2262,11 @@ function createObjectBuiltins(deps) {
               if (tc && !tc.frozen) {
                 const prevCw = D.cellMeta(tc, 'computedWrite');
                 const nextCw = prevCw ? D.join(prevCw, val) : val;
-                state = replaceHeapCell(state, tgt.objId, D.cellWithMeta(tc, 'computedWrite', nextCw), true);
+                let updated = D.cellWithMeta(tc, 'computedWrite', nextCw);
+                if (D.cellMeta(tc, 'computedWriteKey')) {
+                  updated = D.cellWithMeta(updated, 'computedWriteKey', D.opaque([], 'String', loc));
+                }
+                state = replaceHeapCell(state, tgt.objId, updated, true);
               }
             }
           }

@@ -1174,27 +1174,89 @@ function createArrayBuiltins(deps) {
               if (info.exactLen === 0) {
                 return { state, value: D.concrete(undefined, undefined, loc) };
               }
-              const shifted = hasOwn(info.fields, '0')
-                ? info.fields['0']
+              const has0 = hasOwn(info.fields, '0');
+              const ma0 = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has('0'));
+              const shifted = has0
+                ? (ma0 ? D.join(info.fields['0'], D.concrete(undefined, undefined, loc)) : info.fields['0'])
                 : D.concrete(undefined, undefined, loc);
               const nf = Object.create(null);
+              const nextMA = new Set();
               for (const k in info.fields) {
                 if (k === 'length' || k === '0') continue;
-                if (/^\d+$/.test(k)) {
-                  const idx = parseInt(k, 10);
-                  nf[String(idx - 1)] = info.fields[k];
-                } else {
-                  nf[k] = info.fields[k];
+                if (/^(?:0|[1-9]\d*)$/.test(k)) {
+                  const idx = Number(k);
+                  if (idx < 0xffffffff) {
+                    const dk = String(idx - 1);
+                    nf[dk] = info.fields[k];
+                    if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextMA.add(dk);
+                    continue;
+                  }
                 }
+                nf[k] = info.fields[k];
+                if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextMA.add(k);
               }
               nf.length = D.concrete(info.exactLen - 1, 'number', loc);
-              const newCell = D.cellDeleteMeta(
-                Object.freeze(Object.assign({}, cell, {
-                  kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
-                })),
-                'splitSource', 'splitSep'
-              );
+              const cellObj = Object.assign({}, cell, {
+                kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+              });
+              if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
+              else delete cellObj.maybeAbsentFields;
+              const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
               return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: shifted };
+            }
+            if (!weak && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+              const lv = info.fields.length;
+              if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
+                let minLen = Infinity, maxLen = -1, allNonNegInt = true;
+                for (let li = 0; li < lv.values.length; li++) {
+                  const v = lv.values[li];
+                  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) { allNonNegInt = false; break; }
+                  if (v < minLen) minLen = v;
+                  if (v > maxLen) maxLen = v;
+                }
+                if (allNonNegInt) {
+                  const has0 = hasOwn(info.fields, '0');
+                  const canBeUndef = !has0 || minLen === 0 || !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has('0'));
+                  const shifted = has0
+                    ? (canBeUndef ? D.join(info.fields['0'], D.concrete(undefined, undefined, loc)) : info.fields['0'])
+                    : D.concrete(undefined, undefined, loc);
+                  const nf = Object.create(null);
+                  const nextMA = new Set();
+                  for (const k in info.fields) {
+                    if (k === 'length' || k === '0') continue;
+                    if (/^(?:0|[1-9]\d*)$/.test(k)) {
+                      const idx = Number(k);
+                      if (idx < 0xffffffff) {
+                        if (idx < maxLen) {
+                          const dk = String(idx - 1);
+                          nf[dk] = info.fields[k];
+                          if ((cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) || idx >= minLen) {
+                            nextMA.add(dk);
+                          }
+                        }
+                        continue;
+                      }
+                    }
+                    nf[k] = info.fields[k];
+                    if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextMA.add(k);
+                  }
+                  const nextLenSet = new Set();
+                  for (let li = 0; li < lv.values.length; li++) {
+                    nextLenSet.add(Math.max(0, lv.values[li] - 1));
+                  }
+                  const nextLens = Array.from(nextLenSet);
+                  nf.length = nextLens.length === 1
+                    ? D.concrete(nextLens[0], 'number', loc)
+                    : D.oneOf(nextLens, 'number', loc);
+                  const cellObj = Object.assign({}, cell, {
+                    kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+                  });
+                  if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
+                  else delete cellObj.maybeAbsentFields;
+                  const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+                  return { state: replaceHeapCell(state, tv.objId, newCell, false), value: shifted };
+                }
+              }
             }
             const shifted = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
@@ -1683,14 +1745,67 @@ function createArrayBuiltins(deps) {
               const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
               const e = (!eArg || eArg.value === undefined) ? len : normRelIndex(eArg.value, len);
               const outElems = [];
+              const outMA = new Set();
               for (let i = s; i < e; i++) {
+                const sk = String(i);
                 // Preserve sparse array holes per ECMA-262 §23.1.3.26.
-                outElems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined);
+                outElems.push(hasOwn(info.fields, sk) ? info.fields[sk] : undefined);
+                if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(sk)) {
+                  outMA.add(String(i - s));
+                }
               }
               const srcBaseM = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
               const sliceTag = srcBaseM ? ('as_' + srcBaseM[1]) : 'as';
-              const res = allocArrayFromValues(ctx, state, instr, sliceTag, outElems, outElems.length, loc);
+              const res = allocArrayFromValues(
+                ctx, state, instr, sliceTag, outElems, outElems.length, loc,
+                outMA.size > 0 ? { maybeAbsentFields: outMA } : undefined
+              );
               return { state: res.state, value: res.ref };
+            }
+            if (!D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource') &&
+                sOk && (!eArg || (eArg.kind === D.V.CONCRETE && eArg.value === undefined))) {
+              const sRaw = (!sArg || sArg.value === undefined) ? 0 : toIntOrZero(sArg.value);
+              const lv = info.fields.length;
+              if (sRaw >= 0 && lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
+                let minLen = Infinity, maxLen = -1, allNonNegInt = true;
+                for (let li = 0; li < lv.values.length; li++) {
+                  const v = lv.values[li];
+                  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) { allNonNegInt = false; break; }
+                  if (v < minLen) minLen = v;
+                  if (v > maxLen) maxLen = v;
+                }
+                if (allNonNegInt) {
+                  const outElems = [];
+                  const outMA = new Set();
+                  for (let i = sRaw; i < maxLen; i++) {
+                    const sk = String(i);
+                    const di = i - sRaw;
+                    if (hasOwn(info.fields, sk)) {
+                      outElems.push(info.fields[sk]);
+                      if ((cell.maybeAbsentFields && cell.maybeAbsentFields.has(sk)) || i >= minLen) {
+                        outMA.add(String(di));
+                      }
+                    } else {
+                      outElems.push(undefined);
+                    }
+                  }
+                  const outLenSet = new Set();
+                  for (let li = 0; li < lv.values.length; li++) {
+                    outLenSet.add(Math.max(0, lv.values[li] - sRaw));
+                  }
+                  const outLens = Array.from(outLenSet);
+                  const lengthVal = outLens.length === 1
+                    ? D.concrete(outLens[0], 'number', loc)
+                    : D.oneOf(outLens, 'number', loc);
+                  const srcBaseMb = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+                  const sliceTagB = srcBaseMb ? ('as_' + srcBaseMb[1]) : 'as';
+                  const res = allocArrayFromValues(
+                    ctx, state, instr, sliceTagB, outElems, null, loc,
+                    { lengthVal, maybeAbsentFields: outMA.size > 0 ? outMA : null }
+                  );
+                  return { state: res.state, value: res.ref };
+                }
+              }
             }
             const srcBaseM2 = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
             const sliceTag2 = srcBaseM2 ? ('as_' + srcBaseM2[1]) : 'as';

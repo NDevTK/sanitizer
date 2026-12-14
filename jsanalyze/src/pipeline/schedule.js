@@ -211,11 +211,21 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
     } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
       for (let i = 0; i < v.captures.length; i++) {
         const c = v.captures[i];
-        if (c && c.value) pushVal(c.value);
-        if (c && c.envCellId && !reachable.has(c.envCellId)) {
+        if (!c) continue;
+        if (c.value) pushVal(c.value);
+        if (c.envCellId && !reachable.has(c.envCellId)) {
           reachable.add(c.envCellId);
           const ecell = D.overlayGet(heap, c.envCellId);
           if (ecell) D.forEachCellValue(ecell, pushVal);
+        }
+        if (c.envCellIds && c.envCellIds.size > 0) {
+          for (const eid of c.envCellIds) {
+            if (eid && !reachable.has(eid)) {
+              reachable.add(eid);
+              const ecell = D.overlayGet(heap, eid);
+              if (ecell) D.forEachCellValue(ecell, pushVal);
+            }
+          }
         }
       }
     }

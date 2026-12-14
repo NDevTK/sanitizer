@@ -12,6 +12,7 @@ const RX = require('../../regex.js');
 const BOUNDS = require('../../bounds.js');
 const { computeBinOp } = require('../operators.js');
 const { effectSummaryOf, snapshotEpochs, epochsChanged } = require('../effects.js');
+const { getFunctionById } = require('../primitives.js');
 
 function createStringRegexpBuiltins(deps) {
   const {
@@ -1232,8 +1233,8 @@ function createStringRegexpBuiltins(deps) {
           if (replNoDollar) {
             for (const ch of classStr) replByChar.set(ch, [replArg.value]);
           } else {
-            const replFn = (replArg.functionId && ctx.module && ctx.module.functions)
-              ? ctx.module.functions.find(f => f && f.id === replArg.functionId)
+            const replFn = replArg.functionId
+              ? getFunctionById(ctx.module, replArg.functionId)
               : null;
             const replEff = replFn ? effectSummaryOf(ctx, replFn) : null;
             if (replEff && (replEff.writesGlobalHeap || replEff.writesClosureSlots)) {
@@ -1603,6 +1604,23 @@ function createStringRegexpBuiltins(deps) {
               outVal = D.withSanitizedFor(outVal, TF.replaceFacts(tvFacts, null, [replArg.value], false));
             }
             return { state, value: outVal };
+          }
+        }
+      }
+      if (tv && tv.freshExpando && !replIsCallable && reOk && patParsed && patParsed.ast &&
+          replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+          !(replArg.labels && replArg.labels.size > 0)) {
+        const atomCs = RX.atomSet(patParsed.ast, patParsed.flags);
+        if (atomCs !== null) {
+          let matchesDigit = false;
+          for (let cp = 48; cp <= 57; cp++) {
+            if (RX.csHas(atomCs, cp)) { matchesDigit = true; break; }
+          }
+          if (!matchesDigit) {
+            const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+            if (replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+            const base = D.opaque(outChain, 'String', loc, tv.labels);
+            return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
           }
         }
       }

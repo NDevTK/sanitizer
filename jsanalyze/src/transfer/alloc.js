@@ -7,6 +7,7 @@
 
 const D = require("../domain.js");
 const SMT = require("../smt.js");
+const { noteObjectAllocation } = require("./primitives.js");
 
 function createAlloc(deps) {
   const {
@@ -1029,13 +1030,14 @@ function createAlloc(deps) {
       if (allocMeta.protoUnknown) cellObj.protoUnknown = true;
     }
     const cell = Object.freeze(cellObj);
+    noteObjectAllocation(ctx, state, objId);
     const existingCell = D.overlayGet(state.heap, objId);
     const canStrongOverwrite = !existingCell ||
       (!(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
        !stateRegsMentionObjId(state, objId));
     const finalCell = canStrongOverwrite
       ? cell
-      : D.joinObject(existingCell, cell, null, null, null, D.join);
+      : D.joinObject(existingCell, Object.freeze(Object.assign({}, cell, { isSummary: true })), null, null, null, D.join);
     const refTypeName = instr.kind === 'Class' ? 'class:' + (instr.className || 'anon')
       : (instr.kind || null);
     let ref = D.objectRef(objId, refTypeName, loc, allocMeta.labels);

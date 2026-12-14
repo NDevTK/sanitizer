@@ -907,7 +907,27 @@ function summaryTokens(s) {
 function carriesText(v) {
   if (!v) return false;
   if (v.kind === V.CONCRETE) return typeof v.value === 'string' && v.value.length > 0;
-  return v.kind === V.ONE_OF || v.kind === V.DISJUNCT;
+  if (v.kind === V.ONE_OF) {
+    if (v.typeName && v.typeName !== 'string') return false;
+    const vs = v.values;
+    if (!vs) return false;
+    for (let i = 0; i < vs.length; i++) {
+      if (typeof vs[i] === 'string' && vs[i].length > 0) return true;
+    }
+    return false;
+  }
+  if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+    const vs = v.variants;
+    for (let i = 0; i < vs.length; i++) {
+      const x = vs[i];
+      if (!x) continue;
+      if (x.sanitizedFor && x.sanitizedFor.size > 0) return true;
+      if (x.kind === V.CONCRETE && typeof x.value === 'string' && x.value.length > 0) return true;
+      if (x.kind === V.ONE_OF && carriesText(x)) return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 // Imported directly by `domain/product.js`: computes the

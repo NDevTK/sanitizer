@@ -11,6 +11,7 @@
 'use strict';
 
 const { OP } = require('../ir.js');
+const { freezeSet } = require('../immutable.js');
 
 function hasOwn(obj, k) {
   return obj != null && Object.prototype.hasOwnProperty.call(obj, k);
@@ -27,6 +28,7 @@ function hasOwn(obj, k) {
  * @property {boolean} invokesDynamic
  * @property {boolean} hasNestedFunc
  * @property {boolean} pure
+ * @property {ReadonlySet<string> | null} usedSlotKeys
  */
 
 /**
@@ -161,10 +163,12 @@ function computeModuleEffectSummaries(mod) {
   // call edges per function.
   const local = new Map();
   const directEdges = new Map(); // fnId -> Set<calleeFnId>
+  const localSlotKeys = new Map(); // fnId -> Set<slotKey>
 
   for (const [fnId, fn] of byId) {
     const funcRegToId = new Map(funcRegByFn.get(fnId) || []);
     const capturedRegs = new Set();
+    const slotKeys = new Set();
     let hasNonStaticCapture = false;
 
     if (Array.isArray(fn.captures)) {
@@ -172,6 +176,7 @@ function computeModuleEffectSummaries(mod) {
         const c = fn.captures[i];
         if (!c || c.innerReg == null) continue;
         capturedRegs.add(c.innerReg);
+        if (c.slotKey) slotKeys.add(c.slotKey);
         const staticTarget = staticCapturedFunctionId(c);
         if (staticTarget) {
           funcRegToId.set(c.innerReg, staticTarget);
@@ -233,6 +238,10 @@ function computeModuleEffectSummaries(mod) {
             eff.hasNestedFunc = true;
             if (Array.isArray(ins.captures) && ins.captures.length > 0) {
               eff.readsClosureSlots = true;
+              for (let ci = 0; ci < ins.captures.length; ci++) {
+                const cap = ins.captures[ci];
+                if (cap && cap.slotKey) slotKeys.add(cap.slotKey);
+              }
             }
           } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
                      op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
@@ -265,6 +274,7 @@ function computeModuleEffectSummaries(mod) {
 
     local.set(fnId, eff);
     directEdges.set(fnId, edges);
+    localSlotKeys.set(fnId, slotKeys);
   }
 
   // Iterative fixed-point propagation along direct static call edges.
@@ -274,6 +284,7 @@ function computeModuleEffectSummaries(mod) {
     for (const [fnId, eff] of local) {
       const edges = directEdges.get(fnId);
       if (!edges || edges.size === 0) continue;
+      const myKeys = localSlotKeys.get(fnId);
       for (const calleeId of edges) {
         const ce = local.get(calleeId);
         if (!ce) continue;
@@ -284,6 +295,14 @@ function computeModuleEffectSummaries(mod) {
         if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
         if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
         if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
+        if (!eff.invokesDynamic) {
+          const cKeys = localSlotKeys.get(calleeId);
+          if (cKeys && cKeys.size > 0) {
+            for (const sk of cKeys) {
+              if (!myKeys.has(sk)) { myKeys.add(sk); changed = true; }
+            }
+          }
+        }
       }
     }
   }
@@ -293,6 +312,7 @@ function computeModuleEffectSummaries(mod) {
     eff.pure = !eff.readsGlobalHeap && !eff.writesGlobalHeap &&
       !eff.readsClosureSlots && !eff.writesClosureSlots &&
       !eff.mutatesHeap && !eff.invokesDynamic;
+    eff.usedSlotKeys = eff.invokesDynamic ? null : freezeSet(localSlotKeys.get(fnId));
     frozen.set(fnId, Object.freeze(eff));
   }
   mod._effectSummaries = frozen;
@@ -309,6 +329,7 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
   invokesDynamic: true,
   hasNestedFunc: true,
   pure: false,
+  usedSlotKeys: null,
 });
 
 // O(1) lookup of the transitive EffectSummary for `fn` (lazily computed per module).

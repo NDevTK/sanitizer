@@ -11,6 +11,7 @@ const SMT = require('../smt.js');
 const TDB = require('../typedb.js');
 const { REASONS } = require('../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
+const { getFunctionById, markEscapedArgsValue, noteObjectAllocation } = require('./primitives.js');
 
 // WeakMap metadata attached to expanded argument arrays produced by
 // `expandSpreadArgs` when an unknown-length iterable was spread. Keeps
@@ -2049,9 +2050,14 @@ function createConstruct(deps) {
     // `setRequestHeader`, and `send` correlate per-instance via `thisArg.objId`.
     if (ctorValue && (ctorValue.typeName === 'GlobalXMLHttpRequestCtor' || ctorValue.globalName === 'XMLHttpRequest')) {
       const xhrId = siteObjId(ctx, state, instr, 'nxhr');
+      noteObjectAllocation(ctx, state, xhrId);
+      const xhrFields = Object.create(null);
+      xhrFields.responseType = D.concrete('', 'string', loc);
+      xhrFields.withCredentials = D.concrete(false, 'boolean', loc);
+      xhrFields.timeout = D.concrete(0, 'number', loc);
       const xhrCell = Object.freeze({
         kind: 'XMLHttpRequest',
-        fields: Object.freeze(Object.create(null)),
+        fields: Object.freeze(xhrFields),
         typeName: 'XMLHttpRequest',
         origin: loc,
       });
@@ -2172,7 +2178,7 @@ function createConstruct(deps) {
         const cv = D.cellMeta(ctorClassChainCells[i], 'ctor');
         ctorChain.unshift(cv);
         const cfn = (cv && cv.kind === D.V.CLOSURE && cv.functionId)
-          ? ctx.module.functions.find(f => f.id === cv.functionId)
+          ? getFunctionById(ctx.module, cv.functionId)
           : null;
         if (cfn && cfn.hasExplicitSuper) { chainHasExplicitSuper = true; break; }
       }
@@ -2196,14 +2202,14 @@ function createConstruct(deps) {
       for (const cv of ctorChain) {
         let fn = null;
         if (cv && cv.kind === D.V.CLOSURE && cv.functionId) {
-          fn = ctx.module.functions.find(f => f.id === cv.functionId);
+          fn = getFunctionById(ctx.module, cv.functionId);
         }
         if (fn && fn.cfg) chainEntries.push({ fn, closure: cv });
       }
     } else {
       let calleeFn = null;
       if (ctorValue && ctorValue.kind === D.V.CLOSURE && ctorValue.functionId) {
-        calleeFn = ctx.module.functions.find(f => f.id === ctorValue.functionId);
+        calleeFn = getFunctionById(ctx.module, ctorValue.functionId);
       } else if (
         instr.calleeName &&
         (!ctorValue || ctorValue.kind === D.V.BOTTOM ||
@@ -2259,8 +2265,13 @@ function createConstruct(deps) {
         thisRef = D.withAssumptionIds(D.withLabels(thisRef, reachedArgs.labels), reachedArgs.chainIds.concat([a.id]));
       }
     }
-    const existedBefore = !!D.overlayGet(state.heap, objId);
+    const existingCtorCell = D.overlayGet(state.heap, objId);
+    const existedBefore = !!existingCtorCell;
+    noteObjectAllocation(ctx, state, objId);
     let newState = initHeapCell(state, objId, typeName);
+    if (existedBefore && existingCtorCell && !existingCtorCell.isSummary) {
+      newState = replaceHeapCell(newState, objId, Object.freeze(Object.assign({}, existingCtorCell, { isSummary: true })), false);
+    }
 
     // Link `[[Prototype]]` (`cell.proto` / `cell.protos`) on instances of user
     // constructors (`new Foo()` -> `Foo.prototype`, honoring reassigned or
@@ -2384,9 +2395,12 @@ function createConstruct(deps) {
     }
 
     const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
+    const callbacksBefore = ctx && ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
   
     let lastExitState = null;
+    let lastExitVariants = null;
     let lastFn = null;
+    let anyThrownVal = null;
     for (const entry of chainEntries) {
       const fn = entry.fn;
       const closure = entry.closure;
@@ -2434,13 +2448,19 @@ function createConstruct(deps) {
       }
       // Compute fingerprint AFTER binding params and captures into calleeInit!
       const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, closureCaptures, thisRef);
-      const ctorFrame = { funcId: fn.id, argsFp: ctorArgsFp, callSiteId: instr._id };
+      const ctorFrame = {
+        funcId: fn.id,
+        argsFp: ctorArgsFp,
+        callSiteId: instr._id,
+        forInKey: typeof ctx._activeForInKey === 'string' ? ctx._activeForInKey : null,
+      };
       if (D.callStackContains(newState, ctorFrame)) continue;
       const ctorCallerPath = ctx.currentPath || null;
       if (ctorCallerPath) calleeInit = D.withPath(calleeInit, ctorCallerPath);
       calleeInit = D.pushCallStack(calleeInit, ctorFrame);
   
       const savedFrame = pushFrameEnv(ctx, {
+        _activeForInKey: null,
         _currentThisValue: thisRef,
         _currentNewTarget: effectiveNewTarget || D.concrete(undefined, undefined, loc),
         _liveSlots: mergedLiveSlots,
@@ -2457,9 +2477,12 @@ function createConstruct(deps) {
       if (calleeResult && calleeResult.exitState) {
         newState = D.withHeap(newState, calleeResult.exitState.heap);
         lastExitState = calleeResult.exitState;
+        lastExitVariants = calleeResult.exitVariants || null;
         lastFn = fn;
       }
       if (calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM) {
+        anyThrownVal = anyThrownVal ? D.join(anyThrownVal, calleeResult.thrownValue) : calleeResult.thrownValue;
+        markEscapedArgsValue(ctx, calleeResult.thrownValue, true);
         if (calleeResult.thrownHeap) {
           newState = D.withHeap(newState, calleeResult.thrownHeap);
         }
@@ -2495,6 +2518,105 @@ function createConstruct(deps) {
         resultVal = hasPrimRet ? D.join(thisRef, nonPrimRet) : nonPrimRet;
       }
     }
+
+    // Preserve correlated own-property shapes of freshly constructed, non-escaped
+    // instances across constructor exitVariants (e.g. `{ 0: elem, length: 1 }` vs
+    // `{}` inheriting `length: 0`, or `{ ok: true, value }` vs `{ ok: false, error }`)
+    // by returning a Disjunct of shape-partitioned heap cells rather than smashing
+    // distinct shapes into one cell with `maybeAbsentFields`.
+    if (!existedBefore && resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === objId &&
+        lastExitState && lastExitVariants && lastExitVariants.length > 1 &&
+        !(ctx && ctx._registeredCallbacks && ctx._registeredCallbacks.length !== callbacksBefore)) {
+      const shapeGroups = new Map();
+      let allHaveCell = true;
+      for (let vi = 0; vi < lastExitVariants.length; vi++) {
+        const vs = lastExitVariants[vi];
+        const c = vs && vs.heap ? D.overlayGet(vs.heap, objId) : null;
+        if (!c || !c.fields) { allHaveCell = false; break; }
+        const ownKeys = Object.keys(c.fields).sort().join('\0');
+        const maKeys = c.maybeAbsentFields && c.maybeAbsentFields.size > 0
+          ? Array.from(c.maybeAbsentFields).sort().join('\0')
+          : '';
+        const sig = ownKeys + '\x01' + maKeys;
+        const prev = shapeGroups.get(sig);
+        shapeGroups.set(sig, prev ? D.joinObject(prev, c, ctx.typeDB) : c);
+      }
+      if (allHaveCell && shapeGroups.size > 1) {
+        let escaped = false;
+        const valRefsObj = (rootVal) => {
+          if (!rootVal) return false;
+          const stack = [rootVal];
+          const seen = new Set();
+          while (stack.length > 0) {
+            const v = stack.pop();
+            if (!v || typeof v !== 'object' || seen.has(v)) continue;
+            seen.add(v);
+            if (v.kind === D.V.OBJECT && v.objId === objId) return true;
+            if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+              for (let i = 0; i < v.variants.length; i++) stack.push(v.variants[i]);
+            } else if (v.kind === D.V.CLOSURE) {
+              if (v.fnCell === objId) return true;
+              if (Array.isArray(v.captures)) {
+                for (let i = 0; i < v.captures.length; i++) {
+                  const cap = v.captures[i];
+                  if (!cap) continue;
+                  if (cap.envCellId === objId) return true;
+                  if (cap.envCellIds && cap.envCellIds.has(objId)) return true;
+                  if (cap.value) stack.push(cap.value);
+                }
+              }
+            }
+            if (v.boundCall) {
+              if (v.boundCall.target) stack.push(v.boundCall.target);
+              if (v.boundCall.thisArg) stack.push(v.boundCall.thisArg);
+              if (Array.isArray(v.boundCall.args)) {
+                for (let i = 0; i < v.boundCall.args.length; i++) stack.push(v.boundCall.args[i]);
+              }
+            }
+            if (v.resolutionValue) stack.push(v.resolutionValue);
+            if (v.rejectionValue) stack.push(v.rejectionValue);
+            if (v.refinedProps) {
+              for (const pk in v.refinedProps) stack.push(v.refinedProps[pk]);
+            }
+          }
+          return false;
+        };
+        if (anyThrownVal && valRefsObj(anyThrownVal)) escaped = true;
+        const deltaKeys = escaped ? [] : D.overlaysDelta(state.heap, lastExitState.heap);
+        for (let di = 0; di < deltaKeys.length && !escaped; di++) {
+          const dk = deltaKeys[di];
+          if (dk === objId) continue;
+          const dc = D.overlayGet(lastExitState.heap, dk);
+          if (!dc) continue;
+          const pids = D.cellProtoIds(dc);
+          for (let pi = 0; pi < pids.length; pi++) {
+            if (pids[pi] === objId) { escaped = true; break; }
+          }
+          if (escaped) break;
+          D.forEachCellValue(dc, (v) => {
+            if (!escaped && valRefsObj(v)) escaped = true;
+          });
+        }
+        if (!escaped) {
+          // Remove the unreferenced unsplit cell so subsequent invocations at the
+          // same call site see `!existedBefore` and continue partitioning by shape.
+          newState = D.withHeap(newState, D.overlayDelete(newState.heap, objId));
+          const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+          const splitRefs = [];
+          for (let gi = 0; gi < sortedGroups.length; gi++) {
+            const groupCell = sortedGroups[gi][1];
+            const splitId = objId + '#s' + gi;
+            noteObjectAllocation(ctx, newState, splitId);
+            const prevSplit = D.overlayGet(newState.heap, splitId);
+            const finalCell = prevSplit ? D.joinObject(prevSplit, groupCell, ctx.typeDB) : groupCell;
+            newState = writeHeapCell(newState, splitId, finalCell);
+            splitRefs.push(D.objectRef(splitId, thisRef.typeName, thisRef.provenance, thisRef.labels));
+          }
+          resultVal = D.disjunct(splitRefs, loc);
+        }
+      }
+    }
+    markEscapedArgsValue(ctx, resultVal, true);
     return { state: newState, value: resultVal };
   }
 

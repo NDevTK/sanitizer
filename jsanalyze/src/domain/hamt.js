@@ -393,10 +393,10 @@ function collectSubtreeKeys(node, out) {
 
 function trieDeltaKeys(rootA, rootB, out) {
   if (rootA === rootB) return;
-  const stack = [[rootA, rootB]];
+  const stack = [rootA, rootB];
   while (stack.length > 0) {
-    const pair = stack.pop();
-    const a = pair[0], b = pair[1];
+    const b = stack.pop();
+    const a = stack.pop();
     if (a === b) continue;
     if (!a) { collectSubtreeKeys(b, out); continue; }
     if (!b) { collectSubtreeKeys(a, out); continue; }
@@ -415,7 +415,7 @@ function trieDeltaKeys(rootA, rootB, out) {
         const inB = (bmB & bit) !== 0;
         const childA = inA ? ca[ia++] : null;
         const childB = inB ? cb[ib++] : null;
-        if (childA !== childB) stack.push([childA, childB]);
+        if (childA !== childB) stack.push(childA, childB);
       }
       continue;
     }
@@ -438,10 +438,10 @@ function trieDeltaKeys(rootA, rootB, out) {
 // soon as `visitor(key, valA, valB)` returns `false`.
 function trieForEachDiff(rootA, rootB, visitor) {
   if (rootA === rootB) return true;
-  const stack = [[rootA, rootB]];
+  const stack = [rootA, rootB];
   while (stack.length > 0) {
-    const pair = stack.pop();
-    const a = pair[0], b = pair[1];
+    const b = stack.pop();
+    const a = stack.pop();
     if (a === b) continue;
     if (!a) {
       const sub = [b];
@@ -496,7 +496,7 @@ function trieForEachDiff(rootA, rootB, visitor) {
         const inB = (bmB & bit) !== 0;
         const childA = inA ? ca[ia++] : null;
         const childB = inB ? cb[ib++] : null;
-        if (childA !== childB) stack.push([childA, childB]);
+        if (childA !== childB) stack.push(childA, childB);
       }
       continue;
     }

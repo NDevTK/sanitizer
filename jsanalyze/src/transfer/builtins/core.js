@@ -2023,6 +2023,9 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       return { state, value: D.opaque(reached.chainIds, 'String', loc, reached.labels) };
     }
 
+    if ((tvBuiltin === 'Math' || tv.typeName === 'GlobalMath') && m === 'random') {
+      return { state, value: Object.freeze(Object.assign({}, D.opaque([], 'Number', loc), { freshRandom: true })) };
+    }
     if ((tvBuiltin === 'Math' || tv.typeName === 'GlobalMath') && typeof Math[m] === 'function' && m !== 'random') {
       const allNum = effectiveArgs.every(a => {
         const u = unwrapPromiseValue(a);

@@ -65,6 +65,7 @@ const DEFAULT_TYPE_DB = {
   types: {
     // --- Base types ---
     EventTarget: {
+      eventTypes: { '*': 'Event' },
       methods: {
         // addEventListener(event, handler, options?) — the
         // handler (arg 1) is a callback. `callbackArgs: [1]`
@@ -346,6 +347,7 @@ const DEFAULT_TYPE_DB = {
         images:        { readType: 'HTMLCollection', innerType: 'HTMLImageElement' },
         embeds:        { readType: 'HTMLCollection', innerType: 'HTMLEmbedElement' },
         plugins:       { readType: 'HTMLCollection', innerType: 'HTMLEmbedElement' },
+        defaultView:   { readType: 'Window', nullable: true },
       },
       methods: {
         createElement: {
@@ -1053,13 +1055,13 @@ const DEFAULT_TYPE_DB = {
         responseText:     { source: 'network', readType: 'String' },
         response:         { source: 'network' },
         responseXML:      { source: 'network' },
-        status:           {},
-        statusText:       {},
+        status:           { readType: 'Number' },
+        statusText:       { readType: 'String' },
         withCredentials:  { readType: 'Boolean' },
-        readyState:       {},
+        readyState:       { readType: 'Number' },
         responseType:     { readType: 'String' },
         responseURL:      { source: 'url', readType: 'String' },
-        timeout:          {},
+        timeout:          { readType: 'Number' },
         upload:           { readType: 'EventTarget' },
         onload:           {},
         onerror:          {},
@@ -1080,8 +1082,10 @@ const DEFAULT_TYPE_DB = {
           args: [{}, {}],
           effect: { kind: 'network-request', transport: 'XMLHttpRequest', xhrOp: 'setRequestHeader' },
         },
-        getResponseHeader: { args: [{}], returnType: 'String', nullable: true },
-        abort:           {},
+        getResponseHeader:     { args: [{}], returnType: 'String', nullable: true },
+        getAllResponseHeaders: { returnType: 'String' },
+        overrideMimeType:      { args: [{}] },
+        abort:                 {},
       },
     },
     WebSocket: {

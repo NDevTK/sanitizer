@@ -504,8 +504,36 @@ function mkOr(a, b) {
   const tb = toBoolAst(b);
   const incompat = !!(a.incompatible || b.incompatible || conflict);
   const witnessOnly = !!(a.witnessOnly || b.witnessOnly);
-  if (!incompat && astEquals(ta, tb)) {
-    return _mkFormula(ta, sorts, true, { witnessOnly });
+  if (!incompat) {
+    const terms = [];
+    const stack = [tb, ta];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.bool === true) return mkConst(true);
+      if (node.bool === false) continue;
+      if (node.op === 'or' && Array.isArray(node.args)) {
+        for (let i = node.args.length - 1; i >= 0; i--) stack.push(node.args[i]);
+        continue;
+      }
+      let dup = false;
+      for (let i = 0; i < terms.length; i++) {
+        const prev = terms[i];
+        if (astEquals(prev, node)) { dup = true; break; }
+        if ((prev.op === 'not' && prev.args && prev.args.length === 1 && astEquals(prev.args[0], node)) ||
+            (node.op === 'not' && node.args && node.args.length === 1 && astEquals(node.args[0], prev))) {
+          return mkConst(true);
+        }
+      }
+      if (!dup) terms.push(node);
+    }
+    if (terms.length === 0) return mkConst(false);
+    if (terms.length === 1) return _mkFormula(terms[0], sorts, true, { witnessOnly });
+    let cur = terms[0];
+    for (let i = 1; i < terms.length; i++) {
+      cur = { op: 'or', args: [cur, terms[i]] };
+    }
+    return _mkFormula(cur, sorts, true, { witnessOnly });
   }
   return _mkFormula({ op: 'or', args: [ta, tb] }, sorts, true, { incompatible: incompat, witnessOnly });
 }

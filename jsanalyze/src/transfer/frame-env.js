@@ -20,6 +20,7 @@
 const FRAME_ENV_KEYS = Object.freeze([
   'currentPath',
   'currentBlockId',
+  '_activeForInKey',
   '_currentThisValue',
   '_currentNewTarget',
   '_liveSlots',
@@ -34,6 +35,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @typedef {object} FrameEnvSnapshot
  * @property {object | null | undefined} currentPath
  * @property {string | null | undefined} currentBlockId
+ * @property {string | null | undefined} _activeForInKey
  * @property {object | null | undefined} _currentThisValue
  * @property {object | null | undefined} _currentNewTarget
  * @property {object | null | undefined} _liveSlots
@@ -62,6 +64,7 @@ function pushFrameEnv(ctx, patch) {
   const saved = {
     currentPath: ctx.currentPath,
     currentBlockId: ctx.currentBlockId,
+    _activeForInKey: ctx._activeForInKey,
     _currentThisValue: ctx._currentThisValue,
     _currentNewTarget: ctx._currentNewTarget,
     _liveSlots: ctx._liveSlots,

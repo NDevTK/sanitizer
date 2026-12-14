@@ -40,12 +40,20 @@ function createCells(deps) {
 
   // --- Heap cell mutation primitives --------------------------------------
 
-  function writeHeapCell(state, objId, cell) {
+  function writeHeapCell(state, objId, cell, preserveNonSummary) {
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
       : cell;
     const existing = D.overlayGet(state.heap, objId);
-    const finalCell = existing ? D.joinObject(existing, tagged, null, null, null, D.join) : tagged;
+    let finalCell;
+    if (existing) {
+      const rhs = (!preserveNonSummary && tagged && !tagged.isSummary)
+        ? Object.freeze(Object.assign({}, tagged, { isSummary: true }))
+        : tagged;
+      finalCell = D.joinObject(existing, rhs, null, null, null, D.join);
+    } else {
+      finalCell = tagged;
+    }
     if (!state._frozen) {
       state.heap.own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
@@ -70,7 +78,7 @@ function createCells(deps) {
   }
 
   function replaceHeapCell(state, objId, cell, weak) {
-    if (weak) return writeHeapCell(state, objId, cell);
+    if (weak) return writeHeapCell(state, objId, cell, true);
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
       : cell;
@@ -134,9 +142,14 @@ function createCells(deps) {
       if (k === 'length') continue;
       const v = fields[k];
       if (!v) continue;
-      if (/^\d+$/.test(k)) numKeys.push(Number(k));
-      elemVals.push(v);
-      joinedElems = joinedElems ? D.join(joinedElems, v) : v;
+      if (/^(?:0|[1-9]\d*)$/.test(k)) {
+        const idx = Number(k);
+        if (idx < 0xffffffff) {
+          numKeys.push(idx);
+          elemVals.push(v);
+          joinedElems = joinedElems ? D.join(joinedElems, v) : v;
+        }
+      }
     }
     const anyVal = D.cellMeta(cell, 'any');
     if (anyVal) {
@@ -147,7 +160,7 @@ function createCells(deps) {
     return { fields, exactLen, numKeys, elemVals, joinedElems };
   }
 
-  function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc) {
+  function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc, opts) {
     const objId = siteObjId(ctx, state, instr, tag);
     const fields = Object.create(null);
     for (let i = 0; i < values.length; i++) {
@@ -156,15 +169,21 @@ function createCells(deps) {
         fields[String(i)] = values[i];
       }
     }
-    fields.length = exactLen != null
-      ? D.concrete(exactLen, 'number', loc)
-      : D.interval(0, Infinity, loc, undefined, true);
-    const cell = Object.freeze({
+    fields.length = (opts && opts.lengthVal)
+      ? opts.lengthVal
+      : (exactLen != null
+        ? D.concrete(exactLen, 'number', loc)
+        : D.interval(0, Infinity, loc, undefined, true));
+    const cellObj = {
       kind: 'Array',
       fields: Object.freeze(fields),
       typeName: 'Array',
       origin: loc,
-    });
+    };
+    if (opts && opts.maybeAbsentFields && opts.maybeAbsentFields.size > 0) {
+      cellObj.maybeAbsentFields = D.freezeSet(opts.maybeAbsentFields);
+    }
+    const cell = Object.freeze(cellObj);
     const existing = D.overlayGet(state.heap, objId);
     const canStrong = !existing ||
       (!(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
@@ -383,17 +402,27 @@ function createCells(deps) {
   // prototype chain it tracks cell by cell; false as soon as a
   // built-in other than Object.prototype / Function.prototype, or a
   // value it cannot see into, is involved.
-  function isClosedShapeCell(ctx, state, obj, cell) {
+  function isClosedShapeCell(ctx, state, obj, cell, propName) {
     if (!cell || !cell.fields) return false;
-    if (cell.kind !== 'Object' && cell.kind !== 'object') return false;
-    // A TypeDB type name other than Object means a built-in instance
-    // (Error, Event, …); user constructor / class names are not in the DB.
-    if (obj.typeName && obj.typeName !== 'Object' && dbType(ctx.typeDB, obj.typeName)) return false;
-    if (cell.typeName && cell.typeName !== 'Object' && cell.typeName !== obj.typeName &&
-        dbType(ctx.typeDB, cell.typeName)) {
-      return false;
+    if (cell.protoUnknown) return false;
+    const isArr = cell.kind === 'Array' &&
+      (!obj.typeName || obj.typeName === 'Array') &&
+      (!cell.typeName || cell.typeName === 'Array');
+    const isArgs = cell.kind === 'Arguments' &&
+      (!obj.typeName || obj.typeName === 'Arguments' || obj.typeName === 'Object') &&
+      propName !== 'callee';
+    if (!isArr && !isArgs && cell.kind !== 'Object' && cell.kind !== 'object') return false;
+    // A TypeDB type name other than Object/Array/Arguments means a built-in
+    // instance (Error, Event, …); user constructor / class names are not in the DB.
+    if (!isArr && !isArgs) {
+      if (obj.typeName && obj.typeName !== 'Object' && dbType(ctx.typeDB, obj.typeName)) return false;
+      if (cell.typeName && cell.typeName !== 'Object' && cell.typeName !== obj.typeName &&
+          dbType(ctx.typeDB, cell.typeName)) {
+        return false;
+      }
     }
-    if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'urlParamsBacked')) return false;
+    if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'urlParamsBacked')) return false;
+    if (!isArr && !isArgs && D.cellMeta(cell, 'any')) return false;
     if (cell.builtinBase) return false;
     if (obj.labels && obj.labels.size > 0) return false;
     const seen = new Set();
@@ -403,12 +432,13 @@ function createCells(deps) {
       if (typeof cur !== 'string' || seen.has(cur)) continue;
       seen.add(cur);
       if (cur.startsWith('builtin:')) {
-        if (cur !== 'builtin:Object.prototype' && cur !== 'builtin:Function.prototype') return false;
+        if (cur !== 'builtin:Object.prototype' && cur !== 'builtin:Function.prototype' &&
+            !(isArr && cur === 'builtin:Array.prototype')) return false;
         continue;
       }
       const pc = D.overlayGet(state.heap, cur);
       if (!pc) continue;
-      if (pc.builtinBase || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'any')) return false;
+      if (pc.protoUnknown || pc.builtinBase || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'any')) return false;
       const nextIds = D.cellProtoIds(pc);
       for (let ni = 0; ni < nextIds.length; ni++) {
         if (!seen.has(nextIds[ni])) protoWork.push(nextIds[ni]);

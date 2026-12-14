@@ -1564,6 +1564,25 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
 - **`witnessOnly` under-approximate SMT formulas (`src/smt.js`, `src/worklist.js`, `src/z3.js`, `src/transfer/sinks.js`, `src/domain/{product,value}.js`, `src/transfer/builtins/array.js`, `consumers/taint-report.js`).**
   Added `SMT.mkWitnessOnly(f)` with automatic `witnessOnly` propagation across all SMT constructors. Witness-only formulas (attached to 1-element witnesses of unknown-length `Array.prototype.join`, `reduce`, and `forEach`-mutated `ClosureCell`/object fields after fixpoint convergence) remain usable by `taint-report` for exact browser-executable PoC synthesis, while `worklist.js` `BRANCH`, `z3.js#checkPathSat`, `sinks.js#isFromTrustedOrigin`, and `taint-report.js` infeasibility verdicts strictly refuse to prune branches, prove origin trust, or declare flows infeasible from a `witnessOnly` formula.
 
+### D59. Analysis-cost precision: singleton keys & identity, for-in allocation separation, summary recency, short-circuit operand soundness, & cooperative abort
+
+Driven by a real page (jQuery 4.1 + `$.ajax` click handler): every change below is a precision or soundness fix that also removes spurious analysis work; none is a cap.
+
+- **Singleton keys & identity (`src/domain/{product,value,heap}.js`, `src/transfer/{eval-ops,operators,props}.js`).**
+  `freshRandom` / `freshExpando` facets mark strings built from a fresh unknown (`'x' + Math.random()`, jQuery's `expando`); a write under such a key records a must-meta `sk:<id>` so the matching read is exact, `delete el[k]` / `delete el.prop` on a DOM cell clears the overlapping `sk:*` entries, and `singletonKeyId` survives `+` only for `freshExpando` results. Allocation-site singletons compare by identity (`e === np`). `numericKeyCouldMatchProp` lets a numeric dynamic key (Interval / Opaque Number / concrete) read numeric-string fields.
+- **Exact for-in allocation separation (`src/worklist.js`, `src/transfer/{primitives,interproc,construct,frame-env}.js`, `src/pipeline/context.js`).**
+  Inside the innermost exact for-in loop (`KEY_LIST` with concrete index) the current key qualifies object-literal allocation sites (`O:a:<site>#k:<key>`) and interprocedural cache keys (`|fk=<key>`), one call deep: callees and callbacks reset `_activeForInKey` (a `FRAME_ENV_KEYS` slot). A deep `extend(true, ...)` clone therefore keeps per-key sub-objects apart instead of joining every nested object into one `Disjunct`. A `Disjunct` whose variants share an identical exact key list iterates those keys exactly.
+- **Summary recency (`src/domain/heap.js`, `src/transfer/{cells,alloc,construct}.js`, `src/worklist/refine.js`).**
+  A cell re-allocated at the same site (non-strong rejoin, reused constructor cell, weak replace) is marked `isSummary`; `joinObject` propagates it and `objectCellLeq` orders summary above non-summary. `refineOwnFieldPresenceByTruthiness` narrows `if (o.f)` / `if (a[0])` (field value, `maybeAbsentFields`, Array `OneOf` lengths) only on non-summary plain Objects/Arrays.
+- **Arrays (`src/transfer/{cells,builtins/array,builtins/object}.js`).**
+  `inspectArrayCell` / `Object.fromEntries` count only canonical array indices as elements (an expando like `delegateCount` is not an element). `shift` / `slice(s)` keep exact `maybeAbsentFields` and stay exact over bounded `OneOf` lengths.
+- **Short-circuit operand soundness (`src/worklist/refine.js`).**
+  Truthiness narrowing now covers `OneOf` / `Disjunct` / typed Opaque condition registers. The operand registers of a short-circuit PHI are path-specific — liveness drops the `lhs` of `a && b` on the rhs path — so their joined value at the join does not describe the rhs paths; operand sub-refinements (`sub`) never narrow a register to Bottom. Infeasibility is decided by the PHI register itself. (Without this, `if (a == 4 && b == 200)` inside a function refuted its true edge.)
+- **SMT, liveness & platform defaults (`src/smt.js`, `src/worklist/liveness.js`, `src/transfer/construct.js`, `src/default-typedb.js`).**
+  `SMT.mkOr` folds `P ∨ ¬P` to `true`, so complementary branches re-join without a tautological path condition. `computeSingleUseReadRegs` drops registers after their single read. `new XMLHttpRequest()` starts with `responseType: ''`, `withCredentials: false`, `timeout: 0`; Document invariants (`parentNode: null`, `defaultView`) are modelled.
+- **Cooperative abort (`src/pipeline/context.js`, `src/worklist.js`).**
+  Every engine `await` resolves through the microtask queue, so a timer-driven abort (`AbortSignal.timeout(ms)`) could not run until the analysis finished. With a signal supplied, the worklist yields to the macrotask queue every `ABORT_YIELD_INTERVAL_MS` of wall-clock time (`abortYieldDue` / `yieldForAbort`); scheduling granularity only, never a change in what is analysed.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

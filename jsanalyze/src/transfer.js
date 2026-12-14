@@ -670,7 +670,7 @@ async function applyCall(ctx, state, instr) {
 
   let calleeFn = null;
   if (callee && callee.kind === D.V.CLOSURE && callee.functionId) {
-    calleeFn = ctx.module.functions.find(f => f.id === callee.functionId);
+    calleeFn = PRIM.getFunctionById(ctx.module, callee.functionId);
   } else if (
     instr.calleeName &&
     (!callee || callee.kind === D.V.BOTTOM ||
@@ -1114,7 +1114,7 @@ const {
   'unwrapPromiseValue', 'collectReachableHeapTaint', 'getAnalyseFunction',
   'iteratedElementTypeForValue', 'getCapturedSlotKeySet',
   'currentEnvCellId', 'evalObjectHasKey', 'markMayThrow', 'markDefiniteThrow',
-  'markEscapedObjIds', 'markEscapedArgsValue', 'recordCallTaintEscapes',
+  'markEscapedArgsValue', 'recordCallTaintEscapes',
   'unresolvedCalleeReason', 'resolveCallReturnViaDB', 'applyCallWrites',
   'siteObjId', 'applyConstructValue', 'getSpreadTail', 'withSpreadTail', 'allocRestArray', 'writeHeapCell',
   'implicitCallInstr',

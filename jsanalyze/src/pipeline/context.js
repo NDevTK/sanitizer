@@ -136,6 +136,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     currentPath: null,
     currentBlockId: null,
     _currentFnId: null,
+    _activeForInKey: null,
     _currentInstr: null,
     _currentCallInstr: null,
     _curInstrId: null,
@@ -164,6 +165,13 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _generatorMeta: new Map(),
     _escapedObjIds: new Set(),
     _escapedArgsIds: new Set(),
+    _singletonObjIds: new Set(),
+    _multiAllocObjIds: new Set(),
+    _seenSingletonKeyIds: new Set(),
+    _multiSingletonKeyIds: new Set(),
+    _singletonKeyPatterns: new Map(),
+    _untrackedDynamicWriteTypes: new Set(),
+    _untrackedDynamicWriteAny: false,
     _builtinProtoTouched: false,
     _tamperedMethodNames: new Set(),
     _tamperedReceivers: new Set(),
@@ -201,6 +209,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _refinedGroups: null,
     _refinedUnnamed: false,
     _hasRefinements: false,
+
+    // 8. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
+    _lastAbortYieldAt: Date.now(),
   };
 }
 

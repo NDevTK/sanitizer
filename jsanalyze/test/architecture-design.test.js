@@ -3979,6 +3979,74 @@ const tests = [
         'witnessOnly join must synthesize valid JSON array PoC');
     },
   },
+  {
+    name: 'design 45: D59 short-circuit operand refinement, for-in key allocation separation, summary recency, canonical array indices, bounded OneOf shift/slice, expando singleton keys, XHR defaults, tautology folding & cooperative abort',
+    fn: async () => {
+      // Every program here holds a real flow; none may be lost.
+      const positiveCases = [
+        // Short-circuit operand registers are dead on the rhs path, so the
+        // joined lhs value must never refute the `&&` true edge.
+        ['shortcircuit-and-callback', `window.addEventListener('message', function (e) { var a = e.data; if (a == 4 && a == 4) document.body.innerHTML = location.hash; });`],
+        ['shortcircuit-xhr-this', `var el = document.getElementById('o'); var xhr = new XMLHttpRequest(); xhr.onreadystatechange = function () { if (this.readyState == 4 && this.status == 200) el.innerHTML = this.responseText; }; xhr.open('GET', '/x'); xhr.send();`],
+        ['shortcircuit-not-or', `function f(o) { if (!(o.k !== 4 || o.m !== 2)) document.body.innerHTML = location.hash; } f({ k: Math.random() > 0.5 ? 4 : 5, m: 2 });`],
+        // Fresh expando keys are tracked as singleton keys; delete clears them.
+        ['expando-dynkey', `const el = document.createElement('div'); const k = 'x' + Math.random(); el[k] = location.hash; document.body.innerHTML = el[k];`],
+        ['delete-expando-singleton', `const el = document.createElement('div'); const k = 'y' + Math.random(); el[k] = 'safe'; delete el[k]; el[k] = location.hash; document.body.innerHTML = el[k];`],
+        // Exact for-in keys qualify allocation sites: a deep clone keeps the
+        // per-key sub-objects apart without losing the tainted one.
+        ['forin-deep-clone-per-key', `
+          function ext(dst, src) { for (const k in src) { const v = src[k]; if (v && typeof v === 'object') { dst[k] = ext(dst[k] || {}, v); } else dst[k] = v; } return dst; }
+          const o = ext({}, { a: { s: 'safe' }, b: { t: location.hash } });
+          document.body.innerHTML = o.b.t;`],
+        // A re-allocated (summary) cell must not be narrowed by truthiness.
+        ['loop-realloc-array-no-narrow', `
+          let keep = []; for (let i = 0; i < 3; i++) { const a = []; if (i) a.push(location.hash); keep.push(a); }
+          if (keep[0][0]) document.body.innerHTML = keep[0][0];`],
+        ['ctor-reused-summary', `function B(v) { this.v = v; } const xs = []; for (let i = 0; i < 2; i++) xs.push(new B(i ? location.hash : 'safe')); document.body.innerHTML = xs[0].v;`],
+        // A numeric dynamic key may name a numeric-string field.
+        ['numeric-dyn-read', `const o = { 0: 'safe', 1: location.hash }; const i = Math.floor(Math.random() * 2); document.body.innerHTML = o[i];`],
+        // Bounded OneOf lengths stay exact through shift/slice.
+        ['shift-oneof', `const a = Math.random() > 0.5 ? ['s'] : ['s', location.hash]; a.shift(); if (a[0]) document.body.innerHTML = a[0];`],
+        ['slice-oneof', `const a = Math.random() > 0.5 ? ['s'] : ['s', location.hash]; const b = a.slice(1); if (b[0]) document.body.innerHTML = b[0];`],
+      ];
+      for (const [label, code] of positiveCases) {
+        const res = await api.analyze(code);
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+
+      // Precision: none of these can reach a sink with attacker data.
+      const negativeCases = [
+        ['shortcircuit-and-contradiction', `function f(o) { if (o.k === 5 && o.m === 2) document.body.innerHTML = location.hash; } f({ k: 4, m: 2 });`],
+        ['forin-clone-safe-key', `
+          function ext(dst, src) { for (const k in src) { const v = src[k]; if (v && typeof v === 'object') { dst[k] = ext(dst[k] || {}, v); } else dst[k] = v; } return dst; }
+          const o = ext({}, { a: { s: 'safe' }, b: { t: location.hash } });
+          document.body.innerHTML = o.a.s;`],
+        // Expando properties of an array are not elements.
+        ['array-expando-not-element', `const a = ['safe']; a.extra = location.hash; for (let i = 0; i < a.length; i++) document.body.innerHTML = a[i];`],
+        ['xhr-defaults', `const x = new XMLHttpRequest(); if (x.responseType !== '' || x.withCredentials || x.timeout !== 0) document.body.innerHTML = location.hash;`],
+        ['tautology-fold', `const h = location.hash; let s = 'a'; if (h === 'x') s = 'b'; else s = 'c'; document.body.innerHTML = s;`],
+      ];
+      for (const [label, code] of negativeCases) {
+        const res = await api.analyze(code);
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.taintFlows.length, 0, label + ' must report 0 flows');
+      }
+
+      // Cooperative cancellation: a timer-driven abort is observed while
+      // the worklist runs (the engine yields to the macrotask queue).
+      const heavy = 'var s = 0;\n' + Array.from({ length: 1500 }, (_, i) =>
+        'function f' + i + '(x) { return x + ' + i + '; } s = f' + i + '(s);').join('\n');
+      let abortName = null;
+      try {
+        await api.analyze(heavy, { signal: AbortSignal.timeout(1) });
+      } catch (e) {
+        abortName = e.name;
+      }
+      assertEqual(abortName, 'AbortError', 'AbortSignal.timeout must interrupt a running analysis');
+    },
+  },
 ];
 
 module.exports = { tests };

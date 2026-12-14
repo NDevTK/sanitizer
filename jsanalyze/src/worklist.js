@@ -120,6 +120,7 @@ const {
   computeBlockLiveIn,
   computeControlRelevant,
   computeReversePostorder,
+  computeSingleUseReadRegs,
   bakePhis,
 } = require("./worklist/liveness.js");
 const {
@@ -127,6 +128,41 @@ const {
   noteMethodTamper,
   refinementContradicts,
 } = require("./worklist/refine.js");
+
+// Cooperative cancellation. Every `await` inside the engine resolves
+// through the microtask queue, so a timer (`setTimeout(() =>
+// ac.abort(), ms)`, `AbortSignal.timeout(ms)`) — a macrotask — could
+// not run before the whole analysis finished. When a signal is
+// supplied, the worklist hands control back to the event loop once
+// per `ABORT_YIELD_INTERVAL_MS` of wall-clock time so pending aborts
+// are observed promptly. This is scheduling granularity only: it never
+// changes what is analysed or the result.
+const ABORT_YIELD_INTERVAL_MS = 25;
+
+/**
+ * True when `ctx` carries an AbortSignal and the last yield to the
+ * event loop is at least `ABORT_YIELD_INTERVAL_MS` old.
+ * @param {object} ctx
+ * @returns {boolean}
+ */
+function abortYieldDue(ctx) {
+  return !!(ctx && ctx.signal) && Date.now() - ctx._lastAbortYieldAt >= ABORT_YIELD_INTERVAL_MS;
+}
+
+/**
+ * Yield to the macrotask queue, then throw `AbortError` if the signal
+ * was aborted meanwhile.
+ * @param {object} ctx
+ * @returns {Promise<void>}
+ */
+async function yieldForAbort(ctx) {
+  await new Promise((resolve) => {
+    if (typeof setImmediate === 'function') setImmediate(resolve);
+    else setTimeout(resolve, 0);
+  });
+  ctx._lastAbortYieldAt = Date.now();
+  checkAborted(ctx.signal);
+}
 // for subsumption just to err toward precision.
 //
 //   * If an existing variant has the same (regs, heap) shape
@@ -142,7 +178,7 @@ const {
 //     converge at the lattice level rather than spawning
 //     per-iteration variants.
 //   * Otherwise the newcomer is appended and `added` is true.
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
@@ -298,7 +334,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   for (let i = 0; i < list.length; i++) {
     const existing = list[i];
     if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps);
+    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs);
     if (!merged) continue;
     const mergedPath = D.joinPaths(existing.path, newState.path);
     const existingPcKey = existing.path ? existing.path.expr : '';
@@ -333,21 +369,6 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
 // the function entry.
 function withFromBlock(state, fromBlock) {
   return D.deriveState(state, { _fromBlock: fromBlock });
-}
-
-// Join all variants in a list into a single State, pointwise.
-// Used for backward-compatible projections (blockStates / exit
-// state / reachability) where a consumer wants a single summary
-// view rather than the per-variant list. The per-variant
-// information is still available via `blockVariants`.
-function joinVariantList(list, db) {
-  if (!list || list.length === 0) return null;
-  let s = null;
-  for (let i = 0; i < list.length; i++) {
-    if (!list[i]) continue;
-    s = s ? D.joinStates(s, list[i], db) : list[i];
-  }
-  return s;
 }
 
 // Drop every value-level refinement of opaque-object fields
@@ -417,10 +438,8 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
   for (const [bid, bPreds] of backPreds) {
     const blk = cfg.blocks.get(bid);
     if (!blk || blk._exactForInIdx) continue;
-    const term = blk.terminator;
-    if (!term || term.op !== OP.BRANCH || !term.cond) continue;
-    const condDef = defs.get(term.cond);
-    if (!condDef || condDef.op !== OP.BIN_OP) continue;
+    const term0 = blk.terminator;
+    if (!term0 || term0.op !== OP.BRANCH || !term0.cond) continue;
 
     // Helper: resolve `reg` (possibly invariant through a PHI) to `GET_PROP(arrReg, 'length')`.
     const resolveLengthDef = (reg) => {
@@ -479,10 +498,66 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
       return false;
     };
 
+    // Unwrap IR BigInt dispatch diamond at loop header for `while (l--)`,
+    // `while (--l)`, `for (; l-- > 0; )`, `while (i++ < len)`:
+    //   blk:    Branch(typeof idxReg === 'bigint', bT, bF)
+    //   bT/bF:  Jump(bMerge)
+    //   bMerge: Phi(newIdx), Phi(oldIdx), Branch(loopCond)
+    let testBlk = blk;
+    let unwrapTestVal = (r) => r;
+    const cond0 = defs.get(term0.cond);
+    if (cond0 && cond0.op === OP.BIN_OP && cond0.operator === '===') {
+      const lDef = defs.get(cond0.left);
+      const rDef = defs.get(cond0.right);
+      let typeofOperand = null;
+      if (lDef && lDef.op === OP.UN_OP && lDef.operator === 'typeof' &&
+          rDef && rDef.op === OP.CONST && rDef.value === 'bigint') {
+        typeofOperand = lDef.operand;
+      } else if (rDef && rDef.op === OP.UN_OP && rDef.operator === 'typeof' &&
+          lDef && lDef.op === OP.CONST && lDef.value === 'bigint') {
+        typeofOperand = rDef.operand;
+      }
+      if (typeofOperand && findHeaderPhi(typeofOperand)) {
+        const bT = cfg.blocks.get(term0.trueTarget);
+        const bF = cfg.blocks.get(term0.falseTarget);
+        if (bT && bF && bT.terminator && bF.terminator &&
+            bT.terminator.op === OP.JUMP && bF.terminator.op === OP.JUMP &&
+            bT.terminator.target === bF.terminator.target) {
+          const bMerge = cfg.blocks.get(bT.terminator.target);
+          if (bMerge && bMerge.terminator && bMerge.terminator.op === OP.BRANCH && bMerge.terminator.cond) {
+            testBlk = bMerge;
+            const headerIdx = typeofOperand;
+            unwrapTestVal = (r) => {
+              if (r === headerIdx) return headerIdx;
+              const d = defs.get(r);
+              if (d && d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length === 2) {
+                let allOld = true;
+                for (const inc of d.incoming) {
+                  const id = defs.get(inc.value);
+                  const base = (id && id.op === OP.UN_OP && id.operator === '+') ? id.operand : inc.value;
+                  if (base !== headerIdx) { allOld = false; break; }
+                }
+                if (allOld) return headerIdx;
+                if (isExactStepByOne(r, headerIdx, '-') || isExactStepByOne(r, headerIdx, '+')) {
+                  return headerIdx;
+                }
+              }
+              return r;
+            };
+          }
+        }
+      }
+    }
+
+    const term = testBlk.terminator;
+    if (!term || term.op !== OP.BRANCH || !term.cond) continue;
+    const condDef = defs.get(term.cond);
+
     // Case A: count-up (`idx < len` or `len > idx` with back-edge `idx + 1`).
     let matchedMeta = null;
-    if (condDef.operator === '<' || condDef.operator === '>') {
-      const idxReg = condDef.operator === '<' ? condDef.left : condDef.right;
+    let extraNoMergeRegs = null;
+    if (condDef && condDef.op === OP.BIN_OP && (condDef.operator === '<' || condDef.operator === '>')) {
+      const idxReg = unwrapTestVal(condDef.operator === '<' ? condDef.left : condDef.right);
       const lenReg = condDef.operator === '<' ? condDef.right : condDef.left;
       const idxPhi = findHeaderPhi(idxReg);
       const lenDef = idxPhi && Array.isArray(idxPhi.incoming) ? resolveLengthDef(lenReg) : null;
@@ -494,6 +569,10 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
           sawBack = true;
           if (isExactStepByOne(inc.value, idxReg, '+')) {
             backStepOk = true;
+            if (inc.value !== idxReg) {
+              if (!extraNoMergeRegs) extraNoMergeRegs = [];
+              extraNoMergeRegs.push(inc.value);
+            }
             continue;
           }
           backStepOk = false;
@@ -505,19 +584,29 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
       }
     }
 
-    // Case B: count-down (`idx >= 0`, `idx > 0`, `0 <= idx`, `0 < idx`) where
+    // Case B: count-down (`idx >= 0`, `idx > 0`, `0 <= idx`, `0 < idx`, `idx !== 0`,
+    // or truthiness `while (idx--)` / `while (--idx)` / `while (idx)`) where
     // `idx` starts at `arr.length` or `arr.length - 1` and decrements by `- 1`.
-    if (!matchedMeta && (condDef.operator === '>=' || condDef.operator === '>' ||
-                         condDef.operator === '<=' || condDef.operator === '<')) {
-      const lConst = defs.get(condDef.left);
-      const rConst = defs.get(condDef.right);
+    if (!matchedMeta) {
       let idxReg = null;
-      if ((condDef.operator === '>=' || condDef.operator === '>') &&
-          rConst && rConst.op === OP.CONST && rConst.value === 0) {
-        idxReg = condDef.left;
-      } else if ((condDef.operator === '<=' || condDef.operator === '<') &&
-          lConst && lConst.op === OP.CONST && lConst.value === 0) {
-        idxReg = condDef.right;
+      if (condDef && condDef.op === OP.BIN_OP &&
+          (condDef.operator === '>=' || condDef.operator === '>' ||
+           condDef.operator === '<=' || condDef.operator === '<' ||
+           condDef.operator === '!==' || condDef.operator === '!=')) {
+        const lConst = defs.get(condDef.left);
+        const rConst = defs.get(condDef.right);
+        if ((condDef.operator === '>=' || condDef.operator === '>' ||
+             condDef.operator === '!==' || condDef.operator === '!=') &&
+            rConst && rConst.op === OP.CONST && rConst.value === 0) {
+          idxReg = unwrapTestVal(condDef.left);
+        } else if ((condDef.operator === '<=' || condDef.operator === '<' ||
+             condDef.operator === '!==' || condDef.operator === '!=') &&
+            lConst && lConst.op === OP.CONST && lConst.value === 0) {
+          idxReg = unwrapTestVal(condDef.right);
+        }
+      } else {
+        const cand = unwrapTestVal(term.cond);
+        if (cand && findHeaderPhi(cand)) idxReg = cand;
       }
       const idxPhi = idxReg ? findHeaderPhi(idxReg) : null;
       if (idxPhi && Array.isArray(idxPhi.incoming)) {
@@ -526,11 +615,16 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
         let initLenReg = null;
         let initLenDef = null;
         let allInitOk = true;
+        extraNoMergeRegs = null;
         for (const inc of idxPhi.incoming) {
           if (bPreds.has(inc.pred)) {
             sawBack = true;
             if (isExactStepByOne(inc.value, idxReg, '-')) {
               backDecOk = true;
+              if (inc.value !== idxReg) {
+                if (!extraNoMergeRegs) extraNoMergeRegs = [];
+                extraNoMergeRegs.push(inc.value);
+              }
             } else {
               backDecOk = false;
               break;
@@ -585,6 +679,9 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
         let nm = loopNoMergeRegs.get(lb);
         if (!nm) { nm = new Set(); loopNoMergeRegs.set(lb, nm); }
         nm.add(matchedMeta.idxReg);
+        if (extraNoMergeRegs) {
+          for (let ei = 0; ei < extraNoMergeRegs.length; ei++) nm.add(extraNoMergeRegs[ei]);
+        }
       }
     }
   }
@@ -825,21 +922,12 @@ function collectFunctionExitSummary(
   };
 }
 
-async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
-  const typeDB = ctx && ctx.typeDB;
+const _fnCfgAnalysisCache = new WeakMap();
 
-  // Per-block in-state: each block holds a list of variants
-  // merged from its predecessors. Equivalent shapes collapse;
-  // distinct shapes stay separate so cross-register correlation
-  // survives join points.
-  const blockVariants = new Map();       // BlockId → Variant[]
-  // Per-(block, variantIdx) out-state: the state produced after
-  // running the block's instructions against that variant's
-  // in-state. Used to resolve phis for successors and to collect
-  // per-variant exit states for RETURN terminators.
-  const variantOutStates = new Map();    // BlockId → Array<State>
+function getFnCfgAnalysis(fn, cfg) {
+  let cached = _fnCfgAnalysisCache.get(fn);
+  if (cached && cached.cfg === cfg) return cached;
   const defs = buildDefs(fn);
-  defs._ctx = ctx;
   const liveAfterPhis = computeBlockLiveIn(fn, defs);
   const { ctrlAfterPhis, ctrlProps } = computeControlRelevant(fn, defs);
   let noMergeRegs = null;
@@ -849,21 +937,6 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       noMergeRegs.add(blk._exactForInIdx.idxReg);
     }
   }
-  const isTopFn = !!(module && fn === module.top);
-  let keepDeadRegs = false;
-  if (isTopFn) {
-    keepDeadRegs = true;
-  } else if (fn.name && fn._finalScope) {
-    if (!fn._finalScopeRegs) {
-      const s = new Set();
-      for (const k in fn._finalScope) {
-        if (typeof fn._finalScope[k] === 'string') s.add(fn._finalScope[k]);
-      }
-      fn._finalScopeRegs = s;
-    }
-    keepDeadRegs = fn._finalScopeRegs.size > 0 ? fn._finalScopeRegs : false;
-  }
-
   // Reverse postorder so blocks are processed in topological-
   // forward order on the first pass.
   const blockOrder = computeReversePostorder(cfg);
@@ -897,8 +970,100 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
     }
   }
-
   const { exactArrLoops, loopNoMergeRegs } = detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis);
+  // Map every block inside an exact non-`for-of` `for (k in obj)` natural loop
+  // to its innermost enclosing loop's `{ keysReg, idxReg }` metadata so plain
+  // 1-CFA allocations inside property-copy/deep-extend loops stay distinct per
+  // concrete key `k` without changing heap finiteness.
+  const exactForInLoopOfBlock = new Map();
+  const exactForInLoopSize = new Map();
+  for (const [bid, blk] of cfg.blocks) {
+    if (!blk || !blk._exactForInIdx || blk._exactForInIdx.isForOf) continue;
+    const bPreds = backPreds.get(bid);
+    if (!bPreds || bPreds.size === 0) continue;
+    const loopBlocks = new Set([bid]);
+    const q = Array.from(bPreds);
+    while (q.length > 0) {
+      const cur = q.pop();
+      if (loopBlocks.has(cur)) continue;
+      loopBlocks.add(cur);
+      const cb = cfg.blocks.get(cur);
+      if (cb && cb.preds) {
+        for (let pi = 0; pi < cb.preds.length; pi++) {
+          const p = cb.preds[pi];
+          if (!loopBlocks.has(p)) q.push(p);
+        }
+      }
+    }
+    const sz = loopBlocks.size;
+    for (const lb of loopBlocks) {
+      const prevSz = exactForInLoopSize.get(lb);
+      if (prevSz == null || sz < prevSz) {
+        exactForInLoopSize.set(lb, sz);
+        exactForInLoopOfBlock.set(lb, blk._exactForInIdx);
+      }
+    }
+  }
+  const singleUseReadRegs = computeSingleUseReadRegs(cfg, fn);
+  cached = {
+    cfg,
+    defs,
+    liveAfterPhis,
+    ctrlAfterPhis,
+    ctrlProps,
+    noMergeRegs,
+    blockOrder,
+    backPreds,
+    exactArrLoops,
+    loopNoMergeRegs,
+    exactForInLoopOfBlock,
+    singleUseReadRegs,
+  };
+  _fnCfgAnalysisCache.set(fn, cached);
+  return cached;
+}
+
+async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
+  const typeDB = ctx && ctx.typeDB;
+
+  // Per-block in-state: each block holds a list of variants
+  // merged from its predecessors. Equivalent shapes collapse;
+  // distinct shapes stay separate so cross-register correlation
+  // survives join points.
+  const blockVariants = new Map();       // BlockId → Variant[]
+  // Per-(block, variantIdx) out-state: the state produced after
+  // running the block's instructions against that variant's
+  // in-state. Used to resolve phis for successors and to collect
+  // per-variant exit states for RETURN terminators.
+  const variantOutStates = new Map();    // BlockId → Array<State>
+  const {
+    defs,
+    liveAfterPhis,
+    ctrlAfterPhis,
+    ctrlProps,
+    noMergeRegs,
+    blockOrder,
+    backPreds,
+    exactArrLoops,
+    loopNoMergeRegs,
+    exactForInLoopOfBlock,
+    singleUseReadRegs,
+  } = getFnCfgAnalysis(fn, cfg);
+  defs._ctx = ctx;
+  const isTopFn = !!(module && fn === module.top);
+  let keepDeadRegs = false;
+  if (isTopFn) {
+    keepDeadRegs = true;
+  } else if (fn.name && fn._finalScope) {
+    if (!fn._finalScopeRegs) {
+      const s = new Set();
+      for (const k in fn._finalScope) {
+        if (typeof fn._finalScope[k] === 'string') s.add(fn._finalScope[k]);
+      }
+      fn._finalScopeRegs = s;
+    }
+    keepDeadRegs = fn._finalScopeRegs.size > 0 ? fn._finalScopeRegs : false;
+  }
 
   // Priority queue of (blockId, variantIdx) pairs to process,
   // keyed primarily by blockOrder (so forward blocks run before
@@ -1059,7 +1224,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       blockNoMerge,
       ctx.typeDB,
       ctrlAfterPhis.get(blockId),
-      ctrlProps
+      ctrlProps,
+      singleUseReadRegs
     );
 
     if (added) enqueueVariant(blockId, variantIdx);
@@ -1089,7 +1255,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // (regs, heap) shapes reachable at that block, so the
   // fixpoint terminates without an artificial limit.
   while (pending.length > 0) {
-    if (ctx && ctx.signal) checkAborted(ctx.signal);
+    if (ctx && ctx.signal) {
+      checkAborted(ctx.signal);
+      if (abortYieldDue(ctx)) await yieldForAbort(ctx);
+    }
     const { blockId, variantIdx } = pending.shift();
     queuedKeys.delete(makeKey(blockId, variantIdx));
 
@@ -1115,9 +1284,23 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const prevPath = ctx.currentPath;
     const prevBlockId = ctx.currentBlockId;
     const prevStateIds = ctx._stateAssumptionIds;
+    const prevForInKey = ctx._activeForInKey;
+    let activeForInKey = null;
+    const forInInfo = exactForInLoopOfBlock.get(blockId);
+    if (forInInfo) {
+      const kv = forInInfo.keysReg ? D.getReg(state, forInInfo.keysReg) : null;
+      const iv = D.getReg(state, forInInfo.idxReg);
+      if (kv && kv.kind === D.V.KEY_LIST && !kv.isArrayKeys &&
+          iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+          Number.isInteger(iv.value) && iv.value >= 0 && iv.value < kv.keys.length &&
+          typeof kv.keys[iv.value] === 'string') {
+        activeForInKey = kv.keys[iv.value];
+      }
+    }
     ctx.currentPath = currentPath;
     ctx.currentBlockId = blockId;
     ctx._stateAssumptionIds = state.assumptionIds || [];
+    ctx._activeForInKey = activeForInKey;
 
     let instrThrew = false;
     let threwRoutedToCheck = false;
@@ -1198,6 +1381,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx.currentPath = prevPath;
       ctx.currentBlockId = prevBlockId;
       ctx._stateAssumptionIds = prevStateIds;
+      ctx._activeForInKey = prevForInKey;
       ctx._instrThrew = false;
     }
 
@@ -1259,9 +1443,6 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   // Compact variant lists and record reached blocks in O(|blocks|).
-  // `blockStates` and `outStates` are materialized lazily on first access
-  // so interprocedural callees (which only consume exitState / returnValue)
-  // don't waste time pointwise-joining every intermediate block's variants.
   if (!ctx._reachedBlocks) ctx._reachedBlocks = new Set();
   for (const [blockId, list] of blockVariants) {
     const liveList = list.filter(Boolean);
@@ -1270,8 +1451,6 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx._reachedBlocks.add(fn.id + ':' + blockId);
     }
   }
-  let _blockStatesCache = null;
-  let _outStatesCache = null;
 
   const {
     exitState,
@@ -1286,26 +1465,6 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   );
 
   return {
-    get blockStates() {
-      if (!_blockStatesCache) {
-        _blockStatesCache = new Map();
-        for (const [blockId, list] of blockVariants) {
-          const joined = joinVariantList(list, typeDB);
-          if (joined) _blockStatesCache.set(blockId, joined);
-        }
-      }
-      return _blockStatesCache;
-    },
-    get outStates() {
-      if (!_outStatesCache) {
-        _outStatesCache = new Map();
-        for (const [blockId, list] of variantOutStates) {
-          const joined = joinVariantList(list.filter(Boolean), typeDB);
-          if (joined) _outStatesCache.set(blockId, joined);
-        }
-      }
-      return _outStatesCache;
-    },
     exitState,
     exitVariants,
     blockVariants,

@@ -356,6 +356,13 @@ function preferSymbolicDenotation(fa, fb) {
 
 // --- Heap cell lattice operations -----------------------------------------
 
+function setsEqual(sa, sb) {
+  if (sa === sb) return true;
+  if (!sa || !sb || sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
+}
+
 function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysReturn) {
   if (!ma && !mb) return alwaysReturn ? Object.freeze(Object.create(null)) : undefined;
   if (ma === mb) return ma;
@@ -363,29 +370,49 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
   if (ma) for (const k in ma) keys.add(k);
   if (mb) for (const k in mb) keys.add(k);
   if (keys.size === 0) return alwaysReturn ? Object.freeze(Object.create(null)) : undefined;
+  const canGuardPath = !isWidening && !!(pathA && pathB && pathA !== pathB && pathA.expr !== pathB.expr);
+  const preferSym = !!(opts && opts.preferSymbolic);
   const out = Object.create(null);
+  let sameAsA = !!ma;
+  let sameAsB = !!mb;
   for (const k of keys) {
-    const fa = (ma && ma[k]) || bottom();
-    const fb = (mb && mb[k]) || bottom();
-    let merged = isWidening ? widen(fa, fb, db) : comb(fa, fb);
-    if (!merged.formula) {
-      if (equals(fa, fb)) {
-        // Preserve matching symbolic formula when a sibling field changed.
-        if (fa.formula && fb.formula && fa.formula.expr === fb.formula.expr) {
-          merged = withFormula(merged, fa.formula);
-        }
-      } else {
-        const guard = !isWidening ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
-        if (guard) {
-          merged = withFormula(merged, guard);
-        } else if (opts && opts.preferSymbolic) {
-          const pick = preferSymbolicDenotation(fa, fb);
-          if (pick) merged = withFormula(merged, pick);
+    const hasA = !!(ma && hasOwnProp(ma, k));
+    const hasB = !!(mb && hasOwnProp(mb, k));
+    const fa = hasA ? (ma[k] || bottom()) : bottom();
+    const fb = hasB ? (mb[k] || bottom()) : bottom();
+    let merged;
+    if (fa === fb) {
+      merged = fa;
+    } else {
+      merged = isWidening ? widen(fa, fb, db) : comb(fa, fb, db);
+      if (!merged.formula) {
+        const sameFormulaExpr = !!(fa.formula && fb.formula && fa.formula.expr === fb.formula.expr);
+        const maybeGuard = canGuardPath && symbolicDenotation(fa) && symbolicDenotation(fb);
+        const maybePreferSym = preferSym && !!(fa.formula || fb.formula);
+        if (sameFormulaExpr || maybeGuard || maybePreferSym) {
+          if (equals(fa, fb)) {
+            // Preserve matching symbolic formula when a sibling field changed.
+            if (sameFormulaExpr) {
+              merged = withFormula(merged, fa.formula);
+            }
+          } else {
+            const guard = maybeGuard ? guardedFieldFormula(fa, fb, pathA, pathB) : null;
+            if (guard) {
+              merged = withFormula(merged, guard);
+            } else if (maybePreferSym) {
+              const pick = preferSymbolicDenotation(fa, fb);
+              if (pick) merged = withFormula(merged, pick);
+            }
+          }
         }
       }
     }
+    if (sameAsA && (!hasA || merged !== ma[k])) sameAsA = false;
+    if (sameAsB && (!hasB || merged !== mb[k])) sameAsB = false;
     out[k] = merged;
   }
+  if (sameAsA) return ma;
+  if (sameAsB) return mb;
   return Object.freeze(out);
 }
 
@@ -475,35 +502,53 @@ function cellProtosEqual(ca, cb) {
 // Merge two heap cells pointwise using `combine` (`join` or `widen`) across
 // all Value-map compartments so heap counters and internal slots widen cleanly.
 function joinObject(a, b, pathA, pathB, opts, combine) {
+  if (a === b) return a;
   const comb = combine || join;
   const isWidening = comb === widen;
   const db = (opts && opts.typeDB) || null;
+  const fields = joinValueMap(a.fields, b.fields, pathA, pathB, opts, comb, isWidening, db, true);
+  const kind = a.kind || b.kind;
+  const typeName = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
+  const origin = a.origin || b.origin;
+  let sameAsA = fields === a.fields && kind === a.kind && typeName === a.typeName && origin === a.origin;
   const cell = {
-    kind: a.kind || b.kind,
-    fields: joinValueMap(a.fields, b.fields, pathA, pathB, opts, comb, isWidening, db, true),
-    typeName: (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null,
-    origin: a.origin || b.origin,
+    kind,
+    fields,
+    typeName,
+    origin,
   };
   for (let mi = 1; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
     if (a[mName] || b[mName]) {
       const mergedMap = joinValueMap(a[mName], b[mName], pathA, pathB, opts, comb, isWidening, db, false);
       if (mergedMap) cell[mName] = mergedMap;
+      if (sameAsA && mergedMap !== a[mName]) sameAsA = false;
     }
   }
-  // `splitSource` / `splitSep` are must-provenance ("array is guaranteed equal
-  // to `splitSource.split(splitSep)`"): if either side invalidated them via
-  // mutation, drop them from the joined cell so stale split-join sanitization
-  // can never be resurrected across joins.
-  if (cell.meta && (hasOwnProp(cell.meta, 'splitSource') || hasOwnProp(cell.meta, 'splitSep'))) {
-    const bothSplit = hasOwnProp(a.meta, 'splitSource') && hasOwnProp(b.meta, 'splitSource') &&
-      hasOwnProp(a.meta, 'splitSep') && hasOwnProp(b.meta, 'splitSep');
-    if (!bothSplit) {
-      const nextMeta = Object.assign(Object.create(null), cell.meta);
-      delete nextMeta.splitSource;
-      delete nextMeta.splitSep;
+  // `splitSource` / `splitSep` and `sk:*` (must-written singleton dynamic keys)
+  // are must-provenance: if either side lacks the entry, drop it from the joined
+  // cell so conditional writes or mutations never produce unsound must-facts.
+  if (cell.meta) {
+    let nextMeta = null;
+    if (hasOwnProp(cell.meta, 'splitSource') || hasOwnProp(cell.meta, 'splitSep')) {
+      const bothSplit = hasOwnProp(a.meta, 'splitSource') && hasOwnProp(b.meta, 'splitSource') &&
+        hasOwnProp(a.meta, 'splitSep') && hasOwnProp(b.meta, 'splitSep');
+      if (!bothSplit) {
+        nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.splitSource;
+        delete nextMeta.splitSep;
+      }
+    }
+    for (const mk in cell.meta) {
+      if (mk.startsWith('sk:') && (!hasOwnProp(a.meta, mk) || !hasOwnProp(b.meta, mk))) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta[mk];
+      }
+    }
+    if (nextMeta) {
       if (Object.keys(nextMeta).length > 0) cell.meta = Object.freeze(nextMeta);
       else delete cell.meta;
+      sameAsA = false;
     }
   }
   const pa = cellProtos(a);
@@ -515,12 +560,16 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   const bDefault = pb.length === 0 && !b.protoUnknown;
   const protoUnknown = !!(a.protoUnknown || b.protoUnknown || (protoSet.size > 0 && (aDefault || bDefault)));
   applyProtoSet(cell, protoSet, protoUnknown);
+  if (sameAsA && !cellProtosEqual(a, cell)) sameAsA = false;
   if (a.classChain && b.classChain && a.classChain === b.classChain) {
     cell.classChain = a.classChain;
   } else if (a.classChain && !b.classChain) {
     cell.classChain = a.classChain;
   } else if (b.classChain && !a.classChain) {
     cell.classChain = b.classChain;
+    sameAsA = false;
+  } else if (a.classChain) {
+    sameAsA = false;
   }
   if (a.nonEnum || b.nonEnum) {
     const mergedNE = new Set();
@@ -539,6 +588,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       }
     }
     if (mergedNE.size > 0) cell.nonEnum = freezeSet(mergedNE);
+    if (sameAsA && !setsEqual(cell.nonEnum, a.nonEnum)) sameAsA = false;
   }
   if (a.nonEnumSymbols || b.nonEnumSymbols) {
     const hasSym = (c, k) => hasOwnProp(c.symbols, k) || hasOwnProp(c.symbolGetters, k) || hasOwnProp(c.symbolSetters, k);
@@ -558,6 +608,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       }
     }
     if (mergedNES.size > 0) cell.nonEnumSymbols = freezeSet(mergedNES);
+    if (sameAsA && !setsEqual(cell.nonEnumSymbols, a.nonEnumSymbols)) sameAsA = false;
   }
   if (a.nonWritable || b.nonWritable) {
     const mergedNW = new Set();
@@ -576,6 +627,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       }
     }
     if (mergedNW.size > 0) cell.nonWritable = freezeSet(mergedNW);
+    if (sameAsA && !setsEqual(cell.nonWritable, a.nonWritable)) sameAsA = false;
   }
   if (a.nonConfig || b.nonConfig) {
     const mergedNC = new Set();
@@ -594,8 +646,10 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       }
     }
     if (mergedNC.size > 0) cell.nonConfig = freezeSet(mergedNC);
+    if (sameAsA && !setsEqual(cell.nonConfig, a.nonConfig)) sameAsA = false;
   }
   if (a.isDomCell || b.isDomCell) cell.isDomCell = true;
+  if (sameAsA && !!cell.isDomCell !== !!a.isDomCell) sameAsA = false;
   const trackEntries = MAYBE_ABSENT_ENTRY_KINDS.has(cell.kind) ||
     MAYBE_ABSENT_ENTRY_KINDS.has(a.kind) || MAYBE_ABSENT_ENTRY_KINDS.has(b.kind);
   if (trackEntries && cell.entries) {
@@ -609,6 +663,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     }
     if (mergedMAE.size > 0) cell.maybeAbsentEntries = freezeSet(mergedMAE);
   }
+  if (sameAsA && !setsEqual(cell.maybeAbsentEntries, a.maybeAbsentEntries)) sameAsA = false;
   const trackFields = !cell.isDomCell &&
     (MAYBE_ABSENT_FIELD_KINDS.has(cell.kind) ||
      MAYBE_ABSENT_FIELD_KINDS.has(a.kind) || MAYBE_ABSENT_FIELD_KINDS.has(b.kind));
@@ -625,9 +680,18 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     }
     if (mergedMAF.size > 0) cell.maybeAbsentFields = freezeSet(mergedMAF);
   }
+  if (sameAsA && !setsEqual(cell.maybeAbsentFields, a.maybeAbsentFields)) sameAsA = false;
+  if (a.isSummary || b.isSummary || isWidening) cell.isSummary = true;
   if (a.frozen && b.frozen) cell.frozen = true;
   if (a.sealed && b.sealed) cell.sealed = true;
   if (a.nonExtensible && b.nonExtensible) cell.nonExtensible = true;
+  if (sameAsA &&
+      !!cell.isSummary === !!a.isSummary &&
+      !!cell.frozen === !!a.frozen &&
+      !!cell.sealed === !!a.sealed &&
+      !!cell.nonExtensible === !!a.nonExtensible) {
+    return a;
+  }
   return Object.freeze(cell);
 }
 
@@ -650,6 +714,7 @@ function objectCellLeq(ca, cb, db) {
   if (ca === cb) return true;
   if (!ca) return true;
   if (!cb) return false;
+  if (ca.isSummary && !cb.isSummary) return false;
   if (ca.protoUnknown && !cb.protoUnknown) return false;
   if (cb.nullProto && !ca.nullProto) return false;
   const pa = cellProtos(ca);
@@ -741,9 +806,17 @@ function objectCellLeq(ca, cb, db) {
       if (mb && (hasOwnProp(mb, 'splitSource') || hasOwnProp(mb, 'splitSep'))) {
         if (!ma || !hasOwnProp(ma, 'splitSource') || !hasOwnProp(ma, 'splitSep')) return false;
       }
+      if (mb) {
+        for (const f in mb) {
+          if (f.startsWith('sk:') && (!ma || !hasOwnProp(ma, f))) return false;
+        }
+      }
       if (ma && ma !== mb) {
         for (const f in ma) {
-          if ((f === 'splitSource' || f === 'splitSep') && (!mb || !hasOwnProp(mb, f))) continue;
+          if ((f === 'splitSource' || f === 'splitSep' || f.startsWith('sk:')) &&
+              (!mb || !hasOwnProp(mb, f))) {
+            continue;
+          }
           const va = ma[f] || bottom();
           const vb = (mb && mb[f]) || bottom();
           if (!leq(va, vb, db)) return false;

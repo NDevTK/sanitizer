@@ -14,6 +14,7 @@ const TF = require("../taint-facts.js");
 const GEN = require("../generations.js");
 
 const { OBJECT_PROTO_KEYS } = D;
+const OBJECT_PROTO_KEY_SET = new Set(OBJECT_PROTO_KEYS);
 // B5: refine the state across a branch edge. If `condReg` is
 // the result of a refinable BinOp (=== / !== / == / !=), narrow
 // the operand registers in the returned state so a contradiction
@@ -40,28 +41,38 @@ const { OBJECT_PROTO_KEYS } = D;
 // full: `refineStep` either returns the refined state or a split request
 // (refine lhs then rhs sequentially, or refine both and join), and this
 // driver schedules the pieces.
+//
+// The operand registers of a short-circuit PHI are path-specific: at
+// the join, `lhs` of `a && b` holds the value it had on the short edge
+// (falsy) joined with whatever survived liveness on the rhs path —
+// possibly nothing, since `lhs` is dead once the rhs block is entered.
+// Its joined value is therefore NOT a sound description of `lhs` on
+// the paths that reached the join through the rhs, so a truthiness
+// narrowing of an operand register (`sub`) never reduces it to Bottom;
+// infeasibility of the whole condition is already decided by narrowing
+// the PHI register itself.
 function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
   const operands = [state];
-  const ops = [{ k: 'eval', reg: condReg, taken, from: fromBlock, cur: curBlockId }];
+  const ops = [{ k: 'eval', reg: condReg, taken, from: fromBlock, cur: curBlockId, sub: false }];
   while (ops.length > 0) {
     const op = ops.pop();
     if (op.k === 'eval') {
       const s = operands.pop();
-      const r = refineStep(s, op.reg, defs, op.taken, db, op.from, blocks, op.cur, ctx);
+      const r = refineStep(s, op.reg, defs, op.taken, db, op.from, blocks, op.cur, ctx, op.sub);
       if (!r || r.__refineSplit !== true) { operands.push(r); continue; }
       if (r.mode === 'seq') {
         operands.push(r.state);
-        ops.push({ k: 'eval', reg: r.rhsReg, taken: r.taken, from: null, cur: r.rhsBlock });
-        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock });
+        ops.push({ k: 'eval', reg: r.rhsReg, taken: r.taken, from: null, cur: r.rhsBlock, sub: true });
+        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock, sub: true });
       } else {
         operands.push(r.state);
         ops.push({ k: 'join', base: r.state });
         ops.push({ k: 'evalWith', base: r.state, reg: r.rhsReg, taken: r.taken, cur: r.rhsBlock });
-        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock });
+        ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock, sub: true });
       }
     } else if (op.k === 'evalWith') {
       operands.push(op.base);
-      ops.push({ k: 'eval', reg: op.reg, taken: op.taken, from: null, cur: op.cur });
+      ops.push({ k: 'eval', reg: op.reg, taken: op.taken, from: null, cur: op.cur, sub: true });
     } else {
       const s1 = operands.pop();
       const s0 = operands.pop();
@@ -75,28 +86,211 @@ function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock) {
   return { __refineSplit: true, mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock };
 }
 
-function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
+const FALSY_PRIMITIVES = Object.freeze([false, 0, 0n, '', null, undefined, NaN]);
+const FALSY_NUMBERS = Object.freeze([0, NaN]);
+
+function narrowSingleByTruthiness(v, taken) {
+  if (!v || v.kind === D.V.BOTTOM) return v;
+  const tr = D.truthiness(v);
+  if (tr !== null) return tr === taken ? v : D.bottom();
+  const preserveMeta = (base, formulaOverride) => {
+    let out = base;
+    if (v.assumptionIds && v.assumptionIds.length > 0 && (!out.assumptionIds || out.assumptionIds.length === 0)) {
+      out = Object.freeze(Object.assign({}, out, { assumptionIds: v.assumptionIds }));
+    }
+    if (v.sanitizedFor && v.sanitizedFor.size > 0) {
+      out = D.withSanitizedFor(out, v.sanitizedFor);
+    }
+    if (formulaOverride) {
+      out = D.withFormula(out, formulaOverride);
+    } else if (v.formula) {
+      out = D.withFormula(out, v.formula);
+    }
+    return out;
+  };
+  if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
+    const kept = [];
+    for (let i = 0; i < v.values.length; i++) {
+      const pv = v.values[i];
+      const isTruthy = !(pv === null || pv === undefined || pv === 0 || pv === 0n || pv === '' || pv === false || Number.isNaN(pv));
+      if (isTruthy === taken) kept.push(pv);
+    }
+    if (kept.length === v.values.length) return v;
+    if (kept.length === 0) return D.bottom();
+    const base = kept.length === 1
+      ? D.concrete(kept[0], undefined, v.provenance, v.labels)
+      : D.oneOf(kept, v.typeName, v.provenance, v.labels);
+    return preserveMeta(base, kept.length === 1 ? SMT.mkConst(kept[0]) : null);
+  }
+  if (v.kind === D.V.OPAQUE) {
+    if (v.typeName === 'Boolean') {
+      return preserveMeta(
+        D.concrete(taken, 'boolean', v.provenance, v.labels, v.assumptionIds),
+        SMT.mkConst(taken)
+      );
+    }
+    if (!taken) {
+      if (v.typeName === 'String') {
+        return preserveMeta(
+          D.concrete('', 'string', v.provenance, v.labels, v.assumptionIds),
+          SMT.mkConst('')
+        );
+      }
+      if (v.typeName === 'Number') {
+        return preserveMeta(D.oneOf(FALSY_NUMBERS, 'number', v.provenance, v.labels), null);
+      }
+      if (v.typeName === 'BigInt') {
+        return preserveMeta(D.concrete(0n, 'bigint', v.provenance, v.labels, v.assumptionIds), null);
+      }
+      if (!v.typeName && !v.domCell && !v.boundCall && !v.entityId && !v.formula) {
+        return preserveMeta(D.oneOf(FALSY_PRIMITIVES, null, v.provenance, v.labels), null);
+      }
+    }
+  }
+  return v;
+}
+
+function narrowValByTruthiness(v, taken) {
+  if (!v || v.kind === D.V.BOTTOM) return v;
+  if (v.kind !== D.V.DISJUNCT) return narrowSingleByTruthiness(v, taken);
+  const vars = v.variants;
+  if (!Array.isArray(vars)) return v;
+  const kept = [];
+  let changed = false;
+  for (let i = 0; i < vars.length; i++) {
+    const nv = narrowSingleByTruthiness(vars[i], taken);
+    if (nv !== vars[i]) changed = true;
+    if (nv && nv.kind !== D.V.BOTTOM) kept.push(nv);
+  }
+  if (!changed) return v;
+  return kept.length === 0 ? D.bottom() : D.disjunct(kept, v.provenance);
+}
+
+function resolvePropReadDef(state, defs, blocks, reg) {
+  let cur = reg;
+  const seen = new Set();
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur);
+    const d = defs.get(cur);
+    if (!d) return null;
+    if (d.op === OP.GET_PROP && typeof d.propName === 'string') return d;
+    if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+      // Unwrap loop-invariant PHIs (`[entry: reg, back: cur]`).
+      let nonSelf = null;
+      let multiNonSelf = false;
+      for (let i = 0; i < d.incoming.length; i++) {
+        const v = d.incoming[i].value;
+        if (v === cur) continue;
+        if (nonSelf === null) nonSelf = v;
+        else if (nonSelf !== v) { multiNonSelf = true; break; }
+      }
+      if (nonSelf !== null && !multiNonSelf) {
+        cur = nonSelf;
+        continue;
+      }
+      // Unwrap short-circuit `lhs && obj.prop` PHIs (e.g. `var t = !!e && e.length`)
+      // when `lhs` is provably truthy in `state`, so the false short-circuit edge
+      // cannot have produced `cur`.
+      if (blocks && d.incoming.length === 2) {
+        let matchedRhs = null;
+        for (let idx = 0; idx < 2; idx++) {
+          const shortInc = d.incoming[idx];
+          const rhsInc = d.incoming[1 - idx];
+          const predBlock = blocks.get(shortInc.pred);
+          if (!predBlock || !predBlock.terminator || predBlock.terminator.op !== OP.BRANCH) continue;
+          if (predBlock.terminator.cond !== shortInc.value) continue;
+          if (predBlock.terminator.trueTarget !== rhsInc.pred) continue;
+          const rhsBlock = blocks.get(rhsInc.pred);
+          if (!rhsBlock || !rhsBlock.terminator || rhsBlock.terminator.op !== OP.JUMP) continue;
+          if (rhsBlock.terminator.target !== predBlock.terminator.falseTarget) continue;
+          let lhsTruthy = D.truthiness(D.getReg(state, shortInc.value)) === true;
+          if (!lhsTruthy) {
+            const ld1 = defs.get(shortInc.value);
+            const ld2 = (ld1 && ld1.op === OP.UN_OP && ld1.operator === '!') ? defs.get(ld1.operand) : null;
+            if (ld2 && ld2.op === OP.UN_OP && ld2.operator === '!') {
+              lhsTruthy = D.truthiness(D.getReg(state, ld2.operand)) === true;
+            }
+          }
+          if (lhsTruthy) {
+            matchedRhs = rhsInc.value;
+            break;
+          }
+        }
+        if (matchedRhs != null) {
+          cur = matchedRhs;
+          continue;
+        }
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+function readExactVariantProp(state, cell, propName) {
+  let c = cell;
+  const seen = new Set();
+  let acc = null;
+  while (c) {
+    if (seen.has(c)) return null;
+    seen.add(c);
+    if (!c.fields || c.kind === 'Proxy' || c.protoUnknown || c.protos) return null;
+    if (c.getters && Object.prototype.hasOwnProperty.call(c.getters, propName)) return null;
+    if (D.cellMeta(c, 'any') || D.cellMeta(c, 'opaqueSource') ||
+        D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'widened')) {
+      return null;
+    }
+    if (Object.prototype.hasOwnProperty.call(c.fields, propName)) {
+      const fv = c.fields[propName];
+      const isMaybeAbsent = !!(c.maybeAbsentFields && c.maybeAbsentFields.has(propName));
+      acc = acc ? D.join(acc, fv) : fv;
+      if (!isMaybeAbsent) return acc;
+    }
+    if (!c.proto) {
+      if (OBJECT_PROTO_KEY_SET.has(propName)) return null;
+      const undef = D.concrete(undefined, undefined, null);
+      return acc ? D.join(acc, undef) : undef;
+    }
+    c = D.overlayGet(state.heap, c.proto);
+    if (!c) return null;
+  }
+  return null;
+}
+
+function narrowDisjunctByProp(state, defs, blocks, varReg, keepFieldFn) {
+  if (!state.heap) return state;
+  const propDef = resolvePropReadDef(state, defs, blocks, varReg);
+  if (!propDef) return state;
+  const recvVal = D.getReg(state, propDef.object);
+  if (!recvVal || recvVal.kind !== D.V.DISJUNCT || !Array.isArray(recvVal.variants)) return state;
+  const kept = [];
+  for (let vi = 0; vi < recvVal.variants.length; vi++) {
+    const vv = recvVal.variants[vi];
+    if (vv && vv.kind === D.V.OBJECT && vv.objId) {
+      const cell = D.overlayGet(state.heap, vv.objId);
+      const fv = cell ? readExactVariantProp(state, cell, propDef.propName) : null;
+      if (fv && !keepFieldFn(fv)) continue;
+    }
+    kept.push(vv);
+  }
+  if (kept.length > 0 && kept.length < recvVal.variants.length) {
+    const narrowedRecv = D.disjunct(kept, recvVal.provenance);
+    state = D.setReg(state, propDef.object, narrowedRecv);
+    state = refineClosureCellIfRead(state, defs, propDef.object, narrowedRecv);
+  }
+  return state;
+}
+
+function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx, sub) {
   let curReg = condReg;
   let curTaken = taken;
-  // Narrow Bool-typed Opaque condition register AND filter Disjunct variants
-  // by truthiness on `if (x)` / `if (!x)` so `x && use(x)` strips `undefined`/
-  // `null`/`false`/`0`/`""` from `x` on the taken branch.
+  // Narrow condition register by truthiness on `if (x)` / `if (!x)` so
+  // `x && use(x)` strips falsy values on the taken branch and short-circuit
+  // false edges (`a && b && c`) carry a provably-falsy value into the join PHI.
   const condVal = D.getReg(state, condReg);
-  if (condVal && condVal.kind === D.V.OPAQUE && condVal.typeName === 'Boolean') {
-    const narrowed = D.withFormula(
-      D.concrete(curTaken, undefined, condVal.provenance, condVal.labels, condVal.assumptionIds),
-      SMT.mkConst(curTaken)
-    );
-    state = D.setReg(state, condReg, narrowed);
-  } else if (condVal && condVal.kind === D.V.DISJUNCT && Array.isArray(condVal.variants)) {
-    const kept = [];
-    for (let vi = 0; vi < condVal.variants.length; vi++) {
-      const vv = condVal.variants[vi];
-      const tr = D.truthiness(vv);
-      if (tr === null || tr === curTaken) kept.push(vv);
-    }
-    if (kept.length !== condVal.variants.length) {
-      const narrowed = kept.length === 0 ? D.bottom() : D.disjunct(kept, condVal.provenance);
+  if (condVal) {
+    const narrowed = narrowValByTruthiness(condVal, curTaken);
+    if (narrowed !== condVal && !(sub && narrowed.kind === D.V.BOTTOM)) {
       state = D.setReg(state, condReg, narrowed);
     }
   }
@@ -198,13 +392,71 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   const def = defs.get(curReg);
   if (!def) return state;
 
+  function refineOwnFieldPresenceByTruthiness(curState, objVal, propName, branchTaken) {
+    if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !curState.heap) return curState;
+    if (typeof propName !== 'string') return curState;
+    const cell = D.overlayGet(curState.heap, objVal.objId);
+    if (!cell || !cell.fields || cell.isSummary || cell.isDomCell) return curState;
+    if (cell.kind !== 'Array' && cell.kind !== 'Object' && cell.kind !== 'object') return curState;
+    if (cell.proto !== undefined || cell.protos || cell.protoUnknown) return curState;
+    if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) {
+      return curState;
+    }
+    if (OBJECT_PROTO_KEY_SET.has(propName)) return curState;
+    if (cell.kind === 'Array' && typeof Array.prototype[propName] !== 'undefined') return curState;
+    const objProto = D.overlayGet(curState.heap, 'builtin:Object.prototype');
+    if (objProto && objProto.fields && Object.prototype.hasOwnProperty.call(objProto.fields, propName)) return curState;
+    if (cell.kind === 'Array') {
+      const arrProto = D.overlayGet(curState.heap, 'builtin:Array.prototype');
+      if (arrProto && arrProto.fields && Object.prototype.hasOwnProperty.call(arrProto.fields, propName)) return curState;
+    }
+    if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propName)) return curState;
+    if (!Object.prototype.hasOwnProperty.call(cell.fields, propName)) return curState;
+    if (!cell.maybeAbsentFields || !cell.maybeAbsentFields.has(propName)) return curState;
+    const fv = cell.fields[propName];
+    if (branchTaken) {
+      const narrowedFv = narrowValByTruthiness(fv, true);
+      if (narrowedFv && narrowedFv.kind === D.V.BOTTOM) return curState;
+      let nextCell = D.cellWithMap(cell, 'fields', propName, narrowedFv || fv);
+      if (cell.kind === 'Array' && /^(?:0|[1-9]\d*)$/.test(propName)) {
+        const idx = Number(propName);
+        if (idx < 0xffffffff) {
+          const lv = nextCell.fields.length;
+          if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values)) {
+            const keptLens = lv.values.filter(n => typeof n === 'number' && n > idx);
+            if (keptLens.length > 0 && keptLens.length < lv.values.length) {
+              const nextLen = keptLens.length === 1
+                ? D.concrete(keptLens[0], 'number', lv.provenance)
+                : D.oneOf(keptLens, 'number', lv.provenance);
+              nextCell = D.cellWithMap(nextCell, 'fields', 'length', nextLen);
+            }
+          }
+        }
+      }
+      return D.withHeap(curState, D.overlaySet(curState.heap, objVal.objId, nextCell));
+    }
+    if (D.truthiness(fv) === true) {
+      const nextCell = D.cellDeleteMap(cell, 'fields', propName);
+      return D.withHeap(curState, D.overlaySet(curState.heap, objVal.objId, nextCell));
+    }
+    return curState;
+  }
+
   // --- Dictionary truthiness allowlist (`if (OK[k])`) and memoization
   //     exclusion (`if (!cache[k]) cache[k] = ...`): when `cache[k]` is falsy
   //     and `k` is a finite `OneOf`, drop any candidate key whose `cache[s]`
   //     is already definitely truthy so memoization writes don't overwrite
   //     existing exact cache entries. ---
+  if (def.op === OP.GET_PROP && typeof def.propName === 'string') {
+    state = refineOwnFieldPresenceByTruthiness(state, D.getReg(state, def.object), def.propName, curTaken);
+  }
   if (def.op === OP.GET_INDEX && curTaken === true) {
     const objVal = D.getReg(state, def.object);
+    const keyVal = D.getReg(state, def.key);
+    if (keyVal && keyVal.kind === D.V.CONCRETE) {
+      state = refineOwnFieldPresenceByTruthiness(state, objVal, String(keyVal.value), true);
+    }
     const allowedKeys = extractExactConcreteObjectKeys(state, objVal, { truthyOnly: true, includeProto: true });
     if (allowedKeys !== null) {
       return refineByConcreteAllowlist(state, defs, def.key, allowedKeys, { coerceToString: true });
@@ -214,6 +466,9 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   if (def.op === OP.GET_INDEX && curTaken === false) {
     const objVal = D.getReg(state, def.object);
     const keyVal = D.getReg(state, def.key);
+    if (keyVal && keyVal.kind === D.V.CONCRETE) {
+      state = refineOwnFieldPresenceByTruthiness(state, objVal, String(keyVal.value), false);
+    }
     if (objVal && objVal.kind === D.V.OBJECT && objVal.objId && state.heap &&
         keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
       const cell = D.overlayGet(state.heap, objVal.objId);
@@ -439,6 +694,10 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
       }
     }
+    state = narrowDisjunctByProp(state, defs, blocks, varReg, (fv) => {
+      const r = D.refineNumericRange(fv, effOp, lit, !taken);
+      return !(r && r.kind === D.V.BOTTOM);
+    });
     const refined = D.refineNumericRange(varValue, effOp, lit, !taken);
     if (refined === varValue) return state;
     return D.setReg(state, varReg, refined);
@@ -595,54 +854,17 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   // that strictEq would unsoundly refute.
   if (op !== '===' && op !== '!==') return state;
 
-  // Discriminated-union narrowing (`if (c.type === "normal")`, `if (ev.kind !== "err")`):
-  // when comparing a property of a Disjunct of heap Objects against a concrete
-  // primitive literal with `===` / `!==`, drop any Object variant whose field
-  // is refuted by the comparison so downstream reads (`c.arg`, `ev.payload`)
-  // see only the matching union member(s).
-  if (varDef && varDef.op === OP.GET_PROP && typeof varDef.propName === 'string' &&
-      state.heap) {
-    const recvVal = D.getReg(state, varDef.object);
-    if (recvVal && recvVal.kind === D.V.DISJUNCT && Array.isArray(recvVal.variants)) {
-      const wantEq = (isEq && taken) || (isNeq && !taken);
-      const kept = [];
-      for (let vi = 0; vi < recvVal.variants.length; vi++) {
-        const vv = recvVal.variants[vi];
-        if (vv && vv.kind === D.V.OBJECT && vv.objId) {
-          const cell = D.overlayGet(state.heap, vv.objId);
-          const hasGetter = !!(cell && cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, varDef.propName));
-          if (cell && cell.fields && cell.kind !== 'Proxy' && !hasGetter &&
-              !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource') &&
-              !D.cellMeta(cell, 'computedWrite') && !D.cellMeta(cell, 'widened')) {
-            const hasField = Object.prototype.hasOwnProperty.call(cell.fields, varDef.propName);
-            const isMaybeAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(varDef.propName));
-            let fv = null;
-            if (hasField) {
-              fv = cell.fields[varDef.propName];
-              if (isMaybeAbsent) {
-                fv = (!cell.proto && !cell.protos)
-                  ? D.join(fv, D.concrete(undefined, undefined, null))
-                  : null;
-              }
-            } else if (!cell.proto && !cell.protos) {
-              fv = D.concrete(undefined, undefined, null);
-            }
-            if (fv) {
-              const r = wantEq ? D.refineEq(fv, lit) : D.refineNeq(fv, lit);
-              if (r && r.kind === D.V.BOTTOM) continue;
-            }
-          }
-        }
-        kept.push(vv);
-      }
-      if (kept.length !== recvVal.variants.length) {
-        const narrowedRecv = kept.length === 0
-          ? D.bottom()
-          : D.disjunct(kept, recvVal.provenance);
-        state = D.setReg(state, varDef.object, narrowedRecv);
-        state = refineClosureCellIfRead(state, defs, varDef.object, narrowedRecv);
-      }
-    }
+  // Discriminated-union narrowing (`if (c.type === "normal")`, `if (ev.kind !== "err")`,
+  // `if (0 === t)` where `t = !!e && e.length`): when comparing a property of a Disjunct
+  // of heap Objects against a concrete primitive literal with `===` / `!==`, drop any
+  // Object variant whose own or inherited field is refuted by the comparison so downstream
+  // reads (`c.arg`, `ev.payload`, `0 in e`) see only the matching union member(s).
+  {
+    const wantEqDisj = (isEq && taken) || (isNeq && !taken);
+    state = narrowDisjunctByProp(state, defs, blocks, varReg, (fv) => {
+      const r = wantEqDisj ? D.refineEq(fv, lit) : D.refineNeq(fv, lit);
+      return !(r && r.kind === D.V.BOTTOM);
+    });
   }
 
   let refined;

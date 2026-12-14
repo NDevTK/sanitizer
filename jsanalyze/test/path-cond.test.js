@@ -119,14 +119,23 @@ const tests = [
   {
     name: 'B3: post-if join produces disjunctive merge',
     fn: async () => {
-      const w = await walk(
+      // Complementary branches re-join to `P ∨ ¬P`, which folds to
+      // `true` (no path condition) rather than carrying a tautology.
+      const wt = await walk(
         'var x = location.hash; if (x === "admin") { var a = 1; } else { var b = 2; } var c = 3;');
+      for (const [, pc] of blockPathConds(wt.result)) {
+        assert(!pc || !pc.expr.startsWith('(or '),
+          'complementary join must fold to true, got: ' + (pc && pc.expr));
+      }
+      // A join of non-complementary paths stays disjunctive.
+      const w = await walk(
+        'var x = location.hash; if (x === "admin") { var a = 1; } else if (x === "root") { var b = 2; } else { throw 0; } var c = 3;');
       const pcs = blockPathConds(w.result);
       let joinExpr = null;
       for (const [bid, pc] of pcs) {
         if (!pc) continue;
         const e = pc.expr;
-        if (e.startsWith('(or ') && e.indexOf('"admin"') !== -1) {
+        if (e.startsWith('(or ') && e.indexOf('"admin"') !== -1 && e.indexOf('"root"') !== -1) {
           joinExpr = e;
           break;
         }

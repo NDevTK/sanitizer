@@ -68,6 +68,33 @@ function nullishness(v) {
     case D.V.INTERVAL:
     case D.V.STR_PATTERN:
       return false;
+    case D.V.DISJUNCT: {
+      if (!Array.isArray(v.variants) || v.variants.length === 0) return null;
+      let anyT = false, anyF = false;
+      for (let i = 0; i < v.variants.length; i++) {
+        const vv = v.variants[i];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        let r = null;
+        if (vv.kind === D.V.CONCRETE) r = (vv.value === null || vv.value === undefined);
+        else if (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD ||
+                 vv.kind === D.V.KEY_LIST || vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) r = false;
+        else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
+          let nT = false, nF = false;
+          for (let j = 0; j < vv.values.length; j++) {
+            if (vv.values[j] === null || vv.values[j] === undefined) nT = true;
+            else nF = true;
+          }
+          if (nT && !nF) r = true;
+          else if (nF && !nT) r = false;
+        }
+        if (r === null) return null;
+        if (r) anyT = true; else anyF = true;
+        if (anyT && anyF) return null;
+      }
+      if (anyT && !anyF) return true;
+      if (anyF && !anyT) return false;
+      return null;
+    }
     default:
       return null;
   }
@@ -212,10 +239,17 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   const plusIsString = (op === '+') && (isStringLikeValue(a) || isStringLikeValue(b));
 
   // Strict/loose equality between a guaranteed non-nullish object/function
-  // (`ObjectRef` / `Closure`) and a concrete primitive: in JS, an object or
-  // function is NEVER `===` to any primitive and NEVER `==` to `null`/`undefined`.
-  const isRefVal = (v) => v && (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
-    v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST);
+  // (`ObjectRef` / `Closure` / `Disjunct` thereof) and a concrete primitive: in JS,
+  // an object or function is NEVER `===` to any primitive and NEVER `==` to `null`/`undefined`.
+  const isSingleRefVal = (v) => !!(v && (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
+    v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST));
+  const isRefVal = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.DISJUNCT) {
+      return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isSingleRefVal);
+    }
+    return isSingleRefVal(v);
+  };
   const isPrimConcrete = (v) => v && v.kind === D.V.CONCRETE && (v.value === null || typeof v.value !== 'object');
   if ((isRefVal(a) && isPrimConcrete(b)) || (isRefVal(b) && isPrimConcrete(a))) {
     const prim = isPrimConcrete(a) ? a.value : b.value;
@@ -226,9 +260,11 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (op === '!=') return attach(D.concrete(true, 'boolean', loc));
     }
   }
-  // Singleton built-in prototype identity (`Object.getPrototypeOf({}) === Object.prototype`,
-  // `Object.getPrototypeOf(new Foo()) !== Object.prototype`): `builtin:*` cells are
-  // unique runtime singletons, so equality against them is exact.
+  // Singleton built-in prototype & single-allocation object identity
+  // (`Object.getPrototypeOf({}) === Object.prototype`, `e === np`, etc.):
+  // `builtin:*` cells and allocation sites proved to execute at most once
+  // (`ctx._singletonObjIds && !ctx._multiAllocObjIds`) represent unique
+  // runtime objects, so reference equality is exact.
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
       a && a.kind === D.V.OBJECT && b && b.kind === D.V.OBJECT &&
       a.objId && b.objId) {
@@ -237,10 +273,29 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
-    if (a.objId.startsWith('builtin:') ||
-        (a.typeName && a.typeName.startsWith('class:') && !a.objId.includes('@'))) {
+    const isVerifiedSingleton = a.objId.startsWith('builtin:') ||
+      (a.typeName && a.typeName.startsWith('class:') && !a.objId.includes('@')) ||
+      !!(ctx && ctx._singletonObjIds && ctx._singletonObjIds.has(a.objId) &&
+         !(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(a.objId)));
+    if (isVerifiedSingleton) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(isEqOp, 'boolean', loc));
+    }
+  }
+  // Global DOM singleton identity (`document === document`, `window === window`,
+  // `document.body === document.body`, `window !== document`).
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
+      a && a.kind === D.V.OPAQUE && b && b.kind === D.V.OPAQUE &&
+      a.domCell && b.domCell) {
+    const isDomSingleton = (k) => k === 'dom:global:window' ||
+      k === 'dom:global:document' ||
+      k === 'dom:Document.body' ||
+      k === 'dom:Document.head' ||
+      k === 'dom:Document.documentElement';
+    if (isDomSingleton(a.domCell) && isDomSingleton(b.domCell)) {
+      const isEqOp = (op === '===' || op === '==');
+      const same = a.domCell === b.domCell;
+      return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
     }
   }
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
@@ -267,8 +322,15 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // carrying a distinct built-in / host interface type (e.g. `Promise === {}`
   // or `Disjunct([Promise1, Promise2]) === {}` in async generator state machines).
   if (op === '===' || op === '!==') {
-    const isPlainHeapObj = (v) => !!(v && v.kind === D.V.OBJECT &&
+    const isSinglePlainHeapObj = (v) => !!(v && v.kind === D.V.OBJECT &&
       (!v.typeName || v.typeName === 'Object'));
+    const isPlainHeapObj = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      if (v.kind === D.V.DISJUNCT) {
+        return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isSinglePlainHeapObj);
+      }
+      return isSinglePlainHeapObj(v);
+    };
     const isDisjointAtom = (x) => !!(x && (
       (x.kind === D.V.OPAQUE && x.typeName && x.typeName !== 'Object') ||
       x.kind === D.V.CONCRETE || x.kind === D.V.ONE_OF ||
@@ -400,6 +462,49 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return attach(D.oneOf(results, undefined, loc));
     }
   }
+  // Concrete × Disjunct (of Concrete / OneOf primitives) → broadcast.
+  if ((a && a.kind === D.V.CONCRETE && b && b.kind === D.V.DISJUNCT) ||
+      (b && b.kind === D.V.CONCRETE && a && a.kind === D.V.DISJUNCT)) {
+    const cSide = a.kind === D.V.CONCRETE ? a : b;
+    const dSide = a.kind === D.V.DISJUNCT ? a : b;
+    const isLeftC = a.kind === D.V.CONCRETE;
+    const prims = [];
+    let allPrim = Array.isArray(dSide.variants) && dSide.variants.length > 0;
+    for (let i = 0; allPrim && i < dSide.variants.length; i++) {
+      const vv = dSide.variants[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.CONCRETE) prims.push(vv.value);
+      else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
+        for (let j = 0; j < vv.values.length; j++) prims.push(vv.values[j]);
+      } else {
+        allPrim = false;
+      }
+      if (prims.length > BOUNDS.ONEOF_PRODUCT_LIMIT) allPrim = false;
+    }
+    if (allPrim && prims.length > 0) {
+      const results = [];
+      let anyUnhandled = false;
+      for (let i = 0; i < prims.length; i++) {
+        const va = isLeftC ? cSide.value : prims[i];
+        const vb = isLeftC ? prims[i] : cSide.value;
+        const r = evalJsBinOp(op, va, vb);
+        if (r !== undefined) results.push(r);
+        else if (!primBigIntThrow(op, va, vb)) anyUnhandled = true;
+      }
+      if (!anyUnhandled && results.length > 0) {
+        if (labels && labels.size > 0) {
+          return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
+        }
+        const uniq = [];
+        for (let i = 0; i < results.length; i++) {
+          const rv = results[i];
+          if (!uniq.some(u => Object.is(u, rv))) uniq.push(rv);
+        }
+        if (uniq.length === 1) return attach(D.concrete(uniq[0], undefined, loc));
+        return attach(D.oneOf(uniq, undefined, loc));
+      }
+    }
+  }
   // Interval arithmetic. Covers the loop-counter case:
   // `i + 1` where `i : Interval(lo, hi)` becomes
   // `Interval(lo+1, hi+1)`, so the refined interval on the
@@ -461,18 +566,24 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // stay precise even when the interpolated operand has no SMT formula.
   const attachStrPattern = (val) => {
     if (!plusIsString || !val || val.kind !== D.V.OPAQUE) return val;
-    const aConc = (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null;
-    const bConc = (b && b.kind === D.V.CONCRETE && typeof b.value === 'string') ? b.value : null;
+    const primStr = (v) => (v && v.kind === D.V.CONCRETE &&
+      (typeof v.value === 'string' || typeof v.value === 'number' || typeof v.value === 'boolean'))
+      ? String(v.value) : null;
+    const aConc = primStr(a);
+    const bConc = primStr(b);
     const aPre = (a && a.strPattern && a.strPattern.prefix) ? a.strPattern.prefix : '';
     const aSuf = (a && a.strPattern && a.strPattern.suffix) ? a.strPattern.suffix : '';
     const bPre = (b && b.strPattern && b.strPattern.prefix) ? b.strPattern.prefix : '';
     const bSuf = (b && b.strPattern && b.strPattern.suffix) ? b.strPattern.suffix : '';
     const pre = aConc !== null ? (aConc + bPre) : aPre;
     const suf = bConc !== null ? (aSuf + bConc) : bSuf;
-    if (!pre && !suf) return val;
-    return Object.freeze(Object.assign({}, val, {
-      strPattern: Object.freeze({ prefix: pre, suffix: suf }),
-    }));
+    const isFresh = !(val.labels && val.labels.size > 0) &&
+      !!((a && (a.freshRandom || a.freshExpando)) || (b && (b.freshRandom || b.freshExpando)));
+    if (!pre && !suf && !isFresh) return val;
+    const patch = {};
+    if (pre || suf) patch.strPattern = Object.freeze({ prefix: pre, suffix: suf });
+    if (isFresh) patch.freshExpando = true;
+    return Object.freeze(Object.assign({}, val, patch));
   };
 
   const isBigIntVal = (v) => !!(v && (

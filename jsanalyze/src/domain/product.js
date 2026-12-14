@@ -950,11 +950,14 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
-  domCell:      makeIdentityFacet('domCell', 'opaque', true),
-  globalName:   makeIdentityFacet('globalName', 'opaque', true),
-  innerType:    makeIdentityFacet('innerType', 'opaque', true),
-  prototypeTag: makeIdentityFacet('prototypeTag', 'opaque', true),
-  symbolName:   makeIdentityFacet('symbolName', 'opaque', true),
+  domCell:        makeIdentityFacet('domCell', 'opaque', true),
+  globalName:     makeIdentityFacet('globalName', 'opaque', true),
+  innerType:      makeIdentityFacet('innerType', 'opaque', true),
+  prototypeTag:   makeIdentityFacet('prototypeTag', 'opaque', true),
+  symbolName:     makeIdentityFacet('symbolName', 'opaque', true),
+  singletonKeyId: makeIdentityFacet('singletonKeyId', 'opaque', true),
+  freshRandom:    makeMustFlagFacet('freshRandom'),
+  freshExpando:   makeMustFlagFacet('freshExpando'),
 
   boundCall: Object.freeze({
     name: 'boundCall',

@@ -13,6 +13,7 @@ const TDB = require('../typedb.js');
 const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
 const { computeBinOp, binOpThrowInfo, isStringLikeValue } = require('./operators.js');
+const { getFunctionById, siteObjId } = require('./primitives.js');
 
 const { OBJECT_PROTO_KEYS } = D;
 
@@ -77,14 +78,15 @@ function createEvalOps(deps) {
     if (!cell || !cell.fields) {
       return v.kind === D.V.CLOSURE ? { keys: [], nullProto: false, isArray: false, isFn: true, proto: undefined, cell: cell || null } : null;
     }
-    if (v.kind === D.V.OBJECT && cell.kind !== 'object' && cell.kind !== 'Object' && cell.kind !== 'Array') return null;
+    if (v.kind === D.V.OBJECT && cell.kind !== 'object' && cell.kind !== 'Object' &&
+        cell.kind !== 'Array' && cell.kind !== 'Arguments') return null;
     if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
         D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
     const fields = cell.fields;
     const keys = [];
     const seen = new Set();
     for (const k in fields) {
-      if (k === 'length' && cell.kind === 'Array' && !includeNonEnum) continue;
+      if (k === 'length' && (cell.kind === 'Array' || cell.kind === 'Arguments') && !includeNonEnum) continue;
       if (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(k)) continue;
       seen.add(k);
       keys.push(k);
@@ -109,6 +111,7 @@ function createEvalOps(deps) {
       keys,
       nullProto: isNullProto,
       isArray: cell.kind === 'Array',
+      isArguments: cell.kind === 'Arguments',
       isFn,
       proto: cell.proto,
       protos,
@@ -123,6 +126,31 @@ function createEvalOps(deps) {
   // (`Object.create(proto)`, `F.prototype.x = …`, mutated `Object.prototype`),
   // each name once. Returns null when any link of the chain is not exactly known.
   function forInKeys(state, v) {
+    if (v && v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+      let first = null;
+      let allNullProto = true;
+      for (let i = 0; i < v.variants.length; i++) {
+        const vv = v.variants[i];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        const info = forInKeysSingle(state, vv);
+        if (!info) return null;
+        if (!info.nullProto) allNullProto = false;
+        if (!first) {
+          first = info;
+        } else {
+          if (!!info.isArray !== !!first.isArray || info.keys.length !== first.keys.length) return null;
+          for (let ki = 0; ki < first.keys.length; ki++) {
+            if (info.keys[ki] !== first.keys[ki]) return null;
+          }
+        }
+      }
+      if (!first) return null;
+      return { keys: first.keys, nullProto: allNullProto, isArray: first.isArray, proto: undefined, protos: undefined };
+    }
+    return forInKeysSingle(state, v);
+  }
+
+  function forInKeysSingle(state, v) {
     const own = extractExactOwnObjectKeys(state, v);
     if (!own) return null;
     if (own.protoUnknown) return null;
@@ -359,9 +387,13 @@ function createEvalOps(deps) {
     }
     const info = extractExactOwnObjectKeys(state, obj0, { includeNonEnum: true });
     if (!info) return null;
-    const ownKeys = (info.isArray && info.keys.indexOf('length') === -1)
-      ? info.keys.concat(['length'])
-      : info.keys;
+    let ownKeys = info.keys;
+    if ((info.isArray || info.isArguments) && ownKeys.indexOf('length') === -1) {
+      ownKeys = ownKeys.concat(['length']);
+    }
+    if (info.isArguments && ownKeys.indexOf('callee') === -1) {
+      ownKeys = ownKeys.concat(['callee']);
+    }
     let allKeys = ownKeys;
     let protoKeysAll = [];
     let protoChainUnknown = !!info.protoUnknown;
@@ -411,8 +443,12 @@ function createEvalOps(deps) {
       if (ownSt === 'yes') {
         return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
       }
+      if (info.isArguments && symName === 'iterator') {
+        return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+      }
       if (ownSt === 'maybe') return null;
       if (!includeProto) {
+        if (info.isArguments && !symName) return null;
         return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
       }
       if (protoChainUnknown) return null;
@@ -1123,7 +1159,7 @@ function createEvalOps(deps) {
       };
       for (let ci = 0; ci < nextClosures.length; ci++) {
         const nc = nextClosures[ci];
-        const fn = nc.functionId ? ctx.module.functions.find(f => f.id === nc.functionId) : null;
+        const fn = nc.functionId ? getFunctionById(ctx.module, nc.functionId) : null;
         if (fn && fn.cfg) {
           for (const [, blk] of fn.cfg.blocks) {
             for (const ins of blk.instructions) {
@@ -1423,7 +1459,24 @@ function createEvalOps(deps) {
         state = rr.state; right = rr.value;
       }
     }
-    const result = computeBinOp(op, left, right, loc, ctx.typeDB, ctx);
+    let result = computeBinOp(op, left, right, loc, ctx.typeDB, ctx);
+    if (op === '+' && result && result.kind === D.V.OPAQUE && result.typeName === 'String' &&
+        result.freshExpando &&
+        !(result.labels && result.labels.size > 0) && ctx && instr && instr._id != null) {
+      const skId = siteObjId(ctx, state, instr, 'sk');
+      if (!ctx._seenSingletonKeyIds) ctx._seenSingletonKeyIds = new Set();
+      if (!ctx._multiSingletonKeyIds) ctx._multiSingletonKeyIds = new Set();
+      if (ctx._seenSingletonKeyIds.has(skId)) {
+        ctx._multiSingletonKeyIds.add(skId);
+      } else {
+        ctx._seenSingletonKeyIds.add(skId);
+        if (result.strPattern) {
+          if (!ctx._singletonKeyPatterns) ctx._singletonKeyPatterns = new Map();
+          ctx._singletonKeyPatterns.set(skId, result.strPattern);
+        }
+        result = Object.freeze(Object.assign({}, result, { singletonKeyId: skId }));
+      }
+    }
     return D.setReg(state, instr.dest, result);
   }
 

@@ -480,10 +480,18 @@ function joinPaths(a, b) {
       if (remA.length === 0 || remB.length === 0) return commonF;
       const fa = buildConjunction(remA, a.sorts);
       const fb = buildConjunction(remB, b.sorts);
-      return SMT.mkAnd(commonF, SMT.mkOr(fa, fb));
+      const dis = SMT.mkOr(fa, fb);
+      if (dis && dis.value && dis.value.kind === 'bool' && dis.value.val === true) {
+        return commonF;
+      }
+      return SMT.mkAnd(commonF, dis);
     }
   }
-  return SMT.mkOr(a, b);
+  const joined = SMT.mkOr(a, b);
+  if (joined && joined.value && joined.value.kind === 'bool' && joined.value.val === true) {
+    return null;
+  }
+  return joined;
 }
 
 // Structural path-condition widening for loop back-edges: intersect the
@@ -620,14 +628,29 @@ function joinStatesCore(a, b, combine, opts) {
       const ta = overlayToTrie(a.regs);
       const tb = overlayToTrie(b.regs);
       if (ta !== tb) {
-        for (const name of liveRegs) {
-          const va = trieGet(ta, name) || bottom();
-          const vb = trieGet(tb, name) || bottom();
-          if (va === vb) continue;
-          const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
-          if (joined !== va) {
-            if (!newRegsOwn) newRegsOwn = new Map();
-            newRegsOwn.set(name, joined);
+        if (liveRegs.size > 12) {
+          trieForEachDiff(ta, tb, (name, rawA, rawB) => {
+            if (!liveRegs.has(name)) return true;
+            const va = rawA || bottom();
+            const vb = rawB || bottom();
+            if (va === vb) return true;
+            const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+            if (joined !== va) {
+              if (!newRegsOwn) newRegsOwn = new Map();
+              newRegsOwn.set(name, joined);
+            }
+            return true;
+          });
+        } else {
+          for (const name of liveRegs) {
+            const va = trieGet(ta, name) || bottom();
+            const vb = trieGet(tb, name) || bottom();
+            if (va === vb) continue;
+            const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+            if (joined !== va) {
+              if (!newRegsOwn) newRegsOwn = new Map();
+              newRegsOwn.set(name, joined);
+            }
           }
         }
       }
@@ -794,7 +817,7 @@ function normPathKeyForMerge(p) {
   return p.expr;
 }
 
-function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps) {
+function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs) {
   let diffReg = null;
   let diffField = null;
   let extraDiffRegs = null;
@@ -816,31 +839,52 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     const ta = overlayToTrie(existing.regs);
     const tb = overlayToTrie(incoming.regs);
     if (ta !== tb) {
-      for (const k of liveRegs) {
-        const va = trieGet(ta, k) || bottom();
-        const vb = trieGet(tb, k) || bottom();
-        if (va === vb) continue;
+      // Fast O(1) rejection: any differing register in `noMergeRegs` (such as
+      // an exact-finite loop index `idx = 0..N`) forbids merging immediately.
+      if (noMergeRegs && noMergeRegs.size > 0) {
+        for (const k of noMergeRegs) {
+          if (!liveRegs.has(k)) continue;
+          const va = trieGet(ta, k) || bottom();
+          const vb = trieGet(tb, k) || bottom();
+          if (va !== vb && !valueEquivalentForMerge(va, vb)) return null;
+        }
+      }
+      const checkLiveRegDiff = (k, va, vb) => {
+        if (va === vb) return true;
         if (!valueEquivalentForMerge(va, vb)) {
+          if (noMergeRegs && noMergeRegs.has(k)) return false;
           totalDiffs++;
           if (totalDiffs === 1) {
             diffReg = { key: k, va, vb };
           } else {
-            if (!canMultiMerge) return null;
+            if (!canMultiMerge) return false;
             if (totalDiffs === 2 && diffReg) {
               if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
                   ctrlRegs.has(diffReg.key) ||
                   !canJoinNonRelational(diffReg.va, diffReg.vb)) {
-                return null;
+                return false;
               }
             }
-            if ((noMergeRegs && noMergeRegs.has(k)) ||
-                ctrlRegs.has(k) ||
-                !canJoinNonRelational(va, vb)) {
-              return null;
+            if (ctrlRegs.has(k) || !canJoinNonRelational(va, vb)) {
+              return false;
             }
             if (!extraDiffRegs) extraDiffRegs = [];
             extraDiffRegs.push({ key: k, va, vb });
           }
+        }
+        return true;
+      };
+      if (liveRegs.size > 12) {
+        const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+          if (!liveRegs.has(k)) return true;
+          return checkLiveRegDiff(k, rawA || bottom(), rawB || bottom());
+        });
+        if (!okRegs) return null;
+      } else {
+        for (const k of liveRegs) {
+          const va = trieGet(ta, k) || bottom();
+          const vb = trieGet(tb, k) || bottom();
+          if (!checkLiveRegDiff(k, va, vb)) return null;
         }
       }
     }
@@ -901,7 +945,8 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     if (noMergeRegs && noMergeRegs.has(diffReg.key)) return null;
     if (pcA !== pcB) return null;
     if (hasFormulaRec(diffReg.va) || hasFormulaRec(diffReg.vb)) return null;
-    if (hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb)) return null;
+    const allowSingleReadObj = !!(singleUseReadRegs && singleUseReadRegs.has(diffReg.key));
+    if (!allowSingleReadObj && hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb)) return null;
     if (hasClosureRec(diffReg.va) && hasClosureRec(diffReg.vb)) return null;
   }
 
@@ -1245,13 +1290,27 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db) {
     const ta = overlayToTrie(smaller.regs);
     const tb = overlayToTrie(bigger.regs);
     if (ta !== tb) {
-      for (const k of liveRegs) {
-        const va = trieGet(ta, k) || bottom();
-        const vb = trieGet(tb, k) || bottom();
-        if (va === vb) continue;
-        if (!leq(va, vb, db)) return false;
-        if (!valuePreservesOpaqueTypes(va, vb)) return false;
-        if (!valuePreservesSymFormula(va, vb)) return false;
+      if (liveRegs.size > 12) {
+        const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+          if (!liveRegs.has(k)) return true;
+          const va = rawA || bottom();
+          const vb = rawB || bottom();
+          if (va === vb) return true;
+          if (!leq(va, vb, db)) return false;
+          if (!valuePreservesOpaqueTypes(va, vb)) return false;
+          if (!valuePreservesSymFormula(va, vb)) return false;
+          return true;
+        });
+        if (!okRegs) return false;
+      } else {
+        for (const k of liveRegs) {
+          const va = trieGet(ta, k) || bottom();
+          const vb = trieGet(tb, k) || bottom();
+          if (va === vb) continue;
+          if (!leq(va, vb, db)) return false;
+          if (!valuePreservesOpaqueTypes(va, vb)) return false;
+          if (!valuePreservesSymFormula(va, vb)) return false;
+        }
       }
     }
   }

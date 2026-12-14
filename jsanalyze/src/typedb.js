@@ -835,8 +835,26 @@ function typeLUB(db, a, b) {
 // caller skip the classifier entirely. 'safe'-severity
 // descriptors count as "yes" here because the caller may still
 // want to look them up with tag-level precision.
+const _sinkPropsByDB = new WeakMap();
+
 function propIsEverASink(db, propName) {
   if (!db || !propName || !db.types) return false;
+  if (Object.isFrozen(db) && Object.isFrozen(db.types)) {
+    let set = _sinkPropsByDB.get(db);
+    if (!set) {
+      set = new Set();
+      for (const tn in db.types) {
+        if (!hasOwn(db.types, tn)) continue;
+        const td = db.types[tn];
+        if (!td || !td.props) continue;
+        for (const pn in td.props) {
+          if (hasOwn(td.props, pn) && td.props[pn] && td.props[pn].sink) set.add(pn);
+        }
+      }
+      _sinkPropsByDB.set(db, set);
+    }
+    return set.has(propName);
+  }
   for (const tn in db.types) {
     if (!hasOwn(db.types, tn)) continue;
     const td = db.types[tn];

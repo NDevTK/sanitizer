@@ -671,10 +671,188 @@ function bakePhis(targetBlock, predState, fromBlock) {
   return state;
 }
 
+// computeSingleUseReadRegs(cfg, fn) — returns the Set of SSA registers whose
+// total static use count across the entire function CFG (instructions, PHIs,
+// captures, liveBindings, and terminators) is exactly 1, and whose sole use is
+// as the receiver of a pure property/index read (`OP.GET_PROP` or `OP.GET_INDEX`).
+// Merging a 1-diff pair on such a register (`obj || {}`, `events || Object.create(null)`)
+// into a Disjunct preserves 100% of precision (zero correlation with any other
+// register or second read, and zero strong-vs-weak mutation risk) while
+// preventing 2^k exponential variant blowup across fallback chains.
+function computeSingleUseReadRegs(cfg, fn) {
+  const useCount = new Map();
+  const singleReadOk = new Set();
+  const noteUse = (r, isPureObjRead) => {
+    if (typeof r !== 'string') return;
+    const prev = useCount.get(r) || 0;
+    const next = prev + 1;
+    useCount.set(r, next);
+    if (next === 1 && isPureObjRead) singleReadOk.add(r);
+    else if (next > 1) singleReadOk.delete(r);
+  };
+  if (fn) {
+    if (fn._finalScope) {
+      for (const k in fn._finalScope) noteUse(fn._finalScope[k], false);
+    }
+    if (fn._finalSlotRegs) {
+      for (const k in fn._finalSlotRegs) noteUse(fn._finalSlotRegs[k], false);
+    }
+    if (Array.isArray(fn.returns)) {
+      for (let i = 0; i < fn.returns.length; i++) noteUse(fn.returns[i], false);
+    }
+  }
+  for (const [, block] of cfg.blocks) {
+    for (let ii = 0; ii < block.instructions.length; ii++) {
+      const instr = block.instructions[ii];
+      switch (instr.op) {
+        case OP.PHI:
+          if (instr.incoming) {
+            for (let i = 0; i < instr.incoming.length; i++) {
+              noteUse(instr.incoming[i] && instr.incoming[i].value, false);
+            }
+          }
+          break;
+        case OP.YIELD:
+          noteUse(instr.value, false);
+          break;
+        case OP.GET_PROP:
+          noteUse(instr.object, true);
+          noteUse(instr.superFallbackThis, false);
+          break;
+        case OP.GET_INDEX:
+          noteUse(instr.object, true);
+          noteUse(instr.key, false);
+          noteUse(instr.superFallbackThis, false);
+          break;
+        case OP.SET_PROP:
+        case OP.DELETE_PROP:
+          noteUse(instr.object, false);
+          noteUse(instr.value, false);
+          break;
+        case OP.SET_INDEX:
+        case OP.DELETE_INDEX:
+          noteUse(instr.object, false);
+          noteUse(instr.key, false);
+          noteUse(instr.value, false);
+          break;
+        case OP.SET_GLOBAL:
+          noteUse(instr.value, false);
+          break;
+        case OP.BIN_OP:
+          noteUse(instr.left, false);
+          noteUse(instr.right, false);
+          break;
+        case OP.UN_OP:
+          noteUse(instr.operand, false);
+          break;
+        case OP.ALLOC:
+          if (instr.entries) {
+            for (let i = 0; i < instr.entries.length; i++) {
+              const e = instr.entries[i];
+              if (e) { noteUse(e.valReg, false); noteUse(e.keyReg, false); noteUse(e.reg, false); }
+            }
+          }
+          if (instr.fields) {
+            for (let i = 0; i < instr.fields.length; i++) {
+              if (Array.isArray(instr.fields[i])) noteUse(instr.fields[i][1], false);
+            }
+          }
+          if (instr.getters) {
+            for (let i = 0; i < instr.getters.length; i++) {
+              if (Array.isArray(instr.getters[i])) noteUse(instr.getters[i][1], false);
+            }
+          }
+          if (instr.setters) {
+            for (let i = 0; i < instr.setters.length; i++) {
+              if (Array.isArray(instr.setters[i])) noteUse(instr.setters[i][1], false);
+            }
+          }
+          if (instr.meta) {
+            for (let i = 0; i < instr.meta.length; i++) {
+              if (Array.isArray(instr.meta[i])) noteUse(instr.meta[i][1], false);
+            }
+          }
+          if (instr.spreads) {
+            for (let i = 0; i < instr.spreads.length; i++) {
+              const sp = instr.spreads[i];
+              if (typeof sp === 'string') noteUse(sp, false);
+              else if (sp && sp.reg) noteUse(sp.reg, false);
+            }
+          }
+          if (instr.elements) {
+            for (let i = 0; i < instr.elements.length; i++) noteUse(instr.elements[i], false);
+          }
+          if (instr.properties) {
+            for (const k in instr.properties) noteUse(instr.properties[k], false);
+          }
+          if (instr.computed) {
+            for (let i = 0; i < instr.computed.length; i++) {
+              noteUse(instr.computed[i].keyReg, false);
+              noteUse(instr.computed[i].valReg, false);
+            }
+          }
+          noteUse(instr.restSource, false);
+          break;
+        case OP.FUNC:
+          if (instr.captures) {
+            for (let i = 0; i < instr.captures.length; i++) {
+              const c = instr.captures[i];
+              if (c) { noteUse(c.outerReg, false); noteUse(c.finalOuterReg, false); }
+            }
+          }
+          break;
+        case OP.CALL:
+          noteUse(instr.callee, false);
+          noteUse(instr.thisArg, false);
+          if (instr.args) {
+            for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false);
+          }
+          if (instr.liveBindings) {
+            for (const k in instr.liveBindings) noteUse(instr.liveBindings[k], false);
+          }
+          break;
+        case OP.NEW:
+          noteUse(instr.ctor, false);
+          if (instr.args) {
+            for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false);
+          }
+          if (instr.liveBindings) {
+            for (const k in instr.liveBindings) noteUse(instr.liveBindings[k], false);
+          }
+          break;
+        case OP.CAST:
+          noteUse(instr.source, false);
+          noteUse(instr.catchFallbackReg, false);
+          break;
+        case OP.OPAQUE:
+          noteUse(instr.catchFallbackReg, false);
+          noteUse(instr.savedThrowReg, false);
+          noteUse(instr.savedDefReg, false);
+          break;
+        default:
+          break;
+      }
+    }
+    const term = block.terminator;
+    if (term) {
+      if (term.op === OP.RETURN || term.op === OP.THROW) noteUse(term.value, false);
+      else if (term.op === OP.BRANCH) noteUse(term.cond, false);
+      else if (term.op === OP.SWITCH) {
+        noteUse(term.discriminant, false);
+        if (term.cases) {
+          for (let i = 0; i < term.cases.length; i++) noteUse(term.cases[i].test, false);
+        }
+      }
+    }
+  }
+  return singleReadOk;
+}
+
 module.exports = {
   buildDefs,
   computeBlockLiveIn,
   computeControlRelevant,
   computeReversePostorder,
+  computeSingleUseReadRegs,
   bakePhis,
 };

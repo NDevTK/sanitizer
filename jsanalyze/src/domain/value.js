@@ -40,6 +40,22 @@ const {
 // --- Shared sentinels -----------------------------------------------------
 
 const BOTTOM_VALUE = Object.freeze({ kind: V.BOTTOM, labels: EMPTY_LABELS });
+const EMPTY_CAPS = Object.freeze([]);
+const _fpCache = new WeakMap();
+const _fpCacheNoAsm = new WeakMap();
+
+function _pairGet(memo, a, b) {
+  if (!memo) return undefined;
+  const inner = memo.get(a);
+  return inner ? inner.get(b) : undefined;
+}
+
+function _pairSet(memo, a, b, val) {
+  let inner = memo.get(a);
+  if (!inner) { inner = new Map(); memo.set(a, inner); }
+  inner.set(b, val);
+  return val;
+}
 
 // --- Value metadata attachment helpers ------------------------------------
 
@@ -231,7 +247,7 @@ function closure(functionId, captureValues, provenance, labels, fnCell) {
   const rec = {
     kind: V.CLOSURE,
     functionId,
-    captures: Object.freeze(captureValues.slice()),
+    captures: Object.isFrozen(captureValues) ? captureValues : Object.freeze(captureValues.slice()),
     typeName: 'Function',
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
@@ -643,51 +659,204 @@ function breakClosureCaptureCycles(val, fnId) {
   return val;
 }
 
-function widenClosurePair(a, b, db) {
-  const widenRec = (x, y) => widen(x, y, db);
-  const facets = mergeProductFacets(a, b, 'widen', db, widenRec);
-  const byReg = new Map();
-  const order = [];
-  const capsA = a.captures || [];
-  for (let i = 0; i < capsA.length; i++) {
-    const c = capsA[i];
-    if (!c) continue;
-    byReg.set(c.innerReg, c);
-    order.push(c.innerReg);
+function mergeCaptureEnvIds(ca, cb) {
+  const aSingle = ca && ca.envCellId ? ca.envCellId : null;
+  const bSingle = cb && cb.envCellId ? cb.envCellId : null;
+  const aSet = (ca && ca.envCellIds && ca.envCellIds.size > 0) ? ca.envCellIds : null;
+  const bSet = (cb && cb.envCellIds && cb.envCellIds.size > 0) ? cb.envCellIds : null;
+  if (!aSet && !bSet) {
+    if (aSingle === bSingle) return { envCellId: aSingle, envCellIds: null, sameAsA: true };
+    if (!aSingle) return { envCellId: bSingle, envCellIds: null, sameAsA: false };
+    if (!bSingle) return { envCellId: aSingle, envCellIds: null, sameAsA: true };
+    return { envCellId: null, envCellIds: freezeSet(new Set([aSingle, bSingle])), sameAsA: false };
   }
-  const capsB = b.captures || [];
-  for (let i = 0; i < capsB.length; i++) {
-    const c = capsB[i];
-    if (!c) continue;
-    const prev = byReg.get(c.innerReg);
-    const cleanedBVal = c.value ? breakClosureCaptureCycles(c.value, a.functionId) : null;
-    if (!prev) {
-      byReg.set(c.innerReg, cleanedBVal === c.value ? c : Object.freeze(Object.assign({}, c, { value: cleanedBVal })));
-      order.push(c.innerReg);
-    } else {
-      const va = prev.value || null;
-      const vb = cleanedBVal;
-      const widenedVal = (va && vb) ? widen(va, vb, db) : (va || vb);
-      byReg.set(c.innerReg, Object.freeze({
-        innerReg: prev.innerReg,
-        outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
-        slotKey: prev.slotKey || c.slotKey || null,
-        finalOuterReg: prev.finalOuterReg || c.finalOuterReg || null,
-        isTopSlot: !!(prev.isTopSlot || c.isTopSlot),
-        envCellId: prev.envCellId || c.envCellId || null,
-        value: widenedVal,
-      }));
-    }
+  const merged = new Set();
+  if (aSingle) merged.add(aSingle);
+  if (aSet) for (const id of aSet) merged.add(id);
+  if (bSingle) merged.add(bSingle);
+  if (bSet) for (const id of bSet) merged.add(id);
+  if (merged.size === 0) return { envCellId: null, envCellIds: null, sameAsA: !aSingle && !aSet };
+  if (merged.size === 1) {
+    const only = merged.values().next().value;
+    return { envCellId: only, envCellIds: null, sameAsA: aSingle === only && !aSet };
   }
-  const caps = new Array(order.length);
-  for (let i = 0; i < order.length; i++) caps[i] = byReg.get(order[i]);
-  const base = closure(a.functionId, caps, facets.provenance, facets.labels, facets.fnCell);
-  return attachProductFacets(base, facets);
+  const sameAsA = !!(aSet && aSet.size === merged.size);
+  return { envCellId: null, envCellIds: sameAsA ? aSet : freezeSet(merged), sameAsA };
 }
 
-function joinClosureCaptures(capsA, capsB) {
-  if (!capsA || capsA.length === 0) return capsB ? capsB.slice() : [];
-  if (!capsB || capsB.length === 0) return capsA.slice();
+function captureEnvIdsLeq(ca, cb) {
+  const aSingle = ca && ca.envCellId ? ca.envCellId : null;
+  const aSet = (ca && ca.envCellIds && ca.envCellIds.size > 0) ? ca.envCellIds : null;
+  if (!aSingle && !aSet) return true;
+  const bSingle = cb && cb.envCellId ? cb.envCellId : null;
+  const bSet = (cb && cb.envCellIds && cb.envCellIds.size > 0) ? cb.envCellIds : null;
+  if (aSingle) return bSingle === aSingle || !!(bSet && bSet.has(aSingle));
+  if (!bSet || aSet.size > bSet.size) return false;
+  for (const id of aSet) if (!bSet.has(id)) return false;
+  return true;
+}
+
+function captureEnvIdsFp(c) {
+  if (!c) return '';
+  if (c.envCellId) return '@' + c.envCellId;
+  if (c.envCellIds && c.envCellIds.size > 0) return '@{' + Array.from(c.envCellIds).sort().join('|') + '}';
+  return '';
+}
+
+function makeCaptureEntry(innerReg, outerReg, slotKey, finalOuterReg, isTopSlot, envMerged, value) {
+  const entry = {
+    innerReg,
+    outerReg,
+    slotKey,
+    finalOuterReg,
+    isTopSlot,
+    envCellId: envMerged.envCellId,
+    value,
+  };
+  if (envMerged.envCellIds) entry.envCellIds = envMerged.envCellIds;
+  return Object.freeze(entry);
+}
+
+function widenClosurePair(a, b, db, _memo) {
+  if (a === b) return a;
+  const memo = _memo || new Map();
+  const hit = _pairGet(memo, a, b);
+  if (hit !== undefined) return hit;
+  const widenRec = (x, y) => widen(x, y, db, memo);
+  const facets = mergeProductFacets(a, b, 'widen', db, widenRec);
+  const capsA = a.captures || EMPTY_CAPS;
+  const capsB = b.captures || EMPTY_CAPS;
+  let caps;
+  let capsSameAsA = false;
+  if (capsA === capsB) {
+    caps = capsA;
+    capsSameAsA = true;
+  } else if (capsA.length === capsB.length && capsA.length > 0) {
+    let aligned = true;
+    for (let i = 0; i < capsA.length; i++) {
+      if (!capsA[i] || !capsB[i] || capsA[i].innerReg !== capsB[i].innerReg) {
+        aligned = false;
+        break;
+      }
+    }
+    if (aligned) {
+      let changed = false;
+      const out = new Array(capsA.length);
+      for (let i = 0; i < capsA.length; i++) {
+        const ca = capsA[i];
+        const cb = capsB[i];
+        const va = ca.value || null;
+        const vbRaw = cb.value || null;
+        const vb = (vbRaw === va) ? va : (vbRaw ? breakClosureCaptureCycles(vbRaw, a.functionId) : null);
+        const widenedVal = (va === vb) ? va : ((va && vb) ? widen(va, vb, db, memo) : (va || vb));
+        const nextOuter = ca.outerReg != null ? ca.outerReg : cb.outerReg;
+        const nextSlot = ca.slotKey || cb.slotKey || null;
+        const nextFinal = ca.finalOuterReg || cb.finalOuterReg || null;
+        const nextTop = !!(ca.isTopSlot || cb.isTopSlot);
+        const envMerged = mergeCaptureEnvIds(ca, cb);
+        if (widenedVal === ca.value && nextOuter === ca.outerReg &&
+            nextSlot === (ca.slotKey || null) && nextFinal === (ca.finalOuterReg || null) &&
+            nextTop === !!ca.isTopSlot && envMerged.sameAsA) {
+          out[i] = ca;
+        } else {
+          changed = true;
+          out[i] = makeCaptureEntry(ca.innerReg, nextOuter, nextSlot, nextFinal, nextTop, envMerged, widenedVal);
+        }
+      }
+      if (!changed) {
+        caps = capsA;
+        capsSameAsA = true;
+      } else {
+        caps = Object.freeze(out);
+      }
+    }
+  }
+  if (!caps) {
+    const byReg = new Map();
+    const order = [];
+    for (let i = 0; i < capsA.length; i++) {
+      const c = capsA[i];
+      if (!c) continue;
+      byReg.set(c.innerReg, c);
+      order.push(c.innerReg);
+    }
+    for (let i = 0; i < capsB.length; i++) {
+      const c = capsB[i];
+      if (!c) continue;
+      const prev = byReg.get(c.innerReg);
+      const cleanedBVal = c.value ? breakClosureCaptureCycles(c.value, a.functionId) : null;
+      if (!prev) {
+        byReg.set(c.innerReg, cleanedBVal === c.value ? c : Object.freeze(Object.assign({}, c, { value: cleanedBVal })));
+        order.push(c.innerReg);
+      } else {
+        const va = prev.value || null;
+        const vb = cleanedBVal;
+        const widenedVal = (va === vb) ? va : ((va && vb) ? widen(va, vb, db, memo) : (va || vb));
+        const envMerged = mergeCaptureEnvIds(prev, c);
+        byReg.set(c.innerReg, makeCaptureEntry(
+          prev.innerReg,
+          prev.outerReg != null ? prev.outerReg : c.outerReg,
+          prev.slotKey || c.slotKey || null,
+          prev.finalOuterReg || c.finalOuterReg || null,
+          !!(prev.isTopSlot || c.isTopSlot),
+          envMerged,
+          widenedVal
+        ));
+      }
+    }
+    const out = new Array(order.length);
+    for (let i = 0; i < order.length; i++) out[i] = byReg.get(order[i]);
+    caps = Object.freeze(out);
+  }
+  if (capsSameAsA &&
+      facets.labels === (a.labels || EMPTY_LABELS) &&
+      (facets.fnCell || null) === (a.fnCell || null) &&
+      sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
+      (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+    return _pairSet(memo, a, b, a);
+  }
+  const base = closure(a.functionId, caps, facets.provenance, facets.labels, facets.fnCell);
+  return _pairSet(memo, a, b, attachProductFacets(base, facets));
+}
+
+function joinClosureCaptures(capsA, capsB, db, _memo) {
+  if (capsA === capsB) return capsA || EMPTY_CAPS;
+  if (!capsA || capsA.length === 0) return capsB ? (Object.isFrozen(capsB) ? capsB : Object.freeze(capsB.slice())) : EMPTY_CAPS;
+  if (!capsB || capsB.length === 0) return Object.isFrozen(capsA) ? capsA : Object.freeze(capsA.slice());
+  if (capsA.length === capsB.length) {
+    let aligned = true;
+    for (let i = 0; i < capsA.length; i++) {
+      if (!capsA[i] || !capsB[i] || capsA[i].innerReg !== capsB[i].innerReg) {
+        aligned = false;
+        break;
+      }
+    }
+    if (aligned) {
+      let changed = false;
+      const out = new Array(capsA.length);
+      for (let i = 0; i < capsA.length; i++) {
+        const ca = capsA[i];
+        const cb = capsB[i];
+        const valA = ca.value || BOTTOM_VALUE;
+        const valB = cb.value || BOTTOM_VALUE;
+        const joinedVal = (valA === valB) ? valA : join(valA, valB, db, _memo);
+        const nextOuter = ca.outerReg != null ? ca.outerReg : cb.outerReg;
+        const nextSlot = ca.slotKey || cb.slotKey || null;
+        const nextFinal = ca.finalOuterReg || cb.finalOuterReg || null;
+        const nextTop = !!(ca.isTopSlot || cb.isTopSlot);
+        const envMerged = mergeCaptureEnvIds(ca, cb);
+        if (joinedVal === ca.value && nextOuter === ca.outerReg &&
+            nextSlot === (ca.slotKey || null) && nextFinal === (ca.finalOuterReg || null) &&
+            nextTop === !!ca.isTopSlot && envMerged.sameAsA) {
+          out[i] = ca;
+        } else {
+          changed = true;
+          out[i] = makeCaptureEntry(ca.innerReg, nextOuter, nextSlot, nextFinal, nextTop, envMerged, joinedVal);
+        }
+      }
+      return changed ? Object.freeze(out) : capsA;
+    }
+  }
   const byReg = new Map();
   const order = [];
   for (let i = 0; i < capsA.length; i++) {
@@ -706,33 +875,48 @@ function joinClosureCaptures(capsA, capsB) {
       const prev = byReg.get(c.innerReg);
       const valA = prev.value || BOTTOM_VALUE;
       const valB = c.value || BOTTOM_VALUE;
-      const joinedVal = (valA === valB) ? valA : join(valA, valB);
-      byReg.set(c.innerReg, {
-        innerReg: prev.innerReg,
-        outerReg: prev.outerReg != null ? prev.outerReg : c.outerReg,
-        slotKey: prev.slotKey || c.slotKey || null,
-        finalOuterReg: prev.finalOuterReg || c.finalOuterReg || null,
-        isTopSlot: !!(prev.isTopSlot || c.isTopSlot),
-        envCellId: prev.envCellId || c.envCellId || null,
-        value: joinedVal,
-      });
+      const joinedVal = (valA === valB) ? valA : join(valA, valB, db, _memo);
+      const envMerged = mergeCaptureEnvIds(prev, c);
+      byReg.set(c.innerReg, makeCaptureEntry(
+        prev.innerReg,
+        prev.outerReg != null ? prev.outerReg : c.outerReg,
+        prev.slotKey || c.slotKey || null,
+        prev.finalOuterReg || c.finalOuterReg || null,
+        !!(prev.isTopSlot || c.isTopSlot),
+        envMerged,
+        joinedVal
+      ));
     }
   }
   const out = new Array(order.length);
   for (let i = 0; i < order.length; i++) out[i] = byReg.get(order[i]);
-  return out;
+  return Object.freeze(out);
 }
 
 // --- Disjunct factory & variant keys --------------------------------------
 
 // Merge two variants with identical `variantKey` using the declarative
 // Reduced Product Domain so dedup inside `disjunct()` never drops any facet.
-function mergeDuplicateVariant(a, b, db) {
+function mergeDuplicateVariant(a, b, db, _memo) {
   if (a === b) return a;
-  const facets = mergeProductFacets(a, b, 'duplicate', db, (x, y) => join(x, y, db));
+  const memo = (a.kind === V.CLOSURE && b.kind === V.CLOSURE) ? (_memo || new Map()) : _memo;
+  if (memo) {
+    const hit = _pairGet(memo, a, b);
+    if (hit !== undefined) return hit;
+  }
+  const joinRec = (x, y) => join(x, y, db, memo);
+  const facets = mergeProductFacets(a, b, 'duplicate', db, joinRec);
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
-    const base = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), facets.provenance, facets.labels, facets.fnCell);
-    return attachProductFacets(base, facets);
+    const joinedCaps = joinClosureCaptures(a.captures, b.captures, db, memo);
+    if (joinedCaps === a.captures &&
+        facets.labels === (a.labels || EMPTY_LABELS) &&
+        (facets.fnCell || null) === (a.fnCell || null) &&
+        sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
+        (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+      return _pairSet(memo, a, b, a);
+    }
+    const base = closure(a.functionId, joinedCaps, facets.provenance, facets.labels, facets.fnCell);
+    return _pairSet(memo, a, b, attachProductFacets(base, facets));
   }
   let base = a;
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
@@ -741,10 +925,11 @@ function mergeDuplicateVariant(a, b, db) {
       base = Object.freeze(Object.assign({}, base, { isInt: nextIsInt }));
     }
   }
-  return attachProductFacets(base, facets);
+  const res = attachProductFacets(base, facets);
+  return memo ? _pairSet(memo, a, b, res) : res;
 }
 
-function disjunct(variants, provenance, db) {
+function disjunct(variants, provenance, db, _memo) {
   // Iteratively flatten nested Disjuncts and filter Bottom.
   const flat = [];
   const stack = [];
@@ -807,7 +992,7 @@ function disjunct(variants, provenance, db) {
       unique.push(v);
     } else {
       const idx = seenIdx.get(k);
-      unique[idx] = mergeDuplicateVariant(unique[idx], v, db);
+      unique[idx] = mergeDuplicateVariant(unique[idx], v, db, _memo);
     }
   }
 
@@ -1008,40 +1193,58 @@ function canonKey(v) {
 }
 
 // Strictly iterative value fingerprint for C3 summary cache and D7 recursion guard.
+// Immutable Values are memoized in per-mode WeakMaps so repeated calls across
+// shared closure DAGs resolve in O(1) without leaking memory.
 function valueFingerprint(root, ignoreAssumptions) {
   if (!root) return 'none';
+  const cache = ignoreAssumptions ? _fpCacheNoAsm : _fpCache;
+  const rootHit = cache.get(root);
+  if (rootHit !== undefined) return rootHit;
   const memo = new Map();
   const active = new Set();
+  const hasBackEdge = new Set();
   const stack = [root];
   while (stack.length > 0) {
     const v = stack[stack.length - 1];
-    if (!v || memo.has(v)) { stack.pop(); continue; }
+    if (!v || memo.has(v) || cache.has(v)) { stack.pop(); continue; }
     const k = v.kind;
     let pending = false;
     if (!active.has(v)) {
       active.add(v);
       if (k === V.OPAQUE) {
-        if (v.resolutionValue && !memo.has(v.resolutionValue) && !active.has(v.resolutionValue)) {
+        if (v.resolutionValue && !memo.has(v.resolutionValue) && !cache.has(v.resolutionValue) && !active.has(v.resolutionValue)) {
           stack.push(v.resolutionValue); pending = true;
         }
-        if (v.rejectionValue && !memo.has(v.rejectionValue) && !active.has(v.rejectionValue)) {
+        if (v.rejectionValue && !memo.has(v.rejectionValue) && !cache.has(v.rejectionValue) && !active.has(v.rejectionValue)) {
           stack.push(v.rejectionValue); pending = true;
         }
       } else if (k === V.CLOSURE && v.captures) {
         for (let i = 0; i < v.captures.length; i++) {
           const cv = v.captures[i] && v.captures[i].value;
-          if (cv && !memo.has(cv) && !active.has(cv)) { stack.push(cv); pending = true; }
+          if (cv && !memo.has(cv) && !cache.has(cv) && !active.has(cv)) { stack.push(cv); pending = true; }
         }
       } else if (k === V.DISJUNCT && v.variants) {
         for (let i = 0; i < v.variants.length; i++) {
           const x = v.variants[i];
-          if (x && !memo.has(x) && !active.has(x)) { stack.push(x); pending = true; }
+          if (x && !memo.has(x) && !cache.has(x) && !active.has(x)) { stack.push(x); pending = true; }
         }
       }
       if (pending) continue;
     }
     stack.pop();
-    const fpOf = (x) => (!x ? 'none' : (memo.has(x) ? memo.get(x) : '~'));
+    let sawCycle = false;
+    const fpOf = (x) => {
+      if (!x) return 'none';
+      const mh = memo.get(x);
+      if (mh !== undefined) {
+        if (hasBackEdge.has(x)) sawCycle = true;
+        return mh;
+      }
+      const ch = cache.get(x);
+      if (ch !== undefined) return ch;
+      sawCycle = true;
+      return '~';
+    };
     const labelPart = (v.labels && v.labels.size > 0)
       ? ':L[' + Array.from(v.labels).sort().join(',') + ']'
       : '';
@@ -1086,7 +1289,8 @@ function valueFingerprint(root, ignoreAssumptions) {
         const resPart = v.resolutionValue ? ':PR[' + fpOf(v.resolutionValue) + ']' : '';
         const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
         const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + cellPart + gnPart + spPart + idsPart + resPart + rejPart + metaPart + formPart;
+        const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + cellPart + gnPart + spPart + skPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {
@@ -1098,9 +1302,10 @@ function valueFingerprint(root, ignoreAssumptions) {
       }
       case V.CLOSURE: {
         const capPart = (v.captures && v.captures.length > 0)
-          ? ':C[' + v.captures.map(c => (c ? (c.innerReg + '=' + fpOf(c.value)) : '_')).join(',') + ']'
+          ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'
           : '';
-        out = 'f:' + v.functionId + capPart + metaPart;
+        const fcPart = v.fnCell ? ':FC[' + v.fnCell + ']' : '';
+        out = 'f:' + v.functionId + fcPart + capPart + metaPart;
         break;
       }
       case V.DISJUNCT: {
@@ -1113,8 +1318,13 @@ function valueFingerprint(root, ignoreAssumptions) {
         break;
     }
     memo.set(v, out);
+    if (sawCycle) {
+      hasBackEdge.add(v);
+    } else if (typeof v === 'object') {
+      cache.set(v, out);
+    }
   }
-  return memo.get(root);
+  return memo.get(root) || cache.get(root);
 }
 
 // --- Numeric helpers ------------------------------------------------------
@@ -1181,20 +1391,26 @@ function widenGroupedBucket(aList, bList, db, out) {
   }
 }
 
-function widen(a, b, db) {
+function widen(a, b, db, _memo) {
+  if (a === b) return a;
   if (!a || a.kind === V.BOTTOM) return b;
   if (!b || b.kind === V.BOTTOM) return a;
+  if (_memo) {
+    const hit = _pairGet(_memo, a, b);
+    if (hit !== undefined) return hit;
+  }
   const mergedLabels = unionLabels(a, b);
   const mergedIds = unionAssumptionIds(a, b);
-  const mergedSan = mergeSanitizedFor(a, b, db);
   if (a.kind === V.TOP || b.kind === V.TOP) {
-    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
   }
-
-  const widenRec = (x, y) => widen(x, y, db);
 
   // Disjunct widening
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
+    const memo = _memo || new Map();
+    const hit = _pairGet(memo, a, b);
+    if (hit !== undefined) return hit;
+    const widenRec = (x, y) => widen(x, y, db, memo);
     const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
     const aNums = [], bNums = [], aBigs = [], bBigs = [], aStrs = [], bStrs = [], other = [];
@@ -1221,7 +1437,7 @@ function widen(a, b, db) {
       if (v && v.kind === V.CLOSURE) {
         const prev = aClosById.get(v.functionId);
         if (prev !== undefined) {
-          otherClos[prev] = widenClosurePair(otherClos[prev], v, db);
+          otherClos[prev] = widenClosurePair(otherClos[prev], v, db, memo);
         } else {
           aClosById.set(v.functionId, otherClos.length);
           otherClos.push(v);
@@ -1420,13 +1636,15 @@ function widen(a, b, db) {
         otherFinal = nextList;
       }
     }
-    return attachMeta(disjunct(otherFinal, mergeProvenance(a, b), db), mergedIds, null);
+    return _pairSet(memo, a, b, attachMeta(disjunct(otherFinal, mergeProvenance(a, b), db, memo), mergedIds, null));
   }
 
   // Same-functionId Closure widening
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE && a.functionId === b.functionId) {
-    return widenClosurePair(a, b, db);
+    return widenClosurePair(a, b, db, _memo);
   }
+
+  const widenRec = (x, y) => widen(x, y, db, _memo);
 
   // Distinct `strPattern` Opaque widening
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE && a.strPattern && b.strPattern &&
@@ -1454,6 +1672,7 @@ function widen(a, b, db) {
 
   // BigInt widening
   if (isBigIntSide(a) && isBigIntSide(b)) {
+    const mergedSan = mergeSanitizedFor(a, b, db);
     if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
       return attachMeta(opaque(mergedIds || [], 'BigInt', mergeProvenance(a, b), mergedLabels), null, mergedSan);
     }
@@ -1478,12 +1697,13 @@ function widen(a, b, db) {
     const widenedLo = bRange.lo < aRange.lo ? Number.NEGATIVE_INFINITY : aRange.lo;
     const widenedHi = bRange.hi > aRange.hi ? Number.POSITIVE_INFINITY : aRange.hi;
     if (widenedLo === aRange.lo && widenedHi === aRange.hi) return join(a, b);
-    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, bothInt), mergedIds, mergedSan);
+    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, bothInt), mergedIds, mergeSanitizedFor(a, b, db));
   }
 
   // Non-numeric OneOf widening
   if (a.kind === V.ONE_OF && (b.kind === V.ONE_OF || b.kind === V.CONCRETE) &&
       a.typeName === b.typeName) {
+    const mergedSan = mergeSanitizedFor(a, b, db);
     const aSet = new Set(a.values.map(canonKey));
     const bVals = b.kind === V.ONE_OF ? b.values : [b.value];
     let subsumed = true;
@@ -1501,6 +1721,7 @@ function widen(a, b, db) {
     return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
+    const mergedSan = mergeSanitizedFor(a, b, db);
     const aKey = canonKey(a.value);
     const allInA = b.values.every(v => canonKey(v) === aKey);
     if (allInA) {
@@ -1514,15 +1735,15 @@ function widen(a, b, db) {
       (!a.typeName || !b.typeName || a.typeName === b.typeName) &&
       (!a.innerType || !b.innerType || a.innerType === b.innerType) &&
       (a.resolutionValue || b.resolutionValue || a.rejectionValue || b.rejectionValue)) {
-    const base = join(a, b);
+    const base = join(a, b, db);
     const extra = {};
     if (a.resolutionValue && b.resolutionValue) {
-      extra.resolutionValue = widen(a.resolutionValue, b.resolutionValue, db);
+      extra.resolutionValue = widen(a.resolutionValue, b.resolutionValue, db, _memo);
     } else if (a.resolutionValue || b.resolutionValue) {
       extra.resolutionValue = a.resolutionValue || b.resolutionValue;
     }
     if (a.rejectionValue && b.rejectionValue) {
-      extra.rejectionValue = widen(a.rejectionValue, b.rejectionValue, db);
+      extra.rejectionValue = widen(a.rejectionValue, b.rejectionValue, db, _memo);
     } else if (a.rejectionValue || b.rejectionValue) {
       extra.rejectionValue = a.rejectionValue || b.rejectionValue;
     }
@@ -1532,27 +1753,34 @@ function widen(a, b, db) {
   return join(a, b, db);
 }
 
-function join(a, b, db) {
+function join(a, b, db, _memo) {
+  if (a === b) return a;
   if (!a || a.kind === V.BOTTOM) return b;
   if (!b || b.kind === V.BOTTOM) return a;
+  if (_memo) {
+    const hit = _pairGet(_memo, a, b);
+    if (hit !== undefined) return hit;
+  }
   const mergedLabels = unionLabels(a, b);
   const mergedIds = unionAssumptionIds(a, b);
-  const mergedSan = mergeSanitizedFor(a, b, db);
   if (a.kind === V.TOP || b.kind === V.TOP) {
-    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
   }
 
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
+    const memo = _memo || new Map();
+    const hit = _pairGet(memo, a, b);
+    if (hit !== undefined) return hit;
     const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
-    return attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b)), mergedIds, null);
+    return _pairSet(memo, a, b, attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b), db, memo), mergedIds, null));
   }
 
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) {
       return attachMeta(
         boundMethod(a.ownerType, a.methodName, mergeProvenance(a, b), mergedLabels, mergedIds || [], a.namespaceName),
-        null, mergedSan
+        null, mergeSanitizedFor(a, b, db)
       );
     }
     return disjunct([a, b], mergeProvenance(a, b));
@@ -1566,7 +1794,7 @@ function join(a, b, db) {
   }
   if ((a.kind === V.KEY_LIST && b.kind === V.OPAQUE && b.typeName === 'Array') ||
       (b.kind === V.KEY_LIST && a.kind === V.OPAQUE && a.typeName === 'Array')) {
-    return attachMeta(opaque(mergedIds || [], 'Array', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    return attachMeta(opaque(mergedIds || [], 'Array', mergeProvenance(a, b), mergedLabels), null, mergeSanitizedFor(a, b, db));
   }
 
   // Opaque + Opaque: merge all auxiliary semantic facets via the Reduced Product Domain.
@@ -1575,8 +1803,7 @@ function join(a, b, db) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
     if (a.entityId) {
-      if (a === b) return a;
-      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
+      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
       return attachProductFacets(a, facets);
     }
     if (a.typeName && b.typeName && a.typeName !== b.typeName) {
@@ -1594,7 +1821,7 @@ function join(a, b, db) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
-    const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
+    const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
     const base = opaque(facets.assumptionIds || [], tn, facets.provenance, facets.labels);
     return attachProductFacets(base, facets);
   }
@@ -1603,6 +1830,7 @@ function join(a, b, db) {
   }
 
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
+    const mergedSan = mergeSanitizedFor(a, b, db);
     if (mergedLabels === (a.labels || EMPTY_LABELS) &&
         sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
         (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
@@ -1612,25 +1840,25 @@ function join(a, b, db) {
   }
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     if (typeof a.value === typeof b.value) {
-      return attachMeta(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+      return attachMeta(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     if (b.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
@@ -1649,7 +1877,7 @@ function join(a, b, db) {
     if (ar && br) {
       return attachMeta(
         interval(Math.min(ar.lo, br.lo), Math.max(ar.hi, br.hi), mergeProvenance(a, b), mergedLabels, ar.isInt && br.isInt),
-        mergedIds, mergedSan
+        mergedIds, mergeSanitizedFor(a, b, db)
       );
     }
   }
@@ -1657,51 +1885,85 @@ function join(a, b, db) {
   // Object refs (preserving covariant nominal typeNames when distinct).
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     if (a.objId === b.objId) {
+      const mergedSan = mergeSanitizedFor(a, b, db);
       if (a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
           mergedLabels === (a.labels || EMPTY_LABELS) &&
           sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
         return a;
       }
-      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
+      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
       const base = objectRef(a.objId, a.typeName || b.typeName, facets.provenance, facets.labels);
       return attachProductFacets(base, facets);
     }
     return disjunct([a, b], mergeProvenance(a, b), db);
   }
 
-  // Same closure: join captures pointwise and merge product facets.
+  // Same closure: join captures pointwise and merge product facets (DAG-memoized).
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId === b.functionId) {
-      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db));
-      const base = closure(a.functionId, joinClosureCaptures(a.captures, b.captures), facets.provenance, facets.labels, facets.fnCell);
-      return attachProductFacets(base, facets);
+      const memo = _memo || new Map();
+      const hit = _pairGet(memo, a, b);
+      if (hit !== undefined) return hit;
+      const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, memo));
+      const joinedCaps = joinClosureCaptures(a.captures, b.captures, db, memo);
+      if (joinedCaps === a.captures &&
+          facets.labels === (a.labels || EMPTY_LABELS) &&
+          (facets.fnCell || null) === (a.fnCell || null) &&
+          sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
+          (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+        return _pairSet(memo, a, b, a);
+      }
+      const base = closure(a.functionId, joinedCaps, facets.provenance, facets.labels, facets.fnCell);
+      return _pairSet(memo, a, b, attachProductFacets(base, facets));
     }
-    return disjunct([a, b], mergeProvenance(a, b), db);
+    return disjunct([a, b], mergeProvenance(a, b), db, _memo);
   }
 
-  return disjunct([a, b], mergeProvenance(a, b), db);
+  return disjunct([a, b], mergeProvenance(a, b), db, _memo);
 }
 
-function closureCapturesLeq(capsA, capsB, db) {
+function closureCapturesLeq(capsA, capsB, db, _memo) {
+  if (capsA === capsB) return true;
   if (!capsA || capsA.length === 0) return true;
   if (!capsB || capsB.length === 0) return false;
+  if (capsA.length === capsB.length) {
+    let aligned = true;
+    for (let i = 0; i < capsA.length; i++) {
+      if (!capsA[i] || !capsB[i] || capsA[i].innerReg !== capsB[i].innerReg) {
+        aligned = false;
+        break;
+      }
+    }
+    if (aligned) {
+      for (let i = 0; i < capsA.length; i++) {
+        if (!captureEnvIdsLeq(capsA[i], capsB[i])) return false;
+        const va = capsA[i].value || BOTTOM_VALUE;
+        const vb = capsB[i].value || BOTTOM_VALUE;
+        if (va !== vb && !leq(va, vb, db, _memo)) return false;
+      }
+      return true;
+    }
+  }
   const bMap = new Map();
   for (let i = 0; i < capsB.length; i++) {
     const c = capsB[i];
-    if (c) bMap.set(c.innerReg, c.value || BOTTOM_VALUE);
+    if (c) bMap.set(c.innerReg, c);
   }
   for (let i = 0; i < capsA.length; i++) {
     const c = capsA[i];
     if (!c) continue;
+    const cb = bMap.get(c.innerReg) || null;
+    if (cb && !captureEnvIdsLeq(c, cb)) return false;
+    if (!cb && (c.envCellId || (c.envCellIds && c.envCellIds.size > 0))) return false;
     const va = c.value || BOTTOM_VALUE;
-    const vb = bMap.has(c.innerReg) ? bMap.get(c.innerReg) : BOTTOM_VALUE;
-    if (!leq(va, vb, db)) return false;
+    const vb = cb ? (cb.value || BOTTOM_VALUE) : BOTTOM_VALUE;
+    if (va !== vb && !leq(va, vb, db, _memo)) return false;
   }
   return true;
 }
 
-function leq(a, b, db) {
+function leq(a, b, db, _memo) {
   if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
@@ -1711,18 +1973,24 @@ function leq(a, b, db) {
   if (a.kind === V.TOP) return false;
 
   if (a.kind === V.DISJUNCT) {
+    const memo = _memo || new Map();
+    const hit = _pairGet(memo, a, b);
+    if (hit !== undefined) return hit;
     const avs = a.variants;
     for (let i = 0; i < avs.length; i++) {
-      if (!leq(avs[i], b, db)) return false;
+      if (!leq(avs[i], b, db, memo)) return _pairSet(memo, a, b, false);
     }
-    return true;
+    return _pairSet(memo, a, b, true);
   }
   if (b.kind === V.DISJUNCT) {
+    const memo = _memo || new Map();
+    const hit = _pairGet(memo, a, b);
+    if (hit !== undefined) return hit;
     const bvs = b.variants;
     for (let i = 0; i < bvs.length; i++) {
-      if (leq(a, bvs[i], db)) return true;
+      if (leq(a, bvs[i], db, memo)) return _pairSet(memo, a, b, true);
     }
-    return false;
+    return _pairSet(memo, a, b, false);
   }
 
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
@@ -1764,17 +2032,24 @@ function leq(a, b, db) {
   if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
     return JSON.stringify(a.pattern) === JSON.stringify(b.pattern);
   }
+  const leqChild = _memo ? (x, y, d) => leq(x, y, d, _memo) : leq;
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
-    return a.objId === b.objId && productFacetsLeq(a, b, db, leq);
+    return a.objId === b.objId && productFacetsLeq(a, b, db, leqChild);
   }
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
-    return a.functionId === b.functionId && closureCapturesLeq(a.captures, b.captures, db);
+    if (a.functionId !== b.functionId) return false;
+    const memo = _memo || new Map();
+    const hit = _pairGet(memo, a, b);
+    if (hit !== undefined) return hit;
+    _pairSet(memo, a, b, true);
+    const ok = closureCapturesLeq(a.captures, b.captures, db, memo);
+    return _pairSet(memo, a, b, ok);
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
       return false;
     }
-    return productFacetsLeq(a, b, db, leq);
+    return productFacetsLeq(a, b, db, leqChild);
   }
   if (a.kind === V.KEY_LIST) {
     if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys);
@@ -1782,13 +2057,13 @@ function leq(a, b, db) {
     return false;
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
-    return productFacetsLeq(a, b, db, leq);
+    return productFacetsLeq(a, b, db, leqChild);
   }
   if (a.kind === V.ONE_OF && a.typeName === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
-    return productFacetsLeq(a, b, db, leq);
+    return productFacetsLeq(a, b, db, leqChild);
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    return productFacetsLeq(a, b, db, leq);
+    return productFacetsLeq(a, b, db, leqChild);
   }
   return false;
 }
@@ -1805,14 +2080,30 @@ function truthinessPrimitive(x) {
   return true;
 }
 
+const TRUTHY_OPAQUE_TYPES = new Set([
+  'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
+  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
+  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
+  'XMLHttpRequest', 'WebSocket', 'EventSource', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
+  'FormData', 'Blob', 'File', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
+  'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
+  'Event', 'EventTarget',
+]);
+
+function isTruthyOpaqueType(typeName) {
+  if (!typeName) return false;
+  if (TRUTHY_OPAQUE_TYPES.has(typeName)) return true;
+  if (typeName.startsWith('Global')) return true;
+  if (typeName.endsWith('Event') && typeName.length > 5) return true;
+  return false;
+}
+
 function truthinessSingle(v) {
   if (!v) return null;
   switch (v.kind) {
     case V.BOTTOM: return null;
     case V.TOP:    return null;
-    case V.OPAQUE: return (v.boundCall || v.typeName === 'Function' ||
-      v.typeName === 'Symbol' || v.typeName === 'Promise' ||
-      (v.typeName && v.typeName.startsWith('Global')) ||
+    case V.OPAQUE: return (v.boundCall || isTruthyOpaqueType(v.typeName) ||
       (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) ? true : null;
     case V.CONCRETE:
       return truthinessPrimitive(v.value);
