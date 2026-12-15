@@ -1101,6 +1101,7 @@ function createArrayBuiltins(deps) {
       }
       if (isArrayCell(tv, cell)) {
         const info = inspectArrayCell(cell);
+        const mutWeak = weak || !!cell.isSummary;
         switch (m) {
           case 'push': {
             const nf = Object.assign(Object.create(null), info.fields);
@@ -1111,7 +1112,7 @@ function createArrayBuiltins(deps) {
               delete nextMeta.splitSep;
               if (Object.keys(nextMeta).length === 0) nextMeta = null;
             }
-            if (info.exactLen !== null && !weak) {
+            if (info.exactLen !== null && !mutWeak) {
               for (let i = 0; i < effectiveArgs.length; i++) {
                 nf[String(info.exactLen + i)] = effectiveArgs[i];
               }
@@ -1137,7 +1138,7 @@ function createArrayBuiltins(deps) {
             if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
             else delete cellBase.meta;
             const newCell = Object.freeze(cellBase);
-            return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: retLen };
+            return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: retLen };
           }
           case 'pop': {
             if (info.exactLen !== null) {
@@ -1145,21 +1146,27 @@ function createArrayBuiltins(deps) {
                 return { state, value: D.concrete(undefined, undefined, loc) };
               }
               const lastKey = String(info.exactLen - 1);
-              const popped = hasOwn(info.fields, lastKey)
-                ? info.fields[lastKey]
+              const hasLast = hasOwn(info.fields, lastKey);
+              const maLast = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(lastKey));
+              const popped = hasLast
+                ? (maLast ? D.join(info.fields[lastKey], D.concrete(undefined, undefined, loc)) : info.fields[lastKey])
                 : D.concrete(undefined, undefined, loc);
               const nf = Object.create(null);
               for (const k in info.fields) {
                 if (k !== lastKey) nf[k] = info.fields[k];
               }
               nf.length = D.concrete(info.exactLen - 1, 'number', loc);
-              const newCell = D.cellDeleteMeta(
-                Object.freeze(Object.assign({}, cell, {
-                  kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
-                })),
-                'splitSource', 'splitSep'
-              );
-              return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: popped };
+              const cellObj = Object.assign({}, cell, {
+                kind: 'Array', fields: Object.freeze(nf), typeName: 'Array', origin: cell.origin,
+              });
+              if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(lastKey)) {
+                const nextMA = new Set(cell.maybeAbsentFields);
+                nextMA.delete(lastKey);
+                if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
+                else delete cellObj.maybeAbsentFields;
+              }
+              const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+              return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: popped };
             }
             const popped = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
@@ -1202,9 +1209,9 @@ function createArrayBuiltins(deps) {
               if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
               else delete cellObj.maybeAbsentFields;
               const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
-              return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: shifted };
+              return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: shifted };
             }
-            if (!weak && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+            if (!mutWeak && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
               const lv = info.fields.length;
               if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
                 let minLen = Infinity, maxLen = -1, allNonNegInt = true;
@@ -1254,7 +1261,7 @@ function createArrayBuiltins(deps) {
                   if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
                   else delete cellObj.maybeAbsentFields;
                   const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
-                  return { state: replaceHeapCell(state, tv.objId, newCell, false), value: shifted };
+                  return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: shifted };
                 }
               }
             }
@@ -1276,11 +1283,11 @@ function createArrayBuiltins(deps) {
               delete nextMeta.splitSep;
               if (Object.keys(nextMeta).length === 0) nextMeta = null;
             }
-            if (info.exactLen !== null && !weak) {
+            if (info.exactLen !== null && !mutWeak) {
               for (const k in info.fields) {
                 if (k === 'length') continue;
-                if (/^\d+$/.test(k)) {
-                  nf[String(parseInt(k, 10) + kShift)] = info.fields[k];
+                if (/^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 0xffffffff) {
+                  nf[String(Number(k) + kShift)] = info.fields[k];
                 } else {
                   nf[k] = info.fields[k];
                 }
@@ -1309,7 +1316,7 @@ function createArrayBuiltins(deps) {
             if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
             else delete cellBase.meta;
             const newCell = Object.freeze(cellBase);
-            return { state: replaceHeapCell(state, tv.objId, newCell, weak), value: retLen };
+            return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: retLen };
           }
           case 'join':
           case 'toString': {
@@ -1850,7 +1857,7 @@ function createArrayBuiltins(deps) {
                 })),
                 'splitSource', 'splitSep'
               );
-              state = replaceHeapCell(state, tv.objId, newCell, false);
+              state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
             } else if (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep')) {
               state = replaceHeapCell(state, tv.objId, D.cellDeleteMeta(cell, 'splitSource', 'splitSep'), false);
             }
@@ -2001,7 +2008,7 @@ function createArrayBuiltins(deps) {
                 Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
                 'splitSource', 'splitSep'
               );
-              state = replaceHeapCell(state, tv.objId, newCell, false);
+              state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
               const res = allocArrayFromValues(ctx, state, instr, 'sp', removed, removed.length, loc);
               return { state: res.state, value: res.ref };
             }
@@ -2023,7 +2030,7 @@ function createArrayBuiltins(deps) {
               fields: Object.freeze(nf),
               meta: Object.freeze(nextMeta),
             }));
-            state = replaceHeapCell(state, tv.objId, newCell, weak);
+            state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
             const res = allocArrayFromValues(
               ctx, state, instr, 'sp', info.joinedElems ? [info.joinedElems] : [], null, loc
             );
@@ -2168,7 +2175,7 @@ function createArrayBuiltins(deps) {
               Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
               'splitSource', 'splitSep'
             );
-            state = replaceHeapCell(state, tv.objId, newCell, weak);
+            state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
             return { state, value: tv };
           }
           case 'sort': {
@@ -2192,7 +2199,7 @@ function createArrayBuiltins(deps) {
                 Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
                 'splitSource', 'splitSep'
               );
-              state = replaceHeapCell(state, tv.objId, newCell, weak);
+              state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
               return { state, value: tv };
             }
             if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined) && info.joinedElems) {
@@ -2234,7 +2241,7 @@ function createArrayBuiltins(deps) {
               if (Object.keys(nextMeta).length > 0) baseObj.meta = Object.freeze(nextMeta);
               else delete baseObj.meta;
               if (nextAbsent && nextAbsent.size > 0) baseObj.maybeAbsentFields = D.freezeSet(nextAbsent);
-              state = replaceHeapCell(state, tv.objId, Object.freeze(baseObj), weak);
+              state = replaceHeapCell(state, tv.objId, Object.freeze(baseObj), mutWeak);
             }
             return { state, value: tv };
           }
@@ -2263,7 +2270,7 @@ function createArrayBuiltins(deps) {
                 const dstKey = String(to + i);
                 if (!snap[i].present) {
                   // ECMA-262 §23.1.3.4: copying a sparse hole deletes the destination index.
-                  if (!weak) {
+                  if (!mutWeak) {
                     delete nf[dstKey];
                     if (nextAbsent) nextAbsent.delete(dstKey);
                   } else if (hasOwn(nf, dstKey)) {
@@ -2271,7 +2278,7 @@ function createArrayBuiltins(deps) {
                     nextAbsent.add(dstKey);
                   }
                 } else {
-                  nf[dstKey] = weak && hasOwn(nf, dstKey) ? D.join(nf[dstKey], snap[i].val) : snap[i].val;
+                  nf[dstKey] = mutWeak && hasOwn(nf, dstKey) ? D.join(nf[dstKey], snap[i].val) : snap[i].val;
                 }
               }
             } else if (info.joinedElems) {
@@ -2283,7 +2290,7 @@ function createArrayBuiltins(deps) {
             if (nextAbsent && nextAbsent.size > 0) baseObj.maybeAbsentFields = D.freezeSet(nextAbsent);
             else delete baseObj.maybeAbsentFields;
             const newCell = D.cellDeleteMeta(Object.freeze(baseObj), 'splitSource', 'splitSep');
-            state = replaceHeapCell(state, tv.objId, newCell, weak);
+            state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
             return { state, value: tv };
           }
           case 'forEach':

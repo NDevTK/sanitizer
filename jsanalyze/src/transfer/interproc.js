@@ -1968,7 +1968,20 @@ function createInterproc(deps) {
     // callee never transitively accesses global heap, its result is
     // heap-independent and can cache across arbitrary heap tags.
     const eff = effectSummaryOf(ctx, calleeFn);
-    const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, eff.usedSlotKeys);
+    let slotFilterKeys = eff.usedSlotKeys;
+    let accessorNeedsSlots = false;
+    if (eff.accessesProps && slotFilterKeys !== null) {
+      if (ctx._accessorSlotKeysWildcard) {
+        slotFilterKeys = null;
+        accessorNeedsSlots = true;
+      } else if (ctx._accessorSlotKeys && ctx._accessorSlotKeys.size > 0) {
+        const combined = new Set(slotFilterKeys);
+        for (const sk of ctx._accessorSlotKeys) combined.add(sk);
+        slotFilterKeys = combined;
+        accessorNeedsSlots = true;
+      }
+    }
+    const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
     const valueHasHeapHandle = (root) => {
       if (!root) return false;
       const stack = [root];
@@ -2023,16 +2036,16 @@ function createInterproc(deps) {
     let effLiveSlotsKey = '';
     if (cacheAllowed && mergedLiveSlots &&
         ((closureCaptures && closureCaptures.length > 0) ||
-         eff.hasNestedFunc || eff.readsClosureSlots)) {
-      if (eff.usedSlotKeys !== null) {
+         eff.hasNestedFunc || eff.readsClosureSlots || accessorNeedsSlots)) {
+      if (slotFilterKeys !== null) {
         const relKeys = [];
-        for (const sk of eff.usedSlotKeys) {
+        for (const sk of slotFilterKeys) {
           if (mergedLiveSlots[sk] !== undefined) relKeys.push(sk);
         }
         if (closureCaptures && closureCaptures.length > 0) {
           for (let ci = 0; ci < closureCaptures.length; ci++) {
             const sk = closureCaptures[ci] && closureCaptures[ci].slotKey;
-            if (sk && mergedLiveSlots[sk] !== undefined && !eff.usedSlotKeys.has(sk)) {
+            if (sk && mergedLiveSlots[sk] !== undefined && !slotFilterKeys.has(sk)) {
               relKeys.push(sk);
             }
           }
@@ -2089,9 +2102,19 @@ function createInterproc(deps) {
     if (closureCaptures && closureCaptures.length > 0) {
       for (let ci = 0; ci < closureCaptures.length; ci++) {
         const cap = closureCaptures[ci];
-        if (cap && cap.slotKey && cap.envCellId) {
-          const colonIdx = cap.slotKey.indexOf(':');
-          if (colonIdx > 0) nextEnvCells[cap.slotKey.slice(0, colonIdx)] = cap.envCellId;
+        if (!cap || !cap.slotKey) continue;
+        const colonIdx = cap.slotKey.indexOf(':');
+        if (colonIdx <= 0) continue;
+        const fnKey = cap.slotKey.slice(0, colonIdx);
+        if (cap.envCellId) {
+          nextEnvCells[fnKey] = cap.envCellId;
+        } else if (cap.envCellIds && cap.envCellIds.size > 0) {
+          // Prefer a deterministic representative when a joined closure spans multiple env cells.
+          let firstId = null;
+          for (const eid of cap.envCellIds) {
+            if (firstId === null || eid < firstId) firstId = eid;
+          }
+          if (firstId) nextEnvCells[fnKey] = firstId;
         }
       }
     }
@@ -2165,7 +2188,9 @@ function createInterproc(deps) {
           ? pureCacheKey
           : ((heapClean || !returnsObjRef) ? baseCacheKey : siteCacheKey);
         const thrownClean = !calleeResult.thrownHeap || isEmptyOverlayOver(calleeResult.thrownHeap, state.heap);
-        const writtenHeapKeys = heapClean ? null : D.overlaysDelta(state.heap, calleeResult.exitState.heap);
+        const writtenHeapKeys = heapClean
+          ? null
+          : Array.from(D.overlaysDelta(state.heap, calleeResult.exitState.heap).keys);
         calleeFn._summaryCache.set(storeKey, {
           exitHeap: heapClean ? null : calleeResult.exitState.heap,
           writtenHeapKeys,

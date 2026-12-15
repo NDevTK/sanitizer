@@ -527,7 +527,9 @@ function mkOr(a, b) {
       }
       if (!dup) terms.push(node);
     }
-    if (terms.length === 0) return mkConst(false);
+    if (terms.length === 0) {
+      return witnessOnly ? _mkFormula(mkConst(false).ast, sorts, true, { witnessOnly: true }) : mkConst(false);
+    }
     if (terms.length === 1) return _mkFormula(terms[0], sorts, true, { witnessOnly });
     let cur = terms[0];
     for (let i = 1; i < terms.length; i++) {

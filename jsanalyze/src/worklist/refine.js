@@ -86,8 +86,8 @@ function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock) {
   return { __refineSplit: true, mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock };
 }
 
-const FALSY_PRIMITIVES = Object.freeze([false, 0, 0n, '', null, undefined, NaN]);
-const FALSY_NUMBERS = Object.freeze([0, NaN]);
+const FALSY_PRIMITIVES = Object.freeze([false, 0, -0, 0n, '', null, undefined, NaN]);
+const FALSY_NUMBERS = Object.freeze([0, -0, NaN]);
 
 function narrowSingleByTruthiness(v, taken) {
   if (!v || v.kind === D.V.BOTTOM) return v;
@@ -234,7 +234,7 @@ function readExactVariantProp(state, cell, propName) {
   while (c) {
     if (seen.has(c)) return null;
     seen.add(c);
-    if (!c.fields || c.kind === 'Proxy' || c.protoUnknown || c.protos) return null;
+    if (!c.fields || c.kind === 'Proxy' || c.protoUnknown || c.protos || c.builtinBase) return null;
     if (c.getters && Object.prototype.hasOwnProperty.call(c.getters, propName)) return null;
     if (D.cellMeta(c, 'any') || D.cellMeta(c, 'opaqueSource') ||
         D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'widened')) {
@@ -247,7 +247,21 @@ function readExactVariantProp(state, cell, propName) {
       if (!isMaybeAbsent) return acc;
     }
     if (!c.proto) {
+      if (c.nullProto) {
+        const undef = D.concrete(undefined, undefined, null);
+        return acc ? D.join(acc, undef) : undef;
+      }
+      if (c.kind !== 'Object' && c.kind !== 'object') return null;
       if (OBJECT_PROTO_KEY_SET.has(propName)) return null;
+      const objProto = D.overlayGet(state.heap, 'builtin:Object.prototype');
+      if (objProto) {
+        if ((objProto.fields && Object.prototype.hasOwnProperty.call(objProto.fields, propName)) ||
+            (objProto.getters && Object.prototype.hasOwnProperty.call(objProto.getters, propName)) ||
+            D.cellMeta(objProto, 'any') || D.cellMeta(objProto, 'computedWrite') ||
+            D.cellMeta(objProto, 'widened') || D.cellMeta(objProto, 'opaqueSource')) {
+          return null;
+        }
+      }
       const undef = D.concrete(undefined, undefined, null);
       return acc ? D.join(acc, undef) : undef;
     }

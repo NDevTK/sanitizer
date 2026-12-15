@@ -1634,6 +1634,7 @@ function createConstruct(deps) {
         origin: loc,
       });
       state = writeHeapCell(state, proxyId, pCell);
+      if (ctx) ctx._accessorSlotKeysWildcard = true;
       let pRef = D.objectRef(proxyId, pType, loc);
       if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
         pRef = D.withLabels(pRef, pTarget.labels);
@@ -2539,7 +2540,7 @@ function createConstruct(deps) {
           : '';
         const sig = ownKeys + '\x01' + maKeys;
         const prev = shapeGroups.get(sig);
-        shapeGroups.set(sig, prev ? D.joinObject(prev, c, ctx.typeDB) : c);
+        shapeGroups.set(sig, prev ? D.joinObject(prev, c, null, null, { typeDB: ctx.typeDB }) : c);
       }
       if (allHaveCell && shapeGroups.size > 1) {
         let escaped = false;
@@ -2582,20 +2583,22 @@ function createConstruct(deps) {
           return false;
         };
         if (anyThrownVal && valRefsObj(anyThrownVal)) escaped = true;
-        const deltaKeys = escaped ? [] : D.overlaysDelta(state.heap, lastExitState.heap);
-        for (let di = 0; di < deltaKeys.length && !escaped; di++) {
-          const dk = deltaKeys[di];
-          if (dk === objId) continue;
-          const dc = D.overlayGet(lastExitState.heap, dk);
-          if (!dc) continue;
-          const pids = D.cellProtoIds(dc);
-          for (let pi = 0; pi < pids.length; pi++) {
-            if (pids[pi] === objId) { escaped = true; break; }
+        if (!escaped) {
+          const delta = D.overlaysDelta(state.heap, lastExitState.heap);
+          for (const dk of delta.keys) {
+            if (dk === objId) continue;
+            const dc = D.overlayGet(lastExitState.heap, dk);
+            if (!dc) continue;
+            const pids = D.cellProtoIds(dc);
+            for (let pi = 0; pi < pids.length; pi++) {
+              if (pids[pi] === objId) { escaped = true; break; }
+            }
+            if (escaped) break;
+            D.forEachCellValue(dc, (v) => {
+              if (!escaped && valRefsObj(v)) escaped = true;
+            });
+            if (escaped) break;
           }
-          if (escaped) break;
-          D.forEachCellValue(dc, (v) => {
-            if (!escaped && valRefsObj(v)) escaped = true;
-          });
         }
         if (!escaped) {
           // Remove the unreferenced unsplit cell so subsequent invocations at the
@@ -2608,7 +2611,7 @@ function createConstruct(deps) {
             const splitId = objId + '#s' + gi;
             noteObjectAllocation(ctx, newState, splitId);
             const prevSplit = D.overlayGet(newState.heap, splitId);
-            const finalCell = prevSplit ? D.joinObject(prevSplit, groupCell, ctx.typeDB) : groupCell;
+            const finalCell = prevSplit ? D.joinObject(prevSplit, groupCell, null, null, { typeDB: ctx.typeDB }) : groupCell;
             newState = writeHeapCell(newState, splitId, finalCell);
             splitRefs.push(D.objectRef(splitId, thisRef.typeName, thisRef.provenance, thisRef.labels));
           }

@@ -1183,7 +1183,7 @@ const {
   'materializeCustomIterable', 'maybeEmitDynamicDomWriteSink', 'mergeLabelSets',
   'mergeOpaqueSourceIntoFields', 'parseSimpleCaptureRegex', 'promiseBoxFor',
   'promiseResolvedWith', 'promiseResolverValues', 'propLookupForVariant',
-  'raiseGeneratorThrow', 'recordSourceDelivery', 'replaceHeapCell',
+  'raiseGeneratorThrow', 'recordDynamicOpaqueWrite', 'recordSourceDelivery', 'replaceHeapCell',
   'resolveCallReturnViaDB', 'resolveProxyChain', 'serializeUrlSearchParamsValue',
   'siteObjId', 'unwrapPromiseValue', 'withPromiseBox', 'withSpreadTail',
   'wrapPromiseValue', 'writeHeapCell', 'writeHeapField', 'writePropCore',

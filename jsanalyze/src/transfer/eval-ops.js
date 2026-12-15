@@ -1169,23 +1169,26 @@ function createEvalOps(deps) {
         }
         if (nc.captures) {
           for (const cap of nc.captures) {
-            if (!cap || !cap.envCellId) continue;
-            const ec = D.overlayGet(state.heap, cap.envCellId);
-            const ev = ec && ec.fields ? ec.fields[cap.slotKey] : null;
-            if (ev && ev.kind === D.V.CONCRETE && typeof ev.value === 'number') observeBound(ev.value);
-            if (ev && ev.kind === D.V.OBJECT && ev.objId) {
-              const cc = D.overlayGet(state.heap, ev.objId);
-              if (cc && cc.kind === 'ClosureCell' && cc.fields && cc.fields.v) {
-                const cv = cc.fields.v;
-                if (cv.kind === D.V.CONCRETE && typeof cv.value === 'number') observeBound(cv.value);
-                if (cv.kind === D.V.OBJECT && cv.objId) {
-                  const tc = D.overlayGet(state.heap, cv.objId);
-                  if (tc && tc.fields && tc.fields.length && tc.fields.length.kind === D.V.CONCRETE) {
-                    observeBound(tc.fields.length.value);
+            if (!cap) continue;
+            const envIds = cap.envCellIds ? Array.from(cap.envCellIds) : (cap.envCellId ? [cap.envCellId] : []);
+            for (let ei = 0; ei < envIds.length; ei++) {
+              const ec = D.overlayGet(state.heap, envIds[ei]);
+              const ev = ec && ec.fields ? ec.fields[cap.slotKey] : null;
+              if (ev && ev.kind === D.V.CONCRETE && typeof ev.value === 'number') observeBound(ev.value);
+              if (ev && ev.kind === D.V.OBJECT && ev.objId) {
+                const cc = D.overlayGet(state.heap, ev.objId);
+                if (cc && cc.kind === 'ClosureCell' && cc.fields && cc.fields.v) {
+                  const cv = cc.fields.v;
+                  if (cv.kind === D.V.CONCRETE && typeof cv.value === 'number') observeBound(cv.value);
+                  if (cv.kind === D.V.OBJECT && cv.objId) {
+                    const tc = D.overlayGet(state.heap, cv.objId);
+                    if (tc && tc.fields && tc.fields.length && tc.fields.length.kind === D.V.CONCRETE) {
+                      observeBound(tc.fields.length.value);
+                    }
                   }
+                } else if (cc && cc.fields && cc.fields.length && cc.fields.length.kind === D.V.CONCRETE) {
+                  observeBound(cc.fields.length.value);
                 }
-              } else if (cc && cc.fields && cc.fields.length && cc.fields.length.kind === D.V.CONCRETE) {
-                observeBound(cc.fields.length.value);
               }
             }
           }
@@ -1231,14 +1234,17 @@ function createEvalOps(deps) {
           const nc = nextClosures[ci];
           if (!nc.captures) continue;
           for (const cap of nc.captures) {
-            if (!cap || !cap.envCellId) continue;
-            const ec = D.overlayGet(st.heap, cap.envCellId);
-            const ev = ec && ec.fields ? ec.fields[cap.slotKey] : null;
-            if (ev && ev.kind === D.V.OBJECT && ev.objId) {
-              const cc = D.overlayGet(st.heap, ev.objId);
-              if (cc && cc.kind === 'ClosureCell' && cc.fields && cc.fields.v) {
-                checkVal(cc.fields.v);
-                parts.push('c:' + cap.slotKey + '=' + D.valueFingerprint(cc.fields.v, true));
+            if (!cap) continue;
+            const envIds = cap.envCellIds ? Array.from(cap.envCellIds).sort() : (cap.envCellId ? [cap.envCellId] : []);
+            for (let ei = 0; ei < envIds.length; ei++) {
+              const ec = D.overlayGet(st.heap, envIds[ei]);
+              const ev = ec && ec.fields ? ec.fields[cap.slotKey] : null;
+              if (ev && ev.kind === D.V.OBJECT && ev.objId) {
+                const cc = D.overlayGet(st.heap, ev.objId);
+                if (cc && cc.kind === 'ClosureCell' && cc.fields && cc.fields.v) {
+                  checkVal(cc.fields.v);
+                  parts.push('c:' + cap.slotKey + '@' + envIds[ei] + '=' + D.valueFingerprint(cc.fields.v, true));
+                }
               }
             }
           }

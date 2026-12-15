@@ -324,13 +324,17 @@ function refineEq(value, literal) {
     return strictEq(value.value, literal) ? value : BOTTOM_VALUE;
   }
   if (value.kind === V.ONE_OF) {
+    const kept = [];
     for (let i = 0; i < value.values.length; i++) {
       if (strictEq(value.values[i], literal)) {
-        const c = concrete(literal, value.typeName, value.provenance, value.labels);
-        return preserveValueMeta(value, c);
+        kept.push(value.values[i]);
       }
     }
-    return BOTTOM_VALUE;
+    if (kept.length === 0) return BOTTOM_VALUE;
+    const base = kept.length === 1
+      ? concrete(kept[0], value.typeName, value.provenance, value.labels)
+      : oneOf(kept, value.typeName, value.provenance, value.labels);
+    return preserveValueMeta(value, base);
   }
   return value;
 }
@@ -1185,6 +1189,7 @@ function inferTypeName(value) {
 function canonKey(v) {
   if (v === null) return 'null';
   if (v === undefined) return 'undefined';
+  if (typeof v === 'number' && Object.is(v, -0)) return 'number:-0';
   if (typeof v === 'bigint') return 'b:' + v.toString();
   if (v && typeof v === 'object' && typeof v.pattern === 'string') {
     return 're:/' + v.pattern + '/' + (typeof v.flags === 'string' ? v.flags : '');

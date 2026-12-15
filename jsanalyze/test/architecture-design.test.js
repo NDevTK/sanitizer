@@ -4047,6 +4047,100 @@ const tests = [
       assertEqual(abortName, 'AbortError', 'AbortSignal.timeout must interrupt a running analysis');
     },
   },
+  {
+    name: 'design 46: D60 soundness fixes (overlaysDelta shape-split & writtenHeapKeys, expando defineProperty/Reflect.set/Object.assign/untracked-alias, accessor liveSlots, readExactVariantProp prototypes, -0 truthiness, summary Array mutators)',
+    fn: async () => {
+      const positiveCases = [
+        // construct.js shape-splitting escape check must iterate `overlaysDelta().keys`
+        // so escaped `this` cells are never deleted from the heap.
+        ['ctor-escape-multi-shape', `
+          let leaked;
+          function Box(flag, v) { leaked = this; if (flag) { this.a = v; } else { this.b = 'safe'; } }
+          new Box(Math.random() > 0.5, location.hash);
+          document.body.innerHTML = leaked.a;`],
+        // Untracked DOM alias write must invalidate `sk:` fast-path and propagate value.
+        ['sk-untracked-alias-write', `
+          const el = document.getElementById('x');
+          const k = 'x' + Math.random();
+          el[k] = { v: 'safe' };
+          window.addEventListener('click', (ev) => {
+            ev.target[k] = { v: location.hash };
+            document.body.innerHTML = el[k].v;
+          });`],
+        // Dynamic expando keys via Object.defineProperty, Reflect.defineProperty, Reflect.set, Object.assign.
+        ['defineProperty-expando-dom', `
+          const el = document.getElementById('x');
+          const k = 'x' + Math.random();
+          Object.defineProperty(el, k, { value: { p: location.hash }, configurable: true });
+          document.body.innerHTML = el[k].p;`],
+        ['defineProperty-expando-window', `
+          const k = 'jQuery' + Math.random();
+          Object.defineProperty(window, k, { value: { payload: location.hash }, configurable: true });
+          document.body.innerHTML = window[k].payload;`],
+        ['reflect-defineProperty-expando-dom', `
+          const el = document.getElementById('x');
+          const k = 'x' + Math.random();
+          Reflect.defineProperty(el, k, { value: { p: location.hash }, configurable: true });
+          document.body.innerHTML = el[k].p;`],
+        ['reflect-set-expando-dom', `
+          const el = document.getElementById('x');
+          const k = 'x' + Math.random();
+          Reflect.set(el, k, { v: location.hash });
+          document.body.innerHTML = el[k].v;`],
+        ['object-assign-expando-dom', `
+          const el = document.getElementById('x');
+          const k = 'x' + Math.random();
+          const src = {}; src[k] = { v: location.hash };
+          Object.assign(el, src);
+          document.body.innerHTML = el[k].v;`],
+        // Helper reading a property with a getter must preserve outer liveSlots (including across repeated calls).
+        ['getter-liveSlots-across-helper', `
+          function outer() {
+            var x = 'safe';
+            var o = { get p() { return x; } };
+            function readP(obj) { return obj.p; }
+            readP(o);
+            x = location.hash;
+            document.body.innerHTML = readP(o);
+          }
+          outer();`],
+        // readExactVariantProp must not treat Array built-in methods or mutated Object.prototype as undefined.
+        ['readExactVariantProp-array-builtin', `
+          const pool = [[location.hash], { push: 1 }];
+          const x = pool[Math.floor(Math.random() * 2)];
+          if (x.push !== undefined) {
+            if (Array.isArray(x)) document.body.innerHTML = x[0];
+          }`],
+        ['readExactVariantProp-mutated-obj-proto', `
+          Object.prototype.magic = 1;
+          const pool = [{ val: location.hash }, { magic: 2, val: 'safe' }];
+          const x = pool[Math.floor(Math.random() * 2)];
+          if (x.magic === 1) document.body.innerHTML = x.val;`],
+        // Falsy Number narrowing must keep -0.
+        ['falsy-number-neg-zero-object-is', `
+          const n = window.innerWidth;
+          if (n) {} else { if (Object.is(n, -0)) document.body.innerHTML = location.hash; }`],
+        ['falsy-number-neg-zero-div', `
+          const n = window.innerWidth;
+          if (n) {} else { if (1 / n === -Infinity) document.body.innerHTML = location.hash; }`],
+        // Summary Array cell mutators must perform weak updates so sibling instances retain their elements.
+        ['summary-array-shift-preserves-sibling', `
+          const arrs = [];
+          for (let i = 0; i < 2; i++) {
+            const a = [location.hash, 'safe'];
+            arrs.push(a);
+          }
+          arrs[0].shift();
+          document.body.innerHTML = arrs[1][0];`],
+      ];
+      for (const [label, code] of positiveCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assert(res.taintFlows.length >= 1, label + ' must preserve taint flow');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

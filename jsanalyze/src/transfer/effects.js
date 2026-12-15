@@ -12,6 +12,8 @@
 
 const { OP } = require('../ir.js');
 const { freezeSet } = require('../immutable.js');
+const D = require('../domain.js');
+const { getFunctionById } = require('./primitives.js');
 
 function hasOwn(obj, k) {
   return obj != null && Object.prototype.hasOwnProperty.call(obj, k);
@@ -25,6 +27,7 @@ function hasOwn(obj, k) {
  * @property {boolean} readsClosureSlots
  * @property {boolean} writesClosureSlots
  * @property {boolean} mutatesHeap
+ * @property {boolean} accessesProps
  * @property {boolean} invokesDynamic
  * @property {boolean} hasNestedFunc
  * @property {boolean} pure
@@ -196,6 +199,7 @@ function computeModuleEffectSummaries(mod) {
       readsClosureSlots: hasNonStaticCapture,
       writesClosureSlots: false,
       mutatesHeap: false,
+      accessesProps: false,
       invokesDynamic: false,
       hasNestedFunc: false,
     };
@@ -243,8 +247,11 @@ function computeModuleEffectSummaries(mod) {
                 if (cap && cap.slotKey) slotKeys.add(cap.slotKey);
               }
             }
+          } else if (op === OP.GET_PROP || op === OP.GET_INDEX) {
+            eff.accessesProps = true;
           } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
                      op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+            eff.accessesProps = true;
             eff.mutatesHeap = true;
             if (capturedRegs.has(ins.object)) {
               eff.writesClosureSlots = true;
@@ -293,6 +300,7 @@ function computeModuleEffectSummaries(mod) {
         if (ce.readsClosureSlots && !eff.readsClosureSlots) { eff.readsClosureSlots = true; changed = true; }
         if (ce.writesClosureSlots && !eff.writesClosureSlots) { eff.writesClosureSlots = true; changed = true; }
         if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
+        if (ce.accessesProps && !eff.accessesProps) { eff.accessesProps = true; changed = true; }
         if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
         if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
         if (!eff.invokesDynamic) {
@@ -326,11 +334,56 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
   readsClosureSlots: true,
   writesClosureSlots: true,
   mutatesHeap: true,
+  accessesProps: true,
   invokesDynamic: true,
   hasNestedFunc: true,
   pure: false,
   usedSlotKeys: null,
 });
+
+// Record closure slot keys transitively reachable by an installed getter,
+// setter, or Proxy trap so callers that access heap properties (`eff.accessesProps`)
+// keep those live outer lexical slots visible in `ctx._liveSlots` and
+// `effLiveSlotsKey` without copying unrelated slots.
+function noteAccessorClosures(ctx, val) {
+  if (!ctx || ctx._accessorSlotKeysWildcard || !val) return;
+  const stack = [val];
+  const seen = new Set();
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (!v || typeof v !== 'object' || seen.has(v)) continue;
+    seen.add(v);
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) stack.push(v.variants[i]);
+      continue;
+    }
+    if (v.boundCall && v.boundCall.target) {
+      stack.push(v.boundCall.target);
+      continue;
+    }
+    if (v.kind === D.V.CLOSURE && v.functionId) {
+      const fn = ctx.module ? getFunctionById(ctx.module, v.functionId) : null;
+      const eff = fn ? effectSummaryOf(ctx, fn) : null;
+      if (!eff || eff.usedSlotKeys === null) {
+        ctx._accessorSlotKeysWildcard = true;
+        return;
+      }
+      if (!ctx._accessorSlotKeys) ctx._accessorSlotKeys = new Set();
+      for (const sk of eff.usedSlotKeys) ctx._accessorSlotKeys.add(sk);
+      if (Array.isArray(v.captures)) {
+        for (let i = 0; i < v.captures.length; i++) {
+          const c = v.captures[i];
+          if (c && c.slotKey) ctx._accessorSlotKeys.add(c.slotKey);
+        }
+      }
+      continue;
+    }
+    if (v.kind === D.V.OPAQUE || v.kind === D.V.TOP) {
+      ctx._accessorSlotKeysWildcard = true;
+      return;
+    }
+  }
+}
 
 // O(1) lookup of the transitive EffectSummary for `fn` (lazily computed per module).
 function effectSummaryOf(ctx, fn) {
@@ -403,6 +456,7 @@ function epochCacheTag(ep) {
 module.exports = {
   computeModuleEffectSummaries,
   effectSummaryOf,
+  noteAccessorClosures,
   snapshotEpochs,
   epochsChanged,
   epochCacheTag,
