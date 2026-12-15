@@ -821,6 +821,24 @@ function createInterproc(deps) {
     return D.clearThrows(state);
   }
 
+  const _fnUsesArgsCache = new WeakMap();
+  function fnUsesArguments(fn) {
+    if (!fn || !fn.cfg) return false;
+    const hit = _fnUsesArgsCache.get(fn);
+    if (hit !== undefined) return hit;
+    let uses = false;
+    for (const [, blk] of fn.cfg.blocks) {
+      const instrs = blk && blk.instructions;
+      if (!instrs) continue;
+      for (let i = 0; i < instrs.length; i++) {
+        if (instrs[i].op === OP.GET_ARGS) { uses = true; break; }
+      }
+      if (uses) break;
+    }
+    _fnUsesArgsCache.set(fn, uses);
+    return uses;
+  }
+
   async function walkCallback(ctx, state, closureValue, loc, firstParamType, handlerContext,
                               firstParamValue, extraArgs, opaqueFallback, callOpts) {
     const nativeCallee = (callOpts && callOpts.native) || null;
@@ -873,10 +891,21 @@ function createInterproc(deps) {
     const calleeKey = calleeFn
       ? (calleeFn.id || 0)
       : ('native:' + (nativeCallee._promiseResolveToken || nativeCallee._promiseRejectToken || ''));
-    const key = calleeKey + '@' +
-      (loc && loc.file ? loc.file : '') + ':' +
-      (loc && loc.pos != null ? loc.pos : 0) +
-      '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp;
+    const isZeroParamIgnorableEvent = !!(
+      calleeFn &&
+      (!calleeFn.params || calleeFn.params.length === 0) &&
+      !calleeFn.restParam &&
+      !fnUsesArguments(calleeFn) &&
+      !firstParamValue &&
+      (!extraArgs || extraArgs.length === 0) &&
+      !promiseBox
+    );
+    const key = isZeroParamIgnorableEvent
+      ? ('0p:' + calleeKey + '|p=' + pathKey + '|c=' + capFp + '|b=' + bindFp)
+      : (calleeKey + '@' +
+        (loc && loc.file ? loc.file : '') + ':' +
+        (loc && loc.pos != null ? loc.pos : 0) +
+        '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp);
     if (!ctx._registeredCallbackKeys) ctx._registeredCallbackKeys = new Set();
     if (ctx._registeredCallbackKeys.has(key)) return;
     ctx._registeredCallbackKeys.add(key);
@@ -2797,6 +2826,18 @@ function createInterproc(deps) {
       (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
        (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
     if (isUnknownCallable) {
+      for (let ai = 0; ai < effArgs.length; ai++) {
+        const av = effArgs[ai];
+        if (!av) continue;
+        const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
+        for (const target of cbTargets) {
+          await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
+            native: target.native,
+            thisValue: target.hasBoundThis ? target.thisValue : null,
+            boundArgs: target.boundArgs,
+          });
+        }
+      }
       const a = ctx.assumptions.raise(
         REASONS.OPAQUE_CALL,
         'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',

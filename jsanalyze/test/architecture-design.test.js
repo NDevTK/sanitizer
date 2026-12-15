@@ -4141,6 +4141,50 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 47: D61 Opaque(Function).call/apply thisArg isolation & 0-param callback deduplication',
+    fn: async () => {
+      // `fn.call(thisArg, cb)` where `fn` is Opaque('Function') must NOT treat
+      // `thisArg` (arg 0) as a callback invoked with opaque arguments, while
+      // still walking real callback arguments (arg 1+).
+      const noThisInvoke = `
+        function neverCalledWithSink(x) { if (x === 'secret') document.body.innerHTML = location.hash; }
+        const ext = window.unknownFn;
+        if (typeof ext === 'function') {
+          ext.call(neverCalledWithSink, 123);
+        }
+      `;
+      const rNo = await api.analyze(noThisInvoke, { z3: false });
+      assertEqual(rNo.partial, false, 'Opaque(Function).call must complete');
+      assertEqual(rNo.taintFlows.length, 0, 'Opaque(Function).call must not invoke thisArg as callback');
+
+      const realCbArg = `
+        const ext = window.unknownFn;
+        if (typeof ext === 'function') {
+          ext.call({}, function () { document.body.innerHTML = location.hash; });
+        }
+      `;
+      const rCb = await api.analyze(realCbArg, { z3: false });
+      assertEqual(rCb.partial, false, 'Opaque(Function).call with callback arg must complete');
+      assert(rCb.taintFlows.length >= 1, 'Opaque(Function).call must still walk callback arg 1+');
+
+      // Identical 0-param closure assigned to multiple XHR handlers still finds
+      // sinks inside the handler while deduplicating redundant registrations.
+      const dedupXhr = `
+        const xhr = new XMLHttpRequest();
+        const h = function () { document.body.innerHTML = xhr.responseText; };
+        xhr.onload = h;
+        xhr.onerror = h;
+        xhr.onabort = h;
+        xhr.ontimeout = h;
+        xhr.open('GET', 'https://example.com');
+        xhr.send();
+      `;
+      const rXhr = await api.analyze(dedupXhr, { z3: false });
+      assertEqual(rXhr.partial, false, 'dedup XHR 0-param handler must complete');
+      assert(rXhr.taintFlows.length >= 1, 'dedup XHR 0-param handler must preserve taint flow');
+    },
+  },
 ];
 
 module.exports = { tests };

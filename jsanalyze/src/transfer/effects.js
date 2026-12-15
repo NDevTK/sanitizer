@@ -54,6 +54,14 @@ function hasOwn(obj, k) {
  * @param {object} mod
  * @returns {Map<string, Readonly<EffectSummary>>}
  */
+const NON_CALLBACK_GLOBAL_METHODS = Object.freeze({
+  Object: new Set(['defineProperty', 'defineProperties', 'getPrototypeOf', 'setPrototypeOf', 'hasOwn', 'keys', 'values', 'entries', 'getOwnPropertyNames', 'getOwnPropertySymbols', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors', 'create', 'assign', 'freeze', 'seal', 'preventExtensions', 'isFrozen', 'isSealed', 'isExtensible', 'is', 'fromEntries']),
+  Array: new Set(['isArray', 'of']),
+  Math: new Set(['abs', 'acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh', 'cbrt', 'ceil', 'clz32', 'cos', 'cosh', 'exp', 'expm1', 'floor', 'fround', 'hypot', 'imul', 'log', 'log1p', 'log10', 'log2', 'max', 'min', 'pow', 'random', 'round', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc']),
+  Number: new Set(['isFinite', 'isInteger', 'isNaN', 'isSafeInteger', 'parseFloat', 'parseInt']),
+  Date: new Set(['now', 'parse', 'UTC']),
+});
+
 function computeModuleEffectSummaries(mod) {
   if (!mod || !Array.isArray(mod.functions)) return new Map();
   if (mod._effectSummaries instanceof Map) return mod._effectSummaries;
@@ -201,9 +209,11 @@ function computeModuleEffectSummaries(mod) {
       mutatesHeap: false,
       accessesProps: false,
       invokesDynamic: false,
+      callsDynamicUserFn: false,
       hasNestedFunc: false,
     };
     const edges = new Set();
+    const globalNameByReg = new Map();
 
     if (fn.cfg && fn.cfg.blocks) {
       // Propagate `OP.COPY` of captured static function registers too.
@@ -234,6 +244,9 @@ function computeModuleEffectSummaries(mod) {
             eff.usesThis = true;
           } else if (op === OP.GET_GLOBAL) {
             eff.readsGlobalHeap = true;
+            if (ins.dest != null && typeof ins.name === 'string') {
+              globalNameByReg.set(ins.dest, ins.name);
+            }
           } else if (op === OP.SET_GLOBAL) {
             eff.readsGlobalHeap = true;
             eff.writesGlobalHeap = true;
@@ -273,6 +286,13 @@ function computeModuleEffectSummaries(mod) {
               eff.readsGlobalHeap = true;
               eff.readsClosureSlots = true;
               eff.mutatesHeap = true;
+              const recvGlobal = (op === OP.CALL && ins.thisArg != null) ? globalNameByReg.get(ins.thisArg) : null;
+              const knownSafeMethods = (recvGlobal && !setGlobalNames.has(recvGlobal))
+                ? NON_CALLBACK_GLOBAL_METHODS[recvGlobal]
+                : null;
+              if (!(knownSafeMethods && typeof ins.methodName === 'string' && knownSafeMethods.has(ins.methodName))) {
+                eff.callsDynamicUserFn = true;
+              }
             }
           }
         }
@@ -302,8 +322,9 @@ function computeModuleEffectSummaries(mod) {
         if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
         if (ce.accessesProps && !eff.accessesProps) { eff.accessesProps = true; changed = true; }
         if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
+        if (ce.callsDynamicUserFn && !eff.callsDynamicUserFn) { eff.callsDynamicUserFn = true; changed = true; }
         if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
-        if (!eff.invokesDynamic) {
+        if (!eff.callsDynamicUserFn) {
           const cKeys = localSlotKeys.get(calleeId);
           if (cKeys && cKeys.size > 0) {
             for (const sk of cKeys) {
@@ -320,7 +341,8 @@ function computeModuleEffectSummaries(mod) {
     eff.pure = !eff.readsGlobalHeap && !eff.writesGlobalHeap &&
       !eff.readsClosureSlots && !eff.writesClosureSlots &&
       !eff.mutatesHeap && !eff.invokesDynamic;
-    eff.usedSlotKeys = eff.invokesDynamic ? null : freezeSet(localSlotKeys.get(fnId));
+    const frozenSlots = freezeSet(localSlotKeys.get(fnId));
+    eff.usedSlotKeys = eff.callsDynamicUserFn ? null : frozenSlots;
     frozen.set(fnId, Object.freeze(eff));
   }
   mod._effectSummaries = frozen;
@@ -336,6 +358,7 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
   mutatesHeap: true,
   accessesProps: true,
   invokesDynamic: true,
+  callsDynamicUserFn: true,
   hasNestedFunc: true,
   pure: false,
   usedSlotKeys: null,

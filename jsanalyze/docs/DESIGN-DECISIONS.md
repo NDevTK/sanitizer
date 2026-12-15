@@ -1592,6 +1592,13 @@ Driven by a real page (jQuery 4.1 + `$.ajax` click handler): every change below 
 - **Accessor-safe `usedSlotKeys`, prototype-safe `readExactVariantProp`, `-0` truthiness & summary Array mutators (`src/transfer/effects.js`, `src/transfer/interproc.js`, `src/transfer/alloc.js`, `src/worklist/refine.js`, `src/domain/value.js`, `src/transfer/builtins/array.js`, `src/smt.js`).**
   Tracked `eff.accessesProps` and installed getter/setter/Proxy closure slot keys (`noteAccessorClosures`) so property-reading helpers preserve live outer lexical slots across getters and summary cache keys; guarded `readExactVariantProp` against non-plain `c.kind` (`Array`/built-ins) and mutated `builtin:Object.prototype`; distinguished `-0` in `canonKey`, `refineEq`, and `FALSY_NUMBERS`/`FALSY_PRIMITIVES`; used `weak || !!cell.isSummary` across in-place `Array.prototype` mutators (`push`/`pop`/`shift`/`unshift`/`reverse`/`splice`/`fill`/`sort`/`copyWithin`); and preserved `witnessOnly` on empty `SMT.mkOr`.
 
+### D61. `Opaque('Function').call`/`.apply` `thisArg` isolation, 0-param callback deduplication & non-callback global effect precision
+
+- **Prevent `thisArg` from escaping as an opaque callback (`src/transfer/builtins/core.js`, `src/transfer.js`, `src/transfer/interproc.js`).**
+  Previously `isCallableValue` returned `false` for `Opaque(typeName: 'Function')`, causing `l.call(e, cb1, cb2)` (jQuery `Deferred.then`'s thenable probe) to fall through to the unresolved-call fallback and register `effectiveArgs[0]` (`e`, i.e., `jQuery` itself) as an `opaqueFallback` callback — invoking `jQuery(OPAQUE, OPAQUE)` across the entire library. `handleFunctionAndPromise` now handles `.call`/`.apply`/`.bind` on `Opaque('Function')` receivers, `invokeCalleeValue` walks only true callback arguments (`effArgs`, never `effThis`), and `applyCall`'s unresolved `.call`/`.apply` fallback starts scanning callback arguments at index `1`.
+- **Exact 0-parameter callback deduplication & non-callback global effects (`src/transfer/interproc.js`, `src/transfer/effects.js`).**
+  Callbacks with 0 formal parameters, no `restParam`, no `OP.GET_ARGS`, and no `firstParamValue`/`extraArgs`/`promiseBox` (such as jQuery's `o.onabort = o.onerror = o.ontimeout = t("error")`) deduplicate exact capture/path/binding matches across event names instead of walking identical closures 3× per fixpoint round. `effects.js` recognizes non-callback static global built-ins (`Object.defineProperty`, `Array.isArray`, `Math.*`, `Number.*`, `Date.*`, guarded by `!setGlobalNames.has(...)`) so setters like jQuery's `T.event.addProp` do not trigger `_accessorSlotKeysWildcard`.
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

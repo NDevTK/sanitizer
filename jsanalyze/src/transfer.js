@@ -782,7 +782,8 @@ async function applyCall(ctx, state, instr) {
   //   2. Any argument's (and reachable heap field's) labels could flow to
   //      the return value AND any argument's assumption chain could carry
   //      forward.
-  for (let ai = 0; ai < effectiveArgs.length; ai++) {
+  const opaqueCbStart = (instr.methodName === 'call' || instr.methodName === 'apply') ? 1 : 0;
+  for (let ai = opaqueCbStart; ai < effectiveArgs.length; ai++) {
     const av = effectiveArgs[ai];
     if (!av) continue;
     const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;

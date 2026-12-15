@@ -19583,7 +19583,8 @@ async function applyCall(ctx, state, instr) {
   //   2. Any argument's (and reachable heap field's) labels could flow to
   //      the return value AND any argument's assumption chain could carry
   //      forward.
-  for (let ai = 0; ai < effectiveArgs.length; ai++) {
+  const opaqueCbStart = (instr.methodName === 'call' || instr.methodName === 'apply') ? 1 : 0;
+  for (let ai = opaqueCbStart; ai < effectiveArgs.length; ai++) {
     const av = effectiveArgs[ai];
     if (!av) continue;
     const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
@@ -55719,6 +55720,14 @@ function hasOwn(obj, k) {
  * @param {object} mod
  * @returns {Map<string, Readonly<EffectSummary>>}
  */
+const NON_CALLBACK_GLOBAL_METHODS = Object.freeze({
+  Object: new Set(['defineProperty', 'defineProperties', 'getPrototypeOf', 'setPrototypeOf', 'hasOwn', 'keys', 'values', 'entries', 'getOwnPropertyNames', 'getOwnPropertySymbols', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors', 'create', 'assign', 'freeze', 'seal', 'preventExtensions', 'isFrozen', 'isSealed', 'isExtensible', 'is', 'fromEntries']),
+  Array: new Set(['isArray', 'of']),
+  Math: new Set(['abs', 'acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh', 'cbrt', 'ceil', 'clz32', 'cos', 'cosh', 'exp', 'expm1', 'floor', 'fround', 'hypot', 'imul', 'log', 'log1p', 'log10', 'log2', 'max', 'min', 'pow', 'random', 'round', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc']),
+  Number: new Set(['isFinite', 'isInteger', 'isNaN', 'isSafeInteger', 'parseFloat', 'parseInt']),
+  Date: new Set(['now', 'parse', 'UTC']),
+});
+
 function computeModuleEffectSummaries(mod) {
   if (!mod || !Array.isArray(mod.functions)) return new Map();
   if (mod._effectSummaries instanceof Map) return mod._effectSummaries;
@@ -55866,9 +55875,11 @@ function computeModuleEffectSummaries(mod) {
       mutatesHeap: false,
       accessesProps: false,
       invokesDynamic: false,
+      callsDynamicUserFn: false,
       hasNestedFunc: false,
     };
     const edges = new Set();
+    const globalNameByReg = new Map();
 
     if (fn.cfg && fn.cfg.blocks) {
       // Propagate `OP.COPY` of captured static function registers too.
@@ -55899,6 +55910,9 @@ function computeModuleEffectSummaries(mod) {
             eff.usesThis = true;
           } else if (op === OP.GET_GLOBAL) {
             eff.readsGlobalHeap = true;
+            if (ins.dest != null && typeof ins.name === 'string') {
+              globalNameByReg.set(ins.dest, ins.name);
+            }
           } else if (op === OP.SET_GLOBAL) {
             eff.readsGlobalHeap = true;
             eff.writesGlobalHeap = true;
@@ -55938,6 +55952,13 @@ function computeModuleEffectSummaries(mod) {
               eff.readsGlobalHeap = true;
               eff.readsClosureSlots = true;
               eff.mutatesHeap = true;
+              const recvGlobal = (op === OP.CALL && ins.thisArg != null) ? globalNameByReg.get(ins.thisArg) : null;
+              const knownSafeMethods = (recvGlobal && !setGlobalNames.has(recvGlobal))
+                ? NON_CALLBACK_GLOBAL_METHODS[recvGlobal]
+                : null;
+              if (!(knownSafeMethods && typeof ins.methodName === 'string' && knownSafeMethods.has(ins.methodName))) {
+                eff.callsDynamicUserFn = true;
+              }
             }
           }
         }
@@ -55967,8 +55988,9 @@ function computeModuleEffectSummaries(mod) {
         if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
         if (ce.accessesProps && !eff.accessesProps) { eff.accessesProps = true; changed = true; }
         if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
+        if (ce.callsDynamicUserFn && !eff.callsDynamicUserFn) { eff.callsDynamicUserFn = true; changed = true; }
         if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
-        if (!eff.invokesDynamic) {
+        if (!eff.callsDynamicUserFn) {
           const cKeys = localSlotKeys.get(calleeId);
           if (cKeys && cKeys.size > 0) {
             for (const sk of cKeys) {
@@ -55985,7 +56007,8 @@ function computeModuleEffectSummaries(mod) {
     eff.pure = !eff.readsGlobalHeap && !eff.writesGlobalHeap &&
       !eff.readsClosureSlots && !eff.writesClosureSlots &&
       !eff.mutatesHeap && !eff.invokesDynamic;
-    eff.usedSlotKeys = eff.invokesDynamic ? null : freezeSet(localSlotKeys.get(fnId));
+    const frozenSlots = freezeSet(localSlotKeys.get(fnId));
+    eff.usedSlotKeys = eff.callsDynamicUserFn ? null : frozenSlots;
     frozen.set(fnId, Object.freeze(eff));
   }
   mod._effectSummaries = frozen;
@@ -56001,6 +56024,7 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
   mutatesHeap: true,
   accessesProps: true,
   invokesDynamic: true,
+  callsDynamicUserFn: true,
   hasNestedFunc: true,
   pure: false,
   usedSlotKeys: null,
@@ -58850,6 +58874,24 @@ function createInterproc(deps) {
     return D.clearThrows(state);
   }
 
+  const _fnUsesArgsCache = new WeakMap();
+  function fnUsesArguments(fn) {
+    if (!fn || !fn.cfg) return false;
+    const hit = _fnUsesArgsCache.get(fn);
+    if (hit !== undefined) return hit;
+    let uses = false;
+    for (const [, blk] of fn.cfg.blocks) {
+      const instrs = blk && blk.instructions;
+      if (!instrs) continue;
+      for (let i = 0; i < instrs.length; i++) {
+        if (instrs[i].op === OP.GET_ARGS) { uses = true; break; }
+      }
+      if (uses) break;
+    }
+    _fnUsesArgsCache.set(fn, uses);
+    return uses;
+  }
+
   async function walkCallback(ctx, state, closureValue, loc, firstParamType, handlerContext,
                               firstParamValue, extraArgs, opaqueFallback, callOpts) {
     const nativeCallee = (callOpts && callOpts.native) || null;
@@ -58902,10 +58944,21 @@ function createInterproc(deps) {
     const calleeKey = calleeFn
       ? (calleeFn.id || 0)
       : ('native:' + (nativeCallee._promiseResolveToken || nativeCallee._promiseRejectToken || ''));
-    const key = calleeKey + '@' +
-      (loc && loc.file ? loc.file : '') + ':' +
-      (loc && loc.pos != null ? loc.pos : 0) +
-      '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp;
+    const isZeroParamIgnorableEvent = !!(
+      calleeFn &&
+      (!calleeFn.params || calleeFn.params.length === 0) &&
+      !calleeFn.restParam &&
+      !fnUsesArguments(calleeFn) &&
+      !firstParamValue &&
+      (!extraArgs || extraArgs.length === 0) &&
+      !promiseBox
+    );
+    const key = isZeroParamIgnorableEvent
+      ? ('0p:' + calleeKey + '|p=' + pathKey + '|c=' + capFp + '|b=' + bindFp)
+      : (calleeKey + '@' +
+        (loc && loc.file ? loc.file : '') + ':' +
+        (loc && loc.pos != null ? loc.pos : 0) +
+        '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp);
     if (!ctx._registeredCallbackKeys) ctx._registeredCallbackKeys = new Set();
     if (ctx._registeredCallbackKeys.has(key)) return;
     ctx._registeredCallbackKeys.add(key);
@@ -60826,6 +60879,18 @@ function createInterproc(deps) {
       (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
        (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
     if (isUnknownCallable) {
+      for (let ai = 0; ai < effArgs.length; ai++) {
+        const av = effArgs[ai];
+        if (!av) continue;
+        const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
+        for (const target of cbTargets) {
+          await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
+            native: target.native,
+            thisValue: target.hasBoundThis ? target.thisValue : null,
+            boundArgs: target.boundArgs,
+          });
+        }
+      }
       const a = ctx.assumptions.raise(
         REASONS.OPAQUE_CALL,
         'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
@@ -75208,7 +75273,8 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
 
   async function handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 1. Function.prototype.call / apply / bind ---
-    let tvCallable = isCallableValue(ctx, tv);
+    let tvCallable = isCallableValue(ctx, tv) ||
+      !!(tv && tv.kind === D.V.OPAQUE && tv.typeName === 'Function');
     if (!tvCallable && (m === 'call' || m === 'apply' || m === 'bind') &&
         tv && tv.kind === D.V.OBJECT && tv.objId) {
       const pCell = D.overlayGet(state.heap, tv.objId);

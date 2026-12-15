@@ -1493,7 +1493,8 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
 
   async function handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 1. Function.prototype.call / apply / bind ---
-    let tvCallable = isCallableValue(ctx, tv);
+    let tvCallable = isCallableValue(ctx, tv) ||
+      !!(tv && tv.kind === D.V.OPAQUE && tv.typeName === 'Function');
     if (!tvCallable && (m === 'call' || m === 'apply' || m === 'bind') &&
         tv && tv.kind === D.V.OBJECT && tv.objId) {
       const pCell = D.overlayGet(state.heap, tv.objId);
