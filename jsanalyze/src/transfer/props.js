@@ -1121,7 +1121,6 @@ function createProps(deps) {
           // analysed code can extend (`String.prototype.fmt = …`).
           const instType = builtinInstanceTypeOfCtor(db, obj);
           if (instType) {
-            ctx._builtinProtoTouched = true;
             return D.objectRef(builtinProtoId(instType), instType, loc);
           }
         }
@@ -2439,6 +2438,7 @@ function createProps(deps) {
           ? variant.objId
           : ((variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) ? variant.fnCell : null);
         if (!objId) continue;
+        if (typeof objId === 'string' && objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
         const cell = D.overlayGet(newState.heap, objId);
         const oldVal = D.cellMapGet(cell, targetMap, propName);
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
@@ -2733,6 +2733,9 @@ function createProps(deps) {
           continue;
         }
         // Honour Object.freeze / writable:false / Object.preventExtensions on own writes.
+        if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
+          ctx._builtinProtoTouched = true;
+        }
         if (cell) {
           const isExistingOwn = !!(cell.fields && hasOwn(cell.fields, propName));
           if (cell.frozen ||
@@ -3247,6 +3250,9 @@ function createProps(deps) {
         continue;
       }
       if (variant.kind !== D.V.OBJECT) continue;
+      if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
+        ctx._builtinProtoTouched = true;
+      }
       const cell = D.overlayGet(cur.heap, variant.objId);
       if (!cell || !cell.fields) continue;
       const isArr = cell.kind === 'Array' || variant.typeName === 'Array';

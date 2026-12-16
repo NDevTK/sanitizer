@@ -43,6 +43,7 @@ const BOTTOM_VALUE = Object.freeze({ kind: V.BOTTOM, labels: EMPTY_LABELS });
 const EMPTY_CAPS = Object.freeze([]);
 const _fpCache = new WeakMap();
 const _fpCacheNoAsm = new WeakMap();
+const _vkCache = new WeakMap();
 
 function _pairGet(memo, a, b) {
   if (!memo) return undefined;
@@ -988,12 +989,14 @@ function disjunct(variants, provenance, db, _memo) {
 
   const seenIdx = new Map();
   const unique = [];
+  const uniqueKeys = [];
   for (let i = 0; i < flat.length; i++) {
     const v = flat[i];
     const k = variantKey(v);
     if (!seenIdx.has(k)) {
       seenIdx.set(k, unique.length);
       unique.push(v);
+      uniqueKeys.push(k);
     } else {
       const idx = seenIdx.get(k);
       unique[idx] = mergeDuplicateVariant(unique[idx], v, db, _memo);
@@ -1052,11 +1055,24 @@ function disjunct(variants, provenance, db, _memo) {
     provOut = Object.freeze(allProv);
   }
 
-  unique.sort((a, b) => {
-    const ka = variantKey(a);
-    const kb = variantKey(b);
-    return ka < kb ? -1 : ka > kb ? 1 : 0;
-  });
+  if (unique.length === 2) {
+    if (uniqueKeys[0] > uniqueKeys[1]) {
+      const tmp = unique[0];
+      unique[0] = unique[1];
+      unique[1] = tmp;
+    }
+  } else {
+    const order = new Array(unique.length);
+    for (let i = 0; i < unique.length; i++) order[i] = i;
+    order.sort((ia, ib) => {
+      const ka = uniqueKeys[ia];
+      const kb = uniqueKeys[ib];
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    const sorted = new Array(unique.length);
+    for (let i = 0; i < order.length; i++) sorted[i] = unique[order[i]];
+    for (let i = 0; i < order.length; i++) unique[i] = sorted[i];
+  }
 
   const env = {
     kind: V.DISJUNCT,
@@ -1141,33 +1157,44 @@ function singleVariantKey(v) {
 
 function variantKey(root) {
   if (!root) return 'null';
-  if (root.kind !== V.DISJUNCT) return singleVariantKey(root);
+  const hit = _vkCache.get(root);
+  if (hit !== undefined) return hit;
+  if (root.kind !== V.DISJUNCT) {
+    const k = singleVariantKey(root);
+    _vkCache.set(root, k);
+    return k;
+  }
   const memo = new Map();
   const stack = [root];
   while (stack.length > 0) {
     const v = stack[stack.length - 1];
     if (!v) { stack.pop(); continue; }
-    if (memo.has(v)) { stack.pop(); continue; }
+    if (memo.has(v) || _vkCache.has(v)) { stack.pop(); continue; }
     if (v.kind !== V.DISJUNCT) {
-      memo.set(v, singleVariantKey(v));
+      const sk = singleVariantKey(v);
+      memo.set(v, sk);
+      _vkCache.set(v, sk);
       stack.pop();
       continue;
     }
     let pending = false;
     for (let i = 0; i < v.variants.length; i++) {
       const child = v.variants[i];
-      if (child && !memo.has(child)) { stack.push(child); pending = true; }
+      if (child && !memo.has(child) && !_vkCache.has(child)) { stack.push(child); pending = true; }
     }
     if (pending) continue;
     stack.pop();
     const ks = new Array(v.variants.length);
     for (let i = 0; i < v.variants.length; i++) {
-      ks[i] = v.variants[i] ? memo.get(v.variants[i]) : 'null';
+      const ch = v.variants[i];
+      ks[i] = ch ? (memo.get(ch) || _vkCache.get(ch)) : 'null';
     }
     ks.sort();
-    memo.set(v, 'D:[' + ks.join('|') + ']');
+    const dk = 'D:[' + ks.join('|') + ']';
+    memo.set(v, dk);
+    _vkCache.set(v, dk);
   }
-  return memo.get(root);
+  return memo.get(root) || _vkCache.get(root);
 }
 
 // --- Value utilities & fingerprinting -------------------------------------
@@ -1773,12 +1800,14 @@ function join(a, b, db, _memo) {
   }
 
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
-    const memo = _memo || new Map();
-    const hit = _pairGet(memo, a, b);
-    if (hit !== undefined) return hit;
+    if (_memo) {
+      const hit = _pairGet(_memo, a, b);
+      if (hit !== undefined) return hit;
+    }
     const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
-    return _pairSet(memo, a, b, attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b), db, memo), mergedIds, null));
+    const res = attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b), db, _memo), mergedIds, null);
+    return _memo ? _pairSet(_memo, a, b, res) : res;
   }
 
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
@@ -1978,32 +2007,47 @@ function leq(a, b, db, _memo) {
   if (a.kind === V.TOP) return false;
 
   if (a.kind === V.DISJUNCT) {
-    const memo = _memo || new Map();
-    const hit = _pairGet(memo, a, b);
-    if (hit !== undefined) return hit;
+    if (_memo) {
+      const hit = _pairGet(_memo, a, b);
+      if (hit !== undefined) return hit;
+    }
     const avs = a.variants;
     for (let i = 0; i < avs.length; i++) {
-      if (!leq(avs[i], b, db, memo)) return _pairSet(memo, a, b, false);
+      if (!leq(avs[i], b, db, _memo)) return _memo ? _pairSet(_memo, a, b, false) : false;
     }
-    return _pairSet(memo, a, b, true);
+    return _memo ? _pairSet(_memo, a, b, true) : true;
   }
   if (b.kind === V.DISJUNCT) {
-    const memo = _memo || new Map();
-    const hit = _pairGet(memo, a, b);
-    if (hit !== undefined) return hit;
+    if (_memo) {
+      const hit = _pairGet(_memo, a, b);
+      if (hit !== undefined) return hit;
+    }
     const bvs = b.variants;
     for (let i = 0; i < bvs.length; i++) {
-      if (leq(a, bvs[i], db, memo)) return _pairSet(memo, a, b, true);
+      if (leq(a, bvs[i], db, _memo)) return _memo ? _pairSet(_memo, a, b, true) : true;
     }
-    return _pairSet(memo, a, b, false);
+    return _memo ? _pairSet(_memo, a, b, false) : false;
   }
 
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
-    return canonKey(a.value) === canonKey(b.value);
+    const av = a.value;
+    const bv = b.value;
+    if (typeof av !== 'object' || av === null) {
+      if (typeof bv !== 'object' || bv === null) return Object.is(av, bv);
+      return false;
+    }
+    return canonKey(av) === canonKey(bv);
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
-    const key = canonKey(a.value);
+    const av = a.value;
     const bvs = b.values;
+    if (typeof av !== 'object' || av === null) {
+      for (let i = 0; i < bvs.length; i++) {
+        if (Object.is(bvs[i], av)) return true;
+      }
+      return false;
+    }
+    const key = canonKey(av);
     for (let i = 0; i < bvs.length; i++) {
       if (canonKey(bvs[i]) === key) return true;
     }

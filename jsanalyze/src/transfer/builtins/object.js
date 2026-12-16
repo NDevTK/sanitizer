@@ -796,6 +796,7 @@ function createObjectBuiltins(deps) {
                     const scOmit = os.omit;
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
                         const tc = D.overlayGet(state.heap, tgt.objId);
                         if (tc && tc.fields) {
                           const nf = Object.assign(Object.create(null), tc.fields);
@@ -815,6 +816,7 @@ function createObjectBuiltins(deps) {
                   if (srcCw) {
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
                         const tc = D.overlayGet(state.heap, tgt.objId);
                         if (tc && tc.fields) {
                           const nf = Object.assign(Object.create(null), tc.fields);
@@ -844,6 +846,7 @@ function createObjectBuiltins(deps) {
               } else if (sv && (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP)) {
                 for (const tgt of targetVariants) {
                   if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+                    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
                     const tc = D.overlayGet(state.heap, tgt.objId);
                     if (tc && tc.fields) {
                       const nf = Object.assign(Object.create(null), tc.fields);
@@ -1362,7 +1365,6 @@ function createObjectBuiltins(deps) {
           return { state, value: resVal || D.opaque([], 'Boolean', loc) };
         }
         case 'getPrototypeOf': {
-          ctx._builtinProtoTouched = true;
           let arg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const nullishKind = classifyNullishThrow(arg);
           if (nullishKind === 'definite') {
@@ -2419,6 +2421,7 @@ function createObjectBuiltins(deps) {
               }
               state = recordDynamicOpaqueWrite(ctx, state, tgt, keyVal, val, loc, isSingleDomTarget);
             } else if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
+              if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
               const tc = D.overlayGet(state.heap, tgt.objId);
               if (tc && !tc.frozen) {
                 const prevCw = D.cellMeta(tc, 'computedWrite');
@@ -2972,6 +2975,7 @@ function createObjectBuiltins(deps) {
         noteAccessorClosures(ctx, fnVal);
         for (const t of tVars) {
           if (!t || t.kind !== D.V.OBJECT || !t.objId) continue;
+          if (typeof t.objId === 'string' && t.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
           const cell0 = D.overlayGet(state.heap, t.objId);
           if (!cell0) continue;
           if (cell0.frozen || cell0.nonExtensible) {

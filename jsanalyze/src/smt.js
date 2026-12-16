@@ -322,48 +322,58 @@ function mkSym(name, sort) {
   });
 }
 
+const EMPTY_SORTS = Object.freeze(Object.create(null));
+
+// Pre-interned immutable constant formulas for the overwhelmingly common
+// concrete values (`true`, `false`, `null`, `undefined`, `""`, small integers)
+// so hot transfer/refinement paths avoid allocating & freezing fresh Formula
+// records on every constant.
+const _CONST_TRUE = _mkFormula(_AST_TRUE, EMPTY_SORTS, true, { value: { kind: 'bool', val: true } });
+const _CONST_FALSE = _mkFormula(_AST_FALSE, EMPTY_SORTS, true, { value: { kind: 'bool', val: false } });
+const _CONST_EMPTY = _mkFormula(_AST_EMPTY, EMPTY_SORTS, false, { value: { kind: 'str', val: '' }, stringResult: true });
+const _CONST_NULL = _mkFormula(_AST_FALSE, EMPTY_SORTS, true, { value: { kind: 'null', val: null }, incompatible: true });
+const _CONST_UNDEF = _mkFormula(_AST_FALSE, EMPTY_SORTS, true, { value: { kind: 'undef', val: undefined }, incompatible: true });
+const _CONST_SMALL_INTS = new Map();
+for (let _ci = -1; _ci <= 64; _ci++) {
+  _CONST_SMALL_INTS.set(_ci, _mkFormula(_ci === 0 ? _AST_ZERO : { int: _ci }, EMPTY_SORTS, false, {
+    value: { kind: 'int', val: _ci },
+  }));
+}
+
 function mkConst(value) {
   if (typeof value === 'boolean') {
-    return _mkFormula(value ? _AST_TRUE : _AST_FALSE, Object.create(null), true, {
-      value: { kind: 'bool', val: value },
-    });
+    return value ? _CONST_TRUE : _CONST_FALSE;
   }
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value)) {
-      return _mkFormula(_AST_ZERO, Object.create(null), false, {
+      return _mkFormula(_AST_ZERO, EMPTY_SORTS, false, {
         value: { kind: 'num', val: value },
         incompatible: true,
       });
     }
-    return _mkFormula(value === 0 ? _AST_ZERO : { int: value }, Object.create(null), false, {
+    if (value >= -1 && value <= 64 && !Object.is(value, -0)) {
+      return _CONST_SMALL_INTS.get(value);
+    }
+    return _mkFormula(value === 0 ? _AST_ZERO : { int: value }, EMPTY_SORTS, false, {
       value: { kind: 'int', val: value },
     });
   }
   if (typeof value === 'string') {
-    return _mkFormula(value === '' ? _AST_EMPTY : { lit: value }, Object.create(null), false, {
+    if (value === '') return _CONST_EMPTY;
+    return _mkFormula({ lit: value }, EMPTY_SORTS, false, {
       value: { kind: 'str', val: value },
       stringResult: true,
     });
   }
-  if (value === null) {
-    return _mkFormula(_AST_FALSE, Object.create(null), true, {
-      value: { kind: 'null', val: null },
-      incompatible: true,
-    });
-  }
-  if (value === undefined) {
-    return _mkFormula(_AST_FALSE, Object.create(null), true, {
-      value: { kind: 'undef', val: undefined },
-      incompatible: true,
-    });
-  }
+  if (value === null) return _CONST_NULL;
+  if (value === undefined) return _CONST_UNDEF;
   if (typeof value === 'bigint') {
-    return _mkFormula(_AST_ZERO, Object.create(null), false, {
+    return _mkFormula(_AST_ZERO, EMPTY_SORTS, false, {
       value: { kind: 'bigint', val: value },
       incompatible: true,
     });
   }
-  return _mkFormula(_AST_TRUE, Object.create(null), true, {
+  return _mkFormula(_AST_TRUE, EMPTY_SORTS, true, {
     value: { kind: 'other', val: value },
     incompatible: true,
   });

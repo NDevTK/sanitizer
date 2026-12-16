@@ -334,7 +334,10 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const dedupDom = [];
   for (const d of ctx.domMutations) {
     if (d.site) d.site = remapLocation(d.site, inlineOrigin);
-    const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '');
+    const arg0Key = (d.category === 'method' && Array.isArray(d.args) && d.args[0] && d.args[0].kind === D.V.CONCRETE)
+      ? ('|' + typeof d.args[0].value + ':' + String(d.args[0].value))
+      : '';
+    const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.category || '') + '|' + (d.targetType || '') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '') + arg0Key;
     const prev = mergedDomByKey.get(dk);
     if (prev) {
       if (d.value) {

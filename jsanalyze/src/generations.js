@@ -446,7 +446,7 @@ function enterJob(ctx, state) {
   if (!g || g.cells.size === 0 || g.current.size === 0 || !state || !state.heap) return state;
   let heap = state.heap;
   for (const id of g.cells) {
-    const cell = D.overlayGet(heap, id);
+    const cell = D.overlayGetRaw(heap, id);
     if (!cell || g.clean.has(cell)) continue;
     const next = mapCell(cell, (field) => toInstances(ctx, String(id) + '.' + field), ctx);
     if (next === cell) { g.clean.add(cell); continue; }
@@ -469,7 +469,7 @@ function leaveJob(ctx, entryState, exitState) {
   const backVal = toBasesForValue(ctx);
   const backPath = toBasesForPath(ctx);
   for (const id of ids) {
-    const cell = D.overlayGet(heap, id);
+    const cell = D.overlayGetRaw(heap, id);
     if (!cell) continue;
     const original = g.renamed.get(cell);
     if (original) { heap = D.overlaySet(heap, id, original); continue; }

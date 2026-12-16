@@ -1658,22 +1658,49 @@ function createSinks(deps) {
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = ai < prev.args.length ? prev.args[ai] : null;
         const ca = ai < snappedArgs.length ? snappedArgs[ai] : null;
-        prev.args[ai] = (pa && ca) ? joinCallArgWithProps(pa, ca) : (pa || ca);
+        if (pa === ca) continue;
+        if (pa && ca) {
+          if (!needsHeapSnapshot && !pa.props && !pa.entries && !pa.blobContent &&
+              !ca.props && !ca.entries && !ca.blobContent) {
+            if (!D.leq(ca, pa, ctx.typeDB)) {
+              prev.args[ai] = D.join(pa, ca, ctx.typeDB);
+            }
+          } else {
+            prev.args[ai] = joinCallArgWithProps(pa, ca);
+          }
+        } else {
+          prev.args[ai] = pa || ca;
+        }
       }
-      if (thisValue) {
-        prev.thisArg = prev.thisArg ? D.join(prev.thisArg, thisValue) : thisValue;
+      if (thisValue && prev.thisArg !== thisValue) {
+        if (!prev.thisArg) {
+          prev.thisArg = thisValue;
+        } else if (!D.leq(thisValue, prev.thisArg, ctx.typeDB)) {
+          prev.thisArg = D.join(prev.thisArg, thisValue, ctx.typeDB);
+        }
       }
       if (resolvedMeta && prev.resolved) {
         const pr = prev.resolved;
-        prev.resolved = Object.freeze({
-          isUserClosure: !!(pr.isUserClosure && resolvedMeta.isUserClosure),
-          targetType: pr.targetType || resolvedMeta.targetType || null,
-          prop: pr.prop || resolvedMeta.prop || null,
-          effect: pr.effect || resolvedMeta.effect || null,
-          returnType: pr.returnType || resolvedMeta.returnType || null,
-        });
+        const nextUser = !!(pr.isUserClosure && resolvedMeta.isUserClosure);
+        const nextType = pr.targetType || resolvedMeta.targetType || null;
+        const nextProp = pr.prop || resolvedMeta.prop || null;
+        const nextEff = pr.effect || resolvedMeta.effect || null;
+        const nextRet = pr.returnType || resolvedMeta.returnType || null;
+        if (nextUser !== pr.isUserClosure || nextType !== pr.targetType ||
+            nextProp !== pr.prop || nextEff !== pr.effect || nextRet !== pr.returnType) {
+          prev.resolved = Object.freeze({
+            isUserClosure: nextUser,
+            targetType: nextType,
+            prop: nextProp,
+            effect: nextEff,
+            returnType: nextRet,
+          });
+        }
       }
-      prev.pathFormula = D.joinPaths(prev.pathFormula, ctx.currentPath || null);
+      const curPath = ctx.currentPath || null;
+      if (prev.pathFormula !== curPath) {
+        prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
+      }
       return;
     }
 
@@ -1733,7 +1760,32 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
-    ctx.domMutations.push({
+    if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
+    const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
+      ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
+      : '';
+    const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|m|' + domType + '|' + instr.methodName + arg0Key;
+    const prev = ctx._domMutationsByKey.get(dk);
+    if (prev) {
+      if (thisValue && prev.target !== thisValue && !D.leq(thisValue, prev.target, ctx.typeDB)) {
+        prev.target = D.join(prev.target, thisValue, ctx.typeDB);
+      }
+      const maxLen = Math.max(prev.args.length, argValues.length);
+      for (let ai = 0; ai < maxLen; ai++) {
+        const pa = ai < prev.args.length ? prev.args[ai] : null;
+        const ca = ai < argValues.length ? argValues[ai] : null;
+        if (pa === ca) continue;
+        if (pa && ca) {
+          if (!D.leq(ca, pa, ctx.typeDB)) prev.args[ai] = D.join(pa, ca, ctx.typeDB);
+        } else {
+          prev.args[ai] = pa || ca;
+        }
+      }
+      const curPath = ctx.currentPath || null;
+      if (prev.pathFormula !== curPath) prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
+      return;
+    }
+    const rec = {
       kind: instr.methodName,
       category: 'method',
       targetType: domType,
@@ -1741,7 +1793,9 @@ function createSinks(deps) {
       args: argValues.slice(),
       site: loc,
       pathFormula: ctx.currentPath || null,
-    });
+    };
+    ctx._domMutationsByKey.set(dk, rec);
+    ctx.domMutations.push(rec);
   }
 
   // recordDomMutationForWrite — SetProp analogue of
@@ -1762,7 +1816,26 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
-    ctx.domMutations.push({
+    if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
+    const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
+    const prev = ctx._domMutationsByKey.get(dk);
+    if (prev) {
+      if (obj && prev.target !== obj && !D.leq(obj, prev.target, ctx.typeDB)) {
+        prev.target = D.join(prev.target, obj, ctx.typeDB);
+      }
+      const pa = prev.args[0];
+      if (pa !== val) {
+        if (pa && val) {
+          if (!D.leq(val, pa, ctx.typeDB)) prev.args[0] = D.join(pa, val, ctx.typeDB);
+        } else {
+          prev.args[0] = pa || val;
+        }
+      }
+      const curPath = ctx.currentPath || null;
+      if (prev.pathFormula !== curPath) prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
+      return;
+    }
+    const rec = {
       kind: propName,
       category: 'property-set',
       targetType: domType,
@@ -1770,7 +1843,9 @@ function createSinks(deps) {
       args: [val],
       site: loc,
       pathFormula: ctx.currentPath || null,
-    });
+    };
+    ctx._domMutationsByKey.set(dk, rec);
+    ctx.domMutations.push(rec);
   }
 
   function isDomMutationType(ctx, typeName) {
@@ -1816,12 +1891,18 @@ function createSinks(deps) {
           ? thisValue.typeName + '.' + instr.methodName
           : instr.methodName)
       : (instr.calleeName || '<anonymous>');
+    if (!ctx._stringLiteralKeys) ctx._stringLiteralKeys = new Set();
+    const locPrefix = loc ? (loc.file + ':' + loc.pos) : '?';
     for (let i = 0; i < argValues.length; i++) {
       const a = argValues[i];
       if (!a || a.kind !== D.V.CONCRETE || typeof a.value !== 'string') continue;
+      const context = base + '/' + i;
+      const sk = locPrefix + '|' + context + '|' + a.value;
+      if (ctx._stringLiteralKeys.has(sk)) continue;
+      ctx._stringLiteralKeys.add(sk);
       ctx.stringLiterals.push({
         value: a.value,
-        context: base + '/' + i,
+        context,
         site: loc,
         sinkKind: null,
       });
@@ -1834,9 +1915,14 @@ function createSinks(deps) {
     if (!ctx.stringLiterals) return;
     if (!val || val.kind !== D.V.CONCRETE || typeof val.value !== 'string') return;
     const typeName = obj && obj.typeName ? obj.typeName : '<anonymous>';
+    const context = typeName + '.' + propName;
+    if (!ctx._stringLiteralKeys) ctx._stringLiteralKeys = new Set();
+    const sk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|' + context + '|' + val.value;
+    if (ctx._stringLiteralKeys.has(sk)) return;
+    ctx._stringLiteralKeys.add(sk);
     ctx.stringLiterals.push({
       value: val.value,
-      context: typeName + '.' + propName,
+      context,
       site: loc,
       sinkKind: null,
     });

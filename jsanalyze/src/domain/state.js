@@ -14,6 +14,8 @@ const {
   flushMutableOverlayInPlace,
   overlayToTrie,
   overlayGet,
+  overlayGetRaw,
+  overlayWithReadLog,
   overlaySet,
   overlayMergeMap,
   overlaysDelta,
@@ -674,8 +676,8 @@ function joinStatesCore(a, b, combine, opts) {
     const heapDelta = overlaysDelta(a.heap, b.heap);
     let newHeapOwn = null;
     for (const id of heapDelta.keys) {
-      const oa = overlayGet(a.heap, id);
-      const ob = overlayGet(b.heap, id);
+      const oa = overlayGetRaw(a.heap, id);
+      const ob = overlayGetRaw(b.heap, id);
       let joined;
       if (!oa) joined = ob;
       else if (!ob) joined = oa;
@@ -686,6 +688,9 @@ function joinStatesCore(a, b, combine, opts) {
       }
     }
     if (newHeapOwn) newHeap = overlayMergeMap(newHeap, newHeapOwn);
+    if (newHeap._readLog === undefined && b.heap && b.heap._readLog !== undefined) {
+      newHeap = overlayWithReadLog(newHeap, b.heap._readLog);
+    }
   }
 
   const seen = new Set(a.assumptionIds);
@@ -747,9 +752,9 @@ function stateLeq(a, b, db) {
   }
   const heapDelta = overlaysDelta(a.heap, b.heap);
   for (const k of heapDelta.keys) {
-    const ca = overlayGet(a.heap, k);
+    const ca = overlayGetRaw(a.heap, k);
     if (!ca) continue;
-    const cb = overlayGet(b.heap, k);
+    const cb = overlayGetRaw(b.heap, k);
     if (!cb || !objectCellLeq(ca, cb, db)) return false;
   }
   return true;
@@ -1133,7 +1138,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     if (!heapOwn) heapOwn = new Map();
     for (let i = 0; i < freshIncomingHeapKeys.length; i++) {
       const fk = freshIncomingHeapKeys[i];
-      heapOwn.set(fk, overlayGet(incoming.heap, fk));
+      heapOwn.set(fk, overlayGetRaw(incoming.heap, fk));
     }
     if (totalDiffs >= 1) liveChanged = true;
   }

@@ -579,9 +579,21 @@ const EMPTY_FROZEN_OVERLAY = Object.freeze({
   _mutable: false,
 });
 
-function makeFrozenOverlay(trie) {
-  if (!trie) return EMPTY_FROZEN_OVERLAY;
-  return { own: EMPTY_OVERLAY_MAP, parent: null, _trie: trie, _ver: 0, _mutable: false };
+function makeFrozenOverlay(trie, readLog) {
+  if (!trie && !readLog) return EMPTY_FROZEN_OVERLAY;
+  const ov = { own: EMPTY_OVERLAY_MAP, parent: null, _trie: trie || null, _ver: 0, _mutable: false };
+  if (readLog !== undefined) ov._readLog = readLog;
+  return ov;
+}
+
+function overlayWithReadLog(overlay, readLog) {
+  return makeFrozenOverlay(overlayToTrie(overlay), readLog);
+}
+
+function overlayWithoutReadLog(overlay) {
+  if (!overlay) return EMPTY_FROZEN_OVERLAY;
+  if (overlay._readLog === undefined) return freezeOverlay(overlay);
+  return makeFrozenOverlay(overlayToTrie(overlay));
 }
 
 function overlayToTrie(overlay) {
@@ -595,10 +607,10 @@ function freezeOverlay(overlay) {
   if (overlay._trie !== undefined && !overlay._mutable && (!overlay.own || overlay.own.size === 0)) {
     return overlay;
   }
-  if (overlay._mutable && overlay.own.size === 0 && overlay.parent) {
+  if (overlay._mutable && overlay.own.size === 0 && overlay.parent && overlay.parent._readLog === overlay._readLog) {
     return overlay.parent;
   }
-  return makeFrozenOverlay(overlayToTrie(overlay));
+  return makeFrozenOverlay(overlayToTrie(overlay), overlay._readLog);
 }
 
 function createEmptyOverlay() {
@@ -607,7 +619,9 @@ function createEmptyOverlay() {
 
 function overlayChild(parent) {
   const frozen = freezeOverlay(parent);
-  return { own: new Map(), parent: frozen, _trie: frozen._trie, _ver: 0, _mutable: true };
+  const ov = { own: new Map(), parent: frozen, _trie: frozen._trie, _ver: 0, _mutable: true };
+  if (frozen._readLog !== undefined) ov._readLog = frozen._readLog;
+  return ov;
 }
 
 function flushMutableOverlayInPlace(overlay) {
@@ -615,9 +629,11 @@ function flushMutableOverlayInPlace(overlay) {
   if (overlay._mutable && overlay.own.size > 0) {
     overlay._trie = trieSetMany(overlay._trie, overlay.own);
     overlay.own.clear();
-    overlay.parent = makeFrozenOverlay(overlay._trie);
+    overlay.parent = makeFrozenOverlay(overlay._trie, overlay._readLog);
   }
-  return overlay._mutable ? (overlay.parent || makeFrozenOverlay(overlay._trie)) : freezeOverlay(overlay);
+  return overlay._mutable
+    ? (overlay.parent || makeFrozenOverlay(overlay._trie, overlay._readLog))
+    : freezeOverlay(overlay);
 }
 
 function overlaySet(overlay, key, value) {
@@ -627,7 +643,7 @@ function overlaySet(overlay, key, value) {
       (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
     return overlay;
   }
-  return makeFrozenOverlay(nextTrie);
+  return makeFrozenOverlay(nextTrie, overlay ? overlay._readLog : undefined);
 }
 
 function overlayDelete(overlay, key) {
@@ -638,7 +654,7 @@ function overlayDelete(overlay, key) {
       (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
     return overlay;
   }
-  return makeFrozenOverlay(nextTrie);
+  return makeFrozenOverlay(nextTrie, overlay._readLog);
 }
 
 function overlayMergeMap(overlay, map) {
@@ -649,15 +665,36 @@ function overlayMergeMap(overlay, map) {
       (!overlay.own || overlay.own.size === 0) && nextTrie === baseTrie) {
     return overlay;
   }
-  return makeFrozenOverlay(nextTrie);
+  return makeFrozenOverlay(nextTrie, overlay ? overlay._readLog : undefined);
 }
 
 function overlayFromMap(map) {
   return overlayMergeMap(EMPTY_FROZEN_OVERLAY, map);
 }
 
+function overlayGetRaw(overlay, key) {
+  if (!overlay) return undefined;
+  if (overlay._trie !== undefined) {
+    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
+      return overlay.own.get(key);
+    }
+    return trieGet(overlay._trie, key);
+  }
+  let o = overlay;
+  while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
+      return trieGet(o._trie, key);
+    }
+    if (o.own.has(key)) return o.own.get(key);
+    o = o.parent;
+  }
+  return undefined;
+}
+
 function overlayGet(overlay, key) {
   if (!overlay) return undefined;
+  if (overlay._readLog !== undefined) overlay._readLog.add(key);
   if (overlay._trie !== undefined) {
     if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
       return overlay.own.get(key);
@@ -678,6 +715,7 @@ function overlayGet(overlay, key) {
 
 function overlayHas(overlay, key) {
   if (!overlay) return false;
+  if (overlay._readLog !== undefined) overlay._readLog.add(key);
   if (overlay._trie !== undefined) {
     if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) return true;
     return trieHas(overlay._trie, key);
@@ -698,6 +736,7 @@ function overlayHas(overlay, key) {
 // for each key (skipping shadowed entries).
 function* overlayEntries(overlay) {
   if (!overlay) return;
+  if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
   if (overlay._trie !== undefined) {
     if (!overlay.own || overlay.own.size === 0) {
       yield* trieEntries(overlay._trie);
@@ -746,6 +785,7 @@ function overlayKeys(overlay) {
 
 function overlayForEach(overlay, fn) {
   if (!overlay) return;
+  if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
   if (overlay._trie !== undefined && (!overlay.own || overlay.own.size === 0)) {
     trieForEach(overlay._trie, (v, k) => fn(v, k, overlay));
     return;
@@ -755,6 +795,7 @@ function overlayForEach(overlay, fn) {
 
 function overlaySize(overlay) {
   if (!overlay) return 0;
+  if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
   if (overlay._trie !== undefined) {
     const base = trieSize(overlay._trie);
     if (!overlay.own || overlay.own.size === 0) return base;
@@ -804,6 +845,9 @@ module.exports = {
   overlayChild,
   flushMutableOverlayInPlace,
   overlayGet,
+  overlayGetRaw,
+  overlayWithReadLog,
+  overlayWithoutReadLog,
   overlayHas,
   overlaySet,
   overlayDelete,

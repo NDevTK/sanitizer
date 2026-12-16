@@ -681,7 +681,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     if (mergedMAF.size > 0) cell.maybeAbsentFields = freezeSet(mergedMAF);
   }
   if (sameAsA && !setsEqual(cell.maybeAbsentFields, a.maybeAbsentFields)) sameAsA = false;
-  if (a.isSummary || b.isSummary || isWidening) cell.isSummary = true;
+  if (a.isSummary || b.isSummary) cell.isSummary = true;
   if (a.frozen && b.frozen) cell.frozen = true;
   if (a.sealed && b.sealed) cell.sealed = true;
   if (a.nonExtensible && b.nonExtensible) cell.nonExtensible = true;

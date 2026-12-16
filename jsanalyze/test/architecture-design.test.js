@@ -4185,6 +4185,75 @@ const tests = [
       assert(rXhr.taintFlows.length >= 1, 'dedup XHR 0-param handler must preserve taint flow');
     },
   },
+  {
+    name: 'design 48: D62 read-footprint summary caching, getPrototypeOf builtinProtoTouched precision, domMutations/stringLiterals dedup, callback dirty tracking & pre-interned SMT constants',
+    fn: async () => {
+      // 1. Read-footprint summary cache invalidation soundness: mutating a cell
+      //    read by `readBox` must miss the cached summary and observe the new taint,
+      //    while mutating an unrelated object hits the footprint summary cache.
+      const fpSound = `
+        const box = { v: 'safe' };
+        const other = { n: 0 };
+        function readBox(b) { return b.v; }
+        const r1 = readBox(box);
+        other.n = 1;
+        const r2 = readBox(box);
+        box.v = location.hash;
+        const r3 = readBox(box);
+        document.body.innerHTML = r3;
+      `;
+      const rFp = await api.analyze(fpSound, { z3: false });
+      assertEqual(rFp.partial, false, 'footprint cache invalidation must complete');
+      assert(rFp.taintFlows.length >= 1, 'mutating read-footprint cell must invalidate cached summary');
+
+      // 2. Read-footprint mutating callee soundness: a mutating helper cached by
+      //    read-footprint must still apply its writes onto the caller's updated heap
+      //    without clobbering unrelated writes.
+      const fpMut = `
+        const target = { x: 'init' };
+        const side = { y: 'safe' };
+        function touch(o, v) { o.x = v; return o.x; }
+        touch(target, 'safe');
+        side.y = location.hash;
+        touch(target, 'safe');
+        document.body.innerHTML = side.y;
+      `;
+      const rFpMut = await api.analyze(fpMut, { z3: false });
+      assertEqual(rFpMut.partial, false, 'footprint mutating callee must complete');
+      assert(rFpMut.taintFlows.length >= 1, 'replayed mutating summary must preserve unrelated caller heap writes');
+
+      // 3. Object.getPrototypeOf alone must not poison builtinProtoTouched,
+      //    while a real mutation to Object.prototype still propagates.
+      const protoMut = `
+        const p = Object.getPrototypeOf({});
+        p.injected = location.hash;
+        const fresh = {};
+        document.body.innerHTML = fresh.injected;
+      `;
+      const rProto = await api.analyze(protoMut, { z3: false });
+      assertEqual(rProto.partial, false, 'mutated prototype via getPrototypeOf must complete');
+      assert(rProto.taintFlows.length >= 1, 'mutating Object.prototype via getPrototypeOf must still propagate taint');
+
+      // 4. domMutations deduplication keeps distinct setAttribute attribute names separate
+      //    while collapsing repeated identical calls in loops.
+      const domDedup = `
+        const el = document.createElement('a');
+        function setA(k, v) { el.setAttribute(k, v); }
+        for (let i = 0; i < 5; i++) {
+          setA('id', 'x');
+          setA('href', 'https://example.com');
+        }
+      `;
+      const rDom = await api.analyze(domDedup, { z3: false });
+      const setAttrs = rDom.domMutations.filter(m => m.kind === 'setAttribute');
+      assertEqual(setAttrs.length, 2, 'setAttribute with distinct concrete attr names must stay separate and dedup loop repeats');
+
+      // 5. Pre-interned SMT constants are frozen and structurally equal.
+      assert(Object.isFrozen(api.smt.mkConst(true)), 'mkConst(true) must be frozen');
+      assertEqual(api.smt.mkConst(0), api.smt.mkConst(0), 'mkConst(0) must return pre-interned singleton');
+      assertEqual(api.smt.mkConst(0).expr, '0', 'mkConst(0).expr must serialize to 0');
+    },
+  },
 ];
 
 module.exports = { tests };

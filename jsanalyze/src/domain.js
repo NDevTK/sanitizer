@@ -128,6 +128,9 @@ module.exports = {
   // Persistent 32-way HAMT overlay operations
   overlayEmpty: hamt.overlayEmpty,
   overlayGet: hamt.overlayGet,
+  overlayGetRaw: hamt.overlayGetRaw,
+  overlayWithReadLog: hamt.overlayWithReadLog,
+  overlayWithoutReadLog: hamt.overlayWithoutReadLog,
   overlayHas: hamt.overlayHas,
   overlaySet: hamt.overlaySet,
   overlayDelete: hamt.overlayDelete,

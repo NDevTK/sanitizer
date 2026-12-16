@@ -270,16 +270,20 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   const savedCalls = ctx.calls;
   const savedCallsByKey = ctx._callsByKey;
   const savedDomMut = ctx.domMutations;
+  const savedDomMutByKey = ctx._domMutationsByKey;
   const savedAssumptions = ctx.assumptions;
   const savedCbs = ctx._registeredCallbacks;
   const savedStrLits = ctx.stringLiterals;
+  const savedStrLitKeys = ctx._stringLiteralKeys;
   const uncalledCalls = [];
   try {
     ctx.taintFlows = [];
     ctx.domMutations = [];
+    ctx._domMutationsByKey = new Map();
     ctx.assumptions = new AssumptionTracker();
     ctx._registeredCallbacks = [];
     ctx.stringLiterals = [];
+    ctx._stringLiteralKeys = new Set();
     for (const ufn of module.functions) {
       if (!ufn || ufn === module.top || !ufn.cfg) continue;
       if (ufn.cfg._lastReachability && ufn.cfg._lastReachability.get(ufn.cfg.entry) === 'reachable') {
@@ -320,9 +324,11 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
     ctx.calls = savedCalls;
     ctx._callsByKey = savedCallsByKey;
     ctx.domMutations = savedDomMut;
+    ctx._domMutationsByKey = savedDomMutByKey;
     ctx.assumptions = savedAssumptions;
     ctx._registeredCallbacks = savedCbs;
     ctx.stringLiterals = savedStrLits;
+    ctx._stringLiteralKeys = savedStrLitKeys;
   }
   for (const uc of uncalledCalls) {
     ctx.calls.push(uc);
@@ -438,6 +444,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         iter++;
         let iterChanged = false;
         const applyWiden = iter > 1;
+        ctx._callbackFixpointWidening = applyWiden;
         // Promise boxes live outside the abstract state: a callback
         // that settled one changed what other reactions will read,
         // so another pass is needed even if the heap did not move.
@@ -452,18 +459,66 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (cb.onlyIfUncalled && cb.fn && ctx._invokedFns && ctx._invokedFns.has(cb.fn.id)) {
             continue;
           }
-          const cbResult = await walkCallbackGuarded(ctx, cb, persistedState, walkRegisteredCallback);
+          // Skip re-walking a callback whose read heap footprint, side-channel
+          // epochs, and captures are pointer-identical to its previous walk:
+          // walking it again is guaranteed to produce the exact same state.
+          const curPromiseEp = ctx._promiseEpoch || 0;
+          const curMutCount = ctx._mutCount || 0;
+          const curTamperEp = ctx._tamperEpoch || 0;
+          const curBpTouched = !!ctx._builtinProtoTouched;
+          if (iter > 1 && !cb._dirty && cb._lastReadSnap && !cb.promiseBox &&
+              cb._lastPromiseEpoch === curPromiseEp &&
+              cb._lastMutCount === curMutCount &&
+              cb._lastTamperEpoch === curTamperEp &&
+              cb._lastBpTouched === curBpTouched &&
+              cb._lastPath === persistedState.path) {
+            let footprintUnchanged = true;
+            const snap = cb._lastReadSnap;
+            for (let si = 0; si < snap.length; si += 2) {
+              if (D.overlayGetRaw(persistedState.heap, snap[si]) !== snap[si + 1]) {
+                footprintUnchanged = false;
+                break;
+              }
+            }
+            if (footprintUnchanged) continue;
+          }
+          const cbReadLog = new Set();
+          const preCbHeap = D.overlayWithoutReadLog(persistedState.heap);
+          const cbWalkState = D.withHeap(persistedState, D.overlayWithReadLog(preCbHeap, cbReadLog));
+          cb._dirty = false;
+          const cbResult = await walkCallbackGuarded(ctx, cb, cbWalkState, walkRegisteredCallback);
           if (!cbResult) continue;
           // A handler that ends in an uncaught throw still leaves
           // behind whatever it wrote before throwing.
           const cbEnd = jobEndState(cbResult, typeDB);
           if (!cbEnd) continue;
+          const cleanCbHeap = D.overlayWithoutReadLog(cbEnd.heap);
+          if (!cbReadLog._fullScan && !cb.promiseBox &&
+              (ctx._promiseEpoch || 0) === curPromiseEp &&
+              (ctx._mutCount || 0) === curMutCount &&
+              (ctx._tamperEpoch || 0) === curTamperEp &&
+              !!ctx._builtinProtoTouched === curBpTouched) {
+            const snap = new Array(cbReadLog.size * 2);
+            let si = 0;
+            for (const rk of cbReadLog) {
+              snap[si++] = rk;
+              snap[si++] = D.overlayGetRaw(preCbHeap, rk);
+            }
+            cb._lastReadSnap = snap;
+            cb._lastPromiseEpoch = curPromiseEp;
+            cb._lastMutCount = curMutCount;
+            cb._lastTamperEpoch = curTamperEp;
+            cb._lastBpTouched = curBpTouched;
+            cb._lastPath = persistedState.path;
+          } else {
+            cb._lastReadSnap = null;
+          }
           // Only gather live shared heap effects into persistedState —
           // a callback's local SSA registers and unreachable temporary
           // heap allocations are private to its own frame and must not
           // pollute `persistedState`.
           const prunedHeap = pruneUnreachableHeapCells(
-            cbEnd.heap, persistedState.regs, callbacks, promiseBoxRoots(ctx)
+            cleanCbHeap, persistedState.regs, callbacks, promiseBoxRoots(ctx)
           );
           const cbHeapState = Object.freeze({
             regs: persistedState.regs,
@@ -499,6 +554,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         if (callbacks.length !== nCallbacks) iterChanged = true;
         if (!iterChanged) break;
       }
+      ctx._callbackFixpointWidening = false;
       if (fixpointWidened) {
         ctx.assumptions.raise(
           REASONS.LOOP_WIDENING,

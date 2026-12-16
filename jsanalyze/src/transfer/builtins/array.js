@@ -1112,7 +1112,7 @@ function createArrayBuiltins(deps) {
               delete nextMeta.splitSep;
               if (Object.keys(nextMeta).length === 0) nextMeta = null;
             }
-            if (info.exactLen !== null && !mutWeak) {
+            if (info.exactLen !== null) {
               for (let i = 0; i < effectiveArgs.length; i++) {
                 nf[String(info.exactLen + i)] = effectiveArgs[i];
               }
@@ -1283,7 +1283,7 @@ function createArrayBuiltins(deps) {
               delete nextMeta.splitSep;
               if (Object.keys(nextMeta).length === 0) nextMeta = null;
             }
-            if (info.exactLen !== null && !mutWeak) {
+            if (info.exactLen !== null) {
               for (const k in info.fields) {
                 if (k === 'length') continue;
                 if (/^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 0xffffffff) {
