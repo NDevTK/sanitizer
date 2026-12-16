@@ -266,9 +266,18 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const dedupCalls = [];
   for (const c of ctx.calls) {
     if (c.site) c.site = remapLocation(c.site, inlineOrigin);
+    let xhrExtraKey = '';
+    const ceff = c.resolved && c.resolved.effect;
+    if (ceff && ceff.transport === 'XMLHttpRequest' &&
+        ceff.xhrOp === 'setRequestHeader' &&
+        Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+        c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+      xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+    }
     const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
       '|' + ((c.callee && c.callee.typeName) || '') +
-      '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '');
+      '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '') +
+      xhrExtraKey;
     const prev = mergedCallByKey.get(ck);
     if (prev) {
       const maxLen = Math.max((prev.args && prev.args.length) || 0, (c.args && c.args.length) || 0);

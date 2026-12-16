@@ -1628,6 +1628,15 @@ Driven by a real page (jQuery 4.1 + `$.ajax` click handler): every change below 
 - **Curated live external-library UI presets (`analyzer/index.html`, `analyzer/monaco-init.js`).**
   Added `jquery-ajax` (`External: jQuery 4.1.0 AJAX (Safe .text() + CSP/Fetch)`) and `jquery-dom-xss` (`External: jQuery 4.1.0 DOM XSS (.html/.attr vs .text)`) presets referencing live `https://code.jquery.com/jquery-4.1.0.min.js` with `fetchExternal: true` auto-enabling `#fetchExternalScripts` in `loadDemoPreset()`.
 
+### D65. Whole-URL `location.href` scheme safety, multi-element `domCell` / `for-in` precision, & POST `bodyFields` extraction
+
+- **Whole-URL scheme safety (`U:st:W`) on browser page-URL properties (`src/transfer/props.js`).**
+  Tagged `Location.href`, `Location.origin`, `Document.URL`, `Document.documentURI`, and `Document.baseURI` reads with `TF.closeAtom([TF.U_PREFIX + 'W'])` (whole-value scheme-safe without `url-origin`, transitioning immediately to unsafe `'B'` upon concatenation or substring). This eliminates jQuery 4.1.0 boot's `nh.href = location.href` URL-parser false positive (`0` findings on safe jQuery AJAX pages) while preserving flows on `location.href += hash`, `location.href.slice(...)`, `innerHTML = location.href`, and `script.src = location.href`.
+- **Distinct `domCell` preservation, per-target callback keying, & `Disjunct` `for-in` `KEY_LIST`s (`src/domain/value.js`, `src/transfer/interproc.js`, `src/transfer/eval-ops.js`, `src/transfer/cast.js`, `src/transfer/props.js`).**
+  Preserved distinct `domCell` identities in `D.join(Opaque, Opaque)` via `Disjunct` (matching `entityId`) and keyed `registerCallback`'s `baseSiteKey` by `eventTarget.domCell` so multi-button pages sharing a library event dispatcher (`$("#b1").on("click", ...); $("#b2").on("click", ...)`) never drop `domCell` or lose either handler. Extended `forInKeys` / `cast.js` / `applyGetIndex` to emit exact `Disjunct`s of `KEY_LIST`s for `for (k in objOrUndef)` (and string-typed `Opaque('Array', innerType: 'String')` on opaque fallback) so `T.cleanData`'s `for (r in t.events)` iterates exact event names without widening to `O:?`.
+- **POST `bodyFields` & per-header XHR correlation (`src/transfer/sinks.js`, `src/pipeline/finalize.js`, `consumers/fetch-trace.js`, `analyzer/monaco-init.js`, `analyzer/index.html`).**
+  Keyed `recordCallSite` and `finalize.js` on `XMLHttpRequest.setRequestHeader` by concrete lowercase header name (`|hdr=`) so looped `setRequestHeader` calls stay correlated per header; extended `fetch-trace` to extract structured `bodyFields` from `application/x-www-form-urlencoded`, JSON object, and `strPattern` POST bodies; updated `renderFetch()` to display `fields: k=v | ...` alongside `body:`; and added the `jquery-ajax-post` live CDN preset (`External: jQuery 4.1.0 AJAX POST (Form Keys/Values + CSP/Fetch)`).
+
 ## What's explicitly out of scope
 
 - Full ES2024+ coverage at feature parity with the legacy

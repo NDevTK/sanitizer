@@ -751,6 +751,13 @@ function createCast(deps) {
     }
     if (instr.castKind === 'forInKeys') {
       const loc = instrLoc(ctx, instr);
+      const wrapForInInfo = (fi) => {
+        if (!fi) return null;
+        if (fi.keyLists && fi.keyLists.length > 1) {
+          return D.disjunct(fi.keyLists.map(kl => D.keyList(kl.keys, kl.isArray, loc)), loc);
+        }
+        return D.keyList(fi.keys, fi.isArray, loc);
+      };
       if (src && src.kind === D.V.OBJECT && src.objId) {
         const pc = D.overlayGet(state.heap, src.objId);
         if (pc && pc.kind === 'Proxy') {
@@ -771,20 +778,23 @@ function createCast(deps) {
           if (chain.targets.length > 0) {
             const unwrapped = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
             const tInfo = forInKeys(state, unwrapped);
-            if (tInfo) return D.setReg(state, instr.dest, D.keyList(tInfo.keys, tInfo.isArray, loc));
+            if (tInfo) return D.setReg(state, instr.dest, wrapForInInfo(tInfo));
           }
         }
       }
       const info = forInKeys(state, src);
       if (info) {
-        return D.setReg(state, instr.dest, D.keyList(info.keys, info.isArray, loc));
+        return D.setReg(state, instr.dest, wrapForInInfo(info));
       }
       const a = ctx.assumptions.raise(
         REASONS.UNIMPLEMENTED,
         'for-in enumerates property names of an opaque or dynamic object',
         loc
       );
-      return D.setReg(state, instr.dest, D.opaque([a.id], null, loc, src && src.labels));
+      const dynKeys = Object.freeze(Object.assign(
+        {}, D.opaque([a.id], 'Array', loc, src && src.labels), { innerType: 'String' }
+      ));
+      return D.setReg(state, instr.dest, dynKeys);
     }
     if (instr.castKind === 'closeIterator') {
       const loc = instrLoc(ctx, instr);

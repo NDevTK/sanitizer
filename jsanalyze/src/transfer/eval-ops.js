@@ -128,24 +128,38 @@ function createEvalOps(deps) {
   function forInKeys(state, v) {
     if (v && v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
       let first = null;
+      let allSame = true;
       let allNullProto = true;
+      const distinctLists = [];
+      const seenSig = new Set();
       for (let i = 0; i < v.variants.length; i++) {
         const vv = v.variants[i];
         if (!vv || vv.kind === D.V.BOTTOM) continue;
         const info = forInKeysSingle(state, vv);
         if (!info) return null;
         if (!info.nullProto) allNullProto = false;
+        const sig = (info.isArray ? '1:' : '0:') + info.keys.join('\0');
+        if (!seenSig.has(sig)) {
+          seenSig.add(sig);
+          distinctLists.push({ keys: info.keys, isArray: !!info.isArray });
+        }
         if (!first) {
           first = info;
-        } else {
-          if (!!info.isArray !== !!first.isArray || info.keys.length !== first.keys.length) return null;
-          for (let ki = 0; ki < first.keys.length; ki++) {
-            if (info.keys[ki] !== first.keys[ki]) return null;
+        } else if (allSame) {
+          if (!!info.isArray !== !!first.isArray || info.keys.length !== first.keys.length) {
+            allSame = false;
+          } else {
+            for (let ki = 0; ki < first.keys.length; ki++) {
+              if (info.keys[ki] !== first.keys[ki]) { allSame = false; break; }
+            }
           }
         }
       }
       if (!first) return null;
-      return { keys: first.keys, nullProto: allNullProto, isArray: first.isArray, proto: undefined, protos: undefined };
+      if (allSame || distinctLists.length === 1) {
+        return { keys: first.keys, nullProto: allNullProto, isArray: first.isArray, proto: undefined, protos: undefined };
+      }
+      return { keyLists: distinctLists, nullProto: allNullProto, isArray: false, proto: undefined, protos: undefined };
     }
     return forInKeysSingle(state, v);
   }

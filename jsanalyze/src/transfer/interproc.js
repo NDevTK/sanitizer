@@ -946,10 +946,11 @@ function createInterproc(deps) {
     }
     const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
       (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
+    const tgKey = (eventTarget && eventTarget.domCell) ? ('|tg=' + eventTarget.domCell) : '';
     const baseSiteKey = calleeKey + '@' +
       (loc && loc.file ? loc.file : '') + ':' +
       (loc && loc.pos != null ? loc.pos : 0) +
-      '|e=' + evKey + '|t=' + (firstParamType || '') +
+      '|e=' + evKey + '|t=' + (firstParamType || '') + tgKey +
       '|bn=' + (boundArgs ? boundArgs.length : 0) +
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);

@@ -1252,6 +1252,13 @@ function createProps(deps) {
           if (!desc.source && obj.sanitizedFor && v.labels && v.labels.size > 0) {
             v = D.withSanitizedFor(v, obj.sanitizedFor);
           }
+          if (desc.source === 'url' && desc.delivery === 'location-href' &&
+              (instr.propName === 'href' || instr.propName === 'origin' ||
+               instr.propName === 'URL' || instr.propName === 'documentURI' ||
+               instr.propName === 'baseURI') &&
+              v.labels && v.labels.size > 0) {
+            v = D.withSanitizedFor(v, TF.closeAtom([TF.U_PREFIX + 'W']));
+          }
           if (resultFormula) v = D.withFormula(v, resultFormula);
           if (obj.domCell === 'dom:global:document' && instr.propName === 'defaultView') {
             return D.withDomCell(D.opaque(chainIds, 'Window', loc, resultLabels), 'dom:global:window');
@@ -1722,6 +1729,34 @@ function createProps(deps) {
     }
     if (nullThrow === 'may') state = markMayThrow(state);
     if (obj && obj.kind === D.V.DISJUNCT) {
+      // Disjunct of compiler-internal `KEY_LIST`s from `for (k in objOrNull)`:
+      // the IR loop only indexes `%keys[%idx]` after guarding `%idx < %keys.length`,
+      // so any `KEY_LIST` variant with `kl.keys.length <= idx` cannot reach this read.
+      if (obj.variants.length > 0 && obj.variants.every(v => v && v.kind === D.V.KEY_LIST)) {
+        if (key && key.kind === D.V.CONCRETE) {
+          const idx = Number(key.value);
+          if (Number.isInteger(idx) && idx >= 0) {
+            const ks = [];
+            for (let vi = 0; vi < obj.variants.length; vi++) {
+              const kl = obj.variants[vi].keys;
+              if (idx < kl.length && ks.indexOf(kl[idx]) < 0) ks.push(kl[idx]);
+            }
+            if (ks.length === 1) return D.setReg(state, instr.dest, D.concrete(ks[0], 'string', loc));
+            if (ks.length > 1) return D.setReg(state, instr.dest, D.oneOf(ks, 'string', loc));
+            return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+          }
+        }
+        const allKs = [];
+        for (let vi = 0; vi < obj.variants.length; vi++) {
+          const kl = obj.variants[vi].keys;
+          for (let ki = 0; ki < kl.length; ki++) {
+            if (allKs.indexOf(kl[ki]) < 0) allKs.push(kl[ki]);
+          }
+        }
+        if (allKs.length === 0) return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+        if (allKs.length === 1) return D.setReg(state, instr.dest, D.concrete(allKs[0], 'string', loc));
+        return D.setReg(state, instr.dest, D.oneOf(allKs, 'string', loc));
+      }
       const nonNullish = obj.variants.filter(
         v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
       );

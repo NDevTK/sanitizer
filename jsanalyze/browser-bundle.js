@@ -33033,6 +33033,9 @@ function join(a, b, db, _memo) {
     if ((a.entityId || null) !== (b.entityId || null)) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
+    if ((a.domCell || null) !== (b.domCell || null)) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
     if (a.entityId) {
       const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
       return attachProductFacets(a, facets);
@@ -48091,9 +48094,18 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const dedupCalls = [];
   for (const c of ctx.calls) {
     if (c.site) c.site = remapLocation(c.site, inlineOrigin);
+    let xhrExtraKey = '';
+    const ceff = c.resolved && c.resolved.effect;
+    if (ceff && ceff.transport === 'XMLHttpRequest' &&
+        ceff.xhrOp === 'setRequestHeader' &&
+        Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+        c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+      xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+    }
     const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
       '|' + ((c.callee && c.callee.typeName) || '') +
-      '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '');
+      '|' + ((c.callee && (c.callee.methodName || c.callee.calleeName)) || '') +
+      xhrExtraKey;
     const prev = mergedCallByKey.get(ck);
     if (prev) {
       const maxLen = Math.max((prev.args && prev.args.length) || 0, (c.args && c.args.length) || 0);
@@ -52214,6 +52226,13 @@ function createCast(deps) {
     }
     if (instr.castKind === 'forInKeys') {
       const loc = instrLoc(ctx, instr);
+      const wrapForInInfo = (fi) => {
+        if (!fi) return null;
+        if (fi.keyLists && fi.keyLists.length > 1) {
+          return D.disjunct(fi.keyLists.map(kl => D.keyList(kl.keys, kl.isArray, loc)), loc);
+        }
+        return D.keyList(fi.keys, fi.isArray, loc);
+      };
       if (src && src.kind === D.V.OBJECT && src.objId) {
         const pc = D.overlayGet(state.heap, src.objId);
         if (pc && pc.kind === 'Proxy') {
@@ -52234,20 +52253,23 @@ function createCast(deps) {
           if (chain.targets.length > 0) {
             const unwrapped = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
             const tInfo = forInKeys(state, unwrapped);
-            if (tInfo) return D.setReg(state, instr.dest, D.keyList(tInfo.keys, tInfo.isArray, loc));
+            if (tInfo) return D.setReg(state, instr.dest, wrapForInInfo(tInfo));
           }
         }
       }
       const info = forInKeys(state, src);
       if (info) {
-        return D.setReg(state, instr.dest, D.keyList(info.keys, info.isArray, loc));
+        return D.setReg(state, instr.dest, wrapForInInfo(info));
       }
       const a = ctx.assumptions.raise(
         REASONS.UNIMPLEMENTED,
         'for-in enumerates property names of an opaque or dynamic object',
         loc
       );
-      return D.setReg(state, instr.dest, D.opaque([a.id], null, loc, src && src.labels));
+      const dynKeys = Object.freeze(Object.assign(
+        {}, D.opaque([a.id], 'Array', loc, src && src.labels), { innerType: 'String' }
+      ));
+      return D.setReg(state, instr.dest, dynKeys);
     }
     if (instr.castKind === 'closeIterator') {
       const loc = instrLoc(ctx, instr);
@@ -56803,24 +56825,38 @@ function createEvalOps(deps) {
   function forInKeys(state, v) {
     if (v && v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
       let first = null;
+      let allSame = true;
       let allNullProto = true;
+      const distinctLists = [];
+      const seenSig = new Set();
       for (let i = 0; i < v.variants.length; i++) {
         const vv = v.variants[i];
         if (!vv || vv.kind === D.V.BOTTOM) continue;
         const info = forInKeysSingle(state, vv);
         if (!info) return null;
         if (!info.nullProto) allNullProto = false;
+        const sig = (info.isArray ? '1:' : '0:') + info.keys.join('\0');
+        if (!seenSig.has(sig)) {
+          seenSig.add(sig);
+          distinctLists.push({ keys: info.keys, isArray: !!info.isArray });
+        }
         if (!first) {
           first = info;
-        } else {
-          if (!!info.isArray !== !!first.isArray || info.keys.length !== first.keys.length) return null;
-          for (let ki = 0; ki < first.keys.length; ki++) {
-            if (info.keys[ki] !== first.keys[ki]) return null;
+        } else if (allSame) {
+          if (!!info.isArray !== !!first.isArray || info.keys.length !== first.keys.length) {
+            allSame = false;
+          } else {
+            for (let ki = 0; ki < first.keys.length; ki++) {
+              if (info.keys[ki] !== first.keys[ki]) { allSame = false; break; }
+            }
           }
         }
       }
       if (!first) return null;
-      return { keys: first.keys, nullProto: allNullProto, isArray: first.isArray, proto: undefined, protos: undefined };
+      if (allSame || distinctLists.length === 1) {
+        return { keys: first.keys, nullProto: allNullProto, isArray: first.isArray, proto: undefined, protos: undefined };
+      }
+      return { keyLists: distinctLists, nullProto: allNullProto, isArray: false, proto: undefined, protos: undefined };
     }
     return forInKeysSingle(state, v);
   }
@@ -59577,10 +59613,11 @@ function createInterproc(deps) {
     }
     const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
       (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
+    const tgKey = (eventTarget && eventTarget.domCell) ? ('|tg=' + eventTarget.domCell) : '';
     const baseSiteKey = calleeKey + '@' +
       (loc && loc.file ? loc.file : '') + ':' +
       (loc && loc.pos != null ? loc.pos : 0) +
-      '|e=' + evKey + '|t=' + (firstParamType || '') +
+      '|e=' + evKey + '|t=' + (firstParamType || '') + tgKey +
       '|bn=' + (boundArgs ? boundArgs.length : 0) +
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
@@ -65011,6 +65048,13 @@ function createProps(deps) {
           if (!desc.source && obj.sanitizedFor && v.labels && v.labels.size > 0) {
             v = D.withSanitizedFor(v, obj.sanitizedFor);
           }
+          if (desc.source === 'url' && desc.delivery === 'location-href' &&
+              (instr.propName === 'href' || instr.propName === 'origin' ||
+               instr.propName === 'URL' || instr.propName === 'documentURI' ||
+               instr.propName === 'baseURI') &&
+              v.labels && v.labels.size > 0) {
+            v = D.withSanitizedFor(v, TF.closeAtom([TF.U_PREFIX + 'W']));
+          }
           if (resultFormula) v = D.withFormula(v, resultFormula);
           if (obj.domCell === 'dom:global:document' && instr.propName === 'defaultView') {
             return D.withDomCell(D.opaque(chainIds, 'Window', loc, resultLabels), 'dom:global:window');
@@ -65481,6 +65525,34 @@ function createProps(deps) {
     }
     if (nullThrow === 'may') state = markMayThrow(state);
     if (obj && obj.kind === D.V.DISJUNCT) {
+      // Disjunct of compiler-internal `KEY_LIST`s from `for (k in objOrNull)`:
+      // the IR loop only indexes `%keys[%idx]` after guarding `%idx < %keys.length`,
+      // so any `KEY_LIST` variant with `kl.keys.length <= idx` cannot reach this read.
+      if (obj.variants.length > 0 && obj.variants.every(v => v && v.kind === D.V.KEY_LIST)) {
+        if (key && key.kind === D.V.CONCRETE) {
+          const idx = Number(key.value);
+          if (Number.isInteger(idx) && idx >= 0) {
+            const ks = [];
+            for (let vi = 0; vi < obj.variants.length; vi++) {
+              const kl = obj.variants[vi].keys;
+              if (idx < kl.length && ks.indexOf(kl[idx]) < 0) ks.push(kl[idx]);
+            }
+            if (ks.length === 1) return D.setReg(state, instr.dest, D.concrete(ks[0], 'string', loc));
+            if (ks.length > 1) return D.setReg(state, instr.dest, D.oneOf(ks, 'string', loc));
+            return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+          }
+        }
+        const allKs = [];
+        for (let vi = 0; vi < obj.variants.length; vi++) {
+          const kl = obj.variants[vi].keys;
+          for (let ki = 0; ki < kl.length; ki++) {
+            if (allKs.indexOf(kl[ki]) < 0) allKs.push(kl[ki]);
+          }
+        }
+        if (allKs.length === 0) return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+        if (allKs.length === 1) return D.setReg(state, instr.dest, D.concrete(allKs[0], 'string', loc));
+        return D.setReg(state, instr.dest, D.oneOf(allKs, 'string', loc));
+      }
       const nonNullish = obj.variants.filter(
         v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
       );
@@ -69325,10 +69397,19 @@ function createSinks(deps) {
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
     if (!ctx._callsByKey) ctx._callsByKey = new Map();
+    let xhrExtraKey = '';
+    if (resolvedMeta && resolvedMeta.effect &&
+        resolvedMeta.effect.transport === 'XMLHttpRequest' &&
+        resolvedMeta.effect.xhrOp === 'setRequestHeader' &&
+        argValues.length > 0 && argValues[0] &&
+        argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+      xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+    }
     const ck = (loc ? (loc.file + ':' + loc.pos) : '?') +
       '|' + (effType || '') +
       '|' + (effMethod || instr.calleeName || '') +
-      '|' + (isConstruct ? '1' : '0');
+      '|' + (isConstruct ? '1' : '0') +
+      xhrExtraKey;
     const prev = ctx._callsByKey.get(ck);
     if (prev) {
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
@@ -88953,8 +89034,8 @@ async function trace(input, options) {
       const epoch = xhrEpochByOpenCall.get(c);
       if (epoch && epoch.body != null) bodyValue = epoch.body;
     }
-    const bodyFields = canonicalizeBodyFields(bodyValue);
     const body = extractBodyString(bodyValue);
+    const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
 
     out.push({
       api: desc.api,
@@ -89329,6 +89410,100 @@ function canonicalizeBodyFields(bodyValue) {
     }
   }
   return Object.keys(merged).length > 0 ? merged : null;
+}
+
+function parseFormEncodedString(str) {
+  if (typeof str !== 'string' || !str) return null;
+  const out = Object.create(null);
+  const parts = str.split('&');
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    if (eq <= 0) return null;
+    const rawK = part.slice(0, eq).replace(/\+/g, ' ');
+    const rawV = part.slice(eq + 1).replace(/\+/g, ' ');
+    let k = rawK;
+    let v = rawV;
+    try { k = decodeURIComponent(rawK); } catch (_) { /* keep raw */ }
+    try { v = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
+    if (k in out) out[k] = mergeDistinctParts(out[k], v, ', ');
+    else out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function parseStringBodyFields(body, bodyValue, headers) {
+  let contentType = '';
+  if (headers) {
+    for (const hk in headers) {
+      if (hk.toLowerCase() === 'content-type') {
+        contentType = String(headers[hk] || '').toLowerCase();
+        break;
+      }
+    }
+  }
+  if (typeof body === 'string' && body.length > 0) {
+    const trimmed = body.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const out = Object.create(null);
+          const keys = Object.keys(parsed);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const val = parsed[k];
+            out[k] = (val !== null && typeof val === 'object') ? JSON.stringify(val) : String(val);
+          }
+          if (Object.keys(out).length > 0) return out;
+        }
+      } catch (_) {
+        // Not valid JSON; fall through to form check.
+      }
+    }
+    const isFormCt = contentType.indexOf('application/x-www-form-urlencoded') !== -1;
+    if (isFormCt || /^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$/.test(trimmed)) {
+      const form = parseFormEncodedString(trimmed);
+      if (form) return form;
+    }
+  }
+  if (bodyValue) {
+    const vs = V.variants(bodyValue);
+    const out = Object.create(null);
+    for (let i = 0; i < vs.length; i++) {
+      const bv = vs[i];
+      if (!bv || !bv.strPattern || typeof bv.strPattern.prefix !== 'string') continue;
+      const pfx = bv.strPattern.prefix;
+      if (!pfx) continue;
+      const parts = pfx.split('&');
+      for (let pi = 0; pi < parts.length; pi++) {
+        const part = parts[pi];
+        const eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        const rawK = part.slice(0, eq).replace(/\+/g, ' ');
+        const rawV = part.slice(eq + 1).replace(/\+/g, ' ');
+        let k = rawK;
+        try { k = decodeURIComponent(rawK); } catch (_) { /* keep raw */ }
+        const isTrailingDynamic = (pi === parts.length - 1);
+        let v;
+        if (isTrailingDynamic) {
+          const labs = valueLabels(bv);
+          const dynTag = labs.length > 0 ? '<tainted:' + labs.join(',') + '>' : '<dynamic>';
+          let vPre = rawV;
+          try { vPre = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
+          v = vPre ? (vPre + dynTag) : dynTag;
+        } else {
+          v = rawV;
+          try { v = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
+        }
+        if (k in out) out[k] = mergeDistinctParts(out[k], v, ' | ');
+        else out[k] = v;
+      }
+    }
+    if (Object.keys(out).length > 0) return out;
+  }
+  return null;
 }
 
 function extractBodyStringVariant(bv) {

@@ -4399,6 +4399,94 @@ const tests = [
         'numeric index read must not match non-numeric "jQuery410..." expando pattern in dom:__untracked_writes__');
     },
   },
+  {
+    name: 'design 51: D65 whole-URL location.href scheme safety (W), multi-domCell preservation & callback target separation, Disjunct for-in KEY_LISTs, & XHR setRequestHeader / string POST bodyFields',
+    fn: async () => {
+      const D = require('../src/domain.js');
+      const fetchTrace = require('../consumers/fetch-trace.js');
+
+      // 1. Direct whole-URL location.href into a.href is scheme-safe ('W' -> 0 flows),
+      //    while concatenation (location.href += hash), slice, innerHTML, and script.src still emit flows.
+      const rDirect = await api.analyze('var a = document.createElement("a"); a.href = location.href;', { z3: false });
+      assertEqual(rDirect.taintFlows.length, 0, 'direct a.href = location.href must not report javascript: XSS');
+      const rHtml = await api.analyze('document.body.innerHTML = location.href;', { z3: false });
+      assertEqual(rHtml.taintFlows.length, 1, 'innerHTML = location.href must still emit flow');
+      const rSlice = await api.analyze('var a = document.createElement("a"); a.href = location.href.slice(1);', { z3: false });
+      assertEqual(rSlice.taintFlows.length, 1, 'a.href = location.href.slice(1) must still emit flow');
+      const rScript = await api.analyze('var s = document.createElement("script"); s.src = location.href;', { z3: false });
+      assertEqual(rScript.taintFlows.length, 1, 'script.src = location.href must still emit flow');
+
+      // 2. D.join preserves distinct domCell identities in Disjunct and registerCallback keeps
+      //    per-element listeners separate so shared dispatchers reach every registered element.
+      const d1 = D.withDomCell(D.opaque([], 'HTMLButtonElement'), 'dom:getElementById(b1)');
+      const d2 = D.withDomCell(D.opaque([], 'HTMLButtonElement'), 'dom:getElementById(b2)');
+      const dj = D.join(d1, d2);
+      assertEqual(dj.kind, D.V.DISJUNCT, 'joining two distinct domCells must preserve both in Disjunct');
+      assertEqual(dj.variants.length, 2);
+
+      const rMultiBtn = await api.analyze({
+        'index.html': [
+          '<!doctype html><html><body>',
+          '<button id="b1"></button><button id="b2"></button>',
+          '<script>',
+          '  var exp = "k_" + Math.random();',
+          '  function bind(id, fn) {',
+          '    var el = document.getElementById(id);',
+          '    el[exp] = fn;',
+          '    el.addEventListener("click", function () { el[exp](); });',
+          '  }',
+          '  bind("b1", function () { document.body.innerHTML = location.hash; });',
+          '  bind("b2", function () { document.body.innerHTML = location.search; });',
+          '</script></body></html>',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(rMultiBtn.taintFlows.length, 2,
+        'shared addEventListener helper across two distinct elements must reach both handlers');
+
+      // 3. Disjunct for-in over object | undefined preserves exact string keys without O:? or undefined.
+      const rForIn = await api.analyze(`
+        const map = window.flag ? { click: 1, load: 2 } : undefined;
+        for (const k in map) {
+          if (k === undefined || typeof k !== 'string' || k === 'script') {
+            document.body.innerHTML = location.hash;
+          }
+        }
+      `, { z3: false });
+      assertEqual(rForIn.taintFlows.length, 0,
+        'for-in over Disjunct(exactObj | undefined) must iterate only exact own keys');
+
+      // 4. fetch-trace parses form-urlencoded, JSON, and strPattern POST bodyFields and keeps
+      //    looped XMLHttpRequest.setRequestHeader calls correlated per header name.
+      const fetches = await fetchTrace.trace(`
+        const x1 = new XMLHttpRequest();
+        x1.open('POST', 'https://api.example/form');
+        const hdrs = { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Mode': 'strict' };
+        for (const h in hdrs) x1.setRequestHeader(h, hdrs[h]);
+        x1.send('username=alice&role=viewer');
+
+        fetch('https://api.example/json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user: 'bob', active: true }),
+        });
+
+        fetch('https://api.example/dyn', {
+          method: 'POST',
+          body: 'user=carol&note=' + location.hash,
+        });
+      `, { z3: false });
+      assertEqual(fetches.length, 3);
+      assertEqual(fetches[0].headers['Content-Type'], 'application/x-www-form-urlencoded');
+      assertEqual(fetches[0].headers['X-Mode'], 'strict');
+      assertEqual(fetches[0].bodyFields.username, 'alice');
+      assertEqual(fetches[0].bodyFields.role, 'viewer');
+      assertEqual(fetches[1].bodyFields.user, 'bob');
+      assertEqual(fetches[1].bodyFields.active, 'true');
+      assertEqual(fetches[2].bodyFields.user, 'carol');
+      assert(String(fetches[2].bodyFields.note).includes('tainted'),
+        'dynamic strPattern POST field must surface tainted tag: ' + JSON.stringify(fetches[2].bodyFields));
+    },
+  },
 ];
 
 module.exports = { tests };

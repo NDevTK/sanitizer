@@ -614,7 +614,7 @@
         },
       },
       'jquery-ajax': {
-        label: 'External: jQuery 4.1.0 AJAX (Safe .text() + CSP/Fetch)',
+        label: 'External: jQuery 4.1.0 AJAX GET (Safe .text() + CSP/Fetch)',
         primary: 'index.html',
         fetchExternal: true,
         files: {
@@ -624,7 +624,7 @@
             '<head>',
             '  <meta charset="UTF-8">',
             '  <meta name="viewport" content="width=device-width, initial-scale=1.0">',
-            '  <title>jQuery AJAX Example</title>',
+            '  <title>jQuery AJAX GET Example</title>',
             '  <!-- Live external jQuery 4.1.0 (auto-fetched when "Fetch external" is checked) -->',
             '  <script src="https://code.jquery.com/jquery-4.1.0.min.js"></script>',
             '  <style>',
@@ -634,7 +634,7 @@
             '  </style>',
             '</head>',
             '<body>',
-            '  <h1>jQuery AJAX Request</h1>',
+            '  <h1>jQuery AJAX GET Request</h1>',
             '  <button id="request-btn" type="button">Fetch example.com</button>',
             '  <p><strong>Status:</strong> <span id="status">Idle</span></p>',
             '  <pre id="output">Click the button to send the request.</pre>',
@@ -658,6 +658,59 @@
             '              "HTTP Status: " + jqXHR.status + "\\n" +',
             '              "Details: " + (errorThrown || "Blocked by browser CORS policy or network failure.")',
             '            );',
+            '          }',
+            '        });',
+            '      });',
+            '    });',
+            '  </script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+        },
+      },
+      'jquery-ajax-post': {
+        label: 'External: jQuery 4.1.0 AJAX POST (Form Keys/Values + CSP/Fetch)',
+        primary: 'index.html',
+        fetchExternal: true,
+        files: {
+          'index.html': [
+            '<!DOCTYPE html>',
+            '<html lang="en">',
+            '<head>',
+            '  <meta charset="UTF-8">',
+            '  <meta name="viewport" content="width=device-width, initial-scale=1.0">',
+            '  <title>jQuery AJAX POST Example</title>',
+            '  <!-- Live external jQuery 4.1.0 traced through jQuery.param() -> xhr.send() -->',
+            '  <script src="https://code.jquery.com/jquery-4.1.0.min.js"></script>',
+            '  <style>',
+            '    body { font-family: system-ui, sans-serif; max-width: 700px; margin: 2rem auto; padding: 0 1rem; }',
+            '    button { padding: 0.5rem 1rem; font-size: 1rem; cursor: pointer; }',
+            '    pre { background: #f4f4f4; padding: 1rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }',
+            '  </style>',
+            '</head>',
+            '<body>',
+            '  <h1>jQuery AJAX POST Request</h1>',
+            '  <button id="post-btn" type="button">Submit Profile</button>',
+            '  <p><strong>Status:</strong> <span id="status">Idle</span></p>',
+            '  <pre id="output">Click the button to submit form keys and values.</pre>',
+            '  <script>',
+            '    $(function () {',
+            '      $("#post-btn").on("click", function () {',
+            '        $("#status").text("Submitting...");',
+            '        $.ajax({',
+            '          url: "https://example.com/api/submit",',
+            '          method: "POST",',
+            '          dataType: "text",',
+            '          data: {',
+            '            username: "alice",',
+            '            role: "viewer"',
+            '          },',
+            '          success: function (data, textStatus, jqXHR) {',
+            '            $("#status").text("Saved (HTTP " + jqXHR.status + ")");',
+            '            $("#output").text(data);',
+            '          },',
+            '          error: function (jqXHR, textStatus) {',
+            '            $("#status").text("Failed (" + textStatus + ")");',
             '          }',
             '        });',
             '      });',
@@ -2345,13 +2398,14 @@
           bEl.className = 'fetch-meta';
           bEl.textContent = 'body: ' + s.body;
           el.appendChild(bEl);
-        } else if (s.bodyFields && Object.keys(s.bodyFields).length) {
+        }
+        if (s.bodyFields && Object.keys(s.bodyFields).length) {
           var fEl = document.createElement('div');
           fEl.className = 'fetch-meta';
           var fPairs = Object.keys(s.bodyFields).map(function (fk) {
             return fk + '=' + s.bodyFields[fk];
           });
-          fEl.textContent = 'form: ' + fPairs.join(' | ');
+          fEl.textContent = (s.body == null ? 'form: ' : 'fields: ') + fPairs.join(' | ');
           el.appendChild(fEl);
         }
 

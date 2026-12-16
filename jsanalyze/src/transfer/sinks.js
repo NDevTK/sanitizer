@@ -1648,10 +1648,19 @@ function createSinks(deps) {
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
     if (!ctx._callsByKey) ctx._callsByKey = new Map();
+    let xhrExtraKey = '';
+    if (resolvedMeta && resolvedMeta.effect &&
+        resolvedMeta.effect.transport === 'XMLHttpRequest' &&
+        resolvedMeta.effect.xhrOp === 'setRequestHeader' &&
+        argValues.length > 0 && argValues[0] &&
+        argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+      xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+    }
     const ck = (loc ? (loc.file + ':' + loc.pos) : '?') +
       '|' + (effType || '') +
       '|' + (effMethod || instr.calleeName || '') +
-      '|' + (isConstruct ? '1' : '0');
+      '|' + (isConstruct ? '1' : '0') +
+      xhrExtraKey;
     const prev = ctx._callsByKey.get(ck);
     if (prev) {
       const maxLen = Math.max(prev.args.length, snappedArgs.length);

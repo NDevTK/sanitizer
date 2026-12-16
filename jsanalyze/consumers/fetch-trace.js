@@ -315,8 +315,8 @@ async function trace(input, options) {
       const epoch = xhrEpochByOpenCall.get(c);
       if (epoch && epoch.body != null) bodyValue = epoch.body;
     }
-    const bodyFields = canonicalizeBodyFields(bodyValue);
     const body = extractBodyString(bodyValue);
+    const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
 
     out.push({
       api: desc.api,
@@ -691,6 +691,100 @@ function canonicalizeBodyFields(bodyValue) {
     }
   }
   return Object.keys(merged).length > 0 ? merged : null;
+}
+
+function parseFormEncodedString(str) {
+  if (typeof str !== 'string' || !str) return null;
+  const out = Object.create(null);
+  const parts = str.split('&');
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    if (eq <= 0) return null;
+    const rawK = part.slice(0, eq).replace(/\+/g, ' ');
+    const rawV = part.slice(eq + 1).replace(/\+/g, ' ');
+    let k = rawK;
+    let v = rawV;
+    try { k = decodeURIComponent(rawK); } catch (_) { /* keep raw */ }
+    try { v = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
+    if (k in out) out[k] = mergeDistinctParts(out[k], v, ', ');
+    else out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function parseStringBodyFields(body, bodyValue, headers) {
+  let contentType = '';
+  if (headers) {
+    for (const hk in headers) {
+      if (hk.toLowerCase() === 'content-type') {
+        contentType = String(headers[hk] || '').toLowerCase();
+        break;
+      }
+    }
+  }
+  if (typeof body === 'string' && body.length > 0) {
+    const trimmed = body.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const out = Object.create(null);
+          const keys = Object.keys(parsed);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const val = parsed[k];
+            out[k] = (val !== null && typeof val === 'object') ? JSON.stringify(val) : String(val);
+          }
+          if (Object.keys(out).length > 0) return out;
+        }
+      } catch (_) {
+        // Not valid JSON; fall through to form check.
+      }
+    }
+    const isFormCt = contentType.indexOf('application/x-www-form-urlencoded') !== -1;
+    if (isFormCt || /^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$/.test(trimmed)) {
+      const form = parseFormEncodedString(trimmed);
+      if (form) return form;
+    }
+  }
+  if (bodyValue) {
+    const vs = V.variants(bodyValue);
+    const out = Object.create(null);
+    for (let i = 0; i < vs.length; i++) {
+      const bv = vs[i];
+      if (!bv || !bv.strPattern || typeof bv.strPattern.prefix !== 'string') continue;
+      const pfx = bv.strPattern.prefix;
+      if (!pfx) continue;
+      const parts = pfx.split('&');
+      for (let pi = 0; pi < parts.length; pi++) {
+        const part = parts[pi];
+        const eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        const rawK = part.slice(0, eq).replace(/\+/g, ' ');
+        const rawV = part.slice(eq + 1).replace(/\+/g, ' ');
+        let k = rawK;
+        try { k = decodeURIComponent(rawK); } catch (_) { /* keep raw */ }
+        const isTrailingDynamic = (pi === parts.length - 1);
+        let v;
+        if (isTrailingDynamic) {
+          const labs = valueLabels(bv);
+          const dynTag = labs.length > 0 ? '<tainted:' + labs.join(',') + '>' : '<dynamic>';
+          let vPre = rawV;
+          try { vPre = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
+          v = vPre ? (vPre + dynTag) : dynTag;
+        } else {
+          v = rawV;
+          try { v = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
+        }
+        if (k in out) out[k] = mergeDistinctParts(out[k], v, ' | ');
+        else out[k] = v;
+      }
+    }
+    if (Object.keys(out).length > 0) return out;
+  }
+  return null;
 }
 
 function extractBodyStringVariant(bv) {

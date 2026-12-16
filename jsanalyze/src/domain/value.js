@@ -2007,6 +2007,9 @@ function join(a, b, db, _memo) {
     if ((a.entityId || null) !== (b.entityId || null)) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
+    if ((a.domCell || null) !== (b.domCell || null)) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
     if (a.entityId) {
       const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
       return attachProductFacets(a, facets);
