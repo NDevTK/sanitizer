@@ -320,7 +320,7 @@ function createStringRegexpBuiltins(deps) {
     // and `/iu` case-folding (including U+017F 'ſ', U+212A 'K', non-ASCII
     // letters) is emitted as exact disjunctions directly over `strF`.
     let total = 0;
-    let pred = null;
+    const preds = [];
     let exactOk = true;
     for (let i = 0; i < alts.length; i++) {
       const alt = alts[i];
@@ -336,10 +336,10 @@ function createStringRegexpBuiltins(deps) {
         else if (alt.end) p = SMT.mkSuffixOf(litF, strF);
         else p = SMT.mkContains(strF, litF);
         if (!p || p.incompatible) return null;
-        pred = pred ? SMT.mkOr(pred, p) : p;
+        preds.push(p);
       }
     }
-    if (exactOk) return pred;
+    if (exactOk) return SMT.mkOrMany(preds);
     // Fallback for ASCII non-Unicode `/i` patterns whose case expansion
     // exceeds `REGEX_FINITE_LANGUAGE_LIMIT` (e.g. `/^javascript:/i`):
     // ECMA-262 non-Unicode `/i` never folds non-ASCII to ASCII, matching
@@ -348,7 +348,7 @@ function createStringRegexpBuiltins(deps) {
     if (!ci || flags.u || flags.v) return null;
     const targetF = SMT.mkApp('js.toLowerCase', [strF], { stringResult: true });
     total = 0;
-    pred = null;
+    const ciPreds = [];
     for (let i = 0; i < alts.length; i++) {
       const alt = alts[i];
       const lang = RX.enumerateLanguage(alt.body, RX.REGEX_FINITE_LANGUAGE_LIMIT);
@@ -366,10 +366,10 @@ function createStringRegexpBuiltins(deps) {
         else if (alt.end) p = SMT.mkSuffixOf(litF, targetF);
         else p = SMT.mkContains(targetF, litF);
         if (!p || p.incompatible) return null;
-        pred = pred ? SMT.mkOr(pred, p) : p;
+        ciPreds.push(p);
       }
     }
-    return pred;
+    return SMT.mkOrMany(ciPreds);
   }
 
   const PURE_CONCRETE_STR_METHODS = new Set([

@@ -1582,12 +1582,14 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals, opts) {
   const tv = D.getReg(state, targetReg);
   const tf = tv && tv.formula;
   if (tf && tf.stringResult && !tf.incompatible && allowedVals.every(v => typeof v === 'string')) {
-    let member = null;
+    const eqs = [];
+    let ok = true;
     for (let i = 0; i < allowedVals.length; i++) {
       const eq = SMT.mkCmp('===', tf, SMT.mkConst(allowedVals[i]));
-      if (!eq || eq.incompatible) { member = null; break; }
-      member = member ? SMT.mkOr(member, eq) : eq;
+      if (!eq || eq.incompatible) { ok = false; break; }
+      eqs.push(eq);
     }
+    const member = ok ? SMT.mkOrMany(eqs) : null;
     if (member) state = D.withPath(state, state.path ? SMT.mkAnd(state.path, member) : member);
   }
   return state;

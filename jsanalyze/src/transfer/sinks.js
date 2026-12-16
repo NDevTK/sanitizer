@@ -774,6 +774,7 @@ function createSinks(deps) {
     if (!ctx.taintFlows) return;
     if (ctx.taintEnabled === false) return;
     if (!value || !value.labels || value.labels.size === 0) return;
+    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
     if (isFromTrustedOrigin(ctx, value)) return;
     // A flow is dropped only when the value's sanitizer / guard facts
     // PROVE it inert for this sink class (see src/taint-facts.js): the
@@ -1661,6 +1662,9 @@ function createSinks(deps) {
       '|' + (effMethod || instr.calleeName || '') +
       '|' + (isConstruct ? '1' : '0') +
       xhrExtraKey;
+    if (resolvedMeta && resolvedMeta.effect) {
+      ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
+    }
     const prev = ctx._callsByKey.get(ck);
     if (prev) {
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
@@ -1769,6 +1773,7 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
+    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
     if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
       ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
@@ -1825,6 +1830,7 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
+    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
     if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
     const prev = ctx._domMutationsByKey.get(dk);

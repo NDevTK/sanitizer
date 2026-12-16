@@ -121,14 +121,21 @@ function callStackContains(state, frame) {
   const fRec = frame.recFp || frame.argsFp;
   let seenSameFn = false;
   let seenRecursiveSameFn = false;
+  let ancestorHasOpaqueArg = false;
+  let ancestorHasUnboundedContainer = false;
   let ancestorObjIds = null;
   let ancestorObjSites = null;
+  let ancestorNonEmptyObjSites = null;
   let ancestorScalars = null;
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
     if (f.funcId !== frame.funcId) continue;
     seenSameFn = true;
     if (f.isRecursive) seenRecursiveSameFn = true;
+    if (f.hasOpaqueArg) ancestorHasOpaqueArg = true;
+    if (f.argObjIds && f.argObjIds.size > 0 && f.nonEmptyArgObjSites && f.nonEmptyArgObjSites.size === 0) {
+      ancestorHasUnboundedContainer = true;
+    }
     if ((f.recFp || f.argsFp) === fRec) return true;
     if (frame.widenedRec && f.widenedRec &&
         frame.recParamsFp != null && f.recParamsFp === frame.recParamsFp) {
@@ -147,22 +154,41 @@ function callStackContains(state, frame) {
       if (!ancestorObjSites) ancestorObjSites = new Set();
       for (const s of f.argObjSites) ancestorObjSites.add(s);
     }
+    if (f.nonEmptyArgObjSites) {
+      if (!ancestorNonEmptyObjSites) ancestorNonEmptyObjSites = new Set();
+      for (const s of f.nonEmptyArgObjSites) ancestorNonEmptyObjSites.add(s);
+    }
     if (f.argScalars) {
       if (!ancestorScalars) ancestorScalars = new Set();
       for (const s of f.argScalars) ancestorScalars.add(s);
     }
   }
-  if (seenSameFn && frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds) {
+  if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
+      (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
     let hasFreshObj = false;
-    for (const id of frame.argObjIds) {
-      if (!ancestorObjIds.has(id)) { hasFreshObj = true; break; }
-    }
-    if (hasFreshObj && seenRecursiveSameFn && frame.argObjSites && frame.argObjSites.size > 0 && ancestorObjSites) {
-      let hasFreshSite = false;
-      for (const s of frame.argObjSites) {
-        if (!ancestorObjSites.has(s)) { hasFreshSite = true; break; }
+    if (frame.argObjIds && frame.argObjIds.size > 0) {
+      for (const id of frame.argObjIds) {
+        if (!ancestorObjIds || !ancestorObjIds.has(id)) { hasFreshObj = true; break; }
       }
-      if (!hasFreshSite) hasFreshObj = false;
+      if (hasFreshObj && (seenRecursiveSameFn || (frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
+          (ancestorHasUnboundedContainer && frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0))) {
+        // Once already inside a recursive activation of `funcId` (or re-entering
+        // with opaque input alongside an opaque ancestor), only a *non-empty*
+        // non-widened object argument from a genuinely new allocation site
+        // represents new input structure to traverse; freshly allocated empty
+        // output accumulators (`[]` / `{}` passed by mutually recursive parser
+        // productions) carry no new input data and would otherwise explore all
+        // K! grammar-rule permutations.
+        const sites = frame.nonEmptyArgObjSites || frame.argObjSites;
+        const ancSites = frame.nonEmptyArgObjSites ? ancestorNonEmptyObjSites : ancestorObjSites;
+        if (sites) {
+          let hasFreshSite = false;
+          for (const s of sites) {
+            if (!ancSites || !ancSites.has(s)) { hasFreshSite = true; break; }
+          }
+          if (!hasFreshSite) hasFreshObj = false;
+        }
+      }
     }
     if (!hasFreshObj) {
       let hasFreshScalar = false;
@@ -375,113 +401,129 @@ function deriveState(state, patch) {
 
 // --- Path-condition SMT algebra -------------------------------------------
 
-// Iteratively decompose a Bool SMT s-expression into its top-level conjuncts
-// (flattening `(and A B)`). Respects string literals and pipe-quoted symbols.
-function splitTopConjuncts(expr) {
+// Iteratively collect top-level `(and ...)` conjunct AST nodes without
+// serializing or re-parsing SMT-LIB strings.
+function collectTopConjunctsAst(ast) {
   const result = [];
-  const stack = [expr];
+  if (!ast) return result;
+  const stack = [ast];
   while (stack.length > 0) {
     const cur = stack.pop();
-    if (!cur || !cur.startsWith('(and ') || cur[cur.length - 1] !== ')') {
-      result.push(cur);
-      continue;
-    }
-    const parts = [];
-    let i = 5;
-    const end = cur.length - 1;
-    while (i < end) {
-      while (i < end && cur[i] === ' ') i++;
-      if (i >= end) break;
-      const start = i;
-      if (cur[i] === '(') {
-        let depth = 0;
-        let inStr = false;
-        let inPipe = false;
-        while (i < end) {
-          const ch = cur[i];
-          if (inStr) {
-            if (ch === '"') {
-              if (i + 1 < end && cur[i + 1] === '"') { i += 2; continue; }
-              inStr = false;
-            }
-          } else if (inPipe) {
-            if (ch === '|') inPipe = false;
-          } else if (ch === '"') {
-            inStr = true;
-          } else if (ch === '|') {
-            inPipe = true;
-          } else if (ch === '(') {
-            depth++;
-          } else if (ch === ')') {
-            depth--;
-            if (depth === 0) { i++; break; }
-          }
-          i++;
-        }
-      } else {
-        while (i < end && cur[i] !== ' ') i++;
-      }
-      parts.push(cur.slice(start, i));
-    }
-    if (parts.length < 2) {
-      result.push(cur);
+    if (!cur) continue;
+    if (cur.op === 'and' && Array.isArray(cur.args) && cur.args.length >= 2) {
+      for (let i = cur.args.length - 1; i >= 0; i--) stack.push(cur.args[i]);
     } else {
-      for (let p = parts.length - 1; p >= 0; p--) stack.push(parts[p]);
+      result.push(cur);
     }
   }
   return result;
 }
 
-function filterSortsForExpr(sourceSorts, expr) {
-  const out = Object.create(null);
-  if (!sourceSorts) return out;
-  for (const k in sourceSorts) {
-    if (expr.indexOf(SMT._internals.quoteName(k)) !== -1) {
-      out[k] = sourceSorts[k];
+function collectAstSymsInto(ast, set) {
+  if (!ast) return;
+  const stack = [ast];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (n.sym !== undefined) {
+      set.add(n.sym);
+      continue;
     }
+    const args = n.args;
+    if (Array.isArray(args)) {
+      for (let i = args.length - 1; i >= 0; i--) stack.push(args[i]);
+    }
+  }
+}
+
+function filterSortsForAst(sourceSorts, ast) {
+  const out = Object.create(null);
+  if (!sourceSorts || !ast) return out;
+  const used = new Set();
+  collectAstSymsInto(ast, used);
+  for (const k in sourceSorts) {
+    if (used.has(k)) out[k] = sourceSorts[k];
   }
   return out;
 }
 
-function buildConjunction(conjuncts, sourceSorts) {
+function buildConjunctionAst(conjuncts, sourceSorts, witnessOnly) {
   if (conjuncts.length === 0) return null;
-  let expr = conjuncts[0];
+  let ast = conjuncts[0];
   for (let i = 1; i < conjuncts.length; i++) {
-    expr = '(and ' + expr + ' ' + conjuncts[i] + ')';
+    ast = { op: 'and', args: [ast, conjuncts[i]] };
   }
-  return {
-    expr,
-    sorts: filterSortsForExpr(sourceSorts, expr),
-    isBool: true,
-  };
+  return SMT._internals.mkFormula(ast, filterSortsForAst(sourceSorts, ast), true, witnessOnly ? { witnessOnly: true } : undefined);
+}
+
+function buildAstHashBucket(nodes) {
+  const map = new Map();
+  for (let i = 0; i < nodes.length; i++) {
+    const h = SMT.astHash(nodes[i]);
+    let b = map.get(h);
+    if (!b) { b = []; map.set(h, b); }
+    b.push(nodes[i]);
+  }
+  return map;
+}
+
+function astBucketHas(bucketMap, node) {
+  const b = bucketMap.get(SMT.astHash(node));
+  if (!b) return false;
+  for (let i = 0; i < b.length; i++) {
+    if (SMT.astEquals(b[i], node)) return true;
+  }
+  return false;
 }
 
 function joinPaths(a, b) {
   if (a == null || b == null) return null;
-  if (a === b || a.expr === b.expr) return a;
-  if (!a.incompatible && !b.incompatible) {
-    const ca = splitTopConjuncts(a.expr);
-    const cb = splitTopConjuncts(b.expr);
-    const cbSet = new Set(cb);
-    if (ca.every(c => cbSet.has(c))) return a;
-    const caSet = new Set(ca);
-    if (cb.every(c => caSet.has(c))) return b;
+  if (a === b) return a;
+  const astA = SMT.astOf(a);
+  const astB = SMT.astOf(b);
+  if (astA && astB && SMT.astEquals(astA, astB)) return a;
+  if (!a.incompatible && !b.incompatible && astA && astB) {
+    const ca = collectTopConjunctsAst(astA);
+    const cb = collectTopConjunctsAst(astB);
+    const cbMap = buildAstHashBucket(cb);
+    let aSubB = true;
+    for (let i = 0; i < ca.length; i++) {
+      if (!astBucketHas(cbMap, ca[i])) { aSubB = false; break; }
+    }
+    if (aSubB) return a;
+    const caMap = buildAstHashBucket(ca);
+    let bSubA = true;
+    for (let i = 0; i < cb.length; i++) {
+      if (!astBucketHas(caMap, cb[i])) { bSubA = false; break; }
+    }
+    if (bSubA) return b;
 
     const common = [];
-    const seenCommon = new Set();
+    const seenCommon = new Map();
     for (let i = 0; i < ca.length; i++) {
-      if (cbSet.has(ca[i]) && !seenCommon.has(ca[i])) {
-        seenCommon.add(ca[i]);
-        common.push(ca[i]);
+      const ci = ca[i];
+      if (astBucketHas(cbMap, ci) && !astBucketHas(seenCommon, ci)) {
+        const h = SMT.astHash(ci);
+        let bk = seenCommon.get(h);
+        if (!bk) { bk = []; seenCommon.set(h, bk); }
+        bk.push(ci);
+        common.push(ci);
       }
     }
     if (common.length > 0) {
-      const remA = ca.filter(c => !seenCommon.has(c));
-      const remB = cb.filter(c => !seenCommon.has(c));
-      const commonF = buildConjunction(common, a.sorts);
+      const remA = [];
+      for (let i = 0; i < ca.length; i++) {
+        if (!astBucketHas(seenCommon, ca[i])) remA.push(ca[i]);
+      }
+      const remB = [];
+      for (let i = 0; i < cb.length; i++) {
+        if (!astBucketHas(seenCommon, cb[i])) remB.push(cb[i]);
+      }
+      const witnessOnly = !!(a.witnessOnly && b.witnessOnly);
+      const commonF = buildConjunctionAst(common, a.sorts, witnessOnly);
       if (remA.length === 0 || remB.length === 0) return commonF;
-      const fa = buildConjunction(remA, a.sorts);
-      const fb = buildConjunction(remB, b.sorts);
+      const fa = buildConjunctionAst(remA, a.sorts, !!a.witnessOnly);
+      const fb = buildConjunctionAst(remB, b.sorts, !!b.witnessOnly);
       const dis = SMT.mkOr(fa, fb);
       if (dis && dis.value && dis.value.kind === 'bool' && dis.value.val === true) {
         return commonF;
@@ -501,32 +543,30 @@ function joinPaths(a, b) {
 // guarantees finite height while preserving enclosing outer guards.
 function widenPaths(a, b) {
   if (a == null || b == null) return null;
-  if (a === b || a.expr === b.expr) return a;
-  if (a.incompatible || b.incompatible) return null;
-  const ca = splitTopConjuncts(a.expr);
-  const cb = splitTopConjuncts(b.expr);
-  const cbSet = new Set(cb);
-  const seen = new Set();
+  if (a === b) return a;
+  const astA = SMT.astOf(a);
+  const astB = SMT.astOf(b);
+  if (astA && astB && SMT.astEquals(astA, astB)) return a;
+  if (a.incompatible || b.incompatible || !astA || !astB) return null;
+  const ca = collectTopConjunctsAst(astA);
+  const cb = collectTopConjunctsAst(astB);
+  const cbMap = buildAstHashBucket(cb);
+  const seen = new Map();
   const common = [];
   for (let i = 0; i < ca.length; i++) {
     const c = ca[i];
-    if (cbSet.has(c) && !seen.has(c)) {
-      seen.add(c);
+    if (astBucketHas(cbMap, c) && !astBucketHas(seen, c)) {
+      const h = SMT.astHash(c);
+      let bk = seen.get(h);
+      if (!bk) { bk = []; seen.set(h, bk); }
+      bk.push(c);
       common.push(c);
     }
   }
   if (common.length === 0) return null;
-  let expr = common[0];
-  for (let i = 1; i < common.length; i++) {
-    expr = '(and ' + expr + ' ' + common[i] + ')';
-  }
-  if (expr === a.expr) return a;
-  if (expr === b.expr) return b;
-  return {
-    expr,
-    sorts: filterSortsForExpr(a.sorts, expr),
-    isBool: true,
-  };
+  if (common.length === ca.length) return a;
+  if (common.length === cb.length) return b;
+  return buildConjunctionAst(common, a.sorts, !!(a.witnessOnly && b.witnessOnly));
 }
 
 // --- State-level join / widen / leq ---------------------------------------
@@ -603,7 +643,7 @@ function throwsLeq(a, b, db) {
   return true;
 }
 
-function throwsSubsume(bigger, smaller, db) {
+function throwsSubsume(bigger, smaller, db, ignoreAssumptions) {
   const tb = bigger || EMPTY_THROWS;
   const ts = smaller || EMPTY_THROWS;
   if (ts === tb) return true;
@@ -611,7 +651,7 @@ function throwsSubsume(bigger, smaller, db) {
   if (ts.may && !tb.may) return false;
   if (ts.pending && ts.pending.kind !== V.BOTTOM) {
     if (!tb.pending || tb.pending.kind === V.BOTTOM) return false;
-    if (!leq(ts.pending, tb.pending, db)) return false;
+    if (!leq(ts.pending, tb.pending, db, null, ignoreAssumptions)) return false;
     if (!valuePreservesOpaqueTypes(ts.pending, tb.pending)) return false;
     if (!valuePreservesSymFormula(ts.pending, tb.pending)) return false;
   }
@@ -1227,15 +1267,21 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
 function valuePreservesSymFormula(a, b) {
   if (!hasFormulaRec(a)) return true;
   if (!b) return false;
-  const bExprs = new Set();
+  const bAsts = new Map();
   const bStack = [b];
   while (bStack.length > 0) {
     const cur = bStack.pop();
     if (!cur) continue;
     if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
       for (let i = 0; i < cur.variants.length; i++) bStack.push(cur.variants[i]);
-    } else if (cur.formula && cur.formula.expr) {
-      bExprs.add(cur.formula.expr);
+    } else if (cur.formula) {
+      const ast = SMT.astOf(cur.formula);
+      if (ast) {
+        const h = SMT.astHash(ast);
+        let bk = bAsts.get(h);
+        if (!bk) { bk = []; bAsts.set(h, bk); }
+        bk.push(ast);
+      }
     }
   }
   const aStack = [a];
@@ -1245,7 +1291,15 @@ function valuePreservesSymFormula(a, b) {
     if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
       for (let i = 0; i < cur.variants.length; i++) aStack.push(cur.variants[i]);
     } else if (formulaHasSym(cur.formula)) {
-      if (!cur.formula.expr || !bExprs.has(cur.formula.expr)) return false;
+      const ast = SMT.astOf(cur.formula);
+      if (!ast) return false;
+      const bk = bAsts.get(SMT.astHash(ast));
+      if (!bk) return false;
+      let hit = false;
+      for (let i = 0; i < bk.length; i++) {
+        if (SMT.astEquals(bk[i], ast)) { hit = true; break; }
+      }
+      if (!hit) return false;
     }
   }
   return true;
@@ -1285,11 +1339,14 @@ function valuePreservesOpaqueTypes(a, b) {
   return true;
 }
 
-function liveStateSubsumes(bigger, smaller, liveRegs, db) {
-  const pcA = smaller.path ? smaller.path.expr : '';
-  const pcB = bigger.path ? bigger.path.expr : '';
-  if (pcA !== pcB) return false;
-  if (!throwsSubsume(bigger.throws, smaller.throws, db)) return false;
+function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
+  if (smaller.path !== bigger.path) {
+    if (!smaller.path || !bigger.path) return false;
+    const astA = SMT.astOf(smaller.path);
+    const astB = SMT.astOf(bigger.path);
+    if (!astA || !astB || !SMT.astEquals(astA, astB)) return false;
+  }
+  if (!throwsSubsume(bigger.throws, smaller.throws, db, ignoreAssumptions)) return false;
   if (!epochLeq(smaller.mutationEpoch, bigger.mutationEpoch)) return false;
   if (smaller.regs !== bigger.regs && liveRegs && liveRegs.size > 0) {
     const ta = overlayToTrie(smaller.regs);
@@ -1301,7 +1358,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db) {
           const va = rawA || bottom();
           const vb = rawB || bottom();
           if (va === vb) return true;
-          if (!leq(va, vb, db)) return false;
+          if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
           if (!valuePreservesOpaqueTypes(va, vb)) return false;
           if (!valuePreservesSymFormula(va, vb)) return false;
           return true;
@@ -1312,7 +1369,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db) {
           const va = trieGet(ta, k) || bottom();
           const vb = trieGet(tb, k) || bottom();
           if (va === vb) continue;
-          if (!leq(va, vb, db)) return false;
+          if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
           if (!valuePreservesOpaqueTypes(va, vb)) return false;
           if (!valuePreservesSymFormula(va, vb)) return false;
         }
@@ -1328,7 +1385,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db) {
         if (!cb) return false;
         if (ca.kind && cb.kind && ca.kind !== cb.kind) return false;
         if (cb.typeName && ca.typeName !== cb.typeName) return false;
-        if (!objectCellLeq(ca, cb, db)) return false;
+        if (!objectCellLeq(ca, cb, db, ignoreAssumptions)) return false;
         for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
           const mName = CELL_VALUE_MAPS[mi];
           const ma = ca[mName];

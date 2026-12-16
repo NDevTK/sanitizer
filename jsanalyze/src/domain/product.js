@@ -1061,6 +1061,7 @@ const UNIVERSAL_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f => f.scope === 'a
 const OPAQUE_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f =>
   f.scope === 'opaque' || f.scope === 'opaque-or-object' || f.scope === 'id-bearing'
 ));
+const OPAQUE_LEQ_FACETS_NO_ASM = Object.freeze(OPAQUE_LEQ_FACETS.filter(f => f.name !== 'assumptionIds'));
 
 // --- Uniform Reduced Product combinators ----------------------------------
 
@@ -1085,7 +1086,7 @@ function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
 }
 
 // Single source of truth for checking all auxiliary semantic facets in `leq`.
-function productFacetsLeq(a, b, db, leqValFn) {
+function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return false;
   for (let i = 0; i < UNIVERSAL_LEQ_FACETS.length; i++) {
@@ -1093,8 +1094,9 @@ function productFacetsLeq(a, b, db, leqValFn) {
   }
   if (b.kind === V.TOP) return true;
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    for (let i = 0; i < OPAQUE_LEQ_FACETS.length; i++) {
-      if (!OPAQUE_LEQ_FACETS[i].leq(a, b, db, leqValFn)) return false;
+    const facets = ignoreAssumptions ? OPAQUE_LEQ_FACETS_NO_ASM : OPAQUE_LEQ_FACETS;
+    for (let i = 0; i < facets.length; i++) {
+      if (!facets[i].leq(a, b, db, leqValFn)) return false;
     }
     return true;
   }
@@ -1102,11 +1104,11 @@ function productFacetsLeq(a, b, db, leqValFn) {
     return SEMANTIC_FACETS.typeNames.leq(a, b, db, leqValFn);
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
-    return SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
+    return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
       b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number')) {
-    return SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
+    return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;
 }

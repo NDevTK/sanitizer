@@ -2131,7 +2131,7 @@ function join(a, b, db, _memo) {
   return disjunct([a, b], mergeProvenance(a, b), db, _memo);
 }
 
-function closureCapturesLeq(capsA, capsB, db, _memo) {
+function closureCapturesLeq(capsA, capsB, db, _memo, ignoreAssumptions) {
   if (capsA === capsB) return true;
   if (!capsA || capsA.length === 0) return true;
   if (!capsB || capsB.length === 0) return false;
@@ -2148,7 +2148,7 @@ function closureCapturesLeq(capsA, capsB, db, _memo) {
         if (!captureEnvIdsLeq(capsA[i], capsB[i])) return false;
         const va = capsA[i].value || BOTTOM_VALUE;
         const vb = capsB[i].value || BOTTOM_VALUE;
-        if (va !== vb && !leq(va, vb, db, _memo)) return false;
+        if (va !== vb && !leq(va, vb, db, _memo, ignoreAssumptions)) return false;
       }
       return true;
     }
@@ -2166,12 +2166,12 @@ function closureCapturesLeq(capsA, capsB, db, _memo) {
     if (!cb && (c.envCellId || (c.envCellIds && c.envCellIds.size > 0))) return false;
     const va = c.value || BOTTOM_VALUE;
     const vb = cb ? (cb.value || BOTTOM_VALUE) : BOTTOM_VALUE;
-    if (va !== vb && !leq(va, vb, db, _memo)) return false;
+    if (va !== vb && !leq(va, vb, db, _memo, ignoreAssumptions)) return false;
   }
   return true;
 }
 
-function leq(a, b, db, _memo) {
+function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
@@ -2187,7 +2187,7 @@ function leq(a, b, db, _memo) {
     }
     const avs = a.variants;
     for (let i = 0; i < avs.length; i++) {
-      if (!leq(avs[i], b, db, _memo)) return _memo ? _pairSet(_memo, a, b, false) : false;
+      if (!leq(avs[i], b, db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, false) : false;
     }
     return _memo ? _pairSet(_memo, a, b, true) : true;
   }
@@ -2198,7 +2198,7 @@ function leq(a, b, db, _memo) {
     }
     const bvs = b.variants;
     for (let i = 0; i < bvs.length; i++) {
-      if (leq(a, bvs[i], db, _memo)) return _memo ? _pairSet(_memo, a, b, true) : true;
+      if (leq(a, bvs[i], db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, true) : true;
     }
     return _memo ? _pairSet(_memo, a, b, false) : false;
   }
@@ -2255,9 +2255,9 @@ function leq(a, b, db, _memo) {
   if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
     return JSON.stringify(a.pattern) === JSON.stringify(b.pattern);
   }
-  const leqChild = _memo ? (x, y, d) => leq(x, y, d, _memo) : leq;
+  const leqChild = (_memo || ignoreAssumptions) ? (x, y, d) => leq(x, y, d, _memo, ignoreAssumptions) : leq;
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
-    return a.objId === b.objId && productFacetsLeq(a, b, db, leqChild);
+    return a.objId === b.objId && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
@@ -2265,14 +2265,14 @@ function leq(a, b, db, _memo) {
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
     _pairSet(memo, a, b, true);
-    const ok = closureCapturesLeq(a.captures, b.captures, db, memo);
+    const ok = closureCapturesLeq(a.captures, b.captures, db, memo, ignoreAssumptions);
     return _pairSet(memo, a, b, ok);
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
       return false;
     }
-    return productFacetsLeq(a, b, db, leqChild);
+    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   if (a.kind === V.KEY_LIST) {
     if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys);
@@ -2282,29 +2282,29 @@ function leq(a, b, db, _memo) {
     return false;
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
-    return productFacetsLeq(a, b, db, leqChild);
+    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   if (a.kind === V.ONE_OF && a.typeName === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
-    return productFacetsLeq(a, b, db, leqChild);
+    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'string') ||
        (a.kind === V.ONE_OF && a.typeName === 'string')) &&
       isPlainPrimitiveOpaque(b, 'String')) {
-    return productFacetsLeq(a, b, db, leqChild);
+    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'boolean') ||
        (a.kind === V.ONE_OF && a.typeName === 'boolean')) &&
       isPlainPrimitiveOpaque(b, 'Boolean')) {
-    return productFacetsLeq(a, b, db, leqChild);
+    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'number') ||
        (a.kind === V.ONE_OF && a.typeName === 'number') ||
        a.kind === V.INTERVAL) &&
       isPlainPrimitiveOpaque(b, 'Number')) {
-    return productFacetsLeq(a, b, db, leqChild);
+    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    return productFacetsLeq(a, b, db, leqChild);
+    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
   }
   return false;
 }

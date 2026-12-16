@@ -359,8 +359,13 @@ const DEFAULT_TYPE_DB = {
           effect: { kind: 'dom-element-create', tagArg: 1 },
         },
         createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
+        createComment:     { args: [{}], returnType: 'Comment', preservesLabelsFromArg: 0 },
         createDocumentFragment: { returnType: 'DocumentFragment' },
         createRange:       { returnType: 'Range' },
+        createNodeIterator: { args: [{}, {}, {}], returnType: 'NodeIterator' },
+        createTreeWalker:   { args: [{}, {}, {}], returnType: 'TreeWalker' },
+        importNode:        { args: [{}, {}], returnType: 'Node' },
+        adoptNode:         { args: [{}], returnType: 'Node' },
         getElementById:    { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
         getElementsByTagName: { returnType: 'HTMLCollection' },
         getElementsByTagNameNS: { returnType: 'HTMLCollection' },
@@ -414,6 +419,63 @@ const DEFAULT_TYPE_DB = {
       methods: {
         createHTMLDocument: { returnType: 'Document' },
         createDocument:     { returnType: 'Document' },
+        createDocumentType: { returnType: 'Node' },
+      },
+    },
+    NodeIterator: {
+      props: {
+        root:                       { readType: 'Node' },
+        referenceNode:              { readType: 'Node' },
+        whatToShow:                 { readType: 'Number' },
+        pointerBeforeReferenceNode: { readType: 'Boolean' },
+      },
+      methods: {
+        nextNode:     { returnType: 'Node', nullable: true },
+        previousNode: { returnType: 'Node', nullable: true },
+        detach:       {},
+      },
+    },
+    TreeWalker: {
+      props: {
+        root:        { readType: 'Node' },
+        currentNode: { readType: 'Node' },
+        whatToShow:  { readType: 'Number' },
+      },
+      methods: {
+        parentNode:      { returnType: 'Node', nullable: true },
+        firstChild:      { returnType: 'Node', nullable: true },
+        lastChild:       { returnType: 'Node', nullable: true },
+        previousSibling: { returnType: 'Node', nullable: true },
+        nextSibling:     { returnType: 'Node', nullable: true },
+        previousNode:    { returnType: 'Node', nullable: true },
+        nextNode:        { returnType: 'Node', nullable: true },
+      },
+    },
+    Attr: {
+      extends: 'Node',
+      props: {
+        name:         { readType: 'String' },
+        localName:    { readType: 'String' },
+        prefix:       { readType: 'String', nullable: true },
+        namespaceURI: { readType: 'String', nullable: true },
+        value:        { readType: 'String' },
+        ownerElement: { readType: 'Element', nullable: true },
+        specified:    { readType: 'Boolean' },
+      },
+    },
+    NamedNodeMap: {
+      iteratesType: 'Attr',
+      props: {
+        length: { readType: 'Number' },
+      },
+      methods: {
+        item:              { args: [{}], returnType: 'Attr', nullable: true },
+        getNamedItem:      { args: [{}], returnType: 'Attr', nullable: true },
+        getNamedItemNS:    { args: [{}, {}], returnType: 'Attr', nullable: true },
+        setNamedItem:      { args: [{}], returnType: 'Attr', nullable: true },
+        setNamedItemNS:    { args: [{}], returnType: 'Attr', nullable: true },
+        removeNamedItem:   { args: [{}], returnType: 'Attr' },
+        removeNamedItemNS: { args: [{}, {}], returnType: 'Attr' },
       },
     },
     GlobalDocumentCtor: {
@@ -605,6 +667,9 @@ const DEFAULT_TYPE_DB = {
         // sink:'text' here means unknown-tag writes resolve to the
         // safe baseline rather than scanning every subtype.
         textContent:     { sink: 'text', severity: 'safe' },
+        nodeName:        { readType: 'String' },
+        nodeType:        { readType: 'Number' },
+        nodeValue:       { readType: 'String', nullable: true },
         ownerDocument:   { readType: 'Document' },
         parentElement:   { readType: 'HTMLElement', nullable: true },
         parentNode:      { readType: 'Node', nullable: true },
@@ -683,6 +748,11 @@ const DEFAULT_TYPE_DB = {
         // element's, so `getElementById("o").dataset` denotes the
         // same map on every evaluation.
         dataset:    { readType: 'DOMStringMap', domIdentity: 'derived' },
+        attributes: { readType: 'NamedNodeMap' },
+        namespaceURI: { readType: 'String', nullable: true },
+        prefix:     { readType: 'String', nullable: true },
+        tagName:    { readType: 'String' },
+        localName:  { readType: 'String' },
         shadowRoot: { readType: 'ShadowRoot' },
         style:      { readType: 'CSSStyleDeclaration' },
         firstElementChild:      { readType: 'HTMLElement', nullable: true },
@@ -741,6 +811,10 @@ const DEFAULT_TYPE_DB = {
         getElementsByClassName: { returnType: 'HTMLCollection' },
         closest:           { returnType: 'HTMLElement', nullable: true },
         matches:           { args: [{}], returnType: 'Boolean' },
+        hasAttribute:      { args: [{}], returnType: 'Boolean' },
+        hasAttributes:     { returnType: 'Boolean' },
+        getAttributeNames: { returnType: 'Array', innerType: 'String' },
+        remove:            {},
         getBoundingClientRect: {},
       },
     },
@@ -878,6 +952,7 @@ const DEFAULT_TYPE_DB = {
     HTMLAudioElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
     HTMLSourceElement: { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
     HTMLTrackElement:  { extends: 'HTMLElement', props: { src: { readType: 'String' } } },
+    HTMLTemplateElement: { extends: 'HTMLElement', props: { content: { readType: 'DocumentFragment' } } },
     HTMLCollection: {
       // Element-typed iterable: `.forEach(el => ...)` binds
       // `el` as an HTMLElement (see typed-iterable handler
@@ -2353,6 +2428,7 @@ const DEFAULT_TYPE_DB = {
     audio:  'HTMLAudioElement',
     source: 'HTMLSourceElement',
     track:  'HTMLTrackElement',
+    template: 'HTMLTemplateElement',
   },
 
   // Sources an unknown callee may have rewritten: after a call whose

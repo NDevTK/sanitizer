@@ -4618,6 +4618,107 @@ const tests = [
         'standalone new Request() without fetch() must not pollute CSP connect-src');
     },
   },
+  {
+    name: 'design 53: D67 O(N) SMT astHash/mkOrMany & AST-native path joins, WHATWG DOM traversal TypeDB, multi-continue latch widening, path-invariant & thrownPatch summary caching, & recursive accumulator termination',
+    fn: async () => {
+      const SMT = require('../src/smt.js');
+      const D = require('../src/domain.js');
+
+      // 1. SMT.mkOrMany deduplicates large disjunctions in O(N) via astHash and folds P ∨ ¬P to true.
+      const sym = SMT.mkSym('tag_1', 'String');
+      const eqs = [];
+      for (let i = 0; i < 200; i++) {
+        eqs.push(SMT.mkCmp('===', sym, SMT.mkConst('attr' + (i % 100))));
+      }
+      const t0 = performance.now();
+      const bigOr = SMT.mkOrMany(eqs);
+      const dtOr = performance.now() - t0;
+      assert(bigOr && !bigOr.value, 'big disjunction must stay symbolic');
+      assert(dtOr < 500, 'SMT.mkOrMany(200) must run in linear time, took ' + Math.round(dtOr) + 'ms');
+      const taut = SMT.mkOrMany([eqs[0], eqs[1], SMT.mkNot(eqs[0])]);
+      assert(taut && taut.value && taut.value.val === true, 'mkOrMany must fold P ∨ ¬P to true');
+
+      // 2. AST-native joinPaths / widenPaths preserve shared conjuncts without string reparsing.
+      const cA = SMT.mkCmp('===', sym, SMT.mkConst('a'));
+      const cB = SMT.mkCmp('===', sym, SMT.mkConst('b'));
+      const p1 = SMT.mkAnd(cA, cB);
+      const p2 = SMT.mkAnd(cA, SMT.mkNot(cB));
+      const jp = D.joinPaths(p1, p2);
+      assert(jp && SMT.astEquals(SMT.astOf(jp), SMT.astOf(cA)), 'joinPaths((A∧B), (A∧¬B)) must simplify to A');
+      const wp = D.widenPaths(p1, p2);
+      assert(wp && SMT.astEquals(SMT.astOf(wp), SMT.astOf(cA)), 'widenPaths((A∧B), (A∧¬B)) must intersect to A');
+
+      // 3. WHATWG DOM traversal & template TypeDB interfaces (`NodeIterator`, `NamedNodeMap`, `Attr`, `HTMLTemplateElement`).
+      const rDom = await api.analyze(`
+        const tpl = document.createElement('template');
+        const doc = document.implementation.createHTMLDocument('');
+        const it = doc.createNodeIterator(tpl.content, 1);
+        const node = it.nextNode();
+        if (tpl.nodeType !== 1 || tpl.nodeName !== 'TEMPLATE' || tpl.content.nodeType !== 11 || doc.nodeType !== 9) {
+          document.body.innerHTML = location.hash;
+        }
+        if (node && typeof node.nodeType !== 'number') {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rDom.taintFlows.length, 0, 'WHATWG NodeIterator / HTMLTemplateElement / Document metadata must resolve precisely');
+
+      // 4. Soundness of path-invariant summary caching:
+      //    (a) A helper whose sink was suppressed by `e.origin === location.origin` MUST NOT reuse
+      //        that summary when called later outside the origin guard.
+      const rOriginSound = await api.analyze(`
+        function render(v) { document.body.innerHTML = v; }
+        window.addEventListener('message', function (e) {
+          if (e.origin === location.origin) render(e.data);
+          render(e.data);
+        });
+      `);
+      assertEqual(rOriginSound.taintFlows.length, 1,
+        'path-suppressed origin-guarded sink must not pollute summary cache for unguarded call');
+
+      //    (b) A helper whose branch was pruned by Z3 under a caller guard MUST NOT reuse
+      //        that summary when called later without the guard.
+      const rZ3Sound = await api.analyze(`
+        function check(s) {
+          if (s === 'evil') document.body.innerHTML = s;
+        }
+        const h = location.hash.slice(1);
+        if (h === 'safe') check(h);
+        check(h);
+      `);
+      assertEqual(rZ3Sound.taintFlows.length, 1,
+        'Z3-pruned symbolic branch inside helper must not pollute path-invariant summary cache');
+
+      // 5. Mutually recursive parser with empty Array accumulator + opaque string converges
+      //    quickly and preserves taint into the output array.
+      const rRec = await api.analyze(`
+        function parseBlocks(src, out) {
+          for (var i = 0; i < src.length; i++) {
+            if (src[i] === '>') {
+              var sub = [];
+              parseQuote(src.slice(i + 1), sub);
+              out.push(sub.join(''));
+              continue;
+            }
+            if (src[i] === '-') {
+              var items = [];
+              parseList(src.slice(i + 1), items);
+              out.push(items.join(''));
+              continue;
+            }
+            out.push(src);
+          }
+          return out;
+        }
+        function parseQuote(s, r) { return parseBlocks(s, r); }
+        function parseList(s, r) { return parseBlocks(s, r); }
+        var res = parseBlocks(location.hash.slice(1), []);
+        document.body.innerHTML = res.join('');
+      `, { z3: false });
+      assertEqual(rRec.partial, false, 'mutually recursive parser must converge without partial');
+      assertEqual(rRec.taintFlows.length, 1, 'mutually recursive parser must preserve taint through output accumulator');
+    },
+  },
 ];
 
 module.exports = { tests };

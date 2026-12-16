@@ -198,10 +198,83 @@ function astOf(f) {
   return null;
 }
 
+// Structural 53-bit hash of an AST node (strictly iterative, WeakMap-memoized
+// per node). Used as an exact-verified bucket key in `mkAnd` / `mkOr` / `mkOrMany`
+// so deduplication and `P ∨ ¬P` / `P ∧ ¬P` detection run in O(N) instead of O(N²)
+// without retaining AST nodes or allocating quadratic strings.
+const _astHashCache = new WeakMap();
+const _NOT_HASH_SEED = 0x9e3779b1;
+function _mixHash(h, v) {
+  return (Math.imul(h ^ (v | 0), 0x85ebca6b) >>> 0) + ((h * 33) >>> 0);
+}
+function _strHash(s) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+  }
+  return h;
+}
+function _notHashOf(innerH) {
+  return _mixHash(_NOT_HASH_SEED, innerH);
+}
+function astHash(root) {
+  if (!root || typeof root !== 'object') return 0;
+  const cached = _astHashCache.get(root);
+  if (cached !== undefined) return cached;
+  const stack = [[root, 0]];
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    const n = top[0];
+    if (_astHashCache.has(n)) { stack.pop(); continue; }
+    if (n.lit !== undefined) {
+      _astHashCache.set(n, _mixHash(1, _strHash(String(n.lit))));
+      stack.pop(); continue;
+    }
+    if (n.int !== undefined) {
+      _astHashCache.set(n, _mixHash(2, typeof n.int === 'number' ? (n.int | 0) : _strHash(String(n.int))));
+      stack.pop(); continue;
+    }
+    if (n.bool !== undefined) {
+      _astHashCache.set(n, n.bool ? 3 : 4);
+      stack.pop(); continue;
+    }
+    if (n.sym !== undefined) {
+      _astHashCache.set(n, _mixHash(n.piped ? 5 : 6, _strHash(String(n.sym))));
+      stack.pop(); continue;
+    }
+    const args = n.args;
+    if (!Array.isArray(args)) {
+      _astHashCache.set(n, _mixHash(7, _strHash(String(n.op || ''))));
+      stack.pop(); continue;
+    }
+    if (top[1] === 0) {
+      top[1] = 1;
+      for (let i = args.length - 1; i >= 0; i--) {
+        const ch = args[i];
+        if (ch && typeof ch === 'object' && !_astHashCache.has(ch)) stack.push([ch, 0]);
+      }
+      continue;
+    }
+    let h;
+    if (n.op === 'not' && args.length === 1) {
+      h = _notHashOf(_astHashCache.get(args[0]) || 0);
+    } else {
+      h = _mixHash(8 + args.length, _strHash(String(n.op || '')));
+      for (let i = 0; i < args.length; i++) {
+        h = _mixHash(h, _astHashCache.get(args[i]) || 0);
+      }
+    }
+    _astHashCache.set(n, h);
+    stack.pop();
+  }
+  return _astHashCache.get(root) || 0;
+}
+
 // Structural AST equality (strictly iterative).
 function astEquals(a, b) {
   if (a === b) return true;
   if (!a || !b) return false;
+  if (astHash(a) !== astHash(b)) return false;
   const stack = [[a, b]];
   while (stack.length > 0) {
     const [x, y] = stack.pop();
@@ -471,19 +544,36 @@ function mkAnd(a, b) {
       const cb = [];
       collectConj(ta, ca);
       collectConj(tb, cb);
+      const caByHash = new Map();
       for (let i = 0; i < ca.length; i++) {
-        for (let j = 0; j < cb.length; j++) {
-          if (isNegOf(ca[i], cb[j])) return witnessOnly ? mkWitnessOnly(mkConst(false)) : mkConst(false);
-        }
+        const h = astHash(ca[i]);
+        let bucket = caByHash.get(h);
+        if (!bucket) { bucket = []; caByHash.set(h, bucket); }
+        bucket.push(ca[i]);
       }
-      // Drop conjuncts in `cb` already implied by `ca`.
       const extraB = [];
       for (let j = 0; j < cb.length; j++) {
-        let dup = false;
-        for (let i = 0; i < ca.length; i++) {
-          if (astEquals(ca[i], cb[j])) { dup = true; break; }
+        const bj = cb[j];
+        const bh = astHash(bj);
+        // Contradiction check: `bj` is `(not x)` where `x ∈ ca`, or `(not bj) ∈ ca`.
+        const negTargetH = (bj.op === 'not' && bj.args && bj.args.length === 1)
+          ? astHash(bj.args[0])
+          : _notHashOf(bh);
+        const negBucket = caByHash.get(negTargetH);
+        if (negBucket) {
+          for (let i = 0; i < negBucket.length; i++) {
+            if (isNegOf(negBucket[i], bj)) return witnessOnly ? mkWitnessOnly(mkConst(false)) : mkConst(false);
+          }
         }
-        if (!dup) extraB.push(cb[j]);
+        // Duplicate check: `bj ∈ ca`.
+        let dup = false;
+        const eqBucket = caByHash.get(bh);
+        if (eqBucket) {
+          for (let i = 0; i < eqBucket.length; i++) {
+            if (astEquals(eqBucket[i], bj)) { dup = true; break; }
+          }
+        }
+        if (!dup) extraB.push(bj);
       }
       if (extraB.length === 0) return _mkFormula(ta, sorts, true, { witnessOnly });
       if (extraB.length < cb.length) {
@@ -498,6 +588,84 @@ function mkAnd(a, b) {
   return _mkFormula({ op: 'and', args: [ta, tb] }, sorts, true, { incompatible: incompat, witnessOnly });
 }
 
+function mkOrMany(formulas) {
+  if (!Array.isArray(formulas) || formulas.length === 0) return null;
+  let sorts = Object.create(null);
+  let incompat = false;
+  let witnessOnly = false;
+  const terms = [];
+  const seenByHash = new Map();
+  const stack = [];
+  for (let fi = formulas.length - 1; fi >= 0; fi--) {
+    const f = formulas[fi];
+    if (!f) continue;
+    if (f.value) {
+      if (concreteTruthiness(f.value)) return f.value.kind === 'bool' ? f : mkConst(true);
+      continue;
+    }
+    const merged = mergeSorts(sorts, f.sorts);
+    sorts = merged.sorts;
+    if (merged.conflict || f.incompatible) incompat = true;
+    if (f.witnessOnly) witnessOnly = true;
+    stack.push(toBoolAst(f));
+  }
+  if (stack.length === 0) {
+    return witnessOnly ? _mkFormula(mkConst(false).ast, sorts, true, { witnessOnly: true }) : mkConst(false);
+  }
+  if (incompat) {
+    let cur = stack[stack.length - 1];
+    for (let i = stack.length - 2; i >= 0; i--) {
+      cur = { op: 'or', args: [cur, stack[i]] };
+    }
+    return _mkFormula(cur, sorts, true, { incompatible: true, witnessOnly });
+  }
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.bool === true) return mkConst(true);
+    if (node.bool === false) continue;
+    if (node.op === 'or' && Array.isArray(node.args)) {
+      for (let i = node.args.length - 1; i >= 0; i--) stack.push(node.args[i]);
+      continue;
+    }
+    const nh = astHash(node);
+    const negH = (node.op === 'not' && node.args && node.args.length === 1)
+      ? astHash(node.args[0])
+      : _notHashOf(nh);
+    const negBucket = seenByHash.get(negH);
+    if (negBucket) {
+      for (let i = 0; i < negBucket.length; i++) {
+        const prev = negBucket[i];
+        if ((prev.op === 'not' && prev.args && prev.args.length === 1 && astEquals(prev.args[0], node)) ||
+            (node.op === 'not' && node.args && node.args.length === 1 && astEquals(node.args[0], prev))) {
+          return mkConst(true);
+        }
+      }
+    }
+    let dup = false;
+    let eqBucket = seenByHash.get(nh);
+    if (eqBucket) {
+      for (let i = 0; i < eqBucket.length; i++) {
+        if (astEquals(eqBucket[i], node)) { dup = true; break; }
+      }
+    }
+    if (!dup) {
+      terms.push(node);
+      if (!eqBucket) { eqBucket = []; seenByHash.set(nh, eqBucket); }
+      eqBucket.push(node);
+    }
+  }
+  if (terms.length === 0) {
+    return witnessOnly ? _mkFormula(mkConst(false).ast, sorts, true, { witnessOnly: true }) : mkConst(false);
+  }
+  if (terms.length === 1) return _mkFormula(terms[0], sorts, true, { witnessOnly });
+  let cur = terms[0];
+  for (let i = 1; i < terms.length; i++) {
+    cur = { op: 'or', args: [cur, terms[i]] };
+  }
+  return _mkFormula(cur, sorts, true, { witnessOnly });
+}
+
 function mkOr(a, b) {
   if (!a) return b;
   if (!b) return a;
@@ -509,45 +677,7 @@ function mkOr(a, b) {
     if (concreteTruthiness(b.value)) return b.value.kind === 'bool' ? b : mkConst(true);
     return a;
   }
-  const { sorts, conflict } = mergeSorts(a.sorts, b.sorts);
-  const ta = toBoolAst(a);
-  const tb = toBoolAst(b);
-  const incompat = !!(a.incompatible || b.incompatible || conflict);
-  const witnessOnly = !!(a.witnessOnly || b.witnessOnly);
-  if (!incompat) {
-    const terms = [];
-    const stack = [tb, ta];
-    while (stack.length > 0) {
-      const node = stack.pop();
-      if (!node) continue;
-      if (node.bool === true) return mkConst(true);
-      if (node.bool === false) continue;
-      if (node.op === 'or' && Array.isArray(node.args)) {
-        for (let i = node.args.length - 1; i >= 0; i--) stack.push(node.args[i]);
-        continue;
-      }
-      let dup = false;
-      for (let i = 0; i < terms.length; i++) {
-        const prev = terms[i];
-        if (astEquals(prev, node)) { dup = true; break; }
-        if ((prev.op === 'not' && prev.args && prev.args.length === 1 && astEquals(prev.args[0], node)) ||
-            (node.op === 'not' && node.args && node.args.length === 1 && astEquals(node.args[0], prev))) {
-          return mkConst(true);
-        }
-      }
-      if (!dup) terms.push(node);
-    }
-    if (terms.length === 0) {
-      return witnessOnly ? _mkFormula(mkConst(false).ast, sorts, true, { witnessOnly: true }) : mkConst(false);
-    }
-    if (terms.length === 1) return _mkFormula(terms[0], sorts, true, { witnessOnly });
-    let cur = terms[0];
-    for (let i = 1; i < terms.length; i++) {
-      cur = { op: 'or', args: [cur, terms[i]] };
-    }
-    return _mkFormula(cur, sorts, true, { witnessOnly });
-  }
-  return _mkFormula({ op: 'or', args: [ta, tb] }, sorts, true, { incompatible: incompat, witnessOnly });
+  return mkOrMany([a, b]);
 }
 
 function mkCmp(op, l, r) {
@@ -2001,17 +2131,17 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 }
 
 module.exports = {
-  mkSym, mkConst, mkApp, mkNot, mkAnd, mkOr, mkCmp,
+  mkSym, mkConst, mkApp, mkNot, mkAnd, mkOr, mkOrMany, mkCmp,
   mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkSubstr,
   mkAt, mkIndexOf, mkLastIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
   mkArith, mkIte, mkWitnessOnly,
   hasSym, emitDeclarations,
   // Canonical AST-first SMT primitives, rewriters, prefix/pattern queries, catch-free codecs & evaluator
-  astOf, astEquals, parseSmtExpr, serializeSmtAst, rewriteSmtAst, renameSymbols, nodeKey, readSmtSexp, parseSmtStringLit,
+  astOf, astEquals, astHash, parseSmtExpr, serializeSmtAst, rewriteSmtAst, renameSymbols, nodeKey, readSmtSexp, parseSmtStringLit,
   extractStaticPrefix, extractConcatPattern, evalSmtString,
   reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
   encodeBase64Latin1, decodeBase64Latin1,
   encodePercentUtf8, decodePercentUtf8, decodeJsonStringInner,
   // Internals exposed for tests
-  _internals: { quoteName, unquoteName, quoteString, mergeSorts, toBool, toBoolAst, isStringSide, sortOf },
+  _internals: { quoteName, unquoteName, quoteString, mergeSorts, toBool, toBoolAst, isStringSide, sortOf, mkFormula: _mkFormula },
 };

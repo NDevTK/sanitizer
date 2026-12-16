@@ -744,11 +744,20 @@ function createInterproc(deps) {
       { file: ctx.module.name, line: 0, col: 0, pos: 0 };
   }
 
+  function isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled) {
+    return !!(onlyIfUncalled && loc && typeof loc.file === 'string' &&
+      /^https?:\/\//i.test(loc.file) &&
+      ctx && ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument &&
+      !ctx.htmlDomIndex.hasUnloadedExternalScripts);
+  }
+
   async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {
     const res = resolveCallableTargets(ctx, state, value, null, { listenerObject: false });
     for (const t of res.targets) {
       if (!t.closure) continue;
-      await walkCallback(ctx, state, t.closure, entryPointLoc(ctx, t.closure), null, null, null, null, true, {
+      const loc = entryPointLoc(ctx, t.closure);
+      if (isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled)) continue;
+      await walkCallback(ctx, state, t.closure, loc, null, null, null, null, true, {
         thisValue: t.hasBoundThis ? t.thisValue : (thisValue || null),
         boundArgs: t.boundArgs,
         entryPoint: name,
@@ -770,6 +779,7 @@ function createInterproc(deps) {
     // analysed code: its callers are visible.
     if (onlyIfUncalled && ctorFn && ctx._invokedFns && ctx._invokedFns.has(ctorFn.id)) return state;
     const loc = entryPointLoc(ctx, ctorVal) || { file: ctx.module.name, line: 0, col: 0, pos: 0 };
+    if (isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled)) return state;
     const nParams = (ctorFn && ctorFn.params) ? ctorFn.params.length : 0;
     const args = [];
     for (let i = 0; i < nParams; i++) args.push(D.opaque([], null, loc));
@@ -1954,23 +1964,62 @@ function createInterproc(deps) {
     }
     const argObjIds = new Set();
     const argObjSites = new Set();
+    const nonEmptyArgObjSites = new Set();
     const argScalars = new Set();
+    const isEmptyOrWidenedContainer = (objId) => {
+      if (!state || !state.heap || !objId) return false;
+      const c = D.overlayGet(state.heap, objId);
+      if (!c || c.kind === 'Proxy') return false;
+      // Already-widened containers (e.g. output arrays widened by an earlier
+      // recursion cutoff or loop widening) cannot serve as a finite decreasing
+      // structural-recursion witness.
+      if (D.cellMeta(c, 'widened')) return true;
+      if (c.isSummary) return false;
+      if (D.cellMeta(c, 'any') || D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'computedWrite')) return false;
+      if (c.kind === 'Array') {
+        const lv = c.fields && c.fields.length;
+        if (lv && lv.kind === D.V.CONCRETE && lv.value === 0) return true;
+        if (lv && ((lv.kind === D.V.INTERVAL && !Number.isFinite(lv.hi)) || lv.kind === D.V.OPAQUE || lv.kind === D.V.TOP)) return true;
+        return false;
+      }
+      if (c.kind === 'Object' || c.kind === 'object') {
+        if (c.fields) {
+          for (const _k in c.fields) return false;
+        }
+        if (c.getters) {
+          for (const _k in c.getters) return false;
+        }
+        return true;
+      }
+      return false;
+    };
     const collectArgIdentity = (v) => {
       if (!v) return;
       if (v.kind === D.V.OBJECT && v.objId) {
         argObjIds.add(v.objId);
         const bs = baseObjSite(v.objId);
-        if (bs) argObjSites.add(bs);
+        if (bs) {
+          argObjSites.add(bs);
+          if (!isEmptyOrWidenedContainer(v.objId)) nonEmptyArgObjSites.add(bs);
+        }
       } else if (v.kind === D.V.CONCRETE && v.value !== undefined && v.value !== null) {
         argScalars.add(typeof v.value + ':' + String(v.value));
       } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        let hasOpaquePrim = false;
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          const vv = v.variants[vi];
+          if (vv && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) hasOpaquePrim = true;
+        }
         for (let vi = 0; vi < v.variants.length; vi++) {
           const vv = v.variants[vi];
           if (vv && vv.kind === D.V.OBJECT && vv.objId) {
             argObjIds.add(vv.objId);
             const bs = baseObjSite(vv.objId);
-            if (bs) argObjSites.add(bs);
-          } else if (vv && vv.kind === D.V.CONCRETE && vv.value !== undefined && vv.value !== null) {
+            if (bs) {
+              argObjSites.add(bs);
+              if (!isEmptyOrWidenedContainer(vv.objId)) nonEmptyArgObjSites.add(bs);
+            }
+          } else if (!hasOpaquePrim && vv && vv.kind === D.V.CONCRETE && vv.value !== undefined && vv.value !== null) {
             argScalars.add(typeof vv.value + ':' + String(vv.value));
           }
         }
@@ -1998,6 +2047,7 @@ function createInterproc(deps) {
       concreteArgsKey: concParts.join(','),
       argObjIds,
       argObjSites,
+      nonEmptyArgObjSites,
       argScalars,
       argVals: effArgsForCall ? effArgsForCall.slice() : [],
       thisVal: thisValue || null,
@@ -2011,8 +2061,27 @@ function createInterproc(deps) {
       );
       const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
       const recChain = [a.id, ...reached.chainIds];
+      const recRet = D.opaque(recChain, null, loc, reached.labels);
+      // Soundly over-approximate mutations to freshly allocated empty Array
+      // output accumulators passed into a truncated recursive call (e.g.
+      // recursive-descent parsers `blockTokens(src, [])` pushing into `outArr`).
+      const recEff = effectSummaryOf(ctx, calleeFn);
+      if (recEff && recEff.mutatesHeap && argObjIds.size > 0) {
+        for (const oid of argObjIds) {
+          const c = D.overlayGet(state.heap, oid);
+          if (!c || c.frozen || c.kind !== 'Array') continue;
+          const lv = c.fields && c.fields.length;
+          if (!(lv && lv.kind === D.V.CONCRETE && lv.value === 0)) continue;
+          const prevAny = D.cellMeta(c, 'any');
+          const nextAny = prevAny ? D.join(prevAny, recRet, ctx.typeDB) : recRet;
+          let nc = D.cellWithMeta(c, 'any', nextAny);
+          nc = D.cellWithMeta(nc, 'widened', D.concrete(true, 'boolean', loc));
+          nc = D.cellWithMap(nc, 'fields', 'length', D.interval(0, Infinity, loc, undefined, true));
+          state = D.withHeap(state, D.overlaySet(state.heap, oid, nc));
+        }
+      }
       state = markMayThrow(state);
-      return { state, value: D.opaque(recChain, null, loc, reached.labels) };
+      return { state, value: recRet };
     }
     effectiveArgs = effArgsForCall;
 
@@ -2110,27 +2179,80 @@ function createInterproc(deps) {
         }
         if (relKeys.length > 0) {
           relKeys.sort();
-          effLiveSlotsKey = relKeys.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k])).join(',');
+          effLiveSlotsKey = relKeys.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k], true)).join(',');
         }
       } else {
         const ks = Object.keys(mergedLiveSlots).sort();
         if (ks.length > 0) {
-          effLiveSlotsKey = ks.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k])).join(',');
+          effLiveSlotsKey = ks.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k], true)).join(',');
         }
       }
     }
+    // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
+    // semantically identical calls whose inputs accumulated extra audit
+    // `assumptionIds` across loop iterations still hit the summary cache; any
+    // extra caller assumptionIds are merged back onto the cached return/state
+    // upon hit so assumption provenance stays intact.
+    const cacheArgsFp = recFp;
     const pureArgsFp = (heapIndependentInputs && !eff.usesThis && thisValue)
-      ? argsFpParts.noThis
-      : argsFingerprint;
+      ? recFpParts.noThis
+      : cacheArgsFp;
     // Structured snapshot of every non-heap side-channel mutation epoch on `ctx`.
-    const epochKey = epochCacheTag(snapshotEpochs(ctx));
+    // `ctx._mutCount` is strictly the `refinedProps` liveness epoch; include it
+    // in `epochKey` only when the call's inputs actually carry live `refinedProps`,
+    // so unrelated opaque-property writes elsewhere in the program do not bust
+    // every function summary cache. On cache hits whose cached walk bumped
+    // `_mutCount`, bump `_mutCount` on replay so caller `refinedProps` stay sound.
+    const valHasRefinedProps = (root) => {
+      if (!root || !ctx._hasRefinements) return false;
+      const st = [root];
+      const seen = new Set();
+      while (st.length > 0) {
+        const v = st.pop();
+        if (!v || seen.has(v)) continue;
+        seen.add(v);
+        if (v.refinedProps) return true;
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let i = 0; i < v.variants.length; i++) st.push(v.variants[i]);
+        }
+      }
+      return false;
+    };
+    let inputsHaveRefinedProps = false;
+    if (ctx._hasRefinements) {
+      if (valHasRefinedProps(thisValue)) inputsHaveRefinedProps = true;
+      if (!inputsHaveRefinedProps && effectiveArgs) {
+        for (let ai = 0; ai < effectiveArgs.length; ai++) {
+          if (valHasRefinedProps(effectiveArgs[ai])) { inputsHaveRefinedProps = true; break; }
+        }
+      }
+      if (!inputsHaveRefinedProps && closureCaptures) {
+        for (let ci = 0; ci < closureCaptures.length; ci++) {
+          if (valHasRefinedProps(closureCaptures[ci] && closureCaptures[ci].value)) {
+            inputsHaveRefinedProps = true; break;
+          }
+        }
+      }
+      if (!inputsHaveRefinedProps && mergedLiveSlots) {
+        for (const sk in mergedLiveSlots) {
+          if (valHasRefinedProps(mergedLiveSlots[sk])) { inputsHaveRefinedProps = true; break; }
+        }
+      }
+    }
+    const preEp = snapshotEpochs(ctx);
+    const epochKey = epochCacheTag(preEp, inputsHaveRefinedProps);
     const pureCacheKey = heapIndependentInputs
       ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey)
       : null;
-    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + argsFingerprint + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
+    const pureAnyPathKey = heapIndependentInputs
+      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*|s=' + effLiveSlotsKey + epochKey)
+      : null;
+    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
     const siteCacheKey = baseCacheKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
-    const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + argsFingerprint + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
+    const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
     const fpSiteKey = fpBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+    const fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*|s=' + effLiveSlotsKey + epochKey;
+    const fpAnyPSiteKey = fpAnyPBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
     const parentReadLog = state.heap ? state.heap._readLog : undefined;
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
 
@@ -2139,7 +2261,8 @@ function createInterproc(deps) {
     let isFpHit = false;
     if (cacheAllowed) {
       if (pureCacheKey) {
-        const hit = calleeFn._summaryCache.get(pureCacheKey);
+        const hit = calleeFn._summaryCache.get(pureCacheKey) ||
+          (pureAnyPathKey ? calleeFn._summaryCache.get(pureAnyPathKey) : null);
         if (hit) { calleeResult = hit; cacheHit = true; }
       }
       if (!cacheHit) {
@@ -2169,7 +2292,8 @@ function createInterproc(deps) {
           }
           return null;
         };
-        const fpHit = matchFpBucket(fpBaseKey) || matchFpBucket(fpSiteKey);
+        const fpHit = matchFpBucket(fpBaseKey) || matchFpBucket(fpSiteKey) ||
+          matchFpBucket(fpAnyPBaseKey) || matchFpBucket(fpAnyPSiteKey);
         if (fpHit) {
           calleeResult = fpHit;
           cacheHit = true;
@@ -2178,6 +2302,9 @@ function createInterproc(deps) {
       }
     }
     if (cacheHit) {
+      if (calleeResult && calleeResult.mutatedRefinements && ctx._hasRefinements) {
+        ctx._mutCount = (ctx._mutCount || 0) + 1;
+      }
       if (parentReadLog !== undefined) {
         if (calleeResult.readSnap) {
           for (let si = 0; si < calleeResult.readSnap.length; si += 2) {
@@ -2250,6 +2377,7 @@ function createInterproc(deps) {
       const savedCallFrame = pushFrameEnv(ctx, framePatch);
       const flowsBefore = ctx._flowEmitCount || 0;
       const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      const pathObsBefore = ctx._pathObsSeq || 0;
       try {
         const analyse = getAnalyseFunction(ctx);
         calleeResult = await analyse(ctx.module, calleeFn, calleeInit, ctx);
@@ -2323,9 +2451,13 @@ function createInterproc(deps) {
         let readSnap = null;
         let writtenPatch = null;
         let deletedKeys = null;
-        const canFpCache = !isPureStore && thrownClean && cbsAfter === cbsBefore &&
+        let thrownPatch = null;
+        const postEp = snapshotEpochs(ctx);
+        const mutatedRefinements = postEp.mutCount !== preEp.mutCount;
+        let readCellHasRefinedProps = false;
+        const canFpCache = !isPureStore && cbsAfter === cbsBefore &&
           calleeReadLog && !calleeReadLog._fullScan &&
-          epochCacheTag(snapshotEpochs(ctx)) === epochKey;
+          epochCacheTag(postEp, inputsHaveRefinedProps) === epochKey;
         if (canFpCache) {
           const fpKeys = new Set(calleeReadLog);
           if (writtenHeapKeys) {
@@ -2342,11 +2474,29 @@ function createInterproc(deps) {
               }
             }
           }
+          if (!thrownClean && rawThrownHeap) {
+            const tKeys = Array.from(D.overlaysDelta(rawPreCallHeap, rawThrownHeap).keys);
+            if (tKeys.length > 0) {
+              thrownPatch = new Map();
+              for (let ti = 0; ti < tKeys.length; ti++) {
+                const tk = tKeys[ti];
+                fpKeys.add(tk);
+                const tv = D.overlayGetRaw(rawThrownHeap, tk);
+                if (tv !== undefined) thrownPatch.set(tk, tv);
+              }
+            }
+          }
           readSnap = new Array(fpKeys.size * 2);
           let si = 0;
           for (const rk of fpKeys) {
+            const rc = D.overlayGetRaw(rawPreCallHeap, rk);
+            if (!inputsHaveRefinedProps && ctx._hasRefinements && rc && rc.fields) {
+              for (const fk in rc.fields) {
+                if (valHasRefinedProps(rc.fields[fk])) { readCellHasRefinedProps = true; break; }
+              }
+            }
             readSnap[si++] = rk;
-            readSnap[si++] = D.overlayGetRaw(rawPreCallHeap, rk);
+            readSnap[si++] = rc;
           }
         }
         const cacheEntry = {
@@ -2354,7 +2504,9 @@ function createInterproc(deps) {
           writtenHeapKeys,
           writtenPatch,
           deletedKeys,
-          readSnap,
+          thrownPatch,
+          readSnap: readCellHasRefinedProps ? null : readSnap,
+          mutatedRefinements,
           isPureHit: isPureStore,
           envSnapshot: freshEnvSnapshot,
           returnValue: calleeResult.returnValue,
@@ -2364,9 +2516,15 @@ function createInterproc(deps) {
           mayThrow: !!calleeResult.mayThrow,
           heapClean,
         };
-        calleeFn._summaryCache.set(storeKey, cacheEntry);
-        if (canFpCache && readSnap) {
-          const fpStoreKey = (heapClean && !returnsObjRef) ? fpBaseKey : fpSiteKey;
+        const pathInvariant = (ctx._pathObsSeq || 0) === pathObsBefore && cbsAfter === cbsBefore;
+        if (!readCellHasRefinedProps) {
+          const effStoreKey = (isPureStore && pathInvariant && pureAnyPathKey) ? pureAnyPathKey : storeKey;
+          calleeFn._summaryCache.set(effStoreKey, cacheEntry);
+        }
+        if (canFpCache && readSnap && !readCellHasRefinedProps) {
+          const fpStoreKey = pathInvariant
+            ? ((heapClean && !returnsObjRef) ? fpAnyPBaseKey : fpAnyPSiteKey)
+            : ((heapClean && !returnsObjRef) ? fpBaseKey : fpSiteKey);
           let bucket = calleeFn._summaryCache.get(fpStoreKey);
           if (!bucket) {
             bucket = [];
@@ -2448,7 +2606,44 @@ function createInterproc(deps) {
     // callee's throw path (relative to `preCallHeap`) so thrown error objects
     // and pre-throw mutations stay visible to enclosing `catch` blocks without
     // reverting strong updates performed along the callee's normal return path.
-    if (calleeResult && calleeResult.thrownHeap &&
+    if (calleeResult && isFpHit && calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
+      let heapUpdates = null;
+      for (const [k, tc] of calleeResult.thrownPatch) {
+        if (!tc) continue;
+        const pc = D.overlayGet(preCallHeap, k);
+        if (tc === pc) continue;
+        const sc = D.overlayGet(state.heap, k);
+        if (tc === sc) continue;
+        if (!pc || !sc) {
+          const merged = sc ? D.joinObject(sc, tc) : tc;
+          if (merged !== sc) {
+            if (!heapUpdates) heapUpdates = new Map();
+            heapUpdates.set(k, merged);
+          }
+          continue;
+        }
+        if (!tc.fields) continue;
+        let nf = null;
+        for (const f in tc.fields) {
+          const tv = tc.fields[f];
+          const sv = sc.fields ? sc.fields[f] : undefined;
+          if (tv === sv) continue;
+          const pv = pc.fields ? pc.fields[f] : undefined;
+          if (tv === pv || (tv && pv && D.equals(tv, pv))) continue;
+          const jv = (sv && tv) ? D.join(sv, tv, ctx.typeDB) : (tv || sv);
+          if (jv !== sv) {
+            if (!nf) nf = Object.assign(Object.create(null), sc.fields || null);
+            nf[f] = jv;
+          }
+        }
+        if (nf) {
+          const updated = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nf) }));
+          if (!heapUpdates) heapUpdates = new Map();
+          heapUpdates.set(k, updated);
+        }
+      }
+      if (heapUpdates) state = D.withHeap(state, D.overlayMergeMap(state.heap, heapUpdates));
+    } else if (calleeResult && calleeResult.thrownHeap &&
         calleeResult.thrownHeap !== state.heap &&
         !isEmptyOverlayOver(calleeResult.thrownHeap, preCallHeap)) {
       const tDelta = D.overlaysDelta(calleeResult.thrownHeap, preCallHeap);
@@ -2550,6 +2745,32 @@ function createInterproc(deps) {
     // or contain the synthesized undef register — either way,
     // we fall back to `undefined`.
     let returnValue = (calleeResult && calleeResult.returnValue) || null;
+    if (cacheHit && returnValue && ((returnValue.labels && returnValue.labels.size > 0) ||
+        (returnValue.assumptionIds && returnValue.assumptionIds.length > 0))) {
+      // Preserve caller-side assumptionIds carried by arguments/`this` that were
+      // excluded from `cacheArgsFp` so assumption provenance chains stay sound.
+      const extraIds = [];
+      const seenRetIds = new Set(returnValue.assumptionIds || []);
+      const scanValIds = (v) => {
+        if (!v) return;
+        if (v.assumptionIds) {
+          for (let i = 0; i < v.assumptionIds.length; i++) {
+            const id = v.assumptionIds[i];
+            if (!seenRetIds.has(id)) { seenRetIds.add(id); extraIds.push(id); }
+          }
+        }
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let vi = 0; vi < v.variants.length; vi++) scanValIds(v.variants[vi]);
+        }
+      };
+      if (thisValue) scanValIds(thisValue);
+      if (effectiveArgs) {
+        for (let ai = 0; ai < effectiveArgs.length; ai++) scanValIds(effectiveArgs[ai]);
+      }
+      if (extraIds.length > 0) {
+        returnValue = D.withAssumptionIds(returnValue, (returnValue.assumptionIds || []).concat(extraIds));
+      }
+    }
     if (!returnValue && calleeFn.returns && calleeFn.returns.length > 0 && calleeResult.exitState) {
       for (const retReg of calleeFn.returns) {
         const v = D.getReg(calleeResult.exitState, retReg);

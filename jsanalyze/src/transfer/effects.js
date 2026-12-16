@@ -466,13 +466,13 @@ function epochsChanged(before, after, opts) {
   return false;
 }
 
-function epochCacheTag(ep) {
+function epochCacheTag(ep, includeMutCount) {
   if (!ep) return '';
   return (ep.hasPromiseBoxes ? '|pe=' + ep.promiseEpoch : '') +
     (ep.jobInvalidatedKey ? '|inv=' + ep.jobInvalidatedKey : '') +
     (ep.tamperedMethodsKey ? '|tm=' + ep.tamperedMethodsKey : '') +
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
-    (ep.mutCount ? '|mc=' + ep.mutCount : '') +
+    (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +
     (ep.builtinProtoTouched ? '|bp=1' : '');
 }
 

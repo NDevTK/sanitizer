@@ -17,6 +17,7 @@ const {
   equals,
   withFormula,
   disjunct,
+  valueFingerprint,
 } = require('./value.js');
 
 // --- Canonical heap key helpers -------------------------------------------
@@ -738,18 +739,18 @@ function widenObject(a, b, pathA, pathB, opts) {
   return joinObject(a, b, pathA, pathB, opts, widen);
 }
 
-function valueMapLeq(ma, mb, db) {
+function valueMapLeq(ma, mb, db, ignoreAssumptions) {
   if (ma === mb) return true;
   if (!ma) return true;
   for (const f in ma) {
     const va = ma[f] || bottom();
     const vb = (mb && mb[f]) || bottom();
-    if (!leq(va, vb, db)) return false;
+    if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
   }
   return true;
 }
 
-function objectCellLeq(ca, cb, db) {
+function objectCellLeq(ca, cb, db, ignoreAssumptions) {
   if (ca === cb) return true;
   if (!ca) return true;
   if (!cb) return false;
@@ -858,12 +859,12 @@ function objectCellLeq(ca, cb, db) {
           }
           const va = ma[f] || bottom();
           const vb = (mb && mb[f]) || bottom();
-          if (!leq(va, vb, db)) return false;
+          if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
         }
       }
       continue;
     }
-    if (!valueMapLeq(ca[mName], cb[mName], db)) return false;
+    if (!valueMapLeq(ca[mName], cb[mName], db, ignoreAssumptions)) return false;
   }
   return true;
 }
@@ -874,12 +875,16 @@ function objectCellLeq(ca, cb, db) {
 function valueEquivalentForMerge(a, b) {
   if (a === b) return true;
   if (!equals(a, b)) return false;
-  const fa = a && a.formula ? a.formula.expr : '';
-  const fb = b && b.formula ? b.formula.expr : '';
-  if (fa !== fb) return false;
-  const wa = !!(a && a.formula && a.formula.witnessOnly);
-  const wb = !!(b && b.formula && b.formula.witnessOnly);
-  return wa === wb;
+  const fa = a && a.formula ? a.formula : null;
+  const fb = b && b.formula ? b.formula : null;
+  if (fa !== fb) {
+    if (!fa || !fb) return false;
+    if (!!fa.witnessOnly !== !!fb.witnessOnly) return false;
+    const astA = SMT.astOf(fa);
+    const astB = SMT.astOf(fb);
+    if (!astA || !astB || !SMT.astEquals(astA, astB)) return false;
+  }
+  return true;
 }
 
 function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
@@ -893,6 +898,24 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
     if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) return false;
     if (!valueEquivalentForMerge(ma[k], mb[k])) return false;
     if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) return false;
+  }
+  return true;
+}
+
+function valueMapEquivalentForCache(ma, mb) {
+  if (ma === mb) return true;
+  if (!ma && !mb) return true;
+  const ka = ma ? Object.keys(ma) : [];
+  const kb = mb ? Object.keys(mb) : [];
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i];
+    if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) return false;
+    const va = ma[k];
+    const vb = mb[k];
+    if (va === vb) continue;
+    if (!va || !vb) return false;
+    if (valueFingerprint(va, true) !== valueFingerprint(vb, true)) return false;
   }
   return true;
 }
@@ -916,7 +939,7 @@ function cellsEquivalentForCache(ca, cb) {
   }
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
-    if (!valueMapEquivalentForMerge(ca[mName], cb[mName], true)) return false;
+    if (!valueMapEquivalentForCache(ca[mName], cb[mName])) return false;
   }
   return true;
 }

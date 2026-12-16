@@ -178,11 +178,37 @@ async function yieldForAbort(ctx) {
 //     converge at the lattice level rather than spawning
 //     per-iteration variants.
 //   * Otherwise the newcomer is appended and `added` is true.
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
     blockVariants.set(blockId, list);
+  }
+  // Pure back-edge latch join (`continue`-merge block whose outgoing paths
+  // all feed directly into a non-exact widening loop back-edge): collapse all
+  // intra-iteration `continue` arrivals via widening into one variant before
+  // hitting the loop header's widening edge, avoiding N separate back-edge
+  // re-walks and preventing N-way `joinPaths` disjunction blowups.
+  if (latchJoin) {
+    if (list.length === 0) {
+      list.push(newState);
+      return { added: true, variantIdx: 0 };
+    }
+    const existing = list[0];
+    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
+    const joined = D.widenStates(existing, newState, widenOpts);
+    if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+      const mergedPath = D.widenPaths(existing.path, newState.path);
+      const pcChanged = existing.path !== mergedPath &&
+        !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+      list[0] = D.deriveState(joined, {
+        _fromBlock: existing._fromBlock,
+        path: mergedPath,
+      });
+      return { added: pcChanged, variantIdx: 0 };
+    }
+    list[0] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+    return { added: true, variantIdx: 0 };
   }
   // Exact structurally-finite `for (k in obj)` back-edge join: collapse
   // multiple intra-iteration branch variants that arrive at the header
@@ -239,25 +265,18 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
       if (!existing) continue;
       if (existing._fromBlock !== newState._fromBlock) continue;
       const joined = D.widenStates(existing, newState, widenOpts);
-      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB)) {
-        // Widening is a no-op on (liveRegs, heap): widen the path
-        // condition structurally (conjunct intersection) and
-        // merge assumption ids so back-edges always converge.
+      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+        // Widening is a no-op on every semantic facet of (liveRegs, heap):
+        // retain merged assumptionIds and widened path in place, and only
+        // re-enqueue if the path condition itself actually weakened.
         const mergedPath = D.widenPaths(existing.path, newState.path);
-        const pcChanged = (existing.path ? existing.path.expr : '') !==
-          (mergedPath ? mergedPath.expr : '');
-        const seen = new Set(existing.assumptionIds);
-        const mergedIds = existing.assumptionIds.slice();
-        let idsChanged = false;
-        for (const id of newState.assumptionIds) {
-          if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
-        }
-        if (!pcChanged && !idsChanged) return { added: false, variantIdx: i };
-        list[i] = D.deriveState(existing, {
+        const pcChanged = existing.path !== mergedPath &&
+          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+        list[i] = D.deriveState(joined, {
+          _fromBlock: existing._fromBlock,
           path: mergedPath,
-          assumptionIds: Object.freeze(mergedIds),
         });
-        return { added: true, variantIdx: i };
+        return { added: pcChanged, variantIdx: i };
       }
       // Widening grew the variant — replace in place and
       // re-process. Preserve _fromBlock tag.
@@ -282,7 +301,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   for (let i = 0; i < list.length; i++) {
     const existing = list[i];
     if (!existing) continue;
-    if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB)) {
+    if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true)) {
       const seen = new Set(existing.assumptionIds);
       const mergedIds = existing.assumptionIds.slice();
       let idsChanged = false;
@@ -298,8 +317,9 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
           assumptionIds: Object.freeze(mergedIds),
         });
       }
-      // Never re-enqueue a block solely because a DEAD register changed.
-      return { added: idsChanged, variantIdx: i };
+      // Never re-enqueue a block solely because a DEAD register or audit
+      // assumptionId list grew without changing any semantic value.
+      return { added: false, variantIdx: i };
     }
   }
   let subsumedIdx = -1;
@@ -308,7 +328,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   for (let i = 0; i < list.length; i++) {
     const existing = list[i];
     if (!existing) continue;
-    if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB)) {
+    if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
       if (keepDeadRegs) {
         const deadMerge = D.mergeDeadRegs(
           { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
@@ -337,9 +357,8 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs);
     if (!merged) continue;
     const mergedPath = D.joinPaths(existing.path, newState.path);
-    const existingPcKey = existing.path ? existing.path.expr : '';
-    const mergedPcKey = mergedPath ? mergedPath.expr : '';
-    const pcChanged = existingPcKey !== mergedPcKey;
+    const pcChanged = existing.path !== mergedPath &&
+      !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
     const seen = new Set(existing.assumptionIds);
     const mergedIds = existing.assumptionIds.slice();
     let idsChanged = false;
@@ -356,8 +375,9 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
         assumptionIds: Object.freeze(mergedIds),
       });
     }
-    // Never re-enqueue a block solely because a DEAD register changed.
-    return { added: pcChanged || idsChanged || merged.changed, variantIdx: i };
+    // Never re-enqueue a block solely because a DEAD register or audit
+    // assumptionId list changed without changing any semantic value.
+    return { added: pcChanged || merged.changed, variantIdx: i };
   }
   list.push(newState);
   return { added: true, variantIdx: list.length - 1 };
@@ -677,10 +697,12 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
         const lset = liveAfterPhis.get(lb);
         if (lset) { lset.add(matchedMeta.lenReg); lset.add(matchedMeta.arrReg); }
         let nm = loopNoMergeRegs.get(lb);
-        if (!nm) { nm = new Set(); loopNoMergeRegs.set(lb, nm); }
-        nm.add(matchedMeta.idxReg);
+        if (!nm) { nm = new Map(); loopNoMergeRegs.set(lb, nm); }
+        nm.set(matchedMeta.idxReg, matchedMeta.lenReg);
         if (extraNoMergeRegs) {
-          for (let ei = 0; ei < extraNoMergeRegs.length; ei++) nm.add(extraNoMergeRegs[ei]);
+          for (let ei = 0; ei < extraNoMergeRegs.length; ei++) {
+            nm.set(extraNoMergeRegs[ei], matchedMeta.lenReg);
+          }
         }
       }
     }
@@ -735,6 +757,9 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   if (falseState.path && falseState.path !== varPath) {
     falseEdge = condForm ? SMT.mkAnd(falseState.path, SMT.mkNot(condForm)) : falseState.path;
     if (isFormulaTrue(falseEdge)) falseEdge = null;
+  }
+  if (condForm || trueState.path !== varPath || falseState.path !== varPath) {
+    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
   }
   let trueDead = isFormulaFalse(trueEdge) || refinementContradicts(state, trueState);
   let falseDead = isFormulaFalse(falseEdge) || refinementContradicts(state, falseState);
@@ -1023,6 +1048,64 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
+  // Identify pure latch blocks: Phi-only (or empty) blocks whose unconditional
+  // jump chain leads directly into a loop back-edge `cur -> hdr`. At runtime,
+  // whenever `hdr` is not executing an exact finite `for-in`/`exactArrLoop` step,
+  // joining all arrivals at the latch before jumping to `hdr` prevents N-way
+  // redundant back-edge re-walks without losing any precision.
+  const isPureLatchBlock = (b) => {
+    const ins = b && b.instructions;
+    if (!ins) return true;
+    for (let ii = 0; ii < ins.length; ii++) {
+      const op = ins[ii].op;
+      if (op !== OP.PHI && op !== OP.CONST && op !== OP.COPY && op !== OP.UN_OP && op !== OP.BIN_OP) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const pureBackEdgeLatches = new Map(); // latchBid -> hdrBid
+  {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [bid, blk] of cfg.blocks) {
+        if (pureBackEdgeLatches.has(bid)) continue;
+        if (!blk || !blk.preds || blk.preds.length === 0) continue;
+        if (!isPureLatchBlock(blk)) continue;
+        const term = blk.terminator;
+        if (!term) continue;
+        let succs = null;
+        if (term.op === OP.JUMP && term.target != null) {
+          succs = [term.target];
+        } else if (term.op === OP.BRANCH && term.trueTarget != null && term.falseTarget != null) {
+          succs = [term.trueTarget, term.falseTarget];
+        } else {
+          continue;
+        }
+        let targetHdr = null;
+        let allToSameHdr = true;
+        for (let si = 0; si < succs.length; si++) {
+          const next = succs[si];
+          let h = null;
+          if (backPreds.has(next) && backPreds.get(next).has(bid)) {
+            h = next;
+          } else if (pureBackEdgeLatches.has(next)) {
+            h = pureBackEdgeLatches.get(next);
+          }
+          if (h === null || (targetHdr !== null && targetHdr !== h)) {
+            allToSameHdr = false;
+            break;
+          }
+          targetHdr = h;
+        }
+        if (allToSameHdr && targetHdr !== null) {
+          pureBackEdgeLatches.set(bid, targetHdr);
+          changed = true;
+        }
+      }
+    }
+  }
   const singleUseReadRegs = computeSingleUseReadRegs(cfg, fn);
   cached = {
     cfg,
@@ -1037,6 +1120,7 @@ function getFnCfgAnalysis(fn, cfg) {
     loopNoMergeRegs,
     exactForInLoopOfBlock,
     exactArrLoopOfBlock,
+    pureBackEdgeLatches,
     singleUseReadRegs,
   };
   _fnCfgAnalysisCache.set(fn, cached);
@@ -1068,6 +1152,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     loopNoMergeRegs,
     exactForInLoopOfBlock,
     exactArrLoopOfBlock,
+    pureBackEdgeLatches,
     singleUseReadRegs,
   } = getFnCfgAnalysis(fn, cfg);
   defs._ctx = ctx;
@@ -1136,9 +1221,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     if (target && fromBlock != null) {
       baked = bakePhis(target, state, fromBlock);
     }
-    let stamped = withFromBlock(baked, fromBlock);
     const isBackEdge = fromBlock != null && backPreds.has(blockId) &&
       backPreds.get(blockId).has(fromBlock);
+    // PHIs for `fromBlock` are already baked into `baked` above. Tag all
+    // back-edge arrivals at a loop header with a single sentinel `'__backedge__'`
+    // so loops with multiple `continue` statements widen into ONE back-edge
+    // invariant instead of spawning N separate widening variants (one per `continue`),
+    // while keeping forward pre-header entry distinct.
+    let stamped = withFromBlock(baked, isBackEdge ? '__backedge__' : fromBlock);
     // Exact structurally-finite `for (k in obj)` iteration: when iterating
     // over a concrete object's own finite key array (`idx = 0, 1, ..., len`),
     // step through each concrete key index without widening `idx` so property-
@@ -1262,19 +1352,66 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }));
       }
     }
+    const isBoundedLoopLen = (lv) => !!(lv && (
+      (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0) ||
+      (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
+        lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0)) ||
+      (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
+        lv.lo >= 0 && lv.hi >= lv.lo)
+    ));
     const extraNoMerge = loopNoMergeRegs.get(blockId);
     let blockNoMerge = noMergeRegs;
     if (extraNoMerge || exactLoopIdxReg) {
-      blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
-      if (extraNoMerge) for (const r of extraNoMerge) blockNoMerge.add(r);
-      if (exactLoopIdxReg) blockNoMerge.add(exactLoopIdxReg);
+      let addedExtra = false;
+      if (extraNoMerge) {
+        for (const [r, lReg] of extraNoMerge) {
+          const rv = D.getReg(baked, r);
+          const lv = lReg ? D.getReg(baked, lReg) : null;
+          if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'number' &&
+              (!lReg || isBoundedLoopLen(lv))) {
+            if (!addedExtra) {
+              blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
+              addedExtra = true;
+            }
+            blockNoMerge.add(r);
+          }
+        }
+      }
+      if (exactLoopIdxReg) {
+        if (!addedExtra) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
+        blockNoMerge.add(exactLoopIdxReg);
+      }
       if (isExactFiniteForInStep && target && target._exactForInIdx &&
           !target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
         const kv = D.getReg(baked, target._exactForInIdx.keysReg);
         if (kv && kv.kind === D.V.KEY_LIST) {
+          if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
           blockNoMerge.add(target._exactForInIdx.keysReg);
         }
       }
+    }
+    let latchJoin = false;
+    if (!isBackEdge && widenAllowed && pureBackEdgeLatches.has(blockId) &&
+        !(blockNoMerge && blockNoMerge.size > 0)) {
+      const hdrBid = pureBackEdgeLatches.get(blockId);
+      const hdrBlk = cfg.blocks.get(hdrBid);
+      let hdrIsExactNow = false;
+      if (hdrBlk && hdrBlk._exactForInIdx) {
+        const iv = D.getReg(baked, hdrBlk._exactForInIdx.idxReg);
+        const lv = hdrBlk._exactForInIdx.lenReg ? D.getReg(baked, hdrBlk._exactForInIdx.lenReg) : null;
+        if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+            (!hdrBlk._exactForInIdx.lenReg || isBoundedLoopLen(lv))) {
+          hdrIsExactNow = true;
+        }
+      } else if (exactArrLoops.has(hdrBid)) {
+        const em = exactArrLoops.get(hdrBid);
+        const iv = D.getReg(baked, em.idxReg);
+        const lv = D.getReg(baked, em.lenReg);
+        if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' && isBoundedLoopLen(lv)) {
+          hdrIsExactNow = true;
+        }
+      }
+      if (!hdrIsExactNow) latchJoin = true;
     }
     const { added, variantIdx } = insertVariant(
       blockVariants, blockId, stamped,
@@ -1286,7 +1423,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx.typeDB,
       ctrlAfterPhis.get(blockId),
       ctrlProps,
-      singleUseReadRegs
+      singleUseReadRegs,
+      latchJoin
     );
 
     if (added) enqueueVariant(blockId, variantIdx);

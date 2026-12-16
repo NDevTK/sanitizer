@@ -1194,6 +1194,49 @@ function createProps(deps) {
         }
         const userDef = lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName);
         if (userDef !== undefined) return userDef;
+        // Standard DOM Node/Element metadata derivable directly from the TypeDB
+        // inheritance chain and `db.tagMap` (e.g. `HTMLButtonElement.nodeType === 1`,
+        // `HTMLButtonElement.nodeName === 'BUTTON'`, `Document.nodeType === 9`).
+        // Evaluated before generic TypeDB prop fallback so concrete tag/nodeType
+        // values take precedence over `Node.nodeType: Number` / `Element.tagName: String`.
+        if (instr.propName === 'nodeType' || instr.propName === 'nodeName' ||
+            instr.propName === 'tagName' || instr.propName === 'localName') {
+          let curT = obj.typeName;
+          let isElement = false;
+          let isDocument = false;
+          const seenT = new Set();
+          while (curT && !seenT.has(curT)) {
+            seenT.add(curT);
+            if (curT === 'Element') { isElement = true; break; }
+            if (curT === 'Document') { isDocument = true; break; }
+            const td = dbType(db, curT);
+            curT = td && td.extends ? td.extends : null;
+          }
+          if (instr.propName === 'nodeType') {
+            if (isElement) return D.concrete(1, 'number', loc);
+            if (isDocument) return D.concrete(9, 'number', loc);
+            if (obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') return D.concrete(11, 'number', loc);
+            if (obj.typeName === 'Text') return D.concrete(3, 'number', loc);
+            if (obj.typeName === 'Comment') return D.concrete(8, 'number', loc);
+            if (obj.typeName === 'Attr') return D.concrete(2, 'number', loc);
+          } else if (isElement) {
+            let uniqueTag = uniqueTagForElementType(db, obj.typeName);
+            if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
+              const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
+              if (m) {
+                const tags = ctx.htmlDomIndex.byId.get(m[1]);
+                if (tags && tags.size === 1) uniqueTag = tags.values().next().value;
+              }
+            }
+            if (uniqueTag) {
+              const s = instr.propName === 'localName' ? uniqueTag : uniqueTag.toUpperCase();
+              return D.concrete(s, 'string', loc);
+            }
+          } else if (isDocument) {
+            if (instr.propName === 'nodeName') return D.concrete('#document', 'string', loc);
+            if (instr.propName === 'tagName') return D.concrete(undefined, undefined, loc);
+          }
+        }
         const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
         if (desc) {
           // A sub-object of a tracked element (`el.dataset`) is
@@ -1358,46 +1401,6 @@ function createProps(deps) {
           const elemType = iteratedElementTypeForValue(ctx, obj);
           if (elemType) {
             return D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
-          }
-        }
-        // Standard DOM Node/Element metadata derivable directly from the TypeDB
-        // inheritance chain and `db.tagMap` (e.g. `HTMLButtonElement.nodeType === 1`,
-        // `HTMLButtonElement.nodeName === 'BUTTON'`, `Document.nodeType === 9`).
-        if (instr.propName === 'nodeType' || instr.propName === 'nodeName' ||
-            instr.propName === 'tagName' || instr.propName === 'localName') {
-          let curT = obj.typeName;
-          let isElement = false;
-          let isDocument = false;
-          const seenT = new Set();
-          while (curT && !seenT.has(curT)) {
-            seenT.add(curT);
-            if (curT === 'Element') { isElement = true; break; }
-            if (curT === 'Document') { isDocument = true; break; }
-            const td = dbType(db, curT);
-            curT = td && td.extends ? td.extends : null;
-          }
-          if (instr.propName === 'nodeType') {
-            if (isElement) return D.concrete(1, 'number', loc);
-            if (isDocument) return D.concrete(9, 'number', loc);
-            if (obj.typeName === 'DocumentFragment') return D.concrete(11, 'number', loc);
-            if (obj.typeName === 'Text') return D.concrete(3, 'number', loc);
-            if (obj.typeName === 'Comment') return D.concrete(8, 'number', loc);
-          } else if (isElement) {
-            let uniqueTag = uniqueTagForElementType(db, obj.typeName);
-            if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
-              const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
-              if (m) {
-                const tags = ctx.htmlDomIndex.byId.get(m[1]);
-                if (tags && tags.size === 1) uniqueTag = tags.values().next().value;
-              }
-            }
-            if (uniqueTag) {
-              const s = instr.propName === 'localName' ? uniqueTag : uniqueTag.toUpperCase();
-              return D.concrete(s, 'string', loc);
-            }
-          } else if (isDocument) {
-            if (instr.propName === 'nodeName') return D.concrete('#document', 'string', loc);
-            if (instr.propName === 'tagName') return D.concrete(undefined, undefined, loc);
           }
         }
         // Standard WHATWG DOM Living Standard invariants on Document:
