@@ -843,11 +843,14 @@ async function prepareAnalysis(files, options, trace, assumptions) {
     byId: new Map(),
     byClass: new Map(),
     byName: new Map(),
+    isHtmlDocument: false,
+    hasUnloadedExternalScripts: false,
   };
 
   if (Array.isArray(options.htmlSchemaSources)) {
     for (const hs of options.htmlSchemaSources) {
       if (typeof hs === 'string' && hs.length > 0) {
+        htmlDomIndex.isHtmlDocument = true;
         indexHtmlDomTokens(HTML.tokenize(hs), htmlDomIndex);
       }
     }
@@ -868,6 +871,7 @@ async function prepareAnalysis(files, options, trace, assumptions) {
       continue;
     }
     const htmlSource = files[filename];
+    htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
     indexHtmlDomTokens(toks, htmlDomIndex);
     collectHtmlResources(filename, toks, trace.htmlResources);
@@ -1203,6 +1207,14 @@ async function prepareAnalysis(files, options, trace, assumptions) {
     }
   }
 
+  if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
+    for (const sc of trace.htmlResources.scripts) {
+      if (sc && sc.status && sc.status !== 'fetched') {
+        htmlDomIndex.hasUnloadedExternalScripts = true;
+        break;
+      }
+    }
+  }
   const walkUnits = buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap);
   return {
     workingFiles,

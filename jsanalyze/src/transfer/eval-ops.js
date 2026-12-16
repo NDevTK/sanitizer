@@ -1674,6 +1674,49 @@ function createEvalOps(deps) {
         return D.setReg(state, instr.dest, typeofAcc);
       }
     }
+    if ((op === '+' || op === '-' || op === '~') && operand) {
+      if (operand.kind === D.V.INTERVAL) {
+        if (op === '+') return D.setReg(state, instr.dest, attachUnOpMeta(operand));
+        if (op === '-') {
+          return D.setReg(state, instr.dest, attachUnOpMeta(
+            D.interval(-operand.hi, -operand.lo, loc, preserveTaint ? opLabels : D.EMPTY_LABELS, operand.isInt !== false)
+          ));
+        }
+        return D.setReg(state, instr.dest, attachUnOpMeta(
+          D.interval(-2147483648, 2147483647, loc, preserveTaint ? opLabels : D.EMPTY_LABELS, true)
+        ));
+      }
+      if (operand.kind === D.V.ONE_OF && Array.isArray(operand.values) && operand.values.length > 0) {
+        const mapped = [];
+        let anyThrow = false;
+        let allPrim = true;
+        for (let i = 0; i < operand.values.length; i++) {
+          const pv = operand.values[i];
+          if (pv !== null && typeof pv === 'object') { allPrim = false; break; }
+          if (typeof pv === 'symbol' || (op === '+' && typeof pv === 'bigint')) {
+            anyThrow = true;
+            continue;
+          }
+          const rv = op === '+' ? +pv : (op === '-' ? -pv : ~pv);
+          mapped.push(rv);
+        }
+        if (allPrim) {
+          if (mapped.length === 0 && anyThrow) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return D.setReg(state, instr.dest, D.bottom());
+          }
+          if (anyThrow) state = markMayThrow(state);
+          if (mapped.length > 0) {
+            let acc = null;
+            for (let i = 0; i < mapped.length; i++) {
+              const cv = D.concrete(mapped[i], undefined, loc, preserveTaint ? opLabels : D.EMPTY_LABELS);
+              acc = acc ? D.join(acc, cv, ctx.typeDB) : cv;
+            }
+            return D.setReg(state, instr.dest, attachUnOpMeta(acc));
+          }
+        }
+      }
+    }
     if (operand && operand.kind === D.V.OPAQUE) {
       if ((op === '+' || op === '-' || op === '~') && operand.typeName === 'Symbol') {
         state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
@@ -1729,6 +1772,22 @@ function createEvalOps(deps) {
     if (op === 'typeof') {
       return D.setReg(state, instr.dest,
         attachUnOpMeta(D.opaque(opIds, 'String', loc, D.EMPTY_LABELS)));
+    }
+    if (op === '+') {
+      return D.setReg(state, instr.dest,
+        attachUnOpMeta(D.opaque(opIds, 'Number', loc, preserveTaint ? opLabels : D.EMPTY_LABELS)));
+    }
+    if (op === '-' || op === '~') {
+      const mayBeBigInt = !!(operand && D.disjunctVariants(operand).some(v =>
+        !v || v.kind === D.V.TOP ||
+        (v.kind === D.V.CONCRETE && typeof v.value === 'bigint') ||
+        (v.kind === D.V.ONE_OF && v.typeName === 'bigint') ||
+        (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'BigInt'))
+      ));
+      if (!mayBeBigInt) {
+        return D.setReg(state, instr.dest,
+          attachUnOpMeta(D.opaque(opIds, 'Number', loc, preserveTaint ? opLabels : D.EMPTY_LABELS)));
+      }
     }
     return D.setReg(state, instr.dest,
       attachUnOpMeta(D.top(loc, preserveTaint ? opLabels : D.EMPTY_LABELS, opIds.length > 0 ? opIds : null)));

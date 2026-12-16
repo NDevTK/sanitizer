@@ -4254,6 +4254,93 @@ const tests = [
       assertEqual(api.smt.mkConst(0).expr, '0', 'mkConst(0).expr must serialize to 0');
     },
   },
+  {
+    name: 'design 49: D63 browser HTML UMD globals, Interval/Top truthiness & UnOp/BinOp precision, OneOf split/unshift/exact-loops, primitive Opaque lattice, cellsEquivalentForCache, & expando key-pattern precision',
+    fn: async () => {
+      const D = require('../src/domain.js');
+      const { computeBinOp } = require('../src/transfer/operators.js');
+      const taintReport = require('../consumers/taint-report.js');
+
+      // 1. Complete browser HTML resolves undeclared UMD module/exports/define to undefined;
+      //    standalone JS and HTML with unloaded external scripts keep them opaque.
+      const htmlComplete = '<!doctype html><html><body><script>var a = typeof module; var b = typeof exports; var c = typeof define; if (typeof module === "object" && module.exports) { document.body.innerHTML = location.hash; }</script></body></html>';
+      const rHtml = await api.analyze({ 'index.html': htmlComplete }, { z3: false });
+      assertEqual(rHtml.mayBe.a && rHtml.mayBe.a.value, 'undefined', 'complete HTML typeof module must be undefined');
+      assertEqual(rHtml.mayBe.b && rHtml.mayBe.b.value, 'undefined', 'complete HTML typeof exports must be undefined');
+      assertEqual(rHtml.mayBe.c && rHtml.mayBe.c.value, 'undefined', 'complete HTML typeof define must be undefined');
+      assertEqual(rHtml.taintFlows.length, 0, 'dead CJS UMD branch in complete HTML must not emit flows');
+
+      const rStandalone = await api.analyze('if (typeof module === "object" && module.exports) { document.body.innerHTML = location.hash; }', { z3: false });
+      assert(rStandalone.taintFlows.length >= 1, 'standalone JS must still treat module as opaque');
+
+      const htmlUnloaded = '<!doctype html><html><head><script src="https://cdn.example/umd.js"></script></head><body><script>if (typeof define === "function") { document.body.innerHTML = location.hash; }</script></body></html>';
+      const rUnloaded = await api.analyze({ 'index.html': htmlUnloaded }, { z3: false });
+      assert(rUnloaded.taintFlows.length >= 1, 'HTML with unloaded external script must keep define opaque');
+
+      // 2. Interval truthiness narrowing on short-circuit `while (arr.length && arr[0] === "*")`:
+      //    after `arr.length` widens to Interval(0, Infinity), falsy `arr.length` narrows to 0
+      //    and must NOT enter the loop body when elements are provably disjoint from "*".
+      const rShortCircuit = await api.analyze(`
+        const arr = ['html'];
+        for (let i = 0; i < (window.n || 0); i++) arr.unshift('text');
+        let hit = false;
+        while (arr.length && arr[0] === '*') {
+          hit = true;
+          arr.shift();
+        }
+        if (hit) document.body.innerHTML = location.hash;
+        const hasScript = arr.includes('script');
+        if (hasScript) document.body.innerHTML = location.search;
+      `, { z3: false });
+      assertEqual(rShortCircuit.taintFlows.length, 0,
+        'Interval falsy narrowing + widened includes provable-miss must prevent unreachable sink');
+
+      // 3. Unary + / - / ~ on widened Intervals & OneOf never collapse to Top;
+      //    numeric `+` with Disjunct stays numeric; OneOf(string).split preserves exact parts.
+      const rCounter = await api.analyze(`
+        let n = 0;
+        for (let i = 0; i < (window.m || 0); i++) { ++n; }
+        const t = typeof n;
+        const k = (window.f ? 'text html' : 'text json').split(' ');
+        const second = k[1];
+        if (second === 'script') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rCounter.mayBe.t && rCounter.mayBe.t.value, 'number', '++n on widened counter must stay number (not Top)');
+      assertEqual(rCounter.taintFlows.length, 0, 'OneOf(string).split must keep exact element set and refute "script"');
+
+      const dPlus = computeBinOp('+', D.join(D.interval(0, Infinity), D.opaque([], 'Number')), D.concrete(1, 'number'));
+      assert(dPlus.kind !== D.V.TOP, 'Disjunct(Interval | Number) + 1 must not collapse to Top');
+
+      // 4. Primitive Opaque lattice consistency (leq + widen) & KEY_LIST string-typed array join.
+      const opqStr = D.opaque([], 'String');
+      const opqBool = D.opaque([], 'Boolean');
+      const opqNum = D.opaque([], 'Number');
+      assertEqual(D.leq(D.concrete('abc', 'string'), opqStr), true, 'Concrete(string) <= plain Opaque(String)');
+      assertEqual(D.leq(D.oneOf(['a', 'b'], 'string'), opqStr), true, 'OneOf(string) <= plain Opaque(String)');
+      assertEqual(D.leq(D.concrete(false, 'boolean'), opqBool), true, 'Concrete(boolean) <= plain Opaque(Boolean)');
+      assertEqual(D.leq(D.interval(0, Infinity), opqNum), true, 'Interval <= plain Opaque(Number)');
+      const wStr = D.widen(D.join(opqStr, D.concrete('a', 'string')), D.concrete('b', 'string'));
+      assertEqual(wStr.kind, D.V.OPAQUE);
+      assertEqual(wStr.typeName, 'String');
+      const klJoin = D.join(D.keyList(['a'], false), D.keyList(['b'], false));
+      assertEqual(klJoin.kind, D.V.OPAQUE);
+      assertEqual(klJoin.typeName, 'Array');
+      assertEqual(klJoin.innerType, 'String');
+
+      // 5. Structural HeapCell equivalence for cache & fresh expando non-pollution.
+      const c1 = Object.freeze({ kind: 'Object', fields: Object.freeze({ a: D.concrete('x', 'string') }), typeName: 'Object', origin: null });
+      const c2 = Object.freeze({ kind: 'Object', fields: Object.freeze({ a: D.concrete('x', 'string') }), typeName: 'Object', origin: null });
+      assertEqual(D.cellsEquivalentForCache(c1, c2), true, 'independently-allocated identical HeapCells must be cache-equivalent');
+
+      // 6. Browser source invariant for location.href produces realistic https:// PoC on innerHTML.
+      const rHref = await api.analyze('document.body.innerHTML = location.href;');
+      const eHref = await taintReport.synthesisePocs(rHref);
+      assertEqual(eHref.taintFlows.length, 1);
+      assert(eHref.taintFlows[0].poc && eHref.taintFlows[0].poc.exploitUrl &&
+        /^https?:\/\//.test(eHref.taintFlows[0].poc.exploitUrl),
+        'location.href innerHTML PoC should carry http(s):// prefix');
+    },
+  },
 ];
 
 module.exports = { tests };

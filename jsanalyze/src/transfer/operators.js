@@ -462,34 +462,56 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return attach(D.oneOf(results, undefined, loc));
     }
   }
-  // Concrete × Disjunct (of Concrete / OneOf primitives) → broadcast.
-  if ((a && a.kind === D.V.CONCRETE && b && b.kind === D.V.DISJUNCT) ||
-      (b && b.kind === D.V.CONCRETE && a && a.kind === D.V.DISJUNCT)) {
-    const cSide = a.kind === D.V.CONCRETE ? a : b;
-    const dSide = a.kind === D.V.DISJUNCT ? a : b;
-    const isLeftC = a.kind === D.V.CONCRETE;
-    const prims = [];
-    let allPrim = Array.isArray(dSide.variants) && dSide.variants.length > 0;
-    for (let i = 0; allPrim && i < dSide.variants.length; i++) {
-      const vv = dSide.variants[i];
-      if (!vv || vv.kind === D.V.BOTTOM) continue;
-      if (vv.kind === D.V.CONCRETE) prims.push(vv.value);
-      else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
-        for (let j = 0; j < vv.values.length; j++) prims.push(vv.values[j]);
-      } else {
-        allPrim = false;
+  // Finite-primitive broadcast across Disjuncts of Concrete / OneOf primitives
+  // (e.g. `OneOf(['html ', 'text ']) + Disjunct[OneOf(['html', 'text']), undefined]`
+  // or `Concrete × Disjunct`), bounded by `BOUNDS.ONEOF_PRODUCT_LIMIT`.
+  if ((a && b) && (a.kind === D.V.DISJUNCT || b.kind === D.V.DISJUNCT)) {
+    const extractFinitePrims = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      if (v.kind === D.V.CONCRETE) {
+        if (v.value !== null && typeof v.value === 'object') return null;
+        return [v.value];
       }
-      if (prims.length > BOUNDS.ONEOF_PRODUCT_LIMIT) allPrim = false;
-    }
-    if (allPrim && prims.length > 0) {
+      if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+        if (v.values.length > BOUNDS.ONEOF_PRODUCT_LIMIT) return null;
+        for (let i = 0; i < v.values.length; i++) {
+          if (v.values[i] !== null && typeof v.values[i] === 'object') return null;
+        }
+        return v.values;
+      }
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+        const out = [];
+        for (let i = 0; i < v.variants.length; i++) {
+          const vv = v.variants[i];
+          if (!vv || vv.kind === D.V.BOTTOM) continue;
+          if (vv.kind === D.V.CONCRETE) {
+            if (vv.value !== null && typeof vv.value === 'object') return null;
+            out.push(vv.value);
+          } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
+            for (let j = 0; j < vv.values.length; j++) {
+              if (vv.values[j] !== null && typeof vv.values[j] === 'object') return null;
+              out.push(vv.values[j]);
+            }
+          } else {
+            return null;
+          }
+          if (out.length > BOUNDS.ONEOF_PRODUCT_LIMIT) return null;
+        }
+        return out.length > 0 ? out : null;
+      }
+      return null;
+    };
+    const aPrims = extractFinitePrims(a);
+    const bPrims = aPrims ? extractFinitePrims(b) : null;
+    if (aPrims && bPrims && aPrims.length * bPrims.length <= BOUNDS.ONEOF_PRODUCT_LIMIT) {
       const results = [];
       let anyUnhandled = false;
-      for (let i = 0; i < prims.length; i++) {
-        const va = isLeftC ? cSide.value : prims[i];
-        const vb = isLeftC ? prims[i] : cSide.value;
-        const r = evalJsBinOp(op, va, vb);
-        if (r !== undefined) results.push(r);
-        else if (!primBigIntThrow(op, va, vb)) anyUnhandled = true;
+      for (let i = 0; i < aPrims.length; i++) {
+        for (let j = 0; j < bPrims.length; j++) {
+          const r = evalJsBinOp(op, aPrims[i], bPrims[j]);
+          if (r !== undefined) results.push(r);
+          else if (!primBigIntThrow(op, aPrims[i], bPrims[j])) anyUnhandled = true;
+        }
       }
       if (!anyUnhandled && results.length > 0) {
         if (labels && labels.size > 0) {
@@ -544,10 +566,14 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
     }
   }
-  // Distribute string `+` pointwise when one side is a Concrete string and the
-  // other side is a Disjunct (`"https://api.example.com/search?" + ("q=<*>" | "q")`),
-  // preserving per-variant Concrete strings and `strPattern`s in O(|variants|).
-  if (plusIsString && a && b &&
+  // Distribute `+` pointwise when one side is a Concrete string/number and the
+  // other side is a Disjunct (`"https://api.example.com/search?" + ("q=<*>" | "q")`
+  // or `(Interval(0, Infinity) | Opaque('Number')) + 1`), preserving per-variant
+  // Concrete strings, `strPattern`s, and numeric Intervals in O(|variants|).
+  if (op === '+' && a && b &&
+      (plusIsString ||
+       (a.kind === D.V.CONCRETE && typeof a.value === 'number') ||
+       (b.kind === D.V.CONCRETE && typeof b.value === 'number')) &&
       ((a.kind === D.V.CONCRETE && b.kind === D.V.DISJUNCT) ||
        (b.kind === D.V.CONCRETE && a.kind === D.V.DISJUNCT))) {
     const disj = a.kind === D.V.DISJUNCT ? a : b;
@@ -593,10 +619,29 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   ));
   const isBigIntArith = !plusIsString && (isNumericOp || op === '+') &&
     (isBigIntVal(a) || isBigIntVal(b));
+  const isNumPlusSide = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    for (const vv of D.disjunctVariants(v)) {
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.INTERVAL) continue;
+      if (vv.kind === D.V.CONCRETE &&
+          (typeof vv.value === 'number' || typeof vv.value === 'boolean' || vv.value === null || vv.value === undefined)) {
+        continue;
+      }
+      if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+          vv.values.every(x => typeof x === 'number' || typeof x === 'boolean' || x === null || x === undefined)) {
+        continue;
+      }
+      if (vv.kind === D.V.OPAQUE && (vv.typeName === 'Number' || vv.typeName === 'Boolean')) continue;
+      return false;
+    }
+    return true;
+  };
+  const plusIsNumber = op === '+' && !plusIsString && isNumPlusSide(a) && isNumPlusSide(b);
   const fallbackResType = plusIsString ? 'String'
     : (isBoolCmp ? 'Boolean'
       : (isBigIntArith ? 'BigInt'
-        : (isNumericOp ? 'Number' : null)));
+        : ((isNumericOp || plusIsNumber) ? 'Number' : null)));
 
   // Opaque on either side propagates with merged chain + labels
   // (tagging string concatenation with `'String'` and comparisons
@@ -617,7 +662,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   if (isBigIntArith) {
     return attach(D.opaque(chainIds, 'BigInt', loc, labels));
   }
-  if (isNumericOp) {
+  if (isNumericOp || plusIsNumber) {
     return attach(D.opaque(chainIds, 'Number', loc, labels));
   }
   return attach(D.top(loc, labels, chainIds.length > 0 ? chainIds : null));

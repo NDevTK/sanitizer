@@ -898,6 +898,7 @@ function createStringRegexpBuiltins(deps) {
     // --- 9. String.prototype.split(sep, limit?) ---
     if (m === 'split' && (
         (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') ||
+        (tv.kind === D.V.ONE_OF && tv.typeName === 'string' && Array.isArray(tv.values) && tv.values.length > 0) ||
         tv.typeName === 'String')) {
       const sepArg = unwrapPromiseValue(effectiveArgs[0]);
       const limArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
@@ -935,6 +936,58 @@ function createStringRegexpBuiltins(deps) {
         });
         const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, elems.length, loc);
         return { state: res.state, value: res.ref };
+      }
+      if (tv.kind === D.V.ONE_OF && tv.typeName === 'string' && Array.isArray(tv.values) && tv.values.length > 0 &&
+          sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
+          (!limArg || (limArg.kind === D.V.CONCRETE && (limArg.value === undefined || typeof limArg.value === 'number')))) {
+        const lim = (limArg && typeof limArg.value === 'number') ? (limArg.value >>> 0) : undefined;
+        const realSep = sepArg.value;
+        let allStrings = true;
+        let minLen = Infinity;
+        let maxLen = 0;
+        const lenSet = new Set();
+        const perIndex = [];
+        for (let vi = 0; vi < tv.values.length; vi++) {
+          const sv = tv.values[vi];
+          if (typeof sv !== 'string') { allStrings = false; break; }
+          const parts = lim !== undefined ? sv.split(realSep, lim) : sv.split(realSep);
+          if (parts.length < minLen) minLen = parts.length;
+          if (parts.length > maxLen) maxLen = parts.length;
+          lenSet.add(parts.length);
+          for (let pi = 0; pi < parts.length; pi++) {
+            let cv = D.concrete(parts[pi], 'string', loc, tv.labels);
+            if (tv.assumptionIds && tv.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, tv.assumptionIds);
+            if (tv.sanitizedFor) cv = D.withSanitizedFor(cv, TF.propagate('substring', tv.sanitizedFor));
+            perIndex[pi] = perIndex[pi] ? D.join(perIndex[pi], cv, ctx.typeDB) : cv;
+          }
+        }
+        if (allStrings) {
+          const lens = Array.from(lenSet);
+          const exactLen = lens.length === 1 ? lens[0] : null;
+          const res = allocArrayFromValues(ctx, state, instr, 'spl', perIndex, exactLen, loc);
+          state = res.state;
+          if (exactLen === null) {
+            const sc = D.overlayGet(state.heap, res.ref.objId);
+            if (sc) {
+              const nf = Object.assign(Object.create(null), sc.fields);
+              nf.length = D.oneOf(lens, 'number', loc);
+              const ma = new Set();
+              for (let pi = minLen; pi < maxLen; pi++) ma.add(String(pi));
+              const nextCell = Object.assign({}, sc, { fields: Object.freeze(nf) });
+              if (ma.size > 0) nextCell.maybeAbsentFields = D.freezeSet(ma);
+              else delete nextCell.maybeAbsentFields;
+              if (nextCell.meta) {
+                const nm = Object.assign(Object.create(null), nextCell.meta);
+                delete nm.widened;
+                delete nm.any;
+                if (Object.keys(nm).length > 0) nextCell.meta = Object.freeze(nm);
+                else delete nextCell.meta;
+              }
+              state = replaceHeapCell(state, res.ref.objId, Object.freeze(nextCell), false);
+            }
+          }
+          return { state, value: res.ref };
+        }
       }
       if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
           sepArg.value.length > 0 && tv.formula && tv.formula.expr &&

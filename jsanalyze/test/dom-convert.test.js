@@ -1154,6 +1154,38 @@ const tests = [
         'original writeln removed: ' + out);
     },
   },
+  {
+    name: 'dom-convert project: remaps pre-computed options.trace across extracted inline & vendored external scripts without re-analyzing',
+    fn: async () => {
+      const api = require('../index.js');
+      const html = [
+        '<!DOCTYPE html>',
+        '<html><head>',
+        '<script src="https://cdn.example/lib.js"></script>',
+        '</head><body>',
+        '<div id="out"></div>',
+        '<script>',
+        '  document.getElementById("out").innerHTML = "<b>hi</b>";',
+        '</script>',
+        '</body></html>',
+      ].join('\n');
+      const libSrc = 'window.renderBox = function(el){ el.innerHTML = "<span>ok</span>"; };';
+      const files = { 'index.html': html };
+      const loadExternal = async (u) => u === 'https://cdn.example/lib.js' ? libSrc : null;
+      const trace = await api.analyze(files, { z3: false, loadExternal });
+      const out = await dc.convertProject(files, { z3: false, loadExternal, trace });
+      assert(out['index.js'], 'inline script extracted to index.js');
+      assert(out['external/cdn.example/lib.js'], 'external script vendored');
+      assert(!out['index.js'].includes('.innerHTML'),
+        'extracted inline script must rewrite innerHTML using remapped trace: ' + out['index.js']);
+      assert(/createElement\("b"\)/.test(out['index.js']),
+        'extracted inline script must emit DOM nodes: ' + out['index.js']);
+      assert(!out['external/cdn.example/lib.js'].includes('.innerHTML'),
+        'vendored external script must rewrite innerHTML using remapped trace: ' + out['external/cdn.example/lib.js']);
+      assert(out['index.html'].includes('external/cdn.example/lib.js'),
+        'converted HTML must reference vendored external script');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -1129,12 +1129,25 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       const idxV = D.getReg(baked, target._exactForInIdx.idxReg);
       const lenV = D.getReg(baked, target._exactForInIdx.lenReg);
       const keysV = target._exactForInIdx.keysReg ? D.getReg(baked, target._exactForInIdx.keysReg) : null;
-      let exactOk = !(keysV && keysV.kind === D.V.KEY_LIST && keysV.isArrayKeys) &&
+      let maxLen = -1;
+      if (lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
+          Number.isInteger(lenV.value) && lenV.value >= 0) {
+        maxLen = lenV.value;
+      } else if (lenV && lenV.kind === D.V.ONE_OF && Array.isArray(lenV.values) && lenV.values.length > 0) {
+        let allNonNegInt = true;
+        let hi = -1;
+        for (let li = 0; li < lenV.values.length; li++) {
+          const lv = lenV.values[li];
+          if (typeof lv !== 'number' || !Number.isInteger(lv) || lv < 0) { allNonNegInt = false; break; }
+          if (lv > hi) hi = lv;
+        }
+        if (allNonNegInt) maxLen = hi;
+      }
+      const hasArrayKeyList = !!(keysV && D.disjunctVariants(keysV).some(kv => kv && kv.kind === D.V.KEY_LIST && kv.isArrayKeys));
+      let exactOk = !hasArrayKeyList &&
         idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
         Number.isInteger(idxV.value) && idxV.value >= 0 &&
-        lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
-        Number.isInteger(lenV.value) && lenV.value >= 0 &&
-        idxV.value <= lenV.value;
+        maxLen >= 0 && idxV.value <= maxLen;
       if (exactOk && target._exactForInIdx.isForOf) {
         exactOk = false;
         if (keysV && keysV.kind === D.V.OBJECT && keysV.objId) {
@@ -1142,7 +1155,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || keysV.typeName === 'Array')) {
             exactOk = true;
-            for (let ki = 0; ki < lenV.value; ki++) {
+            for (let ki = 0; ki < maxLen; ki++) {
               if (!Object.prototype.hasOwnProperty.call(ac.fields, String(ki))) {
                 exactOk = false;
                 break;
@@ -1161,17 +1174,29 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       const lenV = D.getReg(baked, meta.lenReg);
       const arrV = D.getReg(baked, meta.arrReg);
       const minIdx = meta.countDown ? -1 : 0;
+      let maxLen = -1;
+      if (lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
+          Number.isInteger(lenV.value) && lenV.value >= 0) {
+        maxLen = lenV.value;
+      } else if (lenV && lenV.kind === D.V.ONE_OF && Array.isArray(lenV.values) && lenV.values.length > 0) {
+        let allNonNegInt = true;
+        let hi = -1;
+        for (let li = 0; li < lenV.values.length; li++) {
+          const lv = lenV.values[li];
+          if (typeof lv !== 'number' || !Number.isInteger(lv) || lv < 0) { allNonNegInt = false; break; }
+          if (lv > hi) hi = lv;
+        }
+        if (allNonNegInt) maxLen = hi;
+      }
       if (idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
           Number.isInteger(idxV.value) && idxV.value >= minIdx &&
-          lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' &&
-          Number.isInteger(lenV.value) && lenV.value >= 0 &&
-          idxV.value <= lenV.value &&
+          maxLen >= 0 && idxV.value <= maxLen &&
           arrV && arrV.kind === D.V.OBJECT && arrV.objId) {
         const ac = D.overlayGet(baked.heap, arrV.objId);
         if (ac && ac.fields && !D.cellMeta(ac, 'widened') &&
             (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
           let allMat = true;
-          for (let ki = 0; ki < lenV.value; ki++) {
+          for (let ki = 0; ki < maxLen; ki++) {
             if (!Object.prototype.hasOwnProperty.call(ac.fields, String(ki))) {
               allMat = false;
               break;
@@ -1214,6 +1239,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
       if (extraNoMerge) for (const r of extraNoMerge) blockNoMerge.add(r);
       if (exactLoopIdxReg) blockNoMerge.add(exactLoopIdxReg);
+      if (isExactFiniteForInStep && target && target._exactForInIdx &&
+          !target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
+        const kv = D.getReg(baked, target._exactForInIdx.keysReg);
+        if (kv && kv.kind === D.V.KEY_LIST) {
+          blockNoMerge.add(target._exactForInIdx.keysReg);
+        }
+      }
     }
     const { added, variantIdx } = insertVariant(
       blockVariants, blockId, stamped,

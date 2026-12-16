@@ -100,6 +100,7 @@ module.exports = {
   joinObject: heapMod.joinObject,
   widenObject: heapMod.widenObject,
   objectCellLeq: heapMod.objectCellLeq,
+  cellsEquivalentForCache: heapMod.cellsEquivalentForCache,
   OBJECT_PROTO_KEYS: heapMod.OBJECT_PROTO_KEYS,
   CELL_VALUE_MAPS: heapMod.CELL_VALUE_MAPS,
   cellMapGet: heapMod.cellMapGet,

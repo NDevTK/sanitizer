@@ -437,7 +437,7 @@ function siteObjId(ctx, state, instr, tag) {
   const effTag = tag || 'a';
   const includeRoot = (effTag !== 'fn' && effTag !== 'args');
   let keySuffix = '';
-  if (effTag === 'a') {
+  if (effTag === 'a' || effTag === 'spl' || effTag === 'rm') {
     let fk = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
     if (fk === null && state && state.callStack && state.callStack.length > 0) {
       const top = state.callStack[state.callStack.length - 1];

@@ -1283,6 +1283,7 @@ function createArrayBuiltins(deps) {
               delete nextMeta.splitSep;
               if (Object.keys(nextMeta).length === 0) nextMeta = null;
             }
+            let handledUnshift = false;
             if (info.exactLen !== null) {
               for (const k in info.fields) {
                 if (k === 'length') continue;
@@ -1294,7 +1295,58 @@ function createArrayBuiltins(deps) {
               }
               for (let i = 0; i < kShift; i++) nf[String(i)] = effectiveArgs[i];
               retLen = D.concrete(info.exactLen + kShift, 'number', loc);
-            } else {
+              handledUnshift = true;
+            } else if (!D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+              const lv = info.fields.length;
+              if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
+                let maxLen = -1, allNonNegInt = true;
+                for (let li = 0; li < lv.values.length; li++) {
+                  const v = lv.values[li];
+                  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) { allNonNegInt = false; break; }
+                  if (v > maxLen) maxLen = v;
+                }
+                if (allNonNegInt) {
+                  const nextMA = new Set();
+                  for (const k in info.fields) {
+                    if (k === 'length') continue;
+                    if (/^(?:0|[1-9]\d*)$/.test(k)) {
+                      const idx = Number(k);
+                      if (idx < 0xffffffff) {
+                        if (idx < maxLen) {
+                          const dk = String(idx + kShift);
+                          nf[dk] = info.fields[k];
+                          if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextMA.add(dk);
+                        }
+                        continue;
+                      }
+                    }
+                    nf[k] = info.fields[k];
+                    if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextMA.add(k);
+                  }
+                  for (let i = 0; i < kShift; i++) nf[String(i)] = effectiveArgs[i];
+                  const nextLenSet = new Set();
+                  for (let li = 0; li < lv.values.length; li++) nextLenSet.add(lv.values[li] + kShift);
+                  const nextLens = Array.from(nextLenSet);
+                  retLen = nextLens.length === 1
+                    ? D.concrete(nextLens[0], 'number', loc)
+                    : D.oneOf(nextLens, 'number', loc);
+                  nf.length = retLen;
+                  const cellBase = Object.assign({}, cell, {
+                    kind: 'Array',
+                    fields: Object.freeze(nf),
+                    typeName: 'Array',
+                    origin: cell.origin,
+                  });
+                  if (nextMA.size > 0) cellBase.maybeAbsentFields = D.freezeSet(nextMA);
+                  else delete cellBase.maybeAbsentFields;
+                  if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
+                  else delete cellBase.meta;
+                  const newCell = Object.freeze(cellBase);
+                  return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: retLen };
+                }
+              }
+            }
+            if (!handledUnshift) {
               for (const k in info.fields) nf[k] = info.fields[k];
               let acc = info.joinedElems || nf['0'] || null;
               for (let i = 0; i < kShift; i++) {
@@ -2704,6 +2756,60 @@ function createArrayBuiltins(deps) {
                     }
                   }
                 }
+              }
+            }
+            // Even on widened or OneOf-length arrays, if every possible element
+            // in `info.joinedElems` (covering own indices + `meta.any`) is provably
+            // disjoint from a concrete non-object `searchVal` (and no opaqueSource,
+            // getters, or inherited prototype elements exist), the search is
+            // guaranteed to miss (`false` / `-1`).
+            if (searchVal && searchVal.kind === D.V.CONCRETE &&
+                (typeof searchVal.value !== 'object' || searchVal.value === null) &&
+                !(m === 'includes' && (searchVal.value === undefined || Number.isNaN(searchVal.value))) &&
+                !D.cellMeta(cell, 'opaqueSource') &&
+                !cell.protoUnknown && cell.proto === undefined && !cell.protos &&
+                (!cell.getters || Object.keys(cell.getters).length === 0)) {
+              const sv = searchVal.value;
+              const canMatchAny = (val) => {
+                if (!val || val.kind === D.V.BOTTOM) return false;
+                for (const vv of D.disjunctVariants(val)) {
+                  if (!vv || vv.kind === D.V.BOTTOM) continue;
+                  if (vv.kind === D.V.CONCRETE) {
+                    if (vv.value === sv) return true;
+                    continue;
+                  }
+                  if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
+                    for (let i = 0; i < vv.values.length; i++) {
+                      if (vv.values[i] === sv) return true;
+                    }
+                    continue;
+                  }
+                  if (vv.kind === D.V.INTERVAL) {
+                    if (typeof sv === 'number' && sv >= vv.lo && sv <= vv.hi) return true;
+                    continue;
+                  }
+                  if (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD) {
+                    continue;
+                  }
+                  return true;
+                }
+                return false;
+              };
+              const arrProto = D.overlayGet(state.heap, 'builtin:Array.prototype');
+              const objProto = D.overlayGet(state.heap, 'builtin:Object.prototype');
+              const protoHasIdx = !!(
+                (arrProto && (D.cellMeta(arrProto, 'any') || D.cellMeta(arrProto, 'computedWrite') ||
+                  (arrProto.fields && Object.keys(arrProto.fields).some(k => /^(?:0|[1-9]\d*)$/.test(k))))) ||
+                (objProto && (D.cellMeta(objProto, 'any') || D.cellMeta(objProto, 'computedWrite') ||
+                  (objProto.fields && Object.keys(objProto.fields).some(k => /^(?:0|[1-9]\d*)$/.test(k)))))
+              );
+              if (!protoHasIdx && !canMatchAny(info.joinedElems)) {
+                return {
+                  state,
+                  value: m === 'includes'
+                    ? D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false))
+                    : D.withFormula(D.concrete(-1, 'number', loc), SMT.mkConst(-1)),
+                };
               }
             }
             return {

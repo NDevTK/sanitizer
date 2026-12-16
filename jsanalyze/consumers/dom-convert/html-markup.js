@@ -271,11 +271,15 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
       if (!isJsScriptTag(tok.attrs)) continue;
       const closeIdx = findRawClose(ti, 'script');
       if (closeIdx < 0) continue;
-      let body = '';
+      let bodyRaw = '';
+      let rawBodyStart = -1;
       for (let k = ti + 1; k < closeIdx; k++) {
-        if (tokens[k].type === 'text' || tokens[k].type === 'cdata') body += tokens[k].value;
+        if (tokens[k].type === 'text' || tokens[k].type === 'cdata') {
+          if (rawBodyStart < 0 && typeof tokens[k].start === 'number') rawBodyStart = tokens[k].start;
+          bodyRaw += tokens[k].value;
+        }
       }
-      body = body.trim();
+      const body = bodyRaw.trim();
       if (inInertTpl1) {
         if (body) {
           report('unconverted', 'template-content', tok,
@@ -295,7 +299,35 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         continue;
       }
       const alloc = allocName(baseName, '.js', scriptCounter);
-      extractedScripts.push({ name: alloc.full, relName: alloc.rel, content: body });
+      let origin = null;
+      if (rawBodyStart >= 0 && !inSvg) {
+        const countNl = (s, from, to) => {
+          let c = 0;
+          for (let i = from; i < to; i++) if (s.charCodeAt(i) === 10) c++;
+          return c;
+        };
+        const linesBeforeBody = countNl(htmlContent, 0, rawBodyStart);
+        const leadWs = bodyRaw.length - bodyRaw.trimStart().length;
+        const leadNl = countNl(bodyRaw, 0, leadWs);
+        const lastLeadNl = bodyRaw.lastIndexOf('\n', leadWs - 1);
+        const firstLineLeadCol = leadWs > 0
+          ? (lastLeadNl >= 0 ? (leadWs - lastLeadNl - 1) : leadWs)
+          : 0;
+        const bodyNl = countNl(body, 0, body.length);
+        const startLine = linesBeforeBody + leadNl + 1;
+        origin = {
+          file: pagePath || '',
+          linesBeforeBody,
+          leadWs,
+          leadNl,
+          firstLineLeadCol,
+          startLine,
+          endLine: startLine + bodyNl,
+          posOffset: linesBeforeBody + leadWs,
+          bodyLen: body.length,
+        };
+      }
+      extractedScripts.push({ name: alloc.full, relName: alloc.rel, content: body, origin });
       report('converted', 'inline-script', tok, 'inline <script> moved to ' + alloc.rel, { file: alloc.full });
       const refAttr = inSvg ? 'href' : 'src';
       tok.attrs.push({ name: refAttr, nameRaw: refAttr, value: alloc.rel, quoted: '"', boolean: false });

@@ -2180,34 +2180,20 @@ function createProps(deps) {
       }
       const fallbackVal = D.opaque(obj.assumptionIds, elemType, loc, obj.labels);
       const isFreshKey = !!(key && key.freshExpando && !elemType && !(obj.labels && obj.labels.size > 0));
-      let untrackedVal = null;
-      if (!elemType && state.heap) {
-        const ucell = D.overlayGet(state.heap, 'dom:__untracked_writes__');
-        if (ucell && ucell.fields) {
-          for (const ut in ucell.fields) {
-            if (ut === '*' || !obj.typeName || ut === obj.typeName ||
-                D.typeChainIncludes(ctx.typeDB, obj.typeName, ut) ||
-                D.typeChainIncludes(ctx.typeDB, ut, obj.typeName)) {
-              const uv = ucell.fields[ut];
-              if (uv && uv.kind !== D.V.BOTTOM) {
-                untrackedVal = untrackedVal ? D.join(untrackedVal, uv, ctx.typeDB) : uv;
-              }
-            }
-          }
-        }
-      }
-      const hasUntrackedWrite = untrackedVal !== null;
+      const readPat = strPatternOfKey(key);
+      const untrackedVal = !elemType
+        ? readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, readPat)
+        : null;
       if (obj.domCell && !elemType) {
         const dcell = D.overlayGet(state.heap, obj.domCell);
-        if (!hasUntrackedWrite && dcell && key && key.singletonKeyId &&
+        if (dcell && key && key.singletonKeyId &&
             !(ctx._multiSingletonKeyIds && ctx._multiSingletonKeyIds.has(key.singletonKeyId))) {
           const skVal = D.cellMeta(dcell, 'sk:' + key.singletonKeyId);
           if (skVal && skVal.kind !== D.V.BOTTOM) {
-            return D.setReg(state, instr.dest, skVal);
+            return D.setReg(state, instr.dest, untrackedVal ? D.join(skVal, untrackedVal, ctx.typeDB) : skVal);
           }
         }
         const metaComputed = dcell ? D.cellMeta(dcell, 'computedWrite') : null;
-        const readPat = strPatternOfKey(key);
         let matchedWrite = untrackedVal;
         if (metaComputed && metaComputed.kind !== D.V.BOTTOM) {
           const cwKey = D.cellMeta(dcell, 'computedWriteKey');
@@ -2216,7 +2202,7 @@ function createProps(deps) {
             matchedWrite = matchedWrite ? D.join(matchedWrite, metaComputed, ctx.typeDB) : metaComputed;
           }
         }
-        if (isFreshKey && !hasUntrackedWrite) {
+        if (isFreshKey) {
           if (dcell && dcell.fields) {
             for (const fk in dcell.fields) {
               if (readPat && !strPatternMatches(readPat, fk)) continue;
@@ -2235,11 +2221,14 @@ function createProps(deps) {
           return D.setReg(state, instr.dest, D.join(matchedWrite, fallbackVal));
         }
       }
+      if (isFreshKey) {
+        const outV = untrackedVal
+          ? D.join(untrackedVal, D.concrete(undefined, undefined, loc))
+          : D.concrete(undefined, undefined, loc);
+        return D.setReg(state, instr.dest, outV);
+      }
       if (untrackedVal) {
         return D.setReg(state, instr.dest, D.join(untrackedVal, fallbackVal));
-      }
-      if (isFreshKey && !hasUntrackedWrite) {
-        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
       return D.setReg(state, instr.dest, fallbackVal);
     }
@@ -3079,6 +3068,42 @@ function createProps(deps) {
   }
 
 
+  function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, readPat) {
+    if (!state.heap) return null;
+    const scell = D.overlayGet(state.heap, summaryCellId);
+    if (!scell || !scell.fields) return null;
+    let acc = null;
+    for (const ut in scell.fields) {
+      if (ut === '*' || !objTypeName || ut === objTypeName ||
+          D.typeChainIncludes(ctx.typeDB, objTypeName, ut) ||
+          D.typeChainIncludes(ctx.typeDB, ut, objTypeName)) {
+        const cwKey = D.cellMeta(scell, 'key:' + ut);
+        const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
+        if (cwPat && readPat && !strPatternsCouldOverlap(cwPat, readPat)) continue;
+        const uv = scell.fields[ut];
+        if (uv && uv.kind !== D.V.BOTTOM) {
+          acc = acc ? D.join(acc, uv, ctx.typeDB) : uv;
+        }
+      }
+    }
+    return acc;
+  }
+
+  function recordOpaqueWriteSummary(ctx, state, summaryCellId, writeTypeKey, key, val, loc) {
+    const scell = D.overlayGet(state.heap, summaryCellId);
+    const prevUv = scell && scell.fields ? scell.fields[writeTypeKey] : null;
+    const nextUv = prevUv ? D.join(prevUv, val, ctx.typeDB) : val;
+    markEscapedObjIds(ctx, val);
+    let cur = writeHeapField(state, summaryCellId, writeTypeKey, nextUv);
+    const keyMetaVal = (key && key.kind !== D.V.BOTTOM) ? key : D.opaque([], 'String', loc);
+    const prevKey = scell ? D.cellMeta(scell, 'key:' + writeTypeKey) : null;
+    const nextKey = prevUv
+      ? (prevKey ? D.join(prevKey, keyMetaVal) : D.opaque([], 'String', loc))
+      : keyMetaVal;
+    cur = writeHeapMeta(cur, summaryCellId, 'key:' + writeTypeKey, nextKey);
+    return cur;
+  }
+
   // Record a dynamic-key write onto an `OPAQUE` (DOM/host) target so expando
   // singleton keys (`sk:*`), `computedWrite` / `computedWriteKey`, and untracked
   // alias tracking stay sound across `o[k] = v`, `Object.defineProperty`,
@@ -3115,12 +3140,7 @@ function createProps(deps) {
         cur = writeHeapMeta(cur, variant.domCell, 'sk:' + writeSkId, val);
       }
     } else if (ctx) {
-      const writeTypeKey = variant.typeName || '*';
-      const ucell = D.overlayGet(cur.heap, 'dom:__untracked_writes__');
-      const prevUv = ucell && ucell.fields ? ucell.fields[writeTypeKey] : null;
-      const nextUv = prevUv ? D.join(prevUv, val, ctx.typeDB) : val;
-      markEscapedObjIds(ctx, val);
-      cur = writeHeapField(cur, 'dom:__untracked_writes__', writeTypeKey, nextUv);
+      cur = recordOpaqueWriteSummary(ctx, cur, 'dom:__untracked_writes__', variant.typeName || '*', key, val, loc);
     }
     return cur;
   }

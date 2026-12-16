@@ -1399,6 +1399,38 @@ function isBigIntSide(v) {
   ));
 }
 
+function isPlainPrimitiveOpaque(v, typeName) {
+  return !!(v && v.kind === V.OPAQUE && v.typeName === typeName &&
+    !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
+    !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
+    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
+    !v.jsonDecoded);
+}
+
+function isNumSide(v) {
+  return !!(v && (
+    numericRange(v) ||
+    (v.kind === V.CONCRETE && typeof v.value === 'number') ||
+    isPlainPrimitiveOpaque(v, 'Number')
+  ));
+}
+
+function isStringSide(v) {
+  return !!(v && (
+    (v.kind === V.CONCRETE && typeof v.value === 'string') ||
+    (v.kind === V.ONE_OF && v.typeName === 'string') ||
+    isPlainPrimitiveOpaque(v, 'String')
+  ));
+}
+
+function isBoolSide(v) {
+  return !!(v && (
+    (v.kind === V.CONCRETE && typeof v.value === 'boolean') ||
+    (v.kind === V.ONE_OF && v.typeName === 'boolean') ||
+    isPlainPrimitiveOpaque(v, 'Boolean')
+  ));
+}
+
 // Collapse two Opaque values carrying distinct `strPattern`s into a single
 // Opaque carrying their longest common prefix/suffix (or plain Opaque).
 function collapseStrPatternPair(a, b, db) {
@@ -1410,16 +1442,64 @@ function collapseStrPatternPair(a, b, db) {
 
 // --- Lattice operations: widen, join, leq, equals -------------------------
 
-function widenGroupedBucket(aList, bList, db, out) {
+function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
+  if (aList.length === 0 && bList.length === 0) return;
   if (aList.length > 0 && bList.length > 0) {
+    const all = aList.concat(bList);
+    let hasOpaque = false;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].kind === V.OPAQUE) { hasOpaque = true; break; }
+    }
+    if (hasOpaque) {
+      let acc = all[0];
+      for (let i = 1; i < all.length; i++) {
+        const cur = all[i];
+        const mLabels = unionLabels(acc, cur);
+        const mIds = unionAssumptionIds(acc, cur);
+        const mSan = mergeSanitizedFor(acc, cur, db);
+        acc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+      }
+      out.push(acc);
+      return;
+    }
     let aAcc = aList[0];
-    for (let i = 1; i < aList.length; i++) aAcc = join(aAcc, aList[i]);
+    for (let i = 1; i < aList.length; i++) aAcc = join(aAcc, aList[i], db);
     let bAcc = bList[0];
-    for (let i = 1; i < bList.length; i++) bAcc = join(bAcc, bList[i]);
+    for (let i = 1; i < bList.length; i++) bAcc = join(bAcc, bList[i], db);
+    if (aAcc.kind === V.DISJUNCT || bAcc.kind === V.DISJUNCT) {
+      let acc = all[0];
+      for (let i = 1; i < all.length; i++) {
+        const cur = all[i];
+        const mLabels = unionLabels(acc, cur);
+        const mIds = unionAssumptionIds(acc, cur);
+        const mSan = mergeSanitizedFor(acc, cur, db);
+        acc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+      }
+      out.push(acc);
+      return;
+    }
     out.push(widen(aAcc, bAcc, db));
   } else {
-    for (let i = 0; i < aList.length; i++) out.push(aList[i]);
-    for (let i = 0; i < bList.length; i++) out.push(bList[i]);
+    const only = aList.length > 0 ? aList : bList;
+    let hasOpaque = false;
+    for (let i = 0; i < only.length; i++) {
+      if (only[i].kind === V.OPAQUE) { hasOpaque = true; break; }
+    }
+    if (hasOpaque) {
+      let acc = only[0];
+      for (let i = 1; i < only.length; i++) {
+        const cur = only[i];
+        const mLabels = unionLabels(acc, cur);
+        const mIds = unionAssumptionIds(acc, cur);
+        const mSan = mergeSanitizedFor(acc, cur, db);
+        acc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+      }
+      out.push(acc);
+      return;
+    }
+    let acc = only[0];
+    for (let i = 1; i < only.length; i++) acc = join(acc, only[i], db);
+    out.push(acc);
   }
 }
 
@@ -1445,21 +1525,23 @@ function widen(a, b, db, _memo) {
     const widenRec = (x, y) => widen(x, y, db, memo);
     const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
-    const aNums = [], bNums = [], aBigs = [], bBigs = [], aStrs = [], bStrs = [], other = [];
-    const bucket = (vars, nums, bigs, strs) => {
+    const aNums = [], bNums = [], aBigs = [], bBigs = [], aStrs = [], bStrs = [], aBools = [], bBools = [], other = [];
+    const bucket = (vars, nums, bigs, strs, bools) => {
       for (let i = 0; i < vars.length; i++) {
         const v = vars[i];
-        if (numericRange(v)) nums.push(v);
+        if (isNumSide(v)) nums.push(v);
         else if (isBigIntSide(v)) bigs.push(v);
-        else if ((v.kind === V.CONCRETE || v.kind === V.ONE_OF) && v.typeName === 'string') strs.push(v);
+        else if (isStringSide(v)) strs.push(v);
+        else if (isBoolSide(v)) bools.push(v);
         else other.push(v);
       }
     };
-    bucket(aVars, aNums, aBigs, aStrs);
-    bucket(bVars, bNums, bBigs, bStrs);
-    widenGroupedBucket(aNums, bNums, db, other);
-    widenGroupedBucket(aBigs, bBigs, db, other);
-    widenGroupedBucket(aStrs, bStrs, db, other);
+    bucket(aVars, aNums, aBigs, aStrs, aBools);
+    bucket(bVars, bNums, bBigs, bStrs, bBools);
+    widenPrimitiveBucket(aNums, bNums, 'Number', db, other);
+    widenPrimitiveBucket(aBigs, bBigs, 'BigInt', db, other);
+    widenPrimitiveBucket(aStrs, bStrs, 'String', db, other);
+    widenPrimitiveBucket(aBools, bBools, 'Boolean', db, other);
 
     // Widen matching Closure variants by functionId.
     const aClosById = new Map();
@@ -1594,6 +1676,46 @@ function widen(a, b, db, _memo) {
       }
     }
 
+    // Collapse growing `KEY_LIST` variants on loop back-edges into a string-typed
+    // opaque array so fixed-key `for-in` loops retain exact per-variant key lists
+    // while dynamically-mutated key lists still terminate in bounded height.
+    const klIdx = [];
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.KEY_LIST) klIdx.push(i);
+    }
+    if (klIdx.length >= 2) {
+      const aKlKeys = new Set();
+      for (let i = 0; i < aVars.length; i++) {
+        const av = aVars[i];
+        if (av && av.kind === V.KEY_LIST) {
+          aKlKeys.add((av.isArrayKeys ? '1:' : '0:') + av.keys.join('\0'));
+        }
+      }
+      let sawNewKl = false;
+      for (let i = 0; i < klIdx.length; i++) {
+        const kv = otherFinal[klIdx[i]];
+        if (!aKlKeys.has((kv.isArrayKeys ? '1:' : '0:') + kv.keys.join('\0'))) {
+          sawNewKl = true;
+          break;
+        }
+      }
+      if (sawNewKl) {
+        let prov = otherFinal[klIdx[0]].provenance || [];
+        for (let k = 1; k < klIdx.length; k++) {
+          prov = mergeProvenance({ provenance: prov }, otherFinal[klIdx[k]]);
+        }
+        const collapsedKl = Object.freeze(Object.assign({}, opaque([], 'Array', prov), { innerType: 'String' }));
+        const klDrop = new Set(klIdx.slice(1));
+        const nextList = [];
+        for (let i = 0; i < otherFinal.length; i++) {
+          if (i === klIdx[0]) nextList.push(collapsedKl);
+          else if (!klDrop.has(i)) nextList.push(otherFinal[i]);
+        }
+        otherFinal = nextList;
+      }
+    }
+
     // Collapse multiple Opaque variants sharing the same structural base.
     const opqByBase = new Map();
     let hasDupOpqBase = false;
@@ -1702,6 +1824,19 @@ function widen(a, b, db, _memo) {
     }
   }
 
+  // String / Boolean widening with plain primitive Opaque
+  if (isStringSide(a) && isStringSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
+    const mergedSan = mergeSanitizedFor(a, b, db);
+    return attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+  }
+  if (isBoolSide(a) && isBoolSide(b)) {
+    const mergedSan = mergeSanitizedFor(a, b, db);
+    if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
+      return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    }
+    return join(a, b, db);
+  }
+
   // BigInt widening
   if (isBigIntSide(a) && isBigIntSide(b)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
@@ -1719,7 +1854,11 @@ function widen(a, b, db, _memo) {
     return attachMeta(opaque(mergedIds || [], 'BigInt', mergeProvenance(a, b), mergedLabels), null, mergedSan);
   }
 
-  // Numeric widening
+  // Numeric widening (including plain Opaque('Number') and NaN)
+  if (isNumSide(a) && isNumSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
+    const mergedSan = mergeSanitizedFor(a, b, db);
+    return attachMeta(opaque(mergedIds || [], 'Number', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+  }
   const aRange = numericRange(a);
   const bRange = numericRange(b);
   if (aRange && bRange) {
@@ -1730,6 +1869,11 @@ function widen(a, b, db, _memo) {
     const widenedHi = bRange.hi > aRange.hi ? Number.POSITIVE_INFINITY : aRange.hi;
     if (widenedLo === aRange.lo && widenedHi === aRange.hi) return join(a, b);
     return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, bothInt), mergedIds, mergeSanitizedFor(a, b, db));
+  }
+  if (isNumSide(a) && isNumSide(b)) {
+    // One side is Concrete(NaN) and the other is finite number / Interval -> Opaque('Number').
+    if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && Object.is(a.value, b.value)) return join(a, b);
+    return attachMeta(opaque(mergedIds || [], 'Number', mergeProvenance(a, b), mergedLabels), null, mergeSanitizedFor(a, b, db));
   }
 
   // Non-numeric OneOf widening
@@ -1750,6 +1894,12 @@ function widen(a, b, db, _memo) {
       }
       return attachMeta(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
+    if (a.typeName === 'string') {
+      return attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    }
+    if (a.typeName === 'boolean') {
+      return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    }
     return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
@@ -1758,6 +1908,20 @@ function widen(a, b, db, _memo) {
     const allInA = b.values.every(v => canonKey(v) === aKey);
     if (allInA) {
       return attachMeta(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+    }
+    // Match `widen(Concrete(x), Concrete(y)) === OneOf([x, y])`: a 2-element
+    // union `Concrete(x) ∇ OneOf([x, y])` has height 2 and stays `OneOf([x, y])`
+    // rather than collapsing straight to `Opaque`/`Top` on the first new value.
+    const unionKeys = new Set([aKey]);
+    for (let i = 0; i < b.values.length; i++) unionKeys.add(canonKey(b.values[i]));
+    if (unionKeys.size <= 2) {
+      return join(a, b, db);
+    }
+    if (a.typeName === 'string') {
+      return attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    }
+    if (a.typeName === 'boolean') {
+      return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
     }
     return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
   }
@@ -1824,11 +1988,18 @@ function join(a, b, db, _memo) {
     if (forInKeyListEqual(a.keys, b.keys)) {
       return keyList(a.keys, !!(a.isArrayKeys || b.isArrayKeys), mergeProvenance(a, b));
     }
-    return opaque([], 'Array', mergeProvenance(a, b));
+    return Object.freeze(Object.assign({}, opaque([], 'Array', mergeProvenance(a, b)), { innerType: 'String' }));
   }
   if ((a.kind === V.KEY_LIST && b.kind === V.OPAQUE && b.typeName === 'Array') ||
       (b.kind === V.KEY_LIST && a.kind === V.OPAQUE && a.typeName === 'Array')) {
-    return attachMeta(opaque(mergedIds || [], 'Array', mergeProvenance(a, b), mergedLabels), null, mergeSanitizedFor(a, b, db));
+    const opq = a.kind === V.OPAQUE ? a : b;
+    if (!opq.entityId && !opq.domCell && !opq.globalName &&
+        (!opq.innerType || opq.innerType === 'String')) {
+      let base = opaque(mergedIds || [], 'Array', mergeProvenance(a, b), mergedLabels);
+      if (opq.innerType === 'String') base = Object.freeze(Object.assign({}, base, { innerType: 'String' }));
+      return attachMeta(base, null, mergeSanitizedFor(a, b, db));
+    }
+    return disjunct([a, b], mergeProvenance(a, b));
   }
 
   // Opaque + Opaque: merge all auxiliary semantic facets via the Reduced Product Domain.
@@ -2102,13 +2273,31 @@ function leq(a, b, db, _memo) {
   }
   if (a.kind === V.KEY_LIST) {
     if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys);
-    if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array')) return true;
+    if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array') &&
+        !b.entityId && !b.domCell && !b.globalName &&
+        (!b.innerType || b.innerType === 'String')) return true;
     return false;
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
     return productFacetsLeq(a, b, db, leqChild);
   }
   if (a.kind === V.ONE_OF && a.typeName === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
+    return productFacetsLeq(a, b, db, leqChild);
+  }
+  if (((a.kind === V.CONCRETE && typeof a.value === 'string') ||
+       (a.kind === V.ONE_OF && a.typeName === 'string')) &&
+      isPlainPrimitiveOpaque(b, 'String')) {
+    return productFacetsLeq(a, b, db, leqChild);
+  }
+  if (((a.kind === V.CONCRETE && typeof a.value === 'boolean') ||
+       (a.kind === V.ONE_OF && a.typeName === 'boolean')) &&
+      isPlainPrimitiveOpaque(b, 'Boolean')) {
+    return productFacetsLeq(a, b, db, leqChild);
+  }
+  if (((a.kind === V.CONCRETE && typeof a.value === 'number') ||
+       (a.kind === V.ONE_OF && a.typeName === 'number') ||
+       a.kind === V.INTERVAL) &&
+      isPlainPrimitiveOpaque(b, 'Number')) {
     return productFacetsLeq(a, b, db, leqChild);
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {

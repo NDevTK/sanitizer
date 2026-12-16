@@ -340,6 +340,19 @@ function applyGetGlobal(ctx, state, instr) {
       Object.assign({}, instr, { propName: instr.name }), loc);
     if (winProp) return D.setReg(state, instr.dest, winProp);
   }
+  // In a complete browser HTML document (no unloaded external scripts and no
+  // DOM element with matching id/name), Node.js/CommonJS (`module`, `exports`)
+  // and AMD (`define`) globals are not defined by the platform unless a script
+  // in the page explicitly assigned them on `window` (checked above). Returning
+  // `undefined` avoids walking dead CommonJS/AMD UMD branches in browser bundles.
+  const domIdx = ctx.htmlDomIndex;
+  if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
+      (instr.name === 'module' || instr.name === 'exports' || instr.name === 'define') &&
+      !(domIdx.byId && domIdx.byId.has(instr.name)) &&
+      !(domIdx.byName && domIdx.byName.has(instr.name))) {
+    state = markMayThrow(state);
+    return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+  }
   // Truly unknown identifier (or standard JS builtin under a minimal custom TypeDB).
   // Reading an undeclared global may throw ReferenceError at runtime.
   state = markMayThrow(state);

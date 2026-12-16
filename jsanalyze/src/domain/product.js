@@ -1104,8 +1104,8 @@ function productFacetsLeq(a, b, db, leqValFn) {
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     return SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
-  if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF) &&
-      b.kind === V.OPAQUE && b.typeName === 'BigInt') {
+  if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
+      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number')) {
     return SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;

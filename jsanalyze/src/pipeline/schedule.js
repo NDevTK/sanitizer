@@ -147,7 +147,23 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
       if (!cb) continue;
       if (cb.resolvedCaptures) {
         for (let j = 0; j < cb.resolvedCaptures.length; j++) {
-          pushVal(cb.resolvedCaptures[j] && cb.resolvedCaptures[j].value);
+          const rc = cb.resolvedCaptures[j];
+          if (!rc) continue;
+          pushVal(rc.value);
+          if (rc.envCellId && !reachable.has(rc.envCellId)) {
+            reachable.add(rc.envCellId);
+            const ecell = D.overlayGet(heap, rc.envCellId);
+            if (ecell) D.forEachCellValue(ecell, pushVal);
+          }
+          if (rc.envCellIds && rc.envCellIds.size > 0) {
+            for (const eid of rc.envCellIds) {
+              if (eid && !reachable.has(eid)) {
+                reachable.add(eid);
+                const ecell = D.overlayGet(heap, eid);
+                if (ecell) D.forEachCellValue(ecell, pushVal);
+              }
+            }
+          }
         }
       }
       if (cb.firstParamValue) pushVal(cb.firstParamValue);
@@ -475,7 +491,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             let footprintUnchanged = true;
             const snap = cb._lastReadSnap;
             for (let si = 0; si < snap.length; si += 2) {
-              if (D.overlayGetRaw(persistedState.heap, snap[si]) !== snap[si + 1]) {
+              const curCell = D.overlayGetRaw(persistedState.heap, snap[si]);
+              const cachedCell = snap[si + 1];
+              if (curCell !== cachedCell && !D.cellsEquivalentForCache(curCell, cachedCell)) {
                 footprintUnchanged = false;
                 break;
               }

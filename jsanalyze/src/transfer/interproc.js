@@ -946,13 +946,16 @@ function createInterproc(deps) {
     }
     const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
       (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
-    const siteKey = calleeKey + '@' +
+    const baseSiteKey = calleeKey + '@' +
       (loc && loc.file ? loc.file : '') + ':' +
       (loc && loc.pos != null ? loc.pos : 0) +
-      '|e=' + evKey + '|t=' + (firstParamType || '') + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig) +
+      '|e=' + evKey + '|t=' + (firstParamType || '') +
       '|bn=' + (boundArgs ? boundArgs.length : 0) +
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
-    const prev = ctx._registeredCallbackBySite.get(siteKey);
+    const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
+    if (!ctx._registeredCallbackByBaseSite) ctx._registeredCallbackByBaseSite = new Map();
+    const prev = ctx._registeredCallbackBySite.get(siteKey) ||
+      (ctx._callbackFixpointWidening ? ctx._registeredCallbackByBaseSite.get(baseSiteKey) : null);
     if (prev) {
       const comb = ctx._callbackFixpointWidening ? D.widen : D.join;
       let changed = false;
@@ -1029,6 +1032,9 @@ function createInterproc(deps) {
       onlyIfUncalled: !!(callOpts && callOpts.onlyIfUncalled),
     };
     ctx._registeredCallbackBySite.set(siteKey, entry);
+    if (!ctx._registeredCallbackByBaseSite.has(baseSiteKey)) {
+      ctx._registeredCallbackByBaseSite.set(baseSiteKey, entry);
+    }
     ctx._registeredCallbacks.push(entry);
   }
 
@@ -2147,7 +2153,9 @@ function createInterproc(deps) {
             const snap = entry.readSnap;
             let ok = true;
             for (let si = 0; si < snap.length; si += 2) {
-              if (D.overlayGetRaw(rawPreCallHeap, snap[si]) !== snap[si + 1]) {
+              const curCell = D.overlayGetRaw(rawPreCallHeap, snap[si]);
+              const cachedCell = snap[si + 1];
+              if (curCell !== cachedCell && !D.cellsEquivalentForCache(curCell, cachedCell)) {
                 ok = false;
                 break;
               }

@@ -122,6 +122,26 @@ function narrowSingleByTruthiness(v, taken) {
       : D.oneOf(kept, v.typeName, v.provenance, v.labels);
     return preserveMeta(base, kept.length === 1 ? SMT.mkConst(kept[0]) : null);
   }
+  if (v.kind === D.V.INTERVAL) {
+    if (!taken) {
+      if (v.lo <= 0 && v.hi >= 0) {
+        return preserveMeta(D.oneOf([0, -0], 'number', v.provenance, v.labels), SMT.mkConst(0));
+      }
+      return D.bottom();
+    }
+    if (v.isInt !== false) {
+      if (v.lo === 0 && v.hi >= 1) {
+        return preserveMeta(D.interval(1, v.hi, v.provenance, v.labels, true), null);
+      }
+      if (v.hi === 0 && v.lo <= -1) {
+        return preserveMeta(D.interval(v.lo, -1, v.provenance, v.labels, true), null);
+      }
+    }
+    return v;
+  }
+  if (!taken && v.kind === D.V.TOP) {
+    return preserveMeta(D.oneOf(FALSY_PRIMITIVES, null, v.provenance, v.labels), null);
+  }
   if (v.kind === D.V.OPAQUE) {
     if (v.typeName === 'Boolean') {
       return preserveMeta(

@@ -737,19 +737,24 @@ function buildBrowserSourceInvariants(formula, symbolTable, excludeSyms) {
     if (formula.sorts[symName] !== 'String') continue;
     const meta = symbolTable[symName];
     if (!meta) continue;
-    let reqPrefix = null;
-    if (meta.prop === 'hash' && meta.delivery === 'location-fragment') {
-      reqPrefix = '#';
-    } else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) {
-      reqPrefix = '?';
-    } else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') {
-      reqPrefix = '/';
-    } else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') {
-      reqPrefix = 'https://';
-    }
-    if (!reqPrefix) continue;
+    let inv = null;
     const symF = SMT.mkSym(symName, 'String');
-    const inv = SMT.mkPrefixOf(SMT.mkConst(reqPrefix), symF);
+    if (meta.prop === 'hash' && meta.delivery === 'location-fragment') {
+      inv = SMT.mkPrefixOf(SMT.mkConst('#'), symF);
+    } else if (meta.prop === 'search' && meta.delivery === 'location-search' && !meta.queryParam) {
+      inv = SMT.mkPrefixOf(SMT.mkConst('?'), symF);
+    } else if (meta.prop === 'pathname' && meta.delivery === 'location-pathname') {
+      inv = SMT.mkPrefixOf(SMT.mkConst('/'), symF);
+    } else if (meta.delivery === 'postMessage:origin' || meta.delivery === 'referrer') {
+      inv = SMT.mkPrefixOf(SMT.mkConst('https://'), symF);
+    } else if (meta.delivery === 'location-href' &&
+        (meta.prop === 'href' || meta.prop === 'origin' ||
+         meta.prop === 'URL' || meta.prop === 'documentURI' || meta.prop === 'baseURI')) {
+      inv = SMT.mkOr(
+        SMT.mkPrefixOf(SMT.mkConst('https://'), symF),
+        SMT.mkPrefixOf(SMT.mkConst('http://'), symF)
+      );
+    }
     if (inv && !inv.incompatible) {
       acc = acc ? SMT.mkAnd(acc, inv) : inv;
     }

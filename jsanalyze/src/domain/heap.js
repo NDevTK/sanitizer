@@ -10,6 +10,7 @@ const { freezeSet } = require('../immutable.js');
 const SMT = require('../smt.js');
 const {
   bottom,
+  interval,
   join,
   widen,
   leq,
@@ -106,14 +107,32 @@ function cellMeta(cell, key) {
   return Object.prototype.hasOwnProperty.call(cell.meta, key) ? cell.meta[key] : undefined;
 }
 
+function sameAssumptionIds(a, b) {
+  const ia = a && a.assumptionIds;
+  const ib = b && b.assumptionIds;
+  if (ia === ib) return true;
+  const la = ia ? ia.length : 0;
+  const lb = ib ? ib.length : 0;
+  if (la !== lb) return false;
+  if (la === 0) return true;
+  if (la === 1) return ia[0] === ib[0];
+  for (let i = 0; i < la; i++) {
+    if (ib.indexOf(ia[i]) < 0) return false;
+  }
+  return true;
+}
+
 function cellWithMap(cell, mapName, key, value) {
   if (!cell) return cell;
   const prev = cell[mapName];
   const absentProp = mapName === 'fields' ? 'maybeAbsentFields'
     : (mapName === 'entries' ? 'maybeAbsentEntries' : null);
   const hadAbsent = !!(absentProp && cell[absentProp] && cell[absentProp].has(key));
-  if (!hadAbsent && prev && Object.prototype.hasOwnProperty.call(prev, key) && prev[key] === value) {
-    return cell;
+  if (!hadAbsent && prev && Object.prototype.hasOwnProperty.call(prev, key)) {
+    const pv = prev[key];
+    if (pv === value || (valueEquivalentForMerge(pv, value) && sameAssumptionIds(pv, value))) {
+      return cell;
+    }
   }
   const next = Object.assign(Object.create(null), prev || null);
   next[key] = value;
@@ -407,6 +426,11 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
         }
       }
     }
+    if (hasA && merged !== ma[k] && valueEquivalentForMerge(merged, ma[k]) && sameAssumptionIds(merged, ma[k])) {
+      merged = ma[k];
+    } else if (!sameAsA && hasB && merged !== mb[k] && valueEquivalentForMerge(merged, mb[k]) && sameAssumptionIds(merged, mb[k])) {
+      merged = mb[k];
+    }
     if (sameAsA && (!hasA || merged !== ma[k])) sameAsA = false;
     if (sameAsB && (!hasB || merged !== mb[k])) sameAsB = false;
     out[k] = merged;
@@ -506,8 +530,16 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   const comb = combine || join;
   const isWidening = comb === widen;
   const db = (opts && opts.typeDB) || null;
-  const fields = joinValueMap(a.fields, b.fields, pathA, pathB, opts, comb, isWidening, db, true);
+  let fields = joinValueMap(a.fields, b.fields, pathA, pathB, opts, comb, isWidening, db, true);
   const kind = a.kind || b.kind;
+  const isArrKind = kind === 'Array' || a.kind === 'Array' || b.kind === 'Array';
+  if (isArrKind && fields && fields.length && fields.length.kind === V.INTERVAL && fields.length.lo < 0) {
+    const fl = fields.length;
+    const clampedLen = interval(0, fl.hi < 0 ? 0 : fl.hi, fl.provenance, fl.labels, fl.isInt !== false);
+    const nf = Object.assign(Object.create(null), fields);
+    nf.length = clampedLen;
+    fields = Object.freeze(nf);
+  }
   const typeName = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
   const origin = a.origin || b.origin;
   let sameAsA = fields === a.fields && kind === a.kind && typeName === a.typeName && origin === a.origin;
@@ -837,10 +869,13 @@ function valueEquivalentForMerge(a, b) {
   if (!equals(a, b)) return false;
   const fa = a && a.formula ? a.formula.expr : '';
   const fb = b && b.formula ? b.formula.expr : '';
-  return fa === fb;
+  if (fa !== fb) return false;
+  const wa = !!(a && a.formula && a.formula.witnessOnly);
+  const wb = !!(b && b.formula && b.formula.witnessOnly);
+  return wa === wb;
 }
 
-function valueMapEquivalentForMerge(ma, mb) {
+function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
   if (ma === mb) return true;
   if (!ma && !mb) return true;
   const ka = ma ? Object.keys(ma) : [];
@@ -850,6 +885,31 @@ function valueMapEquivalentForMerge(ma, mb) {
     const k = ka[i];
     if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) return false;
     if (!valueEquivalentForMerge(ma[k], mb[k])) return false;
+    if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) return false;
+  }
+  return true;
+}
+
+function cellsEquivalentForCache(ca, cb) {
+  if (ca === cb) return true;
+  if (!ca || !cb) return false;
+  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName ||
+      ca.classChain !== cb.classChain || !!ca.isDomCell !== !!cb.isDomCell ||
+      !!ca.isSummary !== !!cb.isSummary ||
+      !!ca.frozen !== !!cb.frozen || !!ca.sealed !== !!cb.sealed ||
+      !!ca.nonExtensible !== !!cb.nonExtensible ||
+      !cellProtosEqual(ca, cb) ||
+      !setsEqual(ca.maybeAbsentFields, cb.maybeAbsentFields) ||
+      !setsEqual(ca.maybeAbsentEntries, cb.maybeAbsentEntries) ||
+      !setsEqual(ca.nonEnum, cb.nonEnum) ||
+      !setsEqual(ca.nonEnumSymbols, cb.nonEnumSymbols) ||
+      !setsEqual(ca.nonWritable, cb.nonWritable) ||
+      !setsEqual(ca.nonConfig, cb.nonConfig)) {
+    return false;
+  }
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    if (!valueMapEquivalentForMerge(ca[mName], cb[mName], true)) return false;
   }
   return true;
 }
@@ -878,4 +938,5 @@ module.exports = {
   objectCellLeq,
   valueEquivalentForMerge,
   valueMapEquivalentForMerge,
+  cellsEquivalentForCache,
 };

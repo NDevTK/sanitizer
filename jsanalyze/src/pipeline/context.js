@@ -152,6 +152,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _registeredCallbacks: [],
     _registeredCallbackKeys: new Set(),
     _registeredCallbackBySite: new Map(),
+    _registeredCallbackByBaseSite: new Map(),
     _syncInvokedZeroArgFns: new Set(),
     _entryClassesDone: new Set(),
     _promiseResolveBoxes: new Map(),
