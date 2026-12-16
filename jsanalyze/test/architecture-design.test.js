@@ -4341,6 +4341,64 @@ const tests = [
         'location.href innerHTML PoC should carry http(s):// prefix');
     },
   },
+  {
+    name: 'design 50: D64 Node/DocumentFragment/Element.matches TypeDB, htmlDomIndex nodeName resolution, numeric-vs-strPattern expando disjointness, & cross-type strict equality SMT folding',
+    fn: async () => {
+      const taintReport = require('../consumers/taint-report.js');
+
+      // 1. Node.cloneNode, DocumentFragment.querySelectorAll, Element.matches return typed values.
+      const rDom = await api.analyze(`
+        const frag = document.createDocumentFragment();
+        const cloned = frag.cloneNode(true);
+        const list = frag.querySelectorAll('span');
+        const m = document.body.matches('body');
+        const tM = typeof m;
+      `, { z3: false });
+      assertEqual(rDom.mayBe.tM && rDom.mayBe.tM.value, 'boolean', 'Element.matches must return Boolean');
+      const clonedOpaques = rDom.assumptions.filter(a => a.reason === 'opaque-call');
+      assertEqual(clonedOpaques.length, 0, 'cloneNode / DocumentFragment.querySelectorAll / matches must resolve in TypeDB without opaque-call');
+
+      // 2. htmlDomIndex.byId narrows element.nodeName / tagName / localName to exact HTML tag.
+      const rTag = await api.analyze({
+        'index.html': '<!doctype html><html><body><div id="box"></div><script>var el = document.getElementById("box"); var nn = el.nodeName; var ln = el.localName; if (nn === "TABLE") { document.body.innerHTML = location.hash; }</script></body></html>',
+      }, { z3: false });
+      assertEqual(rTag.mayBe.nn && rTag.mayBe.nn.value, 'DIV', 'div#box.nodeName must resolve to DIV');
+      assertEqual(rTag.mayBe.ln && rTag.mayBe.ln.value, 'div', 'div#box.localName must resolve to div');
+      assertEqual(rTag.taintFlows.length, 0, 'unreachable TABLE branch on <div id="box"> must not emit flows');
+
+      // 3. Cross-type strict equality (`false === strSym`) folds to false without emitting
+      //    ill-sorted SMT `(= false |str|)` so downstream Z3 PoC synthesis succeeds.
+      const rAttr = await api.analyze(`
+        const next = new URLSearchParams(location.search).get('next') || '/';
+        const a = document.createElement('a');
+        if (next === false) {
+          a.removeAttribute('href');
+        } else {
+          a.setAttribute('href', next);
+        }
+      `);
+      const eAttr = await taintReport.synthesisePocs(rAttr, { contextUrl: 'https://example.com/' });
+      assertEqual(eAttr.taintFlows.length, 1, 'setAttribute(href, next) must emit flow');
+      assertEqual(eAttr.taintFlows[0].poc && eAttr.taintFlows[0].poc.verdict, 'synthesised',
+        'false === next guard must not poison pathFormula with Bool/String sort mismatch');
+      assert(eAttr.taintFlows[0].poc.exploitUrl &&
+        eAttr.taintFlows[0].poc.exploitUrl.includes('next=javascript%3Aalert(1)'),
+        'synthesized exploit URL must carry javascript: payload: ' + eAttr.taintFlows[0].poc.exploitUrl);
+
+      // 4. Numeric index on untracked opaque object does not pull non-numeric strPattern expando writes.
+      const rExp = await api.analyze(`
+        const k = 'jQuery410' + Math.random();
+        const u = window.unknownNode;
+        u[k] = { evil: location.hash };
+        const arr = window.unknownList;
+        let v;
+        for (let i = 0; i < (window.n || 0); i++) { v = arr[i]; }
+        if (v && v.evil) document.body.innerHTML = v.evil;
+      `, { z3: false });
+      assertEqual(rExp.taintFlows.length, 0,
+        'numeric index read must not match non-numeric "jQuery410..." expando pattern in dom:__untracked_writes__');
+    },
+  },
 ];
 
 module.exports = { tests };

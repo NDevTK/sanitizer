@@ -1617,16 +1617,35 @@ const DEFAULT_TYPE_DB = {
         lastChild:       { readType: 'Node', nullable: true },
         nextSibling:     { readType: 'Node', nullable: true },
         previousSibling: { readType: 'Node', nullable: true },
+        childNodes:      { readType: 'NodeList' },
       },
       methods: {
-        appendChild:  { args: [{}] },
-        insertBefore: { args: [{}, {}] },
-        removeChild:  { args: [{}] },
-        replaceChild: { args: [{}, {}] },
+        appendChild:  { args: [{}], returnType: 'Node' },
+        insertBefore: { args: [{}, {}], returnType: 'Node' },
+        removeChild:  { args: [{}], returnType: 'Node' },
+        replaceChild: { args: [{}, {}], returnType: 'Node' },
+        cloneNode:    { args: [{}], returnType: 'Node' },
+        contains:     { args: [{}], returnType: 'Boolean' },
+        hasChildNodes: { returnType: 'Boolean' },
+        isSameNode:   { args: [{}], returnType: 'Boolean' },
+        isEqualNode:  { args: [{}], returnType: 'Boolean' },
+        compareDocumentPosition: { args: [{}], returnType: 'Number' },
+        normalize:    {},
       },
     },
     DocumentFragment: {
       extends: 'Node',
+      props: {
+        children:          { readType: 'HTMLCollection' },
+        firstElementChild: { readType: 'HTMLElement', nullable: true },
+        lastElementChild:  { readType: 'HTMLElement', nullable: true },
+        childElementCount: { readType: 'Number' },
+      },
+      methods: {
+        getElementById:   { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
+        querySelector:    { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
+        querySelectorAll: { returnType: 'NodeList' },
+      },
     },
     ShadowRoot: {
       extends: 'DocumentFragment',
@@ -1726,7 +1745,7 @@ const DEFAULT_TYPE_DB = {
         getElementsByTagNameNS: { returnType: 'HTMLCollection' },
         getElementsByClassName: { returnType: 'HTMLCollection' },
         closest:           { returnType: 'HTMLElement', nullable: true },
-        matches:           { args: [{}] },
+        matches:           { args: [{}], returnType: 'Boolean' },
         getBoundingClientRect: {},
       },
     },
@@ -62027,21 +62046,60 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
   }
 
-  // Strict comparison against `undefined` for typed non-undefined values
-  // (e.g. `void 0 !== strPattern`, `x !== undefined` where `x` is String/Number/Boolean/Function).
+  // Strict equality (`===` / `!==`) between values of provably disjoint JS
+  // runtime `typeof` / null tags (e.g. `false === Opaque('String')`,
+  // `void 0 !== strPattern`, `42 === Opaque('String')`) always folds to a
+  // definite boolean and never emits a cross-sort SMT formula.
   if (op === '===' || op === '!==') {
-    const isUndef = (v) => v && v.kind === D.V.CONCRETE && v.value === undefined;
-    const isDefTyped = (v) => !!(v && (
-      v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
-      (v.kind === D.V.OPAQUE && (
-        v.strPattern || v.boundCall ||
-        v.typeName === 'String' || v.typeName === 'Number' ||
-        v.typeName === 'Boolean' || v.typeName === 'Function' ||
-        (v.typeName && v.typeName.startsWith('Global'))
-      ))
-    ));
-    if ((isUndef(a) && isDefTyped(b)) || (isUndef(b) && isDefTyped(a))) {
-      return attach(D.concrete(op === '!==', 'boolean', loc));
+    const exactJsTypeTag = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return null;
+      if (v.kind === D.V.DISJUNCT) {
+        if (!Array.isArray(v.variants) || v.variants.length === 0) return null;
+        let tag = null;
+        for (let i = 0; i < v.variants.length; i++) {
+          const t = exactJsTypeTag(v.variants[i]);
+          if (!t) return null;
+          if (tag === null) tag = t;
+          else if (tag !== t) return null;
+        }
+        return tag;
+      }
+      if (v.kind === D.V.CONCRETE) {
+        return v.value === null ? 'null' : typeof v.value;
+      }
+      if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+        const t0 = v.values[0] === null ? 'null' : typeof v.values[0];
+        for (let i = 1; i < v.values.length; i++) {
+          const ti = v.values[i] === null ? 'null' : typeof v.values[i];
+          if (ti !== t0) return null;
+        }
+        return t0;
+      }
+      if (v.kind === D.V.INTERVAL) return 'number';
+      if (v.kind === D.V.STR_PATTERN) return 'string';
+      if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return 'function';
+      if (v.kind === D.V.KEY_LIST) return 'object';
+      if (v.kind === D.V.OBJECT) {
+        if (v.typeName === 'Proxy') return null;
+        return (v.typeName && v.typeName.startsWith('class:')) ? 'function' : 'object';
+      }
+      if (v.kind === D.V.OPAQUE) {
+        if (v.boundCall || v.typeName === 'Function') return 'function';
+        if (v.strPattern || v.typeName === 'String') return 'string';
+        if (v.typeName === 'Number') return 'number';
+        if (v.typeName === 'Boolean') return 'boolean';
+        if (v.typeName === 'BigInt') return 'bigint';
+        if (v.typeName === 'Symbol') return 'symbol';
+        if (v.typeName && v.typeName.startsWith('Global')) {
+          return v.typeName.endsWith('Ctor') ? 'function' : 'object';
+        }
+      }
+      return null;
+    };
+    const tagA = exactJsTypeTag(a);
+    const tagB = exactJsTypeTag(b);
+    if (tagA && tagB && tagA !== tagB) {
+      return D.withFormula(D.concrete(op === '!==', 'boolean', loc), SMT.mkConst(op === '!=='));
     }
   }
 
@@ -62571,7 +62629,8 @@ function buildBinOpFormula(op, a, b) {
     // `NaN !== NaN` is true in JS; require at least one side to be provably
     // non-NaN before emitting reflexive SMT equality.
     if (!isGuaranteedNonNaN(a, fa) && !isGuaranteedNonNaN(b, fb)) return null;
-    return SMT.mkCmp(op, fa, fb);
+    const cmp = SMT.mkCmp(op, fa, fb);
+    return (cmp && !cmp.incompatible) ? cmp : null;
   }
   if (op === '<' || op === '<=' || op === '>' || op === '>=') {
     // SMT `Int` ordering assumes integers with trichotomy (`!(x < 0) => x >= 0`),
@@ -65008,7 +65067,14 @@ function createProps(deps) {
             if (obj.typeName === 'Text') return D.concrete(3, 'number', loc);
             if (obj.typeName === 'Comment') return D.concrete(8, 'number', loc);
           } else if (isElement) {
-            const uniqueTag = uniqueTagForElementType(db, obj.typeName);
+            let uniqueTag = uniqueTagForElementType(db, obj.typeName);
+            if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
+              const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
+              if (m) {
+                const tags = ctx.htmlDomIndex.byId.get(m[1]);
+                if (tags && tags.size === 1) uniqueTag = tags.values().next().value;
+              }
+            }
             if (uniqueTag) {
               const s = instr.propName === 'localName' ? uniqueTag : uniqueTag.toUpperCase();
               return D.concrete(s, 'string', loc);
@@ -65882,7 +65948,7 @@ function createProps(deps) {
       const isFreshKey = !!(key && key.freshExpando && !elemType && !(obj.labels && obj.labels.size > 0));
       const readPat = strPatternOfKey(key);
       const untrackedVal = !elemType
-        ? readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, readPat)
+        ? readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, key, readPat)
         : null;
       if (obj.domCell && !elemType) {
         const dcell = D.overlayGet(state.heap, obj.domCell);
@@ -65898,7 +65964,7 @@ function createProps(deps) {
         if (metaComputed && metaComputed.kind !== D.V.BOTTOM) {
           const cwKey = D.cellMeta(dcell, 'computedWriteKey');
           const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
-          if (!cwPat || !readPat || strPatternsCouldOverlap(cwPat, readPat)) {
+          if (!keyDisjointFromPattern(key, readPat, cwPat)) {
             matchedWrite = matchedWrite ? D.join(matchedWrite, metaComputed, ctx.typeDB) : metaComputed;
           }
         }
@@ -66768,7 +66834,26 @@ function createProps(deps) {
   }
 
 
-  function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, readPat) {
+  function keyDisjointFromPattern(key, readPat, cwPat) {
+    if (!cwPat) return false;
+    if (readPat && !strPatternsCouldOverlap(cwPat, readPat)) return true;
+    // A purely numeric key (`Interval`, `Opaque('Number')`, numeric `OneOf` or
+    // `Concrete(number)`) stringifies only to characters in `[0-9.+-eEInfinityNaN]`,
+    // so it can never match a write pattern whose fixed prefix/suffix contains
+    // a non-numeric character (such as a jQuery expando `"jQuery..."`).
+    if (key && (key.kind === D.V.INTERVAL ||
+        (key.kind === D.V.OPAQUE && key.typeName === 'Number') ||
+        (key.kind === D.V.CONCRETE && typeof key.value === 'number') ||
+        (key.kind === D.V.ONE_OF && key.typeName === 'number'))) {
+      if ((cwPat.prefix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.prefix)) ||
+          (cwPat.suffix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.suffix))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, readPat) {
     if (!state.heap) return null;
     const scell = D.overlayGet(state.heap, summaryCellId);
     if (!scell || !scell.fields) return null;
@@ -66779,7 +66864,7 @@ function createProps(deps) {
           D.typeChainIncludes(ctx.typeDB, ut, objTypeName)) {
         const cwKey = D.cellMeta(scell, 'key:' + ut);
         const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
-        if (cwPat && readPat && !strPatternsCouldOverlap(cwPat, readPat)) continue;
+        if (keyDisjointFromPattern(key, readPat, cwPat)) continue;
         const uv = scell.fields[ut];
         if (uv && uv.kind !== D.V.BOTTOM) {
           acc = acc ? D.join(acc, uv, ctx.typeDB) : uv;

@@ -1308,7 +1308,14 @@ function createProps(deps) {
             if (obj.typeName === 'Text') return D.concrete(3, 'number', loc);
             if (obj.typeName === 'Comment') return D.concrete(8, 'number', loc);
           } else if (isElement) {
-            const uniqueTag = uniqueTagForElementType(db, obj.typeName);
+            let uniqueTag = uniqueTagForElementType(db, obj.typeName);
+            if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
+              const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
+              if (m) {
+                const tags = ctx.htmlDomIndex.byId.get(m[1]);
+                if (tags && tags.size === 1) uniqueTag = tags.values().next().value;
+              }
+            }
             if (uniqueTag) {
               const s = instr.propName === 'localName' ? uniqueTag : uniqueTag.toUpperCase();
               return D.concrete(s, 'string', loc);
@@ -2182,7 +2189,7 @@ function createProps(deps) {
       const isFreshKey = !!(key && key.freshExpando && !elemType && !(obj.labels && obj.labels.size > 0));
       const readPat = strPatternOfKey(key);
       const untrackedVal = !elemType
-        ? readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, readPat)
+        ? readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, key, readPat)
         : null;
       if (obj.domCell && !elemType) {
         const dcell = D.overlayGet(state.heap, obj.domCell);
@@ -2198,7 +2205,7 @@ function createProps(deps) {
         if (metaComputed && metaComputed.kind !== D.V.BOTTOM) {
           const cwKey = D.cellMeta(dcell, 'computedWriteKey');
           const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
-          if (!cwPat || !readPat || strPatternsCouldOverlap(cwPat, readPat)) {
+          if (!keyDisjointFromPattern(key, readPat, cwPat)) {
             matchedWrite = matchedWrite ? D.join(matchedWrite, metaComputed, ctx.typeDB) : metaComputed;
           }
         }
@@ -3068,7 +3075,26 @@ function createProps(deps) {
   }
 
 
-  function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, readPat) {
+  function keyDisjointFromPattern(key, readPat, cwPat) {
+    if (!cwPat) return false;
+    if (readPat && !strPatternsCouldOverlap(cwPat, readPat)) return true;
+    // A purely numeric key (`Interval`, `Opaque('Number')`, numeric `OneOf` or
+    // `Concrete(number)`) stringifies only to characters in `[0-9.+-eEInfinityNaN]`,
+    // so it can never match a write pattern whose fixed prefix/suffix contains
+    // a non-numeric character (such as a jQuery expando `"jQuery..."`).
+    if (key && (key.kind === D.V.INTERVAL ||
+        (key.kind === D.V.OPAQUE && key.typeName === 'Number') ||
+        (key.kind === D.V.CONCRETE && typeof key.value === 'number') ||
+        (key.kind === D.V.ONE_OF && key.typeName === 'number'))) {
+      if ((cwPat.prefix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.prefix)) ||
+          (cwPat.suffix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.suffix))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, readPat) {
     if (!state.heap) return null;
     const scell = D.overlayGet(state.heap, summaryCellId);
     if (!scell || !scell.fields) return null;
@@ -3079,7 +3105,7 @@ function createProps(deps) {
           D.typeChainIncludes(ctx.typeDB, ut, objTypeName)) {
         const cwKey = D.cellMeta(scell, 'key:' + ut);
         const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
-        if (cwPat && readPat && !strPatternsCouldOverlap(cwPat, readPat)) continue;
+        if (keyDisjointFromPattern(key, readPat, cwPat)) continue;
         const uv = scell.fields[ut];
         if (uv && uv.kind !== D.V.BOTTOM) {
           acc = acc ? D.join(acc, uv, ctx.typeDB) : uv;

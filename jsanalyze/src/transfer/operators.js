@@ -348,21 +348,60 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
   }
 
-  // Strict comparison against `undefined` for typed non-undefined values
-  // (e.g. `void 0 !== strPattern`, `x !== undefined` where `x` is String/Number/Boolean/Function).
+  // Strict equality (`===` / `!==`) between values of provably disjoint JS
+  // runtime `typeof` / null tags (e.g. `false === Opaque('String')`,
+  // `void 0 !== strPattern`, `42 === Opaque('String')`) always folds to a
+  // definite boolean and never emits a cross-sort SMT formula.
   if (op === '===' || op === '!==') {
-    const isUndef = (v) => v && v.kind === D.V.CONCRETE && v.value === undefined;
-    const isDefTyped = (v) => !!(v && (
-      v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
-      (v.kind === D.V.OPAQUE && (
-        v.strPattern || v.boundCall ||
-        v.typeName === 'String' || v.typeName === 'Number' ||
-        v.typeName === 'Boolean' || v.typeName === 'Function' ||
-        (v.typeName && v.typeName.startsWith('Global'))
-      ))
-    ));
-    if ((isUndef(a) && isDefTyped(b)) || (isUndef(b) && isDefTyped(a))) {
-      return attach(D.concrete(op === '!==', 'boolean', loc));
+    const exactJsTypeTag = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return null;
+      if (v.kind === D.V.DISJUNCT) {
+        if (!Array.isArray(v.variants) || v.variants.length === 0) return null;
+        let tag = null;
+        for (let i = 0; i < v.variants.length; i++) {
+          const t = exactJsTypeTag(v.variants[i]);
+          if (!t) return null;
+          if (tag === null) tag = t;
+          else if (tag !== t) return null;
+        }
+        return tag;
+      }
+      if (v.kind === D.V.CONCRETE) {
+        return v.value === null ? 'null' : typeof v.value;
+      }
+      if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+        const t0 = v.values[0] === null ? 'null' : typeof v.values[0];
+        for (let i = 1; i < v.values.length; i++) {
+          const ti = v.values[i] === null ? 'null' : typeof v.values[i];
+          if (ti !== t0) return null;
+        }
+        return t0;
+      }
+      if (v.kind === D.V.INTERVAL) return 'number';
+      if (v.kind === D.V.STR_PATTERN) return 'string';
+      if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return 'function';
+      if (v.kind === D.V.KEY_LIST) return 'object';
+      if (v.kind === D.V.OBJECT) {
+        if (v.typeName === 'Proxy') return null;
+        return (v.typeName && v.typeName.startsWith('class:')) ? 'function' : 'object';
+      }
+      if (v.kind === D.V.OPAQUE) {
+        if (v.boundCall || v.typeName === 'Function') return 'function';
+        if (v.strPattern || v.typeName === 'String') return 'string';
+        if (v.typeName === 'Number') return 'number';
+        if (v.typeName === 'Boolean') return 'boolean';
+        if (v.typeName === 'BigInt') return 'bigint';
+        if (v.typeName === 'Symbol') return 'symbol';
+        if (v.typeName && v.typeName.startsWith('Global')) {
+          return v.typeName.endsWith('Ctor') ? 'function' : 'object';
+        }
+      }
+      return null;
+    };
+    const tagA = exactJsTypeTag(a);
+    const tagB = exactJsTypeTag(b);
+    if (tagA && tagB && tagA !== tagB) {
+      return D.withFormula(D.concrete(op === '!==', 'boolean', loc), SMT.mkConst(op === '!=='));
     }
   }
 
@@ -892,7 +931,8 @@ function buildBinOpFormula(op, a, b) {
     // `NaN !== NaN` is true in JS; require at least one side to be provably
     // non-NaN before emitting reflexive SMT equality.
     if (!isGuaranteedNonNaN(a, fa) && !isGuaranteedNonNaN(b, fb)) return null;
-    return SMT.mkCmp(op, fa, fb);
+    const cmp = SMT.mkCmp(op, fa, fb);
+    return (cmp && !cmp.incompatible) ? cmp : null;
   }
   if (op === '<' || op === '<=' || op === '>' || op === '>=') {
     // SMT `Int` ordering assumes integers with trichotomy (`!(x < 0) => x >= 0`),

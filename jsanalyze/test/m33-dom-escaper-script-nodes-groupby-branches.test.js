@@ -233,8 +233,15 @@ const tests = [
           mode: 'precise',
         });
         assertEqual(res.partial, false, 'preset `' + key + '` must complete without partial warnings');
-        assert(res.taint && Array.isArray(res.taint.findings) && res.taint.findings.length >= 1,
-          'preset `' + key + '` should report at least 1 finding');
+        if (presetsObj[key].fetchExternal) {
+          assert(Array.isArray(res.externalScripts) && res.externalScripts.length >= 1,
+            'external preset `' + key + '` must declare external script(s)');
+          assert(res.csp && Array.isArray(res.csp['script-src']) && res.csp['script-src'].some(s => /^https:\/\//.test(s)),
+            'external preset `' + key + '` CSP must derive external script origin');
+        } else {
+          assert(res.taint && Array.isArray(res.taint.findings) && res.taint.findings.length >= 1,
+            'preset `' + key + '` should report at least 1 finding');
+        }
         for (const fn of Object.keys(res.convertedFiles || {})) {
           if (!fn.endsWith('.js')) continue;
           parse(res.convertedFiles[fn], fn);
