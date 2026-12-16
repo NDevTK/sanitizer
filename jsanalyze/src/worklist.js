@@ -977,11 +977,12 @@ function getFnCfgAnalysis(fn, cfg) {
   // concrete key `k` without changing heap finiteness.
   const exactForInLoopOfBlock = new Map();
   const exactForInLoopSize = new Map();
-  for (const [bid, blk] of cfg.blocks) {
-    if (!blk || !blk._exactForInIdx || blk._exactForInIdx.isForOf) continue;
-    const bPreds = backPreds.get(bid);
-    if (!bPreds || bPreds.size === 0) continue;
-    const loopBlocks = new Set([bid]);
+  const exactArrLoopOfBlock = new Map();
+  const exactArrLoopSize = new Map();
+  const collectNaturalLoopBlocks = (headerBid) => {
+    const bPreds = backPreds.get(headerBid);
+    if (!bPreds || bPreds.size === 0) return null;
+    const loopBlocks = new Set([headerBid]);
     const q = Array.from(bPreds);
     while (q.length > 0) {
       const cur = q.pop();
@@ -995,12 +996,30 @@ function getFnCfgAnalysis(fn, cfg) {
         }
       }
     }
+    return loopBlocks;
+  };
+  for (const [bid, blk] of cfg.blocks) {
+    if (!blk || !blk._exactForInIdx || blk._exactForInIdx.isForOf) continue;
+    const loopBlocks = collectNaturalLoopBlocks(bid);
+    if (!loopBlocks) continue;
     const sz = loopBlocks.size;
     for (const lb of loopBlocks) {
       const prevSz = exactForInLoopSize.get(lb);
       if (prevSz == null || sz < prevSz) {
         exactForInLoopSize.set(lb, sz);
         exactForInLoopOfBlock.set(lb, blk._exactForInIdx);
+      }
+    }
+  }
+  for (const [bid, meta] of exactArrLoops) {
+    const loopBlocks = collectNaturalLoopBlocks(bid);
+    if (!loopBlocks) continue;
+    const sz = loopBlocks.size;
+    for (const lb of loopBlocks) {
+      const prevSz = exactArrLoopSize.get(lb);
+      if (prevSz == null || sz < prevSz) {
+        exactArrLoopSize.set(lb, sz);
+        exactArrLoopOfBlock.set(lb, meta);
       }
     }
   }
@@ -1017,6 +1036,7 @@ function getFnCfgAnalysis(fn, cfg) {
     exactArrLoops,
     loopNoMergeRegs,
     exactForInLoopOfBlock,
+    exactArrLoopOfBlock,
     singleUseReadRegs,
   };
   _fnCfgAnalysisCache.set(fn, cached);
@@ -1047,6 +1067,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     exactArrLoops,
     loopNoMergeRegs,
     exactForInLoopOfBlock,
+    exactArrLoopOfBlock,
     singleUseReadRegs,
   } = getFnCfgAnalysis(fn, cfg);
   defs._ctx = ctx;
@@ -1142,6 +1163,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           if (lv > hi) hi = lv;
         }
         if (allNonNegInt) maxLen = hi;
+      } else if (lenV && lenV.kind === D.V.INTERVAL && lenV.isInt &&
+          Number.isInteger(lenV.lo) && Number.isInteger(lenV.hi) &&
+          lenV.lo >= 0 && lenV.hi >= lenV.lo) {
+        maxLen = lenV.hi;
       }
       const hasArrayKeyList = !!(keysV && D.disjunctVariants(keysV).some(kv => kv && kv.kind === D.V.KEY_LIST && kv.isArrayKeys));
       let exactOk = !hasArrayKeyList &&
@@ -1187,6 +1212,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           if (lv > hi) hi = lv;
         }
         if (allNonNegInt) maxLen = hi;
+      } else if (lenV && lenV.kind === D.V.INTERVAL && lenV.isInt &&
+          Number.isInteger(lenV.lo) && Number.isInteger(lenV.hi) &&
+          lenV.lo >= 0 && lenV.hi >= lenV.lo) {
+        maxLen = lenV.hi;
       }
       if (idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
           Number.isInteger(idxV.value) && idxV.value >= minIdx &&
@@ -1327,6 +1356,22 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           Number.isInteger(iv.value) && iv.value >= 0 && iv.value < kv.keys.length &&
           typeof kv.keys[iv.value] === 'string') {
         activeForInKey = kv.keys[iv.value];
+      }
+    }
+    if (activeForInKey === null) {
+      const arrLoopInfo = exactArrLoopOfBlock.get(blockId);
+      if (arrLoopInfo) {
+        const av = arrLoopInfo.arrReg ? D.getReg(state, arrLoopInfo.arrReg) : null;
+        const iv = D.getReg(state, arrLoopInfo.idxReg);
+        if (av && av.kind === D.V.OBJECT && av.objId &&
+            iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+            Number.isInteger(iv.value) && iv.value >= 0) {
+          const ac = D.overlayGet(state.heap, av.objId);
+          const el = ac && ac.fields ? ac.fields[String(iv.value)] : null;
+          if (el && el.kind === D.V.CONCRETE && typeof el.value === 'string') {
+            activeForInKey = el.value;
+          }
+        }
       }
     }
     ctx.currentPath = currentPath;

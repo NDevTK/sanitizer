@@ -416,7 +416,12 @@ function siteContextSuffix(state, includeRoot) {
 }
 
 function currentEnvCellId(state, fnId) {
-  return 'env:' + fnId + siteContextSuffix(state, true);
+  let keySuffix = '';
+  if (state && state.callStack && state.callStack.length > 0) {
+    const top = state.callStack[state.callStack.length - 1];
+    if (top && typeof top.forInKey === 'string') keySuffix = '#k:' + top.forInKey;
+  }
+  return 'env:' + fnId + keySuffix + siteContextSuffix(state, true);
 }
 
 // --- Site-keyed object id allocator (1-CFA) -----------------------------
@@ -430,6 +435,21 @@ function currentEnvCellId(state, fnId) {
 // and calling a shared UI/helper function (`renderTaint()`) from 40
 // different event handlers does not mint 40 redundant copies of every
 // internal allocation and registered callback.
+function frameHasObjId(frame, id) {
+  if (!frame) return false;
+  if (frame.argObjIds && frame.argObjIds.has(id)) return true;
+  const tv = frame.thisVal;
+  if (tv) {
+    if (tv.kind === D.V.OBJECT && tv.objId === id) return true;
+    if (tv.kind === D.V.DISJUNCT) {
+      for (let i = 0; i < tv.variants.length; i++) {
+        if (tv.variants[i] && tv.variants[i].kind === D.V.OBJECT && tv.variants[i].objId === id) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function siteObjId(ctx, state, instr, tag) {
   const site = (instr && instr._id != null)
     ? ('i' + instr._id)
@@ -445,7 +465,23 @@ function siteObjId(ctx, state, instr, tag) {
     }
     if (fk !== null) keySuffix = '#k:' + fk;
   }
-  return 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);
+  let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);
+  // A freshly allocated JS object/array/instance inside a function call can
+  // never alias an existing object that was already passed into that call as
+  // an argument or `this`. When 1-CFA reuse of a shared helper (e.g. sequential
+  // `merge(defaults, merge(user, {}))`) collides `id` with an incoming arg/`this`,
+  // flip to a bounded 2nd slot (`~1`) so destination and source stay disjoint
+  // without breaking heap finiteness (at most 2 cells per abstract site).
+  if (effTag !== 'fn' && effTag !== 'args' && effTag !== 'cc' &&
+      effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn' &&
+      state && state.callStack && state.callStack.length > 0) {
+    const top = state.callStack[state.callStack.length - 1];
+    if (top && !top.isRecursive && frameHasObjId(top, id)) {
+      const alt = id + '~1';
+      if (!frameHasObjId(top, alt)) id = alt;
+    }
+  }
+  return id;
 }
 
 function nextObjId(ctx) {

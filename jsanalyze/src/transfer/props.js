@@ -49,6 +49,69 @@ const KNOWN_PRIM_PROTO_PROPS = Object.freeze({
     ...D.OBJECT_PROTO_KEYS,
     'description', 'toString', 'valueOf',
   ]),
+  Error: new Set([
+    ...D.OBJECT_PROTO_KEYS,
+    'name', 'message', 'stack', 'cause', 'errors',
+    'fileName', 'lineNumber', 'columnNumber', 'description', 'number',
+  ]),
+});
+const KNOWN_ERROR_PROTO_SET = KNOWN_PRIM_PROTO_PROPS.Error;
+const CLOSED_ERROR_OPAQUE_TYPES = new Set([
+  'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+  'URIError', 'EvalError', 'AggregateError',
+]);
+
+const FN_PROTO_KEYS = [
+  ...D.OBJECT_PROTO_KEYS,
+  'name', 'length', 'prototype', 'call', 'apply', 'bind', 'arguments', 'caller',
+];
+
+// Complete ECMA-262 static property sets for closed intrinsic constructors
+// (plus Function.prototype + Object.prototype). Any absent property on these
+// constructors (e.g. `Object.isBuffer` on plain `{}.constructor`) is guaranteed
+// `undefined` unless user code installed it on the constructor or Function.prototype.
+const KNOWN_BUILTIN_CTOR_PROPS = Object.freeze({
+  GlobalObjectCtor: new Set([
+    ...FN_PROTO_KEYS,
+    'assign', 'create', 'defineProperties', 'defineProperty', 'entries',
+    'freeze', 'fromEntries', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors',
+    'getOwnPropertyNames', 'getOwnPropertySymbols', 'getPrototypeOf', 'groupBy',
+    'hasOwn', 'is', 'isExtensible', 'isFrozen', 'isSealed', 'keys',
+    'preventExtensions', 'seal', 'setPrototypeOf', 'values',
+  ]),
+  GlobalArrayCtor: new Set([
+    ...FN_PROTO_KEYS, 'from', 'fromAsync', 'isArray', 'of',
+  ]),
+  GlobalStringCtor: new Set([
+    ...FN_PROTO_KEYS, 'fromCharCode', 'fromCodePoint', 'raw',
+  ]),
+  GlobalNumberCtor: new Set([
+    ...FN_PROTO_KEYS,
+    'EPSILON', 'MAX_SAFE_INTEGER', 'MAX_VALUE', 'MIN_SAFE_INTEGER', 'MIN_VALUE',
+    'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY',
+    'isFinite', 'isInteger', 'isNaN', 'isSafeInteger', 'parseFloat', 'parseInt',
+  ]),
+  GlobalBooleanCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalFunctionCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalDateCtor: new Set([...FN_PROTO_KEYS, 'now', 'parse', 'UTC']),
+  GlobalRegExpCtor: new Set([
+    ...FN_PROTO_KEYS, 'escape', 'input', '$_', 'lastMatch', '$&', 'lastParen', '$+',
+    'leftContext', '$`', 'rightContext', "$'",
+    '$1', '$2', '$3', '$4', '$5', '$6', '$7', '$8', '$9',
+  ]),
+  GlobalMapCtor: new Set([...FN_PROTO_KEYS, 'groupBy']),
+  GlobalSetCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalPromiseCtor: new Set([
+    ...FN_PROTO_KEYS, 'all', 'allSettled', 'any', 'race', 'reject', 'resolve',
+    'try', 'withResolvers',
+  ]),
+  GlobalSymbolCtor: new Set([
+    ...FN_PROTO_KEYS, 'for', 'keyFor',
+    'asyncDispose', 'asyncIterator', 'dispose', 'hasInstance', 'isConcatSpreadable',
+    'iterator', 'match', 'matchAll', 'replace', 'search', 'species', 'split',
+    'toPrimitive', 'toStringTag', 'unscopables',
+  ]),
+  GlobalBigIntCtor: new Set([...FN_PROTO_KEYS, 'asIntN', 'asUintN']),
 });
 
 const _uniqueTagByDB = new WeakMap();
@@ -241,6 +304,11 @@ function createProps(deps) {
     }
     if (!isSym && (D.cellMeta(nextCell, 'splitSource') || D.cellMeta(nextCell, 'splitSep'))) {
       nextCell = D.cellDeleteMeta(nextCell, 'splitSource', 'splitSep');
+    }
+    if (nextCell.denseBounded) {
+      const stripped = Object.assign({}, nextCell);
+      delete stripped.denseBounded;
+      nextCell = Object.freeze(stripped);
     }
     return { state: replaceHeapCell(state, objVal.objId, nextCell, false), result: D.concrete(true, 'boolean', loc), failed: false };
   }
@@ -1339,11 +1407,28 @@ function createProps(deps) {
             (instr.propName === 'parentNode' || instr.propName === 'parentElement' || instr.propName === 'ownerDocument')) {
           return D.concrete(null, 'null', loc);
         }
-        const knownOpaquePrim = KNOWN_PRIM_PROTO_PROPS[obj.typeName];
+        const knownOpaquePrim = KNOWN_PRIM_PROTO_PROPS[obj.typeName] ||
+          (CLOSED_ERROR_OPAQUE_TYPES.has(obj.typeName) ? KNOWN_ERROR_PROTO_SET : null);
         if (knownOpaquePrim && !knownOpaquePrim.has(instr.propName) &&
-            !builtinProtoHasUnknown(state, obj.typeName)) {
+            !builtinProtoHasUnknown(state, obj.typeName) &&
+            !(CLOSED_ERROR_OPAQUE_TYPES.has(obj.typeName) && builtinProtoHasUnknown(state, 'Error'))) {
           const isStrIdx = obj.typeName === 'String' && /^\d+$/.test(instr.propName);
           if (!isStrIdx) {
+            return D.concrete(undefined, undefined, loc);
+          }
+        }
+        const knownCtorProps = KNOWN_BUILTIN_CTOR_PROPS[obj.typeName];
+        if (knownCtorProps && !knownCtorProps.has(instr.propName) &&
+            !builtinProtoHasUnknown(state, 'Function')) {
+          const tdCtor = dbType(db, obj.typeName);
+          const globalCellKey = (tdCtor && typeof tdCtor.builtinName === 'string')
+            ? ('dom:global:' + tdCtor.builtinName) : null;
+          const globalCellVal = globalCellKey ? domCellRead(state, globalCellKey, instr.propName) : null;
+          if (globalCellVal) return globalCellVal;
+          const gc = globalCellKey && state.heap ? D.overlayGet(state.heap, globalCellKey) : null;
+          const gcUnknown = !!(gc && (D.cellMeta(gc, 'any') || D.cellMeta(gc, 'widened') ||
+            D.cellMeta(gc, 'computedWrite') || D.cellMeta(gc, 'opaqueSource')));
+          if (!gcUnknown) {
             return D.concrete(undefined, undefined, loc);
           }
         }

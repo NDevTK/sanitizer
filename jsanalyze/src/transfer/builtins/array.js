@@ -2427,10 +2427,15 @@ function createArrayBuiltins(deps) {
                   ? info.fields[String(i)]
                   : D.concrete(undefined, undefined, loc);
                 const preIterState = state;
+                const prevKey = ctx._activeForInKey;
+                if (elem && elem.kind === D.V.CONCRETE && typeof elem.value === 'string') {
+                  ctx._activeForInKey = elem.value;
+                }
                 const r = await invokeCalleeValue(
                   ctx, state, instr, cb, cbThis,
                   [elem, D.concrete(i, 'number', loc), tv], loc
                 );
+                ctx._activeForInKey = prevKey;
                 state = mayHaveExited ? D.joinStates(preIterState, r.state, ctx.typeDB) : r.state;
                 if (m === 'map') {
                   mapped[i] = r.value;

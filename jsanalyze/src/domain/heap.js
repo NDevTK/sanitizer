@@ -138,6 +138,7 @@ function cellWithMap(cell, mapName, key, value) {
   next[key] = value;
   const out = Object.assign({}, cell);
   out[mapName] = Object.freeze(next);
+  if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
   if (hadAbsent) {
     const cleaned = removeKeyFromSet(cell[absentProp], key);
     if (cleaned) out[absentProp] = cleaned;
@@ -172,6 +173,7 @@ function cellDeleteMap(cell, mapName) {
   patch[mapName] = (mapName === 'fields' || Object.keys(next).length > 0) ? Object.freeze(next) : undefined;
   const out = Object.assign({}, cell, patch);
   if (patch[mapName] === undefined) delete out[mapName];
+  if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
   if (absentProp && out[absentProp]) {
     const cleaned = removeKeysFromSet(out[absentProp], delKeys);
     if (cleaned) out[absentProp] = cleaned;
@@ -193,6 +195,9 @@ function cellDeleteMeta(cell) {
 function cellPatchMaps(cell, mapUpdates, extraCellProps) {
   if (!cell) return cell;
   const out = Object.assign({}, cell, extraCellProps || null);
+  if (mapUpdates && Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') && out.denseBounded) {
+    delete out.denseBounded;
+  }
   if (mapUpdates) {
     for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
       const mName = CELL_VALUE_MAPS[mi];
@@ -682,6 +687,8 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   }
   if (a.isDomCell || b.isDomCell) cell.isDomCell = true;
   if (sameAsA && !!cell.isDomCell !== !!a.isDomCell) sameAsA = false;
+  if (a.denseBounded && b.denseBounded) cell.denseBounded = true;
+  if (sameAsA && !!cell.denseBounded !== !!a.denseBounded) sameAsA = false;
   const trackEntries = MAYBE_ABSENT_ENTRY_KINDS.has(cell.kind) ||
     MAYBE_ABSENT_ENTRY_KINDS.has(a.kind) || MAYBE_ABSENT_ENTRY_KINDS.has(b.kind);
   if (trackEntries && cell.entries) {

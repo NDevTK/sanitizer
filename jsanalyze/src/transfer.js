@@ -1023,7 +1023,7 @@ const {
   'hasOwn', 'dbType', 'mergeLabelSets', 'unwrapPromiseValue',
   'markMayThrow', 'markDefiniteThrow', 'instrLoc', 'raiseGeneratorThrow',
   'domCellRead', 'extractValueFormula', 'formulaForValue',
-  'builtinProtoChain', 'builtinProtoId', 'propLookupForVariant',
+  'builtinProtoChain', 'builtinProtoId', 'builtinInstanceTypeOfCtor', 'propLookupForVariant',
   'resolveProxyChain', 'invokeCalleeValue', 'isArrayCell', 'inspectArrayCell',
   'isSetCell', 'isGeneratorCell', 'isMapCell',
   'collectSetElements', 'collectMapEntries', 'allocArrayFromValues',

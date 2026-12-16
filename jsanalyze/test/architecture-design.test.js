@@ -4487,6 +4487,137 @@ const tests = [
         'dynamic strPattern POST field must surface tainted tag: ' + JSON.stringify(fetches[2].bodyFields));
     },
   },
+  {
+    name: 'design 52: D66 ECMAScript semantics & precision (defineProperty prototype preservation, Object(v) identity, per-key array/forEach separation, arg-disjoint allocation, case-folding refinement, concrete replace(pat, fn), builtin instanceof/closed ctors/Error.prototype, bounded Object.keys, & standalone Request)',
+    fn: async () => {
+      const cspDerive = require('../consumers/csp-derive.js');
+      const fetchTrace = require('../consumers/fetch-trace.js');
+
+      // 1. Babel `_createClass` pattern: `Object.defineProperty(Fn, 'prototype', { writable: false })`
+      //    must preserve `Fn.prototype` (and `Fn.name`/`Fn.length`) instead of overwriting with `undefined`.
+      const rProto = await api.analyze(`
+        function Box(v) { this.v = v; }
+        Box.prototype.get = function () { return this.v; };
+        Object.defineProperty(Box, 'prototype', { writable: false });
+        var b = new Box('ok');
+        if (b.get() !== 'ok') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rProto.taintFlows.length, 0, 'defineProperty(Fn, "prototype", { writable: false }) must preserve Fn.prototype');
+
+      // 2. ECMA-262 §20.1.1.1: `Object(obj) === obj` and `new Object(obj) === obj` for existing objects.
+      const rObjId = await api.analyze(`
+        var x = { a: 1 };
+        if (Object(x) !== x || new Object(x) !== x) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rObjId.taintFlows.length, 0, 'Object(x) and new Object(x) must return x itself');
+
+      // 3. Per-key allocation & closure-env separation in indexed array loops / forEach
+      //    (e.g. `reduceDescriptors` wrapping prototype methods in distinct getters).
+      const rDesc = await api.analyze(`
+        var proto = { a: function () { return 'A'; }, b: function () { return 'B'; } };
+        var descs = Object.getOwnPropertyDescriptors(proto);
+        var ks = Object.keys(descs);
+        for (var i = 0; i < ks.length; i++) {
+          var k = ks[i];
+          (function (desc, key) {
+            var fn = desc.value;
+            descs[key] = { get: function () { return fn; } };
+          })(descs[k], k);
+        }
+        Object.defineProperties(proto, descs);
+        if (proto.a() !== 'A' || proto.b() !== 'B') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rDesc.taintFlows.length, 0, 'per-key descriptor getters in indexed array loops must stay separated');
+
+      // 4. Non-recursive argument-disjoint allocation prevents destination/source aliasing
+      //    across sequential wrapper calls (`step2 = wrap(defaults, wrap(user, {}))`).
+      const rMerge = await api.analyze(`
+        function merge() {
+          var out = {};
+          for (var i = 0; i < arguments.length; i++) {
+            var src = arguments[i];
+            if (!src) continue;
+            var ks = Object.keys(src);
+            for (var j = 0; j < ks.length; j++) out[ks[j]] = src[ks[j]];
+          }
+          return out;
+        }
+        function wrap(a, b) { return merge(a, b); }
+        var step1 = wrap({ x: 'user' }, {});
+        var step2 = wrap({ d: 'def' }, step1);
+        if (step1.d !== undefined || step2.d !== 'def' || step2.x !== 'user') {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rMerge.taintFlows.length, 0, 'sequential merge(defaults, merge(user, {})) must not alias destination with argument');
+
+      // 5. Case-folding equality refinement on finite OneOf string sets.
+      const rCase = await api.analyze(`
+        var k = location.hash ? 'X-Client' : 'Accept';
+        if (k.toLowerCase() === 'x-client') {
+          if (k !== 'X-Client') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rCase.taintFlows.length, 0, 'k.toLowerCase() === "x-client" must narrow OneOf to "X-Client"');
+
+      // 6. Concrete `String.prototype.replace(pat, fn)` / `replaceAll(pat, fn)` folds exact strings.
+      const rRepl = await api.analyze(`
+        function toCamel(s) {
+          return s.toLowerCase().replace(/[-_\\s]([a-z\\d])(\\w*)/g, function (_, a, b) {
+            return a.toUpperCase() + b;
+          });
+        }
+        var o = {};
+        Object.defineProperty(o, 'get' + toCamel(' Content-Type'), { value: function () { return 'application/json'; } });
+        if (o.getContentType() !== 'application/json') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rRepl.taintFlows.length, 0, 'concrete String.prototype.replace with function replacer must fold exact result');
+
+      // 7. Built-in constructor `instanceof`, closed intrinsic ctor statics (`Object.isBuffer`),
+      //    and spec-closed `Error.prototype` (`CustomError.response === undefined`).
+      const rBuiltin = await api.analyze(`
+        var plain = { a: 1 };
+        function CustomErr(msg) { this.message = msg; }
+        CustomErr.prototype = Object.create(Error.prototype);
+        var ce = new CustomErr('boom');
+        if (plain instanceof FormData) document.body.innerHTML = location.hash;
+        if (typeof plain.constructor.isBuffer === 'function') document.body.innerHTML = location.hash;
+        if (ce.response) document.body.innerHTML = location.hash;
+        if (!(/abc/ instanceof RegExp)) document.body.innerHTML = location.hash;
+        if (!(new FormData() instanceof FormData)) document.body.innerHTML = location.hash;
+        if (Object.create(null) instanceof Object) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rBuiltin.taintFlows.length, 0, 'builtin instanceof, closed Object statics, and closed Error.prototype must prune false branches');
+
+      // 8. Bounded dense `Object.keys` with conditional key + `i < n` length refinement
+      //    keeps every loop iteration free of spurious `undefined` / `computedWrite` smearing.
+      const rKeys = await api.analyze(`
+        var hdrs = { Accept: 'json', 'X-Client': 'web' };
+        if (location.hash) hdrs['X-CSRF'] = 'tok';
+        var out = Object.create(null);
+        var ks = Object.keys(hdrs);
+        for (var i = 0, n = ks.length; i < n; i++) {
+          var k = ks[i];
+          if (typeof k !== 'string') document.body.innerHTML = location.hash;
+          out[k] = hdrs[k];
+        }
+        if (out.Accept !== 'json' || out['X-Client'] !== 'web') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rKeys.taintFlows.length, 0, 'bounded dense Object.keys loop must preserve exact per-header values');
+
+      // 9. WHATWG Fetch: standalone `new Request(url, init)` does not issue a network request
+      //    or add CSP `connect-src` until passed to `fetch(req)`.
+      const standaloneCode = `
+        var probe = new Request('http://localhost/feature-detect', { method: 'POST' });
+        var hasCt = probe.headers.has('Content-Type');
+      `;
+      const ftStandalone = await fetchTrace.trace(standaloneCode, { z3: false });
+      assertEqual(ftStandalone.length, 0, 'standalone new Request() without fetch() must produce 0 fetch-trace entries');
+      const cspStandalone = await cspDerive.derive(standaloneCode, { z3: false });
+      assert(!cspStandalone['connect-src'].includes('http://localhost'),
+        'standalone new Request() without fetch() must not pollute CSP connect-src');
+    },
+  },
 ];
 
 module.exports = { tests };

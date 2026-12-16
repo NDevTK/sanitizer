@@ -1579,9 +1579,12 @@ const DEFAULT_TYPE_DB = {
         fromEntries:              { returnType: 'Object' },
         hasOwn:                   { returnType: 'Boolean' },
         getOwnPropertyNames:       { returnType: 'Array' },
+        getOwnPropertySymbols:     { returnType: 'Array' },
         getOwnPropertyDescriptor:  { returnType: 'Object' },
         getOwnPropertyDescriptors: { returnType: 'Object' },
-        groupBy:                  { returnType: 'Object' },
+        isExtensible:              { returnType: 'Boolean' },
+        preventExtensions:         { returnType: 'Object' },
+        groupBy:                   { returnType: 'Object' },
       },
     },
     GlobalArrayCtor: {
@@ -1589,9 +1592,10 @@ const DEFAULT_TYPE_DB = {
       call: { returnType: 'Array' },
       construct: { returnType: 'Array' },
       methods: {
-        isArray: { returnType: 'Boolean' },
-        from:    { returnType: 'Array' },
-        of:      { returnType: 'Array' },
+        isArray:   { returnType: 'Boolean' },
+        from:      { returnType: 'Array' },
+        fromAsync: { returnType: 'Promise' },
+        of:        { returnType: 'Array' },
       },
     },
     GlobalStringCtor: {
@@ -2099,7 +2103,6 @@ const DEFAULT_TYPE_DB = {
     GlobalRequestCtor: {
       construct: {
         returnType: 'Request',
-        effect: { kind: 'network-request', transport: 'Request', urlArg: 0, initArg: 1 },
       },
     },
     SharedWorker: {

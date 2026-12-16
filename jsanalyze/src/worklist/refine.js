@@ -734,7 +734,52 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     });
     const refined = D.refineNumericRange(varValue, effOp, lit, !taken);
     if (refined === varValue) return state;
-    return D.setReg(state, varReg, refined);
+    state = D.setReg(state, varReg, refined);
+    // When `n = arr.length` on an unescaped dense bounded-length array (e.g.
+    // `Object.keys(obj)` with conditional keys) is narrowed to `>= newLo`
+    // (such as `3 < n` inside `for (i = 0; i < n; i++)`), every index `< newLo`
+    // is guaranteed in-bounds and no longer `maybeAbsent` on this branch.
+    const newLo = refined.kind === D.V.CONCRETE && typeof refined.value === 'number'
+      ? refined.value
+      : (refined.kind === D.V.INTERVAL && typeof refined.lo === 'number' ? refined.lo : null);
+    if (newLo !== null && Number.isInteger(newLo) && newLo > 0 && state.heap) {
+      let lenDef = idxDef;
+      const seenCopy = new Set();
+      while (lenDef && lenDef.op === OP.COPY && !seenCopy.has(lenDef.src)) {
+        seenCopy.add(lenDef.src);
+        lenDef = defs.get(lenDef.src);
+      }
+      if (lenDef && lenDef.op === OP.GET_PROP && lenDef.propName === 'length' && lenDef.object != null) {
+        const arrV = D.getReg(state, lenDef.object);
+        if (arrV && arrV.kind === D.V.OBJECT && arrV.objId &&
+            !(ctx && ctx._escapedObjIds && ctx._escapedObjIds.has(arrV.objId))) {
+          const ac = D.overlayGet(state.heap, arrV.objId);
+          if (ac && ac.kind === 'Array' && ac.denseBounded && ac.fields &&
+              ac.fields.length && D.leq(varValue, ac.fields.length) && D.leq(ac.fields.length, varValue) &&
+              ac.maybeAbsentFields && ac.maybeAbsentFields.size > 0) {
+            let removedAny = false;
+            const keptMa = new Set();
+            for (const mk of ac.maybeAbsentFields) {
+              const ni = Number(mk);
+              if (Number.isInteger(ni) && ni >= 0 && ni < newLo && String(ni) === mk) {
+                removedAny = true;
+              } else {
+                keptMa.add(mk);
+              }
+            }
+            if (removedAny) {
+              const nf = Object.assign(Object.create(null), ac.fields);
+              nf.length = refined;
+              const nextCellObj = Object.assign({}, ac, { fields: Object.freeze(nf) });
+              if (keptMa.size > 0) nextCellObj.maybeAbsentFields = D.freezeSet(keptMa);
+              else delete nextCellObj.maybeAbsentFields;
+              state = D.withHeap(state, D.overlaySet(state.heap, arrV.objId, Object.freeze(nextCellObj)));
+            }
+          }
+        }
+      }
+    }
+    return state;
   }
 
   // --- equality / inequality refinement (+ typeof) ---
@@ -887,6 +932,73 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   // Loose `==` / `!=` performs JS type coercions (`"1" == 1`, `"" == 0`)
   // that strictEq would unsoundly refute.
   if (op !== '===' && op !== '!==') return state;
+
+  // Case-folding / whitespace-trimming equality refinement on finite string
+  // sets: `if (k.toLowerCase() === 'x-client') return k;` narrows `k` from
+  // `OneOf('X-Client', 'common', ...)` to `'X-Client'` on the true branch
+  // (and excludes `'X-Client'` on the false branch).
+  if (typeof lit === 'string' && varDef && varDef.op === OP.CALL &&
+      varDef.thisArg != null &&
+      (varDef.methodName === 'toLowerCase' || varDef.methodName === 'toUpperCase' ||
+       varDef.methodName === 'trim' || varDef.methodName === 'trimStart' ||
+       varDef.methodName === 'trimLeft' || varDef.methodName === 'trimEnd' ||
+       varDef.methodName === 'trimRight') &&
+      !calleeIsUserFunction(state, varDef) && !builtinMethodTampered(ctx, state, varDef)) {
+    const srcReg = varDef.thisArg;
+    const srcVal = D.getReg(state, srcReg);
+    if (srcVal) {
+      const wantMatch = (isEq && taken) || (isNeq && !taken);
+      const transform = (s) => {
+        switch (varDef.methodName) {
+          case 'toLowerCase': return s.toLowerCase();
+          case 'toUpperCase': return s.toUpperCase();
+          case 'trim': return s.trim();
+          case 'trimStart':
+          case 'trimLeft': return s.trimStart();
+          case 'trimEnd':
+          case 'trimRight': return s.trimEnd();
+          default: return s;
+        }
+      };
+      const filterStrVal = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return D.bottom();
+        if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+          return (transform(v.value) === lit) === wantMatch ? v : D.bottom();
+        }
+        if (v.kind === D.V.ONE_OF && v.typeName === 'string') {
+          const kept = v.values.filter(s => typeof s === 'string' && (transform(s) === lit) === wantMatch);
+          if (kept.length === 0) return D.bottom();
+          if (kept.length === v.values.length) return v;
+          let narrowed = kept.length === 1
+            ? D.concrete(kept[0], 'string', v.provenance, v.labels)
+            : D.oneOf(kept, 'string', v.provenance, v.labels);
+          if (v.formula) narrowed = D.withFormula(narrowed, v.formula);
+          if (v.assumptionIds && v.assumptionIds.length > 0) narrowed = D.withAssumptionIds(narrowed, v.assumptionIds);
+          if (v.sanitizedFor && narrowed.labels && narrowed.labels.size > 0) narrowed = D.withSanitizedFor(narrowed, v.sanitizedFor);
+          return narrowed;
+        }
+        return v;
+      };
+      let refinedSrc = srcVal;
+      if (srcVal.kind === D.V.CONCRETE || srcVal.kind === D.V.ONE_OF) {
+        refinedSrc = filterStrVal(srcVal);
+      } else if (srcVal.kind === D.V.DISJUNCT) {
+        let acc = D.bottom();
+        let changed = false;
+        for (let vi = 0; vi < srcVal.variants.length; vi++) {
+          const vv = srcVal.variants[vi];
+          const fv = filterStrVal(vv);
+          if (fv !== vv) changed = true;
+          if (fv && fv.kind !== D.V.BOTTOM) acc = D.join(acc, fv);
+        }
+        if (changed) refinedSrc = acc;
+      }
+      if (refinedSrc !== srcVal) {
+        state = D.setReg(state, srcReg, refinedSrc);
+        state = refineClosureCellIfRead(state, defs, srcReg, refinedSrc);
+      }
+    }
+  }
 
   // Discriminated-union narrowing (`if (c.type === "normal")`, `if (ev.kind !== "err")`,
   // `if (0 === t)` where `t = !!e && e.length`): when comparing a property of a Disjunct

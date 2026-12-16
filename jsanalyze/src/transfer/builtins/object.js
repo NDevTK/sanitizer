@@ -209,7 +209,9 @@ function createObjectBuiltins(deps) {
     if (!tgt) { noteOk(null); return state; }
     // A function object's own properties live in its `fnCell`
     // (`Object.defineProperty(Ctor, 'create', …)` — static members).
+    let isFnCellTarget = false;
     if ((tgt.kind === D.V.CLOSURE || tgt.boundCall) && tgt.fnCell) {
+      isFnCellTarget = true;
       tgt = D.objectRef(tgt.fnCell, 'Object', loc);
     }
     if (tgt.kind === D.V.OPAQUE && tgt.domCell && !isSymbol && typeof ks === 'string') {
@@ -433,7 +435,16 @@ function createObjectBuiltins(deps) {
         mapPatch[setMap] = { [ks]: undefined };
       }
     } else if (!existingOwn) {
-      mapPatch[valMap] = { [ks]: D.concrete(undefined, undefined, loc) };
+      // ECMA-262 §10.1.6.3: redefining attributes (`{ writable: false }`) on a
+      // function's intrinsic own `prototype` / `name` / `length` without a
+      // `value` descriptor (e.g. Babel `_createClass`'s
+      // `Object.defineProperty(Ctor, "prototype", { writable: false })`)
+      // preserves the existing intrinsic value rather than overwriting with undefined.
+      if (isFnCellTarget && !isSymbol && ks === 'prototype') {
+        mapPatch[valMap] = { [ks]: D.objectRef(tgt.objId + ':proto', 'Object', loc) };
+      } else if (!(isFnCellTarget && !isSymbol && (ks === 'name' || ks === 'length'))) {
+        mapPatch[valMap] = { [ks]: D.concrete(undefined, undefined, loc) };
+      }
     }
     let nextCell = D.cellPatchMaps(tc0, mapPatch);
     if (!isSymbol) {
@@ -1051,6 +1062,7 @@ function createObjectBuiltins(deps) {
           if (allHeapCells) {
             const keyOrder = [];
             const valByKey = new Map();
+            const maybeAbsentKeys = new Set();
             let dynSrc = null;
             let hasMaybeAbsent = false;
             let hasUnknownDyn = false;
@@ -1058,7 +1070,6 @@ function createObjectBuiltins(deps) {
             let allVariantsSameKeys = true;
             for (let ci = 0; ci < resolvedCells.length; ci++) {
               const c = resolvedCells[ci];
-              if (c && c.maybeAbsentFields && c.maybeAbsentFields.size > 0) hasMaybeAbsent = true;
               // Accessor properties are keys too; `values` / `entries`
               // read them (the getter runs), the key lists do not.
               const own = await enumerableOwnEntries(ctx, state, resolvedVals[ci], c, loc, {
@@ -1070,6 +1081,10 @@ function createObjectBuiltins(deps) {
               for (const ent of own.entries) {
                 const k = ent.key;
                 varKeys.push(k);
+                if (c && c.maybeAbsentFields && c.maybeAbsentFields.has(k)) {
+                  hasMaybeAbsent = true;
+                  maybeAbsentKeys.add(k);
+                }
                 if (!valByKey.has(k)) {
                   keyOrder.push(k);
                   valByKey.set(k, ent.value);
@@ -1134,8 +1149,45 @@ function createObjectBuiltins(deps) {
               }
             }
             const ovTag = 'ov' + srcTagSuf;
-            const exactLen = (dynSrc || hasUnknownDyn || hasMaybeAbsent || !allVariantsSameKeys) ? null : items.length;
-            const res = allocArrayFromValues(ctx, state, instr, ovTag, items, exactLen, loc);
+            let outItems = items;
+            let exactLen = (dynSrc || hasUnknownDyn || hasMaybeAbsent || !allVariantsSameKeys) ? null : items.length;
+            let arrOpts;
+            if (!dynSrc && !hasUnknownDyn && hasMaybeAbsent && allVariantsSameKeys && items.length > 0) {
+              // Every key in `keyOrder` is in exact ECMA-262 enumeration order;
+              // some subset (`maybeAbsentKeys`) may be absent at runtime.
+              // A key at original index `p` can shift left by at most the count
+              // `maBefore[p]` of maybe-absent keys before `p`. Keys strictly
+              // before the first maybe-absent key stay at exact indices, and
+              // `length` is bounded in exact integer `[defCount, items.length]`.
+              const maBefore = new Array(keyOrder.length);
+              let maSeen = 0;
+              let defCount = 0;
+              for (let p = 0; p < keyOrder.length; p++) {
+                maBefore[p] = maSeen;
+                if (maybeAbsentKeys.has(keyOrder[p])) maSeen++;
+                else defCount++;
+              }
+              outItems = new Array(items.length);
+              const maFields = new Set();
+              for (let pos = 0; pos < items.length; pos++) {
+                let slotVal = null;
+                for (let p = pos; p < items.length; p++) {
+                  if (p - maBefore[p] <= pos) {
+                    slotVal = slotVal ? D.join(slotVal, items[p]) : items[p];
+                  }
+                }
+                outItems[pos] = slotVal || items[pos];
+                if (pos >= defCount) maFields.add(String(pos));
+              }
+              arrOpts = {
+                lengthVal: D.interval(defCount, items.length, loc, undefined, true),
+                maybeAbsentFields: maFields,
+                denseBounded: true,
+              };
+            } else if (!dynSrc && !hasUnknownDyn && exactLen != null) {
+              arrOpts = { denseBounded: true };
+            }
+            const res = allocArrayFromValues(ctx, state, instr, ovTag, outItems, exactLen, loc, arrOpts);
             return { state: res.state, value: res.ref, mayThrow: anyMayThrow };
           }
           const reached = collectReachableHeapTaint(state, [arg]);

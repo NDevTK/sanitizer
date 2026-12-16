@@ -1835,7 +1835,7 @@ function createInterproc(deps) {
         const f = state.callStack[si];
         if (f.funcId !== calleeFn.id) continue;
         if (!anySameFnFrame) anySameFnFrame = f;
-        if (f.isRecursive || (instr && instr._id != null && f.callSiteId === instr._id)) {
+        if (f.isRecursive) {
           prevRecFrame = f;
           break;
         }
@@ -1979,7 +1979,11 @@ function createInterproc(deps) {
     if (effArgsForCall) {
       for (let ai = 0; ai < effArgsForCall.length; ai++) collectArgIdentity(effArgsForCall[ai]);
     }
-    const activeForInKey = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
+    let activeForInKey = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
+    if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
+      const topFrame = state.callStack[state.callStack.length - 1];
+      if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
+    }
     const recursionFrame = {
       funcId: calleeFn.id,
       argsFp: argsFingerprint,

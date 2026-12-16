@@ -391,7 +391,7 @@ jsanalyze/
 │   └── build-bundle.js        Bundles src/ (+ consumers/, or `--core-only`) into browser IIFE
 ├── browser-bundle.js          Self-contained browser IIFE (`globalThis.Jsanalyze`)
 ├── test/
-│   ├── run.js                 Zero-dependency test runner (84 suites, 1,459 tests)
+│   ├── run.js                 Zero-dependency test runner (84 suites, 1,460 tests)
 │   ├── no-caps.test.js        Enforces catch-free, cap-free engine invariants
 │   ├── architecture-boundary.test.js  Enforces D11.1 boundary, acyclic graph, exports & modularity
 │   ├── architecture-design.test.js    Verifies HAMT, ValueView, EffectSummary, SmtSolver, TypeDB, EditTree, immutability
@@ -426,7 +426,7 @@ No external JS parser script is required.
 ## Development & Testing
 
 ```sh
-# Run the full test suite (84 test files, 1,459 tests; no npm install required)
+# Run the full test suite (84 test files, 1,460 tests; no npm install required)
 node jsanalyze/test/run.js
 
 # Rebuild the browser bundle after editing src/ or consumers/

@@ -27,6 +27,16 @@ const DOM_NODE_ROOT_TYPES = new Set([
   'Node', 'Element', 'HTMLElement', 'SVGElement', 'Document', 'DocumentFragment', 'ShadowRoot',
   'CharacterData', 'Text', 'Attr',
 ]);
+const CLOSED_ERROR_TYPES = new Set([
+  'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+  'URIError', 'EvalError', 'AggregateError',
+]);
+const CLOSED_ERROR_PROTOS = new Set(Array.from(CLOSED_ERROR_TYPES, t => 'builtin:' + t + '.prototype'));
+const KNOWN_ERROR_PROPS = new Set([
+  ...D.OBJECT_PROTO_KEYS,
+  'name', 'message', 'stack', 'cause', 'errors',
+  'fileName', 'lineNumber', 'columnNumber', 'description', 'number',
+]);
 
 function createCells(deps) {
   const {
@@ -182,6 +192,9 @@ function createCells(deps) {
     };
     if (opts && opts.maybeAbsentFields && opts.maybeAbsentFields.size > 0) {
       cellObj.maybeAbsentFields = D.freezeSet(opts.maybeAbsentFields);
+    }
+    if (opts && opts.denseBounded) {
+      cellObj.denseBounded = true;
     }
     const cell = Object.freeze(cellObj);
     const existing = D.overlayGet(state.heap, objId);
@@ -411,10 +424,26 @@ function createCells(deps) {
     const isArgs = cell.kind === 'Arguments' &&
       (!obj.typeName || obj.typeName === 'Arguments' || obj.typeName === 'Object') &&
       propName !== 'callee';
-    if (!isArr && !isArgs && cell.kind !== 'Object' && cell.kind !== 'object') return false;
-    // A TypeDB type name other than Object/Array/Arguments means a built-in
-    // instance (Error, Event, …); user constructor / class names are not in the DB.
-    if (!isArr && !isArgs) {
+    const isClosedErrorProp = typeof propName === 'string' && !KNOWN_ERROR_PROPS.has(propName);
+    const builtinErrorProtoUnknown = (protoId) => {
+      const check = (id) => {
+        const c = state && state.heap ? D.overlayGet(state.heap, id) : null;
+        return !!(c && (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
+          D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'opaqueSource')));
+      };
+      return check(protoId) || check('builtin:Error.prototype') || check('builtin:Object.prototype');
+    };
+    const isErrObj = isClosedErrorProp && (
+      CLOSED_ERROR_TYPES.has(obj.typeName) || CLOSED_ERROR_TYPES.has(cell.typeName)
+    );
+    if (isErrObj && builtinErrorProtoUnknown('builtin:' + (obj.typeName || cell.typeName) + '.prototype')) {
+      return false;
+    }
+    if (!isArr && !isArgs && !isErrObj && cell.kind !== 'Object' && cell.kind !== 'object') return false;
+    // A TypeDB type name other than Object/Array/Arguments (or a spec-closed Error
+    // queried for a non-Error property) means a built-in instance (Event, DOM, …);
+    // user constructor / class names are not in the DB.
+    if (!isArr && !isArgs && !isErrObj) {
       if (obj.typeName && obj.typeName !== 'Object' && dbType(ctx.typeDB, obj.typeName)) return false;
       if (cell.typeName && cell.typeName !== 'Object' && cell.typeName !== obj.typeName &&
           dbType(ctx.typeDB, cell.typeName)) {
@@ -423,7 +452,7 @@ function createCells(deps) {
     }
     if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'urlParamsBacked')) return false;
     if (!isArr && !isArgs && D.cellMeta(cell, 'any')) return false;
-    if (cell.builtinBase) return false;
+    if (cell.builtinBase && !(isClosedErrorProp && CLOSED_ERROR_TYPES.has(cell.builtinBase))) return false;
     if (obj.labels && obj.labels.size > 0) return false;
     const seen = new Set();
     const protoWork = D.cellProtoIds(cell).slice();
@@ -432,9 +461,14 @@ function createCells(deps) {
       if (typeof cur !== 'string' || seen.has(cur)) continue;
       seen.add(cur);
       if (cur.startsWith('builtin:')) {
-        if (cur !== 'builtin:Object.prototype' && cur !== 'builtin:Function.prototype' &&
-            !(isArr && cur === 'builtin:Array.prototype')) return false;
-        continue;
+        if (cur === 'builtin:Object.prototype' || cur === 'builtin:Function.prototype' ||
+            (isArr && cur === 'builtin:Array.prototype')) {
+          continue;
+        }
+        if (isClosedErrorProp && CLOSED_ERROR_PROTOS.has(cur) && !builtinErrorProtoUnknown(cur)) {
+          continue;
+        }
+        return false;
       }
       const pc = D.overlayGet(state.heap, cur);
       if (!pc) continue;

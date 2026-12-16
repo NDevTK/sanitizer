@@ -1148,6 +1148,50 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       return { state, value: D.opaque(reached.chainIds, 'Promise', loc, reached.labels), mayThrow: true };
     }
 
+    if (effectiveName === 'Object' && isWinThis) {
+      const allocEmptyObj = () => {
+        const oid = siteObjId(ctx, state, instr, 'obj');
+        const cell = Object.freeze({
+          kind: 'Object',
+          fields: Object.freeze(Object.create(null)),
+          typeName: 'Object',
+          origin: loc,
+        });
+        state = writeHeapCell(state, oid, cell);
+        return D.objectRef(oid, 'Object', loc);
+      };
+      if (effectiveArgs.length === 0) {
+        return { state, value: allocEmptyObj() };
+      }
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      if (!arg || arg.kind === D.V.BOTTOM) {
+        return { state, value: allocEmptyObj() };
+      }
+      const variants = D.disjunctVariants(arg);
+      let acc = null;
+      let emptyRef = null;
+      for (let i = 0; i < variants.length; i++) {
+        const v = variants[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        let out;
+        if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) {
+          if (!emptyRef) emptyRef = allocEmptyObj();
+          out = emptyRef;
+        } else if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
+                   v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
+          out = v;
+        } else if (v.kind === D.V.OPAQUE && v.typeName &&
+                   v.typeName !== 'String' && v.typeName !== 'Number' &&
+                   v.typeName !== 'Boolean' && v.typeName !== 'BigInt' && v.typeName !== 'Symbol') {
+          out = v;
+        } else {
+          out = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
+        }
+        acc = acc ? D.join(acc, out, ctx.typeDB) : out;
+      }
+      return { state, value: acc || allocEmptyObj() };
+    }
+
     if (effectiveName === 'Boolean' && isWinThis) {
       if (effectiveArgs.length === 0) {
         return { state, value: D.concrete(false, 'boolean', loc) };

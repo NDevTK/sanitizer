@@ -1147,6 +1147,63 @@ function createStringRegexpBuiltins(deps) {
             const outLbls = mergeLabelSets(tv.labels, replArg.labels);
             return { state, value: D.concrete(folded, 'string', loc, outLbls) };
           }
+          if (replIsCallable) {
+            const matches = [];
+            const needle = patArg.value;
+            const src = tv.value;
+            if (needle.length === 0) {
+              if (m === 'replaceAll') {
+                for (let p = 0; p <= src.length; p++) matches.push({ text: '', index: p });
+              } else {
+                matches.push({ text: '', index: 0 });
+              }
+            } else {
+              let pos = 0;
+              while (pos <= src.length) {
+                const idx = src.indexOf(needle, pos);
+                if (idx === -1) break;
+                matches.push({ text: needle, index: idx });
+                if (m !== 'replaceAll') break;
+                pos = idx + needle.length;
+              }
+            }
+            let curState = state;
+            let outStr = '';
+            let lastEnd = 0;
+            let exact = true;
+            let outLbls = tv.labels;
+            let anyMayThrow = false;
+            const undefVal = D.concrete(undefined, undefined, loc);
+            for (let mi = 0; mi < matches.length; mi++) {
+              const mt = matches[mi];
+              const cbArgs = [
+                D.concrete(mt.text, 'string', loc, tv.labels),
+                D.concrete(mt.index, 'number', loc),
+                tv,
+              ];
+              const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
+              curState = r.state;
+              if (r.threw) return { state: curState, threw: true, thrownValue: r.thrownValue };
+              if (r.mayThrow) anyMayThrow = true;
+              const rv = r.value;
+              if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') {
+                return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
+              if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
+                outStr += src.slice(lastEnd, mt.index) + String(rv.value);
+                lastEnd = mt.index + mt.text.length;
+              } else {
+                exact = false;
+              }
+            }
+            if (anyMayThrow) curState = markMayThrow(curState);
+            if (exact) {
+              outStr += src.slice(lastEnd);
+              return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
+            }
+            return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
+          }
         } else if (patReValue && !patReTampered) {
           const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
           if (reObj && !(reObj.sticky && !reObj.global)) {
@@ -1166,6 +1223,79 @@ function createStringRegexpBuiltins(deps) {
               reObj.lastIndex = 0;
               const outLbls = mergeLabelSets(tv.labels, replArg.labels);
               return { state, value: D.concrete(folded, 'string', loc, outLbls) };
+            }
+            if (replIsCallable && (m === 'replace' || reObj.global)) {
+              const src = tv.value;
+              const matches = [];
+              reObj.lastIndex = 0;
+              if (reObj.global) {
+                const unicodeMode = !!(reObj.unicode || reObj.unicodeSets);
+                let mt;
+                while ((mt = reObj.exec(src)) !== null) {
+                  matches.push(mt);
+                  if (mt[0].length === 0) {
+                    const cp = unicodeMode ? src.codePointAt(reObj.lastIndex) : undefined;
+                    reObj.lastIndex += (cp !== undefined && cp > 0xffff) ? 2 : 1;
+                    if (reObj.lastIndex > src.length) break;
+                  }
+                }
+              } else {
+                const mt = reObj.exec(src);
+                if (mt) matches.push(mt);
+              }
+              reObj.lastIndex = 0;
+              let curState = state;
+              let outStr = '';
+              let lastEnd = 0;
+              let exact = true;
+              let outLbls = tv.labels;
+              let anyMayThrow = false;
+              const undefVal = D.concrete(undefined, undefined, loc);
+              for (let mi = 0; mi < matches.length; mi++) {
+                const mt = matches[mi];
+                const cbArgs = [D.concrete(mt[0], 'string', loc, tv.labels)];
+                for (let gi = 1; gi < mt.length; gi++) {
+                  cbArgs.push(mt[gi] === undefined ? undefVal : D.concrete(mt[gi], 'string', loc, tv.labels));
+                }
+                cbArgs.push(D.concrete(mt.index, 'number', loc), tv);
+                if (mt.groups) {
+                  const gId = siteObjId(ctx, curState, instr, 'rcbg');
+                  const gFields = Object.create(null);
+                  for (const [gn, gv] of Object.entries(mt.groups)) {
+                    gFields[gn] = gv === undefined ? undefVal : D.concrete(gv, 'string', loc, tv.labels);
+                  }
+                  curState = writeHeapCell(curState, gId, Object.freeze({
+                    kind: 'object',
+                    fields: Object.freeze(gFields),
+                    proto: null,
+                    typeName: null,
+                    origin: null,
+                  }));
+                  cbArgs.push(D.objectRef(gId, null, loc));
+                }
+                const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
+                curState = r.state;
+                if (r.threw) return { state: curState, threw: true, thrownValue: r.thrownValue };
+                if (r.mayThrow) anyMayThrow = true;
+                const rv = r.value;
+                if (rv && ((rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') ||
+                    (rv.kind === D.V.OPAQUE && rv.typeName === 'Symbol'))) {
+                  return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
+                if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
+                  outStr += src.slice(lastEnd, mt.index) + String(rv.value);
+                  lastEnd = mt.index + mt[0].length;
+                } else {
+                  exact = false;
+                }
+              }
+              if (anyMayThrow) curState = markMayThrow(curState);
+              if (exact) {
+                outStr += src.slice(lastEnd);
+                return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
+              }
+              return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
             }
           }
         }
@@ -1323,7 +1453,7 @@ function createStringRegexpBuiltins(deps) {
                 for (let gi = 0; gi < classInfo.captureCount; gi++) cbArgs.push(chVal);
                 cbArgs.push(D.interval(0, Infinity, loc, undefined, true), tv);
                 if (classInfo.namedGroups.length > 0) {
-                  const gId = siteObjId(instr, 'rg:' + ch.codePointAt(0));
+                  const gId = siteObjId(ctx, curState, instr, 'rg:' + ch.codePointAt(0));
                   const gFields = Object.create(null);
                   for (let ni = 0; ni < classInfo.namedGroups.length; ni++) {
                     gFields[classInfo.namedGroups[ni]] = chVal;
