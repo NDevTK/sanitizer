@@ -9,8 +9,21 @@
 
 const { assert, assertEqual } = require('./run.js');
 const { analyze, query } = require('../src/index.js');
+const TDB = require('../src/typedb.js');
+const DEFAULT_TYPEDB = require('../src/default-typedb.js');
 const RX = require('../src/regex.js');
 const TF = require('../src/taint-facts.js');
+
+const CUSTOM_MARKUP_DB = TDB.extendTypeDB(DEFAULT_TYPEDB, {
+  types: {
+    HtmlSanitizer: {
+      methods: {
+        sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['@markup'] },
+      },
+    },
+  },
+  roots: { HtmlSanitizer: 'HtmlSanitizer' },
+});
 
 const H = 'var h = decodeURIComponent(location.hash.slice(1)); ';
 // A correct five-character, global-replace HTML escaper.
@@ -27,17 +40,17 @@ async function flowsOf(code, options) {
 }
 
 // Every program in `cases` must report at least one flow.
-async function mustFlow(cases) {
+async function mustFlow(cases, options) {
   for (const code of cases) {
-    const flows = await flowsOf(code);
+    const flows = await flowsOf(code, options);
     assert(flows.length >= 1, 'exploitable program reported 0 flows: ' + code);
   }
 }
 
 // Every program in `cases` must report no flow.
-async function mustNotFlow(cases) {
+async function mustNotFlow(cases, options) {
   for (const code of cases) {
-    const flows = await flowsOf(code);
+    const flows = await flowsOf(code, options);
     assertEqual(flows.length, 0, 'safe program reported a flow: ' + code);
   }
 }
@@ -454,7 +467,7 @@ const tests = [
     },
   },
   {
-    name: 'G4: encodeURI / encodeURIComponent / DOMPurify facts are context-specific',
+    name: 'G4: encodeURI / encodeURIComponent / custom @markup sanitizer facts are context-specific',
     fn: async () => {
       await mustFlow([
         // encodeURI leaves ' ( ) : / etc.
@@ -467,12 +480,14 @@ const tests = [
         H + "document.body.innerHTML = '<img src=x onerror=' + encodeURIComponent(h) + '>';",
         H + "document.body.innerHTML = \"<p title='\" + encodeURIComponent(h) + \"'>x</p>\";",
         H + 'eval(encodeURIComponent(h));',
-        // DOMPurify output is safe as element content, not inside an attribute or a script
-        H + "document.body.innerHTML = '<img alt=\"' + DOMPurify.sanitize(h) + '\">';",
-        H + "document.write('<script>' + DOMPurify.sanitize(h) + '</script>');",
-        H + 'location.href = DOMPurify.sanitize(h);',
-        H + 'document.body.innerHTML = DOMPurify.sanitize(h).slice(3);',
       ]);
+      // Custom @markup sanitizer output is safe as element content, not inside an attribute or a script
+      await mustFlow([
+        H + "document.body.innerHTML = '<img alt=\"' + HtmlSanitizer.sanitize(h) + '\">';",
+        H + "document.write('<script>' + HtmlSanitizer.sanitize(h) + '</script>');",
+        H + 'location.href = HtmlSanitizer.sanitize(h);',
+        H + 'document.body.innerHTML = HtmlSanitizer.sanitize(h).slice(3);',
+      ], { typeDB: CUSTOM_MARKUP_DB });
     },
   },
   {
@@ -502,15 +517,17 @@ const tests = [
         // text sinks
         H + 'document.body.textContent = h;',
         H + 'document.body.appendChild(document.createTextNode(h));',
-        // DOMPurify output as element content
-        H + 'document.body.innerHTML = DOMPurify.sanitize(h);',
-        H + "document.body.innerHTML = '<div class=\"c\">' + DOMPurify.sanitize(h) + '</div>';",
         // numbers are inert everywhere
         H + "document.body.innerHTML = '<img width=' + parseInt(h, 10) + ' onclick=\"f(' + Number(h) + ')\">';",
         H + "document.write('<script>var n = ' + h.length + ';</script>');",
         H + "if (/^\\d+$/.test(h)) document.write('<script>var n = ' + h + ';</script>');",
         H + "if (/^\\d+$/.test(h)) document.body.innerHTML = '<img src=x width=' + h + ' onload=\"go(' + h + ')\">';",
       ]);
+      // Custom @markup sanitizer output as element content
+      await mustNotFlow([
+        H + 'document.body.innerHTML = HtmlSanitizer.sanitize(h);',
+        H + "document.body.innerHTML = '<div class=\"c\">' + HtmlSanitizer.sanitize(h) + '</div>';",
+      ], { typeDB: CUSTOM_MARKUP_DB });
     },
   },
   {

@@ -1056,6 +1056,19 @@ const tests = [
       assertEqual(policy['report-unsafe-inline'], true);
     },
   },
+  {
+    name: 'default-typedb contains only standard ECMAScript/WHATWG/W3C platform globals (no third-party library shortcuts)',
+    fn() {
+      const DEFAULT_TYPEDB = require('../src/default-typedb.js');
+      const banned = ['DOMPurify', 'jQuery', '$', 'axios', 'marked', '_', 'lodash', 'React', 'Vue', 'Angular', 'sanitizeHtml'];
+      for (const name of banned) {
+        assert(!Object.prototype.hasOwnProperty.call(DEFAULT_TYPEDB.roots, name),
+          'DEFAULT_TYPEDB.roots must not contain third-party library global: ' + name);
+        assert(!Object.prototype.hasOwnProperty.call(DEFAULT_TYPEDB.types, name),
+          'DEFAULT_TYPEDB.types must not contain third-party library type: ' + name);
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

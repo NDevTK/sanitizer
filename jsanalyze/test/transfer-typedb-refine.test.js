@@ -16,31 +16,49 @@ const D = require('../src/domain.js');
 const TDB = require('../src/typedb.js');
 const DEFAULT_DB = require('../src/default-typedb.js');
 
-async function flowCount(code) {
-  const trace = await analyze(code);
+async function flowCount(code, opts) {
+  const trace = await analyze(code, opts);
   assertEqual(trace.warnings.length, 0,
     'expected 0 warnings, got: ' + JSON.stringify(trace.warnings));
   return trace.taintFlows.length;
 }
+
+const CUSTOM_MARKUP_DB = TDB.extendTypeDB(DEFAULT_DB, {
+  types: {
+    HtmlSanitizer: {
+      methods: {
+        sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['@markup'] },
+      },
+    },
+  },
+  roots: { HtmlSanitizer: 'HtmlSanitizer' },
+});
 
 const tests = [
   // =========================================================================
   // 1. Context-scoped sanitizers & decoders
   // =========================================================================
   {
-    name: 'DOMPurify.sanitize blocks innerHTML but still fires on eval and location.href',
+    name: 'Custom TypeDB @markup sanitizer blocks innerHTML but still fires on eval and location.href (and default TypeDB has no library shortcut)',
     fn: async () => {
-      assertEqual(await flowCount(
+      assert(await flowCount(
         'document.body.innerHTML = DOMPurify.sanitize(location.hash);'
-      ), 0, 'DOMPurify should sanitize html sink');
+      ) > 0, 'default TypeDB must NOT ship a built-in DOMPurify shortcut');
+      assertEqual(await flowCount(
+        'document.body.innerHTML = HtmlSanitizer.sanitize(location.hash);',
+        { typeDB: CUSTOM_MARKUP_DB }
+      ), 0, 'custom @markup sanitizer should sanitize html sink');
       assert(await flowCount(
-        'eval(DOMPurify.sanitize(location.hash));'
-      ) > 0, 'DOMPurify must NOT sanitize code sink');
+        'eval(HtmlSanitizer.sanitize(location.hash));',
+        { typeDB: CUSTOM_MARKUP_DB }
+      ) > 0, 'custom @markup sanitizer must NOT sanitize code sink');
       assert(await flowCount(
-        'location.href = DOMPurify.sanitize(location.hash);'
-      ) > 0, 'DOMPurify must NOT sanitize navigation sink');
+        'location.href = HtmlSanitizer.sanitize(location.hash);',
+        { typeDB: CUSTOM_MARKUP_DB }
+      ) > 0, 'custom @markup sanitizer must NOT sanitize navigation sink');
       assert(await flowCount(
-        'document.body.innerHTML = DOMPurify.sanitize(location.hash) + location.hash;'
+        'document.body.innerHTML = HtmlSanitizer.sanitize(location.hash) + location.hash;',
+        { typeDB: CUSTOM_MARKUP_DB }
       ) > 0, 'concatenating raw taint must drop sanitizedFor');
     },
   },

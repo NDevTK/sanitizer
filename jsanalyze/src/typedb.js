@@ -613,7 +613,7 @@ function isNavSinkViaDB(db, expr, scope) {
 //
 // Covers bare-name sanitizers via `.call.sanitizer` (e.g.
 // `encodeURIComponent`, `parseInt`) and dotted method calls
-// via per-method descriptors (e.g. `DOMPurify.sanitize`).
+// via per-method descriptors in user-extended TypeDBs (`extendTypeDB`).
 function isSanitizerCallViaDB(db, callExpr, scope) {
   if (!db || !callExpr) return false;
   let expr = String(callExpr).trim();

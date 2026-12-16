@@ -240,12 +240,17 @@ const tests = [
   {
     name: 'M27: Trusted Types policy modeling and CSP trusted-types directive derivation',
     async fn() {
-      // Safe Trusted Types policies (DOMPurify + complete escaper) -> 0 flows.
-      const safeDomPurify = await analyze(`
-        const p = trustedTypes.createPolicy('app-html', { createHTML: s => DOMPurify.sanitize(s) });
+      // Safe Trusted Types policies (custom TypeDB @markup sanitizer + complete escaper) -> 0 flows.
+      const TDB = require('../src/typedb.js');
+      const customDb = TDB.extendTypeDB(DEFAULT_TYPEDB, {
+        types: { HtmlSanitizer: { methods: { sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['@markup'] } } } },
+        roots: { HtmlSanitizer: 'HtmlSanitizer' },
+      });
+      const safeCustomSan = await analyze(`
+        const p = trustedTypes.createPolicy('app-html', { createHTML: s => HtmlSanitizer.sanitize(s) });
         document.body.innerHTML = p.createHTML(location.hash.slice(1));
-      `);
-      assertEqual(safeDomPurify.taintFlows.length, 0, 'DOMPurify Trusted Types policy must be safe');
+      `, { typeDB: customDb });
+      assertEqual(safeCustomSan.taintFlows.length, 0, 'custom @markup sanitizer Trusted Types policy must be safe');
 
       const safeEsc = await analyze(`
         const m = { '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' };

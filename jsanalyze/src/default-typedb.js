@@ -2040,14 +2040,6 @@ const DEFAULT_TYPE_DB = {
     GlobalFloat64ArrayCtor:   { builtinName: 'Float64Array',construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
     GlobalBigInt64ArrayCtor:  { builtinName: 'BigInt64Array',construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
     GlobalBigUint64ArrayCtor: { builtinName: 'BigUint64Array',construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    // DOMPurify is an object whose .sanitize() method neutralises
-    // HTML taint labels, yielding a string safe for innerHTML
-    // (but NOT for code/eval or navigation sinks).
-    DOMPurify: {
-      methods: {
-        sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['@markup'] },
-      },
-    },
     GlobalImageCtor: {
       construct: { returnType: 'HTMLImageElement' },
     },
@@ -2338,7 +2330,6 @@ const DEFAULT_TYPE_DB = {
     BigInt64Array:      'GlobalBigInt64ArrayCtor',
     BigUint64Array:     'GlobalBigUint64ArrayCtor',
     console:            'Console',
-    DOMPurify:          'DOMPurify',
   },
 
   // createElement(tag) and similar → specific HTMLxElement type.

@@ -5,11 +5,12 @@
 'use strict';
 
 const { analyze } = require('../src/index.js');
+const TDB = require('../src/typedb.js');
 const db = require('../src/default-typedb.js');
 const { assert, assertEqual } = require('./run.js');
 
-async function flowsFor(code) {
-  const trace = await analyze(code, { typeDB: db, taint: true });
+async function flowsFor(code, customDb) {
+  const trace = await analyze(code, { typeDB: customDb || db, taint: true });
   return trace.taintFlows;
 }
 
@@ -298,10 +299,15 @@ const tests = [
     },
   },
   {
-    name: 'G5: DOMPurify.sanitize clears labels',
+    name: 'G5: custom TypeDB @markup sanitizer clears labels',
     fn: async () => {
+      const customDb = TDB.extendTypeDB(db, {
+        types: { HtmlSanitizer: { methods: { sanitize: { returnType: 'String', sanitizer: true, sanitizes: ['@markup'] } } } },
+        roots: { HtmlSanitizer: 'HtmlSanitizer' },
+      });
       const flows = await flowsFor(
-        'document.body.innerHTML = DOMPurify.sanitize(location.hash);'
+        'document.body.innerHTML = HtmlSanitizer.sanitize(location.hash);',
+        customDb
       );
       assertEqual(flows.length, 0);
     },
