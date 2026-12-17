@@ -221,10 +221,11 @@ const tests = [
       const monacoInit = fs.readFileSync(path.join(repoRoot, 'analyzer', 'monaco-init.js'), 'utf8');
       const bundleSrc = fs.readFileSync(path.join(repoRoot, 'jsanalyze', 'browser-bundle.js'), 'utf8');
       const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'analyzer', 'jsanalyze-bridge.js'), 'utf8');
-
+      const styleSrc = fs.readFileSync(path.join(repoRoot, 'analyzer', 'main.css'), 'utf8');
+      
       parse(monacoInit);
       assert(indexHtml.includes('value="eval-and-svg"'), 'index.html includes eval-and-svg option');
-      assert(indexHtml.includes('.finding-search'), 'index.html styles finding-search');
+      assert(styleSrc.includes('.finding-search'), 'index.html styles finding-search');
       assert(monacoInit.includes("'eval-and-svg':"), 'monaco-init.js defines eval-and-svg preset');
       assert(monacoInit.includes('Filter findings'), 'monaco-init.js renders finding search input');
 
