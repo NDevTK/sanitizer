@@ -1,23 +1,9 @@
 // Monaco Editor initialization and multi-file project support.
 (function () {
   'use strict';
-
-  const CDN = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs';
-  
-  var amdLoaderPolicy = window.trustedTypes
-    ? window.trustedTypes.createPolicy('amdLoader', {
-        createScriptURL: function (value) {
-          if (value.startsWith(CDN + '/')) {
-            return value;
-          }
-          throw new TypeError('Blocked untrusted AMD script URL: ' + value);
-        }
-      })
-    : undefined;
   
   require.config({
-    paths: { vs: CDN },
-    trustedTypesPolicy: amdLoaderPolicy
+    paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs' }
   });
 
   require(['vs/editor/editor.main'], function () {
