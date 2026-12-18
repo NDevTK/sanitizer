@@ -963,10 +963,33 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   }
 }
 
+// Return true iff `def` / `rv` is guaranteed to produce a boolean value
+// whose branch refinement can expose predicate post-conditions (`e === '__proto__'`,
+// `e !== 'constructor'`, `typeof x === 'string'`, `set.has(x)`, `!cond`, or a
+// short-circuit boolean PHI).
+function isRefinableBoolReturn(rv, def) {
+  if (!rv || rv.kind === D.V.BOTTOM || rv.kind === D.V.CONCRETE) return false;
+  if (rv.typeName === 'Boolean') return true;
+  if (!def) return false;
+  if (def.op === OP.UN_OP && def.operator === '!') return true;
+  if (def.op === OP.BIN_OP) {
+    const op = def.operator;
+    return op === '===' || op === '!==' || op === '==' || op === '!=' ||
+      op === '<' || op === '<=' || op === '>' || op === '>=' ||
+      op === 'in' || op === 'instanceof';
+  }
+  if (def.op === OP.CALL && (def.methodName === 'has' || def.methodName === 'includes' ||
+      def.methodName === 'isArray' || def.methodName === 'test' ||
+      def.methodName === 'hasOwn' || def.methodName === 'hasOwnProperty')) {
+    return true;
+  }
+  return false;
+}
+
 // Collect per-variant exit states, return value, uncaught throws, and
 // named variable value sets (`ctx._fnMayBe`) once the CFG worklist reaches fixpoint.
 function collectFunctionExitSummary(
-  module, fn, cfg, initialState, variantOutStates, uncaughtThrowStates, thrownStates, ctx, typeDB
+  module, fn, cfg, initialState, variantOutStates, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
 ) {
   const isTopFn = !!(module && fn === module.top);
   // Exit state: collect every variant that reached a RETURN
@@ -988,20 +1011,107 @@ function collectFunctionExitSummary(
       }
     }
   };
+  const isFormulaFalse = (f) => !!(f && f.value && f.value.kind === 'bool' && f.value.val === false);
+  const isFormulaTrue = (f) => !!(f && f.value && f.value.kind === 'bool' && f.value.val === true);
+  const paramsChanged = (baseS, nextS) => {
+    if (!fn.params || fn.params.length === 0) return false;
+    for (let pi = 0; pi < fn.params.length; pi++) {
+      const pr = fn.params[pi];
+      if (D.getReg(nextS, pr) !== D.getReg(baseS, pr)) return true;
+    }
+    return false;
+  };
   let returnValue = null;
+  const pushExit = (s, rv) => {
+    exitVariants.push(s);
+    exitVariantReturns.push(rv);
+    if (rv && rv.kind !== D.V.BOTTOM) {
+      returnValue = returnValue ? D.join(returnValue, rv, typeDB) : rv;
+    }
+  };
+  const canSplitBoolReturn = !isTopFn && !fn.isAsync && !fn.isGenerator && !!defs;
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.RETURN) {
       eachOutState(variantOutStates.get(blockId), (s) => {
-        exitVariants.push(s);
         const rv = t.value != null
           ? D.getReg(s, t.value)
           : D.concrete(undefined, undefined, null);
-        exitVariantReturns.push(rv);
-        if (rv && rv.kind !== D.V.BOTTOM) {
-          returnValue = returnValue ? D.join(returnValue, rv, typeDB) : rv;
+        if (canSplitBoolReturn && t.value != null && isRefinableBoolReturn(rv, defs.get(t.value))) {
+          const varPath = s.path || null;
+          const condForm = (rv.formula && !rv.formula.witnessOnly) ? rv.formula : null;
+          let tEdge = varPath;
+          let fEdge = varPath;
+          if (condForm) {
+            tEdge = varPath ? SMT.mkAnd(varPath, condForm) : condForm;
+            fEdge = varPath ? SMT.mkAnd(varPath, SMT.mkNot(condForm)) : SMT.mkNot(condForm);
+          }
+          if (isFormulaTrue(tEdge)) tEdge = null;
+          if (isFormulaTrue(fEdge)) fEdge = null;
+          const ts = refineForBranch(s, t.value, defs, true, typeDB, null, cfg.blocks, blockId, ctx);
+          const fs = refineForBranch(s, t.value, defs, false, typeDB, null, cfg.blocks, blockId, ctx);
+          if (ts.path && ts.path !== varPath) {
+            tEdge = condForm ? SMT.mkAnd(ts.path, condForm) : ts.path;
+            if (isFormulaTrue(tEdge)) tEdge = null;
+          }
+          if (fs.path && fs.path !== varPath) {
+            fEdge = condForm ? SMT.mkAnd(fs.path, SMT.mkNot(condForm)) : fs.path;
+            if (isFormulaTrue(fEdge)) fEdge = null;
+          }
+          const tDead = isFormulaFalse(tEdge) || refinementContradicts(s, ts);
+          const fDead = isFormulaFalse(fEdge) || refinementContradicts(s, fs);
+          const refined = (tDead !== fDead) ||
+            tEdge !== varPath || fEdge !== varPath ||
+            paramsChanged(s, ts) || paramsChanged(s, fs);
+          if (refined && (!tDead || !fDead)) {
+            const loc = (rv.provenance && rv.provenance[0]) || null;
+            if (!tDead) {
+              let tv = D.concrete(true, 'boolean', loc, rv.labels);
+              if (rv.assumptionIds && rv.assumptionIds.length > 0) tv = D.withAssumptionIds(tv, rv.assumptionIds);
+              pushExit(D.withPath(ts, tEdge), tv);
+            }
+            if (!fDead) {
+              let fv = D.concrete(false, 'boolean', loc, rv.labels);
+              if (rv.assumptionIds && rv.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, rv.assumptionIds);
+              pushExit(D.withPath(fs, fEdge), fv);
+            }
+            return;
+          }
         }
+        pushExit(s, rv);
       });
+    }
+  }
+  // When every exit variant returns a concrete boolean (`true` / `false`),
+  // collapse all `true` variants into one and all `false` variants into one so
+  // chained predicates (`a || b || c`) always produce at most 2 exit variants.
+  if (exitVariants.length > 2) {
+    let allBoolConc = true;
+    for (let i = 0; i < exitVariantReturns.length; i++) {
+      const r = exitVariantReturns[i];
+      if (!(r && r.kind === D.V.CONCRETE && typeof r.value === 'boolean')) {
+        allBoolConc = false;
+        break;
+      }
+    }
+    if (allBoolConc) {
+      let tState = null;
+      let tRet = null;
+      let fState = null;
+      let fRet = null;
+      for (let i = 0; i < exitVariants.length; i++) {
+        if (exitVariantReturns[i].value === true) {
+          tState = tState ? D.joinStates(tState, exitVariants[i], typeDB) : exitVariants[i];
+          tRet = tRet ? D.join(tRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
+        } else {
+          fState = fState ? D.joinStates(fState, exitVariants[i], typeDB) : exitVariants[i];
+          fRet = fRet ? D.join(fRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
+        }
+      }
+      exitVariants.length = 0;
+      exitVariantReturns.length = 0;
+      if (tState) { exitVariants.push(tState); exitVariantReturns.push(tRet); }
+      if (fState) { exitVariants.push(fState); exitVariantReturns.push(fRet); }
     }
   }
   // If the function has no explicit Return-terminated block
@@ -1886,10 +1996,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     returnValue,
     thrownValue,
     thrownHeap,
+    thrownPath,
     alwaysThrows,
     mayThrow,
   } = collectFunctionExitSummary(
-    module, fn, cfg, initialState, variantOutStates, uncaughtThrowStates, thrownStates, ctx, typeDB
+    module, fn, cfg, initialState, variantOutStates, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
   );
 
   return {
@@ -1900,6 +2011,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     returnValue,
     thrownValue,
     thrownHeap,
+    thrownPath,
     thrownStates,
     alwaysThrows,
     mayThrow,

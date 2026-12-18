@@ -84,6 +84,27 @@
       <option value="dayjs-esm">External: Day.js 1.11.13 ESM Formatting (Safe textContent vs Tainted Format XSS)</option>
       <option value="cookie-esm">External: cookie 1.0.2 ESM Parser (Safe textContent vs document.cookie XSS)</option>
       <option value="destr-esm">External: destr 2.0.3 ESM Safe JSON (Safe textContent vs innerHTML XSS)</option>
+      <option value="redux-esm">External: Redux 5.0.1 ESM Store (Safe Role vs Tainted Bio DOM XSS)</option>
+      <option value="nanoevents-esm">External: Nano Events 9.1.0 ESM Emitter (Channel Isolation + DOM XSS)</option>
+      <option value="uuid-esm">External: uuid 11.1.0 ESM (v4() &amp; validate() Safe vs Tainted Bio XSS)</option>
+      <option value="radash-esm">External: Radash 12.1.0 ESM Utilities (Safe Role vs template() DOM XSS)</option>
+      <option value="ufo-esm-api">External: ufo 1.5.4 ESM URL Builder + Fetch (Tight CSP, Fetch Trace &amp; XSS)</option>
+      <option value="jose-decode-esm">External: jose 6.0.8 ESM decodeJwt (Safe textContent vs Claims DOM XSS)</option>
+      <option value="jotai-esm">External: Jotai 2.12.2 ESM Atoms (WeakMap Store, Derived Atom &amp; DOM XSS)</option>
+    </optgroup>
+    <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
+      <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
+      <option value="cve-set-value-proto-pollution">Insecure: set-value 2.0.0 Prototype Pollution -&gt; DOM XSS (CVE-2019-10747)</option>
+      <option value="cve-mixin-deep-proto-pollution">Insecure: mixin-deep 1.3.1 constructor.prototype Pollution (CVE-2019-10746)</option>
+      <option value="cve-assign-deep-proto-pollution">Insecure: assign-deep 0.4.6 Deep-Merge Prototype Pollution (CVE-2018-3728)</option>
+      <option value="cve-dset-proto-pollution">Insecure: dset 2.0.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-28277)</option>
+      <option value="cve-dot-template-rce">Insecure: doT 1.1.3 Template Code Injection -&gt; new Function() (CWE-94)</option>
+      <option value="cve-underscore-template-rce">Insecure: Underscore 1.12.0 _.template() Code Injection (CVE-2021-23358)</option>
+      <option value="cve-eta-template-rce">Insecure: Eta 2.2.0 Template Code Injection -&gt; new Function() (CWE-94)</option>
+      <option value="cve-xss-filters-context">Insecure: xss-filters 1.2.7 Wrong-Context Escaper Misuse (3 Context PoCs)</option>
+      <option value="cve-url-parse-redirect">Insecure: url-parse 1.5.2 Unsafe Redirect -&gt; location.href (CVE-2022-0686)</option>
+      <option value="cve-marked-0319-sanitize">Insecure: Marked 0.3.19 Deprecated { sanitize: true } XSS (CVE-2018-1000210)</option>
+      <option value="cve-jquery-341-html">Insecure: jQuery 3.4.1 Untrusted .html() -&gt; innerHTML &amp; Script Exec (CVE-2020-11022)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

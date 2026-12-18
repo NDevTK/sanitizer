@@ -5153,11 +5153,12 @@ const tests = [
       `);
       const pocPred = await taintReport.synthesisePocs(rPred);
       const satPocs = (pocPred.taintFlows || []).filter(f => f.poc && f.poc.verdict === 'synthesised');
-      const infeasiblePocs = (pocPred.taintFlows || []).filter(f => f.poc && f.poc.verdict === 'infeasible');
+      assertEqual(rPred.taintFlows.length, 1,
+        'boolean predicate helper must eliminate safe allowlist branch statically (1 total flow)');
       assertEqual(satPocs.length, 1,
         'boolean predicate helper must leave else branch exploitable (verdict === synthesised)');
-      assertEqual(infeasiblePocs.length, 1,
-        'boolean predicate helper must refute safe branch via correlated path condition (verdict === infeasible)');
+      assertEqual(satPocs[0].sink.location.line, 10,
+        'remaining exploitable flow must be the unsafe else branch (line 10), not the safe branch (line 8)');
 
       // 3. SMT-LIB 2.6 str.in_re lowering for range-class & whole-string allowlist regexes + fail-closed checks.
       assertEqual(RX.hasRangeClass(RX.parseRegex('^[a-z]:', 'i').ast), true, '[a-z] hasRangeClass === true');
@@ -5406,6 +5407,183 @@ const tests = [
       const errFlow = (pocAssert.taintFlows || []).find(f =>
         f.poc && f.poc.verdict === 'synthesised' && f.poc.exploitUrl && f.poc.exploitUrl.includes('theme=%3C'));
       assert(!!errFlow, 'catch-block sink must synthesize a theme XSS PoC without false happy-path constraint');
+    },
+  },
+  {
+    name: 'design 58: ECMA-262 prototype pollution (__proto__ & constructor.prototype), intrinsic recursion progress, & boolean predicate parameter refinement',
+    fn: async () => {
+      // 1. ECMA-262 §B.2.2.1 dynamic `__proto__` prototype pollution + WebIDL shadowing soundness.
+      const rProto = await api.analyze(`
+        const params = new URLSearchParams(location.search);
+        const k1 = params.get('k1') || 'theme';
+        const k2 = params.get('k2') || 'val';
+        const val = params.get('val') || '';
+        const target = {};
+        const sub = target[k1];
+        if (sub && typeof sub === 'object') {
+          sub[k2] = val;
+        }
+        // WebIDL Document.body & Document.getElementById must NOT be shadowed by Object.prototype pollution!
+        const out = document.getElementById('out');
+        const body = document.body;
+        const unrelated = {};
+        if (unrelated.template) {
+          out.innerHTML = unrelated.template;
+        }
+        body.textContent = 'ok';
+      `);
+      assertEqual(rProto.taintFlows.length, 1,
+        'unguarded dynamic __proto__ pollution must flow into unrelated ({}).template -> innerHTML (1 flow)');
+      const pocProto = await taintReport.synthesisePocs(rProto);
+      assertEqual(pocProto.taintFlows[0].poc && pocProto.taintFlows[0].poc.verdict, 'synthesised',
+        'prototype pollution flow must synthesize an HTML XSS PoC');
+
+      // 2. ECMA-262 §20.1.3.1 + §20.1.2.15 `constructor.prototype` bypass even when `__proto__` is blocked!
+      const rCtorBypass = await api.analyze(`
+        const params = new URLSearchParams(location.search);
+        const k1 = params.get('k1') || '';
+        const k2 = params.get('k2') || '';
+        const k3 = params.get('k3') || '';
+        const val = params.get('val') || '';
+        const target = {};
+        if (k1 !== '__proto__') {
+          const a = target[k1];
+          if (typeof a === 'object' || typeof a === 'function') {
+            const b = a[k2];
+            if (typeof b === 'object' || typeof b === 'function') {
+              b[k3] = val;
+            }
+          }
+        }
+        const widget = {};
+        if (widget.template) {
+          document.getElementById('out').innerHTML = widget.template;
+        }
+      `, { z3: false });
+      assertEqual(rCtorBypass.taintFlows.length, 1,
+        'incomplete __proto__-only guard must still flag constructor.prototype pollution bypass (1 flow)');
+
+      // 3. Mutual recursion over well-known ECMAScript intrinsics (assign-deep / mixin-deep shape).
+      const rMutual = await api.analyze(`
+        function merge(dst, src) {
+          mergeProps(dst, src);
+          return dst;
+        }
+        function mergeProps(dst, src) {
+          for (var k in src) {
+            if (Object.prototype.hasOwnProperty.call(src, k)) {
+              var v = src[k];
+              if (typeof v === 'object' && v !== null) {
+                dst[k] = merge(dst[k] || {}, v);
+              } else {
+                dst[k] = v;
+              }
+            }
+          }
+        }
+        const parsed = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        merge({}, parsed);
+        document.getElementById('out').innerHTML = ({}).template || '';
+      `, { z3: false });
+      assertEqual(rMutual.taintFlows.length, 1,
+        'mutually recursive deep-merge passing Object.prototype across same call site must flag pollution (1 flow)');
+
+      // 4. Negative soundness & false-positive prevention for prototype guards.
+      const rSafeGuards = await api.analyze(`
+        const params = new URLSearchParams(location.search);
+        const k1 = params.get('k1') || '';
+        const k2 = params.get('k2') || '';
+        const val = params.get('val') || '';
+        // (a) Direct triple-key comparison guard
+        const a = {};
+        if (k1 !== '__proto__' && k1 !== 'constructor' && k1 !== 'prototype') {
+          const sub = a[k1];
+          if (sub) sub[k2] = val;
+        }
+        // (b) Exact Set blocklist guard
+        const blocked = new Set(['__proto__', 'constructor', 'prototype']);
+        const b = {};
+        if (!blocked.has(k1)) {
+          const sub = b[k1];
+          if (sub) sub[k2] = val;
+        }
+        // (c) Null-prototype target (Object.create(null))
+        const c = Object.create(null);
+        const subC = c[k1];
+        if (subC) subC[k2] = val;
+        // (d) Boolean predicate helper (&& chain split into true/false exit variants)
+        const isSafeKey = (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+        const d = {};
+        if (isSafeKey(k1)) {
+          const subD = d[k1];
+          if (subD) subD[k2] = val;
+        }
+        document.getElementById('out').innerHTML = ({}).template || '';
+      `, { z3: false });
+      assertEqual(rSafeGuards.taintFlows.length, 0,
+        'guarded triple-key checks, Set blocklist, Object.create(null), and boolean predicate helper must prove 0 flows');
+
+      // 5. Concatenation after guard MUST drop `!__proto__` (soundness check).
+      const rConcatDrop = await api.analyze(`
+        const params = new URLSearchParams(location.search);
+        const k = params.get('k') || '';
+        const k2 = params.get('k2') || '';
+        const val = params.get('val') || '';
+        if (k !== '__proto__') {
+          const constructed = k + 'to__';
+          const obj = {};
+          const sub = obj[constructed];
+          if (sub) sub[k2] = val;
+        }
+        document.getElementById('out').innerHTML = ({}).template || '';
+      `, { z3: false });
+      assertEqual(rConcatDrop.taintFlows.length, 1,
+        'string concatenation after !== __proto__ guard must drop !__proto__ and still flag pollution (1 flow)');
+
+      // 6. Throwing assertion helper (`if (isUnsafe(k)) throw ...`) propagates !__proto__/!constructor/!prototype
+      //    on normal continuation while keeping `catch` block unrefined (sound try/catch separation).
+      const rAssertProto = await api.analyze(`
+        const isUnsafe = (e) => e === '__proto__' || e === 'constructor' || e === 'prototype';
+        const assertSafe = (e) => {
+          if (isUnsafe(e)) throw new Error('unsafe key');
+        };
+        const params = new URLSearchParams(location.search);
+        const k1 = params.get('k1') || '';
+        const k2 = params.get('k2') || '';
+        const val = params.get('val') || '';
+        try {
+          assertSafe(k1);
+          const safeObj = {};
+          const sub = safeObj[k1];
+          if (sub) sub[k2] = val;
+        } catch (err) {
+          // Inside catch, k1 was NOT proven safe!
+          const catchObj = {};
+          const subCatch = catchObj[k1];
+          if (subCatch) subCatch[k2] = val;
+        }
+        document.getElementById('out').innerHTML = ({}).template || '';
+      `, { z3: false });
+      assertEqual(rAssertProto.taintFlows.length, 1,
+        'catch block after throwing assertSafe(k1) must stay unrefined and flag pollution (1 flow)');
+
+      const rAssertNormalSafe = await api.analyze(`
+        const isUnsafe = (e) => e === '__proto__' || e === 'constructor' || e === 'prototype';
+        const assertSafe = (e) => {
+          if (isUnsafe(e)) throw new Error('unsafe key');
+        };
+        const params = new URLSearchParams(location.search);
+        const k1 = params.get('k1') || '';
+        const k2 = params.get('k2') || '';
+        const val = params.get('val') || '';
+        assertSafe(k1);
+        const safeObj = {};
+        const sub = safeObj[k1];
+        if (sub) sub[k2] = val;
+        document.getElementById('out').innerHTML = ({}).template || '';
+      `, { z3: false });
+      assertEqual(rAssertNormalSafe.taintFlows.length, 0,
+        'normal continuation after throwing assertSafe(k1) must propagate !__proto__/!constructor/!prototype (0 flows)');
     },
   },
 ];

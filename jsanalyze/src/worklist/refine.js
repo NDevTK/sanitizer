@@ -88,6 +88,24 @@ function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock) {
 
 const FALSY_PRIMITIVES = Object.freeze([false, 0, -0, 0n, '', null, undefined, NaN]);
 const FALSY_NUMBERS = Object.freeze([0, -0, NaN]);
+const SPECIAL_KEY_NAMES = Object.freeze(['__proto__', 'constructor', 'prototype']);
+const SPECIAL_KEY_FACT_SETS = new Map([
+  ['__proto__', D.freezeSet(['!__proto__'])],
+  ['constructor', D.freezeSet(['!constructor'])],
+  ['prototype', D.freezeSet(['!prototype'])],
+]);
+function specialKeyFactsFromExcluded(excluded) {
+  if (!Array.isArray(excluded) || excluded.length === 0) return null;
+  let facts = null;
+  for (let i = 0; i < SPECIAL_KEY_NAMES.length; i++) {
+    const k = SPECIAL_KEY_NAMES[i];
+    if (excluded.indexOf(k) !== -1) {
+      if (!facts) facts = [];
+      facts.push('!' + k);
+    }
+  }
+  return facts ? D.freezeSet(facts) : null;
+}
 
 function narrowSingleByTruthiness(v, taken) {
   if (!v || v.kind === D.V.BOTTOM) return v;
@@ -614,11 +632,28 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       }
     }
     if (hasOwnObjReg != null && hasOwnKeyReg != null) {
+      const hasOwnObjVal = D.getReg(state, hasOwnObjReg);
       const ownKeys = extractExactConcreteObjectKeys(
-        state, D.getReg(state, hasOwnObjReg), { includeProto: false }
+        state, hasOwnObjVal, { includeProto: false }
       );
       if (ownKeys !== null) {
         return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys, { coerceToString: true });
+      }
+      if (hasOwnObjVal && hasOwnObjVal.kind === D.V.OBJECT && hasOwnObjVal.objId && state.heap) {
+        const hc = D.overlayGet(state.heap, hasOwnObjVal.objId);
+        if (hc && (hc.kind === 'Object' || hc.kind === 'object') &&
+            !D.cellMeta(hc, 'opaqueSource') && !D.cellMeta(hc, 'computedWrite')) {
+          const ownAbsent = [];
+          for (let i = 0; i < SPECIAL_KEY_NAMES.length; i++) {
+            const sk = SPECIAL_KEY_NAMES[i];
+            if (!(hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, sk))) {
+              ownAbsent.push('!' + sk);
+            }
+          }
+          if (ownAbsent.length > 0) {
+            return addGuardFacts(state, defs, hasOwnKeyReg, D.freezeSet(ownAbsent));
+          }
+        }
       }
     }
     // 4. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
@@ -629,6 +664,20 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       if (allowed !== null) {
         return refineByConcreteAllowlist(state, defs, def.args[0], allowed);
       }
+    }
+  }
+  // Negated collection membership (`!set.has(x)`, `!arr.includes(x)`, `!map.has(x)`):
+  // when the exact collection blocks `'__proto__'`, `'constructor'`, or `'prototype'`,
+  // record the corresponding guard facts on `x` so downstream dynamic property reads
+  // (`obj[x]`) prove those prototype-chain lookups are unreachable.
+  if (def.op === OP.CALL && curTaken === false && !calleeIsUserFunction(state, def) &&
+      !builtinMethodTampered(ctx, state, def) &&
+      (def.methodName === 'includes' || def.methodName === 'has') &&
+      def.thisArg != null && def.args && def.args.length >= 1) {
+    const excluded = extractExactConcreteCollectionValues(state, D.getReg(state, def.thisArg), def.methodName);
+    const facts = specialKeyFactsFromExcluded(excluded);
+    if (facts) {
+      return addGuardFacts(state, defs, def.args[0], facts);
     }
   }
 
@@ -718,14 +767,24 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       (effOp === '>' && lit === -1 && taken) ||
       (effOp === '<' && lit === 0 && !taken) ||
       (effOp === '<=' && lit === -1 && !taken);
-    if (indexInAllowlist && idxDef && idxDef.op === OP.CALL &&
+    const indexNotInList =
+      (effOp === '<' && lit === 0 && taken) ||
+      (effOp === '<=' && lit === -1 && taken) ||
+      (effOp === '>=' && lit === 0 && !taken) ||
+      (effOp === '>' && lit === -1 && !taken);
+    if ((indexInAllowlist || indexNotInList) && idxDef && idxDef.op === OP.CALL &&
         (idxDef.methodName === 'indexOf' || idxDef.methodName === 'lastIndexOf') &&
         idxDef.thisArg != null && idxDef.args && idxDef.args.length >= 1) {
       const allowed = (calleeIsUserFunction(state, idxDef) || builtinMethodTampered(ctx, state, idxDef))
         ? null
         : extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), idxDef.methodName);
       if (allowed !== null) {
-        state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
+        if (indexInAllowlist) {
+          state = refineByConcreteAllowlist(state, defs, idxDef.args[0], allowed);
+        } else {
+          const facts = specialKeyFactsFromExcluded(allowed);
+          if (facts) state = addGuardFacts(state, defs, idxDef.args[0], facts);
+        }
       }
     }
     state = narrowDisjunctByProp(state, defs, blocks, varReg, (fv) => {
@@ -1044,10 +1103,27 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   } else {
     refined = D.refineNeq(varValue, lit);
   }
-  if (refined === varValue) return state;
-
-  state = D.setReg(state, varReg, refined);
-  return refineClosureCellIfRead(state, defs, varReg, refined);
+  if (refined !== varValue) {
+    state = D.setReg(state, varReg, refined);
+    state = refineClosureCellIfRead(state, defs, varReg, refined);
+  }
+  const specialFact = (!wantEq && typeof lit === 'string') ? SPECIAL_KEY_FACT_SETS.get(lit) : null;
+  if (specialFact && refined && refined.kind !== D.V.BOTTOM) {
+    state = addGuardFacts(state, defs, varReg, specialFact);
+  } else if (wantEq && lit === -1) {
+    const idxDef = defs.get(varReg);
+    if (idxDef && idxDef.op === OP.CALL &&
+        (idxDef.methodName === 'indexOf' || idxDef.methodName === 'lastIndexOf') &&
+        idxDef.thisArg != null && idxDef.args && idxDef.args.length >= 1 &&
+        !calleeIsUserFunction(state, idxDef) && !builtinMethodTampered(ctx, state, idxDef)) {
+      const excluded = extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), idxDef.methodName);
+      const facts = specialKeyFactsFromExcluded(excluded);
+      if (facts) {
+        state = addGuardFacts(state, defs, idxDef.args[0], facts);
+      }
+    }
+  }
+  return state;
 }
 
 // When refining a register produced by `GET_PROP(obj, prop)` (either a boxed
