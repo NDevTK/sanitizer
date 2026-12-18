@@ -677,6 +677,16 @@ function mkOr(a, b) {
     if (concreteTruthiness(b.value)) return b.value.kind === 'bool' ? b : mkConst(true);
     return a;
   }
+  if (!a.incompatible && !b.incompatible) {
+    const aa = toBoolAst(a);
+    const bb = toBoolAst(b);
+    if (aa && bb && (
+      (aa.op === 'not' && aa.args && aa.args.length === 1 && astEquals(aa.args[0], bb)) ||
+      (bb.op === 'not' && bb.args && bb.args.length === 1 && astEquals(bb.args[0], aa))
+    )) {
+      return mkConst(true);
+    }
+  }
   return mkOrMany([a, b]);
 }
 

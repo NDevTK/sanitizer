@@ -8,7 +8,7 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const RX = require('../../regex.js');
-const { accessorClosures } = require('../primitives.js');
+const { accessorClosures, classProtoParentId } = require('../primitives.js');
 const { noteAccessorClosures } = require('../effects.js');
 
 function createObjectBuiltins(deps) {
@@ -1556,6 +1556,12 @@ function createObjectBuiltins(deps) {
                   }
                   return pAcc;
                 }
+              }
+              const classParentProto = classProtoParentId(state, v.objId);
+              if (classParentProto !== undefined) {
+                return classParentProto === null
+                  ? D.concrete(null, 'null', loc)
+                  : D.objectRef(classParentProto, 'Object', loc);
               }
               if (c && (c.kind === 'Array' || v.typeName === 'Array')) {
                 const protoId = 'builtin:Array.prototype';

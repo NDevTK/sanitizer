@@ -5263,6 +5263,151 @@ const tests = [
       assertEqual(rTerm.taintFlows.length, 0, 'safe textContent write produces 0 flows');
     },
   },
+  {
+    name: 'design 57: ECMA-262 class prototype chain (Object.create(getPrototypeOf)), closure-converted CPS recursion, §7.2.14 == null folding, & interprocedural post-condition propagation with try/catch soundness (D71)',
+    async fn() {
+      // 1. ECMA-262 §15.7 class prototype chain via Object.create(Object.getPrototypeOf(this)).
+      const rCls = await api.analyze(`
+        const sym = Symbol('tag');
+        class Base {
+          clone() {
+            const copy = Object.create(Object.getPrototypeOf(this));
+            copy._val = this._val;
+            return copy;
+          }
+          get label() { return this._val; }
+          [sym]() { return this._val; }
+          baseOnly(x) { return 'b:' + x; }
+        }
+        class Sub extends Base {
+          constructor(v) { super(); this._val = v; }
+          subMethod(x) { return this.baseOnly(x); }
+        }
+        class NullBase extends null {
+          constructor() { return Object.create(new.target.prototype); }
+          ownFn() { return 'ok'; }
+        }
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const orig = new Sub(bio);
+        const copy = orig.clone();
+        const safeCopy = new Sub('safe').clone();
+        // Prototype inheritance, getters, symbols, instanceof, and Object.getPrototypeOf(Sub.prototype)
+        if (copy instanceof Base && Object.getPrototypeOf(Sub.prototype) === Base.prototype) {
+          document.getElementById('m1').innerHTML = copy.subMethod(copy.label);
+          document.getElementById('m2').innerHTML = copy[sym]();
+          document.getElementById('safe').innerHTML = safeCopy.subMethod(safeCopy.label);
+        }
+        // Negative soundness: class extending null has Object.getPrototypeOf(NullBase.prototype) === null
+        if (Object.getPrototypeOf(NullBase.prototype) !== null) {
+          document.getElementById('bad-null-proto').innerHTML = bio;
+        }
+      `, { z3: false });
+      assertEqual(rCls.partial, false, 'class prototype chain analysis completes cleanly');
+      assertEqual(rCls.taintFlows.length, 2,
+        'Object.create(Object.getPrototypeOf(new Sub())) must inherit methods/getters/symbols (2 flows on m1/m2, 0 on safe, 0 on extends-null negative check)');
+
+      // 2. Closure-converted CPS recursion progress (`capFnIds` / `argFnIds`) + termination check.
+      const rCps = await api.analyze(`
+        function runTests(tests, onDone) {
+          let settled = false;
+          const finish = (errs) => { if (!settled) { settled = true; onDone(errs); } };
+          if (!tests.length) return finish([]);
+          let rem = tests.length;
+          const errs = [];
+          for (let i = 0; i < tests.length; i++) {
+            tests[i](() => { if (--rem <= 0) finish(errs); });
+          }
+        }
+        function validate(val) {
+          let out;
+          runTests([(cb) => cb(), (cb) => cb()], (e1) => {
+            if (e1.length) throw new Error('bad');
+            runTests([], (e2) => {
+              if (e2.length) throw new Error('bad');
+              out = val;
+            });
+          });
+          return out;
+        }
+        // Negative termination check: cyclic CPS calling the same continuation must terminate cleanly.
+        function spin(cb) { spin(cb); }
+        const raw = new URLSearchParams(location.search).get('bio') || '';
+        const res = validate(raw);
+        document.getElementById('out').innerHTML = res;
+        if (raw === '__never__') spin(() => {});
+      `, { z3: false });
+      assertEqual(rCps.partial, false, 'CPS continuation chain and cyclic recursion must terminate cleanly');
+      assertEqual(rCps.taintFlows.length, 1,
+        'nested CPS invocations with distinct captured continuations must propagate tainted return value (1 flow)');
+
+      // 3. ECMA-262 §7.2.14 loose equality (== / !=) against null/undefined: positive & negative soundness.
+      const rEq = await api.analyze(`
+        const params = new URLSearchParams(location.search);
+        const nonNullStr = params.get('bio') || '';
+        const nullableStr = params.get('opt');
+        // Provably non-nullish String is never == null -> dead branch pruned (0 flows)
+        if (nonNullStr == null) {
+          document.getElementById('dead').innerHTML = nonNullStr;
+        }
+        if (nonNullStr != null) {
+          document.getElementById('live').innerHTML = nonNullStr;
+        }
+        // Negative soundness: nullable params.get('opt') CAN be null -> both branches reachable
+        if (nullableStr == null) {
+          document.getElementById('null-branch').innerHTML = nonNullStr;
+        }
+      `, { z3: false });
+      assertEqual(rEq.taintFlows.length, 2,
+        '== null must prune provably non-nullish String branch while keeping nullable branch reachable (2 flows)');
+
+      // 4. Indirect fn.call() discriminated exit splitting + interprocedural assertion post-condition
+      //    propagation + try/catch negative soundness check.
+      const rAssert = await api.analyze(`
+        class Err extends Error {
+          constructor(m) {
+            super(m);
+            this.name = 'ValidationError';
+          }
+        }
+        function makeErr(x) {
+          if (x === '__throw__') throw new Error('boom');
+          return x === '__plain__' ? { name: 'ValidationError', message: 'bad' } : new Err('bad');
+        }
+        function checkOneOf(s) {
+          return ['light', 'dark'].includes(s) ? true : makeErr(s);
+        }
+        function assertTheme(raw) {
+          const res = checkOneOf.call(null, raw);
+          if (res && res.name === 'ValidationError') throw res;
+          return raw;
+        }
+        const params = new URLSearchParams(location.search);
+        const theme = params.get('theme') || 'light';
+        const bio = params.get('bio') || '';
+        try {
+          const ok = assertTheme(theme);
+          // Safe normal continuation: path constrained to theme === 'light' || theme === 'dark' -> infeasible
+          document.getElementById('safe').innerHTML = '<div class="' + ok + '">OK</div>';
+          // Vulnerable sibling sink: still exploitable alongside theme constraint
+          document.getElementById('unsafe').innerHTML = bio;
+        } catch (e) {
+          // Negative soundness: catch handler MUST NOT inherit the happy-path guard -> exploitable!
+          document.getElementById('err').innerHTML = theme;
+        }
+      `);
+      const pocAssert = await taintReport.synthesisePocs(rAssert);
+      const verdicts = (pocAssert.taintFlows || []).map(f => f.poc && f.poc.verdict);
+      const infeasibleCount = verdicts.filter(v => v === 'infeasible').length;
+      const synthCount = verdicts.filter(v => v === 'synthesised').length;
+      assertEqual(infeasibleCount, 1,
+        'normal continuation after throwing allowlist assertion via fn.call must be refuted (1 infeasible flow)');
+      assertEqual(synthCount, 2,
+        'unconstrained bio sink AND catch-block theme sink must both remain exploitable (2 synthesised flows)');
+      const errFlow = (pocAssert.taintFlows || []).find(f =>
+        f.poc && f.poc.verdict === 'synthesised' && f.poc.exploitUrl && f.poc.exploitUrl.includes('theme=%3C'));
+      assert(!!errFlow, 'catch-block sink must synthesize a theme XSS PoC without false happy-path constraint');
+    },
+  },
 ];
 
 module.exports = { tests };

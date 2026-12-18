@@ -230,7 +230,7 @@ function createProps(deps) {
   const {
     hasOwn, dbRoot, dbType, mergeLabelSets, unwrapPromiseValue,
     accessorClosures, CLASS_PROTO_SUFFIX, classPrototypeCells, classBodyMember,
-    invokeAccessor, implicitCallInstr, iteratedElementType, iteratedElementTypeForValue,
+    classProtoParentId, invokeAccessor, implicitCallInstr, iteratedElementType, iteratedElementTypeForValue,
     DEFAULT_ITERATOR_METHOD, RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES,
     markMayThrow, markDefiniteThrow, receiverNullishThrowKind,
     coerceObjectToPrimitive, markEscapedObjIds, markEscapedArgsValue,
@@ -720,20 +720,54 @@ function createProps(deps) {
         anyMissed = true;
       }
     }
+    const bodyMap = targetMap === 'symbols' ? 'protoSymbols' : 'protoFields';
     while (work.length > 0) {
       const curId = work.pop();
       if (visited.has(curId)) continue;
       visited.add(curId);
       const c = D.overlayGet(state.heap, curId);
+      if (c) {
+        const hit = D.cellMapGet(c, targetMap, propName);
+        if (hit !== undefined) {
+          foundVal = foundVal ? D.join(foundVal, hit, db) : hit;
+          anyFound = true;
+          continue;
+        }
+      }
+      if (typeof curId === 'string' && curId.endsWith(CLASS_PROTO_SUFFIX)) {
+        const cls = D.overlayGet(state.heap, curId.slice(0, -CLASS_PROTO_SUFFIX.length));
+        if (cls && cls.kind === 'Class') {
+          const bodyHit = D.cellMapGet(cls, bodyMap, propName);
+          if (bodyHit !== undefined) {
+            foundVal = foundVal ? D.join(foundVal, bodyHit, db) : bodyHit;
+            anyFound = true;
+            continue;
+          }
+          const nextProtos = c ? D.cellProtos(c) : [];
+          if (nextProtos.length > 0) {
+            if (c.protoUnknown) { allEndAtNull = false; anyMissed = true; }
+            for (let i = 0; i < nextProtos.length; i++) {
+              const np = nextProtos[i];
+              if (np === null) anyMissed = true;
+              else if (typeof np === 'string' && !visited.has(np)) work.push(np);
+            }
+          } else {
+            const pp = classProtoParentId(state, curId);
+            if (typeof pp === 'string') {
+              if (!visited.has(pp)) work.push(pp);
+            } else if (pp === null) {
+              anyMissed = true;
+            } else {
+              allEndAtNull = false;
+              anyMissed = true;
+            }
+          }
+          continue;
+        }
+      }
       if (!c) {
         allEndAtNull = false;
         anyMissed = true;
-        continue;
-      }
-      const hit = D.cellMapGet(c, targetMap, propName);
-      if (hit !== undefined) {
-        foundVal = foundVal ? D.join(foundVal, hit, db) : hit;
-        anyFound = true;
         continue;
       }
       const nextProtos = D.cellProtos(c);

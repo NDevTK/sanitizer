@@ -254,6 +254,41 @@ function classBodyMember(state, protoObjId, prop, mapName) {
   return undefined;
 }
 
+// Resolve the [[Prototype]] object ID of a class prototype (`O:cls:...:proto`):
+// returns `undefined` if `protoObjId` does not correspond to a live Class cell,
+// `null` for `class C extends null`, or the parent prototype ID string
+// (`parentCls + ':proto'`, `parentCtor.prototype`, `'builtin:<Base>.prototype'`,
+// or `'builtin:Object.prototype'`).
+function classProtoParentId(state, protoObjId) {
+  if (typeof protoObjId !== 'string' || !protoObjId.endsWith(CLASS_PROTO_SUFFIX)) return undefined;
+  const clsId = protoObjId.slice(0, -CLASS_PROTO_SUFFIX.length);
+  const cls = D.overlayGet(state.heap, clsId);
+  if (!cls || cls.kind !== 'Class') return undefined;
+  const parent = D.cellMeta(cls, 'parent');
+  if (parent && parent.kind === D.V.OBJECT && parent.objId) {
+    const pc = D.overlayGet(state.heap, parent.objId);
+    if (pc && pc.kind === 'Class') return parent.objId + CLASS_PROTO_SUFFIX;
+    if (pc && pc.fields && pc.fields.prototype &&
+        pc.fields.prototype.kind === D.V.OBJECT && pc.fields.prototype.objId) {
+      return pc.fields.prototype.objId;
+    }
+    return parent.objId + CLASS_PROTO_SUFFIX;
+  }
+  if (parent && parent.kind === D.V.CLOSURE && parent.fnCell) {
+    const fc = D.overlayGet(state.heap, parent.fnCell);
+    if (fc && fc.fields && fc.fields.prototype &&
+        fc.fields.prototype.kind === D.V.OBJECT && fc.fields.prototype.objId) {
+      return fc.fields.prototype.objId;
+    }
+    return parent.fnCell + CLASS_PROTO_SUFFIX;
+  }
+  if (parent && parent.kind === D.V.CONCRETE && parent.value === null) {
+    return null;
+  }
+  if (cls.builtinBase) return 'builtin:' + cls.builtinBase + '.prototype';
+  return 'builtin:Object.prototype';
+}
+
 // Find all accessor closures for `prop` on a receiver (supporting
 // multi-variant Disjunct accessors). An own data property of the
 // same name wins: a class that assigns `this.v = …` in its
@@ -293,6 +328,10 @@ function accessorClosures(state, obj, kind, prop, namespace) {
   const accMap = namespace === 'symbol'
     ? (kind === 'set' ? 'symbolSetters' : 'symbolGetters')
     : (kind === 'set' ? 'setters' : 'getters');
+  const bodyDataMap = namespace === 'symbol' ? 'protoSymbols' : 'protoFields';
+  const bodyAccMap = namespace === 'symbol'
+    ? (kind === 'set' ? 'protoSymbolSetters' : 'protoSymbolGetters')
+    : (kind === 'set' ? 'protoSetters' : 'protoGetters');
   const seen = new Set();
   const work = [obj.objId];
   const foundClosures = [];
@@ -302,17 +341,44 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     if (!curId || seen.has(curId)) continue;
     seen.add(curId);
     const cell = curId === obj.objId ? ownCell : D.overlayGet(state.heap, curId);
-    if (!cell) continue;
-    if (D.cellMapGet(cell, dataMap, prop) !== undefined) continue;
-    const accVal = D.cellMapGet(cell, accMap, prop);
-    if (accVal !== undefined) {
-      const cls = closuresOf(accVal);
-      for (let ci = 0; ci < cls.length; ci++) {
-        const key = cls[ci].functionId || cls[ci];
-        if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+    if (cell) {
+      if (D.cellMapGet(cell, dataMap, prop) !== undefined) continue;
+      const accVal = D.cellMapGet(cell, accMap, prop);
+      if (accVal !== undefined) {
+        const cls = closuresOf(accVal);
+        for (let ci = 0; ci < cls.length; ci++) {
+          const key = cls[ci].functionId || cls[ci];
+          if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+        }
+        continue;
       }
-      continue;
     }
+    if (typeof curId === 'string' && curId.endsWith(CLASS_PROTO_SUFFIX)) {
+      const clsCell = D.overlayGet(state.heap, curId.slice(0, -CLASS_PROTO_SUFFIX.length));
+      if (clsCell && clsCell.kind === 'Class') {
+        if (D.cellMapGet(clsCell, bodyDataMap, prop) !== undefined) continue;
+        const bAcc = D.cellMapGet(clsCell, bodyAccMap, prop);
+        if (bAcc !== undefined) {
+          const cls = closuresOf(bAcc);
+          for (let ci = 0; ci < cls.length; ci++) {
+            const key = cls[ci].functionId || cls[ci];
+            if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+          }
+          continue;
+        }
+        const nextProtos = cell ? D.cellProtoIds(cell) : [];
+        if (nextProtos.length > 0) {
+          for (let pi = 0; pi < nextProtos.length; pi++) {
+            if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
+          }
+        } else {
+          const pp = classProtoParentId(state, curId);
+          if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
+        }
+        continue;
+      }
+    }
+    if (!cell) continue;
     const nextProtos = D.cellProtoIds(cell);
     for (let pi = 0; pi < nextProtos.length; pi++) {
       if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
@@ -678,6 +744,7 @@ module.exports = {
   accessorClosures,
   classPrototypeCells,
   classBodyMember,
+  classProtoParentId,
   implicitCallInstr,
   iteratedElementType,
   iteratedElementTypeForValue,

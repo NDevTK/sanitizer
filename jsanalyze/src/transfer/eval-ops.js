@@ -13,7 +13,7 @@ const TDB = require('../typedb.js');
 const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
 const { computeBinOp, binOpThrowInfo, isStringLikeValue } = require('./operators.js');
-const { getFunctionById, siteObjId } = require('./primitives.js');
+const { getFunctionById, siteObjId, classProtoParentId } = require('./primitives.js');
 
 const { OBJECT_PROTO_KEYS } = D;
 
@@ -793,6 +793,12 @@ function createEvalOps(deps) {
             }
             const pc = D.overlayGet(state.heap, cur);
             if (!pc) {
+              const pp = classProtoParentId(state, cur);
+              if (pp !== undefined) {
+                if (pp === null) endsAtNull = true;
+                else if (!seen.has(pp)) work.push(pp);
+                continue;
+              }
               if (!cur.startsWith('builtin:') && !cur.endsWith(':proto')) anyUnknown = true;
               continue;
             }
@@ -802,8 +808,14 @@ function createEvalOps(deps) {
             }
             if (pc.nullProto && cur !== 'builtin:Object.prototype') endsAtNull = true;
             const nextIds = D.cellProtoIds(pc);
-            for (let ni = 0; ni < nextIds.length; ni++) {
-              if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
+            if (nextIds.length > 0) {
+              for (let ni = 0; ni < nextIds.length; ni++) {
+                if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
+              }
+            } else {
+              const pp = classProtoParentId(state, cur);
+              if (pp === null) endsAtNull = true;
+              else if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
             }
           }
           if (matched && multiProto) anyUnknown = true;

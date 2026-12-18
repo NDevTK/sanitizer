@@ -124,10 +124,13 @@ function callStackContains(state, frame) {
   let seenRecursiveSameFn = false;
   let ancestorHasOpaqueArg = false;
   let ancestorHasUnboundedContainer = false;
+  let widenedParamsMatch = false;
   let ancestorObjIds = null;
   let ancestorObjSites = null;
   let ancestorNonEmptyObjSites = null;
   let ancestorScalars = null;
+  let ancestorCapFnIds = null;
+  let ancestorArgFnIds = null;
   let rootHeap = null;
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
@@ -142,7 +145,7 @@ function callStackContains(state, frame) {
     if ((f.recFp || f.argsFp) === fRec) return true;
     if (frame.widenedRec && f.widenedRec &&
         frame.recParamsFp != null && f.recParamsFp === frame.recParamsFp) {
-      return true;
+      widenedParamsMatch = true;
     }
     if (frame.callSiteId != null && f.callSiteId === frame.callSiteId &&
         frame.hasOpaqueArg && f.hasOpaqueArg &&
@@ -165,7 +168,22 @@ function callStackContains(state, frame) {
       if (!ancestorScalars) ancestorScalars = new Set();
       for (const s of f.argScalars) ancestorScalars.add(s);
     }
+    if (f.capFnIds) {
+      if (!ancestorCapFnIds) ancestorCapFnIds = new Set();
+      for (const id of f.capFnIds) ancestorCapFnIds.add(id);
+    }
+    if (f.argFnIds) {
+      if (!ancestorArgFnIds) ancestorArgFnIds = new Set();
+      for (const id of f.argFnIds) ancestorArgFnIds.add(id);
+    }
   }
+  let hasFreshCapFn = false;
+  if (frame.capFnIds && frame.capFnIds.size > 0) {
+    for (const id of frame.capFnIds) {
+      if (!ancestorCapFnIds || !ancestorCapFnIds.has(id)) { hasFreshCapFn = true; break; }
+    }
+  }
+  if (widenedParamsMatch && !hasFreshCapFn) return true;
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
     let hasFreshObj = false;
@@ -210,7 +228,15 @@ function callStackContains(state, frame) {
           if (!ancestorScalars || !ancestorScalars.has(s)) { hasFreshScalar = true; break; }
         }
       }
-      if (!hasFreshScalar) return true;
+      let hasFreshArgFn = false;
+      if (!hasFreshScalar && !hasFreshCapFn &&
+          !(frame.hasOpaqueArg && ancestorHasOpaqueArg && seenRecursiveSameFn) &&
+          frame.argFnIds && frame.argFnIds.size > 0) {
+        for (const id of frame.argFnIds) {
+          if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; break; }
+        }
+      }
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn) return true;
     }
   }
   return false;

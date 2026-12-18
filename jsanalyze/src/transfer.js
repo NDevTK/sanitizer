@@ -636,6 +636,13 @@ async function applyCall(ctx, state, instr) {
     }
     let nextSt = builtinRes.state;
     if (builtinRes.mayThrow) nextSt = markMayThrow(nextSt);
+    if (builtinRes.splitOutputs && builtinRes.splitOutputs.length >= 2) {
+      ctx._callSplitStates = builtinRes.splitOutputs.map(o => {
+        let s = o.state;
+        if (builtinRes.mayThrow) s = markMayThrow(s);
+        return D.setReg(s, instr.dest, o.value);
+      });
+    }
     return D.setReg(nextSt, instr.dest, builtinRes.value);
   }
 
@@ -680,6 +687,13 @@ async function applyCall(ctx, state, instr) {
       }
       let nextSt = bmRes.state;
       if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
+      if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
+        ctx._callSplitStates = bmRes.splitOutputs.map(o => {
+          let s = o.state;
+          if (bmRes.mayThrow) s = markMayThrow(s);
+          return D.setReg(s, instr.dest, o.value);
+        });
+      }
       return D.setReg(nextSt, instr.dest, bmRes.value);
     }
   }
@@ -1080,7 +1094,7 @@ const {
 } = _reg.register('props', createProps(_reg.scopedView('props', [
   'hasOwn', 'dbRoot', 'dbType', 'mergeLabelSets', 'unwrapPromiseValue',
   'accessorClosures', 'CLASS_PROTO_SUFFIX', 'classPrototypeCells',
-  'classBodyMember', 'invokeAccessor', 'implicitCallInstr',
+  'classBodyMember', 'classProtoParentId', 'invokeAccessor', 'implicitCallInstr',
   'iteratedElementType', 'iteratedElementTypeForValue',
   'DEFAULT_ITERATOR_METHOD', 'RAW_TEXT_DOM_TYPES', 'RAW_TEXT_TAG_NAMES',
   'markMayThrow', 'markDefiniteThrow',

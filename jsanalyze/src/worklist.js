@@ -1038,6 +1038,16 @@ function collectFunctionExitSummary(
       ).heap;
     }
   };
+  let hasThrownPathSample = false;
+  let thrownPath = null;
+  const recordThrownPath = (p) => {
+    if (!hasThrownPathSample) {
+      hasThrownPathSample = true;
+      thrownPath = p || null;
+    } else {
+      thrownPath = D.joinPaths(thrownPath, p || null);
+    }
+  };
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.THROW && t.value != null) {
@@ -1047,6 +1057,7 @@ function collectFunctionExitSummary(
           thrownValue = thrownValue ? D.join(thrownValue, tv, typeDB) : tv;
           mergeThrownHeap(s.heap);
         }
+        recordThrownPath(s.path);
         thrownStates.push(s);
       });
     }
@@ -1057,6 +1068,7 @@ function collectFunctionExitSummary(
     const tv = pt || D.opaque([], 'Error', null);
     thrownValue = thrownValue ? D.join(thrownValue, tv, typeDB) : tv;
     mergeThrownHeap(s.heap);
+    recordThrownPath(s.path);
   }
   let mayThrow = false;
   for (const s of exitVariants) {
@@ -1065,9 +1077,11 @@ function collectFunctionExitSummary(
     if (pt) {
       thrownValue = thrownValue ? D.join(thrownValue, pt, typeDB) : pt;
       mergeThrownHeap(s.heap);
+      recordThrownPath(s.path);
     }
     if (D.mayThrow(s)) {
       mayThrow = true;
+      if (!pt) recordThrownPath(s.path);
     }
   }
   const alwaysThrows = exitVariants.length === 0 && !!(thrownValue && thrownValue.kind !== D.V.BOTTOM);
@@ -1102,6 +1116,7 @@ function collectFunctionExitSummary(
     returnValue,
     thrownValue,
     thrownHeap,
+    thrownPath,
     alwaysThrows,
     mayThrow,
   };
@@ -1707,6 +1722,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             continue;
           }
           let curState = entry.state;
+          const wasDefiniteThrow = D.isDefiniteThrow(curState);
           ctx.currentPath = curState.path;
           ctx._stateAssumptionIds = curState.assumptionIds || [];
           if (isTopFn) ctx._liveTopState = curState;
@@ -1771,10 +1787,17 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           } else if (splits && splits.length >= 2) {
             if (!nextActive) nextActive = activeStates.slice(0, ai);
             for (let si = 0; si < splits.length; si++) {
+              let sp = finalizeStep(splits[si]);
+              const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
+              let routedToCheck = false;
+              if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
+                sp = await applyInstruction(ctx, sp, lastInstr);
+                routedToCheck = true;
+              }
               nextActive.push({
-                state: D.unfreezeState(finalizeStep(splits[si])),
-                instrThrew: false,
-                threwRoutedToCheck: false,
+                state: D.unfreezeState(sp),
+                instrThrew: splitThrew,
+                threwRoutedToCheck: routedToCheck,
               });
             }
           } else {

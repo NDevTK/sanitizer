@@ -17041,6 +17041,16 @@ function mkOr(a, b) {
     if (concreteTruthiness(b.value)) return b.value.kind === 'bool' ? b : mkConst(true);
     return a;
   }
+  if (!a.incompatible && !b.incompatible) {
+    const aa = toBoolAst(a);
+    const bb = toBoolAst(b);
+    if (aa && bb && (
+      (aa.op === 'not' && aa.args && aa.args.length === 1 && astEquals(aa.args[0], bb)) ||
+      (bb.op === 'not' && bb.args && bb.args.length === 1 && astEquals(bb.args[0], aa))
+    )) {
+      return mkConst(true);
+    }
+  }
   return mkOrMany([a, b]);
 }
 
@@ -20403,6 +20413,13 @@ async function applyCall(ctx, state, instr) {
     }
     let nextSt = builtinRes.state;
     if (builtinRes.mayThrow) nextSt = markMayThrow(nextSt);
+    if (builtinRes.splitOutputs && builtinRes.splitOutputs.length >= 2) {
+      ctx._callSplitStates = builtinRes.splitOutputs.map(o => {
+        let s = o.state;
+        if (builtinRes.mayThrow) s = markMayThrow(s);
+        return D.setReg(s, instr.dest, o.value);
+      });
+    }
     return D.setReg(nextSt, instr.dest, builtinRes.value);
   }
 
@@ -20447,6 +20464,13 @@ async function applyCall(ctx, state, instr) {
       }
       let nextSt = bmRes.state;
       if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
+      if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
+        ctx._callSplitStates = bmRes.splitOutputs.map(o => {
+          let s = o.state;
+          if (bmRes.mayThrow) s = markMayThrow(s);
+          return D.setReg(s, instr.dest, o.value);
+        });
+      }
       return D.setReg(nextSt, instr.dest, bmRes.value);
     }
   }
@@ -20847,7 +20871,7 @@ const {
 } = _reg.register('props', createProps(_reg.scopedView('props', [
   'hasOwn', 'dbRoot', 'dbType', 'mergeLabelSets', 'unwrapPromiseValue',
   'accessorClosures', 'CLASS_PROTO_SUFFIX', 'classPrototypeCells',
-  'classBodyMember', 'invokeAccessor', 'implicitCallInstr',
+  'classBodyMember', 'classProtoParentId', 'invokeAccessor', 'implicitCallInstr',
   'iteratedElementType', 'iteratedElementTypeForValue',
   'DEFAULT_ITERATOR_METHOD', 'RAW_TEXT_DOM_TYPES', 'RAW_TEXT_TAG_NAMES',
   'markMayThrow', 'markDefiniteThrow',
@@ -24174,6 +24198,16 @@ function collectFunctionExitSummary(
       ).heap;
     }
   };
+  let hasThrownPathSample = false;
+  let thrownPath = null;
+  const recordThrownPath = (p) => {
+    if (!hasThrownPathSample) {
+      hasThrownPathSample = true;
+      thrownPath = p || null;
+    } else {
+      thrownPath = D.joinPaths(thrownPath, p || null);
+    }
+  };
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.THROW && t.value != null) {
@@ -24183,6 +24217,7 @@ function collectFunctionExitSummary(
           thrownValue = thrownValue ? D.join(thrownValue, tv, typeDB) : tv;
           mergeThrownHeap(s.heap);
         }
+        recordThrownPath(s.path);
         thrownStates.push(s);
       });
     }
@@ -24193,6 +24228,7 @@ function collectFunctionExitSummary(
     const tv = pt || D.opaque([], 'Error', null);
     thrownValue = thrownValue ? D.join(thrownValue, tv, typeDB) : tv;
     mergeThrownHeap(s.heap);
+    recordThrownPath(s.path);
   }
   let mayThrow = false;
   for (const s of exitVariants) {
@@ -24201,9 +24237,11 @@ function collectFunctionExitSummary(
     if (pt) {
       thrownValue = thrownValue ? D.join(thrownValue, pt, typeDB) : pt;
       mergeThrownHeap(s.heap);
+      recordThrownPath(s.path);
     }
     if (D.mayThrow(s)) {
       mayThrow = true;
+      if (!pt) recordThrownPath(s.path);
     }
   }
   const alwaysThrows = exitVariants.length === 0 && !!(thrownValue && thrownValue.kind !== D.V.BOTTOM);
@@ -24238,6 +24276,7 @@ function collectFunctionExitSummary(
     returnValue,
     thrownValue,
     thrownHeap,
+    thrownPath,
     alwaysThrows,
     mayThrow,
   };
@@ -24843,6 +24882,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             continue;
           }
           let curState = entry.state;
+          const wasDefiniteThrow = D.isDefiniteThrow(curState);
           ctx.currentPath = curState.path;
           ctx._stateAssumptionIds = curState.assumptionIds || [];
           if (isTopFn) ctx._liveTopState = curState;
@@ -24907,10 +24947,17 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           } else if (splits && splits.length >= 2) {
             if (!nextActive) nextActive = activeStates.slice(0, ai);
             for (let si = 0; si < splits.length; si++) {
+              let sp = finalizeStep(splits[si]);
+              const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
+              let routedToCheck = false;
+              if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
+                sp = await applyInstruction(ctx, sp, lastInstr);
+                routedToCheck = true;
+              }
               nextActive.push({
-                state: D.unfreezeState(finalizeStep(splits[si])),
-                instrThrew: false,
-                threwRoutedToCheck: false,
+                state: D.unfreezeState(sp),
+                instrThrew: splitThrew,
+                threwRoutedToCheck: routedToCheck,
               });
             }
           } else {
@@ -31277,10 +31324,13 @@ function callStackContains(state, frame) {
   let seenRecursiveSameFn = false;
   let ancestorHasOpaqueArg = false;
   let ancestorHasUnboundedContainer = false;
+  let widenedParamsMatch = false;
   let ancestorObjIds = null;
   let ancestorObjSites = null;
   let ancestorNonEmptyObjSites = null;
   let ancestorScalars = null;
+  let ancestorCapFnIds = null;
+  let ancestorArgFnIds = null;
   let rootHeap = null;
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
@@ -31295,7 +31345,7 @@ function callStackContains(state, frame) {
     if ((f.recFp || f.argsFp) === fRec) return true;
     if (frame.widenedRec && f.widenedRec &&
         frame.recParamsFp != null && f.recParamsFp === frame.recParamsFp) {
-      return true;
+      widenedParamsMatch = true;
     }
     if (frame.callSiteId != null && f.callSiteId === frame.callSiteId &&
         frame.hasOpaqueArg && f.hasOpaqueArg &&
@@ -31318,7 +31368,22 @@ function callStackContains(state, frame) {
       if (!ancestorScalars) ancestorScalars = new Set();
       for (const s of f.argScalars) ancestorScalars.add(s);
     }
+    if (f.capFnIds) {
+      if (!ancestorCapFnIds) ancestorCapFnIds = new Set();
+      for (const id of f.capFnIds) ancestorCapFnIds.add(id);
+    }
+    if (f.argFnIds) {
+      if (!ancestorArgFnIds) ancestorArgFnIds = new Set();
+      for (const id of f.argFnIds) ancestorArgFnIds.add(id);
+    }
   }
+  let hasFreshCapFn = false;
+  if (frame.capFnIds && frame.capFnIds.size > 0) {
+    for (const id of frame.capFnIds) {
+      if (!ancestorCapFnIds || !ancestorCapFnIds.has(id)) { hasFreshCapFn = true; break; }
+    }
+  }
+  if (widenedParamsMatch && !hasFreshCapFn) return true;
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
     let hasFreshObj = false;
@@ -31363,7 +31428,15 @@ function callStackContains(state, frame) {
           if (!ancestorScalars || !ancestorScalars.has(s)) { hasFreshScalar = true; break; }
         }
       }
-      if (!hasFreshScalar) return true;
+      let hasFreshArgFn = false;
+      if (!hasFreshScalar && !hasFreshCapFn &&
+          !(frame.hasOpaqueArg && ancestorHasOpaqueArg && seenRecursiveSameFn) &&
+          frame.argFnIds && frame.argFnIds.size > 0) {
+        for (const id of frame.argFnIds) {
+          if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; break; }
+        }
+      }
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn) return true;
     }
   }
   return false;
@@ -58744,7 +58817,7 @@ const TDB = require('../typedb.js');
 const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
 const { computeBinOp, binOpThrowInfo, isStringLikeValue } = require('./operators.js');
-const { getFunctionById, siteObjId } = require('./primitives.js');
+const { getFunctionById, siteObjId, classProtoParentId } = require('./primitives.js');
 
 const { OBJECT_PROTO_KEYS } = D;
 
@@ -59524,6 +59597,12 @@ function createEvalOps(deps) {
             }
             const pc = D.overlayGet(state.heap, cur);
             if (!pc) {
+              const pp = classProtoParentId(state, cur);
+              if (pp !== undefined) {
+                if (pp === null) endsAtNull = true;
+                else if (!seen.has(pp)) work.push(pp);
+                continue;
+              }
               if (!cur.startsWith('builtin:') && !cur.endsWith(':proto')) anyUnknown = true;
               continue;
             }
@@ -59533,8 +59612,14 @@ function createEvalOps(deps) {
             }
             if (pc.nullProto && cur !== 'builtin:Object.prototype') endsAtNull = true;
             const nextIds = D.cellProtoIds(pc);
-            for (let ni = 0; ni < nextIds.length; ni++) {
-              if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
+            if (nextIds.length > 0) {
+              for (let ni = 0; ni < nextIds.length; ni++) {
+                if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
+              }
+            } else {
+              const pp = classProtoParentId(state, cur);
+              if (pp === null) endsAtNull = true;
+              else if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
             }
           }
           if (matched && multiProto) anyUnknown = true;
@@ -60781,6 +60866,7 @@ module.exports = {
 
 const { OP } = require('../ir.js');
 const D = require('../domain.js');
+const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
 const TDB = require('../typedb.js');
 const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
@@ -62790,6 +62876,39 @@ function createInterproc(deps) {
     const argObjSites = new Set();
     const nonEmptyArgObjSites = new Set();
     const argScalars = new Set();
+    const argFnIds = new Set();
+    const capFnIds = new Set();
+    const collectFnIdsFromValue = (v, outSet, allowOneHopObj) => {
+      if (!v) return;
+      if (v.boundCall && v.boundCall.callee) {
+        collectFnIdsFromValue(v.boundCall.callee, outSet, false);
+      }
+      if (v.kind === D.V.CLOSURE && v.functionId) {
+        outSet.add(v.functionId);
+        return;
+      }
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          collectFnIdsFromValue(v.variants[vi], outSet, allowOneHopObj);
+        }
+        return;
+      }
+      if (allowOneHopObj && v.kind === D.V.OBJECT && v.objId && state && state.heap) {
+        const cell = D.overlayGet(state.heap, v.objId);
+        if (!cell || D.cellMeta(cell, 'widened')) return;
+        if (cell.kind === 'ClosureCell') {
+          if (cell.fields && cell.fields.value) {
+            collectFnIdsFromValue(cell.fields.value, outSet, false);
+          }
+          return;
+        }
+        if ((cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') && cell.fields) {
+          for (const fk in cell.fields) {
+            collectFnIdsFromValue(cell.fields[fk], outSet, false);
+          }
+        }
+      }
+    };
     const isEmptyOrWidenedContainer = (objId) => {
       if (!state || !state.heap || !objId) return false;
       const c = D.overlayGet(state.heap, objId);
@@ -62819,6 +62938,7 @@ function createInterproc(deps) {
     };
     const collectArgIdentity = (v) => {
       if (!v) return;
+      collectFnIdsFromValue(v, argFnIds, false);
       if (v.kind === D.V.OBJECT && v.objId) {
         argObjIds.add(v.objId);
         const bs = baseObjSite(v.objId);
@@ -62852,6 +62972,13 @@ function createInterproc(deps) {
     if (effArgsForCall) {
       for (let ai = 0; ai < effArgsForCall.length; ai++) collectArgIdentity(effArgsForCall[ai]);
     }
+    if (closureCaptures && closureCaptures.length > 0) {
+      for (let ci = 0; ci < closureCaptures.length; ci++) {
+        const cap = closureCaptures[ci];
+        if (!cap || cap.innerReg == null) continue;
+        collectFnIdsFromValue(D.getReg(calleeInit, cap.innerReg), capFnIds, true);
+      }
+    }
     let activeForInKey = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
     if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
       const topFrame = state.callStack[state.callStack.length - 1];
@@ -62873,6 +63000,8 @@ function createInterproc(deps) {
       argObjSites,
       nonEmptyArgObjSites,
       argScalars,
+      argFnIds,
+      capFnIds,
       argVals: effArgsForCall ? effArgsForCall.slice() : [],
       thisVal: thisValue || null,
       rootHeap: isRecursive ? null : state.heap,
@@ -63291,7 +63420,7 @@ function createInterproc(deps) {
       }
       hasDiscriminatedExitSplits = (() => {
         if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive || ctx._callbackFixpointWidening) return false;
-        if (!calleeResult || calleeResult.alwaysThrows || calleeResult.thrownValue || calleeResult.mayThrow) return false;
+        if (!calleeResult || calleeResult.alwaysThrows) return false;
         const evs = calleeResult.exitVariants;
         const ervs = calleeResult.exitVariantReturns;
         if (!evs || evs.length < 2 || !ervs || ervs.length !== evs.length) return false;
@@ -63327,9 +63456,29 @@ function createInterproc(deps) {
         for (let vi = 1; vi < ervs.length; vi++) {
           if (sanSig(ervs[vi]) !== rvSig0) { hasSanOrTaintSplit = true; break; }
         }
+        const valueTypeTag = (v) => {
+          if (!v || v.kind === D.V.BOTTOM) return null;
+          if (v.kind === D.V.CONCRETE) return v.value === null ? 'null' : typeof v.value;
+          if (v.kind === D.V.OBJECT) return 'object';
+          if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return 'function';
+          if (v.kind === D.V.INTERVAL) return 'number';
+          if (v.kind === D.V.ONE_OF && v.typeName) return v.typeName;
+          if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+            let uniform = null;
+            for (let i = 0; i < v.variants.length; i++) {
+              const t = valueTypeTag(v.variants[i]);
+              if (t === null) return null;
+              if (uniform === null) uniform = t;
+              else if (uniform !== t) return null;
+            }
+            return uniform;
+          }
+          return null;
+        };
         let hasDiscriminator = false;
         const tr0 = D.truthiness(ervs[0]);
         const conc0 = (ervs[0] && ervs[0].kind === D.V.CONCRETE) ? ervs[0].value : Symbol('nc');
+        const tag0 = valueTypeTag(ervs[0]);
         for (let vi = 1; vi < ervs.length; vi++) {
           const tri = D.truthiness(ervs[vi]);
           if (tr0 !== null && tri !== null && tr0 !== tri) { hasDiscriminator = true; break; }
@@ -63337,8 +63486,16 @@ function createInterproc(deps) {
             hasDiscriminator = true;
             break;
           }
+          const tagi = valueTypeTag(ervs[vi]);
+          if (tag0 !== null && tagi !== null && tag0 !== tagi) {
+            hasDiscriminator = true;
+            break;
+          }
         }
-        if (!hasSanOrTaintSplit || !hasDiscriminator) {
+        const hasDirectReturnDiscriminator = hasDiscriminator;
+        const calleeCanThrow = !!(calleeResult.mayThrow || calleeResult.thrownValue);
+        if (calleeCanThrow && !hasDirectReturnDiscriminator) return false;
+        if (!calleeCanThrow && (!hasSanOrTaintSplit || !hasDiscriminator)) {
           for (const oid of candObjIds) {
             const cells = new Array(evs.length);
             const allKeys = new Set();
@@ -63493,6 +63650,16 @@ function createInterproc(deps) {
             readSnap[si++] = rc;
           }
         }
+        const freshExitPath = (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
+        const freshThrownPath = (calleeResult && calleeResult.thrownPath) || null;
+        const freshHasThrown = !!(calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM);
+        const freshStrengthenedPath = !!(
+          !calleeFn.isAsync && !calleeFn.isGenerator &&
+          calleeResult && !calleeResult.alwaysThrows && freshHasThrown &&
+          freshExitPath !== null &&
+          freshExitPath !== callerPath &&
+          !(callerPath && SMT.astEquals(SMT.astOf(callerPath), SMT.astOf(freshExitPath)))
+        );
         const cacheEntry = {
           exitHeap: heapClean ? null : rawExitHeap,
           writtenHeapKeys,
@@ -63508,11 +63675,14 @@ function createInterproc(deps) {
           returnValue: calleeResult.returnValue,
           thrownValue: calleeResult.thrownValue || null,
           thrownHeap: thrownClean ? null : rawThrownHeap,
+          exitPath: freshExitPath,
+          thrownPath: freshThrownPath,
           alwaysThrows: !!calleeResult.alwaysThrows,
           mayThrow: !!calleeResult.mayThrow,
           heapClean,
         };
-        const pathInvariant = (ctx._pathObsSeq || 0) === pathObsBefore && cbsAfter === cbsBefore;
+        const pathInvariant = (ctx._pathObsSeq || 0) === pathObsBefore &&
+          cbsAfter === cbsBefore && !freshStrengthenedPath;
         if (!readCellHasRefinedProps) {
           const effStoreKey = (isPureStore && pathInvariant && pureAnyPathKey) ? pureAnyPathKey : storeKey;
           calleeFn._summaryCache.set(effStoreKey, cacheEntry);
@@ -63533,10 +63703,23 @@ function createInterproc(deps) {
         calleeResult = Object.assign({}, calleeResult, {
           exitHeap: rawExitHeap,
           thrownHeap: rawThrownHeap,
+          exitPath: (calleeResult.exitState && calleeResult.exitState.path) || null,
+          thrownPath: calleeResult.thrownPath || null,
           envSnapshot: freshEnvSnapshot,
         });
       }
     }
+    const calleeExitPath = (calleeResult && calleeResult.exitPath) ||
+      (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
+    const calleeThrownPath = (calleeResult && calleeResult.thrownPath) || null;
+    const hasCalleeThrown = !!(calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM);
+    const hasStrongerExitPath = !!(
+      !calleeFn.isAsync && !calleeFn.isGenerator &&
+      calleeResult && !calleeResult.alwaysThrows && hasCalleeThrown &&
+      calleeExitPath !== null &&
+      calleeExitPath !== callerPath &&
+      !(callerPath && SMT.astEquals(SMT.astOf(callerPath), SMT.astOf(calleeExitPath)))
+    );
     // Adopt the callee's heap writes so method-body side
     // effects on `this` are visible to the caller. We only
     // replace the heap if the callee actually wrote something
@@ -63544,7 +63727,7 @@ function createInterproc(deps) {
     // parent is the caller's original heap (or a heapClean
     // pure cache hit), there are no new writes and we keep
     // the caller's heap reference unchanged.
-    const preCallState = hasDiscriminatedExitSplits ? D.freezeState(state) : null;
+    const preCallState = (hasDiscriminatedExitSplits || hasStrongerExitPath) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
     if (cacheHit && calleeResult && calleeResult.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
@@ -63599,6 +63782,7 @@ function createInterproc(deps) {
       });
       state = writeHeapCell(state, calleeEnvCellId, envCell);
     }
+    const normalPostState = (hasStrongerExitPath && !hasDiscriminatedExitSplits) ? D.freezeState(state) : null;
     // Merge only cells/fields that were actually created or modified along the
     // callee's throw path (relative to `preCallHeap`) so thrown error objects
     // and pre-throw mutations stay visible to enclosing `catch` blocks without
@@ -63852,12 +64036,53 @@ function createInterproc(deps) {
         if (ev.path !== vs.path) {
           vs = D.withPath(vs, ev.path);
         }
+        if (!calleeFn.isAsync) {
+          if (thrownValue && thrownValue.kind !== D.V.BOTTOM) {
+            vs = D.addPendingThrown(vs, thrownValue);
+          } else if (calleeMayThrow) {
+            vs = markMayThrow(vs);
+          }
+        }
         const vv = calleeResult.exitVariantReturns[vi] || D.concrete(undefined, undefined, loc);
         markEscapedArgsValue(ctx, vv, true);
         splitOutputs.push({ state: vs, value: vv });
       }
       if (splitOutputs.length >= 2) {
         return { state, value: returnValue, splitOutputs };
+      }
+    }
+    if (hasStrongerExitPath && preCallState && normalPostState) {
+      const hasThrow = !!(calleeMayThrow || (thrownValue && thrownValue.kind !== D.V.BOTTOM));
+      if (!hasThrow) {
+        state = D.withPath(state, calleeExitPath);
+      } else {
+        const normalSplitState = D.withPath(normalPostState, calleeExitPath);
+        let throwSplitState = preCallState;
+        if (isFpHit && calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
+          throwSplitState = D.withHeap(throwSplitState, D.overlayMergeMap(throwSplitState.heap, calleeResult.thrownPatch));
+        } else if (calleeResult.thrownHeap && calleeResult.thrownHeap !== preCallHeap &&
+            !isEmptyOverlayOver(calleeResult.thrownHeap, preCallHeap)) {
+          const nextThHeap = parentReadLog !== undefined
+            ? D.overlayWithReadLog(calleeResult.thrownHeap, parentReadLog)
+            : calleeResult.thrownHeap;
+          throwSplitState = D.withHeap(throwSplitState, nextThHeap);
+        }
+        const effThrownPath = calleeThrownPath || callerPath || null;
+        if (effThrownPath !== throwSplitState.path) {
+          throwSplitState = D.withPath(throwSplitState, effThrownPath);
+        }
+        const effErr = (thrownValue && thrownValue.kind !== D.V.BOTTOM)
+          ? thrownValue
+          : D.opaque([], 'Error', loc);
+        throwSplitState = D.setDefiniteThrow(D.addPendingThrown(throwSplitState, effErr, ctx.typeDB), true);
+        return {
+          state,
+          value: returnValue,
+          splitOutputs: [
+            { state: normalSplitState, value: returnValue },
+            { state: throwSplitState, value: D.bottom() },
+          ],
+        };
       }
     }
     return { state, value: returnValue };
@@ -64763,6 +64988,59 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const tagB = exactJsTypeTag(b);
     if (tagA && tagB && tagA !== tagB) {
       return D.withFormula(D.concrete(op === '!==', 'boolean', loc), SMT.mkConst(op === '!=='));
+    }
+  }
+
+  // ECMA-262 §7.2.14 (IsLooselyEqual) with null/undefined: `x == null` /
+  // `x == undefined` is true iff `x` is null, undefined, or an [[IsHTMLDDA]]
+  // exotic object (`document.all`). Any provably non-nullish JS value
+  // (primitive string/number/boolean/bigint/symbol, closure, non-Proxy heap
+  // object, or Disjunct thereof) is guaranteed `!= null` and `!= undefined`.
+  if (op === '==' || op === '!=') {
+    const isDefNullish = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return false;
+      if (v.kind === D.V.DISJUNCT) {
+        return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isDefNullish);
+      }
+      if (v.kind === D.V.CONCRETE) return v.value === null || v.value === undefined;
+      if (v.kind === D.V.ONE_OF) {
+        return Array.isArray(v.values) && v.values.length > 0 && v.values.every(x => x === null || x === undefined);
+      }
+      return false;
+    };
+    const isDefNonNullish = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return false;
+      if (v.kind === D.V.DISJUNCT) {
+        return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isDefNonNullish);
+      }
+      if (v.kind === D.V.CONCRETE) return v.value !== null && v.value !== undefined;
+      if (v.kind === D.V.ONE_OF) {
+        return Array.isArray(v.values) && v.values.length > 0 && v.values.every(x => x !== null && x !== undefined);
+      }
+      if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+          v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
+        return true;
+      }
+      if (v.kind === D.V.OBJECT) {
+        return v.typeName !== 'Proxy' && v.typeName !== 'HTMLAllCollection';
+      }
+      if (v.kind === D.V.OPAQUE) {
+        if (v.boundCall || v.strPattern) return true;
+        const tn = v.typeName;
+        if (!tn || tn === 'HTMLAllCollection') return false;
+        return tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+          tn === 'BigInt' || tn === 'Symbol' || tn === 'Function' ||
+          tn.startsWith('Global');
+      }
+      return false;
+    };
+    const aNullish = isDefNullish(a);
+    const bNullish = isDefNullish(b);
+    if (aNullish && bNullish) {
+      return D.withFormula(D.concrete(op === '==', 'boolean', loc), SMT.mkConst(op === '=='));
+    }
+    if ((aNullish && isDefNonNullish(b)) || (bNullish && isDefNonNullish(a))) {
+      return D.withFormula(D.concrete(op === '!=', 'boolean', loc), SMT.mkConst(op === '!='));
     }
   }
 
@@ -66046,6 +66324,41 @@ function classBodyMember(state, protoObjId, prop, mapName) {
   return undefined;
 }
 
+// Resolve the [[Prototype]] object ID of a class prototype (`O:cls:...:proto`):
+// returns `undefined` if `protoObjId` does not correspond to a live Class cell,
+// `null` for `class C extends null`, or the parent prototype ID string
+// (`parentCls + ':proto'`, `parentCtor.prototype`, `'builtin:<Base>.prototype'`,
+// or `'builtin:Object.prototype'`).
+function classProtoParentId(state, protoObjId) {
+  if (typeof protoObjId !== 'string' || !protoObjId.endsWith(CLASS_PROTO_SUFFIX)) return undefined;
+  const clsId = protoObjId.slice(0, -CLASS_PROTO_SUFFIX.length);
+  const cls = D.overlayGet(state.heap, clsId);
+  if (!cls || cls.kind !== 'Class') return undefined;
+  const parent = D.cellMeta(cls, 'parent');
+  if (parent && parent.kind === D.V.OBJECT && parent.objId) {
+    const pc = D.overlayGet(state.heap, parent.objId);
+    if (pc && pc.kind === 'Class') return parent.objId + CLASS_PROTO_SUFFIX;
+    if (pc && pc.fields && pc.fields.prototype &&
+        pc.fields.prototype.kind === D.V.OBJECT && pc.fields.prototype.objId) {
+      return pc.fields.prototype.objId;
+    }
+    return parent.objId + CLASS_PROTO_SUFFIX;
+  }
+  if (parent && parent.kind === D.V.CLOSURE && parent.fnCell) {
+    const fc = D.overlayGet(state.heap, parent.fnCell);
+    if (fc && fc.fields && fc.fields.prototype &&
+        fc.fields.prototype.kind === D.V.OBJECT && fc.fields.prototype.objId) {
+      return fc.fields.prototype.objId;
+    }
+    return parent.fnCell + CLASS_PROTO_SUFFIX;
+  }
+  if (parent && parent.kind === D.V.CONCRETE && parent.value === null) {
+    return null;
+  }
+  if (cls.builtinBase) return 'builtin:' + cls.builtinBase + '.prototype';
+  return 'builtin:Object.prototype';
+}
+
 // Find all accessor closures for `prop` on a receiver (supporting
 // multi-variant Disjunct accessors). An own data property of the
 // same name wins: a class that assigns `this.v = …` in its
@@ -66085,6 +66398,10 @@ function accessorClosures(state, obj, kind, prop, namespace) {
   const accMap = namespace === 'symbol'
     ? (kind === 'set' ? 'symbolSetters' : 'symbolGetters')
     : (kind === 'set' ? 'setters' : 'getters');
+  const bodyDataMap = namespace === 'symbol' ? 'protoSymbols' : 'protoFields';
+  const bodyAccMap = namespace === 'symbol'
+    ? (kind === 'set' ? 'protoSymbolSetters' : 'protoSymbolGetters')
+    : (kind === 'set' ? 'protoSetters' : 'protoGetters');
   const seen = new Set();
   const work = [obj.objId];
   const foundClosures = [];
@@ -66094,17 +66411,44 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     if (!curId || seen.has(curId)) continue;
     seen.add(curId);
     const cell = curId === obj.objId ? ownCell : D.overlayGet(state.heap, curId);
-    if (!cell) continue;
-    if (D.cellMapGet(cell, dataMap, prop) !== undefined) continue;
-    const accVal = D.cellMapGet(cell, accMap, prop);
-    if (accVal !== undefined) {
-      const cls = closuresOf(accVal);
-      for (let ci = 0; ci < cls.length; ci++) {
-        const key = cls[ci].functionId || cls[ci];
-        if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+    if (cell) {
+      if (D.cellMapGet(cell, dataMap, prop) !== undefined) continue;
+      const accVal = D.cellMapGet(cell, accMap, prop);
+      if (accVal !== undefined) {
+        const cls = closuresOf(accVal);
+        for (let ci = 0; ci < cls.length; ci++) {
+          const key = cls[ci].functionId || cls[ci];
+          if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+        }
+        continue;
       }
-      continue;
     }
+    if (typeof curId === 'string' && curId.endsWith(CLASS_PROTO_SUFFIX)) {
+      const clsCell = D.overlayGet(state.heap, curId.slice(0, -CLASS_PROTO_SUFFIX.length));
+      if (clsCell && clsCell.kind === 'Class') {
+        if (D.cellMapGet(clsCell, bodyDataMap, prop) !== undefined) continue;
+        const bAcc = D.cellMapGet(clsCell, bodyAccMap, prop);
+        if (bAcc !== undefined) {
+          const cls = closuresOf(bAcc);
+          for (let ci = 0; ci < cls.length; ci++) {
+            const key = cls[ci].functionId || cls[ci];
+            if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+          }
+          continue;
+        }
+        const nextProtos = cell ? D.cellProtoIds(cell) : [];
+        if (nextProtos.length > 0) {
+          for (let pi = 0; pi < nextProtos.length; pi++) {
+            if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
+          }
+        } else {
+          const pp = classProtoParentId(state, curId);
+          if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
+        }
+        continue;
+      }
+    }
+    if (!cell) continue;
     const nextProtos = D.cellProtoIds(cell);
     for (let pi = 0; pi < nextProtos.length; pi++) {
       if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
@@ -66470,6 +66814,7 @@ module.exports = {
   accessorClosures,
   classPrototypeCells,
   classBodyMember,
+  classProtoParentId,
   implicitCallInstr,
   iteratedElementType,
   iteratedElementTypeForValue,
@@ -66722,7 +67067,7 @@ function createProps(deps) {
   const {
     hasOwn, dbRoot, dbType, mergeLabelSets, unwrapPromiseValue,
     accessorClosures, CLASS_PROTO_SUFFIX, classPrototypeCells, classBodyMember,
-    invokeAccessor, implicitCallInstr, iteratedElementType, iteratedElementTypeForValue,
+    classProtoParentId, invokeAccessor, implicitCallInstr, iteratedElementType, iteratedElementTypeForValue,
     DEFAULT_ITERATOR_METHOD, RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES,
     markMayThrow, markDefiniteThrow, receiverNullishThrowKind,
     coerceObjectToPrimitive, markEscapedObjIds, markEscapedArgsValue,
@@ -67212,20 +67557,54 @@ function createProps(deps) {
         anyMissed = true;
       }
     }
+    const bodyMap = targetMap === 'symbols' ? 'protoSymbols' : 'protoFields';
     while (work.length > 0) {
       const curId = work.pop();
       if (visited.has(curId)) continue;
       visited.add(curId);
       const c = D.overlayGet(state.heap, curId);
+      if (c) {
+        const hit = D.cellMapGet(c, targetMap, propName);
+        if (hit !== undefined) {
+          foundVal = foundVal ? D.join(foundVal, hit, db) : hit;
+          anyFound = true;
+          continue;
+        }
+      }
+      if (typeof curId === 'string' && curId.endsWith(CLASS_PROTO_SUFFIX)) {
+        const cls = D.overlayGet(state.heap, curId.slice(0, -CLASS_PROTO_SUFFIX.length));
+        if (cls && cls.kind === 'Class') {
+          const bodyHit = D.cellMapGet(cls, bodyMap, propName);
+          if (bodyHit !== undefined) {
+            foundVal = foundVal ? D.join(foundVal, bodyHit, db) : bodyHit;
+            anyFound = true;
+            continue;
+          }
+          const nextProtos = c ? D.cellProtos(c) : [];
+          if (nextProtos.length > 0) {
+            if (c.protoUnknown) { allEndAtNull = false; anyMissed = true; }
+            for (let i = 0; i < nextProtos.length; i++) {
+              const np = nextProtos[i];
+              if (np === null) anyMissed = true;
+              else if (typeof np === 'string' && !visited.has(np)) work.push(np);
+            }
+          } else {
+            const pp = classProtoParentId(state, curId);
+            if (typeof pp === 'string') {
+              if (!visited.has(pp)) work.push(pp);
+            } else if (pp === null) {
+              anyMissed = true;
+            } else {
+              allEndAtNull = false;
+              anyMissed = true;
+            }
+          }
+          continue;
+        }
+      }
       if (!c) {
         allEndAtNull = false;
         anyMissed = true;
-        continue;
-      }
-      const hit = D.cellMapGet(c, targetMap, propName);
-      if (hit !== undefined) {
-        foundVal = foundVal ? D.join(foundVal, hit, db) : hit;
-        anyFound = true;
         continue;
       }
       const nextProtos = D.cellProtos(c);
@@ -80494,7 +80873,7 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const RX = require('../../regex.js');
-const { accessorClosures } = require('../primitives.js');
+const { accessorClosures, classProtoParentId } = require('../primitives.js');
 const { noteAccessorClosures } = require('../effects.js');
 
 function createObjectBuiltins(deps) {
@@ -82042,6 +82421,12 @@ function createObjectBuiltins(deps) {
                   }
                   return pAcc;
                 }
+              }
+              const classParentProto = classProtoParentId(state, v.objId);
+              if (classParentProto !== undefined) {
+                return classParentProto === null
+                  ? D.concrete(null, 'null', loc)
+                  : D.objectRef(classParentProto, 'Object', loc);
               }
               if (c && (c.kind === 'Array' || v.typeName === 'Array')) {
                 const protoId = 'builtin:Array.prototype';

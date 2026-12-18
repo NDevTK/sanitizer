@@ -416,6 +416,59 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
   }
 
+  // ECMA-262 §7.2.14 (IsLooselyEqual) with null/undefined: `x == null` /
+  // `x == undefined` is true iff `x` is null, undefined, or an [[IsHTMLDDA]]
+  // exotic object (`document.all`). Any provably non-nullish JS value
+  // (primitive string/number/boolean/bigint/symbol, closure, non-Proxy heap
+  // object, or Disjunct thereof) is guaranteed `!= null` and `!= undefined`.
+  if (op === '==' || op === '!=') {
+    const isDefNullish = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return false;
+      if (v.kind === D.V.DISJUNCT) {
+        return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isDefNullish);
+      }
+      if (v.kind === D.V.CONCRETE) return v.value === null || v.value === undefined;
+      if (v.kind === D.V.ONE_OF) {
+        return Array.isArray(v.values) && v.values.length > 0 && v.values.every(x => x === null || x === undefined);
+      }
+      return false;
+    };
+    const isDefNonNullish = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return false;
+      if (v.kind === D.V.DISJUNCT) {
+        return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isDefNonNullish);
+      }
+      if (v.kind === D.V.CONCRETE) return v.value !== null && v.value !== undefined;
+      if (v.kind === D.V.ONE_OF) {
+        return Array.isArray(v.values) && v.values.length > 0 && v.values.every(x => x !== null && x !== undefined);
+      }
+      if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+          v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
+        return true;
+      }
+      if (v.kind === D.V.OBJECT) {
+        return v.typeName !== 'Proxy' && v.typeName !== 'HTMLAllCollection';
+      }
+      if (v.kind === D.V.OPAQUE) {
+        if (v.boundCall || v.strPattern) return true;
+        const tn = v.typeName;
+        if (!tn || tn === 'HTMLAllCollection') return false;
+        return tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+          tn === 'BigInt' || tn === 'Symbol' || tn === 'Function' ||
+          tn.startsWith('Global');
+      }
+      return false;
+    };
+    const aNullish = isDefNullish(a);
+    const bNullish = isDefNullish(b);
+    if (aNullish && bNullish) {
+      return D.withFormula(D.concrete(op === '==', 'boolean', loc), SMT.mkConst(op === '=='));
+    }
+    if ((aNullish && isDefNonNullish(b)) || (bNullish && isDefNonNullish(a))) {
+      return D.withFormula(D.concrete(op === '!=', 'boolean', loc), SMT.mkConst(op === '!='));
+    }
+  }
+
   const mkFolded = (vals) => {
     const uniq = [];
     for (let i = 0; i < vals.length; i++) {

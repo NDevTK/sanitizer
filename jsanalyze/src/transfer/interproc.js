@@ -9,6 +9,7 @@
 
 const { OP } = require('../ir.js');
 const D = require('../domain.js');
+const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
 const TDB = require('../typedb.js');
 const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
@@ -2018,6 +2019,39 @@ function createInterproc(deps) {
     const argObjSites = new Set();
     const nonEmptyArgObjSites = new Set();
     const argScalars = new Set();
+    const argFnIds = new Set();
+    const capFnIds = new Set();
+    const collectFnIdsFromValue = (v, outSet, allowOneHopObj) => {
+      if (!v) return;
+      if (v.boundCall && v.boundCall.callee) {
+        collectFnIdsFromValue(v.boundCall.callee, outSet, false);
+      }
+      if (v.kind === D.V.CLOSURE && v.functionId) {
+        outSet.add(v.functionId);
+        return;
+      }
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          collectFnIdsFromValue(v.variants[vi], outSet, allowOneHopObj);
+        }
+        return;
+      }
+      if (allowOneHopObj && v.kind === D.V.OBJECT && v.objId && state && state.heap) {
+        const cell = D.overlayGet(state.heap, v.objId);
+        if (!cell || D.cellMeta(cell, 'widened')) return;
+        if (cell.kind === 'ClosureCell') {
+          if (cell.fields && cell.fields.value) {
+            collectFnIdsFromValue(cell.fields.value, outSet, false);
+          }
+          return;
+        }
+        if ((cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') && cell.fields) {
+          for (const fk in cell.fields) {
+            collectFnIdsFromValue(cell.fields[fk], outSet, false);
+          }
+        }
+      }
+    };
     const isEmptyOrWidenedContainer = (objId) => {
       if (!state || !state.heap || !objId) return false;
       const c = D.overlayGet(state.heap, objId);
@@ -2047,6 +2081,7 @@ function createInterproc(deps) {
     };
     const collectArgIdentity = (v) => {
       if (!v) return;
+      collectFnIdsFromValue(v, argFnIds, false);
       if (v.kind === D.V.OBJECT && v.objId) {
         argObjIds.add(v.objId);
         const bs = baseObjSite(v.objId);
@@ -2080,6 +2115,13 @@ function createInterproc(deps) {
     if (effArgsForCall) {
       for (let ai = 0; ai < effArgsForCall.length; ai++) collectArgIdentity(effArgsForCall[ai]);
     }
+    if (closureCaptures && closureCaptures.length > 0) {
+      for (let ci = 0; ci < closureCaptures.length; ci++) {
+        const cap = closureCaptures[ci];
+        if (!cap || cap.innerReg == null) continue;
+        collectFnIdsFromValue(D.getReg(calleeInit, cap.innerReg), capFnIds, true);
+      }
+    }
     let activeForInKey = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
     if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
       const topFrame = state.callStack[state.callStack.length - 1];
@@ -2101,6 +2143,8 @@ function createInterproc(deps) {
       argObjSites,
       nonEmptyArgObjSites,
       argScalars,
+      argFnIds,
+      capFnIds,
       argVals: effArgsForCall ? effArgsForCall.slice() : [],
       thisVal: thisValue || null,
       rootHeap: isRecursive ? null : state.heap,
@@ -2519,7 +2563,7 @@ function createInterproc(deps) {
       }
       hasDiscriminatedExitSplits = (() => {
         if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive || ctx._callbackFixpointWidening) return false;
-        if (!calleeResult || calleeResult.alwaysThrows || calleeResult.thrownValue || calleeResult.mayThrow) return false;
+        if (!calleeResult || calleeResult.alwaysThrows) return false;
         const evs = calleeResult.exitVariants;
         const ervs = calleeResult.exitVariantReturns;
         if (!evs || evs.length < 2 || !ervs || ervs.length !== evs.length) return false;
@@ -2555,9 +2599,29 @@ function createInterproc(deps) {
         for (let vi = 1; vi < ervs.length; vi++) {
           if (sanSig(ervs[vi]) !== rvSig0) { hasSanOrTaintSplit = true; break; }
         }
+        const valueTypeTag = (v) => {
+          if (!v || v.kind === D.V.BOTTOM) return null;
+          if (v.kind === D.V.CONCRETE) return v.value === null ? 'null' : typeof v.value;
+          if (v.kind === D.V.OBJECT) return 'object';
+          if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return 'function';
+          if (v.kind === D.V.INTERVAL) return 'number';
+          if (v.kind === D.V.ONE_OF && v.typeName) return v.typeName;
+          if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+            let uniform = null;
+            for (let i = 0; i < v.variants.length; i++) {
+              const t = valueTypeTag(v.variants[i]);
+              if (t === null) return null;
+              if (uniform === null) uniform = t;
+              else if (uniform !== t) return null;
+            }
+            return uniform;
+          }
+          return null;
+        };
         let hasDiscriminator = false;
         const tr0 = D.truthiness(ervs[0]);
         const conc0 = (ervs[0] && ervs[0].kind === D.V.CONCRETE) ? ervs[0].value : Symbol('nc');
+        const tag0 = valueTypeTag(ervs[0]);
         for (let vi = 1; vi < ervs.length; vi++) {
           const tri = D.truthiness(ervs[vi]);
           if (tr0 !== null && tri !== null && tr0 !== tri) { hasDiscriminator = true; break; }
@@ -2565,8 +2629,16 @@ function createInterproc(deps) {
             hasDiscriminator = true;
             break;
           }
+          const tagi = valueTypeTag(ervs[vi]);
+          if (tag0 !== null && tagi !== null && tag0 !== tagi) {
+            hasDiscriminator = true;
+            break;
+          }
         }
-        if (!hasSanOrTaintSplit || !hasDiscriminator) {
+        const hasDirectReturnDiscriminator = hasDiscriminator;
+        const calleeCanThrow = !!(calleeResult.mayThrow || calleeResult.thrownValue);
+        if (calleeCanThrow && !hasDirectReturnDiscriminator) return false;
+        if (!calleeCanThrow && (!hasSanOrTaintSplit || !hasDiscriminator)) {
           for (const oid of candObjIds) {
             const cells = new Array(evs.length);
             const allKeys = new Set();
@@ -2721,6 +2793,16 @@ function createInterproc(deps) {
             readSnap[si++] = rc;
           }
         }
+        const freshExitPath = (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
+        const freshThrownPath = (calleeResult && calleeResult.thrownPath) || null;
+        const freshHasThrown = !!(calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM);
+        const freshStrengthenedPath = !!(
+          !calleeFn.isAsync && !calleeFn.isGenerator &&
+          calleeResult && !calleeResult.alwaysThrows && freshHasThrown &&
+          freshExitPath !== null &&
+          freshExitPath !== callerPath &&
+          !(callerPath && SMT.astEquals(SMT.astOf(callerPath), SMT.astOf(freshExitPath)))
+        );
         const cacheEntry = {
           exitHeap: heapClean ? null : rawExitHeap,
           writtenHeapKeys,
@@ -2736,11 +2818,14 @@ function createInterproc(deps) {
           returnValue: calleeResult.returnValue,
           thrownValue: calleeResult.thrownValue || null,
           thrownHeap: thrownClean ? null : rawThrownHeap,
+          exitPath: freshExitPath,
+          thrownPath: freshThrownPath,
           alwaysThrows: !!calleeResult.alwaysThrows,
           mayThrow: !!calleeResult.mayThrow,
           heapClean,
         };
-        const pathInvariant = (ctx._pathObsSeq || 0) === pathObsBefore && cbsAfter === cbsBefore;
+        const pathInvariant = (ctx._pathObsSeq || 0) === pathObsBefore &&
+          cbsAfter === cbsBefore && !freshStrengthenedPath;
         if (!readCellHasRefinedProps) {
           const effStoreKey = (isPureStore && pathInvariant && pureAnyPathKey) ? pureAnyPathKey : storeKey;
           calleeFn._summaryCache.set(effStoreKey, cacheEntry);
@@ -2761,10 +2846,23 @@ function createInterproc(deps) {
         calleeResult = Object.assign({}, calleeResult, {
           exitHeap: rawExitHeap,
           thrownHeap: rawThrownHeap,
+          exitPath: (calleeResult.exitState && calleeResult.exitState.path) || null,
+          thrownPath: calleeResult.thrownPath || null,
           envSnapshot: freshEnvSnapshot,
         });
       }
     }
+    const calleeExitPath = (calleeResult && calleeResult.exitPath) ||
+      (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
+    const calleeThrownPath = (calleeResult && calleeResult.thrownPath) || null;
+    const hasCalleeThrown = !!(calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM);
+    const hasStrongerExitPath = !!(
+      !calleeFn.isAsync && !calleeFn.isGenerator &&
+      calleeResult && !calleeResult.alwaysThrows && hasCalleeThrown &&
+      calleeExitPath !== null &&
+      calleeExitPath !== callerPath &&
+      !(callerPath && SMT.astEquals(SMT.astOf(callerPath), SMT.astOf(calleeExitPath)))
+    );
     // Adopt the callee's heap writes so method-body side
     // effects on `this` are visible to the caller. We only
     // replace the heap if the callee actually wrote something
@@ -2772,7 +2870,7 @@ function createInterproc(deps) {
     // parent is the caller's original heap (or a heapClean
     // pure cache hit), there are no new writes and we keep
     // the caller's heap reference unchanged.
-    const preCallState = hasDiscriminatedExitSplits ? D.freezeState(state) : null;
+    const preCallState = (hasDiscriminatedExitSplits || hasStrongerExitPath) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
     if (cacheHit && calleeResult && calleeResult.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
@@ -2827,6 +2925,7 @@ function createInterproc(deps) {
       });
       state = writeHeapCell(state, calleeEnvCellId, envCell);
     }
+    const normalPostState = (hasStrongerExitPath && !hasDiscriminatedExitSplits) ? D.freezeState(state) : null;
     // Merge only cells/fields that were actually created or modified along the
     // callee's throw path (relative to `preCallHeap`) so thrown error objects
     // and pre-throw mutations stay visible to enclosing `catch` blocks without
@@ -3080,12 +3179,53 @@ function createInterproc(deps) {
         if (ev.path !== vs.path) {
           vs = D.withPath(vs, ev.path);
         }
+        if (!calleeFn.isAsync) {
+          if (thrownValue && thrownValue.kind !== D.V.BOTTOM) {
+            vs = D.addPendingThrown(vs, thrownValue);
+          } else if (calleeMayThrow) {
+            vs = markMayThrow(vs);
+          }
+        }
         const vv = calleeResult.exitVariantReturns[vi] || D.concrete(undefined, undefined, loc);
         markEscapedArgsValue(ctx, vv, true);
         splitOutputs.push({ state: vs, value: vv });
       }
       if (splitOutputs.length >= 2) {
         return { state, value: returnValue, splitOutputs };
+      }
+    }
+    if (hasStrongerExitPath && preCallState && normalPostState) {
+      const hasThrow = !!(calleeMayThrow || (thrownValue && thrownValue.kind !== D.V.BOTTOM));
+      if (!hasThrow) {
+        state = D.withPath(state, calleeExitPath);
+      } else {
+        const normalSplitState = D.withPath(normalPostState, calleeExitPath);
+        let throwSplitState = preCallState;
+        if (isFpHit && calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
+          throwSplitState = D.withHeap(throwSplitState, D.overlayMergeMap(throwSplitState.heap, calleeResult.thrownPatch));
+        } else if (calleeResult.thrownHeap && calleeResult.thrownHeap !== preCallHeap &&
+            !isEmptyOverlayOver(calleeResult.thrownHeap, preCallHeap)) {
+          const nextThHeap = parentReadLog !== undefined
+            ? D.overlayWithReadLog(calleeResult.thrownHeap, parentReadLog)
+            : calleeResult.thrownHeap;
+          throwSplitState = D.withHeap(throwSplitState, nextThHeap);
+        }
+        const effThrownPath = calleeThrownPath || callerPath || null;
+        if (effThrownPath !== throwSplitState.path) {
+          throwSplitState = D.withPath(throwSplitState, effThrownPath);
+        }
+        const effErr = (thrownValue && thrownValue.kind !== D.V.BOTTOM)
+          ? thrownValue
+          : D.opaque([], 'Error', loc);
+        throwSplitState = D.setDefiniteThrow(D.addPendingThrown(throwSplitState, effErr, ctx.typeDB), true);
+        return {
+          state,
+          value: returnValue,
+          splitOutputs: [
+            { state: normalSplitState, value: returnValue },
+            { state: throwSplitState, value: D.bottom() },
+          ],
+        };
       }
     }
     return { state, value: returnValue };
