@@ -1671,25 +1671,52 @@ function createSinks(deps) {
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = ai < prev.args.length ? prev.args[ai] : null;
         const ca = ai < snappedArgs.length ? snappedArgs[ai] : null;
-        if (pa === ca) continue;
+        if (pa === ca && !(prev._argAcc && prev._argAcc[ai])) continue;
         if (pa && ca) {
           if (!needsHeapSnapshot && !pa.props && !pa.entries && !pa.blobContent &&
               !ca.props && !ca.entries && !ca.blobContent) {
-            if (!D.leq(ca, pa, ctx.typeDB)) {
-              prev.args[ai] = D.join(pa, ca, ctx.typeDB);
+            if (!prev._argAcc) {
+              prev._argAcc = [];
+              prev._argSeen = [];
+            }
+            let acc = prev._argAcc[ai];
+            let seen = prev._argSeen[ai];
+            if (!acc) {
+              acc = [pa];
+              seen = new Set([pa]);
+              prev._argAcc[ai] = acc;
+              prev._argSeen[ai] = seen;
+            }
+            if (!seen.has(ca)) {
+              seen.add(ca);
+              acc.push(ca);
             }
           } else {
-            prev.args[ai] = joinCallArgWithProps(pa, ca);
+            let basePa = pa;
+            if (prev._argAcc && prev._argAcc[ai]) {
+              const acc = prev._argAcc[ai];
+              basePa = acc.length === 1 ? acc[0] : D.joinMany(acc, ctx.typeDB);
+              prev._argAcc[ai] = null;
+              prev._argSeen[ai] = null;
+            }
+            prev.args[ai] = joinCallArgWithProps(basePa, ca);
           }
-        } else {
-          prev.args[ai] = pa || ca;
+        } else if (ca && !pa) {
+          prev.args[ai] = ca;
         }
       }
-      if (thisValue && prev.thisArg !== thisValue) {
+      if (thisValue && (prev.thisArg !== thisValue || prev._thisAcc)) {
         if (!prev.thisArg) {
           prev.thisArg = thisValue;
-        } else if (!D.leq(thisValue, prev.thisArg, ctx.typeDB)) {
-          prev.thisArg = D.join(prev.thisArg, thisValue, ctx.typeDB);
+        } else {
+          if (!prev._thisAcc) {
+            prev._thisAcc = [prev.thisArg];
+            prev._thisSeen = new Set([prev.thisArg]);
+          }
+          if (!prev._thisSeen.has(thisValue)) {
+            prev._thisSeen.add(thisValue);
+            prev._thisAcc.push(thisValue);
+          }
         }
       }
       if (resolvedMeta && prev.resolved) {

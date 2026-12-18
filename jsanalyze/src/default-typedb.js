@@ -1274,15 +1274,18 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalFunctionCtor: {
+      builtinName: 'Function',
       construct: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
         effect: { kind: 'code-eval', form: 'function-ctor' },
+        returnType: 'Function',
       },
       call: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
         effect: { kind: 'code-eval', form: 'function-ctor' },
+        returnType: 'Function',
       },
     },
     GlobalSetTimeout: {

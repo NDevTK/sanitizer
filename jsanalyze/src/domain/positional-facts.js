@@ -871,9 +871,21 @@ function mergeSummaries(x, y) {
   };
 }
 
+const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
+
+function isTopSummary(s) {
+  return !!(s && s.built && !s.simple && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+}
+
 // Summary of an untainted Value (iterative over Disjunct variants).
 function trustedSummary(db, v) {
   if (!v || v.kind === V.BOTTOM) return TRUSTED_ATOM;
+  const dbKey = db || NO_DB_KEY;
+  let vm = _trustedSummaryMemo.get(dbKey);
+  if (vm) {
+    const hit = vm.get(v);
+    if (hit !== undefined) return hit;
+  }
   const vs = v.kind === V.DISJUNCT && Array.isArray(v.variants) ? v.variants : [v];
   let acc = null;
   const add = (s) => { acc = acc === null ? s : mergeSummaries(acc, s); };
@@ -883,14 +895,20 @@ function trustedSummary(db, v) {
     if (x.kind === V.CONCRETE) {
       add(typeof x.value === 'string' ? litSummary(db, x.value) : TRUSTED_ATOM);
     } else if (x.kind === V.ONE_OF && Array.isArray(x.values)) {
-      for (let j = 0; j < x.values.length; j++) {
-        add(typeof x.values[j] === 'string' ? litSummary(db, x.values[j]) : TRUSTED_ATOM);
+      const vals = x.values;
+      for (let j = 0; j < vals.length; j++) {
+        add(typeof vals[j] === 'string' ? litSummary(db, vals[j]) : TRUSTED_ATOM);
+        if (isTopSummary(acc)) break;
       }
     } else {
       add((x.sanitizedFor && summaryFromTokens(x.sanitizedFor)) || TRUSTED_ATOM);
     }
+    if (isTopSummary(acc)) break;
   }
-  return acc === null ? TRUSTED_ATOM : acc;
+  const res = acc === null ? TRUSTED_ATOM : acc;
+  if (!vm) { vm = new WeakMap(); _trustedSummaryMemo.set(dbKey, vm); }
+  vm.set(v, res);
+  return res;
 }
 
 function summaryTokens(s) {
@@ -976,8 +994,8 @@ function leqPositional(a, b, dbArg) {
   // Disjuncts are compared variant by variant by the domain.
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) return true;
   const bs = b.sanitizedFor || null;
-  const bH = findPrefixed(bs, H_PREFIX);
-  const bU = findPrefixed(bs, U_PREFIX);
+  const bH = bs ? findPrefixed(bs, H_PREFIX) : null;
+  const bU = bs ? findPrefixed(bs, U_PREFIX) : null;
   const bUnknownValue = !isLabelled(b) && bH === null && (b.kind === V.OPAQUE || b.kind === V.TOP);
   if (bH === null && bU === null && !bUnknownValue) return true;
   if (!a.sanitizedFor && !carriesText(a)) {

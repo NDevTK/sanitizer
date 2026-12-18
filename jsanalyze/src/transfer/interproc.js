@@ -551,10 +551,9 @@ function createInterproc(deps) {
         const live = D.getReg(state, instr.liveBindings[c.slotKey]);
         if (live && live.kind !== D.V.BOTTOM) return live;
       }
-      if (ctx._liveSlots && ctx._liveSlots[c.slotKey] != null) {
-        const ancestorVal = ctx._liveSlots[c.slotKey];
-        if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) return ancestorVal;
-      }
+      if (ctx._slotReadLog) ctx._slotReadLog.add(c.slotKey);
+      const ancestorVal = readLiveSlotFrame(ctx._liveSlots, c.slotKey);
+      if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) return ancestorVal;
       // Escaped closure reading a hoisted or reassigned outer lexical binding
       // (e.g. UMD/IIFE factory `var e = {}; e = function() { new e.Req(); }; e.Req = R; return e;`):
       // consult the persisted lexical environment cell(s) on the heap once the
@@ -580,9 +579,74 @@ function createInterproc(deps) {
     return null;
   }
 
-  // Build merged live-slot values map for a call site so nested
-  // helper calls inside a closure's defining function still observe
-  // the defining function's live mutated bindings.
+  const LIVE_SLOT_FRAME_TAG = Symbol('LiveSlotFrame');
+
+  function readLiveSlotFrame(frame, sk) {
+    if (!frame) return undefined;
+    if (frame.tag !== LIVE_SLOT_FRAME_TAG) return frame[sk];
+    if (frame.onlyKeys && !frame.onlyKeys.has(sk)) return undefined;
+    if (frame.cache && Object.prototype.hasOwnProperty.call(frame.cache, sk)) {
+      return frame.cache[sk];
+    }
+    let cur = frame;
+    let res = undefined;
+    while (cur) {
+      if (cur.tag !== LIVE_SLOT_FRAME_TAG) {
+        res = cur[sk];
+        break;
+      }
+      if (cur.onlyKeys && !cur.onlyKeys.has(sk)) {
+        res = undefined;
+        break;
+      }
+      if (cur.cache && Object.prototype.hasOwnProperty.call(cur.cache, sk)) {
+        res = cur.cache[sk];
+        break;
+      }
+      let v = null;
+      if (cur.liveBindings && cur.liveBindings[sk] != null) {
+        v = D.getReg(cur.state, cur.liveBindings[sk]);
+      } else if (cur.finalSlots && cur.finalSlots[sk] != null && (!cur.capturedKeys || cur.capturedKeys.has(sk))) {
+        v = D.getReg(cur.state, cur.finalSlots[sk]);
+      }
+      if (v && v.kind !== D.V.BOTTOM) {
+        res = v;
+        break;
+      }
+      cur = cur.prev;
+    }
+    if (!frame.cache) frame.cache = Object.create(null);
+    frame.cache[sk] = res;
+    return res;
+  }
+
+  // O(1) live-slot lookup matching `buildMergedLiveSlots` without cloning all
+  // enclosing slots on summary-cache hits.
+  function lookupCallerLiveSlot(prev, state, liveBindings, finalSlots, capturedKeys, sk) {
+    let v = null;
+    if (liveBindings && liveBindings[sk] != null) {
+      v = D.getReg(state, liveBindings[sk]);
+    } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
+      v = D.getReg(state, finalSlots[sk]);
+    }
+    if (v && v.kind !== D.V.BOTTOM) return v;
+    return readLiveSlotFrame(prev, sk);
+  }
+
+  function callerShadowsLiveSlot(state, liveBindings, finalSlots, capturedKeys, sk) {
+    if (liveBindings && liveBindings[sk] != null) {
+      const v = D.getReg(state, liveBindings[sk]);
+      if (v && v.kind !== D.V.BOTTOM) return true;
+    } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
+      const v = D.getReg(state, finalSlots[sk]);
+      if (v && v.kind !== D.V.BOTTOM) return true;
+    }
+    return false;
+  }
+
+  // Build O(1) lazy linked live-slot frame for a call site so nested helper
+  // calls inside a closure's defining function still observe the defining
+  // function's live mutated bindings without copying 200+ enclosing UMD slots.
   function buildMergedLiveSlots(ctx, state, instr, onlyKeys) {
     if (onlyKeys && onlyKeys.size === 0) return null;
     const prev = ctx._liveSlots || null;
@@ -591,48 +655,22 @@ function createInterproc(deps) {
       : null;
     const finalSlots = (curFn && curFn._finalSlotRegs) || null;
     const liveBindings = (instr && instr.liveBindings) || null;
-    if (onlyKeys) {
-      let merged = null;
-      const capturedKeys = finalSlots ? getCapturedSlotKeySet(ctx) : null;
-      for (const sk of onlyKeys) {
-        let v = null;
-        if (liveBindings && liveBindings[sk] != null) {
-          v = D.getReg(state, liveBindings[sk]);
-        } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
-          v = D.getReg(state, finalSlots[sk]);
-        }
-        if (v && v.kind !== D.V.BOTTOM) {
-          if (!merged) merged = Object.create(null);
-          merged[sk] = v;
-        } else if (prev && prev[sk] !== undefined) {
-          if (!merged) merged = Object.create(null);
-          merged[sk] = prev[sk];
-        }
-      }
-      return merged;
+    if (!onlyKeys && !liveBindings && !finalSlots) return prev;
+    if (prev && prev.tag === LIVE_SLOT_FRAME_TAG && !onlyKeys && !prev.onlyKeys &&
+        prev.state === state && prev.liveBindings === liveBindings && prev.finalSlots === finalSlots) {
+      return prev;
     }
-    if (!liveBindings && !finalSlots) return prev;
-    const merged = prev ? Object.assign(Object.create(null), prev) : Object.create(null);
-    // Include captured slots from exited lexical blocks or earlier ES module
-    // frames within the active function (e.g. an ES module's `const p = () => b()`
-    // called later from an importing module after `module_exit` popped `b`'s frame).
-    if (finalSlots) {
-      const capturedKeys = getCapturedSlotKeySet(ctx);
-      for (const sk in finalSlots) {
-        if (capturedKeys && !capturedKeys.has(sk)) continue;
-        if (liveBindings && liveBindings[sk] != null) continue;
-        const v = D.getReg(state, finalSlots[sk]);
-        if (v && v.kind !== D.V.BOTTOM) merged[sk] = v;
-      }
-    }
-    if (liveBindings) {
-      for (const slotKey in liveBindings) {
-        const reg = liveBindings[slotKey];
-        const v = D.getReg(state, reg);
-        if (v && v.kind !== D.V.BOTTOM) merged[slotKey] = v;
-      }
-    }
-    return merged;
+    const capturedKeys = finalSlots ? getCapturedSlotKeySet(ctx) : null;
+    return {
+      tag: LIVE_SLOT_FRAME_TAG,
+      prev,
+      state,
+      liveBindings,
+      finalSlots,
+      capturedKeys,
+      onlyKeys: onlyKeys || null,
+      cache: null,
+    };
   }
 
   // registerCallable — the single registration entry point. Resolves
@@ -1912,8 +1950,6 @@ function createInterproc(deps) {
       }
     }
 
-    const argsFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, false);
-    const argsFingerprint = argsFpParts.full;
     const recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true);
     const recFp = recFpParts.full;
     const recParamsFp = recFpParts.noCaps;
@@ -2035,7 +2071,7 @@ function createInterproc(deps) {
     }
     const recursionFrame = {
       funcId: calleeFn.id,
-      argsFp: argsFingerprint,
+      argsFp: recFp,
       recFp,
       recParamsFp,
       isRecursive,
@@ -2096,21 +2132,50 @@ function createInterproc(deps) {
     // heap-independent and can cache across arbitrary heap tags.
     const eff = effectSummaryOf(ctx, calleeFn);
     let slotFilterKeys = eff.usedSlotKeys;
-    let accessorNeedsSlots = false;
     if (eff.accessesProps && slotFilterKeys !== null) {
       if (ctx._accessorSlotKeysWildcard) {
         slotFilterKeys = null;
-        accessorNeedsSlots = true;
       } else if (ctx._accessorSlotKeys && ctx._accessorSlotKeys.size > 0) {
         const combined = new Set(slotFilterKeys);
         for (const sk of ctx._accessorSlotKeys) combined.add(sk);
         slotFilterKeys = combined;
-        accessorNeedsSlots = true;
       }
     }
-    const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
+    const prevLiveSlots = ctx._liveSlots || null;
+    const parentSlotReadLog = ctx._slotReadLog || null;
+    const callerLiveBindings = (instr && instr.liveBindings) || null;
+    const callerFn = (ctx && ctx.module && ctx._currentFnId)
+      ? getFunctionById(ctx.module, ctx._currentFnId)
+      : null;
+    const callerFinalSlots = (callerFn && callerFn._finalSlotRegs) || null;
+    let _capturedKeysCache;
+    const getCallerCapturedKeys = () => {
+      if (_capturedKeysCache === undefined) {
+        _capturedKeysCache = callerFinalSlots ? getCapturedSlotKeySet(ctx) : null;
+      }
+      return _capturedKeysCache;
+    };
+    const matchSlotReadSnap = (slotSnap) => {
+      if (!slotSnap || slotSnap.length === 0) return true;
+      const ck = getCallerCapturedKeys();
+      for (let si = 0; si < slotSnap.length; si += 2) {
+        const curVal = lookupCallerLiveSlot(prevLiveSlots, state, callerLiveBindings, callerFinalSlots, ck, slotSnap[si]);
+        const cachedVal = slotSnap[si + 1];
+        if (curVal !== cachedVal && !(curVal && cachedVal && D.equals(curVal, cachedVal))) {
+          return false;
+        }
+      }
+      return true;
+    };
     const valueHasHeapHandle = (root) => {
       if (!root) return false;
+      if (root.kind === D.V.OBJECT || root.kind === D.V.CLOSURE ||
+          root.domCell || root.entityId || root.boundCall || root._promiseBox) {
+        return true;
+      }
+      if (!root.resolutionValue && !root.rejectionValue && root.kind !== D.V.DISJUNCT) {
+        return false;
+      }
       const stack = [root];
       const seen = new Set();
       while (stack.length > 0) {
@@ -2160,34 +2225,6 @@ function createInterproc(deps) {
     }
     const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
     const heapTag = heapIdentityTag(calleeInit.heap);
-    let effLiveSlotsKey = '';
-    if (cacheAllowed && mergedLiveSlots &&
-        ((closureCaptures && closureCaptures.length > 0) ||
-         eff.hasNestedFunc || eff.readsClosureSlots || accessorNeedsSlots)) {
-      if (slotFilterKeys !== null) {
-        const relKeys = [];
-        for (const sk of slotFilterKeys) {
-          if (mergedLiveSlots[sk] !== undefined) relKeys.push(sk);
-        }
-        if (closureCaptures && closureCaptures.length > 0) {
-          for (let ci = 0; ci < closureCaptures.length; ci++) {
-            const sk = closureCaptures[ci] && closureCaptures[ci].slotKey;
-            if (sk && mergedLiveSlots[sk] !== undefined && !slotFilterKeys.has(sk)) {
-              relKeys.push(sk);
-            }
-          }
-        }
-        if (relKeys.length > 0) {
-          relKeys.sort();
-          effLiveSlotsKey = relKeys.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k], true)).join(',');
-        }
-      } else {
-        const ks = Object.keys(mergedLiveSlots).sort();
-        if (ks.length > 0) {
-          effLiveSlotsKey = ks.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k], true)).join(',');
-        }
-      }
-    }
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
     // semantically identical calls whose inputs accumulated extra audit
     // `assumptionIds` across loop iterations still hit the summary cache; any
@@ -2205,6 +2242,8 @@ function createInterproc(deps) {
     // `_mutCount`, bump `_mutCount` on replay so caller `refinedProps` stay sound.
     const valHasRefinedProps = (root) => {
       if (!root || !ctx._hasRefinements) return false;
+      if (root.refinedProps) return true;
+      if (root.kind !== D.V.DISJUNCT) return false;
       const st = [root];
       const seen = new Set();
       while (st.length > 0) {
@@ -2233,25 +2272,20 @@ function createInterproc(deps) {
           }
         }
       }
-      if (!inputsHaveRefinedProps && mergedLiveSlots) {
-        for (const sk in mergedLiveSlots) {
-          if (valHasRefinedProps(mergedLiveSlots[sk])) { inputsHaveRefinedProps = true; break; }
-        }
-      }
     }
     const preEp = snapshotEpochs(ctx);
     const epochKey = epochCacheTag(preEp, inputsHaveRefinedProps);
     const pureCacheKey = heapIndependentInputs
-      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey)
+      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + epochKey)
       : null;
     const pureAnyPathKey = heapIndependentInputs
-      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*|s=' + effLiveSlotsKey + epochKey)
+      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*' + epochKey)
       : null;
-    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
+    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + epochKey;
     const siteCacheKey = baseCacheKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
-    const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
+    const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + epochKey;
     const fpSiteKey = fpBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
-    const fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*|s=' + effLiveSlotsKey + epochKey;
+    const fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*' + epochKey;
     const fpAnyPSiteKey = fpAnyPBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
     const parentReadLog = state.heap ? state.heap._readLog : undefined;
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
@@ -2263,32 +2297,66 @@ function createInterproc(deps) {
       if (pureCacheKey) {
         const hit = calleeFn._summaryCache.get(pureCacheKey) ||
           (pureAnyPathKey ? calleeFn._summaryCache.get(pureAnyPathKey) : null);
-        if (hit) { calleeResult = hit; cacheHit = true; }
+        if (hit && matchSlotReadSnap(hit.slotReadSnap)) { calleeResult = hit; cacheHit = true; }
       }
       if (!cacheHit) {
-        const hit = calleeFn._summaryCache.get(baseCacheKey) || calleeFn._summaryCache.get(siteCacheKey) || null;
-        if (hit) { calleeResult = hit; cacheHit = true; }
+        const bHit = calleeFn._summaryCache.get(baseCacheKey);
+        if (bHit && matchSlotReadSnap(bHit.slotReadSnap)) {
+          calleeResult = bHit;
+          cacheHit = true;
+        } else {
+          const sHit = calleeFn._summaryCache.get(siteCacheKey);
+          if (sHit && matchSlotReadSnap(sHit.slotReadSnap)) {
+            calleeResult = sHit;
+            cacheHit = true;
+          }
+        }
       }
       if (!cacheHit) {
-        // Read-footprint summary lookup: match across unrelated heap mutations
-        // whenever every cell read (or written) by the cached walk has the
-        // exact same frozen HeapCell reference in the current pre-call heap.
+        // Read-footprint summary lookup: match across unrelated heap and
+        // live-slot mutations whenever every heap cell and enclosing live slot
+        // actually read (or written) by the cached walk matches in the current
+        // pre-call state.
+        let heapLookupCache = null;
+        const readCellCached = (k) => {
+          if (heapLookupCache) {
+            const hit = heapLookupCache.get(k);
+            if (hit !== undefined) return hit === null ? undefined : hit;
+            const c = D.overlayGetRaw(rawPreCallHeap, k);
+            heapLookupCache.set(k, c === undefined ? null : c);
+            return c;
+          }
+          return D.overlayGetRaw(rawPreCallHeap, k);
+        };
         const matchFpBucket = (bKey) => {
           const bucket = calleeFn._summaryCache.get(bKey);
           if (!bucket) return null;
+          if (!heapLookupCache && bucket.length > 1) heapLookupCache = new Map();
           for (let bi = bucket.length - 1; bi >= 0; bi--) {
             const entry = bucket[bi];
             const snap = entry.readSnap;
             let ok = true;
-            for (let si = 0; si < snap.length; si += 2) {
-              const curCell = D.overlayGetRaw(rawPreCallHeap, snap[si]);
-              const cachedCell = snap[si + 1];
-              if (curCell !== cachedCell && !D.cellsEquivalentForCache(curCell, cachedCell)) {
+            const hotIdx = entry._hotIdx || 0;
+            if (hotIdx > 0 && hotIdx < snap.length) {
+              const hc = readCellCached(snap[hotIdx]);
+              const hCached = snap[hotIdx + 1];
+              if (hc !== hCached && !D.cellsEquivalentForCache(hc, hCached)) {
                 ok = false;
-                break;
               }
             }
-            if (ok) return entry;
+            if (ok) {
+              for (let si = 0; si < snap.length; si += 2) {
+                if (si === hotIdx && hotIdx > 0) continue;
+                const curCell = readCellCached(snap[si]);
+                const cachedCell = snap[si + 1];
+                if (curCell !== cachedCell && !D.cellsEquivalentForCache(curCell, cachedCell)) {
+                  entry._hotIdx = si;
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (ok && matchSlotReadSnap(entry.slotReadSnap)) return entry;
           }
           return null;
         };
@@ -2312,6 +2380,15 @@ function createInterproc(deps) {
           }
         } else if (!calleeResult.isPureHit) {
           parentReadLog._fullScan = true;
+        }
+      }
+      if (parentSlotReadLog && calleeResult.slotReadSnap && calleeResult.slotReadSnap.length > 0) {
+        const ck = getCallerCapturedKeys();
+        const ss = calleeResult.slotReadSnap;
+        for (let si = 0; si < ss.length; si += 2) {
+          if (!callerShadowsLiveSlot(state, callerLiveBindings, callerFinalSlots, ck, ss[si])) {
+            parentSlotReadLog.add(ss[si]);
+          }
         }
       }
       ctx.assumptions.raise(
@@ -2357,6 +2434,8 @@ function createInterproc(deps) {
     nextEnvCells[calleeFn.id] = calleeEnvCellId;
     const genYieldBag = calleeFn.isGenerator ? { items: [], exact: true } : null;
     if (!cacheHit) {
+      const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
+      const calleeSlotReadLog = (cacheAllowed || parentSlotReadLog) ? new Set() : null;
       // An arrow function has no `this` of its own: one that reads
       // `this` directly (rather than through its host's lexical
       // register) sits at the top level, where `this` is the global.
@@ -2369,6 +2448,7 @@ function createInterproc(deps) {
         _currentThisValue: calleeFn.isArrow ? null : (thisValue || null),
         _currentNewTarget: callNewTarget,
         _liveSlots: mergedLiveSlots,
+        _slotReadLog: calleeSlotReadLog,
         _envCells: nextEnvCells,
         _currentEffectiveArgs: effectiveArgs,
         _frameArgsIds: null,
@@ -2389,6 +2469,14 @@ function createInterproc(deps) {
           parentReadLog._fullScan = true;
         } else {
           for (const rk of calleeReadLog) parentReadLog.add(rk);
+        }
+      }
+      if (calleeSlotReadLog && parentSlotReadLog && calleeSlotReadLog.size > 0) {
+        const ck = getCallerCapturedKeys();
+        for (const sk of calleeSlotReadLog) {
+          if (!callerShadowsLiveSlot(state, callerLiveBindings, callerFinalSlots, ck, sk)) {
+            parentSlotReadLog.add(sk);
+          }
         }
       }
       const flowsAfter = ctx._flowEmitCount || 0;
@@ -2440,7 +2528,21 @@ function createInterproc(deps) {
             }
           }
         }
-        const isPureStore = !!(pureCacheKey && heapClean && !returnsObjRef);
+        let slotReadSnap = null;
+        let readCellHasRefinedProps = false;
+        if (calleeSlotReadLog && calleeSlotReadLog.size > 0) {
+          slotReadSnap = new Array(calleeSlotReadLog.size * 2);
+          let ssi = 0;
+          for (const sk of calleeSlotReadLog) {
+            const sv = (mergedLiveSlots && mergedLiveSlots[sk] !== undefined) ? mergedLiveSlots[sk] : undefined;
+            if (!inputsHaveRefinedProps && ctx._hasRefinements && sv && valHasRefinedProps(sv)) {
+              readCellHasRefinedProps = true;
+            }
+            slotReadSnap[ssi++] = sk;
+            slotReadSnap[ssi++] = sv;
+          }
+        }
+        const isPureStore = !!(pureCacheKey && heapClean && !returnsObjRef && !slotReadSnap);
         const storeKey = isPureStore
           ? pureCacheKey
           : ((heapClean || !returnsObjRef) ? baseCacheKey : siteCacheKey);
@@ -2454,7 +2556,6 @@ function createInterproc(deps) {
         let thrownPatch = null;
         const postEp = snapshotEpochs(ctx);
         const mutatedRefinements = postEp.mutCount !== preEp.mutCount;
-        let readCellHasRefinedProps = false;
         const canFpCache = !isPureStore && cbsAfter === cbsBefore &&
           calleeReadLog && !calleeReadLog._fullScan &&
           epochCacheTag(postEp, inputsHaveRefinedProps) === epochKey;
@@ -2506,6 +2607,8 @@ function createInterproc(deps) {
           deletedKeys,
           thrownPatch,
           readSnap: readCellHasRefinedProps ? null : readSnap,
+          slotReadSnap: readCellHasRefinedProps ? null : slotReadSnap,
+          _hotIdx: 0,
           mutatedRefinements,
           isPureHit: isPureStore,
           envSnapshot: freshEnvSnapshot,
@@ -3013,9 +3116,14 @@ function createInterproc(deps) {
       }
     }
     // Any other detached prototype method (`Array.prototype.slice.call(x)`,
-    // `String.prototype.trim.call(s)`, `Number.prototype.toFixed.call(n, 2)`):
+    // `String.prototype.trim.call(s)`, `Number.prototype.toFixed.call(n, 2)`,
+    // `Function.prototype.bind.call(fn, thisArg)`):
     // run the receiver-typed built-in model with the explicit `this`.
-    if (effThis && effCallee.methodName && effCallee.ownerType !== 'Function') {
+    if (effThis && effCallee.methodName &&
+        (effCallee.ownerType !== 'Function' ||
+         effCallee.methodName === 'call' ||
+         effCallee.methodName === 'apply' ||
+         effCallee.methodName === 'bind')) {
       const detachedInstr = {
         _id: instr._id,
         calleeName: null,

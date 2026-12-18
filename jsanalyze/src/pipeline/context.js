@@ -129,6 +129,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _currentThisValue: null,
     _currentNewTarget: null,
     _liveSlots: null,
+    _slotReadLog: null,
     _envCells: null,
     _currentHandlerContext: null,
     _currentEffectiveArgs: null,

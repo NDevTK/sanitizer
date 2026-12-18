@@ -4719,6 +4719,171 @@ const tests = [
       assertEqual(rRec.taintFlows.length, 1, 'mutually recursive parser must preserve taint through output accumulator');
     },
   },
+  {
+    name: 'design 54: D68 O(N log N) joinMany & deferred call-site joins, lazy live-slot read-footprint caching, ECMA-262 search/in/getOwnPropertyDescriptor/Function.prototype.bind, replaceCallbackFacts, weak concrete URL.href, & dom-convert ESM specEdits trace reuse',
+    async fn() {
+      const api = require('../src/index.js');
+      const D = require('../src/domain.js');
+      const domConvert = require('../consumers/dom-convert.js');
+      const { parseModule } = require('../src/parse.js');
+
+      // 1. D.joinMany matches sequential D.join across large primitive collections + labels.
+      const strVals = [];
+      for (let i = 0; i < 150; i++) strVals.push(D.concrete('ent_' + i, 'string'));
+      const manyStr = D.joinMany(strVals, api.defaultTypeDB);
+      assertEqual(manyStr.kind, D.V.ONE_OF, 'joinMany of 150 strings produces OneOf');
+      assertEqual(manyStr.values.length, 150, 'joinMany preserves all 150 distinct strings');
+      const mixed = D.joinMany([
+        D.concrete('a', 'string'),
+        D.concrete('b', 'string', null, new Set(['url'])),
+        D.concrete(1, 'number'),
+      ], api.defaultTypeDB);
+      assert(mixed.labels && mixed.labels.has('url'), 'joinMany preserves taint labels');
+      const withIds = D.withAssumptionIds(D.concrete('x', 'string'), [2, 5]);
+      assertEqual(D.withAssumptionIds(withIds, [2]), withIds, 'withAssumptionIds subset returns identical reference');
+
+      // 2. Lazy live-slot frames + exact _slotReadLog read-footprint caching soundness:
+      //    Mutating a captured outer binding between calls MUST NOT reuse the stale safe summary.
+      const rSlotSound = await api.analyze(`
+        (function () {
+          var shared = 'safe';
+          var unrelated = 0;
+          function emit() { document.getElementById('out').innerHTML = shared; }
+          function wrapper(n) { unrelated = n; return emit(); }
+          wrapper(1);
+          wrapper(2);
+          shared = location.hash.slice(1);
+          wrapper(3);
+        })();
+      `, { z3: false });
+      assertEqual(rSlotSound.partial, false, 'live-slot soundness test must complete cleanly');
+      assertEqual(rSlotSound.taintFlows.length, 1,
+        'mutating captured outer slot between calls must invalidate cached summary and report flow');
+
+      // 3. Deferred batch D.joinMany in recordCallSite preserves exact joined args & leaks zero internals.
+      const rBatchCalls = await api.analyze(`
+        var xs = ['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7'];
+        function seen(v) { return v; }
+        xs.forEach(function (item) { seen(item); });
+      `, { z3: false });
+      const seenCall = rBatchCalls.calls.find(c => c.callee && c.callee.calleeName === 'seen');
+      assert(seenCall && seenCall.args && seenCall.args[0], 'seen() call must be recorded in trace.calls');
+      assertEqual(seenCall.args[0].kind, D.V.ONE_OF, 'deferred joinMany must fold all 8 strings into OneOf');
+      assertEqual(seenCall.args[0].values.length, 8, 'deferred joinMany must preserve all 8 distinct string args');
+      assertEqual(seenCall._argAcc, undefined, 'internal _argAcc must not leak onto trace.calls');
+      assertEqual(seenCall._thisAcc, undefined, 'internal _thisAcc must not leak onto trace.calls');
+
+      // 4. Pure ECMA-262 built-in semantics: String.prototype.search, `in` on builtin prototypes,
+      //    Object.getOwnPropertyDescriptor on builtin prototypes/globals, & detached Function.prototype.bind.
+      const rEcma = await api.analyze(`
+        var idx1 = '<p>{{name}}</p>'.search(/\\{\\{/);
+        var idx2 = 'abc'.search();
+        var idx3 = 'abc'.search(/xyz/);
+        if (idx1 !== 3 || idx2 !== 0 || idx3 !== -1) document.body.innerHTML = location.hash;
+        var dynIdx = location.hash.search(/foo/);
+        if (dynIdx < -1) document.body.innerHTML = location.hash;
+
+        if (!('call' in Function.prototype)) document.body.innerHTML = location.hash;
+        if (!('slice' in Array.prototype)) document.body.innerHTML = location.hash;
+
+        var dCall = Object.getOwnPropertyDescriptor(Function.prototype, 'call');
+        var dApply = Object.getOwnPropertyDescriptor(Reflect, 'apply');
+        var dPlain = Object.getOwnPropertyDescriptor({}, 'hasOwnProperty');
+        if (!dCall || typeof dCall.value !== 'function' || dCall.enumerable !== false || dCall.writable !== true) {
+          document.body.innerHTML = location.hash;
+        }
+        if (!dApply || typeof dApply.value !== 'function') {
+          document.body.innerHTML = location.hash;
+        }
+        if (dPlain !== undefined) {
+          document.body.innerHTML = location.hash;
+        }
+
+        var uncurrySlice = Reflect.apply(Function.prototype.bind, Function.prototype.call, [String.prototype.slice]);
+        if (uncurrySlice('hello', 1, 3) !== 'el') {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rEcma.partial, false, 'ECMA-262 built-in semantics test must complete cleanly');
+      assertEqual(rEcma.taintFlows.length, 0,
+        'all ECMA-262 search/in/getOwnPropertyDescriptor/detached-bind assertions must fold cleanly with 0 flows');
+
+      // 5. Concrete weak URL.href assignment parses protocol cleanly without opaque fallback.
+      const rWeakUrl = await api.analyze(`
+        var u = new URL('https://base.example/');
+        if (Math.random() > 0.5) {
+          u.href = 'https://a.example/one';
+        } else {
+          u.href = 'https://b.example/two';
+        }
+        if (u.protocol !== 'https:') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rWeakUrl.taintFlows.length, 0, 'weak concrete URL.href writes must preserve protocol https:');
+
+      // 6. Sound TF.replaceCallbackFacts across multi-pass regex-callback encoders:
+      //    Safe hex-entity pass preserves HTML sanitization; unsafe callback re-introducing `<` reports flow.
+      const rCbSafe = await api.analyze(`
+        var h = location.hash.slice(1);
+        var hexEscape = function (cp) { return '&#x' + cp.toString(16).toUpperCase() + ';'; };
+        var s = h
+          .replace(/["&'<>\\x60]/g, function (c) { return hexEscape(c.charCodeAt(0)); })
+          .replace(/[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]/g, function (pair) {
+            var cp = (pair.charCodeAt(0) - 0xD800) * 0x400 + pair.charCodeAt(1) - 0xDC00 + 0x10000;
+            return hexEscape(cp);
+          })
+          .replace(/[^\\x20-\\x7E]/g, function (c) { return hexEscape(c.charCodeAt(0)); });
+        document.getElementById('safe').innerHTML = '<p>' + s + '</p>';
+      `, { z3: true });
+      assertEqual(rCbSafe.taintFlows.length, 0,
+        'multi-pass safe regex-callback HTML encoder must preserve sanitization (0 flows)');
+
+      const rCbUnsafe = await api.analyze(`
+        var h = location.hash.slice(1);
+        var s = h
+          .replace(/["&'<>\\x60]/g, function (c) { return '&#x' + c.charCodeAt(0).toString(16) + ';'; })
+          .replace(/[^\\x20-\\x7E]/g, function (c) { return '<x>' + c.charCodeAt(0) + '</x>'; });
+        document.getElementById('unsafe').innerHTML = '<p>' + s + '</p>';
+      `, { z3: true });
+      assertEqual(rCbUnsafe.taintFlows.length, 1,
+        'regex callback returning markup characters must NOT preserve HTML sanitization (soundness)');
+
+      // 7. dom-convert ESM specifier rewrite coordinate remapping + trace reuse:
+      //    When options.trace is pre-computed, rewriting a remote ES module import shifts
+      //    downstream innerHTML coordinates cleanly and converts the sink without re-analyzing.
+      const mockFetch = async (url) => ({
+        ok: true,
+        status: 200,
+        url,
+        headers: { get: () => 'application/javascript' },
+        text: async () => 'export function wrap(s) { return s; }',
+      });
+      const esmHtml = [
+        '<!DOCTYPE html>',
+        '<html><body><div id="out"></div>',
+        '<script type="module">',
+        'import { wrap } from "https://cdn.example.test/pkg@1.0.0/index.js";',
+        'const q = wrap(new URLSearchParams(location.search).get("q") || "");',
+        'document.getElementById("out").innerHTML = "<span class=\\"hi\\">" + q + "</span>";',
+        '</script></body></html>',
+      ].join('\n');
+      const preTrace = await api.analyze({ 'index.html': esmHtml }, {
+        contextUrl: 'https://example.com/',
+        fetchExternal: { fetch: mockFetch },
+        z3: false,
+      });
+      const converted = await domConvert.convertProject({ 'index.html': esmHtml }, {
+        trace: preTrace,
+        contextUrl: 'https://example.com/',
+        fetchExternal: { fetch: mockFetch },
+      });
+      assert(converted['index.js'], 'ESM dom-convert must extract index.js');
+      assert(converted['index.js'].includes('./external/cdn.example.test/pkg_1.0.0/index.js'),
+        'ESM dom-convert must rewrite remote specifier to vendored local path');
+      assert(!/\.innerHTML\b/.test(converted['index.js']),
+        'ESM dom-convert must convert downstream innerHTML sink using specEdit-shifted trace coordinates:\n' + converted['index.js']);
+      parseModule(converted['index.js'], 'index.js');
+    },
+  },
 ];
 
 module.exports = { tests };

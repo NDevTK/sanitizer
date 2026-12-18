@@ -386,9 +386,10 @@ function createEvalOps(deps) {
         }
       }
     }
-    // TypeDB host object property check (e.g. `"withCredentials" in xhr`,
-    // `"addEventListener" in window`).
-    if (includeProto && db && obj0 && obj0.kind === D.V.OPAQUE && obj0.typeName) {
+    // TypeDB host object / builtin prototype property check (e.g. `"withCredentials" in xhr`,
+    // `"addEventListener" in window`, `"call" in Function.prototype`).
+    if (includeProto && db && obj0 && obj0.typeName &&
+        (obj0.kind === D.V.OPAQUE || (obj0.kind === D.V.OBJECT && typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:')))) {
       if (kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
         const ks0 = kv0.value;
         if (obj0.domCell) {

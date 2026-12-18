@@ -2073,7 +2073,7 @@ function createProps(deps) {
 
         // Case 2: OneOf key.
         if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values)) {
-          let joined = null;
+          const collected = [];
           let newState = state;
           for (const kv of key.values) {
             const ks = String(kv);
@@ -2082,15 +2082,16 @@ function createProps(deps) {
               for (const getter of getters) {
                 const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
                 newState = r.state;
-                const v = r.value || D.concrete(undefined, undefined, loc);
-                joined = joined ? D.join(joined, v) : v;
+                collected.push(r.value || D.concrete(undefined, undefined, loc));
               }
             } else {
-              const v = lookup(ks);
-              joined = joined ? D.join(joined, v) : v;
+              collected.push(lookup(ks));
             }
           }
-          if (joined) return D.setReg(newState, instr.dest, joined);
+          if (collected.length > 0) {
+            const joined = D.joinMany(collected, ctx.typeDB);
+            if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(newState, instr.dest, joined);
+          }
         }
 
         // Case 3: Interval key. We iterate the CELL's existing
@@ -2103,8 +2104,7 @@ function createProps(deps) {
         // `undefined` when bounds extend outside the populated range.
         if (key && key.kind === D.V.INTERVAL &&
             typeof key.lo === 'number' && typeof key.hi === 'number') {
-          let joined = null;
-          let sawAny = false;
+          const collected = [];
           let inRangeCount = 0;
           for (const k in cell.fields) {
             const n = Number(k);
@@ -2112,16 +2112,12 @@ function createProps(deps) {
             if (n < key.lo || n > key.hi) continue;
             const fv = cell.fields[k];
             if (!fv) continue;
-            joined = joined ? D.join(joined, fv) : fv;
-            sawAny = true;
+            collected.push(fv);
             inRangeCount++;
           }
           const cellAny = (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray')
             ? D.cellMeta(cell, 'any') : null;
-          if (cellAny) {
-            joined = joined ? D.join(joined, cellAny) : cellAny;
-            sawAny = true;
-          }
+          if (cellAny) collected.push(cellAny);
           const maxFieldKey = highestNumericKey(cell.fields);
           const rangeSpansMissing =
             maxFieldKey === null ||
@@ -2130,11 +2126,9 @@ function createProps(deps) {
             (Number.isFinite(key.lo) && Number.isFinite(key.hi) &&
               (Math.floor(key.hi) - Math.ceil(key.lo) + 1) > inRangeCount);
           if (rangeSpansMissing) {
-            const undef = D.concrete(undefined, undefined, loc);
-            joined = joined ? D.join(joined, undef) : undef;
-            sawAny = true;
+            collected.push(D.concrete(undefined, undefined, loc));
           }
-          if (sawAny) return D.setReg(state, instr.dest, joined);
+          if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
         }
 
         // Case 5 (fallback): key is Opaque / Top / StrPattern /
@@ -2198,29 +2192,29 @@ function createProps(deps) {
         }
         const isArrayCell = cell.kind === 'Array' || cell.kind === 'Arguments' || obj.typeName === 'Array';
         const readKeyPat = strPatternOfKey(key);
-        let joined = null;
+        const collected = [];
         for (const k in cell.fields) {
           if (isArrayCell && k === 'length') continue;
           if (readKeyPat && !strPatternMatches(readKeyPat, k)) continue;
           if (!numericKeyCouldMatchProp(key, k)) continue;
           const fv = cell.fields[k];
           if (!fv) continue;
-          joined = joined ? D.join(joined, fv) : fv;
+          collected.push(fv);
         }
         const metaOpaqueSrc = D.cellMeta(cell, 'opaqueSource');
-        if (metaOpaqueSrc) joined = joined ? D.join(joined, metaOpaqueSrc) : metaOpaqueSrc;
+        if (metaOpaqueSrc) collected.push(metaOpaqueSrc);
         const metaAny = D.cellMeta(cell, 'any');
-        if (metaAny) joined = joined ? D.join(joined, metaAny) : metaAny;
+        if (metaAny) collected.push(metaAny);
         const metaComputed = D.cellMeta(cell, 'computedWrite');
-        if (metaComputed) joined = joined ? D.join(joined, metaComputed) : metaComputed;
+        if (metaComputed) collected.push(metaComputed);
         if (D.cellMeta(cell, 'urlParamsBacked')) {
-          const upv = D.opaque(obj.assumptionIds || [], 'String', loc, ['url']);
-          joined = joined ? D.join(joined, upv) : upv;
+          collected.push(D.opaque(obj.assumptionIds || [], 'String', loc, ['url']));
         }
-        if (joined) {
+        if (collected.length > 0) {
           if (isArrayCell || cell.kind === 'Object' || cell.kind === 'object') {
-            joined = D.join(joined, D.concrete(undefined, undefined, loc));
+            collected.push(D.concrete(undefined, undefined, loc));
           }
+          const joined = D.joinMany(collected, ctx.typeDB);
           const a = ctx.assumptions.raise(
             REASONS.UNIMPLEMENTED,
             'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
@@ -2260,7 +2254,7 @@ function createProps(deps) {
         return D.setReg(state, instr.dest, v);
       }
       if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
-        let joined = null;
+        const collected = [];
         for (const kv of key.values) {
           const keyStr = String(kv);
           const v = (elemType && /^\d+$/.test(keyStr))
@@ -2268,11 +2262,9 @@ function createProps(deps) {
             : propLookupForVariant(ctx, state, obj, {
                 object: instr.object, propName: keyStr, dest: instr.dest,
               }, loc);
-          if (v && v.kind !== D.V.BOTTOM) {
-            joined = joined ? D.join(joined, v) : v;
-          }
+          if (v && v.kind !== D.V.BOTTOM) collected.push(v);
         }
-        if (joined) return D.setReg(state, instr.dest, joined);
+        if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
       }
       // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):
       // synthesize a 2-element `[key, val]` array carrying the collection's
@@ -2956,14 +2948,14 @@ function createProps(deps) {
                 'origin', 'protocol', 'host', 'hostname', 'pathname',
                 'search', 'hash', 'port', 'username', 'password',
               ];
-              if (!useWeak && val && val.kind === D.V.CONCRETE && typeof val.value === 'string' &&
+              if (val && val.kind === D.V.CONCRETE && typeof val.value === 'string' &&
                   typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(val.value)) {
                 const pu = new URL(val.value);
                 for (let ui = 0; ui < URL_COMPONENTS.length; ui++) {
                   const ck = URL_COMPONENTS[ui];
                   let cv = D.concrete(pu[ck], 'string', loc, vLabels);
                   if (vIds.length > 0) cv = D.withAssumptionIds(cv, vIds);
-                  nf[ck] = cv;
+                  nf[ck] = (useWeak && nf[ck] !== undefined) ? D.join(nf[ck], cv) : cv;
                 }
               } else {
                 const vf = val ? formulaForValue(ctx, val, loc) : null;

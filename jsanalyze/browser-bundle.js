@@ -2279,15 +2279,18 @@ const DEFAULT_TYPE_DB = {
       },
     },
     GlobalFunctionCtor: {
+      builtinName: 'Function',
       construct: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
         effect: { kind: 'code-eval', form: 'function-ctor' },
+        returnType: 'Function',
       },
       call: {
         args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
         restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
         effect: { kind: 'code-eval', form: 'function-ctor' },
+        returnType: 'Function',
       },
     },
     GlobalSetTimeout: {
@@ -3735,6 +3738,7 @@ module.exports = {
   disjunctVariants: value.disjunctVariants,
   variantKey: value.variantKey,
   join: value.join,
+  joinMany: value.joinMany,
   widen: value.widen,
   leq: value.leq,
   equals: value.equals,
@@ -18538,6 +18542,7 @@ function concatPair(db, da, dbb) {
 
   // Content facts: what every attacker-derived character satisfies.
   const contentSrc = (ta && tb) ? intersectFacts(fa, fb) : (ta ? fa : fb);
+  const attackerNum = !!(contentSrc && contentSrc.has(T_NUM));
   if (contentSrc) {
     for (const t of contentSrc) if (isContentToken(t)) out.add(t);
   }
@@ -18550,6 +18555,22 @@ function concatPair(db, da, dbb) {
   if (ta && tb && aAtom && bAtom) {
     out.add(T_ATOM);
     if (fa.has(T_MARKUP) && fb.has(T_MARKUP)) out.add(T_MARKUP);
+  } else if ((da.k === 'lit' && bAtom) || (dbb.k === 'lit' && aAtom)) {
+    // Plain-text literal (no HTML, attribute, or URL metacharacters) + tainted
+    // atom remains a whole-string atom once every content token violated by the
+    // literal (e.g. `!&`, `num`, `!ws`, `&ent`) is removed.
+    const litText = da.k === 'lit' ? da.text : dbb.text;
+    if (!/[<>"'`:\/\\=]/.test(litText)) {
+      for (let i = 0; i < CHAR_TOKENS.length; i++) {
+        if (litText.indexOf(CHAR_TOKENS[i]) !== -1) out.delete(charToken(CHAR_TOKENS[i]));
+      }
+      for (let i = 0; i < WS_CHARS.length; i++) {
+        if (litText.indexOf(WS_CHARS[i]) !== -1) { out.delete(T_WS); break; }
+      }
+      if (!/^[0-9]*$/.test(litText)) out.delete(T_NUM);
+      if (litText.indexOf('&') !== -1) out.delete(T_ENT);
+      out.add(T_ATOM);
+    }
   }
 
   // --- HTML -----------------------------------------------------------
@@ -18626,7 +18647,7 @@ function concatPair(db, da, dbb) {
     if (u === 'J') {
       // Trusted text made this a script URL; it is inert only when every
       // attacker-derived part is inert scalar text.
-      if (out.has(T_NUM)) { out.add(C_URL); out.add(C_NAV); }
+      if (attackerNum) { out.add(C_URL); out.add(C_NAV); }
     } else {
       if (urlFinalSchemeSafe(u)) { out.add(C_URL); out.add(C_NAV); }
       if (urlFinalOriginSafe(u)) out.add(C_ORIGIN);
@@ -18634,8 +18655,12 @@ function concatPair(db, da, dbb) {
   }
 
   // --- Code / CSS -----------------------------------------------------
-  if (out.has(T_NUM)) { out.add(C_CODE); out.add(C_CSS); }
-  else if ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS)))) { out.add(C_CSS); }
+  if (attackerNum || ((!ta || (fa && fa.has(C_CODE))) && (!tb || (fb && fb.has(C_CODE))))) {
+    out.add(C_CODE);
+  }
+  if (attackerNum || ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS))))) {
+    out.add(C_CSS);
+  }
   return freeze(out);
 }
 
@@ -18959,6 +18984,67 @@ function textSerializationFacts(facts) {
   return replaceFacts(facts, '&<>', ['&amp;', '&lt;', '&gt;'], true);
 }
 
+// Content-fact propagation for `str.replace(pat, callback)` when `callback`
+// returned abstract value `rv`. Unlike string replacements, callback return
+// values are inserted verbatim (ECMA-262 §22.1.3.18 — no `$&`/`$1` expansion).
+// Any character-exclusion token holding on BOTH the surviving characters of
+// `str` AND every variant of `rv` holds on the entire output string.
+function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
+  if (!rv || rv.kind === D.V.BOTTOM) return null;
+  const facts = storedFacts(tvFacts);
+  const has = (t) => !!(facts && facts.has(t));
+  const rvVars = D.disjunctVariants(rv);
+  if (rvVars.length === 0) return null;
+  let rvContent = null;
+  for (let i = 0; i < rvVars.length; i++) {
+    const v = rvVars[i];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    let vc = null;
+    if (isLabelled(v)) {
+      const vf = factsOfValue(v);
+      // Content tokens on a composite (`!T_ATOM`) describe only the tainted
+      // slice, not surrounding trusted markup (e.g. `"<x>" + num + "</x>"`).
+      if (vf && vf.size > 0 && vf.has(T_ATOM)) vc = vf;
+    } else if (isInertScalar(v)) {
+      vc = NUM_ATOM;
+    } else {
+      const s = trustedSummary(db || DEFAULT_TYPEDB, v);
+      if (s && s.built && s.content && s.content.size > 0) vc = s.content;
+    }
+    if (!vc) return null;
+    if (rvContent === null) {
+      rvContent = new Set();
+      for (const t of vc) if (isContentToken(t)) rvContent.add(t);
+    } else {
+      for (const t of Array.from(rvContent)) {
+        if (!vc.has(t)) rvContent.delete(t);
+      }
+    }
+    if (rvContent.size === 0) return null;
+  }
+  if (!rvContent || rvContent.size === 0) return null;
+  const out = new Set();
+  for (let i = 0; i < CHAR_TOKENS.length; i++) {
+    const ch = CHAR_TOKENS[i];
+    const tok = charToken(ch);
+    const gone = has(tok) || (isGlobal && removed !== null && removed.indexOf(ch) !== -1);
+    if (gone && rvContent.has(tok)) out.add(tok);
+  }
+  {
+    let wsRemoved = isGlobal && removed !== null;
+    if (wsRemoved) {
+      for (let i = 0; i < WS_CHARS.length; i++) {
+        if (removed.indexOf(WS_CHARS[i]) === -1) { wsRemoved = false; break; }
+      }
+    }
+    if ((has(T_WS) || wsRemoved) && rvContent.has(T_WS)) out.add(T_WS);
+  }
+  if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
+  if (out.size === 0) return null;
+  if (facts && !facts.has(T_ATOM)) return freeze(out);
+  return closeAtom(out);
+}
+
 // --- Sink check -------------------------------------------------------------
 
 // Which sink-class fact makes a value inert at this sink? Driven by the
@@ -19027,7 +19113,7 @@ module.exports = {
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations
-  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, textSerializationFacts,
+  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, replaceCallbackFacts, textSerializationFacts,
   // untainted strings
   trustedSummary, summaryTokens, mergePositional, leqPositional, htmlTrusted, HTML_UNKNOWN,
   // sinks
@@ -22700,7 +22786,72 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   //   2. 0-diff / 1-diff exact merge (`tryMergeVariantStates`): collapses
   //      identical live states (even across paths) and independent 1-diff
   //      joins (`x = obj.p || fallback`) with zero correlation loss.
-  for (let i = 0; i < list.length; i++) {
+  //
+  // Exact concrete `noMergeRegs` bucketing: inside exact finite loops
+  // (`for-in` / `exactArrLoop`), every block in the loop body keeps each
+  // iteration `i = 0..N-1` separate via `noMergeRegs`. Two variants whose
+  // concrete untainted values on `noMergeRegs` differ can never subsume each
+  // other or merge, so indexing exact concrete tuples in `list._nmBuckets`
+  // (alongside `list._nmWild` for non-concrete entries) preserves 100% exact
+  // semantics while avoiding O(N^2) pairwise scans.
+  let candIndices = null;
+  let nmKey = null;
+  let useNmIndex = false;
+  if (noMergeRegs && noMergeRegs.size > 0) {
+    const nmRegs = [];
+    for (const r of noMergeRegs) {
+      if (!liveRegs || liveRegs.has(r)) nmRegs.push(r);
+    }
+    if (nmRegs.length > 0) {
+      if (nmRegs.length > 1) nmRegs.sort();
+      const sig = nmRegs.join('\0');
+      const keyForState = (st) => {
+        let k = '';
+        for (let ri = 0; ri < nmRegs.length; ri++) {
+          const v = D.getReg(st, nmRegs[ri]);
+          if (!v || v.kind !== D.V.CONCRETE || (v.labels && v.labels.size > 0)) return null;
+          if (ri > 0) k += '\u0001';
+          k += D.canonKey(v.value);
+        }
+        return k;
+      };
+      if (list._nmSig !== sig) {
+        const buckets = new Map();
+        const wild = [];
+        for (let i = 0; i < list.length; i++) {
+          const ex = list[i];
+          if (!ex) continue;
+          const ek = keyForState(ex);
+          if (ek === null) {
+            wild.push(i);
+          } else {
+            let b = buckets.get(ek);
+            if (!b) { b = []; buckets.set(ek, b); }
+            b.push(i);
+          }
+        }
+        list._nmSig = sig;
+        list._nmBuckets = buckets;
+        list._nmWild = wild;
+      }
+      useNmIndex = true;
+      nmKey = keyForState(newState);
+      if (nmKey !== null) {
+        const b = list._nmBuckets.get(nmKey);
+        const w = list._nmWild;
+        if (!b || b.length === 0) {
+          candIndices = w;
+        } else if (w.length === 0) {
+          candIndices = b;
+        } else {
+          candIndices = b.concat(w);
+        }
+      }
+    }
+  }
+  const candLen = candIndices ? candIndices.length : list.length;
+  for (let ci = 0; ci < candLen; ci++) {
+    const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true)) {
@@ -22727,7 +22878,8 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   let subsumedIdx = -1;
   let subsumedRegs = newState.regs;
   let subsumedIds = null;
-  for (let i = 0; i < list.length; i++) {
+  for (let ci = 0; ci < candLen; ci++) {
+    const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
@@ -22751,9 +22903,13 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
       regs: subsumedRegs,
       assumptionIds: Object.freeze(Array.from(subsumedIds)),
     });
+    if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
+      list._nmWild.push(subsumedIdx);
+    }
     return { added: true, variantIdx: subsumedIdx };
   }
-  for (let i = 0; i < list.length; i++) {
+  for (let ci = 0; ci < candLen; ci++) {
+    const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs);
@@ -22781,8 +22937,20 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     // assumptionId list changed without changing any semantic value.
     return { added: pcChanged || merged.changed, variantIdx: i };
   }
+  const newIdx = list.length;
   list.push(newState);
-  return { added: true, variantIdx: list.length - 1 };
+  if (useNmIndex) {
+    if (nmKey === null) {
+      list._nmWild.push(newIdx);
+    } else {
+      let b = list._nmBuckets.get(nmKey);
+      if (!b) { b = []; list._nmBuckets.set(nmKey, b); }
+      b.push(newIdx);
+    }
+  } else if (list._nmSig !== undefined) {
+    list._nmSig = undefined;
+  }
+  return { added: true, variantIdx: newIdx };
 }
 
 // Tag a state with its arriving predecessor block so phi
@@ -28710,9 +28878,21 @@ function mergeSummaries(x, y) {
   };
 }
 
+const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
+
+function isTopSummary(s) {
+  return !!(s && s.built && !s.simple && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+}
+
 // Summary of an untainted Value (iterative over Disjunct variants).
 function trustedSummary(db, v) {
   if (!v || v.kind === V.BOTTOM) return TRUSTED_ATOM;
+  const dbKey = db || NO_DB_KEY;
+  let vm = _trustedSummaryMemo.get(dbKey);
+  if (vm) {
+    const hit = vm.get(v);
+    if (hit !== undefined) return hit;
+  }
   const vs = v.kind === V.DISJUNCT && Array.isArray(v.variants) ? v.variants : [v];
   let acc = null;
   const add = (s) => { acc = acc === null ? s : mergeSummaries(acc, s); };
@@ -28722,14 +28902,20 @@ function trustedSummary(db, v) {
     if (x.kind === V.CONCRETE) {
       add(typeof x.value === 'string' ? litSummary(db, x.value) : TRUSTED_ATOM);
     } else if (x.kind === V.ONE_OF && Array.isArray(x.values)) {
-      for (let j = 0; j < x.values.length; j++) {
-        add(typeof x.values[j] === 'string' ? litSummary(db, x.values[j]) : TRUSTED_ATOM);
+      const vals = x.values;
+      for (let j = 0; j < vals.length; j++) {
+        add(typeof vals[j] === 'string' ? litSummary(db, vals[j]) : TRUSTED_ATOM);
+        if (isTopSummary(acc)) break;
       }
     } else {
       add((x.sanitizedFor && summaryFromTokens(x.sanitizedFor)) || TRUSTED_ATOM);
     }
+    if (isTopSummary(acc)) break;
   }
-  return acc === null ? TRUSTED_ATOM : acc;
+  const res = acc === null ? TRUSTED_ATOM : acc;
+  if (!vm) { vm = new WeakMap(); _trustedSummaryMemo.set(dbKey, vm); }
+  vm.set(v, res);
+  return res;
 }
 
 function summaryTokens(s) {
@@ -28815,8 +29001,8 @@ function leqPositional(a, b, dbArg) {
   // Disjuncts are compared variant by variant by the domain.
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) return true;
   const bs = b.sanitizedFor || null;
-  const bH = findPrefixed(bs, H_PREFIX);
-  const bU = findPrefixed(bs, U_PREFIX);
+  const bH = bs ? findPrefixed(bs, H_PREFIX) : null;
+  const bU = bs ? findPrefixed(bs, U_PREFIX) : null;
   const bUnknownValue = !isLabelled(b) && bH === null && (b.kind === V.OPAQUE || b.kind === V.TOP);
   if (bH === null && bU === null && !bUnknownValue) return true;
   if (!a.sanitizedFor && !carriesText(a)) {
@@ -28968,26 +29154,71 @@ function cmpIds(a, b) {
   return String(a) < String(b) ? -1 : 1;
 }
 
+function isSortedIds(arr) {
+  for (let i = 1; i < arr.length; i++) {
+    if (cmpIds(arr[i - 1], arr[i]) > 0) return false;
+  }
+  return true;
+}
+
 function unionAssumptionIds(a, b) {
   const ia = (a && a.assumptionIds) || null;
   const ib = (b && b.assumptionIds) || null;
   if (!ia || ia.length === 0) return ib || null;
   if (!ib || ib.length === 0) return ia || null;
   if (ia === ib) return ia;
-  if (ia.length === 1 && ib.length === 1) {
+  const al = ia.length;
+  const bl = ib.length;
+  if (al === 1 && bl === 1) {
     if (ia[0] === ib[0]) return ia;
     return cmpIds(ia[0], ib[0]) <= 0 ? [ia[0], ib[0]] : [ib[0], ia[0]];
   }
-  if (ib.length <= 2) {
-    let allIn = true;
-    for (let i = 0; i < ib.length; i++) {
-      if (ia.indexOf(ib[i]) < 0) { allIn = false; break; }
+  if (isSortedIds(ia) && isSortedIds(ib)) {
+    // Fast subset checks without allocation.
+    let i = 0;
+    let j = 0;
+    let aHasExtra = false;
+    let bHasExtra = false;
+    while (i < al && j < bl) {
+      const c = cmpIds(ia[i], ib[j]);
+      if (c === 0) { i++; j++; }
+      else if (c < 0) { aHasExtra = true; i++; }
+      else { bHasExtra = true; j++; }
     }
-    if (allIn) return ia;
+    if (i < al) aHasExtra = true;
+    if (j < bl) bHasExtra = true;
+    if (!bHasExtra) return ia;
+    if (!aHasExtra) return ib;
+    const out = [];
+    i = 0;
+    j = 0;
+    while (i < al && j < bl) {
+      const c = cmpIds(ia[i], ib[j]);
+      if (c === 0) {
+        if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
+        i++;
+        j++;
+      } else if (c < 0) {
+        if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
+        i++;
+      } else {
+        if (out.length === 0 || out[out.length - 1] !== ib[j]) out.push(ib[j]);
+        j++;
+      }
+    }
+    while (i < al) {
+      if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
+      i++;
+    }
+    while (j < bl) {
+      if (out.length === 0 || out[out.length - 1] !== ib[j]) out.push(ib[j]);
+      j++;
+    }
+    return out;
   }
   const seen = new Set(ia);
   const out = ia.slice();
-  for (let i = 0; i < ib.length; i++) {
+  for (let i = 0; i < bl; i++) {
     const id = ib[i];
     if (!seen.has(id)) { seen.add(id); out.push(id); }
   }
@@ -29042,10 +29273,25 @@ function mergeProvenance(a, b) {
   if (pa.length === 0) return pb;
   if (pb.length === 0) return pa;
   if (pa === pb) return pa;
-  if (pa.length === 1 && pb.length === 1) {
-    const p0 = pa[0], p1 = pb[0];
-    if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
-    return Object.freeze([p0, p1]);
+  if (pb.length === 1) {
+    const p1 = pb[0];
+    for (let i = 0; i < pa.length; i++) {
+      const p0 = pa[i];
+      if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
+    }
+    const out = pa.slice();
+    out.push(p1);
+    return Object.freeze(out);
+  }
+  if (pa.length === 1) {
+    const p0 = pa[0];
+    let found = false;
+    for (let i = 0; i < pb.length; i++) {
+      const p1 = pb[i];
+      if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) { found = true; break; }
+    }
+    if (found) return pb;
+    return Object.freeze([p0].concat(pb));
   }
   const seen = new Set();
   const out = [];
@@ -29062,6 +29308,21 @@ function mergeProvenance(a, b) {
   }
   if (!added && out.length === pa.length && Object.isFrozen(pa)) return pa;
   return Object.freeze(out);
+}
+
+function mergeProvenanceMany(values) {
+  const seen = new Set();
+  const out = [];
+  for (let vi = 0; vi < values.length; vi++) {
+    const pv = values[vi] && values[vi].provenance;
+    if (!pv || pv.length === 0) continue;
+    for (let i = 0; i < pv.length; i++) {
+      const p = pv[i];
+      const k = p.pos + ':' + p.file;
+      if (!seen.has(k)) { seen.add(k); out.push(p); }
+    }
+  }
+  return out.length === 0 ? EMPTY_PROVENANCE : Object.freeze(out);
 }
 
 // Which values keep a `sanitizedFor` set: tainted ones, and untainted
@@ -29933,8 +30194,42 @@ const SEMANTIC_FACETS = Object.freeze({
   _proxyRevokeTarget:   makeIdentityFacet('_proxyRevokeTarget', 'meta-only', false),
 });
 
+const TRUTHY_OPAQUE_TYPES = new Set([
+  'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
+  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
+  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
+  'XMLHttpRequest', 'WebSocket', 'EventSource', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
+  'FormData', 'Blob', 'File', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
+  'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
+  'Event', 'EventTarget',
+]);
+
+function isTruthyOpaqueType(typeName) {
+  if (!typeName) return false;
+  if (TRUTHY_OPAQUE_TYPES.has(typeName)) return true;
+  if (typeName.startsWith('Global')) return true;
+  if (typeName.endsWith('Event') && typeName.length > 5) return true;
+  return false;
+}
+
+function isTruthyOpaqueValue(v) {
+  if (!v) return false;
+  if (v.kind === V.OBJECT || v.kind === V.CLOSURE || v.kind === V.BOUND_METHOD || v.kind === V.KEY_LIST) {
+    return true;
+  }
+  if (v.kind === V.OPAQUE) {
+    return !!(v.boundCall || isTruthyOpaqueType(v.typeName) ||
+      (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix)));
+  }
+  return false;
+}
+
 // Precomputed flat arrays from `SEMANTIC_FACETS` for zero-overhead iteration.
 const FACET_LIST = Object.freeze(Object.values(SEMANTIC_FACETS));
+const FACET_BY_NAME = Object.freeze(Object.assign(Object.create(null), SEMANTIC_FACETS));
+const CORE_FACET_NAMES = new Set(['labels', 'sanitizedFor', 'typeNames', 'assumptionIds', 'provenance']);
+const CORE_FACETS = Object.freeze(FACET_LIST.filter(f => CORE_FACET_NAMES.has(f.name)));
+const OPT_FACETS = Object.freeze(FACET_LIST.filter(f => !CORE_FACET_NAMES.has(f.name)));
 const UNIVERSAL_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f => f.scope === 'all'));
 const OPAQUE_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f =>
   f.scope === 'opaque' || f.scope === 'opaque-or-object' || f.scope === 'id-bearing'
@@ -29956,25 +30251,40 @@ function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
   const m = mode || 'join';
   const db = resolveTypeDB(ctxOrDb);
   const out = {};
-  for (let i = 0; i < FACET_LIST.length; i++) {
-    const f = FACET_LIST[i];
+  for (let i = 0; i < CORE_FACETS.length; i++) {
+    const f = CORE_FACETS[i];
     out[f.name] = f.merge(a, b, m, db, joinValFn);
+  }
+  for (let i = 0; i < OPT_FACETS.length; i++) {
+    const f = OPT_FACETS[i];
+    const name = f.name;
+    if ((a && a[name] != null) || (b && b[name] != null)) {
+      out[name] = f.merge(a, b, m, db, joinValFn);
+    }
   }
   return out;
 }
 
 // Single source of truth for checking all auxiliary semantic facets in `leq`.
-function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions) {
+function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return false;
-  for (let i = 0; i < UNIVERSAL_LEQ_FACETS.length; i++) {
-    if (!UNIVERSAL_LEQ_FACETS[i].leq(a, b, db, leqValFn)) return false;
+  if (!skipUniversal) {
+    for (let i = 0; i < UNIVERSAL_LEQ_FACETS.length; i++) {
+      if (!UNIVERSAL_LEQ_FACETS[i].leq(a, b, db, leqValFn)) return false;
+    }
   }
   if (b.kind === V.TOP) return true;
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
     const facets = ignoreAssumptions ? OPAQUE_LEQ_FACETS_NO_ASM : OPAQUE_LEQ_FACETS;
     for (let i = 0; i < facets.length; i++) {
-      if (!facets[i].leq(a, b, db, leqValFn)) return false;
+      const f = facets[i];
+      const name = f.name;
+      if (name !== 'typeNames' && name !== 'assumptionIds' &&
+          a[name] == null && b[name] == null) {
+        continue;
+      }
+      if (!f.leq(a, b, db, leqValFn)) return false;
     }
     return true;
   }
@@ -29997,10 +30307,14 @@ function attachProductFacets(baseVal, facets) {
   if (!baseVal || baseVal.kind === V.BOTTOM || !facets) return baseVal;
   const out = Object.assign({}, baseVal);
   let changed = false;
-  for (let i = 0; i < FACET_LIST.length; i++) {
-    const f = FACET_LIST[i];
-    if (!Object.prototype.hasOwnProperty.call(facets, f.name)) continue;
-    if (f.attach(out, facets[f.name])) changed = true;
+  if (Object.prototype.hasOwnProperty.call(facets, 'labels')) {
+    if (SEMANTIC_FACETS.labels.attach(out, facets.labels)) changed = true;
+  }
+  for (const k in facets) {
+    if (k === 'labels') continue;
+    const f = FACET_BY_NAME[k];
+    if (!f) continue;
+    if (f.attach(out, facets[k])) changed = true;
   }
   return changed ? Object.freeze(out) : baseVal;
 }
@@ -30022,6 +30336,7 @@ module.exports = {
   // Provenance
   freezeProvenance,
   mergeProvenance,
+  mergeProvenanceMany,
   // Sanitizer / positional facts
   carriesFacts,
   freezeSanitizedFor,
@@ -30039,6 +30354,8 @@ module.exports = {
   // Formula
   formulaHasSym,
   valueFormula,
+  // Truthy opaque helper
+  isTruthyOpaqueValue,
   // Reduced product registry & combinators
   SEMANTIC_FACETS,
   mergeProductFacets,
@@ -31519,6 +31836,7 @@ const {
   unionAssumptionIds,
   freezeProvenance,
   mergeProvenance,
+  mergeProvenanceMany,
   carriesFacts,
   freezeSanitizedFor,
   mergeSanitizedFor,
@@ -31531,6 +31849,7 @@ const {
   allTypeNames,
   withTypeNames: productWithTypeNames,
   formulaHasSym,
+  isTruthyOpaqueValue,
   mergeProductFacets,
   productFacetsLeq,
   attachProductFacets,
@@ -31626,21 +31945,67 @@ function withFormula(value, formula) {
   return res;
 }
 
-function withAssumptionIds(value, ids) {
-  if (!value || value.kind === V.BOTTOM || !ids || !ids.length) return value;
-  return mapDisjunctOrApply(value, (v) => {
-    if (!v || v.kind === V.BOTTOM) return v;
-    const existing = v.assumptionIds || EMPTY_IDS;
-    const seen = new Set(existing);
-    const merged = existing.slice();
-    for (let i = 0; i < ids.length; i++) {
-      if (!seen.has(ids[i])) { seen.add(ids[i]); merged.push(ids[i]); }
+function withAssumptionIdsSingle(v, ids) {
+  if (!v || v.kind === V.BOTTOM) return v;
+  const existing = v.assumptionIds;
+  if (!existing || existing.length === 0) {
+    const base = Object.assign({}, v);
+    base.assumptionIds = Object.isFrozen(ids) ? ids : Object.freeze(ids.slice());
+    return Object.freeze(base);
+  }
+  if (existing === ids) return v;
+  const el = existing.length;
+  const il = ids.length;
+  if (il === 1) {
+    const id0 = ids[0];
+    for (let i = 0; i < el; i++) {
+      if (existing[i] === id0) return v;
     }
-    if (merged.length === existing.length) return v;
+    const merged = existing.slice();
+    merged.push(id0);
     const base = Object.assign({}, v);
     base.assumptionIds = Object.freeze(merged);
     return Object.freeze(base);
-  });
+  }
+  if (el <= 8 && il <= 8) {
+    let extra = null;
+    for (let i = 0; i < il; i++) {
+      const id = ids[i];
+      let found = false;
+      for (let j = 0; j < el; j++) {
+        if (existing[j] === id) { found = true; break; }
+      }
+      if (!found && (!extra || extra.indexOf(id) < 0)) {
+        if (!extra) extra = [];
+        extra.push(id);
+      }
+    }
+    if (!extra) return v;
+    const merged = existing.concat(extra);
+    const base = Object.assign({}, v);
+    base.assumptionIds = Object.freeze(merged);
+    return Object.freeze(base);
+  }
+  const seen = new Set(existing);
+  let merged = null;
+  for (let i = 0; i < il; i++) {
+    const id = ids[i];
+    if (!seen.has(id)) {
+      seen.add(id);
+      if (!merged) merged = existing.slice();
+      merged.push(id);
+    }
+  }
+  if (!merged) return v;
+  const base = Object.assign({}, v);
+  base.assumptionIds = Object.freeze(merged);
+  return Object.freeze(base);
+}
+
+function withAssumptionIds(value, ids) {
+  if (!value || value.kind === V.BOTTOM || !ids || !ids.length) return value;
+  if (value.kind !== V.DISJUNCT) return withAssumptionIdsSingle(value, ids);
+  return mapDisjunctOrApply(value, (v) => withAssumptionIdsSingle(v, ids));
 }
 
 function withTypeNames(value, names) {
@@ -31673,26 +32038,43 @@ function concrete(value, typeName, provenance, labels) {
 }
 
 function oneOf(values, typeName, provenance, labels) {
-  const seen = new Set();
-  const clean = [];
+  let clean;
+  let allStrings = true;
   for (let i = 0; i < values.length; i++) {
-    const v = values[i];
-    const k = canonKey(v);
-    if (!seen.has(k)) { seen.add(k); clean.push(v); }
+    if (typeof values[i] !== 'string') { allStrings = false; break; }
   }
-  clean.sort((a, b) => {
-    const ka = canonKey(a);
-    const kb = canonKey(b);
-    return ka < kb ? -1 : ka > kb ? 1 : 0;
-  });
+  if (allStrings) {
+    const seen = new Set();
+    clean = [];
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (!seen.has(v)) { seen.add(v); clean.push(v); }
+    }
+    clean.sort();
+  } else {
+    const seen = new Set();
+    const pairs = [];
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      const k = canonKey(v);
+      if (!seen.has(k)) { seen.add(k); pairs.push([k, v]); }
+    }
+    pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    clean = new Array(pairs.length);
+    for (let i = 0; i < pairs.length; i++) clean[i] = pairs[i][1];
+  }
   let resolvedType = typeName;
   if (!resolvedType && clean.length > 0) {
-    const t0 = inferTypeName(clean[0]);
-    let sameType = true;
-    for (let i = 1; i < clean.length; i++) {
-      if (inferTypeName(clean[i]) !== t0) { sameType = false; break; }
+    if (allStrings) {
+      resolvedType = 'string';
+    } else {
+      const t0 = inferTypeName(clean[0]);
+      let sameType = true;
+      for (let i = 1; i < clean.length; i++) {
+        if (inferTypeName(clean[i]) !== t0) { sameType = false; break; }
+      }
+      if (sameType) resolvedType = t0;
     }
-    if (sameType) resolvedType = t0;
   }
   return Object.freeze({
     kind: V.ONE_OF,
@@ -33476,7 +33858,7 @@ function join(a, b, db, _memo) {
     if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) {
       return attachMeta(
         boundMethod(a.ownerType, a.methodName, mergeProvenance(a, b), mergedLabels, mergedIds || [], a.namespaceName),
-        null, mergeSanitizedFor(a, b, db)
+        null, mergedLabels.size > 0 ? mergeSanitizedFor(a, b, db) : null
       );
     }
     return disjunct([a, b], mergeProvenance(a, b));
@@ -33535,10 +33917,11 @@ function join(a, b, db, _memo) {
     return disjunct([a, b], mergeProvenance(a, b));
   }
 
+  const hasLabels = mergedLabels.size > 0;
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
-    const mergedSan = mergeSanitizedFor(a, b, db);
+    const mergedSan = hasLabels ? mergeSanitizedFor(a, b, db) : null;
     if (mergedLabels === (a.labels || EMPTY_LABELS) &&
-        sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
+        sanitizedForEqual(a.sanitizedFor, hasLabels ? mergedSan : null) &&
         (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
       return a;
     }
@@ -33546,25 +33929,25 @@ function join(a, b, db, _memo) {
   }
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     if (typeof a.value === typeof b.value) {
-      return attachMeta(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
+      return attachMeta(oneOf([a.value, b.value], a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
+      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     if (b.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
+      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergeSanitizedFor(a, b, db));
+      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
@@ -33583,7 +33966,7 @@ function join(a, b, db, _memo) {
     if (ar && br) {
       return attachMeta(
         interval(Math.min(ar.lo, br.lo), Math.max(ar.hi, br.hi), mergeProvenance(a, b), mergedLabels, ar.isInt && br.isInt),
-        mergedIds, mergeSanitizedFor(a, b, db)
+        mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null
       );
     }
   }
@@ -33591,10 +33974,10 @@ function join(a, b, db, _memo) {
   // Object refs (preserving covariant nominal typeNames when distinct).
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     if (a.objId === b.objId) {
-      const mergedSan = mergeSanitizedFor(a, b, db);
+      const mergedSan = hasLabels ? mergeSanitizedFor(a, b, db) : null;
       if (a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
           mergedLabels === (a.labels || EMPTY_LABELS) &&
-          sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
+          sanitizedForEqual(a.sanitizedFor, hasLabels ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
         return a;
       }
@@ -33627,6 +34010,100 @@ function join(a, b, db, _memo) {
   }
 
   return disjunct([a, b], mergeProvenance(a, b), db, _memo);
+}
+
+// O(N log N) bulk lattice join over an array of Values: groups untainted
+// plain Concrete/OneOf primitives by typeName into a single `oneOf()` per
+// primitive type before folding any remaining values via `join()`. Avoids
+// O(N^2 log N) repeated sorting & provenance copying on large tables/arrays
+// (e.g., HTML entity maps with 2000+ entries).
+function joinMany(values, db) {
+  if (!values || values.length === 0) return BOTTOM_VALUE;
+  if (values.length === 1) return values[0] || BOTTOM_VALUE;
+  let strSrcs = null;
+  let strRaw = null;
+  let numSrcs = null;
+  let numRaw = null;
+  let boolSrcs = null;
+  let boolRaw = null;
+  let rest = null;
+  let nonBottomCount = 0;
+  let singleVal = null;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    nonBottomCount++;
+    singleVal = v;
+    const isPlainUntainted = (!v.labels || v.labels.size === 0) &&
+      (!v.sanitizedFor || v.sanitizedFor.size === 0) &&
+      (!v.assumptionIds || v.assumptionIds.length === 0) &&
+      !v.formula;
+    if (isPlainUntainted && v.kind === V.CONCRETE) {
+      const t = typeof v.value;
+      if (t === 'string' && v.typeName === 'string') {
+        if (!strRaw) { strRaw = []; strSrcs = []; }
+        strRaw.push(v.value);
+        strSrcs.push(v);
+        continue;
+      }
+      if (t === 'number' && v.typeName === 'number') {
+        if (!numRaw) { numRaw = []; numSrcs = []; }
+        numRaw.push(v.value);
+        numSrcs.push(v);
+        continue;
+      }
+      if (t === 'boolean' && v.typeName === 'boolean') {
+        if (!boolRaw) { boolRaw = []; boolSrcs = []; }
+        boolRaw.push(v.value);
+        boolSrcs.push(v);
+        continue;
+      }
+    } else if (isPlainUntainted && v.kind === V.ONE_OF && Array.isArray(v.values)) {
+      if (v.typeName === 'string') {
+        if (!strRaw) { strRaw = []; strSrcs = []; }
+        for (let j = 0; j < v.values.length; j++) strRaw.push(v.values[j]);
+        strSrcs.push(v);
+        continue;
+      }
+      if (v.typeName === 'number') {
+        if (!numRaw) { numRaw = []; numSrcs = []; }
+        for (let j = 0; j < v.values.length; j++) numRaw.push(v.values[j]);
+        numSrcs.push(v);
+        continue;
+      }
+      if (v.typeName === 'boolean') {
+        if (!boolRaw) { boolRaw = []; boolSrcs = []; }
+        for (let j = 0; j < v.values.length; j++) boolRaw.push(v.values[j]);
+        boolSrcs.push(v);
+        continue;
+      }
+    }
+    if (!rest) rest = [];
+    rest.push(v);
+  }
+  if (nonBottomCount === 0) return BOTTOM_VALUE;
+  if (nonBottomCount === 1) return singleVal;
+  const collapseBucket = (raw, srcs, typeName) => {
+    if (!raw || raw.length === 0) return null;
+    if (srcs.length === 1) return srcs[0];
+    const prov = mergeProvenanceMany(srcs);
+    const oo = oneOf(raw, typeName, prov);
+    if (oo.values.length === 1) return concrete(oo.values[0], typeName, prov);
+    return oo;
+  };
+  let acc = null;
+  const sVal = collapseBucket(strRaw, strSrcs, 'string');
+  if (sVal) acc = sVal;
+  const nVal = collapseBucket(numRaw, numSrcs, 'number');
+  if (nVal) acc = acc ? join(acc, nVal, db) : nVal;
+  const bVal = collapseBucket(boolRaw, boolSrcs, 'boolean');
+  if (bVal) acc = acc ? join(acc, bVal, db) : bVal;
+  if (rest) {
+    for (let i = 0; i < rest.length; i++) {
+      acc = acc ? join(acc, rest[i], db) : rest[i];
+    }
+  }
+  return acc || BOTTOM_VALUE;
 }
 
 function closureCapturesLeq(capsA, capsB, db, _memo, ignoreAssumptions) {
@@ -33674,11 +34151,13 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
   if (!labelsLeq(a, b)) return false;
-  if (!sanitizedForLeq(a, b, db)) return false;
-  if (b.kind === V.TOP) return true;
+  if (b.kind === V.TOP) return sanitizedForLeq(a, b, db);
   if (a.kind === V.TOP) return false;
 
   if (a.kind === V.DISJUNCT) {
+    if (a.labels && a.labels.size > 0 && b.sanitizedFor && b.sanitizedFor.size > 0 && !sanitizedForLeq(a, b, db)) {
+      return false;
+    }
     if (_memo) {
       const hit = _pairGet(_memo, a, b);
       if (hit !== undefined) return hit;
@@ -33690,6 +34169,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return _memo ? _pairSet(_memo, a, b, true) : true;
   }
   if (b.kind === V.DISJUNCT) {
+    if (a.labels && a.labels.size > 0 && b.sanitizedFor && b.sanitizedFor.size > 0 && !sanitizedForLeq(a, b, db)) {
+      return false;
+    }
     if (_memo) {
       const hit = _pairGet(_memo, a, b);
       if (hit !== undefined) return hit;
@@ -33705,60 +34187,65 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     const av = a.value;
     const bv = b.value;
     if (typeof av !== 'object' || av === null) {
-      if (typeof bv !== 'object' || bv === null) return Object.is(av, bv);
+      if (typeof bv !== 'object' || bv === null) return Object.is(av, bv) && sanitizedForLeq(a, b, db);
       return false;
     }
-    return canonKey(av) === canonKey(bv);
+    return canonKey(av) === canonKey(bv) && sanitizedForLeq(a, b, db);
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     const av = a.value;
     const bvs = b.values;
+    let matched = false;
     if (typeof av !== 'object' || av === null) {
       for (let i = 0; i < bvs.length; i++) {
-        if (Object.is(bvs[i], av)) return true;
+        if (Object.is(bvs[i], av)) { matched = true; break; }
       }
-      return false;
+    } else {
+      const key = canonKey(av);
+      for (let i = 0; i < bvs.length; i++) {
+        if (canonKey(bvs[i]) === key) { matched = true; break; }
+      }
     }
-    const key = canonKey(av);
-    for (let i = 0; i < bvs.length; i++) {
-      if (canonKey(bvs[i]) === key) return true;
-    }
-    return false;
+    return matched && sanitizedForLeq(a, b, db);
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
-    if (a.values === b.values) return true;
-    if (a.values.length > b.values.length) return false;
-    const bkeys = new Set();
-    for (let i = 0; i < b.values.length; i++) bkeys.add(canonKey(b.values[i]));
-    for (let i = 0; i < a.values.length; i++) {
-      if (!bkeys.has(canonKey(a.values[i]))) return false;
+    if (a.values !== b.values) {
+      if (a.values.length > b.values.length) return false;
+      const bkeys = new Set();
+      for (let i = 0; i < b.values.length; i++) bkeys.add(canonKey(b.values[i]));
+      for (let i = 0; i < a.values.length; i++) {
+        if (!bkeys.has(canonKey(a.values[i]))) return false;
+      }
     }
-    return true;
+    return sanitizedForLeq(a, b, db);
   }
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     if (b.isInt !== false && a.isInt === false) return false;
-    return a.lo >= b.lo && a.hi <= b.hi;
+    return a.lo >= b.lo && a.hi <= b.hi && sanitizedForLeq(a, b, db);
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
     if (b.isInt !== false && !Number.isInteger(a.value)) return false;
-    return a.value >= b.lo && a.value <= b.hi;
+    return a.value >= b.lo && a.value <= b.hi && sanitizedForLeq(a, b, db);
   }
   if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
-    return a.values.length > 0 && a.values.every(v =>
+    if (!(a.values.length > 0 && a.values.every(v =>
       typeof v === 'number' && !Number.isNaN(v) &&
       (b.isInt === false || Number.isInteger(v)) &&
       v >= b.lo && v <= b.hi
-    );
+    ))) return false;
+    return sanitizedForLeq(a, b, db);
   }
   if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
-    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern);
+    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern) && sanitizedForLeq(a, b, db);
   }
   const leqChild = (_memo || ignoreAssumptions) ? (x, y, d) => leq(x, y, d, _memo, ignoreAssumptions) : leq;
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
-    return a.objId === b.objId && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    if (a.objId !== b.objId) return false;
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
+    if (!sanitizedForLeq(a, b, db)) return false;
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
@@ -33770,39 +34257,39 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
       return false;
     }
-    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.KEY_LIST) {
-    if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys);
+    if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys) && sanitizedForLeq(a, b, db);
     if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array') &&
         !b.entityId && !b.domCell && !b.globalName &&
-        (!b.innerType || b.innerType === 'String')) return true;
+        (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
-    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.ONE_OF && a.typeName === 'bigint' && b.kind === V.OPAQUE && b.typeName === 'BigInt') {
-    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'string') ||
        (a.kind === V.ONE_OF && a.typeName === 'string')) &&
       isPlainPrimitiveOpaque(b, 'String')) {
-    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'boolean') ||
        (a.kind === V.ONE_OF && a.typeName === 'boolean')) &&
       isPlainPrimitiveOpaque(b, 'Boolean')) {
-    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'number') ||
        (a.kind === V.ONE_OF && a.typeName === 'number') ||
        a.kind === V.INTERVAL) &&
       isPlainPrimitiveOpaque(b, 'Number')) {
-    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    return productFacetsLeq(a, b, db, leqChild, ignoreAssumptions);
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   return false;
 }
@@ -33819,31 +34306,12 @@ function truthinessPrimitive(x) {
   return true;
 }
 
-const TRUTHY_OPAQUE_TYPES = new Set([
-  'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
-  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
-  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
-  'XMLHttpRequest', 'WebSocket', 'EventSource', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
-  'FormData', 'Blob', 'File', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
-  'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
-  'Event', 'EventTarget',
-]);
-
-function isTruthyOpaqueType(typeName) {
-  if (!typeName) return false;
-  if (TRUTHY_OPAQUE_TYPES.has(typeName)) return true;
-  if (typeName.startsWith('Global')) return true;
-  if (typeName.endsWith('Event') && typeName.length > 5) return true;
-  return false;
-}
-
 function truthinessSingle(v) {
   if (!v) return null;
   switch (v.kind) {
     case V.BOTTOM: return null;
     case V.TOP:    return null;
-    case V.OPAQUE: return (v.boundCall || isTruthyOpaqueType(v.typeName) ||
-      (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) ? true : null;
+    case V.OPAQUE: return isTruthyOpaqueValue(v) ? true : null;
     case V.CONCRETE:
       return truthinessPrimitive(v.value);
     case V.ONE_OF: {
@@ -33903,7 +34371,7 @@ function truthiness(v) {
 module.exports = {
   bottom, top, concrete, oneOf, interval, strPattern, objectRef, closure, boundMethod, keyList, opaque,
   disjunct, disjunctMap, disjunctVariants, variantKey,
-  join, widen, leq, equals, truthiness,
+  join, joinMany, widen, leq, equals, truthiness,
   withLabels, withSanitizedFor, withFormula, withAssumptionIds, withTypeNames,
   refineEq, refineNeq, refineNumericRange, refineByType, refineNotByType,
   refineInstanceof, refineNotInstanceof,
@@ -48199,6 +48667,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _currentThisValue: null,
     _currentNewTarget: null,
     _liveSlots: null,
+    _slotReadLog: null,
     _envCells: null,
     _currentHandlerContext: null,
     _currentEffectiveArgs: null,
@@ -48566,6 +49035,21 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const mergedCallByKey = new Map();
   const dedupCalls = [];
   for (const c of ctx.calls) {
+    if (c._argAcc) {
+      for (let ai = 0; ai < c._argAcc.length; ai++) {
+        const acc = c._argAcc[ai];
+        if (acc && acc.length > 0) {
+          c.args[ai] = acc.length === 1 ? acc[0] : D.joinMany(acc, db);
+        }
+      }
+      delete c._argAcc;
+      delete c._argSeen;
+    }
+    if (c._thisAcc) {
+      c.thisArg = c._thisAcc.length === 1 ? c._thisAcc[0] : D.joinMany(c._thisAcc, db);
+      delete c._thisAcc;
+      delete c._thisSeen;
+    }
     if (c.site) c.site = remapLocation(c.site, inlineOrigin);
     let xhrExtraKey = '';
     const ceff = c.resolved && c.resolved.effect;
@@ -52961,7 +53445,6 @@ function createCells(deps) {
     }
     const numKeys = [];
     const elemVals = [];
-    let joinedElems = null;
     for (const k in fields) {
       if (k === 'length') continue;
       const v = fields[k];
@@ -52971,17 +53454,29 @@ function createCells(deps) {
         if (idx < 0xffffffff) {
           numKeys.push(idx);
           elemVals.push(v);
-          joinedElems = joinedElems ? D.join(joinedElems, v) : v;
         }
       }
     }
     const anyVal = D.cellMeta(cell, 'any');
     if (anyVal) {
       elemVals.push(anyVal);
-      joinedElems = joinedElems ? D.join(joinedElems, anyVal) : anyVal;
     }
     numKeys.sort((a, b) => a - b);
-    return { fields, exactLen, numKeys, elemVals, joinedElems };
+    let _joinedComputed = false;
+    let _joinedCache = null;
+    return {
+      fields,
+      exactLen,
+      numKeys,
+      elemVals,
+      get joinedElems() {
+        if (!_joinedComputed) {
+          _joinedComputed = true;
+          _joinedCache = elemVals.length > 0 ? D.joinMany(elemVals) : null;
+        }
+        return _joinedCache;
+      },
+    };
   }
 
   function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc, opts) {
@@ -57635,9 +58130,10 @@ function createEvalOps(deps) {
         }
       }
     }
-    // TypeDB host object property check (e.g. `"withCredentials" in xhr`,
-    // `"addEventListener" in window`).
-    if (includeProto && db && obj0 && obj0.kind === D.V.OPAQUE && obj0.typeName) {
+    // TypeDB host object / builtin prototype property check (e.g. `"withCredentials" in xhr`,
+    // `"addEventListener" in window`, `"call" in Function.prototype`).
+    if (includeProto && db && obj0 && obj0.typeName &&
+        (obj0.kind === D.V.OPAQUE || (obj0.kind === D.V.OBJECT && typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:')))) {
       if (kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
         const ks0 = kv0.value;
         if (obj0.domCell) {
@@ -59170,6 +59666,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   '_currentThisValue',
   '_currentNewTarget',
   '_liveSlots',
+  '_slotReadLog',
   '_envCells',
   '_currentEffectiveArgs',
   '_frameArgsIds',
@@ -59185,6 +59682,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {object | null | undefined} _currentThisValue
  * @property {object | null | undefined} _currentNewTarget
  * @property {object | null | undefined} _liveSlots
+ * @property {Set<string> | null | undefined} _slotReadLog
  * @property {object | null | undefined} _envCells
  * @property {Array<object> | null | undefined} _currentEffectiveArgs
  * @property {Array<string> | null | undefined} _frameArgsIds
@@ -59214,6 +59712,7 @@ function pushFrameEnv(ctx, patch) {
     _currentThisValue: ctx._currentThisValue,
     _currentNewTarget: ctx._currentNewTarget,
     _liveSlots: ctx._liveSlots,
+    _slotReadLog: ctx._slotReadLog,
     _envCells: ctx._envCells,
     _currentEffectiveArgs: ctx._currentEffectiveArgs,
     _frameArgsIds: ctx._frameArgsIds,
@@ -59837,10 +60336,9 @@ function createInterproc(deps) {
         const live = D.getReg(state, instr.liveBindings[c.slotKey]);
         if (live && live.kind !== D.V.BOTTOM) return live;
       }
-      if (ctx._liveSlots && ctx._liveSlots[c.slotKey] != null) {
-        const ancestorVal = ctx._liveSlots[c.slotKey];
-        if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) return ancestorVal;
-      }
+      if (ctx._slotReadLog) ctx._slotReadLog.add(c.slotKey);
+      const ancestorVal = readLiveSlotFrame(ctx._liveSlots, c.slotKey);
+      if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) return ancestorVal;
       // Escaped closure reading a hoisted or reassigned outer lexical binding
       // (e.g. UMD/IIFE factory `var e = {}; e = function() { new e.Req(); }; e.Req = R; return e;`):
       // consult the persisted lexical environment cell(s) on the heap once the
@@ -59866,9 +60364,74 @@ function createInterproc(deps) {
     return null;
   }
 
-  // Build merged live-slot values map for a call site so nested
-  // helper calls inside a closure's defining function still observe
-  // the defining function's live mutated bindings.
+  const LIVE_SLOT_FRAME_TAG = Symbol('LiveSlotFrame');
+
+  function readLiveSlotFrame(frame, sk) {
+    if (!frame) return undefined;
+    if (frame.tag !== LIVE_SLOT_FRAME_TAG) return frame[sk];
+    if (frame.onlyKeys && !frame.onlyKeys.has(sk)) return undefined;
+    if (frame.cache && Object.prototype.hasOwnProperty.call(frame.cache, sk)) {
+      return frame.cache[sk];
+    }
+    let cur = frame;
+    let res = undefined;
+    while (cur) {
+      if (cur.tag !== LIVE_SLOT_FRAME_TAG) {
+        res = cur[sk];
+        break;
+      }
+      if (cur.onlyKeys && !cur.onlyKeys.has(sk)) {
+        res = undefined;
+        break;
+      }
+      if (cur.cache && Object.prototype.hasOwnProperty.call(cur.cache, sk)) {
+        res = cur.cache[sk];
+        break;
+      }
+      let v = null;
+      if (cur.liveBindings && cur.liveBindings[sk] != null) {
+        v = D.getReg(cur.state, cur.liveBindings[sk]);
+      } else if (cur.finalSlots && cur.finalSlots[sk] != null && (!cur.capturedKeys || cur.capturedKeys.has(sk))) {
+        v = D.getReg(cur.state, cur.finalSlots[sk]);
+      }
+      if (v && v.kind !== D.V.BOTTOM) {
+        res = v;
+        break;
+      }
+      cur = cur.prev;
+    }
+    if (!frame.cache) frame.cache = Object.create(null);
+    frame.cache[sk] = res;
+    return res;
+  }
+
+  // O(1) live-slot lookup matching `buildMergedLiveSlots` without cloning all
+  // enclosing slots on summary-cache hits.
+  function lookupCallerLiveSlot(prev, state, liveBindings, finalSlots, capturedKeys, sk) {
+    let v = null;
+    if (liveBindings && liveBindings[sk] != null) {
+      v = D.getReg(state, liveBindings[sk]);
+    } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
+      v = D.getReg(state, finalSlots[sk]);
+    }
+    if (v && v.kind !== D.V.BOTTOM) return v;
+    return readLiveSlotFrame(prev, sk);
+  }
+
+  function callerShadowsLiveSlot(state, liveBindings, finalSlots, capturedKeys, sk) {
+    if (liveBindings && liveBindings[sk] != null) {
+      const v = D.getReg(state, liveBindings[sk]);
+      if (v && v.kind !== D.V.BOTTOM) return true;
+    } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
+      const v = D.getReg(state, finalSlots[sk]);
+      if (v && v.kind !== D.V.BOTTOM) return true;
+    }
+    return false;
+  }
+
+  // Build O(1) lazy linked live-slot frame for a call site so nested helper
+  // calls inside a closure's defining function still observe the defining
+  // function's live mutated bindings without copying 200+ enclosing UMD slots.
   function buildMergedLiveSlots(ctx, state, instr, onlyKeys) {
     if (onlyKeys && onlyKeys.size === 0) return null;
     const prev = ctx._liveSlots || null;
@@ -59877,48 +60440,22 @@ function createInterproc(deps) {
       : null;
     const finalSlots = (curFn && curFn._finalSlotRegs) || null;
     const liveBindings = (instr && instr.liveBindings) || null;
-    if (onlyKeys) {
-      let merged = null;
-      const capturedKeys = finalSlots ? getCapturedSlotKeySet(ctx) : null;
-      for (const sk of onlyKeys) {
-        let v = null;
-        if (liveBindings && liveBindings[sk] != null) {
-          v = D.getReg(state, liveBindings[sk]);
-        } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
-          v = D.getReg(state, finalSlots[sk]);
-        }
-        if (v && v.kind !== D.V.BOTTOM) {
-          if (!merged) merged = Object.create(null);
-          merged[sk] = v;
-        } else if (prev && prev[sk] !== undefined) {
-          if (!merged) merged = Object.create(null);
-          merged[sk] = prev[sk];
-        }
-      }
-      return merged;
+    if (!onlyKeys && !liveBindings && !finalSlots) return prev;
+    if (prev && prev.tag === LIVE_SLOT_FRAME_TAG && !onlyKeys && !prev.onlyKeys &&
+        prev.state === state && prev.liveBindings === liveBindings && prev.finalSlots === finalSlots) {
+      return prev;
     }
-    if (!liveBindings && !finalSlots) return prev;
-    const merged = prev ? Object.assign(Object.create(null), prev) : Object.create(null);
-    // Include captured slots from exited lexical blocks or earlier ES module
-    // frames within the active function (e.g. an ES module's `const p = () => b()`
-    // called later from an importing module after `module_exit` popped `b`'s frame).
-    if (finalSlots) {
-      const capturedKeys = getCapturedSlotKeySet(ctx);
-      for (const sk in finalSlots) {
-        if (capturedKeys && !capturedKeys.has(sk)) continue;
-        if (liveBindings && liveBindings[sk] != null) continue;
-        const v = D.getReg(state, finalSlots[sk]);
-        if (v && v.kind !== D.V.BOTTOM) merged[sk] = v;
-      }
-    }
-    if (liveBindings) {
-      for (const slotKey in liveBindings) {
-        const reg = liveBindings[slotKey];
-        const v = D.getReg(state, reg);
-        if (v && v.kind !== D.V.BOTTOM) merged[slotKey] = v;
-      }
-    }
-    return merged;
+    const capturedKeys = finalSlots ? getCapturedSlotKeySet(ctx) : null;
+    return {
+      tag: LIVE_SLOT_FRAME_TAG,
+      prev,
+      state,
+      liveBindings,
+      finalSlots,
+      capturedKeys,
+      onlyKeys: onlyKeys || null,
+      cache: null,
+    };
   }
 
   // registerCallable — the single registration entry point. Resolves
@@ -61198,8 +61735,6 @@ function createInterproc(deps) {
       }
     }
 
-    const argsFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, false);
-    const argsFingerprint = argsFpParts.full;
     const recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true);
     const recFp = recFpParts.full;
     const recParamsFp = recFpParts.noCaps;
@@ -61321,7 +61856,7 @@ function createInterproc(deps) {
     }
     const recursionFrame = {
       funcId: calleeFn.id,
-      argsFp: argsFingerprint,
+      argsFp: recFp,
       recFp,
       recParamsFp,
       isRecursive,
@@ -61382,21 +61917,50 @@ function createInterproc(deps) {
     // heap-independent and can cache across arbitrary heap tags.
     const eff = effectSummaryOf(ctx, calleeFn);
     let slotFilterKeys = eff.usedSlotKeys;
-    let accessorNeedsSlots = false;
     if (eff.accessesProps && slotFilterKeys !== null) {
       if (ctx._accessorSlotKeysWildcard) {
         slotFilterKeys = null;
-        accessorNeedsSlots = true;
       } else if (ctx._accessorSlotKeys && ctx._accessorSlotKeys.size > 0) {
         const combined = new Set(slotFilterKeys);
         for (const sk of ctx._accessorSlotKeys) combined.add(sk);
         slotFilterKeys = combined;
-        accessorNeedsSlots = true;
       }
     }
-    const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
+    const prevLiveSlots = ctx._liveSlots || null;
+    const parentSlotReadLog = ctx._slotReadLog || null;
+    const callerLiveBindings = (instr && instr.liveBindings) || null;
+    const callerFn = (ctx && ctx.module && ctx._currentFnId)
+      ? getFunctionById(ctx.module, ctx._currentFnId)
+      : null;
+    const callerFinalSlots = (callerFn && callerFn._finalSlotRegs) || null;
+    let _capturedKeysCache;
+    const getCallerCapturedKeys = () => {
+      if (_capturedKeysCache === undefined) {
+        _capturedKeysCache = callerFinalSlots ? getCapturedSlotKeySet(ctx) : null;
+      }
+      return _capturedKeysCache;
+    };
+    const matchSlotReadSnap = (slotSnap) => {
+      if (!slotSnap || slotSnap.length === 0) return true;
+      const ck = getCallerCapturedKeys();
+      for (let si = 0; si < slotSnap.length; si += 2) {
+        const curVal = lookupCallerLiveSlot(prevLiveSlots, state, callerLiveBindings, callerFinalSlots, ck, slotSnap[si]);
+        const cachedVal = slotSnap[si + 1];
+        if (curVal !== cachedVal && !(curVal && cachedVal && D.equals(curVal, cachedVal))) {
+          return false;
+        }
+      }
+      return true;
+    };
     const valueHasHeapHandle = (root) => {
       if (!root) return false;
+      if (root.kind === D.V.OBJECT || root.kind === D.V.CLOSURE ||
+          root.domCell || root.entityId || root.boundCall || root._promiseBox) {
+        return true;
+      }
+      if (!root.resolutionValue && !root.rejectionValue && root.kind !== D.V.DISJUNCT) {
+        return false;
+      }
       const stack = [root];
       const seen = new Set();
       while (stack.length > 0) {
@@ -61446,34 +62010,6 @@ function createInterproc(deps) {
     }
     const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
     const heapTag = heapIdentityTag(calleeInit.heap);
-    let effLiveSlotsKey = '';
-    if (cacheAllowed && mergedLiveSlots &&
-        ((closureCaptures && closureCaptures.length > 0) ||
-         eff.hasNestedFunc || eff.readsClosureSlots || accessorNeedsSlots)) {
-      if (slotFilterKeys !== null) {
-        const relKeys = [];
-        for (const sk of slotFilterKeys) {
-          if (mergedLiveSlots[sk] !== undefined) relKeys.push(sk);
-        }
-        if (closureCaptures && closureCaptures.length > 0) {
-          for (let ci = 0; ci < closureCaptures.length; ci++) {
-            const sk = closureCaptures[ci] && closureCaptures[ci].slotKey;
-            if (sk && mergedLiveSlots[sk] !== undefined && !slotFilterKeys.has(sk)) {
-              relKeys.push(sk);
-            }
-          }
-        }
-        if (relKeys.length > 0) {
-          relKeys.sort();
-          effLiveSlotsKey = relKeys.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k], true)).join(',');
-        }
-      } else {
-        const ks = Object.keys(mergedLiveSlots).sort();
-        if (ks.length > 0) {
-          effLiveSlotsKey = ks.map(k => k + '=' + D.valueFingerprint(mergedLiveSlots[k], true)).join(',');
-        }
-      }
-    }
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
     // semantically identical calls whose inputs accumulated extra audit
     // `assumptionIds` across loop iterations still hit the summary cache; any
@@ -61491,6 +62027,8 @@ function createInterproc(deps) {
     // `_mutCount`, bump `_mutCount` on replay so caller `refinedProps` stay sound.
     const valHasRefinedProps = (root) => {
       if (!root || !ctx._hasRefinements) return false;
+      if (root.refinedProps) return true;
+      if (root.kind !== D.V.DISJUNCT) return false;
       const st = [root];
       const seen = new Set();
       while (st.length > 0) {
@@ -61519,25 +62057,20 @@ function createInterproc(deps) {
           }
         }
       }
-      if (!inputsHaveRefinedProps && mergedLiveSlots) {
-        for (const sk in mergedLiveSlots) {
-          if (valHasRefinedProps(mergedLiveSlots[sk])) { inputsHaveRefinedProps = true; break; }
-        }
-      }
     }
     const preEp = snapshotEpochs(ctx);
     const epochKey = epochCacheTag(preEp, inputsHaveRefinedProps);
     const pureCacheKey = heapIndependentInputs
-      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey)
+      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + epochKey)
       : null;
     const pureAnyPathKey = heapIndependentInputs
-      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*|s=' + effLiveSlotsKey + epochKey)
+      ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*' + epochKey)
       : null;
-    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
+    const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + epochKey;
     const siteCacheKey = baseCacheKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
-    const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + '|s=' + effLiveSlotsKey + epochKey;
+    const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + epochKey;
     const fpSiteKey = fpBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
-    const fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*|s=' + effLiveSlotsKey + epochKey;
+    const fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*' + epochKey;
     const fpAnyPSiteKey = fpAnyPBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
     const parentReadLog = state.heap ? state.heap._readLog : undefined;
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
@@ -61549,32 +62082,66 @@ function createInterproc(deps) {
       if (pureCacheKey) {
         const hit = calleeFn._summaryCache.get(pureCacheKey) ||
           (pureAnyPathKey ? calleeFn._summaryCache.get(pureAnyPathKey) : null);
-        if (hit) { calleeResult = hit; cacheHit = true; }
+        if (hit && matchSlotReadSnap(hit.slotReadSnap)) { calleeResult = hit; cacheHit = true; }
       }
       if (!cacheHit) {
-        const hit = calleeFn._summaryCache.get(baseCacheKey) || calleeFn._summaryCache.get(siteCacheKey) || null;
-        if (hit) { calleeResult = hit; cacheHit = true; }
+        const bHit = calleeFn._summaryCache.get(baseCacheKey);
+        if (bHit && matchSlotReadSnap(bHit.slotReadSnap)) {
+          calleeResult = bHit;
+          cacheHit = true;
+        } else {
+          const sHit = calleeFn._summaryCache.get(siteCacheKey);
+          if (sHit && matchSlotReadSnap(sHit.slotReadSnap)) {
+            calleeResult = sHit;
+            cacheHit = true;
+          }
+        }
       }
       if (!cacheHit) {
-        // Read-footprint summary lookup: match across unrelated heap mutations
-        // whenever every cell read (or written) by the cached walk has the
-        // exact same frozen HeapCell reference in the current pre-call heap.
+        // Read-footprint summary lookup: match across unrelated heap and
+        // live-slot mutations whenever every heap cell and enclosing live slot
+        // actually read (or written) by the cached walk matches in the current
+        // pre-call state.
+        let heapLookupCache = null;
+        const readCellCached = (k) => {
+          if (heapLookupCache) {
+            const hit = heapLookupCache.get(k);
+            if (hit !== undefined) return hit === null ? undefined : hit;
+            const c = D.overlayGetRaw(rawPreCallHeap, k);
+            heapLookupCache.set(k, c === undefined ? null : c);
+            return c;
+          }
+          return D.overlayGetRaw(rawPreCallHeap, k);
+        };
         const matchFpBucket = (bKey) => {
           const bucket = calleeFn._summaryCache.get(bKey);
           if (!bucket) return null;
+          if (!heapLookupCache && bucket.length > 1) heapLookupCache = new Map();
           for (let bi = bucket.length - 1; bi >= 0; bi--) {
             const entry = bucket[bi];
             const snap = entry.readSnap;
             let ok = true;
-            for (let si = 0; si < snap.length; si += 2) {
-              const curCell = D.overlayGetRaw(rawPreCallHeap, snap[si]);
-              const cachedCell = snap[si + 1];
-              if (curCell !== cachedCell && !D.cellsEquivalentForCache(curCell, cachedCell)) {
+            const hotIdx = entry._hotIdx || 0;
+            if (hotIdx > 0 && hotIdx < snap.length) {
+              const hc = readCellCached(snap[hotIdx]);
+              const hCached = snap[hotIdx + 1];
+              if (hc !== hCached && !D.cellsEquivalentForCache(hc, hCached)) {
                 ok = false;
-                break;
               }
             }
-            if (ok) return entry;
+            if (ok) {
+              for (let si = 0; si < snap.length; si += 2) {
+                if (si === hotIdx && hotIdx > 0) continue;
+                const curCell = readCellCached(snap[si]);
+                const cachedCell = snap[si + 1];
+                if (curCell !== cachedCell && !D.cellsEquivalentForCache(curCell, cachedCell)) {
+                  entry._hotIdx = si;
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (ok && matchSlotReadSnap(entry.slotReadSnap)) return entry;
           }
           return null;
         };
@@ -61598,6 +62165,15 @@ function createInterproc(deps) {
           }
         } else if (!calleeResult.isPureHit) {
           parentReadLog._fullScan = true;
+        }
+      }
+      if (parentSlotReadLog && calleeResult.slotReadSnap && calleeResult.slotReadSnap.length > 0) {
+        const ck = getCallerCapturedKeys();
+        const ss = calleeResult.slotReadSnap;
+        for (let si = 0; si < ss.length; si += 2) {
+          if (!callerShadowsLiveSlot(state, callerLiveBindings, callerFinalSlots, ck, ss[si])) {
+            parentSlotReadLog.add(ss[si]);
+          }
         }
       }
       ctx.assumptions.raise(
@@ -61643,6 +62219,8 @@ function createInterproc(deps) {
     nextEnvCells[calleeFn.id] = calleeEnvCellId;
     const genYieldBag = calleeFn.isGenerator ? { items: [], exact: true } : null;
     if (!cacheHit) {
+      const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
+      const calleeSlotReadLog = (cacheAllowed || parentSlotReadLog) ? new Set() : null;
       // An arrow function has no `this` of its own: one that reads
       // `this` directly (rather than through its host's lexical
       // register) sits at the top level, where `this` is the global.
@@ -61655,6 +62233,7 @@ function createInterproc(deps) {
         _currentThisValue: calleeFn.isArrow ? null : (thisValue || null),
         _currentNewTarget: callNewTarget,
         _liveSlots: mergedLiveSlots,
+        _slotReadLog: calleeSlotReadLog,
         _envCells: nextEnvCells,
         _currentEffectiveArgs: effectiveArgs,
         _frameArgsIds: null,
@@ -61675,6 +62254,14 @@ function createInterproc(deps) {
           parentReadLog._fullScan = true;
         } else {
           for (const rk of calleeReadLog) parentReadLog.add(rk);
+        }
+      }
+      if (calleeSlotReadLog && parentSlotReadLog && calleeSlotReadLog.size > 0) {
+        const ck = getCallerCapturedKeys();
+        for (const sk of calleeSlotReadLog) {
+          if (!callerShadowsLiveSlot(state, callerLiveBindings, callerFinalSlots, ck, sk)) {
+            parentSlotReadLog.add(sk);
+          }
         }
       }
       const flowsAfter = ctx._flowEmitCount || 0;
@@ -61726,7 +62313,21 @@ function createInterproc(deps) {
             }
           }
         }
-        const isPureStore = !!(pureCacheKey && heapClean && !returnsObjRef);
+        let slotReadSnap = null;
+        let readCellHasRefinedProps = false;
+        if (calleeSlotReadLog && calleeSlotReadLog.size > 0) {
+          slotReadSnap = new Array(calleeSlotReadLog.size * 2);
+          let ssi = 0;
+          for (const sk of calleeSlotReadLog) {
+            const sv = (mergedLiveSlots && mergedLiveSlots[sk] !== undefined) ? mergedLiveSlots[sk] : undefined;
+            if (!inputsHaveRefinedProps && ctx._hasRefinements && sv && valHasRefinedProps(sv)) {
+              readCellHasRefinedProps = true;
+            }
+            slotReadSnap[ssi++] = sk;
+            slotReadSnap[ssi++] = sv;
+          }
+        }
+        const isPureStore = !!(pureCacheKey && heapClean && !returnsObjRef && !slotReadSnap);
         const storeKey = isPureStore
           ? pureCacheKey
           : ((heapClean || !returnsObjRef) ? baseCacheKey : siteCacheKey);
@@ -61740,7 +62341,6 @@ function createInterproc(deps) {
         let thrownPatch = null;
         const postEp = snapshotEpochs(ctx);
         const mutatedRefinements = postEp.mutCount !== preEp.mutCount;
-        let readCellHasRefinedProps = false;
         const canFpCache = !isPureStore && cbsAfter === cbsBefore &&
           calleeReadLog && !calleeReadLog._fullScan &&
           epochCacheTag(postEp, inputsHaveRefinedProps) === epochKey;
@@ -61792,6 +62392,8 @@ function createInterproc(deps) {
           deletedKeys,
           thrownPatch,
           readSnap: readCellHasRefinedProps ? null : readSnap,
+          slotReadSnap: readCellHasRefinedProps ? null : slotReadSnap,
+          _hotIdx: 0,
           mutatedRefinements,
           isPureHit: isPureStore,
           envSnapshot: freshEnvSnapshot,
@@ -62299,9 +62901,14 @@ function createInterproc(deps) {
       }
     }
     // Any other detached prototype method (`Array.prototype.slice.call(x)`,
-    // `String.prototype.trim.call(s)`, `Number.prototype.toFixed.call(n, 2)`):
+    // `String.prototype.trim.call(s)`, `Number.prototype.toFixed.call(n, 2)`,
+    // `Function.prototype.bind.call(fn, thisArg)`):
     // run the receiver-typed built-in model with the explicit `this`.
-    if (effThis && effCallee.methodName && effCallee.ownerType !== 'Function') {
+    if (effThis && effCallee.methodName &&
+        (effCallee.ownerType !== 'Function' ||
+         effCallee.methodName === 'call' ||
+         effCallee.methodName === 'apply' ||
+         effCallee.methodName === 'bind')) {
       const detachedInstr = {
         _id: instr._id,
         calleeName: null,
@@ -66749,7 +67356,7 @@ function createProps(deps) {
 
         // Case 2: OneOf key.
         if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values)) {
-          let joined = null;
+          const collected = [];
           let newState = state;
           for (const kv of key.values) {
             const ks = String(kv);
@@ -66758,15 +67365,16 @@ function createProps(deps) {
               for (const getter of getters) {
                 const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
                 newState = r.state;
-                const v = r.value || D.concrete(undefined, undefined, loc);
-                joined = joined ? D.join(joined, v) : v;
+                collected.push(r.value || D.concrete(undefined, undefined, loc));
               }
             } else {
-              const v = lookup(ks);
-              joined = joined ? D.join(joined, v) : v;
+              collected.push(lookup(ks));
             }
           }
-          if (joined) return D.setReg(newState, instr.dest, joined);
+          if (collected.length > 0) {
+            const joined = D.joinMany(collected, ctx.typeDB);
+            if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(newState, instr.dest, joined);
+          }
         }
 
         // Case 3: Interval key. We iterate the CELL's existing
@@ -66779,8 +67387,7 @@ function createProps(deps) {
         // `undefined` when bounds extend outside the populated range.
         if (key && key.kind === D.V.INTERVAL &&
             typeof key.lo === 'number' && typeof key.hi === 'number') {
-          let joined = null;
-          let sawAny = false;
+          const collected = [];
           let inRangeCount = 0;
           for (const k in cell.fields) {
             const n = Number(k);
@@ -66788,16 +67395,12 @@ function createProps(deps) {
             if (n < key.lo || n > key.hi) continue;
             const fv = cell.fields[k];
             if (!fv) continue;
-            joined = joined ? D.join(joined, fv) : fv;
-            sawAny = true;
+            collected.push(fv);
             inRangeCount++;
           }
           const cellAny = (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray')
             ? D.cellMeta(cell, 'any') : null;
-          if (cellAny) {
-            joined = joined ? D.join(joined, cellAny) : cellAny;
-            sawAny = true;
-          }
+          if (cellAny) collected.push(cellAny);
           const maxFieldKey = highestNumericKey(cell.fields);
           const rangeSpansMissing =
             maxFieldKey === null ||
@@ -66806,11 +67409,9 @@ function createProps(deps) {
             (Number.isFinite(key.lo) && Number.isFinite(key.hi) &&
               (Math.floor(key.hi) - Math.ceil(key.lo) + 1) > inRangeCount);
           if (rangeSpansMissing) {
-            const undef = D.concrete(undefined, undefined, loc);
-            joined = joined ? D.join(joined, undef) : undef;
-            sawAny = true;
+            collected.push(D.concrete(undefined, undefined, loc));
           }
-          if (sawAny) return D.setReg(state, instr.dest, joined);
+          if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
         }
 
         // Case 5 (fallback): key is Opaque / Top / StrPattern /
@@ -66874,29 +67475,29 @@ function createProps(deps) {
         }
         const isArrayCell = cell.kind === 'Array' || cell.kind === 'Arguments' || obj.typeName === 'Array';
         const readKeyPat = strPatternOfKey(key);
-        let joined = null;
+        const collected = [];
         for (const k in cell.fields) {
           if (isArrayCell && k === 'length') continue;
           if (readKeyPat && !strPatternMatches(readKeyPat, k)) continue;
           if (!numericKeyCouldMatchProp(key, k)) continue;
           const fv = cell.fields[k];
           if (!fv) continue;
-          joined = joined ? D.join(joined, fv) : fv;
+          collected.push(fv);
         }
         const metaOpaqueSrc = D.cellMeta(cell, 'opaqueSource');
-        if (metaOpaqueSrc) joined = joined ? D.join(joined, metaOpaqueSrc) : metaOpaqueSrc;
+        if (metaOpaqueSrc) collected.push(metaOpaqueSrc);
         const metaAny = D.cellMeta(cell, 'any');
-        if (metaAny) joined = joined ? D.join(joined, metaAny) : metaAny;
+        if (metaAny) collected.push(metaAny);
         const metaComputed = D.cellMeta(cell, 'computedWrite');
-        if (metaComputed) joined = joined ? D.join(joined, metaComputed) : metaComputed;
+        if (metaComputed) collected.push(metaComputed);
         if (D.cellMeta(cell, 'urlParamsBacked')) {
-          const upv = D.opaque(obj.assumptionIds || [], 'String', loc, ['url']);
-          joined = joined ? D.join(joined, upv) : upv;
+          collected.push(D.opaque(obj.assumptionIds || [], 'String', loc, ['url']));
         }
-        if (joined) {
+        if (collected.length > 0) {
           if (isArrayCell || cell.kind === 'Object' || cell.kind === 'object') {
-            joined = D.join(joined, D.concrete(undefined, undefined, loc));
+            collected.push(D.concrete(undefined, undefined, loc));
           }
+          const joined = D.joinMany(collected, ctx.typeDB);
           const a = ctx.assumptions.raise(
             REASONS.UNIMPLEMENTED,
             'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
@@ -66936,7 +67537,7 @@ function createProps(deps) {
         return D.setReg(state, instr.dest, v);
       }
       if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
-        let joined = null;
+        const collected = [];
         for (const kv of key.values) {
           const keyStr = String(kv);
           const v = (elemType && /^\d+$/.test(keyStr))
@@ -66944,11 +67545,9 @@ function createProps(deps) {
             : propLookupForVariant(ctx, state, obj, {
                 object: instr.object, propName: keyStr, dest: instr.dest,
               }, loc);
-          if (v && v.kind !== D.V.BOTTOM) {
-            joined = joined ? D.join(joined, v) : v;
-          }
+          if (v && v.kind !== D.V.BOTTOM) collected.push(v);
         }
-        if (joined) return D.setReg(state, instr.dest, joined);
+        if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
       }
       // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):
       // synthesize a 2-element `[key, val]` array carrying the collection's
@@ -67632,14 +68231,14 @@ function createProps(deps) {
                 'origin', 'protocol', 'host', 'hostname', 'pathname',
                 'search', 'hash', 'port', 'username', 'password',
               ];
-              if (!useWeak && val && val.kind === D.V.CONCRETE && typeof val.value === 'string' &&
+              if (val && val.kind === D.V.CONCRETE && typeof val.value === 'string' &&
                   typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(val.value)) {
                 const pu = new URL(val.value);
                 for (let ui = 0; ui < URL_COMPONENTS.length; ui++) {
                   const ck = URL_COMPONENTS[ui];
                   let cv = D.concrete(pu[ck], 'string', loc, vLabels);
                   if (vIds.length > 0) cv = D.withAssumptionIds(cv, vIds);
-                  nf[ck] = cv;
+                  nf[ck] = (useWeak && nf[ck] !== undefined) ? D.join(nf[ck], cv) : cv;
                 }
               } else {
                 const vf = val ? formulaForValue(ctx, val, loc) : null;
@@ -70388,25 +70987,52 @@ function createSinks(deps) {
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = ai < prev.args.length ? prev.args[ai] : null;
         const ca = ai < snappedArgs.length ? snappedArgs[ai] : null;
-        if (pa === ca) continue;
+        if (pa === ca && !(prev._argAcc && prev._argAcc[ai])) continue;
         if (pa && ca) {
           if (!needsHeapSnapshot && !pa.props && !pa.entries && !pa.blobContent &&
               !ca.props && !ca.entries && !ca.blobContent) {
-            if (!D.leq(ca, pa, ctx.typeDB)) {
-              prev.args[ai] = D.join(pa, ca, ctx.typeDB);
+            if (!prev._argAcc) {
+              prev._argAcc = [];
+              prev._argSeen = [];
+            }
+            let acc = prev._argAcc[ai];
+            let seen = prev._argSeen[ai];
+            if (!acc) {
+              acc = [pa];
+              seen = new Set([pa]);
+              prev._argAcc[ai] = acc;
+              prev._argSeen[ai] = seen;
+            }
+            if (!seen.has(ca)) {
+              seen.add(ca);
+              acc.push(ca);
             }
           } else {
-            prev.args[ai] = joinCallArgWithProps(pa, ca);
+            let basePa = pa;
+            if (prev._argAcc && prev._argAcc[ai]) {
+              const acc = prev._argAcc[ai];
+              basePa = acc.length === 1 ? acc[0] : D.joinMany(acc, ctx.typeDB);
+              prev._argAcc[ai] = null;
+              prev._argSeen[ai] = null;
+            }
+            prev.args[ai] = joinCallArgWithProps(basePa, ca);
           }
-        } else {
-          prev.args[ai] = pa || ca;
+        } else if (ca && !pa) {
+          prev.args[ai] = ca;
         }
       }
-      if (thisValue && prev.thisArg !== thisValue) {
+      if (thisValue && (prev.thisArg !== thisValue || prev._thisAcc)) {
         if (!prev.thisArg) {
           prev.thisArg = thisValue;
-        } else if (!D.leq(thisValue, prev.thisArg, ctx.typeDB)) {
-          prev.thisArg = D.join(prev.thisArg, thisValue, ctx.typeDB);
+        } else {
+          if (!prev._thisAcc) {
+            prev._thisAcc = [prev.thisArg];
+            prev._thisSeen = new Set([prev.thisArg]);
+          }
+          if (!prev._thisSeen.has(thisValue)) {
+            prev._thisSeen.add(thisValue);
+            prev._thisAcc.push(thisValue);
+          }
         }
       }
       if (resolvedMeta && prev.resolved) {
@@ -80552,7 +81178,32 @@ function createObjectBuiltins(deps) {
             }
             if (c) {
               const bd = buildDescriptorObj(ctx, state, instr, c, keyCands[0], 'gopd', loc, isSymKey);
-              return anyMayThrow ? { state: bd.state, value: bd.value, mayThrow: true } : bd;
+              if (!(bd.value && bd.value.kind === D.V.CONCRETE && bd.value.value === undefined &&
+                    typeof arg.objId === 'string' && arg.objId.startsWith('builtin:'))) {
+                return anyMayThrow ? { state: bd.state, value: bd.value, mayThrow: true } : bd;
+              }
+            }
+          }
+          // ECMA-262 §20.1.2.8: own built-in method descriptors on built-in
+          // prototypes (`Function.prototype.call`, `Array.prototype.slice`, ...)
+          // and Global* constructors/namespaces (`Reflect.apply`, `Math.max`, ...).
+          if (!isSymKey && keyCands.length === 1 && ctx.typeDB && ctx.typeDB.types && arg &&
+              ((arg.kind === D.V.OBJECT && typeof arg.objId === 'string' && arg.objId.startsWith('builtin:') && arg.typeName) ||
+               (arg.kind === D.V.OPAQUE && typeof arg.typeName === 'string' && arg.typeName.startsWith('Global')))) {
+            const ks = keyCands[0];
+            const tDesc = ctx.typeDB.types[arg.typeName];
+            if (tDesc && tDesc.methods && hasOwn(tDesc.methods, ks)) {
+              const dId = siteObjId(ctx, state, instr, 'gopdb');
+              const df = Object.create(null);
+              df.value = D.boundMethod(arg.typeName, null, ks, loc);
+              df.writable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+              df.enumerable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              df.configurable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+              const dCell = Object.freeze({
+                kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
+              });
+              state = replaceHeapCell(state, dId, dCell, false);
+              return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
             }
           }
           return { state, value: D.opaque([], 'Object', loc), mayThrow: anyMayThrow };
@@ -83394,7 +84045,24 @@ function createStringRegexpBuiltins(deps) {
         const reachedRv = collectReachableHeapTaint(state, rv ? [rv, rvAcc] : (rvAcc ? [rvAcc] : []));
         if (reachedRv.labels && reachedRv.labels.size > 0) outLabels = mergeLabelSets(outLabels, reachedRv.labels);
         for (const id of reachedRv.chainIds) if (outChain.indexOf(id) < 0) outChain.push(id);
-        return { state, value: D.opaque(outChain, 'String', loc, outLabels) };
+        let outVal = D.opaque(outChain, 'String', loc, outLabels);
+        if (outLabels.size > 0 && tvTainted && rv) {
+          let removedChars = null;
+          if (isGlobalReplace && reOk && patParsed && patParsed.ast) {
+            const atomCs = RX.atomSet(patParsed.ast, patParsed.flags);
+            if (atomCs !== null) {
+              let chars = '';
+              for (let ci = 0; ci < TF.CHAR_TOKENS.length; ci++) {
+                const ch = TF.CHAR_TOKENS[ci];
+                if (RX.csHas(atomCs, ch.charCodeAt(0))) chars += ch;
+              }
+              if (chars.length > 0) removedChars = chars;
+            }
+          }
+          const cbFacts = TF.replaceCallbackFacts(ctx.typeDB, tvFacts, rv, removedChars, isGlobalReplace);
+          if (cbFacts) outVal = D.withSanitizedFor(outVal, cbFacts);
+        }
+        return { state, value: outVal };
       }
 
       // Exact prefix/suffix preservation when replacing in a concrete string
@@ -83675,6 +84343,64 @@ function createStringRegexpBuiltins(deps) {
       let arrVal = D.opaque(chainIds, 'Array', loc, strLabels);
       if (strLabels.size > 0) arrVal = D.withSanitizedFor(arrVal, TF.propagate('substring', TF.factsOfValue(strArg)));
       return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
+    }
+
+    if (m === 'search' &&
+        (tv.typeName === 'String' || (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') ||
+         (tv.kind === D.V.ONE_OF && tv.typeName === 'string'))) {
+      const searchArg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      const mergedLabels = mergeLabelSets(tv.labels, searchArg && searchArg.labels);
+      const chainIds = [];
+      if (tv.assumptionIds) for (const id of tv.assumptionIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+      if (searchArg && searchArg.assumptionIds) for (const id of searchArg.assumptionIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+      let searchReVal = null;
+      let searchReTampered = false;
+      const reInfo = searchArg ? regexInfoOf(searchArg) : null;
+      if (reInfo) {
+        searchReVal = reInfo.value;
+        searchReTampered = !!(ctx._tamperedReceivers && ctx._tamperedReceivers.has(reInfo.value));
+      } else if (!searchArg || (searchArg.kind === D.V.CONCRETE && searchArg.value === undefined)) {
+        // ECMA-262 §22.1.3.20 + §22.2.3.2.1: search(undefined) uses /(?:)/ which always matches at index 0.
+        let zero = D.withFormula(D.concrete(0, 'number', loc, mergedLabels), SMT.mkConst(0));
+        if (chainIds.length > 0) zero = D.withAssumptionIds(zero, chainIds);
+        return { state, value: zero };
+      } else if (searchArg.kind === D.V.CONCRETE &&
+          (typeof searchArg.value === 'string' || typeof searchArg.value === 'number' ||
+           typeof searchArg.value === 'boolean' || searchArg.value === null)) {
+        searchReVal = { __regex: true, pattern: String(searchArg.value), flags: '' };
+      }
+      if (searchReVal && !searchReTampered) {
+        if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+          const reNative = nativeRegexFor(ctx, searchReVal, tv.value, loc);
+          if (reNative) {
+            const idx = tv.value.search(reNative);
+            reNative.lastIndex = 0;
+            let res = D.withFormula(D.concrete(idx, 'number', loc, mergedLabels), SMT.mkConst(idx));
+            if (chainIds.length > 0) res = D.withAssumptionIds(res, chainIds);
+            return { state, value: res };
+          }
+        } else if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0) {
+          const outVals = [];
+          let allFolded = true;
+          for (let i = 0; i < tv.values.length; i++) {
+            const sv = tv.values[i];
+            if (typeof sv !== 'string') { allFolded = false; break; }
+            const reNative = nativeRegexFor(ctx, searchReVal, sv, loc);
+            if (!reNative) { allFolded = false; break; }
+            const idx = sv.search(reNative);
+            reNative.lastIndex = 0;
+            let cv = D.withFormula(D.concrete(idx, 'number', loc, mergedLabels), SMT.mkConst(idx));
+            if (chainIds.length > 0) cv = D.withAssumptionIds(cv, chainIds);
+            outVals.push(cv);
+          }
+          if (allFolded && outVals.length > 0) {
+            return { state, value: D.joinMany(outVals, ctx.typeDB) };
+          }
+        }
+      }
+      let intVal = D.interval(-1, Infinity, loc, mergedLabels, true);
+      if (chainIds.length > 0) intVal = D.withAssumptionIds(intVal, chainIds);
+      return { state, value: intVal };
     }
 
     if ((m === 'match' || m === 'matchAll') &&
@@ -89641,6 +90367,8 @@ async function convertProjectDetailed(files, options) {
   // Transitive external ES module vendoring (`import ... from 'https://...'` or
   // relative imports inside a fetched remote ES module) when external loading is opted in.
   const vendoredDepsByFile = Object.create(null);
+  const preRewriteSourceByPath = Object.create(null); // path → source before ESM specifier rewrites
+  const specEditsByPath = Object.create(null);        // path → [{ start, end, delta, line }] sorted asc
   if (externalEnabled) {
     const moduleScanQueue = [];
     const scannedModules = new Set();
@@ -89691,6 +90419,26 @@ async function convertProjectDetailed(files, options) {
       }
       if (specEdits.length > 0) {
         specEdits.sort((a, b) => a.start - b.start);
+        preRewriteSourceByPath[curPath] = src;
+        // Compute 1-based line number of each specifier edit so single-line
+        // minified modules shift `col` accurately alongside `pos` / `endPos`.
+        const editMeta = [];
+        let lineNo = 1;
+        let scanPos = 0;
+        for (let ei = 0; ei < specEdits.length; ei++) {
+          const ed = specEdits[ei];
+          while (scanPos < ed.start) {
+            if (src.charCodeAt(scanPos) === 10) lineNo++;
+            scanPos++;
+          }
+          editMeta.push({
+            start: ed.start,
+            end: ed.end,
+            delta: ed.replacement.length - (ed.end - ed.start),
+            line: lineNo,
+          });
+        }
+        specEditsByPath[curPath] = editMeta;
         let rewritten = src;
         for (let ei = specEdits.length - 1; ei >= 0; ei--) {
           rewritten = rewritten.slice(0, specEdits[ei].start) +
@@ -89800,13 +90548,41 @@ async function convertProjectDetailed(files, options) {
       if (!byOriginFile[f]) byOriginFile[f] = [];
       byOriginFile[f].push(item);
     }
+    const shiftBySpecEdits = (loc) => {
+      if (!loc || !loc.file) return loc;
+      const edits = specEditsByPath[loc.file];
+      if (!edits || edits.length === 0) return loc;
+      let posShift = 0;
+      let endShift = 0;
+      let colShift = 0;
+      const hasPos = typeof loc.pos === 'number';
+      const hasEnd = typeof loc.endPos === 'number';
+      const hasCol = typeof loc.col === 'number' && typeof loc.line === 'number';
+      for (let i = 0; i < edits.length; i++) {
+        const ed = edits[i];
+        if (ed.delta === 0) continue;
+        if (hasPos && ed.end <= loc.pos) {
+          posShift += ed.delta;
+          if (hasCol && ed.line === loc.line) colShift += ed.delta;
+        }
+        if (hasEnd && ed.end <= loc.endPos) {
+          endShift += ed.delta;
+        }
+      }
+      if (posShift === 0 && endShift === 0 && colShift === 0) return loc;
+      const out = Object.assign({}, loc);
+      if (hasPos) out.pos = loc.pos + posShift;
+      if (hasEnd) out.endPos = loc.endPos + endShift;
+      if (hasCol) out.col = Math.max(0, loc.col + colShift);
+      return out;
+    };
     const remapLoc = (loc) => {
       if (!loc || !loc.file) return loc;
       if (vendorUrlToLocal.has(loc.file)) {
-        return Object.assign({}, loc, { file: vendorUrlToLocal.get(loc.file) });
+        return shiftBySpecEdits(Object.assign({}, loc, { file: vendorUrlToLocal.get(loc.file) }));
       }
       const list = byOriginFile[loc.file];
-      if (!list) return loc;
+      if (!list) return shiftBySpecEdits(loc);
       const line = loc.line;
       const pos = loc.pos;
       let match = null;
@@ -89829,13 +90605,13 @@ async function convertProjectDetailed(files, options) {
         : loc.col;
       const nextPos = typeof pos === 'number' ? Math.max(0, pos - o.posOffset) : pos;
       const nextEndPos = typeof loc.endPos === 'number' ? Math.max(0, loc.endPos - o.posOffset) : loc.endPos;
-      return Object.assign({}, loc, {
+      return shiftBySpecEdits(Object.assign({}, loc, {
         file: match.name,
         line: nextLine,
         col: nextCol,
         pos: nextPos,
         endPos: nextEndPos,
-      });
+      }));
     };
     const remapEntrySite = (arr, field) => {
       if (!Array.isArray(arr) || arr.length === 0) return arr;
@@ -89909,11 +90685,13 @@ async function convertProjectDetailed(files, options) {
     // user-JS file in this project is already represented unmodified in
     // `options.trace.files` — including extracted inline `<script>` blocks
     // (with disjoint HTML line ranges and no `<iframe srcdoc>`) and vendored
-    // external scripts — remapping trace coordinates in O(trace) instead of
+    // external scripts (including ones whose ES import specifiers were rewritten
+    // in Stage 1) — remapping trace coordinates in O(trace) instead of
     // running a redundant second whole-program `analyze()`.
     const projectExtracted = [];
     const vendorUrlToLocal = new Map();
     const hasSrcdoc = !!(project.page && files[project.page] && /srcdoc\s*=/i.test(files[project.page]));
+    let hasSpecEditsInProject = false;
     let canReuseProjectTrace =
       options.trace != null &&
       options.trace.files != null &&
@@ -89923,9 +90701,11 @@ async function convertProjectDetailed(files, options) {
       for (let pi = 0; pi < project.order.length; pi++) {
         const p = project.order[pi];
         if (styleOnlyJs.has(p)) continue;
+        if (specEditsByPath[p]) hasSpecEditsInProject = true;
         if (vendoredPaths.has(p)) {
           const remoteUrl = vendorUrlByPath[p];
-          if (remoteUrl && options.trace.files[remoteUrl] === currentJs[p]) {
+          const origSrc = preRewriteSourceByPath[p] != null ? preRewriteSourceByPath[p] : currentJs[p];
+          if (remoteUrl && options.trace.files[remoteUrl] === origSrc) {
             vendorUrlToLocal.set(remoteUrl, p);
             continue;
           }
@@ -89937,7 +90717,8 @@ async function convertProjectDetailed(files, options) {
           projectExtracted.push({ name: p, origin: orig });
           continue;
         }
-        if (!generatedJs.has(p) && options.trace.files[p] === currentJs[p]) {
+        const origLocalSrc = preRewriteSourceByPath[p] != null ? preRewriteSourceByPath[p] : currentJs[p];
+        if (!generatedJs.has(p) && options.trace.files[p] === origLocalSrc) {
           continue;
         }
         canReuseProjectTrace = false;
@@ -89957,7 +90738,7 @@ async function convertProjectDetailed(files, options) {
 
     let trace;
     if (canReuseProjectTrace) {
-      if (projectExtracted.length > 0 || vendorUrlToLocal.size > 0) {
+      if (projectExtracted.length > 0 || vendorUrlToLocal.size > 0 || hasSpecEditsInProject) {
         const projectFiles = Object.create(null);
         for (const p of project.order) projectFiles[p] = currentJs[p];
         trace = remapTraceForConvertedProject(options.trace, projectExtracted, vendorUrlToLocal, projectFiles);

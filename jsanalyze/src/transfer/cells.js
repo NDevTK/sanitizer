@@ -147,7 +147,6 @@ function createCells(deps) {
     }
     const numKeys = [];
     const elemVals = [];
-    let joinedElems = null;
     for (const k in fields) {
       if (k === 'length') continue;
       const v = fields[k];
@@ -157,17 +156,29 @@ function createCells(deps) {
         if (idx < 0xffffffff) {
           numKeys.push(idx);
           elemVals.push(v);
-          joinedElems = joinedElems ? D.join(joinedElems, v) : v;
         }
       }
     }
     const anyVal = D.cellMeta(cell, 'any');
     if (anyVal) {
       elemVals.push(anyVal);
-      joinedElems = joinedElems ? D.join(joinedElems, anyVal) : anyVal;
     }
     numKeys.sort((a, b) => a - b);
-    return { fields, exactLen, numKeys, elemVals, joinedElems };
+    let _joinedComputed = false;
+    let _joinedCache = null;
+    return {
+      fields,
+      exactLen,
+      numKeys,
+      elemVals,
+      get joinedElems() {
+        if (!_joinedComputed) {
+          _joinedComputed = true;
+          _joinedCache = elemVals.length > 0 ? D.joinMany(elemVals) : null;
+        }
+        return _joinedCache;
+      },
+    };
   }
 
   function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc, opts) {

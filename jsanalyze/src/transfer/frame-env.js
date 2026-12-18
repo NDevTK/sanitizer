@@ -24,6 +24,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   '_currentThisValue',
   '_currentNewTarget',
   '_liveSlots',
+  '_slotReadLog',
   '_envCells',
   '_currentEffectiveArgs',
   '_frameArgsIds',
@@ -39,6 +40,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {object | null | undefined} _currentThisValue
  * @property {object | null | undefined} _currentNewTarget
  * @property {object | null | undefined} _liveSlots
+ * @property {Set<string> | null | undefined} _slotReadLog
  * @property {object | null | undefined} _envCells
  * @property {Array<object> | null | undefined} _currentEffectiveArgs
  * @property {Array<string> | null | undefined} _frameArgsIds
@@ -68,6 +70,7 @@ function pushFrameEnv(ctx, patch) {
     _currentThisValue: ctx._currentThisValue,
     _currentNewTarget: ctx._currentNewTarget,
     _liveSlots: ctx._liveSlots,
+    _slotReadLog: ctx._slotReadLog,
     _envCells: ctx._envCells,
     _currentEffectiveArgs: ctx._currentEffectiveArgs,
     _frameArgsIds: ctx._frameArgsIds,

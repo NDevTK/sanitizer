@@ -1970,7 +1970,32 @@ function createObjectBuiltins(deps) {
             }
             if (c) {
               const bd = buildDescriptorObj(ctx, state, instr, c, keyCands[0], 'gopd', loc, isSymKey);
-              return anyMayThrow ? { state: bd.state, value: bd.value, mayThrow: true } : bd;
+              if (!(bd.value && bd.value.kind === D.V.CONCRETE && bd.value.value === undefined &&
+                    typeof arg.objId === 'string' && arg.objId.startsWith('builtin:'))) {
+                return anyMayThrow ? { state: bd.state, value: bd.value, mayThrow: true } : bd;
+              }
+            }
+          }
+          // ECMA-262 §20.1.2.8: own built-in method descriptors on built-in
+          // prototypes (`Function.prototype.call`, `Array.prototype.slice`, ...)
+          // and Global* constructors/namespaces (`Reflect.apply`, `Math.max`, ...).
+          if (!isSymKey && keyCands.length === 1 && ctx.typeDB && ctx.typeDB.types && arg &&
+              ((arg.kind === D.V.OBJECT && typeof arg.objId === 'string' && arg.objId.startsWith('builtin:') && arg.typeName) ||
+               (arg.kind === D.V.OPAQUE && typeof arg.typeName === 'string' && arg.typeName.startsWith('Global')))) {
+            const ks = keyCands[0];
+            const tDesc = ctx.typeDB.types[arg.typeName];
+            if (tDesc && tDesc.methods && hasOwn(tDesc.methods, ks)) {
+              const dId = siteObjId(ctx, state, instr, 'gopdb');
+              const df = Object.create(null);
+              df.value = D.boundMethod(arg.typeName, null, ks, loc);
+              df.writable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+              df.enumerable = D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              df.configurable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+              const dCell = Object.freeze({
+                kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
+              });
+              state = replaceHeapCell(state, dId, dCell, false);
+              return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
             }
           }
           return { state, value: D.opaque([], 'Object', loc), mayThrow: anyMayThrow };

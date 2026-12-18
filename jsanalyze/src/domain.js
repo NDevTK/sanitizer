@@ -39,6 +39,7 @@ module.exports = {
   disjunctVariants: value.disjunctVariants,
   variantKey: value.variantKey,
   join: value.join,
+  joinMany: value.joinMany,
   widen: value.widen,
   leq: value.leq,
   equals: value.equals,

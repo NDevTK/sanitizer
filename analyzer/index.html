@@ -49,6 +49,12 @@
       <option value="jquery-dom-xss">External: jQuery 4.1.0 DOM XSS (.html/.attr vs .text)</option>
       <option value="axios-api">External: Axios 1.7.9 POST (JSON Body, Headers, CSP &amp; DOM XSS)</option>
       <option value="marked-xss">External: Marked 15.0.7 Markdown XSS (marked.parse -&gt; innerHTML)</option>
+      <option value="ky-esm-api">External: Ky 1.7.5 ESM GET (Module Import, Query/Headers, CSP &amp; DOM XSS)</option>
+      <option value="redaxios-esm-api">External: Redaxios 0.5.1 ESM POST (JSON Body, XSRF Cookie, CSP &amp; DOM XSS)</option>
+      <option value="d3-dom-xss">External: D3-Selection 3.0.0 DOM XSS (.html/.attr vs .text)</option>
+      <option value="he-entity-encode">External: he 1.2.0 HTML Entities (he.encode Safe vs he.decode XSS)</option>
+      <option value="js-cookie-xss">External: js-cookie 3.0.5 Cookie XSS (Cookies.get -&gt; innerHTML &amp; DOM Convert)</option>
+      <option value="mitt-event-bus">External: Mitt 3.0.1 Event Bus (Channel Isolation + DOM XSS PoC)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

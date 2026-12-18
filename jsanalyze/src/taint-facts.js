@@ -555,6 +555,7 @@ function concatPair(db, da, dbb) {
 
   // Content facts: what every attacker-derived character satisfies.
   const contentSrc = (ta && tb) ? intersectFacts(fa, fb) : (ta ? fa : fb);
+  const attackerNum = !!(contentSrc && contentSrc.has(T_NUM));
   if (contentSrc) {
     for (const t of contentSrc) if (isContentToken(t)) out.add(t);
   }
@@ -567,6 +568,22 @@ function concatPair(db, da, dbb) {
   if (ta && tb && aAtom && bAtom) {
     out.add(T_ATOM);
     if (fa.has(T_MARKUP) && fb.has(T_MARKUP)) out.add(T_MARKUP);
+  } else if ((da.k === 'lit' && bAtom) || (dbb.k === 'lit' && aAtom)) {
+    // Plain-text literal (no HTML, attribute, or URL metacharacters) + tainted
+    // atom remains a whole-string atom once every content token violated by the
+    // literal (e.g. `!&`, `num`, `!ws`, `&ent`) is removed.
+    const litText = da.k === 'lit' ? da.text : dbb.text;
+    if (!/[<>"'`:\/\\=]/.test(litText)) {
+      for (let i = 0; i < CHAR_TOKENS.length; i++) {
+        if (litText.indexOf(CHAR_TOKENS[i]) !== -1) out.delete(charToken(CHAR_TOKENS[i]));
+      }
+      for (let i = 0; i < WS_CHARS.length; i++) {
+        if (litText.indexOf(WS_CHARS[i]) !== -1) { out.delete(T_WS); break; }
+      }
+      if (!/^[0-9]*$/.test(litText)) out.delete(T_NUM);
+      if (litText.indexOf('&') !== -1) out.delete(T_ENT);
+      out.add(T_ATOM);
+    }
   }
 
   // --- HTML -----------------------------------------------------------
@@ -643,7 +660,7 @@ function concatPair(db, da, dbb) {
     if (u === 'J') {
       // Trusted text made this a script URL; it is inert only when every
       // attacker-derived part is inert scalar text.
-      if (out.has(T_NUM)) { out.add(C_URL); out.add(C_NAV); }
+      if (attackerNum) { out.add(C_URL); out.add(C_NAV); }
     } else {
       if (urlFinalSchemeSafe(u)) { out.add(C_URL); out.add(C_NAV); }
       if (urlFinalOriginSafe(u)) out.add(C_ORIGIN);
@@ -651,8 +668,12 @@ function concatPair(db, da, dbb) {
   }
 
   // --- Code / CSS -----------------------------------------------------
-  if (out.has(T_NUM)) { out.add(C_CODE); out.add(C_CSS); }
-  else if ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS)))) { out.add(C_CSS); }
+  if (attackerNum || ((!ta || (fa && fa.has(C_CODE))) && (!tb || (fb && fb.has(C_CODE))))) {
+    out.add(C_CODE);
+  }
+  if (attackerNum || ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS))))) {
+    out.add(C_CSS);
+  }
   return freeze(out);
 }
 
@@ -976,6 +997,67 @@ function textSerializationFacts(facts) {
   return replaceFacts(facts, '&<>', ['&amp;', '&lt;', '&gt;'], true);
 }
 
+// Content-fact propagation for `str.replace(pat, callback)` when `callback`
+// returned abstract value `rv`. Unlike string replacements, callback return
+// values are inserted verbatim (ECMA-262 §22.1.3.18 — no `$&`/`$1` expansion).
+// Any character-exclusion token holding on BOTH the surviving characters of
+// `str` AND every variant of `rv` holds on the entire output string.
+function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
+  if (!rv || rv.kind === D.V.BOTTOM) return null;
+  const facts = storedFacts(tvFacts);
+  const has = (t) => !!(facts && facts.has(t));
+  const rvVars = D.disjunctVariants(rv);
+  if (rvVars.length === 0) return null;
+  let rvContent = null;
+  for (let i = 0; i < rvVars.length; i++) {
+    const v = rvVars[i];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    let vc = null;
+    if (isLabelled(v)) {
+      const vf = factsOfValue(v);
+      // Content tokens on a composite (`!T_ATOM`) describe only the tainted
+      // slice, not surrounding trusted markup (e.g. `"<x>" + num + "</x>"`).
+      if (vf && vf.size > 0 && vf.has(T_ATOM)) vc = vf;
+    } else if (isInertScalar(v)) {
+      vc = NUM_ATOM;
+    } else {
+      const s = trustedSummary(db || DEFAULT_TYPEDB, v);
+      if (s && s.built && s.content && s.content.size > 0) vc = s.content;
+    }
+    if (!vc) return null;
+    if (rvContent === null) {
+      rvContent = new Set();
+      for (const t of vc) if (isContentToken(t)) rvContent.add(t);
+    } else {
+      for (const t of Array.from(rvContent)) {
+        if (!vc.has(t)) rvContent.delete(t);
+      }
+    }
+    if (rvContent.size === 0) return null;
+  }
+  if (!rvContent || rvContent.size === 0) return null;
+  const out = new Set();
+  for (let i = 0; i < CHAR_TOKENS.length; i++) {
+    const ch = CHAR_TOKENS[i];
+    const tok = charToken(ch);
+    const gone = has(tok) || (isGlobal && removed !== null && removed.indexOf(ch) !== -1);
+    if (gone && rvContent.has(tok)) out.add(tok);
+  }
+  {
+    let wsRemoved = isGlobal && removed !== null;
+    if (wsRemoved) {
+      for (let i = 0; i < WS_CHARS.length; i++) {
+        if (removed.indexOf(WS_CHARS[i]) === -1) { wsRemoved = false; break; }
+      }
+    }
+    if ((has(T_WS) || wsRemoved) && rvContent.has(T_WS)) out.add(T_WS);
+  }
+  if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
+  if (out.size === 0) return null;
+  if (facts && !facts.has(T_ATOM)) return freeze(out);
+  return closeAtom(out);
+}
+
 // --- Sink check -------------------------------------------------------------
 
 // Which sink-class fact makes a value inert at this sink? Driven by the
@@ -1044,7 +1126,7 @@ module.exports = {
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations
-  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, textSerializationFacts,
+  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, replaceCallbackFacts, textSerializationFacts,
   // untainted strings
   trustedSummary, summaryTokens, mergePositional, leqPositional, htmlTrusted, HTML_UNKNOWN,
   // sinks

@@ -298,7 +298,72 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   //   2. 0-diff / 1-diff exact merge (`tryMergeVariantStates`): collapses
   //      identical live states (even across paths) and independent 1-diff
   //      joins (`x = obj.p || fallback`) with zero correlation loss.
-  for (let i = 0; i < list.length; i++) {
+  //
+  // Exact concrete `noMergeRegs` bucketing: inside exact finite loops
+  // (`for-in` / `exactArrLoop`), every block in the loop body keeps each
+  // iteration `i = 0..N-1` separate via `noMergeRegs`. Two variants whose
+  // concrete untainted values on `noMergeRegs` differ can never subsume each
+  // other or merge, so indexing exact concrete tuples in `list._nmBuckets`
+  // (alongside `list._nmWild` for non-concrete entries) preserves 100% exact
+  // semantics while avoiding O(N^2) pairwise scans.
+  let candIndices = null;
+  let nmKey = null;
+  let useNmIndex = false;
+  if (noMergeRegs && noMergeRegs.size > 0) {
+    const nmRegs = [];
+    for (const r of noMergeRegs) {
+      if (!liveRegs || liveRegs.has(r)) nmRegs.push(r);
+    }
+    if (nmRegs.length > 0) {
+      if (nmRegs.length > 1) nmRegs.sort();
+      const sig = nmRegs.join('\0');
+      const keyForState = (st) => {
+        let k = '';
+        for (let ri = 0; ri < nmRegs.length; ri++) {
+          const v = D.getReg(st, nmRegs[ri]);
+          if (!v || v.kind !== D.V.CONCRETE || (v.labels && v.labels.size > 0)) return null;
+          if (ri > 0) k += '\u0001';
+          k += D.canonKey(v.value);
+        }
+        return k;
+      };
+      if (list._nmSig !== sig) {
+        const buckets = new Map();
+        const wild = [];
+        for (let i = 0; i < list.length; i++) {
+          const ex = list[i];
+          if (!ex) continue;
+          const ek = keyForState(ex);
+          if (ek === null) {
+            wild.push(i);
+          } else {
+            let b = buckets.get(ek);
+            if (!b) { b = []; buckets.set(ek, b); }
+            b.push(i);
+          }
+        }
+        list._nmSig = sig;
+        list._nmBuckets = buckets;
+        list._nmWild = wild;
+      }
+      useNmIndex = true;
+      nmKey = keyForState(newState);
+      if (nmKey !== null) {
+        const b = list._nmBuckets.get(nmKey);
+        const w = list._nmWild;
+        if (!b || b.length === 0) {
+          candIndices = w;
+        } else if (w.length === 0) {
+          candIndices = b;
+        } else {
+          candIndices = b.concat(w);
+        }
+      }
+    }
+  }
+  const candLen = candIndices ? candIndices.length : list.length;
+  for (let ci = 0; ci < candLen; ci++) {
+    const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true)) {
@@ -325,7 +390,8 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   let subsumedIdx = -1;
   let subsumedRegs = newState.regs;
   let subsumedIds = null;
-  for (let i = 0; i < list.length; i++) {
+  for (let ci = 0; ci < candLen; ci++) {
+    const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
@@ -349,9 +415,13 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
       regs: subsumedRegs,
       assumptionIds: Object.freeze(Array.from(subsumedIds)),
     });
+    if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
+      list._nmWild.push(subsumedIdx);
+    }
     return { added: true, variantIdx: subsumedIdx };
   }
-  for (let i = 0; i < list.length; i++) {
+  for (let ci = 0; ci < candLen; ci++) {
+    const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs);
@@ -379,8 +449,20 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     // assumptionId list changed without changing any semantic value.
     return { added: pcChanged || merged.changed, variantIdx: i };
   }
+  const newIdx = list.length;
   list.push(newState);
-  return { added: true, variantIdx: list.length - 1 };
+  if (useNmIndex) {
+    if (nmKey === null) {
+      list._nmWild.push(newIdx);
+    } else {
+      let b = list._nmBuckets.get(nmKey);
+      if (!b) { b = []; list._nmBuckets.set(nmKey, b); }
+      b.push(newIdx);
+    }
+  } else if (list._nmSig !== undefined) {
+    list._nmSig = undefined;
+  }
+  return { added: true, variantIdx: newIdx };
 }
 
 // Tag a state with its arriving predecessor block so phi

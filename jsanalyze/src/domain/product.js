@@ -90,26 +90,71 @@ function cmpIds(a, b) {
   return String(a) < String(b) ? -1 : 1;
 }
 
+function isSortedIds(arr) {
+  for (let i = 1; i < arr.length; i++) {
+    if (cmpIds(arr[i - 1], arr[i]) > 0) return false;
+  }
+  return true;
+}
+
 function unionAssumptionIds(a, b) {
   const ia = (a && a.assumptionIds) || null;
   const ib = (b && b.assumptionIds) || null;
   if (!ia || ia.length === 0) return ib || null;
   if (!ib || ib.length === 0) return ia || null;
   if (ia === ib) return ia;
-  if (ia.length === 1 && ib.length === 1) {
+  const al = ia.length;
+  const bl = ib.length;
+  if (al === 1 && bl === 1) {
     if (ia[0] === ib[0]) return ia;
     return cmpIds(ia[0], ib[0]) <= 0 ? [ia[0], ib[0]] : [ib[0], ia[0]];
   }
-  if (ib.length <= 2) {
-    let allIn = true;
-    for (let i = 0; i < ib.length; i++) {
-      if (ia.indexOf(ib[i]) < 0) { allIn = false; break; }
+  if (isSortedIds(ia) && isSortedIds(ib)) {
+    // Fast subset checks without allocation.
+    let i = 0;
+    let j = 0;
+    let aHasExtra = false;
+    let bHasExtra = false;
+    while (i < al && j < bl) {
+      const c = cmpIds(ia[i], ib[j]);
+      if (c === 0) { i++; j++; }
+      else if (c < 0) { aHasExtra = true; i++; }
+      else { bHasExtra = true; j++; }
     }
-    if (allIn) return ia;
+    if (i < al) aHasExtra = true;
+    if (j < bl) bHasExtra = true;
+    if (!bHasExtra) return ia;
+    if (!aHasExtra) return ib;
+    const out = [];
+    i = 0;
+    j = 0;
+    while (i < al && j < bl) {
+      const c = cmpIds(ia[i], ib[j]);
+      if (c === 0) {
+        if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
+        i++;
+        j++;
+      } else if (c < 0) {
+        if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
+        i++;
+      } else {
+        if (out.length === 0 || out[out.length - 1] !== ib[j]) out.push(ib[j]);
+        j++;
+      }
+    }
+    while (i < al) {
+      if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
+      i++;
+    }
+    while (j < bl) {
+      if (out.length === 0 || out[out.length - 1] !== ib[j]) out.push(ib[j]);
+      j++;
+    }
+    return out;
   }
   const seen = new Set(ia);
   const out = ia.slice();
-  for (let i = 0; i < ib.length; i++) {
+  for (let i = 0; i < bl; i++) {
     const id = ib[i];
     if (!seen.has(id)) { seen.add(id); out.push(id); }
   }
@@ -164,10 +209,25 @@ function mergeProvenance(a, b) {
   if (pa.length === 0) return pb;
   if (pb.length === 0) return pa;
   if (pa === pb) return pa;
-  if (pa.length === 1 && pb.length === 1) {
-    const p0 = pa[0], p1 = pb[0];
-    if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
-    return Object.freeze([p0, p1]);
+  if (pb.length === 1) {
+    const p1 = pb[0];
+    for (let i = 0; i < pa.length; i++) {
+      const p0 = pa[i];
+      if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
+    }
+    const out = pa.slice();
+    out.push(p1);
+    return Object.freeze(out);
+  }
+  if (pa.length === 1) {
+    const p0 = pa[0];
+    let found = false;
+    for (let i = 0; i < pb.length; i++) {
+      const p1 = pb[i];
+      if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) { found = true; break; }
+    }
+    if (found) return pb;
+    return Object.freeze([p0].concat(pb));
   }
   const seen = new Set();
   const out = [];
@@ -184,6 +244,21 @@ function mergeProvenance(a, b) {
   }
   if (!added && out.length === pa.length && Object.isFrozen(pa)) return pa;
   return Object.freeze(out);
+}
+
+function mergeProvenanceMany(values) {
+  const seen = new Set();
+  const out = [];
+  for (let vi = 0; vi < values.length; vi++) {
+    const pv = values[vi] && values[vi].provenance;
+    if (!pv || pv.length === 0) continue;
+    for (let i = 0; i < pv.length; i++) {
+      const p = pv[i];
+      const k = p.pos + ':' + p.file;
+      if (!seen.has(k)) { seen.add(k); out.push(p); }
+    }
+  }
+  return out.length === 0 ? EMPTY_PROVENANCE : Object.freeze(out);
 }
 
 // Which values keep a `sanitizedFor` set: tainted ones, and untainted
@@ -1055,8 +1130,42 @@ const SEMANTIC_FACETS = Object.freeze({
   _proxyRevokeTarget:   makeIdentityFacet('_proxyRevokeTarget', 'meta-only', false),
 });
 
+const TRUTHY_OPAQUE_TYPES = new Set([
+  'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
+  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
+  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
+  'XMLHttpRequest', 'WebSocket', 'EventSource', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
+  'FormData', 'Blob', 'File', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
+  'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
+  'Event', 'EventTarget',
+]);
+
+function isTruthyOpaqueType(typeName) {
+  if (!typeName) return false;
+  if (TRUTHY_OPAQUE_TYPES.has(typeName)) return true;
+  if (typeName.startsWith('Global')) return true;
+  if (typeName.endsWith('Event') && typeName.length > 5) return true;
+  return false;
+}
+
+function isTruthyOpaqueValue(v) {
+  if (!v) return false;
+  if (v.kind === V.OBJECT || v.kind === V.CLOSURE || v.kind === V.BOUND_METHOD || v.kind === V.KEY_LIST) {
+    return true;
+  }
+  if (v.kind === V.OPAQUE) {
+    return !!(v.boundCall || isTruthyOpaqueType(v.typeName) ||
+      (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix)));
+  }
+  return false;
+}
+
 // Precomputed flat arrays from `SEMANTIC_FACETS` for zero-overhead iteration.
 const FACET_LIST = Object.freeze(Object.values(SEMANTIC_FACETS));
+const FACET_BY_NAME = Object.freeze(Object.assign(Object.create(null), SEMANTIC_FACETS));
+const CORE_FACET_NAMES = new Set(['labels', 'sanitizedFor', 'typeNames', 'assumptionIds', 'provenance']);
+const CORE_FACETS = Object.freeze(FACET_LIST.filter(f => CORE_FACET_NAMES.has(f.name)));
+const OPT_FACETS = Object.freeze(FACET_LIST.filter(f => !CORE_FACET_NAMES.has(f.name)));
 const UNIVERSAL_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f => f.scope === 'all'));
 const OPAQUE_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f =>
   f.scope === 'opaque' || f.scope === 'opaque-or-object' || f.scope === 'id-bearing'
@@ -1078,25 +1187,40 @@ function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
   const m = mode || 'join';
   const db = resolveTypeDB(ctxOrDb);
   const out = {};
-  for (let i = 0; i < FACET_LIST.length; i++) {
-    const f = FACET_LIST[i];
+  for (let i = 0; i < CORE_FACETS.length; i++) {
+    const f = CORE_FACETS[i];
     out[f.name] = f.merge(a, b, m, db, joinValFn);
+  }
+  for (let i = 0; i < OPT_FACETS.length; i++) {
+    const f = OPT_FACETS[i];
+    const name = f.name;
+    if ((a && a[name] != null) || (b && b[name] != null)) {
+      out[name] = f.merge(a, b, m, db, joinValFn);
+    }
   }
   return out;
 }
 
 // Single source of truth for checking all auxiliary semantic facets in `leq`.
-function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions) {
+function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return false;
-  for (let i = 0; i < UNIVERSAL_LEQ_FACETS.length; i++) {
-    if (!UNIVERSAL_LEQ_FACETS[i].leq(a, b, db, leqValFn)) return false;
+  if (!skipUniversal) {
+    for (let i = 0; i < UNIVERSAL_LEQ_FACETS.length; i++) {
+      if (!UNIVERSAL_LEQ_FACETS[i].leq(a, b, db, leqValFn)) return false;
+    }
   }
   if (b.kind === V.TOP) return true;
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
     const facets = ignoreAssumptions ? OPAQUE_LEQ_FACETS_NO_ASM : OPAQUE_LEQ_FACETS;
     for (let i = 0; i < facets.length; i++) {
-      if (!facets[i].leq(a, b, db, leqValFn)) return false;
+      const f = facets[i];
+      const name = f.name;
+      if (name !== 'typeNames' && name !== 'assumptionIds' &&
+          a[name] == null && b[name] == null) {
+        continue;
+      }
+      if (!f.leq(a, b, db, leqValFn)) return false;
     }
     return true;
   }
@@ -1119,10 +1243,14 @@ function attachProductFacets(baseVal, facets) {
   if (!baseVal || baseVal.kind === V.BOTTOM || !facets) return baseVal;
   const out = Object.assign({}, baseVal);
   let changed = false;
-  for (let i = 0; i < FACET_LIST.length; i++) {
-    const f = FACET_LIST[i];
-    if (!Object.prototype.hasOwnProperty.call(facets, f.name)) continue;
-    if (f.attach(out, facets[f.name])) changed = true;
+  if (Object.prototype.hasOwnProperty.call(facets, 'labels')) {
+    if (SEMANTIC_FACETS.labels.attach(out, facets.labels)) changed = true;
+  }
+  for (const k in facets) {
+    if (k === 'labels') continue;
+    const f = FACET_BY_NAME[k];
+    if (!f) continue;
+    if (f.attach(out, facets[k])) changed = true;
   }
   return changed ? Object.freeze(out) : baseVal;
 }
@@ -1144,6 +1272,7 @@ module.exports = {
   // Provenance
   freezeProvenance,
   mergeProvenance,
+  mergeProvenanceMany,
   // Sanitizer / positional facts
   carriesFacts,
   freezeSanitizedFor,
@@ -1161,6 +1290,8 @@ module.exports = {
   // Formula
   formulaHasSym,
   valueFormula,
+  // Truthy opaque helper
+  isTruthyOpaqueValue,
   // Reduced product registry & combinators
   SEMANTIC_FACETS,
   mergeProductFacets,

@@ -265,6 +265,21 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const mergedCallByKey = new Map();
   const dedupCalls = [];
   for (const c of ctx.calls) {
+    if (c._argAcc) {
+      for (let ai = 0; ai < c._argAcc.length; ai++) {
+        const acc = c._argAcc[ai];
+        if (acc && acc.length > 0) {
+          c.args[ai] = acc.length === 1 ? acc[0] : D.joinMany(acc, db);
+        }
+      }
+      delete c._argAcc;
+      delete c._argSeen;
+    }
+    if (c._thisAcc) {
+      c.thisArg = c._thisAcc.length === 1 ? c._thisAcc[0] : D.joinMany(c._thisAcc, db);
+      delete c._thisAcc;
+      delete c._thisSeen;
+    }
     if (c.site) c.site = remapLocation(c.site, inlineOrigin);
     let xhrExtraKey = '';
     const ceff = c.resolved && c.resolved.effect;

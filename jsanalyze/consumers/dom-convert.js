@@ -464,6 +464,8 @@ async function convertProjectDetailed(files, options) {
   // Transitive external ES module vendoring (`import ... from 'https://...'` or
   // relative imports inside a fetched remote ES module) when external loading is opted in.
   const vendoredDepsByFile = Object.create(null);
+  const preRewriteSourceByPath = Object.create(null); // path → source before ESM specifier rewrites
+  const specEditsByPath = Object.create(null);        // path → [{ start, end, delta, line }] sorted asc
   if (externalEnabled) {
     const moduleScanQueue = [];
     const scannedModules = new Set();
@@ -514,6 +516,26 @@ async function convertProjectDetailed(files, options) {
       }
       if (specEdits.length > 0) {
         specEdits.sort((a, b) => a.start - b.start);
+        preRewriteSourceByPath[curPath] = src;
+        // Compute 1-based line number of each specifier edit so single-line
+        // minified modules shift `col` accurately alongside `pos` / `endPos`.
+        const editMeta = [];
+        let lineNo = 1;
+        let scanPos = 0;
+        for (let ei = 0; ei < specEdits.length; ei++) {
+          const ed = specEdits[ei];
+          while (scanPos < ed.start) {
+            if (src.charCodeAt(scanPos) === 10) lineNo++;
+            scanPos++;
+          }
+          editMeta.push({
+            start: ed.start,
+            end: ed.end,
+            delta: ed.replacement.length - (ed.end - ed.start),
+            line: lineNo,
+          });
+        }
+        specEditsByPath[curPath] = editMeta;
         let rewritten = src;
         for (let ei = specEdits.length - 1; ei >= 0; ei--) {
           rewritten = rewritten.slice(0, specEdits[ei].start) +
@@ -623,13 +645,41 @@ async function convertProjectDetailed(files, options) {
       if (!byOriginFile[f]) byOriginFile[f] = [];
       byOriginFile[f].push(item);
     }
+    const shiftBySpecEdits = (loc) => {
+      if (!loc || !loc.file) return loc;
+      const edits = specEditsByPath[loc.file];
+      if (!edits || edits.length === 0) return loc;
+      let posShift = 0;
+      let endShift = 0;
+      let colShift = 0;
+      const hasPos = typeof loc.pos === 'number';
+      const hasEnd = typeof loc.endPos === 'number';
+      const hasCol = typeof loc.col === 'number' && typeof loc.line === 'number';
+      for (let i = 0; i < edits.length; i++) {
+        const ed = edits[i];
+        if (ed.delta === 0) continue;
+        if (hasPos && ed.end <= loc.pos) {
+          posShift += ed.delta;
+          if (hasCol && ed.line === loc.line) colShift += ed.delta;
+        }
+        if (hasEnd && ed.end <= loc.endPos) {
+          endShift += ed.delta;
+        }
+      }
+      if (posShift === 0 && endShift === 0 && colShift === 0) return loc;
+      const out = Object.assign({}, loc);
+      if (hasPos) out.pos = loc.pos + posShift;
+      if (hasEnd) out.endPos = loc.endPos + endShift;
+      if (hasCol) out.col = Math.max(0, loc.col + colShift);
+      return out;
+    };
     const remapLoc = (loc) => {
       if (!loc || !loc.file) return loc;
       if (vendorUrlToLocal.has(loc.file)) {
-        return Object.assign({}, loc, { file: vendorUrlToLocal.get(loc.file) });
+        return shiftBySpecEdits(Object.assign({}, loc, { file: vendorUrlToLocal.get(loc.file) }));
       }
       const list = byOriginFile[loc.file];
-      if (!list) return loc;
+      if (!list) return shiftBySpecEdits(loc);
       const line = loc.line;
       const pos = loc.pos;
       let match = null;
@@ -652,13 +702,13 @@ async function convertProjectDetailed(files, options) {
         : loc.col;
       const nextPos = typeof pos === 'number' ? Math.max(0, pos - o.posOffset) : pos;
       const nextEndPos = typeof loc.endPos === 'number' ? Math.max(0, loc.endPos - o.posOffset) : loc.endPos;
-      return Object.assign({}, loc, {
+      return shiftBySpecEdits(Object.assign({}, loc, {
         file: match.name,
         line: nextLine,
         col: nextCol,
         pos: nextPos,
         endPos: nextEndPos,
-      });
+      }));
     };
     const remapEntrySite = (arr, field) => {
       if (!Array.isArray(arr) || arr.length === 0) return arr;
@@ -732,11 +782,13 @@ async function convertProjectDetailed(files, options) {
     // user-JS file in this project is already represented unmodified in
     // `options.trace.files` — including extracted inline `<script>` blocks
     // (with disjoint HTML line ranges and no `<iframe srcdoc>`) and vendored
-    // external scripts — remapping trace coordinates in O(trace) instead of
+    // external scripts (including ones whose ES import specifiers were rewritten
+    // in Stage 1) — remapping trace coordinates in O(trace) instead of
     // running a redundant second whole-program `analyze()`.
     const projectExtracted = [];
     const vendorUrlToLocal = new Map();
     const hasSrcdoc = !!(project.page && files[project.page] && /srcdoc\s*=/i.test(files[project.page]));
+    let hasSpecEditsInProject = false;
     let canReuseProjectTrace =
       options.trace != null &&
       options.trace.files != null &&
@@ -746,9 +798,11 @@ async function convertProjectDetailed(files, options) {
       for (let pi = 0; pi < project.order.length; pi++) {
         const p = project.order[pi];
         if (styleOnlyJs.has(p)) continue;
+        if (specEditsByPath[p]) hasSpecEditsInProject = true;
         if (vendoredPaths.has(p)) {
           const remoteUrl = vendorUrlByPath[p];
-          if (remoteUrl && options.trace.files[remoteUrl] === currentJs[p]) {
+          const origSrc = preRewriteSourceByPath[p] != null ? preRewriteSourceByPath[p] : currentJs[p];
+          if (remoteUrl && options.trace.files[remoteUrl] === origSrc) {
             vendorUrlToLocal.set(remoteUrl, p);
             continue;
           }
@@ -760,7 +814,8 @@ async function convertProjectDetailed(files, options) {
           projectExtracted.push({ name: p, origin: orig });
           continue;
         }
-        if (!generatedJs.has(p) && options.trace.files[p] === currentJs[p]) {
+        const origLocalSrc = preRewriteSourceByPath[p] != null ? preRewriteSourceByPath[p] : currentJs[p];
+        if (!generatedJs.has(p) && options.trace.files[p] === origLocalSrc) {
           continue;
         }
         canReuseProjectTrace = false;
@@ -780,7 +835,7 @@ async function convertProjectDetailed(files, options) {
 
     let trace;
     if (canReuseProjectTrace) {
-      if (projectExtracted.length > 0 || vendorUrlToLocal.size > 0) {
+      if (projectExtracted.length > 0 || vendorUrlToLocal.size > 0 || hasSpecEditsInProject) {
         const projectFiles = Object.create(null);
         for (const p of project.order) projectFiles[p] = currentJs[p];
         trace = remapTraceForConvertedProject(options.trace, projectExtracted, vendorUrlToLocal, projectFiles);
