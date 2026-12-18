@@ -316,6 +316,26 @@ function createStringRegexpBuiltins(deps) {
         }
       }
     }
+    // Character-class ranges (`[a-z]`, `\d`, `\w`) with finite languages
+    // (e.g. `/^[a-z]:/i`, `/^[0-9a-f]{8}$/`) and whole-string single-class
+    // allowlist guards (`^[a-z0-9_-]+$`, `^\d+$`) lower directly to SMT-LIB 2.6
+    // `(str.in_re ...)` so Z3 compiles them to a compact DFA instead of
+    // splitting dozens of `str.prefixof` / `str.contains` disjunctions, without
+    // attaching megabyte ASTs from multi-clause parser grammar regexes to paths.
+    const isWholeStringAtomGuard = (() => {
+      if (alts.length !== 1 || !alts[0].start || !alts[0].end) return false;
+      let body = alts[0].body;
+      while (body && body.type === 'group') body = body.body;
+      if (!body || body.type !== 'quant') return false;
+      let atom = body.body;
+      while (atom && atom.type === 'group') atom = atom.body;
+      return !!(atom && (atom.type === 'class' || atom.type === 'char'));
+    })();
+    const allFinite = alts.every(a => Number.isFinite(RX.finiteLanguageBound(a.body, flags)));
+    if ((allFinite && RX.hasRangeClass(parsed.ast)) || isWholeStringAtomGuard) {
+      const reAst = RX.regexToSmtReAst(parsed);
+      if (reAst) return SMT.mkInRe(strF, reAst);
+    }
     // First attempt exact finite-language enumeration WITH `flags` so `/i`
     // and `/iu` case-folding (including U+017F 'ſ', U+212A 'K', non-ASCII
     // letters) is emitted as exact disjunctions directly over `strF`.

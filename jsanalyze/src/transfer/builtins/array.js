@@ -3155,6 +3155,26 @@ function createArrayBuiltins(deps) {
   }
 
   async function handleOpaqueIter(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // ECMA-262 §23.1.3.26 `Array.prototype.slice` invoked generically via `.call()` on
+    // opaque array-like WebIDL collections (`NodeList`, `HTMLCollection`, `NamedNodeMap`,
+    // `FileList`, `DOMTokenList`, or typed `Opaque('Array')`): preserve the collection's
+    // element type (`innerType`) and taint/sanitizer facts on the returned `Array`.
+    if (tv.kind === D.V.OPAQUE && m === 'slice' &&
+        tv.typeName !== 'String' && tv.typeName !== 'ArrayBuffer' && tv.typeName !== 'SharedArrayBuffer' &&
+        !TYPED_ARRAY_BPE[tv.typeName]) {
+      const elemType = iteratedElementTypeForValue(ctx, tv);
+      if (elemType || tv.typeName === 'Array') {
+        let out = D.opaque(tv.assumptionIds || [], 'Array', loc, tv.labels);
+        if (elemType) out = Object.freeze(Object.assign({}, out, { innerType: elemType }));
+        if (tv.labels && tv.labels.size > 0) {
+          out = D.withSanitizedFor(out, TF.propagate('substring', TF.factsOfValue(tv)));
+        }
+        if (tv.jsonDecoded) {
+          out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
+        }
+        return { state, value: out };
+      }
+    }
     // --- 10. Opaque / JSON-decoded array iteration methods (`forEach`, `map`, `filter`,
     //     `flatMap`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`,
     //     `reduce`, `reduceRight`) ---

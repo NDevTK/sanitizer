@@ -2103,6 +2103,7 @@ function createInterproc(deps) {
       argScalars,
       argVals: effArgsForCall ? effArgsForCall.slice() : [],
       thisVal: thisValue || null,
+      rootHeap: isRecursive ? null : state.heap,
     };
     if (D.callStackContains(state, recursionFrame)) {
       const a = ctx.assumptions.raise(
@@ -2449,6 +2450,7 @@ function createInterproc(deps) {
     }
     nextEnvCells[calleeFn.id] = calleeEnvCellId;
     const genYieldBag = calleeFn.isGenerator ? { items: [], exact: true } : null;
+    let hasDiscriminatedExitSplits = false;
     if (!cacheHit) {
       const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
       const calleeSlotReadLog = (cacheAllowed || parentSlotReadLog) ? new Set() : null;
@@ -2515,7 +2517,110 @@ function createInterproc(deps) {
           }
         }
       }
-      if (cacheAllowed && calleeResult && calleeResult.exitState && flowsAfter === flowsBefore) {
+      hasDiscriminatedExitSplits = (() => {
+        if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive || ctx._callbackFixpointWidening) return false;
+        if (!calleeResult || calleeResult.alwaysThrows || calleeResult.thrownValue || calleeResult.mayThrow) return false;
+        const evs = calleeResult.exitVariants;
+        const ervs = calleeResult.exitVariantReturns;
+        if (!evs || evs.length < 2 || !ervs || ervs.length !== evs.length) return false;
+        const callerP = state.path || null;
+        let hasDistinctPath = false;
+        const path0 = evs[0] && evs[0].path ? evs[0].path : null;
+        for (let vi = 1; vi < evs.length; vi++) {
+          const pv = evs[vi] && evs[vi].path ? evs[vi].path : null;
+          if (pv !== path0 && (pv !== callerP || path0 !== callerP)) {
+            hasDistinctPath = true;
+            break;
+          }
+        }
+        const candObjIds = new Set();
+        const collectObjIds = (v) => {
+          if (!v || v.kind === D.V.BOTTOM) return;
+          for (const vv of D.disjunctVariants(v)) {
+            if (vv && vv.kind === D.V.OBJECT && vv.objId) candObjIds.add(vv.objId);
+          }
+        };
+        for (let vi = 0; vi < ervs.length; vi++) collectObjIds(ervs[vi]);
+        if (effectiveArgs) {
+          for (let ai = 0; ai < effectiveArgs.length; ai++) collectObjIds(effectiveArgs[ai]);
+        }
+        const sanSig = (v) => {
+          if (!v) return '';
+          const lbl = v.labels && v.labels.size > 0 ? 'T:' : 'C:';
+          if (!v.sanitizedFor || v.sanitizedFor.size === 0) return lbl;
+          return lbl + Array.from(v.sanitizedFor).sort().join(',');
+        };
+        let hasSanOrTaintSplit = false;
+        const rvSig0 = sanSig(ervs[0]);
+        for (let vi = 1; vi < ervs.length; vi++) {
+          if (sanSig(ervs[vi]) !== rvSig0) { hasSanOrTaintSplit = true; break; }
+        }
+        let hasDiscriminator = false;
+        const tr0 = D.truthiness(ervs[0]);
+        const conc0 = (ervs[0] && ervs[0].kind === D.V.CONCRETE) ? ervs[0].value : Symbol('nc');
+        for (let vi = 1; vi < ervs.length; vi++) {
+          const tri = D.truthiness(ervs[vi]);
+          if (tr0 !== null && tri !== null && tr0 !== tri) { hasDiscriminator = true; break; }
+          if (typeof conc0 !== 'symbol' && ervs[vi] && ervs[vi].kind === D.V.CONCRETE && !Object.is(conc0, ervs[vi].value)) {
+            hasDiscriminator = true;
+            break;
+          }
+        }
+        if (!hasSanOrTaintSplit || !hasDiscriminator) {
+          for (const oid of candObjIds) {
+            const cells = new Array(evs.length);
+            const allKeys = new Set();
+            let anyObj = false;
+            for (let vi = 0; vi < evs.length; vi++) {
+              const c = evs[vi] && evs[vi].heap ? D.overlayGet(evs[vi].heap, oid) : null;
+              cells[vi] = c;
+              if (c && c.fields && (c.kind === 'Object' || c.kind === 'object')) {
+                anyObj = true;
+                for (const k in c.fields) allKeys.add(k);
+              }
+            }
+            if (!anyObj) continue;
+            for (const k of allKeys) {
+              let sawDefPresent = false;
+              let sawAbsent = false;
+              let sawTrue = false;
+              let sawFalse = false;
+              let firstConc;
+              let hasConc = false;
+              let diffConc = false;
+              let firstSan = null;
+              for (let vi = 0; vi < evs.length; vi++) {
+                const c = cells[vi];
+                const hasK = !!(c && c.fields && Object.prototype.hasOwnProperty.call(c.fields, k));
+                const isMa = !!(c && c.maybeAbsentFields && c.maybeAbsentFields.has(k));
+                if (hasK && !isMa) {
+                  sawDefPresent = true;
+                  const fv = c.fields[k];
+                  const t = D.truthiness(fv);
+                  if (t === true) sawTrue = true;
+                  else if (t === false) sawFalse = true;
+                  if (fv && fv.kind === D.V.CONCRETE) {
+                    if (!hasConc) { hasConc = true; firstConc = fv.value; }
+                    else if (!Object.is(firstConc, fv.value)) diffConc = true;
+                  }
+                  const ss = sanSig(fv);
+                  if (firstSan === null) firstSan = ss;
+                  else if (firstSan !== ss) hasSanOrTaintSplit = true;
+                } else if (!hasK) {
+                  sawAbsent = true;
+                }
+              }
+              if ((sawDefPresent && sawAbsent) || (sawTrue && sawFalse) || diffConc) {
+                hasDiscriminator = true;
+              }
+              if ((hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator) break;
+            }
+            if ((hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator) break;
+          }
+        }
+        return (hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator;
+      })();
+      if (cacheAllowed && !hasDiscriminatedExitSplits && calleeResult && calleeResult.exitState && flowsAfter === flowsBefore) {
         const heapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) &&
           (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap));
         // Cross-call-site caching is alias-safe whenever the callee does not
@@ -2667,6 +2772,7 @@ function createInterproc(deps) {
     // parent is the caller's original heap (or a heapClean
     // pure cache hit), there are no new writes and we keep
     // the caller's heap reference unchanged.
+    const preCallState = hasDiscriminatedExitSplits ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
     if (cacheHit && calleeResult && calleeResult.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
@@ -2927,6 +3033,61 @@ function createInterproc(deps) {
     }
     markEscapedArgsValue(ctx, returnValue, true);
     if (thrownValue) markEscapedArgsValue(ctx, thrownValue, true);
+    if (hasDiscriminatedExitSplits && preCallState &&
+        calleeResult && Array.isArray(calleeResult.exitVariants) &&
+        Array.isArray(calleeResult.exitVariantReturns) &&
+        calleeResult.exitVariants.length === calleeResult.exitVariantReturns.length) {
+      const splitOutputs = [];
+      const capturedKeys = calleeFn._finalSlotRegs ? getCapturedSlotKeySet(ctx) : null;
+      for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+        const ev = calleeResult.exitVariants[vi];
+        if (!ev) continue;
+        let vs = preCallState;
+        const rawVh = ev.heap ? D.overlayWithoutReadLog(ev.heap) : null;
+        if (rawVh && !isEmptyOverlayOver(rawVh, preCallState.heap)) {
+          const nextVh = parentReadLog !== undefined
+            ? D.overlayWithReadLog(rawVh, parentReadLog)
+            : rawVh;
+          vs = D.withHeap(vs, nextVh);
+        }
+        if (calleeFn._finalSlotRegs) {
+          let vEnvSnap = null;
+          for (const sk in calleeFn._finalSlotRegs) {
+            if (capturedKeys && !capturedKeys.has(sk)) continue;
+            const sv = D.getReg(ev, calleeFn._finalSlotRegs[sk]);
+            if (sv && sv.kind !== D.V.BOTTOM) {
+              if (!vEnvSnap) vEnvSnap = Object.create(null);
+              vEnvSnap[sk] = sv;
+            }
+          }
+          if (vEnvSnap) {
+            const existingEnv = D.overlayGet(vs.heap, calleeEnvCellId);
+            const envFields = existingEnv && existingEnv.fields
+              ? Object.assign(Object.create(null), existingEnv.fields)
+              : Object.create(null);
+            for (const sk in vEnvSnap) {
+              const sv = vEnvSnap[sk];
+              envFields[sk] = envFields[sk] ? D.join(envFields[sk], sv) : sv;
+            }
+            vs = writeHeapCell(vs, calleeEnvCellId, Object.freeze({
+              kind: 'Env',
+              fields: Object.freeze(envFields),
+              typeName: null,
+              origin: loc,
+            }));
+          }
+        }
+        if (ev.path !== vs.path) {
+          vs = D.withPath(vs, ev.path);
+        }
+        const vv = calleeResult.exitVariantReturns[vi] || D.concrete(undefined, undefined, loc);
+        markEscapedArgsValue(ctx, vv, true);
+        splitOutputs.push({ state: vs, value: vv });
+      }
+      if (splitOutputs.length >= 2) {
+        return { state, value: returnValue, splitOutputs };
+      }
+    }
     return { state, value: returnValue };
   }
 

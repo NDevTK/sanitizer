@@ -5073,6 +5073,196 @@ const tests = [
         'all-string Disjunct concatenation must preserve String type (never fall to Top)');
     },
   },
+  {
+    name: 'design 56: generic Array.prototype.slice on WebIDL collections, discriminated callee exit splits, SMT str.in_re + tryWitnessSat, & exact concrete-string/monotonic loops',
+    async fn() {
+      const RX = require('../src/regex.js');
+      const SMT = require('../src/smt.js');
+
+      // 1. Generic Array.prototype.slice on opaque NodeList preserves innerType & sinks (Umbrella JS pattern).
+      const rSlice = await api.analyze(`
+        const params = new URLSearchParams(location.search);
+        const msg = params.get('msg') || '';
+        const url = params.get('url') || '/';
+        const divs = [].slice.call(document.querySelectorAll('div'));
+        divs.forEach((el) => { el.textContent = msg; });
+        divs.forEach((el) => { el.innerHTML = msg; });
+        const links = Array.prototype.slice.call(document.querySelectorAll('a'));
+        links.forEach((a) => { a.setAttribute('href', url); });
+      `, { z3: false });
+      assertEqual(rSlice.taintFlows.length, 2,
+        'generic Array.prototype.slice on NodeList must preserve element types (0 FP on textContent, 2 flows on innerHTML + href)');
+      assert(rSlice.taintFlows.some(f => f.sink.prop === 'innerHTML'), 'innerHTML sink preserved across NodeList slice');
+      assert(rSlice.taintFlows.some(f => f.sink.prop === 'setAttribute(href)' && f.sink.targetType === 'HTMLAnchorElement'),
+        'HTMLAnchorElement innerType preserved across NodeList slice');
+
+      // 2. Discriminated multi-variant callee exit propagation (Valibot / Result / boolean guard helpers) + try/catch soundness.
+      const rPicklist = await api.analyze(`
+        function runPicklist(opts, e) {
+          if (opts.includes(e.value)) { e.typed = true; } else { e.issues = ['bad']; }
+          return e;
+        }
+        function parse(opts, input) {
+          const i = runPicklist(opts, { value: input });
+          if (i.issues) throw new Error('invalid');
+          return i.value;
+        }
+        const params = new URLSearchParams(location.search);
+        const t1 = parse(['light', 'dark'], params.get('t1'));
+        const t2 = parse(['light', 'dark'], params.get('t2') || 'light');
+        document.getElementById('a').innerHTML = t1;
+        document.getElementById('b').innerHTML = t2;
+      `, { z3: false });
+      assertEqual(rPicklist.taintFlows.length, 0,
+        'discriminated callee exit splits must kill the invalid branch on `if (i.issues) throw` (0 FP)');
+
+      // Negative soundness check: caught throw path must STILL report taint on raw input in `catch`.
+      const rTryCatch = await api.analyze(`
+        function runPicklist(opts, e) {
+          if (opts.includes(e.value)) { e.typed = true; } else { e.issues = ['bad']; }
+          return e;
+        }
+        function parse(opts, input) {
+          const i = runPicklist(opts, { value: input });
+          if (i.issues) throw new Error('invalid');
+          return i.value;
+        }
+        const raw = new URLSearchParams(location.search).get('x');
+        try {
+          const t = parse(['light', 'dark'], raw);
+          document.getElementById('safe').innerHTML = t;
+        } catch (err) {
+          document.getElementById('unsafe').innerHTML = raw;
+        }
+      `, { z3: false });
+      assertEqual(rTryCatch.taintFlows.length, 1,
+        'try/catch around throwing validator must keep 0 FP in try and 1 flow in catch');
+
+      // Boolean validator predicate helper propagates exact correlated path formula into caller branches.
+      const rPred = await api.analyze(`
+        function isAllowed(v) {
+          if (['light', 'dark'].includes(v)) return true;
+          return false;
+        }
+        const raw = new URLSearchParams(location.search).get('theme');
+        if (isAllowed(raw)) {
+          document.getElementById('safe').innerHTML = raw;
+        } else {
+          document.getElementById('unsafe').innerHTML = raw;
+        }
+      `);
+      const pocPred = await taintReport.synthesisePocs(rPred);
+      const satPocs = (pocPred.taintFlows || []).filter(f => f.poc && f.poc.verdict === 'synthesised');
+      const infeasiblePocs = (pocPred.taintFlows || []).filter(f => f.poc && f.poc.verdict === 'infeasible');
+      assertEqual(satPocs.length, 1,
+        'boolean predicate helper must leave else branch exploitable (verdict === synthesised)');
+      assertEqual(infeasiblePocs.length, 1,
+        'boolean predicate helper must refute safe branch via correlated path condition (verdict === infeasible)');
+
+      // 3. SMT-LIB 2.6 str.in_re lowering for range-class & whole-string allowlist regexes + fail-closed checks.
+      assertEqual(RX.hasRangeClass(RX.parseRegex('^[a-z]:', 'i').ast), true, '[a-z] hasRangeClass === true');
+      assertEqual(RX.hasRangeClass(RX.parseRegex('\\d+', '').ast), true, '\\d hasRangeClass === true');
+      assertEqual(RX.hasRangeClass(RX.parseRegex('[^<>]', '').ast), true, 'negated class hasRangeClass === true');
+      assertEqual(RX.hasRangeClass(RX.parseRegex('^https?:\\/\\/', 'i').ast), false, 'literal alternation hasRangeClass === false');
+      assertEqual(RX.hasRangeClass(RX.parseRegex('[<>&"\']', '').ast), false, 'small explicit char set hasRangeClass === false');
+
+      const driveRe = RX.regexToSmtReAst(RX.parseRegex('^[a-z]:', 'i'));
+      assert(driveRe !== null, '^[a-z]:/i compiles to SMT-LIB str.in_re AST');
+      const driveFormula = SMT.mkInRe(SMT.mkSym('u', 'String'), driveRe);
+      assert(driveFormula.expr.includes('(str.in_re |u|'), 'SMT formula uses native str.in_re');
+      const driveJsConflict = SMT.mkAnd(driveFormula, SMT.mkPrefixOf(SMT.mkConst('javascript:'), SMT.mkSym('u', 'String')));
+      assertEqual(await api.z3.checkPathSat(driveJsConflict, 2000), 'unsat',
+        'Z3 proves ^[a-z]:/i ∧ prefixof("javascript:") unsat via str.in_re DFA');
+
+      // Fail-closed checks on non-regular / unsupported regex constructs.
+      assertEqual(RX.regexToSmtReAst(RX.parseRegex('a(?=b)', '')), null, 'lookahead fails closed');
+      assertEqual(RX.regexToSmtReAst(RX.parseRegex('(a)\\1', '')), null, 'backreference fails closed');
+      assertEqual(RX.regexToSmtReAst(RX.parseRegex('^foo', 'm')), null, 'multiline flag fails closed');
+      assertEqual(RX.regexToSmtReAst(RX.parseRegex('.', 'u')), null, 'unicode wildcard fails closed');
+
+      // Whole-string single-class allowlist guard refutes HTML injection via Z3 str.in_re.
+      const rSlug = await api.analyze(`
+        const slug = new URLSearchParams(location.search).get('slug') || '';
+        if (/^[a-z0-9_-]+$/i.test(slug)) {
+          document.getElementById('out').innerHTML = slug;
+        }
+      `);
+      assertEqual(rSlug.taintFlows.length, 0,
+        '^[a-z0-9_-]+$/i allowlist guard must refute HTML injection flow (0 flows)');
+
+      // 4. Sound concrete-witness SAT fast-path (SMT.tryWitnessSat): positive & negative soundness checks.
+      const sU = SMT.mkSym('u', 'String');
+      const sP = SMT.mkSym('p', 'String');
+      assertEqual(SMT.tryWitnessSat(sU), true, 'bare String symbol truthiness is witness-SAT');
+      assertEqual(SMT.tryWitnessSat(SMT.mkAnd(
+        SMT.mkCmp('===', sP, SMT.mkConst('blob:')),
+        SMT.mkNot(SMT.mkCmp('===', sU, SMT.mkConst('')))
+      )), true, 'unit equality + disjoint non-empty string is witness-SAT');
+      assertEqual(SMT.tryWitnessSat(
+        SMT.mkReplaceAll(SMT.mkReplaceAll(sU, SMT.mkConst('\t'), SMT.mkConst('')), SMT.mkConst('\n'), SMT.mkConst(''))
+      ), true, 'nested str.replace_all truthiness on unconstrained symbol is witness-SAT');
+      // Negative soundness: contradictions, custom js.* ops, and str.in_re must return false (defer to Z3).
+      assertEqual(SMT.tryWitnessSat(SMT.mkAnd(
+        SMT.mkCmp('===', sU, SMT.mkConst('a')),
+        SMT.mkCmp('===', sU, SMT.mkConst('b'))
+      )), false, 'contradiction must NOT return true from tryWitnessSat');
+      assertEqual(SMT.tryWitnessSat(SMT.mkAnd(
+        SMT.mkPrefixOf(SMT.mkConst('https://'), sU),
+        SMT.mkPrefixOf(SMT.mkConst('javascript:'), sU)
+      )), false, 'prefix contradiction must NOT return true from tryWitnessSat');
+      assertEqual(SMT.tryWitnessSat(SMT.mkCmp('===', SMT.mkApp('js.toLowerCase', [sU], { stringResult: true }), SMT.mkConst('a'))), false,
+        'custom js.* op must defer to Z3 (strictStandard=true)');
+      assertEqual(SMT.tryWitnessSat(driveFormula), false, 'str.in_re must defer to Z3');
+
+      // 5. Exact finite concrete-string loops, monotonic positive step chains, & pre-existing heap tree recursion.
+      const rMiniHtm = await api.analyze(`
+        function compile(str) {
+          const root = [0];
+          let cur = root;
+          let tag = '';
+          for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if (ch === '<') { cur = [cur]; tag = ''; }
+            else if (ch === '>') { cur.push(1, tag); const p = cur[0]; p.push(2, cur); cur = p; }
+            else { tag += ch; }
+          }
+          return root;
+        }
+        function walk(node, bio, name) {
+          for (let u = 1; u < node.length; u++) {
+            const op = node[u++];
+            const arg = node[u];
+            if (op === 2) walk(arg, bio, name);
+            else if (op === 1 && arg === 'div') document.getElementById('unsafe').innerHTML = bio;
+            else if (op === 1 && arg === 'p') document.getElementById('safe').textContent = name;
+          }
+        }
+        const params = new URLSearchParams(location.search);
+        const tree = compile('<div><p>');
+        walk(tree, params.get('bio') || '', params.get('name') || '');
+      `, { z3: false });
+      assertEqual(rMiniHtm.taintFlows.length, 1,
+        'exact concrete-string loop + stride-2 bytecode loop + pre-existing tree recursion yields exact 1 flow');
+
+      // Negative termination soundness: loop with conditional reset + cyclic pre-existing heap graph must converge cleanly.
+      const rTerm = await api.analyze(`
+        const s = 'abc';
+        let acc = '';
+        for (let i = 0; i < s.length; i++) {
+          if (Math.random() > 0.5) { i = 0; }
+          acc += s[i];
+        }
+        const a = { v: 1 };
+        const b = { v: 2, next: a };
+        a.next = b;
+        function traverse(n) { return n.next ? traverse(n.next) : n.v; }
+        traverse(a);
+        if (acc) document.getElementById('out').textContent = acc;
+      `, { z3: false });
+      assertEqual(rTerm.partial, false, 'conditional reset loop and cyclic pre-existing heap graph must terminate cleanly');
+      assertEqual(rTerm.taintFlows.length, 0, 'safe textContent write produces 0 flows');
+    },
+  },
 ];
 
 module.exports = { tests };

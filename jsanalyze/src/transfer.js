@@ -642,6 +642,9 @@ async function applyCall(ctx, state, instr) {
   // --- Disjunct callee fan-out (`[f1, f2][i](x)`, `(c ? f1 : f2)(x)`) ---
   if (callee && callee.kind === D.V.DISJUNCT) {
     const r = await invokeCalleeValue(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    if (r.splitOutputs && r.splitOutputs.length >= 2) {
+      ctx._callSplitStates = r.splitOutputs.map(o => D.setReg(o.state, instr.dest, o.value));
+    }
     return D.setReg(r.state, instr.dest, r.value);
   }
 
@@ -697,6 +700,9 @@ async function applyCall(ctx, state, instr) {
   }
   if (calleeFn && calleeFn.cfg) {
     const r = await invokeUserFunction(ctx, state, instr, callee, calleeFn, thisValue, effectiveArgs, loc);
+    if (r.splitOutputs && r.splitOutputs.length >= 2) {
+      ctx._callSplitStates = r.splitOutputs.map(o => D.setReg(o.state, instr.dest, o.value));
+    }
     return D.setReg(r.state, instr.dest, r.value);
   }
 

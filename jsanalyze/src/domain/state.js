@@ -30,6 +30,7 @@ const {
 
 const {
   CELL_VALUE_MAPS,
+  cellMeta,
   cellProtosEqual,
   isDomCellKey,
   cloneHeapCell,
@@ -127,9 +128,11 @@ function callStackContains(state, frame) {
   let ancestorObjSites = null;
   let ancestorNonEmptyObjSites = null;
   let ancestorScalars = null;
+  let rootHeap = null;
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
     if (f.funcId !== frame.funcId) continue;
+    if (!seenSameFn && f.rootHeap) rootHeap = f.rootHeap;
     seenSameFn = true;
     if (f.isRecursive) seenRecursiveSameFn = true;
     if (f.hasOpaqueArg) ancestorHasOpaqueArg = true;
@@ -166,11 +169,21 @@ function callStackContains(state, frame) {
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
     let hasFreshObj = false;
+    let hasFreshPreExistingObj = false;
     if (frame.argObjIds && frame.argObjIds.size > 0) {
       for (const id of frame.argObjIds) {
-        if (!ancestorObjIds || !ancestorObjIds.has(id)) { hasFreshObj = true; break; }
+        if (!ancestorObjIds || !ancestorObjIds.has(id)) {
+          hasFreshObj = true;
+          if (rootHeap) {
+            const rc = overlayGetRaw(rootHeap, id);
+            if (rc && !cellMeta(rc, 'widened') && rc.fields && Object.keys(rc.fields).length > 0) {
+              hasFreshPreExistingObj = true;
+            }
+          }
+        }
       }
-      if (hasFreshObj && (seenRecursiveSameFn || (frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
+      const preExistingTreeStep = hasFreshPreExistingObj && !(frame.hasOpaqueArg && ancestorHasOpaqueArg);
+      if (hasFreshObj && !preExistingTreeStep && (seenRecursiveSameFn || (frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
           (ancestorHasUnboundedContainer && frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0))) {
         // Once already inside a recursive activation of `funcId` (or re-entering
         // with opaque input alongside an opaque ancestor), only a *non-empty*

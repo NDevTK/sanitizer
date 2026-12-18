@@ -565,8 +565,10 @@ function parseRegex(pattern, flags) {
     let ranges = [];
     const negBases = [];
     let unknown = false;
+    let hasRange = false;
     const addSetAtom = (set, isNeg) => {
       if (set === null) { unknown = true; return; }
+      hasRange = true;
       if (isNeg) negBases.push(set);
       else ranges = ranges.concat(set);
     };
@@ -625,6 +627,7 @@ function parseRegex(pattern, flags) {
           continue;
         }
         if (hiCp < atomCp) return { error: 'class range out of order' };
+        if (hiCp > atomCp) hasRange = true;
         ranges.push([atomCp, hiCp]);
         j = k;
         continue;
@@ -636,14 +639,14 @@ function parseRegex(pattern, flags) {
       }
     }
     void first;
-    if (unknown) return { node: { type: 'class', set: null, negated: negate }, next: j };
+    if (unknown) return { node: { type: 'class', set: null, negated: negate, hasRange: true }, next: j };
     const posSet = csNormalize(ranges);
     if (negBases.length === 0) {
-      return { node: { type: 'class', set: posSet, negated: negate }, next: j };
+      return { node: { type: 'class', set: posSet, negated: negate, hasRange }, next: j };
     }
     let rawSet = posSet;
     for (let k = 0; k < negBases.length; k++) rawSet = csUnion(rawSet, csNegate(negBases[k]));
-    return { node: { type: 'class', set: rawSet, posSet, negBases, negated: negate }, next: j };
+    return { node: { type: 'class', set: rawSet, posSet, negBases, negated: negate, hasRange }, next: j };
   };
 
   // Try to read a quantifier at `i`. Returns null when there is none,
@@ -764,7 +767,7 @@ function parseRegex(pattern, flags) {
     }
     if (ch === '.') {
       i++;
-      const err = pushAtom({ type: 'class', set: fl.s ? CS_ALL : CS_LINE_TERMINATORS, negated: !fl.s, dot: true }, true);
+      const err = pushAtom({ type: 'class', set: fl.s ? CS_ALL : CS_LINE_TERMINATORS, negated: !fl.s, dot: true, hasRange: true }, true);
       if (err) return fail(err);
       continue;
     }
@@ -783,7 +786,7 @@ function parseRegex(pattern, flags) {
       let node;
       let quantifiable = true;
       if (e.kind === 'cp') node = { type: 'char', cp: e.cp };
-      else if (e.kind === 'set') node = { type: 'class', set: e.set, negated: !!e.negated };
+      else if (e.kind === 'set') node = { type: 'class', set: e.set, negated: !!e.negated, hasRange: true };
       else { node = e.node; quantifiable = node.type !== 'assert'; }
       const err = pushAtom(node, quantifiable);
       if (err) return fail(err);
@@ -1869,6 +1872,182 @@ function analyzePrefixLockedExec(parsed, prefix) {
   return { matched: true, groupCount, groups, namedGroups };
 }
 
+// True iff `node` contains a character class originating from a range (`a-z`),
+// shorthand escape (`\d`/`\w`/`\s`/`.`), or negated class. Used structurally
+// so small explicit literal classes (`[<>&"']`) stay compact `str.contains`
+// disjunctions while range classes (`[a-z]`, `\d`, `\w`) lower directly to
+// SMT-LIB 2.6 `(str.in_re ...)` without exploding into dozens of `str.prefixof`s.
+function hasRangeClass(node) {
+  if (!node) return false;
+  const stack = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.type === 'class' && (cur.hasRange || cur.negated)) return true;
+    pushChildren(cur, stack);
+  }
+  return false;
+}
+
+// Compile a pure regular ECMAScript regex (no `/g`, `/y`, `/m`, lookarounds,
+// backreferences, or interior assertions) into an SMT-LIB 2.6 regular-expression
+// AST (`re.++`, `re.union`, `re.range`, `re.diff`, `str.to_re`, `re.*`, `re.+`,
+// `re.opt`, `(_ re.loop m n)`, `re.all`, `re.allchar`, `re.none`).
+// Fails closed (returns null) for any construct outside the exact sound fragment.
+function regexToSmtReAst(parsed) {
+  if (!parsed || !parsed.ok || !parsed.ast || !parsed.flags) return null;
+  const fl = parsed.flags;
+  if (fl.g || fl.y || fl.m) return null;
+
+  const RE_ALL = Object.freeze({ sym: 're.all' });
+  const RE_ALLCHAR = Object.freeze({ sym: 're.allchar' });
+  const RE_NONE = Object.freeze({ sym: 're.none' });
+  const RE_EMPTY = Object.freeze({ op: 'str.to_re', args: Object.freeze([Object.freeze({ lit: '' })]) });
+
+  const isSafeBmpRange = (lo, hi) =>
+    lo >= 0 && hi <= 0xFFFF && (hi < 0xD800 || lo > 0xDFFF);
+
+  const positiveRangesToRe = (ranges) => {
+    if (ranges.length === 0) return RE_NONE;
+    const pieces = [];
+    for (let i = 0; i < ranges.length; i++) {
+      const lo = ranges[i][0];
+      const hi = ranges[i][1];
+      if (!isSafeBmpRange(lo, hi)) return null;
+      if (lo === hi) {
+        pieces.push({ op: 'str.to_re', args: [{ lit: String.fromCharCode(lo) }] });
+      } else {
+        pieces.push({ op: 're.range', args: [{ lit: String.fromCharCode(lo) }, { lit: String.fromCharCode(hi) }] });
+      }
+    }
+    return pieces.length === 1 ? pieces[0] : { op: 're.union', args: pieces };
+  };
+
+  const charSetToRe = (set) => {
+    if (set === null) return null;
+    if (set.length === 0) return RE_NONE;
+    if (set.length === 1 && set[0][0] === 0 && set[0][1] === MAX_CP) {
+      if (fl.u || fl.v) return null;
+      return RE_ALLCHAR;
+    }
+    if (set[set.length - 1][1] === MAX_CP) {
+      if (fl.u || fl.v) return null;
+      const excl = csNegate(set);
+      const exclRe = positiveRangesToRe(excl);
+      if (!exclRe) return null;
+      return { op: 're.diff', args: [RE_ALLCHAR, exclRe] };
+    }
+    return positiveRangesToRe(set);
+  };
+
+  const compileBody = (root) => {
+    const results = new Map();
+    const stack = [{ node: root, visited: false }];
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const cur = top.node;
+      if (!top.visited) {
+        top.visited = true;
+        if (cur.type === 'assert' || cur.type === 'look' || cur.type === 'backref') return null;
+        const kids = [];
+        pushChildren(cur, kids);
+        for (let k = 0; k < kids.length; k++) stack.push({ node: kids[k], visited: false });
+        continue;
+      }
+      stack.pop();
+      let re = null;
+      switch (cur.type) {
+        case 'empty':
+          re = RE_EMPTY;
+          break;
+        case 'char':
+        case 'class': {
+          const set = atomSet(cur, fl);
+          re = charSetToRe(set);
+          break;
+        }
+        case 'group':
+          re = results.get(cur.body);
+          break;
+        case 'seq': {
+          const items = [];
+          for (let k = 0; k < cur.items.length; k++) {
+            const sub = results.get(cur.items[k]);
+            if (!sub) return null;
+            if (sub === RE_NONE) { items.length = 0; items.push(RE_NONE); break; }
+            if (sub === RE_EMPTY) continue;
+            // Coalesce adjacent concrete `str.to_re` literals.
+            const prev = items.length > 0 ? items[items.length - 1] : null;
+            if (prev && prev.op === 'str.to_re' && sub.op === 'str.to_re' &&
+                prev.args[0] && prev.args[0].lit !== undefined &&
+                sub.args[0] && sub.args[0].lit !== undefined) {
+              items[items.length - 1] = { op: 'str.to_re', args: [{ lit: prev.args[0].lit + sub.args[0].lit }] };
+            } else {
+              items.push(sub);
+            }
+          }
+          re = items.length === 0 ? RE_EMPTY : (items.length === 1 ? items[0] : { op: 're.++', args: items });
+          break;
+        }
+        case 'alt': {
+          const alts = [];
+          for (let k = 0; k < cur.alts.length; k++) {
+            const sub = results.get(cur.alts[k]);
+            if (!sub) return null;
+            if (sub === RE_NONE) continue;
+            alts.push(sub);
+          }
+          re = alts.length === 0 ? RE_NONE : (alts.length === 1 ? alts[0] : { op: 're.union', args: alts });
+          break;
+        }
+        case 'quant': {
+          const body = results.get(cur.body);
+          if (!body) return null;
+          if (cur.min === 0 && cur.max === 0) re = RE_EMPTY;
+          else if (cur.min === 1 && cur.max === 1) re = body;
+          else if (cur.min === 0 && cur.max === 1) re = { op: 're.opt', args: [body] };
+          else if (cur.min === 0 && cur.max === Infinity) re = { op: 're.*', args: [body] };
+          else if (cur.min === 1 && cur.max === Infinity) re = { op: 're.+', args: [body] };
+          else if (cur.max === Infinity) {
+            re = {
+              op: 're.++',
+              args: [
+                { op: '(_ re.loop ' + cur.min + ' ' + cur.min + ')', args: [body] },
+                { op: 're.*', args: [body] },
+              ],
+            };
+          } else {
+            re = { op: '(_ re.loop ' + cur.min + ' ' + cur.max + ')', args: [body] };
+          }
+          break;
+        }
+        default:
+          return null;
+      }
+      if (!re) return null;
+      results.set(cur, re);
+    }
+    return results.get(root) || null;
+  };
+
+  const alts = topAlternatives(parsed.ast, fl);
+  if (!alts || alts.length === 0) return null;
+  const altRes = [];
+  for (let i = 0; i < alts.length; i++) {
+    const alt = alts[i];
+    if ((!alt.start || !alt.end) && (fl.u || fl.v)) return null;
+    const bodyRe = compileBody(alt.body);
+    if (!bodyRe) return null;
+    const parts = [];
+    if (!alt.start) parts.push(RE_ALL);
+    if (bodyRe !== RE_EMPTY || parts.length === 0) parts.push(bodyRe);
+    if (!alt.end) parts.push(RE_ALL);
+    if (parts.length === 1) altRes.push(parts[0]);
+    else altRes.push({ op: 're.++', args: parts });
+  }
+  return altRes.length === 1 ? altRes[0] : { op: 're.union', args: altRes };
+}
+
 module.exports = {
   parseRegex,
   parseValue,
@@ -1884,6 +2063,8 @@ module.exports = {
   alphabet,
   finiteLanguageBound,
   enumerateLanguage,
+  hasRangeClass,
+  regexToSmtReAst,
   buildNfa,
   runTransducer,
   guardSummary,

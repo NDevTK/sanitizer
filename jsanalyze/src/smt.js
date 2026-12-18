@@ -865,6 +865,17 @@ function mkSuffixOf(suffix, full) {
   );
 }
 
+function mkInRe(s, reAst) {
+  if (!s || !reAst) return null;
+  const { sorts, incompatible, witnessOnly } = resolveOperandSorts([
+    { formula: s, targetSort: 'String' },
+  ]);
+  return _mkFormula(
+    { op: 'str.in_re', args: [astOf(s), reAst] },
+    sorts, true, { incompatible, witnessOnly }
+  );
+}
+
 function mkSubstr(s, start, length) {
   if (!s || !start || !length) return null;
   if (s.value && s.value.kind === 'str' &&
@@ -1639,10 +1650,11 @@ function decodeJsonStringInner(raw) {
 const _EVAL_UNSUPPORTED = Symbol('smt-eval-unsupported');
 
 // Strictly iterative concrete SMT expression evaluator under `witness`.
-function evalSmtString(formulaOrExpr, witness) {
-  if (!witness || typeof witness !== 'object') return null;
-  const root = astOf(formulaOrExpr);
-  if (!root) return null;
+// When `strictStandard` is true, only exact standard SMT-LIB 2.6 operators
+// (with exact safe-integer arithmetic) are evaluated so any `true` result is
+// a mathematically sound witness of satisfiability in Z3.
+function _evalSmtAst(root, witness, strictStandard) {
+  if (!root || !witness || typeof witness !== 'object') return _EVAL_UNSUPPORTED;
 
   const stack = [{ node: root, idx: 0, vals: null, sawUnsupported: false }];
   let lastVal = _EVAL_UNSUPPORTED;
@@ -1746,7 +1758,7 @@ function evalSmtString(formulaOrExpr, witness) {
     stack.pop();
     const args = f.vals;
     const str = (k) => typeof args[k] === 'string';
-    const num = (k) => typeof args[k] === 'number';
+    const num = (k) => typeof args[k] === 'number' && (!strictStandard || Number.isSafeInteger(args[k]));
     let res = _EVAL_UNSUPPORTED;
     switch (n.op) {
       case 'str.++':
@@ -1789,12 +1801,27 @@ function evalSmtString(formulaOrExpr, witness) {
       case 'str.contains': res = (str(0) && str(1)) ? args[0].indexOf(args[1]) >= 0 : _EVAL_UNSUPPORTED; break;
       case 'str.prefixof': res = (str(0) && str(1)) ? args[1].startsWith(args[0]) : _EVAL_UNSUPPORTED; break;
       case 'str.suffixof': res = (str(0) && str(1)) ? args[1].endsWith(args[0]) : _EVAL_UNSUPPORTED; break;
-      case '+': res = args.every(x => typeof x === 'number') ? args.reduce((a, b) => a + b, 0) : _EVAL_UNSUPPORTED; break;
-      case '-':
-        if (args.length === 1 && num(0)) res = -args[0];
-        else if (args.length === 2 && num(0) && num(1)) res = args[0] - args[1];
+      case '+':
+        if (args.every((_, k) => num(k))) {
+          const sum = args.reduce((a, b) => a + b, 0);
+          res = (!strictStandard || Number.isSafeInteger(sum)) ? sum : _EVAL_UNSUPPORTED;
+        }
         break;
-      case '*': res = args.every(x => typeof x === 'number') ? args.reduce((a, b) => a * b, 1) : _EVAL_UNSUPPORTED; break;
+      case '-':
+        if (args.length === 1 && num(0)) {
+          const v = -args[0];
+          res = (!strictStandard || Number.isSafeInteger(v)) ? v : _EVAL_UNSUPPORTED;
+        } else if (args.length === 2 && num(0) && num(1)) {
+          const v = args[0] - args[1];
+          res = (!strictStandard || Number.isSafeInteger(v)) ? v : _EVAL_UNSUPPORTED;
+        }
+        break;
+      case '*':
+        if (args.every((_, k) => num(k))) {
+          const prod = args.reduce((a, b) => a * b, 1);
+          res = (!strictStandard || Number.isSafeInteger(prod)) ? prod : _EVAL_UNSUPPORTED;
+        }
+        break;
       case '=': res = args.length === 2 ? args[0] === args[1] : _EVAL_UNSUPPORTED; break;
       case '<': res = (num(0) && num(1)) ? args[0] < args[1] : _EVAL_UNSUPPORTED; break;
       case '<=': res = (num(0) && num(1)) ? args[0] <= args[1] : _EVAL_UNSUPPORTED; break;
@@ -1804,53 +1831,55 @@ function evalSmtString(formulaOrExpr, witness) {
       case 'div':
         if (num(0) && num(1) && args[1] !== 0) {
           const q = args[1] > 0 ? Math.floor(args[0] / args[1]) : Math.ceil(args[0] / args[1]);
-          res = q === 0 ? 0 : q;
+          const v = q === 0 ? 0 : q;
+          res = (!strictStandard || Number.isSafeInteger(v)) ? v : _EVAL_UNSUPPORTED;
         }
         break;
       case 'mod':
         if (num(0) && num(1) && args[1] !== 0) {
           const q = args[1] > 0 ? Math.floor(args[0] / args[1]) : Math.ceil(args[0] / args[1]);
           const r = args[0] - args[1] * q;
-          res = r === 0 ? 0 : r;
+          const v = r === 0 ? 0 : r;
+          res = (!strictStandard || Number.isSafeInteger(v)) ? v : _EVAL_UNSUPPORTED;
         }
         break;
       case 'str.to_lower':
-      case 'js.toLowerCase': res = str(0) ? args[0].toLowerCase() : _EVAL_UNSUPPORTED; break;
+      case 'js.toLowerCase': res = (!strictStandard && str(0)) ? args[0].toLowerCase() : _EVAL_UNSUPPORTED; break;
       case 'str.to_upper':
-      case 'js.toUpperCase': res = str(0) ? args[0].toUpperCase() : _EVAL_UNSUPPORTED; break;
-      case 'js.trim': res = str(0) ? args[0].trim() : _EVAL_UNSUPPORTED; break;
-      case 'js.trimStart': res = str(0) ? args[0].trimStart() : _EVAL_UNSUPPORTED; break;
-      case 'js.trimEnd': res = str(0) ? args[0].trimEnd() : _EVAL_UNSUPPORTED; break;
+      case 'js.toUpperCase': res = (!strictStandard && str(0)) ? args[0].toUpperCase() : _EVAL_UNSUPPORTED; break;
+      case 'js.trim': res = (!strictStandard && str(0)) ? args[0].trim() : _EVAL_UNSUPPORTED; break;
+      case 'js.trimStart': res = (!strictStandard && str(0)) ? args[0].trimStart() : _EVAL_UNSUPPORTED; break;
+      case 'js.trimEnd': res = (!strictStandard && str(0)) ? args[0].trimEnd() : _EVAL_UNSUPPORTED; break;
       case 'js.decodeURIComponent': {
-        const d = str(0) ? decodePercentUtf8(args[0], false) : null;
+        const d = (!strictStandard && str(0)) ? decodePercentUtf8(args[0], false) : null;
         res = d !== null ? d : _EVAL_UNSUPPORTED;
         break;
       }
       case 'js.decodeURI': {
-        const d = str(0) ? decodePercentUtf8(args[0], true) : null;
+        const d = (!strictStandard && str(0)) ? decodePercentUtf8(args[0], true) : null;
         res = d !== null ? d : _EVAL_UNSUPPORTED;
         break;
       }
       case 'js.encodeURIComponent': {
-        const e = str(0) ? encodePercentUtf8(args[0], false) : null;
+        const e = (!strictStandard && str(0)) ? encodePercentUtf8(args[0], false) : null;
         res = e !== null ? e : _EVAL_UNSUPPORTED;
         break;
       }
       case 'js.encodeURI': {
-        const e = str(0) ? encodePercentUtf8(args[0], true) : null;
+        const e = (!strictStandard && str(0)) ? encodePercentUtf8(args[0], true) : null;
         res = e !== null ? e : _EVAL_UNSUPPORTED;
         break;
       }
       case 'js.jsonStringifyInner':
-        res = str(0) ? JSON.stringify(args[0]).slice(1, -1) : _EVAL_UNSUPPORTED;
+        res = (!strictStandard && str(0)) ? JSON.stringify(args[0]).slice(1, -1) : _EVAL_UNSUPPORTED;
         break;
       case 'js.atob': {
-        const b = str(0) ? decodeBase64Latin1(args[0]) : null;
+        const b = (!strictStandard && str(0)) ? decodeBase64Latin1(args[0]) : null;
         res = b !== null ? b : _EVAL_UNSUPPORTED;
         break;
       }
       case 'js.urlHref': {
-        if (str(0) && typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(args[0])) {
+        if (!strictStandard && str(0) && typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(args[0])) {
           res = new URL(args[0]).href;
         } else {
           res = _EVAL_UNSUPPORTED;
@@ -1864,7 +1893,92 @@ function evalSmtString(formulaOrExpr, witness) {
     lastVal = res;
   }
 
-  return typeof lastVal === 'string' ? lastVal : null;
+  return lastVal;
+}
+
+function evalSmtString(formulaOrExpr, witness) {
+  const root = astOf(formulaOrExpr);
+  if (!root) return null;
+  const v = _evalSmtAst(root, witness, false);
+  return typeof v === 'string' ? v : null;
+}
+
+// Sound concrete-witness SAT fast-path for branch feasibility: extracts unit
+// equality / string-affix hints from top-level conjuncts and checks two
+// concrete valuations under exact SMT-LIB 2.6 semantics. Returns `true` ONLY
+// when a concrete valuation provably satisfies `formula` (`∃σ. ⟦φ⟧_σ = true`),
+// avoiding unnecessary Z3 WASM invocations on trivially satisfiable branches
+// (such as unconstrained `if (str)` or `if (str.replace(...))`).
+function tryWitnessSat(formula) {
+  if (!formula || formula.incompatible || formula.witnessOnly) return false;
+  const sorts = formula.sorts;
+  if (!sorts) return false;
+  const boolAst = toBoolAst(formula);
+  if (!boolAst) return false;
+  const eqHints = Object.create(null);
+  const strHints = Object.create(null);
+  const symOf = (n) => {
+    if (!n || n.sym === undefined) return null;
+    const name = n.piped ? unquoteName(n.sym) : n.sym;
+    return Object.prototype.hasOwnProperty.call(sorts, name) ? name : null;
+  };
+  const constOf = (n) => {
+    if (!n) return undefined;
+    if (n.lit !== undefined) return n.lit;
+    if (n.int !== undefined) return n.int;
+    if (n.bool !== undefined) return n.bool;
+    return undefined;
+  };
+  const visitAtom = (n) => {
+    if (!n || !Array.isArray(n.args)) return;
+    if (n.op === '=' && n.args.length === 2) {
+      const s0 = symOf(n.args[0]), c1 = constOf(n.args[1]);
+      if (s0 !== null && c1 !== undefined && eqHints[s0] === undefined) { eqHints[s0] = c1; return; }
+      const s1 = symOf(n.args[1]), c0 = constOf(n.args[0]);
+      if (s1 !== null && c0 !== undefined && eqHints[s1] === undefined) { eqHints[s1] = c0; return; }
+    } else if ((n.op === 'str.prefixof' || n.op === 'str.suffixof') && n.args.length === 2) {
+      const c0 = constOf(n.args[0]), s1 = symOf(n.args[1]);
+      if (typeof c0 === 'string' && s1 !== null && strHints[s1] === undefined) strHints[s1] = c0;
+    } else if (n.op === 'str.contains' && n.args.length === 2) {
+      const s0 = symOf(n.args[0]), c1 = constOf(n.args[1]);
+      if (s0 !== null && typeof c1 === 'string' && strHints[s0] === undefined) strHints[s0] = c1;
+    }
+  };
+  const stack = [boolAst];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || !Array.isArray(cur.args)) continue;
+    if (cur.op === 'and') {
+      for (let i = cur.args.length - 1; i >= 0; i--) stack.push(cur.args[i]);
+    } else {
+      visitAtom(cur);
+    }
+  }
+  const wNonEmpty = Object.create(null);
+  const wZero = Object.create(null);
+  for (const name in sorts) {
+    const sort = sorts[name];
+    const eh = eqHints[name];
+    const ehOk = (sort === 'String' && typeof eh === 'string') ||
+      (sort === 'Int' && typeof eh === 'number' && Number.isSafeInteger(eh)) ||
+      (sort === 'Bool' && typeof eh === 'boolean');
+    if (ehOk) {
+      wNonEmpty[name] = eh;
+      wZero[name] = eh;
+    } else if (sort === 'String') {
+      wNonEmpty[name] = strHints[name] !== undefined ? strHints[name] : 'a';
+      wZero[name] = '';
+    } else if (sort === 'Bool') {
+      wNonEmpty[name] = true;
+      wZero[name] = false;
+    } else {
+      wNonEmpty[name] = 1;
+      wZero[name] = 0;
+    }
+  }
+  if (_evalSmtAst(boolAst, wNonEmpty, true) === true) return true;
+  if (_evalSmtAst(boolAst, wZero, true) === true) return true;
+  return false;
 }
 
 // Strictly iterative serializer converting an SMT AST node back to SMT-LIB.
@@ -2132,13 +2246,13 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 
 module.exports = {
   mkSym, mkConst, mkApp, mkNot, mkAnd, mkOr, mkOrMany, mkCmp,
-  mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkSubstr,
+  mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkInRe, mkSubstr,
   mkAt, mkIndexOf, mkLastIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
   mkArith, mkIte, mkWitnessOnly,
   hasSym, emitDeclarations,
   // Canonical AST-first SMT primitives, rewriters, prefix/pattern queries, catch-free codecs & evaluator
   astOf, astEquals, astHash, parseSmtExpr, serializeSmtAst, rewriteSmtAst, renameSymbols, nodeKey, readSmtSexp, parseSmtStringLit,
-  extractStaticPrefix, extractConcatPattern, evalSmtString,
+  extractStaticPrefix, extractConcatPattern, evalSmtString, tryWitnessSat,
   reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
   encodeBase64Latin1, decodeBase64Latin1,
   encodePercentUtf8, decodePercentUtf8, decodeJsonStringInner,

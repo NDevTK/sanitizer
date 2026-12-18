@@ -570,34 +570,102 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
       return null;
     };
 
-    const isDirectStepByOne = (reg, idxReg, expectedOp) => {
-      const d = defs.get(reg);
-      if (!d || d.op !== OP.BIN_OP || d.operator !== expectedOp) return false;
-      const unwrapPlus = (r) => {
-        const rd = defs.get(r);
-        return (rd && rd.op === OP.UN_OP && rd.operator === '+') ? rd.operand : r;
-      };
-      const isConstOne = (r) => {
-        const c = defs.get(r);
-        return !!(c && c.op === OP.CONST && (c.value === 1 || c.value === 1n));
-      };
-      if (expectedOp === '+') {
-        return (unwrapPlus(d.left) === idxReg && isConstOne(d.right)) ||
-               (unwrapPlus(d.right) === idxReg && isConstOne(d.left));
-      }
-      return unwrapPlus(d.left) === idxReg && isConstOne(d.right);
-    };
-
+    // True iff every SSA data-flow path from `reg` back to `idxReg` applies
+    // one or more strict constant positive integer steps (`+ k` or `- k` with
+    // `k >= 1`) through `BIN_OP`, `UN_OP(+)`, `COPY`, and `PHI` nodes (zero
+    // resets or unknown steps). Guarantees finite termination within
+    // `[minIdx, maxLen]` for concrete arrays and strings (e.g., stride-2 loops
+    // and bytecode/parser loops that advance `i++` multiple times per step).
     const isExactStepByOne = (reg, idxReg, expectedOp) => {
-      if (isDirectStepByOne(reg, idxReg, expectedOp)) return true;
-      const d = defs.get(reg);
-      if (d && d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
-        for (const inc of d.incoming) {
-          if (!isDirectStepByOne(inc.value, idxReg, expectedOp)) return false;
+      const isPosConst = (r) => {
+        const c = defs.get(r);
+        if (!c || c.op !== OP.CONST) return false;
+        if (typeof c.value === 'number') return Number.isInteger(c.value) && c.value >= 1;
+        if (typeof c.value === 'bigint') return c.value >= 1n;
+        return false;
+      };
+      const memo = new Map(); // reg -> 'stepped' | 'zero' | 'no' | 'visiting'
+      const stack = [{ r: reg, state: 0 }];
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        const r = top.r;
+        if (r === idxReg) {
+          memo.set(r, 'zero');
+          stack.pop();
+          continue;
         }
-        return true;
+        const curMemo = memo.get(r);
+        if (curMemo === 'stepped' || curMemo === 'zero' || curMemo === 'no') {
+          stack.pop();
+          continue;
+        }
+        const d = defs.get(r);
+        if (!d) {
+          memo.set(r, 'no');
+          stack.pop();
+          continue;
+        }
+        if (top.state === 0) {
+          if (curMemo === 'visiting') {
+            memo.set(r, 'no');
+            stack.pop();
+            continue;
+          }
+          memo.set(r, 'visiting');
+          let deps = null;
+          let addsStep = false;
+          if (d.op === OP.COPY && d.source) {
+            deps = [d.source];
+          } else if (d.op === OP.UN_OP && d.operator === '+' && d.operand) {
+            deps = [d.operand];
+          } else if (d.op === OP.BIN_OP && d.operator === expectedOp) {
+            if (isPosConst(d.right) && d.left) {
+              deps = [d.left];
+              addsStep = true;
+            } else if (expectedOp === '+' && isPosConst(d.left) && d.right) {
+              deps = [d.right];
+              addsStep = true;
+            }
+          } else if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+            deps = [];
+            for (let ii = 0; ii < d.incoming.length; ii++) {
+              const iv = d.incoming[ii] && d.incoming[ii].value;
+              if (!iv) { deps = null; break; }
+              deps.push(iv);
+            }
+          }
+          if (!deps || deps.length === 0) {
+            memo.set(r, 'no');
+            stack.pop();
+            continue;
+          }
+          top.deps = deps;
+          top.addsStep = addsStep;
+          top.state = 1;
+          for (let di = 0; di < deps.length; di++) {
+            const dep = deps[di];
+            if (dep !== idxReg && !memo.has(dep)) {
+              stack.push({ r: dep, state: 0 });
+            }
+          }
+          continue;
+        }
+        let allReach = true;
+        let allStepped = true;
+        for (let di = 0; di < top.deps.length; di++) {
+          const dep = top.deps[di];
+          const dr = dep === idxReg ? 'zero' : memo.get(dep);
+          if (dr !== 'stepped' && dr !== 'zero') {
+            allReach = false;
+            break;
+          }
+          if (dr !== 'stepped') allStepped = false;
+        }
+        if (!allReach) memo.set(r, 'no');
+        else memo.set(r, (top.addsStep || allStepped) ? 'stepped' : 'zero');
+        stack.pop();
       }
-      return false;
+      return memo.get(reg) === 'stepped';
     };
 
     // Unwrap IR BigInt dispatch diamond at loop header for `while (l--)`,
@@ -861,7 +929,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       ctx.solverCheckPathSat) {
     const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
       { file: module.name, line: 0, col: 0, pos: 0 };
-    if (!trueDead && SMT.hasSym(trueEdge) && !trueEdge.incompatible) {
+    if (!trueDead && SMT.hasSym(trueEdge) && !trueEdge.incompatible && !SMT.tryWitnessSat(trueEdge)) {
       const verdict = await ctx.solverCheckPathSat(trueEdge);
       if (verdict === 'unsat') {
         trueDead = true;
@@ -873,7 +941,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
         );
       }
     }
-    if (!falseDead && SMT.hasSym(falseEdge) && !falseEdge.incompatible) {
+    if (!falseDead && SMT.hasSym(falseEdge) && !falseEdge.incompatible && !SMT.tryWitnessSat(falseEdge)) {
       const verdict = await ctx.solverCheckPathSat(falseEdge);
       if (verdict === 'unsat') {
         falseDead = true;
@@ -907,30 +975,42 @@ function collectFunctionExitSummary(
   // early returns (`if (safe) return s; return undefined;`)
   // never have their refined register polluted by other paths.
   const exitVariants = [];
+  const exitVariantReturns = [];
+  const eachOutState = (list, cb) => {
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (!entry) continue;
+      if (Array.isArray(entry)) {
+        for (let j = 0; j < entry.length; j++) if (entry[j]) cb(entry[j]);
+      } else {
+        cb(entry);
+      }
+    }
+  };
   let returnValue = null;
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.RETURN) {
-      const list = variantOutStates.get(blockId);
-      if (list) {
-        for (const s of list) {
-          if (!s) continue;
-          exitVariants.push(s);
-          const rv = t.value != null
-            ? D.getReg(s, t.value)
-            : D.concrete(undefined, undefined, null);
-          if (rv && rv.kind !== D.V.BOTTOM) {
-            returnValue = returnValue ? D.join(returnValue, rv, typeDB) : rv;
-          }
+      eachOutState(variantOutStates.get(blockId), (s) => {
+        exitVariants.push(s);
+        const rv = t.value != null
+          ? D.getReg(s, t.value)
+          : D.concrete(undefined, undefined, null);
+        exitVariantReturns.push(rv);
+        if (rv && rv.kind !== D.V.BOTTOM) {
+          returnValue = returnValue ? D.join(returnValue, rv, typeDB) : rv;
         }
-      }
+      });
     }
   }
   // If the function has no explicit Return-terminated block
   // (void function), fall back to the exit block's variants.
   if (exitVariants.length === 0) {
-    const list = variantOutStates.get(cfg.exit);
-    if (list) for (const s of list) if (s) exitVariants.push(s);
+    eachOutState(variantOutStates.get(cfg.exit), (s) => {
+      exitVariants.push(s);
+      exitVariantReturns.push(D.concrete(undefined, undefined, null));
+    });
   }
   let exitState = null;
   for (const s of exitVariants) {
@@ -961,17 +1041,14 @@ function collectFunctionExitSummary(
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.THROW && t.value != null) {
-      const list = variantOutStates.get(blockId);
-      if (!list) continue;
-      for (const s of list) {
-        if (!s) continue;
+      eachOutState(variantOutStates.get(blockId), (s) => {
         const tv = D.getReg(s, t.value);
         if (tv && tv.kind !== D.V.BOTTOM) {
           thrownValue = thrownValue ? D.join(thrownValue, tv, typeDB) : tv;
           mergeThrownHeap(s.heap);
         }
         thrownStates.push(s);
-      }
+      });
     }
   }
   for (const s of uncaughtThrowStates) {
@@ -1021,6 +1098,7 @@ function collectFunctionExitSummary(
   return {
     exitState,
     exitVariants,
+    exitVariantReturns,
     returnValue,
     thrownValue,
     thrownHeap,
@@ -1391,21 +1469,26 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
       if (idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
           Number.isInteger(idxV.value) && idxV.value >= minIdx &&
-          maxLen >= 0 && idxV.value <= maxLen &&
-          arrV && arrV.kind === D.V.OBJECT && arrV.objId) {
-        const ac = D.overlayGet(baked.heap, arrV.objId);
-        if (ac && ac.fields && !D.cellMeta(ac, 'widened') &&
-            (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
-          let allMat = true;
-          for (let ki = 0; ki < maxLen; ki++) {
-            if (!Object.prototype.hasOwnProperty.call(ac.fields, String(ki))) {
-              allMat = false;
-              break;
+          maxLen >= 0 && idxV.value <= maxLen && arrV) {
+        if (arrV.kind === D.V.CONCRETE && typeof arrV.value === 'string' &&
+            arrV.value.length >= maxLen) {
+          isExactFiniteForInStep = true;
+          exactLoopIdxReg = meta.idxReg;
+        } else if (arrV.kind === D.V.OBJECT && arrV.objId) {
+          const ac = D.overlayGet(baked.heap, arrV.objId);
+          if (ac && ac.fields && !D.cellMeta(ac, 'widened') &&
+              (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
+            let allMat = true;
+            for (let ki = 0; ki < maxLen; ki++) {
+              if (!Object.prototype.hasOwnProperty.call(ac.fields, String(ki))) {
+                allMat = false;
+                break;
+              }
             }
-          }
-          if (allMat) {
-            isExactFiniteForInStep = true;
-            exactLoopIdxReg = meta.idxReg;
+            if (allMat) {
+              isExactFiniteForInStep = true;
+              exactLoopIdxReg = meta.idxReg;
+            }
           }
         }
       }
@@ -1583,7 +1666,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       if (arrLoopInfo) {
         const av = arrLoopInfo.arrReg ? D.getReg(state, arrLoopInfo.arrReg) : null;
         const iv = D.getReg(state, arrLoopInfo.idxReg);
-        if (av && av.kind === D.V.OBJECT && av.objId &&
+        if (av && av.kind === D.V.CONCRETE && typeof av.value === 'string' &&
+            iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+            Number.isInteger(iv.value) && iv.value >= 0 && iv.value < av.value.length) {
+          activeForInKey = av.value + ':' + iv.value;
+        } else if (av && av.kind === D.V.OBJECT && av.objId &&
             iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
             Number.isInteger(iv.value) && iv.value >= 0) {
           const ac = D.overlayGet(state.heap, av.objId);
@@ -1599,10 +1686,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     ctx._stateAssumptionIds = state.assumptionIds || [];
     ctx._activeForInKey = activeForInKey;
 
-    let instrThrew = false;
-    let threwRoutedToCheck = false;
+    let activeStates = [{ state, instrThrew: false, threwRoutedToCheck: false }];
+    const prevCallSplitStates = ctx._callSplitStates;
+    ctx._callSplitStates = null;
     try {
-      state = D.unfreezeState(state);
+      activeStates[0].state = D.unfreezeState(activeStates[0].state);
       const instrs = block.instructions;
       const lastInstr = instrs.length > 0 ? instrs[instrs.length - 1] : null;
       const hasTrailingThrowCheck = !!(lastInstr && lastInstr.op === OP.OPAQUE &&
@@ -1611,131 +1699,150 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       for (let ii = 0; ii < instrs.length; ii++) {
         const instr = instrs[ii];
         if (instr.op === OP.PHI) continue;
-        if (isTopFn) ctx._liveTopState = state;
-        ctx._instrThrew = false;
-        ctx._curInstrId = instr._id;
-        const mutSeqBefore = ctx._mutSeq || 0;
-        const mutCountBefore = ctx._mutCount || 0;
-        let dropRefinements = false;
-        if (instr.op === OP.CALL || instr.op === OP.NEW) {
-          const calleeVal = D.getReg(state, instr.op === OP.CALL ? instr.callee : instr.ctor);
-          const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
-            (calleeVal.kind === D.V.OPAQUE && !calleeVal.typeName && !calleeVal.boundCall);
-          if (opaqueCallee) {
-            // A call whose target the engine cannot resolve may have
-            // rewritten the sources the TypeDB lists
-            // (`sourceInvalidation.byOpaqueCall`) and any opaque object
-            // it was handed (receiver or argument).
-            const inv = ctx.typeDB && ctx.typeDB.sourceInvalidation;
-            if (inv && Array.isArray(inv.byOpaqueCall)) {
-              for (let oi = 0; oi < inv.byOpaqueCall.length; oi++) GEN.invalidateSource(ctx, inv.byOpaqueCall[oi]);
-            }
-            if (instr.thisArg != null) GEN.markOpaqueMutated(ctx, D.getReg(state, instr.thisArg));
-            if (instr.args) for (let ai = 0; ai < instr.args.length; ai++) GEN.markOpaqueMutated(ctx, D.getReg(state, instr.args[ai]));
+        let nextActive = null;
+        for (let ai = 0; ai < activeStates.length; ai++) {
+          const entry = activeStates[ai];
+          if (entry.instrThrew) {
+            if (nextActive) nextActive.push(entry);
+            continue;
           }
-          // Whatever the callee is, an opaque object passed to it may come
-          // back changed: refinements on its fields do not survive the call.
-          if (ctx._hasRefinements && instr.args) {
-            for (let ai = 0; ai < instr.args.length; ai++) {
-              const av = D.getReg(state, instr.args[ai]);
-              if (av && av.refinedProps) { dropRefinements = true; break; }
-            }
-            const tv = instr.thisArg != null ? D.getReg(state, instr.thisArg) : null;
-            if (tv && tv.refinedProps) dropRefinements = true;
-          }
-        } else if (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX ||
-                   instr.op === OP.DELETE_PROP || instr.op === OP.DELETE_INDEX) {
-          if (instr.op === OP.SET_PROP) noteMethodTamper(ctx, state, defs, instr);
-          // A write through an opaque object: the engine cannot track it.
-          const recvVal = D.getReg(state, instr.object);
-          GEN.markOpaqueMutated(ctx, recvVal);
-          if (recvVal && recvVal.refinedProps) dropRefinements = true;
-        }
-        state = await applyInstruction(ctx, state, instr);
-        if (dropRefinements && (ctx._mutCount || 0) === mutCountBefore) ctx._mutCount = mutCountBefore + 1;
-        if ((ctx._mutSeq || 0) !== mutSeqBefore || (ctx._mutCount || 0) !== mutCountBefore) {
-          if (ctx._hasRefinements) state = stripRefinedProps(state);
-          if ((ctx._mutSeq || 0) !== mutSeqBefore) {
-            state = D.withMutationEpoch(state, instr._id);
-          }
-        }
-        if (ctx._instrThrew) {
+          let curState = entry.state;
+          ctx.currentPath = curState.path;
+          ctx._stateAssumptionIds = curState.assumptionIds || [];
+          if (isTopFn) ctx._liveTopState = curState;
           ctx._instrThrew = false;
-          instrThrew = true;
-          if (hasTrailingThrowCheck && ii < instrs.length - 1) {
-            // Route definite mid-block throw straight through this
-            // block's trailing throw check so `catch` / `finally` runs
-            // with the exact throw-point state and remaining statements
-            // in the block are skipped.
-            state = await applyInstruction(ctx, state, lastInstr);
-            threwRoutedToCheck = true;
+          ctx._callSplitStates = null;
+          ctx._curInstrId = instr._id;
+          const mutSeqBefore = ctx._mutSeq || 0;
+          const mutCountBefore = ctx._mutCount || 0;
+          let dropRefinements = false;
+          if (instr.op === OP.CALL || instr.op === OP.NEW) {
+            const calleeVal = D.getReg(curState, instr.op === OP.CALL ? instr.callee : instr.ctor);
+            const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
+              (calleeVal.kind === D.V.OPAQUE && !calleeVal.typeName && !calleeVal.boundCall);
+            if (opaqueCallee) {
+              const inv = ctx.typeDB && ctx.typeDB.sourceInvalidation;
+              if (inv && Array.isArray(inv.byOpaqueCall)) {
+                for (let oi = 0; oi < inv.byOpaqueCall.length; oi++) GEN.invalidateSource(ctx, inv.byOpaqueCall[oi]);
+              }
+              if (instr.thisArg != null) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.thisArg));
+              if (instr.args) for (let argi = 0; argi < instr.args.length; argi++) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.args[argi]));
+            }
+            if (ctx._hasRefinements && instr.args) {
+              for (let argi = 0; argi < instr.args.length; argi++) {
+                const av = D.getReg(curState, instr.args[argi]);
+                if (av && av.refinedProps) { dropRefinements = true; break; }
+              }
+              const tv = instr.thisArg != null ? D.getReg(curState, instr.thisArg) : null;
+              if (tv && tv.refinedProps) dropRefinements = true;
+            }
+          } else if (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX ||
+                     instr.op === OP.DELETE_PROP || instr.op === OP.DELETE_INDEX) {
+            if (instr.op === OP.SET_PROP) noteMethodTamper(ctx, curState, defs, instr);
+            const recvVal = D.getReg(curState, instr.object);
+            GEN.markOpaqueMutated(ctx, recvVal);
+            if (recvVal && recvVal.refinedProps) dropRefinements = true;
           }
-          break;
+          curState = await applyInstruction(ctx, curState, instr);
+          const splits = ctx._callSplitStates;
+          ctx._callSplitStates = null;
+          if (dropRefinements && (ctx._mutCount || 0) === mutCountBefore) ctx._mutCount = mutCountBefore + 1;
+          const postMutated = (ctx._mutSeq || 0) !== mutSeqBefore || (ctx._mutCount || 0) !== mutCountBefore;
+          const finalizeStep = (st) => {
+            let out = st;
+            if (postMutated) {
+              if (ctx._hasRefinements) out = stripRefinedProps(out);
+              if ((ctx._mutSeq || 0) !== mutSeqBefore) {
+                out = D.withMutationEpoch(out, instr._id);
+              }
+            }
+            return out;
+          };
+          if (ctx._instrThrew) {
+            ctx._instrThrew = false;
+            curState = finalizeStep(curState);
+            entry.instrThrew = true;
+            if (hasTrailingThrowCheck && ii < instrs.length - 1) {
+              curState = await applyInstruction(ctx, curState, lastInstr);
+              entry.threwRoutedToCheck = true;
+            }
+            entry.state = curState;
+            if (nextActive) nextActive.push(entry);
+          } else if (splits && splits.length >= 2) {
+            if (!nextActive) nextActive = activeStates.slice(0, ai);
+            for (let si = 0; si < splits.length; si++) {
+              nextActive.push({
+                state: D.unfreezeState(finalizeStep(splits[si])),
+                instrThrew: false,
+                threwRoutedToCheck: false,
+              });
+            }
+          } else {
+            entry.state = finalizeStep(curState);
+            if (nextActive) nextActive.push(entry);
+          }
         }
+        if (nextActive) activeStates = nextActive;
       }
-      state = D.freezeState(state);
+      for (let ai = 0; ai < activeStates.length; ai++) {
+        activeStates[ai].state = D.freezeState(activeStates[ai].state);
+      }
     } finally {
       ctx.currentPath = prevPath;
       ctx.currentBlockId = prevBlockId;
       ctx._stateAssumptionIds = prevStateIds;
       ctx._activeForInKey = prevForInKey;
       ctx._instrThrew = false;
+      ctx._callSplitStates = prevCallSplitStates;
     }
 
-    if (instrThrew && !threwRoutedToCheck) {
-      uncaughtThrowStates.push(state);
-      thrownStates.push(state);
-      continue;
+    const liveOut = [];
+    for (let ai = 0; ai < activeStates.length; ai++) {
+      const entry = activeStates[ai];
+      if (entry.instrThrew && !entry.threwRoutedToCheck) {
+        uncaughtThrowStates.push(entry.state);
+        thrownStates.push(entry.state);
+      } else {
+        liveOut.push(entry.state);
+      }
     }
+    if (liveOut.length === 0) continue;
 
-    // Stash the per-variant out-state for phi resolution in
-    // successors and for exit collection.
+    // Stash the per-variant out-state(s) for exit collection.
     let outList = variantOutStates.get(blockId);
     if (!outList) { outList = []; variantOutStates.set(blockId, outList); }
-    outList[variantIdx] = state;
+    outList[variantIdx] = liveOut.length === 1 ? liveOut[0] : liveOut;
 
-    // Handle the terminator: queue each successor with a
-    // refined / re-conditioned variant. The variant's `path` is
-    // preserved across a JUMP and conjoined with the branch
-    // outcome across a BRANCH.
+    // Handle the terminator for each live post-state.
     const term = block.terminator;
     if (!term) continue;
 
-    switch (term.op) {
-      case OP.JUMP: {
-        // Layer 1 (structural): unconditional edge, target
-        // inherits this variant's `path`.
-        enqueue(term.target, state, blockId);
-        break;
+    for (let li = 0; li < liveOut.length; li++) {
+      const outState = liveOut[li];
+      switch (term.op) {
+        case OP.JUMP: {
+          enqueue(term.target, outState, blockId);
+          break;
+        }
+        case OP.BRANCH: {
+          await handleBranchTerminator(module, cfg, blockId, inState, outState, term, defs, ctx, enqueue);
+          break;
+        }
+        case OP.RETURN: {
+          break;
+        }
+        case OP.THROW: {
+          break;
+        }
+        case OP.SWITCH: {
+          for (const c of term.cases) enqueue(c.target, outState, blockId);
+          if (term.default) enqueue(term.default, outState, blockId);
+          break;
+        }
+        case OP.UNREACHABLE: break;
+        default:
+          throw new Error('worklist: unknown terminator ' + term.op);
       }
-      case OP.BRANCH: {
-        await handleBranchTerminator(module, cfg, blockId, inState, state, term, defs, ctx, enqueue);
-        break;
-      }
-      case OP.RETURN: {
-        // Nothing more to do — exit state is collected below.
-        break;
-      }
-      case OP.THROW: {
-        // A THROW terminator means the IR builder found no
-        // enclosing handler — a `throw` inside a try lowers to a
-        // Jump to its handler block instead, see ir.js's
-        // catchStack. So the exception leaves the function and
-        // this path has no successor. Nothing to enqueue.
-        break;
-      }
-      case OP.SWITCH: {
-        // Each case successor inherits the variant's `path`
-        // unchanged. Per-case refinement of the discriminant
-        // is handled at IR lowering time via explicit equality
-        // tests (Wave 9 switch lowering).
-        for (const c of term.cases) enqueue(c.target, state, blockId);
-        if (term.default) enqueue(term.default, state, blockId);
-        break;
-      }
-      case OP.UNREACHABLE: break;
-      default:
-        throw new Error('worklist: unknown terminator ' + term.op);
     }
   }
 
@@ -1752,6 +1859,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   const {
     exitState,
     exitVariants,
+    exitVariantReturns,
     returnValue,
     thrownValue,
     thrownHeap,
@@ -1764,6 +1872,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   return {
     exitState,
     exitVariants,
+    exitVariantReturns,
     blockVariants,
     returnValue,
     thrownValue,

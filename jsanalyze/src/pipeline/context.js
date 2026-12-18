@@ -143,6 +143,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _currentCallInstr: null,
     _curInstrId: null,
     _instrThrew: false,
+    _callSplitStates: null,
     _stateAssumptionIds: null,
     _inCustomIter: false,
     _inToPrimitive: false,
