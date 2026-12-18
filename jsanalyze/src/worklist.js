@@ -376,25 +376,30 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
       const deadMerge = keepDeadRegs
         ? D.mergeDeadRegs(existing, newState, liveRegs, keepDeadRegs)
         : { regs: existing.regs, changed: false };
-      if (idsChanged || deadMerge.changed) {
+      const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+      const fromCleared = existing._fromBlock != null && nextFrom === null;
+      if (idsChanged || deadMerge.changed || fromCleared) {
         list[i] = D.deriveState(existing, {
           regs: deadMerge.regs,
           assumptionIds: Object.freeze(mergedIds),
+          _fromBlock: nextFrom,
         });
       }
       // Never re-enqueue a block solely because a DEAD register or audit
       // assumptionId list grew without changing any semantic value.
-      return { added: false, variantIdx: i };
+      return { added: fromCleared, variantIdx: i };
     }
   }
   let subsumedIdx = -1;
   let subsumedRegs = newState.regs;
   let subsumedIds = null;
+  let subsumedFrom = newState._fromBlock;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
+      if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
       if (keepDeadRegs) {
         const deadMerge = D.mergeDeadRegs(
           { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
@@ -414,6 +419,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     list[subsumedIdx] = D.deriveState(newState, {
       regs: subsumedRegs,
       assumptionIds: Object.freeze(Array.from(subsumedIds)),
+      _fromBlock: subsumedFrom,
     });
     if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
       list._nmWild.push(subsumedIdx);
@@ -435,7 +441,9 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     for (const id of newState.assumptionIds) {
       if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
     }
-    if (pcChanged || idsChanged || merged.changed || merged.deadChanged) {
+    const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+    const fromCleared = existing._fromBlock != null && nextFrom === null;
+    if (pcChanged || idsChanged || merged.changed || merged.deadChanged || fromCleared) {
       list[i] = D.deriveState(existing, {
         regs: merged.regs,
         heap: merged.heap,
@@ -443,11 +451,12 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
         throws: merged.throws,
         mutationEpoch: merged.mutationEpoch,
         assumptionIds: Object.freeze(mergedIds),
+        _fromBlock: nextFrom,
       });
     }
     // Never re-enqueue a block solely because a DEAD register or audit
     // assumptionId list changed without changing any semantic value.
-    return { added: pcChanged || merged.changed, variantIdx: i };
+    return { added: pcChanged || merged.changed || fromCleared, variantIdx: i };
   }
   const newIdx = list.length;
   list.push(newState);
@@ -895,8 +904,9 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   // propagation): refineEq/refineNeq on the branch
   // operand when one side is a literal. Collapses
   // contradictory sides to Bottom.
-  const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId, ctx);
-  const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB, inState.fromBlock, cfg.blocks, blockId, ctx);
+  const effFrom = (inState._fromBlock && inState._fromBlock !== '__backedge__') ? inState._fromBlock : null;
+  const trueState = refineForBranch(state, term.cond, defs, true, ctx.typeDB, effFrom, cfg.blocks, blockId, ctx);
+  const falseState = refineForBranch(state, term.cond, defs, false, ctx.typeDB, effFrom, cfg.blocks, blockId, ctx);
   // A refinement may have strengthened the edge's path with a
   // constraint the condition value itself carries no formula for
   // (membership in a concrete allowlist).
@@ -967,9 +977,22 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
 // whose branch refinement can expose predicate post-conditions (`e === '__proto__'`,
 // `e !== 'constructor'`, `typeof x === 'string'`, `set.has(x)`, `!cond`, or a
 // short-circuit boolean PHI).
+function isBoolVal(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  if (v.kind === D.V.CONCRETE) return typeof v.value === 'boolean';
+  if (v.typeName === 'Boolean' || v.typeName === 'boolean') return true;
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+    for (let i = 0; i < v.variants.length; i++) {
+      if (!isBoolVal(v.variants[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function isRefinableBoolReturn(rv, def) {
   if (!rv || rv.kind === D.V.BOTTOM || rv.kind === D.V.CONCRETE) return false;
-  if (rv.typeName === 'Boolean') return true;
+  if (isBoolVal(rv)) return true;
   if (!def) return false;
   if (def.op === OP.UN_OP && def.operator === '!') return true;
   if (def.op === OP.BIN_OP) {
@@ -1048,8 +1071,9 @@ function collectFunctionExitSummary(
           }
           if (isFormulaTrue(tEdge)) tEdge = null;
           if (isFormulaTrue(fEdge)) fEdge = null;
-          const ts = refineForBranch(s, t.value, defs, true, typeDB, null, cfg.blocks, blockId, ctx);
-          const fs = refineForBranch(s, t.value, defs, false, typeDB, null, cfg.blocks, blockId, ctx);
+          const effFrom = (s._fromBlock && s._fromBlock !== '__backedge__') ? s._fromBlock : null;
+          const ts = refineForBranch(s, t.value, defs, true, typeDB, effFrom, cfg.blocks, blockId, ctx);
+          const fs = refineForBranch(s, t.value, defs, false, typeDB, effFrom, cfg.blocks, blockId, ctx);
           if (ts.path && ts.path !== varPath) {
             tEdge = condForm ? SMT.mkAnd(ts.path, condForm) : ts.path;
             if (isFormulaTrue(tEdge)) tEdge = null;
@@ -1703,11 +1727,27 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
       if (!hdrIsExactNow) latchJoin = true;
     }
+    let blockKeepDead = keepDeadRegs;
+    if (blockKeepDead !== true && fn._branchPhiRefRegs && fn._branchPhiRefRegs.has(blockId)) {
+      const refRegs = fn._branchPhiRefRegs.get(blockId);
+      if (!blockKeepDead) {
+        blockKeepDead = refRegs;
+      } else {
+        if (!fn._blockKeepDeadCache) fn._blockKeepDeadCache = new Map();
+        let combined = fn._blockKeepDeadCache.get(blockId);
+        if (!combined) {
+          combined = new Set(blockKeepDead);
+          for (const rr of refRegs) combined.add(rr);
+          fn._blockKeepDeadCache.set(blockId, combined);
+        }
+        blockKeepDead = combined;
+      }
+    }
     const { added, variantIdx } = insertVariant(
       blockVariants, blockId, stamped,
       isBackEdge && widenAllowed,
       liveAfterPhis.get(blockId),
-      keepDeadRegs,
+      blockKeepDead,
       exactLoopIdxReg,
       blockNoMerge,
       ctx.typeDB,

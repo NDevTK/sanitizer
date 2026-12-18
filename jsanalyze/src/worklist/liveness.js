@@ -69,6 +69,7 @@ function computeBlockLiveIn(fn, defs) {
   const phiDefs = new Map();
   const blockPhis = new Map();   // blockId -> Array<PhiInstr>
   const branchPhiPredUses = new Map(); // predBlockId -> Set<reg> (for BRANCH short-circuit PHI slices)
+  const branchPhiRefRegs = new Map();  // blockId -> Set<reg> (dead operand regs preserved across merges for refineForBranch)
 
   for (const [bid, block] of cfg.blocks) {
     const use = new Set();
@@ -202,35 +203,65 @@ function computeBlockLiveIn(fn, defs) {
 
     const term = block.terminator;
     if (term) {
-      if (term.op === OP.RETURN || term.op === OP.THROW) {
+      let sliceRoot = null;
+      if (term.op === OP.THROW) {
         if (typeof term.value === 'string' && !def.has(term.value)) use.add(term.value);
+      } else if (term.op === OP.RETURN && typeof term.value === 'string') {
+        if (!def.has(term.value)) use.add(term.value);
+        const rd = defs.get(term.value);
+        if (rd && (rd.op === OP.PHI || (rd.op === OP.UN_OP && rd.operator === '!') ||
+            (rd.op === OP.BIN_OP && (rd.operator === '===' || rd.operator === '!==' ||
+              rd.operator === '==' || rd.operator === '!=' || rd.operator === '<' ||
+              rd.operator === '<=' || rd.operator === '>' || rd.operator === '>=' ||
+              rd.operator === 'in' || rd.operator === 'instanceof')) ||
+            (rd.op === OP.CALL && (rd.methodName === 'has' || rd.methodName === 'includes' ||
+              rd.methodName === 'isArray' || rd.methodName === 'test' ||
+              rd.methodName === 'hasOwn' || rd.methodName === 'hasOwnProperty')))) {
+          sliceRoot = term.value;
+        }
       } else if (term.op === OP.BRANCH && typeof term.cond === 'string') {
-        // Include the backward def-slice of `term.cond` so
-        // `refineForBranch` can inspect operand registers even when
-        // those operands aren't directly read after the branch.
-        // Route PHI incoming operands to `branchPhiPredUses[inc.pred]`
-        // so registers defined only on one short-circuit branch never
-        // leak backwards into sibling branches.
-        const visited = new Set([term.cond]);
-        const stack = [term.cond];
+        sliceRoot = term.cond;
+      }
+      if (sliceRoot !== null) {
+        // Include the backward def-slice of `sliceRoot` so
+        // `refineForBranch` (on BRANCH or boolean RETURN splitting) can
+        // inspect operand registers even when those operands aren't directly
+        // read after the terminator. Route PHI incoming operands to
+        // `branchPhiPredUses[inc.pred]` so registers defined only on one
+        // short-circuit branch never leak backwards into sibling branches.
+        const visited = new Set([sliceRoot]);
+        const stack = [sliceRoot];
         while (stack.length > 0) {
           const r = stack.pop();
           if (!def.has(r)) use.add(r);
           const d = defs.get(r);
           if (!d) continue;
           if (d.op === OP.PHI) {
-            for (const inc of d.incoming || []) {
-              if (inc && inc.pred != null && typeof inc.value === 'string') {
-                let ps = branchPhiPredUses.get(inc.pred);
-                if (!ps) { ps = new Set(); branchPhiPredUses.set(inc.pred, ps); }
-                if (!ps.has(inc.value)) {
+            let refSet = branchPhiRefRegs.get(bid);
+            if (!refSet) { refSet = new Set(); branchPhiRefRegs.set(bid, refSet); }
+            const phiVisited = new Set([r]);
+            const phiQueue = [d];
+            while (phiQueue.length > 0) {
+              const curPhi = phiQueue.pop();
+              for (const inc of curPhi.incoming || []) {
+                if (inc && inc.pred != null && typeof inc.value === 'string') {
+                  let ps = branchPhiPredUses.get(inc.pred);
+                  if (!ps) { ps = new Set(); branchPhiPredUses.set(inc.pred, ps); }
                   const pVisited = new Set([inc.value]);
                   const pStack = [inc.value];
                   while (pStack.length > 0) {
                     const pr = pStack.pop();
                     ps.add(pr);
+                    refSet.add(pr);
                     const pd = defs.get(pr);
-                    if (!pd || pd.op === OP.PHI) continue;
+                    if (!pd) continue;
+                    if (pd.op === OP.PHI) {
+                      if (!phiVisited.has(pr)) {
+                        phiVisited.add(pr);
+                        phiQueue.push(pd);
+                      }
+                      continue;
+                    }
                     const pNext = [];
                     if (pd.op === OP.UN_OP) pNext.push(pd.operand);
                     else if (pd.op === OP.BIN_OP) pNext.push(pd.left, pd.right);
@@ -350,6 +381,7 @@ function computeBlockLiveIn(fn, defs) {
   // Ensure every block's own PHI-defined registers stay live if used in that block
   // (already in bodyUse/liveOut, guaranteed by equations above; also check empty sets).
   fn._liveAfterPhis = liveAfterPhis;
+  fn._branchPhiRefRegs = branchPhiRefRegs;
   return liveAfterPhis;
 }
 

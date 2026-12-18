@@ -309,6 +309,20 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
     }
   }
+  // Realm singleton intrinsic constructors (`self.Object === Object`,
+  // `x.constructor === Object`, `Object !== Array`, ECMA-262 §9.3).
+  if (op === '===' || op === '!==' || op === '==' || op === '!=') {
+    const isGlobalCtor = (v) => !!(
+      v && v.kind === D.V.OPAQUE && !v.typeNames &&
+      typeof v.typeName === 'string' &&
+      v.typeName.startsWith('Global') && v.typeName.endsWith('Ctor')
+    );
+    if (isGlobalCtor(a) && isGlobalCtor(b)) {
+      const isEqOp = (op === '===' || op === '==');
+      const same = a.typeName === b.typeName;
+      return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
+    }
+  }
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
       a && a.kind === D.V.CLOSURE && b && b.kind === D.V.CLOSURE &&
       a.functionId && b.functionId && a.functionId !== b.functionId) {

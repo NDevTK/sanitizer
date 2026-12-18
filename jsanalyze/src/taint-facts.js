@@ -272,6 +272,92 @@ function factsFromRegexGuard(parsed) {
   return closeAtomWithUrlStates(tokens, states);
 }
 
+// Facts a FAILED stateless `re.test(s)` establishes about its subject `s`.
+// When `re` has neither `g` nor `y` flags (`!RX.isStateful(parsed)`), `lastIndex`
+// is never consulted: any unanchored single-character alternative (e.g. `/[&<>"']/`,
+// `/<|>|"|'/`, or negated class `/[^a-z0-9]/`) that matches a single character `c`
+// guarantees `s` does NOT contain `c`, and any exact unanchored literal alternative
+// spelling `'__proto__'`, `'constructor'`, or `'prototype'` guarantees `s` is not
+// that string.
+function factsFromNegatedRegexTest(parsed) {
+  if (!parsed || !parsed.ok || RX.isStateful(parsed.flags)) return null;
+  const alts = RX.topAlternatives(parsed.ast);
+  if (!alts || alts.length === 0) return null;
+  const excludedTokens = new Set();
+  const isCaseInsensitive = !!(parsed.flags && parsed.flags.i);
+  const unwrapGroup = (node) => {
+    let cur = node;
+    while (cur && cur.type === 'group') cur = cur.body;
+    return cur;
+  };
+  let excludedCharSet = [];
+  const mergeCs = (cs) => {
+    if (!cs || cs.length === 0) return;
+    excludedCharSet = excludedCharSet.length === 0 ? cs : RX.csUnion(excludedCharSet, cs);
+  };
+  const exactLiteral = (node) => {
+    const n = unwrapGroup(node);
+    if (!n) return null;
+    if (n.type === 'char') return String.fromCodePoint(n.cp);
+    if (n.type === 'seq' && Array.isArray(n.items)) {
+      let s = '';
+      for (let i = 0; i < n.items.length; i++) {
+        const it = unwrapGroup(n.items[i]);
+        if (!it || it.type !== 'char') return null;
+        s += String.fromCodePoint(it.cp);
+      }
+      return s;
+    }
+    return null;
+  };
+  for (let i = 0; i < alts.length; i++) {
+    const alt = alts[i];
+    if (!alt || alt.start || alt.end) continue;
+    const n = unwrapGroup(alt.body);
+    if (!n) continue;
+    if (n.type === 'char') {
+      const ch = String.fromCodePoint(n.cp);
+      mergeCs([[n.cp, n.cp]]);
+      if (isCaseInsensitive) {
+        const lo = ch.toLowerCase().codePointAt(0);
+        const hi = ch.toUpperCase().codePointAt(0);
+        if (lo !== n.cp) mergeCs([[lo, lo]]);
+        if (hi !== n.cp) mergeCs([[hi, hi]]);
+      }
+    } else if (n.type === 'class' && n.set) {
+      const eff = n.negated ? RX.csNegate(n.set) : n.set;
+      mergeCs(eff);
+    } else {
+      const lit = exactLiteral(n);
+      if (lit === '__proto__' || lit === 'constructor' || lit === 'prototype') {
+        excludedTokens.add('!' + lit);
+      }
+    }
+  }
+  if (excludedCharSet.length > 0) {
+    for (let i = 0; i < CHAR_TOKENS.length; i++) {
+      const ch = CHAR_TOKENS[i];
+      const cp = ch.codePointAt(0);
+      if (RX.csHas(excludedCharSet, cp) ||
+          (isCaseInsensitive &&
+            (RX.csHas(excludedCharSet, ch.toLowerCase().codePointAt(0)) ||
+             RX.csHas(excludedCharSet, ch.toUpperCase().codePointAt(0))))) {
+        excludedTokens.add(charToken(ch));
+      }
+    }
+    let allWsExcluded = true;
+    for (let i = 0; i < WS_CHARS.length; i++) {
+      if (!RX.csHas(excludedCharSet, WS_CHARS.charCodeAt(i))) {
+        allWsExcluded = false;
+        break;
+      }
+    }
+    if (allWsExcluded) excludedTokens.add(T_WS);
+  }
+  if (excludedTokens.size === 0) return null;
+  return closeAtom(excludedTokens);
+}
+
 // Facts for a capture group's text (always a member of the group body's
 // language, regardless of how the whole regex is anchored).
 function factsFromRegexNode(node, flags) {
@@ -1122,7 +1208,7 @@ module.exports = {
   HTML_DATA, htmlRun, htmlHole, htmlSer, htmlDe, attrClass,
   // construction
   closeAtom, factsFromLiterals, factsFromUrlPrefixStates,
-  factsFromRegexGuard, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
+  factsFromRegexGuard, factsFromNegatedRegexTest, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations

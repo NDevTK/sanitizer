@@ -5586,6 +5586,173 @@ const tests = [
         'normal continuation after throwing assertSafe(k1) must propagate !__proto__/!constructor/!prototype (0 flows)');
     },
   },
+  {
+    name: 'design 59: D73 deep-capture boxing, negated stateless re.test(), minified boolean-return & toString/isArray/singleton narrowing, short-circuit contradiction & scalar-to-Array recursion',
+    async fn() {
+      const api = require('../src/index.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+
+      // 1a. Multi-level captured binding boxing (outer reassign read 2 function levels deep).
+      const rDeepReassign = await api.analyze(`
+        let x = 'safe';
+        const getter = (() => () => x)();
+        x = new URLSearchParams(location.search).get('bio') || '';
+        document.getElementById('out').innerHTML = getter();
+      `, { z3: false });
+      assertEqual(rDeepReassign.taintFlows.length, 1,
+        '2-level nested closure must see outer reassignment via boxed cell (1 flow)');
+
+      // 1b. Rollup/TypeScript sibling-var forward capture + OOP receiver delegation chain.
+      const rSiblingOop = await api.analyze(`
+        var Sub = (function () {
+          function Sub(dest) { this.dest = dest; }
+          Sub.prototype.next = function (v) { this.dest.next(v); };
+          Sub.prototype.lift = function (fn) { return new OpSub(this, fn); };
+          return Sub;
+        })(),
+        OpSub = (function () {
+          function OpSub(dest, fn) { this.dest = dest; this.fn = fn; }
+          OpSub.prototype.next = function (v) { this.dest.next(this.fn(v)); };
+          return OpSub;
+        })();
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const safeSink = { next(v) { document.getElementById('safe').innerHTML = v; } };
+        const badSink = { next(v) { document.getElementById('bad').innerHTML = v; } };
+        const s1 = new Sub(safeSink).lift((x) => 'ok:' + x);
+        const s2 = new Sub(badSink).lift((x) => '<p>' + x + '</p>');
+        s1.next('ready');
+        s2.next(bio);
+      `, { z3: false });
+      assertEqual(rSiblingOop.taintFlows.length, 1,
+        'sibling-var forward-captured constructor + OOP receiver delegation must propagate bio flow with 0 FP on safeSink');
+
+      // 2a. Negated stateless re.test(s) fast-path guard (lodash escape pattern) -> 0 flows.
+      const rNegRegexSafe = await api.analyze(`
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const reHas = /[&<>"']/;
+        const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        const escaped = bio && reHas.test(bio)
+          ? bio.replace(/[&<>"']/g, (ch) => map[ch])
+          : bio;
+        document.getElementById('out').innerHTML = '<p>' + escaped + '</p>';
+      `, { z3: false });
+      assertEqual(rNegRegexSafe.taintFlows.length, 0,
+        'stateless unanchored !/[&<>"\']/.test(bio) fast-path + replace must prove 0 flows');
+
+      // 2b. Negative soundness: stateful /g regex MUST NOT derive negated exclusion facts.
+      const rNegRegexStateful = await api.analyze(`
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const reStateful = /[&<>"']/g;
+        if (!reStateful.test(bio)) {
+          document.getElementById('out').innerHTML = bio;
+        }
+      `, { z3: false });
+      assertEqual(rNegRegexStateful.taintFlows.length, 1,
+        'stateful /g regex !re.test(bio) must NOT suppress XSS flow (lastIndex may be non-zero)');
+
+      // 2c. Negative soundness: anchored /^[&<>"']/ MUST NOT derive whole-string exclusion facts.
+      const rNegRegexAnchored = await api.analyze(`
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        if (!/^[&<>"']/.test(bio)) {
+          document.getElementById('out').innerHTML = bio;
+        }
+      `, { z3: false });
+      assertEqual(rNegRegexAnchored.taintFlows.length, 1,
+        'anchored !/^[&<>"\']/.test(bio) only constrains index 0 and must still flag XSS flow');
+
+      // 3. Minified single-expression boolean predicate (`!(!e || "[object Object]" !== o.call(e)) && ...`)
+      //    + Array.isArray + _fromBlock + branchPhiRefRegs distinguishes guarded vs unguarded deep extend.
+      const mkDeepExtend = (guardProto) => `
+        var o = Object.prototype.toString;
+        var r = Object.getPrototypeOf;
+        var v = Object.prototype.hasOwnProperty;
+        var a = v.toString;
+        var l = a.call(Object);
+        var k = {
+          isPlainObject: function (e) {
+            var t, n;
+            return !(!e || "[object Object]" !== o.call(e)) &&
+              (!(t = r(e)) || "function" == typeof (n = v.call(t, "constructor") && t.constructor) && a.call(n) === l);
+          }
+        };
+        function ext() {
+          var e, t, n, rv, i, ob, dst = arguments[0] || {}, s = 1, u = arguments.length, deep = false;
+          "boolean" == typeof dst && (deep = dst, dst = arguments[s] || {}, s++);
+          "object" == typeof dst || "function" == typeof dst || (dst = {});
+          for (; s < u; s++) {
+            if (null != (e = arguments[s])) {
+              for (t in e) {
+                rv = e[t];
+                if (${guardProto ? '"__proto__" !== t && ' : ''}dst !== rv) {
+                  if (deep && rv && (k.isPlainObject(rv) || (i = Array.isArray(rv)))) {
+                    n = dst[t];
+                    ob = i && !Array.isArray(n) ? [] : i || k.isPlainObject(n) ? n : {};
+                    i = false;
+                    dst[t] = ext(deep, ob, rv);
+                  } else if (void 0 !== rv) {
+                    dst[t] = rv;
+                  }
+                }
+              }
+            }
+          }
+          return dst;
+        }
+        var raw = new URLSearchParams(location.search).get("p") || "{}";
+        ext(true, {}, JSON.parse(raw));
+        document.getElementById("out").innerHTML = ({}).polluted || "";
+      `;
+      const rExtVuln = await api.analyze(mkDeepExtend(false), { z3: false });
+      assertEqual(rExtVuln.taintFlows.length, 1,
+        'unguarded deep extend must flag prototype pollution (1 flow)');
+      const rExtSafe = await api.analyze(mkDeepExtend(true), { z3: false });
+      assertEqual(rExtSafe.taintFlows.length, 0,
+        '__proto__-guarded deep extend with minified single-expression isPlainObject must prove 0 flows');
+
+      // 4. Singleton intrinsic identity (`o === Reflect.getPrototypeOf({})` throw guard) -> 0 flows.
+      const rReflectGuard = await api.analyze(`
+        const key1 = new URLSearchParams(location.search).get('k1') || 'a';
+        const key2 = new URLSearchParams(location.search).get('k2') || 'b';
+        const val = new URLSearchParams(location.search).get('val') || '';
+        const root = {};
+        const step = root[key1];
+        if (step && typeof step === 'object') {
+          if (step === Reflect.getPrototypeOf({})) throw new Error('blocked');
+          step[key2] = val;
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rReflectGuard.taintFlows.length, 0,
+        'singleton Reflect.getPrototypeOf({}) identity throw guard must prove 0 flows');
+
+      // 5. Realm Global*Ctor equality (`self.Object === Object`) + short-circuit `||` contradiction
+      //    eliminates unreachable `Function("return this")()` from CSP unsafe-eval.
+      const cspRoot = await cspDerive.derive(`
+        var freeGlobal = typeof global == 'object' && global && global.Object === Object && global;
+        var freeSelf = typeof self == 'object' && self && self.Object === Object && self;
+        var root = freeGlobal || freeSelf || Function('return this')();
+        document.getElementById('out').textContent = typeof root;
+      `);
+      assertEqual(cspRoot['report-unsafe-eval'], false,
+        'freeGlobal || freeSelf || Function("return this")() must prove Function() dead and keep report-unsafe-eval false');
+
+      // 6. Scalar-to-Array normalization self-recursion (`typeof path === "string" -> set(obj, path.split("."), val)`).
+      const rNormRec = await api.analyze(`
+        function setPath(obj, path, val) {
+          if (typeof path === 'string') return setPath(obj, path.split('.'), val);
+          const head = path[0];
+          if (path.length === 1) { obj[head] = val; return; }
+          if (obj[head] === undefined) obj[head] = {};
+          return setPath(obj[head], path.slice(1), val);
+        }
+        const p = new URLSearchParams(location.search);
+        setPath({}, p.get('path') || 'a.b', p.get('val') || '');
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rNormRec.taintFlows.length, 1,
+        'scalar-to-Array normalizing recursive setPath must enter array worker and flag prototype pollution (1 flow)');
+    },
+  },
 ];
 
 module.exports = { tests };

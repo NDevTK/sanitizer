@@ -2125,7 +2125,10 @@ function createInterproc(deps) {
         for (let vi = 0; vi < v.variants.length; vi++) collectIntrinsicIds(v.variants[vi]);
       }
     };
-    if (thisValue) collectIntrinsicIds(thisValue);
+    if (thisValue) {
+      collectArgIdentity(thisValue);
+      collectIntrinsicIds(thisValue);
+    }
     if (effArgsForCall) {
       for (let ai = 0; ai < effArgsForCall.length; ai++) {
         collectArgIdentity(effArgsForCall[ai]);
@@ -2144,6 +2147,24 @@ function createInterproc(deps) {
       const topFrame = state.callStack[state.callStack.length - 1];
       if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
     }
+    const primOrArrRole = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return 0;
+      if (v.kind === D.V.CONCRETE) {
+        return (typeof v.value === 'string' || typeof v.value === 'number') ? 1 : 0;
+      }
+      if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return 1;
+      if (v.kind === D.V.ONE_OF) return (v.typeName === 'string' || v.typeName === 'number') ? 1 : 0;
+      if (v.kind === D.V.OBJECT && v.objId) {
+        const c = D.overlayGet(state.heap, v.objId);
+        return (c && c.kind === 'Array') ? 2 : 0;
+      }
+      if (v.kind === D.V.OPAQUE) {
+        if (v.typeName === 'String' || v.typeName === 'Number') return 1;
+        if (v.typeName === 'Array') return 2;
+      }
+      return 0;
+    };
+    const argPrimArrRoles = effArgsForCall ? effArgsForCall.map(primOrArrRole) : null;
     const recursionFrame = {
       funcId: calleeFn.id,
       argsFp: recFp,
@@ -2156,6 +2177,7 @@ function createInterproc(deps) {
       objCtx,
       hasOpaqueArg,
       concreteArgsKey: concParts.join(','),
+      argPrimArrRoles,
       argObjIds,
       argObjSites,
       nonEmptyArgObjSites,
@@ -2621,9 +2643,19 @@ function createInterproc(deps) {
           for (let pi = 0; pi < calleeFn.params.length && !hasSanOrTaintSplit; pi++) {
             if (pi === calleeFn.restParamIndex) continue;
             const pr = calleeFn.params[pi];
-            const pSig0 = sanSig(evs[0] && D.getReg(evs[0], pr));
+            const pv0 = evs[0] && D.getReg(evs[0], pr);
+            const pSig0 = sanSig(pv0);
+            const origArg = effectiveArgs && effectiveArgs[pi];
+            const isDisjArg = !!(origArg && origArg.kind === D.V.DISJUNCT);
+            const fp0 = isDisjArg && pv0 ? D.valueFingerprint(pv0, true) : null;
             for (let vi = 1; vi < evs.length; vi++) {
-              if (sanSig(evs[vi] && D.getReg(evs[vi], pr)) !== pSig0) {
+              const pvi = evs[vi] && D.getReg(evs[vi], pr);
+              if (sanSig(pvi) !== pSig0) {
+                hasSanOrTaintSplit = true;
+                break;
+              }
+              if (isDisjArg && pvi && (pv0 !== origArg || pvi !== origArg) &&
+                  D.valueFingerprint(pvi, true) !== fp0) {
                 hasSanOrTaintSplit = true;
                 break;
               }
@@ -2655,7 +2687,7 @@ function createInterproc(deps) {
         const tag0 = valueTypeTag(ervs[0]);
         for (let vi = 1; vi < ervs.length; vi++) {
           const tri = D.truthiness(ervs[vi]);
-          if (tr0 !== null && tri !== null && tr0 !== tri) { hasDiscriminator = true; break; }
+          if ((tr0 !== null || tri !== null) && tr0 !== tri) { hasDiscriminator = true; break; }
           if (typeof conc0 !== 'symbol' && ervs[vi] && ervs[vi].kind === D.V.CONCRETE && !Object.is(conc0, ervs[vi].value)) {
             hasDiscriminator = true;
             break;

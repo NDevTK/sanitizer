@@ -488,7 +488,11 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
     if (!frame || !name) return;
     const existing = frame.bindings.get(name);
     if (!existing || existing.selfName) {
-      frame.bindings.set(name, { ownerNode: frame.node, fnDepth: frame.fnDepth, kind, selfName: !!selfName });
+      const initialized = kind === BIND.PARAM || kind === BIND.FUNCTION || !!selfName;
+      frame.bindings.set(name, {
+        ownerNode: frame.node, fnDepth: frame.fnDepth, kind, selfName: !!selfName,
+        initialized, capturedDeep: false, mutated: false,
+      });
     }
   };
 
@@ -526,13 +530,35 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
     }
   };
 
+  const markInitialized = (name) => {
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      const b = scopeStack[i].bindings.get(name);
+      if (b) { b.initialized = true; return; }
+    }
+  };
+
+  const recordRead = (name) => {
+    const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
+    for (let i = scopeStack.length - 1; i >= 0; i--) {
+      const b = scopeStack[i].bindings.get(name);
+      if (b) {
+        if (b.fnDepth + 2 <= curDepth) {
+          b.capturedDeep = true;
+          if (!b.initialized || b.mutated) markBoxed(b.ownerNode, name);
+        }
+        return;
+      }
+    }
+  };
+
   const recordWrite = (name) => {
     const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
     for (let i = scopeStack.length - 1; i >= 0; i--) {
       const b = scopeStack[i].bindings.get(name);
       if (b) {
+        b.mutated = true;
         if (b.kind === BIND.PARAM) argumentsInfoOf(b.ownerNode).paramAssigned = true;
-        if (b.kind !== BIND.CONST && (b.fnDepth < curDepth ||
+        if (b.kind !== BIND.CONST && (b.fnDepth < curDepth || b.capturedDeep ||
             (isEsModuleGroup && b.fnDepth === 0 && moduleExportedLocals &&
              moduleExportedLocals.has(b.ownerNode) &&
              moduleExportedLocals.get(b.ownerNode).has(name)))) {
@@ -618,6 +644,12 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
     const item = stack.pop();
     if (item.kind === 'pop_scope') {
       scopeStack.pop();
+      continue;
+    }
+    if (item.kind === 'mark_init') {
+      const ids = new Set();
+      collectPatternIdentifiers(item.id, ids);
+      for (const nm of ids) markInitialized(nm);
       continue;
     }
     if (item.kind === 'set_strict') {
@@ -829,6 +861,12 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
         }
         break;
       }
+      case 'VariableDeclarator': {
+        if (n.id) stack.push({ kind: 'mark_init', id: n.id });
+        if (n.id && n.id.type !== 'Identifier') stack.push({ kind: 'node', node: n.id });
+        if (n.init) stack.push({ kind: 'node', node: n.init });
+        continue;
+      }
       case 'CatchClause': {
         const curDepth = scopeStack[scopeStack.length - 1].fnDepth;
         const bf = { node: n, isFn: false, fnDepth: curDepth, bindings: new Map(), strict: curStrict() };
@@ -852,6 +890,7 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
       }
       case 'ClassDeclaration':
       case 'ClassExpression': {
+        if (n.type === 'ClassDeclaration' && n.id) stack.push({ kind: 'mark_init', id: n.id });
         stack.push({ kind: 'pop_scope' });
         if (n.body) stack.push({ kind: 'node', node: n.body });
         if (n.superClass) stack.push({ kind: 'node', node: n.superClass });
@@ -877,6 +916,7 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
         break;
       }
       case 'Identifier': {
+        recordRead(n.name);
         // A bare reference nothing above classified: the object escapes.
         if (n.name === 'arguments' && !classifiedArguments.has(n)) noteArgumentsUse(n, 'write');
         continue;

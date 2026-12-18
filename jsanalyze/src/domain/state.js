@@ -130,6 +130,8 @@ function callStackContains(state, frame) {
   let ancestorObjSites = null;
   let ancestorNonEmptyObjSites = null;
   let ancestorIntrinsicIds = null;
+  let ancestorPrimSlots = null;
+  let ancestorArrSlots = null;
   let ancestorScalars = null;
   let ancestorCapFnIds = null;
   let ancestorArgFnIds = null;
@@ -170,6 +172,17 @@ function callStackContains(state, frame) {
       if (!ancestorIntrinsicIds) ancestorIntrinsicIds = new Set();
       for (const id of f.argIntrinsicIds) ancestorIntrinsicIds.add(id);
     }
+    if (Array.isArray(f.argPrimArrRoles)) {
+      for (let ri = 0; ri < f.argPrimArrRoles.length; ri++) {
+        if (f.argPrimArrRoles[ri] === 1) {
+          if (!ancestorPrimSlots) ancestorPrimSlots = new Set();
+          ancestorPrimSlots.add(ri);
+        } else if (f.argPrimArrRoles[ri] === 2) {
+          if (!ancestorArrSlots) ancestorArrSlots = new Set();
+          ancestorArrSlots.add(ri);
+        }
+      }
+    }
     if (f.argScalars) {
       if (!ancestorScalars) ancestorScalars = new Set();
       for (const s of f.argScalars) ancestorScalars.add(s);
@@ -189,14 +202,24 @@ function callStackContains(state, frame) {
       if (!ancestorIntrinsicIds || !ancestorIntrinsicIds.has(id)) { hasFreshIntrinsic = true; break; }
     }
   }
-  if (callSiteMatch && !hasFreshIntrinsic) return true;
+  let hasScalarToArrayNorm = false;
+  if (seenSameFn && !seenRecursiveSameFn && ancestorPrimSlots && Array.isArray(frame.argPrimArrRoles)) {
+    for (let ri = 0; ri < frame.argPrimArrRoles.length; ri++) {
+      if (frame.argPrimArrRoles[ri] === 2 && ancestorPrimSlots.has(ri) &&
+          (!ancestorArrSlots || !ancestorArrSlots.has(ri))) {
+        hasScalarToArrayNorm = true;
+        break;
+      }
+    }
+  }
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm) return true;
   let hasFreshCapFn = false;
   if (frame.capFnIds && frame.capFnIds.size > 0) {
     for (const id of frame.capFnIds) {
       if (!ancestorCapFnIds || !ancestorCapFnIds.has(id)) { hasFreshCapFn = true; break; }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic) return true;
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm) return true;
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
     let hasFreshObj = false;
@@ -249,7 +272,7 @@ function callStackContains(state, frame) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic) return true;
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm) return true;
     }
   }
   return false;

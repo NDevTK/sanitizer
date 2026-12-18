@@ -557,6 +557,20 @@ function refineByTypeCore(value, typeStr, db, negated) {
     if (value.typeName) {
       const expected = typeNameToTypeof(value.typeName, db);
       if (expected && !matches(expected)) return BOTTOM_VALUE;
+    } else if (!negated) {
+      if (typeStr === 'undefined') {
+        return preserveValueMeta(value, concrete(undefined, undefined, value.provenance, value.labels));
+      }
+      const typedName =
+        typeStr === 'string' ? 'String' :
+        typeStr === 'number' ? 'Number' :
+        typeStr === 'boolean' ? 'Boolean' :
+        typeStr === 'bigint' ? 'BigInt' :
+        typeStr === 'symbol' ? 'Symbol' :
+        typeStr === 'function' ? 'Function' : null;
+      if (typedName) {
+        return Object.freeze(Object.assign({}, value, { typeName: typedName }));
+      }
     }
     return value;
   }
