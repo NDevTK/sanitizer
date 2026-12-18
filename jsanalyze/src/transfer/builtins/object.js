@@ -1060,7 +1060,7 @@ function createObjectBuiltins(deps) {
             }
           }
           if (allHeapCells) {
-            const keyOrder = [];
+            let keyOrder = [];
             const valByKey = new Map();
             const maybeAbsentKeys = new Set();
             let dynSrc = null;
@@ -1068,6 +1068,8 @@ function createObjectBuiltins(deps) {
             let hasUnknownDyn = false;
             let firstVariantKeys = null;
             let allVariantsSameKeys = true;
+            const variantKeyLists = [];
+            const keyVariantCount = new Map();
             for (let ci = 0; ci < resolvedCells.length; ci++) {
               const c = resolvedCells[ci];
               // Accessor properties are keys too; `values` / `entries`
@@ -1081,6 +1083,7 @@ function createObjectBuiltins(deps) {
               for (const ent of own.entries) {
                 const k = ent.key;
                 varKeys.push(k);
+                keyVariantCount.set(k, (keyVariantCount.get(k) || 0) + 1);
                 if (c && c.maybeAbsentFields && c.maybeAbsentFields.has(k)) {
                   hasMaybeAbsent = true;
                   maybeAbsentKeys.add(k);
@@ -1092,6 +1095,7 @@ function createObjectBuiltins(deps) {
                   valByKey.set(k, D.join(valByKey.get(k), ent.value));
                 }
               }
+              variantKeyLists.push(varKeys);
               if (firstVariantKeys === null) {
                 firstVariantKeys = varKeys;
               } else if (varKeys.length !== firstVariantKeys.length ||
@@ -1109,6 +1113,55 @@ function createObjectBuiltins(deps) {
                 }
               }
               if (D.cellMeta(c, 'widened')) hasUnknownDyn = true;
+            }
+            let orderConsistent = allVariantsSameKeys;
+            if (!allVariantsSameKeys && !dynSrc && !hasUnknownDyn && keyOrder.length > 0) {
+              // Check whether all variants share a single consistent ECMA-262
+              // enumeration supersequence (acyclic precedence DAG via Kahn's sort).
+              const adj = new Map();
+              const indeg = new Map();
+              for (let ki = 0; ki < keyOrder.length; ki++) {
+                adj.set(keyOrder[ki], new Set());
+                indeg.set(keyOrder[ki], 0);
+              }
+              for (let vi = 0; vi < variantKeyLists.length; vi++) {
+                const vk = variantKeyLists[vi];
+                for (let j = 0; j + 1 < vk.length; j++) {
+                  const u = vk[j];
+                  const w = vk[j + 1];
+                  const s = adj.get(u);
+                  if (!s.has(w)) {
+                    s.add(w);
+                    indeg.set(w, indeg.get(w) + 1);
+                  }
+                }
+              }
+              const queue = [];
+              for (let ki = 0; ki < keyOrder.length; ki++) {
+                if (indeg.get(keyOrder[ki]) === 0) queue.push(keyOrder[ki]);
+              }
+              const topo = [];
+              let qHead = 0;
+              while (qHead < queue.length) {
+                const cur = queue[qHead++];
+                topo.push(cur);
+                for (const nxt of adj.get(cur)) {
+                  const d = indeg.get(nxt) - 1;
+                  indeg.set(nxt, d);
+                  if (d === 0) queue.push(nxt);
+                }
+              }
+              if (topo.length === keyOrder.length) {
+                keyOrder = topo;
+                orderConsistent = true;
+                for (let ki = 0; ki < keyOrder.length; ki++) {
+                  const k = keyOrder[ki];
+                  if (keyVariantCount.get(k) < resolvedCells.length) {
+                    maybeAbsentKeys.add(k);
+                    hasMaybeAbsent = true;
+                  }
+                }
+              }
             }
             const firstCid = (variants[0] && variants[0].kind === D.V.OBJECT && variants[0].objId)
               ? variants[0].objId
@@ -1150,9 +1203,9 @@ function createObjectBuiltins(deps) {
             }
             const ovTag = 'ov' + srcTagSuf;
             let outItems = items;
-            let exactLen = (dynSrc || hasUnknownDyn || hasMaybeAbsent || !allVariantsSameKeys) ? null : items.length;
+            let exactLen = (dynSrc || hasUnknownDyn || hasMaybeAbsent || !orderConsistent) ? null : items.length;
             let arrOpts;
-            if (!dynSrc && !hasUnknownDyn && hasMaybeAbsent && allVariantsSameKeys && items.length > 0) {
+            if (!dynSrc && !hasUnknownDyn && hasMaybeAbsent && orderConsistent && items.length > 0) {
               // Every key in `keyOrder` is in exact ECMA-262 enumeration order;
               // some subset (`maybeAbsentKeys`) may be absent at runtime.
               // A key at original index `p` can shift left by at most the count

@@ -2037,31 +2037,52 @@ function createArrayBuiltins(deps) {
             const items = effectiveArgs.slice(2);
             const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
             const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && (dArg.value === undefined || typeof dArg.value === 'number'));
-            if (info.exactLen !== null && sOk && dOk && !weak) {
+            if (info.exactLen !== null && sOk && dOk) {
               const len = info.exactLen;
               const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
               const del = effectiveArgs.length < 2
                 ? (len - s)
                 : (dArg.value === undefined ? 0 : Math.max(0, Math.min(toIntOrZero(dArg.value), len - s)));
               const cur = [];
+              const curMA = [];
               for (let i = 0; i < len; i++) {
-                cur.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined);
+                const ik = String(i);
+                cur.push(hasOwn(info.fields, ik) ? info.fields[ik] : undefined);
+                curMA.push(!!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(ik)));
               }
               const removed = cur.splice(s, del, ...items);
+              const removedMA = curMA.splice(s, del, ...items.map(() => false));
               const nf = Object.create(null);
+              const nextMA = new Set();
               for (const k in info.fields) {
-                if (!/^\d+$/.test(k)) nf[k] = info.fields[k];
+                if (!/^\d+$/.test(k)) {
+                  nf[k] = info.fields[k];
+                  if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextMA.add(k);
+                }
               }
               for (let i = 0; i < cur.length; i++) {
-                if (cur[i] !== undefined) nf[String(i)] = cur[i];
+                if (cur[i] !== undefined) {
+                  nf[String(i)] = cur[i];
+                  if (curMA[i]) nextMA.add(String(i));
+                }
               }
               nf.length = D.concrete(cur.length, 'number', loc);
+              const cellObj = Object.assign({}, cell, { fields: Object.freeze(nf) });
+              if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
+              else delete cellObj.maybeAbsentFields;
               const newCell = D.cellDeleteMeta(
-                Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) })),
+                Object.freeze(cellObj),
                 'splitSource', 'splitSep'
               );
               state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
-              const res = allocArrayFromValues(ctx, state, instr, 'sp', removed, removed.length, loc);
+              const remMA = new Set();
+              for (let i = 0; i < removedMA.length; i++) {
+                if (removedMA[i]) remMA.add(String(i));
+              }
+              const res = allocArrayFromValues(
+                ctx, state, instr, 'sp', removed, removed.length, loc,
+                remMA.size > 0 ? { maybeAbsentFields: remMA, denseBounded: true } : undefined
+              );
               return { state: res.state, value: res.ref };
             }
             const nf = Object.create(null);
@@ -2605,33 +2626,61 @@ function createArrayBuiltins(deps) {
               return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
             if (cbNck === 'may') state = markMayThrow(state);
-            if (info.exactLen !== null) {
+            const lenField = info.fields && info.fields.length;
+            const boundedHi = (info.exactLen === null && cell.denseBounded &&
+                !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'widened') &&
+                lenField && lenField.kind === D.V.INTERVAL &&
+                Number.isInteger(lenField.lo) && lenField.lo >= 0 &&
+                Number.isInteger(lenField.hi) && Number.isFinite(lenField.hi))
+              ? lenField.hi : null;
+            const effLen = info.exactLen !== null ? info.exactLen : boundedHi;
+            const ma = cell.maybeAbsentFields || null;
+            if (effLen !== null) {
               const isRight = m === 'reduceRight';
               const step = isRight ? -1 : 1;
               let acc = hasInit ? effectiveArgs[1] : null;
-              let startIdx = isRight ? info.exactLen - 1 : 0;
-              const endIdx = isRight ? -1 : info.exactLen;
+              let startIdx = isRight ? effLen - 1 : 0;
+              const endIdx = isRight ? -1 : effLen;
+              let canWalkBounded = true;
               if (!hasInit) {
                 while (startIdx !== endIdx && !hasOwn(info.fields, String(startIdx))) startIdx += step;
                 if (startIdx === endIdx) {
                   return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
                 }
-                if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(String(startIdx))) {
-                  state = markMayThrow(state);
+                if (ma && ma.has(String(startIdx))) {
+                  if (info.exactLen === null) {
+                    // When length is bounded-interval and the first slot may be
+                    // absent without an initialValue, a later slot could become
+                    // the initial accumulator — fall through to the sound fixpoint.
+                    canWalkBounded = false;
+                  } else {
+                    state = markMayThrow(state);
+                  }
                 }
-                acc = info.fields[String(startIdx)];
-                startIdx += step;
+                if (canWalkBounded) {
+                  acc = info.fields[String(startIdx)];
+                  startIdx += step;
+                }
               }
-              for (let i = startIdx; i !== endIdx; i += step) {
-                if (!hasOwn(info.fields, String(i))) continue;
-                const r = await invokeCalleeValue(
-                  ctx, state, instr, cb, D.concrete(undefined, undefined, loc),
-                  [acc, info.fields[String(i)], D.concrete(i, 'number', loc), tv], loc
-                );
-                state = r.state;
-                acc = r.value;
+              if (canWalkBounded) {
+                for (let i = startIdx; i !== endIdx; i += step) {
+                  const ik = String(i);
+                  if (!hasOwn(info.fields, ik)) continue;
+                  const preState = state;
+                  const r = await invokeCalleeValue(
+                    ctx, state, instr, cb, D.concrete(undefined, undefined, loc),
+                    [acc, info.fields[ik], D.concrete(i, 'number', loc), tv], loc
+                  );
+                  if (ma && ma.has(ik)) {
+                    state = D.joinStates(preState, r.state, ctx.typeDB);
+                    acc = D.join(acc, r.value, ctx.typeDB);
+                  } else {
+                    state = r.state;
+                    acc = r.value;
+                  }
+                }
+                return { state, value: acc || D.concrete(undefined, undefined, loc) };
               }
-              return { state, value: acc || D.concrete(undefined, undefined, loc) };
             }
             if (info.joinedElems) {
               if (!hasInit) state = markMayThrow(state);

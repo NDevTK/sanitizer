@@ -4884,6 +4884,195 @@ const tests = [
       parseModule(converted['index.js'], 'index.js');
     },
   },
+  {
+    name: 'design 55: D69 Promise passthrough on platform Promise<T>, ESM hoisted-var captures, positional iterItems/splice/reduce/Object.entries, strPattern widening lattice laws, and prefix-aware RegExp/OneOf/Disjunct soundness',
+    async fn() {
+      const api = require('../src/index.js');
+      const D = require('../src/domain.js');
+      const RX = require('../src/regex.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+
+      // 1. ECMA-262 §27.2.5.{1,3,4} Promise.prototype.{catch,then,finally} passthrough
+      //    on platform Promise<T> (fetch() where resolutionValue is null and innerType is 'Response').
+      const promiseCases = [
+        ['promise-catch-passthrough', `
+          fetch('https://api.example.com/v1/a')
+            .catch(e => { throw e; })
+            .then(r => r.json())
+            .then(d => { document.body.innerHTML = d.html; });
+        `],
+        ['promise-finally-passthrough', `
+          fetch('https://api.example.com/v1/b')
+            .finally(() => {})
+            .then(r => r.text())
+            .then(t => { document.body.innerHTML = t; });
+        `],
+        ['promise-then-null-onfulfilled', `
+          fetch('https://api.example.com/v1/c')
+            .then(null, e => { throw e; })
+            .then(r => r.json())
+            .then(d => { document.body.innerHTML = d.html; });
+        `],
+      ];
+      for (const [label, code] of promiseCases) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must complete without partial');
+        assertEqual(res.warnings.length, 0, label + ' must emit 0 warnings');
+        assertEqual(res.taintFlows.length, 1, label + ' must preserve network taint flow');
+        assert(res.taintFlows[0].source.some(s => s.label === 'network'),
+          label + ' must attribute flow to network source');
+      }
+
+      // 2. ESM hoisted `var` capture across direct import calls after `module_exit`.
+      const esmHoistRes = await api.analyze({
+        'm.js': `
+          var S;
+          export function tail() { return S.call(arguments, 1); }
+          S = [].slice;
+        `,
+        'index.js': `
+          import { tail } from './m.js';
+          const out = tail('safe', location.hash.slice(1));
+          document.getElementById('safe').innerHTML = out[0] ? '' : '';
+          document.getElementById('unsafe').innerHTML = out[0];
+        `,
+      }, { z3: false });
+      assertEqual(esmHoistRes.partial, false, 'ESM hoisted var capture must not be partial');
+      assertEqual(esmHoistRes.warnings.length, 0, 'ESM hoisted var capture must emit 0 warnings');
+      assertEqual(esmHoistRes.taintFlows.length, 1,
+        'ESM hoisted var initialized after function decl must resolve in direct cross-module calls');
+
+      // 3. Positional iterItems destructuring over Disjunct tuples + numeric-index-only Array iteration.
+      const rTuple = await api.analyze(`
+        const pair = Math.random() > 0.5
+          ? ['X-Client', 'safe-val']
+          : ['Content-Type', location.hash.slice(1)];
+        const [k, v] = pair;
+        document.getElementById('k').innerHTML = k;
+        document.getElementById('v').innerHTML = v;
+      `, { z3: false });
+      assertEqual(rTuple.taintFlows.length, 1,
+        'positional iterItems must isolate index 0 (safe keys) from index 1 (tainted value)');
+      assertEqual(rTuple.taintFlows[0].sink.prop, 'innerHTML', 'tainted flow must be on v -> innerHTML');
+
+      const rMatchIter = await api.analyze(`
+        const m = (Math.random() > 0.5 ? 'ab' : 'cd').match(/(.)(.)/);
+        const [full, g1] = m;
+        if (typeof g1 === 'number' || typeof full === 'number') {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rMatchIter.taintFlows.length, 0,
+        'RegExp match array iteration must never leak numeric .index property into destructured slots');
+
+      // 4. Multi-variant consistent-order Object.entries + denseBounded Array.prototype.reduce + weak Array.prototype.splice.
+      const rReduce = await api.analyze(`
+        const obj = Math.random() > 0.5 ? { a: '1', b: '2' } : { a: '1' };
+        const s = Object.entries(obj).reduce((acc, [k, v]) => acc + k + '=' + v + ';', '');
+        if (!s.startsWith('a=1;')) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rReduce.taintFlows.length, 0,
+        'consistent-order multi-variant Object.entries + denseBounded reduce must preserve a=1; prefix');
+
+      const rWeakSplice = await api.analyze(`
+        const arr = Math.random() > 0.5
+          ? ['full1', 'safe-a', location.hash.slice(1)]
+          : ['full2', 'safe-b', 'ok'];
+        const [p, q] = arr.splice(1);
+        document.getElementById('safe').innerHTML = p;
+        document.getElementById('unsafe').innerHTML = q;
+      `, { z3: false });
+      assertEqual(rWeakSplice.taintFlows.length, 1,
+        'weak-dispatch Array.prototype.splice must keep removed slots positional (0 FP on p, 1 flow on q)');
+
+      // 5. strPattern widening lattice laws + Concrete/OneOf <= Opaque(strPattern) + Disjunct stability.
+      const o1 = D.oneOf(['https://api.example.com/v1', 'https://api.example.com/v1?'], 'string');
+      const c1 = D.concrete('https://api.example.com/v1?q=1', 'string');
+      const wStr = D.widen(o1, c1, api.defaultTypeDB);
+      assertEqual(wStr.kind, D.V.OPAQUE, 'widening growing string OneOf produces Opaque');
+      assert(wStr.strPattern && wStr.strPattern.prefix === 'https://api.example.com/v1',
+        'widened string Opaque must preserve longest common prefix');
+      assertEqual(D.leq(o1, wStr, api.defaultTypeDB), true, 'OneOf <= widened Opaque(strPattern)');
+      assertEqual(D.leq(c1, wStr, api.defaultTypeDB), true, 'Concrete <= widened Opaque(strPattern)');
+      assertEqual(D.leq(D.concrete('https://evil.example/v1', 'string'), wStr, api.defaultTypeDB), false,
+        'mismatched Concrete must NOT be <= Opaque(strPattern)');
+      const subDisj = D.disjunct([D.concrete('https://api.example.com/v1', 'string'), o1, c1]);
+      assertEqual(D.leq(subDisj, wStr, api.defaultTypeDB), true, 'subsumed Disjunct <= Opaque(strPattern)');
+      assertEqual(D.widen(wStr, subDisj, api.defaultTypeDB), wStr,
+        'widening Opaque(strPattern) with subsumed Disjunct must stabilize identically');
+
+      // widenPrimitiveBucket stability when bAcc <= aAcc with differing assumptionIds.
+      const aBuck = D.disjunct([
+        D.withAssumptionIds(D.concrete('a', 'string'), [1]),
+        D.concrete(1, 'number'),
+      ]);
+      const bBuck = D.disjunct([
+        D.withAssumptionIds(D.concrete('a', 'string'), [2]),
+        D.concrete(1, 'number'),
+      ]);
+      const wBuck = D.widen(aBuck, bBuck, api.defaultTypeDB);
+      assert(D.disjunctVariants(wBuck).some(v => v.kind === D.V.CONCRETE && v.value === 'a'),
+        'widenPrimitiveBucket must preserve Concrete("a") when bAcc <= aAcc ignoring assumptionIds');
+
+      // 6. Prefix-aware RegExp & string/operator precision + tight CSP connect-src + negative soundness checks.
+      const ufoStyleCode = `
+        const q = new URLSearchParams(location.search).get('q') || 'demo';
+        const raw = 'https://api.example.com/v1/items?q=' + encodeURIComponent(q);
+        const reScheme = /^[\\s\\0]*(blob:|data:|javascript:|vbscript:)(.*)/i;
+        const reProto = /^[\\s\\w\\0+.-]{2,}:([/\\\\]{2})?/;
+        if (reScheme.test(raw)) document.body.innerHTML = location.hash;
+        if (!reProto.test(raw)) document.body.innerHTML = location.hash;
+        const [, proto = '', auth, rest = ''] = raw.replace(/\\\\/g, '/').match(/^[\\s\\0]*([\\w+.-]{2,}:)?\\/\\/([^/@]+@)?(.*)/) || [];
+        const [, host = '', tail = ''] = rest.match(/([^#/?]*)(.*)?/) || [];
+        const [path = '', search = ''] = (tail.match(/([^#?]*)(\\?[^#]*)?(#.*)?/) || []).splice(1);
+        const rebuilt = proto + '//' + host + path + search;
+        fetch(rebuilt);
+      `;
+      const rUrl = await api.analyze(ufoStyleCode, { z3: false });
+      assertEqual(rUrl.taintFlows.length, 0,
+        'prefix-aware RegExp test/replace/match must refute dead scheme/protocol branches');
+      const cspUrl = await cspDerive.derive(ufoStyleCode, { z3: false });
+      assert(cspUrl['connect-src'].includes('https://api.example.com') && !cspUrl['connect-src'].includes('*'),
+        'reassembled URL via prefix-locked match + splice must yield tight connect-src without "*", got: ' +
+        JSON.stringify(cspUrl['connect-src']));
+
+      // Negative soundness checks on RX prefix analyzers: must NEVER over-claim on
+      // end anchors, overlapping quantifiers, lookarounds, missing delimiters, or /m.
+      const pEnd = RX.parseRegex('^https:\\/\\/a$', '');
+      assertEqual(RX.isSuffixInsensitive(pEnd.ast), false, 'end-anchored regex is NOT suffix-insensitive');
+      assertEqual(RX.analyzePrefixLockedExec(pEnd, 'https://a'), null,
+        'end-anchored regex must NOT lock on prefix alone');
+
+      const pOverlap = RX.parseRegex('^(a+)(a)', '');
+      assertEqual(RX.analyzePrefixLockedExec(pOverlap, 'aa'), null,
+        'overlapping greedy quantifier ^(a+)(a) must NOT lock on "aa" (suffix "a" shifts group 1)');
+
+      const pNoSlash = RX.parseRegex('^[\\s\\0]*([\\w+.-]{2,}:)?\\/\\/([^/@]+@)?(.*)', '');
+      assertEqual(RX.analyzePrefixLockedExec(pNoSlash, 'https://api.example.com'), null,
+        'URL regex without trailing / must NOT lock optional auth group (suffix "@evil" changes match)');
+
+      const pLook = RX.parseRegex('^foo(?!bar)', '');
+      assertEqual(RX.isSuffixInsensitive(pLook.ast), false, 'lookahead regex is NOT suffix-insensitive');
+      assertEqual(RX.analyzePrefixLockedExec(pLook, 'foo'), null, 'lookahead regex must NOT lock on prefix');
+
+      const rMultiline = await api.analyze(`
+        const s = 'prefix-' + location.hash.slice(1);
+        if (/^evil/m.test(s)) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rMultiline.taintFlows.length, 1,
+        'multiline /^evil/m must NOT be refuted by prefix "prefix-" (suffix could start with "\\nevil")');
+
+      // All-string Disjunct `+` must stay String (never degrade to Top).
+      const rStrDisj = await api.analyze(`
+        const a = Math.random() > 0.5 ? 'https://a.example/' : ('https://a.example/' + location.hash.slice(1));
+        const b = Math.random() > 0.5 ? 'x' : location.hash.slice(1);
+        const c = a + b;
+        if (typeof c !== 'string') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rStrDisj.taintFlows.length, 0,
+        'all-string Disjunct concatenation must preserve String type (never fall to Top)');
+    },
+  },
 ];
 
 module.exports = { tests };

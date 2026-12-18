@@ -1653,7 +1653,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             }
             if (finRej) {
               const combinedRej = curRej ? D.join(curRej, finRej, ctx.typeDB) : finRej;
-              const combinedVal = wrapPromiseValue(curRes, loc, combinedRej);
+              const combinedVal = wrapPromiseValue(resolvedParam, loc, combinedRej);
               if (box) {
                 return {
                   state: nextSt,
@@ -1709,8 +1709,8 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
               outVal = Object.freeze(Object.assign({}, outVal, { rejectionValue: curRej }));
             }
           }
-        } else if (!hasFulfillArg && curRes) {
-          outVal = wrapPromiseValue(curRes, loc);
+        } else if (!hasFulfillArg && resolvedParam) {
+          outVal = wrapPromiseValue(resolvedParam, loc);
         }
         const canReject = !!(curRej || !curRes || box);
         if (hasRejectArg && canReject) {
@@ -1771,7 +1771,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           const hasThrown = !!thrown;
           const caughtVal = wrapPromiseValue(defThrew ? null : res.value, loc, hasThrown ? thrown : null);
           const nextSt = D.withThrows(res.state, prevThrows);
-          const caughtOut = curRes ? D.join(wrapPromiseValue(curRes, loc), caughtVal) : caughtVal;
+          const caughtOut = resolvedParam ? D.join(wrapPromiseValue(resolvedParam, loc), caughtVal) : caughtVal;
           if (box) {
             return { state: nextSt, value: derivedPromise(ctx, box, instr, caughtOut, loc, true, false) };
           }
@@ -1780,7 +1780,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         if (box && hasCatchArg) {
           return {
             state,
-            value: derivedPromise(ctx, box, instr, curRes ? wrapPromiseValue(curRes, loc) : null, loc, true, false),
+            value: derivedPromise(ctx, box, instr, resolvedParam ? wrapPromiseValue(resolvedParam, loc) : null, loc, true, false),
           };
         }
         return { state, value: tv };

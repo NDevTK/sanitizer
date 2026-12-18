@@ -560,6 +560,14 @@ function createInterproc(deps) {
       // declaring function has exited.
       const isMutatedOrHoisted = !c.value || c.value.kind === D.V.BOTTOM ||
         (c.finalOuterReg != null && c.finalOuterReg !== c.outerReg);
+      if (isMutatedOrHoisted && ctx && ctx.module && ctx._currentFnId) {
+        const curFn = getFunctionById(ctx.module, ctx._currentFnId);
+        const finalReg = curFn && curFn._finalSlotRegs && curFn._finalSlotRegs[c.slotKey];
+        if (finalReg != null) {
+          const liveFinal = D.getReg(state, finalReg);
+          if (liveFinal && liveFinal.kind !== D.V.BOTTOM) return liveFinal;
+        }
+      }
       if (isMutatedOrHoisted && state && state.heap && (c.envCellId || c.envCellIds)) {
         const ev = resolveEnvCellSlot(state.heap, c, ctx.typeDB);
         if (ev) return ev;
@@ -1896,11 +1904,16 @@ function createInterproc(deps) {
       const maxLen = Math.max(prevArgs.length, effectiveArgs ? effectiveArgs.length : 0);
       const widenedArgs = [];
       let didWidenAny = false;
-      const isStringScalar = (v) => !!(v && (
+      const isStringAtom = (v) => !!(v && (
         (v.kind === D.V.CONCRETE && typeof v.value === 'string') ||
         (v.kind === D.V.ONE_OF && v.typeName === 'string') ||
         (v.kind === D.V.OPAQUE && v.typeName === 'String')
       ));
+      const isStringScalar = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return false;
+        const vars = D.disjunctVariants(v);
+        return vars.length > 0 && vars.every(isStringAtom);
+      };
       const isBoolScalar = (v) => !!(v && (
         (v.kind === D.V.CONCRETE && typeof v.value === 'boolean') ||
         (v.kind === D.V.ONE_OF && v.typeName === 'boolean') ||
@@ -1911,7 +1924,8 @@ function createInterproc(deps) {
         v.kind === D.V.INTERVAL ||
         (v.kind === D.V.CONCRETE && (typeof v.value === 'number' || typeof v.value === 'string' || typeof v.value === 'boolean')) ||
         (v.kind === D.V.ONE_OF && (v.typeName === 'number' || v.typeName === 'string' || v.typeName === 'boolean')) ||
-        (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean'))
+        (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) ||
+        isStringScalar(v)
       ));
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = prevArgs[ai] || D.concrete(undefined, undefined, loc);
@@ -1925,6 +1939,8 @@ function createInterproc(deps) {
           if (isStringScalar(pa) && isStringScalar(ca)) {
             const j = D.join(pa, ca, ctx.typeDB);
             let wv = D.opaque(j.assumptionIds || [], 'String', loc, j.labels);
+            const sp = D.commonStringPatternOfValues(D.disjunctVariants(pa).concat(D.disjunctVariants(ca)));
+            if (sp) wv = Object.freeze(Object.assign({}, wv, { strPattern: sp }));
             if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
             widenedArgs.push(wv);
           } else if (isBoolScalar(pa) && isBoolScalar(ca)) {

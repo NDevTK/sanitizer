@@ -23,6 +23,17 @@ function formulaOf(value) {
 
 function isStringLikeValue(v) {
   if (!v) return false;
+  if (v.kind === D.V.DISJUNCT) {
+    if (!Array.isArray(v.variants) || v.variants.length === 0) return false;
+    let saw = false;
+    for (let i = 0; i < v.variants.length; i++) {
+      const vv = v.variants[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      saw = true;
+      if (!isStringLikeValue(vv)) return false;
+    }
+    return saw;
+  }
   if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return true;
   if (v.kind === D.V.STR_PATTERN) return true;
   if (v.typeName === 'String' || v.typeName === 'string') return true;
@@ -405,14 +416,24 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
   }
 
+  const mkFolded = (vals) => {
+    const uniq = [];
+    for (let i = 0; i < vals.length; i++) {
+      const rv = vals[i];
+      if (!uniq.some(u => Object.is(u, rv))) uniq.push(rv);
+    }
+    const lbls = (labels && labels.size > 0) ? labels : undefined;
+    let out = uniq.length === 1
+      ? D.concrete(uniq[0], undefined, loc, lbls)
+      : D.oneOf(uniq, undefined, loc, lbls);
+    if (chainIds && chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
+    return attach(out);
+  };
   // Both concrete → fold directly.
   if (a && a.kind === D.V.CONCRETE && b && b.kind === D.V.CONCRETE) {
     const folded = evalJsBinOp(op, a.value, b.value);
     if (folded !== undefined) {
-      if (labels && labels.size > 0) {
-        return attach(D.opaque(chainIds, typeof folded === 'string' ? 'String' : undefined, loc, labels));
-      }
-      return attach(D.concrete(folded, undefined, loc));
+      return mkFolded([folded]);
     }
   }
   const isBoolCmp = (op === '===' || op === '!==' || op === '==' || op === '!=' ||
@@ -461,11 +482,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
     }
     if (!anyUnhandled && results.length > 0) {
-      if (labels && labels.size > 0) {
-        return attach(D.opaque(chainIds, plusIsString ? 'String' : undefined, loc, labels));
-      }
-      if (results.length === 1) return attach(D.concrete(results[0], undefined, loc));
-      return attach(D.oneOf(results, undefined, loc));
+      return mkFolded(results);
     }
   }
   // Concrete × OneOf → broadcast.
@@ -478,11 +495,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       else if (!primBigIntThrow(op, a.value, vb)) anyUnhandled = true;
     }
     if (!anyUnhandled && results.length > 0) {
-      if (labels && labels.size > 0) {
-        return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
-      }
-      if (results.length === 1) return attach(D.concrete(results[0], undefined, loc));
-      return attach(D.oneOf(results, undefined, loc));
+      return mkFolded(results);
     }
   }
   if (b && b.kind === D.V.CONCRETE && a && a.kind === D.V.ONE_OF) {
@@ -494,11 +507,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       else if (!primBigIntThrow(op, va, b.value)) anyUnhandled = true;
     }
     if (!anyUnhandled && results.length > 0) {
-      if (labels && labels.size > 0) {
-        return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
-      }
-      if (results.length === 1) return attach(D.concrete(results[0], undefined, loc));
-      return attach(D.oneOf(results, undefined, loc));
+      return mkFolded(results);
     }
   }
   // Finite-primitive broadcast across Disjuncts of Concrete / OneOf primitives
@@ -553,16 +562,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         }
       }
       if (!anyUnhandled && results.length > 0) {
-        if (labels && labels.size > 0) {
-          return attach(D.opaque(chainIds, plusIsString ? 'String' : (isBoolCmp ? 'Boolean' : undefined), loc, labels));
-        }
-        const uniq = [];
-        for (let i = 0; i < results.length; i++) {
-          const rv = results[i];
-          if (!uniq.some(u => Object.is(u, rv))) uniq.push(rv);
-        }
-        if (uniq.length === 1) return attach(D.concrete(uniq[0], undefined, loc));
-        return attach(D.oneOf(uniq, undefined, loc));
+        return mkFolded(results);
       }
     }
   }
@@ -634,12 +634,57 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const primStr = (v) => (v && v.kind === D.V.CONCRETE &&
       (typeof v.value === 'string' || typeof v.value === 'number' || typeof v.value === 'boolean'))
       ? String(v.value) : null;
+    const lcp2 = (x, y) => {
+      let i = 0;
+      const n = Math.min(x.length, y.length);
+      while (i < n && x.charCodeAt(i) === y.charCodeAt(i)) i++;
+      return x.slice(0, i);
+    };
+    const lcs2 = (x, y) => {
+      let i = 0;
+      const n = Math.min(x.length, y.length);
+      while (i < n && x.charCodeAt(x.length - 1 - i) === y.charCodeAt(y.length - 1 - i)) i++;
+      return i > 0 ? x.slice(x.length - i) : '';
+    };
+    const commonAffix = (v, isPrefix) => {
+      if (!v || v.kind === D.V.BOTTOM) return '';
+      const vars = D.disjunctVariants(v);
+      let acc = null;
+      for (let vi = 0; vi < vars.length; vi++) {
+        const vv = vars[vi];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        let part = '';
+        const ps = primStr(vv);
+        if (ps !== null) {
+          part = ps;
+        } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+          let pAcc = null;
+          for (let oi = 0; oi < vv.values.length; oi++) {
+            const ov = vv.values[oi];
+            if (typeof ov !== 'string' && typeof ov !== 'number' && typeof ov !== 'boolean') {
+              pAcc = '';
+              break;
+            }
+            const os = String(ov);
+            pAcc = pAcc === null ? os : (isPrefix ? lcp2(pAcc, os) : lcs2(pAcc, os));
+            if (!pAcc) break;
+          }
+          part = pAcc || '';
+        } else if (vv.kind === D.V.OPAQUE && vv.strPattern) {
+          part = isPrefix ? (vv.strPattern.prefix || '') : (vv.strPattern.suffix || '');
+        }
+        if (!part) return '';
+        acc = acc === null ? part : (isPrefix ? lcp2(acc, part) : lcs2(acc, part));
+        if (!acc) return '';
+      }
+      return acc || '';
+    };
     const aConc = primStr(a);
     const bConc = primStr(b);
-    const aPre = (a && a.strPattern && a.strPattern.prefix) ? a.strPattern.prefix : '';
-    const aSuf = (a && a.strPattern && a.strPattern.suffix) ? a.strPattern.suffix : '';
-    const bPre = (b && b.strPattern && b.strPattern.prefix) ? b.strPattern.prefix : '';
-    const bSuf = (b && b.strPattern && b.strPattern.suffix) ? b.strPattern.suffix : '';
+    const aPre = commonAffix(a, true);
+    const aSuf = commonAffix(a, false);
+    const bPre = commonAffix(b, true);
+    const bSuf = commonAffix(b, false);
     const pre = aConc !== null ? (aConc + bPre) : aPre;
     const suf = bConc !== null ? (aSuf + bConc) : bSuf;
     const isFresh = !(val.labels && val.labels.size > 0) &&

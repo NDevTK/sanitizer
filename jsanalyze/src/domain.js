@@ -43,6 +43,7 @@ module.exports = {
   widen: value.widen,
   leq: value.leq,
   equals: value.equals,
+  commonStringPatternOfValues: value.commonStringPatternOfValues,
   truthiness: value.truthiness,
   withLabels: value.withLabels,
   unionLabels: product.unionLabels,

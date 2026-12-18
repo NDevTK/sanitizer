@@ -202,10 +202,105 @@ function createCast(deps) {
         return { state: curState, pairs, exact: exactWeb, anyPair };
       };
       if (src.kind === D.V.DISJUNCT && Array.isArray(src.variants)) {
+        // ECMA-262 iterator destructuring over a Disjunct of dense fixed/bounded
+        // arrays or concrete strings (e.g. `const [k, v] = pair` where `pair` is
+        // `[k1, v1] | [k2, v2]`): join element-by-element at each index instead of
+        // flattening all positions together and cross-contaminating index 0 with index 1.
+        const rawVars = D.disjunctVariants(src);
+        let allPositional = rawVars.length > 0;
+        const posSeqs = [];
+        for (let vi = 0; vi < rawVars.length; vi++) {
+          const sv = rawVars[vi];
+          if (!sv || sv.kind === D.V.BOTTOM) continue;
+          if (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') {
+            const chars = Array.from(sv.value);
+            const elems = new Array(chars.length);
+            for (let ci = 0; ci < chars.length; ci++) {
+              elems[ci] = D.concrete(chars[ci], 'string', loc, sv.labels);
+            }
+            posSeqs.push({ elems, minLen: elems.length, maxLen: elems.length, ma: null });
+            continue;
+          }
+          if (sv.kind === D.V.OBJECT && sv.objId) {
+            const sc = D.overlayGet(state.heap, sv.objId);
+            if (sc && sc.kind !== 'Proxy' &&
+                (sc.kind === 'Array' || sc.kind === 'Arguments' || sv.typeName === 'Array') &&
+                !D.cellMeta(sc, 'any') && !D.cellMeta(sc, 'widened') &&
+                !(sc.getters && Object.keys(sc.getters).length > 0)) {
+              const lf = sc.fields && sc.fields.length;
+              let minL = null;
+              let maxL = null;
+              if (lf && lf.kind === D.V.CONCRETE && typeof lf.value === 'number' &&
+                  Number.isInteger(lf.value) && lf.value >= 0) {
+                minL = lf.value;
+                maxL = lf.value;
+              } else if (sc.denseBounded && lf && lf.kind === D.V.INTERVAL &&
+                  Number.isInteger(lf.lo) && lf.lo >= 0 && Number.isInteger(lf.hi) && Number.isFinite(lf.hi)) {
+                minL = lf.lo;
+                maxL = lf.hi;
+              }
+              if (minL !== null && maxL !== null) {
+                // Structural density check (zero arbitrary cap): every position 0..maxL-1
+                // must already be materialized in `sc.fields` so iteration is O(|sc.fields|).
+                let allDense = true;
+                const elems = new Array(maxL);
+                for (let pi = 0; pi < maxL; pi++) {
+                  const pk = String(pi);
+                  if (!hasOwn(sc.fields, pk)) { allDense = false; break; }
+                  elems[pi] = sc.fields[pk];
+                }
+                if (allDense) {
+                  posSeqs.push({ elems, minLen: minL, maxLen: maxL, ma: sc.maybeAbsentFields || null });
+                  continue;
+                }
+              }
+            }
+          }
+          allPositional = false;
+          break;
+        }
+        if (allPositional && posSeqs.length > 0) {
+          let minLen = posSeqs[0].minLen;
+          let maxLen = posSeqs[0].maxLen;
+          for (let si = 1; si < posSeqs.length; si++) {
+            if (posSeqs[si].minLen < minLen) minLen = posSeqs[si].minLen;
+            if (posSeqs[si].maxLen > maxLen) maxLen = posSeqs[si].maxLen;
+          }
+          const slotVals = new Array(maxLen);
+          const maFields = new Set();
+          for (let pi = 0; pi < maxLen; pi++) {
+            const pk = String(pi);
+            const col = [];
+            let anyAbsent = false;
+            for (let si = 0; si < posSeqs.length; si++) {
+              const seq = posSeqs[si];
+              if (pi < seq.maxLen) {
+                col.push(seq.elems[pi]);
+                if (pi >= seq.minLen || (seq.ma && seq.ma.has(pk))) anyAbsent = true;
+              } else {
+                anyAbsent = true;
+              }
+            }
+            slotVals[pi] = col.length === 1 ? col[0] : D.joinMany(col, ctx.typeDB);
+            if (anyAbsent) maFields.add(pk);
+          }
+          const isExact = (minLen === maxLen && maFields.size === 0);
+          const arrOpts = isExact
+            ? { denseBounded: true }
+            : {
+                lengthVal: minLen === maxLen
+                  ? D.concrete(minLen, 'number', loc)
+                  : D.interval(minLen, maxLen, loc, undefined, true),
+                maybeAbsentFields: maFields,
+                denseBounded: true,
+              };
+          const res = allocArrayFromValues(ctx, state, instr, 'itid', slotVals, isExact ? minLen : null, loc, arrOpts);
+          return D.setReg(res.state, instr.dest, res.ref);
+        }
         let curState = state;
         let joinedAny = null;
         let vIdx = 0;
-        for (const sv of D.disjunctVariants(src)) {
+        for (const sv of rawVars) {
           if (!sv || sv.kind === D.V.BOTTOM) continue;
           const web = collectWebPairsForIter(curState, sv, 'itid' + (vIdx++) + '_');
           if (web) {
@@ -238,7 +333,7 @@ function createCast(deps) {
                 (sc.kind === 'Array' || sc.kind === 'Arguments' || sv.typeName === 'Array')) {
               if (sc.fields) {
                 for (const k in sc.fields) {
-                  if (k === 'length') continue;
+                  if (!/^(?:0|[1-9]\d*)$/.test(k)) continue;
                   const fv = sc.fields[k];
                   if (fv) joinedAny = joinedAny ? D.join(joinedAny, fv) : fv;
                 }
@@ -426,10 +521,12 @@ function createCast(deps) {
             }
             return { state: curSt, item: jc };
           }
+          const isArrLike = c.kind === 'Array' || c.kind === 'Arguments' || v.typeName === 'Array';
           let j = null;
           if (c.fields) {
             for (const k in c.fields) {
               if (k === 'length') continue;
+              if (isArrLike && !/^(?:0|[1-9]\d*)$/.test(k)) continue;
               const fv = c.fields[k];
               if (fv) j = j ? D.join(j, fv) : fv;
             }

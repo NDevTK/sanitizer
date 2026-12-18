@@ -636,6 +636,22 @@ function mergeStrPattern(a, b, mode) {
   return Object.freeze(out);
 }
 
+function stringSatisfiesStrPattern(s, spb) {
+  const bp = spb.prefix || '';
+  const bs = spb.suffix || '';
+  if (bp && !s.startsWith(bp)) return false;
+  if (bs && !s.endsWith(bs)) return false;
+  if (spb.contains) {
+    for (const sub of spb.contains) {
+      if (s.indexOf(sub) < 0) return false;
+    }
+  }
+  if (spb.exactLength !== undefined && s.length !== spb.exactLength) return false;
+  if (spb.minLength !== undefined && s.length < spb.minLength) return false;
+  if (spb.maxLength !== undefined && s.length > spb.maxLength) return false;
+  return true;
+}
+
 function strPatternLeq(a, b) {
   const spb = b && b.strPattern;
   if (!spb) return true;
@@ -646,7 +662,18 @@ function strPatternLeq(a, b) {
   if (!bp && !bs && !hasBContains && !hasBLen) return true;
 
   const spa = a && a.strPattern;
-  if (!spa) return false;
+  if (!spa) {
+    if (a && a.kind === V.CONCRETE && typeof a.value === 'string') {
+      return stringSatisfiesStrPattern(a.value, spb);
+    }
+    if (a && a.kind === V.ONE_OF && a.typeName === 'string' && Array.isArray(a.values) && a.values.length > 0) {
+      for (let i = 0; i < a.values.length; i++) {
+        if (typeof a.values[i] !== 'string' || !stringSatisfiesStrPattern(a.values[i], spb)) return false;
+      }
+      return true;
+    }
+    return false;
+  }
   if (spa === spb) return true;
   const ap = spa.prefix || '';
   const as = spa.suffix || '';
@@ -1232,6 +1259,7 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
       b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number')) {
+    if (b.strPattern && !strPatternLeq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;

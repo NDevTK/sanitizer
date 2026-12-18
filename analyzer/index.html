@@ -55,6 +55,14 @@
       <option value="he-entity-encode">External: he 1.2.0 HTML Entities (he.encode Safe vs he.decode XSS)</option>
       <option value="js-cookie-xss">External: js-cookie 3.0.5 Cookie XSS (Cookies.get -&gt; innerHTML &amp; DOM Convert)</option>
       <option value="mitt-event-bus">External: Mitt 3.0.1 Event Bus (Channel Isolation + DOM XSS PoC)</option>
+      <option value="zod-esm-validation">External: Zod 3.24.2 ESM Validation (z.enum Safe vs z.string DOM XSS)</option>
+      <option value="zustand-esm-store">External: Zustand 5.0.3 ESM Store (Safe Role vs Tainted Bio DOM XSS)</option>
+      <option value="nanostores-esm">External: Nanostores 0.11.4 ESM Atoms (Reactive Subscriptions + DOM XSS)</option>
+      <option value="wretch-esm-api">External: Wretch 2.11.0 ESM POST (Promise Chain, JSON Body, CSP &amp; DOM XSS)</option>
+      <option value="ofetch-esm-api">External: ofetch 1.4.1 Transitive ESM POST (ufo/destr, Tight CSP &amp; DOM XSS)</option>
+      <option value="jwt-decode-esm">External: jwt-decode 4.0.0 ESM Claims (Safe textContent vs innerHTML XSS)</option>
+      <option value="snarkdown-esm">External: Snarkdown 2.0.0 ESM Markdown (Safe textContent vs innerHTML XSS)</option>
+      <option value="cash-dom-xss">External: Cash-DOM 8.1.5 DOM XSS (.html/.attr vs .text)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

@@ -1472,6 +1472,63 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !v.jsonDecoded);
 }
 
+function isStringPatternOpaque(v) {
+  return !!(v && v.kind === V.OPAQUE && v.typeName === 'String' &&
+    !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
+    !v.formula && !v.resolutionValue && !v.rejectionValue &&
+    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
+    !v.jsonDecoded);
+}
+
+function commonStringPatternOfValues(vals) {
+  let pre = null;
+  let suf = null;
+  const feedPair = (vp, vs) => {
+    if (pre === null) {
+      pre = vp;
+      suf = vs;
+      return;
+    }
+    if (pre.length > 0) {
+      let i = 0;
+      const n = Math.min(pre.length, vp.length);
+      while (i < n && pre.charCodeAt(i) === vp.charCodeAt(i)) i++;
+      pre = pre.slice(0, i);
+    }
+    if (suf.length > 0) {
+      let j = 0;
+      const n = Math.min(suf.length, vs.length);
+      while (j < n && suf.charCodeAt(suf.length - 1 - j) === vs.charCodeAt(vs.length - 1 - j)) j++;
+      suf = j > 0 ? suf.slice(suf.length - j) : '';
+    }
+  };
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.CONCRETE && typeof v.value === 'string') {
+      feedPair(v.value, v.value);
+    } else if (v.kind === V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values) && v.values.length > 0) {
+      for (let j = 0; j < v.values.length; j++) {
+        if (typeof v.values[j] !== 'string') return null;
+        feedPair(v.values[j], v.values[j]);
+        if (!pre && !suf) return null;
+      }
+    } else if (v.kind === V.OPAQUE && v.strPattern) {
+      feedPair(v.strPattern.prefix || '', v.strPattern.suffix || '');
+    } else {
+      return null;
+    }
+    if (!pre && !suf) return null;
+  }
+  if (!pre && !suf) return null;
+  return Object.freeze({ prefix: pre || '', suffix: suf || '' });
+}
+
+function attachStrPatternToOpaque(opqVal, sp) {
+  if (!sp || (!sp.prefix && !sp.suffix)) return opqVal;
+  return Object.freeze(Object.assign({}, opqVal, { strPattern: sp }));
+}
+
 function isNumSide(v) {
   return !!(v && (
     numericRange(v) ||
@@ -1532,6 +1589,11 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
     let bAcc = bList[0];
     for (let i = 1; i < bList.length; i++) bAcc = join(bAcc, bList[i], db);
     if (aAcc.kind === V.DISJUNCT || bAcc.kind === V.DISJUNCT) {
+      if (leq(bAcc, aAcc, db, null, true)) {
+        const mergedIds = unionAssumptionIds(aAcc, bAcc);
+        out.push(mergedIds ? attachMeta(aAcc, mergedIds, null) : aAcc);
+        return;
+      }
       let acc = all[0];
       for (let i = 1; i < all.length; i++) {
         const cur = all[i];
@@ -1539,6 +1601,9 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         const mIds = unionAssumptionIds(acc, cur);
         const mSan = mergeSanitizedFor(acc, cur, db);
         acc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+      }
+      if (opqTypeName === 'String') {
+        acc = attachStrPatternToOpaque(acc, commonStringPatternOfValues(all));
       }
       out.push(acc);
       return;
@@ -1587,6 +1652,9 @@ function widen(a, b, db, _memo) {
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
+    if (a.kind !== V.DISJUNCT && isStringPatternOpaque(a) && a.strPattern && leq(b, a, db, memo, true)) {
+      return _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a);
+    }
     const widenRec = (x, y) => widen(x, y, db, memo);
     const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
@@ -1870,6 +1938,23 @@ function widen(a, b, db, _memo) {
       (a.strPattern.prefix !== b.strPattern.prefix || a.strPattern.suffix !== b.strPattern.suffix)) {
     return collapseStrPatternPair(a, b, db);
   }
+  // `Opaque('String', strPattern)` widened with Concrete / OneOf string
+  const aIsFinStr = (a.kind === V.CONCRETE && typeof a.value === 'string') ||
+    (a.kind === V.ONE_OF && a.typeName === 'string');
+  const bIsFinStr = (b.kind === V.CONCRETE && typeof b.value === 'string') ||
+    (b.kind === V.ONE_OF && b.typeName === 'string');
+  if ((isStringPatternOpaque(a) && a.strPattern && bIsFinStr) ||
+      (isStringPatternOpaque(b) && b.strPattern && aIsFinStr)) {
+    if (a.kind === V.OPAQUE && leq(b, a, db, _memo, true)) {
+      return mergedIds ? attachMeta(a, mergedIds, null) : a;
+    }
+    const mergedSan = mergeSanitizedFor(a, b, db);
+    const sp = commonStringPatternOfValues([a, b]);
+    return attachStrPatternToOpaque(
+      attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+      sp
+    );
+  }
 
   // Direct subtype/supertype Opaque widening via TypeDB `extends` chain,
   // preserving BOTH nominal types in covariant `typeNames`.
@@ -1960,7 +2045,10 @@ function widen(a, b, db, _memo) {
       return attachMeta(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
     }
     if (a.typeName === 'string') {
-      return attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+      return attachStrPatternToOpaque(
+        attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+        commonStringPatternOfValues([a, b])
+      );
     }
     if (a.typeName === 'boolean') {
       return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
@@ -1983,7 +2071,10 @@ function widen(a, b, db, _memo) {
       return join(a, b, db);
     }
     if (a.typeName === 'string') {
-      return attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+      return attachStrPatternToOpaque(
+        attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+        commonStringPatternOfValues([a, b])
+      );
     }
     if (a.typeName === 'boolean') {
       return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
@@ -2459,7 +2550,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'string') ||
        (a.kind === V.ONE_OF && a.typeName === 'string')) &&
-      isPlainPrimitiveOpaque(b, 'String')) {
+      isStringPatternOpaque(b)) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'boolean') ||
@@ -2560,5 +2651,5 @@ module.exports = {
   withLabels, withSanitizedFor, withFormula, withAssumptionIds, withTypeNames,
   refineEq, refineNeq, refineNumericRange, refineByType, refineNotByType,
   refineInstanceof, refineNotInstanceof,
-  inferTypeName, canonKey, valueFingerprint,
+  inferTypeName, canonKey, valueFingerprint, commonStringPatternOfValues,
 };
