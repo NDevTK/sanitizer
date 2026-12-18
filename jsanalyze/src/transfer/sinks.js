@@ -2023,7 +2023,6 @@ function createSinks(deps) {
     recordSymChild,
     parentScopeFromSym,
     recordSourceDelivery,
-    sourceDeliveryForLabel,
     resolveTagFromType,
     instrLoc,
     domCellKey,

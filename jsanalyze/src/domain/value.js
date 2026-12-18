@@ -35,6 +35,7 @@ const {
   withTypeNames: productWithTypeNames,
   formulaHasSym,
   isTruthyOpaqueValue,
+  SEMANTIC_FACETS,
   mergeProductFacets,
   productFacetsLeq,
   attachProductFacets,
@@ -1614,7 +1615,10 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         const mLabels = unionLabels(acc, cur);
         const mIds = unionAssumptionIds(acc, cur);
         const mSan = mergeSanitizedFor(acc, cur, db);
-        acc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+        let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+        const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(acc, cur);
+        if (mOwn) nextAcc = Object.freeze(Object.assign({}, nextAcc, { ownKeyOf: mOwn }));
+        acc = nextAcc;
       }
       if (opqTypeName === 'String') {
         acc = attachStrPatternToOpaque(acc, commonStringPatternOfValues(all));
@@ -1636,7 +1640,10 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         const mLabels = unionLabels(acc, cur);
         const mIds = unionAssumptionIds(acc, cur);
         const mSan = mergeSanitizedFor(acc, cur, db);
-        acc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+        let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+        const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(acc, cur);
+        if (mOwn) nextAcc = Object.freeze(Object.assign({}, nextAcc, { ownKeyOf: mOwn }));
+        acc = nextAcc;
       }
       out.push(acc);
       return;
@@ -1964,10 +1971,13 @@ function widen(a, b, db, _memo) {
     }
     const mergedSan = mergeSanitizedFor(a, b, db);
     const sp = commonStringPatternOfValues([a, b]);
-    return attachStrPatternToOpaque(
+    let widened = attachStrPatternToOpaque(
       attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
       sp
     );
+    const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
+    if (mOwn) widened = Object.freeze(Object.assign({}, widened, { ownKeyOf: mOwn }));
+    return widened;
   }
 
   // Direct subtype/supertype Opaque widening via TypeDB `extends` chain,
@@ -1991,7 +2001,10 @@ function widen(a, b, db, _memo) {
   // String / Boolean widening with plain primitive Opaque
   if (isStringSide(a) && isStringSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
-    return attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    let widened = attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
+    if (mOwn) widened = Object.freeze(Object.assign({}, widened, { ownKeyOf: mOwn }));
+    return widened;
   }
   if (isBoolSide(a) && isBoolSide(b)) {
     const mergedSan = mergeSanitizedFor(a, b, db);

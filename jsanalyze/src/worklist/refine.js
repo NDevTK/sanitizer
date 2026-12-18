@@ -497,44 +497,114 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       }
       // Short-circuit `lhs || rhs` and `lhs && rhs` lower to a 2-incoming PHI
       // in the join block where one predecessor branches on `lhs` directly to
-      // this block (trueTarget -> `||`, falseTarget -> `&&`) and the other
-      // supplies `rhs`. Refine both operands soundly.
-      if (blocks && curBlockId != null && Array.isArray(d.incoming) && d.incoming.length === 2) {
-        for (let idx = 0; idx < 2; idx++) {
-          const shortInc = d.incoming[idx];
-          const rhsInc = d.incoming[1 - idx];
-          const predBlock = blocks.get(shortInc.pred);
-          if (!predBlock || !predBlock.terminator || predBlock.terminator.op !== OP.BRANCH) continue;
-          const lhsReg = predBlock.terminator.cond;
-          const shortVal = D.getReg(state, shortInc.value);
-          const isOr = predBlock.terminator.trueTarget === curBlockId &&
-            (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === true));
-          const isAnd = predBlock.terminator.falseTarget === curBlockId &&
-            (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === false));
-          if (isOr) {
-            // `a || b` true: either operand holds (join); false: both fail.
-            // If `b` is provably truthy, `a || b` can never be falsy.
-            if (!curTaken) {
-              const rhsVal = D.getReg(state, rhsInc.value);
-              if (rhsVal && rhsVal.kind !== D.V.BOTTOM && D.truthiness(rhsVal) === true) {
-                return D.setReg(state, condReg, D.bottom());
-              }
+      // that join block (trueTarget -> `||`, falseTarget -> `&&`) and the other
+      // supplies `rhs`. Locate the PHI's own defining block (which may precede
+      // `curBlockId` when the boolean result was stored in a local variable or
+      // flowed through a nested short-circuit expression).
+      if (blocks && Array.isArray(d.incoming) && d.incoming.length === 2) {
+        let phiBlockId = null;
+        if (curBlockId != null) {
+          const cb = blocks.get(curBlockId);
+          if (cb && cb.instructions) {
+            for (let ii = 0; ii < cb.instructions.length; ii++) {
+              const ins = cb.instructions[ii];
+              if (ins === d) { phiBlockId = curBlockId; break; }
+              if (ins.op !== OP.PHI) break;
             }
-            return refineSplit(curTaken ? 'join' : 'seq', state, curTaken,
-              lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
           }
-          if (isAnd) {
-            // `a && b` true: both hold; false: either fails (join).
-            // If `b` is provably falsy, `a && b` can never be truthy.
-            if (curTaken) {
-              const rhsVal = D.getReg(state, rhsInc.value);
-              if (rhsVal && rhsVal.kind !== D.V.BOTTOM && D.truthiness(rhsVal) === false) {
-                return D.setReg(state, condReg, D.bottom());
-              }
+        }
+        if (phiBlockId == null) {
+          for (const [bid, blk] of blocks) {
+            if (!blk || !blk.instructions) continue;
+            for (let ii = 0; ii < blk.instructions.length; ii++) {
+              const ins = blk.instructions[ii];
+              if (ins === d) { phiBlockId = bid; break; }
+              if (ins.op !== OP.PHI) break;
             }
-            return refineSplit(curTaken ? 'seq' : 'join', state, curTaken,
-              lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
+            if (phiBlockId != null) break;
           }
+        }
+        if (phiBlockId != null) {
+          let stepped = false;
+          for (let idx = 0; idx < 2; idx++) {
+            const shortInc = d.incoming[idx];
+            const rhsInc = d.incoming[1 - idx];
+            const predBlock = blocks.get(shortInc.pred);
+            if (!predBlock || !predBlock.terminator || predBlock.terminator.op !== OP.BRANCH) continue;
+            const lhsReg = predBlock.terminator.cond;
+            const shortVal = D.getReg(state, shortInc.value);
+            const isOr = predBlock.terminator.trueTarget === phiBlockId &&
+              (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === true));
+            const isAnd = predBlock.terminator.falseTarget === phiBlockId &&
+              (shortInc.value === lhsReg || (shortVal && shortVal.kind === D.V.CONCRETE && Boolean(shortVal.value) === false));
+            if (isOr) {
+              // `a || b` true: either operand holds (join); false: both fail.
+              // If `b` is provably truthy, `a || b` can never be falsy.
+              const lhsVal = D.getReg(state, lhsReg);
+              const rhsVal = D.getReg(state, rhsInc.value);
+              const lhsTr = (lhsVal && lhsVal.kind !== D.V.BOTTOM) ? D.truthiness(lhsVal) : null;
+              const rhsTr = (rhsVal && rhsVal.kind !== D.V.BOTTOM) ? D.truthiness(rhsVal) : null;
+              if (!curTaken) {
+                if (rhsTr === true || lhsTr === true) {
+                  return D.setReg(state, condReg, D.bottom());
+                }
+              } else {
+                if (lhsTr === false && rhsTr === false) {
+                  return D.setReg(state, condReg, D.bottom());
+                }
+                if (lhsTr === false) {
+                  curReg = rhsInc.value;
+                  curBlockId = rhsInc.pred;
+                  fromBlock = null;
+                  stepped = true;
+                  break;
+                }
+                if (rhsTr === false) {
+                  curReg = lhsReg;
+                  curBlockId = shortInc.pred;
+                  fromBlock = null;
+                  stepped = true;
+                  break;
+                }
+              }
+              return refineSplit(curTaken ? 'join' : 'seq', state, curTaken,
+                lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
+            }
+            if (isAnd) {
+              // `a && b` true: both hold; false: either fails (join).
+              // If `b` is provably falsy, `a && b` can never be truthy.
+              const lhsVal = D.getReg(state, lhsReg);
+              const rhsVal = D.getReg(state, rhsInc.value);
+              const lhsTr = (lhsVal && lhsVal.kind !== D.V.BOTTOM) ? D.truthiness(lhsVal) : null;
+              const rhsTr = (rhsVal && rhsVal.kind !== D.V.BOTTOM) ? D.truthiness(rhsVal) : null;
+              if (curTaken) {
+                if (rhsTr === false || lhsTr === false) {
+                  return D.setReg(state, condReg, D.bottom());
+                }
+              } else {
+                if (lhsTr === true && rhsTr === true) {
+                  return D.setReg(state, condReg, D.bottom());
+                }
+                if (lhsTr === true) {
+                  curReg = rhsInc.value;
+                  curBlockId = rhsInc.pred;
+                  fromBlock = null;
+                  stepped = true;
+                  break;
+                }
+                if (rhsTr === true) {
+                  curReg = lhsReg;
+                  curBlockId = shortInc.pred;
+                  fromBlock = null;
+                  stepped = true;
+                  break;
+                }
+              }
+              return refineSplit(curTaken ? 'seq' : 'join', state, curTaken,
+                lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
+            }
+          }
+          if (stepped) continue;
         }
       }
       return state;
@@ -772,22 +842,48 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     } else if (def.methodName === 'call' && def.thisArg != null && def.args && def.args.length >= 2) {
       const fnDef = defs.get(def.thisArg);
       const fnVal = D.getReg(state, def.thisArg);
-      if (fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty' &&
-          !(fnVal && D.disjunctVariants(fnVal).some(v => v && v.kind === D.V.CLOSURE))) {
+      const isHasOwnBound = !!(fnVal && fnVal.kind === D.V.BOUND_METHOD &&
+        fnVal.ownerType === 'Object' && fnVal.methodName === 'hasOwnProperty');
+      const isHasOwnProp = !!(fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty' &&
+        !(fnVal && D.disjunctVariants(fnVal).some(v => v && v.kind === D.V.CLOSURE)));
+      if ((isHasOwnBound || isHasOwnProp) && !builtinMethodTampered(ctx, state, def)) {
         hasOwnObjReg = def.args[0];
         hasOwnKeyReg = def.args[1];
       }
     }
     if (hasOwnObjReg != null && hasOwnKeyReg != null) {
       const hasOwnObjVal = D.getReg(state, hasOwnObjReg);
+      let nextState = state;
       const ownKeys = extractExactConcreteObjectKeys(
-        state, hasOwnObjVal, { includeProto: false }
+        nextState, hasOwnObjVal, { includeProto: false }
       );
       if (ownKeys !== null) {
-        return refineByConcreteAllowlist(state, defs, hasOwnKeyReg, ownKeys, { coerceToString: true });
+        nextState = refineByConcreteAllowlist(nextState, defs, hasOwnKeyReg, ownKeys, { coerceToString: true });
+        const refinedKey = D.getReg(nextState, hasOwnKeyReg);
+        if (refinedKey && refinedKey.kind === D.V.BOTTOM) return nextState;
       }
-      if (hasOwnObjVal && hasOwnObjVal.kind === D.V.OBJECT && hasOwnObjVal.objId && state.heap) {
-        const hc = D.overlayGet(state.heap, hasOwnObjVal.objId);
+      const hasOwnKeyVal = D.getReg(nextState, hasOwnKeyReg);
+      // ECMA-262 §7.1.19: `ToPropertyKey(k)` is pure/deterministic only when `k`
+      // is already a primitive (an object with a stateful `toString()` could
+      // return an own key during `hasOwn` and `"__proto__"` on a subsequent read).
+      const hasOwnKeyVariants = hasOwnKeyVal ? D.disjunctVariants(hasOwnKeyVal) : [];
+      const hasOwnKeyIsPrim = hasOwnKeyVariants.length > 0 && hasOwnKeyVariants.every((kv) => {
+        if (!kv || kv.kind === D.V.BOTTOM) return true;
+        if (kv.kind === D.V.CONCRETE) return kv.value === null || (typeof kv.value !== 'object' && typeof kv.value !== 'function');
+        if (kv.kind === D.V.ONE_OF) return Array.isArray(kv.values) && kv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+        if (kv.kind === D.V.INTERVAL || kv.kind === D.V.STR_PATTERN) return true;
+        if (kv.kind === D.V.OPAQUE) {
+          return kv.typeName === 'String' || kv.typeName === 'string' ||
+            kv.typeName === 'Number' || kv.typeName === 'number' ||
+            kv.typeName === 'Boolean' || kv.typeName === 'boolean' ||
+            kv.typeName === 'Symbol' || kv.typeName === 'symbol' ||
+            kv.typeName === 'BigInt' || kv.typeName === 'bigint';
+        }
+        return false;
+      });
+      if (hasOwnKeyIsPrim && hasOwnObjVal && hasOwnObjVal.kind === D.V.OBJECT &&
+          hasOwnObjVal.objId && nextState.heap) {
+        const hc = D.overlayGet(nextState.heap, hasOwnObjVal.objId);
         if (hc && (hc.kind === 'Object' || hc.kind === 'object') &&
             !D.cellMeta(hc, 'opaqueSource') && !D.cellMeta(hc, 'computedWrite')) {
           const ownAbsent = [];
@@ -798,10 +894,37 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
             }
           }
           if (ownAbsent.length > 0) {
-            return addGuardFacts(state, defs, hasOwnKeyReg, D.freezeSet(ownAbsent));
+            nextState = addGuardFacts(nextState, defs, hasOwnKeyReg, D.freezeSet(ownAbsent));
           }
         }
       }
+      // ECMA-262 §20.1.3.2: when `hasOwn(obj, k)` is true on ordinary plain
+      // object(s) and `k` is a primitive key, `obj[k]` resolves strictly to an
+      // OWN property of `obj` (never inherited `Object.prototype.__proto__` or
+      // `constructor`).
+      const ownVal = D.collectOwnObjectValues(nextState, hasOwnObjVal, db);
+      if (ownVal) {
+        if (ownVal.kind === D.V.BOTTOM) {
+          return D.setReg(nextState, hasOwnKeyReg, D.bottom());
+        }
+        const meta = D.dynIdxKeyAndMeta(
+          ctx, nextState, hasOwnObjVal, D.getReg(nextState, hasOwnKeyReg),
+          resolveDynRef(nextState, defs, hasOwnObjReg),
+          resolveDynRef(nextState, defs, hasOwnKeyReg),
+          false, null
+        );
+        if (meta) {
+          nextState = D.setDynIdx(nextState, meta.dynKey, {
+            val: ownVal,
+            objIds: meta.objIds,
+            coveredObjIds: meta.coveredObjIds,
+            partial: meta.partial,
+            regs: meta.regs,
+            cells: meta.cells,
+          });
+        }
+      }
+      if (nextState !== state) return nextState;
     }
     // 4. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
     if ((def.methodName === 'includes' || def.methodName === 'has') &&
@@ -933,6 +1056,54 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       // Invert: `lit < var` is equivalent to `var > lit`.
       effOp = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' }[op];
     } else {
+      // ECMA-262 §13.5.3 relational typeof narrowing (esbuild/Terser minifies
+      // `typeof x !== "undefined"` to `typeof x < "u"` and `=== "undefined"` to `typeof x > "u"`).
+      let strVarReg = null;
+      let strLit = null;
+      let strOp = null;
+      if (rv0 && rv0.kind === D.V.CONCRETE && typeof rv0.value === 'string') {
+        strVarReg = def.left; strLit = rv0.value; strOp = op;
+      } else if (lv0 && lv0.kind === D.V.CONCRETE && typeof lv0.value === 'string') {
+        strVarReg = def.right; strLit = lv0.value;
+        strOp = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' }[op];
+      }
+      if (strVarReg != null) {
+        const tDef = defs.get(strVarReg);
+        if (tDef && tDef.op === OP.UN_OP && tDef.operator === 'typeof') {
+          const innerReg = tDef.operand;
+          let innerVal = D.getReg(state, innerReg);
+          if (innerVal) {
+            const TYPEOF_NAMES = ['undefined', 'boolean', 'number', 'bigint', 'string', 'symbol', 'function', 'object'];
+            const allowed = [];
+            const excluded = [];
+            for (let ti = 0; ti < TYPEOF_NAMES.length; ti++) {
+              const tn = TYPEOF_NAMES[ti];
+              const cmp = strOp === '<' ? (tn < strLit)
+                : strOp === '<=' ? (tn <= strLit)
+                : strOp === '>' ? (tn > strLit)
+                : (tn >= strLit);
+              if (cmp === taken) allowed.push(tn);
+              else excluded.push(tn);
+            }
+            if (excluded.length > 0) {
+              let refinedType = innerVal;
+              if (allowed.length === 0) {
+                refinedType = D.bottom();
+              } else if (allowed.length === 1) {
+                refinedType = D.refineByType(innerVal, allowed[0], db);
+              } else {
+                for (let ei = 0; ei < excluded.length; ei++) {
+                  refinedType = D.refineNotByType(refinedType, excluded[ei], db);
+                }
+              }
+              if (refinedType !== innerVal) {
+                state = D.setReg(state, innerReg, refinedType);
+                return refineClosureCellIfRead(state, defs, innerReg, refinedType);
+              }
+            }
+          }
+        }
+      }
       return state;
     }
     const varValue = D.getReg(state, varReg);
@@ -1054,6 +1225,41 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     };
     const so = checkSameOriginPair(lDef, rDef) || checkSameOriginPair(rDef, lDef);
     if (so && so !== state) return so;
+
+    // ECMA-262 §23.1.3.7: `t.filter(pred).length === t.length` (when neither
+    // array was mutated after `filter()`) holds iff `t` has no holes and every
+    // element of `t` satisfied `pred`. Narrow `t`'s elements to `keptElem`.
+    if (ctx && ctx._filterMeta && state.heap &&
+        lDef && lDef.op === OP.GET_PROP && lDef.propName === 'length' &&
+        rDef && rDef.op === OP.GET_PROP && rDef.propName === 'length') {
+      const tryNarrowFilterLen = (filtObjReg, srcObjReg) => {
+        const fv = D.getReg(state, filtObjReg);
+        const sv = D.getReg(state, srcObjReg);
+        if (!fv || fv.kind !== D.V.OBJECT || !fv.objId ||
+            !sv || sv.kind !== D.V.OBJECT || !sv.objId) return null;
+        const fc = D.overlayGet(state.heap, fv.objId);
+        const fm = fc ? ctx._filterMeta.get(fc) : null;
+        if (!fm || fm.srcId !== sv.objId) return null;
+        const sc = D.overlayGet(state.heap, sv.objId);
+        if (!sc || sc !== fm.srcCell || !sc.fields) return null;
+        const nextFields = Object.assign(Object.create(null), sc.fields);
+        for (const k in nextFields) {
+          if (k === 'length') continue;
+          const idx = Number(k);
+          if (Number.isInteger(idx) && idx >= 0 && String(idx) === k) {
+            nextFields[k] = fm.keptElem;
+          }
+        }
+        let nextSc = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nextFields) }));
+        if (D.cellMeta(nextSc, 'any')) {
+          nextSc = D.cellWithMeta(nextSc, 'any', fm.keptElem);
+        }
+        return D.withHeap(state, D.overlaySet(state.heap, sv.objId, nextSc));
+      };
+      const fnState = tryNarrowFilterLen(lDef.object, rDef.object) ||
+        tryNarrowFilterLen(rDef.object, lDef.object);
+      if (fnState) return fnState;
+    }
   }
 
   // IEEE-754 strict self-inequality (`x !== x`, or `a !== e.data` where both
@@ -1210,12 +1416,56 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   }
 
   // Loose equality against `null` / `undefined` (`x != null`, `x == undefined`)
-  // has exact, coercion-free semantics in ECMA-262: `x == null` iff `x === null || x === undefined`.
+  // has exact, coercion-free semantics in ECMA-262 §7.2.14 (+ Annex B §B.3.6.2
+  // for `document.all` / `HTMLAllCollection`): `x == null` iff `x` is `null`,
+  // `undefined`, or an `[[IsHTMLDDA]]` object.
   if ((op === '==' || op === '!=') && (lit === null || lit === undefined)) {
     const excludeNullish = (op === '!=' && taken) || (op === '==' && !taken);
-    const refined = excludeNullish
-      ? D.refineNeq(D.refineNeq(varValue, null), undefined)
-      : D.join(D.refineEq(varValue, null), D.refineEq(varValue, undefined));
+    let refined;
+    if (excludeNullish) {
+      refined = D.refineNeq(D.refineNeq(varValue, null), undefined);
+    } else {
+      const nullishParts = [];
+      const vars = D.disjunctVariants(varValue);
+      for (let vi = 0; vi < vars.length; vi++) {
+        const v = vars[vi];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE) {
+          if (v.value === null || v.value === undefined) nullishParts.push(v);
+        } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
+          const kept = v.values.filter(x => x === null || x === undefined);
+          if (kept.length === 1) {
+            let nv = D.concrete(kept[0], kept[0] === null ? 'null' : 'undefined', v.provenance, v.labels);
+            if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
+            if (v.formula) nv = D.withFormula(nv, v.formula);
+            nullishParts.push(nv);
+          } else if (kept.length > 1) {
+            let nv = D.oneOf(kept, null, v.provenance, v.labels);
+            if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
+            if (v.formula) nv = D.withFormula(nv, v.formula);
+            nullishParts.push(nv);
+          }
+        } else if (v.kind === D.V.OBJECT) {
+          if (v.typeName === 'HTMLAllCollection') nullishParts.push(v);
+        } else if (v.kind === D.V.OPAQUE) {
+          if (v.typeName === 'HTMLAllCollection') {
+            nullishParts.push(v);
+          } else if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+                     v.typeName === 'Symbol' || v.typeName === 'BigInt' || v.typeName === 'Function' ||
+                     (typeof v.typeName === 'string' && v.typeName.startsWith('Global'))) {
+            // Provably non-nullish.
+          } else {
+            let nv = D.oneOf([null, undefined], null, v.provenance, v.labels);
+            if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
+            if (v.formula) nv = D.withFormula(nv, v.formula);
+            nullishParts.push(nv);
+          }
+        }
+      }
+      refined = nullishParts.length === 0
+        ? D.bottom()
+        : (nullishParts.length === 1 ? nullishParts[0] : D.joinMany(nullishParts, db));
+    }
     if (refined === varValue) return state;
     state = D.setReg(state, varReg, refined);
     return refineClosureCellIfRead(state, defs, varReg, refined);
@@ -1368,6 +1618,11 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
             state = D.setReg(state, targetReg, narrowed);
             state = refineClosureCellIfRead(state, defs, targetReg, narrowed);
           }
+        } else if (targetVal && targetVal.kind !== D.V.BOTTOM) {
+          const tag = exactObjectToStringTag(state, targetVal, ctx);
+          if (tag !== null && (wantEq ? tag !== lit : tag === lit)) {
+            state = D.setReg(state, targetReg, D.bottom());
+          }
         }
       }
     }
@@ -1387,16 +1642,57 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   return state;
 }
 
+function resolveDynRef(state, defs, reg) {
+  if (reg == null) return null;
+  if (defs) {
+    const d = defs.get(reg);
+    if (d && d.op === OP.GET_PROP && d.propName === 'v') {
+      const cv = D.getReg(state, d.object);
+      if (cv && cv.kind === D.V.OBJECT && cv.objId && state.heap) {
+        const cell = D.overlayGet(state.heap, cv.objId);
+        if (cell && cell.kind === 'ClosureCell') {
+          return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
+        }
+      }
+    }
+  }
+  return { key: 'r:' + reg, reg, cellId: null };
+}
+
 // When refining a register produced by `GET_PROP(obj, prop)` (either a boxed
 // `ClosureCell.v`, a plain heap `Object` field, or a property on an `Opaque`
-// object like `JSON.parse(h).tab` / `ev.data.url`), propagate the refinement
-// onto the receiver so repeated property reads inside the guarded branch
-// (`if (ALLOWED.includes(d.tab)) el.innerHTML = d.tab;`) see the narrowed value.
+// object like `JSON.parse(h).tab` / `ev.data.url`) or `GET_INDEX(obj, key)` on
+// an ordinary Object/Array with a primitive key, propagate the refinement onto
+// the receiver / `state.dynIdx` so repeated reads inside the guarded branch
+// (`if (typeof o[k] === "object") use(o[k])`) see the narrowed value.
 function refineClosureCellIfRead(state, defs, reg, refinedVal) {
   if (!state || !defs) return state;
   const d = defs.get(reg);
-  if (!d || d.op !== OP.GET_PROP || typeof d.propName !== 'string') return state;
+  if (!d) return state;
   if (refinedVal && refinedVal.kind === D.V.BOTTOM) return state;
+  if (d.op === OP.GET_INDEX && !d.superProp && d.object != null && d.key != null) {
+    const rctx = defs._ctx || null;
+    const objVal = D.getReg(state, d.object);
+    const keyVal = D.getReg(state, d.key);
+    const meta = D.dynIdxKeyAndMeta(
+      rctx, state, objVal, keyVal,
+      resolveDynRef(state, defs, d.object),
+      resolveDynRef(state, defs, d.key),
+      false, null
+    );
+    if (meta) {
+      return D.setDynIdx(state, meta.dynKey, {
+        val: refinedVal,
+        objIds: meta.objIds,
+        coveredObjIds: meta.coveredObjIds,
+        partial: meta.partial,
+        regs: meta.regs,
+        cells: meta.cells,
+      });
+    }
+    return state;
+  }
+  if (d.op !== OP.GET_PROP || typeof d.propName !== 'string') return state;
   const recvVal = D.getReg(state, d.object);
   if (!recvVal) return state;
   if (recvVal.kind === D.V.OBJECT && recvVal.objId && state.heap) {

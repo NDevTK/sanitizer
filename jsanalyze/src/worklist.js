@@ -450,6 +450,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
         path: mergedPath,
         throws: merged.throws,
         mutationEpoch: merged.mutationEpoch,
+        dynIdx: merged.dynIdx,
         assumptionIds: Object.freeze(mergedIds),
         _fromBlock: nextFrom,
       });
@@ -515,7 +516,9 @@ async function analyseFunction(module, fn, initialState, ctx) {
   const isCallbackJob = depth === 0 && !!module && fn !== module.top;
   ctx._walkDepth = depth + 1;
   if (!ctx._fnStack) ctx._fnStack = [];
+  if (!ctx._fnActStack) ctx._fnActStack = [];
   ctx._fnStack.push(fn);
+  ctx._fnActStack.push(++ctx._fnActSeq);
   const savedJobKey = ctx._jobKey || null;
   const savedInvalidated = ctx._jobInvalidated || null;
   if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
@@ -528,6 +531,7 @@ async function analyseFunction(module, fn, initialState, ctx) {
     return GEN.leaveJobResult(ctx, entryState, result);
   } finally {
     ctx._fnStack.pop();
+    ctx._fnActStack.pop();
     if (depth === 0) {
       ctx._jobKey = savedJobKey;
       ctx._jobInvalidated = savedInvalidated;

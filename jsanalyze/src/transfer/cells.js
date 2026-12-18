@@ -67,6 +67,7 @@ function createCells(deps) {
     if (!state._frozen) {
       state.heap.own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
+      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
       return state;
     }
     const newHeap = D.overlaySet(state.heap, objId, finalCell);
@@ -95,6 +96,7 @@ function createCells(deps) {
     if (!state._frozen) {
       state.heap.own.set(objId, tagged);
       state.heap._ver = (state.heap._ver || 0) + 1;
+      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
       return state;
     }
     const newHeap = D.overlaySet(state.heap, objId, tagged);
@@ -117,6 +119,7 @@ function createCells(deps) {
     if (!state._frozen) {
       state.heap.own.set(objId, newCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
+      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
       return state;
     }
     return D.deriveState(state, { heap: D.overlaySet(state.heap, objId, newCell) });

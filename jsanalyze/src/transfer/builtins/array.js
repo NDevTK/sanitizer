@@ -1477,6 +1477,11 @@ function createArrayBuiltins(deps) {
                   TF.factsOfValue(splitSrc), needle.length === 1 ? needle : null, [replStr], true
                 ));
               }
+              if (needle === replStr && info.joinedElems &&
+                  info.joinedElems.sanitizedFor && info.joinedElems.sanitizedFor.size > 0) {
+                if (!ctx._joinedSplitMeta) ctx._joinedSplitMeta = new WeakMap();
+                ctx._joinedSplitMeta.set(outVal, Object.freeze({ sep: needle, elem: info.joinedElems }));
+              }
               return { state, value: outVal };
             }
             let labels = sepTaint.labels || D.EMPTY_LABELS;
@@ -2557,14 +2562,31 @@ function createArrayBuiltins(deps) {
             // is preserved and multi-iteration state mutations converge soundly.
             if (info.joinedElems) {
               const idxVal = D.interval(0, Infinity, loc, undefined, true);
+              const preFilterCell = (m === 'filter' && tv && tv.objId) ? D.overlayGet(state.heap, tv.objId) : null;
               let curState = state;
               let rvAcc = null;
               let iter = 0;
+              let filterKeptAcc = null;
+              let filterCanNarrow = (m === 'filter' || m === 'find' || m === 'findLast');
               while (true) {
                 const r = await invokeCalleeValue(
                   ctx, curState, instr, cb, cbThis,
                   [info.joinedElems, idxVal, tv], loc
                 );
+                if (filterCanNarrow) {
+                  if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
+                    for (let si = 0; si < r.splitOutputs.length; si++) {
+                      const sp = r.splitOutputs[si];
+                      if (!sp || D.truthiness(sp.value) === false) continue;
+                      if (!sp.param0) { filterCanNarrow = false; break; }
+                      filterKeptAcc = filterKeptAcc
+                        ? D.join(filterKeptAcc, sp.param0, ctx.typeDB)
+                        : sp.param0;
+                    }
+                  } else if (D.truthiness(r.value) !== false) {
+                    filterCanNarrow = false;
+                  }
+                }
                 const nextRv = rvAcc
                   ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
                   : r.value;
@@ -2594,11 +2616,26 @@ function createArrayBuiltins(deps) {
                 return { state: res.state, value: res.ref };
               }
               if (m === 'filter') {
-                const res = allocArrayFromValues(ctx, state, instr, 'afl', [info.joinedElems], null, loc);
+                const keptElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
+                const res = allocArrayFromValues(ctx, state, instr, 'afl', [keptElem], null, loc);
+                if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems &&
+                    preFilterCell && !preFilterCell.isSummary &&
+                    tv && tv.objId && D.overlayGet(res.state.heap, tv.objId) === preFilterCell) {
+                  const resCell = D.overlayGet(res.state.heap, res.ref.objId);
+                  if (resCell) {
+                    if (!ctx._filterMeta) ctx._filterMeta = new WeakMap();
+                    ctx._filterMeta.set(resCell, Object.freeze({
+                      srcId: tv.objId,
+                      srcCell: preFilterCell,
+                      keptElem,
+                    }));
+                  }
+                }
                 return { state: res.state, value: res.ref };
               }
               if (m === 'find' || m === 'findLast') {
-                return { state, value: D.join(info.joinedElems, D.concrete(undefined, undefined, loc)) };
+                const foundElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
+                return { state, value: D.join(foundElem, D.concrete(undefined, undefined, loc)) };
               }
               if (m === 'findIndex' || m === 'findLastIndex') {
                 return { state, value: D.interval(-1, Infinity, loc, undefined, true) };

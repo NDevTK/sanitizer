@@ -94,6 +94,10 @@
       <option value="rxjs-esm">External: RxJS 7.8.1 ESM Subject + pipe(map) (Safe Status vs Tainted Bio DOM XSS)</option>
       <option value="lodash-es-escape">External: lodash-es 4.17.21 escape() (Safe Escaped vs Raw DOM XSS, Zero unsafe-eval)</option>
       <option value="dequal-dlv-esm">External: dequal 2.0.3 + dlv 1.1.3 ESM (Deep Equality, Safe Role vs Tainted Bio XSS)</option>
+      <option value="change-case-esm">External: change-case 5.4.4 ESM (Safe camelCase/textContent vs Raw Bio DOM XSS)</option>
+      <option value="bytes-esm">External: bytes 3.1.2 ESM Size Parser (Numeric parse() Safe vs Tainted Note XSS)</option>
+      <option value="tiny-emitter-esm">External: tiny-emitter 2.1.0 ESM Event Bus (Channel Isolation + DOM XSS PoC)</option>
+      <option value="slugify-esm">External: slugify 1.6.6 ESM (Safe Literal Slug vs javascript: URL Scheme Bypass)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -104,12 +108,20 @@
       <option value="cve-jquery-331-extend-pp">Insecure: jQuery 3.3.1 $.extend(true, ...) Prototype Pollution (CVE-2019-11358)</option>
       <option value="cve-merge-proto-pollution">Insecure: merge 1.2.1 merge.recursive() Prototype Pollution (CVE-2018-16469)</option>
       <option value="cve-nested-property-proto-pollution">Insecure: nested-property 0.0.5 set() Prototype Pollution (CVE-2020-7715)</option>
+      <option value="cve-flat-proto-pollution">Insecure: flat 5.0.0 unflatten() Prototype Pollution -&gt; DOM XSS (CVE-2020-36632)</option>
+      <option value="cve-defaults-deep-proto-pollution">Insecure: defaults-deep 0.2.0 Deep-Merge Prototype Pollution (CVE-2019-10747)</option>
+      <option value="cve-undefsafe-proto-pollution">Insecure: undefsafe 2.0.2 Path Write Prototype Pollution (CVE-2019-10795)</option>
+      <option value="cve-dot-object-proto-pollution">Insecure: dot-object 2.1.2 dot.str() Prototype Pollution (CVE-2019-10793)</option>
       <option value="cve-dot-template-rce">Insecure: doT 1.1.3 Template Code Injection -&gt; new Function() (CWE-94)</option>
       <option value="cve-underscore-template-rce">Insecure: Underscore 1.12.0 _.template() Code Injection (CVE-2021-23358)</option>
       <option value="cve-eta-template-rce">Insecure: Eta 2.2.0 Template Code Injection -&gt; new Function() (CWE-94)</option>
+      <option value="cve-ejs-316-template-rce">Insecure: EJS 3.1.6 ejs.render() Template Code Injection -&gt; new Function() (CVE-2022-29078)</option>
+      <option value="cve-squirrelly-750-template-rce">Insecure: Squirrelly 7.5.0 Sqrl.Render() Template Code Injection (CVE-2021-32819)</option>
+      <option value="cve-blueimp-tmpl-rce">Insecure: blueimp-tmpl 3.20.0 Template Code Injection -&gt; new Function() (CWE-94)</option>
       <option value="cve-xss-filters-context">Insecure: xss-filters 1.2.7 Wrong-Context Escaper Misuse (3 Context PoCs)</option>
       <option value="cve-he-decode-context-xss">Insecure: he 1.2.0 Unsafe he.decode() -&gt; innerHTML &amp; he.encode() -&gt; href Misuse</option>
       <option value="cve-url-parse-redirect">Insecure: url-parse 1.5.2 Unsafe Redirect -&gt; location.href (CVE-2022-0686)</option>
+      <option value="cve-urijs-1191-open-redirect">Insecure: URI.js 1.19.1 Unsafe new URI(next) -&gt; href Redirect/XSS (CVE-2022-0613)</option>
       <option value="cve-marked-0319-sanitize">Insecure: Marked 0.3.19 Deprecated { sanitize: true } XSS (CVE-2018-1000210)</option>
       <option value="cve-jquery-341-html">Insecure: jQuery 3.4.1 Untrusted .html() -&gt; innerHTML &amp; Script Exec (CVE-2020-11022)</option>
     </optgroup>

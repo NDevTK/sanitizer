@@ -83,15 +83,15 @@ function createStringRegexpBuiltins(deps) {
         for (let i = n.items.length - 1; i >= 0; i--) {
           stack.push({ node: n.items[i], underOpt: fr.underOpt });
         }
-      } else if (n.type === 'alt' && Array.isArray(n.branches)) {
-        for (let i = n.branches.length - 1; i >= 0; i--) {
-          stack.push({ node: n.branches[i], underOpt: true });
+      } else if (n.type === 'alt' && Array.isArray(n.alts)) {
+        for (let i = n.alts.length - 1; i >= 0; i--) {
+          stack.push({ node: n.alts[i], underOpt: true });
         }
       } else if (n.type === 'quant') {
         const nextOpt = fr.underOpt || n.min === 0;
         if (n.body) stack.push({ node: n.body, underOpt: nextOpt });
-      } else if (n.type === 'lookaround') {
-        const nextOpt = fr.underOpt || n.neg;
+      } else if (n.type === 'look') {
+        const nextOpt = fr.underOpt || !!n.negate;
         if (n.body) stack.push({ node: n.body, underOpt: nextOpt });
       }
     }
@@ -1009,6 +1009,15 @@ function createStringRegexpBuiltins(deps) {
           return { state, value: res.ref };
         }
       }
+      const joinedMeta = (ctx && ctx._joinedSplitMeta && sepArg &&
+        sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
+        sepArg.value.length > 0 && (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined)))
+        ? ctx._joinedSplitMeta.get(tv)
+        : null;
+      const joinedElemSan = (joinedMeta && joinedMeta.sep === sepArg.value &&
+        joinedMeta.elem && joinedMeta.elem.sanitizedFor && joinedMeta.elem.sanitizedFor.size > 0)
+        ? joinedMeta.elem.sanitizedFor
+        : null;
       if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
           sepArg.value.length > 0 && tv.formula && tv.formula.expr &&
           tv.labels && tv.labels.size > 0) {
@@ -1033,7 +1042,9 @@ function createStringRegexpBuiltins(deps) {
             { splitIndex: i, splitSep: sepArg.value }
           );
           let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
-          ev = D.withSanitizedFor(ev, TF.propagate('substring', TF.factsOfValue(tv)));
+          let evSan = TF.propagate('substring', TF.factsOfValue(tv));
+          if (joinedElemSan) evSan = TF.unionFacts(joinedElemSan, evSan);
+          ev = D.withSanitizedFor(ev, evSan);
           elems.push(ev);
           if (i >= 1) maybeAbsent.push(String(i));
         }
@@ -1048,6 +1059,30 @@ function createStringRegexpBuiltins(deps) {
           const mapUpd = noLimit ? { meta: { splitSource: tv, splitSep: sepArg } } : null;
           const extra = maybeAbsent.length > 0 ? { maybeAbsentFields: D.freezeSet(maybeAbsent) } : null;
           state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, mapUpd, extra), false);
+        }
+        return { state, value: res.ref };
+      }
+      if (!sepArg || sepArg.kind === D.V.CONCRETE || sepArg.typeName === 'String' || sepReValue) {
+        let elemVal = D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);
+        let subFacts = TF.propagate('substring', TF.factsOfValue(tv));
+        if (joinedElemSan) subFacts = TF.unionFacts(joinedElemSan, subFacts);
+        if (subFacts) elemVal = D.withSanitizedFor(elemVal, subFacts);
+        if (sepReValue) {
+          const sepParsed = RX.parseValue(sepReValue);
+          if (!sepParsed || !sepParsed.ok || (sepParsed.groupCount || 0) > 0) {
+            elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
+          }
+        }
+        const res = allocArrayFromValues(ctx, state, instr, 'spl', [elemVal], null, loc);
+        state = res.state;
+        if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
+            sepArg.value.length > 0 && (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined))) {
+          const sc = D.overlayGet(state.heap, res.ref.objId);
+          if (sc) {
+            state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {
+              meta: { splitSource: tv, splitSep: sepArg },
+            }), false);
+          }
         }
         return { state, value: res.ref };
       }
@@ -2718,6 +2753,66 @@ function createStringRegexpBuiltins(deps) {
             return allocRegExpIterator(ctx, state, instr, 'remall', [arr.ref], false, loc);
           }
           return { state, value: D.join(arr.ref, D.concrete(null, 'null', loc)) };
+        }
+      }
+      // (d) Sound structural fallback for non-concrete `String.match(re)` / `RegExp.exec(str)`
+      // when no symbolic capture-group formula was attached (e.g. elements of `s.split(/.../)`).
+      // ECMA-262 §22.2.5.2 / §22.2.5.8: returns `Array | null` (global `match`: `String[] | null`;
+      // non-global `match` / `exec`: `[full, g1, ..., gN]` with `index` and `input`, or `null`).
+      if (!isMatchAll && reInfo && !reTampered && strVal) {
+        const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
+        const subSan = strVal.sanitizedFor ? TF.propagate('substring', strVal.sanitizedFor) : null;
+        let baseStr = D.opaque(chainIds, 'String', loc, strVal.labels);
+        if (subSan) baseStr = D.withSanitizedFor(baseStr, subSan);
+        let nullVal = D.concrete(null, 'null', loc, strVal.labels);
+        if (chainIds.length > 0) nullVal = D.withAssumptionIds(nullVal, chainIds);
+        if (m === 'match' && reFlags.indexOf('g') !== -1) {
+          const arr = allocArrayFromValues(ctx, state, instr, 'rmg', [baseStr], null, loc);
+          return { state: arr.state, value: D.disjunct([arr.ref, nullVal], loc) };
+        }
+        const parsedM = RX.parseValue(reInfo.value);
+        if (parsedM && parsedM.ok && parsedM.ast) {
+          const grpNodes = RX.captureGroups(parsedM.ast);
+          const optGroups = optionalCaptureGroupIndices(parsedM.ast);
+          const capCount = parsedM.groupCount || 0;
+          const elems = new Array(capCount + 1);
+          elems[0] = baseStr;
+          const namedFields = Object.create(null);
+          let hasNamed = false;
+          const undefVal = D.concrete(undefined, 'undefined', loc);
+          for (let gi = 1; gi <= capCount; gi++) {
+            const gNode = grpNodes[gi];
+            let cv = baseStr;
+            if (gNode && gNode.body && strVal.labels && strVal.labels.size > 0) {
+              const gFacts = TF.unionFacts(
+                TF.factsFromRegexNode(gNode.body, parsedM.flags) || null,
+                subSan
+              );
+              if (gFacts) {
+                cv = D.withSanitizedFor(D.opaque(chainIds, 'String', loc, strVal.labels), gFacts);
+              }
+            }
+            if (optGroups.has(gi)) {
+              cv = D.disjunct([cv, undefVal], loc);
+            }
+            elems[gi] = cv;
+            if (gNode && gNode.name) {
+              namedFields[gNode.name] = cv;
+              hasNamed = true;
+            }
+          }
+          const arr = allocArrayFromValues(ctx, state, instr, 'rms', elems, elems.length, loc);
+          state = arr.state;
+          state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+          state = writeHeapField(state, arr.ref.objId, 'input', strVal);
+          if (hasNamed) {
+            const gId = siteObjId(ctx, state, instr, 'rmsg');
+            state = writeHeapCell(state, gId, Object.freeze({
+              kind: 'Object', fields: Object.freeze(namedFields), typeName: null, origin: loc,
+            }));
+            state = writeHeapField(state, arr.ref.objId, 'groups', D.objectRef(gId, null, loc));
+          }
+          return { state, value: D.disjunct([arr.ref, nullVal], loc) };
         }
       }
     }

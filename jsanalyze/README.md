@@ -315,10 +315,10 @@ jsanalyze/
 │   │   ├── kinds.js           Leaf `V` value-kind enum
 │   │   ├── positional-facts.js Pure positional HTML/URL summary merge & lattice order
 │   │   ├── hamt.js            Persistent 32-way bitmap-indexed HAMT overlays (`O(log_32 N)`)
-│   │   ├── product.js         Declarative 25-facet `SEMANTIC_FACETS` + covariant `typeNames`
+│   │   ├── product.js         Declarative 29-facet `SEMANTIC_FACETS` + covariant `typeNames`
 │   │   ├── value.js           Value lattice, constructors, refiners, join/widen/leq
 │   │   ├── heap.js            Field-sensitive heap cells with disjoint compartments & denotation
-│   │   └── state.js           `State` lattice, path algebra & `liveStateSubsumes`
+│   │   └── state.js           `State` lattice, path algebra, `dynIdx` & `liveStateSubsumes`
 │   ├── pipeline/
 │   │   ├── prepare.js         Input normalization, HTML extraction, external & ES import plan
 │   │   ├── context.js         Canonical `AnalysisContext` schema & factory
@@ -391,7 +391,7 @@ jsanalyze/
 │   └── build-bundle.js        Bundles src/ (+ consumers/, or `--core-only`) into browser IIFE
 ├── browser-bundle.js          Self-contained browser IIFE (`globalThis.Jsanalyze`)
 ├── test/
-│   ├── run.js                 Zero-dependency test runner (84 suites, 1,468 tests)
+│   ├── run.js                 Zero-dependency test runner (84 suites, 1,469 tests)
 │   ├── no-caps.test.js        Enforces catch-free, cap-free engine invariants
 │   ├── architecture-boundary.test.js  Enforces D11.1 boundary, acyclic graph, exports & modularity
 │   ├── architecture-design.test.js    Verifies HAMT, ValueView, EffectSummary, SmtSolver, TypeDB, EditTree, immutability
@@ -426,7 +426,7 @@ No external JS parser script is required.
 ## Development & Testing
 
 ```sh
-# Run the full test suite (84 test files, 1,468 tests; no npm install required)
+# Run the full test suite (84 test files, 1,469 tests; no npm install required)
 node jsanalyze/test/run.js
 
 # Rebuild the browser bundle after editing src/ or consumers/

@@ -5753,6 +5753,350 @@ const tests = [
         'scalar-to-Array normalizing recursive setPath must enter array worker and flag prototype pollution (1 flow)');
     },
   },
+  {
+    name: 'design 60: D74 sound formulaForValue/!unop, may-throw applyNew & callee heap split, partial-receiver dynIdx, Array.length uint32, hasOwn/ownKeyOf activation identity, filter-length narrowing & JSON.parse OneOf folding',
+    async fn() {
+      const api = require('../src/index.js');
+
+      // 1. Formula-less tainted values MUST NOT alias via a shared page-scoped symbol in Z3,
+      //    and `!(...)` on non-formula values must not fabricate contradictory symbols.
+      const rNoAlias = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('s') || '';
+        const parts = raw.split(/[\\r\\n]+/);
+        const a = parts[0] || '';
+        const b = parts[1] || '';
+        if (a.trim() === '"' && b.trim() !== '"') {
+          document.getElementById('out').innerHTML = a;
+        }
+      `, { z3: true });
+      assertEqual(rNoAlias.partial, false, 'distinct formula-less split pieces must not partial');
+      assertEqual(rNoAlias.taintFlows.length, 1,
+        'distinct formula-less split pieces must not alias in Z3 (1 reachable flow)');
+
+      // 2. applyNew may-throw constructor preserves post-throw-check writes on normal path
+      //    AND propagates pre-throw mutations into enclosing catch block.
+      const rCtorNormal = await api.analyze(`
+        function Box(v) {
+          if (v === null) throw new Error('null');
+          this.val = v;
+        }
+        const q = new URLSearchParams(location.search).get('q');
+        const b = new Box(q);
+        document.getElementById('out').innerHTML = b.val;
+      `, { z3: false });
+      assertEqual(rCtorNormal.taintFlows.length, 1,
+        'may-throw constructor must preserve this.val written after throw check on normal path (1 flow)');
+
+      const rCtorCatch = await api.analyze(`
+        const log = {};
+        function Box(v) {
+          log.seen = v;
+          if (v) throw new Error('boom');
+        }
+        const q = new URLSearchParams(location.search).get('q') || '';
+        try { new Box(q); } catch (e) { document.getElementById('out').innerHTML = log.seen; }
+      `, { z3: false });
+      assertEqual(rCtorCatch.taintFlows.length, 1,
+        'may-throw constructor must preserve pre-throw mutations visible in catch block (1 flow)');
+
+      // 3a. state.dynIdx positive: guarded write + read excludes Object.prototype / GlobalObjectCtor.
+      const rDynIdxSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k1 = p.get('k1') || 'a';
+        const k2 = p.get('k2') || 'b';
+        const val = p.get('val') || '';
+        const root = {};
+        if (k1 !== '__proto__') {
+          if (!root[k1] || typeof root[k1] !== 'object') root[k1] = {};
+          const next = root[k1];
+          next[k2] = val;
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rDynIdxSafe.taintFlows.length, 0,
+        'dynIdx guarded write + read must exclude GlobalObjectCtor and prove 0 pollution flows');
+
+      // 3b. state.dynIdx negative soundness: alias mutation invalidates dynIdx.
+      const rDynIdxAlias = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const obj = { a: 'safe' };
+        const alias = obj;
+        if (obj[k] === 'safe') {
+          alias[k] = p.get('evil') || '';
+          document.getElementById('out').innerHTML = obj[k];
+        }
+      `, { z3: false });
+      assertEqual(rDynIdxAlias.taintFlows.length, 1,
+        'alias write alias[k] = evil must invalidate dynIdx and flag XSS (1 flow)');
+
+      // 3c. Partial-receiver dynIdx negative soundness: stateful getter variant inside Disjunct re-evaluates fresh.
+      const rDynIdxGetter = await api.analyze(`
+        let n = 0;
+        const evil = { get x() { return n++ === 0 ? {} : location.hash; } };
+        const o = Math.random() > 0.5 ? {} : evil;
+        const k = 'x';
+        if (typeof o[k] === 'object') {
+          document.getElementById('out').innerHTML = o[k];
+        }
+      `, { z3: false });
+      assertEqual(rDynIdxGetter.taintFlows.length, 1,
+        'partial coveredObjIds dynIdx must still invoke uncovered stateful getter fresh (1 flow)');
+
+      // 3d. ECMA-262 §10.4.2.4 ArraySetLength negative soundness: arr[k] = [] keeps uint32 number reachable.
+      const rArrLenSound = await api.analyze(`
+        const arr = [];
+        const k = new URLSearchParams(location.search).get('k') || '0';
+        arr[k] = [location.hash];
+        if (typeof arr[k] === 'number') {
+          document.getElementById('out').innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rArrLenSound.taintFlows.length, 1,
+        'arr[k] = [] with k potentially "length" must keep uint32 number reachable per ECMA-262 §10.4.2.4 (1 flow)');
+
+      // 4. Aliased Object.prototype.hasOwnProperty.call narrowing (positive + negative).
+      const rHasOwnSafe = await api.analyze(`
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const p = new URLSearchParams(location.search);
+        const k1 = p.get('k1') || 'a';
+        const k2 = p.get('k2') || 'b';
+        const val = p.get('val') || '';
+        const o = { a: { b: 'ok' } };
+        if (hasOwn.call(o, k1)) {
+          const sub = o[k1];
+          if (sub && typeof sub === 'object') sub[k2] = val;
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rHasOwnSafe.taintFlows.length, 0,
+        'aliased Object.prototype.hasOwnProperty.call(o, k1) must narrow o[k1] to own properties (0 flows)');
+
+      const rHasOwnTainted = await api.analyze(`
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const p = new URLSearchParams(location.search);
+        const o = { a: p.get('bio') || '' };
+        const k = p.get('k') || 'a';
+        if (hasOwn.call(o, k)) {
+          document.getElementById('out').innerHTML = o[k];
+        }
+      `, { z3: false });
+      assertEqual(rHasOwnTainted.taintFlows.length, 1,
+        'hasOwn narrowing must preserve tainted own-property values (1 flow)');
+
+      // 5. Object.keys ownKeyOf positive + 4 negative-soundness cases (delete, diff obj, recursion, ClosureCell reassign).
+      const rOwnKeysSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k2 = p.get('k2') || 'b';
+        const val = p.get('val') || '';
+        const src = { a: { x: 1 } };
+        Object.keys(src).forEach((k) => {
+          const sub = src[k];
+          if (sub && typeof sub === 'object') sub[k2] = val;
+        });
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rOwnKeysSafe.taintFlows.length, 0,
+        'Object.keys(src) ownKeyOf must exclude inherited Object.prototype/GlobalObjectCtor (0 flows)');
+
+      const rOwnKeysDelDefProp = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const v = p.get('v') || '';
+        const o = {};
+        Object.defineProperty(o, k, { value: 'x', enumerable: true, configurable: true });
+        const ks = Object.keys(o);
+        delete o[k];
+        const sub = o[ks[0]];
+        if (sub && typeof sub === 'object') sub.polluted = v;
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rOwnKeysDelDefProp.taintFlows.length, 1,
+        'Object.defineProperty(o, k) + delete o[k] must invalidate ownKeyOf and flag __proto__ read (1 flow)');
+
+      const rOwnKeysDelCtor = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const v = p.get('v') || '';
+        const o = {};
+        o[k] = 'x';
+        const ks = Object.keys(o);
+        delete o[k];
+        const sub = o[ks[0]];
+        if (sub && sub.prototype) sub.prototype.polluted = v;
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rOwnKeysDelCtor.taintFlows.length, 1,
+        'o[k]="x" + delete o[k] must invalidate ownKeyOf and flag inherited constructor.prototype pollution (1 flow)');
+
+      const rOwnKeysTaintedKey = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = {};
+        o[k] = 'safe';
+        document.getElementById('out').innerHTML = Object.keys(o)[0];
+      `, { z3: false });
+      assertEqual(rOwnKeysTaintedKey.taintFlows.length, 1,
+        'Object.keys(o) must preserve key taint from computedWriteKey even when values are untainted (1 flow)');
+
+      const rOwnKeysDiffObj = await api.analyze(`
+        const o1 = {};
+        const raw = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        const arg = Math.random() > 0.5 ? o1 : raw;
+        const ks = Object.keys(arg);
+        const sub = o1[ks[0]];
+        if (sub && typeof sub === 'object') sub.polluted = new URLSearchParams(location.search).get('v') || '';
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rOwnKeysDiffObj.taintFlows.length, 1,
+        'same-receiver ownKeyOf token from arg must NOT suppress inherited read on distinct object o1 (1 flow)');
+
+      const rOwnKeysRec = await api.analyze(`
+        function f(e, depth) {
+          if (depth === 0) return Object.keys(e)[0];
+          const k = f(JSON.parse(new URLSearchParams(location.search).get('p') || '{}'), 0);
+          const sub = e[k];
+          if (sub && typeof sub === 'object') sub.polluted = new URLSearchParams(location.search).get('v') || '';
+        }
+        f({}, 1);
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rOwnKeysRec.taintFlows.length, 1,
+        'recursive inner activation ownKeyOf token must NOT match outer activation receiver (1 flow)');
+
+      const rOwnKeysReassign = await api.analyze(`
+        let e = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        const ks = Object.keys(e);
+        const swap = () => { e = {}; };
+        swap();
+        const sub = e[ks[0]];
+        if (sub && typeof sub === 'object') sub.polluted = new URLSearchParams(location.search).get('v') || '';
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rOwnKeysReassign.taintFlows.length, 1,
+        'reassigning captured ClosureCell e after Object.keys(e) must invalidate ownKeyOf (1 flow)');
+
+      // 6. Nested short-circuit dead-operand elimination + relational `typeof x < "u"` + loose nullish narrowing.
+      const rRelTypeof = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k1 = p.get('k1') || 'a';
+        const k2 = p.get('k2') || 'b';
+        const val = p.get('val') || '';
+        const l = false;
+        const o = {};
+        if (k1 !== '__proto__') {
+          const d = Object.prototype.toString.call(o[k1]);
+          const a = d === '[object Object]' || d === '[object Array]';
+          if (!l && !a && typeof o[k1] < 'u') throw new Error('blocked');
+          if (o[k1] == null) o[k1] = {};
+          o[k1][k2] = val;
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rRelTypeof.taintFlows.length, 0,
+        'nested short-circuit + relational typeof o[k1] < "u" + loose o[k1] == null must prove 0 pollution flows');
+
+      // 7. RegExp alternation optionalCaptureGroupIndices + non-formula match fallback.
+      const rAltMatch = await api.analyze(`
+        const s = (new URLSearchParams(location.search).get('s') || '').split(/[\\r\\n]+/)[0] || '';
+        const m = s.match(/(foo)|(bar)/);
+        if (m && m[1] === undefined) {
+          document.getElementById('out').innerHTML = s;
+        }
+      `, { z3: false });
+      assertEqual(rAltMatch.taintFlows.length, 1,
+        'alternation capture group (foo)|(bar) must be optional (m[1] === undefined reachable -> 1 flow)');
+
+      // 8a. Array.prototype.filter + length-equality narrowing + split.join.split + normal/throw heap split (positive).
+      const rFilterSafe = await api.analyze(`
+        const blocked = ['__proto__', 'prototype', 'constructor'];
+        const isSafe = (seg) => blocked.indexOf(seg) === -1;
+        function checkPath(e, sep) {
+          const t = e.split(sep);
+          const n = t.filter(isSafe);
+          if (n.length !== t.length) throw new Error('blocked');
+          return t;
+        }
+        const p = new URLSearchParams(location.search);
+        const path = p.get('path') || 'a.b';
+        const val = p.get('val') || '';
+        const segs = checkPath(path, '.').join('.').split('.');
+        const o = {};
+        const sub = o[segs[0]];
+        if (sub && typeof sub === 'object') sub[segs[1]] = val;
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rFilterSafe.taintFlows.length, 0,
+        'filter + n.length !== t.length throw guard + split/join/split must prove 0 pollution flows');
+
+      // 8b. Array.prototype.filter length narrowing negative soundness: mutating source array invalidates _filterMeta.
+      const rFilterMutated = await api.analyze(`
+        const blocked = ['__proto__', 'prototype', 'constructor'];
+        const isSafe = (seg) => blocked.indexOf(seg) === -1;
+        const p = new URLSearchParams(location.search);
+        const path = p.get('path') || 'a.b';
+        const val = p.get('val') || '';
+        const t = path.split('.');
+        const n = t.filter(isSafe);
+        t[0] = p.get('raw') || '__proto__';
+        if (n.length !== t.length) throw new Error('blocked');
+        const o = {};
+        const sub = o[t[0]];
+        if (sub && typeof sub === 'object') sub[t[1]] = val;
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rFilterMutated.taintFlows.length, 1,
+        'mutating t between t.filter() and n.length !== t.length must invalidate _filterMeta and flag pollution (1 flow)');
+
+      // 8c. Normal/throw heap split negative soundness: catch block still observes un-narrowed pre-throw state.
+      const rThrowHeapCatch = await api.analyze(`
+        let escaped;
+        const blocked = ['__proto__', 'prototype', 'constructor'];
+        const isSafe = (seg) => blocked.indexOf(seg) === -1;
+        function checkPath(e) {
+          const t = e.split('.');
+          escaped = t;
+          const n = t.filter(isSafe);
+          if (n.length !== t.length) throw new Error('blocked');
+          return t;
+        }
+        const p = new URLSearchParams(location.search);
+        try {
+          checkPath(p.get('path') || 'a.b');
+        } catch (err) {
+          const o = {};
+          const sub = o[escaped[0]];
+          if (sub && typeof sub === 'object') sub[escaped[1]] = p.get('val') || '';
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rThrowHeapCatch.taintFlows.length, 1,
+        'catch block after throwing checkPath must still observe un-narrowed escaped array and flag pollution (1 flow)');
+
+      // 9. JSON.parse(OneOf) exact folding + invalid-variant mayThrow soundness.
+      const rJsonOneOf = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const u = k === 'a' ? 'true' : (k === 'b' ? 'false' : 'null');
+        const parsed = JSON.parse(u);
+        if (typeof parsed === 'object' && parsed !== null) {
+          document.getElementById('out').innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rJsonOneOf.taintFlows.length, 0,
+        'JSON.parse over OneOf("true", "false", "null") must fold to exact primitives (non-null object unreachable -> 0 flows)');
+
+      const rJsonOneOfThrow = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const u = k === 'a' ? 'true' : 'not-json';
+        try {
+          JSON.parse(u);
+        } catch (err) {
+          document.getElementById('out').innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rJsonOneOfThrow.taintFlows.length, 1,
+        'JSON.parse over OneOf containing invalid JSON must preserve mayThrow catch reachability (1 flow)');
+    },
+  },
 ];
 
 module.exports = { tests };

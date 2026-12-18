@@ -31,7 +31,6 @@ function createEvalOps(deps) {
     raiseGeneratorThrow,
     domCellRead,
     extractValueFormula,
-    formulaForValue,
     builtinProtoChain,
     builtinProtoId,
     builtinInstanceTypeOfCtor,
@@ -1827,10 +1826,13 @@ function createEvalOps(deps) {
       // the formula — we announce via unsolvable-math when that
       // matters.
       let resultFormula = null;
-      const operandFormula = formulaForValue(ctx, operand, loc);
+      const operandFormula = extractValueFormula(operand);
       if (operandFormula) {
         if (op === '!') {
-          resultFormula = SMT.mkNot(operandFormula);
+          if (operandFormula.isBool || operand.typeName === 'Boolean' ||
+              operand.typeName === 'String' || operand.typeName === 'Number') {
+            resultFormula = SMT.mkNot(operandFormula);
+          }
         } else if (op === '-') {
           resultFormula = SMT.mkArith('-', SMT.mkConst(0), operandFormula);
         } else if (op === '+') {

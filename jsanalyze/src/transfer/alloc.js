@@ -1058,6 +1058,7 @@ function createAlloc(deps) {
     if (!state._frozen) {
       state.heap.own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
+      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
       return D.setReg(state, instr.dest, ref);
     }
     const newHeap = D.overlaySet(state.heap, objId, finalCell);

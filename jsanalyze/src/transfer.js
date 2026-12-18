@@ -981,7 +981,6 @@ const {
   DOM_ROOT_TYPES,
   allocSourceSym,
   recordSourceDelivery,
-  sourceDeliveryForLabel,
   instrLoc,
   domCellKey,
   domStateField,
@@ -1042,7 +1041,7 @@ const {
   'ERROR_CTORS', 'DEFAULT_ITERATOR_METHOD',
   'hasOwn', 'dbType', 'mergeLabelSets', 'unwrapPromiseValue',
   'markMayThrow', 'markDefiniteThrow', 'instrLoc', 'raiseGeneratorThrow',
-  'domCellRead', 'extractValueFormula', 'formulaForValue',
+  'domCellRead', 'extractValueFormula',
   'builtinProtoChain', 'builtinProtoId', 'builtinInstanceTypeOfCtor', 'propLookupForVariant',
   'resolveProxyChain', 'invokeCalleeValue', 'isArrayCell', 'inspectArrayCell',
   'isSetCell', 'isGeneratorCell', 'isMapCell',
@@ -1065,7 +1064,7 @@ const {
   'mergeLabelSets', 'unwrapPromiseValue', 'collectReachableHeapTaint',
   'iteratedElementTypeForValue', 'siteObjId', 'resolveDomIndexTagSet',
   'intersectTagSets', 'resolveSelectorElementTypes', 'allocSourceSym',
-  'recordSourceDelivery', 'sourceDeliveryForLabel', 'domCellKey',
+  'recordSourceDelivery', 'domCellKey',
   'domStateField', 'domCellRead', 'readTypeToSort', 'sourceLabelToReason',
   'extractValueFormula', 'attributeTaintSources', 'resolveCallDescriptor',
   'isClosedShapeCell', 'writeHeapField', 'domPoolWrite',
@@ -1113,7 +1112,7 @@ const {
   'domPoolKindOfProp', 'domPoolWrite', 'domStateFallbackRead',
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
-  'invokeCalleeValue', 'siteObjId',
+  'invokeCalleeValue', 'siteObjId', 'getFunctionById',
 ])));
 
 const {
@@ -1217,6 +1216,7 @@ const {
   'materializeCustomIterable', 'maybeEmitDynamicDomWriteSink', 'mergeLabelSets',
   'mergeOpaqueSourceIntoFields', 'parseSimpleCaptureRegex', 'promiseBoxFor',
   'promiseResolvedWith', 'promiseResolverValues', 'propLookupForVariant',
+  'resolveOwnKeyRefToken',
   'raiseGeneratorThrow', 'recordDynamicOpaqueWrite', 'recordSourceDelivery', 'replaceHeapCell',
   'resolveCallReturnViaDB', 'resolveProxyChain', 'serializeUrlSearchParamsValue',
   'siteObjId', 'unwrapPromiseValue', 'withPromiseBox', 'withSpreadTail',

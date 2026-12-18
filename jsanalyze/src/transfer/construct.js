@@ -2520,6 +2520,7 @@ function createConstruct(deps) {
       } finally {
         popFrameEnv(ctx, savedFrame);
       }
+      const preCtorHeap = calleeInit.heap;
       if (calleeResult && calleeResult.exitState) {
         newState = D.withHeap(newState, calleeResult.exitState.heap);
         lastExitState = calleeResult.exitState;
@@ -2529,12 +2530,54 @@ function createConstruct(deps) {
       if (calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM) {
         anyThrownVal = anyThrownVal ? D.join(anyThrownVal, calleeResult.thrownValue) : calleeResult.thrownValue;
         markEscapedArgsValue(ctx, calleeResult.thrownValue, true);
-        if (calleeResult.thrownHeap) {
-          newState = D.withHeap(newState, calleeResult.thrownHeap);
-        }
         if (calleeResult.alwaysThrows) {
+          if (calleeResult.thrownHeap) {
+            newState = D.withHeap(newState, calleeResult.thrownHeap);
+          }
           newState = markDefiniteThrow(ctx, newState, calleeResult.thrownValue, loc);
           return { state: newState, value: D.bottom() };
+        }
+        if (calleeResult.thrownHeap && calleeResult.thrownHeap !== newState.heap) {
+          const tDelta = D.overlaysDelta(calleeResult.thrownHeap, preCtorHeap);
+          let heapUpdates = null;
+          for (const k of tDelta.keys) {
+            const tc = D.overlayGet(calleeResult.thrownHeap, k);
+            if (!tc) continue;
+            const pc = D.overlayGet(preCtorHeap, k);
+            if (tc === pc) continue;
+            const sc = D.overlayGet(newState.heap, k);
+            if (tc === sc) continue;
+            if (!pc || !sc) {
+              const merged = sc ? D.joinObject(sc, tc, null, null, { typeDB: ctx.typeDB }) : tc;
+              if (merged !== sc) {
+                if (!heapUpdates) heapUpdates = new Map();
+                heapUpdates.set(k, merged);
+              }
+              continue;
+            }
+            if (!tc.fields) continue;
+            let nf = null;
+            for (const f in tc.fields) {
+              const tv = tc.fields[f];
+              const sv = sc.fields ? sc.fields[f] : undefined;
+              if (tv === sv) continue;
+              const pv = pc.fields ? pc.fields[f] : undefined;
+              if (tv === pv || (tv && pv && D.equals(tv, pv))) continue;
+              const jv = (sv && tv) ? D.join(sv, tv, ctx.typeDB) : (tv || sv);
+              if (jv !== sv) {
+                if (!nf) nf = Object.assign(Object.create(null), sc.fields || null);
+                nf[f] = jv;
+              }
+            }
+            if (nf) {
+              const updated = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nf) }));
+              if (!heapUpdates) heapUpdates = new Map();
+              heapUpdates.set(k, updated);
+            }
+          }
+          if (heapUpdates) {
+            newState = D.withHeap(newState, D.overlayMergeMap(newState.heap, heapUpdates));
+          }
         }
         newState = D.addPendingThrown(newState, calleeResult.thrownValue);
       } else if (calleeResult && calleeResult.mayThrow) {

@@ -2968,7 +2968,14 @@ function createInterproc(deps) {
     // parent is the caller's original heap (or a heapClean
     // pure cache hit), there are no new writes and we keep
     // the caller's heap reference unchanged.
-    const preCallState = (hasDiscriminatedExitSplits || hasStrongerExitPath || hasParamSanPostCond) ? D.freezeState(state) : null;
+    const mayHaveThrownHeap = !!(
+      !calleeFn.isAsync && !calleeFn.isGenerator &&
+      calleeResult && !calleeResult.alwaysThrows &&
+      (calleeResult.mayThrow || hasCalleeThrown) &&
+      ((isFpHit && calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
+        (calleeResult.thrownHeap && calleeResult.thrownHeap !== state.heap))
+    );
+    const preCallState = (hasDiscriminatedExitSplits || hasStrongerExitPath || hasParamSanPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
     if (cacheHit && calleeResult && calleeResult.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
@@ -3023,11 +3030,16 @@ function createInterproc(deps) {
       });
       state = writeHeapCell(state, calleeEnvCellId, envCell);
     }
-    const normalPostState = ((hasStrongerExitPath || hasParamSanPostCond) && !hasDiscriminatedExitSplits) ? D.freezeState(state) : null;
+    const normalPostState = ((hasStrongerExitPath || hasParamSanPostCond || mayHaveThrownHeap) && !hasDiscriminatedExitSplits) ? D.freezeState(state) : null;
     // Merge only cells/fields that were actually created or modified along the
     // callee's throw path (relative to `preCallHeap`) so thrown error objects
     // and pre-throw mutations stay visible to enclosing `catch` blocks without
     // reverting strong updates performed along the callee's normal return path.
+    // Track `hasThrownHeapWeakening` whenever this merge modifies an existing
+    // cell in `normalPostState.heap` so synchronous callers receive a clean
+    // normal/throw split rather than letting throw-path state weaken the
+    // normal return heap (ECMA-262 §6.2.4 Completion Record separation).
+    let hasThrownHeapWeakening = false;
     if (calleeResult && isFpHit && calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
       let heapUpdates = null;
       for (const [k, tc] of calleeResult.thrownPatch) {
@@ -3039,6 +3051,7 @@ function createInterproc(deps) {
         if (!pc || !sc) {
           const merged = sc ? D.joinObject(sc, tc) : tc;
           if (merged !== sc) {
+            if (sc) hasThrownHeapWeakening = true;
             if (!heapUpdates) heapUpdates = new Map();
             heapUpdates.set(k, merged);
           }
@@ -3059,6 +3072,7 @@ function createInterproc(deps) {
           }
         }
         if (nf) {
+          hasThrownHeapWeakening = true;
           const updated = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nf) }));
           if (!heapUpdates) heapUpdates = new Map();
           heapUpdates.set(k, updated);
@@ -3080,6 +3094,7 @@ function createInterproc(deps) {
         if (!pc || !sc) {
           const merged = sc ? D.joinObject(sc, tc) : tc;
           if (merged !== sc) {
+            if (sc) hasThrownHeapWeakening = true;
             if (!heapUpdates) heapUpdates = new Map();
             heapUpdates.set(k, merged);
           }
@@ -3100,6 +3115,7 @@ function createInterproc(deps) {
           }
         }
         if (nf) {
+          hasThrownHeapWeakening = true;
           const updated = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nf) }));
           if (!heapUpdates) heapUpdates = new Map();
           heapUpdates.set(k, updated);
@@ -3302,13 +3318,22 @@ function createInterproc(deps) {
         }
         const vv = calleeResult.exitVariantReturns[vi] || D.concrete(undefined, undefined, loc);
         markEscapedArgsValue(ctx, vv, true);
-        splitOutputs.push({ state: vs, value: vv });
+        let splitParam0 = null;
+        if (!calleeFn.isAsync && !calleeFn.isGenerator &&
+            calleeFn.params && calleeFn.params.length > 0 && calleeFn.restParamIndex !== 0 &&
+            effectiveArgs && effectiveArgs[0]) {
+          const p0 = D.getReg(ev, calleeFn.params[0]);
+          if (p0 && p0.kind !== D.V.BOTTOM && D.leq(p0, effectiveArgs[0], ctx.typeDB)) {
+            splitParam0 = p0;
+          }
+        }
+        splitOutputs.push({ state: vs, value: vv, param0: splitParam0 });
       }
       if (splitOutputs.length >= 2) {
         return { state, value: returnValue, splitOutputs };
       }
     }
-    if ((hasStrongerExitPath || hasParamSanPostCond) && preCallState && normalPostState) {
+    if ((hasStrongerExitPath || hasParamSanPostCond || hasThrownHeapWeakening) && preCallState && normalPostState) {
       const applyParamAddedSan = (st) => {
         if (!hasParamSanPostCond) return st;
         let out = st;

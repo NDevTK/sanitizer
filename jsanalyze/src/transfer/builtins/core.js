@@ -1977,6 +1977,42 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
               return { state: built.state, value: built.value, mayThrow: false };
             }
           }
+          if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+            let accVal = null;
+            let anyThrew = false;
+            for (let oi = 0; oi < v.values.length; oi++) {
+              const ov = v.values[oi];
+              if (ov === null) {
+                let nv = D.concrete(null, 'null', loc, v.labels);
+                if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
+                accVal = accVal ? D.join(accVal, nv, ctx.typeDB) : nv;
+              } else if (typeof ov === 'boolean') {
+                let pv = D.concrete(ov, 'boolean', loc, v.labels);
+                if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
+                accVal = accVal ? D.join(accVal, pv, ctx.typeDB) : pv;
+              } else if (typeof ov === 'number' && Number.isFinite(ov)) {
+                const numVal = Object.is(ov, -0) ? 0 : ov;
+                let pv = D.concrete(numVal, 'number', loc, v.labels);
+                if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
+                accVal = accVal ? D.join(accVal, pv, ctx.typeDB) : pv;
+              } else if (typeof ov === 'string') {
+                const parsed = parseJsonSafe(ov);
+                if (!parsed.ok) {
+                  anyThrew = true;
+                } else {
+                  const built = materializeJsonValue(ctx, curState, instr, parsed.value, v.labels, v.assumptionIds, loc, 0);
+                  curState = built.state;
+                  accVal = accVal ? D.join(accVal, built.value, ctx.typeDB) : built.value;
+                }
+              } else {
+                anyThrew = true;
+              }
+            }
+            if (!accVal) {
+              return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+            }
+            return { state: curState, value: accVal, mayThrow: anyThrew };
+          }
           // JSON.parse unpacks strings, so do NOT carry sanitizedFor.
           // When parsing a bare symbolic attacker string (e.g. `JSON.parse(ev.data)`),
           // attach its parent formula + `jsonDecoded: true` so downstream field

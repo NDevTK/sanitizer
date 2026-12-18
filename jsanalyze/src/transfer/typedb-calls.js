@@ -29,7 +29,6 @@ function createTypedbCalls(deps) {
     resolveSelectorElementTypes,
     allocSourceSym,
     recordSourceDelivery,
-    sourceDeliveryForLabel,
     domCellKey,
     domStateField,
     domCellRead,
@@ -674,22 +673,17 @@ function createTypedbCalls(deps) {
   }
 
   // formulaForValue — coerce a Value to its SMT formula.
+  // Only returns a formula that is genuinely attached to `value` or
+  // derivable from a concrete primitive literal. Never synthesizes a
+  // shared page-scoped symbol for an unrelated formula-less opaque
+  // value, because doing so would unsoundly alias distinct runtime values
+  // (e.g. separate regex capture groups or split elements) in Z3.
   function formulaForValue(ctx, value, loc) {
     if (!value) return null;
     const directF = extractValueFormula(value);
     if (directF) return directF;
     const concrete = formulaOf(value);
     if (concrete) return concrete;
-    if (value.kind === D.V.OPAQUE && value.labels && value.labels.size > 0) {
-      for (const lab of value.labels) {
-        const reason = sourceLabelToReason(lab);
-        if (reason) {
-          const scope = EPHEMERAL_SOURCE_LABELS.has(lab) ? 'call' : 'page';
-          return allocSourceSym(ctx, lab, loc, lab, 'String', scope,
-            { delivery: sourceDeliveryForLabel(ctx, lab) });
-        }
-      }
-    }
     return null;
   }
 

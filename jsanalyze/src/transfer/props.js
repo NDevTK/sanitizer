@@ -246,7 +246,82 @@ function createProps(deps) {
     domCellSyncDatasetWrite, domCellDeleteDatasetKey,
     resolveProxyChain,
     maybeRegisterOnEventHandler, replaceHeapCell, invokeCalleeValue, siteObjId,
+    getFunctionById,
   } = deps;
+
+  function resolveDynRef(ctx, state, reg) {
+    if (reg == null) return null;
+    const curFn = (ctx && ctx.module && ctx._currentFnId != null)
+      ? getFunctionById(ctx.module, ctx._currentFnId)
+      : null;
+    const defs = curFn && curFn._defs;
+    if (defs) {
+      const d = defs.get(reg);
+      if (d && d.op === OP.GET_PROP && d.propName === 'v') {
+        const cv = D.getReg(state, d.object);
+        if (cv && cv.kind === D.V.OBJECT && cv.objId && state.heap) {
+          const cell = D.overlayGet(state.heap, cv.objId);
+          if (cell && cell.kind === 'ClosureCell') {
+            return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
+          }
+        }
+      }
+    }
+    return { key: 'r:' + reg, reg, cellId: null };
+  }
+
+  function resolveOwnKeyRefToken(ctx, state, reg, allocate) {
+    const ref = resolveDynRef(ctx, state, reg);
+    if (!ref) return null;
+    if (ref.cellId != null) {
+      const cell = (state && state.heap) ? D.overlayGet(state.heap, ref.cellId) : null;
+      if (!cell) return null;
+      if (!ctx._ownKeyCellUids) {
+        if (!allocate) return null;
+        ctx._ownKeyCellUids = new WeakMap();
+      }
+      let uid = ctx._ownKeyCellUids.get(cell);
+      if (uid === undefined) {
+        if (!allocate) return null;
+        uid = ++ctx._ownKeyCellUidSeq;
+        ctx._ownKeyCellUids.set(cell, uid);
+      }
+      return 'cell:' + ref.cellId + '#' + uid;
+    }
+    if (ref.reg != null && ctx && ctx.module && ctx._currentFnId != null) {
+      const fnStack = ctx._fnStack;
+      const actStack = ctx._fnActStack;
+      if (!fnStack || !actStack || fnStack.length === 0 || fnStack.length !== actStack.length) return null;
+      let curFn = getFunctionById(ctx.module, ctx._currentFnId);
+      let curReg = ref.reg;
+      const seen = new Set();
+      while (curFn && curFn.captures && curFn.captures.length > 0 && !seen.has(curFn.id)) {
+        seen.add(curFn.id);
+        let matched = null;
+        for (let ci = 0; ci < curFn.captures.length; ci++) {
+          const cap = curFn.captures[ci];
+          if (cap && !cap.boxed && cap.innerReg === curReg && cap.definingFn && cap.outerReg) {
+            matched = cap;
+            break;
+          }
+        }
+        if (!matched) break;
+        curFn = matched.definingFn;
+        curReg = matched.outerReg;
+      }
+      if (!curFn) return null;
+      let actId = null;
+      for (let si = fnStack.length - 1; si >= 0; si--) {
+        if (fnStack[si] && fnStack[si].id === curFn.id) {
+          actId = actStack[si];
+          break;
+        }
+      }
+      if (actId == null) return null;
+      return 'reg:' + curFn.id + '#' + actId + ':' + curReg;
+    }
+    return null;
+  }
 
   function deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind) {
     if (!objVal || objVal.kind !== D.V.OBJECT || objVal.objId == null) {
@@ -302,8 +377,13 @@ function createProps(deps) {
       }
       nextCell = Object.freeze(nextObj);
     }
-    if (!isSym && (D.cellMeta(nextCell, 'splitSource') || D.cellMeta(nextCell, 'splitSep'))) {
-      nextCell = D.cellDeleteMeta(nextCell, 'splitSource', 'splitSep');
+    if (!isSym) {
+      if (D.cellMeta(nextCell, 'splitSource') || D.cellMeta(nextCell, 'splitSep')) {
+        nextCell = D.cellDeleteMeta(nextCell, 'splitSource', 'splitSep');
+      }
+      if (!D.cellMeta(nextCell, 'hasDeletedProp')) {
+        nextCell = D.cellWithMeta(nextCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+      }
     }
     if (nextCell.denseBounded) {
       const stripped = Object.assign({}, nextCell);
@@ -463,8 +543,17 @@ function createProps(deps) {
             }
           } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
-          } else if (vc && !isSymKey && (D.cellMeta(vc, 'splitSource') || D.cellMeta(vc, 'splitSep'))) {
-            nextState = replaceHeapCell(nextState, v.objId, D.cellDeleteMeta(vc, 'splitSource', 'splitSep'), false);
+          } else if (vc && !isSymKey) {
+            let nextVc = vc;
+            if (D.cellMeta(nextVc, 'splitSource') || D.cellMeta(nextVc, 'splitSep')) {
+              nextVc = D.cellDeleteMeta(nextVc, 'splitSource', 'splitSep');
+            }
+            if (!D.cellMeta(nextVc, 'hasDeletedProp')) {
+              nextVc = D.cellWithMeta(nextVc, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+            }
+            if (nextVc !== vc) {
+              nextState = replaceHeapCell(nextState, v.objId, nextVc, false);
+            }
           }
         } else if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell) {
           nextState = domCellDeleteSingletonKeys(ctx, nextState, v.domCell, strPatternOfKey(key));
@@ -1882,6 +1971,20 @@ function createProps(deps) {
       return D.setReg(state, instr.dest, D.bottom());
     }
     if (nullThrow === 'may') state = markMayThrow(state);
+    let dynEntry = null;
+    if (!instr.superProp && state.dynIdx) {
+      const oRef = resolveDynRef(ctx, state, instr.object);
+      const kRef = resolveDynRef(ctx, state, instr.key);
+      if (oRef && kRef) {
+        const dk = oRef.key + '\0' + kRef.key;
+        if (hasOwn(state.dynIdx, dk)) {
+          dynEntry = state.dynIdx[dk];
+          if (!dynEntry.partial) {
+            return D.setReg(state, instr.dest, dynEntry.val);
+          }
+        }
+      }
+    }
     if (obj && obj.kind === D.V.DISJUNCT) {
       // Disjunct of compiler-internal `KEY_LIST`s from `for (k in objOrNull)`:
       // the IR loop only indexes `%keys[%idx]` after guarding `%idx < %keys.length`,
@@ -1916,8 +2019,19 @@ function createProps(deps) {
       );
       const iterVariants = nonNullish.length > 0 ? nonNullish : obj.variants;
       let joined = null;
+      let usedDynCovered = false;
       let newState = state;
       for (const variant of iterVariants) {
+        if (dynEntry && variant && variant.kind === D.V.OBJECT && variant.objId &&
+            dynEntry.coveredObjIds && dynEntry.coveredObjIds.indexOf(variant.objId) !== -1) {
+          if (!usedDynCovered) {
+            usedDynCovered = true;
+            if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
+              joined = joined ? D.join(joined, dynEntry.val) : dynEntry.val;
+            }
+          }
+          continue;
+        }
         newState = await indexLookupForVariant(ctx, newState, variant, instr, loc, key);
         const v = D.getReg(newState, instr.dest);
         if (v && v.kind !== D.V.BOTTOM) {
@@ -1925,6 +2039,10 @@ function createProps(deps) {
         }
       }
       return D.setReg(newState, instr.dest, joined || D.bottom());
+    }
+    if (dynEntry && obj && obj.kind === D.V.OBJECT && obj.objId &&
+        dynEntry.coveredObjIds && dynEntry.coveredObjIds.indexOf(obj.objId) !== -1) {
+      return D.setReg(state, instr.dest, dynEntry.val);
     }
     return await indexLookupForVariant(ctx, state, obj, instr, loc, key);
   }
@@ -2288,7 +2406,19 @@ function createProps(deps) {
         // (`Object.prototype.constructor`): reading `obj[key]` on a plain object
         // inheriting from `Object.prototype` with an unguarded attacker-controlled
         // string key can resolve the object's [[Prototype]] or `%Object%`.
-        if (!isArrayCell && (cell.kind === 'Object' || cell.kind === 'object') && !cell.nullProto) {
+        // When `key` is guaranteed to be an own key of this exact non-summary
+        // object (e.g. from `Object.keys(obj)` with no intervening `delete`),
+        // ECMA-262 §10.1.8 resolves strictly to an own property of `obj`.
+        const recvRefTok = (instr && instr.object != null)
+          ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
+          : null;
+        const keyIsOwnOfObj = !!(obj && obj.objId &&
+          !D.cellMeta(cell, 'hasDeletedProp') && key && key.kind !== D.V.BOTTOM &&
+          D.disjunctVariants(key).every((kv) => kv && kv.ownKeyOf && (
+            (!cell.isSummary && kv.ownKeyOf.has(obj.objId)) ||
+            (recvRefTok && kv.ownKeyOf.has(recvRefTok))
+          )));
+        if (!keyIsOwnOfObj && !isArrayCell && (cell.kind === 'Object' || cell.kind === 'object') && !cell.nullProto) {
           const protos = D.cellProtos(cell);
           if (!(cell.fields && hasOwn(cell.fields, '__proto__')) &&
               keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
@@ -3584,7 +3714,34 @@ function createProps(deps) {
             ? (prevCwKey ? D.join(prevCwKey, keyMetaVal) : D.opaque([], 'String', loc))
             : keyMetaVal;
           cur = writeHeapMeta(cur, variant.objId, 'computedWriteKey', nextCwKey);
+          if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
+            cur = writeHeapMeta(cur, variant.objId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
+          }
         }
+      }
+    }
+    if (!defineOwnOnly) {
+      const oRef = resolveDynRef(ctx, cur, instr.object);
+      const kRef = resolveDynRef(ctx, cur, instr.key);
+      const preORef = resolveDynRef(ctx, state, instr.object);
+      const preKRef = resolveDynRef(ctx, state, instr.key);
+      const prevDynEntry = (state.dynIdx && preORef && preKRef)
+        ? state.dynIdx[preORef.key + '\0' + preKRef.key]
+        : null;
+      const meta = D.dynIdxKeyAndMeta(
+        ctx, cur, obj, key,
+        oRef, kRef,
+        true, val, prevDynEntry ? prevDynEntry.val : null
+      );
+      if (meta) {
+        cur = D.setDynIdx(cur, meta.dynKey, {
+          val: meta.storeVal || val,
+          objIds: meta.objIds,
+          coveredObjIds: meta.coveredObjIds,
+          partial: meta.partial,
+          regs: meta.regs,
+          cells: meta.cells,
+        });
       }
     }
     return cur;
@@ -3630,6 +3787,7 @@ function createProps(deps) {
     highestNumericKey,
     applyGetIndex,
     indexLookupForVariant,
+    resolveOwnKeyRefToken,
     coerceForStringSink,
     coerceSinkArgs,
     writePropCore,

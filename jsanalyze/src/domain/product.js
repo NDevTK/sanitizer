@@ -1151,6 +1151,47 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
+  // Set of heap `objId`s for which this string key is known to be an own
+  // property key (ECMA-262 §20.1.2.17 `Object.keys` / `getOwnPropertyNames`).
+  ownKeyOf: Object.freeze({
+    name: 'ownKeyOf',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) {
+      const sa = a && a.ownKeyOf;
+      const sb = b && b.ownKeyOf;
+      if (!sa || !sb || sa.size === 0 || sb.size === 0) return null;
+      if (sa === sb) return sa;
+      const inter = [];
+      for (const id of sa) {
+        if (sb.has(id)) inter.push(id);
+      }
+      return inter.length > 0 ? freezeSet(inter) : null;
+    },
+    leq(a, b) {
+      const sb = b && b.ownKeyOf;
+      if (!sb || sb.size === 0) return true;
+      const sa = a && a.ownKeyOf;
+      if (!sa || sa.size < sb.size) return false;
+      for (const id of sb) {
+        if (!sa.has(id)) return false;
+      }
+      return true;
+    },
+    attach(out, val) {
+      if (val && val.size > 0) {
+        if (out.ownKeyOf === val) return false;
+        out.ownKeyOf = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'ownKeyOf')) {
+        delete out.ownKeyOf;
+        return true;
+      }
+      return false;
+    },
+  }),
+
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
   _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
   _promiseRejectToken:  makeIdentityFacet('_promiseRejectToken', 'meta-only', false),
