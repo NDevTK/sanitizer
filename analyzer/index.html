@@ -119,6 +119,12 @@
       <option value="copy-anything-esm">External: copy-anything 3.0.5 ESM Deep Clone (Safe Role vs Tainted Bio XSS)</option>
       <option value="strip-ansi-esm">External: strip-ansi 7.1.0 ESM (Transitive ansi-regex, Safe vs Bio XSS)</option>
       <option value="merge-anything-esm">External: merge-anything 5.1.7 ESM Deep Merge (Safe Config vs Bio XSS)</option>
+      <option value="escape-html-esm">External: escape-html 1.0.3 ESM Escaper (Safe Text/Attr vs href &amp; Raw XSS)</option>
+      <option value="semver-esm">External: semver 7.6.3 ESM Version Parser (semver.valid Safe vs Raw XSS)</option>
+      <option value="js-base64-esm">External: js-base64 3.7.7 ESM Codec (Base64.encode Safe vs decode XSS)</option>
+      <option value="classnames-esm">External: classnames 2.5.1 ESM Class Builder (Safe Literal vs Attr-Breakout XSS)</option>
+      <option value="kleur-esm">External: kleur 4.1.5 ESM ANSI Styles (Safe Label vs Tainted Note XSS)</option>
+      <option value="just-clone-esm">External: just-clone 6.2.0 ESM Deep Clone (Safe Role vs Tainted Bio XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -158,6 +164,12 @@
       <option value="cve-getobject-proto-pollution">Insecure: getobject 0.1.0 getobject.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28282)</option>
       <option value="cve-ts-dot-prop-proto-pollution">Insecure: ts-dot-prop 1.4.0 set() Prototype Pollution -&gt; DOM XSS (CWE-1321)</option>
       <option value="cve-dot-prop-510-bypass-pp">Insecure: dot-prop 5.1.0 dotProp.set() Nested __proto__/Constructor Bypass (CVE-2020-8116)</option>
+      <option value="cve-bmoor-0811-proto-pollution">Insecure: bmoor 0.8.11 bmoor.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-7736)</option>
+      <option value="cve-bmoor-0812-bypass-pp">Insecure: bmoor 0.8.12 constructor.prototype Patch Bypass Pollution (CVE-2021-23558)</option>
+      <option value="cve-deap-proto-pollution">Insecure: deap 1.0.0 deap.extend() Deep-Extend Prototype Pollution (CVE-2018-3749)</option>
+      <option value="cve-flatnest-proto-pollution">Insecure: flatnest 1.0.1 [Circular (__proto__)] Guard Bypass Pollution (CVE-2023-26135)</option>
+      <option value="cve-object-collider-proto-pollution">Insecure: object-collider 1.0.3 collide() Prototype Pollution (CVE-2021-25914)</option>
+      <option value="cve-lutils-merge-proto-pollution">Insecure: lutils-merge 0.1.3 Deep-Merge Prototype Pollution (GHSA-f7qw-5pvg-mmwp)</option>
       <option value="cve-dot-template-rce">Insecure: doT 1.1.3 Template Code Injection -&gt; new Function() (CWE-94)</option>
       <option value="cve-underscore-template-rce">Insecure: Underscore 1.12.0 _.template() Code Injection (CVE-2021-23358)</option>
       <option value="cve-eta-template-rce">Insecure: Eta 2.2.0 Template Code Injection -&gt; new Function() (CWE-94)</option>

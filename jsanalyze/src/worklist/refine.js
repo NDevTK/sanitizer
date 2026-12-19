@@ -954,19 +954,32 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (recvVal && recvVal.typeName === 'GlobalArrayCtor') {
       const targetReg = def.args[0];
       const targetVal = D.getReg(state, targetReg);
+      const tagOpaqueArray = (vv) => {
+        if (!curTaken || !vv || vv.kind !== D.V.OPAQUE || vv.typeName || vv.domCell) return vv;
+        return Object.freeze(Object.assign({}, vv, { typeName: 'Array' }));
+      };
       if (targetVal && targetVal.kind === D.V.DISJUNCT && Array.isArray(targetVal.variants)) {
         const kept = [];
+        let changed = false;
         for (let i = 0; i < targetVal.variants.length; i++) {
           const vv = targetVal.variants[i];
           if (curTaken ? !isDefiniteNonArray(state, vv) : !isDefiniteArray(state, vv)) {
-            kept.push(vv);
+            const nv = tagOpaqueArray(vv);
+            if (nv !== vv) changed = true;
+            kept.push(nv);
+          } else {
+            changed = true;
           }
         }
-        if (kept.length !== targetVal.variants.length) {
+        if (changed) {
           const narrowed = kept.length === 0 ? D.bottom() : D.disjunct(kept, targetVal.provenance);
           state = D.setReg(state, targetReg, narrowed);
           return refineClosureCellIfRead(state, defs, targetReg, narrowed);
         }
+      } else if (curTaken && targetVal && targetVal.kind === D.V.OPAQUE && !targetVal.typeName && !targetVal.domCell) {
+        const narrowed = tagOpaqueArray(targetVal);
+        state = D.setReg(state, targetReg, narrowed);
+        return refineClosureCellIfRead(state, defs, targetReg, narrowed);
       }
     }
   }
@@ -1148,8 +1161,24 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
               }
               if (refinedType !== innerVal) {
                 state = D.setReg(state, innerReg, refinedType);
-                return refineClosureCellIfRead(state, defs, innerReg, refinedType);
+                state = refineClosureCellIfRead(state, defs, innerReg, refinedType);
               }
+              const strVal = D.getReg(state, strVarReg);
+              if (strVal) {
+                let refinedStr = strVal;
+                if (allowed.length === 0 || (refinedType && refinedType.kind === D.V.BOTTOM)) {
+                  refinedStr = D.bottom();
+                } else {
+                  for (let ei = 0; ei < excluded.length; ei++) {
+                    refinedStr = D.refineNeq(refinedStr, excluded[ei]);
+                  }
+                }
+                if (refinedStr !== strVal) {
+                  state = D.setReg(state, strVarReg, refinedStr);
+                  state = refineClosureCellIfRead(state, defs, strVarReg, refinedStr);
+                }
+              }
+              return state;
             }
           }
         }
@@ -1491,20 +1520,37 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       typeof lit === 'string') {
     const innerReg = varDef.operand;
     const innerValue = D.getReg(state, innerReg);
-    if (!innerValue) return state;
-    let refined;
-    if (isEq) {
-      refined = taken
+    const wantEq = (isEq && taken) || (isNeq && !taken);
+    let innerBottom = false;
+    if (innerValue) {
+      const refined = wantEq
         ? D.refineByType(innerValue, lit, db)
         : D.refineNotByType(innerValue, lit, db);
-    } else {
-      refined = taken
-        ? D.refineNotByType(innerValue, lit, db)
-        : D.refineByType(innerValue, lit, db);
+      if (refined && refined.kind === D.V.BOTTOM) innerBottom = true;
+      if (refined !== innerValue) {
+        state = D.setReg(state, innerReg, refined);
+        state = refineClosureCellIfRead(state, defs, innerReg, refined);
+      }
     }
-    if (refined === innerValue) return state;
-    state = D.setReg(state, innerReg, refined);
-    return refineClosureCellIfRead(state, defs, innerReg, refined);
+    if (varValue) {
+      let refinedVar = innerBottom
+        ? D.bottom()
+        : (wantEq ? D.refineEq(varValue, lit) : D.refineNeq(varValue, lit));
+      if (!innerBottom && wantEq && refinedVar &&
+          (refinedVar.kind === D.V.OPAQUE || refinedVar.kind === D.V.TOP)) {
+        let c = D.concrete(lit, 'string', refinedVar.provenance, refinedVar.labels);
+        if (refinedVar.formula) c = D.withFormula(c, refinedVar.formula);
+        if (refinedVar.assumptionIds && refinedVar.assumptionIds.length > 0) {
+          c = D.withAssumptionIds(c, refinedVar.assumptionIds);
+        }
+        refinedVar = c;
+      }
+      if (refinedVar !== varValue) {
+        state = D.setReg(state, varReg, refinedVar);
+        state = refineClosureCellIfRead(state, defs, varReg, refinedVar);
+      }
+    }
+    return state;
   }
 
   // --- URL.protocol / URL.origin safe-scheme refinement ---
@@ -1846,6 +1892,52 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   const specialFact = (!wantEq && typeof lit === 'string') ? SPECIAL_KEY_FACT_SETS.get(lit) : null;
   if (specialFact && refined && refined.kind !== D.V.BOTTOM) {
     state = addGuardFacts(state, defs, varReg, specialFact);
+  } else if (!wantEq && refined && refined.kind !== D.V.BOTTOM && (op === '===' || op === '!==') &&
+      ((typeof lit === 'string' && lit.length === 1) || (typeof lit === 'number' && Number.isInteger(lit)))) {
+    const rDef = defs.get(varReg);
+    const isPrimitiveStringVal = (sv) => {
+      if (!sv || sv.kind === D.V.BOTTOM) return false;
+      const vs = D.disjunctVariants(sv);
+      if (vs.length === 0) return false;
+      for (let vi = 0; vi < vs.length; vi++) {
+        const vv = vs[vi];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') continue;
+        if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') continue;
+        if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+            vv.values.every(x => typeof x === 'string')) continue;
+        return false;
+      }
+      return true;
+    };
+    if (typeof lit === 'string' && lit.length === 1 && TF.CHAR_TOKENS.indexOf(lit) !== -1 && rDef) {
+      const isSingleCharStr =
+        (rDef.op === OP.CALL && (rDef.methodName === 'charAt' || rDef.methodName === 'at') &&
+          rDef.thisArg != null && !calleeIsUserFunction(state, rDef) && !builtinMethodTampered(ctx, state, rDef) &&
+          isPrimitiveStringVal(D.getReg(state, rDef.thisArg))) ||
+        (rDef.op === OP.GET_INDEX && rDef.object != null &&
+          isPrimitiveStringVal(D.getReg(state, rDef.object)));
+      if (isSingleCharStr) {
+        state = addGuardFacts(state, defs, varReg, TF.closeAtom([TF.charToken(lit)]));
+      }
+    } else if (typeof lit === 'number' && Number.isInteger(lit) && lit >= 0 && lit <= 0xFFFF &&
+        rDef && rDef.op === OP.CALL && (rDef.methodName === 'charCodeAt' || rDef.methodName === 'codePointAt') &&
+        rDef.thisArg != null && !calleeIsUserFunction(state, rDef) && !builtinMethodTampered(ctx, state, rDef) &&
+        isPrimitiveStringVal(D.getReg(state, rDef.thisArg))) {
+      const ch = String.fromCharCode(lit);
+      if (TF.CHAR_TOKENS.indexOf(ch) !== -1) {
+        const curV = D.getReg(state, varReg);
+        if (curV && curV.kind !== D.V.BOTTOM) {
+          const tok = TF.charToken(ch);
+          const nextV = D.disjunctMap(curV, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return vv;
+            const merged = vv.sanitizedFor ? D.freezeSet([...vv.sanitizedFor, tok]) : D.freezeSet([tok]);
+            return D.withSanitizedFor(vv, merged);
+          });
+          state = D.setReg(state, varReg, nextV);
+        }
+      }
+    }
   } else if (typeof lit === 'string' && lit.startsWith('[object ') && lit.endsWith(']')) {
     const callDef = defs.get(varReg);
     if (callDef && callDef.op === OP.CALL && callDef.methodName === 'call' &&
@@ -2700,6 +2792,7 @@ function refinementContradicts(original, refined) {
 }
 module.exports = {
   refineForBranch,
+  refineClosureCellIfRead,
   noteMethodTamper,
   refinementContradicts,
   resolveDynRef,

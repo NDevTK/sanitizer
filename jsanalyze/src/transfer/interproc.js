@@ -15,7 +15,7 @@ const TDB = require('../typedb.js');
 const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
 const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
 const { getFunctionById } = require('./primitives.js');
-const { refineForBranch } = require('../worklist/refine.js');
+const { refineForBranch, refineClosureCellIfRead } = require('../worklist/refine.js');
 
 function createInterproc(deps) {
   const {
@@ -554,6 +554,9 @@ function createInterproc(deps) {
       const inDeclFn = !!(declFnId && ctx && ctx._currentFnId === declFnId);
       const isMutatedOrHoisted = !c.value || c.value.kind === D.V.BOTTOM ||
         (c.finalOuterReg != null && c.finalOuterReg !== c.outerReg);
+      const declFn = (declFnId && ctx && ctx.module) ? getFunctionById(ctx.module, declFnId) : null;
+      const isPerIter = !!(declFn && declFn._perIterationSlots && declFn._perIterationSlots.has(c.slotKey));
+      const isPerIterMutated = !!(isPerIter && declFn._perIterationMutatedSlots && declFn._perIterationMutatedSlots.has(c.slotKey));
       // ECMA-262 §9.1: when invoked from the closure's declaring/forwarding
       // function in the same lexical activation, check the current frame's
       // `liveBindings` and transitive capture registers BEFORE walking ancestor
@@ -567,9 +570,8 @@ function createInterproc(deps) {
           const live = D.getReg(state, instr.liveBindings[c.slotKey]);
           if (live && live.kind !== D.V.BOTTOM) return live;
         }
-        if (inDeclFn && ctx.module) {
-          const curFn = getFunctionById(ctx.module, ctx._currentFnId);
-          const finalReg = curFn && curFn._finalSlotRegs && curFn._finalSlotRegs[c.slotKey];
+        if (inDeclFn && !isPerIter && declFn) {
+          const finalReg = declFn._finalSlotRegs && declFn._finalSlotRegs[c.slotKey];
           if (finalReg != null && (finalReg === c.outerReg || isMutatedOrHoisted)) {
             const liveFinal = D.getReg(state, finalReg);
             if (liveFinal && liveFinal.kind !== D.V.BOTTOM) return liveFinal;
@@ -587,10 +589,10 @@ function createInterproc(deps) {
         }
       }
       // Escaped closure reading a hoisted or reassigned outer lexical binding
-      // (e.g. UMD/IIFE factory `var e = {}; e = function() { new e.Req(); }; e.Req = R; return e;`):
-      // consult the persisted lexical environment cell(s) on the heap once the
-      // declaring function has exited.
-      if (isMutatedOrHoisted && state && state.heap && (c.envCellId || c.envCellIds)) {
+      // (e.g. UMD/IIFE factory `var e = {}; e = function() { new e.Req(); }; e.Req = R; return e;`),
+      // or a per-iteration loop-body lexical binding mutated after capture:
+      // consult the persisted lexical environment cell(s) on the heap.
+      if ((isMutatedOrHoisted || isPerIterMutated) && state && state.heap && (c.envCellId || c.envCellIds)) {
         const ev = resolveEnvCellSlot(state.heap, c, ctx.typeDB);
         if (ev) return ev;
       }
@@ -2230,23 +2232,79 @@ function createInterproc(deps) {
       );
       const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
       const recChain = [a.id, ...reached.chainIds];
-      const recRet = D.opaque(recChain, null, loc, reached.labels);
-      // Soundly over-approximate mutations to freshly allocated empty Array
+      const recTaint = D.opaque(recChain, null, loc, reached.labels);
+      let retParamIdx = calleeFn._returnsParamIndex;
+      if (retParamIdx === undefined) {
+        retParamIdx = -1;
+        if (!calleeFn.isAsync && !calleeFn.isGenerator &&
+            calleeFn.cfg && calleeFn.cfg.blocks &&
+            Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+          let retReg = null;
+          let hasReturn = false;
+          let ok = true;
+          const exitBid = calleeFn.cfg.exit;
+          for (const [bid, block] of calleeFn.cfg.blocks) {
+            if (bid === exitBid) continue;
+            const term = block.terminator;
+            if (!term) continue;
+            if (term.op === OP.RETURN) {
+              if (term.value == null) { ok = false; break; }
+              if (retReg === null) retReg = term.value;
+              else if (retReg !== term.value) { ok = false; break; }
+              hasReturn = true;
+            } else if ((term.op === OP.JUMP && term.target === exitBid) ||
+                       (term.op === OP.BRANCH && (term.thenTarget === exitBid || term.elseTarget === exitBid))) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok && hasReturn && retReg != null) {
+            const pIdx = calleeFn.params.indexOf(retReg);
+            if (pIdx >= 0 && pIdx !== calleeFn.restParamIndex) {
+              let mutatedReg = false;
+              for (const [, block] of calleeFn.cfg.blocks) {
+                for (let ii = 0; ii < block.instructions.length; ii++) {
+                  if (block.instructions[ii].dest === retReg) {
+                    mutatedReg = true;
+                    break;
+                  }
+                }
+                if (mutatedReg) break;
+              }
+              if (!mutatedReg) retParamIdx = pIdx;
+            }
+          }
+        }
+        calleeFn._returnsParamIndex = retParamIdx;
+      }
+      const recRet = (retParamIdx >= 0 && effArgsForCall && retParamIdx < effArgsForCall.length &&
+          effArgsForCall[retParamIdx] && effArgsForCall[retParamIdx].kind !== D.V.BOTTOM)
+        ? effArgsForCall[retParamIdx]
+        : recTaint;
+      // Soundly over-approximate mutations to freshly allocated empty Array/Object
       // output accumulators passed into a truncated recursive call (e.g.
-      // recursive-descent parsers `blockTokens(src, [])` pushing into `outArr`).
+      // recursive-descent parsers `blockTokens(src, [])` pushing into `outArr`,
+      // or deep-clone/extend helpers `extend({}, src)`).
       const recEff = effectSummaryOf(ctx, calleeFn);
       if (recEff && recEff.mutatesHeap && argObjIds.size > 0) {
         for (const oid of argObjIds) {
           const c = D.overlayGet(state.heap, oid);
-          if (!c || c.frozen || c.kind !== 'Array') continue;
-          const lv = c.fields && c.fields.length;
-          if (!(lv && lv.kind === D.V.CONCRETE && lv.value === 0)) continue;
-          const prevAny = D.cellMeta(c, 'any');
-          const nextAny = prevAny ? D.join(prevAny, recRet, ctx.typeDB) : recRet;
-          let nc = D.cellWithMeta(c, 'any', nextAny);
-          nc = D.cellWithMeta(nc, 'widened', D.concrete(true, 'boolean', loc));
-          nc = D.cellWithMap(nc, 'fields', 'length', D.interval(0, Infinity, loc, undefined, true));
-          state = D.withHeap(state, D.overlaySet(state.heap, oid, nc));
+          if (!c || c.frozen) continue;
+          if (c.kind === 'Array') {
+            const lv = c.fields && c.fields.length;
+            if (!(lv && lv.kind === D.V.CONCRETE && lv.value === 0)) continue;
+            const prevAny = D.cellMeta(c, 'any');
+            const nextAny = prevAny ? D.join(prevAny, recTaint, ctx.typeDB) : recTaint;
+            let nc = D.cellWithMeta(c, 'any', nextAny);
+            nc = D.cellWithMeta(nc, 'widened', D.concrete(true, 'boolean', loc));
+            nc = D.cellWithMap(nc, 'fields', 'length', D.interval(0, Infinity, loc, undefined, true));
+            state = D.withHeap(state, D.overlaySet(state.heap, oid, nc));
+          } else if ((c.kind === 'Object' || c.kind === 'object') &&
+                     c.fields && Object.keys(c.fields).length === 0 &&
+                     !D.cellMeta(c, 'computedWrite')) {
+            const nc = D.cellWithMeta(c, 'computedWrite', recTaint);
+            state = D.withHeap(state, D.overlaySet(state.heap, oid, nc));
+          }
         }
       }
       state = markMayThrow(state);
@@ -2700,7 +2758,12 @@ function createInterproc(deps) {
         }
       }
       hasDiscriminatedExitSplits = (() => {
-        if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive || ctx._callbackFixpointWidening) return false;
+        if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive) return false;
+        if (ctx._callbackFixpointWidening &&
+            !(isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) &&
+              (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)))) {
+          return false;
+        }
         if (!calleeResult || calleeResult.alwaysThrows) return false;
         const evs = calleeResult.exitVariants;
         const ervs = calleeResult.exitVariantReturns;
@@ -2780,20 +2843,40 @@ function createInterproc(deps) {
           return null;
         };
         let hasDiscriminator = false;
+        const finiteValsOf = (v) => {
+          if (!v) return null;
+          if (v.kind === D.V.CONCRETE) return [v.value];
+          if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) return v.values;
+          return null;
+        };
+        const setsDisjoint = (a, b) => {
+          for (let i = 0; i < a.length; i++) {
+            for (let j = 0; j < b.length; j++) {
+              if (Object.is(a[i], b[j])) return false;
+            }
+          }
+          return true;
+        };
         const tr0 = D.truthiness(ervs[0]);
-        const conc0 = (ervs[0] && ervs[0].kind === D.V.CONCRETE) ? ervs[0].value : Symbol('nc');
         const tag0 = valueTypeTag(ervs[0]);
+        const fvs = ervs.map(finiteValsOf);
         for (let vi = 1; vi < ervs.length; vi++) {
           const tri = D.truthiness(ervs[vi]);
           if ((tr0 !== null || tri !== null) && tr0 !== tri) { hasDiscriminator = true; break; }
-          if (typeof conc0 !== 'symbol' && ervs[vi] && ervs[vi].kind === D.V.CONCRETE && !Object.is(conc0, ervs[vi].value)) {
-            hasDiscriminator = true;
-            break;
-          }
           const tagi = valueTypeTag(ervs[vi]);
           if (tag0 !== null && tagi !== null && tag0 !== tagi) {
             hasDiscriminator = true;
             break;
+          }
+        }
+        if (!hasDiscriminator && fvs.every(Boolean)) {
+          for (let i = 0; i < fvs.length && !hasDiscriminator; i++) {
+            for (let j = i + 1; j < fvs.length; j++) {
+              if (setsDisjoint(fvs[i], fvs[j])) {
+                hasDiscriminator = true;
+                break;
+              }
+            }
           }
         }
         // Distinct returned Array lengths (e.g. `return bad ? [] : arr`) directly
@@ -2889,6 +2972,7 @@ function createInterproc(deps) {
             if ((hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator) break;
           }
         }
+        if (ctx._callbackFixpointWidening) return hasSanOrTaintSplit && hasDiscriminator;
         return (hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator;
       })();
       const freshExitPath = (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
@@ -3576,6 +3660,7 @@ function createInterproc(deps) {
         if (calleeFn.params && calleeFn.params.length > 0 && effectiveArgs &&
             instr && Array.isArray(instr.args) &&
             !(instr.spreadIndices && instr.spreadIndices.length > 0)) {
+          const callerDefs = callerFn && callerFn._defs;
           for (let pi = 0; pi < calleeFn.params.length && pi < instr.args.length; pi++) {
             if (pi === calleeFn.restParamIndex) continue;
             const argReg = instr.args[pi];
@@ -3586,6 +3671,9 @@ function createInterproc(deps) {
             if (!evParam || evParam.kind === D.V.BOTTOM || evParam === origArg) continue;
             if (D.leq(evParam, origArg, ctx.typeDB)) {
               vs = D.setReg(vs, argReg, evParam);
+              if (callerDefs) {
+                vs = refineClosureCellIfRead(vs, callerDefs, argReg, evParam);
+              }
             }
           }
         }
@@ -3607,7 +3695,25 @@ function createInterproc(deps) {
             splitParam0 = p0;
           }
         }
-        splitOutputs.push({ state: vs, value: vv, param0: splitParam0 });
+        let mergedIntoPrev = false;
+        for (let si = 0; si < splitOutputs.length; si++) {
+          const prev = splitOutputs[si];
+          if (prev.state.path !== vs.path) continue;
+          const sameParam0 = prev.param0 === splitParam0 ||
+            (prev.param0 && splitParam0 &&
+              D.leq(splitParam0, prev.param0, ctx.typeDB) &&
+              D.leq(prev.param0, splitParam0, ctx.typeDB));
+          if (!sameParam0) continue;
+          if (D.stateLeq(vs, prev.state, ctx.typeDB) &&
+              D.stateLeq(prev.state, vs, ctx.typeDB)) {
+            prev.value = D.join(prev.value, vv, ctx.typeDB);
+            mergedIntoPrev = true;
+            break;
+          }
+        }
+        if (!mergedIntoPrev) {
+          splitOutputs.push({ state: vs, value: vv, param0: splitParam0 });
+        }
       }
       if (splitOutputs.length >= 2) {
         return { state, value: returnValue, splitOutputs };

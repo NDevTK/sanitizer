@@ -1805,8 +1805,8 @@ function createProps(deps) {
       }
       let out = D.opaque(chainIds, null, loc, obj.labels);
       if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
-          instr.propName !== '__proto__' && instr.propName !== 'constructor' &&
-          !(typeof Object.prototype[instr.propName] !== 'undefined')) {
+          (instr.isOwnKey || (instr.propName !== '__proto__' && instr.propName !== 'constructor' &&
+           !(typeof Object.prototype[instr.propName] !== 'undefined')))) {
         out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
       }
       return out;
@@ -2729,8 +2729,13 @@ function createProps(deps) {
           return D.setReg(state, instr.dest,
             D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
         }
+        const recvRefTok = (obj.jsonDecoded && instr && instr.object != null)
+          ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
+          : null;
+        const isOwnKey = !!(recvRefTok && key && key.kind !== D.V.BOTTOM &&
+          D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(recvRefTok)));
         const v = propLookupForVariant(ctx, state, obj, {
-          object: instr.object, propName: keyStr, dest: instr.dest,
+          object: instr.object, propName: keyStr, dest: instr.dest, isOwnKey,
         }, loc);
         return D.setReg(state, instr.dest, v);
       }
@@ -3513,18 +3518,26 @@ function createProps(deps) {
           const pvRaw = unwrapPromiseValue(val);
           const protoSet = new Set();
           let protoUnknown = false;
+          let protoMayHaveAccessors = false;
           for (const pv of D.disjunctVariants(pvRaw)) {
             if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
               protoSet.add(null);
             } else if (pv && pv.kind === D.V.OBJECT && pv.objId) {
               protoSet.add(pv.objId);
             } else if (pv && (pv.kind === D.V.TOP || pv.kind === D.V.OPAQUE)) {
+              if (pv.kind === D.V.OPAQUE && pv.typeName && PRIMITIVE_OPAQUE_TYPES.has(pv.typeName)) {
+                continue;
+              }
               protoUnknown = true;
+              if (!(pv.kind === D.V.OPAQUE &&
+                  (pv.jsonDecoded || pv.typeName === 'Date' || pv.typeName === 'RegExp'))) {
+                protoMayHaveAccessors = true;
+              }
             }
           }
           if (cell && (protoSet.size > 0 || protoUnknown)) {
             const nextObj = Object.assign({}, cell);
-            D.applyProtoSet(nextObj, protoSet, protoUnknown);
+            D.applyProtoSet(nextObj, protoSet, protoUnknown, protoMayHaveAccessors);
             newState = replaceHeapCell(newState, variant.objId, Object.freeze(nextObj), useWeak);
           }
           continue;

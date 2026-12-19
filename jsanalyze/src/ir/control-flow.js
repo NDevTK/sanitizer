@@ -17,7 +17,7 @@ const {
   nearestFunctionFrame, defineLexical, lookupBinding, updateName,
   snapshotScope, restoreScope, lookupInSnapshot,
   trimSnapshotToDepth, trimScopeInPlace, emitScopePhis,
-  recordDyingFrameSlots, asBranchStatement, prebindDirectLexicals,
+  recordDyingFrameSlots, hasActiveLoop, asBranchStatement, prebindDirectLexicals,
   collectPatternIdentifiers, collectPatternAssignedNames,
   collectAssignedNames, collectAssignedNamesFromExpression,
   enclosingWithChainEntry, emitIdentStore,
@@ -1041,7 +1041,7 @@ function createControlFlow(hooks) {
           skipPhiNames = new Set();
           for (let pi = 0; pi < loop.phis.length; pi++) skipPhiNames.add(loop.phis[pi].name);
         }
-        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1], skipPhiNames);
+        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1], skipPhiNames, true);
       }
       popFrame(ctx.scope);
     }
@@ -1909,7 +1909,7 @@ function createControlFlow(hooks) {
     if (ctx.scope.frames.length > 0) {
       const dying = ctx.scope.frames[ctx.scope.frames.length - 1];
       hooks.emitDisposeForFrame(ctx, dying);
-      if (ctx.fn) recordDyingFrameSlots(ctx.fn, dying);
+      if (ctx.fn) recordDyingFrameSlots(ctx.fn, dying, null, hasActiveLoop(ctx));
     }
     const catchExitBlock = ctx.currentBlock;
     const catchFellThrough = isLiveOpenBlock(catchExitBlock);
@@ -2332,7 +2332,7 @@ function createControlFlow(hooks) {
       ctx._loopStack.pop();
     }
     if (ctx.fn && ctx.scope.frames.length > 0) {
-      recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+      recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1], null, hasActiveLoop(ctx));
     }
     popFrame(ctx.scope);
 

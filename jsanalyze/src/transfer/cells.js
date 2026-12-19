@@ -224,9 +224,21 @@ function createCells(deps) {
     }
     const cell = Object.freeze(cellObj);
     const existing = D.overlayGet(state.heap, objId);
+    let inRecReentry = false;
+    if (existing && ctx && ctx._currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+      let seenCur = 0;
+      for (let ci = 0; ci < state.callStack.length; ci++) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx._currentFnId) {
+          seenCur++;
+          if (seenCur > 1) { inRecReentry = true; break; }
+        }
+      }
+    }
+    const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
     const canStrong = !existing ||
-      (!(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
-       !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId)));
+      (!inRecReentry &&
+       !(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId, excludeReg)));
     const nextState = canStrong
       ? replaceHeapCell(state, objId, cell, false)
       : writeHeapCell(state, objId, cell);

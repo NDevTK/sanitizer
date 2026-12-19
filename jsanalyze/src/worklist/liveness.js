@@ -378,6 +378,65 @@ function computeBlockLiveIn(fn, defs) {
     }
   }
 
+  // Propagate every register `r` in `branchPhiRefRegs` across every intermediate
+  // block on any path from `defBlock(r)` to its consuming BRANCH block `useBid`.
+  // Without this, an intermediate merge block (e.g. the inner join block of
+  // `a && b && (c || d)`) can merge variants while leaving dead branch-slice
+  // register `r` unjoined from the first arriving variant, causing downstream
+  // `refineStep` to read a stale single-path value and unsoundly refute a branch.
+  if (branchPhiRefRegs.size > 0) {
+    const defBlockOf = new Map();
+    for (const [bid, dset] of bodyDef) {
+      for (const r of dset) defBlockOf.set(r, bid);
+    }
+    for (const [bid, pset] of phiDefs) {
+      for (const r of pset) defBlockOf.set(r, bid);
+    }
+    const fwdCache = new Map();
+    const fwdReach = (startBid) => {
+      let reach = fwdCache.get(startBid);
+      if (reach) return reach;
+      reach = new Set([startBid]);
+      const q = [startBid];
+      for (let qi = 0; qi < q.length; qi++) {
+        const blk = cfg.blocks.get(q[qi]);
+        if (!blk || !blk.succs) continue;
+        for (let si = 0; si < blk.succs.length; si++) {
+          const sid = blk.succs[si];
+          if (!reach.has(sid)) { reach.add(sid); q.push(sid); }
+        }
+      }
+      fwdCache.set(startBid, reach);
+      return reach;
+    };
+    const origEntries = Array.from(branchPhiRefRegs.entries());
+    for (let ei = 0; ei < origEntries.length; ei++) {
+      const [useBid, refSet] = origEntries[ei];
+      for (const r of refSet) {
+        const defBid = defBlockOf.get(r) || cfg.entry;
+        if (!defBid || defBid === useBid) continue;
+        const reach = fwdReach(defBid);
+        if (!reach.has(useBid)) continue;
+        const bVis = new Set([useBid]);
+        const bStack = [useBid];
+        while (bStack.length > 0) {
+          const curBid = bStack.pop();
+          const curBlk = cfg.blocks.get(curBid);
+          if (!curBlk || !curBlk.preds) continue;
+          for (let pi = 0; pi < curBlk.preds.length; pi++) {
+            const pid = curBlk.preds[pi];
+            if (pid === defBid || bVis.has(pid) || !reach.has(pid)) continue;
+            bVis.add(pid);
+            let ps = branchPhiRefRegs.get(pid);
+            if (!ps) { ps = new Set(); branchPhiRefRegs.set(pid, ps); }
+            ps.add(r);
+            bStack.push(pid);
+          }
+        }
+      }
+    }
+  }
+
   // Ensure every block's own PHI-defined registers stay live if used in that block
   // (already in bodyUse/liveOut, guaranteed by equations above; also check empty sets).
   fn._liveAfterPhis = liveAfterPhis;

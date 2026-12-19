@@ -1775,19 +1775,30 @@ function createEvalOps(deps) {
         }
         if (v.kind === D.V.INTERVAL)    return D.concrete('number', undefined, loc);
         if (v.kind === D.V.STR_PATTERN) return D.concrete('string', undefined, loc);
-        if (v.kind === D.V.OPAQUE && v.typeName) {
-          const tn = v.typeName;
-          if (tn === 'String') return D.concrete('string', undefined, loc);
-          if (tn === 'Boolean') return D.concrete('boolean', undefined, loc);
-          if (tn === 'Number') return D.concrete('number', undefined, loc);
-          if (tn === 'Function') return D.concrete('function', undefined, loc);
-          if (tn === 'Symbol') return D.concrete('symbol', undefined, loc);
-          if (tn === 'BigInt') return D.concrete('bigint', undefined, loc);
-          if (ctx.typeDB && dbType(ctx.typeDB, tn)) {
-            const td = dbType(ctx.typeDB, tn);
-            const t = (td && (td.call || td.construct)) ? 'function' : 'object';
-            return D.concrete(t, undefined, loc);
+        if (v.kind === D.V.OPAQUE) {
+          if (v.typeName) {
+            const tn = v.typeName;
+            if (tn === 'String') return D.concrete('string', undefined, loc);
+            if (tn === 'Boolean') return D.concrete('boolean', undefined, loc);
+            if (tn === 'Number') return D.concrete('number', undefined, loc);
+            if (tn === 'Function') return D.concrete('function', undefined, loc);
+            if (tn === 'Symbol') return D.concrete('symbol', undefined, loc);
+            if (tn === 'BigInt') return D.concrete('bigint', undefined, loc);
+            if (ctx.typeDB && dbType(ctx.typeDB, tn)) {
+              const td = dbType(ctx.typeDB, tn);
+              const t = (td && (td.call || td.construct)) ? 'function' : 'object';
+              return D.concrete(t, undefined, loc);
+            }
           }
+          // ECMA-262 §25.5.1: JSON.parse only produces null, boolean, number,
+          // string, plain Object, or Array (`typeof null === 'object'`).
+          if (v.jsonDecoded) {
+            return D.oneOf(['boolean', 'number', 'string', 'object'], 'string', loc);
+          }
+          return D.oneOf(['undefined', 'boolean', 'number', 'bigint', 'string', 'symbol', 'function', 'object'], 'string', loc);
+        }
+        if (v.kind === D.V.TOP) {
+          return D.oneOf(['undefined', 'boolean', 'number', 'bigint', 'string', 'symbol', 'function', 'object'], 'string', loc);
         }
         return null;
       };

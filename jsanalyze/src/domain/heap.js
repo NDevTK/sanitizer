@@ -475,14 +475,23 @@ function cellProtoIds(cell) {
   return typeof cell.proto === 'string' ? [cell.proto] : [];
 }
 
-function applyProtoSet(target, protoSet, protoUnknown) {
+function applyProtoSet(target, protoSet, protoUnknown, protoMayHaveAccessors) {
   const size = protoSet ? protoSet.size : 0;
+  const setUnknownFlags = () => {
+    if (protoUnknown) {
+      target.protoUnknown = true;
+      if (protoMayHaveAccessors === false) target.protoMayHaveAccessors = false;
+      else delete target.protoMayHaveAccessors;
+    } else {
+      delete target.protoUnknown;
+      delete target.protoMayHaveAccessors;
+    }
+  };
   if (size === 0) {
     delete target.proto;
     delete target.protos;
     delete target.nullProto;
-    if (protoUnknown) target.protoUnknown = true;
-    else delete target.protoUnknown;
+    setUnknownFlags();
     return target;
   }
   if (size === 1) {
@@ -490,10 +499,10 @@ function applyProtoSet(target, protoSet, protoUnknown) {
     target.proto = only;
     delete target.protos;
     if (protoUnknown) {
-      target.protoUnknown = true;
+      setUnknownFlags();
       delete target.nullProto;
     } else {
-      delete target.protoUnknown;
+      setUnknownFlags();
       if (only === null) target.nullProto = true;
       else delete target.nullProto;
     }
@@ -502,8 +511,7 @@ function applyProtoSet(target, protoSet, protoUnknown) {
   delete target.proto;
   target.protos = freezeSet(protoSet);
   delete target.nullProto;
-  if (protoUnknown) target.protoUnknown = true;
-  else delete target.protoUnknown;
+  setUnknownFlags();
   return target;
 }
 
@@ -519,6 +527,7 @@ function cellProtosEqual(ca, cb) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
   if (!!ca.protoUnknown !== !!cb.protoUnknown) return false;
+  if (!!(ca.protoUnknown && ca.protoMayHaveAccessors === false) !== !!(cb.protoUnknown && cb.protoMayHaveAccessors === false)) return false;
   if (!!ca.nullProto !== !!cb.nullProto) return false;
   const pa = cellProtos(ca);
   const pb = cellProtos(cb);
@@ -597,7 +606,9 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   const aDefault = pa.length === 0 && !a.protoUnknown;
   const bDefault = pb.length === 0 && !b.protoUnknown;
   const protoUnknown = !!(a.protoUnknown || b.protoUnknown || (protoSet.size > 0 && (aDefault || bDefault)));
-  applyProtoSet(cell, protoSet, protoUnknown);
+  const protoMayHaveAccessors = !!((a.protoUnknown && a.protoMayHaveAccessors !== false) ||
+    (b.protoUnknown && b.protoMayHaveAccessors !== false));
+  applyProtoSet(cell, protoSet, protoUnknown, protoMayHaveAccessors);
   if (sameAsA && !cellProtosEqual(a, cell)) sameAsA = false;
   if (a.classChain && b.classChain && a.classChain === b.classChain) {
     cell.classChain = a.classChain;
@@ -756,6 +767,7 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
   if (!cb) return false;
   if (ca.isSummary && !cb.isSummary) return false;
   if (ca.protoUnknown && !cb.protoUnknown) return false;
+  if (ca.protoUnknown && ca.protoMayHaveAccessors !== false && cb.protoMayHaveAccessors === false) return false;
   if (cb.nullProto && !ca.nullProto) return false;
   const pa = cellProtos(ca);
   const pb = cellProtos(cb);
@@ -952,7 +964,8 @@ function cellCacheFingerprint(c) {
       (c.sealed ? 8 : 0) |
       (c.nonExtensible ? 16 : 0) |
       (c.protoUnknown ? 32 : 0) |
-      (c.nullProto ? 64 : 0),
+      (c.nullProto ? 64 : 0) |
+      ((c.protoUnknown && c.protoMayHaveAccessors === false) ? 128 : 0),
     protoTag,
     setCacheTag(c.maybeAbsentFields),
     setCacheTag(c.maybeAbsentEntries),

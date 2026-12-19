@@ -1251,8 +1251,35 @@ const {
 
 const { registry: transferRegistry, moduleGraph: transferModuleGraph } = _reg.finalize();
 
+function flushPerIterationSlots(state, fnId, pairs, typeDB) {
+  if (!state || !pairs || pairs.length === 0) return state;
+  const envId = currentEnvCellId(state, fnId);
+  const existing = D.overlayGet(state.heap, envId);
+  let fields = null;
+  for (let i = 0; i < pairs.length; i++) {
+    const reg = pairs[i][0];
+    const slotKey = pairs[i][1];
+    const val = D.getReg(state, reg);
+    if (!val || val.kind === D.V.BOTTOM) continue;
+    if (!fields) {
+      fields = existing && existing.fields ? Object.assign(Object.create(null), existing.fields) : Object.create(null);
+    }
+    const prev = hasOwn(fields, slotKey) ? fields[slotKey] : null;
+    fields[slotKey] = prev ? D.join(prev, val, typeDB) : val;
+  }
+  if (!fields) return state;
+  const nextCell = Object.freeze({
+    kind: 'Env',
+    fields: Object.freeze(fields),
+    proto: null,
+    isSummary: true,
+  });
+  return writeHeapCell(state, envId, nextCell);
+}
+
 module.exports = Object.freeze({
   applyInstruction,
+  flushPerIterationSlots,
   computeBinOp,
   evalJsBinOp,
   walkRegisteredCallback,

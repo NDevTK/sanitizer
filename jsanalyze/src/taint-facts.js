@@ -494,6 +494,7 @@ function unionFacts(a, b) {
     out.add(t);
   }
   if (upgradedUrl && !b.has(U_ASCII)) out.delete(U_ASCII);
+  if (out.has(T_ATOM)) return closeAtom(out);
   return freeze(out);
 }
 
@@ -1104,6 +1105,11 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
       // Content tokens on a composite (`!T_ATOM`) describe only the tainted
       // slice, not surrounding trusted markup (e.g. `"<x>" + num + "</x>"`).
       if (vf && vf.size > 0 && vf.has(T_ATOM)) vc = vf;
+    } else if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+      vc = factsFromLiterals([v.value]);
+    } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+        v.values.every(x => typeof x === 'string')) {
+      vc = factsFromLiterals(v.values);
     } else if (isInertScalar(v)) {
       vc = NUM_ATOM;
     } else {
@@ -1139,9 +1145,37 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
     if ((has(T_WS) || wsRemoved) && rvContent.has(T_WS)) out.add(T_WS);
   }
   if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
+  const ampHandled = has(T_ENT) || has(charToken('&')) ||
+    (isGlobal && removed !== null && removed.indexOf('&') !== -1);
+  if (ampHandled && !out.has(charToken('&'))) {
+    let allEntityOrAmpFree = true;
+    for (let i = 0; i < rvVars.length; i++) {
+      const v = rvVars[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+        if (v.value.indexOf('&') !== -1 && !ESCAPER_ENTITY_RE.test(v.value)) { allEntityOrAmpFree = false; break; }
+      } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
+        for (let j = 0; j < v.values.length; j++) {
+          const sv = v.values[j];
+          if (typeof sv !== 'string' || (sv.indexOf('&') !== -1 && !ESCAPER_ENTITY_RE.test(sv))) { allEntityOrAmpFree = false; break; }
+        }
+        if (!allEntityOrAmpFree) break;
+      } else if (!rvContent.has(charToken('&')) && !rvContent.has(T_ENT)) {
+        allEntityOrAmpFree = false;
+        break;
+      }
+    }
+    if (allEntityOrAmpFree) out.add(T_ENT);
+  }
   if (out.size === 0) return null;
   if (facts && !facts.has(T_ATOM)) return freeze(out);
   return closeAtom(out);
+}
+
+function factsFromNegatedRegexValue(reObj) {
+  if (!reObj || typeof reObj !== 'object') return null;
+  const parsed = RX.parseValue(reObj);
+  return parsed && parsed.ok ? factsFromNegatedRegexTest(parsed) : null;
 }
 
 // --- Sink check -------------------------------------------------------------
@@ -1208,7 +1242,7 @@ module.exports = {
   HTML_DATA, htmlRun, htmlHole, htmlSer, htmlDe, attrClass,
   // construction
   closeAtom, factsFromLiterals, factsFromUrlPrefixStates,
-  factsFromRegexGuard, factsFromNegatedRegexTest, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
+  factsFromRegexGuard, factsFromNegatedRegexTest, factsFromNegatedRegexValue, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations

@@ -3088,10 +3088,19 @@ function createArrayBuiltins(deps) {
         if (v.kind === D.V.OBJECT && v.objId) {
           const c = D.overlayGet(state.heap, v.objId);
           res = !!(c && (c.kind === 'TypedArray' || c.kind === 'DataView'));
-        } else if (v.kind === D.V.CONCRETE || v.kind === D.V.CLOSURE || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) {
+        } else if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.CLOSURE ||
+            v.kind === D.V.BOUND_METHOD || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
+            v.kind === D.V.KEY_LIST) {
           res = false;
-        } else if (v.kind === D.V.OPAQUE && (v.typeName === 'Uint8Array' || v.typeName === 'DataView')) {
-          res = true;
+        } else if (v.kind === D.V.OPAQUE && v.typeName) {
+          if (v.typeName === 'DataView' || hasOwn(TYPED_ARRAY_BPE, v.typeName)) {
+            res = true;
+          } else if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+              v.typeName === 'BigInt' || v.typeName === 'Symbol' || v.typeName === 'Function' ||
+              v.typeName === 'Array' || v.typeName === 'ArrayBuffer' || v.typeName === 'SharedArrayBuffer' ||
+              v.jsonDecoded) {
+            res = false;
+          }
         }
         const bv = res !== null ? D.withFormula(D.concrete(res, 'boolean', loc), SMT.mkConst(res)) : D.opaque([], 'Boolean', loc);
         acc = acc ? D.join(acc, bv) : bv;

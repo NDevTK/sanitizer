@@ -2162,9 +2162,32 @@ function join(a, b, db, _memo) {
       const hit = _pairGet(_memo, a, b);
       if (hit !== undefined) return hit;
     }
+    if (a.kind === V.DISJUNCT && b.kind !== V.DISJUNCT) {
+      if (_disjunctHasExact(a, b)) return _memo ? _pairSet(_memo, a, b, a) : a;
+    } else if (b.kind === V.DISJUNCT && a.kind !== V.DISJUNCT) {
+      if (_disjunctHasExact(b, a)) return _memo ? _pairSet(_memo, a, b, b) : b;
+    } else if (a.kind === V.DISJUNCT && b.kind === V.DISJUNCT) {
+      if (b.variants.length <= a.variants.length) {
+        let allInA = true;
+        for (let i = 0; i < b.variants.length; i++) {
+          if (!_disjunctHasExact(a, b.variants[i])) { allInA = false; break; }
+        }
+        if (allInA) return _memo ? _pairSet(_memo, a, b, a) : a;
+      }
+      if (a.variants.length <= b.variants.length) {
+        let allInB = true;
+        for (let i = 0; i < a.variants.length; i++) {
+          if (!_disjunctHasExact(b, a.variants[i])) { allInB = false; break; }
+        }
+        if (allInB) return _memo ? _pairSet(_memo, a, b, b) : b;
+      }
+    }
     const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
-    const res = attachMeta(disjunct(aVariants.concat(bVariants), mergeProvenance(a, b), db, _memo), mergedIds, null);
+    let res = disjunct(aVariants.concat(bVariants), mergeProvenance(a, b), db, _memo);
+    if (mergedIds && mergedIds.length > (res.assumptionIds ? res.assumptionIds.length : 0)) {
+      res = attachMeta(res, mergedIds, null);
+    }
     return _memo ? _pairSet(_memo, a, b, res) : res;
   }
 
@@ -2460,6 +2483,72 @@ function closureCapturesLeq(capsA, capsB, db, _memo, ignoreAssumptions) {
   return true;
 }
 
+const _disjunctIdxCache = new WeakMap();
+const _DEFAULT_LEQ_DB = Object.freeze({});
+const _leqCacheExact = new WeakMap();
+const _leqCacheIgnore = new WeakMap();
+
+function _getDisjunctIndex(d) {
+  let idx = _disjunctIdxCache.get(d);
+  if (idx) return idx;
+  const byKey = new Map();
+  const byObjId = new Map();
+  const byFnId = new Map();
+  const broad = [];
+  const vs = d.variants;
+  for (let i = 0; i < vs.length; i++) {
+    const v = vs[i];
+    if (!v) continue;
+    byKey.set(variantKey(v), v);
+    if (v.kind === V.OBJECT) {
+      const prev = byObjId.get(v.objId);
+      if (prev === undefined) byObjId.set(v.objId, v);
+      else if (Array.isArray(prev)) prev.push(v);
+      else byObjId.set(v.objId, [prev, v]);
+    } else if (v.kind === V.CLOSURE) {
+      byFnId.set(v.functionId, v);
+    } else if (v.kind === V.ONE_OF || v.kind === V.INTERVAL || v.kind === V.OPAQUE || v.kind === V.TOP) {
+      broad.push(v);
+    }
+  }
+  idx = { byKey, byObjId, byFnId, broad };
+  _disjunctIdxCache.set(d, idx);
+  return idx;
+}
+
+function _disjunctHasExact(d, v) {
+  const vs = d.variants;
+  if (vs.length < 4) {
+    for (let i = 0; i < vs.length; i++) {
+      if (vs[i] === v) return true;
+    }
+    return false;
+  }
+  return _getDisjunctIndex(d).byKey.get(variantKey(v)) === v;
+}
+
+function _leqCacheMap(db, ignoreAssumptions) {
+  const root = ignoreAssumptions ? _leqCacheIgnore : _leqCacheExact;
+  const dbKey = db || _DEFAULT_LEQ_DB;
+  let byA = root.get(dbKey);
+  if (!byA) { byA = new WeakMap(); root.set(dbKey, byA); }
+  return byA;
+}
+
+function _leqCacheGet(db, ignoreAssumptions, a, b) {
+  const byA = _leqCacheMap(db, ignoreAssumptions);
+  const byB = byA.get(a);
+  return byB ? byB.get(b) : undefined;
+}
+
+function _leqCacheSet(db, ignoreAssumptions, a, b, val) {
+  const byA = _leqCacheMap(db, ignoreAssumptions);
+  let byB = byA.get(a);
+  if (!byB) { byB = new WeakMap(); byA.set(a, byB); }
+  byB.set(b, val);
+  return val;
+}
+
 function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return true;
@@ -2475,12 +2564,21 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (_memo) {
       const hit = _pairGet(_memo, a, b);
       if (hit !== undefined) return hit;
+    } else if (b.kind === V.DISJUNCT) {
+      const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
+      if (cached !== undefined) return cached;
     }
     const avs = a.variants;
     for (let i = 0; i < avs.length; i++) {
-      if (!leq(avs[i], b, db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, false) : false;
+      if (!leq(avs[i], b, db, _memo, ignoreAssumptions)) {
+        if (_memo) return _pairSet(_memo, a, b, false);
+        if (b.kind === V.DISJUNCT) return _leqCacheSet(db, ignoreAssumptions, a, b, false);
+        return false;
+      }
     }
-    return _memo ? _pairSet(_memo, a, b, true) : true;
+    if (_memo) return _pairSet(_memo, a, b, true);
+    if (b.kind === V.DISJUNCT) return _leqCacheSet(db, ignoreAssumptions, a, b, true);
+    return true;
   }
   if (b.kind === V.DISJUNCT) {
     if (a.labels && a.labels.size > 0 && b.sanitizedFor && b.sanitizedFor.size > 0 && !sanitizedForLeq(a, b, db)) {
@@ -2491,6 +2589,42 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
       if (hit !== undefined) return hit;
     }
     const bvs = b.variants;
+    if (bvs.length >= 4) {
+      const idx = _getDisjunctIndex(b);
+      if (a.kind === V.OBJECT) {
+        const cand = idx.byObjId.get(a.objId);
+        let ok = false;
+        if (cand !== undefined) {
+          if (Array.isArray(cand)) {
+            for (let i = 0; i < cand.length; i++) {
+              if (leq(a, cand[i], db, _memo, ignoreAssumptions)) { ok = true; break; }
+            }
+          } else {
+            ok = leq(a, cand, db, _memo, ignoreAssumptions);
+          }
+        }
+        return _memo ? _pairSet(_memo, a, b, ok) : ok;
+      }
+      if (a.kind === V.CLOSURE) {
+        const cand = idx.byFnId.get(a.functionId);
+        const ok = cand !== undefined && leq(a, cand, db, _memo, ignoreAssumptions);
+        return _memo ? _pairSet(_memo, a, b, ok) : ok;
+      }
+      const exact = idx.byKey.get(variantKey(a));
+      if (exact !== undefined && leq(a, exact, db, _memo, ignoreAssumptions)) {
+        return _memo ? _pairSet(_memo, a, b, true) : true;
+      }
+      if (a.kind === V.BOUND_METHOD || a.kind === V.STR_PATTERN) {
+        return _memo ? _pairSet(_memo, a, b, false) : false;
+      }
+      const broad = idx.broad;
+      for (let i = 0; i < broad.length; i++) {
+        if (broad[i] !== exact && leq(a, broad[i], db, _memo, ignoreAssumptions)) {
+          return _memo ? _pairSet(_memo, a, b, true) : true;
+        }
+      }
+      return _memo ? _pairSet(_memo, a, b, false) : false;
+    }
     for (let i = 0; i < bvs.length; i++) {
       if (leq(a, bvs[i], db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, true) : true;
     }
@@ -2560,12 +2694,18 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
     if (!sanitizedForLeq(a, b, db)) return false;
+    if (!_memo) {
+      const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
+      if (cached !== undefined) return cached;
+    }
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
     _pairSet(memo, a, b, true);
     const ok = closureCapturesLeq(a.captures, b.captures, db, memo, ignoreAssumptions);
-    return _pairSet(memo, a, b, ok);
+    _pairSet(memo, a, b, ok);
+    if (!_memo) _leqCacheSet(db, ignoreAssumptions, a, b, ok);
+    return ok;
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {

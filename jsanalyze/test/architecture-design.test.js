@@ -6999,6 +6999,361 @@ const tests = [
         'escaped closure capturing for(let) loop variable must retain per-iteration value (>= 1)');
     },
   },
+  {
+    name: 'design 65: nested boolean liveness, ArrayBuffer.isView, dead-dest overwrite, loop-body lexical captures, computed-key taint, char-scanner flush invariant, typeof varReg/OneOf, accessor-free proto dynIdx, & returned-param recursion (D79)',
+    async fn() {
+      // 1. Nested boolean merge liveness (`a && b && (c || d)`): tainted branch must survive.
+      const rNestedBool = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const a = p.get('a') !== null;
+        const b = p.get('b') !== null;
+        const c = p.get('c') !== null;
+        const d = p.get('d') !== null;
+        const ok = a && b && (c || d);
+        if (ok) document.body.innerHTML = p.get('x') || '';
+      `, { z3: false });
+      assert(rNestedBool.taintFlows.length >= 1,
+        'nested boolean merge a && b && (c || d) must preserve live operands and report flow (>= 1)');
+
+      // 2. ArrayBuffer.isView (ECMA-262 §25.1.3.1).
+      const rIsView = await api.analyze(`
+        const ab = new ArrayBuffer(4);
+        const u8 = new Uint8Array(ab);
+        if (ArrayBuffer.isView(ab)) document.body.innerHTML = location.hash;
+        if (!ArrayBuffer.isView(u8)) document.body.innerHTML = location.hash;
+        if (ArrayBuffer.isView({})) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rIsView.taintFlows.length, 0,
+        'ArrayBuffer.isView must fold true for Uint8Array and false for ArrayBuffer/{} (0 flows)');
+
+      // 3. Dead instr.dest strong overwrite + adversarial recursive-reentry soundness.
+      const rStrongSplit = await api.analyze(`
+        let s = '1.2.3';
+        const parts = s.split('.');
+        s = parts.join('-');
+        document.body.innerHTML = s;
+      `, { z3: false });
+      assertEqual(rStrongSplit.taintFlows.length, 0,
+        'static split().join() strong overwrite must remain untainted (0 flows)');
+
+      const rRecAlias = await api.analyze(`
+        function build(n) {
+          let child = null;
+          if (n > 0) child = build(n - 1);
+          const arr = [n === 0 ? location.hash : 'safe'];
+          return child ? child : arr;
+        }
+        const out = build(1);
+        document.body.innerHTML = out[0];
+      `, { z3: false });
+      assert(rRecAlias.taintFlows.length >= 1,
+        'recursive reentry allocating at same site must not drop inner tainted element via strong overwrite (>= 1)');
+
+      // 4. Per-iteration loop-body lexical captures (ECMA-262 §14.2.15 / §14.7.4.3).
+      const rLoopBodyConst = await api.analyze(`
+        const xs = [location.hash, 'safe'];
+        const fns = [];
+        for (let i = 0; i < xs.length; i++) {
+          const a = xs[i];
+          fns.push(() => a);
+        }
+        document.body.innerHTML = fns[0]();
+      `, { z3: false });
+      assert(rLoopBodyConst.taintFlows.length >= 1,
+        'loop-body const captured by closure must retain earlier iteration taint (>= 1)');
+
+      const rLoopBodyMutLet = await api.analyze(`
+        const xs = [location.hash, 'safe'];
+        const fns = [];
+        for (let i = 0; i < xs.length; i++) {
+          let a = 'init';
+          fns.push(() => a);
+          a = xs[i];
+          if (i === 0) break;
+        }
+        document.body.innerHTML = fns[0]();
+      `, { z3: false });
+      assert(rLoopBodyMutLet.taintFlows.length >= 1,
+        'loop-body let mutated after capture with early break must retain taint (>= 1)');
+
+      const rLoopBodySafe = await api.analyze(`
+        const xs = ['a', 'b'];
+        const fns = [];
+        for (let i = 0; i < xs.length; i++) {
+          const a = xs[i];
+          fns.push(() => a);
+        }
+        document.body.innerHTML = fns[0]();
+      `, { z3: false });
+      assertEqual(rLoopBodySafe.taintFlows.length, 0,
+        'untainted loop-body const closure capture must stay safe (0 flows)');
+
+      // 5. Computed property key taint on for..in, Object.keys, spread, and rest.
+      const rCompKeys = await api.analyze(`
+        const k = location.hash.slice(1);
+        const o1 = { [k]: 1 };
+        for (const p in o1) document.body.innerHTML = p;
+      `, { z3: false });
+      assert(rCompKeys.taintFlows.length >= 1,
+        'for..in over object with computed tainted key must report flow (>= 1)');
+
+      const rSpreadKeys = await api.analyze(`
+        const k = location.hash.slice(1);
+        const o2 = { ...{ [k]: 1 } };
+        const ks = Object.keys(o2);
+        document.body.innerHTML = ks[0];
+      `, { z3: false });
+      assert(rSpreadKeys.taintFlows.length >= 1,
+        'Object.keys over spread of computed tainted key must report flow (>= 1)');
+
+      const rSafeKeys = await api.analyze(`
+        const o3 = { ...{ safeKey: 1 } };
+        for (const p in o3) document.body.innerHTML = p;
+      `, { z3: false });
+      assertEqual(rSafeKeys.taintFlows.length, 0,
+        'for..in over spread of static literal keys must report 0 flows');
+
+      // 6. Character-scanner flush-on-match loop invariant + adversarial negative controls.
+      const rScannerOk = await api.analyze(`
+        const re = /["'&<>]/;
+        function escHtml(input) {
+          const a = '' + input;
+          const m = re.exec(a);
+          if (!m) return a;
+          let r, s = '', e = 0, t = 0;
+          for (e = m.index; e < a.length; e++) {
+            switch (a.charCodeAt(e)) {
+              case 34: r = '&quot;'; break;
+              case 38: r = '&amp;'; break;
+              case 39: r = '&#39;'; break;
+              case 60: r = '&lt;'; break;
+              case 62: r = '&gt;'; break;
+              default: continue;
+            }
+            if (t !== e) s += a.substring(t, e);
+            t = e + 1;
+            s += r;
+          }
+          return t !== e ? s + a.substring(t, e) : s;
+        }
+        const raw = new URLSearchParams(location.search).get('q') || '';
+        const out = escHtml(raw);
+        document.body.innerHTML = '<p title="' + out + '">' + out + '</p>';
+      `, { z3: false });
+      assertEqual(rScannerOk.taintFlows.length, 0,
+        'complete flush-on-match HTML character scanner must prove 0 flows in HTML text and quoted attr');
+
+      const rScannerHref = await api.analyze(`
+        const re = /["'&<>]/;
+        function escHtml(input) {
+          const a = '' + input;
+          const m = re.exec(a);
+          if (!m) return a;
+          let r, s = '', e = 0, t = 0;
+          for (e = m.index; e < a.length; e++) {
+            switch (a.charCodeAt(e)) {
+              case 34: r = '&quot;'; break;
+              case 38: r = '&amp;'; break;
+              case 39: r = '&#39;'; break;
+              case 60: r = '&lt;'; break;
+              case 62: r = '&gt;'; break;
+              default: continue;
+            }
+            if (t !== e) s += a.substring(t, e);
+            t = e + 1;
+            s += r;
+          }
+          return t !== e ? s + a.substring(t, e) : s;
+        }
+        const raw = new URLSearchParams(location.search).get('q') || '';
+        const link = document.createElement('a');
+        link.href = escHtml(raw);
+      `, { z3: false });
+      assert(rScannerHref.taintFlows.length >= 1,
+        'HTML entity scanner must NOT neutralize javascript: URL scheme on a.href (>= 1)');
+
+      // Adversarial scanner bugs that MUST remain flagged:
+      const scannerBugs = [
+        ['missing case 60', `
+          const re = /["'&<>]/;
+          function f(input) {
+            const a = '' + input, m = re.exec(a); if (!m) return a;
+            let r, s = '', e = 0, t = 0;
+            for (e = m.index; e < a.length; e++) {
+              switch (a.charCodeAt(e)) {
+                case 34: r = '&quot;'; break; case 38: r = '&amp;'; break;
+                case 39: r = '&#39;'; break; case 62: r = '&gt;'; break;
+                default: continue;
+              }
+              if (t !== e) s += a.substring(t, e); t = e + 1; s += r;
+            }
+            return t !== e ? s + a.substring(t, e) : s;
+          }
+          document.body.innerHTML = '<p>' + f(location.hash) + '</p>';
+        `],
+        ['cursor bug t = e', `
+          const re = /["'&<>]/;
+          function f(input) {
+            const a = '' + input, m = re.exec(a); if (!m) return a;
+            let r, s = '', e = 0, t = 0;
+            for (e = m.index; e < a.length; e++) {
+              switch (a.charCodeAt(e)) {
+                case 34: r = '&quot;'; break; case 38: r = '&amp;'; break;
+                case 39: r = '&#39;'; break; case 60: r = '&lt;'; break; case 62: r = '&gt;'; break;
+                default: continue;
+              }
+              if (t !== e) s += a.substring(t, e); t = e; s += r;
+            }
+            return t !== e ? s + a.substring(t, e) : s;
+          }
+          document.body.innerHTML = '<p>' + f(location.hash) + '</p>';
+        `],
+        ['step bug e += 2', `
+          const re = /["'&<>]/;
+          function f(input) {
+            const a = '' + input, m = re.exec(a); if (!m) return a;
+            let r, s = '', e = 0, t = 0;
+            for (e = m.index; e < a.length; e += 2) {
+              switch (a.charCodeAt(e)) {
+                case 34: r = '&quot;'; break; case 38: r = '&amp;'; break;
+                case 39: r = '&#39;'; break; case 60: r = '&lt;'; break; case 62: r = '&gt;'; break;
+                default: continue;
+              }
+              if (t !== e) s += a.substring(t, e); t = e + 1; s += r;
+            }
+            return t !== e ? s + a.substring(t, e) : s;
+          }
+          document.body.innerHTML = '<p>' + f(location.hash) + '</p>';
+        `],
+        ['unsafe replacement <bad>', `
+          const re = /["'&<>]/;
+          function f(input) {
+            const a = '' + input, m = re.exec(a); if (!m) return a;
+            let r, s = '', e = 0, t = 0;
+            for (e = m.index; e < a.length; e++) {
+              switch (a.charCodeAt(e)) {
+                case 34: r = '&quot;'; break; case 38: r = '&amp;'; break;
+                case 39: r = '&#39;'; break; case 60: r = '<bad>'; break; case 62: r = '&gt;'; break;
+                default: continue;
+              }
+              if (t !== e) s += a.substring(t, e); t = e + 1; s += r;
+            }
+            return t !== e ? s + a.substring(t, e) : s;
+          }
+          document.body.innerHTML = '<p>' + f(location.hash) + '</p>';
+        `],
+        ['unsafe onclick context', `
+          const re = /["'&<>]/;
+          function f(input) {
+            const a = '' + input, m = re.exec(a); if (!m) return a;
+            let r, s = '', e = 0, t = 0;
+            for (e = m.index; e < a.length; e++) {
+              switch (a.charCodeAt(e)) {
+                case 34: r = '&quot;'; break; case 38: r = '&amp;'; break;
+                case 39: r = '&#39;'; break; case 60: r = '&lt;'; break; case 62: r = '&gt;'; break;
+                default: continue;
+              }
+              if (t !== e) s += a.substring(t, e); t = e + 1; s += r;
+            }
+            return t !== e ? s + a.substring(t, e) : s;
+          }
+          document.body.innerHTML = '<div onclick="' + f(location.hash) + '">x</div>';
+        `],
+      ];
+      for (const [label, src] of scannerBugs) {
+        const rr = await api.analyze(src, { z3: false });
+        assert(rr.taintFlows.length >= 1,
+          'adversarial character-scanner bug (' + label + ') must report flow (>= 1)');
+      }
+
+      // 7. typeof varReg + OneOf, splitOutputs quotienting, accessor-free proto dynIdx,
+      //    Array.isArray Opaque narrowing, & returned-param recursive truncation.
+      const rDeapSafe = await api.analyze(`
+        function typeOf(e) {
+          var a = typeof e;
+          if (a !== 'object') return a;
+          if (e === null) return 'null';
+          switch (e.constructor) {
+            case Array: return 'array';
+            case Date: return 'date';
+          }
+          return 'object';
+        }
+        function safeGet(o, k) { return k === '__proto__' ? void 0 : o[k]; }
+        function extend(e, u) {
+          Object.keys(u).forEach(function(r) {
+            typeOf(safeGet(u, r)) === 'object' && typeOf(e[r]) === 'object'
+              ? extend(e[r], u[r])
+              : (e[r] = u[r]);
+          });
+          return e;
+        }
+        const target = { a: 1 };
+        extend(target, JSON.parse(location.hash.slice(1)));
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assertEqual(rDeapSafe.taintFlows.length, 0,
+        'patched deap-style extend with typeOf + safeGet must prove 0 prototype-pollution flows');
+
+      const rDeapVuln = await api.analyze(`
+        function typeOf(e) {
+          var a = typeof e;
+          if (a !== 'object') return a;
+          if (e === null) return 'null';
+          return 'object';
+        }
+        function extend(e, u) {
+          Object.keys(u).forEach(function(r) {
+            typeOf(u[r]) === 'object' && typeOf(e[r]) === 'object'
+              ? extend(e[r], u[r])
+              : (e[r] = u[r]);
+          });
+          return e;
+        }
+        const target = { a: 1 };
+        extend(target, JSON.parse(location.hash.slice(1)));
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assert(rDeapVuln.taintFlows.length >= 1,
+        'unguarded deap-style extend must flag prototype pollution (>= 1)');
+
+      const rAdvProtoGetter = await api.analyze(`
+        let calls = 0;
+        const proto = { get x() { return calls++ ? location.hash : 'safe'; } };
+        const o = Object.create(proto);
+        const k = location.search ? 'x' : 'y';
+        if (typeof o[k] === 'string' && o[k] === 'safe') {
+          document.body.innerHTML = o[k];
+        }
+      `, { z3: false });
+      assert(rAdvProtoGetter.taintFlows.length >= 1,
+        'stateful getter on custom prototype must NOT use stale dynIdx (>= 1)');
+
+      const rAdvProtoMut = await api.analyze(`
+        const proto = { x: 'safe' };
+        const o = Object.create(proto);
+        const k = location.search ? 'x' : 'y';
+        if (o[k] === 'safe') {
+          proto.x = location.hash;
+          document.body.innerHTML = o[k];
+        }
+      `, { z3: false });
+      assert(rAdvProtoMut.taintFlows.length >= 1,
+        'mutating custom prototype between dynamic index reads must invalidate dynIdx (>= 1)');
+
+      const rRecRetParamTaint = await api.analyze(`
+        function deepCopy(dst, src, depth) {
+          if (depth > 0) return deepCopy({}, src, depth - 1);
+          dst.v = src;
+          return dst;
+        }
+        const out = deepCopy({}, location.hash, 5);
+        document.body.innerHTML = out.v;
+      `, { z3: false });
+      assert(rRecRetParamTaint.taintFlows.length >= 1,
+        'truncated recursive mutator returning fresh empty {} must still propagate reachable taint (>= 1)');
+    },
+  },
 ];
 
 module.exports = { tests };

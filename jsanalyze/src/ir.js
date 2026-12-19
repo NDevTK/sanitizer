@@ -44,6 +44,7 @@ const {
   recordCallInstr,
   recordDyingFrameSlots,
   recordFinalSlotRegs,
+  hasActiveLoop,
   runCaptureFixup,
   snapshotFinalBindings,
   createScopeLowering,
@@ -376,7 +377,7 @@ function stepStmtTask(ctx, task) {
       if (ctx.scope.frames.length > 0) {
         const dying = ctx.scope.frames[ctx.scope.frames.length - 1];
         hooks.emitDisposeForFrame(ctx, dying);
-        if (ctx.fn) recordDyingFrameSlots(ctx.fn, dying);
+        if (ctx.fn) recordDyingFrameSlots(ctx.fn, dying, null, hasActiveLoop(ctx));
       }
       popFrame(ctx.scope);
       return;

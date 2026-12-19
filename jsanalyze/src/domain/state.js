@@ -214,6 +214,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   const ovs = disjunctVariants(objVal);
   if (ovs.length === 0) return null;
   const coveredObjIds = [];
+  const extraProtoObjIds = [];
   let hasArray = false;
   let uncoveredCount = 0;
   for (let i = 0; i < ovs.length; i++) {
@@ -239,24 +240,80 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       uncoveredCount++;
       continue;
     }
-    if (cell.protoUnknown) { uncoveredCount++; continue; }
-    const protos = cellProtos(cell);
     let badProto = false;
-    for (let pi = 0; pi < protos.length; pi++) {
-      const p = protos[pi];
-      if (p !== null && p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype') {
+    const cellExtraProtos = [];
+    if (forWrite) {
+      if (cell.protoUnknown) { uncoveredCount++; continue; }
+      const protos = cellProtos(cell);
+      for (let pi = 0; pi < protos.length; pi++) {
+        const p = protos[pi];
+        if (p !== null && p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype') {
+          badProto = true;
+          break;
+        }
+      }
+    } else {
+      // ECMA-262 §10.1.8: OrdinaryGet is pure/referentially transparent across
+      // custom prototypes as long as no object on the [[Prototype]] chain is a
+      // Proxy, defines accessors, or has an opaque non-JSON prototype that may
+      // hold accessors; every prototype cell is added to `objIds` so any
+      // subsequent mutation to the chain invalidates the `dynIdx` entry.
+      const seenProtos = new Set([ov.objId]);
+      const pQueue = [];
+      let sawAccessorFreeUnknown = false;
+      const checkProtoUnknown = (c) => {
+        if (!c.protoUnknown) return true;
+        if (c.protoMayHaveAccessors !== false || (ctx && ctx._opaqueMetaMutated)) return false;
+        sawAccessorFreeUnknown = true;
+        return true;
+      };
+      if (!checkProtoUnknown(cell)) {
         badProto = true;
-        break;
+      } else {
+        const initProtos = cellProtos(cell);
+        for (let pi = 0; pi < initProtos.length; pi++) {
+          const p = initProtos[pi];
+          if (p !== null && p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype' && !seenProtos.has(p)) {
+            seenProtos.add(p);
+            pQueue.push(p);
+          }
+        }
+        for (let qi = 0; qi < pQueue.length; qi++) {
+          const pid = pQueue[qi];
+          const pc = overlayGet(state.heap, pid);
+          if (!pc || pc.kind === 'Proxy' || cellHasAccessors(pc) || !checkProtoUnknown(pc)) {
+            badProto = true;
+            break;
+          }
+          cellExtraProtos.push(pid);
+          const nextPs = cellProtos(pc);
+          for (let npi = 0; npi < nextPs.length; npi++) {
+            const np = nextPs[npi];
+            if (np !== null && np !== 'builtin:Object.prototype' && np !== 'builtin:Array.prototype' && !seenProtos.has(np)) {
+              seenProtos.add(np);
+              pQueue.push(np);
+            }
+          }
+        }
+        if (!badProto && sawAccessorFreeUnknown) {
+          cellExtraProtos.push('dom:__untracked_writes__');
+        }
       }
     }
     if (badProto) { uncoveredCount++; continue; }
     if (isArr) hasArray = true;
     if (coveredObjIds.indexOf(ov.objId) === -1) coveredObjIds.push(ov.objId);
+    for (let ei = 0; ei < cellExtraProtos.length; ei++) {
+      if (extraProtoObjIds.indexOf(cellExtraProtos[ei]) === -1) extraProtoObjIds.push(cellExtraProtos[ei]);
+    }
   }
   if (coveredObjIds.length === 0) return null;
   const objIds = coveredObjIds.slice();
   objIds.push('builtin:Object.prototype');
   if (hasArray) objIds.push('builtin:Array.prototype');
+  for (let ei = 0; ei < extraProtoObjIds.length; ei++) {
+    if (objIds.indexOf(extraProtoObjIds[ei]) === -1) objIds.push(extraProtoObjIds[ei]);
+  }
 
   // 3. On write, ensure `__proto__` (Annex B setter) and `Array.length`
   //    (ECMA-262 §10.4.2.4) cannot silently coerce/fail and diverge from storeVal.

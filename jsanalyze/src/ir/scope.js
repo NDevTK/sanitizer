@@ -198,6 +198,12 @@ function setFrameBinding(scope, frameIdx, name, binding) {
     frame.names.index.set(name, index);
     frame.names.list.push(name);
   }
+  if (frame.kind !== 'function' && binding && !binding.tdz && binding.reg != null) {
+    if (!frame.names.regs) frame.names.regs = new Map();
+    let rset = frame.names.regs.get(name);
+    if (!rset) { rset = new Set(); frame.names.regs.set(name, rset); }
+    rset.add(binding.reg);
+  }
   scope.declared.add(name);
   ownScopeFrames(scope);
   scope.frames[frameIdx] = {
@@ -2025,16 +2031,34 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
   return lookupName(ctx.scope, name);
 }
 
+function hasActiveLoop(ctx) {
+  if (!ctx || !Array.isArray(ctx._loopStack)) return false;
+  for (let i = ctx._loopStack.length - 1; i >= 0; i--) {
+    if (ctx._loopStack[i] && ctx._loopStack[i].continueTarget != null) return true;
+  }
+  return false;
+}
+
 // Record all non-TDZ slot registers from a single scope frame
 // onto `fn._finalSlotRegs` before that frame is popped.
-function recordDyingFrameSlots(fn, frame, skipNames) {
+function recordDyingFrameSlots(fn, frame, skipNames, inLoop) {
   if (!fn || !frame) return;
   if (!fn._finalSlotRegs) fn._finalSlotRegs = Object.create(null);
   const slots = fn._finalSlotRegs;
   const prefix = fn.id + ':' + frame.id + ':';
   forEachFrameBinding(frame, (name, b) => {
+    const sk = prefix + name;
+    if (inLoop && !b.tdz) {
+      if (!fn._perIterationSlots) fn._perIterationSlots = new Set();
+      fn._perIterationSlots.add(sk);
+      const rset = frame.names && frame.names.regs ? frame.names.regs.get(name) : null;
+      if (rset && rset.size > 0) {
+        if (!fn._perIterationSlotAllRegs) fn._perIterationSlotAllRegs = Object.create(null);
+        fn._perIterationSlotAllRegs[sk] = rset;
+      }
+    }
     if (skipNames && skipNames.has(name)) return;
-    if (!b.tdz && b.reg != null) slots[prefix + name] = b.reg;
+    if (!b.tdz && b.reg != null) slots[sk] = b.reg;
   });
 }
 
@@ -2080,6 +2104,29 @@ function runCaptureFixup(module, ctx) {
             // fall back to the slot's final register, or original capture reg.
             creationReg = finalSlotReg || c.outerReg;
           }
+          if (declaringFn && c.slotKey && declaringFn._perIterationSlots &&
+              declaringFn._perIterationSlots.has(c.slotKey)) {
+            const allRegs = declaringFn._perIterationSlotAllRegs && declaringFn._perIterationSlotAllRegs[c.slotKey];
+            const hasOtherReg = (finalSlotReg != null && finalSlotReg !== creationReg) ||
+              (allRegs && allRegs.size > 1);
+            if (hasOtherReg) {
+              if (!declaringFn._perIterationMutatedSlots) declaringFn._perIterationMutatedSlots = new Set();
+              declaringFn._perIterationMutatedSlots.add(c.slotKey);
+              if (!declaringFn._perIterationMutatedRegToSlot) declaringFn._perIterationMutatedRegToSlot = new Map();
+              const addRegSlot = (r) => {
+                if (r == null) return;
+                let arr = declaringFn._perIterationMutatedRegToSlot.get(r);
+                if (!arr) { arr = []; declaringFn._perIterationMutatedRegToSlot.set(r, arr); }
+                if (!arr.includes(c.slotKey)) arr.push(c.slotKey);
+              };
+              if (allRegs) {
+                for (const r of allRegs) {
+                  if (r !== creationReg) addRegSlot(r);
+                }
+              }
+              if (finalSlotReg != null) addRegSlot(finalSlotReg);
+            }
+          }
           return {
             slotKey: c.slotKey || null,
             outerReg: creationReg,
@@ -2103,6 +2150,9 @@ function runCaptureFixup(module, ctx) {
     for (const funcInstr of funcInstrs) {
       delete funcInstr._emitScope;
     }
+  }
+  for (const fn of module.functions) {
+    if (fn._perIterationSlotAllRegs) delete fn._perIterationSlotAllRegs;
   }
 
   // Attach `liveBindings` — the register of every captured slot of the
@@ -2618,6 +2668,7 @@ module.exports = {
   recordCallInstr,
   recordDyingFrameSlots,
   recordFinalSlotRegs,
+  hasActiveLoop,
   tryCaptureFromOuterScope,
   runCaptureFixup,
   attachLiveBindings,

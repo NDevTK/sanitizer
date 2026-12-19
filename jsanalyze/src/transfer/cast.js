@@ -888,8 +888,63 @@ function createCast(deps) {
         'for-in enumerates property names of an opaque or dynamic object',
         loc
       );
+      let keyLabels = (src && src.labels && src.labels.size > 0) ? src.labels : null;
+      if (src && state && state.heap) {
+        const seenCellIds = new Set();
+        const cellWork = [];
+        const srcVars = D.disjunctVariants(src);
+        for (let vi = 0; vi < srcVars.length; vi++) {
+          const vv = srcVars[vi];
+          if (!vv || vv.kind === D.V.BOTTOM) continue;
+          if (vv.labels && vv.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, vv.labels);
+          if (vv.kind === D.V.OBJECT && vv.objId && !seenCellIds.has(vv.objId)) {
+            seenCellIds.add(vv.objId);
+            cellWork.push(vv.objId);
+          }
+        }
+        const builtinProtos = ['builtin:Object.prototype', 'builtin:Array.prototype', 'builtin:Function.prototype'];
+        let sawNullProtoOnly = cellWork.length > 0;
+        while (cellWork.length > 0) {
+          const cid = cellWork.pop();
+          const c = D.overlayGet(state.heap, cid);
+          if (!c) { sawNullProtoOnly = false; continue; }
+          const cwk = D.cellMeta(c, 'computedWriteKey');
+          if (cwk && cwk.labels && cwk.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, cwk.labels);
+          const os = D.cellMeta(c, 'opaqueSource');
+          if (os && os.labels && os.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, os.labels);
+          const anyV = D.cellMeta(c, 'any');
+          if (anyV && anyV.labels && anyV.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, anyV.labels);
+          const ml = D.cellMeta(c, 'labels');
+          if (ml && ml.size > 0) keyLabels = mergeLabelSets(keyLabels, ml);
+          if (c.proto === null && (!c.protos || c.protos.length === 0)) continue;
+          if (typeof c.proto === 'string') {
+            if (!seenCellIds.has(c.proto)) { seenCellIds.add(c.proto); cellWork.push(c.proto); }
+          } else if (Array.isArray(c.protos) && c.protos.length > 0) {
+            for (let pi = 0; pi < c.protos.length; pi++) {
+              const p = c.protos[pi];
+              if (typeof p === 'string') {
+                if (!seenCellIds.has(p)) { seenCellIds.add(p); cellWork.push(p); }
+              } else if (p !== null) {
+                sawNullProtoOnly = false;
+              }
+            }
+          } else {
+            sawNullProtoOnly = false;
+          }
+        }
+        if (!sawNullProtoOnly) {
+          for (let bi = 0; bi < builtinProtos.length; bi++) {
+            const bc = D.overlayGet(state.heap, builtinProtos[bi]);
+            if (!bc) continue;
+            const cwk = D.cellMeta(bc, 'computedWriteKey');
+            if (cwk && cwk.labels && cwk.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, cwk.labels);
+            const os = D.cellMeta(bc, 'opaqueSource');
+            if (os && os.labels && os.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, os.labels);
+          }
+        }
+      }
       const dynKeys = Object.freeze(Object.assign(
-        {}, D.opaque([a.id], 'Array', loc, src && src.labels), { innerType: 'String' }
+        {}, D.opaque([a.id], 'Array', loc, keyLabels), { innerType: 'String' }
       ));
       return D.setReg(state, instr.dest, dynKeys);
     }

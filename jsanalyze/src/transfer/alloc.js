@@ -391,6 +391,10 @@ function createAlloc(deps) {
             }
             meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, srcCw) : srcCw;
           }
+          const srcCwKey = D.cellMeta(srcCell, 'computedWriteKey');
+          if (srcCwKey) {
+            meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, srcCwKey) : srcCwKey;
+          }
         }
         if (sv.labels && sv.labels.size > 0) {
           metaOut.labels = mergeLabelSets(metaOut.labels, sv.labels);
@@ -564,12 +568,15 @@ function createAlloc(deps) {
             }
           } else {
             meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valVal) : valVal;
+            if (keyVal && keyVal.kind !== D.V.BOTTOM) {
+              meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, keyVal) : keyVal;
+            }
             hasMeta = true;
           }
         } else if (entry.kind === 'spread') {
           state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc, symbols);
           if (allocMeta.hasSymbols) hasSymbols = true;
-          if (meta.opaqueSource || meta.any || meta.computedWrite || meta.restOmit) hasMeta = true;
+          if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
         }
       }
     } else {
@@ -606,7 +613,7 @@ function createAlloc(deps) {
           state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc, symbols);
         }
         if (allocMeta.hasSymbols) hasSymbols = true;
-        if (meta.opaqueSource || meta.any || meta.computedWrite || meta.restOmit) hasMeta = true;
+        if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
         for (const k in staticFields) {
           fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
         }
@@ -623,6 +630,9 @@ function createAlloc(deps) {
             setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, pair.accessorKind || null);
           } else {
             meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valVal) : valVal;
+            if (keyVal && keyVal.kind !== D.V.BOTTOM) {
+              meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, keyVal) : keyVal;
+            }
             hasMeta = true;
           }
         }
@@ -673,6 +683,12 @@ function createAlloc(deps) {
             if (srcCw) {
               hasOpaqueRest = true;
               meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, srcCw) : srcCw;
+              hasMeta = true;
+            }
+            const srcCwKey = D.cellMeta(srcCell, 'computedWriteKey');
+            if (srcCwKey) {
+              hasOpaqueRest = true;
+              meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, srcCwKey) : srcCwKey;
               hasMeta = true;
             }
           }
@@ -1045,9 +1061,21 @@ function createAlloc(deps) {
     const cell = Object.freeze(cellObj);
     noteObjectAllocation(ctx, state, objId);
     const existingCell = D.overlayGet(state.heap, objId);
+    let inRecReentry = false;
+    if (existingCell && ctx && ctx._currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+      let seenCur = 0;
+      for (let ci = 0; ci < state.callStack.length; ci++) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx._currentFnId) {
+          seenCur++;
+          if (seenCur > 1) { inRecReentry = true; break; }
+        }
+      }
+    }
+    const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
     const canStrongOverwrite = !existingCell ||
-      (!(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
-       !stateRegsMentionObjId(state, objId));
+      (!inRecReentry &&
+       !(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !stateRegsMentionObjId(state, objId, excludeReg));
     const finalCell = canStrongOverwrite
       ? cell
       : D.joinObject(existingCell, Object.freeze(Object.assign({}, cell, { isSummary: true })), null, null, null, D.join);

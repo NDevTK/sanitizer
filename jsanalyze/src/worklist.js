@@ -110,7 +110,7 @@
 
 const { OP } = require("./ir.js");
 const D = require("./domain.js");
-const { applyInstruction } = require("./transfer.js");
+const { applyInstruction, flushPerIterationSlots } = require("./transfer.js");
 const SMT = require("./smt.js");
 const TF = require("./taint-facts.js");
 const GEN = require("./generations.js");
@@ -1456,6 +1456,353 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
+  // Character-scanner flush-on-match loop detector:
+  //   `for (e = start; e < a.length; e++) { switch (a.charCodeAt(e)) { ... default: continue; } s += a.substring(t, e) + r; t = e + 1; }`
+  // Strictly verifies:
+  //   - `e` starts at `0`, `re.exec(a).index`, or `a.search(re)`, steps strictly `+1`, exits solely at `!(e < a.length)`
+  //   - `a` is invariant inside the loop
+  //   - `t` starts at `0`, unchanged on skip paths, strictly `e + 1` on every flush path
+  //   - `s` unchanged on skip paths, `s [+ a.substring/slice(t, e)] + r` on every flush path
+  const charScannerLoops = new Map();       // hdrBid -> metadata
+  const charScannerTailSlices = new Map();  // instrId -> { hdrBid, cursorReg }
+  const charScannerEdgeMap = new Map();     // "from->to" -> Array<{ hdrBid, kind: 'skip'|'flush', replReg? }>
+  const charScannerMatchBlocks = new Map(); // matchDefBid -> Array<{ hdrBid, reReg }>
+  const regDefBlock = new Map();
+  for (const [rbid, rblk] of cfg.blocks) {
+    if (!rblk || !rblk.instructions) continue;
+    for (let ii = 0; ii < rblk.instructions.length; ii++) {
+      const ins = rblk.instructions[ii];
+      if (ins && ins.dest != null) regDefBlock.set(ins.dest, rbid);
+    }
+  }
+  for (const [bid, meta] of exactArrLoops) {
+    if (meta.countDown) continue;
+    const hdrBlk = cfg.blocks.get(bid);
+    const hTerm = hdrBlk && hdrBlk.terminator;
+    const exitBid = (hTerm && hTerm.op === OP.BRANCH) ? hTerm.falseTarget : null;
+    const exitBlk = exitBid != null ? cfg.blocks.get(exitBid) : null;
+    const bPreds = backPreds.get(bid);
+    if (!exitBlk || !Array.isArray(exitBlk.preds) || exitBlk.preds.length !== 1 ||
+        exitBlk.preds[0] !== bid || !bPreds || bPreds.size === 0) continue;
+    // `strReg` must be invariant across the loop (not a header phi).
+    const strDef = defs.get(meta.arrReg);
+    if (strDef && strDef.op === OP.PHI && regDefBlock.get(meta.arrReg) === bid) continue;
+
+    // Collect loop body blocks.
+    const loopBlocks = new Set([bid]);
+    const lbWork = Array.from(bPreds);
+    while (lbWork.length > 0) {
+      const cur = lbWork.pop();
+      if (loopBlocks.has(cur)) continue;
+      loopBlocks.add(cur);
+      const cb = cfg.blocks.get(cur);
+      if (cb && cb.preds) {
+        for (let pi = 0; pi < cb.preds.length; pi++) {
+          if (!loopBlocks.has(cb.preds[pi])) lbWork.push(cb.preds[pi]);
+        }
+      }
+    }
+
+    const isOneC = (r) => {
+      const c = defs.get(r);
+      return !!(c && c.op === OP.CONST && (c.value === 1 || c.value === 1n));
+    };
+    const isIdxRef = (r) => {
+      if (r === meta.idxReg) return true;
+      const u = defs.get(r);
+      return !!(u && u.op === OP.UN_OP && u.operator === '+' && u.operand === meta.idxReg);
+    };
+    const isPlusOne = (r) => {
+      const b = defs.get(r);
+      if (!b || b.op !== OP.BIN_OP || b.operator !== '+') return false;
+      return (isIdxRef(b.left) && isOneC(b.right)) || (isIdxRef(b.right) && isOneC(b.left));
+    };
+    const isUnitStep = (r) => {
+      if (isPlusOne(r)) return true;
+      const p = defs.get(r);
+      if (!p || p.op !== OP.PHI || !Array.isArray(p.incoming) || p.incoming.length === 0) return false;
+      for (let pi = 0; pi < p.incoming.length; pi++) {
+        if (!isPlusOne(p.incoming[pi] && p.incoming[pi].value)) return false;
+      }
+      return true;
+    };
+
+    // Check `idxPhi`: strict +1 step on every back-edge, and every forward init
+    // is either `0`, `re.exec(str).index`, or `str.search(re)`.
+    const idxPhi = defs.get(meta.idxReg);
+    if (!idxPhi || idxPhi.op !== OP.PHI || !Array.isArray(idxPhi.incoming)) continue;
+    let initKind = null;
+    let reReg = null;
+    let matchDefBid = null;
+    let idxOk = true;
+    let sawFwd = false;
+    let sawBack = false;
+    for (let ii = 0; ii < idxPhi.incoming.length; ii++) {
+      const inc = idxPhi.incoming[ii];
+      if (bPreds.has(inc.pred)) {
+        sawBack = true;
+        if (!isUnitStep(inc.value)) { idxOk = false; break; }
+        continue;
+      }
+      sawFwd = true;
+      const iv = defs.get(inc.value);
+      let k = null;
+      let rr = null;
+      let mb = null;
+      if (iv && iv.op === OP.CONST && iv.value === 0) {
+        k = 'zero';
+      } else if (iv && iv.op === OP.GET_PROP && iv.propName === 'index' && iv.object != null) {
+        const mDef = defs.get(iv.object);
+        if (mDef && mDef.op === OP.CALL && mDef.methodName === 'exec' &&
+            mDef.thisArg != null && Array.isArray(mDef.args) &&
+            mDef.args.length === 1 && mDef.args[0] === meta.arrReg) {
+          k = 'regexExec';
+          rr = mDef.thisArg;
+          mb = regDefBlock.get(iv.object) || null;
+        }
+      } else if (iv && iv.op === OP.CALL && iv.methodName === 'search' &&
+          iv.thisArg === meta.arrReg && Array.isArray(iv.args) && iv.args.length === 1) {
+        k = 'regexSearch';
+        rr = iv.args[0];
+        mb = regDefBlock.get(inc.value) || null;
+      }
+      if (!k) { idxOk = false; break; }
+      if (initKind === null) { initKind = k; reReg = rr; matchDefBid = mb; }
+      else if (initKind !== k || reReg !== rr) { idxOk = false; break; }
+    }
+    if (!idxOk || !sawFwd || !sawBack || !initKind) continue;
+
+    // Locate the character inspection instruction `str.charCodeAt/codePointAt/charAt/at(idx)` or `str[idx]`.
+    let charReg = null;
+    for (const lb of loopBlocks) {
+      const lBlk = cfg.blocks.get(lb);
+      if (!lBlk || !lBlk.instructions) continue;
+      for (let ii = 0; ii < lBlk.instructions.length; ii++) {
+        const ins = lBlk.instructions[ii];
+        if (!ins || ins.dest == null) continue;
+        if (ins.op === OP.CALL && ins.thisArg === meta.arrReg &&
+            (ins.methodName === 'charCodeAt' || ins.methodName === 'codePointAt' ||
+             ins.methodName === 'charAt' || ins.methodName === 'at') &&
+            Array.isArray(ins.args) && ins.args.length === 1 && ins.args[0] === meta.idxReg) {
+          charReg = ins.dest;
+          break;
+        }
+        if (ins.op === OP.GET_INDEX && ins.object === meta.arrReg && ins.index === meta.idxReg) {
+          charReg = ins.dest;
+          break;
+        }
+      }
+      if (charReg) break;
+    }
+    if (!charReg) continue;
+
+    // Gather header phis for candidate cursor `t` (init === 0) and accumulator `s`.
+    const hdrPhis = [];
+    for (let ii = 0; ii < hdrBlk.instructions.length; ii++) {
+      const ins = hdrBlk.instructions[ii];
+      if (ins.op === OP.PHI && ins.dest !== meta.idxReg) hdrPhis.push(ins);
+    }
+    const zeroInitPhis = [];
+    for (let pi = 0; pi < hdrPhis.length; pi++) {
+      const p = hdrPhis[pi];
+      let allZero = true;
+      let hadFwd = false;
+      for (let ii = 0; ii < p.incoming.length; ii++) {
+        const inc = p.incoming[ii];
+        if (bPreds.has(inc.pred)) continue;
+        hadFwd = true;
+        const iv = defs.get(inc.value);
+        if (!(iv && iv.op === OP.CONST && iv.value === 0)) { allZero = false; break; }
+      }
+      if (allZero && hadFwd) zeroInitPhis.push(p);
+    }
+    if (zeroInitPhis.length === 0) continue;
+
+    let matchedScanner = null;
+    for (let ci = 0; ci < zeroInitPhis.length && !matchedScanner; ci++) {
+      const cursorPhi = zeroInitPhis[ci];
+      const isTailSliceCall = (r) => {
+        const d = defs.get(r);
+        return !!(d && d.op === OP.CALL && d.thisArg === meta.arrReg &&
+          (d.methodName === 'substring' || d.methodName === 'slice') &&
+          Array.isArray(d.args) && d.args.length === 2 &&
+          d.args[0] === cursorPhi.dest && d.args[1] === meta.idxReg);
+      };
+      for (let ai = 0; ai < hdrPhis.length && !matchedScanner; ai++) {
+        const accPhi = hdrPhis[ai];
+        if (accPhi === cursorPhi) continue;
+        let initAccReg = null;
+        let accFwdOk = true;
+        for (let ii = 0; ii < accPhi.incoming.length; ii++) {
+          const inc = accPhi.incoming[ii];
+          if (bPreds.has(inc.pred)) continue;
+          if (initAccReg === null) initAccReg = inc.value;
+          else if (initAccReg !== inc.value) { accFwdOk = false; break; }
+        }
+        if (!accFwdOk || initAccReg == null) continue;
+
+        const isPrefixAcc = (r) => {
+          if (r === accPhi.dest) return true;
+          const d = defs.get(r);
+          if (!d) return false;
+          if (d.op === OP.BIN_OP && d.operator === '+' && d.left === accPhi.dest && isTailSliceCall(d.right)) {
+            return true;
+          }
+          if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+            for (let ki = 0; ki < d.incoming.length; ki++) {
+              const iv = d.incoming[ki] && d.incoming[ki].value;
+              if (iv === accPhi.dest) continue;
+              const id = defs.get(iv);
+              if (id && id.op === OP.BIN_OP && id.operator === '+' &&
+                  id.left === accPhi.dest && isTailSliceCall(id.right)) continue;
+              return false;
+            }
+            return true;
+          }
+          return false;
+        };
+
+        const extractFlushRepl = (r) => {
+          const d = defs.get(r);
+          if (!d || d.op !== OP.BIN_OP || d.operator !== '+') return null;
+          if (isPrefixAcc(d.left)) return d.right;
+          if (d.left === accPhi.dest) {
+            const rd = defs.get(d.right);
+            if (rd && rd.op === OP.BIN_OP && rd.operator === '+' && isTailSliceCall(rd.left)) {
+              return rd.right;
+            }
+          }
+          return null;
+        };
+
+        // Decompose back-edge (acc, cursor) phi merges into elementary skip / flush edges.
+        const skipEdges = [];
+        const flushEdges = [];
+        const work = [];
+        const seenState = new Set();
+        let validPair = true;
+        for (const bp of bPreds) {
+          let aIn = null;
+          let cIn = null;
+          for (let ii = 0; ii < accPhi.incoming.length; ii++) {
+            if (accPhi.incoming[ii].pred === bp) { aIn = accPhi.incoming[ii].value; break; }
+          }
+          for (let ii = 0; ii < cursorPhi.incoming.length; ii++) {
+            if (cursorPhi.incoming[ii].pred === bp) { cIn = cursorPhi.incoming[ii].value; break; }
+          }
+          if (aIn == null || cIn == null) { validPair = false; break; }
+          work.push({ accReg: aIn, curReg: cIn, fromBid: bp, toBid: bid });
+        }
+        while (validPair && work.length > 0) {
+          const item = work.pop();
+          const sk = item.accReg + '|' + item.curReg + '|' + item.fromBid + '|' + item.toBid;
+          if (seenState.has(sk)) continue;
+          seenState.add(sk);
+          if (item.accReg === accPhi.dest && item.curReg === cursorPhi.dest) {
+            skipEdges.push({ fromBid: item.fromBid, toBid: item.toBid });
+            continue;
+          }
+          const replReg = isPlusOne(item.curReg) ? extractFlushRepl(item.accReg) : null;
+          if (replReg != null) {
+            flushEdges.push({ fromBid: item.fromBid, toBid: item.toBid, replReg });
+            continue;
+          }
+          const aDef = defs.get(item.accReg);
+          const cDef = defs.get(item.curReg);
+          const aBlk = regDefBlock.get(item.accReg);
+          const cBlk = regDefBlock.get(item.curReg);
+          if (aDef && aDef.op === OP.PHI && aBlk && loopBlocks.has(aBlk) && aBlk !== bid &&
+              cDef && cDef.op === OP.PHI && cBlk === aBlk) {
+            const cMap = new Map();
+            for (let ki = 0; ki < cDef.incoming.length; ki++) {
+              cMap.set(cDef.incoming[ki].pred, cDef.incoming[ki].value);
+            }
+            for (let ki = 0; ki < aDef.incoming.length; ki++) {
+              const pred = aDef.incoming[ki].pred;
+              const cv = cMap.get(pred);
+              if (cv == null) { validPair = false; break; }
+              work.push({ accReg: aDef.incoming[ki].value, curReg: cv, fromBid: pred, toBid: aBlk });
+            }
+            continue;
+          }
+          validPair = false;
+        }
+        if (validPair && flushEdges.length > 0) {
+          matchedScanner = {
+            hdrBid: bid,
+            exitBid,
+            strReg: meta.arrReg,
+            idxReg: meta.idxReg,
+            charReg,
+            accReg: accPhi.dest,
+            cursorReg: cursorPhi.dest,
+            initAccReg,
+            initKind,
+            reReg,
+            matchDefBid,
+            skipEdges,
+            flushEdges,
+          };
+        }
+      }
+    }
+    if (!matchedScanner) continue;
+    charScannerLoops.set(bid, matchedScanner);
+
+    // Keep `charReg` live in every intermediate skip block so branch-refined
+    // char-exclusion facts survive into the skip edge.
+    for (let si = 0; si < matchedScanner.skipEdges.length; si++) {
+      const se = matchedScanner.skipEdges[si];
+      const curLive = liveAfterPhis.get(se.fromBid);
+      if (curLive && !curLive.has(matchedScanner.charReg)) {
+        const nextLive = new Set(curLive);
+        nextLive.add(matchedScanner.charReg);
+        liveAfterPhis.set(se.fromBid, nextLive);
+      }
+      const ek = se.fromBid + '->' + se.toBid;
+      let list = charScannerEdgeMap.get(ek);
+      if (!list) { list = []; charScannerEdgeMap.set(ek, list); }
+      list.push({ hdrBid: bid, kind: 'skip' });
+    }
+    for (let fi = 0; fi < matchedScanner.flushEdges.length; fi++) {
+      const fe = matchedScanner.flushEdges[fi];
+      const ek = fe.fromBid + '->' + fe.toBid;
+      let list = charScannerEdgeMap.get(ek);
+      if (!list) { list = []; charScannerEdgeMap.set(ek, list); }
+      list.push({ hdrBid: bid, kind: 'flush', replReg: fe.replReg });
+    }
+    if (matchedScanner.matchDefBid && matchedScanner.reReg) {
+      let ml = charScannerMatchBlocks.get(matchedScanner.matchDefBid);
+      if (!ml) { ml = []; charScannerMatchBlocks.set(matchedScanner.matchDefBid, ml); }
+      ml.push({ hdrBid: bid, reReg: matchedScanner.reReg });
+    }
+    // Locate post-exit tail slice calls `str.substring(t, e)` / `str.slice(t, e)`
+    // / `str.substring(t)` / `str.slice(t)` reachable from `exitBid`.
+    const postVisited = new Set();
+    const postWork = [exitBid];
+    while (postWork.length > 0) {
+      const pb = postWork.pop();
+      if (postVisited.has(pb) || loopBlocks.has(pb)) continue;
+      postVisited.add(pb);
+      const pBlk = cfg.blocks.get(pb);
+      if (!pBlk) continue;
+      if (pBlk.instructions) {
+        for (let ii = 0; ii < pBlk.instructions.length; ii++) {
+          const ins = pBlk.instructions[ii];
+          if (ins && ins.op === OP.CALL && ins.thisArg === matchedScanner.strReg &&
+              (ins.methodName === 'substring' || ins.methodName === 'slice') &&
+              Array.isArray(ins.args) && ins.args.length >= 1 &&
+              ins.args[0] === matchedScanner.cursorReg &&
+              (ins.args.length === 1 || ins.args[1] === matchedScanner.idxReg)) {
+            charScannerTailSlices.set(ins._id, { hdrBid: bid, cursorReg: matchedScanner.cursorReg });
+          }
+        }
+      }
+      if (pBlk.succs) {
+        for (let si = 0; si < pBlk.succs.length; si++) postWork.push(pBlk.succs[si]);
+      }
+    }
+  }
   // Identify pure latch blocks: Phi-only (or empty) blocks whose unconditional
   // jump chain leads directly into a loop back-edge `cur -> hdr`. At runtime,
   // whenever `hdr` is not executing an exact finite `for-in`/`exactArrLoop` step,
@@ -1530,6 +1877,10 @@ function getFnCfgAnalysis(fn, cfg) {
     exactArrLoopOfBlock,
     universalArrGuardLoops,
     universalGuardLoopOfBlock,
+    charScannerLoops,
+    charScannerTailSlices,
+    charScannerEdgeMap,
+    charScannerMatchBlocks,
     pureBackEdgeLatches,
     singleUseReadRegs,
   };
@@ -1565,6 +1916,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     exactArrLoopOfBlock,
     universalArrGuardLoops,
     universalGuardLoopOfBlock,
+    charScannerLoops,
+    charScannerTailSlices,
+    charScannerEdgeMap,
+    charScannerMatchBlocks,
     pureBackEdgeLatches,
     singleUseReadRegs,
   } = getFnCfgAnalysis(fn, cfg);
@@ -1582,6 +1937,26 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       fn._finalScopeRegs = s;
     }
     keepDeadRegs = fn._finalScopeRegs.size > 0 ? fn._finalScopeRegs : false;
+  }
+  let blockPerIterSlots = null;
+  if (fn._perIterationMutatedRegToSlot && fn._perIterationMutatedRegToSlot.size > 0) {
+    if (!fn._blockPerIterSlots) {
+      const m = new Map();
+      for (const [bid, blk] of cfg.blocks) {
+        let pairs = null;
+        for (let ii = 0; ii < blk.instructions.length; ii++) {
+          const ins = blk.instructions[ii];
+          if (ins.dest == null) continue;
+          const sks = fn._perIterationMutatedRegToSlot.get(ins.dest);
+          if (!sks) continue;
+          if (!pairs) pairs = [];
+          for (let ki = 0; ki < sks.length; ki++) pairs.push([ins.dest, sks[ki]]);
+        }
+        if (pairs) m.set(bid, pairs);
+      }
+      fn._blockPerIterSlots = m;
+    }
+    blockPerIterSlots = fn._blockPerIterSlots;
   }
 
   // Priority queue of (blockId, variantIdx) pairs to process,
@@ -1905,6 +2280,207 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     return D.freezeState(Object.assign({}, state, { heap: nextHeap }));
   }
 
+  let currentInFromBlock = null;
+  const charScannerSkipVals = new Map();     // hdrBid -> Value[]
+  const charScannerFlushRepls = new Map();   // hdrBid -> Value[]
+  const charScannerInitAccs = new Map();     // hdrBid -> Value[]
+  const charScannerRegexes = new Map();      // hdrBid -> Value[]
+  const charScannerBackVisited = new Set();  // hdrBid
+
+  function isPrimitiveStringValue(v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vs = D.disjunctVariants(v);
+    if (vs.length === 0) return false;
+    for (let i = 0; i < vs.length; i++) {
+      const vv = vs[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') continue;
+      if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') continue;
+      if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+          vv.values.every(x => typeof x === 'string')) continue;
+      return false;
+    }
+    return true;
+  }
+
+  function stringProtoScannerTampered(heap) {
+    if (!heap) return false;
+    const sp = D.overlayGet(heap, 'builtin:String.prototype');
+    if (!sp || !sp.fields) return false;
+    const methods = ['charCodeAt', 'codePointAt', 'charAt', 'at', 'substring', 'slice'];
+    for (let i = 0; i < methods.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(sp.fields, methods[i])) return true;
+    }
+    return false;
+  }
+
+  function extractValueContentTokens(val) {
+    if (!val || val.kind === D.V.BOTTOM) return null;
+    const vs = D.disjunctVariants(val);
+    if (vs.length === 0) return null;
+    let common = null;
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      let toks = null;
+      if (TF.isLabelled(v)) {
+        const vf = TF.factsOfValue(v);
+        if (vf && vf.size > 0 && vf.has(TF.T_ATOM)) toks = vf;
+      } else if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+        toks = TF.factsFromLiterals([v.value]);
+      } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+          v.values.every(x => typeof x === 'string')) {
+        toks = TF.factsFromLiterals(v.values);
+      } else {
+        const sum = TF.trustedSummary(typeDB, v);
+        if (sum && sum.built && sum.content && sum.content.size > 0) toks = sum.content;
+      }
+      if (!toks) return null;
+      if (common === null) {
+        common = new Set();
+        for (const t of toks) if (TF.isContentToken(t)) common.add(t);
+      } else {
+        for (const t of Array.from(common)) {
+          if (!toks.has(t)) common.delete(t);
+        }
+      }
+      if (common.size === 0) return null;
+    }
+    return common && common.size > 0 ? common : null;
+  }
+
+  function narrowCharScannerOnExit(hdrBid, scMeta, state, isZeroIterExit) {
+    if (!state || !state.regs) return state;
+    if (stringProtoScannerTampered(state.heap)) return state;
+    const strV = D.getReg(state, scMeta.strReg);
+    if (!isPrimitiveStringValue(strV)) return state;
+
+    // 1. Content tokens guaranteed absent in `a[0 .. e_0 - 1]`.
+    let prefixChars = null;
+    if (scMeta.initKind === 'zero') {
+      prefixChars = new Set();
+      for (let i = 0; i < TF.CHAR_TOKENS.length; i++) prefixChars.add(TF.charToken(TF.CHAR_TOKENS[i]));
+      prefixChars.add(TF.T_WS);
+    } else {
+      const reVals = charScannerRegexes.get(hdrBid);
+      if (!reVals || reVals.length === 0) return state;
+      for (let ri = 0; ri < reVals.length; ri++) {
+        const rv = reVals[ri];
+        const rVars = D.disjunctVariants(rv);
+        if (rVars.length === 0) return state;
+        for (let vi = 0; vi < rVars.length; vi++) {
+          const vv = rVars[vi];
+          if (!vv || vv.kind !== D.V.CONCRETE || !vv.value || typeof vv.value !== 'object') return state;
+          const nf = TF.factsFromNegatedRegexValue(vv.value);
+          if (!nf || nf.size === 0) return state;
+          if (prefixChars === null) {
+            prefixChars = new Set();
+            for (const t of nf) if (TF.isContentToken(t)) prefixChars.add(t);
+          } else {
+            for (const t of Array.from(prefixChars)) {
+              if (!nf.has(t)) prefixChars.delete(t);
+            }
+          }
+          if (prefixChars.size === 0) return state;
+        }
+      }
+    }
+    if (!prefixChars || prefixChars.size === 0) return state;
+
+    const applyCursorFacts = (st, factsSet) => {
+      const curT = D.getReg(st, scMeta.cursorReg);
+      if (!curT || curT.kind === D.V.BOTTOM) return st;
+      const merged = curT.sanitizedFor ? TF.unionFacts(factsSet, curT.sanitizedFor) : D.freezeSet(factsSet);
+      return D.setReg(st, scMeta.cursorReg, D.withSanitizedFor(curT, merged));
+    };
+
+    // Zero-iteration exit (`e_0 >= a.length`): `s` is untouched `s_0`, and
+    // `a[t .. e - 1]` is `a[0 .. e_0 - 1]`, which strictly satisfies `prefixChars`.
+    if (isZeroIterExit) {
+      return applyCursorFacts(state, prefixChars);
+    }
+
+    // Post-loop exit (`>= 1` iterations): require loop body back-edge & flush
+    // observations, intersect `prefixChars` with every skip path's excluded
+    // char tokens, and verify `initAcc` + every flush replacement string.
+    if (!charScannerBackVisited.has(hdrBid)) return state;
+    const charFacts = new Set(prefixChars);
+    if (scMeta.skipEdges.length > 0) {
+      const skipVals = charScannerSkipVals.get(hdrBid);
+      if (skipVals && skipVals.length > 0) {
+        for (let si = 0; si < skipVals.length; si++) {
+          const sv = skipVals[si];
+          const sVars = D.disjunctVariants(sv);
+          if (sVars.length === 0) return state;
+          for (let vi = 0; vi < sVars.length; vi++) {
+            const vv = sVars[vi];
+            if (!vv || vv.kind === D.V.BOTTOM) continue;
+            if (!vv.sanitizedFor || vv.sanitizedFor.size === 0) return state;
+            for (const t of Array.from(charFacts)) {
+              if (!vv.sanitizedFor.has(t)) charFacts.delete(t);
+            }
+            if (charFacts.size === 0) return state;
+          }
+        }
+      }
+    }
+    if (charFacts.size === 0) return state;
+
+    const initAccVals = charScannerInitAccs.get(hdrBid);
+    if (!initAccVals || initAccVals.length === 0) return state;
+    let initAccFacts = null;
+    for (let ii = 0; ii < initAccVals.length; ii++) {
+      const itoks = extractValueContentTokens(initAccVals[ii]);
+      if (!itoks) return state;
+      if (initAccFacts === null) {
+        initAccFacts = new Set(itoks);
+      } else {
+        for (const t of Array.from(initAccFacts)) {
+          if (!itoks.has(t)) initAccFacts.delete(t);
+        }
+      }
+      if (initAccFacts.size === 0) return state;
+    }
+
+    const flushRepls = charScannerFlushRepls.get(hdrBid);
+    if (!flushRepls || flushRepls.length === 0) return state;
+    const joinedRepl = flushRepls.length === 1 ? flushRepls[0] : D.joinMany(flushRepls, typeDB);
+    let removedChars = '';
+    for (let i = 0; i < TF.CHAR_TOKENS.length; i++) {
+      const ch = TF.CHAR_TOKENS[i];
+      if (charFacts.has(TF.charToken(ch))) removedChars += ch;
+    }
+    if (charFacts.has(TF.T_WS)) removedChars += '\t\n\f\r ';
+    if (removedChars.length === 0) return state;
+    const replFacts = TF.replaceCallbackFacts(typeDB, null, joinedRepl, removedChars, true);
+    if (!replFacts || replFacts.size === 0) return state;
+
+    const accTokens = new Set();
+    for (const t of replFacts) {
+      if (!TF.isContentToken(t)) continue;
+      if (t === TF.T_ENT) {
+        if (initAccFacts.has(TF.T_ENT) || initAccFacts.has(TF.charToken('&'))) accTokens.add(t);
+      } else if (initAccFacts.has(t)) {
+        accTokens.add(t);
+      }
+    }
+    if (accTokens.size === 0) return state;
+    const closedAccFacts = TF.closeAtom(accTokens);
+
+    let nextState = applyCursorFacts(state, charFacts);
+    const curAcc = D.getReg(nextState, scMeta.accReg);
+    if (curAcc && curAcc.kind !== D.V.BOTTOM) {
+      const updatedAcc = D.disjunctMap(curAcc, (vv) => {
+        if (!vv || !TF.isLabelled(vv)) return vv;
+        return D.withSanitizedFor(vv, TF.unionFacts(closedAccFacts, vv.sanitizedFor));
+      });
+      if (updatedAcc !== curAcc) {
+        nextState = D.setReg(nextState, scMeta.accReg, updatedAcc);
+      }
+    }
+    return nextState;
+  }
+
   function enqueue(blockId, state, fromBlock) {
     const target = cfg.blocks.get(blockId);
     let baked = state;
@@ -1940,6 +2516,50 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       const gm = universalArrGuardLoops.get(fromBlock);
       if (blockId === gm.exitBid) {
         baked = narrowValidatedArrayOnExit(fromBlock, gm, baked);
+      }
+    }
+    if (fromBlock != null && charScannerEdgeMap.size > 0) {
+      const hooks = charScannerEdgeMap.get(fromBlock + '->' + blockId);
+      if (hooks) {
+        for (let hi = 0; hi < hooks.length; hi++) {
+          const hk = hooks[hi];
+          const scMeta = charScannerLoops.get(hk.hdrBid);
+          if (!scMeta) continue;
+          if (hk.kind === 'skip') {
+            const cv = D.getReg(state, scMeta.charReg);
+            if (cv && cv.kind !== D.V.BOTTOM) {
+              let list = charScannerSkipVals.get(hk.hdrBid);
+              if (!list) { list = []; charScannerSkipVals.set(hk.hdrBid, list); }
+              list.push(cv);
+            }
+          } else if (hk.kind === 'flush') {
+            const rv = D.getReg(state, hk.replReg);
+            if (rv && rv.kind !== D.V.BOTTOM) {
+              let list = charScannerFlushRepls.get(hk.hdrBid);
+              if (!list) { list = []; charScannerFlushRepls.set(hk.hdrBid, list); }
+              list.push(rv);
+            }
+          }
+        }
+      }
+    }
+    if (charScannerLoops.has(blockId)) {
+      const scMeta = charScannerLoops.get(blockId);
+      if (isBackEdge) {
+        charScannerBackVisited.add(blockId);
+      } else {
+        const initV = D.getReg(state, scMeta.initAccReg);
+        if (initV && initV.kind !== D.V.BOTTOM) {
+          let list = charScannerInitAccs.get(blockId);
+          if (!list) { list = []; charScannerInitAccs.set(blockId, list); }
+          list.push(initV);
+        }
+      }
+    }
+    if (fromBlock != null && charScannerLoops.has(fromBlock)) {
+      const scMeta = charScannerLoops.get(fromBlock);
+      if (blockId === scMeta.exitBid) {
+        baked = narrowCharScannerOnExit(fromBlock, scMeta, baked, currentInFromBlock !== '__backedge__');
       }
     }
     // PHIs for `fromBlock` are already baked into `baked` above. Tag all
@@ -2207,6 +2827,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     if (!variants || variantIdx >= variants.length) continue;
     const inState = variants[variantIdx];
     if (!inState) continue;
+    currentInFromBlock = inState._fromBlock || null;
 
     // Phis were resolved eagerly at enqueue time (bakePhis).
     // For variants arriving via the initial-state entry where
@@ -2346,6 +2967,21 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               }
             }
             let out = st;
+            if (charScannerTailSlices.size > 0 && instr.dest != null && charScannerTailSlices.has(instr._id)) {
+              const tailInfo = charScannerTailSlices.get(instr._id);
+              const curT = D.getReg(out, tailInfo.cursorReg);
+              if (curT && curT.sanitizedFor && curT.sanitizedFor.size > 0) {
+                const resV = D.getReg(out, instr.dest);
+                if (resV && resV.kind !== D.V.BOTTOM) {
+                  const tailFacts = TF.closeAtom(curT.sanitizedFor);
+                  const updated = D.disjunctMap(resV, (vv) => {
+                    if (!vv || !TF.isLabelled(vv)) return vv;
+                    return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+                  });
+                  if (updated !== resV) out = D.setReg(out, instr.dest, updated);
+                }
+              }
+            }
             if (postMutated) {
               if (ctx._hasRefinements) out = stripRefinedProps(out);
               if ((ctx._mutSeq || 0) !== mutSeqBefore) {
@@ -2387,7 +3023,23 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }
         if (nextActive) activeStates = nextActive;
       }
+      const matchHooks = charScannerMatchBlocks.size > 0 ? charScannerMatchBlocks.get(blockId) : null;
+      const perIterPairs = blockPerIterSlots ? blockPerIterSlots.get(blockId) : null;
       for (let ai = 0; ai < activeStates.length; ai++) {
+        if (matchHooks) {
+          for (let mi = 0; mi < matchHooks.length; mi++) {
+            const mh = matchHooks[mi];
+            const rv = D.getReg(activeStates[ai].state, mh.reReg);
+            if (rv && rv.kind !== D.V.BOTTOM) {
+              let list = charScannerRegexes.get(mh.hdrBid);
+              if (!list) { list = []; charScannerRegexes.set(mh.hdrBid, list); }
+              list.push(rv);
+            }
+          }
+        }
+        if (perIterPairs) {
+          activeStates[ai].state = flushPerIterationSlots(activeStates[ai].state, fn.id, perIterPairs, typeDB);
+        }
         activeStates[ai].state = D.freezeState(activeStates[ai].state);
       }
     } finally {
