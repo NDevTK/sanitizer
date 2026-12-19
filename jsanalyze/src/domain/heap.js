@@ -902,46 +902,91 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
   return true;
 }
 
-function valueMapEquivalentForCache(ma, mb) {
-  if (ma === mb) return true;
-  if (!ma && !mb) return true;
-  const ka = ma ? Object.keys(ma) : [];
-  const kb = mb ? Object.keys(mb) : [];
-  if (ka.length !== kb.length) return false;
-  for (let i = 0; i < ka.length; i++) {
-    const k = ka[i];
-    if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) return false;
-    const va = ma[k];
-    const vb = mb[k];
-    if (va === vb) continue;
-    if (!va || !vb) return false;
-    if (valueFingerprint(va, true) !== valueFingerprint(vb, true)) return false;
+const _cellCacheFpMemo = new WeakMap();
+const _classChainIds = new WeakMap();
+let _nextClassChainId = 1;
+
+function classChainCacheTag(cc) {
+  if (cc == null) return cc === undefined ? 'u' : 'n';
+  if (typeof cc === 'object') {
+    let id = _classChainIds.get(cc);
+    if (id === undefined) {
+      id = _nextClassChainId++;
+      _classChainIds.set(cc, id);
+    }
+    return 'o' + id;
   }
-  return true;
+  return 'p' + String(cc);
+}
+
+function setCacheTag(s) {
+  if (!s) return '-';
+  if (s.size === 0) return '0';
+  if (s.size === 1) return '1:' + s.values().next().value;
+  return s.size + ':' + Array.from(s).sort().join('\x1f');
+}
+
+function cellCacheFingerprint(c) {
+  if (!c) return '';
+  const hit = _cellCacheFpMemo.get(c);
+  if (hit !== undefined) return hit;
+  const ps = cellProtos(c);
+  let protoTag;
+  if (ps.length === 0) {
+    protoTag = '';
+  } else if (ps.length === 1) {
+    protoTag = ps[0] === null ? '\x00null' : String(ps[0]);
+  } else {
+    const arr = new Array(ps.length);
+    for (let i = 0; i < ps.length; i++) arr[i] = ps[i] === null ? '\x00null' : String(ps[i]);
+    arr.sort();
+    protoTag = arr.join('\x1f');
+  }
+  const parts = [
+    c.kind || '',
+    c.typeName || '',
+    classChainCacheTag(c.classChain),
+    (c.isDomCell ? 1 : 0) |
+      (c.isSummary ? 2 : 0) |
+      (c.frozen ? 4 : 0) |
+      (c.sealed ? 8 : 0) |
+      (c.nonExtensible ? 16 : 0) |
+      (c.protoUnknown ? 32 : 0) |
+      (c.nullProto ? 64 : 0),
+    protoTag,
+    setCacheTag(c.maybeAbsentFields),
+    setCacheTag(c.maybeAbsentEntries),
+    setCacheTag(c.nonEnum),
+    setCacheTag(c.nonEnumSymbols),
+    setCacheTag(c.nonWritable),
+    setCacheTag(c.nonConfig),
+  ];
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const m = c[CELL_VALUE_MAPS[mi]];
+    if (!m) { parts.push(''); continue; }
+    const keys = Object.keys(m);
+    if (keys.length === 0) { parts.push(''); continue; }
+    if (keys.length > 1) keys.sort();
+    const mp = new Array(keys.length);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const k = keys[ki];
+      const v = m[k];
+      mp[ki] = k + '\x1d' + (v ? valueFingerprint(v, true) : '\x00');
+    }
+    parts.push(mp.join('\x1e'));
+  }
+  const fp = parts.join('\x1c');
+  if (Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
+  return fp;
 }
 
 function cellsEquivalentForCache(ca, cb) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
-  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName ||
-      ca.classChain !== cb.classChain || !!ca.isDomCell !== !!cb.isDomCell ||
-      !!ca.isSummary !== !!cb.isSummary ||
-      !!ca.frozen !== !!cb.frozen || !!ca.sealed !== !!cb.sealed ||
-      !!ca.nonExtensible !== !!cb.nonExtensible ||
-      !cellProtosEqual(ca, cb) ||
-      !setsEqual(ca.maybeAbsentFields, cb.maybeAbsentFields) ||
-      !setsEqual(ca.maybeAbsentEntries, cb.maybeAbsentEntries) ||
-      !setsEqual(ca.nonEnum, cb.nonEnum) ||
-      !setsEqual(ca.nonEnumSymbols, cb.nonEnumSymbols) ||
-      !setsEqual(ca.nonWritable, cb.nonWritable) ||
-      !setsEqual(ca.nonConfig, cb.nonConfig)) {
+  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || ca.classChain !== cb.classChain) {
     return false;
   }
-  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
-    const mName = CELL_VALUE_MAPS[mi];
-    if (!valueMapEquivalentForCache(ca[mName], cb[mName])) return false;
-  }
-  return true;
+  return cellCacheFingerprint(ca) === cellCacheFingerprint(cb);
 }
 
 module.exports = {
@@ -968,5 +1013,6 @@ module.exports = {
   objectCellLeq,
   valueEquivalentForMerge,
   valueMapEquivalentForMerge,
+  cellCacheFingerprint,
   cellsEquivalentForCache,
 };

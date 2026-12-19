@@ -98,6 +98,99 @@ function createStringRegexpBuiltins(deps) {
     return opt;
   }
 
+  // Exact property-key exclusions carried in `sanitizedFor` (`!__proto__`,
+  // `!prototype`, `!constructor`). Under `s.replace(pat, replStr)` (or
+  // `replaceAll`) with a concrete clean replacement string (ECMA-262 §22.1.3.18
+  // `GetSubstitution`): if `pat` does not match `s`, the output equals `s` (so
+  // `!magic` still holds); if `pat` matches at least once, the output contains
+  // at least one evaluated copy of `replStr`. If every evaluation of `replStr`
+  // is guaranteed to emit at least one character disjoint from `magic` — either
+  // a literal character outside `$` sequences or a mandatory non-empty capture
+  // group (`min >= 1`, not under alternation/optional/negated lookaround) whose
+  // `RX.alphabet` is disjoint from `magic` — then `!magic` provably survives.
+  const EXACT_PROTO_EXCLUSIONS = Object.freeze([
+    ['!__proto__', '__proto__'],
+    ['!prototype', 'prototype'],
+    ['!constructor', 'constructor'],
+  ]);
+
+  function preserveExactExclusionsOnReplace(tvSan, patIsString, reOk, patParsed, replStr) {
+    if (!tvSan || tvSan.size === 0 || typeof replStr !== 'string') return null;
+    if (!patIsString && !(reOk && patParsed && patParsed.ast)) return null;
+    let hasAny = false;
+    for (let i = 0; i < EXACT_PROTO_EXCLUSIONS.length; i++) {
+      if (tvSan.has(EXACT_PROTO_EXCLUSIONS[i][0])) { hasAny = true; break; }
+    }
+    if (!hasAny) return null;
+    const capCount = (reOk && patParsed) ? (patParsed.groupCount || 0) : 0;
+    let litChars = '';
+    const refGroups = [];
+    for (let i = 0; i < replStr.length; i++) {
+      const ch = replStr[i];
+      if (ch !== '$') { litChars += ch; continue; }
+      const next = replStr[i + 1];
+      if (next === undefined) { litChars += '$'; break; }
+      if (next === '$') { litChars += '$'; i++; continue; }
+      if (next === '&' || next === '`' || next === "'") { i++; continue; }
+      if (next === '<') {
+        const gt = replStr.indexOf('>', i + 2);
+        if (gt !== -1) i = gt;
+        continue;
+      }
+      if (next >= '0' && next <= '9') {
+        const d2c = replStr[i + 2];
+        const twoDigit = (d2c >= '0' && d2c <= '9') ? Number(next + d2c) : -1;
+        const oneDigit = Number(next);
+        if (twoDigit >= 1 && twoDigit <= capCount) {
+          refGroups.push(twoDigit);
+          i += 2;
+        } else if (oneDigit >= 1 && oneDigit <= capCount) {
+          refGroups.push(oneDigit);
+          i += 1;
+        } else {
+          i += (twoDigit >= 0 ? 2 : 1);
+        }
+        continue;
+      }
+      litChars += '$';
+    }
+    let grpNodes = null;
+    let optGroups = null;
+    const out = new Set();
+    for (let ei = 0; ei < EXACT_PROTO_EXCLUSIONS.length; ei++) {
+      const tok = EXACT_PROTO_EXCLUSIONS[ei][0];
+      const magic = EXACT_PROTO_EXCLUSIONS[ei][1];
+      if (!tvSan.has(tok)) continue;
+      let proved = false;
+      for (let li = 0; li < litChars.length; li++) {
+        if (magic.indexOf(litChars[li]) === -1) { proved = true; break; }
+      }
+      if (!proved && reOk && patParsed && patParsed.ast && refGroups.length > 0) {
+        if (!grpNodes) {
+          grpNodes = RX.captureGroups(patParsed.ast);
+          optGroups = optionalCaptureGroupIndices(patParsed.ast);
+        }
+        for (let ri = 0; ri < refGroups.length; ri++) {
+          const gi = refGroups[ri];
+          if (optGroups.has(gi)) continue;
+          const gNode = grpNodes[gi];
+          if (!gNode || !gNode.body) continue;
+          const lenRange = RX.lengthRange(gNode.body);
+          if (!lenRange || lenRange.min < 1) continue;
+          const alpha = RX.alphabet(gNode.body, patParsed.flags);
+          if (alpha === null || alpha.length === 0) continue;
+          let overlaps = false;
+          for (let mi = 0; mi < magic.length; mi++) {
+            if (RX.csHas(alpha, magic.charCodeAt(mi))) { overlaps = true; break; }
+          }
+          if (!overlaps) { proved = true; break; }
+        }
+      }
+      if (proved) out.add(tok);
+    }
+    return out.size > 0 ? out : null;
+  }
+
   // Run `ToString(v)` side effects/throws for a non-callable string argument
   // before a no-op short-circuit (ECMA-262 evaluates `ToString` prior to match).
   async function coerceStringArgForNoOp(ctx, state, instr, v, loc) {
@@ -1497,6 +1590,9 @@ function createStringRegexpBuiltins(deps) {
       const replIsCleanString = !!(replArg && replArg.kind === D.V.CONCRETE &&
         typeof replArg.value === 'string' &&
         (!replArg.labels || replArg.labels.size === 0));
+      const preservedExactSan = (replIsCleanString && !patReTampered && tv.kind !== D.V.CONCRETE)
+        ? preserveExactExclusionsOnReplace(tv.sanitizedFor, patIsString, reOk, patParsed, replArg.value)
+        : null;
 
       if (isGlobalReplace && replArg && replArg.kind !== D.V.BOTTOM) {
         const literalNeedle = (m === 'replaceAll' && patIsString) ? patArg.value : regexLiteral;
@@ -1555,11 +1651,11 @@ function createStringRegexpBuiltins(deps) {
               if (repF && !repF.incompatible) outVal = D.withFormula(outVal, repF);
             }
           }
-          if (labels.size > 0) {
-            outVal = D.withSanitizedFor(outVal, TF.replaceFacts(
-              tvFacts, literalNeedle.length === 1 ? literalNeedle : null, [replStr], true
-            ));
-          }
+          let outFacts = labels.size > 0
+            ? TF.replaceFacts(tvFacts, literalNeedle.length === 1 ? literalNeedle : null, [replStr], true)
+            : null;
+          if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+          if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
           return { state, value: outVal };
         }
 
@@ -1751,9 +1847,11 @@ function createStringRegexpBuiltins(deps) {
                 }
               }
             }
-            if (labels.size > 0) {
-              outVal = D.withSanitizedFor(outVal, TF.replaceFacts(tvFacts, classStr, allRepls, true));
-            }
+            let outFacts = labels.size > 0
+              ? TF.replaceFacts(tvFacts, classStr, allRepls, true)
+              : null;
+            if (preservedExactSan && replNoDollar) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+            if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
             return { state, value: outVal };
           }
         }
@@ -1763,11 +1861,13 @@ function createStringRegexpBuiltins(deps) {
       // what gets inserted is the template's literal text plus pieces of the
       // SUBJECT itself, so the subject's content facts survive as far as the
       // template's own characters allow; nothing is known to be removed.
-      if (replIsCleanString && replArg.value.indexOf('$') !== -1 && tvTainted &&
+      if (replIsCleanString && replArg.value.indexOf('$') !== -1 && (tvTainted || preservedExactSan) &&
           tv.kind !== D.V.CONCRETE && (patIsString || reOk)) {
+        let outFacts = tvTainted ? TF.replaceFacts(tvFacts, null, [replArg.value], false) : null;
+        if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
         const outVal = D.withSanitizedFor(
           D.opaque(tv.assumptionIds ? tv.assumptionIds.slice() : [], 'String', loc, tv.labels),
-          TF.replaceFacts(tvFacts, null, [replArg.value], false)
+          outFacts
         );
         return { state, value: outVal };
       }
@@ -1983,9 +2083,11 @@ function createStringRegexpBuiltins(deps) {
               D.opaque(outChain, 'String', loc, outLbls),
               { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) }
             ));
-            if (outLbls.size > 0 && replIsCleanString) {
-              outVal = D.withSanitizedFor(outVal, TF.replaceFacts(tvFacts, null, [replArg.value], false));
-            }
+            let outFacts = (outLbls.size > 0 && replIsCleanString)
+              ? TF.replaceFacts(tvFacts, null, [replArg.value], false)
+              : null;
+            if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+            if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
             return { state, value: outVal };
           }
         }
@@ -2006,6 +2108,14 @@ function createStringRegexpBuiltins(deps) {
             return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
           }
         }
+      }
+      if (preservedExactSan) {
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        return {
+          state,
+          value: D.withSanitizedFor(D.opaque(outChain, 'String', loc, tv.labels || D.EMPTY_LABELS), preservedExactSan),
+        };
       }
       if (hasHeapRePat) {
         let outLabels = tv.labels || D.EMPTY_LABELS;

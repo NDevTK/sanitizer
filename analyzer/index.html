@@ -98,6 +98,9 @@
       <option value="bytes-esm">External: bytes 3.1.2 ESM Size Parser (Numeric parse() Safe vs Tainted Note XSS)</option>
       <option value="tiny-emitter-esm">External: tiny-emitter 2.1.0 ESM Event Bus (Channel Isolation + DOM XSS PoC)</option>
       <option value="slugify-esm">External: slugify 1.6.6 ESM (Safe Literal Slug vs javascript: URL Scheme Bypass)</option>
+      <option value="lru-cache-esm">External: lru-cache 11.0.2 ESM Cache (Safe Role Entry vs Tainted Bio DOM XSS)</option>
+      <option value="rfdc-esm">External: rfdc 1.4.1 ESM Deep Clone (Safe Role vs Tainted Bio DOM XSS)</option>
+      <option value="scule-esm">External: scule 1.3.0 ESM Case Utils (Safe camelCase vs Tainted titleCase DOM XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -112,12 +115,20 @@
       <option value="cve-defaults-deep-proto-pollution">Insecure: defaults-deep 0.2.0 Deep-Merge Prototype Pollution (CVE-2019-10747)</option>
       <option value="cve-undefsafe-proto-pollution">Insecure: undefsafe 2.0.2 Path Write Prototype Pollution (CVE-2019-10795)</option>
       <option value="cve-dot-object-proto-pollution">Insecure: dot-object 2.1.2 dot.str() Prototype Pollution (CVE-2019-10793)</option>
+      <option value="cve-deep-extend-proto-pollution">Insecure: deep-extend 0.5.0 Deep-Merge Prototype Pollution (CVE-2018-3750)</option>
+      <option value="cve-object-path-proto-pollution">Insecure: object-path 0.11.4 withInheritedProps.set() Pollution (CVE-2020-15256)</option>
+      <option value="cve-ini-135-proto-pollution">Insecure: ini 1.3.5 ini.parse() Prototype Pollution -&gt; DOM XSS (CVE-2020-7788)</option>
+      <option value="cve-just-extend-proto-pollution">Insecure: just-extend 4.0.0 extend(true, ...) Pollution (CVE-2021-25945)</option>
+      <option value="cve-pathval-proto-pollution">Insecure: pathval 1.1.0 setPathValue() Prototype Pollution (CVE-2020-7751)</option>
+      <option value="cve-keyget-proto-pollution">Insecure: keyget 2.2.0 keyget.set() Prototype Pollution (CVE-2020-28272)</option>
+      <option value="cve-lodash-set-proto-pollution">Insecure: lodash.set 4.3.2 Untrusted Path Prototype Pollution (CWE-1321)</option>
       <option value="cve-dot-template-rce">Insecure: doT 1.1.3 Template Code Injection -&gt; new Function() (CWE-94)</option>
       <option value="cve-underscore-template-rce">Insecure: Underscore 1.12.0 _.template() Code Injection (CVE-2021-23358)</option>
       <option value="cve-eta-template-rce">Insecure: Eta 2.2.0 Template Code Injection -&gt; new Function() (CWE-94)</option>
       <option value="cve-ejs-316-template-rce">Insecure: EJS 3.1.6 ejs.render() Template Code Injection -&gt; new Function() (CVE-2022-29078)</option>
       <option value="cve-squirrelly-750-template-rce">Insecure: Squirrelly 7.5.0 Sqrl.Render() Template Code Injection (CVE-2021-32819)</option>
       <option value="cve-blueimp-tmpl-rce">Insecure: blueimp-tmpl 3.20.0 Template Code Injection -&gt; new Function() (CWE-94)</option>
+      <option value="cve-serialize-js-unsafe-xss">Insecure: serialize-javascript 2.1.0 { unsafe: true } -&gt; Script Breakout XSS (CWE-79)</option>
       <option value="cve-xss-filters-context">Insecure: xss-filters 1.2.7 Wrong-Context Escaper Misuse (3 Context PoCs)</option>
       <option value="cve-he-decode-context-xss">Insecure: he 1.2.0 Unsafe he.decode() -&gt; innerHTML &amp; he.encode() -&gt; href Misuse</option>
       <option value="cve-url-parse-redirect">Insecure: url-parse 1.5.2 Unsafe Redirect -&gt; location.href (CVE-2022-0686)</option>

@@ -1622,7 +1622,13 @@ function createProps(deps) {
         );
         chainIds.push(a.id);
       }
-      return D.opaque(chainIds, null, loc, obj.labels);
+      let out = D.opaque(chainIds, null, loc, obj.labels);
+      if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+          instr.propName !== '__proto__' && instr.propName !== 'constructor' &&
+          !(typeof Object.prototype[instr.propName] !== 'undefined')) {
+        out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
+      }
+      return out;
     }
     // Property access on a primitive: model autoboxing via the
     // TypeDB's wrapper type when available.
@@ -2537,6 +2543,19 @@ function createProps(deps) {
         return D.setReg(state, instr.dest, elem);
       }
       let fallbackVal = D.opaque(obj.assumptionIds, elemType, loc, obj.labels);
+      if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) && !elemType) {
+        const recvRefTok = (instr && instr.object != null)
+          ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
+          : null;
+        const keyIsOwnOrNum = !!(key && key.kind !== D.V.BOTTOM && (
+          key.kind === D.V.INTERVAL ||
+          (key.kind === D.V.OPAQUE && key.typeName === 'Number') ||
+          (recvRefTok && D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(recvRefTok)))
+        ));
+        if (keyIsOwnOrNum) {
+          fallbackVal = Object.freeze(Object.assign({}, fallbackVal, { jsonDecoded: true }));
+        }
+      }
       // ECMA-262 §20.1.2.15: dynamically indexing `%Object%` (`obj.constructor[key]`)
       // with an unguarded attacker-controlled key that can equal `'prototype'`
       // resolves `Object.prototype`.
@@ -3314,6 +3333,11 @@ function createProps(deps) {
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, variant.fnCell, propName, writeVal);
       } else if (variant && variant.kind === D.V.OPAQUE) {
+        if (propName === '__proto__' && ctx &&
+            (variant.jsonDecoded || !variant.typeName || variant.typeName === 'Object' || variant.typeName === 'Array') &&
+            valueCanIntroduceCustomProto(newState, val)) {
+          ctx._opaqueMetaMutated = true;
+        }
         if (variant.domCell) {
           const cell = D.overlayGet(newState.heap, variant.domCell);
           const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
@@ -3487,12 +3511,60 @@ function createProps(deps) {
     return cur;
   }
 
+  // True iff `val` could introduce a non-plain-JSON `[[Prototype]]` when assigned
+  // to `__proto__` (ECMA-262 Annex B §B.2.2.1.2 ignores primitives, and `null`,
+  // plain `{}`/`[]` inheriting standard prototypes, or `jsonDecoded` objects
+  // can never introduce custom constructor prototypes like Date/RegExp/Buffer).
+  function valueCanIntroduceCustomProto(state, val) {
+    if (!val || val.kind === D.V.BOTTOM) return false;
+    const vs = D.disjunctVariants(val);
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.CONCRETE) {
+        if (v.value !== null && (typeof v.value === 'object' || typeof v.value === 'function')) return true;
+        continue;
+      }
+      if (v.kind === D.V.ONE_OF) {
+        if (Array.isArray(v.values) && v.values.some(x => x !== null && (typeof x === 'object' || typeof x === 'function'))) return true;
+        continue;
+      }
+      if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) continue;
+      if (v.kind === D.V.OPAQUE) {
+        if (v.jsonDecoded) continue;
+        if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+            v.typeName === 'Symbol' || v.typeName === 'BigInt') continue;
+        return true;
+      }
+      if (v.kind === D.V.OBJECT && v.objId) {
+        if (v.objId === 'builtin:Object.prototype' || v.objId === 'builtin:Array.prototype') continue;
+        const c = state && state.heap ? D.overlayGet(state.heap, v.objId) : null;
+        if (c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array') &&
+            !c.protoUnknown && !c.classChain) {
+          const ps = D.cellProtos(c);
+          if (ps.every(p => p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype')) {
+            continue;
+          }
+        }
+        return true;
+      }
+      return true;
+    }
+    return false;
+  }
+
   // Record a dynamic-key write onto an `OPAQUE` (DOM/host) target so expando
   // singleton keys (`sk:*`), `computedWrite` / `computedWriteKey`, and untracked
   // alias tracking stay sound across `o[k] = v`, `Object.defineProperty`,
   // `Reflect.set`, and `Object.assign`.
   function recordDynamicOpaqueWrite(ctx, state, variant, key, val, loc, isSingleDomTarget) {
     if (!variant || variant.kind !== D.V.OPAQUE || !val || val.kind === D.V.BOTTOM) return state;
+    if (ctx && !variant.domCell &&
+        (variant.jsonDecoded || !variant.typeName || variant.typeName === 'Object' || variant.typeName === 'Array') &&
+        (!key || keyCouldBeSpecial(key, '__proto__', '!__proto__')) &&
+        valueCanIntroduceCustomProto(state, val)) {
+      ctx._opaqueMetaMutated = true;
+    }
     let cur = state;
     if (variant.domCell) {
       const writeSkId = (key && key.singletonKeyId &&

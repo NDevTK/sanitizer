@@ -745,6 +745,23 @@ function createEvalOps(deps) {
         }
         return D.concrete(false, 'boolean', loc);
       }
+      if (ov.kind === D.V.OPAQUE && ov.jsonDecoded && !(ctx && ctx._opaqueMetaMutated)) {
+        // ECMA-262 §25.5.1: `JSON.parse(text)` (without reviver) yields only
+        // JSON primitives, plain Objects (`Object.prototype`), or Arrays
+        // (`Array.prototype`), never Date/RegExp/Map/Set or user constructors
+        // whose `.prototype` is neither `Object.prototype` nor `Array.prototype`.
+        if (targetBuiltin) {
+          if (targetBuiltin !== 'Object' && targetBuiltin !== 'Array') {
+            return D.concrete(false, 'boolean', loc);
+          }
+        } else if (targetProto &&
+            targetProto !== 'builtin:Object.prototype' &&
+            targetProto !== 'builtin:Array.prototype' &&
+            (!targetProtoExtra || (targetProtoExtra !== 'builtin:Object.prototype' &&
+              targetProtoExtra !== 'builtin:Array.prototype'))) {
+          return D.concrete(false, 'boolean', loc);
+        }
+      }
       if (ov.kind === D.V.OPAQUE && ov.typeName) {
         if (isPrimOpaque(ov.typeName)) return D.concrete(false, 'boolean', loc);
         if (targetBuiltin && db && dbType(db, ov.typeName)) {

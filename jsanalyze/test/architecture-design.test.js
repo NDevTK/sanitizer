@@ -6097,6 +6097,220 @@ const tests = [
         'JSON.parse over OneOf containing invalid JSON must preserve mayThrow catch reachability (1 flow)');
     },
   },
+  {
+    name: 'design 61: recursive 2-level capture resolution, closure-captured intrinsics, JSON.parse instanceof & proto-mutation soundness, Phi param guard soundness, cellCacheFingerprint, unbounded Array slice recursion & regex replace exact-exclusion preservation',
+    async fn() {
+      const api = require('../src/index.js');
+      const D = require('../src/domain.js');
+
+      // 1a. Recursive 2-level nested closure capture + closure-captured builtin intrinsics (deep-extend pattern).
+      const rRecCaptureVuln = await api.analyze(`
+        function merge(target, src) {
+          Object.keys(src).forEach(function(key) {
+            const val = src[key];
+            if (val && typeof val === 'object') {
+              const prev = target[key];
+              target[key] = merge(prev && typeof prev === 'object' ? prev : {}, val);
+            } else {
+              target[key] = val;
+            }
+          });
+          return target;
+        }
+        const data = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        merge({}, data);
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rRecCaptureVuln.partial, false, 'recursive 2-level closure merge must not be partial');
+      assert(rRecCaptureVuln.taintFlows.length >= 1,
+        'recursive 2-level closure merge without __proto__ guard must flag prototype pollution (>= 1 flow)');
+
+      const rRecCaptureSafe = await api.analyze(`
+        function merge(target, src) {
+          Object.keys(src).forEach(function(key) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+            const val = src[key];
+            if (val && typeof val === 'object') {
+              const prev = target[key];
+              target[key] = merge(prev && typeof prev === 'object' ? prev : {}, val);
+            } else {
+              target[key] = val;
+            }
+          });
+          return target;
+        }
+        const data = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        merge({}, data);
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rRecCaptureSafe.taintFlows.length, 0,
+        'recursive 2-level closure merge with magic-key guard must prove 0 pollution flows');
+
+      const rRecCapturePosCtrl = await api.analyze(`
+        function merge(target, src) {
+          Object.keys(src).forEach(function(key) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+            const val = src[key];
+            if (val && typeof val === 'object') {
+              const prev = target[key];
+              target[key] = merge(prev && typeof prev === 'object' ? prev : {}, val);
+            } else {
+              target[key] = val;
+            }
+          });
+          return target;
+        }
+        const data = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        const out = merge({}, data);
+        document.getElementById('out').innerHTML = out.a.b || '';
+      `, { z3: false });
+      assert(rRecCapturePosCtrl.taintFlows.length >= 1,
+        'guarded recursive 2-level merge positive control must still copy depth-2 nested taint (>= 1 flow)');
+
+      // 1b. Escaped closure envCellId isolation across recursive activations.
+      const rRecEscape = await api.analyze(`
+        let saved;
+        function f(x, depth) {
+          if (depth === 0) {
+            saved = function() { return x; };
+            f('safe', 1);
+          }
+        }
+        f(new URLSearchParams(location.search).get('q') || '', 0);
+        document.getElementById('out').innerHTML = saved();
+      `, { z3: false });
+      assert(rRecEscape.taintFlows.length >= 1,
+        'escaped closure from outer recursive activation must keep outer activation binding (>= 1 flow)');
+
+      // 2a. ECMA-262 §25.5.1 jsonDecoded instanceof (Date/RegExp/user ctor) + non-formula child propagation.
+      const rJsonInstSafe = await api.analyze(`
+        class Custom {}
+        const raw = new URLSearchParams(location.search).get('p') || '{}';
+        const d = JSON.parse(raw);
+        if (d instanceof Date || d.nested instanceof RegExp || d.nested instanceof Custom) {
+          document.getElementById('out').innerHTML = raw;
+        }
+      `, { z3: false });
+      assertEqual(rJsonInstSafe.taintFlows.length, 0,
+        'JSON.parse values and nested properties cannot be Date/RegExp/Custom instances (0 flows)');
+
+      // 2b. Plain-object __proto__ write must NOT spuriously invalidate jsonDecoded instanceof.
+      const rJsonPlainProto = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('p') || '{}';
+        const d = JSON.parse(raw);
+        d.__proto__ = {};
+        if (d instanceof Date) {
+          document.getElementById('out').innerHTML = raw;
+        }
+      `, { z3: false });
+      assertEqual(rJsonPlainProto.taintFlows.length, 0,
+        'setting __proto__ to a plain object must not falsely make JSON.parse value instanceof Date (0 flows)');
+
+      // 2c. Negative soundness: mutating __proto__ to new Date() MUST invalidate jsonDecoded instanceof.
+      const rJsonMutProto = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('p') || '{}';
+        const d = JSON.parse(raw);
+        d.__proto__ = new Date();
+        if (d instanceof Date) {
+          document.getElementById('out').innerHTML = raw;
+        }
+      `, { z3: false });
+      assert(rJsonMutProto.taintFlows.length >= 1,
+        'mutating __proto__ to new Date() must invalidate jsonDecoded instanceof and reach sink (>= 1 flow)');
+
+      // 3a. Single-live-incoming SSA Phi parameter guard + Disjunct(Interval, String) in freshParamAddedSan.
+      const rPhiGuardSafe = await api.analyze(`
+        function assertSafeKey(k) {
+          if (typeof k !== 'string' && typeof k !== 'number') k = String(k);
+          if (k === '__proto__' || k === 'prototype' || k === 'constructor') throw new Error('blocked');
+        }
+        const p = new URLSearchParams(location.search);
+        const k = p.get('n') ? Number(p.get('n')) : (p.get('k') || 'a');
+        assertSafeKey(k);
+        const o = {};
+        const sub = o[k] || (o[k] = {});
+        sub.polluted = p.get('v') || '';
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rPhiGuardSafe.taintFlows.length, 0,
+        'guard with dead coercion Phi and Disjunct(Number, String) must prove 0 pollution flows');
+
+      // 3b. Negative soundness: early-return bypass before guard must NOT add !__proto__.
+      const rPhiGuardBypass = await api.analyze(`
+        function leakyGuard(k, skip) {
+          if (skip) return;
+          if (k === '__proto__' || k === 'prototype' || k === 'constructor') throw new Error('blocked');
+        }
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        leakyGuard(k, Boolean(p.get('skip')));
+        const o = {};
+        const sub = o[k] || (o[k] = {});
+        sub.polluted = p.get('v') || '';
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rPhiGuardBypass.taintFlows.length >= 1,
+        'guard with early-return bypass exit must NOT propagate !__proto__ to caller (>= 1 flow)');
+
+      // 4. WeakMap-memoized cellCacheFingerprint exact equivalence with cell contents.
+      const cA = Object.freeze({ kind: 'Object', fields: Object.freeze({ a: D.concrete(1, 'number') }), proto: 'builtin:Object.prototype', typeName: 'Object' });
+      const cA2 = Object.freeze({ kind: 'Object', fields: Object.freeze({ a: D.concrete(1, 'number') }), proto: 'builtin:Object.prototype', typeName: 'Object' });
+      const cDiffField = Object.freeze({ kind: 'Object', fields: Object.freeze({ a: D.concrete(2, 'number') }), proto: 'builtin:Object.prototype', typeName: 'Object' });
+      const cDiffProto = Object.freeze({ kind: 'Object', fields: Object.freeze({ a: D.concrete(1, 'number') }), proto: null, typeName: 'Object' });
+      const cClass1 = Object.freeze({ kind: 'Object', fields: Object.freeze({}), proto: 'builtin:Object.prototype', typeName: 'Object', classChain: Object.freeze(['A']) });
+      const cClass2 = Object.freeze({ kind: 'Object', fields: Object.freeze({}), proto: 'builtin:Object.prototype', typeName: 'Object', classChain: Object.freeze(['B']) });
+      assertEqual(D.cellCacheFingerprint(cA), D.cellCacheFingerprint(cA2), 'structurally identical cells must share fingerprint');
+      assert(D.cellCacheFingerprint(cA) !== D.cellCacheFingerprint(cDiffField), 'distinct field values must produce distinct fingerprints');
+      assert(D.cellCacheFingerprint(cA) !== D.cellCacheFingerprint(cDiffProto), 'distinct prototypes must produce distinct fingerprints');
+      assert(D.cellCacheFingerprint(cClass1) !== D.cellCacheFingerprint(cClass2), 'distinct classChain arrays must produce distinct fingerprints');
+
+      // 5. Unbounded [0, +Inf] Array slice recursion terminates cleanly with taint preserved.
+      const rSliceRec = await api.analyze(`
+        function joinTail(arr) {
+          if (arr.length === 0) return '';
+          if (arr.length === 1) return arr[0];
+          const mid = Math.floor(arr.length / 2);
+          return joinTail(arr.slice(0, mid)) + joinTail(arr.slice(mid));
+        }
+        const parts = (new URLSearchParams(location.search).get('q') || '').split(',');
+        document.getElementById('out').innerHTML = joinTail(parts);
+      `, { z3: false });
+      assertEqual(rSliceRec.partial, false, 'divide-and-conquer slice recursion over split() must terminate cleanly');
+      assert(rSliceRec.taintFlows.length >= 1, 'divide-and-conquer slice recursion must preserve taint (>= 1 flow)');
+
+      // 6. Sound formal-language preservation of !__proto__/!prototype/!constructor on String.prototype.replace.
+      const mkReplaceProg = (expr) => `
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const v = p.get('v') || '';
+        if (k !== '__proto__' && k !== 'prototype' && k !== 'constructor') {
+          const clean = ${expr};
+          const o = {};
+          const sub = o[clean] || (o[clean] = {});
+          sub.polluted = v;
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `;
+      for (const [label, expr, wantZero] of [
+        ['replace-disjoint-group', 'k.replace(/\\\\([.[\\]])/g, "$1")', true],
+        ['replace-literal-dot', 'k.replace(/foo/g, ".")', true],
+        ['replace-literal-dollar', 'k.replace(/foo/g, "$$")', true],
+        ['replace-dot-group-unsafe', 'k.replace(/\\\\(.)/g, "$1")', false],
+        ['replace-opt-alt-group-unsafe', 'k.replace(/(a)|([.])/g, "$2")', false],
+        ['replace-star-group-unsafe', 'k.replace(/x([.]*)/g, "$1")', false],
+        ['replace-empty-unsafe', 'k.replace(/x/g, "")', false],
+        ['replace-magic-char-unsafe', 'k.replace(/x/g, "o")', false],
+      ]) {
+        const res = await api.analyze(mkReplaceProg(expr), { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        if (wantZero) {
+          assertEqual(res.taintFlows.length, 0, label + ' must preserve !__proto__ (0 flows)');
+        } else {
+          assert(res.taintFlows.length >= 1, label + ' must NOT preserve !__proto__ (>= 1 flow)');
+        }
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

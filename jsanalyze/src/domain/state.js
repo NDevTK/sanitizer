@@ -626,6 +626,7 @@ function callStackContains(state, frame) {
   let seenRecursiveSameFn = false;
   let ancestorHasOpaqueArg = false;
   let ancestorHasUnboundedContainer = false;
+  let sameRecFp = false;
   let widenedParamsMatch = false;
   let callSiteMatch = false;
   let ancestorObjIds = null;
@@ -648,7 +649,7 @@ function callStackContains(state, frame) {
     if (f.argObjIds && f.argObjIds.size > 0 && f.nonEmptyArgObjSites && f.nonEmptyArgObjSites.size === 0) {
       ancestorHasUnboundedContainer = true;
     }
-    if ((f.recFp || f.argsFp) === fRec) return true;
+    if ((f.recFp || f.argsFp) === fRec) sameRecFp = true;
     if (frame.widenedRec && f.widenedRec &&
         frame.recParamsFp != null && f.recParamsFp === frame.recParamsFp) {
       widenedParamsMatch = true;
@@ -704,6 +705,7 @@ function callStackContains(state, frame) {
       if (!ancestorIntrinsicIds || !ancestorIntrinsicIds.has(id)) { hasFreshIntrinsic = true; break; }
     }
   }
+  if (sameRecFp && !hasFreshIntrinsic) return true;
   let hasScalarToArrayNorm = false;
   if (seenSameFn && !seenRecursiveSameFn && ancestorPrimSlots && Array.isArray(frame.argPrimArrRoles)) {
     for (let ri = 0; ri < frame.argPrimArrRoles.length; ri++) {
@@ -730,9 +732,15 @@ function callStackContains(state, frame) {
       for (const id of frame.argObjIds) {
         if (!ancestorObjIds || !ancestorObjIds.has(id)) {
           hasFreshObj = true;
-          if (rootHeap) {
+          if (rootHeap && !(frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0)) {
             const rc = overlayGetRaw(rootHeap, id);
-            if (rc && !cellMeta(rc, 'widened') && rc.fields && Object.keys(rc.fields).length > 0) {
+            const rcLen = rc && rc.kind === 'Array' && rc.fields ? rc.fields.length : null;
+            const rcUnboundedArr = !!(rcLen && (
+              (rcLen.kind === V.CONCRETE && rcLen.value === 0) ||
+              (rcLen.kind === V.INTERVAL && !Number.isFinite(rcLen.hi)) ||
+              rcLen.kind === V.OPAQUE || rcLen.kind === V.TOP
+            ));
+            if (rc && !rcUnboundedArr && !cellMeta(rc, 'widened') && rc.fields && Object.keys(rc.fields).length > 0) {
               hasFreshPreExistingObj = true;
             }
           }

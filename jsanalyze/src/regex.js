@@ -2061,6 +2061,7 @@ module.exports = {
   topAlternatives,
   containsKind,
   alphabet,
+  lengthRange,
   finiteLanguageBound,
   enumerateLanguage,
   hasRangeClass,
