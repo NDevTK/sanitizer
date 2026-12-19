@@ -149,6 +149,12 @@
       <option value="nanoclone-esm">External: nanoclone 0.2.1 ESM Deep Clone (Safe Title vs Tainted Note XSS)</option>
       <option value="p-waterfall-esm">External: p-waterfall 3.0.0 ESM Async Pipeline (Fetch Trace, Safe vs Bio XSS)</option>
       <option value="p-series-esm">External: p-series 3.0.0 ESM Async Series (Safe Status vs Tainted Bio XSS)</option>
+      <option value="p-pipe-esm">External: p-pipe 4.0.0 ESM Async Pipeline (Fetch Trace, Safe vs Bio XSS)</option>
+      <option value="just-kebab-case-esm">External: just-kebab-case 4.2.0 ESM Case Converter (Safe Key vs Tainted Label XSS)</option>
+      <option value="just-flatten-it-esm">External: just-flatten-it 3.2.0 ESM Array Flatten (Safe Item vs Tainted Bio XSS)</option>
+      <option value="yocto-queue-esm">External: yocto-queue 1.1.1 ESM Linked-List Queue (Safe Role vs Tainted Bio XSS)</option>
+      <option value="fnv1a-esm">External: @sindresorhus/fnv1a 3.1.0 ESM Hash (Safe Digest vs Tainted Bio XSS)</option>
+      <option value="crc-32-esm">External: crc-32 1.2.2 ESM Checksum (Safe CRC32.str() vs Raw Bio XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -231,6 +237,12 @@
       <option value="cve-fun-map-proto-pollution">Insecure: fun-map 3.3.1 assocInM() Prototype Pollution -&gt; DOM XSS (CVE-2020-7644)</option>
       <option value="cve-node-extend-proto-pollution">Insecure: node.extend 1.1.6 extend(true, ...) Prototype Pollution -&gt; DOM XSS (CVE-2018-16491)</option>
       <option value="cve-mout-deepmixin-proto-pollution">Insecure: mout 1.2.2 deepMixIn() Prototype Pollution -&gt; DOM XSS (CVE-2020-7792)</option>
+      <option value="cve-dottie-206-proto-bypass">Insecure: dottie 2.0.6 Non-First __proto__ Guard Bypass -&gt; DOM XSS (CVE-2026-27837)</option>
+      <option value="cve-set-getter-proto-pollution">Insecure: set-getter 0.1.0 Getter Prototype Pollution -&gt; DOM XSS (CVE-2021-25949)</option>
+      <option value="cve-objutil-proto-pollution">Insecure: objutil 2.17.3 merge() Prototype Pollution -&gt; DOM XSS (CWE-1321)</option>
+      <option value="cve-just-safe-set-proto-pollution">Insecure: just-safe-set 2.2.1 Path Write Prototype Pollution -&gt; DOM XSS (CVE-2021-25952)</option>
+      <option value="cve-dot-access-proto-pollution">Insecure: dot-access 1.0.0 dot.set() Prototype Pollution -&gt; DOM XSS (CVE-2026-107701)</option>
+      <option value="cve-record-like-deep-assign-pp">Insecure: record-like-deep-assign 1.0.1 Deep Assign Pollution -&gt; DOM XSS (CVE-2021-23402)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

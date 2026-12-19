@@ -8312,6 +8312,216 @@ const tests = [
         'string Response.text() must remain tainted and flag innerHTML (>= 1)');
     },
   },
+  {
+    name: 'design 70: D84 built-in prototype dynamic accessors, Object.freeze(proto) integrity, Disjunct callee/ctor frozen fan-out, ~nonspecial concat fact, negated hasOwnProperty & dynamic __proto__ setter, & recursive-alloc proto intrinsics',
+    async fn() {
+      const api = require('../src/index.js');
+
+      // 1a. Built-in prototype dynamic accessor definition & lookup (ECMA-262 §10.1.6.3 / §10.1.8.1)
+      const rDynProtoGetter = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k1 = p.get('k1') || 'a';
+        const k2 = p.get('k2') || 'b';
+        const val = p.get('val') || '';
+        const root = {};
+        const target = root[k1];
+        if (target && typeof target === 'object') {
+          Object.defineProperty(target, k2, {
+            enumerable: true,
+            configurable: true,
+            get() { return val; },
+          });
+        }
+        const fresh = {};
+        document.body.innerHTML = fresh.banner || '';
+      `, { z3: false });
+      assert(rDynProtoGetter.taintFlows.length >= 1,
+        'Object.defineProperty on untouched Object.prototype with dynamic key getter must pollute fresh objects (>= 1)');
+
+      // 1b. Adversarial mayMiss soundness: dynamic prototype getter must NOT erase existing own tainted property
+      const rDynGetterMayMiss = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const dynK = p.get('k') || 'other';
+        const bio = p.get('bio') || '';
+        Object.defineProperty(Object.prototype, dynK, { configurable: true, get() { return 'safe'; } });
+        const o = { banner: bio };
+        document.body.innerHTML = o.banner;
+      `, { z3: false });
+      assert(rDynGetterMayMiss.taintFlows.length >= 1,
+        'dynamic prototype getter must set mayMiss and preserve own tainted property value (>= 1)');
+
+      // 2a. Untouched built-in prototype Object.freeze(o.__proto__) blocks dynamic pollution (ECMA-262 §7.3.15 / §20.1.2.6)
+      const rFreezeProtoSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k1 = p.get('k1') || 'a';
+        const k2 = p.get('k2') || 'b';
+        const val = p.get('val') || '';
+        const target = {};
+        Object.freeze(target.__proto__);
+        const sub = target[k1];
+        if (sub && typeof sub === 'object') {
+          sub[k2] = val;
+        }
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rFreezeProtoSafe.taintFlows.length, 0,
+        'Object.freeze(target.__proto__) on untouched Object.prototype must block dynamic writes (0 flows)');
+
+      // 2b. Adversarial: Object.preventExtensions still allows mutating an existing writable property
+      const rNonExtExisting = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const bio = p.get('bio') || '';
+        const box = { banner: 'safe' };
+        Object.preventExtensions(box);
+        box[k] = bio;
+        document.body.innerHTML = box.banner;
+      `, { z3: false });
+      assert(rNonExtExisting.taintFlows.length >= 1,
+        'Object.preventExtensions must still allow dynamic writes to existing writable fields (>= 1)');
+
+      // 3a. Non-callable variant TypeError + frozen-state Disjunct callee fan-out (ECMA-262 §13.3.6.1)
+      const rDisjCallee = await api.analyze(`
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const fn = Math.random() > 0.5 ? undefined : ((x) => x);
+        document.body.innerHTML = fn(bio);
+      `, { z3: false });
+      assertEqual(rDisjCallee.taintFlows.length, 1,
+        'Disjunct(undefined, closure) call must not let undefined TypeError poison closure variant (1 flow)');
+
+      // 3b. Unary bitwise ~ / numeric coercion attaches NUM_ATOM
+      const rUnaryNumAtom = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('bio') || '';
+        const crc = ~(raw.charCodeAt(0) ^ 0xffffffff);
+        document.getElementById('safe').innerHTML = String(crc);
+        document.getElementById('unsafe').innerHTML = raw;
+      `, { z3: false });
+      assertEqual(rUnaryNumAtom.taintFlows.length, 1,
+        'unary ~ numeric checksum must carry NUM_ATOM (0 FP on #safe, 1 flow on #unsafe)');
+
+      // 4a. Disjunct constructor fan-out (ECMA-262 §13.3.5.1.1) + non-constructible sibling isolation
+      const rDisjCtor = await api.analyze(`
+        class SafeBox { constructor(v) { this.html = 'safe'; } }
+        class UnsafeBox { constructor(v) { this.html = v; } }
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const Ctor = Math.random() > 0.5 ? SafeBox : UnsafeBox;
+        const inst = new Ctor(bio);
+        document.getElementById('out1').innerHTML = inst.html;
+        const MaybeCtor = Math.random() > 0.5 ? undefined : UnsafeBox;
+        const inst2 = new MaybeCtor(bio);
+        document.getElementById('out2').innerHTML = inst2.html;
+      `, { z3: false });
+      assertEqual(rDisjCtor.taintFlows.length, 2,
+        'Disjunct constructors (Safe|Unsafe and undefined|Unsafe) must fan out cleanly without poisoning (2 flows)');
+
+      // 4b. Definite non-constructible primitive throws TypeError
+      const rDefNonCtor = await api.analyze(`
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const Bad = undefined;
+        try {
+          new Bad();
+          document.body.innerHTML = bio;
+        } catch (e) {}
+      `, { z3: false });
+      assertEqual(rDefNonCtor.taintFlows.length, 0,
+        'new undefined() must definitely throw TypeError and make post-call sink unreachable (0 flows)');
+
+      // 5a. Concatenation-closed ~nonspecial key character fact (positive)
+      const rNonSpecialSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const a = p.get('a') || 'x';
+        const b = p.get('b') || 'y';
+        const v = p.get('v') || '';
+        const joined = a + '.' + b;
+        const target = {};
+        const sub = target[joined];
+        if (sub && typeof sub === 'object') sub.banner = v;
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rNonSpecialSafe.taintFlows.length, 0,
+        'string containing "." via concatenation cannot equal __proto__/constructor/prototype (0 flows)');
+
+      // 5b. Adversarial soundness: concat of alphabet chars CAN construct "__proto__"
+      const rAdvConcatProto = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const a = p.get('a') || 'x';
+        const v = p.get('v') || '';
+        const joined = a + 'to__';
+        const target = {};
+        const sub = target[joined];
+        if (sub && typeof sub === 'object') sub.banner = v;
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rAdvConcatProto.taintFlows.length >= 1,
+        'adversarial concat a + "to__" uses only special-key alphabet chars and MUST still flag pollution (>= 1)');
+
+      // 6a. Negated hasOwnProperty refinement (singleton + Disjunct/summary safe own writes -> 0 flows)
+      const rNegHasOwnSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'theme';
+        const v = p.get('v') || '';
+        const obj = { session: {} };
+        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+          obj.session[k] = v;
+        }
+        if (!Object.prototype.hasOwnProperty.call(obj.session, 'badge') && obj.session.badge) {
+          document.body.innerHTML = obj.session.badge;
+        }
+      `, { z3: false });
+      assertEqual(rNegHasOwnSafe.taintFlows.length, 0,
+        '!hasOwnProperty(obj.session, "badge") with guarded own writes must prove obj.session.badge undefined (0 flows)');
+
+      // 6b. Adversarial CVE-2026-27837 prototype-chain hijack via dynamic o[k] = protoObj (__proto__ setter)
+      const rAdvProtoHijack = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k1 = p.get('k1') || 'theme';
+        const k2 = p.get('k2') || 'val';
+        const v = p.get('v') || '';
+        const obj = { session: {} };
+        if (!Object.prototype.hasOwnProperty.call(obj.session, k1)) {
+          obj.session[k1] = {};
+        }
+        obj.session[k1][k2] = v;
+        if (!Object.prototype.hasOwnProperty.call(obj.session, 'badge') && obj.session.badge) {
+          document.body.innerHTML = obj.session.badge;
+        }
+      `, { z3: false });
+      assert(rAdvProtoHijack.taintFlows.length >= 1,
+        'adversarial obj.session["__proto__"] = {} prototype hijack must still flag !hasOwnProperty && obj.session.badge (>= 1)');
+
+      // 6c. Adversarial write invalidation of absentOwn
+      const rAdvAbsentOwnWrite = await api.analyze(`
+        const bio = new URLSearchParams(location.search).get('bio') || '';
+        const obj = {};
+        if (!Object.prototype.hasOwnProperty.call(obj, 'badge')) {
+          obj.badge = bio;
+          document.body.innerHTML = obj.badge;
+        }
+      `, { z3: false });
+      assertEqual(rAdvAbsentOwnWrite.taintFlows.length, 1,
+        'writing obj.badge inside !hasOwnProperty(obj, "badge") must clear absentOwn and flag XSS (1 flow)');
+
+      // 7. Adversarial soundness: Object.create(null) root containing plain {} child still reaches Object.prototype
+      const rNullRootPlainChild = await api.analyze(`
+        function deepSet(dst, src) {
+          for (const k in src) {
+            if (src[k] && typeof src[k] === 'object') {
+              if (!dst[k]) dst[k] = {};
+              deepSet(dst[k], src[k]);
+            } else {
+              dst[k] = src[k];
+            }
+          }
+        }
+        const root = Object.create(null);
+        root.child = {};
+        deepSet(root, JSON.parse(location.hash.slice(1) || '{}'));
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rNullRootPlainChild.taintFlows.length >= 1,
+        'Object.create(null) root with nested plain {} child must propagate proto:Object.prototype intrinsic and flag pollution (>= 1)');
+    },
+  },
 ];
 
 module.exports = { tests };

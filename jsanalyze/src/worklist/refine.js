@@ -1180,11 +1180,241 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       }
     }
   }
-  // Negated collection membership (`!set.has(x)`, `!arr.includes(x)`, `!map.has(x)`)
-  // and failed stateless `re.test(x)` (`!/[&<>"']/.test(x)`):
+  // Negated collection membership (`!set.has(x)`, `!arr.includes(x)`, `!map.has(x)`),
+  // negated own-property checks (`!Object.hasOwn(obj, 'k')`, `!obj.hasOwnProperty('k')`,
+  // `!Object.prototype.hasOwnProperty.call(obj, 'k')`), and failed stateless `re.test(x)`:
   if (def.op === OP.CALL && curTaken === false && !calleeIsUserFunction(state, def) &&
       !builtinMethodTampered(ctx, state, def) &&
       def.thisArg != null && def.args && def.args.length >= 1) {
+    let negHasOwnObjReg = null;
+    let negHasOwnKeyReg = null;
+    if (def.methodName === 'hasOwn' && def.args.length >= 2) {
+      const recvVal = D.getReg(state, def.thisArg);
+      if (TDB.builtinNameOf(db, recvVal) === 'Object') {
+        negHasOwnObjReg = def.args[0];
+        negHasOwnKeyReg = def.args[1];
+      }
+    } else if (def.methodName === 'hasOwnProperty' && def.args.length >= 1) {
+      negHasOwnObjReg = def.thisArg;
+      negHasOwnKeyReg = def.args[0];
+    } else if (def.methodName === 'call' && def.args.length >= 2) {
+      const fnDef = defs.get(def.thisArg);
+      const fnVal = D.getReg(state, def.thisArg);
+      const isHasOwnBound = !!(fnVal && fnVal.kind === D.V.BOUND_METHOD &&
+        fnVal.ownerType === 'Object' && fnVal.methodName === 'hasOwnProperty');
+      const isHasOwnProp = !!(fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty' &&
+        !(fnVal && D.disjunctVariants(fnVal).some(v => v && v.kind === D.V.CLOSURE)));
+      if (isHasOwnBound || isHasOwnProp) {
+        negHasOwnObjReg = def.args[0];
+        negHasOwnKeyReg = def.args[1];
+      }
+    }
+    if (negHasOwnObjReg != null && negHasOwnKeyReg != null && state.heap) {
+      const negObjVal = D.getReg(state, negHasOwnObjReg);
+      const negKeyVal = D.getReg(state, negHasOwnKeyReg);
+      let negKeyStr = null;
+      if (negKeyVal && negKeyVal.kind === D.V.CONCRETE &&
+          (typeof negKeyVal.value === 'string' || typeof negKeyVal.value === 'number')) {
+        negKeyStr = String(negKeyVal.value);
+      }
+      if (negKeyStr !== null && negObjVal && negObjVal.kind === D.V.OBJECT &&
+          negObjVal.objId && !negObjVal.objId.startsWith('builtin:')) {
+        const hc = D.overlayGet(state.heap, negObjVal.objId);
+        if (hc && !hc.isSummary && (hc.kind === 'Object' || hc.kind === 'object' || hc.kind === 'Array')) {
+          const hasDefOwn = !!(
+            (hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, negKeyStr) &&
+              !(hc.maybeAbsentFields && hc.maybeAbsentFields.has(negKeyStr))) ||
+            (hc.getters && Object.prototype.hasOwnProperty.call(hc.getters, negKeyStr)) ||
+            (hc.setters && Object.prototype.hasOwnProperty.call(hc.setters, negKeyStr))
+          );
+          if (hasDefOwn) {
+            return D.setReg(state, negHasOwnObjReg, D.bottom());
+          }
+          let nextCell = hc;
+          if (nextCell.fields && Object.prototype.hasOwnProperty.call(nextCell.fields, negKeyStr)) {
+            nextCell = D.cellDeleteMap(nextCell, 'fields', negKeyStr);
+          }
+          const nextAo = nextCell.absentOwn ? new Set(nextCell.absentOwn) : new Set();
+          if (!nextAo.has(negKeyStr)) {
+            nextAo.add(negKeyStr);
+            nextCell = Object.freeze(Object.assign({}, nextCell, { absentOwn: D.freezeSet(nextAo) }));
+          }
+          if (nextCell !== hc) {
+            return D.withHeap(state, D.overlaySet(state.heap, negObjVal.objId, nextCell));
+          }
+        }
+      }
+      // Disjunct or summary-cell negated `hasOwn(obj, "k")`: we must not mutate
+      // a shared summary heap cell for unrelated aliases, so we compute the
+      // sound prototype-only value of `obj.k` and bind it strictly to this
+      // receiver expression in `state.dynIdx` (invalidated on any write to the
+      // receiver, its parent holder, or any walked prototype cell).
+      if (negKeyStr !== null && negObjVal && negObjVal.kind !== D.V.BOTTOM &&
+          negKeyStr !== '__proto__' && negKeyStr !== 'constructor' &&
+          !(db && (TDB.lookupMethod(db, 'Object', negKeyStr) || TDB.lookupProp(db, 'Object', negKeyStr)))) {
+        const objVars = D.disjunctVariants(negObjVal);
+        const watchedObjIds = new Set(['builtin:Object.prototype']);
+        const watchedRegs = new Set([negHasOwnObjReg]);
+        const watchedCells = new Set();
+        let dynKeyPrefix = null;
+        const oRef = resolveDynRef(state, defs, negHasOwnObjReg);
+        if (oRef) {
+          dynKeyPrefix = oRef.key;
+          if (oRef.reg != null) watchedRegs.add(oRef.reg);
+          if (oRef.cellId != null) watchedCells.add(oRef.cellId);
+        }
+        let propPathKeyPrefix = null;
+        const objDef = defs ? defs.get(negHasOwnObjReg) : null;
+        if (objDef && objDef.op === OP.GET_PROP && objDef.propKind == null &&
+            typeof objDef.propName === 'string' && objDef.object != null) {
+          const baseVal = D.getReg(state, objDef.object);
+          const baseRef = resolveDynRef(state, defs, objDef.object);
+          if (baseRef && baseVal && baseVal.kind === D.V.OBJECT && baseVal.objId &&
+              !baseVal.objId.startsWith('builtin:')) {
+            const bc = D.overlayGet(state.heap, baseVal.objId);
+            if (bc && !bc.isSummary && (bc.kind === 'Object' || bc.kind === 'object' || bc.kind === 'Array') &&
+                !(bc.getters && Object.prototype.hasOwnProperty.call(bc.getters, objDef.propName)) &&
+                !D.cellMeta(bc, 'dynamicGetter')) {
+              propPathKeyPrefix = 'p:' + baseRef.key + '.' + objDef.propName;
+              watchedObjIds.add(baseVal.objId);
+              if (baseRef.reg != null) watchedRegs.add(baseRef.reg);
+              if (baseRef.cellId != null) watchedCells.add(baseRef.cellId);
+            }
+          }
+        }
+        if ((dynKeyPrefix || propPathKeyPrefix) && objVars.length > 0) {
+          let canRefine = true;
+          let protoAcc = null;
+          let anyReachable = false;
+          const inspectProtoChain = (startIds) => {
+            const seen = new Set();
+            const work = startIds.slice();
+            while (work.length > 0) {
+              const pid = work.pop();
+              if (!pid || seen.has(pid)) continue;
+              seen.add(pid);
+              watchedObjIds.add(pid);
+              const pc = D.overlayGet(state.heap, pid);
+              if (!pc) {
+                if (pid !== 'builtin:Object.prototype' && pid.startsWith('builtin:') && pid.endsWith('.prototype')) {
+                  work.push('builtin:Object.prototype');
+                }
+                continue;
+              }
+              if (pc.kind === 'Proxy' || pc.protoUnknown ||
+                  (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, negKeyStr)) ||
+                  D.cellMeta(pc, 'dynamicGetter') || D.cellMeta(pc, 'any') || D.cellMeta(pc, 'opaqueSource')) {
+                canRefine = false;
+                return;
+              }
+              if (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, negKeyStr)) {
+                const fv = pc.fields[negKeyStr];
+                if (fv && fv.kind !== D.V.BOTTOM) {
+                  protoAcc = protoAcc ? D.join(protoAcc, fv, db) : fv;
+                }
+                if (!(pc.maybeAbsentFields && pc.maybeAbsentFields.has(negKeyStr))) continue;
+              }
+              const pcw = D.cellMeta(pc, 'computedWrite');
+              if (pcw && pcw.kind !== D.V.BOTTOM) {
+                protoAcc = protoAcc ? D.join(protoAcc, pcw, db) : pcw;
+              }
+              if (pid === 'builtin:Object.prototype') continue;
+              const nextPs = D.cellProtos(pc);
+              if (nextPs.length > 0) {
+                for (let pi = 0; pi < nextPs.length; pi++) {
+                  if (nextPs[pi] !== null && !seen.has(nextPs[pi])) work.push(nextPs[pi]);
+                }
+              } else if (!pc.nullProto) {
+                work.push('builtin:Object.prototype');
+              }
+            }
+          };
+          for (let vi = 0; vi < objVars.length && canRefine; vi++) {
+            const ov = objVars[vi];
+            if (!ov || ov.kind === D.V.BOTTOM) continue;
+            if (ov.kind === D.V.CONCRETE) {
+              if (ov.value === null || ov.value === undefined) continue;
+              const pt = typeof ov.value === 'string' ? 'String'
+                : (typeof ov.value === 'number' ? 'Number'
+                  : (typeof ov.value === 'boolean' ? 'Boolean'
+                    : (typeof ov.value === 'bigint' ? 'BigInt' : null)));
+              if (!pt || (db && (TDB.lookupMethod(db, pt, negKeyStr) || TDB.lookupProp(db, pt, negKeyStr)))) {
+                canRefine = false;
+                break;
+              }
+              anyReachable = true;
+              inspectProtoChain(['builtin:' + pt + '.prototype']);
+              continue;
+            }
+            if (ov.kind === D.V.OPAQUE &&
+                (ov.typeName === 'String' || ov.typeName === 'Number' ||
+                 ov.typeName === 'Boolean' || ov.typeName === 'BigInt')) {
+              if (db && (TDB.lookupMethod(db, ov.typeName, negKeyStr) || TDB.lookupProp(db, ov.typeName, negKeyStr))) {
+                canRefine = false;
+                break;
+              }
+              anyReachable = true;
+              inspectProtoChain(['builtin:' + ov.typeName + '.prototype']);
+              continue;
+            }
+            if (ov.kind === D.V.OBJECT && ov.objId && !ov.objId.startsWith('builtin:')) {
+              const hc = D.overlayGet(state.heap, ov.objId);
+              if (!hc || (hc.kind !== 'Object' && hc.kind !== 'object' && hc.kind !== 'Array') ||
+                  hc.protoUnknown) {
+                canRefine = false;
+                break;
+              }
+              if (hc.kind === 'Array' && (negKeyStr === 'length' ||
+                  (db && (TDB.lookupMethod(db, 'Array', negKeyStr) || TDB.lookupProp(db, 'Array', negKeyStr))))) {
+                canRefine = false;
+                break;
+              }
+              watchedObjIds.add(ov.objId);
+              if (!hc.isSummary) {
+                const hasDefOwn = !!(
+                  (hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, negKeyStr) &&
+                    !(hc.maybeAbsentFields && hc.maybeAbsentFields.has(negKeyStr))) ||
+                  (hc.getters && Object.prototype.hasOwnProperty.call(hc.getters, negKeyStr)) ||
+                  (hc.setters && Object.prototype.hasOwnProperty.call(hc.setters, negKeyStr))
+                );
+                if (hasDefOwn) continue;
+              }
+              anyReachable = true;
+              const startPs = D.cellProtos(hc).filter(p => p !== null);
+              if (startPs.length > 0) {
+                inspectProtoChain(startPs);
+              } else if (!hc.nullProto) {
+                inspectProtoChain([hc.kind === 'Array' ? 'builtin:Array.prototype' : 'builtin:Object.prototype']);
+              }
+              continue;
+            }
+            canRefine = false;
+            break;
+          }
+          if (canRefine && anyReachable) {
+            const finalVal = protoAcc
+              ? D.join(protoAcc, D.concrete(undefined, undefined, null), db)
+              : D.concrete(undefined, undefined, null);
+            const entry = {
+              val: finalVal,
+              objIds: Array.from(watchedObjIds),
+              coveredObjIds: [],
+              partial: true,
+              regs: Array.from(watchedRegs),
+              cells: Array.from(watchedCells),
+            };
+            let nextSt = state;
+            if (dynKeyPrefix) {
+              nextSt = D.setDynIdx(nextSt, dynKeyPrefix + '\0lit:' + negKeyStr, entry);
+            }
+            if (propPathKeyPrefix) {
+              nextSt = D.setDynIdx(nextSt, propPathKeyPrefix + '\0lit:' + negKeyStr, entry);
+            }
+            if (nextSt !== state) return nextSt;
+          }
+        }
+      }
+    }
     if (def.methodName === 'includes' || def.methodName === 'has') {
       const noFromIndex = def.methodName === 'has' || def.args.length === 1;
       const excluded = noFromIndex

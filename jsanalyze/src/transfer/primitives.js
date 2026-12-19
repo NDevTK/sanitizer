@@ -340,13 +340,40 @@ function accessorClosures(state, obj, kind, prop, namespace) {
   const work = [rootId];
   const foundClosures = [];
   const seenFnIds = new Set();
+  let exactHit = false;
+  let anyMissBranch = false;
+  const implicitBuiltinProtoOf = (id, c) => {
+    if (id === 'builtin:Object.prototype') return null;
+    if (id === rootId && isFnRoot) return 'builtin:Function.prototype';
+    if (typeof id === 'string' && id.startsWith('builtin:') && id.endsWith('.prototype')) {
+      return 'builtin:Object.prototype';
+    }
+    if (c) {
+      if (c.kind === 'Array') return 'builtin:Array.prototype';
+      if (c.kind === 'RegExp') return 'builtin:RegExp.prototype';
+      if (c.kind === 'Map') return 'builtin:Map.prototype';
+      if (c.kind === 'Set') return 'builtin:Set.prototype';
+      if (c.kind === 'Promise') return 'builtin:Promise.prototype';
+      if (c.kind === 'Error') return 'builtin:Error.prototype';
+    }
+    return 'builtin:Object.prototype';
+  };
+  const dynAccMetaKey = kind === 'set' ? 'dynamicSetter' : 'dynamicGetter';
   while (work.length > 0) {
     const curId = work.pop();
     if (!curId || seen.has(curId)) continue;
     seen.add(curId);
     const cell = curId === rootId ? ownCell : D.overlayGet(state.heap, curId);
-    if (cell) {
-      if (D.cellMapGet(cell, dataMap, prop) !== undefined) continue;
+    const propAbsentOwn = !!(cell && namespace !== 'symbol' && cell.absentOwn && cell.absentOwn.has(prop));
+    if (cell && !propAbsentOwn) {
+      if (D.cellMapGet(cell, dataMap, prop) !== undefined) {
+        const isMaybeAbsent = !!(namespace !== 'symbol' && cell.maybeAbsentFields && cell.maybeAbsentFields.has(prop));
+        if (!isMaybeAbsent) {
+          anyMissBranch = true;
+          continue;
+        }
+        anyMissBranch = true;
+      }
       const accVal = D.cellMapGet(cell, accMap, prop);
       if (accVal !== undefined) {
         const cls = closuresOf(accVal);
@@ -354,13 +381,35 @@ function accessorClosures(state, obj, kind, prop, namespace) {
           const key = cls[ci].functionId || cls[ci];
           if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
         }
+        if (cls.length > 0) exactHit = true;
         continue;
+      }
+      if (namespace !== 'symbol') {
+        const dynAcc = D.cellMeta(cell, dynAccMetaKey);
+        if (dynAcc !== undefined) {
+          const cwKey = D.cellMeta(cell, 'computedWriteKey');
+          const cwVars = cwKey ? D.disjunctVariants(cwKey) : [];
+          const excluded = cwVars.length > 0 && cwVars.every(kv =>
+            kv && kv.sanitizedFor && kv.sanitizedFor.has('!' + prop)
+          );
+          if (!excluded) {
+            const cls = closuresOf(dynAcc);
+            for (let ci = 0; ci < cls.length; ci++) {
+              const key = cls[ci].functionId || cls[ci];
+              if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
+            }
+            if (cls.length > 0) anyMissBranch = true;
+          }
+        }
       }
     }
     if (typeof curId === 'string' && curId.endsWith(CLASS_PROTO_SUFFIX)) {
       const clsCell = D.overlayGet(state.heap, curId.slice(0, -CLASS_PROTO_SUFFIX.length));
       if (clsCell && clsCell.kind === 'Class') {
-        if (D.cellMapGet(clsCell, bodyDataMap, prop) !== undefined) continue;
+        if (D.cellMapGet(clsCell, bodyDataMap, prop) !== undefined) {
+          anyMissBranch = true;
+          continue;
+        }
         const bAcc = D.cellMapGet(clsCell, bodyAccMap, prop);
         if (bAcc !== undefined) {
           const cls = closuresOf(bAcc);
@@ -368,6 +417,7 @@ function accessorClosures(state, obj, kind, prop, namespace) {
             const key = cls[ci].functionId || cls[ci];
             if (!seenFnIds.has(key)) { seenFnIds.add(key); foundClosures.push(cls[ci]); }
           }
+          if (cls.length > 0) exactHit = true;
           continue;
         }
         const nextProtos = cell ? D.cellProtoIds(cell) : [];
@@ -377,17 +427,18 @@ function accessorClosures(state, obj, kind, prop, namespace) {
           }
         } else {
           const pp = classProtoParentId(state, curId);
-          if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
+          if (typeof pp === 'string') {
+            if (!seen.has(pp)) work.push(pp);
+          } else if (pp !== null && !(cell && cell.nullProto) && !seen.has('builtin:Object.prototype')) {
+            work.push('builtin:Object.prototype');
+          }
         }
         continue;
       }
     }
     if (!cell) {
-      if (curId === rootId && isFnRoot && !seen.has('builtin:Function.prototype')) {
-        work.push('builtin:Function.prototype');
-      } else if (curId === 'builtin:Function.prototype' && !seen.has('builtin:Object.prototype')) {
-        work.push('builtin:Object.prototype');
-      }
+      const imp = implicitBuiltinProtoOf(curId, null);
+      if (imp && !seen.has(imp)) work.push(imp);
       continue;
     }
     const nextProtos = D.cellProtoIds(cell);
@@ -395,16 +446,23 @@ function accessorClosures(state, obj, kind, prop, namespace) {
       for (let pi = 0; pi < nextProtos.length; pi++) {
         if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
       }
-    } else if (!cell.nullProto) {
-      if (curId === rootId && isFnRoot && !seen.has('builtin:Function.prototype')) {
-        work.push('builtin:Function.prototype');
-      } else if (curId === 'builtin:Function.prototype' && !seen.has('builtin:Object.prototype')) {
+      if (cell.protoUnknown && !seen.has('builtin:Object.prototype')) {
         work.push('builtin:Object.prototype');
       }
+    } else if (!cell.nullProto || cell.protoUnknown) {
+      const imp = implicitBuiltinProtoOf(curId, cell);
+      if (imp && !seen.has(imp)) work.push(imp);
     }
   }
-  if (foundClosures.length > 0) return foundClosures;
-  if (!ownCell || D.cellMapGet(ownCell, dataMap, prop) !== undefined) return [];
+  if (foundClosures.length > 0) {
+    if (!exactHit || anyMissBranch) foundClosures.mayMiss = true;
+    return foundClosures;
+  }
+  const ownAbsent = !!(ownCell && namespace !== 'symbol' && ownCell.absentOwn && ownCell.absentOwn.has(prop));
+  if (!ownCell || (!ownAbsent && D.cellMapGet(ownCell, dataMap, prop) !== undefined &&
+      !(namespace !== 'symbol' && ownCell.maybeAbsentFields && ownCell.maybeAbsentFields.has(prop)))) {
+    return [];
+  }
   // Instance of a user class: its classes' prototype objects.
   const protoCells = classPrototypeCells(state, ownCell);
   for (let i = 0; i < protoCells.length; i++) {

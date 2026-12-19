@@ -230,20 +230,47 @@ function createConstruct(deps) {
       }
     }
     if (ctorValue && ctorValue.kind === D.V.DISJUNCT && Array.isArray(ctorValue.variants) &&
-        ctorValue.variants.some(v => v && v.boundCall)) {
+        ctorValue.variants.length > 0) {
+      state = D.freezeState(state);
+      const savedInstrThrew = ctx._instrThrew;
       let outState = null;
       let outVal = null;
+      let allThrew = true;
+      let anyThrew = false;
       for (let vi = 0; vi < ctorValue.variants.length; vi++) {
         const cv = ctorValue.variants[vi];
         if (!cv || cv.kind === D.V.BOTTOM) continue;
-        const r2 = await applyConstructValue(ctx, state, instr, cv, effectiveArgs, loc, newTargetVal);
+        if (cv.kind === D.V.CONCRETE || cv.kind === D.V.ONE_OF || cv.kind === D.V.INTERVAL) {
+          anyThrew = true;
+          const thSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          outState = outState ? D.joinStates(outState, thSt, ctx.typeDB) : thSt;
+          continue;
+        }
+        ctx._instrThrew = false;
+        const nextNT = (newTargetVal && newTargetVal !== origCtorValue) ? newTargetVal : cv;
+        const r2 = await applyConstructValue(ctx, state, instr, cv, effectiveArgs, loc, nextNT);
+        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r2.state));
+        if (vDefThrew) anyThrew = true;
+        else allThrew = false;
         outState = outState ? D.joinStates(outState, r2.state, ctx.typeDB) : r2.state;
-        outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
+        if (!vDefThrew && r2.value && r2.value.kind !== D.V.BOTTOM) {
+          outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
+        }
+      }
+      ctx._instrThrew = allThrew ? true : savedInstrThrew;
+      if (anyThrew && !allThrew && outState) {
+        outState = D.setDefiniteThrow(outState, false);
+        outState = D.setMayThrow(outState, true);
       }
       if (outState) {
-        return { state: outState, value: outVal || D.opaque([], 'Object', loc) };
+        return { state: outState, value: allThrew ? D.bottom() : (outVal || D.opaque([], 'Object', loc)) };
       }
       return { state, value: D.opaque([], 'Object', loc) };
+    }
+    if (ctorValue && (ctorValue.kind === D.V.CONCRETE || ctorValue.kind === D.V.ONE_OF ||
+        ctorValue.kind === D.V.INTERVAL)) {
+      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return { state, value: D.bottom() };
     }
     const effectiveNewTarget = newTargetVal || origCtorValue;
     // Wave 12b: record every `new X(...)` as a call site too.
@@ -281,6 +308,7 @@ function createConstruct(deps) {
           return { state, value: D.bottom() };
         }
         if (chain.revoked) state = markMayThrow(state);
+        state = D.freezeState(state);
         let outState = null;
         let outVal = null;
         for (const tr of chain.traps) {

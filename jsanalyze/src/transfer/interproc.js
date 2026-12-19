@@ -23,7 +23,7 @@ function createInterproc(deps) {
     collectReachableHeapTaint, getAnalyseFunction, iteratedElementTypeForValue,
     getCapturedSlotKeySet, currentEnvCellId, evalObjectHasKey,
     markMayThrow, markDefiniteThrow, markEscapedArgsValue,
-    recordCallTaintEscapes, unresolvedCalleeReason, resolveCallReturnViaDB,
+    recordCallTaintEscapes, unresolvedCalleeReason, isDefinitelyNotCallable, resolveCallReturnViaDB,
     applyCallWrites, siteObjId, applyConstructValue, getSpreadTail, withSpreadTail, allocRestArray, writeHeapCell,
     recordSourceDelivery, sourceLabelToReason, maybeEmitSinkFlowForCall,
     resolveCallDescriptor, isDomMutationType,
@@ -2131,6 +2131,16 @@ function createInterproc(deps) {
         }
       }
     };
+    let activeRootHeap = null;
+    let activeRecursiveSameFn = false;
+    if (state && state.callStack && state.callStack.length > 0) {
+      for (let si = 0; si < state.callStack.length; si++) {
+        const sf = state.callStack[si];
+        if (!sf || sf.funcId !== calleeFn.id) continue;
+        if (!activeRootHeap && sf.rootHeap) activeRootHeap = sf.rootHeap;
+        if (sf.isRecursive) activeRecursiveSameFn = true;
+      }
+    }
     const isEmptyOrWidenedContainer = (objId) => {
       if (!state || !state.heap || !objId) return false;
       if (typeof objId === 'string' && objId.startsWith('builtin:')) return false;
@@ -2140,7 +2150,13 @@ function createInterproc(deps) {
       // recursion cutoff or loop widening) cannot serve as a finite decreasing
       // structural-recursion witness.
       if (D.cellMeta(c, 'widened')) return true;
-      if (c.isSummary) return false;
+      // An object created inside an already-recursive activation (absent from
+      // `rootHeap`) represents recursively constructed output (`let s = {}`
+      // inside a recursive merge/clone), never a finite decreasing pre-existing
+      // input tree node.
+      if (activeRecursiveSameFn && activeRootHeap && !D.overlayGet(activeRootHeap, objId)) {
+        return true;
+      }
       if (c.kind === 'Array') {
         const lv = c.fields && c.fields.length;
         if (lv && lv.kind === D.V.CONCRETE && lv.value === 0) return true;
@@ -2200,9 +2216,13 @@ function createInterproc(deps) {
           argIntrinsicIds.add(v.objId);
           return;
         }
-        if (allowClosureCell && state && state.heap) {
+        if (state && state.heap) {
           const cell = D.overlayGet(state.heap, v.objId);
-          if (cell && cell.kind === 'ClosureCell' && cell.fields && cell.fields.v) {
+          if (cell && !cell.nullProto &&
+              (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array')) {
+            argIntrinsicIds.add('proto:Object.prototype');
+          }
+          if (allowClosureCell && cell && cell.kind === 'ClosureCell' && cell.fields && cell.fields.v) {
             collectIntrinsicIds(cell.fields.v, false, false);
           }
         }
@@ -4472,6 +4492,7 @@ function createInterproc(deps) {
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
     if (unwrapped.kind === D.V.DISJUNCT) {
+      state = D.freezeState(state);
       const savedInstrThrew = ctx._instrThrew;
       let outState = null;
       let outVal = null;
@@ -4516,6 +4537,7 @@ function createInterproc(deps) {
           return { state, value: D.bottom() };
         }
         if (chain.revoked) state = markMayThrow(state);
+        state = D.freezeState(state);
         const savedInstrThrew = ctx._instrThrew;
         let outState = null;
         let outVal = null;
@@ -4614,6 +4636,10 @@ function createInterproc(deps) {
       }
       const nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc);
       return { state: nextState, value: tdbRes.value };
+    }
+    if (isDefinitelyNotCallable(ctx, state, syntheticInstr, effCallee, effThis)) {
+      const nextState = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return { state: nextState, value: D.bottom() };
     }
     const reached = collectReachableHeapTaint(state, effThis ? [effThis, ...effArgs] : effArgs);
     // A callee value the analysis cannot see into, invoked indirectly

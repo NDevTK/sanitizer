@@ -875,6 +875,26 @@ function createProps(deps) {
       return D.setReg(state, instr.dest, D.bottom());
     }
     if (nullThrow === 'may') state = markMayThrow(state);
+    if (!instr.superProp && propNs === 'field' && state.dynIdx && typeof instr.propName === 'string') {
+      const oRef = resolveDynRef(ctx, state, instr.object);
+      let dynHit = (oRef && hasOwn(state.dynIdx, oRef.key + '\0lit:' + instr.propName))
+        ? state.dynIdx[oRef.key + '\0lit:' + instr.propName]
+        : null;
+      if (!dynHit && ctx && ctx.module && ctx._currentFnId != null) {
+        const curFn = getFunctionById(ctx.module, ctx._currentFnId);
+        const defs = curFn && curFn._defs;
+        const objDef = defs ? defs.get(instr.object) : null;
+        if (objDef && objDef.op === OP.GET_PROP && objDef.propKind == null &&
+            typeof objDef.propName === 'string' && objDef.object != null) {
+          const baseRef = resolveDynRefWithDefs(state, defs, objDef.object);
+          const pk = baseRef ? ('p:' + baseRef.key + '.' + objDef.propName + '\0lit:' + instr.propName) : null;
+          if (pk && hasOwn(state.dynIdx, pk)) dynHit = state.dynIdx[pk];
+        }
+      }
+      if (dynHit && dynHit.val && dynHit.val.kind !== D.V.BOTTOM) {
+        return D.setReg(state, instr.dest, dynHit.val);
+      }
+    }
     // Accessor / Proxy path: only taken when some receiver variant
     // has a getter for this name or is a Proxy cell, so the plain
     // data-property path below is bit-for-bit what it always was.
@@ -933,6 +953,10 @@ function createProps(deps) {
                 const v = r.value || D.concrete(undefined, undefined, loc);
                 if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
               }
+              if (tGetters.mayMiss) {
+                const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+                if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+              }
             } else {
               const v = propLookupForVariant(ctx, newState, tv, instr, loc);
               if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
@@ -946,6 +970,12 @@ function createProps(deps) {
             const r = await invokeAccessor(ctx, newState, getter, variant, [], loc);
             newState = r.state;
             const v = r.value || D.concrete(undefined, undefined, loc);
+            if (v && v.kind !== D.V.BOTTOM) {
+              joined = joined ? D.join(joined, v) : v;
+            }
+          }
+          if (getters.mayMiss) {
+            const v = propLookupForVariant(ctx, newState, variant, instr, loc);
             if (v && v.kind !== D.V.BOTTOM) {
               joined = joined ? D.join(joined, v) : v;
             }
@@ -1266,6 +1296,7 @@ function createProps(deps) {
           if (pf && pf[instr.propName] !== undefined) return pf[instr.propName];
         }
       }
+      const propAbsentOwn = !!(cell && cell.absentOwn && cell.absentOwn.has(instr.propName));
       const lookupAfterOwn = (skipOwnNumericSummary) => {
         // `C.prototype` of a class, and class-body members read through it.
         if (cell && cell.kind === 'Class' && instr.propName === 'prototype') {
@@ -1330,7 +1361,7 @@ function createProps(deps) {
             return D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds);
           }
         }
-        if (cell && D.cellMeta(cell, 'urlParamsBacked') &&
+        if (!propAbsentOwn && cell && D.cellMeta(cell, 'urlParamsBacked') &&
             typeof instr.propName === 'string' && instr.propName.length > 0 &&
             instr.propName !== '__proto__') {
           const paramName = instr.propName;
@@ -1350,7 +1381,7 @@ function createProps(deps) {
           return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
         }
         const anyVal = D.cellMeta(cell, 'any');
-        if (cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
+        if (!propAbsentOwn && cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
             /^\d+$/.test(instr.propName) &&
             (!skipOwnNumericSummary || !!D.cellMeta(cell, 'widened'))) {
           let taAny = anyVal;
@@ -1370,7 +1401,7 @@ function createProps(deps) {
             return definitelyInBounds ? taAny : D.join(taAny, D.concrete(undefined, undefined, loc));
           }
         }
-        const opaqueSrc = D.cellMeta(cell, 'opaqueSource');
+        const opaqueSrc = !propAbsentOwn ? D.cellMeta(cell, 'opaqueSource') : null;
         if (opaqueSrc && typeof instr.propName === 'string' && instr.propName.length > 0) {
           const omitVal = D.cellMeta(cell, 'restOmit');
           if (omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
@@ -1426,7 +1457,7 @@ function createProps(deps) {
             }
           }
         }
-        const computedW = cell ? D.cellMeta(cell, 'computedWrite') : null;
+        const computedW = (!propAbsentOwn && cell) ? D.cellMeta(cell, 'computedWrite') : null;
         if (computedW && computedW.kind !== D.V.BOTTOM &&
             typeof instr.propName === 'string' && instr.propName.length > 0) {
           const cwKey = D.cellMeta(cell, 'computedWriteKey');
@@ -1467,7 +1498,7 @@ function createProps(deps) {
         // explicitly modelled own index on a non-widened array (e.g.
         // symbolic `split`), absence falls through to `undefined` rather
         // than smearing unrelated indices into this slot.
-        if (cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
+        if (!propAbsentOwn && cell && (cell.kind === 'Array' || cell.kind === 'TypedArray') && /^\d+$/.test(instr.propName)) {
           const lenV = cell.fields ? cell.fields.length : null;
           const exactLen = !!(lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number');
           const isWidened = !!D.cellMeta(cell, 'widened');
@@ -1506,7 +1537,7 @@ function createProps(deps) {
         // not the same as the property being absent.
         return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
       };
-      if (cell && cell.fields && cell.fields[instr.propName] !== undefined) {
+      if (!propAbsentOwn && cell && cell.fields && cell.fields[instr.propName] !== undefined) {
         let fv = cell.fields[instr.propName];
         if (cell.kind === 'TypedArray' && /^\d+$/.test(instr.propName) &&
             cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
@@ -2479,6 +2510,17 @@ function createProps(deps) {
             joined = joined ? D.join(joined, v) : v;
           }
         }
+        if (getters.mayMiss) {
+          const fv = propLookupForVariant(ctx, newState, obj, {
+            object: instr.object,
+            propName: keyStr,
+            propKind: isSymKey ? 'symbol' : undefined,
+            dest: instr.dest,
+          }, loc);
+          if (fv && fv.kind !== D.V.BOTTOM) {
+            joined = joined ? D.join(joined, fv) : fv;
+          }
+        }
         return D.setReg(newState, instr.dest, joined || D.concrete(undefined, undefined, loc));
       }
       const v = propLookupForVariant(ctx, state, obj, {
@@ -2615,6 +2657,7 @@ function createProps(deps) {
                 newState = r.state;
                 collected.push(r.value || D.concrete(undefined, undefined, loc));
               }
+              if (getters.mayMiss) collected.push(lookup(ks));
             } else {
               collected.push(lookup(ks));
             }
@@ -3563,7 +3606,7 @@ function createProps(deps) {
       for (const variant of variants) {
         const setters = accessorClosures(state, variant, 'set', propName, 'field');
         if (setters.length === 0) continue;
-        handledBySetter.add(variant);
+        if (!setters.mayMiss) handledBySetter.add(variant);
         for (const setter of setters) {
           const r = await invokeAccessor(ctx, state, setter, effReceiver || variant, [val], loc);
           state = r.state;
@@ -4416,6 +4459,10 @@ function createProps(deps) {
         }
       }
       if (!cell || !cell.fields) continue;
+      if (cell.frozen) {
+        cur = markMayThrow(cur);
+        continue;
+      }
       const isArr = cell.kind === 'Array' || variant.typeName === 'Array';
       let wroteAny = false;
       if (isArr && (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep'))) {
@@ -4429,10 +4476,13 @@ function createProps(deps) {
           const n = Number(k);
           if (!Number.isFinite(n) || !Number.isInteger(n) || String(n) !== k) continue;
           if (n < key.lo || n > key.hi) continue;
+          if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
           cur = writeHeapField(cur, variant.objId, k, D.join(cell.fields[k], val));
           wroteAny = true;
         }
-        if (!wroteAny) {
+        if (cell.nonExtensible) {
+          cur = markMayThrow(cur);
+        } else if (!wroteAny) {
           const slot = Number.isFinite(key.lo) && key.lo >= 0 ? String(Math.floor(key.lo)) : '0';
           const prev = cell.fields[slot];
           cur = writeHeapField(cur, variant.objId, slot, prev ? D.join(prev, val) : val);
@@ -4442,10 +4492,13 @@ function createProps(deps) {
         for (const k in cell.fields) {
           if (isArr && k === 'length') continue;
           if (writeKeyPat && !strPatternMatches(writeKeyPat, k)) continue;
+          if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
           cur = writeHeapField(cur, variant.objId, k, D.join(cell.fields[k], val));
           wroteAny = true;
         }
-        if (isArr) {
+        if (cell.nonExtensible) {
+          cur = markMayThrow(cur);
+        } else if (isArr) {
           if (!wroteAny) cur = writeHeapField(cur, variant.objId, '0', val);
           const prevAny = D.cellMeta(cell, 'any');
           cur = writeHeapMeta(cur, variant.objId, 'any', prevAny ? D.join(prevAny, val) : val);
@@ -4465,6 +4518,36 @@ function createProps(deps) {
           cur = writeHeapMeta(cur, variant.objId, 'computedWriteKey', nextCwKey);
           if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
             cur = writeHeapMeta(cur, variant.objId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
+          } else if (!defineOwnOnly && variant.objId !== 'builtin:Object.prototype' &&
+              !cell.nullProto && !(cell.fields && hasOwn(cell.fields, '__proto__')) &&
+              keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
+            // ECMA-262 §B.2.2.1.2: when a dynamic write `o[k] = v` may hit
+            // `k === "__proto__"` on an object inheriting `Object.prototype`,
+            // any object/null variant in `v` can become `o`'s `[[Prototype]]`.
+            const pvRaw = unwrapPromiseValue(val);
+            const addedProtos = [];
+            for (const pv of D.disjunctVariants(pvRaw)) {
+              if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+                addedProtos.push(null);
+              } else if (pv && pv.kind === D.V.OBJECT && pv.objId && pv.objId !== variant.objId) {
+                addedProtos.push(pv.objId);
+              }
+            }
+            if (addedProtos.length > 0) {
+              const curCell = D.overlayGet(cur.heap, variant.objId);
+              if (curCell && !curCell.frozen && !curCell.nonExtensible) {
+                const protoSet = new Set(D.cellProtos(curCell));
+                const hadExplicit = protoSet.size > 0;
+                if (!hadExplicit && !curCell.nullProto) protoSet.add('builtin:Object.prototype');
+                const sizeBefore = protoSet.size;
+                for (let pi = 0; pi < addedProtos.length; pi++) protoSet.add(addedProtos[pi]);
+                if (protoSet.size > sizeBefore || (!hadExplicit && protoSet.size > 0 && !(protoSet.size === 1 && protoSet.has('builtin:Object.prototype')))) {
+                  const nextObj = Object.assign({}, curCell);
+                  D.applyProtoSet(nextObj, protoSet, !!curCell.protoUnknown, curCell.protoMayHaveAccessors);
+                  cur = replaceHeapCell(cur, variant.objId, Object.freeze(nextObj), true);
+                }
+              }
+            }
           }
         }
       }

@@ -892,6 +892,61 @@ function prepareRightDescriptors(db, dbs) {
   return out;
 }
 
+// Characters that can appear in any of the three prototype-pollution special
+// property names (`__proto__`, `constructor`, `prototype`). Any string proven
+// to contain at least one character outside this set (e.g. `.`, `/`, `:`, `-`)
+// can never equal any of those three names, and that property is monotonically
+// preserved under arbitrary left/right string concatenation.
+const T_NONSPECIAL = '~nonspecial';
+const SPECIAL_KEY_CHARS = new Set(['_', 'c', 'e', 'n', 'o', 'p', 'r', 's', 't', 'u', 'y']);
+const NONSPECIAL_FACTS = freeze(new Set([T_NONSPECIAL, '!__proto__', '!constructor', '!prototype']));
+
+function strHasNonSpecialKeyChar(s) {
+  if (typeof s !== 'string' || s.length === 0) return false;
+  for (let i = 0; i < s.length; i++) {
+    if (!SPECIAL_KEY_CHARS.has(s[i])) return true;
+  }
+  return false;
+}
+
+function valHasNonSpecialKeyChar(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  if (v.kind === D.V.DISJUNCT) {
+    return Array.isArray(v.variants) && v.variants.length > 0 &&
+      v.variants.every(valHasNonSpecialKeyChar);
+  }
+  if (v.sanitizedFor && v.sanitizedFor.has(T_NONSPECIAL)) return true;
+  if (v.kind === D.V.CONCRETE) {
+    return strHasNonSpecialKeyChar(String(v.value));
+  }
+  if (v.kind === D.V.ONE_OF) {
+    return Array.isArray(v.values) && v.values.length > 0 &&
+      v.values.every(x => strHasNonSpecialKeyChar(String(x)));
+  }
+  if (v.kind === D.V.STR_PATTERN) {
+    return strHasNonSpecialKeyChar(v.prefix) || strHasNonSpecialKeyChar(v.suffix);
+  }
+  if (v.strPattern) {
+    return strHasNonSpecialKeyChar(v.strPattern.prefix) || strHasNonSpecialKeyChar(v.strPattern.suffix);
+  }
+  return false;
+}
+
+function attachNonSpecialKeyFacts(facts, addNonSpecial) {
+  if (!addNonSpecial) return facts;
+  if (!facts || facts.size === 0) return NONSPECIAL_FACTS;
+  if (facts.has(T_NONSPECIAL) && facts.has('!__proto__') &&
+      facts.has('!constructor') && facts.has('!prototype')) {
+    return facts;
+  }
+  const out = new Set(facts);
+  out.add(T_NONSPECIAL);
+  out.add('!__proto__');
+  out.add('!constructor');
+  out.add('!prototype');
+  return freeze(out);
+}
+
 // Facts of the string concatenation `a + b` of two abstract Values.
 // Returns a frozen token Set or null. `db` is the active TypeDB.
 //
@@ -899,6 +954,7 @@ function prepareRightDescriptors(db, dbs) {
 // (null when it is indistinguishable from an unknown well-formed value).
 function concatFacts(db, a, b) {
   if (!db) db = DEFAULT_TYPEDB;
+  const addNonSpecial = valHasNonSpecialKeyChar(a) || valHasNonSpecialKeyChar(b);
   let das = describeOperand(a);
   let dbs = describeOperand(b);
   if (das.length * dbs.length > 16) {
@@ -914,17 +970,19 @@ function concatFacts(db, a, b) {
   for (let i = 0; i < das.length; i++) {
     for (let j = 0; j < dbs.length; j++) {
       const r = concatPair(db, das[i], dbs[j]);
-      if (r === null) return null;
+      if (r === null) return attachNonSpecialKeyFacts(null, addNonSpecial);
       if (!(r instanceof Set)) {
         trusted = trusted === null ? r.trusted : mergeSummaries(trusted, r.trusted);
         continue;
       }
       acc = acc === undefined ? r : intersectFacts(acc, r);
-      if (acc === null) return null;
+      if (acc === null) return attachNonSpecialKeyFacts(null, addNonSpecial);
     }
   }
-  if (acc === undefined) return trusted === null ? null : summaryTokens(trusted);
-  if (trusted === null) return acc;
+  if (acc === undefined) {
+    return attachNonSpecialKeyFacts(trusted === null ? null : summaryTokens(trusted), addNonSpecial);
+  }
+  if (trusted === null) return attachNonSpecialKeyFacts(acc, addNonSpecial);
   // Some alternatives of the result are untainted text: an end state is
   // kept only if they share it.
   const hTok = findPrefixed(acc, H_PREFIX);
@@ -935,12 +993,12 @@ function concatFacts(db, a, b) {
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
   const dropUAscii = hasUAscii && (dropU || !trusted.built || !trusted.uAscii);
-  if (!dropH && !dropU && !dropUAscii) return acc;
+  if (!dropH && !dropU && !dropUAscii) return attachNonSpecialKeyFacts(acc, addNonSpecial);
   const out = new Set(acc);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
   if (dropUAscii) out.delete(U_ASCII);
-  return freeze(out);
+  return attachNonSpecialKeyFacts(freeze(out), addNonSpecial);
 }
 
 // Facts of joining `parts` (abstract Values, in order) with the trusted

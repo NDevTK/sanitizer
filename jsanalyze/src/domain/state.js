@@ -331,7 +331,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     }
     let badProto = false;
     const cellExtraProtos = [];
-    if (forWrite) {
+    if (forWrite && !defineOwnOnly) {
       if (cell.protoUnknown) { uncoveredCount++; continue; }
       const protos = cellProtos(cell);
       for (let pi = 0; pi < protos.length; pi++) {

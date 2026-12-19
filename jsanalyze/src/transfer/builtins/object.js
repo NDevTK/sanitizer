@@ -787,8 +787,22 @@ function createObjectBuiltins(deps) {
           }
         }
       } else if (tgt.kind === D.V.OBJECT && tgt.objId) {
-        const tc = D.overlayGet(state.heap, tgt.objId);
-        if (!tc || tc.frozen) continue;
+        const isBuiltinOrProto = typeof tgt.objId === 'string' &&
+          (tgt.objId.startsWith('builtin:') || tgt.objId.endsWith(':proto'));
+        let tc = D.overlayGet(state.heap, tgt.objId);
+        if (!tc) {
+          if (!isBuiltinOrProto) continue;
+          tc = Object.freeze({
+            kind: 'object',
+            fields: Object.freeze(Object.create(null)),
+            typeName: null,
+            origin: loc,
+          });
+        }
+        if (tc.frozen) {
+          state = markMayThrow(state);
+          continue;
+        }
         if (tc.kind === 'Proxy') {
           const chain = resolveProxyChain(state, tgt, 'defineProperty');
           if (chain.revoked) state = markMayThrow(state);
@@ -803,6 +817,13 @@ function createObjectBuiltins(deps) {
             state = await defineDynamicPropOnTargets(ctx, state, instr, chain.targets, keyVal, descVal, loc);
           }
           continue;
+        }
+        if (tc.nonExtensible) {
+          state = markMayThrow(state);
+          // ECMA-262 §10.1.6.3: non-extensible object rejects adding new properties,
+          // though re-defining an existing configurable property can still succeed.
+          const hasExisting = !!(tc.fields && Object.keys(tc.fields).length > 0);
+          if (!hasExisting) continue;
         }
         if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
         const prevCw = D.cellMeta(tc, 'computedWrite');
@@ -821,6 +842,15 @@ function createObjectBuiltins(deps) {
         }
         if (!descInfo.exactWritableDataDesc) {
           metaPatch.hasNonWritable = D.concrete(true, 'boolean', loc);
+        }
+        const keyIsSymbolOnly = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
+        if (!keyIsSymbolOnly && descInfo.getterFn) {
+          const prevDg = D.cellMeta(tc, 'dynamicGetter');
+          metaPatch.dynamicGetter = prevDg ? D.join(prevDg, descInfo.getterFn, ctx.typeDB) : descInfo.getterFn;
+        }
+        if (!keyIsSymbolOnly && descInfo.setterFn) {
+          const prevDs = D.cellMeta(tc, 'dynamicSetter');
+          metaPatch.dynamicSetter = prevDs ? D.join(prevDs, descInfo.setterFn, ctx.typeDB) : descInfo.setterFn;
         }
         const updated = D.cellPatchMaps(tc, {
           meta: metaPatch,
@@ -2030,8 +2060,18 @@ function createObjectBuiltins(deps) {
           }
           const applyIntegrity = (tgtVal, weakUpd) => {
             if (!tgtVal || tgtVal.kind !== D.V.OBJECT || !tgtVal.objId) return;
-            const c = D.overlayGet(state.heap, tgtVal.objId);
-            if (!c) return;
+            const isBuiltinOrProto = typeof tgtVal.objId === 'string' &&
+              (tgtVal.objId.startsWith('builtin:') || tgtVal.objId.endsWith(':proto'));
+            let c = D.overlayGet(state.heap, tgtVal.objId);
+            if (!c) {
+              if (!isBuiltinOrProto) return;
+              c = Object.freeze({
+                kind: 'object',
+                fields: Object.freeze(Object.create(null)),
+                typeName: null,
+                origin: loc,
+              });
+            }
             const extra = { nonExtensible: true };
             if (m === 'seal' || m === 'freeze') extra.sealed = true;
             if (m === 'freeze') extra.frozen = true;
@@ -3263,8 +3303,18 @@ function createObjectBuiltins(deps) {
           const tgt = tVars[ti];
           if (tgt && tgt.kind === D.V.OPAQUE) ctx._opaqueMetaMutated = true;
           if (!tgt || tgt.kind !== D.V.OBJECT || !tgt.objId) { noteOk(null); continue; }
-          const tc = D.overlayGet(state.heap, tgt.objId);
-          if (!tc) { noteOk(null); continue; }
+          const isBuiltinOrProto = typeof tgt.objId === 'string' &&
+            (tgt.objId.startsWith('builtin:') || tgt.objId.endsWith(':proto'));
+          let tc = D.overlayGet(state.heap, tgt.objId);
+          if (!tc) {
+            if (!isBuiltinOrProto) { noteOk(null); continue; }
+            tc = Object.freeze({
+              kind: 'object',
+              fields: Object.freeze(Object.create(null)),
+              typeName: null,
+              origin: loc,
+            });
+          }
           if (tc.kind === 'Proxy') {
             const chain = resolveProxyChain(state, tgt, 'preventExtensions');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {

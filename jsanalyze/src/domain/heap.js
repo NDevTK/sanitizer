@@ -165,6 +165,17 @@ function cellWithMap(cell, mapName, key, value) {
   const out = Object.assign({}, cell);
   out[mapName] = frozenNext;
   if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
+  if (out.absentOwn) {
+    if (mapName === 'fields' || mapName === 'getters' || mapName === 'setters') {
+      if (out.absentOwn.has(key)) {
+        const cleanedAo = removeKeyFromSet(out.absentOwn, key);
+        if (cleanedAo) out.absentOwn = cleanedAo;
+        else delete out.absentOwn;
+      }
+    } else if (mapName === 'meta' && (key === 'computedWrite' || key === 'any' || key === 'opaqueSource')) {
+      delete out.absentOwn;
+    }
+  }
   if (hadAbsent) {
     const cleaned = removeKeyFromSet(cell[absentProp], key);
     if (cleaned) out[absentProp] = cleaned;
@@ -270,6 +281,24 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
       } else {
         delete out[mName];
       }
+      if (out.absentOwn) {
+        if (mName === 'fields' || mName === 'getters' || mName === 'setters') {
+          const addedKeys = [];
+          for (let ki = 0; ki < keys.length; ki++) {
+            if (upd[keys[ki]] !== undefined) addedKeys.push(keys[ki]);
+          }
+          if (addedKeys.length > 0) {
+            const cleanedAo = removeKeysFromSet(out.absentOwn, addedKeys);
+            if (cleanedAo) out.absentOwn = cleanedAo;
+            else delete out.absentOwn;
+          }
+        } else if (mName === 'meta' &&
+            ((Object.prototype.hasOwnProperty.call(upd, 'computedWrite') && upd.computedWrite !== undefined) ||
+             (Object.prototype.hasOwnProperty.call(upd, 'any') && upd.any !== undefined) ||
+             (Object.prototype.hasOwnProperty.call(upd, 'opaqueSource') && upd.opaqueSource !== undefined))) {
+          delete out.absentOwn;
+        }
+      }
       if (absentProp && out[absentProp]) {
         const cleaned = removeKeysFromSet(out[absentProp], keys);
         if (cleaned) out[absentProp] = cleaned;
@@ -373,6 +402,11 @@ function cloneHeapCell(cell, fieldUpdates) {
     const cleaned = removeKeysFromSet(out.maybeAbsentFields, updKeys);
     if (cleaned) out.maybeAbsentFields = cleaned;
     else delete out.maybeAbsentFields;
+  }
+  if (updKeys && out.absentOwn) {
+    const cleanedAo = removeKeysFromSet(out.absentOwn, updKeys);
+    if (cleanedAo) out.absentOwn = cleanedAo;
+    else delete out.absentOwn;
   }
   return Object.freeze(out);
 }
@@ -657,6 +691,16 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       sameAsA = false;
     }
   }
+  const defaultBuiltinProto = (c) => {
+    if (!c || c.isDomCell || c.classChain) return null;
+    if ((c.kind === 'Object' || c.kind === 'object') && !c.typeName) {
+      return 'builtin:Object.prototype';
+    }
+    if ((c.kind === 'Array' || c.kind === 'array') && (!c.typeName || c.typeName === 'Array')) {
+      return 'builtin:Array.prototype';
+    }
+    return null;
+  };
   const pa = cellProtos(a);
   const pb = cellProtos(b);
   const protoSet = new Set();
@@ -664,7 +708,21 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   for (let i = 0; i < pb.length; i++) protoSet.add(pb[i]);
   const aDefault = pa.length === 0 && !a.protoUnknown;
   const bDefault = pb.length === 0 && !b.protoUnknown;
-  const protoUnknown = !!(a.protoUnknown || b.protoUnknown || (protoSet.size > 0 && (aDefault || bDefault)));
+  let aDefaultUnknown = false;
+  let bDefaultUnknown = false;
+  if (protoSet.size > 0) {
+    if (aDefault) {
+      const defA = defaultBuiltinProto(a);
+      if (defA) protoSet.add(defA);
+      else aDefaultUnknown = true;
+    }
+    if (bDefault) {
+      const defB = defaultBuiltinProto(b);
+      if (defB) protoSet.add(defB);
+      else bDefaultUnknown = true;
+    }
+  }
+  const protoUnknown = !!(a.protoUnknown || b.protoUnknown || aDefaultUnknown || bDefaultUnknown);
   const protoMayHaveAccessors = !!((a.protoUnknown && a.protoMayHaveAccessors !== false) ||
     (b.protoUnknown && b.protoMayHaveAccessors !== false));
   applyProtoSet(cell, protoSet, protoUnknown, protoMayHaveAccessors);
@@ -791,6 +849,14 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     if (mergedMAF.size > 0) cell.maybeAbsentFields = freezeSet(mergedMAF);
   }
   if (sameAsA && !setsEqual(cell.maybeAbsentFields, a.maybeAbsentFields)) sameAsA = false;
+  if (a.absentOwn && b.absentOwn) {
+    const interAo = new Set();
+    for (const k of a.absentOwn) {
+      if (b.absentOwn.has(k)) interAo.add(k);
+    }
+    if (interAo.size > 0) cell.absentOwn = freezeSet(interAo);
+  }
+  if (sameAsA && !setsEqual(cell.absentOwn, a.absentOwn)) sameAsA = false;
   if (a.isSummary || b.isSummary) cell.isSummary = true;
   if (a.frozen && b.frozen) cell.frozen = true;
   if (a.sealed && b.sealed) cell.sealed = true;
@@ -833,13 +899,27 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
   if (ca.protoUnknown && !cb.protoUnknown) return false;
   if (ca.protoUnknown && ca.protoMayHaveAccessors !== false && cb.protoMayHaveAccessors === false) return false;
   if (cb.nullProto && !ca.nullProto) return false;
+  const defaultBuiltinProto = (c) => {
+    if (!c || c.isDomCell || c.classChain) return null;
+    if ((c.kind === 'Object' || c.kind === 'object') && !c.typeName) {
+      return 'builtin:Object.prototype';
+    }
+    if ((c.kind === 'Array' || c.kind === 'array') && (!c.typeName || c.typeName === 'Array')) {
+      return 'builtin:Array.prototype';
+    }
+    return null;
+  };
   const pa = cellProtos(ca);
   const pb = cellProtos(cb);
   const aDefault = pa.length === 0 && !ca.protoUnknown;
   const bDefault = pb.length === 0 && !cb.protoUnknown;
-  if (aDefault && !bDefault && !cb.protoUnknown) return false;
+  const defB = bDefault ? defaultBuiltinProto(cb) : null;
+  if (aDefault && !bDefault && !cb.protoUnknown) {
+    const defA = defaultBuiltinProto(ca);
+    if (!defA || !cellHasProto(cb, defA)) return false;
+  }
   for (let i = 0; i < pa.length; i++) {
-    if (!cellHasProto(cb, pa[i])) return false;
+    if (!cellHasProto(cb, pa[i]) && !(bDefault && defB && pa[i] === defB)) return false;
   }
   if (cb.frozen && !ca.frozen) return false;
   if (cb.sealed && !ca.sealed) return false;
@@ -875,6 +955,11 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
           (hasOwnProp(ca.symbols, k) || hasOwnProp(ca.symbolGetters, k) || hasOwnProp(ca.symbolSetters, k))) {
         return false;
       }
+    }
+  }
+  if (cb.absentOwn) {
+    for (const k of cb.absentOwn) {
+      if (!(ca.absentOwn && ca.absentOwn.has(k))) return false;
     }
   }
   const trackEntries = MAYBE_ABSENT_ENTRY_KINDS.has(ca.kind) || MAYBE_ABSENT_ENTRY_KINDS.has(cb.kind);
@@ -1109,6 +1194,7 @@ function cellCacheFingerprint(c) {
     protoTag,
     setCacheTag(c.maybeAbsentFields),
     setCacheTag(c.maybeAbsentEntries),
+    setCacheTag(c.absentOwn),
     setCacheTag(c.nonEnum),
     setCacheTag(c.nonEnumSymbols),
     setCacheTag(c.nonWritable),
@@ -1135,6 +1221,7 @@ function cellsEquivalentForCache(ca, cb) {
   if (!cellProtosEqual(ca, cb)) return false;
   if (!setsEqualForCache(ca.maybeAbsentFields, cb.maybeAbsentFields)) return false;
   if (!setsEqualForCache(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) return false;
+  if (!setsEqualForCache(ca.absentOwn, cb.absentOwn)) return false;
   if (!setsEqualForCache(ca.nonEnum, cb.nonEnum)) return false;
   if (!setsEqualForCache(ca.nonEnumSymbols, cb.nonEnumSymbols)) return false;
   if (!setsEqualForCache(ca.nonWritable, cb.nonWritable)) return false;
