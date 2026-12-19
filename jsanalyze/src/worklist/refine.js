@@ -51,6 +51,36 @@ const OBJECT_PROTO_KEY_SET = new Set(OBJECT_PROTO_KEYS);
 // narrowing of an operand register (`sub`) never reduces it to Bottom;
 // infeasibility of the whole condition is already decided by narrowing
 // the PHI register itself.
+function syncSiblingPhis(st, baseState, phis, blocks, defs, db) {
+  if (!st || !baseState || !phis || phis.length === 0 || !blocks) return st;
+  for (let idx = phis.length - 1; idx >= 0; idx--) {
+    const item = phis[idx];
+    if (!item) continue;
+    const blk = blocks.get(item.phiBlockId);
+    if (!blk || !blk.instructions) continue;
+    for (let pi = 0; pi < blk.instructions.length; pi++) {
+      const ins = blk.instructions[pi];
+      if (ins.op !== OP.PHI) break;
+      if (ins.dest === item.skipDest || !Array.isArray(ins.incoming)) continue;
+      let incReg = null;
+      for (let ii = 0; ii < ins.incoming.length; ii++) {
+        if (ins.incoming[ii].pred === item.predId) { incReg = ins.incoming[ii].value; break; }
+      }
+      if (incReg == null || incReg === ins.dest) continue;
+      const baseIncVal = D.getReg(baseState, incReg);
+      const incVal = D.getReg(st, incReg);
+      if (!incVal || incVal.kind === D.V.BOTTOM || incVal === baseIncVal) continue;
+      const curPhiVal = D.getReg(st, ins.dest);
+      if (!curPhiVal || curPhiVal.kind === D.V.BOTTOM) continue;
+      if (D.leq(incVal, curPhiVal, db) && !D.leq(curPhiVal, incVal, db)) {
+        st = D.setReg(st, ins.dest, incVal);
+        st = refineClosureCellIfRead(st, defs, ins.dest, incVal);
+      }
+    }
+  }
+  return st;
+}
+
 function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx) {
   const operands = [state];
   const ops = [{ k: 'eval', reg: condReg, taken, from: fromBlock, cur: curBlockId, sub: false }];
@@ -58,8 +88,16 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     const op = ops.pop();
     if (op.k === 'eval') {
       const s = operands.pop();
-      const r = refineStep(s, op.reg, defs, op.taken, db, op.from, blocks, op.cur, ctx, op.sub);
-      if (!r || r.__refineSplit !== true) { operands.push(r); continue; }
+      const provenPhis = [];
+      const r = refineStep(s, op.reg, defs, op.taken, db, op.from, blocks, op.cur, ctx, op.sub, provenPhis);
+      if (!r || r.__refineSplit !== true) {
+        operands.push(provenPhis.length > 0 ? syncSiblingPhis(r, s, provenPhis, blocks, defs, db) : r);
+        continue;
+      }
+      if (r.syncPhi) provenPhis.push(r.syncPhi);
+      if (provenPhis.length > 0) {
+        ops.push({ k: 'syncPhi', base: s, phis: provenPhis });
+      }
       if (r.mode === 'seq') {
         operands.push(r.state);
         ops.push({ k: 'eval', reg: r.rhsReg, taken: r.taken, from: null, cur: r.rhsBlock, sub: true });
@@ -70,6 +108,9 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
         ops.push({ k: 'evalWith', base: r.state, reg: r.rhsReg, taken: r.taken, cur: r.rhsBlock });
         ops.push({ k: 'eval', reg: r.lhsReg, taken: r.taken, from: null, cur: r.lhsBlock, sub: true });
       }
+    } else if (op.k === 'syncPhi') {
+      const st = operands.pop();
+      operands.push(syncSiblingPhis(st, op.base, op.phis, blocks, defs, db));
     } else if (op.k === 'evalWith') {
       operands.push(op.base);
       ops.push({ k: 'eval', reg: op.reg, taken: op.taken, from: null, cur: op.cur, sub: true });
@@ -82,8 +123,8 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
   return operands.pop();
 }
 
-function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock) {
-  return { __refineSplit: true, mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock };
+function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock, syncPhi) {
+  return { __refineSplit: true, mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock, syncPhi: syncPhi || null };
 }
 
 const FALSY_PRIMITIVES = Object.freeze([false, 0, -0, 0n, '', null, undefined, NaN]);
@@ -440,7 +481,7 @@ function narrowDisjunctByProp(state, defs, blocks, varReg, keepFieldFn) {
   return state;
 }
 
-function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx, sub) {
+function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlockId, ctx, sub, provenPhis) {
   let curReg = condReg;
   let curTaken = taken;
   // Narrow condition register by truthiness on `if (x)` / `if (!x)` so
@@ -486,6 +527,9 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                     (pt.falseTarget === curBlockId && curTaken === true)) {
                   return D.setReg(state, condReg, D.bottom());
                 }
+              }
+              if (provenPhis) {
+                provenPhis.push({ phiBlockId: curBlockId, predId: fromBlock, skipDest: d.dest });
               }
             }
             curReg = matched;
@@ -553,6 +597,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                   return D.setReg(state, condReg, D.bottom());
                 }
                 if (lhsTr === false) {
+                  if (provenPhis) provenPhis.push({ phiBlockId, predId: rhsInc.pred, skipDest: d.dest });
                   curReg = rhsInc.value;
                   curBlockId = rhsInc.pred;
                   fromBlock = null;
@@ -560,6 +605,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                   break;
                 }
                 if (rhsTr === false) {
+                  if (provenPhis) provenPhis.push({ phiBlockId, predId: shortInc.pred, skipDest: d.dest });
                   curReg = lhsReg;
                   curBlockId = shortInc.pred;
                   fromBlock = null;
@@ -568,7 +614,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                 }
               }
               return refineSplit(curTaken ? 'join' : 'seq', state, curTaken,
-                lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
+                lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred,
+                curTaken ? null : { phiBlockId, predId: rhsInc.pred, skipDest: d.dest });
             }
             if (isAnd) {
               // `a && b` true: both hold; false: either fails (join).
@@ -586,6 +633,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                   return D.setReg(state, condReg, D.bottom());
                 }
                 if (lhsTr === true) {
+                  if (provenPhis) provenPhis.push({ phiBlockId, predId: rhsInc.pred, skipDest: d.dest });
                   curReg = rhsInc.value;
                   curBlockId = rhsInc.pred;
                   fromBlock = null;
@@ -593,6 +641,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                   break;
                 }
                 if (rhsTr === true) {
+                  if (provenPhis) provenPhis.push({ phiBlockId, predId: shortInc.pred, skipDest: d.dest });
                   curReg = lhsReg;
                   curBlockId = shortInc.pred;
                   fromBlock = null;
@@ -601,7 +650,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                 }
               }
               return refineSplit(curTaken ? 'seq' : 'join', state, curTaken,
-                lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred);
+                lhsReg, shortInc.pred, rhsInc.value, rhsInc.pred,
+                curTaken ? { phiBlockId, predId: rhsInc.pred, skipDest: d.dest } : null);
             }
           }
           if (stepped) continue;
@@ -955,7 +1005,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       const targetReg = def.args[0];
       const targetVal = D.getReg(state, targetReg);
       const tagOpaqueArray = (vv) => {
-        if (!curTaken || !vv || vv.kind !== D.V.OPAQUE || vv.typeName || vv.domCell) return vv;
+        if (!curTaken || !vv || vv.kind !== D.V.OPAQUE ||
+            (vv.typeName && vv.typeName !== 'Object') || vv.domCell) return vv;
         return Object.freeze(Object.assign({}, vv, { typeName: 'Array' }));
       };
       if (targetVal && targetVal.kind === D.V.DISJUNCT && Array.isArray(targetVal.variants)) {
@@ -976,7 +1027,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           state = D.setReg(state, targetReg, narrowed);
           return refineClosureCellIfRead(state, defs, targetReg, narrowed);
         }
-      } else if (curTaken && targetVal && targetVal.kind === D.V.OPAQUE && !targetVal.typeName && !targetVal.domCell) {
+      } else if (curTaken && targetVal && targetVal.kind === D.V.OPAQUE &&
+                 (!targetVal.typeName || targetVal.typeName === 'Object') && !targetVal.domCell) {
         const narrowed = tagOpaqueArray(targetVal);
         state = D.setReg(state, targetReg, narrowed);
         return refineClosureCellIfRead(state, defs, targetReg, narrowed);

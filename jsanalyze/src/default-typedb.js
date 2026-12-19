@@ -595,6 +595,7 @@ const DEFAULT_TYPE_DB = {
         Promise:        { readType: 'GlobalPromiseCtor' },
         Object:         { readType: 'GlobalObjectCtor' },
         Array:          { readType: 'GlobalArrayCtor' },
+        Function:       { readType: 'GlobalFunctionCtor' },
         String:         { readType: 'GlobalStringCtor' },
         Number:         { readType: 'GlobalNumber' },
         Boolean:        { readType: 'GlobalBoolean' },

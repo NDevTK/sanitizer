@@ -2233,54 +2233,204 @@ function createInterproc(deps) {
       const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
       const recChain = [a.id, ...reached.chainIds];
       const recTaint = D.opaque(recChain, null, loc, reached.labels);
-      let retParamIdx = calleeFn._returnsParamIndex;
-      if (retParamIdx === undefined) {
-        retParamIdx = -1;
+      let retSpec = calleeFn._returnSpec;
+      if (retSpec === undefined) {
+        retSpec = null;
         if (!calleeFn.isAsync && !calleeFn.isGenerator &&
             calleeFn.cfg && calleeFn.cfg.blocks &&
             Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
-          let retReg = null;
+          const exitBid = calleeFn.cfg.exit;
+          const defsByReg = new Map();
+          const defCounts = new Map();
+          const restReg = (typeof calleeFn.restParamIndex === 'number' && calleeFn.restParamIndex >= 0)
+            ? calleeFn.params[calleeFn.restParamIndex] : null;
+          let restMutated = false;
+          const restMutOrEscapeBlocks = new Set();
+          const restReadSites = [];
+          for (const [bid, block] of calleeFn.cfg.blocks) {
+            for (let ii = 0; ii < block.instructions.length; ii++) {
+              const ins = block.instructions[ii];
+              if (ins.dest != null) {
+                defsByReg.set(ins.dest, { ins, bid, idx: ii });
+                defCounts.set(ins.dest, (defCounts.get(ins.dest) || 0) + 1);
+                if (restReg && ins.dest === restReg) restMutated = true;
+              }
+              if (restReg) {
+                if ((ins.op === OP.SET_PROP || ins.op === OP.SET_INDEX ||
+                     ins.op === OP.DELETE_PROP || ins.op === OP.DELETE_INDEX) &&
+                    ins.object === restReg) {
+                  restMutated = true;
+                } else if (ins.op === OP.CALL || ins.op === OP.NEW || ins.op === OP.CONSTRUCT ||
+                           ins.op === OP.SET_GLOBAL || ins.op === OP.STORE_CELL) {
+                  const args = ins.args;
+                  if (ins.callee === restReg || ins.thisArg === restReg || ins.value === restReg ||
+                      (Array.isArray(args) && args.indexOf(restReg) !== -1)) {
+                    restMutOrEscapeBlocks.add(bid);
+                    restReadSites.push({ bid, idx: ii, isEscape: true });
+                  }
+                }
+              }
+            }
+          }
+          const evalConstPrim = (startReg) => {
+            const unOps = [];
+            const seenR = new Set();
+            let cur = startReg;
+            let base = null;
+            let foundBase = false;
+            while (cur != null && !seenR.has(cur)) {
+              seenR.add(cur);
+              if ((defCounts.get(cur) || 0) !== 1) return { ok: false };
+              const d = defsByReg.get(cur);
+              if (!d) return { ok: false };
+              const ins = d.ins;
+              if (ins.op === OP.CONST) {
+                const v = ins.value;
+                if (v === null || (typeof v !== 'object' && typeof v !== 'function')) {
+                  base = v;
+                  foundBase = true;
+                  break;
+                }
+                return { ok: false };
+              }
+              if (ins.op === OP.COPY && ins.src != null) { cur = ins.src; continue; }
+              if (ins.op === OP.UN_OP && ins.operand != null &&
+                  (ins.operator === '!' || ins.operator === 'void' ||
+                   ins.operator === '-' || ins.operator === '+' || ins.operator === '~')) {
+                unOps.push(ins.operator);
+                cur = ins.operand;
+                continue;
+              }
+              return { ok: false };
+            }
+            if (!foundBase) return { ok: false };
+            let outV = base;
+            for (let ui = unOps.length - 1; ui >= 0; ui--) {
+              const op = unOps[ui];
+              if (op === '!') outV = !outV;
+              else if (op === 'void') outV = undefined;
+              else if (op === '-') outV = -outV;
+              else if (op === '+') outV = +outV;
+              else if (op === '~') outV = ~outV;
+            }
+            return { ok: true, value: outV };
+          };
+          const restCleanBefore = (targetBid, targetIdx) => {
+            if (!restReg || restMutated) return false;
+            if (restMutOrEscapeBlocks.size === 0) return true;
+            for (let ri = 0; ri < restReadSites.length; ri++) {
+              const rs = restReadSites[ri];
+              if (rs.bid === targetBid && rs.idx < targetIdx) return false;
+            }
+            // BFS backwards from predecessors of targetBid to verify no escape
+            // block can reach targetBid before targetIdx.
+            const predsOf = new Map();
+            for (const [bid, blk] of calleeFn.cfg.blocks) {
+              const t = blk.terminator;
+              if (!t) continue;
+              const addE = (to) => {
+                if (to == null) return;
+                let arr = predsOf.get(to);
+                if (!arr) { arr = []; predsOf.set(to, arr); }
+                arr.push(bid);
+              };
+              if (t.op === OP.JUMP) addE(t.target);
+              else if (t.op === OP.BRANCH) { addE(t.trueTarget); addE(t.falseTarget); }
+              else if (t.op === OP.SWITCH) {
+                for (let ci = 0; ci < (t.cases || []).length; ci++) addE(t.cases[ci].target);
+                addE(t.defaultTarget);
+              }
+            }
+            const seen = new Set([targetBid]);
+            const queue = (predsOf.get(targetBid) || []).slice();
+            for (let qi = 0; qi < queue.length; qi++) {
+              const pb = queue[qi];
+              if (seen.has(pb)) continue;
+              seen.add(pb);
+              if (restMutOrEscapeBlocks.has(pb)) return false;
+              const pps = predsOf.get(pb);
+              if (pps) {
+                for (let pi = 0; pi < pps.length; pi++) queue.push(pps[pi]);
+              }
+            }
+            return true;
+          };
+          const items = [];
+          const seenKeys = new Set();
           let hasReturn = false;
           let ok = true;
-          const exitBid = calleeFn.cfg.exit;
           for (const [bid, block] of calleeFn.cfg.blocks) {
             if (bid === exitBid) continue;
             const term = block.terminator;
             if (!term) continue;
             if (term.op === OP.RETURN) {
               if (term.value == null) { ok = false; break; }
-              if (retReg === null) retReg = term.value;
-              else if (retReg !== term.value) { ok = false; break; }
               hasReturn = true;
+              let cur = term.value;
+              const seenCopy = new Set();
+              while (cur != null && !seenCopy.has(cur)) {
+                seenCopy.add(cur);
+                const d = defsByReg.get(cur);
+                if (d && (defCounts.get(cur) || 0) === 1 && d.ins.op === OP.COPY && d.ins.src != null) {
+                  cur = d.ins.src;
+                  continue;
+                }
+                break;
+              }
+              const pIdx = calleeFn.params.indexOf(cur);
+              if (pIdx >= 0 && pIdx !== calleeFn.restParamIndex && (defCounts.get(cur) || 0) === 0) {
+                const k = 'p:' + pIdx;
+                if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'param', index: pIdx }); }
+                continue;
+              }
+              const cp = evalConstPrim(cur);
+              if (cp.ok) {
+                const k = 'c:' + typeof cp.value + ':' + String(cp.value);
+                if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'const', value: cp.value }); }
+                continue;
+              }
+              const d = defsByReg.get(cur);
+              if (restReg && d && (defCounts.get(cur) || 0) === 1 &&
+                  d.ins.op === OP.GET_INDEX && d.ins.object === restReg) {
+                const kc = evalConstPrim(d.ins.key);
+                if (kc.ok && typeof kc.value === 'number' && Number.isInteger(kc.value) && kc.value >= 0 &&
+                    restCleanBefore(d.bid, d.idx)) {
+                  const fullIdx = calleeFn.restParamIndex + kc.value;
+                  const k = 'p:' + fullIdx;
+                  if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'param', index: fullIdx }); }
+                  continue;
+                }
+              }
+              ok = false;
+              break;
             } else if ((term.op === OP.JUMP && term.target === exitBid) ||
-                       (term.op === OP.BRANCH && (term.thenTarget === exitBid || term.elseTarget === exitBid))) {
+                       (term.op === OP.BRANCH && (term.trueTarget === exitBid || term.falseTarget === exitBid))) {
               ok = false;
               break;
             }
           }
-          if (ok && hasReturn && retReg != null) {
-            const pIdx = calleeFn.params.indexOf(retReg);
-            if (pIdx >= 0 && pIdx !== calleeFn.restParamIndex) {
-              let mutatedReg = false;
-              for (const [, block] of calleeFn.cfg.blocks) {
-                for (let ii = 0; ii < block.instructions.length; ii++) {
-                  if (block.instructions[ii].dest === retReg) {
-                    mutatedReg = true;
-                    break;
-                  }
-                }
-                if (mutatedReg) break;
-              }
-              if (!mutatedReg) retParamIdx = pIdx;
-            }
+          if (ok && hasReturn && items.length > 0 && items.some(it => it.kind === 'param')) {
+            retSpec = items;
           }
         }
-        calleeFn._returnsParamIndex = retParamIdx;
+        calleeFn._returnSpec = retSpec;
       }
-      const recRet = (retParamIdx >= 0 && effArgsForCall && retParamIdx < effArgsForCall.length &&
-          effArgsForCall[retParamIdx] && effArgsForCall[retParamIdx].kind !== D.V.BOTTOM)
-        ? effArgsForCall[retParamIdx]
-        : recTaint;
+      let recRet = recTaint;
+      if (retSpec && retSpec.length > 0) {
+        const retParts = [];
+        for (let ri = 0; ri < retSpec.length; ri++) {
+          const it = retSpec[ri];
+          if (it.kind === 'param') {
+            const av = (effArgsForCall && it.index < effArgsForCall.length)
+              ? effArgsForCall[it.index]
+              : D.concrete(undefined, undefined, loc);
+            if (av && av.kind !== D.V.BOTTOM) retParts.push(av);
+          } else {
+            retParts.push(D.concrete(it.value, it.value === null ? 'null' : typeof it.value, loc));
+          }
+        }
+        if (retParts.length > 0) recRet = D.joinMany(retParts, ctx.typeDB);
+      }
       // Soundly over-approximate mutations to freshly allocated empty Array/Object
       // output accumulators passed into a truncated recursive call (e.g.
       // recursive-descent parsers `blockTokens(src, [])` pushing into `outArr`,

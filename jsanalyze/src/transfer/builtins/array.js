@@ -22,6 +22,7 @@ function createArrayBuiltins(deps) {
     isArrayCell, inspectArrayCell, allocArrayFromValues,
     isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries, isCallableValue,
+    resolveOwnKeyRefToken,
   } = deps;
 
   function toIntOrZero(n) {
@@ -3155,6 +3156,9 @@ function createArrayBuiltins(deps) {
               v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) {
             return D.concrete(false, 'boolean', loc);
           }
+          if (v.kind === D.V.OPAQUE && v.typeName === 'Array') {
+            return D.concrete(true, 'boolean', loc);
+          }
           if (v.kind === D.V.OPAQUE && v.typeName && v.typeName !== 'Array' && v.typeName !== 'Object') {
             if (v.typeName === 'String' || v.typeName === 'Boolean' ||
                 v.typeName === 'Number' || v.typeName === 'Function' ||
@@ -3408,7 +3412,7 @@ function createArrayBuiltins(deps) {
         let elem;
         if (tv.formula && tv.formula.symName && tv.labels && tv.labels.size > 0) {
           elem = propLookupForVariant(ctx, state, tv, {
-            object: instr.thisArg, propName: '0', dest: instr.dest,
+            object: instr.thisArg, propName: '0', dest: instr.dest, isOwnKey: !!tv.jsonDecoded,
           }, loc);
         } else {
           const elemType = (tv.innerType && dbType(ctx.typeDB, tv.innerType))
@@ -3422,7 +3426,14 @@ function createArrayBuiltins(deps) {
             elem = Object.freeze(Object.assign({}, elem, { jsonDecoded: true }));
           }
         }
-        const idxVal = D.interval(0, Infinity, loc, undefined, true);
+        let idxVal = D.interval(0, Infinity, loc, undefined, true);
+        if (tv.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+            resolveOwnKeyRefToken && instr && instr.thisArg != null) {
+          const ownTok = resolveOwnKeyRefToken(ctx, state, instr.thisArg, false);
+          if (ownTok) {
+            idxVal = Object.freeze(Object.assign({}, idxVal, { ownKeyOf: D.freezeSet([ownTok]) }));
+          }
+        }
         if (m === 'reduce' || m === 'reduceRight') {
           const hasInit = effectiveArgs.length >= 2;
           if (!hasInit) state = markMayThrow(state);

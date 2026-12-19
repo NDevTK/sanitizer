@@ -24,7 +24,7 @@ function createObjectBuiltins(deps) {
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries,
     inspectArrayCell, allocArrayFromValues, isCallableValue,
-    resolveOwnKeyRefToken,
+    resolveDynRef, resolveOwnKeyRefToken,
   } = deps;
 
   function isConcreteRegex(v) {
@@ -223,6 +223,27 @@ function createObjectBuiltins(deps) {
       if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn);
       if (descInfo.value && descInfo.value.kind !== D.V.BOTTOM) {
         state = await writePropCore(ctx, state, tgt, ks, descInfo.value, loc, w);
+      }
+      noteOk(null);
+      return state;
+    }
+    if (tgt.kind === D.V.OPAQUE && tgt.typeName && tgt.typeName.startsWith('Global') && ctx.typeDB) {
+      const descInfo = await extractDescriptorDefinedValue(ctx, state, instr, descVal, loc);
+      state = descInfo.state;
+      if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn);
+      if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn);
+      const tdG = ctx.typeDB.types ? ctx.typeDB.types[tgt.typeName] : null;
+      if (tdG && typeof tdG.builtinName === 'string') {
+        const gKey = 'dom:global:' + tdG.builtinName;
+        if (!descInfo.exactDataDesc) {
+          const prevG = D.overlayGet(state.heap, gKey) || Object.freeze({
+            kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: loc,
+          });
+          state = replaceHeapCell(state, gKey, D.cellWithMeta(prevG, 'hasAccessor', D.concrete(true, 'boolean', loc)), true);
+        } else if (!isSymbol && typeof ks === 'string' && ks !== 'prototype' &&
+            descInfo.value && descInfo.value.kind !== D.V.BOTTOM) {
+          state = await writePropCore(ctx, state, tgt, ks, descInfo.value, loc, w);
+        }
       }
       noteOk(null);
       return state;
@@ -588,17 +609,26 @@ function createObjectBuiltins(deps) {
 
   async function extractDescriptorDefinedValue(ctx, state, instr, descVal, loc) {
     if (!descVal || descVal.kind === D.V.BOTTOM) {
-      return { state, value: D.concrete(undefined, undefined, loc), getterFn: null, setterFn: null };
+      return { state, value: D.concrete(undefined, undefined, loc), getterFn: null, setterFn: null, exactDataDesc: false, exactWritableDataDesc: false };
     }
     let outVal = null;
     let getterFn = null;
     let setterFn = null;
     let sawResolved = false;
-    for (const dv of D.disjunctVariants(descVal)) {
+    let exactDataDesc = true;
+    let exactWritableDataDesc = true;
+    const descVars = D.disjunctVariants(descVal);
+    if (descVars.length === 0) {
+      exactDataDesc = false;
+      exactWritableDataDesc = false;
+    }
+    for (const dv of descVars) {
       if (!dv || dv.kind === D.V.BOTTOM) continue;
       if (dv.kind === D.V.OBJECT && dv.objId) {
         const dc = D.overlayGet(state.heap, dv.objId);
         if (dc && dc.kind === 'Proxy') {
+          exactDataDesc = false;
+          exactWritableDataDesc = false;
           const chain = resolveProxyChain(state, dv, 'get');
           if (chain.revoked) state = markMayThrow(state);
           for (const tr of chain.traps) {
@@ -613,41 +643,64 @@ function createObjectBuiltins(deps) {
         }
         if (dc && dc.fields) {
           sawResolved = true;
+          const hasDefValue = hasOwn(dc.fields, 'value') &&
+            !(dc.maybeAbsentFields && dc.maybeAbsentFields.has('value'));
           if (hasOwn(dc.fields, 'value')) {
             outVal = outVal ? D.join(outVal, dc.fields.value, ctx.typeDB) : dc.fields.value;
           }
+          const hasDefWritableTrue = hasOwn(dc.fields, 'writable') &&
+            !(dc.maybeAbsentFields && dc.maybeAbsentFields.has('writable')) &&
+            D.truthiness(dc.fields.writable) === true;
+          if (!hasDefWritableTrue) exactWritableDataDesc = false;
           if (hasOwn(dc.fields, 'get')) {
             const g = unwrapPromiseValue(dc.fields.get);
             if (g && !(g.kind === D.V.CONCRETE && g.value === undefined)) {
               getterFn = getterFn ? D.join(getterFn, g, ctx.typeDB) : g;
+              exactDataDesc = false;
+              exactWritableDataDesc = false;
             }
           }
           if (hasOwn(dc.fields, 'set')) {
             const s = unwrapPromiseValue(dc.fields.set);
             if (s && !(s.kind === D.V.CONCRETE && s.value === undefined)) {
               setterFn = setterFn ? D.join(setterFn, s, ctx.typeDB) : s;
+              exactDataDesc = false;
+              exactWritableDataDesc = false;
             }
           }
           const anyOrCw = D.cellMeta(dc, 'any') || D.cellMeta(dc, 'computedWrite') || D.cellMeta(dc, 'opaqueSource');
           if (anyOrCw) {
             outVal = outVal ? D.join(outVal, anyOrCw, ctx.typeDB) : anyOrCw;
+            exactDataDesc = false;
+            exactWritableDataDesc = false;
+          }
+          if (!hasDefValue || dc.protoUnknown || dc.proto || dc.protos || dc.getters || dc.setters) {
+            exactDataDesc = false;
+            exactWritableDataDesc = false;
           }
           continue;
         }
       }
+      exactDataDesc = false;
+      exactWritableDataDesc = false;
       const reached = collectReachableHeapTaint(state, [dv]);
       const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
       outVal = outVal ? D.join(outVal, unk, ctx.typeDB) : unk;
     }
     if (!outVal && !sawResolved) {
+      exactDataDesc = false;
+      exactWritableDataDesc = false;
       const reached = collectReachableHeapTaint(state, [descVal]);
       outVal = D.opaque(reached.chainIds, null, loc, reached.labels);
     }
+    const isExactData = exactDataDesc && sawResolved && !getterFn && !setterFn;
     return {
       state,
       value: outVal || D.concrete(undefined, undefined, loc),
       getterFn,
       setterFn,
+      exactDataDesc: isExactData,
+      exactWritableDataDesc: isExactData && exactWritableDataDesc,
     };
   }
 
@@ -677,6 +730,16 @@ function createObjectBuiltins(deps) {
           maybeEmitDynamicDomWriteSink(ctx, tgt, defVal, loc, 'Object.defineProperty(<dynamic>)');
         }
         state = recordDynamicOpaqueWrite(ctx, state, tgt, keyVal, defVal, loc, isSingleDomTarget);
+        if (!descInfo.exactDataDesc && tgt.typeName && tgt.typeName.startsWith('Global') && ctx.typeDB) {
+          const tdG = ctx.typeDB.types ? ctx.typeDB.types[tgt.typeName] : null;
+          if (tdG && typeof tdG.builtinName === 'string') {
+            const gKey = 'dom:global:' + tdG.builtinName;
+            const prevG = D.overlayGet(state.heap, gKey) || Object.freeze({
+              kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: loc,
+            });
+            state = replaceHeapCell(state, gKey, D.cellWithMeta(prevG, 'hasAccessor', D.concrete(true, 'boolean', loc)), true);
+          }
+        }
       } else if (tgt.kind === D.V.OBJECT && tgt.objId) {
         const tc = D.overlayGet(state.heap, tgt.objId);
         if (!tc || tc.frozen) continue;
@@ -707,10 +770,39 @@ function createObjectBuiltins(deps) {
         if (!(keyVal && keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'))) {
           metaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
         }
+        if (!descInfo.exactDataDesc) {
+          metaPatch.hasAccessor = D.concrete(true, 'boolean', loc);
+        }
+        if (!descInfo.exactWritableDataDesc) {
+          metaPatch.hasNonWritable = D.concrete(true, 'boolean', loc);
+        }
         const updated = D.cellPatchMaps(tc, {
           meta: metaPatch,
         });
         state = replaceHeapCell(state, tgt.objId, updated, true);
+      }
+    }
+    // ECMA-262 §10.1.6.3: when Object.defineProperty defines an exact data
+    // descriptor `{ value: v }` on an ordinary object, subsequent reads of
+    // `obj[key]` on normal completion yield `v` (even when `key === "__proto__"`).
+    if (descInfo.exactDataDesc && resolveDynRef && instr &&
+        Array.isArray(instr.args) && instr.args.length >= 2 &&
+        !(instr.spreadIndices && instr.spreadIndices.length > 0)) {
+      const oRef = resolveDynRef(ctx, state, instr.args[0]);
+      const kRef = resolveDynRef(ctx, state, instr.args[1]);
+      if (oRef && kRef) {
+        const tgtVal = targetVariants.length === 1 ? targetVariants[0] : D.disjunct(targetVariants, loc);
+        const meta = D.dynIdxKeyAndMeta(ctx, state, tgtVal, keyVal, oRef, kRef, true, defVal, null, true);
+        if (meta) {
+          state = D.setDynIdx(state, meta.dynKey, {
+            val: meta.storeVal || defVal,
+            objIds: meta.objIds,
+            coveredObjIds: meta.coveredObjIds,
+            partial: meta.partial,
+            regs: meta.regs,
+            cells: meta.cells,
+          });
+        }
       }
     }
     return state;
@@ -2538,11 +2630,11 @@ function createObjectBuiltins(deps) {
           const keyCands = isSymKey
             ? [keyVal.symbolName || 'any']
             : extractStringCandidates(keyVal);
+          const hasDynamicKey = !isSymKey && (keyCands.length === 0 ||
+            D.disjunctVariants(keyVal).some(v => v && v.kind !== D.V.BOTTOM && extractStringCandidates(v).length === 0));
           const targetVariants = D.disjunctVariants(target).filter(v => !isDefPrimitive(v));
-          if (keyCands.length === 0 && targetVariants.length > 0 && !isSymKey) {
-            state = await defineDynamicPropOnTargets(ctx, state, instr, targetVariants, keyVal, descVal, loc);
-          } else {
-            const w = targetVariants.length > 1 || keyCands.length > 1;
+          if (targetVariants.length > 0 && keyCands.length > 0) {
+            const w = hasDynamicKey || targetVariants.length > 1 || keyCands.length > 1;
             for (const ks of keyCands) {
               for (const tgt of targetVariants) {
                 state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, isSymKey);
@@ -2551,6 +2643,9 @@ function createObjectBuiltins(deps) {
                 }
               }
             }
+          }
+          if (hasDynamicKey && targetVariants.length > 0) {
+            state = await defineDynamicPropOnTargets(ctx, state, instr, targetVariants, keyVal, descVal, loc);
           }
           const outTgt = targetVariants.length === 1 ? targetVariants[0] : (targetVariants.length > 1 ? D.disjunct(targetVariants, loc) : target);
           return { state, value: outTgt, mayThrow: anyMayThrow };
@@ -2987,10 +3082,12 @@ function createObjectBuiltins(deps) {
         const keyCands = isSymKey
           ? [keyVal.symbolName || 'any']
           : extractStringCandidates(keyVal);
+        const hasDynamicKey = !isSymKey && (keyCands.length === 0 ||
+          D.disjunctVariants(keyVal).some(v => v && v.kind !== D.V.BOTTOM && extractStringCandidates(v).length === 0));
         const tVars = D.disjunctVariants(target).filter(v => !isDefPrimitive(v));
         if (tVars.length > 0 && keyCands.length > 0) {
           const statusBox = { ok: undefined };
-          const w = tVars.length > 1 || keyCands.length > 1;
+          const w = hasDynamicKey || tVars.length > 1 || keyCands.length > 1;
           for (const ks of keyCands) {
             for (const tgt of tVars) {
               state = await definePropertyOnTarget(ctx, state, instr, tgt, ks, descVal, loc, w, isSymKey, statusBox);
@@ -2999,10 +3096,11 @@ function createObjectBuiltins(deps) {
               }
             }
           }
-          if (statusBox.ok === true || statusBox.ok === false) {
+          if (!hasDynamicKey && (statusBox.ok === true || statusBox.ok === false)) {
             return { state, value: D.withFormula(D.concrete(statusBox.ok, 'boolean', loc), SMT.mkConst(statusBox.ok)) };
           }
-        } else if (tVars.length > 0 && keyCands.length === 0 && !isSymKey) {
+        }
+        if (tVars.length > 0 && hasDynamicKey) {
           state = await defineDynamicPropOnTargets(ctx, state, instr, tVars, keyVal, descVal, loc);
         }
         return { state, value: D.opaque([], 'Boolean', loc) };

@@ -1499,6 +1499,40 @@ function createProps(deps) {
       }
       const viaDom = domStateFallbackRead(ctx, state, obj, instr.propName, loc);
       if (viaDom) return viaDom;
+      const opaqueOwnFallback = () => {
+        const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+        if (obj.formula && obj.formula.symName &&
+            obj.labels && obj.labels.size > 0) {
+          const parentName = obj.formula.symName;
+          const scope = parentScopeFromSym(ctx, parentName);
+          const childName = parentName + '.' + instr.propName;
+          const childMeta = obj.jsonDecoded ? { jsonEncoded: true } : undefined;
+          const childSym = allocChildSym(ctx, childName, parentName, instr.propName, scope, childMeta);
+          let v = D.opaque(chainIds, null, loc, obj.labels);
+          if (obj.jsonDecoded) {
+            v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
+          }
+          return D.withFormula(v, childSym);
+        }
+        if (obj.formula) {
+          const a = ctx.assumptions.raise(
+            REASONS.UNSOLVABLE_MATH,
+            'property `' + instr.propName + '` on ' +
+            (obj.typeName || 'opaque') + ' not in TypeDB; ' +
+            'receiver formula cannot be propagated',
+            loc,
+            { chain: chainIds.length > 0 ? chainIds : undefined }
+          );
+          chainIds.push(a.id);
+        }
+        let out = D.opaque(chainIds, null, loc, obj.labels);
+        if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+            (instr.isOwnKey || (instr.propName !== '__proto__' && instr.propName !== 'constructor' &&
+             !(typeof Object.prototype[instr.propName] !== 'undefined')))) {
+          out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
+        }
+        return out;
+      };
       if (db && obj.typeName) {
         if (instr.propName === 'prototype') {
           // `X.prototype` of a built-in constructor is a real heap object
@@ -1508,8 +1542,27 @@ function createProps(deps) {
             return D.objectRef(builtinProtoId(instType), instType, loc);
           }
         }
-        const userDef = lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName);
-        if (userDef !== undefined) return userDef;
+        // ECMA-262 §10.1.8.1 (OrdinaryGet): own properties always take
+        // precedence over [[Prototype]]. Proven own keys (`Object.keys(o)`)
+        // never consult built-in prototypes; Opaque receivers that may hold
+        // arbitrary own properties (JSON.parse results, generic Objects,
+        // indexed Strings/Arrays, or tainted non-primitive objects) must join
+        // their own-property fallback with any inherited prototype value.
+        const userDef = instr.isOwnKey
+          ? undefined
+          : lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName);
+        if (userDef !== undefined) {
+          const isStrIdx = obj.typeName === 'String' && /^\d+$/.test(instr.propName);
+          const mayHaveUnknownOwn = !!(
+            isStrIdx ||
+            obj.jsonDecoded ||
+            obj.typeName === 'Object' ||
+            (obj.typeName === 'Array' && (/^\d+$/.test(instr.propName) || (obj.labels && obj.labels.size > 0))) ||
+            (obj.labels && obj.labels.size > 0 && !PRIMITIVE_OPAQUE_TYPES.has(obj.typeName))
+          );
+          if (!mayHaveUnknownOwn) return userDef;
+          return D.join(opaqueOwnFallback(), userDef, db);
+        }
         // Standard DOM Node/Element metadata derivable directly from the TypeDB
         // inheritance chain and `db.tagMap` (e.g. `HTMLButtonElement.nodeType === 1`,
         // `HTMLButtonElement.nodeName === 'BUTTON'`, `Document.nodeType === 9`).
@@ -1705,6 +1758,18 @@ function createProps(deps) {
           const nsName = (td && typeof td.builtinName === 'string') ? td.builtinName : null;
           return D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds, nsName);
         }
+        // ECMA-262 §9.3.1 / HTML Window: every global root binding (e.g.
+        // TypeError, BigInt, Float64Array, URL, parseInt) is an own property
+        // of the global object (`window` / `globalThis` / `self`).
+        if (obj.typeName === 'Window' && typeof instr.propName === 'string') {
+          const rootType = dbRoot(db, instr.propName);
+          if (rootType && dbType(db, rootType)) {
+            if (rootType === 'Window') {
+              return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Window', loc, obj.labels), 'dom:global:window');
+            }
+            return D.opaque(obj.assumptionIds || [], rootType, loc, obj.labels);
+          }
+        }
         // Callable TypeDB globals (`Object`, `Array`, `String`, `XMLHttpRequest`, etc.)
         // inherit `Function.prototype` methods (`call`, `apply`, `bind`, `toString`).
         const tdCallable = dbType(db, obj.typeName);
@@ -1778,38 +1843,7 @@ function createProps(deps) {
       // sym from some other op), we fall back to the
       // unsolvable-math announcement — we don't know enough to
       // reason about its shape.
-      const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
-      if (obj.formula && obj.formula.symName &&
-          obj.labels && obj.labels.size > 0) {
-        const parentName = obj.formula.symName;
-        const scope = parentScopeFromSym(ctx, parentName);
-        const childName = parentName + '.' + instr.propName;
-        const childMeta = obj.jsonDecoded ? { jsonEncoded: true } : undefined;
-        const childSym = allocChildSym(ctx, childName, parentName, instr.propName, scope, childMeta);
-        let v = D.opaque(chainIds, null, loc, obj.labels);
-        if (obj.jsonDecoded) {
-          v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
-        }
-        return D.withFormula(v, childSym);
-      }
-      if (obj.formula) {
-        const a = ctx.assumptions.raise(
-          REASONS.UNSOLVABLE_MATH,
-          'property `' + instr.propName + '` on ' +
-          (obj.typeName || 'opaque') + ' not in TypeDB; ' +
-          'receiver formula cannot be propagated',
-          loc,
-          { chain: chainIds.length > 0 ? chainIds : undefined }
-        );
-        chainIds.push(a.id);
-      }
-      let out = D.opaque(chainIds, null, loc, obj.labels);
-      if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
-          (instr.isOwnKey || (instr.propName !== '__proto__' && instr.propName !== 'constructor' &&
-           !(typeof Object.prototype[instr.propName] !== 'undefined')))) {
-        out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
-      }
-      return out;
+      return opaqueOwnFallback();
     }
     // Property access on a primitive: model autoboxing via the
     // TypeDB's wrapper type when available.
@@ -1831,7 +1865,12 @@ function createProps(deps) {
         if (reProp) return reProp;
       }
       const userDef = lookupUserBuiltinProto(ctx, state, primType, instr.propName);
-      if (userDef !== undefined) return userDef;
+      if (userDef !== undefined) {
+        if (primType === 'String' && /^\d+$/.test(instr.propName)) {
+          return D.join(unknownBuiltinMember(obj, primType, instr.propName, loc), userDef, ctx.typeDB);
+        }
+        return userDef;
+      }
       const db = ctx.typeDB;
       if (db) {
         const desc = TDB.lookupProp(db, primType, instr.propName);
@@ -2207,9 +2246,15 @@ function createProps(deps) {
       let joined = null;
       let usedDynCovered = false;
       let newState = state;
+      const dynCovId = (v) => {
+        if (!v) return null;
+        if (v.kind === D.V.OBJECT && v.objId) return v.objId;
+        if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') return 'ctor:GlobalObjectCtor';
+        return null;
+      };
       for (const variant of iterVariants) {
-        if (dynEntry && variant && variant.kind === D.V.OBJECT && variant.objId &&
-            dynEntry.coveredObjIds && dynEntry.coveredObjIds.indexOf(variant.objId) !== -1) {
+        const covId = dynEntry && dynEntry.coveredObjIds ? dynCovId(variant) : null;
+        if (covId && dynEntry.coveredObjIds.indexOf(covId) !== -1) {
           if (!usedDynCovered) {
             usedDynCovered = true;
             if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
@@ -2226,8 +2271,11 @@ function createProps(deps) {
       }
       return D.setReg(newState, instr.dest, joined || D.bottom());
     }
-    if (dynEntry && obj && obj.kind === D.V.OBJECT && obj.objId &&
-        dynEntry.coveredObjIds && dynEntry.coveredObjIds.indexOf(obj.objId) !== -1) {
+    const singleCovId = dynEntry && dynEntry.coveredObjIds
+      ? ((obj && obj.kind === D.V.OBJECT && obj.objId) ? obj.objId
+        : (obj && obj.kind === D.V.OPAQUE && obj.typeName === 'GlobalObjectCtor' ? 'ctor:GlobalObjectCtor' : null))
+      : null;
+    if (singleCovId && dynEntry.coveredObjIds.indexOf(singleCovId) !== -1) {
       return D.setReg(state, instr.dest, dynEntry.val);
     }
     return await indexLookupForVariant(ctx, state, obj, instr, loc, key);
@@ -2780,14 +2828,67 @@ function createProps(deps) {
         const primRes = primIndexLookup(ctx, state, obj, obj.typeName, key, loc);
         if (primRes) return D.setReg(state, instr.dest, primRes);
       }
+      // ECMA-262 §20.1.2: standard built-in constructors (`Object`, `Array`,
+      // `Function`, `String`, `Number`, `Boolean`, `Date`) have no built-in
+      // numeric own or inherited properties; numeric indexing (`Object[i]`)
+      // yields `undefined` joined with any user-written numeric/computed writes.
+      if (obj.typeName && KNOWN_BUILTIN_CTOR_PROPS[obj.typeName] &&
+          obj.typeName !== 'GlobalRegExpCtor' &&
+          !(obj.labels && obj.labels.size > 0) &&
+          isDefinitelyNumberVal(key) &&
+          !builtinProtoHasUnknown(state, 'Function')) {
+        const tdCtor = dbType(ctx.typeDB, obj.typeName);
+        const gc = (state.heap && tdCtor && typeof tdCtor.builtinName === 'string')
+          ? D.overlayGet(state.heap, 'dom:global:' + tdCtor.builtinName) : null;
+        const gcBad = !!(gc && (D.cellMeta(gc, 'hasAccessor') || D.cellMeta(gc, 'any') ||
+          D.cellMeta(gc, 'widened') || D.cellMeta(gc, 'opaqueSource') ||
+          (gc.getters && Object.keys(gc.getters).length > 0)));
+        if (!gcBad) {
+          const out = [D.concrete(undefined, undefined, loc)];
+          if (gc && gc.fields) {
+            for (const pk in gc.fields) {
+              if (!numericKeyCouldMatchProp(key, pk)) continue;
+              const fv = gc.fields[pk];
+              if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
+            }
+          }
+          if (gc) {
+            const gCw = D.cellMeta(gc, 'computedWrite');
+            if (gCw && gCw.kind !== D.V.BOTTOM) {
+              const gCwKey = D.cellMeta(gc, 'computedWriteKey');
+              if (cwKeyCouldMatchProp(gCwKey, '0')) out.push(gCw);
+            }
+          }
+          const untrackedVal = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, key, null);
+          if (untrackedVal && untrackedVal.kind !== D.V.BOTTOM) out.push(untrackedVal);
+          if (state.heap) {
+            const protoIds = ['builtin:Function.prototype', 'builtin:Object.prototype'];
+            for (let pi = 0; pi < protoIds.length; pi++) {
+              const pc = D.overlayGet(state.heap, protoIds[pi]);
+              if (!pc || !pc.fields) continue;
+              for (const pk in pc.fields) {
+                if (!numericKeyCouldMatchProp(key, pk)) continue;
+                const fv = pc.fields[pk];
+                if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
+              }
+            }
+          }
+          return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
+        }
+      }
       // Opaque receiver with non-concrete key: preserve its label set,
       // mint JSON array element `[0]` when iterating a JSON-decoded array
       // (`for (const x of JSON.parse(h))`), and consult `iteratesType`
       // for typed iterables (NodeList, HTMLCollection, FileList).
       if (obj.jsonDecoded && obj.formula && obj.formula.symName &&
           obj.labels && obj.labels.size > 0) {
+        const recvRefTok = (instr && instr.object != null)
+          ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
+          : null;
+        const isOwnKey = !!(recvRefTok && key && key.kind !== D.V.BOTTOM &&
+          D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(recvRefTok)));
         const elem = propLookupForVariant(ctx, state, obj, {
-          object: instr.object, propName: '0', dest: instr.dest,
+          object: instr.object, propName: '0', dest: instr.dest, isOwnKey,
         }, loc);
         return D.setReg(state, instr.dest, elem);
       }
@@ -4331,6 +4432,7 @@ function createProps(deps) {
     highestNumericKey,
     applyGetIndex,
     indexLookupForVariant,
+    resolveDynRef,
     resolveOwnKeyRefToken,
     coerceForStringSink,
     coerceSinkArgs,

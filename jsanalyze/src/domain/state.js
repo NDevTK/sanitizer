@@ -74,7 +74,15 @@ function cellHasAccessors(cell) {
   if (cell.setters && Object.keys(cell.setters).length > 0) return true;
   if (cell.symbolGetters && Object.keys(cell.symbolGetters).length > 0) return true;
   if (cell.symbolSetters && Object.keys(cell.symbolSetters).length > 0) return true;
+  if (cell.meta && cell.meta.hasAccessor) return true;
   return false;
+}
+
+function cellHasNonWritable(cell) {
+  if (!cell) return false;
+  return !!(cell.frozen || cell.nonWritable ||
+    (cell.nonWritableFields && cell.nonWritableFields.size > 0) ||
+    (cell.meta && cell.meta.hasNonWritable));
 }
 
 function isPlainObjectInheritingObjProto(heap, val) {
@@ -149,19 +157,20 @@ function valueCannotBeNumber(val) {
 // an ordinary extensible Object/Array receiver with no custom accessors or
 // user-modified prototypes, and (when `forWrite` is true) that reading `obj[key]`
 // immediately after `obj[key] = writeVal` yields `storeVal` on normal completion.
-function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, writeVal, prevDynVal) {
+function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, writeVal, prevDynVal, defineOwnOnly) {
   if (!state || !state.heap || !objVal || !keyVal || !objRef || !keyRef) return null;
-  if (ctx && ctx._builtinProtoTouched) return null;
   const objProtoCell = overlayGet(state.heap, 'builtin:Object.prototype');
   if (cellHasAccessors(objProtoCell)) return null;
-  if (forWrite && objProtoCell && (objProtoCell.frozen || objProtoCell.nonWritable ||
-      (objProtoCell.nonWritableFields && objProtoCell.nonWritableFields.size > 0))) {
+  if (forWrite && !defineOwnOnly && cellHasNonWritable(objProtoCell)) {
     return null;
   }
   const arrProtoCell = overlayGet(state.heap, 'builtin:Array.prototype');
   if (cellHasAccessors(arrProtoCell)) return null;
-  if (forWrite && arrProtoCell && (arrProtoCell.frozen || arrProtoCell.nonWritable ||
-      (arrProtoCell.nonWritableFields && arrProtoCell.nonWritableFields.size > 0))) {
+  if (arrProtoCell && (arrProtoCell.protoUnknown ||
+      cellProtos(arrProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype'))) {
+    return null;
+  }
+  if (forWrite && !defineOwnOnly && cellHasNonWritable(arrProtoCell)) {
     return null;
   }
 
@@ -225,6 +234,32 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // normal completion, so they do not make the covered set partial.
       continue;
     }
+    // ECMA-262 §20.1.2 / §10.1.6.3: `%Object%` is an ordinary function object
+    // with no accessors unless mutated on `dom:global:Object` or
+    // `Function.prototype`. Pure reads (`!forWrite`) are referentially
+    // transparent, and `Object.defineProperty(Object, k, { value: v })`
+    // (`defineOwnOnly`) either throws TypeError (e.g. non-configurable
+    // `Object.prototype`) or establishes own data property `Object[k] === v`.
+    // Sloppy-mode `Object[k] = v` (`forWrite && !defineOwnOnly`) is excluded
+    // because assigning to non-writable `Object.prototype` silently fails.
+    if (ov.kind === V.OPAQUE && ov.typeName === 'GlobalObjectCtor' &&
+        (!forWrite || defineOwnOnly)) {
+      const fnProtoCell = overlayGet(state.heap, 'builtin:Function.prototype');
+      const gCell = overlayGet(state.heap, 'dom:global:Object');
+      const fnProtoBad = cellHasAccessors(fnProtoCell) ||
+        (fnProtoCell && (fnProtoCell.protoUnknown ||
+          cellProtos(fnProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype')));
+      const gCellBad = cellHasAccessors(gCell) ||
+        (gCell && (gCell.protoUnknown || cellProtos(gCell).length > 0));
+      if (!fnProtoBad && !gCellBad) {
+        const covId = 'ctor:GlobalObjectCtor';
+        if (coveredObjIds.indexOf(covId) === -1) coveredObjIds.push(covId);
+        if (extraProtoObjIds.indexOf('dom:global:Object') === -1) extraProtoObjIds.push('dom:global:Object');
+        if (extraProtoObjIds.indexOf('builtin:Function.prototype') === -1) extraProtoObjIds.push('builtin:Function.prototype');
+        if (extraProtoObjIds.indexOf('dom:__untracked_writes__') === -1) extraProtoObjIds.push('dom:__untracked_writes__');
+        continue;
+      }
+    }
     if (ov.kind !== V.OBJECT || !ov.objId || String(ov.objId).startsWith('builtin:')) {
       uncoveredCount++;
       continue;
@@ -235,8 +270,9 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     const isArr = cell.kind === 'Array' || cell.kind === 'array';
     if (!isObj && !isArr) { uncoveredCount++; continue; }
     if (cellHasAccessors(cell)) { uncoveredCount++; continue; }
-    if (forWrite && (cell.frozen || cell.sealed || cell.nonExtensible || cell.nonWritable ||
-        (cell.nonWritableFields && cell.nonWritableFields.size > 0))) {
+    if (forWrite && !defineOwnOnly && (cell.frozen || cell.sealed || cell.nonExtensible || cell.nonWritable ||
+        (cell.nonWritableFields && cell.nonWritableFields.size > 0) ||
+        (cell.meta && cell.meta.hasNonWritable))) {
       uncoveredCount++;
       continue;
     }
@@ -326,7 +362,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // is impossible on this path.
       keyMayBeLength = false;
     }
-    if (keyMayBeProto && !isPlainObjectInheritingObjProto(state.heap, writeVal)) {
+    if (!defineOwnOnly && keyMayBeProto && !isPlainObjectInheritingObjProto(state.heap, writeVal)) {
       return null;
     }
     if (hasArray && keyMayBeLength && !isPlainNonArrayObject(state.heap, writeVal)) {

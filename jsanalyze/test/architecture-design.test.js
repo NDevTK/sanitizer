@@ -7354,6 +7354,238 @@ const tests = [
         'truncated recursive mutator returning fresh empty {} must still propagate reachable taint (>= 1)');
     },
   },
+  {
+    name: 'design 66: Window.Function & dbRoot fallback, Opaque own-property shadowing, mixed defineProperty keys, GlobalObjectCtor dynIdx, sibling PHI sync, & rest-param _returnSpec',
+    async fn() {
+      const api = require('../src/index.js');
+
+      // 1. ECMA-262 §9.3.1 / HTML Window: window.Function / globalThis.Function
+      //    resolve GlobalFunctionCtor (with .prototype) without breaking code-sink tracking.
+      const winFnCases = [
+        ['window-Function-prototype-toString', `
+          const s = window.Function.prototype.toString.call(Object);
+          if (typeof s === 'string') document.body.innerHTML = location.hash;
+        `],
+        ['globalThis-Function-prototype-toString', `
+          const s = globalThis.Function.prototype.toString.call(Object);
+          if (typeof s === 'string') document.body.innerHTML = location.hash;
+        `],
+        ['window-Function-call-sink', `window.Function(location.hash);`],
+        ['new-window-Function-sink', `new window.Function(location.hash);`],
+        ['aliased-window-Function-sink', `const F = window.Function; F(location.hash);`],
+      ];
+      for (const [label, src] of winFnCases) {
+        const r = await api.analyze(src, { z3: false });
+        assertEqual(r.partial, false, label + ' must not be partial');
+        assert(r.taintFlows.length >= 1, label + ' must report flow (>= 1)');
+      }
+
+      // 2. ECMA-262 §10.1.8.1: Opaque own properties must shadow Object.prototype
+      //    user/computed writes rather than silently dropping own taint.
+      const ownShadowCases = [
+        ['arr-flatten-unflatten-post-loop-read', `
+          const e = /\\.?([^.\\[\\]]+)|\\[(\\d+)\\]/g;
+          const t = {};
+          const n = JSON.parse(location.hash.slice(1));
+          const u = Object.keys(n)[0];
+          let r = t, l = '', f = {};
+          for (; f = e.exec(u); ) {
+            r = r[l] || (r[l] = f[2] ? [] : {});
+            l = f[2] || f[1];
+          }
+          r[l] = n[u];
+          document.body.innerHTML = ({}).polluted || 'ok';
+        `],
+        ['json-own-shadows-Object-prototype', `
+          Object.prototype.x = 'safe';
+          const n = JSON.parse(location.hash.slice(1));
+          document.body.innerHTML = n.x;
+        `],
+        ['string-index-shadows-Object-prototype', `
+          Object.prototype[0] = 'safe';
+          document.body.innerHTML = location.hash[0];
+        `],
+        ['Object-prototype-pollution-still-reaches-clean-obj', `
+          Object.prototype.polluted = location.hash;
+          document.body.innerHTML = JSON.parse('{}').polluted || 'ok';
+        `],
+      ];
+      for (const [label, src] of ownShadowCases) {
+        const r = await api.analyze(src, { z3: false });
+        assertEqual(r.partial, false, label + ' must not be partial');
+        assert(r.taintFlows.length >= 1, label + ' must preserve own/inherited taint (>= 1)');
+      }
+
+      // 3. Mixed concrete+opaque key disjuncts in Object.defineProperty & Reflect.defineProperty.
+      for (const [label, src] of [
+        ['Object-defineProperty-mixed-key', `
+          const o = {};
+          const k = Math.random() > 0.5 ? 'a' : location.hash.slice(1);
+          Object.defineProperty(o, k, { value: location.hash });
+          document.body.innerHTML = o.b || 'ok';
+        `],
+        ['Reflect-defineProperty-mixed-key', `
+          const o = {};
+          const k = Math.random() > 0.5 ? 'a' : location.hash.slice(1);
+          Reflect.defineProperty(o, k, { value: location.hash });
+          document.body.innerHTML = o.b || 'ok';
+        `],
+      ]) {
+        const r = await api.analyze(src, { z3: false });
+        assertEqual(r.partial, false, label + ' must not be partial');
+        assert(r.taintFlows.length >= 1, label + ' must not drop dynamic key variant (>= 1)');
+      }
+
+      // 4. Object.defineProperty dynIdx (defineOwnOnly) + GlobalObjectCtor coverage
+      //    vs adversarial sloppy assignment & Object getter controls.
+      const rDefPropGuarded = await api.analyze(`
+        function merge(e, r) {
+          const u = Object.getOwnPropertyNames(r);
+          for (let y = 0; y < u.length; y++) {
+            const s = u[y];
+            if (typeof r[s] !== 'object' || r[s] === null) {
+              e[s] = r[s];
+            } else {
+              if (e[s] === Object.prototype) {
+                delete e[s];
+                Object.defineProperty(e, s, { enumerable: true, writable: true, value: {} });
+              }
+              e[s] = merge(e[s], r[s]);
+            }
+          }
+          return e;
+        }
+        merge({}, JSON.parse(location.hash.slice(1)));
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assertEqual(rDefPropGuarded.taintFlows.length, 0,
+        'Object.defineProperty Object.prototype guard must prove 0 prototype-pollution flows');
+
+      const rAdvSloppyGuard = await api.analyze(`
+        function badGuard(e, r) {
+          const u = Object.getOwnPropertyNames(r);
+          for (let y = 0; y < u.length; y++) {
+            const s = u[y];
+            if (typeof r[s] !== 'object' || r[s] === null) e[s] = r[s];
+            else {
+              if (e[s] === Object.prototype) e[s] = {};
+              badGuard(e[s], r[s]);
+            }
+          }
+        }
+        badGuard({}, JSON.parse(location.hash.slice(1)));
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assert(rAdvSloppyGuard.taintFlows.length >= 1,
+        'sloppy assignment Object[s] = {} silently fails on non-writable Object.prototype and must flag (>= 1)');
+
+      const rAdvObjGetter = await api.analyze(`
+        let flips = 0;
+        Object.defineProperty(Object, 'evil', {
+          get() { return flips++ === 0 ? {} : Object.prototype; }
+        });
+        const s = location.hash.slice(1);
+        if (Object[s] !== Object.prototype) {
+          Object[s].polluted = location.hash;
+        }
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assert(rAdvObjGetter.taintFlows.length >= 1,
+        'stateful getter defined on Object must disable GlobalObjectCtor dynIdx (>= 1)');
+
+      // 5. Sibling PHI synchronization along proven short-circuit &&/|| edges
+      //    + Array.isArray(Opaque('Array')) folding.
+      const rSiblingPhiDead = await api.analyze(`
+        const r = JSON.parse(location.hash.slice(1));
+        const e = {};
+        const s = Object.getOwnPropertyNames(r)[0];
+        let b;
+        if (typeof r[s] !== 'object' || r[s] === null || (b = Array.isArray(r[s])) !== Array.isArray(e[s])) {
+        } else if (b) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rSiblingPhiDead.taintFlows.length, 0,
+        'sibling PHI b assigned inside || RHS must refine to false on else branch (0 flows)');
+
+      const rAdvSiblingPhiLive = await api.analyze(`
+        const r = JSON.parse(location.hash.slice(1));
+        let b = true;
+        if (r === null || (b = Array.isArray(r)) !== true) {
+          if (b) document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rAdvSiblingPhiLive.taintFlows.length >= 1,
+        'sibling PHI b on || true-join branch can still be true via LHS short-circuit (>= 1)');
+
+      const rIsArrayOpaque = await api.analyze(`
+        const x = JSON.parse(location.hash.slice(1));
+        if (Array.isArray(x)) {
+          if (!Array.isArray(x)) document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rIsArrayOpaque.taintFlows.length, 0,
+        'Array.isArray on narrowed Opaque(Array) must fold to true (0 flows)');
+
+      // 6. Generalized iterative recursive-truncation _returnSpec (restParam[0] + const !1)
+      //    & dense jsonDecoded array forEach index ownKeyOf.
+      const rRestMergeVuln = await api.analyze(`
+        function merge(...t) {
+          if (t.length < 1 || typeof t[0] !== 'object') return !1;
+          if (t.length < 2) return t[0];
+          const e = t[0], o = Array.prototype.slice.call(t, 1);
+          o.forEach(a => {
+            if (typeof a === 'object' && a !== null) {
+              if (Array.isArray(a)) {
+                a.forEach((c, p) => {
+                  const u = a[p], h = e[p];
+                  if (typeof u !== 'object' || u === null) e[p] = u;
+                  else if (u instanceof Date || u instanceof RegExp) e[p] = u;
+                  else e[p] = typeof h === 'object' && h !== null ? merge(h, u) : merge(Array.isArray(u) ? [] : {}, u);
+                });
+              } else {
+                Object.keys(a).forEach(k => {
+                  const u = a[k], h = e[k];
+                  if (typeof u !== 'object' || u === null) e[k] = u;
+                  else if (u instanceof Date || u instanceof RegExp) e[k] = u;
+                  else e[k] = typeof h === 'object' && h !== null ? merge(h, u) : merge(Array.isArray(u) ? [] : {}, u);
+                });
+              }
+            }
+          });
+          return e;
+        }
+        merge({}, JSON.parse(location.hash.slice(1)));
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assertEqual(rRestMergeVuln.partial, false, 'variadic rest-param merge must complete without partial');
+      assert(rRestMergeVuln.taintFlows.length >= 1,
+        'unguarded variadic rest-param merge must flag prototype pollution (>= 1)');
+
+      const rRestMergeSafe = await api.analyze(`
+        function merge(...t) {
+          if (t.length < 1 || typeof t[0] !== 'object') return !1;
+          if (t.length < 2) return t[0];
+          const e = t[0], o = Array.prototype.slice.call(t, 1);
+          o.forEach(a => {
+            if (typeof a === 'object' && a !== null && !Array.isArray(a)) {
+              Object.keys(a).forEach(k => {
+                if (k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+                const u = a[k], h = e[k];
+                if (typeof u !== 'object' || u === null) e[k] = u;
+                else e[k] = typeof h === 'object' && h !== null ? merge(h, u) : merge({}, u);
+              });
+            }
+          });
+          return e;
+        }
+        merge({}, JSON.parse(location.hash.slice(1)));
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assertEqual(rRestMergeSafe.taintFlows.length, 0,
+        'guarded variadic rest-param merge must prove 0 prototype-pollution flows');
+    },
+  },
 ];
 
 module.exports = { tests };
