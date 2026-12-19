@@ -1194,6 +1194,17 @@ function forInKeyListEqual(a, b) {
   return true;
 }
 
+function strPatternKey(sp) {
+  if (!sp) return '';
+  let k = (sp.prefix || '') + '\0' + (sp.suffix || '');
+  if (sp.exactLength !== undefined) k += '\x02=' + sp.exactLength;
+  else {
+    if (sp.minLength !== undefined) k += '\x02>' + sp.minLength;
+    if (sp.maxLength !== undefined) k += '\x02<' + sp.maxLength;
+  }
+  return k;
+}
+
 function singleVariantKey(v) {
   switch (v.kind) {
     case V.BOTTOM:    return 'B';
@@ -1219,7 +1230,7 @@ function singleVariantKey(v) {
         (v.domCell ? ':D[' + v.domCell + ']' : '') +
         (v.globalName ? ':GN[' + v.globalName + ']' : '') +
         (v.boundCall ? ':BC' : '') +
-        (v.strPattern ? ':SP[' + (v.strPattern.prefix || '') + '\0' + (v.strPattern.suffix || '') + ']' : '');
+        (v.strPattern ? ':SP[' + strPatternKey(v.strPattern) + ']' : '');
       if ((v.labels && v.labels.size > 0) || formulaHasSym(v.formula)) {
         const lbls = (v.labels && v.labels.size > 0)
           ? Array.from(v.labels).sort().join(',')
@@ -1393,7 +1404,7 @@ function valueFingerprint(root, ignoreAssumptions) {
           ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
           : '';
         const spPart = v.strPattern
-          ? ':SP[' + (v.strPattern.prefix || '') + '\0' + (v.strPattern.suffix || '') + ']'
+          ? ':SP[' + strPatternKey(v.strPattern) + ']'
           : '';
         const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
           ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
@@ -1878,7 +1889,7 @@ function widen(a, b, db, _memo) {
       if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
         const bk = (v.typeName || '') + '\0' + (v.innerType || '') + '\0' +
           (v.domCell || '') + '\0' + (v.globalName || '') + '\0' +
-          (v.strPattern ? (v.strPattern.prefix || '') + '\x01' + (v.strPattern.suffix || '') : '');
+          (v.strPattern ? strPatternKey(v.strPattern) : '');
         let arr = opqByBase.get(bk);
         if (!arr) { arr = [i]; opqByBase.set(bk, arr); }
         else { arr.push(i); hasDupOpqBase = true; }
@@ -1956,7 +1967,7 @@ function widen(a, b, db, _memo) {
 
   // Distinct `strPattern` Opaque widening
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE && a.strPattern && b.strPattern &&
-      (a.strPattern.prefix !== b.strPattern.prefix || a.strPattern.suffix !== b.strPattern.suffix)) {
+      strPatternKey(a.strPattern) !== strPatternKey(b.strPattern)) {
     return collapseStrPatternPair(a, b, db);
   }
   // `Opaque('String', strPattern)` widened with Concrete / OneOf string
@@ -2208,7 +2219,7 @@ function join(a, b, db, _memo) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
     if (a.strPattern && b.strPattern &&
-        (a.strPattern.prefix !== b.strPattern.prefix || a.strPattern.suffix !== b.strPattern.suffix)) {
+        strPatternKey(a.strPattern) !== strPatternKey(b.strPattern)) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;

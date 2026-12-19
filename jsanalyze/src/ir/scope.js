@@ -2027,12 +2027,13 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
 
 // Record all non-TDZ slot registers from a single scope frame
 // onto `fn._finalSlotRegs` before that frame is popped.
-function recordDyingFrameSlots(fn, frame) {
+function recordDyingFrameSlots(fn, frame, skipNames) {
   if (!fn || !frame) return;
   if (!fn._finalSlotRegs) fn._finalSlotRegs = Object.create(null);
   const slots = fn._finalSlotRegs;
   const prefix = fn.id + ':' + frame.id + ':';
   forEachFrameBinding(frame, (name, b) => {
+    if (skipNames && skipNames.has(name)) return;
     if (!b.tdz && b.reg != null) slots[prefix + name] = b.reg;
   });
 }

@@ -1030,7 +1030,18 @@ function createControlFlow(hooks) {
     restoreScope(ctx.scope, loop.headerExitScope);
     if (loop.hasLexicalFrame) {
       if (ctx.fn && ctx.scope.frames.length > 0) {
-        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1]);
+        // ECMA-262 §14.7.4.3 (CreatePerIterationEnvironment): a `for (let/const)`
+        // loop variable updated across iterations (present in `loop.phis`) gets a
+        // fresh lexical binding per iteration. Its header-phi register is refined
+        // by the negated loop test on exit (`!(i < N)`), which no loop-body
+        // closure ever observed — omit those phi slots from `_finalSlotRegs` so
+        // escaped closures read their creation-time per-iteration `c.value`.
+        let skipPhiNames = null;
+        if (loop.phis && loop.phis.length > 0) {
+          skipPhiNames = new Set();
+          for (let pi = 0; pi < loop.phis.length; pi++) skipPhiNames.add(loop.phis[pi].name);
+        }
+        recordDyingFrameSlots(ctx.fn, ctx.scope.frames[ctx.scope.frames.length - 1], skipPhiNames);
       }
       popFrame(ctx.scope);
     }

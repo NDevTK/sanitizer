@@ -698,8 +698,20 @@ function markEscapedArgsValue(ctx, val, onlyInactive) {
   }
 }
 
+function exactStrOfOpaque(v) {
+  if (v && v.kind === D.V.OPAQUE && v.strPattern &&
+      typeof v.strPattern.exactLength === 'number') {
+    const p = v.strPattern.prefix || '';
+    if (p.length === v.strPattern.exactLength) return p;
+    const s = v.strPattern.suffix || '';
+    if (s.length === v.strPattern.exactLength) return s;
+  }
+  return null;
+}
+
 // Extract all concrete string candidates from a Value (CONCRETE, ONE_OF,
-// or DISJUNCT of those) for conditional call-arg sink matching.
+// exact-length strPattern Opaque, or DISJUNCT of those) for conditional
+// call-arg sink matching and property-key resolution.
 function extractStringCandidates(val) {
   const out = [];
   if (!val || val.kind === D.V.BOTTOM) return out;
@@ -714,6 +726,9 @@ function extractStringCandidates(val) {
         const s = primToStr(v.values[i]);
         if (s !== null) out.push(s);
       }
+    } else {
+      const es = exactStrOfOpaque(v);
+      if (es !== null) out.push(es);
     }
   }
   return out;

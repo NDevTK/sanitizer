@@ -293,6 +293,38 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return attach(D.concrete(isEqOp, 'boolean', loc));
     }
   }
+  // Disjunct vs ObjectRef strict equality (`o[u] === Object.prototype`,
+  // `x === SENTINEL`): when every variant in the Disjunct is provably a
+  // primitive, distinct allocation site, or incompatible function/global,
+  // `a === b` is definitely `false` (`a !== b` is definitely `true`).
+  if ((op === '===' || op === '!==') && a && b &&
+      ((a.kind === D.V.DISJUNCT && b.kind === D.V.OBJECT && b.objId) ||
+       (b.kind === D.V.DISJUNCT && a.kind === D.V.OBJECT && a.objId))) {
+    const objSide = a.kind === D.V.OBJECT ? a : b;
+    const disjSide = a.kind === D.V.OBJECT ? b : a;
+    const objIsFnLike = objSide.objId === 'builtin:Function.prototype' ||
+      objSide.typeName === 'Function' || objSide.typeName === 'Proxy';
+    const isPrimOpaque = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+      tn === 'BigInt' || tn === 'Symbol' || tn === 'undefined' || tn === 'null';
+    const variantDisjointFromObj = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return true;
+      if (v.kind === D.V.OBJECT) return !!(v.objId && v.objId !== objSide.objId);
+      if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF ||
+          v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST) {
+        return true;
+      }
+      if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return !objIsFnLike;
+      if (v.kind === D.V.OPAQUE && v.typeName) {
+        if (isPrimOpaque(v.typeName)) return true;
+        if (!objIsFnLike && (v.typeName === 'Function' || v.typeName.startsWith('Global'))) return true;
+      }
+      return false;
+    };
+    if (Array.isArray(disjSide.variants) && disjSide.variants.length > 0 &&
+        disjSide.variants.every(variantDisjointFromObj)) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
+  }
   // Global DOM singleton identity (`document === document`, `window === window`,
   // `document.body === document.body`, `window !== document`).
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
@@ -339,6 +371,26 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
     if ((aIsSym && b.kind === D.V.CONCRETE) || (bIsSym && a.kind === D.V.CONCRETE)) {
       return attach(D.concrete(!isEqOp, 'boolean', loc));
+    }
+  }
+
+  if (op === '===' || op === '!==') {
+    const exactStrOf = (v) => {
+      if (!v) return null;
+      if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return v.value;
+      if (v.kind === D.V.OPAQUE && v.strPattern && typeof v.strPattern.exactLength === 'number') {
+        const p = v.strPattern.prefix || '';
+        if (p.length === v.strPattern.exactLength) return p;
+        const s = v.strPattern.suffix || '';
+        if (s.length === v.strPattern.exactLength) return s;
+      }
+      return null;
+    };
+    const sa = exactStrOf(a);
+    const sb = exactStrOf(b);
+    if (sa !== null && sb !== null && (a.kind === D.V.OPAQUE || b.kind === D.V.OPAQUE)) {
+      const same = sa === sb;
+      return attach(D.concrete(op === '===' ? same : !same, 'boolean', loc));
     }
   }
 
@@ -670,6 +722,58 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (isNumericOp || op === '+') {
         return attach(D.opaque(chainIds, 'Number', loc, labels));
       }
+    }
+  }
+  // Relational comparison (`<`, `<=`, `>`, `>=`) on exact numeric bounds
+  // (`Concrete`, `OneOf`, `Interval`, or `Disjunct` of numeric variants):
+  // folds definite outcomes like `Interval(1, +Inf) < (1 | Interval(0, 1)) === false`.
+  if ((op === '<' || op === '<=' || op === '>' || op === '>=') && a && b) {
+    const numBounds = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      const vs = D.disjunctVariants(v);
+      if (vs.length === 0) return null;
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let i = 0; i < vs.length; i++) {
+        const vv = vs[i];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        if (vv.kind === D.V.CONCRETE && typeof vv.value === 'number' && !Number.isNaN(vv.value)) {
+          if (vv.value < lo) lo = vv.value;
+          if (vv.value > hi) hi = vv.value;
+        } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+          for (let j = 0; j < vv.values.length; j++) {
+            const x = vv.values[j];
+            if (typeof x !== 'number' || Number.isNaN(x)) return null;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+          }
+        } else if (vv.kind === D.V.INTERVAL) {
+          if (vv.lo < lo) lo = vv.lo;
+          if (vv.hi > hi) hi = vv.hi;
+        } else {
+          return null;
+        }
+      }
+      return lo <= hi ? { lo, hi } : null;
+    };
+    const ab = numBounds(a);
+    const bb = numBounds(b);
+    if (ab && bb) {
+      let ans = null;
+      if (op === '<') {
+        if (ab.hi < bb.lo) ans = true;
+        else if (ab.lo >= bb.hi) ans = false;
+      } else if (op === '<=') {
+        if (ab.hi <= bb.lo) ans = true;
+        else if (ab.lo > bb.hi) ans = false;
+      } else if (op === '>') {
+        if (ab.lo > bb.hi) ans = true;
+        else if (ab.hi <= bb.lo) ans = false;
+      } else if (op === '>=') {
+        if (ab.lo >= bb.hi) ans = true;
+        else if (ab.hi < bb.lo) ans = false;
+      }
+      if (ans !== null) return attach(D.concrete(ans, 'boolean', loc));
     }
   }
   // Distribute `+` pointwise when one side is a Concrete string/number and the

@@ -67,8 +67,12 @@ function createBuiltins(deps) {
     const globalRes = await applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
     if (globalRes) return globalRes;
     if (!instr.methodName || !thisValue) return null;
-    // User-assigned closure property overrides builtin prototype methods.
-    if (callee && callee.kind === D.V.CLOSURE) return null;
+    // User-assigned closure property overrides builtin prototype methods,
+    // including when joined with a builtin method in a Disjunct callee.
+    if (callee && (callee.kind === D.V.CLOSURE ||
+        (callee.kind === D.V.DISJUNCT && callee.variants.some(v => v && (v.kind === D.V.CLOSURE || v.boundCall))))) {
+      return null;
+    }
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 1) {
       return await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);

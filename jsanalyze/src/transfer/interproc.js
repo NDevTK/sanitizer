@@ -2796,23 +2796,61 @@ function createInterproc(deps) {
             break;
           }
         }
+        // Distinct returned Array lengths (e.g. `return bad ? [] : arr`) directly
+        // discriminate exits for callers testing `res.length === 0` or iterating
+        // `for (let i = 0; i < res.length; i++)`.
+        if (!hasDiscriminator) {
+          let sawZeroLen = false;
+          let sawNonZeroLen = false;
+          for (let vi = 0; vi < ervs.length; vi++) {
+            const rv = ervs[vi];
+            if (rv && rv.kind === D.V.OBJECT && rv.objId && evs[vi] && evs[vi].heap) {
+              const rc = D.overlayGet(evs[vi].heap, rv.objId);
+              if (rc && rc.kind === 'Array' && rc.fields && rc.fields.length) {
+                const lv = rc.fields.length;
+                if (lv.kind === D.V.CONCRETE && lv.value === 0) sawZeroLen = true;
+                else sawNonZeroLen = true;
+              }
+            }
+          }
+          if (sawZeroLen && sawNonZeroLen) hasDiscriminator = true;
+        }
         const hasDirectReturnDiscriminator = hasDiscriminator;
         const calleeCanThrow = !!(calleeResult.mayThrow || calleeResult.thrownValue);
         if (calleeCanThrow && !hasDirectReturnDiscriminator) return false;
-        if (!calleeCanThrow && (!hasSanOrTaintSplit || !hasDiscriminator)) {
+        if (!hasSanOrTaintSplit || !hasDiscriminator) {
           for (const oid of candObjIds) {
             const cells = new Array(evs.length);
             const allKeys = new Set();
             let anyObj = false;
+            let anyArr = false;
             for (let vi = 0; vi < evs.length; vi++) {
               const c = evs[vi] && evs[vi].heap ? D.overlayGet(evs[vi].heap, oid) : null;
               cells[vi] = c;
               if (c && c.fields && (c.kind === 'Object' || c.kind === 'object')) {
                 anyObj = true;
                 for (const k in c.fields) allKeys.add(k);
+              } else if (c && c.kind === 'Array') {
+                anyArr = true;
+                if (c.fields) {
+                  for (const k in c.fields) allKeys.add(k);
+                }
               }
             }
-            if (!anyObj) continue;
+            if (anyArr && !hasSanOrTaintSplit) {
+              for (const mk of ['any', 'computedWrite']) {
+                let firstMetaSan = null;
+                for (let vi = 0; vi < evs.length; vi++) {
+                  const c = cells[vi];
+                  const mv = c && c.meta ? c.meta[mk] : undefined;
+                  const ms = sanSig(mv);
+                  if (firstMetaSan === null) firstMetaSan = ms;
+                  else if (firstMetaSan !== ms) { hasSanOrTaintSplit = true; break; }
+                }
+                if (hasSanOrTaintSplit) break;
+              }
+            }
+            if (!anyObj && !anyArr) continue;
             for (const k of allKeys) {
               let sawDefPresent = false;
               let sawAbsent = false;
@@ -3719,6 +3757,7 @@ function createInterproc(deps) {
       return 'Object';
     }
     if (target.kind === D.V.OPAQUE && target.typeName) {
+      if (target.jsonDecoded) return null;
       if (target.typeName === 'String') return 'String';
       if (target.typeName === 'Boolean') return 'Boolean';
       if (target.typeName === 'Number') return 'Number';
@@ -3825,9 +3864,24 @@ function createInterproc(deps) {
           continue;
         }
         const tag = objectToStringTag(state, vr, ctx.typeDB);
-        if (!tag) { allKnown = false; break; }
-        const v = D.concrete('[object ' + tag + ']', 'string', loc);
-        acc = acc ? D.join(acc, v) : v;
+        if (tag) {
+          const v = D.concrete('[object ' + tag + ']', 'string', loc);
+          acc = acc ? D.join(acc, v) : v;
+          continue;
+        }
+        if (vr && vr.kind === D.V.OPAQUE && vr.jsonDecoded &&
+            !(ctx && ctx._opaqueMetaMutated) && !(ctx && ctx._builtinProtoTouched)) {
+          if (!vr.typeName || vr.typeName === 'Object') {
+            const v = D.oneOf(
+              ['[object Object]', '[object Array]', '[object String]', '[object Number]', '[object Boolean]', '[object Null]'],
+              'string', loc
+            );
+            acc = acc ? D.join(acc, v) : v;
+            continue;
+          }
+        }
+        allKnown = false;
+        break;
       }
       if (allKnown && acc) {
         return { state, value: acc };
@@ -4031,6 +4085,10 @@ function createInterproc(deps) {
     if (effCallee && effCallee.kind === D.V.BOUND_METHOD) {
       const bmRes = await dispatchBuiltinBoundMethod(ctx, state, syntheticInstr, effCallee, effThis, effArgs, loc);
       if (bmRes) return bmRes;
+    }
+    if (effCallee && TDB.builtinNameOf(ctx.typeDB, effCallee)) {
+      const gRes = await applyBuiltinMethodCall(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+      if (gRes) return gRes;
     }
     const tdbRes = resolveCallReturnViaDB(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee, false);
     if (tdbRes) {

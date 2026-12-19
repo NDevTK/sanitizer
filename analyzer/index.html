@@ -113,6 +113,12 @@
       <option value="deepmerge-esm">External: deepmerge 4.3.1 ESM Deep Merge (Safe Config vs Tainted Bio XSS)</option>
       <option value="tinycolor2-esm">External: tinycolor2 1.6.0 ESM Color (Safe toHexString vs getOriginalInput XSS)</option>
       <option value="pretty-bytes-esm">External: pretty-bytes 6.1.1 ESM Formatter (Safe Size vs Tainted Note XSS)</option>
+      <option value="picocolors-esm">External: picocolors 1.1.1 ESM ANSI Styles (Safe Label vs Tainted Bio XSS)</option>
+      <option value="fast-json-stable-stringify-esm">External: fast-json-stable-stringify 2.1.0 ESM (Fetch Trace, Safe vs XSS)</option>
+      <option value="quick-lru-esm">External: quick-lru 7.0.0 ESM Cache (Safe Role vs Tainted Bio XSS)</option>
+      <option value="copy-anything-esm">External: copy-anything 3.0.5 ESM Deep Clone (Safe Role vs Tainted Bio XSS)</option>
+      <option value="strip-ansi-esm">External: strip-ansi 7.1.0 ESM (Transitive ansi-regex, Safe vs Bio XSS)</option>
+      <option value="merge-anything-esm">External: merge-anything 5.1.7 ESM Deep Merge (Safe Config vs Bio XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -146,6 +152,12 @@
       <option value="cve-safe-flat-proto-pollution">Insecure: safe-flat 2.0.0 unflatten() Prototype Pollution (CVE-2021-25927)</option>
       <option value="cve-object-path-set-proto-pollution">Insecure: object-path-set 1.0.0 setPath() Prototype Pollution (CWE-1321)</option>
       <option value="cve-field-proto-pollution">Insecure: field 1.0.1 field.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28269)</option>
+      <option value="cve-minimist-120-proto-pollution">Insecure: minimist 1.2.0 CLI Arg Parser Prototype Pollution -&gt; DOM XSS (CVE-2020-7598)</option>
+      <option value="cve-merge-options-100-proto-pollution">Insecure: merge-options 1.0.0 Option Merge Prototype Pollution -&gt; DOM XSS (CVE-2018-3752)</option>
+      <option value="cve-set-or-get-proto-pollution">Insecure: set-or-get 1.2.10 Property Write Prototype Pollution -&gt; DOM XSS (CVE-2021-25913)</option>
+      <option value="cve-getobject-proto-pollution">Insecure: getobject 0.1.0 getobject.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28282)</option>
+      <option value="cve-ts-dot-prop-proto-pollution">Insecure: ts-dot-prop 1.4.0 set() Prototype Pollution -&gt; DOM XSS (CWE-1321)</option>
+      <option value="cve-dot-prop-510-bypass-pp">Insecure: dot-prop 5.1.0 dotProp.set() Nested __proto__/Constructor Bypass (CVE-2020-8116)</option>
       <option value="cve-dot-template-rce">Insecure: doT 1.1.3 Template Code Injection -&gt; new Function() (CWE-94)</option>
       <option value="cve-underscore-template-rce">Insecure: Underscore 1.12.0 _.template() Code Injection (CVE-2021-23358)</option>
       <option value="cve-eta-template-rce">Insecure: Eta 2.2.0 Template Code Injection -&gt; new Function() (CWE-94)</option>

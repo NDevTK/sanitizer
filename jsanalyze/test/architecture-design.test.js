@@ -6709,6 +6709,296 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 64: exact-length strPattern narrowing, Global* persistence, primitive/BoundMethod indexing, loose equality, Array some/every/includes refinement, prototype-chain index walk, & per-iteration for(let) capture (D78)',
+    fn: async () => {
+      // 1. Exact-length strPattern strict-equality narrowing + adversarial overridden constructor.
+      const rExactSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const v = p.get('v') || '';
+        const o = {};
+        function blocked(obj, key) {
+          return (key === 'constructor' && typeof obj[key] === 'function') || key === '__proto__';
+        }
+        if (!blocked(o, k)) {
+          const sub = o[k] || (o[k] = {});
+          sub.polluted = v;
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rExactSafe.partial, false, 'exact-length strPattern guard must not be partial');
+      assertEqual(rExactSafe.taintFlows.length, 0,
+        'k === "constructor" && typeof o[k] === "function" must prove 0 pollution flows');
+
+      const rExactAdv = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const v = p.get('v') || '';
+        const o = { constructor: 1 };
+        function blocked(obj, key) {
+          return (key === 'constructor' && typeof obj[key] === 'function') || key === '__proto__';
+        }
+        if (!blocked(o, k)) {
+          o[k] = v;
+        }
+        document.getElementById('out').innerHTML = o.constructor;
+      `, { z3: false });
+      assert(rExactAdv.taintFlows.length >= 1,
+        'overridden { constructor: 1 } fails typeof === "function" guard and must report flow (>= 1)');
+
+      const rExactTaintKeep = await api.analyze(`
+        const s = location.hash.slice(1);
+        if (s === 'evil') document.body.innerHTML = s;
+      `, { z3: false });
+      assert(rExactTaintKeep.taintFlows.length >= 1,
+        'tainted exact-length strPattern narrowing must preserve taint at innerHTML sink (>= 1)');
+
+      // 2. Global* constructor write/read persistence & Disjunct closure dispatch.
+      const rGlobalClean = await api.analyze(`
+        const c = {};
+        const k = location.hash.slice(1);
+        (c[k] || []).forEach(v => { document.body.innerHTML = v; });
+      `, { z3: false });
+      assertEqual(rGlobalClean.taintFlows.length, 0,
+        'clean (c[k] || []).forEach must prove 0 flows when Object.forEach is undefined');
+
+      const rGlobalAdv = await api.analyze(`
+        Object.forEach = function(cb) { cb(location.hash); };
+        const c = {};
+        const k = location.search.slice(1);
+        (c[k] || []).forEach(v => { document.body.innerHTML = v; });
+      `, { z3: false });
+      assert(rGlobalAdv.taintFlows.length >= 1,
+        'adversarial Object.forEach assignment must be dispatched through Disjunct callee (>= 1)');
+
+      const rProtoForEachAdv = await api.analyze(`
+        Object.prototype.forEach = function(cb) { cb(location.hash); };
+        const c = {};
+        const k = location.search.slice(1);
+        (c[k] || []).forEach(v => { document.body.innerHTML = v; });
+      `, { z3: false });
+      assert(rProtoForEachAdv.taintFlows.length >= 1,
+        'adversarial Object.prototype.forEach assignment must be dispatched (>= 1)');
+
+      // 3. Primitive & BoundMethod dynamic indexing / writes + Error exclusion from PRIMITIVE_OPAQUE_TYPES.
+      const rPrimSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const n = Number(p.get('n') || '1');
+        const k = p.get('k') || 'a';
+        const v = p.get('v') || '';
+        if (k !== '__proto__' && k !== 'constructor') {
+          try { n[k] = v; } catch (e) {}
+        }
+        try { n.forEach(() => { document.body.innerHTML = v; }); } catch (e) {}
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rPrimSafe.taintFlows.length, 0,
+        'primitive property write and non-iterable Number.forEach must produce 0 flows');
+
+      const rPrimProtoAdv = await api.analyze(`
+        Number.prototype.pwn = location.hash;
+        const n = Number(location.search);
+        document.body.innerHTML = n[location.search.slice(1)];
+      `, { z3: false });
+      assert(rPrimProtoAdv.taintFlows.length >= 1,
+        'polluted Number.prototype read via dynamic index must report flow (>= 1)');
+
+      const rErrProp = await api.analyze(`
+        const e = new Error('boom');
+        e.msg = location.hash;
+        document.body.innerHTML = e.msg;
+      `, { z3: false });
+      assert(rErrProp.taintFlows.length >= 1,
+        'Error instances are objects (not primitives) and must retain written property taint (>= 1)');
+
+      // 4. Disjunct === ObjectRef folding, numeric relational bounds, & singleton Interval exact key.
+      const rDisjObjSafe = await api.analyze(`
+        const flag = Boolean(location.search);
+        const x = flag ? 1 : 'a';
+        if (x === Object.prototype) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rDisjObjSafe.taintFlows.length, 0,
+        'Disjunct of primitives === Object.prototype must fold to false (0 flows)');
+
+      const rDisjObjAdv = await api.analyze(`
+        const flag = Boolean(location.search);
+        const x = flag ? Object.prototype : 'a';
+        if (x === Object.prototype) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rDisjObjAdv.taintFlows.length >= 1,
+        'Disjunct containing Object.prototype === Object.prototype must stay reachable (>= 1)');
+
+      const rSingletonIdx = await api.analyze(`
+        const arr = [location.hash, 'safe'];
+        for (let j = 0; j < arr.length; j++) {
+          if (j === 1) document.body.innerHTML = arr[j];
+        }
+      `, { z3: false });
+      assertEqual(rSingletonIdx.taintFlows.length, 0,
+        'singleton Interval(1, 1) exact array index lookup must read only "safe" (0 flows)');
+
+      // 5. ECMA-262 §7.2.14 loose equality (== / !=) soundness.
+      const rLooseSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'a';
+        const v = p.get('v') || '';
+        if (k != '__proto__' && k != 'constructor' && k != 'prototype') {
+          const o = {};
+          const sub = o[k] || (o[k] = {});
+          sub.polluted = v;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rLooseSafe.taintFlows.length, 0,
+        'loose != guard covering __proto__/constructor/prototype must prove 0 flows');
+
+      const rLooseCoerceAdv = await api.analyze(`
+        const x = location.search ? '1' : '2';
+        if (x == 1) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rLooseCoerceAdv.taintFlows.length >= 1,
+        'loose "1" == 1 coercion must NOT be unsoundly refuted (>= 1)');
+
+      // 6. Array !includes(lit) / indexOf(lit) === -1 element exclusion + mustContain soundness.
+      const rIncSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = (p.get('path') || 'a.b').split('.');
+        const v = p.get('v') || '';
+        if (!parts.includes('__proto__') && !parts.includes('constructor') && !parts.includes('prototype')) {
+          let cur = {};
+          for (let i = 0; i < parts.length - 1; i++) cur = cur[parts[i]] || (cur[parts[i]] = {});
+          cur[parts[parts.length - 1]] = v;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rIncSafe.taintFlows.length, 0,
+        '!parts.includes(magic) element exclusion must prove 0 pollution flows');
+
+      const rIncFromIdxAdv = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = (p.get('path') || 'a.b').split('.');
+        const v = p.get('v') || '';
+        if (!parts.includes('__proto__', 1) && !parts.includes('constructor', 1) && !parts.includes('prototype', 1)) {
+          let cur = {};
+          for (let i = 0; i < parts.length - 1; i++) cur = cur[parts[i]] || (cur[parts[i]] = {});
+          cur[parts[parts.length - 1]] = v;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rIncFromIdxAdv.taintFlows.length >= 1,
+        '2-arg !parts.includes(magic, 1) skips index 0 and MUST still report pollution (>= 1)');
+
+      const rMapDeleteAdv = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const m = new Map([['__proto__', 1], ['constructor', 1], ['prototype', 1]]);
+        m.delete(p.get('del') || '');
+        const k = p.get('k') || 'a';
+        if (!m.has(k)) {
+          const o = {};
+          const sub = o[k] || (o[k] = {});
+          sub.polluted = p.get('v') || '';
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rMapDeleteAdv.taintFlows.length >= 1,
+        'Map after dynamic m.delete() is not must-contain and MUST still report pollution (>= 1)');
+
+      // 7. Array.prototype.some / every predicate refinement + zero-vs-nonzero Array exit split.
+      const rEverySafe = await api.analyze(`
+        const parts = (new URLSearchParams(location.search).get('q') || '').split('-');
+        if (parts.every(s => /^[a-z0-9]+$/.test(s))) {
+          document.body.innerHTML = parts.join('-');
+        }
+      `, { z3: false });
+      assertEqual(rEverySafe.taintFlows.length, 0,
+        'parts.every(s => /^[a-z0-9]+$/.test(s)) -> parts.join("-") must prove 0 XSS flows');
+
+      const rEveryNegAdv = await api.analyze(`
+        const parts = (new URLSearchParams(location.search).get('q') || '').split('-');
+        if (!parts.every(s => /^[a-z0-9]+$/.test(s))) {
+          document.body.innerHTML = parts.join('-');
+        }
+      `, { z3: false });
+      assert(rEveryNegAdv.taintFlows.length >= 1,
+        'negated !parts.every(...) branch must still report XSS (>= 1)');
+
+      const rEveryMutAdv = await api.analyze(`
+        const parts = (new URLSearchParams(location.search).get('q') || '').split('-');
+        if (parts.every((s, idx) => { if (idx === 0) parts.push(location.hash); return /^[a-z0-9]+$/.test(s); })) {
+          document.body.innerHTML = parts.join('-');
+        }
+      `, { z3: false });
+      assert(rEveryMutAdv.taintFlows.length >= 1,
+        'parts.every callback that mutates parts must NOT unsoundly certify parts safe (>= 1)');
+
+      const rSomeExitSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const blocked = ['__proto__', 'constructor', 'prototype'];
+        function safeSplit(path) {
+          const a = path.split('.');
+          if (a.some(s => blocked.includes(s))) return [];
+          return a;
+        }
+        const segs = safeSplit(p.get('path') || 'a.b');
+        let cur = {};
+        for (let i = 0; i < segs.length - 1; i++) cur = cur[segs[i]] || (cur[segs[i]] = {});
+        if (segs.length > 0) cur[segs[segs.length - 1]] = p.get('v') || '';
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rSomeExitSafe.taintFlows.length, 0,
+        'some() guard returning [] vs safe array must prove 0 pollution flows via exit split');
+
+      // 8. Global builtin callbacks, jsonDecoded toStringTag, dynamic Object.create walk, & per-iteration for(let).
+      const rBuiltinCb = await api.analyze(`
+        const a = [undefined].filter(Boolean);
+        if (a.length > 0) document.body.innerHTML = location.hash;
+        const nums = [location.hash].map(Number);
+        document.body.innerHTML = String(nums[0]);
+      `, { z3: false });
+      assertEqual(rBuiltinCb.taintFlows.length, 0,
+        'filter(Boolean) on [undefined] and map(Number) must prove 0 flows');
+
+      const rJsonTagSafe = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('p') || '{}';
+        const d = JSON.parse(raw);
+        if (Object.prototype.toString.call(d) === '[object Date]') {
+          document.body.innerHTML = raw;
+        }
+      `, { z3: false });
+      assertEqual(rJsonTagSafe.taintFlows.length, 0,
+        'JSON.parse value Object.prototype.toString cannot be [object Date] (0 flows)');
+
+      const rJsonTagAdv = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('p') || '{}';
+        const d = JSON.parse(raw);
+        d[Symbol.toStringTag] = 'Date';
+        if (Object.prototype.toString.call(d) === '[object Date]') {
+          document.body.innerHTML = raw;
+        }
+      `, { z3: false });
+      assert(rJsonTagAdv.taintFlows.length >= 1,
+        'mutating Symbol.toStringTag on JSON.parse object must invalidate tag narrowing (>= 1)');
+
+      const rProtoWalkAdv = await api.analyze(`
+        const OK = Object.create({ '<img src=x onerror=alert(1)>': true });
+        const k = location.hash.slice(1);
+        if (OK[k] === true) document.body.innerHTML = k;
+      `, { z3: false });
+      assert(rProtoWalkAdv.taintFlows.length >= 1,
+        'dynamic index read on Object.create(proto) must walk prototype fields (>= 1)');
+
+      const rPerIterLet = await api.analyze(`
+        var fs = [];
+        for (let i = 0; i < 2; i++) {
+          fs.push(function() { return i === 1 ? location.hash : 's'; });
+        }
+        fs.forEach(function(fn) { document.body.innerHTML = fn(); });
+      `, { z3: false });
+      assert(rPerIterLet.taintFlows.length >= 1,
+        'escaped closure capturing for(let) loop variable must retain per-iteration value (>= 1)');
+    },
+  },
 ];
 
 module.exports = { tests };
