@@ -413,6 +413,7 @@ function createEvalOps(deps) {
         const tDesc = db.types[protoType];
         const ks0 = kv0.value;
         if (ks0 === 'constructor' ||
+            (protoType === 'Object' && ks0 === '__proto__') ||
             (tDesc && tDesc.methods && Object.prototype.hasOwnProperty.call(tDesc.methods, ks0))) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }

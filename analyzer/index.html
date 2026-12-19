@@ -107,6 +107,12 @@
       <option value="dedent-esm">External: dedent 1.5.3 ESM Tagged Template (Safe Literal vs Tainted Bio XSS)</option>
       <option value="fast-deep-equal-esm">External: fast-deep-equal 3.1.3 ESM Equality (Safe Compare vs Tainted Bio XSS)</option>
       <option value="microdiff-esm">External: microdiff 1.4.0 ESM Object Diff (Safe Diff vs Tainted Bio DOM XSS)</option>
+      <option value="colorette-esm">External: colorette 2.0.20 ESM ANSI Styles (Safe Label vs Tainted Bio XSS)</option>
+      <option value="escape-string-regexp-esm">External: escape-string-regexp 5.0.0 ESM (Safe Literal vs Raw Bio DOM XSS)</option>
+      <option value="fast-safe-stringify-esm">External: fast-safe-stringify 2.1.1 ESM Serializer (Fetch Trace, Safe vs XSS)</option>
+      <option value="deepmerge-esm">External: deepmerge 4.3.1 ESM Deep Merge (Safe Config vs Tainted Bio XSS)</option>
+      <option value="tinycolor2-esm">External: tinycolor2 1.6.0 ESM Color (Safe toHexString vs getOriginalInput XSS)</option>
+      <option value="pretty-bytes-esm">External: pretty-bytes 6.1.1 ESM Formatter (Safe Size vs Tainted Note XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -134,6 +140,12 @@
       <option value="cve-dot-notes-proto-pollution">Insecure: dot-notes 3.2.0 create() Prototype Pollution (CVE-2020-28279)</option>
       <option value="cve-shvl-proto-pollution">Insecure: shvl 2.0.1 set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28278)</option>
       <option value="cve-merge-objects-proto-pollution">Insecure: merge-objects 1.0.3 Deep-Merge Prototype Pollution (CVE-2020-28499)</option>
+      <option value="cve-immer-905-type-confusion-pp">Insecure: immer 9.0.5 applyPatches() Type-Confusion Pollution (CVE-2021-23436)</option>
+      <option value="cve-extend-301-proto-pollution">Insecure: extend 3.0.1 extend(true, ...) Prototype Pollution (CVE-2018-16492)</option>
+      <option value="cve-set-in-proto-pollution">Insecure: set-in 2.0.0 setIn() Prototype Pollution -&gt; DOM XSS (CVE-2020-28273)</option>
+      <option value="cve-safe-flat-proto-pollution">Insecure: safe-flat 2.0.0 unflatten() Prototype Pollution (CVE-2021-25927)</option>
+      <option value="cve-object-path-set-proto-pollution">Insecure: object-path-set 1.0.0 setPath() Prototype Pollution (CWE-1321)</option>
+      <option value="cve-field-proto-pollution">Insecure: field 1.0.1 field.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28269)</option>
       <option value="cve-dot-template-rce">Insecure: doT 1.1.3 Template Code Injection -&gt; new Function() (CWE-94)</option>
       <option value="cve-underscore-template-rce">Insecure: Underscore 1.12.0 _.template() Code Injection (CVE-2021-23358)</option>
       <option value="cve-eta-template-rce">Insecure: Eta 2.2.0 Template Code Injection -&gt; new Function() (CWE-94)</option>

@@ -466,8 +466,10 @@ function joinDynIdx(a, b, combine, db) {
     const jPartial = !!(ea.partial || eb.partial ||
       jCovered.length < (ea.coveredObjIds ? ea.coveredObjIds.length : 0) ||
       jCovered.length < (eb.coveredObjIds ? eb.coveredObjIds.length : 0));
+    const jAlias = (ea.aliasReg && ea.aliasReg === eb.aliasReg) ? ea.aliasReg : null;
     const sameEntry = jv === ea.val && jObjIds === ea.objIds &&
-      jCovered === ea.coveredObjIds && jPartial === !!ea.partial;
+      jCovered === ea.coveredObjIds && jPartial === !!ea.partial &&
+      jAlias === (ea.aliasReg || null);
     if (!sameEntry) allSameA = false;
     if (!out) out = Object.create(null);
     out[k] = sameEntry ? ea : Object.freeze({
@@ -477,6 +479,7 @@ function joinDynIdx(a, b, combine, db) {
       partial: jPartial,
       regs: ea.regs,
       cells: ea.cells,
+      aliasReg: jAlias,
     });
     count++;
   }
@@ -494,6 +497,7 @@ function dynIdxLeq(smaller, bigger, db, ignoreAssumptions) {
     const eb = bigger[k];
     if (es === eb) continue;
     if (es.partial && !eb.partial) return false;
+    if (eb.aliasReg && es.aliasReg !== eb.aliasReg) return false;
     if (eb.coveredObjIds) {
       if (!es.coveredObjIds || es.coveredObjIds.length < eb.coveredObjIds.length) return false;
       for (let i = 0; i < eb.coveredObjIds.length; i++) {
@@ -532,6 +536,7 @@ function setDynIdx(state, dynKey, entry) {
     partial: !!entry.partial,
     regs: Object.freeze(entry.regs ? entry.regs.slice() : []),
     cells: Object.freeze(entry.cells ? entry.cells.slice() : []),
+    aliasReg: entry.aliasReg || null,
   });
   const frozenMap = Object.freeze(nextMap);
   if (!state._frozen) {

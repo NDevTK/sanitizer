@@ -6489,6 +6489,226 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 63: D77 Object.prototype.__proto__ accessor descriptor & Object.prototype method preservation, interprocedural paramTruth assertion narrowing, negated stateless RegExp.exec, variantOutFrom ternary Phi return splitting, and Array iterator (arr, idx) <-> elem dynIdx aliasing',
+    async fn() {
+      const api = require('../src/index.js');
+
+      // 1. ECMA-262 §B.2.2.1 Object.getOwnPropertyDescriptor(Object.prototype, '__proto__')
+      //    + Object.prototype method preservation after Object.getPrototypeOf({}).
+      const rProtoDesc = await api.analyze(`
+        const h = location.hash.slice(1);
+        const proto = Object.getPrototypeOf({});
+        // Materializing builtin:Object.prototype must NOT wipe Object.prototype.hasOwnProperty!
+        const hasOwnOk = Object.prototype.hasOwnProperty.call({ a: 1 }, 'a');
+        const createdOk = typeof Object.create(Object.prototype).hasOwnProperty === 'function';
+        const nullProtoOk = typeof Object.create(null).hasOwnProperty === 'undefined';
+        const desc = Object.getOwnPropertyDescriptor(proto, '__proto__');
+        const hasDescGet = !!(desc && typeof desc.get === 'function' && desc.value === undefined);
+        const hasOwnProto = Object.prototype.hasOwnProperty.call(Object.prototype, '__proto__');
+        if (!hasOwnOk || !createdOk || !nullProtoOk || !hasDescGet || !hasOwnProto) {
+          document.getElementById('safe').innerHTML = h;
+        }
+        // Calling desc.get.call(proxy) invokes the Proxy getPrototypeOf trap.
+        let trapTaint = '';
+        const p = new Proxy({}, { getPrototypeOf() { trapTaint = h; return Object.prototype; } });
+        desc.get.call(p);
+        document.getElementById('trap').innerHTML = trapTaint;
+      `, { z3: false });
+      assertEqual(rProtoDesc.partial, false, 'proto descriptor test must not be partial');
+      assertEqual(rProtoDesc.taintFlows.length, 1,
+        'Object.prototype.__proto__ descriptor & hasOwnProperty preservation must prune impossible branch and fire Proxy getPrototypeOf trap');
+
+      // 2. Interprocedural truthy/falsy assertion narrowing (paramTruth) + unwrapped !cond
+      //    + concrete-key GET_INDEX heap refinement + adversarial negative controls.
+      const rAssertSafe = await api.analyze(`
+        function ok(cond) { if (!cond) throw new Error('assertion failed'); }
+        const p = new URLSearchParams(location.search);
+        const arr = [p.get('k1') || 'a', p.get('k2') || 'b'];
+        const val = p.get('v') || '';
+        ok(arr[0] !== '__proto__' && arr[0] !== 'constructor' && arr[1] !== 'prototype');
+        const dst = {};
+        const sub = dst[arr[0]] || (dst[arr[0]] = {});
+        sub[arr[1]] = val;
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rAssertSafe.partial, false, 'assert ok safe test must not be partial');
+      assertEqual(rAssertSafe.taintFlows.length, 0,
+        'interprocedural assert ok(cond) must refine caller argument and concrete array slot (0 pollution flows)');
+
+      const rAssertPosCtrl = await api.analyze(`
+        function ok(cond) { if (!cond) throw new Error('assertion failed'); }
+        const p = new URLSearchParams(location.search);
+        const arr = [p.get('k1') || 'a', p.get('k2') || 'b'];
+        const val = p.get('v') || '';
+        ok(arr[0] !== '__proto__' && arr[0] !== 'constructor' && arr[1] !== 'prototype');
+        const dst = {};
+        const sub = dst[arr[0]] || (dst[arr[0]] = {});
+        sub[arr[1]] = val;
+        document.getElementById('out').innerHTML = (dst.a && dst.a.b) || '';
+      `, { z3: false });
+      assert(rAssertPosCtrl.taintFlows.length >= 1, 'assert ok positive control must preserve normal taint (>= 1 flow)');
+
+      for (const [label, code] of [
+        ['neg-assert-early-return', `
+          function ok(cond) { if (Math.random() > 0.5) return; if (!cond) throw new Error('fail'); }
+          const p = new URLSearchParams(location.search);
+          const k = p.get('k') || 'a';
+          ok(k !== '__proto__');
+          const sub = ({})[k] || {};
+          sub.polluted = p.get('v') || '';
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['neg-assert-param-reassign', `
+          function ok(cond) { cond = true; if (!cond) throw new Error('fail'); }
+          const p = new URLSearchParams(location.search);
+          const k = p.get('k') || 'a';
+          ok(k !== '__proto__');
+          const sub = ({})[k] || {};
+          sub.polluted = p.get('v') || '';
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['neg-assert-catch-unrefined', `
+          function ok(cond) { if (!cond) throw new Error('fail'); }
+          const p = new URLSearchParams(location.search);
+          const k = p.get('k') || 'a';
+          try { ok(k !== '__proto__'); } catch (e) {
+            const sub = ({})[k] || {};
+            sub.polluted = p.get('v') || '';
+          }
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assert(res.taintFlows.length >= 1, label + ' adversarial negative control MUST still report pollution (>= 1 flow)');
+      }
+
+      // 3. ECMA-262 §22.2.5.2 negated stateless unanchored RegExp.prototype.exec(s)
+      //    + adversarial stateful /g and anchored /^.../ negative controls.
+      const rExecSafe = await api.analyze(`
+        const s = location.hash.slice(1);
+        if (!/["'&<>]/.exec(s)) {
+          document.getElementById('safe').innerHTML = '<p>' + s + '</p>';
+        }
+      `, { z3: false });
+      assertEqual(rExecSafe.taintFlows.length, 0,
+        'negated stateless unanchored RegExp.exec rejecting HTML metacharacters must prove 0 flows');
+
+      for (const [label, reLit] of [
+        ['neg-exec-global-stateful', '/["\'&<>]/g'],
+        ['neg-exec-anchored', '/^["\'&<>]/'],
+      ]) {
+        const res = await api.analyze(`
+          const s = location.hash.slice(1);
+          const re = ${reLit};
+          re.exec('<');
+          if (!re.exec(s)) {
+            document.getElementById('out').innerHTML = '<p>' + s + '</p>';
+          }
+        `, { z3: false });
+        assert(res.taintFlows.length >= 1, label + ' MUST NOT sanitize HTML (>= 1 flow)');
+      }
+
+      // 4. variantOutFrom ternary Phi boolean predicate RETURN splitting (`extend` isArray pattern).
+      const rTernaryPred = await api.analyze(`
+        function isArr(v) {
+          return typeof Array.isArray === 'function' ? Array.isArray(v) : false;
+        }
+        const raw = location.hash.slice(1);
+        const x = Math.random() > 0.5 ? [raw] : { a: 'safe' };
+        if (!isArr(x)) {
+          document.getElementById('safe').innerHTML = x.a || '';
+        }
+      `, { z3: false });
+      assertEqual(rTernaryPred.partial, false, 'ternary predicate return must not be partial');
+      assertEqual(rTernaryPred.taintFlows.length, 0,
+        'variantOutFrom must preserve _fromBlock across block execution so ternary Phi predicate splits true/false exits');
+
+      // 5. ECMA-262 §23.1.3 Array iterator (arr, idx) <-> elem dynIdx aliasing
+      //    (`safe-flat@2.0.2` pattern) + 5 adversarial soundness controls.
+      const rIterSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = (p.get('path') || 'a.b').split('.');
+        const val = p.get('v') || '';
+        const blocked = ['__proto__', 'constructor', 'prototype'];
+        parts.reduce((acc, elem, idx) =>
+          blocked.includes(parts[idx])
+            ? acc
+            : (acc[elem] || (acc[elem] = idx === parts.length - 1 ? val : {})), {});
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rIterSafe.partial, false, 'array reduce alias guard must not be partial');
+      assertEqual(rIterSafe.taintFlows.length, 0,
+        'Array.prototype.reduce (parts, idx) <-> elem dynIdx alias must prove 0 pollution flows');
+
+      const rIterPosCtrl = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = (p.get('path') || 'a.b').split('.');
+        const val = p.get('v') || '';
+        const blocked = ['__proto__', 'constructor', 'prototype'];
+        const root = {};
+        parts.reduce((acc, elem, idx) =>
+          blocked.includes(parts[idx])
+            ? acc
+            : (acc[elem] || (acc[elem] = idx === parts.length - 1 ? val : {})), root);
+        document.getElementById('out').innerHTML = (root.a && root.a.b) || '';
+      `, { z3: false });
+      assert(rIterPosCtrl.taintFlows.length >= 1, 'array reduce alias positive control must preserve normal taint (>= 1 flow)');
+
+      for (const [label, code] of [
+        ['neg-iter-mutate-arr', `
+          const p = new URLSearchParams(location.search);
+          const n = (p.get('path') || 'a.b').split('.');
+          const v = p.get('v') || '';
+          const l = ['__proto__', 'constructor', 'prototype'];
+          n.reduce((t, o, u) => { n[u] = 'safe'; return l.includes(n[u]) ? t : (t[o] || (t[o] = u === n.length - 1 ? v : {})); }, {});
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['neg-iter-reassign-arr', `
+          const p = new URLSearchParams(location.search);
+          let n = (p.get('path') || 'a.b').split('.');
+          const v = p.get('v') || '';
+          const l = ['__proto__', 'constructor', 'prototype'];
+          n.reduce((t, o, u) => { n = ['safe', 'safe']; return l.includes(n[u]) ? t : (t[o] || (t[o] = u === n.length - 1 ? v : {})); }, {});
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['neg-iter-reassign-idx', `
+          const p = new URLSearchParams(location.search);
+          const n = [p.get('k1') || 'a', p.get('k2') || 'b', 'safe'];
+          const v = p.get('v') || '';
+          const l = ['__proto__', 'constructor', 'prototype'];
+          n.reduce((t, o, u) => { u = 2; return l.includes(n[u]) ? t : (t[o] || (t[o] = v)); }, {});
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['neg-iter-reassign-elem', `
+          const p = new URLSearchParams(location.search);
+          const n = (p.get('path') || 'a.b').split('.');
+          const v = p.get('v') || '';
+          const raw = p.get('k') || 'x';
+          const l = ['__proto__', 'constructor', 'prototype'];
+          n.reduce((t, o, u) => { if (l.includes(n[u])) return t; o = raw; return t[o] || (t[o] = v); }, {});
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['neg-iter-direct-call-cache-isolation', `
+          const p = new URLSearchParams(location.search);
+          const n = ['safe', 'safe'];
+          const raw = p.get('k') || 'x';
+          const v = p.get('v') || '';
+          const l = ['__proto__', 'constructor', 'prototype'];
+          const cb = (t, o, u) => l.includes(n[u]) ? t : (t[o] || (t[o] = {}));
+          n.reduce(cb, {});
+          const dst = cb({}, raw, 0);
+          dst.polluted = v;
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+      ]) {
+        const res = await api.analyze(code, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assert(res.taintFlows.length >= 1, label + ' adversarial negative control MUST still report pollution (>= 1 flow)');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

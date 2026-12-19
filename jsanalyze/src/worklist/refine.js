@@ -616,9 +616,19 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     }
     break;
   }
+  // Narrow unwrapped condition register by truthiness (e.g. `if (!cond)`
+  // unwrapping `!` onto `Opaque('Boolean')`, `Interval`, or `Disjunct`).
+  let curVal = D.getReg(state, curReg);
+  if (curReg !== condReg && curVal) {
+    const narrowedCur = narrowValByTruthiness(curVal, curTaken);
+    if (narrowedCur !== curVal && !(sub && narrowedCur.kind === D.V.BOTTOM)) {
+      state = D.setReg(state, curReg, narrowedCur);
+      state = refineClosureCellIfRead(state, defs, curReg, narrowedCur);
+      curVal = narrowedCur;
+    }
+  }
   // Narrow DISJUNCT / ONE_OF condition register by branch truthiness
   // (e.g. `RegExp.exec` returning `Array | null`, or boolean flag `OneOf(false, true)`).
-  const curVal = D.getReg(state, curReg);
   if (curVal && curVal.kind === D.V.DISJUNCT && Array.isArray(curVal.variants)) {
     const kept = [];
     for (let i = 0; i < curVal.variants.length; i++) {
@@ -971,7 +981,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       if (facts) {
         return addGuardFacts(state, defs, def.args[0], facts);
       }
-    } else if (def.methodName === 'test') {
+    } else if (def.methodName === 'test' || def.methodName === 'exec') {
       const parsed = parsedRegexOf(D.getReg(state, def.thisArg));
       if (parsed) {
         const negFacts = TF.factsFromNegatedRegexTest(parsed);
@@ -1722,23 +1732,60 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     const rctx = defs._ctx || null;
     const objVal = D.getReg(state, d.object);
     const keyVal = D.getReg(state, d.key);
+    let outState = state;
+    if (objVal && objVal.kind === D.V.OBJECT && objVal.objId && outState.heap &&
+        keyVal && keyVal.kind === D.V.CONCRETE &&
+        (typeof keyVal.value === 'string' || typeof keyVal.value === 'number')) {
+      const propKey = String(keyVal.value);
+      const cell = D.overlayGet(outState.heap, objVal.objId);
+      if (cell && cell.fields &&
+          (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
+          Object.prototype.hasOwnProperty.call(cell.fields, propKey) &&
+          !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(propKey)) &&
+          !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propKey)) &&
+          !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'summary')) {
+        const nf = Object.assign(Object.create(null), cell.fields);
+        nf[propKey] = refinedVal;
+        const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+        outState = D.withHeap(outState, D.overlaySet(outState.heap, objVal.objId, nextCell));
+      }
+    }
     const meta = D.dynIdxKeyAndMeta(
-      rctx, state, objVal, keyVal,
-      resolveDynRef(state, defs, d.object),
-      resolveDynRef(state, defs, d.key),
+      rctx, outState, objVal, keyVal,
+      resolveDynRef(outState, defs, d.object),
+      resolveDynRef(outState, defs, d.key),
       false, null
     );
     if (meta) {
-      return D.setDynIdx(state, meta.dynKey, {
-        val: refinedVal,
+      const prevDyn = (outState.dynIdx && Object.prototype.hasOwnProperty.call(outState.dynIdx, meta.dynKey))
+        ? outState.dynIdx[meta.dynKey]
+        : null;
+      const aliasReg = (prevDyn && prevDyn.aliasReg && !meta.partial) ? prevDyn.aliasReg : null;
+      let nextVal = refinedVal;
+      let nextRegs = meta.regs;
+      if (aliasReg) {
+        const curAliasVal = D.getReg(outState, aliasReg);
+        if (curAliasVal && curAliasVal.sanitizedFor && curAliasVal.sanitizedFor.size > 0 &&
+            nextVal && nextVal.labels && nextVal.labels.size > 0) {
+          const merged = nextVal.sanitizedFor && nextVal.sanitizedFor.size > 0
+            ? D.freezeSet([...nextVal.sanitizedFor, ...curAliasVal.sanitizedFor])
+            : curAliasVal.sanitizedFor;
+          nextVal = D.withSanitizedFor(nextVal, merged);
+        }
+        outState = D.setReg(outState, aliasReg, nextVal);
+        if (nextRegs.indexOf(aliasReg) === -1) nextRegs = nextRegs.concat([aliasReg]);
+      }
+      outState = D.setDynIdx(outState, meta.dynKey, {
+        val: nextVal,
         objIds: meta.objIds,
         coveredObjIds: meta.coveredObjIds,
         partial: meta.partial,
-        regs: meta.regs,
+        regs: nextRegs,
         cells: meta.cells,
+        aliasReg,
       });
     }
-    return state;
+    return outState;
   }
   if (d.op !== OP.GET_PROP || typeof d.propName !== 'string') return state;
   const recvVal = D.getReg(state, d.object);

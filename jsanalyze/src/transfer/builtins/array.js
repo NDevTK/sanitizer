@@ -2457,9 +2457,13 @@ function createArrayBuiltins(deps) {
                 if (elem && elem.kind === D.V.CONCRETE && typeof elem.value === 'string') {
                   ctx._activeForInKey = elem.value;
                 }
+                const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId &&
+                    (!isFind || hasOwn(info.fields, String(i))))
+                  ? { arrElemAlias: { arrVal: tv, elemArgIdx: 0, idxArgIdx: 1, arrArgIdx: 2 } }
+                  : null;
                 const r = await invokeCalleeValue(
                   ctx, state, instr, cb, cbThis,
-                  [elem, D.concrete(i, 'number', loc), tv], loc
+                  [elem, D.concrete(i, 'number', loc), tv], loc, elemAliasOpts
                 );
                 ctx._activeForInKey = prevKey;
                 state = mayHaveExited ? D.joinStates(preIterState, r.state, ctx.typeDB) : r.state;
@@ -2568,10 +2572,13 @@ function createArrayBuiltins(deps) {
               let iter = 0;
               let filterKeptAcc = null;
               let filterCanNarrow = (m === 'filter' || m === 'find' || m === 'findLast');
+              const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
+                ? { arrElemAlias: { arrVal: tv, elemArgIdx: 0, idxArgIdx: 1, arrArgIdx: 2 } }
+                : null;
               while (true) {
                 const r = await invokeCalleeValue(
                   ctx, curState, instr, cb, cbThis,
-                  [info.joinedElems, idxVal, tv], loc
+                  [info.joinedElems, idxVal, tv], loc, elemAliasOpts
                 );
                 if (filterCanNarrow) {
                   if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
@@ -2704,9 +2711,12 @@ function createArrayBuiltins(deps) {
                   const ik = String(i);
                   if (!hasOwn(info.fields, ik)) continue;
                   const preState = state;
+                  const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
+                    ? { arrElemAlias: { arrVal: tv, elemArgIdx: 1, idxArgIdx: 2, arrArgIdx: 3 } }
+                    : null;
                   const r = await invokeCalleeValue(
                     ctx, state, instr, cb, D.concrete(undefined, undefined, loc),
-                    [acc, info.fields[ik], D.concrete(i, 'number', loc), tv], loc
+                    [acc, info.fields[ik], D.concrete(i, 'number', loc), tv], loc, elemAliasOpts
                   );
                   if (ma && ma.has(ik)) {
                     state = D.joinStates(preState, r.state, ctx.typeDB);
@@ -2726,10 +2736,13 @@ function createArrayBuiltins(deps) {
               let curAcc = acc0;
               let curState = state;
               let iter = 0;
+              const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
+                ? { arrElemAlias: { arrVal: tv, elemArgIdx: 1, idxArgIdx: 2, arrArgIdx: 3 } }
+                : null;
               while (true) {
                 const r = await invokeCalleeValue(
                   ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
-                  [curAcc, info.joinedElems, idxVal, tv], loc
+                  [curAcc, info.joinedElems, idxVal, tv], loc, elemAliasOpts
                 );
                 const nextAcc = iter === 0
                   ? D.join(curAcc, r.value, ctx.typeDB)

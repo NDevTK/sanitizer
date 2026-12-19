@@ -15,6 +15,7 @@ const TDB = require('../typedb.js');
 const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
 const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
 const { getFunctionById } = require('./primitives.js');
+const { refineForBranch } = require('../worklist/refine.js');
 
 function createInterproc(deps) {
   const {
@@ -1813,7 +1814,7 @@ function createInterproc(deps) {
 
   // Walk a resolved user function with the given `thisValue` and
   // expanded `effectiveArgs`, returning `{ state, value }`.
-  async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc) {
+  async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
     let calleeInit = D.createStateSharingHeap(state);
     // Interprocedural path-sensitivity (Phase D / Wave 11):
     // seed the callee's initial `path` with the caller's
@@ -2355,6 +2356,62 @@ function createInterproc(deps) {
         }
       }
     }
+    let elemAliasTag = '';
+    if (callOpts && callOpts.arrElemAlias && !isRecursive && calleeFn.params) {
+      const { arrVal, elemArgIdx, idxArgIdx, arrArgIdx } = callOpts.arrElemAlias;
+      if (arrVal && arrVal.kind === D.V.OBJECT && arrVal.objId &&
+          elemArgIdx < normalParamCount && idxArgIdx < normalParamCount &&
+          elemArgIdx < calleeFn.params.length && idxArgIdx < calleeFn.params.length) {
+        const elemReg = calleeFn.params[elemArgIdx];
+        const idxReg = calleeFn.params[idxArgIdx];
+        const elemVal = D.getReg(calleeInit, elemReg);
+        const idxVal = D.getReg(calleeInit, idxReg);
+        if (elemVal && elemVal.kind !== D.V.BOTTOM && idxVal && idxVal.kind !== D.V.BOTTOM) {
+          const idxRef = { key: 'r:' + idxReg, reg: idxReg, cellId: null };
+          const objRefs = [];
+          if (arrArgIdx < normalParamCount && arrArgIdx < calleeFn.params.length) {
+            const arrParamReg = calleeFn.params[arrArgIdx];
+            objRefs.push({ key: 'r:' + arrParamReg, reg: arrParamReg, cellId: null });
+          }
+          if (closureCaptures && closureCaptures.length > 0 && calleeInit.heap) {
+            for (let ci = 0; ci < closureCaptures.length; ci++) {
+              const cap = closureCaptures[ci];
+              if (!cap || cap.innerReg == null) continue;
+              const capVal = D.getReg(calleeInit, cap.innerReg);
+              if (!capVal || capVal.kind !== D.V.OBJECT || !capVal.objId) continue;
+              if (capVal.objId === arrVal.objId) {
+                objRefs.push({ key: 'r:' + cap.innerReg, reg: cap.innerReg, cellId: null });
+              } else {
+                const capCell = D.overlayGet(calleeInit.heap, capVal.objId);
+                const innerV = capCell && capCell.kind === 'ClosureCell' && capCell.fields ? capCell.fields.v : null;
+                if (innerV && innerV.kind === D.V.OBJECT && innerV.objId === arrVal.objId) {
+                  objRefs.push({ key: 'c:' + capVal.objId, reg: null, cellId: capVal.objId });
+                }
+              }
+            }
+          }
+          const seededKeys = [];
+          for (let ri = 0; ri < objRefs.length; ri++) {
+            const meta = D.dynIdxKeyAndMeta(ctx, calleeInit, arrVal, idxVal, objRefs[ri], idxRef, false, null);
+            if (!meta || meta.partial) continue;
+            const regs = meta.regs.indexOf(elemReg) === -1 ? meta.regs.concat([elemReg]) : meta.regs;
+            calleeInit = D.setDynIdx(calleeInit, meta.dynKey, {
+              val: elemVal,
+              objIds: meta.objIds,
+              coveredObjIds: meta.coveredObjIds,
+              partial: false,
+              regs,
+              cells: meta.cells,
+              aliasReg: elemReg,
+            });
+            seededKeys.push(meta.dynKey);
+          }
+          if (seededKeys.length > 0) {
+            elemAliasTag = '|ea=' + arrVal.objId + ':' + seededKeys.join(',');
+          }
+        }
+      }
+    }
     const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
     const heapTag = heapIdentityTag(calleeInit.heap);
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
@@ -2362,8 +2419,8 @@ function createInterproc(deps) {
     // `assumptionIds` across loop iterations still hit the summary cache; any
     // extra caller assumptionIds are merged back onto the cached return/state
     // upon hit so assumption provenance stays intact.
-    const cacheArgsFp = recFp;
-    const pureArgsFp = (heapIndependentInputs && !eff.usesThis && thisValue)
+    const cacheArgsFp = elemAliasTag ? (recFp + elemAliasTag) : recFp;
+    const pureArgsFp = (heapIndependentInputs && !elemAliasTag && !eff.usesThis && thisValue)
       ? recFpParts.noThis
       : cacheArgsFp;
     // Structured snapshot of every non-heap side-channel mutation epoch on `ctx`.
@@ -2407,10 +2464,10 @@ function createInterproc(deps) {
     }
     const preEp = snapshotEpochs(ctx);
     const epochKey = epochCacheTag(preEp, inputsHaveRefinedProps);
-    const pureCacheKey = heapIndependentInputs
+    const pureCacheKey = (heapIndependentInputs && !elemAliasTag)
       ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=' + pathKey + epochKey)
       : null;
-    const pureAnyPathKey = heapIndependentInputs
+    const pureAnyPathKey = (heapIndependentInputs && !elemAliasTag)
       ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*' + epochKey)
       : null;
     const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + epochKey;
@@ -2800,6 +2857,7 @@ function createInterproc(deps) {
       const freshThrownPath = (calleeResult && calleeResult.thrownPath) || null;
       const freshHasThrown = !!(calleeResult && calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM);
       let freshParamAddedSan = null;
+      let freshParamTruth = null;
       if (!calleeFn.isAsync && !calleeFn.isGenerator &&
           calleeResult && !calleeResult.alwaysThrows && calleeResult.exitState &&
           calleeFn.params && calleeFn.params.length > 0 && effectiveArgs) {
@@ -2807,6 +2865,31 @@ function createInterproc(deps) {
         const exitVars = calleeResult.exitVariants && calleeResult.exitVariants.length > 0
           ? calleeResult.exitVariants
           : [calleeResult.exitState];
+        for (let pi = 0; pi < calleeFn.params.length; pi++) {
+          if (pi === calleeFn.restParamIndex) continue;
+          const origArg = effectiveArgs[pi];
+          if (!origArg || origArg.kind === D.V.BOTTOM || D.truthiness(origArg) !== null) continue;
+          const pReg = calleeFn.params[pi];
+          let commonTruth = null;
+          let okTruth = true;
+          for (let ei = 0; ei < exitVars.length; ei++) {
+            const ev = exitVars[ei];
+            const pv = D.getReg(ev, pReg);
+            if (!pv || pv.kind === D.V.BOTTOM) { okTruth = false; break; }
+            if (pv.kind === D.V.OBJECT && pv.objId && ev.heap) {
+              const pc = D.overlayGet(ev.heap, pv.objId);
+              if (pc && pc.kind === 'ClosureCell') { okTruth = false; break; }
+            }
+            const tr = D.truthiness(pv);
+            if (tr === null) { okTruth = false; break; }
+            if (commonTruth === null) commonTruth = tr;
+            else if (commonTruth !== tr) { okTruth = false; break; }
+          }
+          if (okTruth && (commonTruth === true || commonTruth === false)) {
+            if (!freshParamTruth) freshParamTruth = new Array(calleeFn.params.length).fill(null);
+            freshParamTruth[pi] = commonTruth;
+          }
+        }
         const collectParamPhiAliases = (paramReg) => {
           if (!bvMap || !calleeFn.cfg || !calleeFn.cfg.blocks) return null;
           const aliasSet = new Set([paramReg]);
@@ -3040,6 +3123,7 @@ function createInterproc(deps) {
           exitPath: freshExitPath,
           thrownPath: freshThrownPath,
           paramAddedSan: freshParamAddedSan,
+          paramTruth: freshParamTruth,
           alwaysThrows: !!calleeResult.alwaysThrows,
           mayThrow: !!calleeResult.mayThrow,
           heapClean,
@@ -3087,6 +3171,7 @@ function createInterproc(deps) {
           exitPath: freshExitPath,
           thrownPath: freshThrownPath,
           paramAddedSan: freshParamAddedSan,
+          paramTruth: freshParamTruth,
           envSnapshot: freshEnvSnapshot,
         });
       }
@@ -3110,6 +3195,14 @@ function createInterproc(deps) {
       paramAddedSan.some((f, pi) => f && pi < instr.args.length &&
         instr.args[pi] != null && D.getReg(state, instr.args[pi]) === effectiveArgs[pi])
     );
+    const paramTruth = (!calleeFn.isAsync && !calleeFn.isGenerator &&
+      calleeResult && !calleeResult.alwaysThrows && calleeResult.paramTruth) || null;
+    const hasParamTruthPostCond = !!(
+      paramTruth && callerFn && callerFn._defs && effectiveArgs && instr && Array.isArray(instr.args) &&
+      !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+      paramTruth.some((t, pi) => (t === true || t === false) && pi < instr.args.length &&
+        instr.args[pi] != null && D.getReg(state, instr.args[pi]) === effectiveArgs[pi])
+    );
     // Adopt the callee's heap writes so method-body side
     // effects on `this` are visible to the caller. We only
     // replace the heap if the callee actually wrote something
@@ -3124,7 +3217,7 @@ function createInterproc(deps) {
       ((isFpHit && calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
         (calleeResult.thrownHeap && calleeResult.thrownHeap !== state.heap))
     );
-    const preCallState = (hasDiscriminatedExitSplits || hasStrongerExitPath || hasParamSanPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
+    const preCallState = (hasDiscriminatedExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
     if (cacheHit && calleeResult && calleeResult.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
@@ -3482,21 +3575,38 @@ function createInterproc(deps) {
         return { state, value: returnValue, splitOutputs };
       }
     }
-    if ((hasStrongerExitPath || hasParamSanPostCond || hasThrownHeapWeakening) && preCallState && normalPostState) {
+    if ((hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || hasThrownHeapWeakening) && preCallState && normalPostState) {
       const applyParamAddedSan = (st) => {
-        if (!hasParamSanPostCond) return st;
         let out = st;
-        for (let pi = 0; pi < paramAddedSan.length && pi < instr.args.length; pi++) {
-          const added = paramAddedSan[pi];
-          if (!added) continue;
-          const argReg = instr.args[pi];
-          if (argReg == null || D.getReg(preCallState, argReg) !== effectiveArgs[pi]) continue;
-          const curVal = D.getReg(out, argReg);
-          if (!curVal || curVal.kind === D.V.BOTTOM) continue;
-          const merged = curVal.sanitizedFor && curVal.sanitizedFor.size > 0
-            ? D.freezeSet([...curVal.sanitizedFor, ...added])
-            : added;
-          out = D.setReg(out, argReg, D.withSanitizedFor(curVal, merged));
+        if (hasParamSanPostCond) {
+          for (let pi = 0; pi < paramAddedSan.length && pi < instr.args.length; pi++) {
+            const added = paramAddedSan[pi];
+            if (!added) continue;
+            const argReg = instr.args[pi];
+            if (argReg == null || D.getReg(preCallState, argReg) !== effectiveArgs[pi]) continue;
+            const curVal = D.getReg(out, argReg);
+            if (!curVal || curVal.kind === D.V.BOTTOM) continue;
+            const merged = curVal.sanitizedFor && curVal.sanitizedFor.size > 0
+              ? D.freezeSet([...curVal.sanitizedFor, ...added])
+              : added;
+            out = D.setReg(out, argReg, D.withSanitizedFor(curVal, merged));
+          }
+        }
+        if (hasParamTruthPostCond) {
+          const callerDefs = callerFn && callerFn._defs;
+          const callerBlocks = callerFn && callerFn.cfg && callerFn.cfg.blocks;
+          if (callerDefs) {
+            for (let pi = 0; pi < paramTruth.length && pi < instr.args.length; pi++) {
+              const t = paramTruth[pi];
+              if (t !== true && t !== false) continue;
+              const argReg = instr.args[pi];
+              if (argReg == null || D.getReg(preCallState, argReg) !== effectiveArgs[pi]) continue;
+              out = refineForBranch(
+                out, argReg, callerDefs, t, ctx.typeDB,
+                out._fromBlock || null, callerBlocks || null, ctx.currentBlockId || null, ctx
+              );
+            }
+          }
         }
         return out;
       };
@@ -3833,7 +3943,7 @@ function createInterproc(deps) {
     return { state: res.state, value: res.ref };
   }
 
-  async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc) {
+  async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc, callOpts) {
     const unwrapped = unwrapPromiseValue(calleeVal);
     if (!unwrapped || unwrapped.kind === D.V.BOTTOM) {
       return { state, value: D.concrete(undefined, undefined, loc) };
@@ -3842,7 +3952,7 @@ function createInterproc(deps) {
       let outState = null;
       let outVal = null;
       for (const variant of unwrapped.variants) {
-        const r = await invokeCalleeValue(ctx, state, instr, variant, thisVal, args, loc);
+        const r = await invokeCalleeValue(ctx, state, instr, variant, thisVal, args, loc, callOpts);
         outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
         outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
       }
@@ -3855,6 +3965,7 @@ function createInterproc(deps) {
     const effCallee = bound.callee;
     const effThis = bound.thisValue;
     const effArgs = bound.args;
+    const fwdCallOpts = (callOpts && effArgs.length === args.length) ? callOpts : null;
     if (effCallee && effCallee._proxyRevokeTarget) {
       state = writeHeapMeta(state, effCallee._proxyRevokeTarget, 'revoked', D.concrete(true, 'boolean', loc));
       return { state, value: D.concrete(undefined, undefined, loc) };
@@ -3912,7 +4023,7 @@ function createInterproc(deps) {
     if (effCallee && effCallee.kind === D.V.CLOSURE && effCallee.functionId) {
       const fn = getFunctionById(ctx.module, effCallee.functionId);
       if (fn && fn.cfg) {
-        return await invokeUserFunction(ctx, state, instr, effCallee, fn, effThis, effArgs, loc);
+        return await invokeUserFunction(ctx, state, instr, effCallee, fn, effThis, effArgs, loc, fwdCallOpts);
       }
     }
     // Detached Object.prototype.toString / hasOwnProperty, Function.prototype.toString,

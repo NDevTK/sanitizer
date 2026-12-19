@@ -949,6 +949,11 @@ function createProps(deps) {
         anyMissed = true;
         continue;
       }
+      if (curId === 'builtin:Object.prototype') {
+        allEndAtNull = false;
+        anyMissed = true;
+        continue;
+      }
       const nextProtos = D.cellProtos(c);
       if (nextProtos.length === 0 || c.protoUnknown) {
         allEndAtNull = false;
@@ -1016,7 +1021,7 @@ function createProps(deps) {
         if (cell && !endsAtNullProto && symProtos.length > 0) {
           const protoHit = lookupInProtoChain(state, symProtos, instr.propName, 'symbols', ctx, loc);
           if (protoHit.found) return protoHit.value;
-          if (protoHit.endsAtNull && !cell.protoUnknown) endsAtNullProto = true;
+          if (protoHit.endsAtNull && !cell.protoUnknown && obj.objId !== 'builtin:Object.prototype') endsAtNullProto = true;
         }
         const db = ctx.typeDB;
         const isClassCell = !!(cell && cell.kind === 'Class');
@@ -1140,7 +1145,7 @@ function createProps(deps) {
         if (cell && !endsAtNullProto && fieldProtos.length > 0) {
           const protoHit = lookupInProtoChain(state, fieldProtos, instr.propName, 'fields', ctx, loc);
           if (protoHit.found) return protoHit.value;
-          if (protoHit.endsAtNull && !cell.protoUnknown) endsAtNullProto = true;
+          if (protoHit.endsAtNull && !cell.protoUnknown && obj.objId !== 'builtin:Object.prototype') endsAtNullProto = true;
         }
         // The built-in type whose prototype this object inherits from.
         const db = ctx.typeDB;

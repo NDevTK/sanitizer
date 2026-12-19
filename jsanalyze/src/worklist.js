@@ -1018,7 +1018,7 @@ function isRefinableBoolReturn(rv, def) {
 // Collect per-variant exit states, return value, uncaught throws, and
 // named variable value sets (`ctx._fnMayBe`) once the CFG worklist reaches fixpoint.
 function collectFunctionExitSummary(
-  module, fn, cfg, initialState, variantOutStates, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
+  module, fn, cfg, initialState, variantOutStates, variantOutFrom, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
 ) {
   const isTopFn = !!(module && fn === module.top);
   // Exit state: collect every variant that reached a RETURN
@@ -1034,9 +1034,9 @@ function collectFunctionExitSummary(
       const entry = list[i];
       if (!entry) continue;
       if (Array.isArray(entry)) {
-        for (let j = 0; j < entry.length; j++) if (entry[j]) cb(entry[j]);
+        for (let j = 0; j < entry.length; j++) if (entry[j]) cb(entry[j], i);
       } else {
-        cb(entry);
+        cb(entry, i);
       }
     }
   };
@@ -1062,7 +1062,8 @@ function collectFunctionExitSummary(
   for (const [blockId, block] of cfg.blocks) {
     const t = block.terminator;
     if (t && t.op === OP.RETURN) {
-      eachOutState(variantOutStates.get(blockId), (s) => {
+      const fromList = variantOutFrom ? variantOutFrom.get(blockId) : null;
+      eachOutState(variantOutStates.get(blockId), (s, idx) => {
         const rv = t.value != null
           ? D.getReg(s, t.value)
           : D.concrete(undefined, undefined, null);
@@ -1077,7 +1078,8 @@ function collectFunctionExitSummary(
           }
           if (isFormulaTrue(tEdge)) tEdge = null;
           if (isFormulaTrue(fEdge)) fEdge = null;
-          const effFrom = (s._fromBlock && s._fromBlock !== '__backedge__') ? s._fromBlock : null;
+          const rawFrom = (fromList && fromList[idx]) || s._fromBlock || null;
+          const effFrom = (rawFrom && rawFrom !== '__backedge__') ? rawFrom : null;
           const ts = refineForBranch(s, t.value, defs, true, typeDB, effFrom, cfg.blocks, blockId, ctx);
           const fs = refineForBranch(s, t.value, defs, false, typeDB, effFrom, cfg.blocks, blockId, ctx);
           if (ts.path && ts.path !== varPath) {
@@ -1548,6 +1550,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // in-state. Used to resolve phis for successors and to collect
   // per-variant exit states for RETURN terminators.
   const variantOutStates = new Map();    // BlockId → Array<State>
+  const variantOutFrom = new Map();      // BlockId → Array<BlockId | null>
   const {
     defs,
     liveAfterPhis,
@@ -2408,10 +2411,17 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
     if (liveOut.length === 0) continue;
 
-    // Stash the per-variant out-state(s) for exit collection.
+    // Stash the per-variant out-state(s) and entry predecessor tag for exit collection.
     let outList = variantOutStates.get(blockId);
     if (!outList) { outList = []; variantOutStates.set(blockId, outList); }
     outList[variantIdx] = liveOut.length === 1 ? liveOut[0] : liveOut;
+    let fromList = variantOutFrom.get(blockId);
+    if (inState._fromBlock) {
+      if (!fromList) { fromList = []; variantOutFrom.set(blockId, fromList); }
+      fromList[variantIdx] = inState._fromBlock;
+    } else if (fromList) {
+      fromList[variantIdx] = null;
+    }
 
     // Handle the terminator for each live post-state.
     const term = block.terminator;
@@ -2467,7 +2477,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     alwaysThrows,
     mayThrow,
   } = collectFunctionExitSummary(
-    module, fn, cfg, initialState, variantOutStates, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
+    module, fn, cfg, initialState, variantOutStates, variantOutFrom, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
   );
 
   return {
