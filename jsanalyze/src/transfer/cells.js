@@ -187,10 +187,12 @@ function createCells(deps) {
   function allocArrayFromValues(ctx, state, instr, tag, values, exactLen, loc, opts) {
     const objId = siteObjId(ctx, state, instr, tag);
     const fields = Object.create(null);
+    const definedVals = [];
     for (let i = 0; i < values.length; i++) {
       if (values[i] !== undefined) {
         if (markEscapedObjIds) markEscapedObjIds(ctx, values[i]);
         fields[String(i)] = values[i];
+        definedVals.push(values[i]);
       }
     }
     fields.length = (opts && opts.lengthVal)
@@ -204,6 +206,16 @@ function createCells(deps) {
       typeName: 'Array',
       origin: loc,
     };
+    const lenMayExceedValues = fields.length && fields.length.kind === D.V.INTERVAL &&
+      typeof fields.length.hi === 'number' && fields.length.hi > values.length;
+    if (exactLen == null && !(opts && opts.denseBounded) && lenMayExceedValues && definedVals.length > 0) {
+      const anyElem = definedVals.length === 1
+        ? definedVals[0]
+        : D.joinMany(definedVals, ctx.typeDB);
+      if (anyElem && anyElem.kind !== D.V.BOTTOM) {
+        cellObj.meta = Object.freeze({ any: anyElem });
+      }
+    }
     if (opts && opts.maybeAbsentFields && opts.maybeAbsentFields.size > 0) {
       cellObj.maybeAbsentFields = D.freezeSet(opts.maybeAbsentFields);
     }

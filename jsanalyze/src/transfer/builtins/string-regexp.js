@@ -2877,7 +2877,10 @@ function createStringRegexpBuiltins(deps) {
         let nullVal = D.concrete(null, 'null', loc, strVal.labels);
         if (chainIds.length > 0) nullVal = D.withAssumptionIds(nullVal, chainIds);
         if (m === 'match' && reFlags.indexOf('g') !== -1) {
-          const arr = allocArrayFromValues(ctx, state, instr, 'rmg', [baseStr], null, loc);
+          const arr = allocArrayFromValues(
+            ctx, state, instr, 'rmg', [baseStr], null, loc,
+            { lengthVal: D.interval(1, Infinity, loc, undefined, true) }
+          );
           return { state: arr.state, value: D.disjunct([arr.ref, nullVal], loc) };
         }
         const parsedM = RX.parseValue(reInfo.value);

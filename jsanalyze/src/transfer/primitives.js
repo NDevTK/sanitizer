@@ -478,6 +478,15 @@ function siteContextSuffix(state, includeRoot) {
   if (!inCallback && rootCs != null && rootCs !== topCs) {
     cs += '@r' + rootCs;
   }
+  if (!inCallback && !(top && top.isRecursive) && state.callStack.length >= 2) {
+    const parent = state.callStack[state.callStack.length - 2];
+    const parentCs = (parent && !parent.isRecursive && parent.callSiteId != null &&
+      !String(parent.callSiteId).startsWith('cb:'))
+      ? parent.callSiteId : null;
+    if (parentCs != null && parentCs !== topCs && parentCs !== rootCs) {
+      cs += '@p' + parentCs;
+    }
+  }
   return cs;
 }
 

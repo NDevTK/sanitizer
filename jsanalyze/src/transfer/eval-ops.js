@@ -400,6 +400,24 @@ function createEvalOps(deps) {
         }
       }
     }
+    // ECMA-262 §20.1.3.2 / §20.1.2.13: standard own methods and `constructor`
+    // on built-in prototypes (`Object.prototype.hasOwnProperty.call(Object.prototype, "isPrototypeOf")`,
+    // `Object.hasOwn(Array.prototype, "push")`), unless a property was deleted on that prototype.
+    if (!includeProto && db && db.types && obj0 && obj0.kind === D.V.OBJECT &&
+        typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:') &&
+        obj0.objId.endsWith('.prototype') &&
+        kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
+      const pc = D.overlayGet(state.heap, obj0.objId);
+      if (!(pc && D.cellMeta(pc, 'hasDeletedProp'))) {
+        const protoType = obj0.objId.slice('builtin:'.length, -'.prototype'.length);
+        const tDesc = db.types[protoType];
+        const ks0 = kv0.value;
+        if (ks0 === 'constructor' ||
+            (tDesc && tDesc.methods && Object.prototype.hasOwnProperty.call(tDesc.methods, ks0))) {
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+      }
+    }
     const info = extractExactOwnObjectKeys(state, obj0, { includeNonEnum: true });
     if (!info) return null;
     let ownKeys = info.keys;

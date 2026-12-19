@@ -1642,11 +1642,31 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   return state;
 }
 
-function resolveDynRef(state, defs, reg) {
-  if (reg == null) return null;
-  if (defs) {
-    const d = defs.get(reg);
-    if (d && d.op === OP.GET_PROP && d.propName === 'v') {
+function isDefinitelyNumberVal(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  const vs = D.disjunctVariants(v);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    const x = vs[i];
+    if (!x || x.kind === D.V.BOTTOM) continue;
+    if (x.kind === D.V.INTERVAL) continue;
+    if (x.kind === D.V.CONCRETE && typeof x.value === 'number') continue;
+    if (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 &&
+        x.values.every(e => typeof e === 'number')) continue;
+    if (x.kind === D.V.OPAQUE && x.typeName === 'Number') continue;
+    return false;
+  }
+  return true;
+}
+
+function peelSimpleDynRef(state, defs, reg) {
+  let cur = reg;
+  const seen = new Set();
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur);
+    const d = defs.get(cur);
+    if (!d) break;
+    if (d.op === OP.GET_PROP && d.propName === 'v') {
       const cv = D.getReg(state, d.object);
       if (cv && cv.kind === D.V.OBJECT && cv.objId && state.heap) {
         const cell = D.overlayGet(state.heap, cv.objId);
@@ -1654,9 +1674,37 @@ function resolveDynRef(state, defs, reg) {
           return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
         }
       }
+      break;
     }
+    if (d.op === OP.UN_OP && d.operator === '+' && d.operand != null &&
+        isDefinitelyNumberVal(D.getReg(state, d.operand))) {
+      cur = d.operand;
+      continue;
+    }
+    break;
   }
-  return { key: 'r:' + reg, reg, cellId: null };
+  return { key: 'r:' + cur, reg: cur, cellId: null };
+}
+
+function resolveDynRef(state, defs, reg) {
+  if (reg == null) return null;
+  if (!defs) return { key: 'r:' + reg, reg, cellId: null };
+  const direct = peelSimpleDynRef(state, defs, reg);
+  if (direct.cellId != null) return direct;
+  const d = defs.get(direct.reg);
+  if (d && d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+    let common = null;
+    let uniform = true;
+    for (let i = 0; i < d.incoming.length; i++) {
+      const inc = d.incoming[i];
+      if (!inc || inc.value == null) { uniform = false; break; }
+      const sub = peelSimpleDynRef(state, defs, inc.value);
+      if (!common) common = sub;
+      else if (common.key !== sub.key) { uniform = false; break; }
+    }
+    if (uniform && common) return common;
+  }
+  return direct;
 }
 
 // When refining a register produced by `GET_PROP(obj, prop)` (either a boxed
@@ -2271,4 +2319,5 @@ module.exports = {
   refineForBranch,
   noteMethodTamper,
   refinementContradicts,
+  resolveDynRef,
 };

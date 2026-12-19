@@ -249,15 +249,31 @@ function createProps(deps) {
     getFunctionById,
   } = deps;
 
-  function resolveDynRef(ctx, state, reg) {
-    if (reg == null) return null;
-    const curFn = (ctx && ctx.module && ctx._currentFnId != null)
-      ? getFunctionById(ctx.module, ctx._currentFnId)
-      : null;
-    const defs = curFn && curFn._defs;
-    if (defs) {
-      const d = defs.get(reg);
-      if (d && d.op === OP.GET_PROP && d.propName === 'v') {
+  function isDefinitelyNumberVal(v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vs = D.disjunctVariants(v);
+    if (vs.length === 0) return false;
+    for (let i = 0; i < vs.length; i++) {
+      const x = vs[i];
+      if (!x || x.kind === D.V.BOTTOM) continue;
+      if (x.kind === D.V.INTERVAL) continue;
+      if (x.kind === D.V.CONCRETE && typeof x.value === 'number') continue;
+      if (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 &&
+          x.values.every(e => typeof e === 'number')) continue;
+      if (x.kind === D.V.OPAQUE && x.typeName === 'Number') continue;
+      return false;
+    }
+    return true;
+  }
+
+  function peelSimpleDynRef(state, defs, reg) {
+    let cur = reg;
+    const seen = new Set();
+    while (cur != null && !seen.has(cur)) {
+      seen.add(cur);
+      const d = defs.get(cur);
+      if (!d) break;
+      if (d.op === OP.GET_PROP && d.propName === 'v') {
         const cv = D.getReg(state, d.object);
         if (cv && cv.kind === D.V.OBJECT && cv.objId && state.heap) {
           const cell = D.overlayGet(state.heap, cv.objId);
@@ -265,9 +281,48 @@ function createProps(deps) {
             return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
           }
         }
+        break;
       }
+      if (d.op === OP.UN_OP && d.operator === '+' && d.operand != null &&
+          isDefinitelyNumberVal(D.getReg(state, d.operand))) {
+        cur = d.operand;
+        continue;
+      }
+      break;
     }
-    return { key: 'r:' + reg, reg, cellId: null };
+    return { key: 'r:' + cur, reg: cur, cellId: null };
+  }
+
+  function resolveDynRefWithDefs(state, defs, reg) {
+    if (reg == null) return null;
+    if (!defs) return { key: 'r:' + reg, reg, cellId: null };
+    const direct = peelSimpleDynRef(state, defs, reg);
+    if (direct.cellId != null) return direct;
+    // Uniform-ref Phi (e.g. postfix `n++` merging bigint-branch `n` and
+    // number-branch `+n`, both peeling to loop index `n` without expanding `n`).
+    const d = defs.get(direct.reg);
+    if (d && d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+      let common = null;
+      let uniform = true;
+      for (let i = 0; i < d.incoming.length; i++) {
+        const inc = d.incoming[i];
+        if (!inc || inc.value == null) { uniform = false; break; }
+        const sub = peelSimpleDynRef(state, defs, inc.value);
+        if (!common) common = sub;
+        else if (common.key !== sub.key) { uniform = false; break; }
+      }
+      if (uniform && common) return common;
+    }
+    return direct;
+  }
+
+  function resolveDynRef(ctx, state, reg) {
+    if (reg == null) return null;
+    const curFn = (ctx && ctx.module && ctx._currentFnId != null)
+      ? getFunctionById(ctx.module, ctx._currentFnId)
+      : null;
+    const defs = curFn && curFn._defs;
+    return resolveDynRefWithDefs(state, defs, reg);
   }
 
   function resolveOwnKeyRefToken(ctx, state, reg, allocate) {
@@ -434,6 +489,15 @@ function createProps(deps) {
       }
       return { state, result: accRes || D.opaque([], 'Boolean', loc) };
     }
+    if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
+      if (ctx) ctx._builtinProtoTouched = true;
+      const baseCell = cell || Object.freeze({
+        kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
+      });
+      if (!D.cellMeta(baseCell, 'hasDeletedProp')) {
+        state = replaceHeapCell(state, objVal.objId, D.cellWithMeta(baseCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc)), false);
+      }
+    }
     const dr = deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind);
     let nextState = dr.state;
     if (dr.failed) nextState = markMayThrow(nextState);
@@ -543,6 +607,14 @@ function createProps(deps) {
             }
           } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
+          } else if (!isSymKey && typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
+            if (ctx) ctx._builtinProtoTouched = true;
+            const baseVc = vc || Object.freeze({
+              kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
+            });
+            if (!D.cellMeta(baseVc, 'hasDeletedProp')) {
+              nextState = replaceHeapCell(nextState, v.objId, D.cellWithMeta(baseVc, 'hasDeletedProp', D.concrete(true, 'boolean', loc)), false);
+            }
           } else if (vc && !isSymKey) {
             let nextVc = vc;
             if (D.cellMeta(nextVc, 'splitSource') || D.cellMeta(nextVc, 'splitSep')) {
@@ -1137,7 +1209,8 @@ function createProps(deps) {
         }
         const anyVal = D.cellMeta(cell, 'any');
         if (cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
-            /^\d+$/.test(instr.propName)) {
+            /^\d+$/.test(instr.propName) &&
+            (!skipOwnNumericSummary || !!D.cellMeta(cell, 'widened'))) {
           let taAny = anyVal;
           if (cell.kind === 'TypedArray' &&
               cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
@@ -1145,7 +1218,15 @@ function createProps(deps) {
             const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
             if (bAny) taAny = taAny ? D.join(taAny, bAny) : bAny;
           }
-          if (taAny) return taAny;
+          if (taAny) {
+            const numIdx = Number(instr.propName);
+            const lenV = cell.fields ? cell.fields.length : null;
+            const definitelyInBounds = !!(lenV && (
+              (lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' && numIdx < lenV.value) ||
+              (lenV.kind === D.V.INTERVAL && typeof lenV.lo === 'number' && numIdx < lenV.lo)
+            ));
+            return definitelyInBounds ? taAny : D.join(taAny, D.concrete(undefined, undefined, loc));
+          }
         }
         const opaqueSrc = D.cellMeta(cell, 'opaqueSource');
         if (opaqueSrc && typeof instr.propName === 'string' && instr.propName.length > 0) {
@@ -1250,7 +1331,7 @@ function createProps(deps) {
           const exactLen = !!(lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number');
           const isWidened = !!D.cellMeta(cell, 'widened');
           if (cell.fields && (!exactLen || isWidened)) {
-            let any = anyVal || null;
+            let any = (!skipOwnNumericSummary || isWidened) ? (anyVal || null) : null;
             if (!skipOwnNumericSummary || isWidened) {
               for (const k in cell.fields) {
                 if (/^\d+$/.test(k)) any = any ? D.join(any, cell.fields[k]) : cell.fields[k];

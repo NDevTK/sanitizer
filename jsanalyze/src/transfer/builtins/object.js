@@ -2181,7 +2181,136 @@ function createObjectBuiltins(deps) {
               return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
             }
           }
-          return { state, value: D.opaque([], 'Object', loc), mayThrow: anyMayThrow };
+          // ECMA-262 §20.1.2.8: dynamic key or multi-variant receiver.
+          // Construct a sound descriptor carrying receiver values, accessors,
+          // taint labels, and `jsonDecoded` provenance instead of returning an
+          // untainted `Opaque('Object')`.
+          const dynVars = D.disjunctVariants(arg);
+          let descValJoin = null;
+          let descGetJoin = null;
+          let descSetJoin = null;
+          let anyHasGet = false;
+          let anyHasSet = false;
+          let allJsonData = dynVars.length > 0;
+          let anyUnresolved = false;
+          let descLabels = D.EMPTY_LABELS;
+          const descChain = [];
+          const addChain = (ids) => {
+            if (!ids) return;
+            for (let ci = 0; ci < ids.length; ci++) {
+              if (descChain.indexOf(ids[ci]) < 0) descChain.push(ids[ci]);
+            }
+          };
+          for (let di = 0; di < dynVars.length; di++) {
+            const dv = dynVars[di];
+            if (!dv || dv.kind === D.V.BOTTOM) continue;
+            if (dv.kind === D.V.CONCRETE && (dv.value === null || dv.value === undefined)) continue;
+            if (dv.kind === D.V.OPAQUE && dv.jsonDecoded && !ctx._opaqueMetaMutated) {
+              if (dv.labels && dv.labels.size > 0) descLabels = mergeLabelSets(descLabels, dv.labels);
+              addChain(dv.assumptionIds);
+              let jv = D.opaque(dv.assumptionIds ? dv.assumptionIds.slice() : [], null, loc, dv.labels);
+              jv = Object.freeze(Object.assign({}, jv, { jsonDecoded: true }));
+              descValJoin = descValJoin ? D.join(descValJoin, jv, ctx.typeDB) : jv;
+              continue;
+            }
+            allJsonData = false;
+            if (dv.kind === D.V.OBJECT && dv.objId) {
+              const dc = D.overlayGet(state.heap, dv.objId);
+              if (dc && dc.kind === 'Proxy') {
+                const chain = resolveProxyChain(state, dv, 'getOwnPropertyDescriptor');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, keyVal], loc);
+                  state = r.state;
+                }
+                anyUnresolved = true;
+                continue;
+              }
+              if (dc) {
+                const valMap = isSymKey ? dc.symbols : dc.fields;
+                if (valMap) {
+                  for (const fk in valMap) {
+                    const fv = valMap[fk];
+                    if (fv && fv.kind !== D.V.BOTTOM) {
+                      descValJoin = descValJoin ? D.join(descValJoin, fv, ctx.typeDB) : fv;
+                    }
+                  }
+                }
+                const cw = !isSymKey ? D.cellMeta(dc, 'computedWrite') : null;
+                if (cw && cw.kind !== D.V.BOTTOM) {
+                  descValJoin = descValJoin ? D.join(descValJoin, cw, ctx.typeDB) : cw;
+                }
+                const anyV = !isSymKey ? D.cellMeta(dc, 'any') : null;
+                if (anyV && anyV.kind !== D.V.BOTTOM) {
+                  descValJoin = descValJoin ? D.join(descValJoin, anyV, ctx.typeDB) : anyV;
+                }
+                const os = !isSymKey ? D.cellMeta(dc, 'opaqueSource') : null;
+                if (os && os.kind !== D.V.BOTTOM) {
+                  const osVal = D.opaque(os.assumptionIds ? os.assumptionIds.slice() : [], null, loc, os.labels);
+                  descValJoin = descValJoin ? D.join(descValJoin, osVal, ctx.typeDB) : osVal;
+                }
+                const gm = isSymKey ? dc.symbolGetters : dc.getters;
+                if (gm) {
+                  for (const gk in gm) {
+                    anyHasGet = true;
+                    descGetJoin = descGetJoin ? D.join(descGetJoin, gm[gk], ctx.typeDB) : gm[gk];
+                  }
+                }
+                const sm = isSymKey ? dc.symbolSetters : dc.setters;
+                if (sm) {
+                  for (const sk in sm) {
+                    anyHasSet = true;
+                    descSetJoin = descSetJoin ? D.join(descSetJoin, sm[sk], ctx.typeDB) : sm[sk];
+                  }
+                }
+                if (dv.labels && dv.labels.size > 0) descLabels = mergeLabelSets(descLabels, dv.labels);
+                addChain(dv.assumptionIds);
+                continue;
+              }
+            }
+            if (dv.kind === D.V.OPAQUE) {
+              if (dv.labels && dv.labels.size > 0) descLabels = mergeLabelSets(descLabels, dv.labels);
+              addChain(dv.assumptionIds);
+              const ov = D.opaque(dv.assumptionIds ? dv.assumptionIds.slice() : [], null, loc, dv.labels);
+              descValJoin = descValJoin ? D.join(descValJoin, ov, ctx.typeDB) : ov;
+              anyUnresolved = true;
+              continue;
+            }
+            anyUnresolved = true;
+          }
+          if (!anyUnresolved && (descValJoin || anyHasGet || anyHasSet)) {
+            const dId = siteObjId(ctx, state, instr, 'gopdd');
+            const df = Object.create(null);
+            if (allJsonData) {
+              df.value = descValJoin;
+              df.writable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+              df.enumerable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+              df.configurable = D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+            } else {
+              if (descValJoin) {
+                df.value = (anyHasGet || anyHasSet)
+                  ? D.join(descValJoin, D.concrete(undefined, undefined, loc), ctx.typeDB)
+                  : descValJoin;
+                df.writable = D.opaque([], 'Boolean', loc);
+              }
+              if (anyHasGet) df.get = D.join(descGetJoin, D.concrete(undefined, undefined, loc), ctx.typeDB);
+              if (anyHasSet) df.set = D.join(descSetJoin, D.concrete(undefined, undefined, loc), ctx.typeDB);
+              df.enumerable = D.opaque([], 'Boolean', loc);
+              df.configurable = D.opaque([], 'Boolean', loc);
+            }
+            const dCell = Object.freeze({
+              kind: 'Object', fields: Object.freeze(df), typeName: 'Object', origin: loc,
+            });
+            state = replaceHeapCell(state, dId, dCell, false);
+            return { state, value: D.objectRef(dId, 'Object', loc), mayThrow: anyMayThrow };
+          }
+          const reached = collectReachableHeapTaint(state, [arg]);
+          if (reached.labels && reached.labels.size > 0) descLabels = mergeLabelSets(descLabels, reached.labels);
+          addChain(reached.chainIds);
+          return { state, value: D.opaque(descChain, 'Object', loc, descLabels), mayThrow: anyMayThrow };
         }
         case 'getOwnPropertyDescriptors': {
           const arg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
@@ -3055,7 +3184,7 @@ function createObjectBuiltins(deps) {
           return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), [tv, effectiveArgs[0]], loc, weak, 'hasOwn');
         }
       }
-      const resVal = evalObjectHasKey(state, tv, effectiveArgs[0], false, loc);
+      const resVal = evalObjectHasKey(state, tv, effectiveArgs[0], false, loc, ctx.typeDB);
       if (resVal) return { state, value: resVal };
     }
     // --- 4b1b. Object.prototype.propertyIsEnumerable (`obj.propertyIsEnumerable(k)`) ---

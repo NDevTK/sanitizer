@@ -6311,6 +6311,184 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 62: unknown-length Array meta.any, dynamic Object.getOwnPropertyDescriptor, built-in prototype hasOwn, 2-CFA @p isolation, numeric unary + resolveDynRef, & universal 0..length array-validation loop invariant',
+    async fn() {
+      const api = require('../src/index.js');
+
+      // 1. Unknown-length Array meta.any soundness + global match() length [1, +Inf].
+      const rMatchIdx1 = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const raw = p.get('path') || 'a.b';
+        const parts = raw.match(/[^.]+/g);
+        if (parts) {
+          document.getElementById('out').innerHTML = parts[1] || '';
+        }
+      `, { z3: false });
+      assertEqual(rMatchIdx1.partial, false, 'global match()[1] must not be partial');
+      assert(rMatchIdx1.taintFlows.length >= 1, 'unknown-length global match()[1] must preserve taint via meta.any (>= 1 flow)');
+
+      const rMatchLoopPP = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = (p.get('path') || 'a.b').match(/[^.]+/g) || [];
+        let cur = {};
+        for (let i = 0; i < parts.length - 1; i++) {
+          cur = cur[parts[i]] || (cur[parts[i]] = {});
+        }
+        cur[parts[parts.length - 1]] = p.get('v') || '';
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rMatchLoopPP.partial, false, 'global match() prototype pollution must not be partial');
+      assert(rMatchLoopPP.taintFlows.length >= 1, 'global match() multi-segment walk must detect prototype pollution (>= 1 flow)');
+
+      // 2. ECMA-262 §20.1.2.8 sound dynamic-key Object.getOwnPropertyDescriptor.
+      const rGopdJson = await api.analyze(`
+        const src = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        const dst = {};
+        for (const k of Object.keys(src)) {
+          const d = Object.getOwnPropertyDescriptor(src, k);
+          if (d && d.value && typeof d.value === 'object') {
+            const target = dst[k] || (dst[k] = {});
+            for (const k2 of Object.keys(d.value)) {
+              const d2 = Object.getOwnPropertyDescriptor(d.value, k2);
+              if (d2) target[k2] = d2.value;
+            }
+          }
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rGopdJson.partial, false, 'dynamic getOwnPropertyDescriptor JSON merge must not be partial');
+      assert(rGopdJson.taintFlows.length >= 1, 'dynamic Object.getOwnPropertyDescriptor must preserve jsonDecoded & taint (>= 1 flow)');
+
+      const rGopdHeapGetter = await api.analyze(`
+        const q = new URLSearchParams(location.search).get('q') || '';
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = { get a() { return q; }, b: 'safe' };
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        if (d && d.get) document.getElementById('out').innerHTML = d.get();
+      `, { z3: false });
+      assertEqual(rGopdHeapGetter.partial, false, 'dynamic getOwnPropertyDescriptor getter must not be partial');
+      assert(rGopdHeapGetter.taintFlows.length >= 1, 'dynamic Object.getOwnPropertyDescriptor must preserve own getter closures (>= 1 flow)');
+
+      // 3. ECMA-262 §20.1.3.2 own built-in prototype methods in hasOwn/hasOwnProperty + delete soundness.
+      const rIsPlainTrue = await api.analyze(`
+        const o = { x: 1 };
+        const proto = Object.getPrototypeOf(o);
+        const isPlain = !!(proto && proto.hasOwnProperty('isPrototypeOf'));
+        if (!isPlain) document.getElementById('out').innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rIsPlainTrue.partial, false, 'isPlainObject check must not be partial');
+      assertEqual(rIsPlainTrue.taintFlows.length, 0, 'Object.prototype.hasOwnProperty("isPrototypeOf") must fold to true (0 flows)');
+
+      const rIsPlainDeleted = await api.analyze(`
+        delete Object.prototype.isPrototypeOf;
+        const proto = Object.getPrototypeOf({});
+        const isPlain = !!(proto && proto.hasOwnProperty('isPrototypeOf'));
+        if (!isPlain) document.getElementById('out').innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rIsPlainDeleted.partial, false, 'deleted builtin prototype method check must not be partial');
+      assert(rIsPlainDeleted.taintFlows.length >= 1, 'deleting Object.prototype.isPrototypeOf must disable true-folding (>= 1 flow)');
+
+      // 4. 2-CFA non-recursive parent call site @p heap isolation inside module wrapper IIFEs.
+      const r2Cfa = await api.analyze(`
+        (function() {
+          function Cache() { this.clear(); }
+          Cache.prototype.clear = function() { this._values = Object.create(null); };
+          Cache.prototype.set = function(k, v) { this._values[k] = v; };
+          Cache.prototype.get = function(k) { return this._values[k]; };
+          const safeCache = new Cache();
+          const taintedCache = new Cache();
+          safeCache.set('msg', 'hello');
+          taintedCache.set('msg', new URLSearchParams(location.search).get('q') || '');
+          document.getElementById('safe').innerHTML = safeCache.get('msg');
+          document.getElementById('unsafe').innerHTML = taintedCache.get('msg');
+        })();
+      `, { z3: false });
+      assertEqual(r2Cfa.partial, false, '2-CFA Cache instances must not be partial');
+      assertEqual(r2Cfa.taintFlows.length, 1, 'distinct Cache instances inside wrapper IIFE must not alias _values (exact 1 flow)');
+
+      // 5. Iterative resolveDynRef unwrapping numeric-identity unary + and uniform-ref postfix Phi.
+      const rUnaryPlusGuard = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = (p.get('path') || 'a.b').split('.');
+        let cur = {};
+        let n = 0;
+        while (n < parts.length) {
+          const seg = parts[n];
+          if (seg === '__proto__' || seg === 'prototype' || seg === 'constructor') {
+            throw new Error('blocked');
+          }
+          const next = parts[n++];
+          cur = cur[next] || (cur[next] = {});
+        }
+        cur.polluted = p.get('v') || '';
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rUnaryPlusGuard.partial, false, 'postfix n++ guard must not be partial');
+      assertEqual(rUnaryPlusGuard.taintFlows.length, 0, 'resolveDynRef must unwrap numeric unary + / postfix Phi and prove 0 pollution flows');
+
+      // 6. Universal 0..arr.length-1 array-validation loop invariant + adversarial negative controls.
+      const rLoopSafe = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = (p.get('path') || 'a.b').split('.');
+        for (let i = 0; i < parts.length; ++i) {
+          if (parts[i] === '__proto__' || parts[i] === 'prototype' || parts[i] === 'constructor') {
+            throw new Error('blocked');
+          }
+        }
+        let cur = {};
+        for (let j = 0; j < parts.length; ++j) {
+          cur = cur[parts[j]] || (cur[parts[j]] = {});
+        }
+        cur.polluted = p.get('v') || '';
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rLoopSafe.partial, false, 'universal validation loop must not be partial');
+      assertEqual(rLoopSafe.taintFlows.length, 0, 'universal 0..length-1 validation loop must prove 0 pollution flows');
+
+      const rLoopPosCtrl = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const parts = ['a', 'b'];
+        for (let i = 0; i < parts.length; ++i) {
+          if (parts[i] === '__proto__' || parts[i] === 'prototype' || parts[i] === 'constructor') {
+            throw new Error('blocked');
+          }
+        }
+        const dst = {};
+        let cur = dst;
+        for (let j = 0; j < parts.length; ++j) {
+          cur = cur[parts[j]] || (cur[parts[j]] = {});
+        }
+        cur.val = p.get('v') || '';
+        document.getElementById('out').innerHTML = dst.a.b.val || '';
+      `, { z3: false });
+      assert(rLoopPosCtrl.taintFlows.length >= 1, 'universal validation loop positive control must preserve normal taint (>= 1 flow)');
+
+      for (const [label, loopBody] of [
+        ['neg-continue-bypass', 'for (let i = 0; i < parts.length; ++i) { if (i === 0) continue; if (parts[i] === "__proto__" || parts[i] === "prototype" || parts[i] === "constructor") throw new Error("b"); }'],
+        ['neg-break-early', 'for (let i = 0; i < parts.length; ++i) { if (i === 0) break; if (parts[i] === "__proto__" || parts[i] === "prototype" || parts[i] === "constructor") throw new Error("b"); }'],
+        ['neg-stride-2', 'for (let i = 0; i < parts.length; i += 2) { if (parts[i] === "__proto__" || parts[i] === "prototype" || parts[i] === "constructor") throw new Error("b"); }'],
+        ['neg-start-1', 'for (let i = 1; i < parts.length; ++i) { if (parts[i] === "__proto__" || parts[i] === "prototype" || parts[i] === "constructor") throw new Error("b"); }'],
+        ['neg-double-inc', 'for (let i = 0; i < parts.length; ++i) { if (parts[i] === "__proto__" || parts[i] === "prototype" || parts[i] === "constructor") throw new Error("b"); i++; }'],
+        ['neg-mutating-helper', 'function mutate(a) { a[0] = "__proto__"; } for (let i = 0; i < parts.length; ++i) { if (parts[i] === "__proto__" || parts[i] === "prototype" || parts[i] === "constructor") throw new Error("b"); mutate(parts); }'],
+        ['neg-partial-guard-missing-constructor', 'for (let i = 0; i < parts.length; ++i) { if (parts[i] === "__proto__") throw new Error("b"); }'],
+      ]) {
+        const res = await api.analyze(`
+          const p = new URLSearchParams(location.search);
+          const parts = (p.get('path') || 'a.b').split('.');
+          ${loopBody}
+          let cur = {};
+          for (let j = 0; j < parts.length; ++j) {
+            cur = cur[parts[j]] || (cur[parts[j]] = {});
+          }
+          cur.polluted = p.get('v') || '';
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `, { z3: false });
+        assertEqual(res.partial, false, label + ' must not be partial');
+        assert(res.taintFlows.length >= 1, label + ' adversarial negative control MUST still report pollution (>= 1 flow)');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };
