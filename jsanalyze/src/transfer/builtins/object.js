@@ -8,7 +8,7 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const RX = require('../../regex.js');
-const { accessorClosures, classProtoParentId } = require('../primitives.js');
+const { accessorClosures, classProtoParentId, getFunctionById } = require('../primitives.js');
 const { noteAccessorClosures } = require('../effects.js');
 
 function createObjectBuiltins(deps) {
@@ -29,6 +29,52 @@ function createObjectBuiltins(deps) {
 
   function isConcreteRegex(v) {
     return !!(v && v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object' && RX.regexSourceOf(v.value));
+  }
+
+  function closureBuiltinProtoId(ctx, v) {
+    if (v && v.kind === D.V.CLOSURE && v.functionId && ctx && ctx.module) {
+      const fn = getFunctionById(ctx.module, v.functionId);
+      if (fn) {
+        if (fn.isAsync && fn.isGenerator) return 'builtin:AsyncGeneratorFunction.prototype';
+        if (fn.isGenerator) return 'builtin:GeneratorFunction.prototype';
+        if (fn.isAsync) return 'builtin:AsyncFunction.prototype';
+      }
+    }
+    return 'builtin:Function.prototype';
+  }
+
+  function builtinProtoParent(objId) {
+    if (typeof objId !== 'string' || !objId.startsWith('builtin:')) return undefined;
+    switch (objId) {
+      case 'builtin:Object.prototype':
+        return null;
+      case 'builtin:AsyncFunction.prototype':
+      case 'builtin:GeneratorFunction.prototype':
+      case 'builtin:AsyncGeneratorFunction.prototype':
+        return 'builtin:Function.prototype';
+      case 'builtin:Generator.prototype':
+        return 'builtin:Iterator.prototype';
+      case 'builtin:AsyncGenerator.prototype':
+        return 'builtin:AsyncIterator.prototype';
+      case 'builtin:Iterator.prototype':
+      case 'builtin:AsyncIterator.prototype':
+      case 'builtin:Array.prototype':
+      case 'builtin:Function.prototype':
+      case 'builtin:String.prototype':
+      case 'builtin:Number.prototype':
+      case 'builtin:Boolean.prototype':
+      case 'builtin:RegExp.prototype':
+      case 'builtin:BigInt.prototype':
+      case 'builtin:Symbol.prototype':
+      case 'builtin:Map.prototype':
+      case 'builtin:Set.prototype':
+      case 'builtin:Date.prototype':
+      case 'builtin:Error.prototype':
+      case 'builtin:Promise.prototype':
+        return 'builtin:Object.prototype';
+      default:
+        return undefined;
+    }
   }
 
   function isDefNullish(v) {
@@ -1725,7 +1771,11 @@ function createObjectBuiltins(deps) {
               if (typeof v.value === 'boolean') return D.objectRef('builtin:Boolean.prototype', 'Boolean', loc);
               if (typeof v.value === 'bigint') return D.objectRef('builtin:BigInt.prototype', 'BigInt', loc);
             }
-            if (v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall)) {
+            if (v && v.kind === D.V.CLOSURE) {
+              const pId = closureBuiltinProtoId(ctx, v);
+              return D.objectRef(pId, pId === 'builtin:Function.prototype' ? 'Function' : 'Object', loc);
+            }
+            if (v && (v.kind === D.V.BOUND_METHOD || v.boundCall)) {
               return D.objectRef('builtin:Function.prototype', 'Function', loc);
             }
             if (v && v.kind === D.V.ONE_OF) {
@@ -1747,12 +1797,6 @@ function createObjectBuiltins(deps) {
               if (v.objId === 'builtin:Object.prototype') {
                 return D.concrete(null, 'null', loc);
               }
-              if (v.objId === 'builtin:Array.prototype' || v.objId === 'builtin:Function.prototype' ||
-                  v.objId === 'builtin:String.prototype' || v.objId === 'builtin:Number.prototype' ||
-                  v.objId === 'builtin:Boolean.prototype' || v.objId === 'builtin:RegExp.prototype' ||
-                  v.objId === 'builtin:BigInt.prototype' || v.objId === 'builtin:Symbol.prototype') {
-                return D.objectRef('builtin:Object.prototype', 'Object', loc);
-              }
               const c = D.overlayGet(state.heap, v.objId);
               if (c) {
                 const protos = D.cellProtos(c);
@@ -1770,6 +1814,12 @@ function createObjectBuiltins(deps) {
                   }
                   return pAcc;
                 }
+              }
+              const bParent = builtinProtoParent(v.objId);
+              if (bParent !== undefined) {
+                return bParent === null
+                  ? D.concrete(null, 'null', loc)
+                  : D.objectRef(bParent, bParent === 'builtin:Function.prototype' ? 'Function' : 'Object', loc);
               }
               const classParentProto = classProtoParentId(state, v.objId);
               if (classParentProto !== undefined) {
@@ -3448,7 +3498,13 @@ function createObjectBuiltins(deps) {
           mayFalse = true;
           continue;
         }
-        if (cur.kind === D.V.CLOSURE || cur.kind === D.V.BOUND_METHOD || cur.boundCall) {
+        if (cur.kind === D.V.CLOSURE) {
+          const fnProto = closureBuiltinProtoId(ctx, cur);
+          if (protoId === fnProto || protoId === 'builtin:Function.prototype' || protoId === 'builtin:Object.prototype') mayTrue = true;
+          else mayFalse = true;
+          continue;
+        }
+        if (cur.kind === D.V.BOUND_METHOD || cur.boundCall) {
           if (protoId === 'builtin:Function.prototype' || protoId === 'builtin:Object.prototype') mayTrue = true;
           else mayFalse = true;
           continue;
@@ -3460,7 +3516,18 @@ function createObjectBuiltins(deps) {
         if (seen.has(cur.objId)) { mayFalse = true; continue; }
         seen.add(cur.objId);
         const cc = D.overlayGet(state.heap, cur.objId);
-        if (!cc) { unknown = true; continue; }
+        if (!cc) {
+          const bParent = builtinProtoParent(cur.objId);
+          if (bParent !== undefined) {
+            if (bParent === null) mayFalse = true;
+            else if (protoId && bParent === protoId) mayTrue = true;
+            else if (bParent === 'builtin:Object.prototype') mayFalse = true;
+            else work.push(D.objectRef(bParent, null, loc));
+            continue;
+          }
+          unknown = true;
+          continue;
+        }
         if (cc.kind === 'Proxy') {
           const chain = resolveProxyChain(state, cur, 'getPrototypeOf');
           if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {

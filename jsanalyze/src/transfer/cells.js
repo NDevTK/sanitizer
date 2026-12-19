@@ -166,6 +166,10 @@ function createCells(deps) {
     if (anyVal) {
       elemVals.push(anyVal);
     }
+    if (exactLen !== null && (anyVal || D.cellMeta(cell, 'widened')) &&
+        !(cell && cell.kind === 'TypedArray')) {
+      exactLen = null;
+    }
     numKeys.sort((a, b) => a - b);
     let _joinedComputed = false;
     let _joinedCache = null;

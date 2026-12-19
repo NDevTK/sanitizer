@@ -131,6 +131,12 @@
       <option value="just-camel-case-esm">External: just-camel-case 6.2.0 ESM Case Converter (Safe Key vs Tainted Label XSS)</option>
       <option value="p-timeout-esm">External: p-timeout 6.1.4 ESM Async Fetch Timeout (Fetch Trace + Banner XSS)</option>
       <option value="cva-esm">External: class-variance-authority 0.7.1 ESM Variants (Safe Button vs Attr XSS)</option>
+      <option value="tiny-invariant-esm">External: tiny-invariant 1.3.3 ESM Assertions (Allowlist Guard Safe vs Bio XSS)</option>
+      <option value="flatted-esm">External: flatted 3.3.2 ESM Circular JSON (Fetch Trace, Safe Graph vs Bio XSS)</option>
+      <option value="html-escaper-esm">External: html-escaper 3.0.3 ESM Escaper (escape Safe vs unescape &amp; href XSS)</option>
+      <option value="ulid-esm">External: ulid 2.3.0 ESM Monotonic IDs (Safe ulid() vs Tainted Note XSS)</option>
+      <option value="colord-esm">External: colord 2.9.3 ESM Colors (Safe toHex() vs Tainted Label XSS)</option>
+      <option value="big-js-esm">External: big.js 6.2.2 ESM Decimals (Safe Arithmetic vs Tainted Memo XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -195,6 +201,12 @@
       <option value="cve-braintree-sanitize-url-xss">Insecure: @braintree/sanitize-url 5.0.2 HTML-Entity &amp; Attr-Breakout XSS (CVE-2021-23648)</option>
       <option value="cve-marked-0319-sanitize">Insecure: Marked 0.3.19 Deprecated { sanitize: true } XSS (CVE-2018-1000210)</option>
       <option value="cve-jquery-341-html">Insecure: jQuery 3.4.1 Untrusted .html() -&gt; innerHTML &amp; Script Exec (CVE-2020-11022)</option>
+      <option value="cve-mustache-unsafe-templates">Insecure: Mustache 4.2.0 Triple-Stache {{{bio}}} &amp; URL-Context {{embed}} XSS (CWE-79)</option>
+      <option value="cve-deep-get-set-proto-pollution">Insecure: deep-get-set 1.1.0 Path Write Prototype Pollution -&gt; DOM XSS (CVE-2020-7715)</option>
+      <option value="cve-libnested-proto-pollution">Insecure: libnested 1.5.0 libnested.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28283)</option>
+      <option value="cve-deep-set-proto-pollution">Insecure: deep-set 1.0.1 deepSet() Prototype Pollution -&gt; DOM XSS (CVE-2020-28276)</option>
+      <option value="cve-set-deep-prop-proto-pollution">Insecure: set-deep-prop 1.0.0 setDeepProp() Prototype Pollution -&gt; DOM XSS (CVE-2021-23373)</option>
+      <option value="cve-patchmerge-proto-pollution">Insecure: patchmerge 1.0.1 patchmerge() Deep-Merge Prototype Pollution (CVE-2021-25916)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

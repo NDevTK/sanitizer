@@ -400,6 +400,12 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
   const out = Object.create(null);
   let sameAsA = !!ma;
   let sameAsB = !!mb;
+  let lastA = null;
+  let lastB = null;
+  let lastHasA = false;
+  let lastHasB = false;
+  let lastSameAsA = false;
+  let lastMerged = null;
   for (const k of keys) {
     const hasA = !!(ma && hasOwnProp(ma, k));
     const hasB = !!(mb && hasOwnProp(mb, k));
@@ -408,6 +414,8 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
     let merged;
     if (fa === fb) {
       merged = fa;
+    } else if (fa === lastA && fb === lastB && hasA === lastHasA && hasB === lastHasB && sameAsA === lastSameAsA) {
+      merged = lastMerged;
     } else {
       merged = isWidening ? widen(fa, fb, db) : comb(fa, fb, db);
       if (!merged.formula) {
@@ -431,11 +439,17 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
           }
         }
       }
-    }
-    if (hasA && merged !== ma[k] && valueEquivalentForMerge(merged, ma[k]) && sameAssumptionIds(merged, ma[k])) {
-      merged = ma[k];
-    } else if (!sameAsA && hasB && merged !== mb[k] && valueEquivalentForMerge(merged, mb[k]) && sameAssumptionIds(merged, mb[k])) {
-      merged = mb[k];
+      if (hasA && merged !== ma[k] && valueEquivalentForMerge(merged, ma[k]) && sameAssumptionIds(merged, ma[k])) {
+        merged = ma[k];
+      } else if (!sameAsA && hasB && merged !== mb[k] && valueEquivalentForMerge(merged, mb[k]) && sameAssumptionIds(merged, mb[k])) {
+        merged = mb[k];
+      }
+      lastA = fa;
+      lastB = fb;
+      lastHasA = hasA;
+      lastHasB = hasB;
+      lastSameAsA = sameAsA;
+      lastMerged = merged;
     }
     if (sameAsA && (!hasA || merged !== ma[k])) sameAsA = false;
     if (sameAsB && (!hasB || merged !== mb[k])) sameAsB = false;
@@ -753,10 +767,15 @@ function widenObject(a, b, pathA, pathB, opts) {
 function valueMapLeq(ma, mb, db, ignoreAssumptions) {
   if (ma === mb) return true;
   if (!ma) return true;
+  let lastA = null;
+  let lastB = null;
   for (const f in ma) {
     const va = ma[f] || bottom();
     const vb = (mb && mb[f]) || bottom();
+    if (va === vb || (va === lastA && vb === lastB)) continue;
     if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
+    lastA = va;
+    lastB = vb;
   }
   return true;
 }

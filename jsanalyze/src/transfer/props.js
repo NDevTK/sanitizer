@@ -1184,8 +1184,11 @@ function createProps(deps) {
     }
     if (obj.kind === D.V.OBJECT) {
       const cell = D.overlayGet(state.heap, obj.objId);
-      if (instr.propName === '__proto__' && cell && !hasOwn(cell.fields, '__proto__')) {
-        const protos = D.cellProtos(cell);
+      if (instr.propName === '__proto__' && (!cell || !hasOwn(cell.fields, '__proto__'))) {
+        if (obj.objId === 'builtin:Object.prototype') {
+          return D.concrete(null, 'null', loc);
+        }
+        const protos = cell ? D.cellProtos(cell) : [];
         if (protos.length > 0) {
           let pAcc = null;
           for (let pi = 0; pi < protos.length; pi++) {
@@ -1200,7 +1203,20 @@ function createProps(deps) {
           }
           return pAcc;
         }
-        return D.objectRef('builtin:Object.prototype', 'Object', loc);
+        if (obj.objId === 'builtin:AsyncFunction.prototype' ||
+            obj.objId === 'builtin:GeneratorFunction.prototype' ||
+            obj.objId === 'builtin:AsyncGeneratorFunction.prototype') {
+          return D.objectRef('builtin:Function.prototype', 'Function', loc);
+        }
+        if (obj.objId === 'builtin:Generator.prototype') {
+          return D.objectRef('builtin:Iterator.prototype', 'Object', loc);
+        }
+        if (obj.objId === 'builtin:AsyncGenerator.prototype') {
+          return D.objectRef('builtin:AsyncIterator.prototype', 'Object', loc);
+        }
+        if (cell || (typeof obj.objId === 'string' && obj.objId.startsWith('builtin:'))) {
+          return D.objectRef('builtin:Object.prototype', 'Object', loc);
+        }
       }
       // A member added to a class's prototype object after the class was
       // declared overrides the class-body method copied onto instances.
@@ -1427,6 +1443,19 @@ function createProps(deps) {
             if (any) return D.join(any, D.concrete(undefined, undefined, loc));
           }
           return D.concrete(undefined, undefined, loc);
+        }
+        // ECMA-262 §27.5.2 / §27.6.2: intrinsic `.prototype` links on
+        // `%GeneratorFunction.prototype%` and `%AsyncGeneratorFunction.prototype%`
+        // (and `%GeneratorPrototype%` / `%AsyncGeneratorPrototype%` methods).
+        if (obj.objId === 'builtin:GeneratorFunction.prototype' && instr.propName === 'prototype') {
+          return D.objectRef('builtin:Generator.prototype', 'Object', loc);
+        }
+        if (obj.objId === 'builtin:AsyncGeneratorFunction.prototype' && instr.propName === 'prototype') {
+          return D.objectRef('builtin:AsyncGenerator.prototype', 'Object', loc);
+        }
+        if ((obj.objId === 'builtin:Generator.prototype' || obj.objId === 'builtin:AsyncGenerator.prototype') &&
+            (instr.propName === 'next' || instr.propName === 'return' || instr.propName === 'throw')) {
+          return D.boundMethod('Generator', instr.propName, loc, obj.labels, obj.assumptionIds);
         }
         // No cell at all: an object the engine never saw initialised
         // (an empty prototype object, a lazily created function cell).
@@ -1909,8 +1938,19 @@ function createProps(deps) {
       if (fnHeapCell && fnHeapCell.fields && fnHeapCell.fields[instr.propName] !== undefined) {
         return fnHeapCell.fields[instr.propName];
       }
+      if (instr.propName === '__proto__') {
+        const fn = obj.functionId && ctx && ctx.module ? getFunctionById(ctx.module, obj.functionId) : null;
+        if (fn && fn.isAsync && fn.isGenerator) return D.objectRef('builtin:AsyncGeneratorFunction.prototype', 'Object', loc);
+        if (fn && fn.isGenerator) return D.objectRef('builtin:GeneratorFunction.prototype', 'Object', loc);
+        if (fn && fn.isAsync) return D.objectRef('builtin:AsyncFunction.prototype', 'Object', loc);
+        return D.objectRef('builtin:Function.prototype', 'Function', loc);
+      }
       if (instr.propName === 'prototype') {
-        // Every non-arrow JS function has an own `.prototype` object.
+        const fn = obj.functionId && ctx && ctx.module ? getFunctionById(ctx.module, obj.functionId) : null;
+        if (fn && fn.isAsync && !fn.isGenerator) {
+          return D.concrete(undefined, undefined, loc);
+        }
+        // Every constructible / generator JS function has an own `.prototype` object.
         const protoId = obj.fnCell + ':proto';
         return D.objectRef(protoId, 'Object', loc);
       }
@@ -4241,10 +4281,20 @@ function createProps(deps) {
             if (!hasSetter) {
               const oldFields = (cell && cell.fields) || Object.create(null);
               const nf = Object.create(null);
+              let lastPrev = undefined;
+              let lastJoined = undefined;
               for (let ki = 0; ki < key.values.length; ki++) {
                 const ks = String(key.values[ki]);
                 const prev = hasOwn(nf, ks) ? nf[ks] : oldFields[ks];
-                nf[ks] = prev !== undefined ? D.join(prev, val) : val;
+                if (prev === undefined || prev === val) {
+                  nf[ks] = val;
+                } else if (prev === lastPrev) {
+                  nf[ks] = lastJoined;
+                } else {
+                  lastPrev = prev;
+                  lastJoined = D.join(prev, val);
+                  nf[ks] = lastJoined;
+                }
               }
               const baseCell = cell || Object.freeze({
                 kind: 'object',

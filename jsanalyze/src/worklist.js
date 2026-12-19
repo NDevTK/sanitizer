@@ -180,7 +180,21 @@ async function yieldForAbort(ctx) {
 //     converge at the lattice level rather than spawning
 //     per-iteration variants.
 //   * Otherwise the newcomer is appended and `added` is true.
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin) {
+function readShrinkMeasure(state, cand) {
+  if (!state || !cand) return null;
+  if (cand.kind === 'reg') {
+    const v = D.getReg(state, cand.reg);
+    return (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value.length : null;
+  }
+  if (cand.kind === 'field') {
+    const c = state.heap ? D.overlayGet(state.heap, cand.objId) : null;
+    const v = c && c.fields ? c.fields[cand.prop] : null;
+    return (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value.length : null;
+  }
+  return null;
+}
+
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
@@ -222,17 +236,21 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     const newIdxNum = (newIdxV && newIdxV.kind === D.V.CONCRETE && typeof newIdxV.value === 'number')
       ? newIdxV.value : null;
     if (newIdxNum !== null) {
+      const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
       for (let i = 0; i < list.length; i++) {
         const existing = list[i];
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
         const exIdxV = D.getReg(existing, exactForInIdxReg);
         if (exIdxV && exIdxV.kind === D.V.CONCRETE && exIdxV.value === newIdxNum) {
-          // Preserve enclosing outer exact-loop indices (`noMergeRegs`) in
-          // nested loops (`for (r of list) for ([k, v] of Object.entries(r))`)
-          // so inner iteration `j` from outer `i = 2` never collapses with
-          // inner `j` from outer `i = 3` and widens the outer loop.
+          // Preserve enclosing outer exact-loop indices (`noMergeRegs`) and
+          // enclosing concrete string-shrink measures in nested loops so
+          // inner iteration `j` from outer step A never collapses with inner
+          // `j` from outer step B and widens the outer loop.
           let outerIdxMatches = true;
-          if (noMergeRegs) {
+          if (outerShrinkCand && newOuterLen !== null) {
+            if (readShrinkMeasure(existing, outerShrinkCand) !== newOuterLen) outerIdxMatches = false;
+          }
+          if (outerIdxMatches && noMergeRegs) {
             for (const nmr of noMergeRegs) {
               if (nmr === exactForInIdxReg) continue;
               const va = D.getReg(existing, nmr);
@@ -252,6 +270,44 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
       list.push(newState);
       return { added: true, variantIdx: list.length - 1 };
     }
+  }
+  // Well-founded concrete string-shrink loop bucketing: at most `initLen`
+  // buckets `0 <= len < initLen` (structurally bounded by the materialized
+  // pre-header concrete string). Re-arrivals at the same bucket `len` widen
+  // in place via `D.widenStates`, guaranteeing finite termination even for
+  // oscillating loops while preserving exact precision on scanners/parsers.
+  if (exactShrinkSpec) {
+    const { cand, len } = exactShrinkSpec;
+    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
+    for (let i = 0; i < list.length; i++) {
+      const existing = list[i];
+      if (!existing || existing._fromBlock !== newState._fromBlock) continue;
+      if (readShrinkMeasure(existing, cand) !== len) continue;
+      let outerIdxMatches = true;
+      if (noMergeRegs) {
+        for (const nmr of noMergeRegs) {
+          const va = D.getReg(existing, nmr);
+          const vb = D.getReg(newState, nmr);
+          if (va !== vb && !D.equals(va, vb)) { outerIdxMatches = false; break; }
+        }
+      }
+      if (!outerIdxMatches) continue;
+      const joined = D.widenStates(existing, newState, widenOpts);
+      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+        const mergedPath = D.widenPaths(existing.path, newState.path);
+        const pcChanged = existing.path !== mergedPath &&
+          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+        list[i] = D.deriveState(joined, {
+          _fromBlock: existing._fromBlock,
+          path: mergedPath,
+        });
+        return { added: pcChanged, variantIdx: i };
+      }
+      list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+      return { added: true, variantIdx: i };
+    }
+    list.push(newState);
+    return { added: true, variantIdx: list.length - 1 };
   }
   // Back-edge widening: fold into any variant with the same
   // _fromBlock regardless of (regs, heap) equality. Use the
@@ -1353,6 +1409,22 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
+  const shrinkLoopOfBlock = new Map();
+  const shrinkLoopSize = new Map();
+  for (const [bid] of backPreds) {
+    const blk = cfg.blocks.get(bid);
+    if (!blk || blk._exactForInIdx || exactArrLoops.has(bid)) continue;
+    const loopBlocks = collectNaturalLoopBlocks(bid);
+    if (!loopBlocks) continue;
+    const sz = loopBlocks.size;
+    for (const lb of loopBlocks) {
+      const prevSz = shrinkLoopSize.get(lb);
+      if (prevSz == null || sz < prevSz) {
+        shrinkLoopSize.set(lb, sz);
+        shrinkLoopOfBlock.set(lb, bid);
+      }
+    }
+  }
   const universalArrGuardLoops = new Map(); // hdrBid -> { idxReg, lenReg, arrReg, exitBid }
   const universalGuardLoopOfBlock = new Map(); // blockId -> hdrBid[]
   for (const [bid, meta] of exactArrLoops) {
@@ -1875,6 +1947,7 @@ function getFnCfgAnalysis(fn, cfg) {
     loopNoMergeRegs,
     exactForInLoopOfBlock,
     exactArrLoopOfBlock,
+    shrinkLoopOfBlock,
     universalArrGuardLoops,
     universalGuardLoopOfBlock,
     charScannerLoops,
@@ -1902,6 +1975,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // per-variant exit states for RETURN terminators.
   const variantOutStates = new Map();    // BlockId → Array<State>
   const variantOutFrom = new Map();      // BlockId → Array<BlockId | null>
+  const shrinkLoopStates = new Map();    // HeaderBlockId -> { locked, cands }
   const {
     defs,
     liveAfterPhis,
@@ -1914,6 +1988,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     loopNoMergeRegs,
     exactForInLoopOfBlock,
     exactArrLoopOfBlock,
+    shrinkLoopOfBlock,
     universalArrGuardLoops,
     universalGuardLoopOfBlock,
     charScannerLoops,
@@ -2606,7 +2681,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         exactOk = false;
         if (keysV && keysV.kind === D.V.OBJECT && keysV.objId) {
           const ac = D.overlayGet(baked.heap, keysV.objId);
-          if (ac && ac.fields && !D.cellMeta(ac, 'widened') &&
+          if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || keysV.typeName === 'Array')) {
             exactOk = true;
             for (let ki = 0; ki < maxLen; ki++) {
@@ -2655,7 +2730,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           exactLoopIdxReg = meta.idxReg;
         } else if (arrV.kind === D.V.OBJECT && arrV.objId) {
           const ac = D.overlayGet(baked.heap, arrV.objId);
-          if (ac && ac.fields && !D.cellMeta(ac, 'widened') &&
+          if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
             let allMat = true;
             for (let ki = 0; ki < maxLen; ki++) {
@@ -2668,6 +2743,79 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               isExactFiniteForInStep = true;
               exactLoopIdxReg = meta.idxReg;
             }
+          }
+        }
+      }
+    }
+    let exactShrinkSpec = null;
+    if (!isBackEdge && target && backPreds.has(blockId) && !target._exactForInIdx && !exactArrLoops.has(blockId)) {
+      let sls = shrinkLoopStates.get(blockId);
+      if (!sls) {
+        const cands = [];
+        const seenField = new Set();
+        const seenReg = new Set();
+        for (let ii = 0; ii < target.instructions.length; ii++) {
+          const ins = target.instructions[ii];
+          if (!ins || ins.op !== OP.PHI || ins.dest == null) continue;
+          const v = D.getReg(baked, ins.dest);
+          if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string' && v.value.length > 0 && !seenReg.has(ins.dest)) {
+            seenReg.add(ins.dest);
+            cands.push({ kind: 'reg', reg: ins.dest, objId: null, prop: null, initLen: v.value.length, dead: false });
+          }
+        }
+        const liveSet = liveAfterPhis.get(blockId);
+        if (liveSet) {
+          for (const lr of liveSet) {
+            const v = D.getReg(baked, lr);
+            if (!v || v.kind !== D.V.OBJECT || typeof v.objId !== 'string' ||
+                v.objId.startsWith('builtin:') || v.objId.startsWith('dom:')) continue;
+            const c = baked.heap ? D.overlayGet(baked.heap, v.objId) : null;
+            if (!c || !c.fields || c.kind === 'Array' || D.cellMeta(c, 'widened') || D.cellMeta(c, 'any')) continue;
+            for (const prop in c.fields) {
+              if (prop === 'length') continue;
+              const fv = c.fields[prop];
+              if (fv && fv.kind === D.V.CONCRETE && typeof fv.value === 'string' && fv.value.length > 0) {
+                const fk = v.objId + '\0' + prop;
+                if (!seenField.has(fk)) {
+                  seenField.add(fk);
+                  cands.push({ kind: 'field', reg: null, objId: v.objId, prop, initLen: fv.value.length, dead: false });
+                }
+              }
+            }
+          }
+        }
+        if (cands.length > 0) {
+          shrinkLoopStates.set(blockId, { locked: null, cands });
+        }
+      } else {
+        for (let ci = 0; ci < sls.cands.length; ci++) {
+          const c = sls.cands[ci];
+          if (c.dead) continue;
+          const curLen = readShrinkMeasure(baked, c);
+          if (curLen === null) c.dead = true;
+          else if (curLen > c.initLen) c.initLen = curLen;
+        }
+      }
+    } else if (isBackEdge && !isExactFiniteForInStep && shrinkLoopStates.has(blockId)) {
+      const sls = shrinkLoopStates.get(blockId);
+      if (sls.locked) {
+        if (!sls.locked.dead) {
+          const curLen = readShrinkMeasure(baked, sls.locked);
+          if (curLen !== null && curLen >= 0 && curLen < sls.locked.initLen) {
+            isExactFiniteForInStep = true;
+            exactShrinkSpec = { cand: sls.locked, len: curLen };
+          }
+        }
+      } else {
+        for (let ci = 0; ci < sls.cands.length; ci++) {
+          const c = sls.cands[ci];
+          if (c.dead) continue;
+          const curLen = readShrinkMeasure(baked, c);
+          if (curLen !== null && curLen >= 0 && curLen < c.initLen) {
+            sls.locked = c;
+            isExactFiniteForInStep = true;
+            exactShrinkSpec = { cand: c, len: curLen };
+            break;
           }
         }
       }
@@ -2754,6 +2902,21 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' && isBoundedLoopLen(lv)) {
           hdrIsExactNow = true;
         }
+      } else if (shrinkLoopStates.has(hdrBid)) {
+        const sls = shrinkLoopStates.get(hdrBid);
+        if (sls.locked) {
+          if (!sls.locked.dead) {
+            const cl = readShrinkMeasure(baked, sls.locked);
+            if (cl !== null && cl >= 0 && cl < sls.locked.initLen) hdrIsExactNow = true;
+          }
+        } else {
+          for (let ci = 0; ci < sls.cands.length; ci++) {
+            const c = sls.cands[ci];
+            if (c.dead) continue;
+            const cl = readShrinkMeasure(baked, c);
+            if (cl !== null && cl >= 0 && cl < c.initLen) { hdrIsExactNow = true; break; }
+          }
+        }
       }
       if (!hdrIsExactNow) latchJoin = true;
     }
@@ -2773,6 +2936,25 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         blockKeepDead = combined;
       }
     }
+    let outerShrinkCand = null;
+    if (exactLoopIdxReg) {
+      const encHdr = shrinkLoopOfBlock.get(blockId);
+      if (encHdr != null && encHdr !== blockId) {
+        const encSls = shrinkLoopStates.get(encHdr);
+        if (encSls) {
+          if (encSls.locked && !encSls.locked.dead) {
+            outerShrinkCand = encSls.locked;
+          } else if (!encSls.locked) {
+            for (let ci = 0; ci < encSls.cands.length; ci++) {
+              const c = encSls.cands[ci];
+              if (c.dead) continue;
+              const cl = readShrinkMeasure(baked, c);
+              if (cl !== null && cl >= 0 && cl < c.initLen) { outerShrinkCand = c; break; }
+            }
+          }
+        }
+      }
+    }
     const { added, variantIdx } = insertVariant(
       blockVariants, blockId, stamped,
       isBackEdge && widenAllowed,
@@ -2784,7 +2966,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctrlAfterPhis.get(blockId),
       ctrlProps,
       singleUseReadRegs,
-      latchJoin
+      latchJoin,
+      exactShrinkSpec,
+      outerShrinkCand
     );
 
     if (added) enqueueVariant(blockId, variantIdx);
@@ -2874,6 +3058,35 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           if (el && el.kind === D.V.CONCRETE && typeof el.value === 'string') {
             activeForInKey = el.value;
           }
+        }
+      }
+    }
+    if (activeForInKey === null) {
+      const shrinkHdr = shrinkLoopOfBlock.get(blockId);
+      const sls = shrinkHdr != null ? shrinkLoopStates.get(shrinkHdr) : null;
+      if (sls) {
+        let picked = null;
+        let pickedLen = null;
+        if (sls.locked && !sls.locked.dead) {
+          const cl = readShrinkMeasure(state, sls.locked);
+          if (cl !== null && cl >= 0 && cl <= sls.locked.initLen) {
+            picked = sls.locked;
+            pickedLen = cl;
+          }
+        } else if (!sls.locked) {
+          for (let ci = 0; ci < sls.cands.length; ci++) {
+            const c = sls.cands[ci];
+            if (c.dead) continue;
+            const cl = readShrinkMeasure(state, c);
+            if (cl !== null && cl >= 0 && cl < c.initLen) {
+              picked = c;
+              pickedLen = cl;
+              break;
+            }
+          }
+        }
+        if (picked && pickedLen !== null) {
+          activeForInKey = 'sl:' + shrinkHdr + ':' + pickedLen;
         }
       }
     }

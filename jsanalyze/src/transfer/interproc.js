@@ -3883,7 +3883,11 @@ function createInterproc(deps) {
             const merged = curVal.sanitizedFor && curVal.sanitizedFor.size > 0
               ? D.freezeSet([...curVal.sanitizedFor, ...added])
               : added;
-            out = D.setReg(out, argReg, D.withSanitizedFor(curVal, merged));
+            const sanVal = D.withSanitizedFor(curVal, merged);
+            out = D.setReg(out, argReg, sanVal);
+            if (callerFn && callerFn._defs) {
+              out = refineClosureCellIfRead(out, callerFn._defs, argReg, sanVal);
+            }
           }
         }
         if (hasParamTruthPostCond) {
@@ -4259,16 +4263,30 @@ function createInterproc(deps) {
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
     if (unwrapped.kind === D.V.DISJUNCT) {
+      const savedInstrThrew = ctx._instrThrew;
       let outState = null;
       let outVal = null;
+      let allThrew = unwrapped.variants.length > 0;
+      let anyThrew = false;
       for (const variant of unwrapped.variants) {
+        ctx._instrThrew = false;
         const r = await invokeCalleeValue(ctx, state, instr, variant, thisVal, args, loc, callOpts);
+        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+        if (vDefThrew) anyThrew = true;
+        else allThrew = false;
         outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+      }
+      ctx._instrThrew = allThrew ? true : savedInstrThrew;
+      if (anyThrew && !allThrew && outState) {
+        outState = D.setDefiniteThrow(outState, false);
+        outState = D.setMayThrow(outState, true);
       }
       return {
         state: outState || state,
-        value: outVal || D.concrete(undefined, undefined, loc),
+        value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)),
       };
     }
     const bound = unwrapBoundCall(unwrapped, thisVal, args);
@@ -4289,24 +4307,45 @@ function createInterproc(deps) {
           return { state, value: D.bottom() };
         }
         if (chain.revoked) state = markMayThrow(state);
+        const savedInstrThrew = ctx._instrThrew;
         let outState = null;
         let outVal = null;
+        const totalBranches = chain.traps.length + chain.targets.length;
+        let allThrew = totalBranches > 0;
+        let anyThrew = false;
         for (const tr of chain.traps) {
+          ctx._instrThrew = false;
           const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
           const r = await invokeCalleeValue(
             ctx, argArr.state, instr, tr.trap, tr.handler,
             [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
           );
+          const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+          if (vDefThrew) anyThrew = true;
+          else allThrew = false;
           outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          }
         }
         for (const tgt of chain.targets) {
+          ctx._instrThrew = false;
           const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
+          const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+          if (vDefThrew) anyThrew = true;
+          else allThrew = false;
           outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          }
         }
+        ctx._instrThrew = allThrew ? true : savedInstrThrew;
         if (outState) {
-          return { state: outState, value: outVal || D.concrete(undefined, undefined, loc) };
+          if (anyThrew && !allThrew) {
+            outState = D.setDefiniteThrow(outState, false);
+            outState = D.setMayThrow(outState, true);
+          }
+          return { state: outState, value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)) };
         }
         const reached = collectReachableHeapTaint(state, effArgs);
         return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
@@ -4344,7 +4383,17 @@ function createInterproc(deps) {
     }
     if (effCallee && TDB.builtinNameOf(ctx.typeDB, effCallee)) {
       const gRes = await applyBuiltinMethodCall(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
-      if (gRes) return gRes;
+      if (gRes) {
+        if (gRes.threw) {
+          const nextSt = markDefiniteThrow(
+            ctx, gRes.state, gRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+          );
+          return { state: nextSt, value: D.bottom() };
+        }
+        let nextSt = gRes.state;
+        if (gRes.mayThrow) nextSt = markMayThrow(nextSt);
+        return { state: nextSt, value: gRes.value };
+      }
     }
     const tdbRes = resolveCallReturnViaDB(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee, false);
     if (tdbRes) {

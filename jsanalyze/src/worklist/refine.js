@@ -1046,34 +1046,39 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         ? extractExactConcreteCollectionValues(state, D.getReg(state, def.thisArg), def.methodName, true)
         : null;
       if (excluded && excluded.length > 0) {
-        const argReg = def.args[0];
-        let argVal = D.getReg(state, argReg);
-        if (argVal && argVal.kind !== D.V.BOTTOM) {
-          let nextArg = argVal;
-          for (let ei = 0; ei < excluded.length && nextArg.kind !== D.V.BOTTOM; ei++) {
-            const ex = excluded[ei];
-            nextArg = D.refineNeq(nextArg, ex);
-            if (typeof ex === 'string' && nextArg && nextArg.kind !== D.V.BOTTOM) {
-              const isExactEx = (v) => !!(v && v.kind === D.V.OPAQUE && v.strPattern &&
-                typeof v.strPattern.exactLength === 'number' &&
-                v.strPattern.exactLength === ex.length &&
-                ((v.strPattern.prefix || '').length === ex.length ? (v.strPattern.prefix || '') === ex :
-                 (v.strPattern.suffix || '').length === ex.length && (v.strPattern.suffix || '') === ex));
-              if (nextArg.kind === D.V.DISJUNCT && Array.isArray(nextArg.variants)) {
-                const kept = nextArg.variants.filter(v => !isExactEx(v));
-                if (kept.length !== nextArg.variants.length) {
-                  nextArg = kept.length === 0 ? D.bottom() : D.disjunct(kept, nextArg.provenance);
+        let curArgReg = def.args[0];
+        const argSeen = new Set();
+        while (curArgReg != null && !argSeen.has(curArgReg)) {
+          argSeen.add(curArgReg);
+          const argVal = D.getReg(state, curArgReg);
+          if (argVal && argVal.kind !== D.V.BOTTOM) {
+            let nextArg = argVal;
+            for (let ei = 0; ei < excluded.length && nextArg.kind !== D.V.BOTTOM; ei++) {
+              const ex = excluded[ei];
+              nextArg = D.refineNeq(nextArg, ex);
+              if (typeof ex === 'string' && nextArg && nextArg.kind !== D.V.BOTTOM) {
+                const isExactEx = (v) => !!(v && v.kind === D.V.OPAQUE && v.strPattern &&
+                  typeof v.strPattern.exactLength === 'number' &&
+                  v.strPattern.exactLength === ex.length &&
+                  ((v.strPattern.prefix || '').length === ex.length ? (v.strPattern.prefix || '') === ex :
+                   (v.strPattern.suffix || '').length === ex.length && (v.strPattern.suffix || '') === ex));
+                if (nextArg.kind === D.V.DISJUNCT && Array.isArray(nextArg.variants)) {
+                  const kept = nextArg.variants.filter(v => !isExactEx(v));
+                  if (kept.length !== nextArg.variants.length) {
+                    nextArg = kept.length === 0 ? D.bottom() : D.disjunct(kept, nextArg.provenance);
+                  }
+                } else if (isExactEx(nextArg)) {
+                  nextArg = D.bottom();
                 }
-              } else if (isExactEx(nextArg)) {
-                nextArg = D.bottom();
               }
             }
+            if (nextArg !== argVal) {
+              state = D.setReg(state, curArgReg, nextArg);
+              state = refineClosureCellIfRead(state, defs, curArgReg, nextArg);
+            }
+            if (nextArg.kind === D.V.BOTTOM) return state;
           }
-          if (nextArg !== argVal) {
-            state = D.setReg(state, argReg, nextArg);
-            state = refineClosureCellIfRead(state, defs, argReg, nextArg);
-          }
-          if (nextArg.kind === D.V.BOTTOM) return state;
+          curArgReg = peelStringIdentityReg(state, defs, curArgReg);
         }
       }
       const facts = specialKeyFactsFromExcluded(excluded);
@@ -1941,6 +1946,23 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     state = D.setReg(state, varReg, refined);
     state = refineClosureCellIfRead(state, defs, varReg, refined);
   }
+  if (typeof lit === 'string' && refined && refined.kind !== D.V.BOTTOM) {
+    let curInner = peelStringIdentityReg(state, defs, varReg);
+    const eqSeen = new Set([varReg]);
+    while (curInner != null && !eqSeen.has(curInner)) {
+      eqSeen.add(curInner);
+      const iv = D.getReg(state, curInner);
+      if (iv && iv.kind !== D.V.BOTTOM) {
+        const nextIv = wantEq ? D.refineEq(iv, lit, db) : D.refineNeq(iv, lit);
+        if (nextIv !== iv) {
+          state = D.setReg(state, curInner, nextIv);
+          state = refineClosureCellIfRead(state, defs, curInner, nextIv);
+        }
+        if (nextIv && nextIv.kind === D.V.BOTTOM) return state;
+      }
+      curInner = peelStringIdentityReg(state, defs, curInner);
+    }
+  }
   const specialFact = (!wantEq && typeof lit === 'string') ? SPECIAL_KEY_FACT_SETS.get(lit) : null;
   if (specialFact && refined && refined.kind !== D.V.BOTTOM) {
     state = addGuardFacts(state, defs, varReg, specialFact);
@@ -2418,29 +2440,78 @@ function isStringReceiver(root) {
   return sawStr;
 }
 
+// ECMA-262 §22.1.3.28 (String.prototype.toString), §22.1.3.34
+// (String.prototype.valueOf), and §22.1.1.1 (String(s) on a primitive string):
+// on a definitely-primitive-string receiver whose builtin has not been tampered
+// with, these calls are the exact identity function (`s.toString() === s`), so
+// guard refinements proved on the call result hold identically on the inner
+// string register. Objects (which may carry stateful custom `toString`/`valueOf`)
+// and untyped `Opaque(null)` values never peel.
+function peelStringIdentityReg(state, defs, reg) {
+  if (!state || !defs || reg == null) return null;
+  const ctx = defs._ctx || null;
+  const d = defs.get(reg);
+  if (!d || d.op !== OP.CALL) return null;
+  if (calleeIsUserFunction(state, d) || builtinMethodTampered(ctx, state, d)) return null;
+  let innerReg = null;
+  let allowNullishStrip = false;
+  if ((d.methodName === 'toString' || d.methodName === 'valueOf') &&
+      d.thisArg != null && (!d.args || d.args.length === 0)) {
+    innerReg = d.thisArg;
+    allowNullishStrip = true;
+  } else if (d.calleeName === 'String' && d.thisArg == null &&
+             d.args && d.args.length === 1) {
+    const cv = d.callee != null ? D.getReg(state, d.callee) : null;
+    if (!cv || cv.kind !== D.V.OPAQUE || cv.typeName !== 'GlobalStringCtor') return null;
+    innerReg = d.args[0];
+    allowNullishStrip = false;
+  }
+  if (innerReg == null) return null;
+  const innerVal = D.getReg(state, innerReg);
+  if (!innerVal || innerVal.kind === D.V.BOTTOM) return null;
+  if (!isStringReceiver(innerVal)) return null;
+  if (!allowNullishStrip) {
+    const vars = D.disjunctVariants(innerVal);
+    if (vars.length === 0) return null;
+    for (let i = 0; i < vars.length; i++) {
+      const vv = vars[i];
+      if (vv && vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined)) return null;
+    }
+  }
+  return innerReg;
+}
+
 // Add guard-established fact tokens to the tainted value in `reg` (and
 // to the property it was read from, so re-reads inside the guarded
-// branch see them).
+// branch see them), peeling untampered primitive-string identity calls.
 function addGuardFacts(state, defs, reg, tokens) {
-  const v = D.getReg(state, reg);
-  if (!v || !v.labels || v.labels.size === 0) return state;
   const add = tokens instanceof Set ? tokens : new Set(tokens);
   if (add.size === 0) return state;
-  let next;
-  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-    // Calling a string guard method (`v.startsWith(...)` / `re.test(v)`)
-    // succeeds on the non-nullish variant(s): propagate facts onto each
-    // tainted variant.
-    next = D.disjunctMap(v, (vv) => {
-      if (!vv || !vv.labels || vv.labels.size === 0) return vv;
-      return D.withSanitizedFor(vv, TF.unionFacts(add, vv.sanitizedFor));
-    });
-  } else {
-    const merged = TF.unionFacts(add, v.sanitizedFor);
-    next = D.withSanitizedFor(v, merged);
+  let curReg = reg;
+  const seen = new Set();
+  while (curReg != null && !seen.has(curReg)) {
+    seen.add(curReg);
+    const v = D.getReg(state, curReg);
+    if (v && v.labels && v.labels.size > 0) {
+      let next;
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        // Calling a string guard method (`v.startsWith(...)` / `re.test(v)`)
+        // succeeds on the non-nullish variant(s): propagate facts onto each
+        // tainted variant.
+        next = D.disjunctMap(v, (vv) => {
+          if (!vv || !vv.labels || vv.labels.size === 0) return vv;
+          return D.withSanitizedFor(vv, TF.unionFacts(add, vv.sanitizedFor));
+        });
+      } else {
+        const merged = TF.unionFacts(add, v.sanitizedFor);
+        next = D.withSanitizedFor(v, merged);
+      }
+      state = D.setReg(state, curReg, next);
+      state = refineClosureCellIfRead(state, defs, curReg, next);
+    }
+    curReg = peelStringIdentityReg(state, defs, curReg);
   }
-  state = D.setReg(state, reg, next);
-  return refineClosureCellIfRead(state, defs, reg, next);
+  return state;
 }
 
 // A `URL` object passed a scheme check (`u.protocol === 'https:'`) or an

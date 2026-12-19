@@ -2068,11 +2068,10 @@ function widen(a, b, db, _memo) {
   if (a.kind === V.ONE_OF && (b.kind === V.ONE_OF || b.kind === V.CONCRETE) &&
       a.typeName === b.typeName) {
     const mergedSan = mergeSanitizedFor(a, b, db);
-    const aSet = new Set(a.values.map(canonKey));
     const bVals = b.kind === V.ONE_OF ? b.values : [b.value];
     let subsumed = true;
     for (let i = 0; i < bVals.length; i++) {
-      if (!aSet.has(canonKey(bVals[i]))) { subsumed = false; break; }
+      if (!_oneOfHasValue(a, bVals[i])) { subsumed = false; break; }
     }
     if (subsumed) {
       if (mergedLabels === (a.labels || EMPTY_LABELS) &&
@@ -2272,19 +2271,52 @@ function join(a, b, db, _memo) {
   }
   if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null);
+      const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
+      if (a.values.length > 8 && _oneOfHasValue(a, b.value)) {
+        return attachMeta(Object.freeze({
+          kind: V.ONE_OF, values: a.values, typeName: a.typeName,
+          provenance: mergeProvenance(a, b), labels: mergedLabels,
+        }), mergedIds, san);
+      }
+      return attachMeta(oneOf(a.values.concat([b.value]), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, san);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     if (b.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null);
+      const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
+      if (b.values.length > 8 && _oneOfHasValue(b, a.value)) {
+        return attachMeta(Object.freeze({
+          kind: V.ONE_OF, values: b.values, typeName: b.typeName,
+          provenance: mergeProvenance(a, b), labels: mergedLabels,
+        }), mergedIds, san);
+      }
+      return attachMeta(oneOf(b.values.concat([a.value]), b.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, san);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.typeName && a.typeName === b.typeName) {
-      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null);
+      const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
+      if (a.values === b.values) {
+        return attachMeta(Object.freeze({
+          kind: V.ONE_OF, values: a.values, typeName: a.typeName,
+          provenance: mergeProvenance(a, b), labels: mergedLabels,
+        }), mergedIds, san);
+      }
+      if (a.values.length === b.values.length && a.values.length > 8) {
+        let sameVals = true;
+        for (let i = 0; i < a.values.length; i++) {
+          if (!Object.is(a.values[i], b.values[i])) { sameVals = false; break; }
+        }
+        if (sameVals) {
+          return attachMeta(Object.freeze({
+            kind: V.ONE_OF, values: a.values, typeName: a.typeName,
+            provenance: mergeProvenance(a, b), labels: mergedLabels,
+          }), mergedIds, san);
+        }
+      }
+      return attachMeta(oneOf(a.values.concat(b.values), a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, san);
     }
     return disjunct([a, b], mergeProvenance(a, b));
   }
@@ -2527,6 +2559,32 @@ function _disjunctHasExact(d, v) {
   return _getDisjunctIndex(d).byKey.get(variantKey(v)) === v;
 }
 
+const _oneOfLookupCache = new WeakMap();
+function _getOneOfLookup(v) {
+  const vs = v.values;
+  let entry = _oneOfLookupCache.get(vs);
+  if (entry) return entry;
+  let allStrings = true;
+  for (let i = 0; i < vs.length; i++) {
+    if (typeof vs[i] !== 'string') { allStrings = false; break; }
+  }
+  const set = new Set();
+  if (allStrings) {
+    for (let i = 0; i < vs.length; i++) set.add(vs[i]);
+  } else {
+    for (let i = 0; i < vs.length; i++) set.add(canonKey(vs[i]));
+  }
+  entry = { allStrings, set };
+  _oneOfLookupCache.set(vs, entry);
+  return entry;
+}
+
+function _oneOfHasValue(v, rawVal) {
+  const entry = _getOneOfLookup(v);
+  if (entry.allStrings) return typeof rawVal === 'string' && entry.set.has(rawVal);
+  return entry.set.has(canonKey(rawVal));
+}
+
 function _leqCacheMap(db, ignoreAssumptions) {
   const root = ignoreAssumptions ? _leqCacheIgnore : _leqCacheExact;
   const dbKey = db || _DEFAULT_LEQ_DB;
@@ -2644,7 +2702,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     const av = a.value;
     const bvs = b.values;
     let matched = false;
-    if (typeof av !== 'object' || av === null) {
+    if (bvs.length > 8) {
+      matched = _oneOfHasValue(b, av);
+    } else if (typeof av !== 'object' || av === null) {
       for (let i = 0; i < bvs.length; i++) {
         if (Object.is(bvs[i], av)) { matched = true; break; }
       }
@@ -2659,10 +2719,17 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.values !== b.values) {
       if (a.values.length > b.values.length) return false;
-      const bkeys = new Set();
-      for (let i = 0; i < b.values.length; i++) bkeys.add(canonKey(b.values[i]));
-      for (let i = 0; i < a.values.length; i++) {
-        if (!bkeys.has(canonKey(a.values[i]))) return false;
+      const bLookup = _getOneOfLookup(b);
+      const avs = a.values;
+      if (bLookup.allStrings && a.typeName === 'string') {
+        const bset = bLookup.set;
+        for (let i = 0; i < avs.length; i++) {
+          if (!bset.has(avs[i])) return false;
+        }
+      } else {
+        for (let i = 0; i < avs.length; i++) {
+          if (!_oneOfHasValue(b, avs[i])) return false;
+        }
       }
     }
     return sanitizedForLeq(a, b, db);

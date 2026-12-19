@@ -1319,8 +1319,12 @@ function joinThrows(a, b, combine, db) {
   const pending = !ta.pending
     ? tb.pending
     : (!tb.pending ? ta.pending : combine(ta.pending, tb.pending, db));
-  const definite = !!(ta.definite || tb.definite);
-  const may = !!(ta.may || tb.may);
+  // `definite` is a must-throw property (true ⊑ false): only true when BOTH
+  // paths definitely throw. Joining a definitely-throwing path with a normal
+  // path yields a may-throw state (`definite: false, may: true`) so normal
+  // continuations are never spuriously killed.
+  const definite = !!(ta.definite && tb.definite);
+  const may = !!(ta.may || tb.may || (ta.definite !== tb.definite));
   if (pending === ta.pending && definite === ta.definite && may === ta.may) return ta;
   if (pending === tb.pending && definite === tb.definite && may === tb.may) return tb;
   if (!pending && !definite && !may) return EMPTY_THROWS;
@@ -1331,8 +1335,10 @@ function throwsLeq(a, b, db) {
   const ta = a || EMPTY_THROWS;
   const tb = b || EMPTY_THROWS;
   if (ta === tb) return true;
-  if (ta.definite && !tb.definite) return false;
-  if (ta.may && !tb.may) return false;
+  if (!ta.definite && tb.definite) return false;
+  const taMay = !!(ta.may || ta.definite);
+  const tbMay = !!(tb.may || tb.definite);
+  if (taMay && !tbMay) return false;
   if (ta.pending && ta.pending.kind !== V.BOTTOM) {
     if (!tb.pending || tb.pending.kind === V.BOTTOM) return false;
     if (!leq(ta.pending, tb.pending, db)) return false;
@@ -1344,8 +1350,10 @@ function throwsSubsume(bigger, smaller, db, ignoreAssumptions) {
   const tb = bigger || EMPTY_THROWS;
   const ts = smaller || EMPTY_THROWS;
   if (ts === tb) return true;
-  if (ts.definite && !tb.definite) return false;
-  if (ts.may && !tb.may) return false;
+  if (!ts.definite && tb.definite) return false;
+  const tsMay = !!(ts.may || ts.definite);
+  const tbMay = !!(tb.may || tb.definite);
+  if (tsMay && !tbMay) return false;
   if (ts.pending && ts.pending.kind !== V.BOTTOM) {
     if (!tb.pending || tb.pending.kind === V.BOTTOM) return false;
     if (!leq(ts.pending, tb.pending, db, null, ignoreAssumptions)) return false;
@@ -2105,12 +2113,16 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
           const ma = ca[mName];
           const mb = cb[mName];
           if (!ma || ma === mb) continue;
+          let lastA = null;
+          let lastB = null;
           for (const f in ma) {
             const va = ma[f] || bottom();
             const vb = (mb && mb[f]) || bottom();
-            if (va === vb) continue;
+            if (va === vb || (va === lastA && vb === lastB)) continue;
             if (!valuePreservesOpaqueTypes(va, vb)) return false;
             if (!valuePreservesSymFormula(va, vb)) return false;
+            lastA = va;
+            lastB = vb;
           }
         }
         return true;

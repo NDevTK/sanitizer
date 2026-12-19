@@ -2314,10 +2314,13 @@ function createArrayBuiltins(deps) {
               : (afterInfo.joinedElems || info.joinedElems);
             if (joined) {
               const nf = Object.create(null);
-              for (const k in afterInfo.fields) nf[k] = afterInfo.fields[k];
               let nextAbsent = afterCell.maybeAbsentFields ? new Set(afterCell.maybeAbsentFields) : null;
+              const isSparse = afterInfo.exactLen !== null && afterInfo.numKeys.length < afterInfo.exactLen;
+              const nextMeta = Object.assign(Object.create(null), afterCell.meta || null);
+              delete nextMeta.splitSource;
+              delete nextMeta.splitSep;
               if (afterInfo.exactLen !== null && afterInfo.exactLen <= 256) {
-                const isSparse = afterInfo.numKeys.length < afterInfo.exactLen;
+                for (const k in afterInfo.fields) nf[k] = afterInfo.fields[k];
                 for (let i = 0; i < afterInfo.exactLen; i++) {
                   nf[String(i)] = joined;
                   if (isSparse) {
@@ -2326,17 +2329,28 @@ function createArrayBuiltins(deps) {
                   }
                 }
               } else {
-                for (const k of afterInfo.numKeys) nf[String(k)] = joined;
-                nf['0'] = joined;
+                // Keep non-numeric own properties (including `length`) and summarize
+                // all array indices in `meta.any` (matching `toSorted`), avoiding
+                // thousands of identical duplicate slot copies on large arrays.
+                for (const k in afterInfo.fields) {
+                  if (!/^(?:0|[1-9]\d*)$/.test(k)) nf[k] = afterInfo.fields[k];
+                }
+                if (nextAbsent) {
+                  for (const ak of Array.from(nextAbsent)) {
+                    if (/^(?:0|[1-9]\d*)$/.test(ak)) nextAbsent.delete(ak);
+                  }
+                }
+                const elemVal = isSparse
+                  ? D.join(joined, D.concrete(undefined, undefined, loc))
+                  : joined;
+                nf['0'] = elemVal;
+                nextMeta.any = elemVal;
               }
-              const nextMeta = Object.assign(Object.create(null), afterCell.meta || null);
-              delete nextMeta.splitSource;
-              delete nextMeta.splitSep;
-              if (afterInfo.exactLen === null || afterInfo.exactLen > 256) nextMeta.any = joined;
               const baseObj = Object.assign({}, afterCell, { fields: Object.freeze(nf) });
               if (Object.keys(nextMeta).length > 0) baseObj.meta = Object.freeze(nextMeta);
               else delete baseObj.meta;
               if (nextAbsent && nextAbsent.size > 0) baseObj.maybeAbsentFields = D.freezeSet(nextAbsent);
+              else delete baseObj.maybeAbsentFields;
               state = replaceHeapCell(state, tv.objId, Object.freeze(baseObj), mutWeak);
             }
             return { state, value: tv };

@@ -1009,7 +1009,8 @@ const tests = [
       const sj = D.joinStates(s1, s2);
       assertEqual(D.stateLeq(s1, sj), true, 's1 <= join(s1, s2)');
       assertEqual(D.stateLeq(s2, sj), true, 's2 <= join(s1, s2)');
-      assertEqual(D.isDefiniteThrow(sj), true, 'definiteThrow join is upward-monotone boolean disjunction');
+      assertEqual(D.isDefiniteThrow(sj), false, 'definiteThrow is a must-throw property (true && false === false)');
+      assertEqual(D.isDefiniteThrow(D.joinStates(s2, D.setDefiniteThrow(s0, true))), true, 'definiteThrow join stays true when both paths definitely throw');
       assertEqual(D.mayThrow(sj), true, 'mayThrow join is disjunction');
       assertEqual(sj.mutationEpoch, 'e1', 'mutationEpoch join preserves epoch');
       const sc = D.clearThrows(sj);
@@ -7584,6 +7585,215 @@ const tests = [
       `, { z3: false });
       assertEqual(rRestMergeSafe.taintFlows.length, 0,
         'guarded variadic rest-param merge must prove 0 prototype-pollution flows');
+    },
+  },
+  {
+    name: 'design 67: O(N) OneOf/mkFolded, large-array sort meta.any soundness, dual must-throw exception lattice & Disjunct callee isolation, well-founded string-shrink stepping, generator/async intrinsic prototypes, & primitive-string toString/valueOf peeling (D81)',
+    async fn() {
+      const api = require('../src/index.js');
+      const D = require('../src/domain.js');
+
+      // 1. Exact Object.is(-0, +0) preservation in O(N) mkFolded & OneOf WeakMap leq/join/widen
+      const rNegZero = await api.analyze(`
+        const k = location.hash ? 0 : -0;
+        if (Object.is(k, -0)) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rNegZero.partial, false, 'mkFolded -0/+0 test must complete without partial');
+      assert(rNegZero.taintFlows.length >= 1, 'mkFolded must preserve -0 distinct from +0 under Object.is');
+      const oSmall = D.oneOf(['a', 'b'], 'string');
+      const oBig = D.oneOf(['a', 'b', 'c', 'd'], 'string');
+      assert(D.leq(oSmall, oBig), 'OneOf WeakMap leq must prove subset <= superset');
+      assert(!D.leq(oBig, oSmall), 'OneOf WeakMap leq must reject superset <= subset');
+      assert(D.widen(oBig, oSmall) === oBig, 'OneOf WeakMap widen must return existing superset by reference');
+      assertEqual(D.join(oBig, oSmall).values.join(','), 'a,b,c,d', 'OneOf join must preserve superset values');
+
+      // 2. Large-array Array.prototype.sort (>256 elements) meta.any deduplication & exactLen soundness
+      const rLargeSort = await api.analyze(`
+        const arr = [];
+        for (let i = 0; i < 300; i++) arr.push('item' + i);
+        arr.push(location.hash);
+        arr.sort();
+        document.body.innerHTML = arr.join(',');
+      `, { z3: false });
+      assertEqual(rLargeSort.partial, false, 'large-array sort must complete without partial');
+      assert(rLargeSort.taintFlows.length >= 1,
+        'large-array sort summarized into meta.any must preserve element taint through join()');
+      const rLargeSortForOf = await api.analyze(`
+        const arr = [];
+        for (let i = 0; i < 270; i++) arr.push('safe');
+        arr.push(location.hash);
+        arr.sort();
+        let out = '';
+        for (const item of arr) out += item;
+        document.body.innerHTML = out;
+      `, { z3: false });
+      assert(rLargeSortForOf.taintFlows.length >= 1,
+        'large-array sort summarized into meta.any must preserve element taint through for-of');
+
+      // 3. Dual must-throw exception lattice (joinThrows) & Disjunct callee _instrThrew isolation
+      const rMixedDisjThrow = await api.analyze(`
+        const fns = [
+          () => { throw new TypeError('nope'); },
+          (x) => x,
+        ];
+        const idx = location.search ? 0 : 1;
+        const fn = fns[idx];
+        const v = fn(location.hash);
+        document.body.innerHTML = v;
+      `, { z3: false });
+      assertEqual(rMixedDisjThrow.partial, false, 'mixed throwing/returning Disjunct callee must complete');
+      assert(rMixedDisjThrow.taintFlows.length >= 1,
+        'Disjunct callee with one throwing variant and one returning variant must NOT kill the surviving normal path');
+
+      const rAllDisjThrow = await api.analyze(`
+        const fns = [
+          () => { throw new TypeError('a'); },
+          () => { throw new RangeError('b'); },
+        ];
+        const idx = location.search ? 0 : 1;
+        fns[idx]();
+        document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rAllDisjThrow.taintFlows.length, 0,
+        'Disjunct callee where EVERY variant definitely throws must mark post-call sink unreachable (0 flows)');
+
+      // 4. Well-founded concrete string-shrink loop stepping (template parser + oscillating termination)
+      const rShrinkSafeVsUnsafe = await api.analyze(`
+        function esc(s) {
+          return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+        }
+        function render(tpl, view) {
+          let tail = tpl;
+          let out = '';
+          while (tail.length > 0) {
+            const idx = tail.indexOf('{{');
+            if (idx === -1) { out += tail; break; }
+            out += tail.slice(0, idx);
+            tail = tail.slice(idx + 2);
+            if (tail.startsWith('{')) {
+              const end = tail.indexOf('}}}');
+              const key = tail.slice(1, end);
+              out += view[key];
+              tail = tail.slice(end + 3);
+            } else {
+              const end = tail.indexOf('}}');
+              const key = tail.slice(0, end);
+              out += esc(view[key]);
+              tail = tail.slice(end + 2);
+            }
+          }
+          return out;
+        }
+        const p = new URLSearchParams(location.search);
+        const safeOut = render('<p>{{name}}</p>', { name: p.get('name') || '' });
+        const rawOut = render('<p>{{{bio}}}</p>', { bio: p.get('bio') || '' });
+        document.getElementById('a').innerHTML = safeOut;
+        document.getElementById('b').innerHTML = rawOut;
+      `, { z3: false });
+      assertEqual(rShrinkSafeVsUnsafe.partial, false, 'well-founded string-shrink tokenizer must complete');
+      assertEqual(rShrinkSafeVsUnsafe.taintFlows.length, 1,
+        'string-shrink tokenizer must prove {{name}} safe (0 flows) and flag {{{bio}}} (1 flow)');
+
+      // Adversarial termination control: oscillating string-shrink loop must widen & terminate cleanly
+      const rOscillatingShrink = await api.analyze(`
+        let s = 'abcdef';
+        let out = '';
+        while (s.length > 0) {
+          if (location.search) {
+            s = s.slice(1);
+            out += location.hash;
+          } else {
+            s = 'a' + s.slice(1);
+          }
+        }
+        document.body.innerHTML = out;
+      `, { z3: false });
+      assertEqual(rOscillatingShrink.partial, false,
+        'oscillating string-shrink loop must converge via widening without non-termination');
+      assert(rOscillatingShrink.taintFlows.length >= 1,
+        'oscillating string-shrink loop must soundly preserve taint');
+
+      // 5. ECMA-262 §27.5-27.7 GeneratorFunction / AsyncGeneratorFunction / AsyncFunction intrinsic prototypes
+      const rGenAsyncProtos = await api.analyze(`
+        const agIterProto = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
+        const gIterProto = Object.getPrototypeOf(Object.getPrototypeOf(function* () {}).prototype);
+        const afProto = Object.getPrototypeOf(async function () {});
+        const afHasNoProto = (async function () {}).prototype === undefined;
+        if (agIterProto && Object.getPrototypeOf(agIterProto) === Object.prototype &&
+            gIterProto && Object.getPrototypeOf(gIterProto) === Object.prototype &&
+            Object.getPrototypeOf(afProto) === Function.prototype &&
+            afHasNoProto &&
+            Function.prototype.isPrototypeOf(async function* () {})) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rGenAsyncProtos.partial, false, 'generator/async prototype chain check must complete');
+      assert(rGenAsyncProtos.taintFlows.length >= 1,
+        'ECMA-262 §27.5-27.7 Generator/AsyncGenerator/AsyncFunction prototype chains must resolve without TypeError');
+
+      // 6. ECMA-262 §22.1.3.28 / §22.1.3.34 / §22.1.1.1 primitive-string toString/valueOf/String peeling
+      const rPeelHelperSafe = await api.analyze(`
+        function isUnsafeKey(r) {
+          return ['__proto__', 'constructor', 'prototype'].includes(r.toString());
+        }
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const o = {};
+        if (!isUnsafeKey(k)) {
+          o[k] = { polluted: location.hash };
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rPeelHelperSafe.taintFlows.length, 0,
+        'helper guard calling includes(r.toString()) on primitive string must prove 0 prototype-pollution flows');
+
+      const rPeelValueOfSafe = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const o = {};
+        if (k.valueOf() !== '__proto__' && String(k) !== 'constructor' && k.toString() !== 'prototype') {
+          o[k] = { polluted: location.hash };
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rPeelValueOfSafe.taintFlows.length, 0,
+        'valueOf()/String()/toString() inequality guards on primitive strings must prove 0 flows');
+
+      // Adversarial negative-soundness controls: stateful object toString, tampered String.prototype.toString, shadowed String
+      const rAdvStatefulObj = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('k') || 'x';
+        let n = 0;
+        const tricky = { toString() { return n++ === 0 ? 'safe' : raw; } };
+        const o = {};
+        if (!['__proto__', 'constructor', 'prototype'].includes(tricky.toString())) {
+          o[tricky][raw] = location.hash;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rAdvStatefulObj.taintFlows.length >= 1,
+        'adversarial stateful object toString() must NEVER be peeled (>= 1 flow)');
+
+      const rAdvTamperedProto = await api.analyze(`
+        String.prototype.toString = function () { return 'safe'; };
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const o = {};
+        if (!['__proto__', 'constructor', 'prototype'].includes(k.toString())) {
+          o[k].polluted = location.hash;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rAdvTamperedProto.taintFlows.length >= 1,
+        'tampered String.prototype.toString must NEVER be peeled (>= 1 flow)');
+
+      const rAdvShadowString = await api.analyze(`
+        const String = () => 'safe';
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const o = {};
+        if (!['__proto__', 'constructor', 'prototype'].includes(String(k))) {
+          o[k].polluted = location.hash;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rAdvShadowString.taintFlows.length >= 1,
+        'shadowed local String() function must NEVER be peeled (>= 1 flow)');
     },
   },
 ];

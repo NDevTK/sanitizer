@@ -536,10 +536,32 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   }
 
   const mkFolded = (vals) => {
-    const uniq = [];
-    for (let i = 0; i < vals.length; i++) {
-      const rv = vals[i];
-      if (!uniq.some(u => Object.is(u, rv))) uniq.push(rv);
+    let uniq;
+    if (vals.length <= 1) {
+      uniq = vals;
+    } else if (vals.length <= 8) {
+      uniq = [];
+      for (let i = 0; i < vals.length; i++) {
+        const rv = vals[i];
+        let dup = false;
+        for (let j = 0; j < uniq.length; j++) {
+          if (Object.is(uniq[j], rv)) { dup = true; break; }
+        }
+        if (!dup) uniq.push(rv);
+      }
+    } else {
+      const seen = new Set();
+      let hasNegZero = false;
+      uniq = [];
+      for (let i = 0; i < vals.length; i++) {
+        const rv = vals[i];
+        if (rv === 0 && Object.is(rv, -0)) {
+          if (!hasNegZero) { hasNegZero = true; uniq.push(rv); }
+        } else if (!seen.has(rv)) {
+          seen.add(rv);
+          uniq.push(rv);
+        }
+      }
     }
     const lbls = (labels && labels.size > 0) ? labels : undefined;
     let out = uniq.length === 1
