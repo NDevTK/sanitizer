@@ -28,6 +28,7 @@
 <div class="toolbar">
   <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
   <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
+  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 241 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
   <select id="demoPreset" class="mode-select" title="Load a curated security analysis example">
     <option value="default" selected>Demo: Full Page</option>
     <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
@@ -406,6 +407,9 @@
 
 <!-- SRI hash verified against cdnjs monaco-editor@0.58.0; update when bumping Monaco CDN version. -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.58.0/min/vs/loader.min.js" crossorigin="anonymous" referrerpolicy="no-referrer" integrity="sha512-Xrk+VtxVtis3AIzDh70sjEKeTAUn8uIknvRAm1p/IBPi24a1VrcJBSSXgqigk9uCWK7jaq78w0VkHecA8AYnGQ=="></script>
+<script src="presets/external.js"></script>
+<script src="presets/insecure.js"></script>
+<script src="presets/index.js"></script>
 <script src="monaco-init.js"></script>
 </body>
 </html>

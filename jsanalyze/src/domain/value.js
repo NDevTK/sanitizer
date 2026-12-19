@@ -36,6 +36,8 @@ const {
   formulaHasSym,
   isTruthyOpaqueValue,
   SEMANTIC_FACETS,
+  mergeVia,
+  mergeProtoPath,
   mergeProductFacets,
   productFacetsLeq,
   attachProductFacets,
@@ -196,6 +198,50 @@ function withAssumptionIds(value, ids) {
 
 function withTypeNames(value, names) {
   return productWithTypeNames(value, names);
+}
+
+function withViaSingle(v, viaSteps) {
+  if (!v || v.kind === V.BOTTOM || !Array.isArray(viaSteps) || viaSteps.length === 0) return v;
+  const merged = mergeVia(v._via, viaSteps);
+  if (!merged || merged === v._via) return v;
+  const base = Object.assign({}, v);
+  base._via = merged;
+  return Object.freeze(base);
+}
+
+function withVia(value, viaSteps) {
+  if (!value || value.kind === V.BOTTOM || !Array.isArray(viaSteps) || viaSteps.length === 0) return value;
+  if (value.kind !== V.DISJUNCT) return withViaSingle(value, viaSteps);
+  return mapDisjunctOrApply(value, (v) => withViaSingle(v, viaSteps));
+}
+
+function collectVia(value) {
+  if (!value || value.kind === V.BOTTOM) return null;
+  let acc = value._via || null;
+  if (value.kind === V.DISJUNCT && Array.isArray(value.variants)) {
+    for (let i = 0; i < value.variants.length; i++) {
+      const v = value.variants[i];
+      if (v && v._via) acc = mergeVia(acc, v._via);
+    }
+  }
+  return acc;
+}
+
+function withProtoPathSingle(v, paths) {
+  if (!v || v.kind === V.BOTTOM || !paths) return v;
+  const arr = Array.isArray(paths) ? paths : [paths];
+  if (arr.length === 0) return v;
+  const merged = mergeProtoPath(v._protoPath, arr);
+  if (!merged || merged === v._protoPath) return v;
+  const base = Object.assign({}, v);
+  base._protoPath = merged;
+  return Object.freeze(base);
+}
+
+function withProtoPath(value, paths) {
+  if (!value || value.kind === V.BOTTOM || !paths) return value;
+  if (value.kind !== V.DISJUNCT) return withProtoPathSingle(value, paths);
+  return mapDisjunctOrApply(value, (v) => withProtoPathSingle(v, paths));
 }
 
 // --- Value constructors ---------------------------------------------------
@@ -369,6 +415,11 @@ function preserveValueMeta(orig, narrowed) {
   if (orig.assumptionIds && orig.assumptionIds.length > 0) out = withAssumptionIds(out, orig.assumptionIds);
   if (orig.sanitizedFor && orig.sanitizedFor.size > 0 && carriesFacts(out, out.labels)) {
     out = withSanitizedFor(out, orig.sanitizedFor);
+  }
+  if (orig._via && orig._via.length > 0) out = withVia(out, orig._via);
+  if (orig._protoPath && orig._protoPath.length > 0) out = withProtoPath(out, orig._protoPath);
+  if (typeof orig._keySourceSym === 'string' && orig._keySourceSym.length > 0 && !out._keySourceSym) {
+    out = Object.freeze(Object.assign({}, out, { _keySourceSym: orig._keySourceSym }));
   }
   return out;
 }
@@ -1267,6 +1318,11 @@ function disjunct(variants, provenance, db, _memo) {
     labels: labelsOut,
     assumptionIds: idsOut,
   };
+  let viaAcc = null;
+  for (let i = 0; i < unique.length; i++) {
+    if (unique[i] && unique[i]._via) viaAcc = mergeVia(viaAcc, unique[i]._via);
+  }
+  if (viaAcc && viaAcc.length > 0) env._via = viaAcc;
   if (unionTypes && unionTypes.size > 0) env.typeNames = freezeSet(unionTypes);
   else if (singleType) env.typeNames = freezeSet([singleType]);
   if (sanAcc && sanAcc.size > 0) env.sanitizedFor = sanAcc;
@@ -1702,6 +1758,22 @@ function collapseStrPatternPair(a, b, db) {
 
 // --- Lattice operations: widen, join, leq, equals -------------------------
 
+function attachWidenKeyAndVia(val, a, b) {
+  const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
+  const mForIn = SEMANTIC_FACETS.forInOf.merge(a, b);
+  const mVia = SEMANTIC_FACETS._via.merge(a, b);
+  const mProtoPath = SEMANTIC_FACETS._protoPath.merge(a, b);
+  const mKeySrc = SEMANTIC_FACETS._keySourceSym.merge(a, b);
+  if (!mOwn && !mForIn && !mVia && !mProtoPath && !mKeySrc) return val;
+  const ex = {};
+  if (mOwn) ex.ownKeyOf = mOwn;
+  if (mForIn) ex.forInOf = mForIn;
+  if (mVia) ex._via = mVia;
+  if (mProtoPath) ex._protoPath = mProtoPath;
+  if (mKeySrc) ex._keySourceSym = mKeySrc;
+  return Object.freeze(Object.assign({}, val, ex));
+}
+
 function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
   if (aList.length === 0 && bList.length === 0) return;
   if (aList.length > 0 && bList.length > 0) {
@@ -1739,14 +1811,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         const mIds = unionAssumptionIds(acc, cur);
         const mSan = mergeSanitizedFor(acc, cur, db);
         let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
-        const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(acc, cur);
-        const mForIn = SEMANTIC_FACETS.forInOf.merge(acc, cur);
-        if (mOwn || mForIn) {
-          const ex = {};
-          if (mOwn) ex.ownKeyOf = mOwn;
-          if (mForIn) ex.forInOf = mForIn;
-          nextAcc = Object.freeze(Object.assign({}, nextAcc, ex));
-        }
+        nextAcc = attachWidenKeyAndVia(nextAcc, acc, cur);
         acc = nextAcc;
       }
       if (opqTypeName === 'String') {
@@ -1770,14 +1835,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         const mIds = unionAssumptionIds(acc, cur);
         const mSan = mergeSanitizedFor(acc, cur, db);
         let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
-        const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(acc, cur);
-        const mForIn = SEMANTIC_FACETS.forInOf.merge(acc, cur);
-        if (mOwn || mForIn) {
-          const ex = {};
-          if (mOwn) ex.ownKeyOf = mOwn;
-          if (mForIn) ex.forInOf = mForIn;
-          nextAcc = Object.freeze(Object.assign({}, nextAcc, ex));
-        }
+        nextAcc = attachWidenKeyAndVia(nextAcc, acc, cur);
         acc = nextAcc;
       }
       out.push(acc);
@@ -2111,15 +2169,7 @@ function widen(a, b, db, _memo) {
       attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
       sp
     );
-    const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
-    const mForIn = SEMANTIC_FACETS.forInOf.merge(a, b);
-    if (mOwn || mForIn) {
-      const ex = {};
-      if (mOwn) ex.ownKeyOf = mOwn;
-      if (mForIn) ex.forInOf = mForIn;
-      widened = Object.freeze(Object.assign({}, widened, ex));
-    }
-    return widened;
+    return attachWidenKeyAndVia(widened, a, b);
   }
 
   // Direct subtype/supertype Opaque widening via TypeDB `extends` chain,
@@ -2143,21 +2193,16 @@ function widen(a, b, db, _memo) {
   // String / Boolean widening with plain primitive Opaque
   if (isStringSide(a) && isStringSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
-    let widened = attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
-    const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
-    const mForIn = SEMANTIC_FACETS.forInOf.merge(a, b);
-    if (mOwn || mForIn) {
-      const ex = {};
-      if (mOwn) ex.ownKeyOf = mOwn;
-      if (mForIn) ex.forInOf = mForIn;
-      widened = Object.freeze(Object.assign({}, widened, ex));
-    }
-    return widened;
+    const widened = attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+    return attachWidenKeyAndVia(widened, a, b);
   }
   if (isBoolSide(a) && isBoolSide(b)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
     if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
-      return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+      return attachWidenKeyAndVia(
+        attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+        a, b
+      );
     }
     return join(a, b, db);
   }
@@ -3092,6 +3137,7 @@ module.exports = {
   disjunct, disjunctMap, disjunctVariants, variantKey,
   join, joinMany, widen, leq, equals, truthiness,
   withLabels, withSanitizedFor, withFormula, withAssumptionIds, withTypeNames,
+  withVia, collectVia, withProtoPath,
   refineEq, refineNeq, refineNumericRange, refineByType, refineNotByType,
   refineInstanceof, refineNotInstanceof,
   inferTypeName, canonKey, valueFingerprint, commonStringPatternOfValues,

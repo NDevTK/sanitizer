@@ -65,6 +65,45 @@ header .hint { color: #888; font-size: 0.78rem; }
   border-radius: 3px;
   font-size: 0.78rem;
 }
+.toolbar .preset-search {
+  width: 185px;
+  background: #22262b;
+  outline: none;
+}
+.toolbar .preset-search:focus {
+  border-color: #317EFB;
+}
+.toolbar .preset-search::placeholder {
+  color: #7c828a;
+}
+.row-via {
+  margin-top: 0.25rem;
+  font-size: 0.76rem;
+  color: #f3c677;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+.row-via-badge {
+  background: rgba(243, 156, 18, 0.18);
+  border: 1px solid rgba(243, 156, 18, 0.45);
+  color: #f8c471;
+  border-radius: 3px;
+  padding: 0.05rem 0.35rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.row-via-loc {
+  color: #8ab4f8;
+  cursor: pointer;
+  text-decoration: underline dotted;
+}
+.row-via-loc:hover {
+  color: #b4d0ff;
+}
 
 /* Main 3-zone layout: sidebar | (editor + dock) */
 .main { display: flex; flex: 1; overflow: hidden; }

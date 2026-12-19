@@ -9262,6 +9262,349 @@ const tests = [
         'mutating a refined property on an Opaque object must invalidate stale refinedProps');
     },
   },
+  {
+    name: 'design 74: flow.via prototype-pollution provenance, executable PP PoC synthesis, createAnalyzer({ cacheModules }), dom-convert multi-HTML/same-line reuse, & modular analyzer presets (D88)',
+    async fn() {
+      const fs = require('fs');
+      const path = require('path');
+      const vm = require('vm');
+      const taintReport = require('../consumers/taint-report.js');
+      const domConvert = require('../consumers/dom-convert.js');
+
+      // 1. Engine `flow.via` contract: empty array on non-PP flows, exact
+      //    frozen `ViaStep` records on PP flows, builtin transform preservation,
+      //    inline HTML location remapping, and `serializeTrace` round-trip.
+      const rDirect = await api.analyze(`
+        document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rDirect.taintFlows.length, 1, 'direct flow emitted');
+      assert(Array.isArray(rDirect.taintFlows[0].via), 'flow.via must always be an array');
+      assertEqual(rDirect.taintFlows[0].via.length, 0, 'non-PP flow must have empty flow.via');
+      assert(Object.isFrozen(rDirect.taintFlows[0].via), 'flow.via must be frozen');
+
+      // Builtin transforms (`.trim()`, `[x].join('')`) & `Object.defineProperty` / `Object.assign` PP provenance.
+      const rTransformVia = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const target = ({})[qs.get('k')];
+        if (target && typeof target === 'object') {
+          Object.defineProperty(target, 'banner', { value: qs.get('v'), enumerable: true });
+        }
+        const cfg = {};
+        document.body.innerHTML = [String(cfg.banner || '').trim()].join('');
+      `, { z3: false });
+      assertEqual(rTransformVia.taintFlows.length, 1, 'defineProperty PP flow through trim+join');
+      assert(rTransformVia.taintFlows[0].via.length >= 1, 'defineProperty PP flow must carry flow.via');
+      assertEqual(rTransformVia.taintFlows[0].via[0].kind, 'prototype-pollution', 'via kind');
+      assertEqual(rTransformVia.taintFlows[0].via[0].target, 'Object.prototype', 'via target');
+      assertEqual(rTransformVia.taintFlows[0].via[0].property, 'banner', 'via property');
+      assert(Object.isFrozen(rTransformVia.taintFlows[0].via[0]), 'via step must be frozen');
+
+      // Inline HTML script location remapping on `flow.via[].writeLoc` & `readLoc` + serializeTrace round-trip.
+      const rHtmlVia = await api.analyze({
+        'page.html': [
+          '<!doctype html><html><body>',
+          '<div id="out"></div>',
+          '<script>',
+          'function merge(d, s) {',
+          '  for (const k in s) {',
+          '    if (typeof s[k] === "object" && s[k] !== null) { if (!d[k]) d[k] = {}; merge(d[k], s[k]); }',
+          '    else { d[k] = s[k]; }',
+          '  }',
+          '}',
+          'merge({}, JSON.parse(new URLSearchParams(location.search).get("cfg") || "{}"));',
+          'const cfg = {};',
+          'document.getElementById("out").innerHTML = cfg.banner || "";',
+          '</script></body></html>',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(rHtmlVia.taintFlows.length, 1, 'inline HTML PP flow');
+      assert(rHtmlVia.taintFlows[0].via.length >= 1, 'inline HTML PP flow has via');
+      assertEqual(rHtmlVia.taintFlows[0].via[0].writeLoc.file, 'page.html', 'writeLoc remapped to HTML file');
+      assert(rHtmlVia.taintFlows[0].via[0].writeLoc.line >= 6, 'writeLoc line remapped into HTML');
+      assertEqual(rHtmlVia.taintFlows[0].via[0].readLoc.file, 'page.html', 'readLoc remapped to HTML file');
+      assertEqual(rHtmlVia.taintFlows[0].via[0].readLoc.line, 12, 'readLoc line remapped to line 12');
+      const serRoundTrip = JSON.parse(JSON.stringify(api.query.serializeTrace(rHtmlVia)));
+      assertEqual(serRoundTrip.taintFlows[0].via[0].property, 'banner', 'serializeTrace preserves flow.via');
+      assert(api.query.value.INTERNAL_VALUE_KEYS.has('_via'), '_via stripped from ValueViews');
+      assert(api.query.value.INTERNAL_VALUE_KEYS.has('_protoPath'), '_protoPath stripped from ValueViews');
+      assert(api.query.value.INTERNAL_VALUE_KEYS.has('_keySourceSym'), '_keySourceSym stripped from ValueViews');
+
+      // 2. Real Node.js execution verification of synthesized prototype-pollution PoCs
+      //    across 5 distinct patterns (cleaning Object.prototype in finally!).
+      try {
+        // 2a. Deep merge (__proto__)
+        const repMerge = await taintReport.analyze(`
+          function merge(dst, src) {
+            for (const k in src) {
+              if (typeof src[k] === 'object' && src[k] !== null) {
+                if (!dst[k]) dst[k] = {};
+                merge(dst[k], src[k]);
+              } else { dst[k] = src[k]; }
+            }
+          }
+          const qs = new URLSearchParams(location.search);
+          merge({}, JSON.parse(qs.get('cfg') || '{}'));
+          const cfg = {};
+          document.body.innerHTML = cfg.banner || '';
+        `);
+        assertEqual(repMerge.flows.length, 1, 'deep-merge flow');
+        const pocMerge = repMerge.flows[0].poc;
+        assert(pocMerge.exploitUrl, 'deep-merge PoC must emit exploitUrl');
+        assert(pocMerge.reproducer.includes('// Via: prototype-pollution:'), 'reproducer includes Via comment');
+        assert(taintReport.render(repMerge).includes('via prototype-pollution:'), 'render includes via line');
+        const mergeExec = (dst, src) => {
+          for (const k in src) {
+            if (typeof src[k] === 'object' && src[k] !== null) {
+              if (!dst[k]) dst[k] = {};
+              mergeExec(dst[k], src[k]);
+            } else { dst[k] = src[k]; }
+          }
+        };
+        mergeExec({}, JSON.parse(new URL(pocMerge.exploitUrl).searchParams.get('cfg')));
+        assertEqual(({}).banner, pocMerge.payload, 'deep-merge PoC must actually pollute Object.prototype.banner');
+        delete Object.prototype.banner;
+
+        // 2b. __proto__ blocked -> constructor.prototype bypass
+        const repCtor = await taintReport.analyze(`
+          function merge(dst, src) {
+            for (const k in src) {
+              if (k === '__proto__') continue;
+              if (typeof src[k] === 'object' && src[k] !== null) {
+                if (!dst[k]) dst[k] = {};
+                merge(dst[k], src[k]);
+              } else { dst[k] = src[k]; }
+            }
+          }
+          const qs = new URLSearchParams(location.search);
+          merge({}, JSON.parse(qs.get('cfg') || '{}'));
+          const cfg = {};
+          document.body.innerHTML = cfg.banner || '';
+        `);
+        assertEqual(repCtor.flows.length, 1, 'ctor bypass flow');
+        const pocCtor = repCtor.flows[0].poc;
+        const mergeCtorExec = (dst, src) => {
+          for (const k in src) {
+            if (k === '__proto__') continue;
+            if (typeof src[k] === 'object' && src[k] !== null) {
+              if (!dst[k]) dst[k] = {};
+              mergeCtorExec(dst[k], src[k]);
+            } else { dst[k] = src[k]; }
+          }
+        };
+        mergeCtorExec({}, JSON.parse(new URL(pocCtor.exploitUrl).searchParams.get('cfg')));
+        assertEqual(({}).banner, pocCtor.payload, 'constructor.prototype bypass PoC must pollute Object.prototype.banner');
+        delete Object.prototype.banner;
+
+        // 2c. Dot-path setter (separate path + val params)
+        const repDot = await taintReport.analyze(`
+          function setPath(obj, p, val) {
+            const parts = p.split('.');
+            let cur = obj;
+            for (let i = 0; i < parts.length - 1; i++) {
+              if (!cur[parts[i]]) cur[parts[i]] = {};
+              cur = cur[parts[i]];
+            }
+            cur[parts[parts.length - 1]] = val;
+          }
+          const qs = new URLSearchParams(location.search);
+          setPath({}, qs.get('path'), qs.get('val'));
+          const cfg = {};
+          document.body.innerHTML = cfg.polluted || '';
+        `);
+        const pocDot = repDot.flows[0].poc;
+        const uDot = new URL(pocDot.exploitUrl);
+        const setPathExec = (obj, p, val) => {
+          const parts = p.split('.');
+          let cur = obj;
+          for (let i = 0; i < parts.length - 1; i++) {
+            if (!cur[parts[i]]) cur[parts[i]] = {};
+            cur = cur[parts[i]];
+          }
+          cur[parts[parts.length - 1]] = val;
+        };
+        setPathExec({}, uDot.searchParams.get('path'), uDot.searchParams.get('val'));
+        assertEqual(({}).polluted, pocDot.payload, 'dot-path PoC must pollute Object.prototype.polluted');
+        delete Object.prototype.polluted;
+
+        // 2d. Guarded postMessage deep merge (preserves concrete sibling guard + own __proto__)
+        const repMsg = await taintReport.analyze(`
+          function merge(dst, src) {
+            for (const k in src) {
+              if (typeof src[k] === 'object' && src[k] !== null) {
+                if (!dst[k]) dst[k] = {};
+                merge(dst[k], src[k]);
+              } else { dst[k] = src[k]; }
+            }
+          }
+          window.addEventListener('message', (ev) => {
+            const msg = ev.data;
+            if (msg && msg.mode === 'apply') {
+              merge({}, msg.data);
+              const cfg = {};
+              document.body.innerHTML = cfg.banner || '';
+            }
+          });
+        `);
+        const pocMsg = repMsg.flows[0].poc;
+        const msgVal = pocMsg.bindings.postMessage;
+        assertEqual(msgVal.mode, 'apply', 'guarded postMessage PoC preserves concrete mode guard');
+        assert(Object.prototype.hasOwnProperty.call(msgVal.data, '__proto__'), 'postMessage data carries own __proto__');
+        assert(pocMsg.reproducer.includes('JSON.parse('), 'postMessage reproducer wraps own __proto__ in JSON.parse');
+        mergeExec({}, msgVal.data);
+        assertEqual(({}).banner, pocMsg.payload, 'guarded postMessage PoC must pollute Object.prototype.banner');
+        delete Object.prototype.banner;
+
+        // 2e. JSON Pointer (.split('/').slice(1) -> leading '/')
+        const repPtr = await taintReport.analyze(`
+          function applyOp(obj, pointer, val) {
+            const parts = pointer.split('/').slice(1);
+            let cur = obj;
+            for (let i = 0; i < parts.length - 1; i++) {
+              if (!cur[parts[i]]) cur[parts[i]] = {};
+              cur = cur[parts[i]];
+            }
+            cur[parts[parts.length - 1]] = val;
+          }
+          const qs = new URLSearchParams(location.search);
+          applyOp({}, qs.get('op'), qs.get('val'));
+          const cfg = {};
+          document.body.innerHTML = cfg.banner || '';
+        `);
+        const pocPtr = repPtr.flows[0].poc;
+        const uPtr = new URL(pocPtr.exploitUrl);
+        assertEqual(uPtr.searchParams.get('op'), '/__proto__/banner', 'slice(1) pointer path includes leading /');
+        const applyOpExec = (obj, ptr, val) => {
+          const parts = ptr.split('/').slice(1);
+          let cur = obj;
+          for (let i = 0; i < parts.length - 1; i++) {
+            if (!cur[parts[i]]) cur[parts[i]] = {};
+            cur = cur[parts[i]];
+          }
+          cur[parts[parts.length - 1]] = val;
+        };
+        applyOpExec({}, uPtr.searchParams.get('op'), uPtr.searchParams.get('val'));
+        assertEqual(({}).banner, pocPtr.payload, 'JSON Pointer PoC must pollute Object.prototype.banner');
+        delete Object.prototype.banner;
+      } finally {
+        delete Object.prototype.banner;
+        delete Object.prototype.polluted;
+      }
+
+      // 3. `createAnalyzer({ cacheModules: true })`: option validation, IR module +
+      //    external-fetch caching, concurrency safety, cross-run isolation, and resetCache().
+      let threwCacheOpt = false;
+      try { api.createAnalyzer({ cacheModules: 'yes' }); }
+      catch (e) { threwCacheOpt = e instanceof TypeError; }
+      assert(threwCacheOpt, 'non-boolean cacheModules must throw TypeError');
+
+      let extFetchCalls = 0;
+      const mockFetch = async (url) => {
+        extFetchCalls++;
+        return {
+          ok: true,
+          status: 200,
+          url,
+          headers: { get: () => 'application/javascript' },
+          text: async () => 'export function wrap(s) { return "<b>" + s + "</b>"; }',
+        };
+      };
+      const cachedAnalyzer = api.createAnalyzer({
+        cacheModules: true,
+        profile: true,
+        z3: false,
+        fetchExternal: { fetch: mockFetch },
+      });
+      const cachedSrc = `
+        import { wrap } from "https://cdn.example.test/wrap.mjs";
+        document.body.innerHTML = wrap(location.hash);
+      `;
+      const ct1 = await cachedAnalyzer.analyze(cachedSrc);
+      assertEqual(extFetchCalls, 1, '1st call fetches external module once');
+      assertEqual(ct1.taintFlows.length, 1, '1st call finds flow');
+      assertEqual(ct1.stats.cache.moduleMisses, 1, '1st call module miss');
+      assertEqual(ct1.stats.cache.moduleHits, 0, '1st call 0 module hits');
+      assertEqual(ct1.stats.cache.externalMisses, 1, '1st call external miss');
+      assertEqual(ct1.stats.cache.externalHits, 0, '1st call 0 external hits');
+      assert(Object.isFrozen(ct1.stats.cache), 'trace.stats.cache must be frozen');
+
+      const ct2 = await cachedAnalyzer.analyze(cachedSrc);
+      assertEqual(extFetchCalls, 1, '2nd call reuses cached external module without re-fetching');
+      assertEqual(ct2.taintFlows.length, 1, '2nd call finds identical flow');
+      assertEqual(ct2.stats.cache.moduleHits, 1, '2nd call hits IR module cache');
+      assertEqual(ct2.stats.cache.moduleMisses, 0, '2nd call 0 module misses');
+      assertEqual(ct2.stats.cache.externalHits, 1, '2nd call hits external fetch cache');
+      assertEqual(ct2.stats.cache.externalMisses, 0, '2nd call 0 external misses');
+
+      // Concurrent calls must not collide on per-run summary caches.
+      const [concA, concB] = await Promise.all([
+        cachedAnalyzer.analyze(cachedSrc),
+        cachedAnalyzer.analyze(cachedSrc),
+      ]);
+      assertEqual(concA.taintFlows.length, 1, 'concurrent call A finds flow');
+      assertEqual(concB.taintFlows.length, 1, 'concurrent call B finds flow');
+      assertEqual(extFetchCalls, 1, 'concurrent calls share external cache');
+
+      // resetCache() invalidates both IR module & external caches.
+      cachedAnalyzer.resetCache();
+      const ct3 = await cachedAnalyzer.analyze(cachedSrc);
+      assertEqual(extFetchCalls, 2, 'after resetCache(), external module is fetched again');
+      assertEqual(ct3.stats.cache.moduleMisses, 1, 'after resetCache(), module misses again');
+      assertEqual(ct3.stats.cache.externalMisses, 1, 'after resetCache(), external misses again');
+      cachedAnalyzer.release();
+
+      // 4. `dom-convert` multi-HTML + same-line multiple `<script>` trace reuse.
+      const multiProj = {
+        'index.html': '<!doctype html><body><div id="a"></div><script>const m="<b>A</b>";</script><script>document.getElementById("a").innerHTML=m;</script></body>',
+        'about.html': '<!doctype html><body><div id="b"></div><script>document.getElementById("b").innerHTML="<i>B</i>";</script></body>',
+      };
+      const multiTrace = await api.analyze(multiProj, { z3: false });
+      const multiConv = await domConvert.convertProjectDetailed(multiProj, { trace: multiTrace });
+      assert(Object.entries(multiConv.files).some(([k, v]) => k.startsWith('index') && k.endsWith('.js') && v.includes('createElement')),
+        'same-line second <script> in index.html converted via trace reuse');
+      assert(Object.entries(multiConv.files).some(([k, v]) => k.startsWith('about') && k.endsWith('.js') && v.includes('createElement')),
+        'second HTML page about.html converted via trace reuse');
+
+      // 5. Modular `analyzer/presets/*` registry, exact 241-demo HTML parity,
+      //    searchable preset UI, compact `monaco-init.js`, and M22 compliance.
+      const repoRoot = path.resolve(__dirname, '../..');
+      const indexHtml = fs.readFileSync(path.join(repoRoot, 'analyzer/index.html'), 'utf8');
+      const monacoSrc = fs.readFileSync(path.join(repoRoot, 'analyzer/monaco-init.js'), 'utf8');
+      const extPresetSrc = fs.readFileSync(path.join(repoRoot, 'analyzer/presets/external.js'), 'utf8');
+      const insPresetSrc = fs.readFileSync(path.join(repoRoot, 'analyzer/presets/insecure.js'), 'utf8');
+      const idxPresetSrc = fs.readFileSync(path.join(repoRoot, 'analyzer/presets/index.js'), 'utf8');
+
+      assert(indexHtml.includes('id="presetSearch"'), 'index.html includes #presetSearch filter input');
+      assert(indexHtml.includes('src="presets/external.js"'), 'index.html loads presets/external.js');
+      assert(indexHtml.includes('src="presets/insecure.js"'), 'index.html loads presets/insecure.js');
+      assert(indexHtml.includes('src="presets/index.js"'), 'index.html loads presets/index.js');
+      assert(monacoSrc.split('\n').length < 4000, 'monaco-init.js must stay compact (< 4000 lines) after preset split');
+      assertEqual(monacoSrc.match(/\b(?:container|modalBody|el|div|panel)\w*\.innerHTML\s*=/g), null,
+        'monaco-init.js must maintain zero M22 innerHTML assignments');
+
+      const sb = { window: {} };
+      sb.globalThis = sb.window;
+      vm.runInNewContext(extPresetSrc, sb, { filename: 'external.js' });
+      vm.runInNewContext(insPresetSrc, sb, { filename: 'insecure.js' });
+      vm.runInNewContext(idxPresetSrc, sb, { filename: 'index.js' });
+      const bStart = monacoSrc.indexOf('var DEMO_PRESETS = {');
+      const bEnd = monacoSrc.indexOf('\n    var editor =', bStart);
+      const builtinMap = vm.runInNewContext(
+        '(function(){ var defaultInput = ""; ' + monacoSrc.slice(bStart, bEnd) + ' return DEMO_PRESETS; })()'
+      );
+      const allJsKeys = new Set([
+        ...Object.keys(builtinMap),
+        ...Object.keys(sb.window.SAN_CDN_PRESETS),
+      ]);
+      const selectM = indexHtml.match(/<select id="demoPreset"[^>]*>([\s\S]*?)<\/select>/);
+      assert(selectM, 'locate #demoPreset select in index.html');
+      const htmlKeys = new Set(Array.from(selectM[1].matchAll(/<option value="([^"]+)"/g)).map(m => m[1]));
+      assertEqual(allJsKeys.size, htmlKeys.size, 'exact preset count parity between HTML and JS registries');
+      for (const hk of htmlKeys) {
+        assert(allJsKeys.has(hk), 'HTML preset option `' + hk + '` must exist in JS registry');
+      }
+      assert(allJsKeys.size >= 241, 'expected at least 241 curated demos, got ' + allJsKeys.size);
+    },
+  },
 ];
 
 module.exports = { tests };

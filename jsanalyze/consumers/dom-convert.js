@@ -683,16 +683,25 @@ async function convertProjectDetailed(files, options) {
       const line = loc.line;
       const pos = loc.pos;
       let match = null;
-      for (let i = 0; i < list.length; i++) {
-        const o = list[i].origin;
-        if (typeof line === 'number' && line >= o.startLine && line <= o.endLine) {
-          match = list[i];
-          break;
+      // Match by exact byte-offset span first so multiple inline `<script>`
+      // tags on the same HTML line (e.g. minified HTML) map unambiguously.
+      if (typeof pos === 'number') {
+        for (let i = 0; i < list.length; i++) {
+          const o = list[i].origin;
+          if (pos >= o.posOffset && pos <= o.posOffset + o.bodyLen) {
+            match = list[i];
+            break;
+          }
         }
       }
-      if (!match && list.length === 1 && typeof pos === 'number') {
-        const o = list[0].origin;
-        if (pos >= o.posOffset && pos <= o.posOffset + o.bodyLen) match = list[0];
+      if (!match && typeof line === 'number') {
+        for (let i = 0; i < list.length; i++) {
+          const o = list[i].origin;
+          if (line >= o.startLine && line <= o.endLine) {
+            match = list[i];
+            break;
+          }
+        }
       }
       if (!match) return loc;
       const o = match.origin;
@@ -733,15 +742,39 @@ async function convertProjectDetailed(files, options) {
       const out = new Array(srcTrace.taintFlows.length);
       for (let i = 0; i < srcTrace.taintFlows.length; i++) {
         const f = srcTrace.taintFlows[i];
+        let nextSink = f && f.sink;
+        let flowChanged = false;
         if (f && f.sink && f.sink.location) {
           const nl = remapLoc(f.sink.location);
           if (nl !== f.sink.location) {
-            out[i] = Object.assign({}, f, { sink: Object.assign({}, f.sink, { location: nl }) });
-            changed = true;
-            continue;
+            nextSink = Object.assign({}, f.sink, { location: nl });
+            flowChanged = true;
           }
         }
-        out[i] = f;
+        let nextVia = f && f.via;
+        if (f && Array.isArray(f.via) && f.via.length > 0) {
+          let viaChanged = false;
+          const mappedVia = f.via.map((step) => {
+            if (!step) return step;
+            const nwl = step.writeLoc ? remapLoc(step.writeLoc) : step.writeLoc;
+            const nrl = step.readLoc ? remapLoc(step.readLoc) : step.readLoc;
+            if (nwl !== step.writeLoc || nrl !== step.readLoc) {
+              viaChanged = true;
+              return Object.assign({}, step, { writeLoc: nwl, readLoc: nrl });
+            }
+            return step;
+          });
+          if (viaChanged) {
+            nextVia = mappedVia;
+            flowChanged = true;
+          }
+        }
+        if (flowChanged) {
+          out[i] = Object.assign({}, f, { sink: nextSink, via: nextVia });
+          changed = true;
+        } else {
+          out[i] = f;
+        }
       }
       if (changed) nextFlows = out;
     }
@@ -780,11 +813,12 @@ async function convertProjectDetailed(files, options) {
     checkSignal();
     // Reuse a caller-supplied precomputed `options.trace` whenever every
     // user-JS file in this project is already represented unmodified in
-    // `options.trace.files` — including extracted inline `<script>` blocks
-    // (with disjoint HTML line ranges and no `<iframe srcdoc>`) and vendored
-    // external scripts (including ones whose ES import specifiers were rewritten
-    // in Stage 1) — remapping trace coordinates in O(trace) instead of
-    // running a redundant second whole-program `analyze()`.
+    // `options.trace.files` — including multi-page HTML projects, same-line
+    // extracted inline `<script>` blocks (matched by exact byte span when no
+    // `<iframe srcdoc>` is present), and vendored external scripts (including
+    // ones whose ES import specifiers were rewritten in Stage 1) — remapping
+    // trace coordinates in O(trace) instead of running a redundant second
+    // whole-program `analyze()`.
     const projectExtracted = [];
     const vendorUrlToLocal = new Map();
     const hasSrcdoc = !!(project.page && files[project.page] && /srcdoc\s*=/i.test(files[project.page]));
@@ -792,7 +826,6 @@ async function convertProjectDetailed(files, options) {
     let canReuseProjectTrace =
       options.trace != null &&
       options.trace.files != null &&
-      htmlPaths.length <= 1 &&
       !hasSrcdoc;
     if (canReuseProjectTrace) {
       for (let pi = 0; pi < project.order.length; pi++) {
@@ -822,10 +855,13 @@ async function convertProjectDetailed(files, options) {
         break;
       }
       if (canReuseProjectTrace && projectExtracted.length > 1) {
-        const sorted = projectExtracted.slice().sort((a, b) => a.origin.startLine - b.origin.startLine);
+        const sorted = projectExtracted.slice().sort((a, b) =>
+          (a.origin.file < b.origin.file ? -1 : (a.origin.file > b.origin.file ? 1 : a.origin.posOffset - b.origin.posOffset))
+        );
         for (let si = 1; si < sorted.length; si++) {
-          if (sorted[si].origin.file === sorted[si - 1].origin.file &&
-              sorted[si].origin.startLine <= sorted[si - 1].origin.endLine) {
+          const prev = sorted[si - 1].origin;
+          const cur = sorted[si].origin;
+          if (cur.file === prev.file && cur.posOffset < prev.posOffset + prev.bodyLen) {
             canReuseProjectTrace = false;
             break;
           }

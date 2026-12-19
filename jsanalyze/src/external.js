@@ -313,7 +313,7 @@ function readResponseTextBounded(resp, maxBytes, signal) {
   });
 }
 
-function createExternalLoader(options) {
+function createExternalLoader(options, sharedCache, profiler) {
   const opts = options || {};
   const signal = opts.signal != null ? opts.signal : null;
   if (signal !== null && (typeof signal !== 'object' || typeof signal.aborted !== 'boolean')) {
@@ -333,14 +333,34 @@ function createExternalLoader(options) {
     : DEFAULT_MAX_REDIRECTS;
   const headers = fetchObj.headers || undefined;
   const credentials = fetchObj.credentials !== undefined ? fetchObj.credentials : 'omit';
-  const fetchImpl = typeof fetchObj.fetch === 'function'
-    ? fetchObj.fetch
-    : (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
+  const customFetchFn = typeof fetchObj.fetch === 'function' ? fetchObj.fetch : null;
+  const fetchImpl = customFetchFn ||
+    (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
       ? globalThis.fetch.bind(globalThis)
       : null);
 
   const enabled = !!(loadExternal || fetchEnabled);
   const cache = new Map();
+
+  const getFnId = (fn) => {
+    if (!sharedCache || typeof fn !== 'function') return 'global';
+    let id = sharedCache.fnIds.get(fn);
+    if (id == null) {
+      id = ++sharedCache.nextFnId;
+      sharedCache.fnIds.set(fn, id);
+    }
+    return String(id);
+  };
+  const allowOriginsKey = allowOrigins
+    ? Array.from(allowOrigins).sort().join(',')
+    : '*';
+  const headersKey = headers && typeof headers === 'object'
+    ? JSON.stringify(Object.keys(headers).sort().map((k) => [k, headers[k]]))
+    : '';
+  const fetchSharedPrefix = sharedCache
+    ? ('fetch:' + getFnId(customFetchFn) + ':' + allowOriginsKey + ':' + maxBytes + ':' +
+       maxRedirects + ':' + String(credentials) + ':' + headersKey + ':')
+    : null;
 
   function fetchUrl(url) {
     checkAborted(signal);
@@ -377,6 +397,15 @@ function createExternalLoader(options) {
       cache.set(url, res);
       return res;
     }
+
+    const sharedKey = fetchSharedPrefix ? (fetchSharedPrefix + parsed.href) : null;
+    if (sharedKey && sharedCache.map.has(sharedKey)) {
+      if (profiler) profiler.cache.externalHits++;
+      const hitP = Promise.resolve(sharedCache.map.get(sharedKey));
+      cache.set(url, hitP);
+      return hitP;
+    }
+    if (sharedKey && profiler) profiler.cache.externalMisses++;
 
     let controller = null;
     let timer = null;
@@ -570,12 +599,14 @@ function createExternalLoader(options) {
                   error: 'response exceeds maxBytes limit (' + bodyRes.bytes + ' > ' + maxBytes + ')',
                 };
               }
-              return {
+              const outcome = Object.freeze({
                 status: 'fetched',
                 resolvedUrl: finalUrl,
                 source: bodyRes.text,
                 error: null,
-              };
+              });
+              if (sharedKey) sharedCache.map.set(sharedKey, outcome);
+              return outcome;
             },
             (err) => {
               cleanup();
@@ -627,43 +658,57 @@ function createExternalLoader(options) {
         (resolvedUrl || specifier) + '@' + ((meta && meta.fromFile) || '');
       let cp = cache.get(customKey);
       if (!cp) {
-        const customInfo = Object.freeze({
-          fromFile: (meta && meta.fromFile) || null,
-          kind,
-          isModule,
-          resolvedUrl,
-          integrity: (meta && meta.integrity) || null,
-          crossorigin: (meta && meta.crossorigin) || null,
-          signal,
-        });
-        cp = Promise.resolve().then(() => {
-          checkAborted(signal);
-          return loadExternal(specifier, customInfo);
-        }).then(
-          (val) => {
+        const sharedCustomKey = sharedCache
+          ? ('loader:' + getFnId(loadExternal) + ':' + customKey)
+          : null;
+        if (sharedCustomKey && sharedCache.map.has(sharedCustomKey)) {
+          if (profiler) profiler.cache.externalHits++;
+          cp = Promise.resolve(sharedCache.map.get(sharedCustomKey));
+          cache.set(customKey, cp);
+        } else {
+          if (sharedCustomKey && profiler) profiler.cache.externalMisses++;
+          const customInfo = Object.freeze({
+            fromFile: (meta && meta.fromFile) || null,
+            kind,
+            isModule,
+            resolvedUrl,
+            integrity: (meta && meta.integrity) || null,
+            crossorigin: (meta && meta.crossorigin) || null,
+            signal,
+          });
+          cp = Promise.resolve().then(() => {
             checkAborted(signal);
-            if (typeof val === 'string') {
-              return { status: 'fetched', resolvedUrl: resolvedUrl || specifier, source: val, error: null };
+            return loadExternal(specifier, customInfo);
+          }).then(
+            (val) => {
+              checkAborted(signal);
+              if (typeof val === 'string') {
+                const out = Object.freeze({ status: 'fetched', resolvedUrl: resolvedUrl || specifier, source: val, error: null });
+                if (sharedCustomKey) sharedCache.map.set(sharedCustomKey, out);
+                return out;
+              }
+              if (val && typeof val === 'object' && typeof val.source === 'string') {
+                const out = Object.freeze({ status: 'fetched', resolvedUrl: val.url || resolvedUrl || specifier, source: val.source, error: null });
+                if (sharedCustomKey) sharedCache.map.set(sharedCustomKey, out);
+                return out;
+              }
+              return null;
+            },
+            (err) => {
+              if ((signal && signal.aborted) || (err && err.name === 'AbortError')) {
+                cache.delete(customKey);
+                throw (err && err.name === 'AbortError' ? err : createAbortError(signal));
+              }
+              return {
+                status: 'fetch-failed',
+                resolvedUrl: resolvedUrl || specifier,
+                source: null,
+                error: err && err.message ? err.message : String(err),
+              };
             }
-            if (val && typeof val === 'object' && typeof val.source === 'string') {
-              return { status: 'fetched', resolvedUrl: val.url || resolvedUrl || specifier, source: val.source, error: null };
-            }
-            return null;
-          },
-          (err) => {
-            if ((signal && signal.aborted) || (err && err.name === 'AbortError')) {
-              cache.delete(customKey);
-              throw (err && err.name === 'AbortError' ? err : createAbortError(signal));
-            }
-            return {
-              status: 'fetch-failed',
-              resolvedUrl: resolvedUrl || specifier,
-              source: null,
-              error: err && err.message ? err.message : String(err),
-            };
-          }
-        );
-        cache.set(customKey, cp);
+          );
+          cache.set(customKey, cp);
+        }
       }
       const customOutcome = await cp;
       checkAborted(signal);

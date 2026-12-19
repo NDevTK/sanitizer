@@ -1516,7 +1516,135 @@ const SEMANTIC_FACETS = Object.freeze({
   _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
   _promiseRejectToken:  makeIdentityFacet('_promiseRejectToken', 'meta-only', false),
   _proxyRevokeTarget:   makeIdentityFacet('_proxyRevokeTarget', 'meta-only', false),
+
+  // Meta-only prototype-pollution & indirect-channel provenance steps.
+  // Merged by deduplicated union across joins/disjuncts; never affects `leq`
+  // or summary fingerprints; stripped from projected ValueViews by value-view.js
+  // and projected onto `TaintFlow.via` by sinks.js.
+  _via: Object.freeze({
+    name: '_via',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) {
+      return mergeVia(a && a._via, b && b._via);
+    },
+    leq() { return true; },
+    attach(out, val) {
+      if (val && val.length > 0) {
+        if (out._via === val) return false;
+        out._via = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, '_via')) {
+        delete out._via;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  // Meta-only prototype-access path tag (`'__proto__'`, `'constructor'`,
+  // `'constructor.prototype'`, `'Object.prototype'`, etc.) carried on built-in
+  // prototype / constructor references to report exact `keyPath` in `flow.via`.
+  _protoPath: Object.freeze({
+    name: '_protoPath',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) {
+      return mergeProtoPath(a && a._protoPath, b && b._protoPath);
+    },
+    leq() { return true; },
+    attach(out, val) {
+      if (val && val.length > 0) {
+        if (out._protoPath === val) return false;
+        out._protoPath = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, '_protoPath')) {
+        delete out._protoPath;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  // Meta-only originating object/collection symbol for enumerated keys
+  // (`for..in`, `Object.keys`, recursive opaque indexing) so prototype-
+  // pollution `flow.via[].writeKeySymbol` resolves back to the exact input
+  // symbol (e.g. `MessageEvent.data_0.data_2` or `URLSearchParams.get:cfg_2`).
+  _keySourceSym: Object.freeze({
+    name: '_keySourceSym',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) {
+      const sa = a && a._keySourceSym;
+      const sb = b && b._keySourceSym;
+      if (sa && sb) return sa === sb ? sa : null;
+      return sa || sb || null;
+    },
+    leq() { return true; },
+    attach(out, val) {
+      if (typeof val === 'string' && val.length > 0) {
+        if (out._keySourceSym === val) return false;
+        out._keySourceSym = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, '_keySourceSym')) {
+        delete out._keySourceSym;
+        return true;
+      }
+      return false;
+    },
+  }),
 });
+
+function viaStepKey(step) {
+  if (!step) return '';
+  const wl = step.writeLoc ? (step.writeLoc.file + ':' + step.writeLoc.pos) : '';
+  const rl = step.readLoc ? (step.readLoc.file + ':' + step.readLoc.pos) : '';
+  const kp = Array.isArray(step.keyPath) ? step.keyPath.join('.') : '';
+  return (step.kind || '') + '|' + (step.target || '') + '|' + (step.property || '') +
+    '|' + kp + '|' + wl + '|' + rl + '|' + (step.writeKeySymbol || '');
+}
+
+function mergeVia(va, vb) {
+  const hasA = Array.isArray(va) && va.length > 0;
+  const hasB = Array.isArray(vb) && vb.length > 0;
+  if (!hasA && !hasB) return null;
+  if (hasA && !hasB) return Object.isFrozen(va) ? va : Object.freeze(va.slice());
+  if (!hasA && hasB) return Object.isFrozen(vb) ? vb : Object.freeze(vb.slice());
+  if (va === vb) return va;
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < va.length; i++) {
+    const k = viaStepKey(va[i]);
+    if (!seen.has(k)) { seen.add(k); out.push(va[i]); }
+  }
+  let added = false;
+  for (let i = 0; i < vb.length; i++) {
+    const k = viaStepKey(vb[i]);
+    if (!seen.has(k)) { seen.add(k); out.push(vb[i]); added = true; }
+  }
+  if (!added && out.length === va.length && Object.isFrozen(va)) return va;
+  return Object.freeze(out);
+}
+
+function mergeProtoPath(pa, pb) {
+  const hasA = Array.isArray(pa) && pa.length > 0;
+  const hasB = Array.isArray(pb) && pb.length > 0;
+  if (!hasA && !hasB) return null;
+  if (hasA && !hasB) return Object.isFrozen(pa) ? pa : Object.freeze(pa.slice());
+  if (!hasA && hasB) return Object.isFrozen(pb) ? pb : Object.freeze(pb.slice());
+  if (pa === pb) return pa;
+  const seen = new Set(pa);
+  const out = pa.slice();
+  let added = false;
+  for (let i = 0; i < pb.length; i++) {
+    if (!seen.has(pb[i])) { seen.add(pb[i]); out.push(pb[i]); added = true; }
+  }
+  if (!added && Object.isFrozen(pa)) return pa;
+  return Object.freeze(out);
+}
 
 const TRUTHY_OPAQUE_TYPES = new Set([
   'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
@@ -1684,6 +1812,9 @@ module.exports = {
   isTruthyOpaqueValue,
   // Reduced product registry & combinators
   SEMANTIC_FACETS,
+  viaStepKey,
+  mergeVia,
+  mergeProtoPath,
   mergeProductFacets,
   productFacetsLeq,
   attachProductFacets,

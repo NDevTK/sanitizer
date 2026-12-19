@@ -54,6 +54,12 @@ module.exports = {
   mergeSanitizedFor: product.mergeSanitizedFor,
   withFormula: value.withFormula,
   withAssumptionIds: value.withAssumptionIds,
+  withVia: value.withVia,
+  collectVia: value.collectVia,
+  withProtoPath: value.withProtoPath,
+  mergeVia: product.mergeVia,
+  mergeProtoPath: product.mergeProtoPath,
+  viaStepKey: product.viaStepKey,
   withDomCell: heapMod.withDomCell,
   valueFormula: product.valueFormula,
   // Reduced Product Domain & covariant nominal type sets

@@ -312,10 +312,13 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap) {
 }
 
 // Boundary 2: per-unit worklist / fixpoint driver boundary.
-async function runUnitWalk(filename, trace, assumptions, walkFn) {
+async function runUnitWalk(filename, trace, assumptions, walkFn, onDone) {
   try {
-    return await walkFn();
+    const out = await walkFn();
+    if (onDone) onDone();
+    return out;
   } catch (e) {
+    if (onDone) onDone();
     if (e && e.name === 'AbortError') throw e;
     trace.partial = true;
     trace.warnings.push({
@@ -360,6 +363,54 @@ function makeCallbackBoundary(filename, trace, assumptions) {
   };
 }
 
+function createModuleCache() {
+  return {
+    modules: new Map(),
+    external: {
+      map: new Map(),
+      fnIds: new WeakMap(),
+      nextFnId: 0,
+    },
+  };
+}
+
+function computeUnitCacheKey(unit, workingFiles, options, importMap) {
+  const filename = unit.name;
+  const explicitSourceType = (options && options.sourceType) || '';
+  const esFlag = (unit.order
+    ? (!!unit.isEsModuleGroup || explicitSourceType === 'module')
+    : (explicitSourceType === 'module')) ? '1' : '0';
+  const imKey = importMap ? JSON.stringify(importMap) : '';
+  const parts = [filename, explicitSourceType, esFlag, imKey];
+  if (unit.order) {
+    parts.push('P:' + unit.order.length);
+    for (let i = 0; i < unit.order.length; i++) {
+      const p = unit.order[i];
+      const src = workingFiles[p];
+      if (src == null) continue;
+      parts.push(p + '\0' + src.length + '\0' + src);
+    }
+  } else {
+    const src = workingFiles[filename];
+    parts.push('S:' + (src == null ? 'null' : (src.length + '\0' + src)));
+  }
+  return parts.join('\x01');
+}
+
+// Clear every per-run interprocedural/constructor summary cache on a reused
+// lowered IR module while keeping pure CFG/liveness caches (`_defs`,
+// `_liveAfterPhis`, `_controlRelevant`, `_returnSpec`, …) intact.
+function resetModuleRunCaches(module) {
+  if (!module || !Array.isArray(module.functions)) return;
+  for (let i = 0; i < module.functions.length; i++) {
+    const fn = module.functions[i];
+    if (!fn) continue;
+    if (fn._summaryCache) delete fn._summaryCache;
+    if (fn._ctorSummaryCache) delete fn._ctorSummaryCache;
+    if (fn._hasStructCache) delete fn._hasStructCache;
+  }
+}
+
 /**
  * Analyze a JavaScript/HTML source string or multi-file project map.
  * Runs the 3-stage pipeline: prepare -> schedule -> finalize.
@@ -384,6 +435,10 @@ function makeCallbackBoundary(filename, trace, assumptions) {
  * @returns {Promise<object>} Trace object conforming to docs/API.md
  */
 async function analyze(input, options) {
+  return analyzeInternal(input, options, null);
+}
+
+async function analyzeInternal(input, options, moduleCache) {
   validateAnalyzeInput(input);
   validateAnalyzeOptions(options);
   options = options || {};
@@ -420,7 +475,14 @@ async function analyze(input, options) {
     externalImportSites,
     walkUnits,
     importMap,
-  } = await prepareAnalysis(files, options, trace, assumptions);
+  } = await prepareAnalysis(
+    files,
+    options,
+    trace,
+    assumptions,
+    moduleCache ? moduleCache.external : null,
+    profiler
+  );
   if (profiler) profiler.stages.prepareMs = Date.now() - tPrep0;
   checkAborted(signal);
 
@@ -453,9 +515,33 @@ async function analyze(input, options) {
     if (budgetState && checkBudget(budgetState, null, null, false)) break;
     const filename = unit.name;
     const tIr0 = profiler ? Date.now() : 0;
-    const module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+    let module = null;
+    let cacheEntry = null;
+    if (moduleCache) {
+      const unitKey = computeUnitCacheKey(unit, workingFiles, options, importMap);
+      const existing = moduleCache.modules.get(unitKey);
+      if (existing && !existing.busy) {
+        existing.busy = true;
+        cacheEntry = existing;
+        module = existing.module;
+        resetModuleRunCaches(module);
+        if (profiler) profiler.cache.moduleHits++;
+      } else {
+        if (profiler) profiler.cache.moduleMisses++;
+        module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+        if (module !== null && !existing) {
+          cacheEntry = { module, busy: true };
+          moduleCache.modules.set(unitKey, cacheEntry);
+        }
+      }
+    } else {
+      module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+    }
     if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
-    if (module === null) continue;
+    if (module === null) {
+      if (cacheEntry) cacheEntry.busy = false;
+      continue;
+    }
 
     if (module.assumptions && module.assumptions.length > 0) {
       for (const a of module.assumptions) {
@@ -486,8 +572,10 @@ async function analyze(input, options) {
     const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
 
     const tWalk0 = profiler ? Date.now() : 0;
+    const releaseCacheEntry = cacheEntry ? () => { cacheEntry.busy = false; } : null;
     const result = await runUnitWalk(filename, trace, assumptions, () =>
-      runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded)
+      runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded),
+      releaseCacheEntry
     );
     if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
     if (result === null) continue;
@@ -534,6 +622,10 @@ async function analyze(input, options) {
  * (or a caller-provided `SmtSolver` via `defaults.solver`). Safe for concurrent
  * multi-tenant / worker usage without sharing mutable solver cache state.
  *
+ * Pass `defaults.cacheModules: true` to reuse lowered IR modules and fetched
+ * external modules across calls on this analyzer instance (cleared by
+ * `resetCache()` and `release()`).
+ *
  * @param {object} [defaults]
  * @returns {{ solver: object, analyze: (input: string | Record<string, string>, opts?: object) => Promise<object>, resetCache: () => void, release: () => void }}
  */
@@ -546,12 +638,16 @@ function createAnalyzer(defaults) {
   if (cfg.isolatedSolver !== undefined && typeof cfg.isolatedSolver !== 'boolean') {
     throw new TypeError('createAnalyzer: defaults.isolatedSolver must be a boolean');
   }
+  if (cfg.cacheModules !== undefined && typeof cfg.cacheModules !== 'boolean') {
+    throw new TypeError('createAnalyzer: defaults.cacheModules must be a boolean');
+  }
   if (cfg.solverOptions !== undefined &&
       (typeof cfg.solverOptions !== 'object' || cfg.solverOptions === null || Array.isArray(cfg.solverOptions))) {
     throw new TypeError('createAnalyzer: defaults.solverOptions must be an object');
   }
   const ownedSolver = !cfg.solver && cfg.isolatedSolver !== false;
   const solver = cfg.solver || (ownedSolver ? Z3.createZ3Solver(cfg.solverOptions) : publicZ3);
+  const moduleCache = cfg.cacheModules === true ? createModuleCache() : null;
   return Object.freeze({
     solver,
     analyze(input, opts) {
@@ -560,12 +656,20 @@ function createAnalyzer(defaults) {
       }
       const merged = Object.assign({}, cfg, opts || {});
       if (!merged.solver) merged.solver = solver;
-      return analyze(input, merged);
+      return analyzeInternal(input, merged, moduleCache);
     },
     resetCache() {
+      if (moduleCache) {
+        moduleCache.modules.clear();
+        moduleCache.external.map.clear();
+      }
       if (solver && typeof solver.resetCache === 'function') solver.resetCache();
     },
     release() {
+      if (moduleCache) {
+        moduleCache.modules.clear();
+        moduleCache.external.map.clear();
+      }
       if (ownedSolver && solver && typeof solver.release === 'function') solver.release();
     },
   });

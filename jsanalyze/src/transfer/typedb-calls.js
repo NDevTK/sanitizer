@@ -631,6 +631,23 @@ function createTypedbCalls(deps) {
     if (trackedDomAcc && hasUntrackedDom) {
       result = D.join(trackedDomAcc, result, db);
     }
+    if (ctx && ctx._protoWrites && result && result.labels && result.labels.size > 0) {
+      let viaAcc = null;
+      const collectViaFrom = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return;
+        const vv = D.collectVia(v);
+        if (vv && vv.length > 0) viaAcc = viaAcc ? viaAcc.concat(vv) : vv.slice();
+      };
+      if (desc.preservesLabelsFromReceiver === true) collectViaFrom(thisValue);
+      if (desc.preservesLabelsFromArgs === true || desc.sanitizes) {
+        for (let ai = 0; ai < argValues.length; ai++) collectViaFrom(argValues[ai]);
+      } else if (typeof desc.preservesLabelsFromArg === 'number') {
+        collectViaFrom(argValues[desc.preservesLabelsFromArg]);
+      }
+      if (viaAcc && viaAcc.length > 0) {
+        result = D.withVia(result, viaAcc);
+      }
+    }
     if (desc.nullable === true) {
       result = D.disjunct([result, D.concrete(null, 'null', loc)], loc, db);
     }

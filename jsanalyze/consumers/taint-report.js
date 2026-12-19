@@ -91,11 +91,12 @@ const DEFAULT_DELIVERY_EMITTERS = {
   'postMessage:data': (value) => ({
     // `value` may be a string OR an object (when the flow's
     // path references multiple fields of `ev.data`). postMessage
-    // natively accepts any structured-clone-able value, so we
-    // pass it verbatim via JSON.stringify — no field-by-field
-    // serialisation needed.
+    // natively accepts any structured-clone-able value. When the
+    // object carries an own `"__proto__"` key (prototype-pollution
+    // PoC), wrap in `JSON.parse(...)` so JS object-literal syntax
+    // does not turn `"__proto__"` into `[[Prototype]]`.
     postload: [
-      '  w.postMessage(' + jsRepr(value) + ', "*");',
+      '  w.postMessage(' + jsReprPreservingOwnProto(value) + ', "*");',
     ],
   }),
   'postMessage:origin': (value) => ({
@@ -184,15 +185,37 @@ const DEFAULT_DELIVERY_EMITTERS = {
     note: '// NOTE: `history.state` is scoped to the target browsing context; calling ' +
           '`history.pushState(...)` in the opener does NOT populate `w.history.state` in ' +
           'a newly opened window. Run same-origin so `w.history.replaceState` + reload ' +
-          'delivers the state, or invoke `history.pushState(' + jsRepr(value) + ', "")` on the target page.',
+          'delivers the state, or invoke `history.pushState(' + jsReprPreservingOwnProto(value) + ', "")` on the target page.',
     postload: [
       '  // Same-origin only: populate w.history.state and reload the victim window.',
-      '  try { w.history.replaceState(' + jsRepr(value) + ', ""); w.location.reload(); } catch (e) {}',
+      '  try { w.history.replaceState(' + jsReprPreservingOwnProto(value) + ', ""); w.location.reload(); } catch (e) {}',
     ],
   }),
 };
 
 function jsRepr(v) {
+  return JSON.stringify(v);
+}
+
+function hasOwnProtoKey(v) {
+  if (!v || typeof v !== 'object') return false;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      if (hasOwnProtoKey(v[i])) return true;
+    }
+    return false;
+  }
+  const keys = Object.keys(v);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === '__proto__' || hasOwnProtoKey(v[keys[i]])) return true;
+  }
+  return false;
+}
+
+function jsReprPreservingOwnProto(v) {
+  if (hasOwnProtoKey(v)) {
+    return 'JSON.parse(' + JSON.stringify(JSON.stringify(v)) + ')';
+  }
   return JSON.stringify(v);
 }
 
@@ -247,16 +270,17 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
   if (!flow.pathFormula && !val) {
     const primary = attempts[0];
     const direct = buildDirectBindings(flow, primary.payload);
+    const shaped = shapeProtoPollutionBindings(direct, flow, primary.payload, symbolTable, sourceSchema, null);
     return {
       verdict: 'synthesised',
       payload: primary.payload,
-      bindings: direct.bindings,
-      deliveries: direct.deliveries,
+      bindings: shaped.bindings,
+      deliveries: shaped.deliveries,
       prerequisites: [],
       attempt: primary.name,
       witness: null,
-      note: 'direct attacker-controlled flow; attacker-supplied ' +
-        'source value equals the sink-arriving payload',
+      note: shaped.viaNote || ('direct attacker-controlled flow; attacker-supplied ' +
+        'source value equals the sink-arriving payload'),
     };
   }
 
@@ -384,15 +408,16 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     }
     if (!formula) {
       const direct = buildDirectBindings(flow, attempt.payload);
+      const shaped = shapeProtoPollutionBindings(direct, flow, attempt.payload, symbolTable, sourceSchema, null);
       return {
         verdict: 'synthesised',
         payload: attempt.payload,
-        bindings: direct.bindings,
-        deliveries: direct.deliveries,
+        bindings: shaped.bindings,
+        deliveries: shaped.deliveries,
         prerequisites: [],
         attempt: attempt.name,
         witness: null,
-        note: 'path and value are unconstrained; direct delivery',
+        note: shaped.viaNote || 'path and value are unconstrained; direct delivery',
       };
     }
     const splitGuards = SMT.addSplitDelimiterGuards(formula, symbolTable);
@@ -711,15 +736,16 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       const evaluated = SMT.evalSmtString(val.expr, witness);
       if (evaluated) finalPayload = evaluated;
     }
+    const shaped = shapeProtoPollutionBindings(split, flow, finalPayload, symbolTable, sourceSchema, witness);
     return {
       verdict: 'synthesised',
       payload: finalPayload,
-      bindings: split.bindings,
-      deliveries: split.deliveries,
-      prerequisites: split.prerequisites,
+      bindings: shaped.bindings,
+      deliveries: shaped.deliveries,
+      prerequisites: shaped.prerequisites,
       attempt: attempt.name,
       witness,
-      note: null,
+      note: shaped.viaNote || null,
     };
   }
 
@@ -968,6 +994,354 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
   return { bindings, deliveries, prerequisites };
 }
 
+// --- Prototype-pollution PoC shaping ---------------------------------------
+//
+// When `flow.via` contains a `prototype-pollution` step (written through
+// `__proto__` or `constructor.prototype` onto a built-in prototype and later
+// inherited at a gadget read), the raw sink payload alone is not enough to
+// trigger the pollution. Using only engine-produced provenance (`flow.via`,
+// `trace.symbolTable`, `trace.sourceSchema`, and the Z3 witness), shape the
+// delivery bindings into an executable payload:
+//
+//   * Separate path-key source (`writeKeySymbol` backed by a `splitRoot`,
+//     e.g. `path.split('.')` or `pointer.split('/').slice(1)`): emit the exact
+//     delimiter-joined key path (`"__proto__.prop"`, `"/__proto__/prop"`, or
+//     `"constructor.prototype.prop"`) alongside the value delivery.
+//   * Structured / JSON container source (deep-merge / recursive copy): wrap
+//     the payload in the polluted key chain (`{"__proto__":{"prop":payload}}`
+//     or `{"constructor":{"prototype":{"prop":payload}}}`) at the exact
+//     ancestor path (`basePath`), preserving any concrete guard fields solved
+//     by Z3 (e.g. `{"mode":"apply","data":{"__proto__":{"prop":payload}}}`).
+
+function primaryProtoPollutionStep(flow) {
+  const via = (flow && Array.isArray(flow.via)) ? flow.via : null;
+  if (!via || via.length === 0) return null;
+  let fallback = null;
+  let propFallback = null;
+  for (let i = 0; i < via.length; i++) {
+    const st = via[i];
+    if (!st || st.kind !== 'prototype-pollution') continue;
+    if (!fallback) fallback = st;
+    if (typeof st.property === 'string' && st.property.length > 0) {
+      if (!propFallback) propFallback = st;
+      const kp = Array.isArray(st.keyPath) ? st.keyPath : [];
+      if ((kp.length === 1 && kp[0] === '__proto__') ||
+          (kp.length === 2 && kp[0] === 'constructor' && kp[1] === 'prototype')) {
+        return st;
+      }
+    }
+  }
+  return propFallback || fallback;
+}
+
+function buildProtoKeyChain(pp) {
+  if (!pp || typeof pp.property !== 'string' || pp.property.length === 0) return null;
+  const kp = Array.isArray(pp.keyPath) ? pp.keyPath : [];
+  if (kp.length === 0) return null;
+  if (kp.length === 1 && kp[0] === '__proto__') {
+    return ['__proto__', pp.property];
+  }
+  if (kp.length === 2 && kp[0] === 'constructor' && kp[1] === 'prototype') {
+    return ['constructor', 'prototype', pp.property];
+  }
+  // Direct writes onto `Object.prototype.x = input` need no outer key wrapper.
+  if (kp.length === 1 && kp[0].indexOf('.prototype') >= 0) return null;
+  return kp.concat([pp.property]);
+}
+
+function defineOwnValue(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function setNestedOwnPath(rootObj, path, leafValue) {
+  let cur = rootObj;
+  for (let i = 0; i < path.length - 1; i++) {
+    const k = String(path[i]);
+    const existing = Object.prototype.hasOwnProperty.call(cur, k) ? cur[k] : null;
+    if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+      cur = existing;
+    } else {
+      const next = {};
+      defineOwnValue(cur, k, next);
+      cur = next;
+    }
+  }
+  if (path.length > 0) {
+    defineOwnValue(cur, String(path[path.length - 1]), leafValue);
+  }
+  return rootObj;
+}
+
+function cloneWithOwnProto(val) {
+  if (!val || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(cloneWithOwnProto);
+  const out = {};
+  const keys = Object.keys(val);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    defineOwnValue(out, k, cloneWithOwnProto(val[k]));
+  }
+  return out;
+}
+
+function symbolIsJsonEncoded(rootSym, symbolTable) {
+  if (!rootSym || !symbolTable) return false;
+  const rootMeta = symbolTable[rootSym];
+  if (rootMeta && rootMeta.jsonEncoded) return true;
+  for (const symName in symbolTable) {
+    const m = symbolTable[symName];
+    if (!m || !m.jsonEncoded) continue;
+    let cur = symName;
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      if (cur === rootSym) return true;
+      const cm = symbolTable[cur];
+      cur = cm && cm.parent ? cm.parent : null;
+    }
+  }
+  return false;
+}
+
+function resolveSplitKeyInfo(writeKeySymbol, symbolTable) {
+  if (!writeKeySymbol || !symbolTable) return null;
+  const meta = symbolTable[writeKeySymbol];
+  if (!meta) return null;
+  let rootMeta = null;
+  let leadOffset = 0;
+  if (meta.splitRoot && typeof meta.splitSep === 'string') {
+    rootMeta = meta;
+  } else if (meta.parent && symbolTable[meta.parent] &&
+      symbolTable[meta.parent].splitRoot &&
+      typeof symbolTable[meta.parent].splitSep === 'string') {
+    rootMeta = symbolTable[meta.parent];
+    leadOffset = typeof meta.splitIndex === 'number' && meta.splitIndex > 0 ? meta.splitIndex : 0;
+  }
+  if (!rootMeta) return null;
+  const sorts = rootMeta.splitSourceSorts || null;
+  const srcSyms = sorts ? Object.keys(sorts) : [];
+  const sourceSym = srcSyms.length > 0 ? srcSyms[0] : null;
+  return {
+    splitRoot: rootMeta.name || writeKeySymbol,
+    sep: rootMeta.splitSep,
+    leadOffset,
+    sourceSym,
+  };
+}
+
+function bindKeyForDelivery(d, bindings) {
+  const keyName = d.queryParam || d.storageKey || d.cookieKey;
+  if (keyName) return (d.label || 'attacker-input') + ':' + keyName;
+  const label = d.label || d.symbol || 'attacker-input';
+  if (!(label in bindings)) return label;
+  if (d.delivery && !(d.delivery in bindings)) return d.delivery;
+  return d.symbol || label;
+}
+
+function rebuildBindingsFromDeliveries(deliveries) {
+  const bindings = Object.create(null);
+  for (let i = 0; i < deliveries.length; i++) {
+    const d = deliveries[i];
+    const bk = bindKeyForDelivery(d, bindings);
+    bindings[bk] = d.value;
+  }
+  return bindings;
+}
+
+function dedupeGenericSearchDeliveries(deliveries) {
+  const hasSpecificSearch = new Set();
+  for (let i = 0; i < deliveries.length; i++) {
+    const d = deliveries[i];
+    if (d.delivery === 'location-search' && d.queryParam) {
+      hasSpecificSearch.add(d.label || '');
+    }
+  }
+  if (hasSpecificSearch.size === 0) return deliveries;
+  return deliveries.filter((d) =>
+    !(d.delivery === 'location-search' && !d.queryParam && hasSpecificSearch.has(d.label || ''))
+  );
+}
+
+function pathStartsWithPrefix(path, prefix) {
+  if (path.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (path[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+function isSyntheticZeroTail(path, startIdx) {
+  if (startIdx >= path.length) return false;
+  for (let i = startIdx; i < path.length; i++) {
+    if (path[i] !== '0') return false;
+  }
+  return true;
+}
+
+function describeViaStep(step) {
+  if (!step) return '';
+  const target = (step.target || 'Object.prototype') + (step.property ? '.' + step.property : '');
+  const kp = Array.isArray(step.keyPath) && step.keyPath.length > 0
+    ? JSON.stringify(step.keyPath)
+    : 'direct';
+  const parts = [(step.kind || 'via') + ': ' + target + ' via ' + kp];
+  if (step.writeLoc && step.writeLoc.file) {
+    parts.push('write ' + describeSite(step.writeLoc));
+  }
+  if (step.readLoc && step.readLoc.file) {
+    parts.push('read ' + describeSite(step.readLoc));
+  }
+  return parts.join(', ');
+}
+
+function shapeProtoPollutionBindings(split, flow, payload, symbolTable, schema, witness) {
+  const pp = primaryProtoPollutionStep(flow);
+  const ppKeys = buildProtoKeyChain(pp);
+  if (!pp || !ppKeys) {
+    return Object.assign({}, split, { viaNote: null });
+  }
+  symbolTable = symbolTable || {};
+  schema = schema || {};
+  const deliveries = (split.deliveries || []).map((d) => Object.assign({}, d));
+  const prerequisites = split.prerequisites || [];
+  const childToParent = buildChildToParentMap(schema, symbolTable);
+
+  // Case 1: Separate path-key source (`path.split('.')`, `ptr.split('/').slice(1)`).
+  const splitInfo = resolveSplitKeyInfo(pp.writeKeySymbol, symbolTable);
+  if (splitInfo && splitInfo.sourceSym) {
+    const keyParts = splitInfo.leadOffset > 0
+      ? new Array(splitInfo.leadOffset).fill('').concat(ppKeys)
+      : ppKeys;
+    const keyPathStr = keyParts.join(splitInfo.sep);
+    const srcMeta = symbolTable[splitInfo.sourceSym] || null;
+    const keyDeliv = {
+      label: (srcMeta && srcMeta.label) || 'url',
+      delivery: (srcMeta && srcMeta.delivery) || null,
+      queryParam: (srcMeta && srcMeta.queryParam) || null,
+      storageKey: (srcMeta && srcMeta.storageKey) || null,
+      cookieKey: (srcMeta && srcMeta.cookieKey) || null,
+      value: keyPathStr,
+      symbol: splitInfo.sourceSym,
+    };
+    const matchIdx = deliveries.findIndex((d) =>
+      (d.symbol && d.symbol === keyDeliv.symbol) ||
+      (d.delivery && d.delivery === keyDeliv.delivery &&
+        (d.queryParam || null) === keyDeliv.queryParam &&
+        (d.storageKey || null) === keyDeliv.storageKey &&
+        (d.cookieKey || null) === keyDeliv.cookieKey)
+    );
+    if (matchIdx >= 0) {
+      deliveries[matchIdx] = Object.assign({}, deliveries[matchIdx], { value: keyPathStr });
+    } else {
+      deliveries.push(keyDeliv);
+    }
+    const cleaned = dedupeGenericSearchDeliveries(deliveries);
+    return {
+      bindings: rebuildBindingsFromDeliveries(cleaned),
+      deliveries: cleaned,
+      prerequisites,
+      viaNote: 'prototype pollution (' + describeViaStep(pp) + '); synthesized key path `' + keyPathStr + '`',
+    };
+  }
+
+  // Case 2: Structured / JSON container source (deep-merge / object traversal).
+  let targetRoot = null;
+  let basePath = [];
+  if (pp.writeKeySymbol && symbolTable[pp.writeKeySymbol]) {
+    const anc = walkSymbolAncestry(pp.writeKeySymbol, childToParent);
+    targetRoot = anc.root;
+    basePath = anc.path.slice();
+    while (basePath.length > 0 && basePath[basePath.length - 1] === '0') {
+      basePath.pop();
+    }
+  }
+  const rootMeta = targetRoot ? (symbolTable[targetRoot] || null) : null;
+  let targetIdx = -1;
+  if (targetRoot) {
+    targetIdx = deliveries.findIndex((d) => d.symbol === targetRoot);
+  }
+  if (targetIdx < 0 && rootMeta) {
+    targetIdx = deliveries.findIndex((d) =>
+      d.delivery === (rootMeta.delivery || null) &&
+      (d.queryParam || null) === (rootMeta.queryParam || null) &&
+      (d.storageKey || null) === (rootMeta.storageKey || null) &&
+      (d.cookieKey || null) === (rootMeta.cookieKey || null)
+    );
+  }
+  if (targetIdx < 0) {
+    targetIdx = deliveries.findIndex((d) =>
+      (d.symbol && symbolIsJsonEncoded(d.symbol, symbolTable)) ||
+      d.delivery === 'postMessage:data' ||
+      d.delivery === 'history-state'
+    );
+  }
+  if (targetIdx < 0 && deliveries.length > 0) {
+    const specificIdx = deliveries.findIndex((d) => !!(d.queryParam || d.storageKey || d.cookieKey));
+    targetIdx = specificIdx >= 0 ? specificIdx : 0;
+  }
+
+  if (targetIdx < 0 && rootMeta) {
+    deliveries.push({
+      label: rootMeta.label || 'attacker-input',
+      delivery: rootMeta.delivery || null,
+      queryParam: rootMeta.queryParam || null,
+      storageKey: rootMeta.storageKey || null,
+      cookieKey: rootMeta.cookieKey || null,
+      value: null,
+      symbol: targetRoot,
+    });
+    targetIdx = deliveries.length - 1;
+  }
+  if (targetIdx < 0) {
+    return Object.assign({}, split, { viaNote: null });
+  }
+
+  const targetDelivery = deliveries[targetIdx];
+  if (!targetRoot && targetDelivery.symbol) targetRoot = targetDelivery.symbol;
+  const isStructuredDelivery = targetDelivery.delivery === 'postMessage:data' ||
+    targetDelivery.delivery === 'history-state';
+  const jsonEncoded = symbolIsJsonEncoded(targetRoot, symbolTable) || !isStructuredDelivery;
+
+  // Build the polluted object while preserving concrete guard fields from the
+  // Z3 witness (e.g. `if (msg.mode === "apply") merge({}, msg.data)`).
+  let containerObj = {};
+  if (witness && targetRoot) {
+    const keptEntries = [];
+    for (const sym of Object.keys(witness)) {
+      const anc = walkSymbolAncestry(sym, childToParent);
+      if (anc.root !== targetRoot || anc.path.length === 0) continue;
+      if (pathStartsWithPrefix(anc.path, basePath) && isSyntheticZeroTail(anc.path, basePath.length)) {
+        continue;
+      }
+      keptEntries.push({ path: anc.path, value: witness[sym] });
+    }
+    if (keptEntries.length > 0) {
+      const mat = materializeNestedTree(keptEntries);
+      if (mat && typeof mat === 'object' && !Array.isArray(mat)) {
+        containerObj = cloneWithOwnProto(mat);
+      }
+    }
+  } else if (targetDelivery.value && typeof targetDelivery.value === 'object' && !Array.isArray(targetDelivery.value)) {
+    containerObj = cloneWithOwnProto(targetDelivery.value);
+  }
+
+  setNestedOwnPath(containerObj, basePath.concat(ppKeys), payload);
+  targetDelivery.value = jsonEncoded ? JSON.stringify(containerObj) : containerObj;
+
+  const cleaned = dedupeGenericSearchDeliveries(deliveries);
+  return {
+    bindings: rebuildBindingsFromDeliveries(cleaned),
+    deliveries: cleaned,
+    prerequisites,
+    viaNote: 'prototype pollution (' + describeViaStep(pp) + ')',
+  };
+}
+
 // --- Reproducer emission ---------------------------------------------------
 
 function resolveDelivery(label, flow) {
@@ -1154,6 +1528,11 @@ function buildReproducer(flow, pocRecord, db, options) {
   body.push('  // Auto-generated PoC from jsanalyze.');
   emitCommentLines(body, 'Flow: ' + describeFlow(flow));
   emitCommentLines(body, 'Attempt: ' + (pocRecord.attempt || 'direct'));
+  if (flow && Array.isArray(flow.via) && flow.via.length > 0) {
+    for (let vi = 0; vi < flow.via.length; vi++) {
+      emitCommentLines(body, 'Via: ' + describeViaStep(flow.via[vi]));
+    }
+  }
   if (notes.length) {
     for (const n of notes) emitCommentLines(body, n);
   }
@@ -1403,6 +1782,11 @@ function render(report, opts) {
       const poc = f.poc && f.poc.payload != null ? '  payload: ' + f.poc.payload : '';
       lines.push('    ' + (loc ? loc.file + ':' + loc.line : '?') +
         '  ->  ' + ((f.sink && f.sink.prop) || '?') + poc);
+      if (Array.isArray(f.via) && f.via.length > 0) {
+        for (let vi = 0; vi < f.via.length; vi++) {
+          lines.push('      via ' + describeViaStep(f.via[vi]));
+        }
+      }
     }
   }
   if (report.escapes && report.escapes.length > 0) {

@@ -262,6 +262,7 @@
         location: sinkLoc ? { line: sinkLoc.line || 0, col: sinkLoc.col || 0 } : null,
         conditions: conditions,
         assumptions: assumptionsFor(f.assumptionIds, byId),
+        via: Array.isArray(f.via) ? f.via : [],
         path: pathRec ? { steps: pathRec.steps || [] } : null,
         // PoC record from the taint-report consumer. Shape:
         //   { verdict, payload, attempt, bindings, reproducer, note }

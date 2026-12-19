@@ -22,6 +22,9 @@ const _INTERNAL_VALUE_KEY_LIST = Object.freeze([
   '_proxyRevokeTarget',
   '_refinementEpoch',
   '_protoCell',
+  '_via',
+  '_protoPath',
+  '_keySourceSym',
   'fnCell',
 ]);
 const INTERNAL_VALUE_KEYS = new Set(_INTERNAL_VALUE_KEY_LIST);

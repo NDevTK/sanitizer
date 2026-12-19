@@ -2438,6 +2438,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           if (v.singletonKeyId) extra.singletonKeyId = v.singletonKeyId;
           if (v.ownKeyOf) extra.ownKeyOf = v.ownKeyOf;
           if (v.forInOf) extra.forInOf = v.forInOf;
+          if (v._via && v._via.length > 0) extra._via = v._via;
+          if (v._keySourceSym) extra._keySourceSym = v._keySourceSym;
           return Object.freeze(Object.assign({}, o, extra));
         }
         let c = D.concrete(lit, litType === 'null' || litType === 'undefined' ? undefined : litType, v.provenance, v.labels);
@@ -2446,6 +2448,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         if (v.sanitizedFor && c.labels && c.labels.size > 0) {
           c = D.withSanitizedFor(c, v.sanitizedFor);
         }
+        if (v._via && v._via.length > 0) c = D.withVia(c, v._via);
+        if (v._keySourceSym) c = Object.freeze(Object.assign({}, c, { _keySourceSym: v._keySourceSym }));
         return c;
       };
       if (refined.kind === D.V.DISJUNCT && Array.isArray(refined.variants)) {

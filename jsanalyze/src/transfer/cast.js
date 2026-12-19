@@ -1036,9 +1036,46 @@ function createCast(deps) {
           }
         }
       }
+      let keySourceSym = null;
+      if (src && src.kind !== D.V.BOTTOM) {
+        const unwrapSym = (symName) => {
+          if (!symName || !ctx || !ctx._symbolTable) return symName || null;
+          let cur = symName;
+          const seen = new Set();
+          while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            const m = ctx._symbolTable[cur];
+            if (m && m.parent && m.prop === '0' && !m.splitRoot &&
+                !(ctx._symbolTable[m.parent] && ctx._symbolTable[m.parent].splitRoot)) {
+              cur = m.parent;
+              continue;
+            }
+            break;
+          }
+          return cur;
+        };
+        const nonNullVars = D.disjunctVariants(src).filter(v =>
+          v && v.kind !== D.V.BOTTOM &&
+          !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+        );
+        for (let vi = 0; vi < nonNullVars.length; vi++) {
+          const sv = nonNullVars[vi];
+          let cand = sv._keySourceSym || (sv.formula && sv.formula.symName) || null;
+          if (!cand && sv.kind === D.V.OBJECT && sv.objId && state && state.heap) {
+            const sc = D.overlayGet(state.heap, sv.objId);
+            const os = sc ? D.cellMeta(sc, 'opaqueSource') : null;
+            if (os) cand = os._keySourceSym || (os.formula && os.formula.symName) || null;
+          }
+          cand = unwrapSym(cand);
+          if (!cand) continue;
+          if (keySourceSym === null) keySourceSym = cand;
+          else if (keySourceSym !== cand) { keySourceSym = null; break; }
+        }
+      }
       const dynKeysExtra = { innerType: 'String' };
       if (forInExcl.length > 0) dynKeysExtra.sanitizedFor = D.freezeSet(forInExcl);
       if (forInOwners) dynKeysExtra.forInOf = forInOwners;
+      if (keySourceSym) dynKeysExtra._keySourceSym = keySourceSym;
       const dynKeys = Object.freeze(Object.assign(
         {}, D.opaque([a.id], 'Array', loc, keyLabels), dynKeysExtra
       ));

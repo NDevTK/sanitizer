@@ -41,7 +41,7 @@ Passing a malformed `input` (anything other than a `string` or plain object map)
 
 ### `createAnalyzer(defaults?) → AnalyzerInstance`
 
-Creates a frozen, isolated analyzer instance bound to default `AnalyzeOptions` (including an optional instance-scoped `solver` created by `createZ3Solver()` or any custom `SmtSolver`). Both `defaults` and per-call `overrides` are strictly validated (`TypeError` on non-object values or invalid option types). Calling `analyzer.analyze(input, overrides?)` merges `defaults` with per-call overrides; `analyzer.resetCache()` and `analyzer.release()` manage the bound solver's lifecycle without touching global state.
+Creates a frozen, isolated analyzer instance bound to default `AnalyzeOptions` (including an optional instance-scoped `solver` created by `createZ3Solver()` or any custom `SmtSolver`). Pass `defaults.cacheModules: true` to reuse lowered IR modules (clearing per-run summary caches while preserving pure CFG/liveness caches) and successfully fetched external modules across `analyzer.analyze()` calls on this instance. Both `defaults` and per-call `overrides` are strictly validated (`TypeError` on non-object values or invalid option types). Calling `analyzer.analyze(input, overrides?)` merges `defaults` with per-call overrides; `analyzer.resetCache()` clears both module/external caches and the bound solver cache, and `analyzer.release()` releases the bound solver and clears caches without touching global state.
 
 ### `createZ3Solver(options?) → SmtSolver`
 
@@ -402,8 +402,14 @@ type Trace = {
       maxVariantsAtBlock: number;
       maxCallDepth: number;
     };
+    cache: {
+      moduleHits: number;
+      moduleMisses: number;
+      externalHits: number;
+      externalMisses: number;
+    };
     budgetExceeded: null | {
-      kind: 'timeout-ms' | 'worklist-steps';
+      kind: 'timeout' | 'worklist-steps';
       limit: number;
       observed: number;
       fnId: string;
@@ -680,6 +686,16 @@ function over the effect descriptor).
 Every observed taint flow.
 
 ```ts
+type ViaStep = {
+  kind: 'prototype-pollution';
+  target: string;                      // e.g. 'Object.prototype'
+  property: string | null;             // gadget property name read from prototype
+  keyPath: string[];                   // e.g. ['__proto__'] or ['constructor', 'prototype']
+  writeLoc: Location | null;           // pollution write site (remapped for inline HTML)
+  readLoc: Location | null;            // inherited gadget read site
+  writeKeySymbol: string | null;       // originating key/container symbol in symbolTable
+};
+
 type TaintFlow = {
   id: number;
   source: { label: string; location: Location }[];
@@ -689,6 +705,7 @@ type TaintFlow = {
   pathFormula:  Formula | null;   // SMT reachability formula
   valueFormula: Formula | null;   // SMT formula for the value at the sink
   assumptionIds: number[];
+  via: ViaStep[];                 // indirect-channel hops ([] for direct flows)
 
   // Present on enriched flow copies returned by consumers/taint-report.js
   // (`synthesisePocs(trace, opts)` returns a new frozen Trace without mutating
@@ -698,7 +715,7 @@ type TaintFlow = {
            | 'unsolvable' | 'no-constraint';
     payload: string | null;
     attempt: string | null;            // exploit shape that matched
-    bindings: { [sourceLabel: string]: string | number | boolean } | null;
+    bindings: { [sourceLabel: string]: string | number | boolean | object } | null;
     witness:  { [symName:     string]: string | number | boolean } | null;
     note:    string | null;
   };

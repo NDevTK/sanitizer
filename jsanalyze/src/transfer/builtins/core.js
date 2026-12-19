@@ -1286,12 +1286,14 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         }
         if (cr.value) arg = cr.value;
       }
+      const argVia = D.collectVia(arg);
       if (arg.kind === D.V.CONCRETE) {
         const s = typeof arg.value === 'symbol' ? String(arg.value) : concretePrimOrRegexToString(arg);
         if (s !== null) {
           let out = D.withFormula(D.concrete(s, 'string', loc, arg.labels), SMT.mkConst(s));
           if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
           if (arg.sanitizedFor && arg.labels && arg.labels.size > 0) out = D.withSanitizedFor(out, arg.sanitizedFor);
+          if (argVia) out = D.withVia(out, argVia);
           return { state, value: out };
         }
       }
@@ -1304,6 +1306,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       if (arg.sanitizedFor && reached.labels.size > 0) {
         out = D.withSanitizedFor(out, arg.sanitizedFor);
       }
+      if (argVia) out = D.withVia(out, argVia);
       return { state, value: out };
     }
 

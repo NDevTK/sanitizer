@@ -823,11 +823,26 @@ function createSinks(deps) {
     const attributed = attributeTaintSources(ctx, sinkLoc, value, valueFormula);
     if (!attributed) return;
     const { source: sources, assumptionIds: flowIds, deliveriesByLabel } = attributed;
+    const cleanFlowVia = (raw) => {
+      if (!Array.isArray(raw) || raw.length === 0) return [];
+      const concreteTargets = new Set();
+      for (let i = 0; i < raw.length; i++) {
+        const s = raw[i];
+        if (s && s.kind === 'prototype-pollution' && s.property) concreteTargets.add(s.target);
+      }
+      if (concreteTargets.size === 0) return raw.slice();
+      return raw.filter(s => !(s && s.kind === 'prototype-pollution' && !s.property && concreteTargets.has(s.target)));
+    };
+    const valVia = D.collectVia(value);
 
     const unconstrained = ctx._unconstrainedFlows || (ctx._unconstrainedFlows = new WeakSet());
     const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
     if (existingFlow) {
       ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
+      if (valVia && valVia.length > 0) {
+        const mergedV = D.mergeVia(existingFlow.via, valVia);
+        existingFlow.via = cleanFlowVia(mergedV);
+      }
       const oldPath = existingFlow.pathFormula || null;
       const newPath = ctx.currentPath || null;
       existingFlow.pathFormula = D.joinPaths(oldPath, newPath);
@@ -914,6 +929,7 @@ function createSinks(deps) {
       pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability
       valueFormula: valueFormula || null,    // SMT formula for the value at the sink
       assumptionIds: flowIds,
+      via: cleanFlowVia(valVia),
     };
     if (!valueFormula) unconstrained.add(flow);
     ctx._emittedFlowsByKey.set(sinkKey, flow);

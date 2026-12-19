@@ -1900,11 +1900,51 @@ function createArrayBuiltins(deps) {
               const res0 = allocArrayFromValues(ctx, state, instr, sliceTag2, [], 0, loc);
               return { state: res0.state, value: res0.ref };
             }
+            let sliceElem = info.joinedElems;
+            if (sliceElem && sOk && sArg && typeof sArg.value === 'number' &&
+                Number.isInteger(sArg.value) && sArg.value > 0 && info.fields) {
+              const sRaw = sArg.value;
+              const kept = [];
+              for (const fk in info.fields) {
+                if (fk === 'length') continue;
+                const ni = Number(fk);
+                if (Number.isInteger(ni) && ni >= sRaw) {
+                  const fv = info.fields[fk];
+                  if (fv && fv.kind !== D.V.BOTTOM) kept.push(fv);
+                }
+              }
+              const mAny = D.cellMeta(cell, 'any');
+              if (mAny && mAny.kind !== D.V.BOTTOM) kept.push(mAny);
+              const mCw = D.cellMeta(cell, 'computedWrite');
+              if (mCw && mCw.kind !== D.V.BOTTOM) kept.push(mCw);
+              const mOs = D.cellMeta(cell, 'opaqueSource');
+              if (mOs && mOs.kind !== D.V.BOTTOM) kept.push(mOs);
+              if (kept.length > 0) {
+                sliceElem = D.joinMany(kept, ctx.typeDB);
+              }
+              if (hasOwn(info.fields, String(sRaw))) {
+                const startEl = info.fields[String(sRaw)];
+                const startSym = startEl && startEl.formula && startEl.formula.symName;
+                const startMeta = startSym && ctx && ctx._symbolTable && ctx._symbolTable[startSym];
+                if (startMeta && startMeta.parent && ctx._symbolTable[startMeta.parent] &&
+                    ctx._symbolTable[startMeta.parent].splitRoot &&
+                    typeof startMeta.splitIndex === 'number' && startMeta.splitIndex > 0) {
+                  if (sliceElem.kind === D.V.DISJUNCT && Array.isArray(sliceElem.variants)) {
+                    const tagged = sliceElem.variants.map((vv) =>
+                      vv ? Object.freeze(Object.assign({}, vv, { _keySourceSym: startSym })) : vv
+                    );
+                    sliceElem = Object.freeze(Object.assign({}, sliceElem, { variants: Object.freeze(tagged), _keySourceSym: startSym }));
+                  } else {
+                    sliceElem = Object.freeze(Object.assign({}, sliceElem, { _keySourceSym: startSym }));
+                  }
+                }
+              }
+            }
             const sliceOpts = maxSliceLen !== null
               ? { lengthVal: D.interval(0, maxSliceLen, loc, undefined, true) }
               : undefined;
             const res = allocArrayFromValues(
-              ctx, state, instr, sliceTag2, info.joinedElems ? [info.joinedElems] : [], null, loc, sliceOpts
+              ctx, state, instr, sliceTag2, sliceElem ? [sliceElem] : [], null, loc, sliceOpts
             );
             return { state: res.state, value: res.ref };
           }

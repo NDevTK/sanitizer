@@ -79,6 +79,15 @@ function remapFlowLocations(flow, inlineOrigin) {
       }
     }
   }
+  if (Array.isArray(flow.via) && flow.via.length > 0) {
+    flow.via = flow.via.map((step) => {
+      if (!step) return step;
+      const wl = step.writeLoc ? remapLocation(step.writeLoc, inlineOrigin) : step.writeLoc;
+      const rl = step.readLoc ? remapLocation(step.readLoc, inlineOrigin) : step.readLoc;
+      if (wl === step.writeLoc && rl === step.readLoc) return step;
+      return Object.freeze(Object.assign({}, step, { writeLoc: wl, readLoc: rl }));
+    });
+  }
 }
 
 // remapLocationField — helper for mutating an object's
@@ -766,8 +775,8 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
   return walkUnits;
 }
 
-async function prepareAnalysis(files, options, trace, assumptions) {
-  const externalLoader = createExternalLoader(options);
+async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler) {
+  const externalLoader = createExternalLoader(options, externalCache, profiler);
   const moduleScanQueue = [];
   const scannedModuleFiles = new Set();
 

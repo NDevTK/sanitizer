@@ -196,10 +196,15 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // a specific literal?"
   const formula = buildBinOpFormula(op, a, b);
 
+  const mergedVia = (a && a._via) || (b && b._via)
+    ? D.mergeVia(D.collectVia(a), D.collectVia(b))
+    : null;
+
   const attach = (v) => {
     let out = v;
     if (out && out.labels && out.labels.size > 0) {
       if (mergedSan) out = D.withSanitizedFor(out, mergedSan);
+      if (mergedVia) out = D.withVia(out, mergedVia);
     } else if (op === '+' && out && (out.kind === D.V.OPAQUE || out.kind === D.V.TOP) &&
                (plusIsString || hasPrefixSummary(a) || hasPrefixSummary(b))) {
       // An untainted string built from pieces: it is not a finding, but

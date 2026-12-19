@@ -64,9 +64,73 @@ function createBuiltins(deps) {
 
   const applyBuiltinGlobalCall = _core.applyBuiltinGlobalCall;
 
+  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state) {
+    if (!ctx || !ctx._protoWrites || !res || res.threw || !res.value) return res;
+    const outLabels = res.value.labels;
+    if (!outLabels || outLabels.size === 0) return res;
+    const outVia = [];
+    const seen = new Set();
+    const collectFromVal = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return;
+      const vVia = D.collectVia(v);
+      if (vVia && vVia.length > 0 && v.labels && v.labels.size > 0) {
+        let overlap = false;
+        for (const l of v.labels) { if (outLabels.has(l)) { overlap = true; break; } }
+        if (overlap) {
+          for (let i = 0; i < vVia.length; i++) {
+            const st = vVia[i];
+            const k = D.viaStepKey(st);
+            if (!seen.has(k)) { seen.add(k); outVia.push(st); }
+          }
+        }
+      }
+      if (state && state.heap) {
+        const vars = D.disjunctVariants(v);
+        for (let vi = 0; vi < vars.length; vi++) {
+          const vv = vars[vi];
+          if (!vv || vv.kind !== D.V.OBJECT || !vv.objId) continue;
+          const cell = D.overlayGet(state.heap, vv.objId);
+          if (!cell) continue;
+          if (cell.fields) {
+            for (const fk in cell.fields) {
+              const fv = cell.fields[fk];
+              if (fv && fv.labels && fv.labels.size > 0) {
+                const fvVia = D.collectVia(fv);
+                if (fvVia && fvVia.length > 0) {
+                  for (let i = 0; i < fvVia.length; i++) {
+                    const k = D.viaStepKey(fvVia[i]);
+                    if (!seen.has(k)) { seen.add(k); outVia.push(fvVia[i]); }
+                  }
+                }
+              }
+            }
+          }
+          const anyE = D.cellMeta(cell, 'any');
+          if (anyE && anyE.labels && anyE.labels.size > 0) {
+            const aeVia = D.collectVia(anyE);
+            if (aeVia && aeVia.length > 0) {
+              for (let i = 0; i < aeVia.length; i++) {
+                const k = D.viaStepKey(aeVia[i]);
+                if (!seen.has(k)) { seen.add(k); outVia.push(aeVia[i]); }
+              }
+            }
+          }
+        }
+      }
+    };
+    collectFromVal(thisValue);
+    if (Array.isArray(effectiveArgs)) {
+      for (let ai = 0; ai < effectiveArgs.length; ai++) collectFromVal(effectiveArgs[ai]);
+    }
+    if (outVia.length === 0) return res;
+    const nextVal = D.withVia(res.value, outVia);
+    if (nextVal === res.value) return res;
+    return Object.assign({}, res, { value: nextVal });
+  }
+
   async function applyBuiltinMethodCall(ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
     const globalRes = await applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-    if (globalRes) return globalRes;
+    if (globalRes) return propagateBuiltinVia(ctx, globalRes, thisValue, effectiveArgs, state);
     if (!instr.methodName || !thisValue) return null;
     // User-assigned closure property overrides builtin prototype methods,
     // including when joined with a builtin method in a Disjunct callee.
@@ -76,7 +140,8 @@ function createBuiltins(deps) {
     }
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 1) {
-      return await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
+      const singleRes = await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
+      return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state);
     }
     let anyHandled = false;
     let outState = null;
@@ -144,11 +209,11 @@ function createBuiltins(deps) {
     if (anyThrew && thrownAcc) {
       finalState = D.addPendingThrown(finalState, thrownAcc);
     }
-    return {
+    return propagateBuiltinVia(ctx, {
       state: finalState,
       value: outVal || D.concrete(undefined, undefined, loc),
       mayThrow: anyThrew || anyMayThrow,
-    };
+    }, thisValue, effectiveArgs, state);
   }
 
   return {

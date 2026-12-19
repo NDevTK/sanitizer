@@ -16,7 +16,7 @@ function createObjectBuiltins(deps) {
     hasOwn, mergeLabelSets, unwrapPromiseValue,
     collectReachableHeapTaint, extractStringCandidates,
     evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
-    writePropCore, recordDynamicOpaqueWrite, replaceHeapCell, writeHeapCell,
+    writePropCore, recordDynamicOpaqueWrite, recordProtoPollutionWrite, replaceHeapCell, writeHeapCell,
     mergeOpaqueSourceIntoFields, collectWebPairEntries, enumerableOwnEntries,
     invokeCalleeValue, expandSpreadArgs, applyConstructValue, siteObjId,
     materializeCustomIterable, resolveProxyChain, markMayThrow, markDefiniteThrow,
@@ -507,6 +507,9 @@ function createObjectBuiltins(deps) {
         { affects: ks, chain: reached.chainIds.length > 0 ? reached.chainIds : undefined }
       );
       const unk = D.opaque(reached.chainIds.concat([a.id]), null, loc, reached.labels);
+      if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
+        recordProtoPollutionWrite(ctx, tgt.objId, tgt, ks, null, unk, loc);
+      }
       mapPatch[valMap] = { [ks]: prevVal !== undefined ? D.join(prevVal, unk) : unk };
       noteOk(null);
     } else if (isAccessor) {
@@ -520,6 +523,9 @@ function createObjectBuiltins(deps) {
         mapPatch[setMap] = { [ks]: setterFn };
       }
     } else if (hasValue) {
+      if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
+        recordProtoPollutionWrite(ctx, tgt.objId, tgt, ks, null, propVal, loc);
+      }
       mapPatch[valMap] = { [ks]: (w && prevVal !== undefined) ? D.join(prevVal, propVal) : propVal };
       if (!w) {
         mapPatch[getMap] = { [ks]: undefined };
@@ -867,7 +873,10 @@ function createObjectBuiltins(deps) {
           const hasExisting = !!(tc.fields && Object.keys(tc.fields).length > 0);
           if (!hasExisting) continue;
         }
-        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
+          ctx._builtinProtoTouched = true;
+          recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, keyVal, defVal, loc);
+        }
         const prevCw = D.cellMeta(tc, 'computedWrite');
         const nextCw = prevCw ? D.join(prevCw, defVal, ctx.typeDB) : defVal;
         const keyMetaVal = (keyVal && keyVal.kind !== D.V.BOTTOM) ? keyVal : D.opaque([], 'String', loc);
@@ -1027,7 +1036,10 @@ function createObjectBuiltins(deps) {
                       !(sc && sc.absentOwn && sc.absentOwn.has('__proto__'));
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
-                        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+                        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
+                          ctx._builtinProtoTouched = true;
+                          recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, null, scOpaque, loc);
+                        }
                         const tc = D.overlayGet(state.heap, tgt.objId);
                         if (tc && tc.fields) {
                           const nf = Object.assign(Object.create(null), tc.fields);
@@ -1052,7 +1064,10 @@ function createObjectBuiltins(deps) {
                   if (srcCw) {
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
-                        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+                        if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
+                          ctx._builtinProtoTouched = true;
+                          recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, D.cellMeta(sc, 'computedWriteKey'), srcCw, loc);
+                        }
                         const tc = D.overlayGet(state.heap, tgt.objId);
                         if (tc && tc.fields) {
                           const nf = Object.assign(Object.create(null), tc.fields);
@@ -1090,7 +1105,10 @@ function createObjectBuiltins(deps) {
                 const svMayHaveProtoKey = !!(sv.kind === D.V.TOP || sv.jsonDecoded || !sv.typeName || sv.typeName === 'Object');
                 for (const tgt of targetVariants) {
                   if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
-                    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+                    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
+                      ctx._builtinProtoTouched = true;
+                      recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, null, sv, loc);
+                    }
                     const tc = D.overlayGet(state.heap, tgt.objId);
                     if (tc && tc.fields) {
                       const nf = Object.assign(Object.create(null), tc.fields);
@@ -1659,13 +1677,56 @@ function createObjectBuiltins(deps) {
                 }
               }
             }
+            const unwrapKeySym = (symName) => {
+              if (!symName || !ctx || !ctx._symbolTable) return symName || null;
+              let cur = symName;
+              const seen = new Set();
+              while (cur && !seen.has(cur)) {
+                seen.add(cur);
+                const sm = ctx._symbolTable[cur];
+                if (sm && sm.parent && sm.prop === '0' && !sm.splitRoot &&
+                    !(ctx._symbolTable[sm.parent] && ctx._symbolTable[sm.parent].splitRoot)) {
+                  cur = sm.parent;
+                  continue;
+                }
+                break;
+              }
+              return cur;
+            };
+            let argKeySym = null;
+            for (let vi = 0; vi < variants.length; vi++) {
+              const sv = variants[vi];
+              if (!sv || sv.kind === D.V.BOTTOM || (sv.kind === D.V.CONCRETE && (sv.value === null || sv.value === undefined))) continue;
+              let cand = sv._keySourceSym || (sv.formula && sv.formula.symName) || null;
+              if (!cand && sv.kind === D.V.OBJECT && sv.objId && state && state.heap) {
+                const sc = D.overlayGet(state.heap, sv.objId);
+                const os = sc ? D.cellMeta(sc, 'opaqueSource') : null;
+                if (os) cand = os._keySourceSym || (os.formula && os.formula.symName) || null;
+              }
+              cand = unwrapKeySym(cand);
+              if (!cand) continue;
+              if (argKeySym === null) argKeySym = cand;
+              else if (argKeySym !== cand) { argKeySym = null; break; }
+            }
+            if (argKeySym) {
+              elemVal = Object.freeze(Object.assign({}, elemVal, { _keySourceSym: argKeySym }));
+            }
           } else if (m === 'values') {
             elemVal = D.opaque(reached.chainIds, null, loc, reached.labels);
           } else {
+            let entryKey = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+            let entryVal = D.opaque(reached.chainIds, null, loc, reached.labels);
+            if (variants.length === 1 && variants[0]) {
+              const sv = variants[0];
+              const cand = sv._keySourceSym || (sv.formula && sv.formula.symName) || null;
+              if (cand) {
+                entryKey = Object.freeze(Object.assign({}, entryKey, { _keySourceSym: cand }));
+                entryVal = Object.freeze(Object.assign({}, entryVal, { _keySourceSym: cand }));
+              }
+            }
             const pair = allocArrayFromValues(
               ctx, state, instr, 'oe',
-              [D.opaque(reached.chainIds, 'String', loc, reached.labels),
-               D.opaque(reached.chainIds, null, loc, reached.labels)],
+              [entryKey, entryVal],
               2, loc
             );
             state = pair.state;
