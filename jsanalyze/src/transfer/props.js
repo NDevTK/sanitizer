@@ -1796,7 +1796,10 @@ function createProps(deps) {
           if (desc.innerType) {
             v = Object.freeze(Object.assign({}, v, { innerType: desc.innerType }));
           }
-          if (!desc.source && obj.sanitizedFor && v.labels && v.labels.size > 0) {
+          if ((resultType === 'Number' || resultType === 'Boolean' || resultType === 'BigInt') &&
+              v.labels && v.labels.size > 0) {
+            v = D.withSanitizedFor(v, TF.NUM_ATOM);
+          } else if (!desc.source && obj.sanitizedFor && v.labels && v.labels.size > 0) {
             v = D.withSanitizedFor(v, obj.sanitizedFor);
           }
           if (desc.source === 'url' && desc.delivery === 'location-href' &&

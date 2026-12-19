@@ -2000,10 +2000,15 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
       (parentBinding.implicitGlobal
         ? GLOBAL_ORIGIN
         : { level: level - 1, depth: bindingFrameDepth(parentScope, name) });
+    const originSlotKey = parentBinding.originSlotKey ||
+      (parentFn.id + ':' + parentBinding.frameId + ':' + name);
+    const originFn = parentBinding.originFn || parentFn;
     const defineCapture = (reg) => {
       const i = 0;
       const rec = makeBinding(reg, BIND.VAR, levelScope.frames[i].id, !!parentBinding.boxed, parentBinding.boxKey);
       rec.capturedFrom = capturedFrom;
+      rec.originSlotKey = originSlotKey;
+      rec.originFn = originFn;
       setFrameBinding(levelScope, i, name, rec);
     };
     if (!levelFn._captureMap) levelFn._captureMap = Object.create(null);
@@ -2014,14 +2019,14 @@ function tryCaptureFromOuterScope(ctx, name, loc) {
     const innerReg = newRegister(ctx.module);
     levelFn._captureMap[name] = innerReg;
     if (!levelFn.captures) levelFn.captures = [];
-    const slotKey = parentFn.id + ':' + parentBinding.frameId + ':' + name;
     levelFn.captures.push({
       name,
-      slotKey,
+      slotKey: originSlotKey,
       frameId: parentBinding.frameId,
       outerReg: parentBinding.reg,
       innerReg,
       definingFn: parentFn,
+      originFn,
       tdzAtCapture: !!parentBinding.tdz,
       boxed: !!parentBinding.boxed,
     });
@@ -2047,11 +2052,16 @@ function recordDyingFrameSlots(fn, frame, skipNames, inLoop) {
   const slots = fn._finalSlotRegs;
   const prefix = fn.id + ':' + frame.id + ':';
   forEachFrameBinding(frame, (name, b) => {
+    if (b.originSlotKey) return;
     const sk = prefix + name;
+    const rset = frame.names && frame.names.regs ? frame.names.regs.get(name) : null;
+    if (rset && rset.size > 1) {
+      if (!fn._mutatedOrHoistedSlots) fn._mutatedOrHoistedSlots = new Set();
+      fn._mutatedOrHoistedSlots.add(sk);
+    }
     if (inLoop && !b.tdz) {
       if (!fn._perIterationSlots) fn._perIterationSlots = new Set();
       fn._perIterationSlots.add(sk);
-      const rset = frame.names && frame.names.regs ? frame.names.regs.get(name) : null;
       if (rset && rset.size > 0) {
         if (!fn._perIterationSlotAllRegs) fn._perIterationSlotAllRegs = Object.create(null);
         fn._perIterationSlotAllRegs[sk] = rset;
@@ -2087,7 +2097,9 @@ function runCaptureFixup(module, ctx) {
         const emitScope = funcInstr._emitScope || null;
         funcInstr.captures = fn.captures.map(c => {
           const declaringFn = c.definingFn;
-          const finalSlotReg = (declaringFn && declaringFn._finalSlotRegs && c.slotKey)
+          const originFn = c.originFn || declaringFn;
+          const isDirectCapture = !!(originFn && declaringFn && originFn === declaringFn);
+          const finalSlotReg = (isDirectCapture && declaringFn._finalSlotRegs && c.slotKey)
             ? (declaringFn._finalSlotRegs[c.slotKey] || null)
             : null;
           // Prefer the exact register bound to THIS (frameId, name)
@@ -2104,7 +2116,12 @@ function runCaptureFixup(module, ctx) {
             // fall back to the slot's final register, or original capture reg.
             creationReg = finalSlotReg || c.outerReg;
           }
-          if (declaringFn && c.slotKey && declaringFn._perIterationSlots &&
+          if (isDirectCapture && c.slotKey &&
+              (c.tdzAtCapture || (finalSlotReg != null && finalSlotReg !== creationReg))) {
+            if (!originFn._mutatedOrHoistedSlots) originFn._mutatedOrHoistedSlots = new Set();
+            originFn._mutatedOrHoistedSlots.add(c.slotKey);
+          }
+          if (isDirectCapture && declaringFn && c.slotKey && declaringFn._perIterationSlots &&
               declaringFn._perIterationSlots.has(c.slotKey)) {
             const allRegs = declaringFn._perIterationSlotAllRegs && declaringFn._perIterationSlotAllRegs[c.slotKey];
             const hasOtherReg = (finalSlotReg != null && finalSlotReg !== creationReg) ||
@@ -2131,7 +2148,7 @@ function runCaptureFixup(module, ctx) {
             slotKey: c.slotKey || null,
             outerReg: creationReg,
             finalOuterReg: finalSlotReg || creationReg,
-            isTopSlot: !!(declaringFn && module.top && declaringFn.id === module.top.id),
+            isTopSlot: !!(originFn && module.top && originFn.id === module.top.id),
             innerReg: c.innerReg,
           };
         });
@@ -2139,7 +2156,9 @@ function runCaptureFixup(module, ctx) {
       // Update fn.captures metadata for consumers/tests that inspect it.
       for (const c of fn.captures) {
         const declaringFn = c.definingFn;
-        const finalSlotReg = (declaringFn && declaringFn._finalSlotRegs && c.slotKey)
+        const originFn = c.originFn || declaringFn;
+        const isDirectCapture = !!(originFn && declaringFn && originFn === declaringFn);
+        const finalSlotReg = (isDirectCapture && declaringFn._finalSlotRegs && c.slotKey)
           ? (declaringFn._finalSlotRegs[c.slotKey] || null)
           : null;
         if (c.tdzAtCapture && finalSlotReg != null) {
@@ -2178,6 +2197,7 @@ function attachLiveBindings(module, callInstrs) {
   for (const fn of module.functions) {
     for (const c of fn.captures || []) {
       if (!c.slotKey || c.frameId == null) continue;
+      if (c.originFn && c.definingFn && c.originFn !== c.definingFn) continue;
       let names = capturedNamesByFrame.get(c.frameId);
       if (!names) { names = new Set(); capturedNamesByFrame.set(c.frameId, names); }
       names.add(c.name);

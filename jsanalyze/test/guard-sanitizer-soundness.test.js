@@ -377,7 +377,7 @@ const tests = [
       assertEqual(at('<div ').k, 'battr');
       assertEqual(at('<img src=x onerror="').ac, 'c');
       assertEqual(at('<iframe srcdoc="').ac, 'c');
-      assertEqual(at('<p style="').ac, 'c');
+      assertEqual(at('<p style="').ac, 's', 'style attribute uses dedicated CSS class (s)');
       assertEqual(at('<script>var n = ').rk, 'script');
       assertEqual(at('<script src="').ac, 'o', 'script src needs a trusted origin');
       assertEqual(at('<style>p{').rk, 'style');

@@ -143,6 +143,12 @@
       <option value="decimal-js-light-esm">External: decimal.js-light 2.5.1 ESM Math (Safe Total vs Tainted Note XSS)</option>
       <option value="tiny-lru-esm">External: tiny-lru 11.2.9 ESM LRU Cache (Safe Entry vs Tainted Bio XSS)</option>
       <option value="escape-goat-esm">External: escape-goat 4.0.0 ESM Escaper (htmlEscape Safe vs htmlUnescape &amp; href XSS)</option>
+      <option value="delay-esm">External: delay 6.0.0 ESM Async Delay (Fetch Trace, Safe Status vs Bio XSS)</option>
+      <option value="filesize-esm">External: filesize 10.1.6 ESM Formatter (Numeric Size Safe vs Tainted Note XSS)</option>
+      <option value="ipaddr-js-esm">External: ipaddr.js 2.2.0 ESM IP Parser (Safe Parsed IP vs Tainted Label XSS)</option>
+      <option value="nanoclone-esm">External: nanoclone 0.2.1 ESM Deep Clone (Safe Title vs Tainted Note XSS)</option>
+      <option value="p-waterfall-esm">External: p-waterfall 3.0.0 ESM Async Pipeline (Fetch Trace, Safe vs Bio XSS)</option>
+      <option value="p-series-esm">External: p-series 3.0.0 ESM Async Series (Safe Status vs Tainted Bio XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -219,6 +225,12 @@
       <option value="cve-y18n-proto-pollution">Insecure: y18n 4.0.0 setLocale() + updateLocale() Prototype Pollution (CVE-2020-7774)</option>
       <option value="cve-set-object-value-proto-pollution">Insecure: set-object-value 0.0.5 Path Write Prototype Pollution -&gt; DOM XSS (CVE-2020-28281)</option>
       <option value="cve-flattenizer-proto-pollution">Insecure: flattenizer 1.0.5 unflatten() Prototype Pollution -&gt; DOM XSS (CVE-2020-28279)</option>
+      <option value="cve-ansi-to-html-unsafe-default">Insecure: ansi-to-html 0.7.2 Default escapeXML:false -&gt; DOM XSS (CVE-2026-55437)</option>
+      <option value="cve-predefine-proto-pollution">Insecure: predefine 0.1.2 predefine.merge() Prototype Pollution -&gt; DOM XSS (CVE-2020-28280)</option>
+      <option value="cve-eivifj-dot-proto-pollution">Insecure: @eivifj/dot 1.0.2 dot.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-7639)</option>
+      <option value="cve-fun-map-proto-pollution">Insecure: fun-map 3.3.1 assocInM() Prototype Pollution -&gt; DOM XSS (CVE-2020-7644)</option>
+      <option value="cve-node-extend-proto-pollution">Insecure: node.extend 1.1.6 extend(true, ...) Prototype Pollution -&gt; DOM XSS (CVE-2018-16491)</option>
+      <option value="cve-mout-deepmixin-proto-pollution">Insecure: mout 1.2.2 deepMixIn() Prototype Pollution -&gt; DOM XSS (CVE-2020-7792)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

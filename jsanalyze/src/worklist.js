@@ -800,9 +800,24 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
     let extraNoMergeRegs = null;
     if (condDef && condDef.op === OP.BIN_OP && (condDef.operator === '<' || condDef.operator === '>')) {
       const idxReg = unwrapTestVal(condDef.operator === '<' ? condDef.left : condDef.right);
-      const lenReg = condDef.operator === '<' ? condDef.right : condDef.left;
+      let lenReg = condDef.operator === '<' ? condDef.right : condDef.left;
       const idxPhi = findHeaderPhi(idxReg);
-      const lenDef = idxPhi && Array.isArray(idxPhi.incoming) ? resolveLengthDef(lenReg) : null;
+      let lenDef = idxPhi && Array.isArray(idxPhi.incoming) ? resolveLengthDef(lenReg) : null;
+      if (!lenDef && idxPhi && Array.isArray(idxPhi.incoming)) {
+        // Peel positive constant offset: `i < arr.length - k` (`k >= 1`) is
+        // strictly tighter than `i < arr.length`, so stepping `i` by `>= 1`
+        // terminates within `[0, arr.length]` on concrete arrays/strings.
+        const boundDef = defs.get(lenReg);
+        const rConst = boundDef && boundDef.op === OP.BIN_OP && boundDef.operator === '-'
+          ? defs.get(boundDef.right) : null;
+        if (boundDef && boundDef.op === OP.BIN_OP && boundDef.operator === '-' &&
+            rConst && rConst.op === OP.CONST &&
+            typeof rConst.value === 'number' && Number.isInteger(rConst.value) && rConst.value >= 1) {
+          const candLenReg = boundDef.left;
+          const ld = resolveLengthDef(candLenReg);
+          if (ld) { lenReg = candLenReg; lenDef = ld; }
+        }
+      }
       if (lenDef) {
         let backStepOk = false;
         let sawBack = false;
@@ -1053,7 +1068,7 @@ function isBoolVal(v) {
   return false;
 }
 
-function isRefinableBoolReturn(rv, def) {
+function isRefinableBoolReturn(rv, def, s, defs) {
   if (!rv || rv.kind === D.V.BOTTOM || rv.kind === D.V.CONCRETE) return false;
   if (isBoolVal(rv)) return true;
   if (!def) return false;
@@ -1068,6 +1083,18 @@ function isRefinableBoolReturn(rv, def) {
       def.methodName === 'isArray' || def.methodName === 'test' ||
       def.methodName === 'hasOwn' || def.methodName === 'hasOwnProperty')) {
     return true;
+  }
+  if (def.op === OP.CALL && def.methodName === 'call' && def.thisArg != null &&
+      def.args && def.args.length >= 2) {
+    const fnVal = s ? D.getReg(s, def.thisArg) : null;
+    if (fnVal && fnVal.kind === D.V.BOUND_METHOD &&
+        fnVal.ownerType === 'Object' && fnVal.methodName === 'hasOwnProperty') {
+      return true;
+    }
+    const fnDef = defs ? defs.get(def.thisArg) : null;
+    if (fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty') {
+      return true;
+    }
   }
   return false;
 }
@@ -1124,7 +1151,7 @@ function collectFunctionExitSummary(
         const rv = t.value != null
           ? D.getReg(s, t.value)
           : D.concrete(undefined, undefined, null);
-        if (canSplitBoolReturn && t.value != null && isRefinableBoolReturn(rv, defs.get(t.value))) {
+        if (canSplitBoolReturn && t.value != null && isRefinableBoolReturn(rv, defs.get(t.value), s, defs)) {
           const varPath = s.path || null;
           const condForm = (rv.formula && !rv.formula.witnessOnly) ? rv.formula : null;
           let tEdge = varPath;
@@ -1151,6 +1178,7 @@ function collectFunctionExitSummary(
           const fDead = isFormulaFalse(fEdge) || refinementContradicts(s, fs);
           const refined = (tDead !== fDead) ||
             tEdge !== varPath || fEdge !== varPath ||
+            ts.dynIdx !== s.dynIdx || fs.dynIdx !== s.dynIdx ||
             paramsChanged(s, ts) || paramsChanged(s, fs);
           if (refined && (!tDead || !fDead)) {
             const loc = (rv.provenance && rv.provenance[0]) || null;
@@ -2773,8 +2801,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           const ac = D.overlayGet(baked.heap, arrV.objId);
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
+            let matLen = maxLen;
+            const curLenV = ac.fields.length;
+            if (curLenV && curLenV.kind === D.V.CONCRETE && typeof curLenV.value === 'number' &&
+                Number.isInteger(curLenV.value) && curLenV.value >= 0 && curLenV.value < matLen) {
+              matLen = curLenV.value;
+            }
             let allMat = true;
-            for (let ki = 0; ki < maxLen; ki++) {
+            for (let ki = 0; ki < matLen; ki++) {
               if (!Object.prototype.hasOwnProperty.call(ac.fields, String(ki))) {
                 allMat = false;
                 break;

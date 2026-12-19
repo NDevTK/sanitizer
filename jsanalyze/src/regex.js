@@ -1040,6 +1040,65 @@ function lengthRange(node) {
   return results.get(node);
 }
 
+// Sound under-approximation of the code points guaranteed to be replaced by
+// ECMA-262 §22.2.5.8 `RegExp.prototype[Symbol.replace]` when executed with
+// the global (`g`) flag and WITHOUT sticky (`y`):
+//
+//   1. Every match of the entire regex must consume at least 1 character
+//      (`lengthRange(ast).min >= 1`), so `AdvanceStringIndex` can never jump
+//      past a character via a zero-width match (e.g. `'<x'.replace(/^|</g, '')`
+//      matches `""` at index 0 and skips `'<'`, leaving `'<x'`).
+//   2. Any unanchored top-level alternative that is a single `char` / `class`
+//      (or a quantifier with `min === 1` over one, through `group` / `alt`)
+//      must match at any index `i` not already consumed by an earlier match,
+//      so every code point in its `atomSet` is guaranteed to be consumed and
+//      replaced.
+//   3. Under `/u` or `/v`, UTF-16 surrogates (`0xD800..0xDFFF`) inside a
+//      surrogate pair are matched as a single astral code point rather than
+//      individually, so surrogates are excluded from the guaranteed set.
+function globalRemovedCharSet(ast, flags) {
+  if (!ast || (flags && flags.y)) return null;
+  const lr = lengthRange(ast);
+  if (!lr || lr.min < 1) return null;
+  let acc = [];
+  const stack = [ast];
+  while (stack.length > 0) {
+    let cur = stack.pop();
+    while (cur && (cur.type === 'group' || (cur.type === 'seq' && cur.items.length === 1))) {
+      cur = cur.type === 'group' ? cur.body : cur.items[0];
+    }
+    if (!cur) continue;
+    if (cur.type === 'alt') {
+      for (let k = cur.alts.length - 1; k >= 0; k--) stack.push(cur.alts[k]);
+      continue;
+    }
+    if (cur.type === 'quant') {
+      if (cur.min === 1 && cur.body) stack.push(cur.body);
+      continue;
+    }
+    if (cur.type === 'char' || cur.type === 'class') {
+      const s = atomSet(cur, flags);
+      if (s !== null) acc = csUnion(acc, s);
+    }
+  }
+  if (acc.length === 0) return null;
+  if (flags && (flags.u || flags.v)) {
+    const nonSurr = [];
+    for (let k = 0; k < acc.length; k++) {
+      const lo = acc[k][0], hi = acc[k][1];
+      if (hi < 0xD800 || lo > 0xDFFF) {
+        nonSurr.push([lo, hi]);
+      } else {
+        if (lo < 0xD800) nonSurr.push([lo, 0xD7FF]);
+        if (hi > 0xDFFF) nonSurr.push([0xE000, hi]);
+      }
+    }
+    if (nonSurr.length === 0) return null;
+    acc = nonSurr;
+  }
+  return acc;
+}
+
 // Number of distinct strings in the language of `node` when it is a
 // finite language built only from characters, single-member classes,
 // sequences, alternation, groups and bounded quantifiers — an upper
@@ -1298,6 +1357,69 @@ function runTransducer(nfa, initial, step) {
     }
   }
   return out;
+}
+
+// Sound over-approximation: returns true iff `str` is accepted by the
+// assertion-relaxed Thompson NFA `nfa = buildNfa(node, flags)`.
+// Because `buildNfa` replaces assertions/lookarounds with epsilon moves,
+// backreferences with wildcard loops, and `{n,m}` with loops, returning
+// `false` proves no match of `node` in any subject string can equal `str`.
+// Runs in O(|str| * |NFA|) worst-case time (zero ReDoS risk).
+function nfaMayAccept(nfa, str, flags) {
+  if (!nfa || typeof str !== 'string') return true;
+  const n = nfa.eps.length;
+  const epsClose = (seed) => {
+    const vis = new Uint8Array(n);
+    const stack = [];
+    for (let i = 0; i < seed.length; i++) {
+      const q = seed[i];
+      if (!vis[q]) { vis[q] = 1; stack.push(q); }
+    }
+    const out = [];
+    while (stack.length > 0) {
+      const q = stack.pop();
+      out.push(q);
+      const e = nfa.eps[q];
+      for (let k = 0; k < e.length; k++) {
+        const nxt = e[k];
+        if (!vis[nxt]) { vis[nxt] = 1; stack.push(nxt); }
+      }
+    }
+    return out;
+  };
+  const unicode = !!(flags && (flags.u || flags.v));
+  let cur = epsClose([nfa.start]);
+  if (unicode) {
+    for (const ch of str) {
+      if (cur.length === 0) return false;
+      const cp = ch.codePointAt(0);
+      const nextSeed = [];
+      for (let i = 0; i < cur.length; i++) {
+        const t = nfa.trans[cur[i]];
+        for (let k = 0; k < t.length; k++) {
+          if (t[k].set === null || csHas(t[k].set, cp)) nextSeed.push(t[k].to);
+        }
+      }
+      cur = epsClose(nextSeed);
+    }
+  } else {
+    for (let pos = 0; pos < str.length; pos++) {
+      if (cur.length === 0) return false;
+      const cp = str.charCodeAt(pos);
+      const nextSeed = [];
+      for (let i = 0; i < cur.length; i++) {
+        const t = nfa.trans[cur[i]];
+        for (let k = 0; k < t.length; k++) {
+          if (t[k].set === null || csHas(t[k].set, cp)) nextSeed.push(t[k].to);
+        }
+      }
+      cur = epsClose(nextSeed);
+    }
+  }
+  for (let i = 0; i < cur.length; i++) {
+    if (cur[i] === nfa.accept) return true;
+  }
+  return false;
 }
 
 // --- Guard summary -------------------------------------------------------
@@ -2058,6 +2180,7 @@ module.exports = {
   CS_DIGIT, CS_WORD,
   // queries
   atomSet,
+  globalRemovedCharSet,
   topAlternatives,
   containsKind,
   alphabet,
@@ -2068,6 +2191,7 @@ module.exports = {
   regexToSmtReAst,
   buildNfa,
   runTransducer,
+  nfaMayAccept,
   guardSummary,
   isStateful,
   captureGroups,

@@ -425,7 +425,7 @@ function createStringRegexpBuiltins(deps) {
       return !!(atom && (atom.type === 'class' || atom.type === 'char'));
     })();
     const allFinite = alts.every(a => Number.isFinite(RX.finiteLanguageBound(a.body, flags)));
-    if ((allFinite && RX.hasRangeClass(parsed.ast)) || isWholeStringAtomGuard) {
+    if ((allFinite && (RX.hasRangeClass(parsed.ast) || ci)) || isWholeStringAtomGuard) {
       const reAst = RX.regexToSmtReAst(parsed);
       if (reAst) return SMT.mkInRe(strF, reAst);
     }
@@ -997,10 +997,22 @@ function createStringRegexpBuiltins(deps) {
       for (const a of effectiveArgs) {
         const u = unwrapPromiseValue(a);
         if (isSymbolValue(u)) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-        if (!u || u.kind === D.V.BOTTOM || u.kind === D.V.OBJECT || u.kind === D.V.DISJUNCT ||
-            u.kind === D.V.CLOSURE || u.kind === D.V.BOUND_METHOD) { ok = false; break; }
+        if (!u || u.kind === D.V.BOTTOM) { ok = false; break; }
         let rhs = u;
-        if (u.kind === D.V.CONCRETE && u.value && typeof u.value === 'object') {
+        if (u.kind === D.V.DISJUNCT) {
+          const vs = D.disjunctVariants(u);
+          if (vs.length === 0 || vs.some(v =>
+            !v || v.kind === D.V.BOTTOM || v.kind === D.V.OBJECT ||
+            v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD ||
+            isSymbolValue(v) || (v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object')
+          )) {
+            ok = false;
+            break;
+          }
+        } else if (u.kind === D.V.OBJECT || u.kind === D.V.CLOSURE || u.kind === D.V.BOUND_METHOD) {
+          ok = false;
+          break;
+        } else if (u.kind === D.V.CONCRETE && u.value && typeof u.value === 'object') {
           const cs = concreteToString(u);
           if (!cs) { ok = false; break; }
           rhs = D.concrete(cs.str, 'string', loc, u.labels);
@@ -1880,9 +1892,17 @@ function createStringRegexpBuiltins(deps) {
       // outer-variable mutations, positional captures, and named `groups` objects
       // all propagate cleanly.
       if (replArg && replArg.kind !== D.V.BOTTOM && isCallableValue(ctx, replArg)) {
+        const subMatchFacts = tvTainted ? TF.propagate('substring', tvFacts) : null;
+        const patMatchFacts = (reOk && patParsed && patParsed.ast && tvTainted)
+          ? TF.factsFromRegexNode(patParsed.ast, patParsed.flags)
+          : null;
         const matchArg = D.withSanitizedFor(
           D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
-          tvTainted ? TF.propagate('substring', tvFacts) : null
+          TF.unionFacts(patMatchFacts, subMatchFacts)
+        );
+        const capBaseArg = D.withSanitizedFor(
+          D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
+          subMatchFacts
         );
         const offsetArg = D.interval(0, Infinity, loc, undefined, true);
         const undefArg = D.concrete(undefined, undefined, loc);
@@ -1896,7 +1916,7 @@ function createStringRegexpBuiltins(deps) {
           let hasNamed = false;
           for (let gi = 1; gi <= capCount; gi++) {
             const gNode = grpNodes[gi];
-            let capVal = matchArg;
+            let capVal = capBaseArg;
             if (gNode && gNode.body && tvTainted) {
               const gFacts = TF.unionFacts(
                 TF.factsFromRegexNode(gNode.body, patParsed.flags) || null,
@@ -1965,7 +1985,10 @@ function createStringRegexpBuiltins(deps) {
             ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
             cbArgs, loc
           );
-          curState = r.state;
+          // ECMA-262 §22.2.5.8: a non-global `str.replace(pat, fn)` on a
+          // non-concrete subject may match 0 times (leaving `curState`
+          // untouched) or 1 time (`r.state`), so join both paths soundly.
+          curState = D.joinStates(curState, r.state, ctx.typeDB);
           rvAcc = r.value;
         }
         state = curState;
@@ -1989,7 +2012,7 @@ function createStringRegexpBuiltins(deps) {
         if (outLabels.size > 0 && tvTainted && rv) {
           let removedChars = null;
           if (isGlobalReplace && reOk && patParsed && patParsed.ast) {
-            const atomCs = RX.atomSet(patParsed.ast, patParsed.flags);
+            const atomCs = RX.globalRemovedCharSet(patParsed.ast, patParsed.flags);
             if (atomCs !== null) {
               let chars = '';
               for (let ci = 0; ci < TF.CHAR_TOKENS.length; ci++) {
@@ -2050,6 +2073,23 @@ function createStringRegexpBuiltins(deps) {
         }
       }
 
+      // Compute guaranteed removed characters for global non-sticky regex
+      // replacements with a clean `$`-free string replacement (e.g.
+      // `s.replace(/[<>&"']|[\x80-\uFFFF]/g, '')` or `s.replace(/<+/g, '')`).
+      let globalCleanRemoved = null;
+      if (isGlobalReplace && replIsCleanString && replArg.value.indexOf('$') === -1 &&
+          reOk && patParsed && patParsed.ast && !patReTampered && tvTainted && tv.kind !== D.V.CONCRETE) {
+        const atomCs = RX.globalRemovedCharSet(patParsed.ast, patParsed.flags);
+        if (atomCs !== null) {
+          let chars = '';
+          for (let ci = 0; ci < TF.CHAR_TOKENS.length; ci++) {
+            const ch = TF.CHAR_TOKENS[ci];
+            if (RX.csHas(atomCs, ch.charCodeAt(0))) chars += ch;
+          }
+          if (chars.length > 0) globalCleanRemoved = chars;
+        }
+      }
+
       // Sound prefix preservation for regex/string replace when the pattern's
       // mandatory leading literal character cannot appear anywhere inside
       // `tvStaticPrefix` (e.g. stripping `#.*$` from `"https://api.example.com/..." + q`):
@@ -2086,7 +2126,7 @@ function createStringRegexpBuiltins(deps) {
               { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) }
             ));
             let outFacts = (outLbls.size > 0 && replIsCleanString)
-              ? TF.replaceFacts(tvFacts, null, [replArg.value], false)
+              ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
               : null;
             if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
             if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
@@ -2111,12 +2151,16 @@ function createStringRegexpBuiltins(deps) {
           }
         }
       }
-      if (preservedExactSan) {
+      if (preservedExactSan || globalCleanRemoved) {
         const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
         if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        let outFacts = globalCleanRemoved
+          ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], true)
+          : null;
+        if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
         return {
           state,
-          value: D.withSanitizedFor(D.opaque(outChain, 'String', loc, tv.labels || D.EMPTY_LABELS), preservedExactSan),
+          value: D.withSanitizedFor(D.opaque(outChain, 'String', loc, tv.labels || D.EMPTY_LABELS), outFacts),
         };
       }
       if (hasHeapRePat) {
@@ -2878,20 +2922,30 @@ function createStringRegexpBuiltins(deps) {
         if (subSan) baseStr = D.withSanitizedFor(baseStr, subSan);
         let nullVal = D.concrete(null, 'null', loc, strVal.labels);
         if (chainIds.length > 0) nullVal = D.withAssumptionIds(nullVal, chainIds);
+        const parsedM = RX.parseValue(reInfo.value);
+        let matchElem0 = baseStr;
+        if (parsedM && parsedM.ok && parsedM.ast && strVal.labels && strVal.labels.size > 0) {
+          const m0Facts = TF.unionFacts(
+            TF.factsFromRegexNode(parsedM.ast, parsedM.flags) || null,
+            subSan
+          );
+          if (m0Facts) {
+            matchElem0 = D.withSanitizedFor(D.opaque(chainIds, 'String', loc, strVal.labels), m0Facts);
+          }
+        }
         if (m === 'match' && reFlags.indexOf('g') !== -1) {
           const arr = allocArrayFromValues(
-            ctx, state, instr, 'rmg', [baseStr], null, loc,
+            ctx, state, instr, 'rmg', [matchElem0], null, loc,
             { lengthVal: D.interval(1, Infinity, loc, undefined, true) }
           );
           return { state: arr.state, value: D.disjunct([arr.ref, nullVal], loc) };
         }
-        const parsedM = RX.parseValue(reInfo.value);
         if (parsedM && parsedM.ok && parsedM.ast) {
           const grpNodes = RX.captureGroups(parsedM.ast);
           const optGroups = optionalCaptureGroupIndices(parsedM.ast);
           const capCount = parsedM.groupCount || 0;
           const elems = new Array(capCount + 1);
-          elems[0] = baseStr;
+          elems[0] = matchElem0;
           const namedFields = Object.create(null);
           let hasNamed = false;
           const undefVal = D.concrete(undefined, 'undefined', loc);

@@ -8011,6 +8011,307 @@ const tests = [
         'strict-mode prim["__proto__"] = {} is a silent no-op per §B.2.2.1.2 and must flag String.prototype pollution');
     },
   },
+  {
+    name: 'design 69: globalRemovedCharSet, nfaMayAccept, transitive closure slots, CSS/endtagwait/exactWrap, non-global replace 0-match, closure-capture recursion intrinsics, inherited-key & hasOwnProperty.call dynIdx, fnCell accessors, WeakMap Promise keys, & numeric WebIDL props',
+    fn: async () => {
+      const RX = require('../src/regex.js');
+      // 1. globalRemovedCharSet positive & adversarial zero-width / quantifier / sticky checks
+      const rGlobSafe = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const esc = raw.replace(/[<>&"']|[\\x80-\\uFFFF]/g, (c) => '&#' + c.charCodeAt(0) + ';');
+        document.body.innerHTML = '<p title="' + esc + '">' + esc + '</p>';
+      `, { z3: false });
+      assertEqual(rGlobSafe.taintFlows.length, 0,
+        'global /[<>&"\\\']|[\\x80-\\uFFFF]/g callback replace must prove 0 HTML flows');
+
+      const rGlobPlusSafe = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const esc = raw.replace(/&+/g, '&amp;').replace(/<+/g, '&lt;').replace(/>+/g, '&gt;').replace(/"+/g, '&quot;');
+        document.body.innerHTML = esc;
+      `, { z3: false });
+      assertEqual(rGlobPlusSafe.taintFlows.length, 0,
+        'global /<+/g quantifier (min=1) remove must prove 0 HTML flows');
+
+      const rAdvZeroWidth = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const bad = raw.replace(/^|</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        document.body.innerHTML = bad;
+      `, { z3: false });
+      assert(rAdvZeroWidth.taintFlows.length >= 1,
+        'adversarial zero-width alt /^|</g can skip chars via AdvanceStringIndex and must flag (>= 1)');
+
+      const rAdvQuant2 = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const bad = raw.replace(/<{2}/g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        document.body.innerHTML = bad;
+      `, { z3: false });
+      assert(rAdvQuant2.taintFlows.length >= 1,
+        'adversarial /<{2}/g leaves single "<" unescaped and must flag (>= 1)');
+
+      const rAdvSticky = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const bad = raw.replace(/</gy, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        document.body.innerHTML = bad;
+      `, { z3: false });
+      assert(rAdvSticky.taintFlows.length >= 1,
+        'adversarial sticky /</gy stops at first non-match and must flag (>= 1)');
+
+      // 2. nfaMayAccept & matchArg / match[0] special-key exclusion (positive & adversarial)
+      const pNoProto = RX.parseRegex('[<>&"\']|[\\x80-\\uFFFF]', 'g');
+      const nfaNoProto = RX.buildNfa(pNoProto.ast, pNoProto.flags);
+      assertEqual(RX.nfaMayAccept(nfaNoProto, '__proto__', pNoProto.flags), false,
+        'single-char entity regex NFA must prove __proto__ cannot match');
+
+      const pWord = RX.parseRegex('\\w+', 'g');
+      const nfaWord = RX.buildNfa(pWord.ast, pWord.flags);
+      assertEqual(RX.nfaMayAccept(nfaWord, '__proto__', pWord.flags), true,
+        'adversarial /\\w+/g NFA must report __proto__ may match');
+
+      const pLookbehind = RX.parseRegex('(?<=x)__proto__', 'g');
+      const nfaLookbehind = RX.buildNfa(pLookbehind.ast, pLookbehind.flags);
+      assertEqual(RX.nfaMayAccept(nfaLookbehind, '__proto__', pLookbehind.flags), true,
+        'adversarial lookbehind /(?<=x)__proto__/g NFA must soundly over-approximate as may-match');
+
+      const rMatchSafe = await api.analyze(`
+        const map = { '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' };
+        const raw = location.hash.slice(1);
+        const out = raw.replace(/[<>&"']/g, (m) => map[m] || m);
+        document.body.innerHTML = out;
+      `, { z3: false });
+      assertEqual(rMatchSafe.taintFlows.length, 0,
+        'replace callback matchArg lookup in entity map must exclude Object.prototype methods (0 flows)');
+
+      // 3. Transitive nested-closure lexical slot identity (ECMA-262 §9.1.1)
+      const rTransClosureSafe = await api.analyze(`
+        function init() {
+          function wrap() {
+            return function inner() { return lateVal; };
+          }
+          const fn = wrap();
+          var lateVal = 'safe-value';
+          return fn();
+        }
+        if (init() !== 'safe-value') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rTransClosureSafe.taintFlows.length, 0,
+        '2-level nested closure reading outer hoisted var must see updated concrete value (0 flows)');
+
+      const rTransClosureAdv = await api.analyze(`
+        function init() {
+          function wrap() {
+            return function inner() { return secret; };
+          }
+          const fn = wrap();
+          var secret = location.hash;
+          return fn();
+        }
+        document.body.innerHTML = init();
+      `, { z3: false });
+      assert(rTransClosureAdv.taintFlows.length >= 1,
+        '2-level nested closure reading outer hoisted tainted var must NOT read stale undefined (>= 1)');
+
+      // 4. CSS style attribute class 's', exactWrap, endtagwait, & String.prototype.concat Disjunct
+      const rStyleSafe = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const n = Number(raw) || 0;
+        const hex = n.toString(16);
+        const attr = n > 0 ? ' style="color:#' + hex + '"' : '';
+        document.body.innerHTML = '<span'.concat(attr, '>', String(n), '</span>');
+      `, { z3: false });
+      assertEqual(rStyleSafe.taintFlows.length, 0,
+        'numeric hex inside style="..." + exactWrap Disjunct concat must prove 0 flows');
+
+      const rEndTagSafe = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const n = Number(raw) || 0;
+        const tag = Math.random() > 0.5 ? 'span' : 'b';
+        document.body.innerHTML = '<'.concat(tag, '>', String(n), '</', tag, '>');
+      `, { z3: false });
+      assertEqual(rEndTagSafe.taintFlows.length, 0,
+        'untainted closing tag "</" + trustedTag + ">" via endtagwait must prove 0 flows');
+
+      const rAdvStyleEscapeHtml = await api.analyze(`
+        const raw = location.hash.slice(1);
+        const esc = raw.replace(/[<>&"']/g, '');
+        document.body.innerHTML = '<span style="color:' + esc + '">hi</span>';
+      `, { z3: false });
+      assert(rAdvStyleEscapeHtml.taintFlows.length >= 1,
+        'HTML-only escaping inside style="..." allows CSS injection and must flag (>= 1)');
+
+      const rAdvStyleCssOnly = await api.analyze(`
+        const raw = location.hash.slice(1);
+        document.body.innerHTML = '<span style="' + CSS.escape(raw) + '">hi</span>';
+      `, { z3: false });
+      assert(rAdvStyleCssOnly.taintFlows.length >= 1,
+        'CSS.escape inside style="..." does not neutralize HTML entities/quotes and must flag (>= 1)');
+
+      const rAdvEndTagTainted = await api.analyze(`
+        const raw = location.hash.slice(1);
+        document.body.innerHTML = '<span>ok</' + raw + '>';
+      `, { z3: false });
+      assert(rAdvEndTagTainted.taintFlows.length >= 1,
+        'tainted closing tag name "</" + raw + ">" must flag (>= 1)');
+
+      const rAdvColonHref = await api.analyze(`
+        const n = Number(location.hash.slice(1)) || 1;
+        const raw = location.hash.slice(1);
+        document.body.innerHTML = '<a href="javascript:' + raw + '">go</a>';
+      `, { z3: false });
+      assert(rAdvColonHref.taintFlows.length >= 1,
+        'javascript: URL href with tainted payload must still flag (>= 1)');
+
+      // 5. Non-global String.prototype.replace(pat, fn) 0-match path soundness
+      const rAdvNonGlobReplace = await api.analyze(`
+        const raw = location.hash.slice(1);
+        let matched = false;
+        raw.replace(/ANSI/, () => { matched = true; return ''; });
+        if (!matched) {
+          document.body.innerHTML = raw;
+        }
+      `, { z3: false });
+      assert(rAdvNonGlobReplace.taintFlows.length >= 1,
+        'non-global replace(pat, fn) must preserve 0-match state so !matched branch stays reachable (>= 1)');
+
+      // 6. Higher-order mutual recursion collectIntrinsicIds over closure captures
+      const rAdvHoMutRec = await api.analyze(`
+        function each(obj, fn) {
+          for (const k in obj) {
+            if (Object.prototype.hasOwnProperty.call(obj, k)) fn(obj[k], k);
+          }
+        }
+        function merge(target, source) {
+          each(source, function (val, key) {
+            if (val && typeof val === 'object' && target[key] && typeof target[key] === 'object') {
+              merge(target[key], val);
+            } else {
+              target[key] = val;
+            }
+          });
+          return target;
+        }
+        merge({}, JSON.parse(location.hash.slice(1) || '{}'));
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rAdvHoMutRec.taintFlows.length >= 1,
+        'higher-order mutual recursion (merge -> each -> cb -> merge) must detect Object.prototype pollution (>= 1)');
+
+      // 7. refineKeyNotInheritedSpecial + hasOwnProperty.call return splitting + post-narrowing ev.dynIdx
+      const rDotGuardSafe = await api.analyze(`
+        function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+        function isSafeKey(o, k) {
+          return Object.prototype.toString.call(o) === '[object Object]'
+            ? (o[k] === undefined || hasOwn(o, k))
+            : false;
+        }
+        function safeSet(obj, path, val) {
+          const parts = path.split('.');
+          const last = parts.pop();
+          let cur = obj;
+          for (let i = 0; i < parts.length; i++) {
+            const seg = parts[i];
+            if (!isSafeKey(cur, seg)) return obj;
+            cur[seg] = cur[seg] || {};
+            cur = cur[seg];
+          }
+          if (isSafeKey(cur, last)) cur[last] = val;
+          return obj;
+        }
+        const p = new URLSearchParams(location.search);
+        safeSet({}, p.get('k') || 'a.b', p.get('v') || '');
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rDotGuardSafe.taintFlows.length, 0,
+        'inherited-key guard (o[k] === undefined || hasOwn(o, k)) through helper must prove 0 pollution flows');
+
+      const rAdvNullProtoRef = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const dict = Object.create(null);
+        if (dict[k] === undefined) {
+          const plain = {};
+          const sub = plain[k] || (plain[k] = {});
+          sub.polluted = location.hash;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rAdvNullProtoRef.taintFlows.length >= 1,
+        'adversarial Object.create(null)[k] === undefined does NOT exclude __proto__ on another plain object (>= 1)');
+
+      const rAdvObjProtoSelf = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const op = Object.prototype;
+        if (op[k] == null) {
+          const plain = {};
+          const sub = plain[k] || (plain[k] = {});
+          sub.polluted = location.hash;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rAdvObjProtoSelf.taintFlows.length >= 1,
+        'adversarial Object.prototype["__proto__"] == null is true and must NOT exclude __proto__ (>= 1)');
+
+      // 8. Function/closure fnCell own & prototype-chain accessors (ECMA-262 §10.2 / §10.1.8)
+      const rFnAccessor = await api.analyze(`
+        function makeFn() {
+          const fn = function (x) { return fn.wrap ? '<b>' + x + '</b>' : 'safe'; };
+          Object.defineProperties(fn, {
+            withWrap: {
+              get() {
+                const next = makeFn();
+                next.wrap = true;
+                return next;
+              },
+            },
+          });
+          return fn;
+        }
+        const builder = makeFn();
+        document.body.innerHTML = builder.withWrap(location.hash);
+      `, { z3: false });
+      assert(rFnAccessor.taintFlows.length >= 1,
+        'getter defined via Object.defineProperties on a function object must execute with this=fn (>= 1)');
+
+      // 9. WeakMap/WeakSet Promise object key soundness (ECMA-262 §24.3.3.5 / §24.4.3.1)
+      const rWeakMapPromise = await api.analyze(`
+        const wm = new WeakMap();
+        const ws = new WeakSet();
+        const raw = location.hash.slice(1);
+        function delayed(val) {
+          const p = new Promise((resolve) => { setTimeout(() => resolve(val), 10); });
+          wm.set(p, () => {});
+          ws.add(p);
+          return p;
+        }
+        document.body.innerHTML = await delayed(raw);
+      `, { z3: false });
+      assert(rWeakMapPromise.taintFlows.length >= 1,
+        'WeakMap.set(promise, ...) and WeakSet.add(promise) must treat Promise as a valid object key (>= 1)');
+
+      const rWeakMapPrimThrow = await api.analyze(`
+        const wm = new WeakMap();
+        try {
+          wm.set('not-an-object', 1);
+          document.body.innerHTML = location.hash;
+        } catch (e) {}
+      `, { z3: false });
+      assertEqual(rWeakMapPrimThrow.taintFlows.length, 0,
+        'WeakMap.set(primitiveString, ...) must still definitely throw TypeError (0 flows)');
+
+      // 10. Labeled primitive Number/Boolean WebIDL properties (Response.status -> NUM_ATOM)
+      const rRespStatusSafe = await api.analyze(`
+        const res = await fetch('https://api.example.com/health');
+        document.getElementById('s').innerHTML = 'HTTP ' + res.status;
+      `, { z3: false });
+      assertEqual(rRespStatusSafe.taintFlows.length, 0,
+        'numeric WebIDL Response.status must carry NUM_ATOM and prove 0 HTML flows');
+
+      const rRespTextUnsafe = await api.analyze(`
+        const res = await fetch('https://api.example.com/health');
+        document.getElementById('u').innerHTML = await res.text();
+      `, { z3: false });
+      assert(rRespTextUnsafe.taintFlows.length >= 1,
+        'string Response.text() must remain tainted and flag innerHTML (>= 1)');
+    },
+  },
 ];
 
 module.exports = { tests };

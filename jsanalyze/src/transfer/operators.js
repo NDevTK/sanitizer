@@ -880,11 +880,38 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const bSuf = commonAffix(b, false);
     const pre = aConc !== null ? (aConc + bPre) : aPre;
     const suf = bConc !== null ? (aSuf + bConc) : bSuf;
+    const isSingleHoleOperand = (v) => {
+      if (!v || v.kind !== D.V.OPAQUE) return false;
+      if (v.strPattern && v.strPattern.exactWrap) return true;
+      if (v.labels && v.labels.size > 0) {
+        if (v.strPattern) return false;
+        return !!(v.sanitizedFor && v.sanitizedFor.has('atom'));
+      }
+      // Untainted opaque proven free of HTML/quote delimiters (`!< !> !" !'`)
+      // or carrying no built HTML summary is a safe single trusted hole.
+      if (!v.sanitizedFor) return !v.strPattern;
+      for (const tok of v.sanitizedFor) {
+        if (typeof tok === 'string' && tok.startsWith('H:end:')) {
+          return tok === 'H:end:data' &&
+            v.sanitizedFor.has('!<') && v.sanitizedFor.has('!>') &&
+            v.sanitizedFor.has('!"') && v.sanitizedFor.has("!'");
+        }
+      }
+      return !v.strPattern;
+    };
+    const exactWrap = !!((pre || suf) && (
+      (aConc !== null && bConc === null && isSingleHoleOperand(b)) ||
+      (bConc !== null && aConc === null && isSingleHoleOperand(a))
+    ));
     const isFresh = !(val.labels && val.labels.size > 0) &&
       !!((a && (a.freshRandom || a.freshExpando)) || (b && (b.freshRandom || b.freshExpando)));
     if (!pre && !suf && !isFresh) return val;
     const patch = {};
-    if (pre || suf) patch.strPattern = Object.freeze({ prefix: pre, suffix: suf });
+    if (pre || suf) {
+      patch.strPattern = exactWrap
+        ? Object.freeze({ prefix: pre, suffix: suf, exactWrap: true })
+        : Object.freeze({ prefix: pre, suffix: suf });
+    }
     if (isFresh) patch.freshExpando = true;
     return Object.freeze(Object.assign({}, val, patch));
   };

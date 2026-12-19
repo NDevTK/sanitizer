@@ -304,7 +304,10 @@ function classProtoParentId(state, protoObjId) {
 // along the chain that defines `prop` — as data or as an accessor —
 // decides.
 function accessorClosures(state, obj, kind, prop, namespace) {
-  if (!obj || obj.kind !== D.V.OBJECT || !prop) return [];
+  if (!obj || !prop) return [];
+  const isFnRoot = (obj.kind === D.V.CLOSURE || !!obj.boundCall) && !!obj.fnCell;
+  const rootId = obj.kind === D.V.OBJECT ? obj.objId : (isFnRoot ? obj.fnCell : null);
+  if (!rootId) return [];
   const closuresOf = (fn) => {
     if (!fn) return [];
     if (fn.kind === D.V.CLOSURE && fn.functionId) return [fn];
@@ -317,9 +320,10 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     }
     return [];
   };
-  const ownCell = D.overlayGet(state.heap, obj.objId);
-  if (!ownCell) return [];
+  const ownCell = D.overlayGet(state.heap, rootId);
+  if (!ownCell && !isFnRoot) return [];
   if (namespace === 'private') {
+    if (!ownCell) return [];
     const accMap = kind === 'set' ? 'privateSetters' : 'privateGetters';
     const v = D.cellMapGet(ownCell, accMap, prop);
     return v !== undefined ? closuresOf(v) : [];
@@ -333,14 +337,14 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     ? (kind === 'set' ? 'protoSymbolSetters' : 'protoSymbolGetters')
     : (kind === 'set' ? 'protoSetters' : 'protoGetters');
   const seen = new Set();
-  const work = [obj.objId];
+  const work = [rootId];
   const foundClosures = [];
   const seenFnIds = new Set();
   while (work.length > 0) {
     const curId = work.pop();
     if (!curId || seen.has(curId)) continue;
     seen.add(curId);
-    const cell = curId === obj.objId ? ownCell : D.overlayGet(state.heap, curId);
+    const cell = curId === rootId ? ownCell : D.overlayGet(state.heap, curId);
     if (cell) {
       if (D.cellMapGet(cell, dataMap, prop) !== undefined) continue;
       const accVal = D.cellMapGet(cell, accMap, prop);
@@ -378,14 +382,29 @@ function accessorClosures(state, obj, kind, prop, namespace) {
         continue;
       }
     }
-    if (!cell) continue;
+    if (!cell) {
+      if (curId === rootId && isFnRoot && !seen.has('builtin:Function.prototype')) {
+        work.push('builtin:Function.prototype');
+      } else if (curId === 'builtin:Function.prototype' && !seen.has('builtin:Object.prototype')) {
+        work.push('builtin:Object.prototype');
+      }
+      continue;
+    }
     const nextProtos = D.cellProtoIds(cell);
-    for (let pi = 0; pi < nextProtos.length; pi++) {
-      if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
+    if (nextProtos.length > 0) {
+      for (let pi = 0; pi < nextProtos.length; pi++) {
+        if (!seen.has(nextProtos[pi])) work.push(nextProtos[pi]);
+      }
+    } else if (!cell.nullProto) {
+      if (curId === rootId && isFnRoot && !seen.has('builtin:Function.prototype')) {
+        work.push('builtin:Function.prototype');
+      } else if (curId === 'builtin:Function.prototype' && !seen.has('builtin:Object.prototype')) {
+        work.push('builtin:Object.prototype');
+      }
     }
   }
   if (foundClosures.length > 0) return foundClosures;
-  if (D.cellMapGet(ownCell, dataMap, prop) !== undefined) return [];
+  if (!ownCell || D.cellMapGet(ownCell, dataMap, prop) !== undefined) return [];
   // Instance of a user class: its classes' prototype objects.
   const protoCells = classPrototypeCells(state, ownCell);
   for (let i = 0; i < protoCells.length; i++) {

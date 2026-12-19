@@ -409,7 +409,8 @@ function attrClass(db, tag, attr) {
     if (byAttr && Object.prototype.hasOwnProperty.call(byAttr, attr)) return byAttr[attr];
   }
   const generic = db.attrSinks && Object.prototype.hasOwnProperty.call(db.attrSinks, attr) ? db.attrSinks[attr] : null;
-  if (generic === 'code' || generic === 'css' || generic === 'html') return 'c';
+  if (generic === 'css') return 's';
+  if (generic === 'code' || generic === 'html') return 'c';
   if (generic === 'url' && (!typeName || attr.indexOf(':') !== -1)) return 'u';
   return 'p';
 }
@@ -445,6 +446,8 @@ function attrSinkIndex(db) {
           if (desc.sink === 'url' || desc.sink === 'navigation') {
             cls = desc.exploit === 'url-script' ? 'o'
               : (desc.exploit === 'url-javascript-scheme' ? 'u' : 'c');
+          } else if (desc.sink === 'css') {
+            cls = 's';
           } else if (desc.sink === 'text') {
             cls = 'p';
           }
@@ -586,6 +589,14 @@ function htmlRun(db, state, text, sink) {
         if (c === 0x3E) s = s.fo ? { k: 'data', fo: true } : { k: 'data' };
         i++;
         break;
+      case 'endtagwait':
+        // After `</` + untainted delimiter-free piece (`has(!>, !", !', !ws)`):
+        // immediate `>` closes the end tag or bogus comment directly to `data`;
+        // any other character (e.g. attribute text) could diverge between
+        // end-tag and bogus-comment states, so degrade soundly to `unknown`.
+        if (c === 0x3E) { s = s.fo ? { k: 'data', fo: true } : { k: 'data' }; i++; }
+        else { s = { k: 'unknown' }; i = n; }
+        break;
       case 'decl':
         if (s.m === '' && c === 0x2D) { s.m = '-'; i++; }
         else if (s.m === '-' && c === 0x2D) { s.k = 'comment'; s.c = 'start'; s.m = ''; i++; }
@@ -700,6 +711,9 @@ function htmlHole(db, st, facts) {
       }
       if (!quoteOk) return { ok: false, state: cur };
       if (cur.ac === 'p') return { ok: true, state: cur };
+      if (cur.ac === 's') {
+        return { ok: !!(facts && facts.has(C_CSS) && facts.has('!&')), state: cur };
+      }
       if (cur.ac === 'c' || cur.ac === '?') return { ok: false, state: cur };
       const u = urlHole(cur.u, facts, true);
       const next = Object.assign({}, cur, { u });
@@ -762,6 +776,10 @@ function htmlTrusted(db, st, d) {
       return (!s.m && has('!<')) ? s : HTML_UNKNOWN;
     case 'comment':
       return (!d.built && s.c === 'body') ? s : HTML_UNKNOWN;
+    case 'endtagopen':
+      return (has('!>') && has('!"') && has("!'") && has(T_WS))
+        ? (s.fo ? { k: 'endtagwait', fo: true } : { k: 'endtagwait' })
+        : HTML_UNKNOWN;
     default:
       // Tag open, tag name, attribute name, between attributes, after a
       // closing quote, declaration: the piece could continue anything.

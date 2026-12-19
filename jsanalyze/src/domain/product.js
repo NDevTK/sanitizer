@@ -625,10 +625,12 @@ function mergeStrPattern(a, b, mode) {
     }
   }
 
+  const exactWrap = !!(spa.exactWrap && spb.exactWrap && pa === pb && sa === sb && (prefix || suffix));
   if (!prefix && !suffix && !contains && exactLength === undefined && minLength === undefined && maxLength === undefined) {
     return null;
   }
   const out = { prefix, suffix };
+  if (exactWrap) out.exactWrap = true;
   if (contains) out.contains = contains;
   if (exactLength !== undefined) out.exactLength = exactLength;
   if (minLength !== undefined) out.minLength = minLength;
@@ -641,6 +643,7 @@ function stringSatisfiesStrPattern(s, spb) {
   const bs = spb.suffix || '';
   if (bp && !s.startsWith(bp)) return false;
   if (bs && !s.endsWith(bs)) return false;
+  if (spb.exactWrap && s.length < bp.length + bs.length) return false;
   if (spb.contains) {
     for (const sub of spb.contains) {
       if (s.indexOf(sub) < 0) return false;
@@ -677,6 +680,7 @@ function strPatternLeq(a, b) {
   if (spa === spb) return true;
   const ap = spa.prefix || '';
   const as = spa.suffix || '';
+  if (spb.exactWrap && (!spa.exactWrap || ap !== bp || as !== bs)) return false;
   if (bp && !ap.startsWith(bp)) return false;
   if (bs && !as.endsWith(bs)) return false;
   if (hasBContains) {

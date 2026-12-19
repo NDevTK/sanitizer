@@ -269,6 +269,9 @@ function factsFromRegexGuard(parsed) {
   if (g.alphabet !== null && RX.csSubset(g.alphabet, PRINTABLE_ASCII_SET)) {
     tokens.add(U_ASCII);
   }
+  if (!RX.nfaMayAccept(nfa, '__proto__', parsed.flags)) tokens.add('!__proto__');
+  if (!RX.nfaMayAccept(nfa, 'constructor', parsed.flags)) tokens.add('!constructor');
+  if (!RX.nfaMayAccept(nfa, 'prototype', parsed.flags)) tokens.add('!prototype');
   return closeAtomWithUrlStates(tokens, states);
 }
 
@@ -369,6 +372,9 @@ function factsFromRegexNode(node, flags) {
   if (RX.csSubset(alpha, PRINTABLE_ASCII_SET)) {
     tokens.add(U_ASCII);
   }
+  if (!RX.nfaMayAccept(nfa, '__proto__', flags)) tokens.add('!__proto__');
+  if (!RX.nfaMayAccept(nfa, 'constructor', flags)) tokens.add('!constructor');
+  if (!RX.nfaMayAccept(nfa, 'prototype', flags)) tokens.add('!prototype');
   return closeAtomWithUrlStates(tokens, states);
 }
 
@@ -514,11 +520,21 @@ function intersectFacts(a, b) {
 //                               number / boolean text)
 //   { k: 'tainted', facts }     attacker-derived (facts may be null)
 function trustedOperand(v) {
+  const wrap = (v && v.kind === D.V.OPAQUE && v.strPattern && v.strPattern.exactWrap &&
+    (v.strPattern.prefix || v.strPattern.suffix))
+    ? { prefix: v.strPattern.prefix || '', suffix: v.strPattern.suffix || '' }
+    : null;
   const s = v.sanitizedFor ? summaryFromTokens(v.sanitizedFor) : null;
-  if (s) return { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content };
+  if (s) {
+    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content };
+    if (wrap) out.wrap = wrap;
+    return out;
+  }
   const num = v.kind === D.V.INTERVAL ||
     (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt'));
-  return { k: 'trusted', built: false, num };
+  const out = { k: 'trusted', built: false, num };
+  if (wrap) out.wrap = wrap;
+  return out;
 }
 
 function describeOperand(root) {
@@ -535,7 +551,13 @@ function describeOperand(root) {
       continue;
     }
     if (isLabelled(v)) {
-      out.push({ k: 'tainted', facts: factsOfValue(v) });
+      const wrap = (v.kind === D.V.OPAQUE && v.strPattern && v.strPattern.exactWrap &&
+        (v.strPattern.prefix || v.strPattern.suffix))
+        ? { prefix: v.strPattern.prefix || '', suffix: v.strPattern.suffix || '' }
+        : null;
+      const entry = { k: 'tainted', facts: factsOfValue(v) };
+      if (wrap) entry.wrap = wrap;
+      out.push(entry);
       continue;
     }
     if (v.kind === D.V.CONCRETE) {
@@ -599,8 +621,15 @@ function concatTrustedPair(db, da, dbb) {
   if (dbb.k === 'lit' && dbb.text === '') return sa;
   const lead = leadSummary(db, da);
   let h = lead.html;
-  if (dbb.k === 'lit') h = htmlRun(db, h, dbb.text, null);
-  else h = htmlTrusted(db, h, dbb);
+  if (dbb.k === 'lit') {
+    h = htmlRun(db, h, dbb.text, null);
+  } else if (dbb.wrap) {
+    if (dbb.wrap.prefix) h = htmlRun(db, h, dbb.wrap.prefix, null);
+    h = htmlTrusted(db, h, TRUSTED_ATOM);
+    if (dbb.wrap.suffix) h = htmlRun(db, h, dbb.wrap.suffix, null);
+  } else {
+    h = htmlTrusted(db, h, dbb);
+  }
   let u = lead.url;
   let uAscii = !!lead.uAscii;
   if (dbb.k === 'lit') {
@@ -654,11 +683,11 @@ function concatPair(db, da, dbb) {
     out.add(T_ATOM);
     if (fa.has(T_MARKUP) && fb.has(T_MARKUP)) out.add(T_MARKUP);
   } else if ((da.k === 'lit' && bAtom) || (dbb.k === 'lit' && aAtom)) {
-    // Plain-text literal (no HTML, attribute, or URL metacharacters) + tainted
+    // Plain-text literal (no HTML, attribute, or path delimiters) + tainted
     // atom remains a whole-string atom once every content token violated by the
-    // literal (e.g. `!&`, `num`, `!ws`, `&ent`) is removed.
+    // literal (e.g. `!:`, `!&`, `num`, `!ws`, `&ent`) is removed.
     const litText = da.k === 'lit' ? da.text : dbb.text;
-    if (!/[<>"'`:\/\\=]/.test(litText)) {
+    if (!/[<>"'`\/\\=]/.test(litText)) {
       for (let i = 0; i < CHAR_TOKENS.length; i++) {
         if (litText.indexOf(CHAR_TOKENS[i]) !== -1) out.delete(charToken(CHAR_TOKENS[i]));
       }
@@ -683,7 +712,20 @@ function concatPair(db, da, dbb) {
         if (sink.bad) htmlOk = false;
       }
     } else if (dbb.k === 'trusted') {
-      if (hState !== null) hState = htmlTrusted(db, hState, dbb);
+      if (hState !== null) {
+        if (dbb.wrap) {
+          const sink = { bad: false };
+          if (dbb.wrap.prefix) hState = htmlRun(db, hState, dbb.wrap.prefix, sink);
+          if (sink.bad) htmlOk = false;
+          else {
+            hState = htmlTrusted(db, hState, TRUSTED_ATOM);
+            if (dbb.wrap.suffix) hState = htmlRun(db, hState, dbb.wrap.suffix, sink);
+            if (sink.bad) htmlOk = false;
+          }
+        } else {
+          hState = htmlTrusted(db, hState, dbb);
+        }
+      }
     } else if (dbb.k === 'tainted') {
       if (hState === null) {
         htmlOk = false;
@@ -691,6 +733,20 @@ function concatPair(db, da, dbb) {
         const r = htmlHole(db, hState, fb);
         htmlOk = r.ok;
         hState = r.state;
+      } else if (dbb.wrap) {
+        const sink = { bad: false };
+        if (dbb.wrap.prefix) hState = htmlRun(db, hState, dbb.wrap.prefix, sink);
+        if (sink.bad) {
+          htmlOk = false;
+        } else {
+          const r = htmlHole(db, hState, fb);
+          htmlOk = r.ok;
+          hState = r.state;
+          if (htmlOk && dbb.wrap.suffix) {
+            hState = htmlRun(db, hState, dbb.wrap.suffix, sink);
+            if (sink.bad) htmlOk = false;
+          }
+        }
       } else if (hState.k === 'data' && !hState.fo && fb && fb.has(C_HTML)) {
         const e = findPrefixed(fb, H_PREFIX);
         hState = e !== null ? htmlDe(e) : null;
@@ -824,9 +880,10 @@ function prepareRightDescriptors(db, dbs) {
       seenLit.add(d.text);
       out.push({ k: 'lit', text: d.text, _litSum: litSummary(db, d.text) });
     } else if (d.k === 'trusted') {
-      const k = d.built
+      const wrapKey = d.wrap ? ('|W:' + d.wrap.prefix + '\u0000' + d.wrap.suffix) : '';
+      const k = (d.built
         ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d))
-        : 'T|0';
+        : 'T|0') + wrapKey;
       if (!seenTrusted.has(k)) { seenTrusted.add(k); out.push(d); }
     } else {
       out.push(d);
@@ -924,8 +981,12 @@ function joinFacts(db, parts, sepValue, exact) {
   let content;                 // undefined until the first tainted piece
   let allHtml = true;
   let allNum = true;
+  let allAtom = true;
   let anyTainted = false;
-  const visit = (v) => {
+  let anyBuilt = false;
+  let builtContent = null;
+  const literalTexts = [];
+  const visit2 = (v) => {
     const ds = describeOperand(norm(v));
     for (let i = 0; i < ds.length; i++) {
       const d = ds[i];
@@ -938,35 +999,42 @@ function joinFacts(db, parts, sepValue, exact) {
         else { for (const t of Array.from(content)) if (!mine.has(t)) content.delete(t); }
         if (!(f && f.has(C_HTML) && findPrefixed(f, H_PREFIX) === 'data')) allHtml = false;
         if (!(f && f.has(T_NUM))) allNum = false;
+        if (!(f && f.has(T_ATOM))) allAtom = false;
       } else if (d.k === 'lit') {
         const end = htmlRun(db, HTML_DATA, d.text, null);
         if (end.k !== 'data' || end.fo) allHtml = false;
+        if (/[<>"'`\/\\=]/.test(d.text)) allAtom = false;
         if (content !== undefined) dropTokensViolatedBy(content, d.text);
         literalTexts.push(d.text);
       } else if (d.built) {
         // A built untainted piece must itself be a complete fragment.
         if (!(d.h.k === 'data' && !d.h.fo)) allHtml = false;
+        allAtom = false;
         anyBuilt = true;
+        if (builtContent === null) builtContent = new Set(d.content);
+        else {
+          for (const t of Array.from(builtContent)) if (!d.content.has(t)) builtContent.delete(t);
+        }
+      } else {
+        allAtom = false;
       }
     }
   };
-  let anyBuilt = false;
-  const literalTexts = [];
-  for (let i = 0; i < parts.length; i++) visit(parts[i]);
-  if (sepValue) visit(sepValue);
+  for (let i = 0; i < parts.length; i++) visit2(parts[i]);
+  if (sepValue) visit2(sepValue);
   if (!anyTainted) {
     // Untainted pieces repeated an unknown number of times: a complete
     // fragment only if every piece is one.
     if (literalTexts.every(t => litSummary(db, t).simple !== false) && !anyBuilt) return null;
-    const content = new Set(TRUSTED_CONTENT);
-    for (let i = 0; i < literalTexts.length; i++) dropTokensViolatedBy(content, literalTexts[i]);
-    if (anyBuilt) content.clear();
-    return summaryTokens({ built: true, h: allHtml ? HTML_DATA : HTML_UNKNOWN, u: 'B', content });
+    const tc = builtContent ? new Set(builtContent) : new Set(TRUSTED_CONTENT);
+    for (let i = 0; i < literalTexts.length; i++) dropTokensViolatedBy(tc, literalTexts[i]);
+    return summaryTokens({ built: true, h: allHtml ? HTML_DATA : HTML_UNKNOWN, u: 'B', content: tc });
   }
   // Trusted literal text interleaved an unknown number of times counts
   // against content facts whichever order the pieces were visited in.
   for (let i = 0; i < literalTexts.length; i++) dropTokensViolatedBy(content, literalTexts[i]);
   const out = new Set(content);
+  if (allAtom) out.add(T_ATOM);
   if (allHtml) { out.add(C_HTML); out.add(H_PREFIX + 'data'); }
   if (allNum && out.has(T_NUM)) { out.add(C_CODE); out.add(C_CSS); }
   return freeze(out);
