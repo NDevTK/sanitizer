@@ -737,6 +737,11 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   } else if (a.classChain) {
     sameAsA = false;
   }
+  if (a.builtinBase && b.builtinBase && a.builtinBase === b.builtinBase) {
+    cell.builtinBase = a.builtinBase;
+  } else if (a.builtinBase) {
+    sameAsA = false;
+  }
   if (a.nonEnum || b.nonEnum) {
     const mergedNE = new Set();
     if (a.nonEnum) {
@@ -896,6 +901,7 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
   if (!ca) return true;
   if (!cb) return false;
   if (ca.isSummary && !cb.isSummary) return false;
+  if (cb.builtinBase && ca.builtinBase !== cb.builtinBase) return false;
   if (ca.protoUnknown && !cb.protoUnknown) return false;
   if (ca.protoUnknown && ca.protoMayHaveAccessors !== false && cb.protoMayHaveAccessors === false) return false;
   if (cb.nullProto && !ca.nullProto) return false;

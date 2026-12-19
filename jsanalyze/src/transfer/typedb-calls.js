@@ -162,9 +162,54 @@ function createTypedbCalls(deps) {
     return REASONS.OPAQUE_CALL;
   }
 
+  const NON_CALLABLE_OPAQUE_TYPES = new Set([
+    'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Array', 'RegExp', 'Date',
+    'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'ArrayBuffer', 'DataView',
+    'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+    'URIError', 'EvalError', 'AggregateError', 'URL', 'URLSearchParams',
+    'Headers', 'Request', 'Response', 'FormData',
+  ]);
+  const NON_CALLABLE_CELL_KINDS = new Set([
+    'Object', 'object', 'Array', 'TypedArray', 'Arguments',
+    'Map', 'Set', 'WeakMap', 'WeakSet', 'Date', 'RegExp',
+    'Error', 'DOMException', 'Promise', 'Blob', 'ArrayBuffer', 'DataView',
+  ]);
+
+  function isNonCallableValue(state, v) {
+    if (!v || v.kind === D.V.BOTTOM || v.boundCall) return false;
+    if (v.kind === D.V.DISJUNCT) {
+      if (!Array.isArray(v.variants) || v.variants.length === 0) return false;
+      let any = false;
+      for (let i = 0; i < v.variants.length; i++) {
+        const x = v.variants[i];
+        if (!x || x.kind === D.V.BOTTOM) continue;
+        any = true;
+        if (!isNonCallableValue(state, x)) return false;
+      }
+      return any;
+    }
+    if (v.kind === D.V.CONCRETE || v.kind === D.V.INTERVAL ||
+        v.kind === D.V.STR_PATTERN || v.kind === D.V.ONE_OF || v.kind === D.V.KEY_LIST) {
+      return true;
+    }
+    if (v.kind === D.V.OPAQUE) {
+      return !!(v.typeName && NON_CALLABLE_OPAQUE_TYPES.has(v.typeName));
+    }
+    if (v.kind === D.V.OBJECT && v.objId) {
+      if (v.typeName === 'Function' || v.objId.startsWith('fn:') || v.objId === 'builtin:Function.prototype') {
+        return false;
+      }
+      const c = state && state.heap ? D.overlayGet(state.heap, v.objId) : null;
+      if (!c) return false;
+      if (c.typeName === 'Function' || c.callable) return false;
+      return NON_CALLABLE_CELL_KINDS.has(c.kind);
+    }
+    return false;
+  }
+
   // Is `callee` precisely known to be a non-function at this call?
   function isDefinitelyNotCallable(ctx, state, instr, callee, thisValue) {
-    if (!callee || callee.kind !== D.V.CONCRETE) return false;
+    if (!isNonCallableValue(state, callee)) return false;
     if (!instr.methodName || !thisValue) return true;
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 0) return false;
@@ -178,7 +223,7 @@ function createTypedbCalls(deps) {
       if (!cell) continue;
       if (cell.kind === 'Class' || cell.proto === null || cell.nullProto) continue;
       if (cell.fields && hasOwn(cell.fields, instr.methodName)) continue;
-      if (!isClosedShapeCell(ctx, state, tv, cell)) return false;
+      if (!isClosedShapeCell(ctx, state, tv, cell, instr.methodName)) return false;
     }
     return true;
   }

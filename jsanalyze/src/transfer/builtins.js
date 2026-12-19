@@ -20,6 +20,7 @@ function decodeUriSafe(raw, isComponent) { return SMT.decodePercentUtf8(raw, !is
 function createBuiltins(deps) {
   const {
     resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
+    propLookupForVariant, isDefinitelyNotCallable,
   } = deps;
   const baseDeps = Object.assign(Object.create(deps), {
     decodeBase64Strict,
@@ -99,13 +100,35 @@ function createBuiltins(deps) {
           outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
         }
       } else {
-        allThrew = false;
+        // ECMA-262 §13.3.2 / §13.3.6.1: calling a method on `null`/`undefined`,
+        // or on a variant whose property lookup provably yields a non-callable
+        // value (e.g. `undefined` on a closed Object/primitive/boxed wrapper),
+        // throws TypeError on that variant rather than returning an opaque value.
+        if (tv && tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) {
+          anyThrew = true;
+          const te = D.opaque([], 'TypeError', loc);
+          thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+          outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
+          continue;
+        }
         const tdbRes = resolveCallReturnViaDB(ctx, state, instr, tv, effectiveArgs, loc, callee, false);
         if (tdbRes) {
+          allThrew = false;
           const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc);
           outState = outState ? D.joinStates(outState, s2, ctx.typeDB) : s2;
           outVal = outVal ? D.join(outVal, tdbRes.value, ctx.typeDB) : tdbRes.value;
         } else {
+          const tvCallee = propLookupForVariant(ctx, state, tv, {
+            object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
+          }, loc);
+          if (isDefinitelyNotCallable(ctx, state, instr, tvCallee, tv)) {
+            anyThrew = true;
+            const te = D.opaque([], 'TypeError', loc);
+            thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+            outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
+            continue;
+          }
+          allThrew = false;
           outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
           const reached = collectReachableHeapTaint(state, [tv, ...effectiveArgs]);
           const v2 = D.opaque(reached.chainIds, null, loc, reached.labels);

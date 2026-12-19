@@ -1499,13 +1499,9 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     const varReg = def.left;
     const varValue = D.getReg(state, varReg);
     if (!varValue) return state;
-    // A value typed as String / Number / Boolean / Symbol / BigInt may be
-    // the PRIMITIVE, which is never `instanceof` its wrapper constructor:
-    // "not an instance" stays possible, so the false edge is not refuted.
-    if (!taken && PRIMITIVE_WRAPPER_CTORS.has(ctorName) &&
-        D.disjunctVariants(varValue).some(v => v && v.kind === D.V.OPAQUE && v.typeName === ctorName)) {
-      return state;
-    }
+    // `D.refineInstanceof` / `D.refineNotInstanceof` distinguish primitive
+    // `V.OPAQUE('String'|...)` (never `instanceof` its wrapper) from boxed
+    // `V.OBJECT('String'|...)` (always `instanceof` its wrapper).
     const refined = taken
       ? D.refineInstanceof(varValue, ctorName, db)
       : D.refineNotInstanceof(varValue, ctorName, db);
@@ -2351,7 +2347,39 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   }
   const specialFact = (!wantEq && typeof lit === 'string') ? SPECIAL_KEY_FACT_SETS.get(lit) : null;
   if (specialFact && refined && refined.kind !== D.V.BOTTOM) {
-    state = addGuardFacts(state, defs, varReg, specialFact);
+    // ECMA-262 §7.2.15 vs §7.1.19: strict inequality `k !== '__proto__'` only
+    // rules out `ToPropertyKey(k) === '__proto__'` when `k` is provably a
+    // primitive (an Array/Object such as `['__proto__']` satisfies strict
+    // `k !== '__proto__'` yet coerces to `'__proto__'` in `obj[k]`, CVE-2026-26021).
+    const isDefinitelyPrimitiveKey = (kv) => {
+      if (!kv || kv.kind === D.V.BOTTOM) return false;
+      const vs = D.disjunctVariants(kv);
+      if (vs.length === 0) return false;
+      for (let vi = 0; vi < vs.length; vi++) {
+        const vv = vs[vi];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        if (vv.kind === D.V.CONCRETE) {
+          if (vv.value === null || typeof vv.value !== 'object') continue;
+          return false;
+        }
+        if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) continue;
+        if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+            vv.values.every(x => x === null || typeof x !== 'object')) {
+          continue;
+        }
+        if (vv.kind === D.V.OPAQUE &&
+            (vv.typeName === 'String' || vv.typeName === 'Number' || vv.typeName === 'Boolean' ||
+             vv.typeName === 'BigInt' || vv.typeName === 'Symbol')) {
+          continue;
+        }
+        return false;
+      }
+      return true;
+    };
+    const isStrictCmp = op === '===' || op === '!==';
+    if (!isStrictCmp || isDefinitelyPrimitiveKey(refined)) {
+      state = addGuardFacts(state, defs, varReg, specialFact);
+    }
   } else if (!wantEq && refined && refined.kind !== D.V.BOTTOM && (op === '===' || op === '!==') &&
       ((typeof lit === 'string' && lit.length === 1) || (typeof lit === 'number' && Number.isInteger(lit)))) {
     const rDef = defs.get(varReg);

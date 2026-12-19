@@ -1901,6 +1901,8 @@ function createInterproc(deps) {
       }
       calleeInit = D.setReg(calleeInit, paramReg, argValue);
     }
+    let restEntryObjId = null;
+    let restEntryCell = null;
     if (restIdx >= 0 && restIdx < calleeFn.params.length) {
       // Collect the remaining args into a fresh Array object.
       const restParamReg = calleeFn.params[restIdx];
@@ -1908,6 +1910,10 @@ function createInterproc(deps) {
       const restObj = allocRestArray(ctx, state, instr, tailArgs, loc, spreadTail, restIdx);
       calleeInit = writeHeapCell(calleeInit, restObj.objId, restObj.cell);
       calleeInit = D.setReg(calleeInit, restParamReg, restObj.ref);
+      if (!spreadTail && restObj.objId) {
+        restEntryObjId = restObj.objId;
+        restEntryCell = D.overlayGet(calleeInit.heap, restObj.objId) || null;
+      }
     }
 
     // Interprocedural call-stack back-edge widening (the exact dual of loop-header
@@ -3038,6 +3044,7 @@ function createInterproc(deps) {
         _envCells: nextEnvCells,
         _currentEffectiveArgs: effectiveArgs,
         _frameArgsIds: null,
+        _currentRestEntry: restEntryObjId ? { objId: restEntryObjId, cell: restEntryCell } : null,
       };
       if (calleeFn.isGenerator) framePatch._currentGeneratorYields = genYieldBag;
       const savedCallFrame = pushFrameEnv(ctx, framePatch);
@@ -3135,15 +3142,16 @@ function createInterproc(deps) {
             const pv0 = evs[0] && D.getReg(evs[0], pr);
             const pSig0 = sanSig(pv0);
             const origArg = effectiveArgs && effectiveArgs[pi];
-            const isDisjArg = !!(origArg && origArg.kind === D.V.DISJUNCT);
-            const fp0 = isDisjArg && pv0 ? D.valueFingerprint(pv0, true) : null;
+            const isNarrowableArg = !!(origArg && (origArg.kind === D.V.DISJUNCT ||
+              origArg.kind === D.V.TOP || (origArg.kind === D.V.OPAQUE && !origArg.typeName)));
+            const fp0 = isNarrowableArg && pv0 ? D.valueFingerprint(pv0, true) : null;
             for (let vi = 1; vi < evs.length; vi++) {
               const pvi = evs[vi] && D.getReg(evs[vi], pr);
               if (sanSig(pvi) !== pSig0) {
                 hasSanOrTaintSplit = true;
                 break;
               }
-              if (isDisjArg && pvi && (pv0 !== origArg || pvi !== origArg) &&
+              if (isNarrowableArg && pvi && (pv0 !== origArg || pvi !== origArg) &&
                   D.valueFingerprint(pvi, true) !== fp0) {
                 hasSanOrTaintSplit = true;
                 break;
@@ -3334,7 +3342,33 @@ function createInterproc(deps) {
           ? calleeResult.exitVariants
           : [calleeResult.exitState];
         for (let pi = 0; pi < calleeFn.params.length; pi++) {
-          if (pi === calleeFn.restParamIndex) continue;
+          if (pi === calleeFn.restParamIndex) {
+            if (restEntryObjId && restEntryCell && !spreadTail) {
+              const tailLen = effectiveArgs.length - pi;
+              for (let rk = 0; rk < tailLen; rk++) {
+                const origArg = effectiveArgs[pi + rk];
+                if (!origArg || origArg.kind === D.V.BOTTOM || D.truthiness(origArg) !== null) continue;
+                let commonTruth = null;
+                let okTruth = true;
+                for (let ei = 0; ei < exitVars.length; ei++) {
+                  const ev = exitVars[ei];
+                  const rc = ev && ev.heap ? D.overlayGet(ev.heap, restEntryObjId) : null;
+                  const rt = rc ? D.cellMeta(rc, 'rt:' + rk) : null;
+                  if (!rt || rt.kind !== D.V.CONCRETE || typeof rt.value !== 'boolean') {
+                    okTruth = false;
+                    break;
+                  }
+                  if (commonTruth === null) commonTruth = rt.value;
+                  else if (commonTruth !== rt.value) { okTruth = false; break; }
+                }
+                if (okTruth && (commonTruth === true || commonTruth === false)) {
+                  if (!freshParamTruth) freshParamTruth = new Array(effectiveArgs.length).fill(null);
+                  freshParamTruth[pi + rk] = commonTruth;
+                }
+              }
+            }
+            continue;
+          }
           const origArg = effectiveArgs[pi];
           if (!origArg || origArg.kind === D.V.BOTTOM || D.truthiness(origArg) !== null) continue;
           const pReg = calleeFn.params[pi];
@@ -3671,12 +3705,62 @@ function createInterproc(deps) {
     );
     const paramTruth = (!calleeFn.isAsync && !calleeFn.isGenerator &&
       calleeResult && !calleeResult.alwaysThrows && calleeResult.paramTruth) || null;
-    const hasParamTruthPostCond = !!(
-      paramTruth && callerFn && callerFn._defs && effectiveArgs && instr && Array.isArray(instr.args) &&
-      !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
-      paramTruth.some((t, pi) => (t === true || t === false) && pi < instr.args.length &&
-        instr.args[pi] != null && D.getReg(state, instr.args[pi]) === effectiveArgs[pi])
-    );
+    let paramTruthArgMap = null;
+    if (paramTruth && callerFn && callerFn._defs && effectiveArgs && instr && Array.isArray(instr.args)) {
+      const spreadList = (instr.spreadAt && instr.spreadAt.length > 0)
+        ? instr.spreadAt
+        : ((instr.spreadIndices && instr.spreadIndices.length > 0) ? instr.spreadIndices : null);
+      if (!spreadList) {
+        for (let pi = 0; pi < paramTruth.length && pi < instr.args.length; pi++) {
+          const t = paramTruth[pi];
+          if ((t === true || t === false) && instr.args[pi] != null &&
+              D.getReg(state, instr.args[pi]) === effectiveArgs[pi]) {
+            if (!paramTruthArgMap) paramTruthArgMap = new Map();
+            paramTruthArgMap.set(pi, { reg: instr.args[pi] });
+          }
+        }
+      } else {
+        const spreadSet = new Set(spreadList);
+        const curRest = ctx._currentRestEntry || null;
+        let effIdx = 0;
+        for (let ai = 0; ai < instr.args.length; ai++) {
+          const argReg = instr.args[ai];
+          if (!spreadSet.has(ai)) {
+            const t = paramTruth[effIdx];
+            if ((t === true || t === false) && argReg != null &&
+                D.getReg(state, argReg) === effectiveArgs[effIdx]) {
+              if (!paramTruthArgMap) paramTruthArgMap = new Map();
+              paramTruthArgMap.set(effIdx, { reg: argReg });
+            }
+            effIdx++;
+          } else {
+            const sv = argReg != null ? D.getReg(state, argReg) : null;
+            if (!sv || sv.kind !== D.V.OBJECT || !sv.objId) break;
+            const sc = D.overlayGet(state.heap, sv.objId);
+            if (!sc || sc.kind !== 'Array' || sc.isSummary || !sc.fields ||
+                !sc.fields.length || sc.fields.length.kind !== D.V.CONCRETE ||
+                typeof sc.fields.length.value !== 'number' ||
+                D.cellMeta(sc, 'widened') || D.cellMeta(sc, 'any') ||
+                (sc.maybeAbsentFields && sc.maybeAbsentFields.size > 0)) {
+              break;
+            }
+            const slen = sc.fields.length.value;
+            const isUntouchedRest = !!(curRest && curRest.objId === sv.objId && curRest.cell === sc);
+            if (isUntouchedRest) {
+              for (let k = 0; k < slen; k++) {
+                const t = paramTruth[effIdx + k];
+                if ((t === true || t === false) && sc.fields[String(k)] === effectiveArgs[effIdx + k]) {
+                  if (!paramTruthArgMap) paramTruthArgMap = new Map();
+                  paramTruthArgMap.set(effIdx + k, { spreadObjId: sv.objId, spreadIndex: k });
+                }
+              }
+            }
+            effIdx += slen;
+          }
+        }
+      }
+    }
+    const hasParamTruthPostCond = !!(paramTruthArgMap && paramTruthArgMap.size > 0);
     // Adopt the callee's heap writes so method-body side
     // effects on `this` are visible to the caller. We only
     // replace the heap if the callee actually wrote something
@@ -3757,7 +3841,7 @@ function createInterproc(deps) {
       });
       state = writeHeapCell(state, calleeEnvCellId, envCell);
     }
-    const normalPostState = ((hasStrongerExitPath || hasParamSanPostCond || mayHaveThrownHeap) && !hasDiscriminatedExitSplits) ? D.freezeState(state) : null;
+    const normalPostState = ((hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) && !hasDiscriminatedExitSplits) ? D.freezeState(state) : null;
     // Merge only cells/fields that were actually created or modified along the
     // callee's throw path (relative to `preCallHeap`) so thrown error objects
     // and pre-throw mutations stay visible to enclosing `catch` blocks without
@@ -4065,7 +4149,12 @@ function createInterproc(deps) {
             calleeFn.params && calleeFn.params.length > 0 && calleeFn.restParamIndex !== 0 &&
             effectiveArgs && effectiveArgs[0]) {
           const p0 = D.getReg(ev, calleeFn.params[0]);
-          if (p0 && p0.kind !== D.V.BOTTOM && D.leq(p0, effectiveArgs[0], ctx.typeDB)) {
+          const orig0 = effectiveArgs[0];
+          const isClosureCellRef = !!(p0 && p0.kind === D.V.OBJECT && p0.objId && ev.heap &&
+            D.overlayGet(ev.heap, p0.objId) && D.overlayGet(ev.heap, p0.objId).kind === 'ClosureCell');
+          if (p0 && p0.kind !== D.V.BOTTOM && !isClosureCellRef &&
+              (D.leq(p0, orig0, ctx.typeDB) || orig0.kind === D.V.TOP ||
+               (orig0.kind === D.V.OPAQUE && !orig0.typeName))) {
             splitParam0 = p0;
           }
         }
@@ -4114,19 +4203,27 @@ function createInterproc(deps) {
             }
           }
         }
-        if (hasParamTruthPostCond) {
+        if (hasParamTruthPostCond && paramTruthArgMap) {
           const callerDefs = callerFn && callerFn._defs;
           const callerBlocks = callerFn && callerFn.cfg && callerFn.cfg.blocks;
           if (callerDefs) {
-            for (let pi = 0; pi < paramTruth.length && pi < instr.args.length; pi++) {
+            for (const [pi, entry] of paramTruthArgMap) {
               const t = paramTruth[pi];
               if (t !== true && t !== false) continue;
-              const argReg = instr.args[pi];
-              if (argReg == null || D.getReg(preCallState, argReg) !== effectiveArgs[pi]) continue;
-              out = refineForBranch(
-                out, argReg, callerDefs, t, ctx.typeDB,
-                out._fromBlock || null, callerBlocks || null, ctx.currentBlockId || null, ctx
-              );
+              if (entry.reg != null) {
+                if (D.getReg(preCallState, entry.reg) !== effectiveArgs[pi]) continue;
+                out = refineForBranch(
+                  out, entry.reg, callerDefs, t, ctx.typeDB,
+                  out._fromBlock || null, callerBlocks || null, ctx.currentBlockId || null, ctx
+                );
+              } else if (entry.spreadObjId != null) {
+                const preCell = D.overlayGet(preCallState.heap, entry.spreadObjId);
+                const curCell = D.overlayGet(out.heap, entry.spreadObjId);
+                if (preCell && curCell && curCell === preCell) {
+                  const patched = D.cellWithMeta(curCell, 'rt:' + entry.spreadIndex, D.concrete(t, 'boolean', loc));
+                  out = D.withHeap(out, D.overlaySet(out.heap, entry.spreadObjId, patched));
+                }
+              }
             }
           }
         }
@@ -4286,8 +4383,9 @@ function createInterproc(deps) {
         _id: instr._id,
         calleeName: null,
         methodName: effCallee.methodName,
-        args: [],
-        spreadAt: null,
+        args: (instr && Array.isArray(instr.args)) ? instr.args : [],
+        spreadAt: (instr && instr.spreadAt) || null,
+        spreadIndices: (instr && instr.spreadIndices) || null,
       };
       const res = await applyBuiltinMethodCall(ctx, state, nsInstr, nsRecv, effArgs, loc, effCallee);
       if (res) return res;

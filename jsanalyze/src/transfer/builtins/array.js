@@ -3406,6 +3406,25 @@ function createArrayBuiltins(deps) {
     //   (b) outer closure-boxed mutations (`items.forEach(x => { html += x.name; })`),
     //   (c) JSON-encoded array-element child symbols (`[0].name`) for exact JSON array PoCs,
     //   (d) sanitizer precision (`items.map(x => Number(x.id)).join(",")` yields 0 flows).
+    if ((m === 'forEach' || m === 'map' || m === 'flatMap' || m === 'filter' ||
+         m === 'find' || m === 'findLast' || m === 'findIndex' || m === 'findLastIndex' ||
+         m === 'some' || m === 'every' || m === 'reduce' || m === 'reduceRight') &&
+        !(ctx && ctx._builtinProtoTouched) && !(ctx && ctx._opaqueMetaMutated)) {
+      if ((tv.kind === D.V.CONCRETE && (tv.value === null || typeof tv.value !== 'object')) ||
+          tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN ||
+          (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
+           tv.values.every(x => x === null || typeof x !== 'object'))) {
+        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      if (tv.kind === D.V.OBJECT && tv.objId) {
+        const wc = D.overlayGet(state.heap, tv.objId);
+        if (wc && (wc.builtinBase === 'String' || wc.builtinBase === 'Number' || wc.builtinBase === 'Boolean') &&
+            !(wc.fields && hasOwn(wc.fields, m)) && !(wc.getters && hasOwn(wc.getters, m)) &&
+            !D.cellMeta(wc, 'computedWrite') && !D.cellMeta(wc, 'any') && !D.cellMeta(wc, 'opaqueSource')) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+      }
+    }
     if ((tv.kind === D.V.OPAQUE || tv.kind === D.V.TOP) &&
         (m === 'forEach' || m === 'map' || m === 'flatMap' || m === 'filter' ||
          m === 'find' || m === 'findLast' || m === 'findIndex' || m === 'findLastIndex' ||
@@ -3486,9 +3505,65 @@ function createArrayBuiltins(deps) {
         let firstIterState = null;
         let rvAcc = null;
         let iter = 0;
+        const extractNarrowedElemTypes = (v) => {
+          if (!v || v.kind === D.V.BOTTOM) return null;
+          const vs = D.disjunctVariants(v);
+          if (vs.length === 0) return null;
+          const ts = new Set();
+          for (let vi = 0; vi < vs.length; vi++) {
+            const pv = vs[vi];
+            if (!pv || pv.kind === D.V.BOTTOM) continue;
+            if (pv.kind === D.V.CONCRETE) {
+              const t = typeof pv.value;
+              if (t === 'string') ts.add('String');
+              else if (t === 'number') ts.add('Number');
+              else if (t === 'boolean') ts.add('Boolean');
+              else if (t === 'bigint') ts.add('BigInt');
+              else if (t === 'symbol') ts.add('Symbol');
+              else return null;
+            } else if (pv.kind === D.V.INTERVAL) {
+              ts.add('Number');
+            } else if (pv.kind === D.V.STR_PATTERN) {
+              ts.add('String');
+            } else if (pv.kind === D.V.ONE_OF && Array.isArray(pv.values) && pv.values.length > 0) {
+              for (let oi = 0; oi < pv.values.length; oi++) {
+                const t = typeof pv.values[oi];
+                if (t === 'string') ts.add('String');
+                else if (t === 'number') ts.add('Number');
+                else if (t === 'boolean') ts.add('Boolean');
+                else if (t === 'bigint') ts.add('BigInt');
+                else return null;
+              }
+            } else if (pv.kind === D.V.OPAQUE && pv.typeName) {
+              ts.add(pv.typeName);
+            } else {
+              return null;
+            }
+          }
+          return ts.size > 0 ? Array.from(ts).sort() : null;
+        };
+        let predElemAcc = null;
+        let predCanNarrow = (m === 'some' || m === 'every') &&
+          tv.kind === D.V.OPAQUE && tv.typeName === 'Array' &&
+          !(ctx && ctx._opaqueMetaMutated);
+        const wantPredTruth = m === 'every';
         while (true) {
           const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [elem, idxVal, tv], loc);
           if (iter === 0) firstIterState = r.state;
+          if (predCanNarrow) {
+            if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
+              for (let si = 0; si < r.splitOutputs.length; si++) {
+                const sp = r.splitOutputs[si];
+                if (!sp || D.truthiness(sp.value) !== wantPredTruth) continue;
+                if (!sp.param0) { predCanNarrow = false; break; }
+                predElemAcc = predElemAcc
+                  ? D.join(predElemAcc, sp.param0, ctx.typeDB)
+                  : sp.param0;
+              }
+            } else if (D.truthiness(r.value) !== !wantPredTruth) {
+              predCanNarrow = false;
+            }
+          }
           const nextRv = rvAcc
             ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
             : r.value;
@@ -3524,6 +3599,7 @@ function createArrayBuiltins(deps) {
             }
           }
         }
+        const preIterHeap = state.heap;
         state = curState;
         if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
         if (m === 'map') {
@@ -3566,6 +3642,36 @@ function createArrayBuiltins(deps) {
         }
         if (m === 'findIndex' || m === 'findLastIndex') {
           return { state, value: D.interval(-1, Infinity, loc, undefined, true) };
+        }
+        // ECMA-262 §23.1.3.5 (`every`) & §23.1.3.27 (`some`): when the callback
+        // is heap-pure and narrows every passing element to known types (e.g.
+        // `arr.every(g => typeof g === 'number' || typeof g === 'string')`),
+        // refine the receiver's `elemTypes` on the truthy (`every`) / falsy (`some`) split.
+        if ((m === 'every' || m === 'some') && predCanNarrow && predElemAcc &&
+            (state.heap === preIterHeap || D.overlaysDelta(state.heap, preIterHeap).keys.size === 0) &&
+            !(ctx && ctx._opaqueMetaMutated) &&
+            instr && instr.thisArg != null && D.getReg(state, instr.thisArg) === tv) {
+          const narrowed = extractNarrowedElemTypes(predElemAcc);
+          if (narrowed && narrowed.length > 0) {
+            const etStr = narrowed.join('|');
+            if (tv.elemTypes !== etStr) {
+              const refinedTv = Object.freeze(Object.assign({}, tv, { elemTypes: etStr }));
+              const refinedState = D.setReg(state, instr.thisArg, refinedTv);
+              return {
+                state,
+                value: D.opaque([], 'Boolean', loc),
+                splitOutputs: m === 'some'
+                  ? [
+                      { state, value: D.concrete(true, 'boolean', loc) },
+                      { state: refinedState, value: D.concrete(false, 'boolean', loc) },
+                    ]
+                  : [
+                      { state: refinedState, value: D.concrete(true, 'boolean', loc) },
+                      { state, value: D.concrete(false, 'boolean', loc) },
+                    ],
+              };
+            }
+          }
         }
         return { state, value: D.opaque([], 'Boolean', loc) };
       }

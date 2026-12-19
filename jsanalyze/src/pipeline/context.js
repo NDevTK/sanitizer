@@ -133,6 +133,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _envCells: null,
     _currentHandlerContext: null,
     _currentEffectiveArgs: null,
+    _currentRestEntry: null,
     _frameArgsIds: null,
     _currentGeneratorYields: null,
     currentPath: null,

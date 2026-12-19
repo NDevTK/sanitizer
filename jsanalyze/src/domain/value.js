@@ -601,7 +601,7 @@ function refineInstanceof(value, ctorName, db) {
     return BOTTOM_VALUE;
   }
   if (value.kind === V.OBJECT || value.kind === V.OPAQUE || value.kind === V.CLOSURE) {
-    if (!value.typeNames && isPrimitiveTypeName(value.typeName)) return BOTTOM_VALUE;
+    if (value.kind === V.OPAQUE && !value.typeNames && isPrimitiveTypeName(value.typeName)) return BOTTOM_VALUE;
     if (ctorName === 'Object') return value;
     if (ctorName === 'Function') {
       if (value.kind === V.CLOSURE) return value;
@@ -619,7 +619,7 @@ function refineInstanceof(value, ctorName, db) {
       let canNarrowToCtor = false;
       let hasUnknown = false;
       for (const tn of tns) {
-        if (isPrimitiveTypeName(tn)) continue;
+        if (value.kind === V.OPAQUE && isPrimitiveTypeName(tn)) continue;
         if (typeChainIncludes(db, tn, ctorName)) {
           matched.push(tn);
         } else if (typeChainIncludes(db, ctorName, tn) || (tn === 'Object' && hasTypeInDB(db, ctorName))) {
@@ -676,11 +676,14 @@ function refineNotInstanceof(value, ctorName, db) {
   }
   if (value.kind === V.CLOSURE && ctorName === 'Function') return BOTTOM_VALUE;
   if (value.kind === V.OBJECT || value.kind === V.OPAQUE || value.kind === V.CLOSURE) {
+    if (value.kind === V.OPAQUE && !value.typeNames && isPrimitiveTypeName(value.typeName)) return value;
     if (value.typeNames && value.typeNames.size > 0) {
       const tns = allTypeNames(value);
       const kept = [];
       for (const tn of tns) {
-        if (!typeChainIncludes(db, tn, ctorName)) kept.push(tn);
+        if ((value.kind === V.OPAQUE && isPrimitiveTypeName(tn)) || !typeChainIncludes(db, tn, ctorName)) {
+          kept.push(tn);
+        }
       }
       if (kept.length === 0) return BOTTOM_VALUE;
       if (kept.length === tns.size) return value;
@@ -1398,6 +1401,7 @@ function valueFingerprint(root, ignoreAssumptions) {
         break;
       case V.OPAQUE: {
         const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
+        const etPart = v.elemTypes ? ':ET[' + v.elemTypes + ']' : '';
         const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
         const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
         const tnPart = (v.typeNames && v.typeNames.size > 0)
@@ -1413,7 +1417,7 @@ function valueFingerprint(root, ignoreAssumptions) {
         const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
         const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
         const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + cellPart + gnPart + spPart + skPart + idsPart + resPart + rejPart + metaPart + formPart;
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {
@@ -1888,6 +1892,7 @@ function widen(a, b, db, _memo) {
       const v = otherFinal[i];
       if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
         const bk = (v.typeName || '') + '\0' + (v.innerType || '') + '\0' +
+          (v.elemTypes || '') + '\0' +
           (v.domCell || '') + '\0' + (v.globalName || '') + '\0' +
           (v.strPattern ? strPatternKey(v.strPattern) : '');
         let arr = opqByBase.get(bk);

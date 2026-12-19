@@ -139,6 +139,7 @@ function createConstruct(deps) {
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
     recordCallTaintEscapes, unresolvedCalleeReason, replaceHeapCell,
     writeHeapCell, initHeapCell, noteCodeFromData, materializeCustomIterable,
+    coerceObjectToPrimitive,
   } = deps;
 
   const TYPED_ARRAY_BPE = Object.freeze({
@@ -661,6 +662,76 @@ function createConstruct(deps) {
         acc = acc ? D.join(acc, out, ctx.typeDB) : out;
       }
       return { state, value: acc || allocEmptyObj() };
+    }
+
+    // Builtin `new String(val?)` (ECMA-262 §22.1.1.1): returns a String Exotic
+    // Object (`typeof === "object"`, `instanceof String === true`) carrying its
+    // boxed `[[StringData]]` primitive in `meta.primitiveValue`.
+    if (ctorBuiltin === 'String') {
+      let primVal;
+      if (effectiveArgs.length === 0) {
+        primVal = D.withFormula(D.concrete('', 'string', loc), SMT.mkConst(''));
+      } else {
+        const rawArg = unwrapPromiseValue(effectiveArgs[0]);
+        const isSym = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Symbol');
+        if (isSym(rawArg)) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        let coerced = rawArg;
+        if (coerced && (coerced.kind === D.V.OBJECT || coerced.kind === D.V.DISJUNCT)) {
+          const cr = await coerceObjectToPrimitive(ctx, state, instr, coerced, 'string', loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            return { state, value: D.bottom() };
+          }
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) coerced = cr.value;
+        }
+        if (isSym(coerced)) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (coerced && coerced.kind === D.V.CONCRETE) {
+          const s = String(coerced.value);
+          primVal = D.withFormula(D.concrete(s, 'string', loc, coerced.labels), SMT.mkConst(s));
+          if (coerced.assumptionIds && coerced.assumptionIds.length > 0) {
+            primVal = D.withAssumptionIds(primVal, coerced.assumptionIds);
+          }
+          if (coerced.sanitizedFor) primVal = D.withSanitizedFor(primVal, coerced.sanitizedFor);
+        } else if (coerced && coerced.kind === D.V.OPAQUE && coerced.typeName === 'String') {
+          primVal = coerced;
+        } else if (coerced && coerced.kind === D.V.STR_PATTERN) {
+          primVal = coerced;
+        } else {
+          const reached = collectReachableHeapTaint(state, coerced ? [coerced] : []);
+          primVal = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+        }
+      }
+      const oid = siteObjId(ctx, state, instr, 'nstr');
+      const fields = Object.create(null);
+      if (primVal && primVal.kind === D.V.CONCRETE && typeof primVal.value === 'string') {
+        fields.length = D.concrete(primVal.value.length, 'number', loc);
+        if (primVal.value.length <= 256) {
+          for (let ci = 0; ci < primVal.value.length; ci++) {
+            fields[String(ci)] = D.concrete(primVal.value[ci], 'string', loc, primVal.labels);
+          }
+        }
+      } else {
+        fields.length = D.interval(0, Infinity, loc, undefined, true);
+      }
+      const meta = Object.create(null);
+      meta.primitiveValue = primVal;
+      const cell = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(fields),
+        meta: Object.freeze(meta),
+        typeName: 'String',
+        builtinBase: 'String',
+        proto: 'builtin:String.prototype',
+        origin: loc,
+      });
+      state = writeHeapCell(state, oid, cell);
+      return { state, value: D.objectRef(oid, 'String', loc) };
     }
 
     // Builtin `new Array(...)`.

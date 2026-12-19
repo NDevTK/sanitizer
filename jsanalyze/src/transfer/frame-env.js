@@ -30,6 +30,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   '_frameArgsIds',
   '_currentGeneratorYields',
   '_currentHandlerContext',
+  '_currentRestEntry',
 ]);
 
 /**
@@ -46,6 +47,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Array<string> | null | undefined} _frameArgsIds
  * @property {object | null | undefined} _currentGeneratorYields
  * @property {object | null | undefined} _currentHandlerContext
+ * @property {object | null | undefined} _currentRestEntry
  * @property {boolean} _ownsFrameArgs
  */
 
@@ -76,6 +78,7 @@ function pushFrameEnv(ctx, patch) {
     _frameArgsIds: ctx._frameArgsIds,
     _currentGeneratorYields: ctx._currentGeneratorYields,
     _currentHandlerContext: ctx._currentHandlerContext,
+    _currentRestEntry: ctx._currentRestEntry,
     _ownsFrameArgs: ownsFrameArgs,
   };
   if (patch) {

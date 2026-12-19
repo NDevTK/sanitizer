@@ -594,6 +594,15 @@ function createStringRegexpBuiltins(deps) {
   }
 
   async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // ECMA-262 §22.1.3: String.prototype methods unbox String Exotic Objects
+    // (`new String(s)`) via ToString(RequireObjectCoercible(this)).
+    if (tv.kind === D.V.OBJECT && tv.objId && m !== 'exec' && m !== 'test') {
+      const sc = D.overlayGet(state.heap, tv.objId);
+      if (sc && sc.builtinBase === 'String') {
+        const bp = D.cellMeta(sc, 'primitiveValue');
+        if (bp && bp.kind !== D.V.BOTTOM) tv = bp;
+      }
+    }
     // Unwrap Proxy-wrapped RegExp targets for `exec` / `test`.
     if ((m === 'exec' || m === 'test') && tv.kind === D.V.OBJECT && tv.objId) {
       const pc = D.overlayGet(state.heap, tv.objId);

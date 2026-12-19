@@ -155,6 +155,12 @@
       <option value="yocto-queue-esm">External: yocto-queue 1.1.1 ESM Linked-List Queue (Safe Role vs Tainted Bio XSS)</option>
       <option value="fnv1a-esm">External: @sindresorhus/fnv1a 3.1.0 ESM Hash (Safe Digest vs Tainted Bio XSS)</option>
       <option value="crc-32-esm">External: crc-32 1.2.2 ESM Checksum (Safe CRC32.str() vs Raw Bio XSS)</option>
+      <option value="radix3-esm">External: radix3 1.1.2 ESM Radix Router (Fetch Trace, Safe Route vs Bio XSS)</option>
+      <option value="strnum-esm">External: strnum 1.1.2 ESM Number Parser (Safe Numeric Parse vs Tainted Bio XSS)</option>
+      <option value="pretty-ms-esm">External: pretty-ms 9.0.0 ESM Duration Formatter (Safe Duration vs Raw Bio XSS)</option>
+      <option value="strip-json-comments-esm">External: strip-json-comments 5.0.1 ESM JSONC Stripper (Safe vs Raw Input XSS)</option>
+      <option value="p-reflect-esm">External: p-reflect 4.0.0 ESM Promise Reflection (Safe Value vs Tainted Bio XSS)</option>
+      <option value="just-map-values-esm">External: just-map-values 3.2.0 ESM Object Mapper (Safe Role vs Tainted Bio XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -243,6 +249,12 @@
       <option value="cve-just-safe-set-proto-pollution">Insecure: just-safe-set 2.2.1 Path Write Prototype Pollution -&gt; DOM XSS (CVE-2021-25952)</option>
       <option value="cve-dot-access-proto-pollution">Insecure: dot-access 1.0.0 dot.set() Prototype Pollution -&gt; DOM XSS (CVE-2026-107701)</option>
       <option value="cve-record-like-deep-assign-pp">Insecure: record-like-deep-assign 1.0.1 Deep Assign Pollution -&gt; DOM XSS (CVE-2021-23402)</option>
+      <option value="cve-flatted-341-proto-leak">Insecure: flatted 3.4.1 parse() Array.prototype Leak -&gt; DOM XSS (CVE-2026-33228)</option>
+      <option value="cve-set-in-201-array-proto-bypass">Insecure: set-in 2.0.1 Nested Array [[&quot;__proto__&quot;]] Guard Bypass -&gt; DOM XSS (CVE-2026-26021)</option>
+      <option value="cve-defu-614-proto-shadowing">Insecure: defu 6.1.4 Object.assign() + for..in Prototype Shadowing Bypass (CVE-2026-35209)</option>
+      <option value="cve-lodash-template-450-rce">Insecure: lodash.template 4.5.0 variable Option -&gt; Function() RCE (CVE-2021-23337)</option>
+      <option value="cve-hogan-302-template-rce">Insecure: Hogan.js 3.0.2 Hogan.compile() Template Code Injection -&gt; Function() (CWE-94)</option>
+      <option value="cve-jsonpointer-410-proto-pollution">Insecure: jsonpointer 4.1.0 Non-First __proto__ Guard Bypass -&gt; DOM XSS (CVE-2021-23807)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

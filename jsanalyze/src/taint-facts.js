@@ -1227,8 +1227,9 @@ function replaceFacts(facts, removed, replacements, global) {
   if (!repls) return null;
   // `$&`, `$1`, … re-insert matched (attacker-derived) text: nothing is
   // known to be removed then.
+  let hasDollar = false;
   for (let i = 0; i < repls.length; i++) {
-    if (repls[i].indexOf('$') !== -1) { removed = null; break; }
+    if (repls[i].indexOf('$') !== -1) { removed = null; hasDollar = true; break; }
   }
   const replHas = (ch) => {
     for (let i = 0; i < repls.length; i++) if (repls[i].indexOf(ch) !== -1) return true;
@@ -1259,6 +1260,25 @@ function replaceFacts(facts, removed, replacements, global) {
     if ((has(T_WS) || wsRemoved) && !wsInRepl) out.add(T_WS);
   }
   if (has(T_NUM) && repls.every(r => /^[0-9]*$/.test(r))) out.add(T_NUM);
+  // Exact non-substring preservation for special property-key exclusions:
+  // if `x !== K` and every literal replacement `r` (without `$` substitution)
+  // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals
+  // `x` on 0 matches (hence `!== K`) and contains some `r` on >=1 matches
+  // (hence `!== K`).
+  if (!hasDollar && repls.length > 0) {
+    const SPECIAL_KEY_TOKS = ['!__proto__', '!constructor', '!prototype'];
+    let allThree = true;
+    for (let si = 0; si < SPECIAL_KEY_TOKS.length; si++) {
+      const tok = SPECIAL_KEY_TOKS[si];
+      const key = tok.slice(1);
+      if ((has(tok) || has(T_NONSPECIAL)) && repls.every(r => r.length > 0 && key.indexOf(r) === -1)) {
+        out.add(tok);
+      } else {
+        allThree = false;
+      }
+    }
+    if (allThree) out.add(T_NONSPECIAL);
+  }
   // '&ent': every '&' starts an escaper-written reference.
   let punctOnly = removed !== null && removed.length > 0;
   if (punctOnly) for (let i = 0; i < removed.length; i++) if (ESCAPABLE_PUNCT.indexOf(removed[i]) === -1) punctOnly = false;
@@ -1298,6 +1318,35 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
   const has = (t) => !!(facts && facts.has(t));
   const rvVars = D.disjunctVariants(rv);
   if (rvVars.length === 0) return null;
+  let concreteRepls = [];
+  for (let i = 0; i < rvVars.length; i++) {
+    const v = rvVars[i];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    if (v.kind === D.V.CONCRETE && (typeof v.value !== 'object' || v.value === null) && typeof v.value !== 'symbol') {
+      concreteRepls.push(String(v.value));
+    } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+        v.values.every(x => (typeof x !== 'object' || x === null) && typeof x !== 'symbol')) {
+      for (let j = 0; j < v.values.length; j++) concreteRepls.push(String(v.values[j]));
+    } else {
+      concreteRepls = null;
+      break;
+    }
+  }
+  const out = new Set();
+  if (concreteRepls && concreteRepls.length > 0) {
+    const SPECIAL_KEY_TOKS = ['!__proto__', '!constructor', '!prototype'];
+    let allThree = true;
+    for (let si = 0; si < SPECIAL_KEY_TOKS.length; si++) {
+      const tok = SPECIAL_KEY_TOKS[si];
+      const key = tok.slice(1);
+      if ((has(tok) || has(T_NONSPECIAL)) && concreteRepls.every(r => r.length > 0 && key.indexOf(r) === -1)) {
+        out.add(tok);
+      } else {
+        allThree = false;
+      }
+    }
+    if (allThree) out.add(T_NONSPECIAL);
+  }
   let rvContent = null;
   for (let i = 0; i < rvVars.length; i++) {
     const v = rvVars[i];
@@ -1319,7 +1368,7 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
       const s = trustedSummary(db || DEFAULT_TYPEDB, v);
       if (s && s.built && s.content && s.content.size > 0) vc = s.content;
     }
-    if (!vc) return null;
+    if (!vc) { rvContent = null; break; }
     if (rvContent === null) {
       rvContent = new Set();
       for (const t of vc) if (isContentToken(t)) rvContent.add(t);
@@ -1328,47 +1377,47 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
         if (!vc.has(t)) rvContent.delete(t);
       }
     }
-    if (rvContent.size === 0) return null;
+    if (rvContent.size === 0) { rvContent = null; break; }
   }
-  if (!rvContent || rvContent.size === 0) return null;
-  const out = new Set();
-  for (let i = 0; i < CHAR_TOKENS.length; i++) {
-    const ch = CHAR_TOKENS[i];
-    const tok = charToken(ch);
-    const gone = has(tok) || (isGlobal && removed !== null && removed.indexOf(ch) !== -1);
-    if (gone && rvContent.has(tok)) out.add(tok);
-  }
-  {
-    let wsRemoved = isGlobal && removed !== null;
-    if (wsRemoved) {
-      for (let i = 0; i < WS_CHARS.length; i++) {
-        if (removed.indexOf(WS_CHARS[i]) === -1) { wsRemoved = false; break; }
-      }
+  if (rvContent && rvContent.size > 0) {
+    for (let i = 0; i < CHAR_TOKENS.length; i++) {
+      const ch = CHAR_TOKENS[i];
+      const tok = charToken(ch);
+      const gone = has(tok) || (isGlobal && removed !== null && removed.indexOf(ch) !== -1);
+      if (gone && rvContent.has(tok)) out.add(tok);
     }
-    if ((has(T_WS) || wsRemoved) && rvContent.has(T_WS)) out.add(T_WS);
-  }
-  if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
-  const ampHandled = has(T_ENT) || has(charToken('&')) ||
-    (isGlobal && removed !== null && removed.indexOf('&') !== -1);
-  if (ampHandled && !out.has(charToken('&'))) {
-    let allEntityOrAmpFree = true;
-    for (let i = 0; i < rvVars.length; i++) {
-      const v = rvVars[i];
-      if (!v || v.kind === D.V.BOTTOM) continue;
-      if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-        if (v.value.indexOf('&') !== -1 && !ESCAPER_ENTITY_RE.test(v.value)) { allEntityOrAmpFree = false; break; }
-      } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
-        for (let j = 0; j < v.values.length; j++) {
-          const sv = v.values[j];
-          if (typeof sv !== 'string' || (sv.indexOf('&') !== -1 && !ESCAPER_ENTITY_RE.test(sv))) { allEntityOrAmpFree = false; break; }
+    {
+      let wsRemoved = isGlobal && removed !== null;
+      if (wsRemoved) {
+        for (let i = 0; i < WS_CHARS.length; i++) {
+          if (removed.indexOf(WS_CHARS[i]) === -1) { wsRemoved = false; break; }
         }
-        if (!allEntityOrAmpFree) break;
-      } else if (!rvContent.has(charToken('&')) && !rvContent.has(T_ENT)) {
-        allEntityOrAmpFree = false;
-        break;
       }
+      if ((has(T_WS) || wsRemoved) && rvContent.has(T_WS)) out.add(T_WS);
     }
-    if (allEntityOrAmpFree) out.add(T_ENT);
+    if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
+    const ampHandled = has(T_ENT) || has(charToken('&')) ||
+      (isGlobal && removed !== null && removed.indexOf('&') !== -1);
+    if (ampHandled && !out.has(charToken('&'))) {
+      let allEntityOrAmpFree = true;
+      for (let i = 0; i < rvVars.length; i++) {
+        const v = rvVars[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+          if (v.value.indexOf('&') !== -1 && !ESCAPER_ENTITY_RE.test(v.value)) { allEntityOrAmpFree = false; break; }
+        } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) {
+          for (let j = 0; j < v.values.length; j++) {
+            const sv = v.values[j];
+            if (typeof sv !== 'string' || (sv.indexOf('&') !== -1 && !ESCAPER_ENTITY_RE.test(sv))) { allEntityOrAmpFree = false; break; }
+          }
+          if (!allEntityOrAmpFree) break;
+        } else if (!rvContent.has(charToken('&')) && !rvContent.has(T_ENT)) {
+          allEntityOrAmpFree = false;
+          break;
+        }
+      }
+      if (allEntityOrAmpFree) out.add(T_ENT);
+    }
   }
   if (out.size === 0) return null;
   if (facts && !facts.has(T_ATOM)) return freeze(out);

@@ -25,7 +25,7 @@ function createCoreBuiltins(deps) {
     derivedPromiseBox, linkPromisePassThrough, enumerableOwnEntries, promiseResolvedWith,
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries, inspectArrayCell, allocArrayFromValues, isCallableValue,
-    materializeCustomIterable, resolveProxyChain, markMayThrow,
+    materializeCustomIterable, resolveProxyChain, markMayThrow, applyConstructValue,
   } = deps;
 
   function isSymbolVal(v) {
@@ -112,22 +112,78 @@ function createCoreBuiltins(deps) {
   async function applyJsonReviver(ctx, state, instr, reviver, parsed, textArg, loc) {
     const reached = collectReachableHeapTaint(state, textArg ? [textArg] : []);
     const key = D.opaque(reached.chainIds, 'String', loc, reached.labels);
-    let anyValue = D.opaque(reached.chainIds, null, loc, reached.labels);
-    if (parsed && parsed.jsonDecoded) anyValue = Object.freeze(Object.assign({}, anyValue, { jsonDecoded: true }));
-    const holder = D.opaque(reached.chainIds, 'Object', loc, reached.labels);
-    // Reviver always runs at least once (for the root `""` key).
-    const r0 = await invokeCalleeValue(ctx, state, instr, reviver, holder, [key, anyValue], loc);
-    let curState = r0.state;
-    let rvAcc = r0.value;
+    const revObjId = siteObjId(ctx, state, instr, 'jrev_o');
+    const revArrId = siteObjId(ctx, state, instr, 'jrev_a');
+    const revObjRef = D.objectRef(revObjId, 'Object', loc);
+    const revArrRef = D.objectRef(revArrId, 'Array', loc);
+    const mkJsonPrim = (tn) => {
+      let v = D.opaque(reached.chainIds, tn, loc, reached.labels);
+      if (parsed && parsed.jsonDecoded) v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
+      return v;
+    };
+    const jsonNull = D.concrete(null, 'null', loc, reached.labels);
+    const seedElems = D.disjunct([
+      mkJsonPrim('String'),
+      mkJsonPrim('Number'),
+      mkJsonPrim('Boolean'),
+      jsonNull,
+      revObjRef,
+      revArrRef,
+    ], loc);
+    const initObjMeta = Object.create(null);
+    initObjMeta.computedWrite = seedElems;
+    initObjMeta.computedWriteKey = key;
+    const initObjCell = Object.freeze({
+      kind: 'Object',
+      fields: Object.freeze(Object.create(null)),
+      meta: Object.freeze(initObjMeta),
+      isSummary: true,
+      origin: loc,
+    });
+    const initArrFields = Object.create(null);
+    initArrFields.length = D.interval(0, Infinity, loc, undefined, true);
+    const initArrMeta = Object.create(null);
+    initArrMeta.any = seedElems;
+    initArrMeta.widened = D.concrete(true, 'boolean', loc);
+    const initArrCell = Object.freeze({
+      kind: 'Array',
+      fields: Object.freeze(initArrFields),
+      meta: Object.freeze(initArrMeta),
+      isSummary: true,
+      origin: loc,
+    });
+    let curState = writeHeapCell(state, revObjId, initObjCell);
+    curState = writeHeapCell(curState, revArrId, initArrCell);
+    const holder = D.disjunct([revObjRef, revArrRef], loc);
+    // ECMA-262 §25.5.1.1: InternalizeJSONProperty runs bottom-up on every
+    // property/element and finally on the root `""`, replacing each property
+    // with the reviver's return value.
+    const r0 = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, seedElems], loc);
+    curState = r0.state;
+    let rvAcc = r0.value || D.concrete(undefined, undefined, loc);
+    const syncRevivedContainers = (st, elemVal) => {
+      const nextElem = elemVal && elemVal.kind !== D.V.BOTTOM ? elemVal : D.concrete(undefined, undefined, loc);
+      const oc = D.overlayGet(st.heap, revObjId) || initObjCell;
+      const ac = D.overlayGet(st.heap, revArrId) || initArrCell;
+      let s = writeHeapCell(st, revObjId, D.cellPatchMaps(oc, {
+        meta: { computedWrite: nextElem, computedWriteKey: key },
+      }));
+      s = writeHeapCell(s, revArrId, D.cellPatchMaps(ac, {
+        meta: { any: nextElem, widened: D.concrete(true, 'boolean', loc) },
+      }));
+      return s;
+    };
+    curState = syncRevivedContainers(curState, rvAcc);
     let iter = 0;
     while (true) {
-      const r = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, anyValue], loc);
+      const r = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, seedElems], loc);
       const nextRv = iter === 0
         ? D.join(rvAcc, r.value, ctx.typeDB)
         : D.widen(rvAcc, r.value, ctx.typeDB);
-      const nextState = iter === 0
+      let nextState = iter === 0
         ? D.joinStates(curState, r.state, ctx.typeDB)
         : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+      nextState = syncRevivedContainers(nextState, nextRv);
       const rvConv = D.leq(nextRv, rvAcc, ctx.typeDB);
       const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
       rvAcc = nextRv;
@@ -135,10 +191,7 @@ function createCoreBuiltins(deps) {
       if (rvConv && stConv) break;
       iter++;
     }
-    const got = collectReachableHeapTaint(curState, rvAcc ? [rvAcc] : []);
-    const labels = mergeLabelSets(reached.labels, got.labels);
-    const ids = reached.chainIds.concat(got.chainIds.filter(id => reached.chainIds.indexOf(id) < 0));
-    return { state: curState, value: D.opaque(ids, null, loc, labels) };
+    return { state: curState, value: rvAcc };
   }
 
   // Extract an exact ECMA-262 §25.5.2 `PropertyList` (Set<string>) when
@@ -1514,6 +1567,17 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       return null;
     }
 
+    // ECMA-262 §23.1.1.1: calling `Array(...values)` as a function is
+    // equivalent to `new Array(...values)` with the same arguments.
+    if (effectiveName === 'Array' && isWinThis) {
+      const ctorCallee = (callee && TDB.builtinNameOf(ctx.typeDB, callee) === 'Array')
+        ? callee
+        : D.opaque([], 'GlobalArrayCtor', loc);
+      const res = await applyConstructValue(ctx, state, instr, ctorCallee, effectiveArgs, loc);
+      if (res) return res;
+      return null;
+    }
+
     // `fetch("data:...")` on a static, untainted literal `data:` URL performs
     // no network I/O and returns hardcoded page data rather than attacker-
     // controlled network bytes. Tainted `data:` URLs fall through to normal
@@ -2643,6 +2707,18 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     const intIn = (a, lo, hi) => !!(a && a.kind === D.V.CONCRETE && typeof a.value === 'number' &&
       Number.isInteger(a.value) && a.value >= lo && a.value <= hi);
 
+    // Boxed primitive wrapper objects (`new String(v)`): `valueOf` and `toString`
+    // return the internal `[[PrimitiveValue]]` per ECMA-262 §22.1.3.28 / §22.1.3.34.
+    if (tv.kind === D.V.OBJECT && tv.objId && state && state.heap) {
+      const bc = D.overlayGet(state.heap, tv.objId);
+      const bp = D.cellMeta(bc, 'primitiveValue');
+      if (bp && bp.kind !== D.V.BOTTOM) {
+        if (m === 'valueOf' || (m === 'toString' && tv.typeName === 'String')) {
+          return { state, value: bp };
+        }
+        tv = bp;
+      }
+    }
     // `valueOf` of any primitive-valued abstract value is the value itself.
     if (m === 'valueOf' && (tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
       return { state, value: tv };

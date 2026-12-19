@@ -1776,10 +1776,40 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     if (!recordMetaDiff(false, null, null)) return null;
   }
 
+  const sameExactFormula = (va, vb) => {
+    let refAst = null;
+    const checkAll = (root) => {
+      let count = 0;
+      const stack = [root];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (!cur || cur.kind === V.BOTTOM) continue;
+        if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+          for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+          continue;
+        }
+        count++;
+        if (!cur.formula) return false;
+        const ast = SMT.astOf(cur.formula);
+        if (!ast) return false;
+        if (refAst === null) refAst = ast;
+        else if (!SMT.astEquals(refAst, ast)) return false;
+      }
+      return count > 0;
+    };
+    return checkAll(va) && checkAll(vb);
+  };
+
   if (totalDiffs === 1 && diffReg) {
     if (noMergeRegs && noMergeRegs.has(diffReg.key)) return null;
     if (pcA !== pcB) return null;
-    if (hasFormulaRec(diffReg.va) || hasFormulaRec(diffReg.vb)) return null;
+    if (hasFormulaRec(diffReg.va) || hasFormulaRec(diffReg.vb)) {
+      if (!sameExactFormula(diffReg.va, diffReg.vb)) return null;
+      const joinedF = join(diffReg.va, diffReg.vb);
+      if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
+        return null;
+      }
+    }
     const allowSingleReadObj = !!(singleUseReadRegs && singleUseReadRegs.has(diffReg.key));
     if (!allowSingleReadObj && hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb)) return null;
     if (hasClosureRec(diffReg.va) && hasClosureRec(diffReg.vb)) return null;
@@ -1911,7 +1941,13 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
   if (totalDiffs === 1 && diffField) {
     if (pcA !== pcB) return null;
     if (!diffField.isWholeArray) {
-      if (hasFormulaRec(diffField.va) || hasFormulaRec(diffField.vb)) return null;
+      if (hasFormulaRec(diffField.va) || hasFormulaRec(diffField.vb)) {
+        if (!sameExactFormula(diffField.va, diffField.vb)) return null;
+        const joinedF = join(diffField.va, diffField.vb);
+        if (!valuePreservesSymFormula(diffField.va, joinedF) || !valuePreservesSymFormula(diffField.vb, joinedF)) {
+          return null;
+        }
+      }
       if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb)) return null;
       if (hasClosureRec(diffField.va) && hasClosureRec(diffField.vb)) return null;
     }
@@ -2021,11 +2057,8 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
     const ta = overlayToTrie(existing.regs);
     const tb = overlayToTrie(incoming.regs);
     if (ta === tb) return { regs: existing.regs, changed: false };
-    for (const k of deadFilter) {
-      if (liveRegs && liveRegs.has(k)) continue;
-      const va = trieGet(ta, k);
-      const vb = trieGet(tb, k);
-      if (va === vb || !vb || vb.kind === V.BOTTOM) continue;
+    const mergeKey = (k, va, vb) => {
+      if (va === vb || !vb || vb.kind === V.BOTTOM) return;
       if (!va || va.kind === V.BOTTOM) {
         if (!own) own = new Map();
         own.set(k, vb);
@@ -2037,6 +2070,18 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
           own.set(k, joined);
           changed = true;
         }
+      }
+    };
+    if (deadFilter.size > 12) {
+      trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+        if (!deadFilter.has(k) || (liveRegs && liveRegs.has(k))) return true;
+        mergeKey(k, rawA, rawB);
+        return true;
+      });
+    } else {
+      for (const k of deadFilter) {
+        if (liveRegs && liveRegs.has(k)) continue;
+        mergeKey(k, trieGet(ta, k), trieGet(tb, k));
       }
     }
     if (!own) return { regs: existing.regs, changed: false };

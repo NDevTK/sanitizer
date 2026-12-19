@@ -1208,7 +1208,7 @@ const {
   'enumerableOwnEntries', 'evalObjectHasKey', 'expandSpreadArgs',
   'extractStringCandidates', 'extractValueFormula', 'formulaForValue',
   'getSpreadTail', 'hasOwn', 'inspectArrayCell', 'invokeCalleeValue',
-  'invokeUserFunction', 'isArrayCell', 'isCallableValue', 'isGeneratorCell',
+  'invokeUserFunction', 'isArrayCell', 'isCallableValue', 'isDefinitelyNotCallable', 'isGeneratorCell',
   'isMapCell', 'isSetCell', 'isWeakSetCell', 'isStringLikeValue', 'iteratedElementType',
   'iteratedElementTypeForValue', 'linkPromisePassThrough', 'mapKeyForValue', 'weakKeyForValue',
   'isConcretePrim', 'sameValueZero', 'dedupPushSetItem', 'computeSetSize', 'computeMapSize',
@@ -1247,6 +1247,7 @@ const {
   'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
   'recordCallTaintEscapes', 'unresolvedCalleeReason', 'replaceHeapCell',
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'materializeCustomIterable',
+  'coerceObjectToPrimitive',
 ])));
 
 const { registry: transferRegistry, moduleGraph: transferModuleGraph } = _reg.finalize();

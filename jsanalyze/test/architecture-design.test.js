@@ -8522,6 +8522,215 @@ const tests = [
         'Object.create(null) root with nested plain {} child must propagate proto:Object.prototype intrinsic and flag pollution (>= 1)');
     },
   },
+  {
+    name: 'design 71: D85 boxed new String & JSON.parse reviver, strict !== __proto__ array bypass & Array.every elemTypes narrowing, Object.assign protoOpaque vs spread restOmit, Array()/Function.length/exactArrLoops, & replace special-key preservation',
+    async fn() {
+      const api = require('../src/index.js');
+
+      // 1a. Boxed new String vs primitive instanceof String & JSON.parse reviver fixpoint
+      //     (CVE-2026-33228 flatted 3.4.1 n[l] leak vs 3.4.2 n[+l] numeric index fix)
+      const mkFlattedTest = (lookupExpr) => `
+        const { keys } = Object;
+        const box = (_, v) => typeof v === 'string' ? new String(v) : v;
+        const unbox = v => v instanceof String ? String(v) : v;
+        function revive(input, output) {
+          const ks = keys(output);
+          for (let i = 0; i < ks.length; i++) {
+            const k = ks[i];
+            const v = output[k];
+            if (v instanceof String) {
+              output[k] = ${lookupExpr};
+            }
+          }
+          return output;
+        }
+        const raw = JSON.parse(location.hash.slice(1) || '[{}]', box).map(unbox);
+        const root = raw[0] && typeof raw[0] === 'object' ? revive(raw, raw[0]) : raw[0];
+        if (root && root.config && typeof root.config === 'object') {
+          root.config.banner = String(root.banner || '');
+        }
+        const arr = [];
+        document.body.innerHTML = arr.banner || 'ok';
+      `;
+      const rFlattedLeak = await api.analyze(mkFlattedTest('input[v.valueOf()]'), { z3: false });
+      assertEqual(rFlattedLeak.partial, false, 'boxed String reviver leak must not be partial');
+      assert(rFlattedLeak.taintFlows.length >= 1,
+        'unchecked input[idx] on Array with string idx from boxed new String must detect Array.prototype leak (>= 1)');
+
+      const rFlattedFixed = await api.analyze(mkFlattedTest('input[+v]'), { z3: false });
+      assertEqual(rFlattedFixed.partial, false, 'numeric +v index reviver must not be partial');
+      assertEqual(rFlattedFixed.taintFlows.length, 0,
+        'numeric input[+v] cannot read Array.prototype via "__proto__" (0 flows)');
+
+      // 2a. Adversarial soundness: strict k !== "__proto__" MUST NOT block array coercion [["__proto__"], "banner"]
+      //     (ECMA-262 §7.2.15 vs §7.1.19 — CVE-2026-26021 set-in@2.0.1 bypass)
+      const rStrictKeyBypass = await api.analyze(`
+        const payload = JSON.parse(location.hash.slice(1) || '{}');
+        const target = {};
+        if (Array.isArray(payload.path)) {
+          let cur = target;
+          for (let i = 0; i < payload.path.length - 1; i++) {
+            const k = payload.path[i];
+            if (k === '__proto__' || k === 'prototype' || k === 'constructor') throw new Error('bad');
+            cur = cur[k];
+          }
+          cur[payload.path[payload.path.length - 1]] = payload.val || '';
+        }
+        document.body.innerHTML = ({}).banner || 'ok';
+      `, { z3: false });
+      assert(rStrictKeyBypass.taintFlows.length >= 1,
+        'strict k !== "__proto__" on untyped JSON array element MUST flag [["__proto__"],"banner"] ToPropertyKey bypass (>= 1)');
+
+      // 2b. Array.prototype.every primitive-type guard + rest-spread assert helper blocks bypass (set-in@2.0.5)
+      const rEveryGuarded = await api.analyze(`
+        function ok(cond) { if (!cond) throw new Error('assert'); }
+        function check(...args) { ok(...args); }
+        function setPath(target, path, val) {
+          check(path.every(g => typeof g === 'string' || typeof g === 'number'));
+          let cur = target;
+          for (let i = 0; i < path.length - 1; i++) {
+            const k = path[i];
+            if (k === '__proto__' || k === 'prototype' || k === 'constructor') throw new Error('bad');
+            if (!cur[k]) cur[k] = {};
+            cur = cur[k];
+          }
+          const last = path[path.length - 1];
+          if (last === '__proto__' || last === 'prototype' || last === 'constructor') throw new Error('bad');
+          cur[last] = val;
+        }
+        const payload = JSON.parse(location.hash.slice(1) || '{}');
+        const target = {};
+        if (Array.isArray(payload.path)) {
+          setPath(target, payload.path, payload.val || '');
+        }
+        document.body.innerHTML = ({}).banner || 'ok';
+      `, { z3: false });
+      assertEqual(rEveryGuarded.taintFlows.length, 0,
+        'path.every(typeof g === "string" || "number") + strict !== "__proto__" must block bypass (0 flows)');
+
+      // 3a. Object.assign({}, r) protoOpaque + for..in shadowing bypass of rest-destructuring strip
+      //     (ECMA-262 §20.1.2.1 — CVE-2026-35209 defu@6.1.4) vs spread {...r} + Object.keys (defu@6.1.5)
+      const rAssignShadowVuln = await api.analyze(`
+        const raw = JSON.parse(location.hash.slice(1) || '{}');
+        const { banner: _drop, ...safeUser } = raw;
+        const copy = Object.assign({}, safeUser);
+        const out = { banner: 'Welcome' };
+        for (const k in copy) {
+          if (k === '__proto__' || k === 'constructor') continue;
+          if (copy[k] !== undefined) out[k] = copy[k];
+        }
+        document.body.innerHTML = out.banner;
+      `, { z3: false });
+      assert(rAssignShadowVuln.taintFlows.length >= 1,
+        'Object.assign({}, safeUser) invokes __proto__ setter and for..in leaks inherited banner (>= 1)');
+
+      const rSpreadKeysSafe = await api.analyze(`
+        const raw = JSON.parse(location.hash.slice(1) || '{}');
+        const { banner: _drop, ...safeUser } = raw;
+        const copy = { ...safeUser };
+        const out = { banner: 'Welcome' };
+        for (const k of Object.keys(copy)) {
+          if (k === '__proto__' || k === 'constructor') continue;
+          if (copy[k] !== undefined) out[k] = copy[k];
+        }
+        document.body.innerHTML = out.banner;
+      `, { z3: false });
+      assertEqual(rSpreadKeysSafe.taintFlows.length, 0,
+        'spread {...safeUser} + Object.keys honors restOmit and keeps out.banner safe (0 flows)');
+
+      // 4a. ECMA-262 §23.1.1.1 Array(...) without new, §15.2.4 Function.length ExpectedArgumentCount,
+      //     and structural exactArrLoops for pre-increment ++i < Math.max(n.length - t, 0)
+      const rLodashPe = await api.analyze(`
+        function f2(a, b) {}
+        function fDef(a, b = 1, c) {}
+        function fRest(a, ...rest) {}
+        const l2 = f2.length, lDef = fDef.length, lRest = fRest.length;
+        function overRest(fn) {
+          const start = Math.max(fn.length - 1, 0);
+          return function() {
+            const args = arguments;
+            let idx = -1;
+            const len = Math.max(args.length - start, 0);
+            const rest = Array(len);
+            while (++idx < len) rest[idx] = args[start + idx];
+            idx = -1;
+            const out = Array(start + 1);
+            while (++idx < start) out[idx] = args[idx];
+            out[start] = rest;
+            return fn(out[0], out[1]);
+          };
+        }
+        const wrap = overRest(function(first, rest) { return [first, rest[0], rest[1]]; });
+        const res = wrap('SAFE', 'OK', location.hash);
+        const safeOut = res[0] + ':' + res[1];
+        const taintOut = res[2];
+        document.getElementById('safe').innerHTML = safeOut;
+        document.getElementById('unsafe').innerHTML = taintOut;
+      `, { z3: false });
+      assertEqual(rLodashPe.partial, false, 'Array() + Function.length + overRest loop must not be partial');
+      assertEqual(rLodashPe.mayBe.l2 && rLodashPe.mayBe.l2.value, 2, 'f2.length must equal 2');
+      assertEqual(rLodashPe.mayBe.lDef && rLodashPe.mayBe.lDef.value, 1, 'fDef.length must stop at default param');
+      assertEqual(rLodashPe.mayBe.lRest && rLodashPe.mayBe.lRest.value, 1, 'fRest.length must stop at rest param');
+      assertEqual(rLodashPe.taintFlows.length, 1,
+        'exact Array() + Function.length + overRest must isolate safe slots from tainted rest[1] (1 flow)');
+
+      // 4b. Adversarial D14 soundness: non-materialized large-bound loop MUST NOT unroll 1e6 times or hang
+      const rLargeBound = await api.analyze(`
+        const arr = ['a', 'b'];
+        let acc = '';
+        for (let i = 0; i < 1000000; i++) {
+          acc += arr[i] || '';
+        }
+        document.body.innerHTML = acc;
+      `, { z3: false });
+      assertEqual(rLargeBound.partial, false, 'large-bound loop exceeding materialized arr.length must widen immediately');
+
+      // 5a. Exact non-substring special-key preservation across String.prototype.replace (jsonpointer@5.0.0)
+      const rReplaceSafe = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const k0 = qs.get('k') || 'a';
+        const val = qs.get('v') || '';
+        if (k0 !== '__proto__' && k0 !== 'constructor' && k0 !== 'prototype') {
+          const k = /~/.test(k0) ? k0.replace(/~[01]/g, m => m === '~1' ? '/' : '~') : k0;
+          const o = {};
+          if (!o[k]) o[k] = {};
+          o[k].banner = val;
+        }
+        document.body.innerHTML = ({}).banner || 'ok';
+      `, { z3: false });
+      assertEqual(rReplaceSafe.taintFlows.length, 0,
+        'replace(/~[01]/g, "/" | "~") cannot synthesize __proto__/constructor/prototype when input excludes them (0 flows)');
+
+      // 5b. Adversarial soundness: replace producing "_" or "" CAN forge "__proto__" -> MUST flag!
+      const rAdvReplaceUnderscore = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const k0 = qs.get('k') || 'a';
+        const val = qs.get('v') || '';
+        if (k0 !== '__proto__' && k0 !== 'constructor' && k0 !== 'prototype') {
+          const k = k0.replace(/~/g, () => '_');
+          const o = {};
+          o[k].banner = val;
+        }
+        document.body.innerHTML = ({}).banner || 'ok';
+      `, { z3: false });
+      assert(rAdvReplaceUnderscore.taintFlows.length >= 1,
+        'adversarial replace(/~/g, () => "_") can forge "__proto__" from "~_proto__" and MUST flag (>= 1)');
+
+      const rAdvReplaceEmpty = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const k0 = qs.get('k') || 'a';
+        const val = qs.get('v') || '';
+        if (k0 !== '__proto__' && k0 !== 'constructor' && k0 !== 'prototype') {
+          const k = k0.replace(/~/g, () => '');
+          const o = {};
+          o[k].banner = val;
+        }
+        document.body.innerHTML = ({}).banner || 'ok';
+      `, { z3: false });
+      assert(rAdvReplaceEmpty.taintFlows.length >= 1,
+        'adversarial replace(/~/g, () => "") can forge "__proto__" from "__~proto__" and MUST flag (>= 1)');
+    },
+  },
 ];
 
 module.exports = { tests };

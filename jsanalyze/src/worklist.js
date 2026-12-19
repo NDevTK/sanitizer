@@ -615,24 +615,85 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
     const term0 = blk.terminator;
     if (!term0 || term0.op !== OP.BRANCH || !term0.cond) continue;
 
-    // Helper: resolve `reg` (possibly invariant through a PHI) to `GET_PROP(arrReg, 'length')`.
+    // Helper: iteratively resolve `reg` to `{ arrReg, requireArrLenGeBound }`
+    // when `reg` is derived from `GET_PROP(arrReg, 'length')` through `COPY`,
+    // `UN_OP(+)`, `BIN_OP('-', _, posInt)`, or `PHI`s whose non-self branches
+    // all resolve to the same `arrReg.length` (or non-negative integer constants,
+    // which set `requireArrLenGeBound: true` so runtime verifies `arr.length >= maxLen`).
     const resolveLengthDef = (reg) => {
-      let d = defs.get(reg);
-      if (d && d.op === OP.PHI && Array.isArray(d.incoming)) {
-        let invReg = null;
-        let invariant = true;
-        for (const inc of d.incoming) {
-          if (bPreds.has(inc.pred)) {
-            if (inc.value !== reg) { invariant = false; break; }
-          } else {
-            if (invReg === null) invReg = inc.value;
-            else if (invReg !== inc.value) { invariant = false; break; }
+      const visited = new Set();
+      const stack = [reg];
+      let arrReg = null;
+      let requireGe = false;
+      while (stack.length > 0) {
+        const r = stack.pop();
+        if (!r || visited.has(r)) continue;
+        visited.add(r);
+        const d = defs.get(r);
+        if (!d) return null;
+        if (d.op === OP.GET_PROP && d.propName === 'length' && d.object) {
+          if (arrReg === null) arrReg = d.object;
+          else if (arrReg !== d.object) return null;
+          continue;
+        }
+        if (d.op === OP.COPY && d.source) {
+          stack.push(d.source);
+          continue;
+        }
+        if (d.op === OP.UN_OP && d.operator === '+' && d.operand) {
+          stack.push(d.operand);
+          continue;
+        }
+        if (d.op === OP.BIN_OP && d.operator === '-' && d.left) {
+          const rConst = defs.get(d.right);
+          if (rConst && rConst.op === OP.CONST &&
+              ((typeof rConst.value === 'number' && Number.isInteger(rConst.value) && rConst.value >= 1) ||
+               (typeof rConst.value === 'bigint' && rConst.value >= 1n))) {
+            stack.push(d.left);
+            continue;
+          }
+          return null;
+        }
+        if (d.op === OP.CONST && typeof d.value === 'number' &&
+            Number.isInteger(d.value) && d.value >= 0) {
+          requireGe = true;
+          continue;
+        }
+        if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+          let pushed = false;
+          for (let ii = 0; ii < d.incoming.length; ii++) {
+            const inc = d.incoming[ii];
+            if (!inc || !inc.value) return null;
+            if (bPreds.has(inc.pred) && inc.value === r) continue;
+            if (inc.value === r) continue;
+            stack.push(inc.value);
+            pushed = true;
+          }
+          if (!pushed) return null;
+          continue;
+        }
+        return null;
+      }
+      if (!arrReg) return null;
+      return { object: arrReg, requireArrLenGeBound: requireGe };
+    };
+
+    const collectNaturalLoopBlocks = () => {
+      const lb = new Set([bid]);
+      const q = Array.from(bPreds);
+      while (q.length > 0) {
+        const cur = q.pop();
+        if (lb.has(cur)) continue;
+        lb.add(cur);
+        const cb = cfg.blocks.get(cur);
+        if (cb && cb.preds) {
+          for (let pi = 0; pi < cb.preds.length; pi++) {
+            const p = cb.preds[pi];
+            if (!lb.has(p)) q.push(p);
           }
         }
-        if (invariant && invReg) d = defs.get(invReg);
       }
-      if (d && d.op === OP.GET_PROP && d.propName === 'length' && d.object) return d;
-      return null;
+      return lb;
     };
 
     const findHeaderPhi = (reg) => {
@@ -804,18 +865,47 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
       const idxPhi = findHeaderPhi(idxReg);
       let lenDef = idxPhi && Array.isArray(idxPhi.incoming) ? resolveLengthDef(lenReg) : null;
       if (!lenDef && idxPhi && Array.isArray(idxPhi.incoming)) {
-        // Peel positive constant offset: `i < arr.length - k` (`k >= 1`) is
-        // strictly tighter than `i < arr.length`, so stepping `i` by `>= 1`
-        // terminates within `[0, arr.length]` on concrete arrays/strings.
-        const boundDef = defs.get(lenReg);
-        const rConst = boundDef && boundDef.op === OP.BIN_OP && boundDef.operator === '-'
-          ? defs.get(boundDef.right) : null;
-        if (boundDef && boundDef.op === OP.BIN_OP && boundDef.operator === '-' &&
-            rConst && rConst.op === OP.CONST &&
-            typeof rConst.value === 'number' && Number.isInteger(rConst.value) && rConst.value >= 1) {
-          const candLenReg = boundDef.left;
-          const ld = resolveLengthDef(candLenReg);
-          if (ld) { lenReg = candLenReg; lenDef = ld; }
+        // Fallback: if `lenReg` is a computed bound (e.g. `Math.max(arr.length - t, 0)`
+        // or a sliced arity parameter `t`), bind to a loop-invariant array/string
+        // indexed inside the loop body via `arr[idx]` or `arr[offset + idx]`.
+        // Runtime enforces `arr.length >= maxLen` + full materialization so
+        // termination remains structurally bounded by an existing concrete cell (D14).
+        const bodyBlocks = collectNaturalLoopBlocks();
+        const bodyDefs = new Set();
+        for (const lb of bodyBlocks) {
+          const b = cfg.blocks.get(lb);
+          if (!b) continue;
+          for (let ii = 0; ii < b.instructions.length; ii++) {
+            const ins = b.instructions[ii];
+            if (ins && ins.dest != null) bodyDefs.add(ins.dest);
+          }
+        }
+        const keyUsesIdx = (kr) => {
+          if (!kr) return false;
+          if (kr === idxReg || unwrapTestVal(kr) === idxReg) return true;
+          const kd = defs.get(kr);
+          if (kd && kd.op === OP.BIN_OP && kd.operator === '+') {
+            return kd.left === idxReg || kd.right === idxReg ||
+              unwrapTestVal(kd.left) === idxReg || unwrapTestVal(kd.right) === idxReg;
+          }
+          return false;
+        };
+        let foundArr = null;
+        for (const lb of bodyBlocks) {
+          const b = cfg.blocks.get(lb);
+          if (!b) continue;
+          for (let ii = 0; ii < b.instructions.length; ii++) {
+            const ins = b.instructions[ii];
+            if (ins && ins.op === OP.GET_INDEX && ins.object &&
+                !bodyDefs.has(ins.object) && keyUsesIdx(ins.key)) {
+              foundArr = ins.object;
+              break;
+            }
+          }
+          if (foundArr) break;
+        }
+        if (foundArr) {
+          lenDef = { object: foundArr, requireArrLenGeBound: true };
         }
       }
       if (lenDef) {
@@ -836,7 +926,13 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
           break;
         }
         if (sawBack && backStepOk) {
-          matchedMeta = { idxReg, lenReg, arrReg: lenDef.object, countDown: false };
+          matchedMeta = {
+            idxReg,
+            lenReg,
+            arrReg: lenDef.object,
+            countDown: false,
+            requireArrLenGeBound: !!lenDef.requireArrLenGeBound,
+          };
         }
       }
     }
@@ -1058,6 +1154,10 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
 function isBoolVal(v) {
   if (!v || v.kind === D.V.BOTTOM) return false;
   if (v.kind === D.V.CONCRETE) return typeof v.value === 'boolean';
+  if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+      v.values.every(x => typeof x === 'boolean')) {
+    return true;
+  }
   if (v.typeName === 'Boolean' || v.typeName === 'boolean') return true;
   if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
     for (let i = 0; i < v.variants.length; i++) {
@@ -2803,12 +2903,16 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
             let matLen = maxLen;
             const curLenV = ac.fields.length;
-            if (curLenV && curLenV.kind === D.V.CONCRETE && typeof curLenV.value === 'number' &&
-                Number.isInteger(curLenV.value) && curLenV.value >= 0 && curLenV.value < matLen) {
+            const hasConcreteCurLen = !!(curLenV && curLenV.kind === D.V.CONCRETE &&
+              typeof curLenV.value === 'number' && Number.isInteger(curLenV.value) && curLenV.value >= 0);
+            let lenBoundOk = true;
+            if (meta.requireArrLenGeBound) {
+              if (!hasConcreteCurLen || curLenV.value < maxLen) lenBoundOk = false;
+            } else if (hasConcreteCurLen && curLenV.value < matLen) {
               matLen = curLenV.value;
             }
-            let allMat = true;
-            for (let ki = 0; ki < matLen; ki++) {
+            let allMat = lenBoundOk;
+            for (let ki = 0; allMat && ki < matLen; ki++) {
               if (!Object.prototype.hasOwnProperty.call(ac.fields, String(ki))) {
                 allMat = false;
                 break;

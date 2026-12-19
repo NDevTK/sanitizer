@@ -419,6 +419,42 @@ function createEvalOps(deps) {
         }
       }
     }
+    // ECMA-262 §25.5.1: JSON.parse only produces string-keyed data properties
+    // (never Symbol keys). On a plain JSON-decoded object (or spread/rest copy
+    // whose prototype is untouched `Object.prototype`), `Symbol.iterator in obj`
+    // and `Symbol.toStringTag in obj` are `false` unless `Object.prototype`
+    // defines that symbol.
+    if (obj0 && kv0 && kv0.kind === D.V.OPAQUE && kv0.typeName === 'Symbol' &&
+        kv0.symbolName && kv0.symbolName !== 'any') {
+      const symKey = kv0.symbolName;
+      const objProtoCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+      const objProtoHasSym = !!(includeProto && objProtoCell && (
+        (objProtoCell.symbols && Object.prototype.hasOwnProperty.call(objProtoCell.symbols, symKey)) ||
+        (objProtoCell.symbolGetters && Object.prototype.hasOwnProperty.call(objProtoCell.symbolGetters, symKey)) ||
+        (objProtoCell.symbolSetters && Object.prototype.hasOwnProperty.call(objProtoCell.symbolSetters, symKey)) ||
+        D.cellMeta(objProtoCell, 'any') || D.cellMeta(objProtoCell, 'computedWrite')
+      ));
+      if (!objProtoHasSym) {
+        if (obj0.kind === D.V.OPAQUE && obj0.jsonDecoded && obj0.typeName === 'Object') {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+        if (obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap) {
+          const c = D.overlayGet(state.heap, obj0.objId);
+          const os = c ? D.cellMeta(c, 'opaqueSource') : null;
+          const anyV = c ? D.cellMeta(c, 'any') : null;
+          if (c && (c.kind === 'Object' || c.kind === 'object') && os &&
+              !c.protoUnknown && !D.cellMeta(c, 'protoOpaque') &&
+              (!anyV || anyV === os) && !D.cellMeta(c, 'computedWrite') &&
+              (!c.proto || c.proto === 'builtin:Object.prototype') && !c.protos &&
+              !(c.symbols && Object.prototype.hasOwnProperty.call(c.symbols, symKey)) &&
+              !(c.symbolGetters && Object.prototype.hasOwnProperty.call(c.symbolGetters, symKey)) &&
+              !(c.symbolSetters && Object.prototype.hasOwnProperty.call(c.symbolSetters, symKey)) &&
+              D.disjunctVariants(os).every(v => v && v.kind === D.V.OPAQUE && v.jsonDecoded && v.typeName === 'Object')) {
+            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+          }
+        }
+      }
+    }
     const info = extractExactOwnObjectKeys(state, obj0, { includeNonEnum: true });
     if (!info) return null;
     let ownKeys = info.keys;
@@ -967,7 +1003,12 @@ function createEvalOps(deps) {
           if (tc) { effVal = chain.targets[0]; effCell = tc; }
         }
       }
-      // 3. Built-in live objects with well-known string coercion
+      // 3. Built-in boxed primitive wrappers (`new String(v)` / `new Number(v)` / `new Boolean(v)`)
+      //    and live objects with well-known string coercion
+      const boxedPrim = D.cellMeta(effCell, 'primitiveValue');
+      if (boxedPrim && boxedPrim.kind !== D.V.BOTTOM) {
+        return { state, value: boxedPrim };
+      }
       if (hint !== 'number') {
         if (effCell.kind === 'URLSearchParams' || effVal.typeName === 'URLSearchParams') {
           const ser = serializeUrlSearchParamsValue(state, effVal, loc);
