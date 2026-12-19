@@ -167,6 +167,8 @@
       <option value="strip-bom-esm">External: strip-bom 5.0.0 ESM UTF-8 BOM Stripper (Safe Literal vs Tainted Bio XSS)</option>
       <option value="onetime-esm">External: onetime 7.0.0 ESM Single-Run Guard (Fetch Trace, Safe vs Tainted Bio XSS)</option>
       <option value="just-unique-esm">External: just-unique 3.2.0 ESM Array Deduplicator (Safe Tag vs Tainted Bio XSS)</option>
+      <option value="smart-extend-174-safe-esm">External: smart-extend 1.7.4 ESM Safe notKeys() Guard (Safe Prototype vs Direct Flow)</option>
+      <option value="json-schema-040-esm">External: json-schema 0.4.0 ESM Patched Validator (Safe CVE-2021-3918 Fix vs Title XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -267,6 +269,10 @@
       <option value="cve-eta-1123-varname-rce">Insecure: eta 1.12.3 varName Option Code Injection -&gt; Function() RCE (CVE-2022-25967)</option>
       <option value="cve-tmpl-104-template-rce">Insecure: tmpl 1.0.4 Unsafe Template Compilation -&gt; Function() RCE (CWE-94)</option>
       <option value="cve-valid-url-109-javascript-uri">Insecure: valid-url 1.0.9 Unsafe isUri() Accepts javascript: URI -&gt; DOM XSS (CWE-79)</option>
+      <option value="cve-smart-extend-174-proto-pollution">Insecure: smart-extend 1.7.4 extend.deep() Prototype Pollution -&gt; DOM XSS (CWE-1321)</option>
+      <option value="cve-json-schema-030-proto-pollution">Insecure: json-schema 0.3.0 validate() Prototype Pollution -&gt; DOM XSS (CVE-2021-3918)</option>
+      <option value="cve-fast-json-patch-221-proto-pollution">Insecure: fast-json-patch 2.2.1 applyPatch() Prototype Pollution -&gt; DOM XSS (CVE-2021-25945)</option>
+      <option value="cve-fast-json-patch-311-copy-bypass">Insecure: fast-json-patch 3.1.1 copy /constructor + add /c/prototype Bypass (CWE-1321)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

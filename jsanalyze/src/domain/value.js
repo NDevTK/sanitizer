@@ -363,7 +363,9 @@ function opaque(assumptionIds, typeName, provenance, labels) {
 
 function preserveValueMeta(orig, narrowed) {
   let out = narrowed;
-  if (orig.formula) out = withFormula(out, orig.formula);
+  if (orig.formula && !(out.kind === V.CONCRETE && (out.value === null || out.value === undefined))) {
+    out = withFormula(out, orig.formula);
+  }
   if (orig.assumptionIds && orig.assumptionIds.length > 0) out = withAssumptionIds(out, orig.assumptionIds);
   if (orig.sanitizedFor && orig.sanitizedFor.size > 0 && carriesFacts(out, out.labels)) {
     out = withSanitizedFor(out, orig.sanitizedFor);
@@ -402,6 +404,9 @@ function refineEq(value, literal) {
       ? concrete(kept[0], value.typeName, value.provenance, value.labels)
       : oneOf(kept, value.typeName, value.provenance, value.labels);
     return preserveValueMeta(value, base);
+  }
+  if (literal === null && value.kind === V.OPAQUE && value.notNull) {
+    return BOTTOM_VALUE;
   }
   return value;
 }
@@ -472,6 +477,14 @@ function refineNumericRange(value, op, literal, negated) {
     }
     return preserveValueMeta(value, interval(lo, hi, value.provenance, value.labels, nextIsInt));
   }
+  if (value.kind === V.OPAQUE && value.typeName === 'Number' && !isNeg) {
+    let lo = -Infinity;
+    let hi = Infinity;
+    if (op === '<' || op === '<=') hi = literal;
+    else if (op === '>' || op === '>=') lo = literal;
+    else return value;
+    return preserveValueMeta(value, interval(lo, hi, value.provenance, value.labels, false));
+  }
   if (value.kind === V.DISJUNCT) {
     return disjunctMap(value, (v) => refineNumericRange(v, op, literal, isNeg));
   }
@@ -496,6 +509,9 @@ function refineNeq(value, literal) {
       return preserveValueMeta(value, concrete(remaining[0], value.typeName, value.provenance, value.labels));
     }
     return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
+  }
+  if (literal === null && value.kind === V.OPAQUE && !value.typeName && !value.notNull) {
+    return Object.freeze(Object.assign({}, value, { notNull: true }));
   }
   return value;
 }
@@ -553,10 +569,15 @@ function refineByTypeCore(value, typeStr, db, negated) {
       const nextPrimary = kept.indexOf(value.typeName) >= 0 ? value.typeName : kept[0];
       const copy = Object.assign({}, value, { typeName: nextPrimary });
       delete copy.typeNames;
+      if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
       return withTypeNames(Object.freeze(copy), kept);
     }
     if (value.jsonDecoded && !negated &&
         (typeStr === 'function' || typeStr === 'symbol' || typeStr === 'bigint')) {
+      return BOTTOM_VALUE;
+    }
+    if (value.jsonOrProto && !negated &&
+        (typeStr === 'symbol' || typeStr === 'bigint')) {
       return BOTTOM_VALUE;
     }
     if (value.typeName) {
@@ -566,6 +587,18 @@ function refineByTypeCore(value, typeStr, db, negated) {
       if (typeStr === 'undefined') {
         return preserveValueMeta(value, concrete(undefined, undefined, value.provenance, value.labels));
       }
+      // ECMA-262 §13.5.3: `typeof x === "object"` iff `x === null` or `x` is
+      // a non-callable Object. When `notNull` already excludes `null` (e.g.
+      // `!!x && typeof x === "object"` or `x !== null && typeof x === "object"`),
+      // narrow directly to `Object` without introducing 2-variant Disjuncts.
+      if (typeStr === 'object') {
+        if (value.notNull) {
+          const objCopy = Object.assign({}, value, { typeName: 'Object' });
+          delete objCopy.notNull;
+          return Object.freeze(objCopy);
+        }
+        return value;
+      }
       const typedName =
         typeStr === 'string' ? 'String' :
         typeStr === 'number' ? 'Number' :
@@ -574,8 +607,15 @@ function refineByTypeCore(value, typeStr, db, negated) {
         typeStr === 'symbol' ? 'Symbol' :
         typeStr === 'function' ? 'Function' : null;
       if (typedName) {
-        return Object.freeze(Object.assign({}, value, { typeName: typedName }));
+        const copy = Object.assign({}, value, { typeName: typedName });
+        if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+        if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+        return Object.freeze(copy);
       }
+    } else if (typeStr === 'object' && !value.notNull) {
+      // ECMA-262 §13.5.3: `typeof null === "object"`, so `typeof x !== "object"`
+      // proves `x !== null`.
+      return Object.freeze(Object.assign({}, value, { notNull: true }));
     }
     return value;
   }
@@ -1011,6 +1051,20 @@ function mergeDuplicateVariant(a, b, db, _memo) {
     const base = closure(a.functionId, joinedCaps, facets.provenance, facets.labels, facets.fnCell);
     return _pairSet(memo, a, b, attachProductFacets(base, facets));
   }
+  if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
+    const aGeneric = !a.typeName || a.typeName === 'Object' || a.typeName === 'object';
+    const bGeneric = !b.typeName || b.typeName === 'Object' || b.typeName === 'object';
+    const pickedType = (aGeneric && !bGeneric) ? b.typeName : (a.typeName || b.typeName);
+    if (pickedType === a.typeName && !a.typeNames && !b.typeNames &&
+        (a.implicitProtoKey || null) === (b.implicitProtoKey || null) &&
+        facets.labels === (a.labels || EMPTY_LABELS) &&
+        sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
+        (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+      return a;
+    }
+    const base = objectRef(a.objId, pickedType, facets.provenance, facets.labels);
+    return attachProductFacets(base, facets);
+  }
   let base = a;
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     const nextIsInt = a.isInt !== false && b.isInt !== false;
@@ -1093,22 +1147,48 @@ function disjunct(variants, provenance, db, _memo) {
 
   if (unique.length === 1) return unique[0];
 
+  let singleLabels = null;
   let unionLabelsSet = null;
   let sanAcc = undefined;
+  let singleIds = null;
   let unionIds = null;
+  let singleType = null;
   let unionTypes = null;
   for (let i = 0; i < unique.length; i++) {
     const v = unique[i];
     if (v.labels && v.labels.size > 0) {
-      if (!unionLabelsSet) unionLabelsSet = new Set(v.labels);
-      else for (const l of v.labels) unionLabelsSet.add(l);
+      if (!unionLabelsSet) {
+        if (!singleLabels) {
+          singleLabels = v.labels;
+        } else if (singleLabels !== v.labels) {
+          if (v.labels.size <= singleLabels.size) {
+            let sub = true;
+            for (const l of v.labels) if (!singleLabels.has(l)) { sub = false; break; }
+            if (!sub) {
+              unionLabelsSet = new Set(singleLabels);
+              for (const l of v.labels) unionLabelsSet.add(l);
+            }
+          } else {
+            let sub = true;
+            for (const l of singleLabels) if (!v.labels.has(l)) { sub = false; break; }
+            if (sub) {
+              singleLabels = v.labels;
+            } else {
+              unionLabelsSet = new Set(singleLabels);
+              for (const l of v.labels) unionLabelsSet.add(l);
+            }
+          }
+        }
+      } else {
+        for (const l of v.labels) unionLabelsSet.add(l);
+      }
       if (sanAcc === undefined) {
         sanAcc = (v.sanitizedFor && v.sanitizedFor.size > 0) ? v.sanitizedFor : null;
       } else if (sanAcc !== null) {
         const vs = v.sanitizedFor;
         if (!vs || vs.size === 0) {
           sanAcc = null;
-        } else {
+        } else if (vs !== sanAcc) {
           const inter = new Set();
           for (const x of sanAcc) if (vs.has(x)) inter.add(x);
           sanAcc = inter.size > 0 ? freezeSet(inter) : null;
@@ -1116,32 +1196,49 @@ function disjunct(variants, provenance, db, _memo) {
       }
     }
     if (v.assumptionIds && v.assumptionIds.length > 0) {
-      if (!unionIds) unionIds = new Set(v.assumptionIds);
-      else for (let j = 0; j < v.assumptionIds.length; j++) unionIds.add(v.assumptionIds[j]);
+      if (!unionIds) {
+        if (!singleIds) {
+          singleIds = v.assumptionIds;
+        } else if (singleIds !== v.assumptionIds) {
+          const merged = unionAssumptionIds({ assumptionIds: singleIds }, v);
+          if (merged === singleIds) {
+            // singleIds already subsumes v.assumptionIds
+          } else if (merged === v.assumptionIds) {
+            singleIds = v.assumptionIds;
+          } else {
+            unionIds = new Set(merged);
+          }
+        }
+      } else {
+        for (let j = 0; j < v.assumptionIds.length; j++) unionIds.add(v.assumptionIds[j]);
+      }
     }
     if (v.typeName) {
-      if (!unionTypes) unionTypes = new Set();
-      unionTypes.add(v.typeName);
+      if (!unionTypes) {
+        if (!singleType) singleType = v.typeName;
+        else if (singleType !== v.typeName) {
+          unionTypes = new Set([singleType, v.typeName]);
+        }
+      } else {
+        unionTypes.add(v.typeName);
+      }
     }
     if (v.typeNames && v.typeNames.size > 0) {
-      if (!unionTypes) unionTypes = new Set();
+      if (!unionTypes) {
+        unionTypes = new Set();
+        if (singleType) unionTypes.add(singleType);
+      }
       for (const t of v.typeNames) unionTypes.add(t);
     }
   }
-  const labelsOut = unionLabelsSet ? freezeSet(unionLabelsSet) : EMPTY_LABELS;
-  const idsOut = unionIds ? Object.freeze(Array.from(unionIds)) : EMPTY_IDS;
+  const labelsOut = unionLabelsSet ? freezeSet(unionLabelsSet) : (singleLabels || EMPTY_LABELS);
+  const idsOut = unionIds
+    ? Object.freeze(Array.from(unionIds))
+    : (singleIds ? (Object.isFrozen(singleIds) ? singleIds : Object.freeze(singleIds.slice())) : EMPTY_IDS);
 
-  let provOut;
-  if (provenance) {
-    provOut = freezeProvenance(provenance);
-  } else {
-    const allProv = [];
-    for (let i = 0; i < unique.length; i++) {
-      const vp = unique[i].provenance;
-      if (vp) for (let j = 0; j < vp.length; j++) allProv.push(vp[j]);
-    }
-    provOut = Object.freeze(allProv);
-  }
+  const provOut = provenance
+    ? freezeProvenance(provenance)
+    : mergeProvenanceMany(unique);
 
   if (unique.length === 2) {
     if (uniqueKeys[0] > uniqueKeys[1]) {
@@ -1171,6 +1268,7 @@ function disjunct(variants, provenance, db, _memo) {
     assumptionIds: idsOut,
   };
   if (unionTypes && unionTypes.size > 0) env.typeNames = freezeSet(unionTypes);
+  else if (singleType) env.typeNames = freezeSet([singleType]);
   if (sanAcc && sanAcc.size > 0) env.sanitizedFor = sanAcc;
   return Object.freeze(env);
 }
@@ -1225,7 +1323,7 @@ function singleVariantKey(v) {
     }
     case V.INTERVAL:    return 'I:' + v.lo + ',' + v.hi;
     case V.STR_PATTERN: return 'P:' + JSON.stringify(v.pattern);
-    case V.OBJECT:      return 'R:' + v.objId + ':' + (v.typeName || '');
+    case V.OBJECT:      return 'R:' + v.objId;
     case V.CLOSURE:     return 'F:' + v.functionId;
     case V.BOUND_METHOD:
       return 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
@@ -1422,14 +1520,19 @@ function valueFingerprint(root, ignoreAssumptions) {
         const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
         const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
         const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + idsPart + resPart + rejPart + metaPart + formPart;
+        const jpPart = v.jsonDecoded ? ':JD' : (v.jsonOrProto ? ':JP' : '');
+        const nnPart = v.notNull ? ':NN' : '';
+        const naPart = v.notArray ? ':NA' : '';
+        const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + jpPart + nnPart + naPart + ipkPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {
         const tnPart = (v.typeNames && v.typeNames.size > 0)
           ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
           : '';
-        out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + metaPart;
+        const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+        out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + ipkPart + metaPart;
         break;
       }
       case V.CLOSURE: {
@@ -1504,7 +1607,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded);
+    !v.jsonDecoded && !v.jsonOrProto);
 }
 
 function isStringPatternOpaque(v) {
@@ -1512,7 +1615,7 @@ function isStringPatternOpaque(v) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded);
+    !v.jsonDecoded && !v.jsonOrProto);
 }
 
 function commonStringPatternOfValues(vals) {
@@ -1637,7 +1740,13 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         const mSan = mergeSanitizedFor(acc, cur, db);
         let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
         const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(acc, cur);
-        if (mOwn) nextAcc = Object.freeze(Object.assign({}, nextAcc, { ownKeyOf: mOwn }));
+        const mForIn = SEMANTIC_FACETS.forInOf.merge(acc, cur);
+        if (mOwn || mForIn) {
+          const ex = {};
+          if (mOwn) ex.ownKeyOf = mOwn;
+          if (mForIn) ex.forInOf = mForIn;
+          nextAcc = Object.freeze(Object.assign({}, nextAcc, ex));
+        }
         acc = nextAcc;
       }
       if (opqTypeName === 'String') {
@@ -1662,7 +1771,13 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         const mSan = mergeSanitizedFor(acc, cur, db);
         let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
         const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(acc, cur);
-        if (mOwn) nextAcc = Object.freeze(Object.assign({}, nextAcc, { ownKeyOf: mOwn }));
+        const mForIn = SEMANTIC_FACETS.forInOf.merge(acc, cur);
+        if (mOwn || mForIn) {
+          const ex = {};
+          if (mOwn) ex.ownKeyOf = mOwn;
+          if (mForIn) ex.forInOf = mForIn;
+          nextAcc = Object.freeze(Object.assign({}, nextAcc, ex));
+        }
         acc = nextAcc;
       }
       out.push(acc);
@@ -1997,7 +2112,13 @@ function widen(a, b, db, _memo) {
       sp
     );
     const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
-    if (mOwn) widened = Object.freeze(Object.assign({}, widened, { ownKeyOf: mOwn }));
+    const mForIn = SEMANTIC_FACETS.forInOf.merge(a, b);
+    if (mOwn || mForIn) {
+      const ex = {};
+      if (mOwn) ex.ownKeyOf = mOwn;
+      if (mForIn) ex.forInOf = mForIn;
+      widened = Object.freeze(Object.assign({}, widened, ex));
+    }
     return widened;
   }
 
@@ -2024,7 +2145,13 @@ function widen(a, b, db, _memo) {
     const mergedSan = mergeSanitizedFor(a, b, db);
     let widened = attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
     const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
-    if (mOwn) widened = Object.freeze(Object.assign({}, widened, { ownKeyOf: mOwn }));
+    const mForIn = SEMANTIC_FACETS.forInOf.merge(a, b);
+    if (mOwn || mForIn) {
+      const ex = {};
+      if (mOwn) ex.ownKeyOf = mOwn;
+      if (mForIn) ex.forInOf = mForIn;
+      widened = Object.freeze(Object.assign({}, widened, ex));
+    }
     return widened;
   }
   if (isBoolSide(a) && isBoolSide(b)) {
@@ -2359,13 +2486,17 @@ function join(a, b, db, _memo) {
     if (a.objId === b.objId) {
       const mergedSan = hasLabels ? mergeSanitizedFor(a, b, db) : null;
       if (a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
+          (a.implicitProtoKey || null) === (b.implicitProtoKey || null) &&
           mergedLabels === (a.labels || EMPTY_LABELS) &&
           sanitizedForEqual(a.sanitizedFor, hasLabels ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
         return a;
       }
       const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
-      const base = objectRef(a.objId, a.typeName || b.typeName, facets.provenance, facets.labels);
+      const aGeneric = !a.typeName || a.typeName === 'Object' || a.typeName === 'object';
+      const bGeneric = !b.typeName || b.typeName === 'Object' || b.typeName === 'object';
+      const pickedType = (aGeneric && !bGeneric) ? b.typeName : (a.typeName || b.typeName);
+      const base = objectRef(a.objId, pickedType, facets.provenance, facets.labels);
       return attachProductFacets(base, facets);
     }
     return disjunct([a, b], mergeProvenance(a, b), db);

@@ -409,36 +409,144 @@ function computeBlockLiveIn(fn, defs) {
       fwdCache.set(startBid, reach);
       return reach;
     };
+    // Cache blocks reachable from `cfg.entry` without passing through `skipBid`
+    // to test dominance `doesDom(defBid, useBid)` in O(1) per (defBid, useBid).
+    const reachWithoutDefCache = new Map();
+    const doesDom = (defBid, useBid) => {
+      if (defBid === cfg.entry || defBid === useBid) return true;
+      let without = reachWithoutDefCache.get(defBid);
+      if (!without) {
+        without = new Set();
+        if (cfg.entry !== defBid) {
+          without.add(cfg.entry);
+          const q = [cfg.entry];
+          for (let qi = 0; qi < q.length; qi++) {
+            const blk = cfg.blocks.get(q[qi]);
+            if (!blk || !blk.succs) continue;
+            for (let si = 0; si < blk.succs.length; si++) {
+              const sid = blk.succs[si];
+              if (sid !== defBid && !without.has(sid)) { without.add(sid); q.push(sid); }
+            }
+          }
+        }
+        reachWithoutDefCache.set(defBid, without);
+      }
+      return !without.has(useBid);
+    };
     const origEntries = Array.from(branchPhiRefRegs.entries());
     for (let ei = 0; ei < origEntries.length; ei++) {
       const [useBid, refSet] = origEntries[ei];
+      // Group registers by `defBid` so each (defBid, useBid) reachability runs once.
+      const byDef = new Map();
       for (const r of refSet) {
         const defBid = defBlockOf.get(r) || cfg.entry;
         if (!defBid || defBid === useBid) continue;
-        const reach = fwdReach(defBid);
+        let arr = byDef.get(defBid);
+        if (!arr) { arr = []; byDef.set(defBid, arr); }
+        arr.push(r);
+      }
+      for (const [defBid, regs] of byDef) {
+        const doms = doesDom(defBid, useBid);
+        // Forward reachability from `defBid`: for non-dominating defs (e.g.
+        // short-circuit RHS blocks inside a loop), do not expand past `useBid`
+        // so the temporary never leaks across the enclosing loop back-edge.
+        let reach;
+        if (doms) {
+          reach = fwdReach(defBid);
+        } else {
+          reach = new Set([defBid]);
+          const fq = [defBid];
+          for (let fi = 0; fi < fq.length; fi++) {
+            const cur = fq[fi];
+            if (cur === useBid) continue;
+            const blk = cfg.blocks.get(cur);
+            if (!blk || !blk.succs) continue;
+            for (let si = 0; si < blk.succs.length; si++) {
+              const sid = blk.succs[si];
+              if (!reach.has(sid)) { reach.add(sid); fq.push(sid); }
+            }
+          }
+        }
         if (!reach.has(useBid)) continue;
-        const bVis = new Set([useBid]);
-        const bStack = [useBid];
-        while (bStack.length > 0) {
-          const curBid = bStack.pop();
-          const curBlk = cfg.blocks.get(curBid);
+        // Backward reachability from `useBid` stopping at `defBid` (do not
+        // expand `defBid`'s predecessors, since crossing `defBid` overwrites
+        // the SSA register; inside a loop where `defBid` dominates `useBid`,
+        // this confines propagation strictly to blocks between `defBid` and
+        // `useBid` while still preserving loop-invariant outer defs).
+        const bwd = new Set([useBid]);
+        const bq = [useBid];
+        for (let bi = 0; bi < bq.length; bi++) {
+          const cur = bq[bi];
+          if (cur === defBid) continue;
+          const curBlk = cfg.blocks.get(cur);
           if (!curBlk || !curBlk.preds) continue;
           for (let pi = 0; pi < curBlk.preds.length; pi++) {
             const pid = curBlk.preds[pi];
-            if (pid === defBid || bVis.has(pid) || !reach.has(pid)) continue;
-            bVis.add(pid);
-            let ps = branchPhiRefRegs.get(pid);
-            if (!ps) { ps = new Set(); branchPhiRefRegs.set(pid, ps); }
+            if (!bwd.has(pid)) { bwd.add(pid); bq.push(pid); }
+          }
+        }
+        for (const bid of bwd) {
+          if (bid === useBid || bid === defBid || !reach.has(bid)) continue;
+          const liveAtBid = liveAfterPhis.get(bid);
+          let ps = branchPhiRefRegs.get(bid);
+          for (let ri = 0; ri < regs.length; ri++) {
+            const r = regs[ri];
+            if (liveAtBid && liveAtBid.has(r)) continue;
+            if (!ps) { ps = new Set(); branchPhiRefRegs.set(bid, ps); }
             ps.add(r);
-            bStack.push(pid);
           }
         }
       }
+    }
+    // Strip already-live registers from `useBid` entries too so `deadFilter`
+    // stays minimal at every block.
+    for (const [bid, ps] of branchPhiRefRegs) {
+      const liveAtBid = liveAfterPhis.get(bid);
+      if (liveAtBid && liveAtBid.size > 0) {
+        for (const r of liveAtBid) ps.delete(r);
+      }
+      if (ps.size === 0) branchPhiRefRegs.delete(bid);
     }
   }
 
   // Ensure every block's own PHI-defined registers stay live if used in that block
   // (already in bodyUse/liveOut, guaranteed by equations above; also check empty sets).
+  // At OP.RETURN blocks of non-top functions, `interproc.js` reads every
+  // parameter register `fn.params[pi]` on each exit variant to propagate
+  // predicate parameter narrowings (`splitOutputs`) back to callers.
+  //   - When the return value is non-constant (e.g. a short-circuit boolean
+  //     PHI), keep `fn.params` in `liveAfterPhis` locally so correlated
+  //     `(returnVal, narrowedParam)` exits are not collapsed before exit.
+  //   - When the return value is a compile-time constant or void (`return null`,
+  //     `return true`), every variant at that block shares the same return
+  //     value; put `fn.params` in `branchPhiRefRegs` (`keepDeadRegs`) instead
+  //     so variants merge cleanly while `mergeDeadRegs` still joins every
+  //     narrowed parameter soundly.
+  if (fn && fn.id !== 'F1' && Array.isArray(fn.params) && fn.params.length > 0) {
+    for (const [bid, block] of cfg.blocks) {
+      if (block.terminator && block.terminator.op === OP.RETURN) {
+        const rv = block.terminator.value;
+        const rDef = rv != null ? defs.get(rv) : null;
+        const isConstRet = rv == null || (rDef && rDef.op === OP.CONST);
+        const cur = liveAfterPhis.get(bid);
+        if (isConstRet) {
+          let ps = branchPhiRefRegs.get(bid);
+          for (let pi = 0; pi < fn.params.length; pi++) {
+            const pr = fn.params[pi];
+            if (typeof pr === 'string' && (!cur || !cur.has(pr))) {
+              if (!ps) { ps = new Set(); branchPhiRefRegs.set(bid, ps); }
+              ps.add(pr);
+            }
+          }
+        } else if (cur) {
+          for (let pi = 0; pi < fn.params.length; pi++) {
+            const pr = fn.params[pi];
+            if (typeof pr === 'string') cur.add(pr);
+          }
+        }
+      }
+    }
+  }
   fn._liveAfterPhis = liveAfterPhis;
   fn._branchPhiRefRegs = branchPhiRefRegs;
   return liveAfterPhis;
@@ -592,7 +700,115 @@ function computeControlRelevant(fn, defs) {
       }
     }
   }
-  const res = { ctrlAfterPhis, ctrlProps };
+  // Locally mark each OP.RETURN block's returned register as control-relevant
+  // at that return block ONLY (without backward propagation into loops/bodies),
+  // so correlated `(returnVal, narrowedParam)` variants arriving from
+  // short-circuit predicates (`return e && pred(e) || g(e)`) are never
+  // prematurely merged together right before `collectFunctionExitSummary`.
+  for (const [bid, block] of cfg.blocks) {
+    const term = block.terminator;
+    if (term && term.op === OP.RETURN && typeof term.value === 'string') {
+      let sCtrl = ctrlAfterPhis.get(bid);
+      if (!sCtrl) { sCtrl = new Set(); ctrlAfterPhis.set(bid, sCtrl); }
+      sCtrl.add(term.value);
+    }
+  }
+  const ctrlOrRetRegs = new Set();
+  const cStack = [];
+  const pushCtrlRoot = (r) => {
+    if (typeof r === 'string' && !ctrlOrRetRegs.has(r)) {
+      ctrlOrRetRegs.add(r);
+      cStack.push(r);
+    }
+  };
+  for (const [, block] of cfg.blocks) {
+    for (let ii = 0; ii < block.instructions.length; ii++) {
+      const instr = block.instructions[ii];
+      if (!instr) continue;
+      if (instr.op === OP.CALL) pushCtrlRoot(instr.callee);
+      else if (instr.op === OP.NEW) pushCtrlRoot(instr.ctor);
+      else if (instr.op === OP.GET_INDEX) pushCtrlRoot(instr.key);
+      else if (instr.op === OP.SET_PROP && typeof instr.propName === 'string' && ctrlProps.has(instr.propName)) {
+        pushCtrlRoot(instr.value);
+      }
+    }
+    const term = block.terminator;
+    if (term) {
+      if (term.op === OP.BRANCH) pushCtrlRoot(term.cond);
+      else if (term.op === OP.RETURN || term.op === OP.THROW) pushCtrlRoot(term.value);
+    }
+  }
+  while (cStack.length > 0) {
+    const r = cStack.pop();
+    const d = defs.get(r);
+    if (!d) continue;
+    if (d.op === OP.PHI) {
+      for (const inc of d.incoming || []) {
+        if (inc) pushCtrlRoot(inc.value);
+      }
+    } else if (d.op === OP.UN_OP) {
+      pushCtrlRoot(d.operand);
+    } else if (d.op === OP.BIN_OP) {
+      pushCtrlRoot(d.left);
+      pushCtrlRoot(d.right);
+    } else if (d.op === OP.GET_PROP) {
+      pushCtrlRoot(d.object);
+    } else if (d.op === OP.GET_INDEX) {
+      pushCtrlRoot(d.object);
+      pushCtrlRoot(d.key);
+    } else if (d.op === OP.CAST) {
+      pushCtrlRoot(d.source);
+    } else if (d.op === OP.COPY) {
+      pushCtrlRoot(d.src || d.source);
+    } else if (d.op === OP.CALL) {
+      pushCtrlRoot(d.callee);
+      pushCtrlRoot(d.thisArg);
+      if (d.args) for (let i = 0; i < d.args.length; i++) pushCtrlRoot(d.args[i]);
+    } else if (d.op === OP.NEW) {
+      pushCtrlRoot(d.ctor);
+      if (d.args) for (let i = 0; i < d.args.length; i++) pushCtrlRoot(d.args[i]);
+    } else if (d.op === OP.ALLOC) {
+      if (d.fields) for (const pair of d.fields) if (Array.isArray(pair)) pushCtrlRoot(pair[1]);
+      if (d.entries) for (const e of d.entries) if (e) { pushCtrlRoot(e.valReg); pushCtrlRoot(e.keyReg); pushCtrlRoot(e.reg); }
+      if (d.computed) for (const p of d.computed) if (p) { pushCtrlRoot(p.keyReg); pushCtrlRoot(p.valReg); }
+    }
+  }
+  // Collect receiver registers of `.length` reads whose result feeds control
+  // flow (`OP.BRANCH` / `OP.SWITCH`) so Array length-truthiness guards
+  // (`if (errs.length === 0) sink(s)`) stay exact without blocking merges on
+  // unrelated diagnostic arrays whose `.length` is never tested.
+  const ctrlLengthRegs = new Set();
+  if (ctrlProps.has('length')) {
+    const branchCtrl = new Set();
+    for (const [, s] of ctrlAfterPhis) {
+      for (const r of s) branchCtrl.add(r);
+    }
+    for (const [, block] of cfg.blocks) {
+      for (let ii = 0; ii < block.instructions.length; ii++) {
+        const instr = block.instructions[ii];
+        if (!instr || instr.op !== OP.GET_PROP || instr.propName !== 'length') continue;
+        if (instr.dest == null || (!branchCtrl.has(instr.dest) && !ctrlOrRetRegs.has(instr.dest))) continue;
+        if (typeof instr.object === 'string') {
+          const stk = [instr.object];
+          while (stk.length > 0) {
+            const r = stk.pop();
+            if (ctrlLengthRegs.has(r)) continue;
+            ctrlLengthRegs.add(r);
+            const d = defs.get(r);
+            if (!d) continue;
+            if (d.op === OP.COPY && typeof (d.src || d.source) === 'string') stk.push(d.src || d.source);
+            else if (d.op === OP.LOAD_CELL && typeof d.cellReg === 'string') stk.push(d.cellReg);
+            else if (d.op === OP.PHI && Array.isArray(d.incoming)) {
+              for (let pi = 0; pi < d.incoming.length; pi++) {
+                if (d.incoming[pi] && typeof d.incoming[pi].value === 'string') stk.push(d.incoming[pi].value);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  const res = { ctrlAfterPhis, ctrlProps, ctrlOrRetRegs, ctrlLengthRegs };
   fn._controlRelevant = res;
   return res;
 }

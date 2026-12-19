@@ -35,7 +35,7 @@ const AST = require('./ast-scope.js');
 const EXTERNAL = require('./external.js');
 
 const { normalizeInputFiles, prepareAnalysis } = require('./pipeline/prepare.js');
-const { checkAborted } = require('./pipeline/context.js');
+const { checkAborted, createBudgetState, checkBudget, createProfiler } = require('./pipeline/context.js');
 const { computeUnitRootFiles, createAnalysisContext, runUnitFixpoint } = require('./pipeline/schedule.js');
 const { mergeUnitIntoTrace, finalizeTrace } = require('./pipeline/finalize.js');
 
@@ -167,6 +167,22 @@ function validateAnalyzeOptions(options) {
       (!Array.isArray(options.htmlSchemaSources) || options.htmlSchemaSources.some(s => typeof s !== 'string'))) {
     throw new TypeError('jsanalyze: options.htmlSchemaSources must be an array of HTML strings');
   }
+  if (options.profile != null && typeof options.profile !== 'boolean') {
+    throw new TypeError('jsanalyze: options.profile must be a boolean');
+  }
+  if (options.budget != null) {
+    if (typeof options.budget !== 'object' || Array.isArray(options.budget)) {
+      throw new TypeError('jsanalyze: options.budget must be a plain object');
+    }
+    if (options.budget.timeoutMs != null &&
+        (typeof options.budget.timeoutMs !== 'number' || !Number.isFinite(options.budget.timeoutMs) || options.budget.timeoutMs <= 0)) {
+      throw new TypeError('jsanalyze: options.budget.timeoutMs must be a positive finite number');
+    }
+    if (options.budget.worklistSteps != null &&
+        (typeof options.budget.worklistSteps !== 'number' || !Number.isInteger(options.budget.worklistSteps) || options.budget.worklistSteps < 1)) {
+      throw new TypeError('jsanalyze: options.budget.worklistSteps must be a positive integer');
+    }
+  }
 }
 
 /**
@@ -219,6 +235,7 @@ function createInitialTrace(files, activeSolver) {
     rejectedAssumptions: [],
     warnings: [],
     partial: false,
+    stats: null,
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
     solveWitness: null,
@@ -352,6 +369,8 @@ function makeCallbackBoundary(filename, trace, assumptions) {
  *   - `solver`       — pluggable `SmtSolver` instance (e.g. `createZ3Solver()`).
  *   - `z3`           — pass `false` to skip Z3 SMT checks (shorthand for `SMT_SKIPPED`).
  *   - `signal`       — optional `AbortSignal` for cooperative cancellation.
+ *   - `budget`       — optional `{ timeoutMs?, worklistSteps? }` opt-in budget (degrades cleanly to `partial: true`).
+ *   - `profile`      — pass `true` to populate `trace.stats` with stage timings & per-function hotspots.
  *   - `inputType`    — `'html'` or `'js'` override for bare string input.
  *   - `sourceType`   — `'script'` or `'module'` parse mode override.
  *   - `smtTimeoutMs` — per-Z3-check wall-clock cap in ms (default 5000).
@@ -376,6 +395,8 @@ async function analyze(input, options) {
   const activeSolver = options.solver || Z3;
   const accept = normalizeAcceptSet(options);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
+  const budgetState = createBudgetState(options.budget);
+  const profiler = options.profile === true ? createProfiler() : null;
 
   const files = normalizeInputFiles(input, options);
   const trace = createInitialTrace(files, activeSolver);
@@ -391,6 +412,7 @@ async function analyze(input, options) {
   }
 
   // Stage 1: prepare inputs, HTML/script resources, external deps, walk units.
+  const tPrep0 = profiler ? Date.now() : 0;
   const {
     workingFiles,
     inlineOrigin,
@@ -399,13 +421,26 @@ async function analyze(input, options) {
     walkUnits,
     importMap,
   } = await prepareAnalysis(files, options, trace, assumptions);
+  if (profiler) profiler.stages.prepareMs = Date.now() - tPrep0;
   checkAborted(signal);
 
   const solverCheckPathSat = smtSkipped
     ? null
     : (formula) => {
         checkAborted(signal);
-        return activeSolver.checkPathSat(formula, smtTimeoutMs, signal ? { signal } : undefined);
+        if (budgetState && checkBudget(budgetState, null, null, false)) {
+          return Promise.resolve('unknown');
+        }
+        let effMs = smtTimeoutMs;
+        if (budgetState && budgetState.deadlineMs != null) {
+          const rem = budgetState.deadlineMs - Date.now();
+          if (rem <= 0) {
+            checkBudget(budgetState, null, null, false);
+            return Promise.resolve('unknown');
+          }
+          if (rem < effMs) effMs = rem;
+        }
+        return activeSolver.checkPathSat(formula, effMs, signal ? { signal } : undefined);
       };
 
   let globalNextFlowId = 1;
@@ -415,8 +450,11 @@ async function analyze(input, options) {
   // and project each unit's observations into the public Trace.
   for (const unit of walkUnits) {
     checkAborted(signal);
+    if (budgetState && checkBudget(budgetState, null, null, false)) break;
     const filename = unit.name;
+    const tIr0 = profiler ? Date.now() : 0;
     const module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+    if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
     if (module === null) continue;
 
     if (module.assumptions && module.assumptions.length > 0) {
@@ -441,19 +479,36 @@ async function analyze(input, options) {
       accept,
       htmlDomIndex,
       signal,
+      budget: budgetState,
+      profiler,
     });
     const unitRootFiles = computeUnitRootFiles(unit, workingFiles, importMap);
     const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
 
+    const tWalk0 = profiler ? Date.now() : 0;
     const result = await runUnitWalk(filename, trace, assumptions, () =>
       runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded)
     );
+    if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
     if (result === null) continue;
 
     globalNextFlowId = ctx.nextFlowId;
     if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
 
     mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin);
+    if (budgetState && budgetState.exceeded) break;
+  }
+
+  if (budgetState && budgetState.exceeded) {
+    const ex = budgetState.exceeded;
+    trace.partial = true;
+    assumptions.raise(
+      REASONS.BUDGET_EXCEEDED,
+      'analysis budget (' + ex.kind + '=' + ex.limit + ') exceeded at ' +
+      ex.observed + ' inside ' + ex.fnName + (ex.blockId != null ? ' (B' + ex.blockId + ')' : ''),
+      ex.loc,
+      { severity: SEVERITIES.SOUNDNESS }
+    );
   }
 
   checkAborted(signal);
@@ -468,7 +523,9 @@ async function analyze(input, options) {
     smtTimeoutMs,
     watchers,
     inlineOrigin,
-    signal
+    signal,
+    budgetState,
+    profiler
   );
 }
 

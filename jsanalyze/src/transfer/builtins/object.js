@@ -261,7 +261,6 @@ function createObjectBuiltins(deps) {
       isFnCellTarget = true;
       tgt = D.objectRef(tgt.fnCell, 'Object', loc);
     }
-    if (tgt.kind === D.V.OPAQUE) ctx._opaqueMetaMutated = true;
     if (tgt.kind === D.V.OPAQUE && tgt.domCell && !isSymbol && typeof ks === 'string') {
       const descInfo = await extractDescriptorDefinedValue(ctx, state, instr, descVal, loc);
       state = descInfo.state;
@@ -289,6 +288,29 @@ function createObjectBuiltins(deps) {
         } else if (!isSymbol && typeof ks === 'string' && ks !== 'prototype' &&
             descInfo.value && descInfo.value.kind !== D.V.BOTTOM) {
           state = await writePropCore(ctx, state, tgt, ks, descInfo.value, loc, w);
+        }
+      }
+      noteOk(null);
+      return state;
+    }
+    if (tgt.kind === D.V.OPAQUE) {
+      const mayBeJsonTarget = !tgt.domCell &&
+        (tgt.jsonDecoded || !tgt.typeName || tgt.typeName === 'Object' || tgt.typeName === 'Array');
+      if (mayBeJsonTarget) {
+        const descInfo = await extractDescriptorDefinedValue(ctx, state, instr, descVal, loc);
+        state = descInfo.state;
+        if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn);
+        if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn);
+        const dv = descInfo.value;
+        const isPlainJsonVal = !!(dv && (
+          dv.jsonDecoded ||
+          (dv.kind === D.V.CONCRETE && (dv.value === null || (typeof dv.value !== 'object' && typeof dv.value !== 'function'))) ||
+          (dv.kind === D.V.ONE_OF && Array.isArray(dv.values) && dv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'))) ||
+          dv.kind === D.V.INTERVAL || dv.kind === D.V.STR_PATTERN ||
+          (dv.kind === D.V.OPAQUE && (dv.typeName === 'String' || dv.typeName === 'Number' || dv.typeName === 'Boolean'))
+        ));
+        if (!(descInfo.exactDataDesc && !isSymbol && typeof ks === 'string' && tgt.typeName !== 'Array' && isPlainJsonVal)) {
+          ctx._opaqueMetaMutated = true;
         }
       }
       noteOk(null);
@@ -771,7 +793,27 @@ function createObjectBuiltins(deps) {
         tgt = D.objectRef(tgt.fnCell, 'Object', loc);
       }
       if (tgt.kind === D.V.OPAQUE) {
-        ctx._opaqueMetaMutated = true;
+        const mayBeJsonTarget = !tgt.domCell &&
+          (tgt.jsonDecoded || !tgt.typeName || tgt.typeName === 'Object' || tgt.typeName === 'Array');
+        if (mayBeJsonTarget) {
+          const keyNonSymbol = !!(keyVal && keyVal.kind !== D.V.BOTTOM &&
+            D.disjunctVariants(keyVal).every(kv => kv && (
+              (kv.kind === D.V.CONCRETE && typeof kv.value !== 'symbol') ||
+              (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.every(x => typeof x !== 'symbol')) ||
+              kv.kind === D.V.INTERVAL || kv.kind === D.V.STR_PATTERN ||
+              (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'Number' || kv.typeName === 'Boolean'))
+            )));
+          const isPlainJsonVal = !!(defVal && (
+            defVal.jsonDecoded ||
+            (defVal.kind === D.V.CONCRETE && (defVal.value === null || (typeof defVal.value !== 'object' && typeof defVal.value !== 'function'))) ||
+            (defVal.kind === D.V.ONE_OF && Array.isArray(defVal.values) && defVal.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'))) ||
+            defVal.kind === D.V.INTERVAL || defVal.kind === D.V.STR_PATTERN ||
+            (defVal.kind === D.V.OPAQUE && (defVal.typeName === 'String' || defVal.typeName === 'Number' || defVal.typeName === 'Boolean'))
+          ));
+          if (!(descInfo.exactDataDesc && keyNonSymbol && tgt.typeName !== 'Array' && isPlainJsonVal)) {
+            ctx._opaqueMetaMutated = true;
+          }
+        }
         if (!keyIsNumeric && tgt.typeName && maybeEmitDynamicDomWriteSink) {
           maybeEmitDynamicDomWriteSink(ctx, tgt, defVal, loc, 'Object.defineProperty(<dynamic>)');
         }

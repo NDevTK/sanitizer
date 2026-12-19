@@ -219,6 +219,22 @@ type AnalyzeOptions = {
     onAssumption?: (a: Assumption) => void;
   };
 
+  // Optional caller-configured analysis budget. When omitted, the engine runs
+  // to fixpoint with zero hidden caps (D14). When provided, exceeding
+  // `timeoutMs` (wall-clock milliseconds) or `worklistSteps` (executed worklist
+  // pops) stops the walk cleanly, sets `trace.partial = true`, raises a
+  // `soundness` assumption with reason `'budget-exceeded'`, and returns every
+  // observation gathered so far.
+  budget?: {
+    timeoutMs?: number;
+    worklistSteps?: number;
+  };
+
+  // When `true`, populates `trace.stats` with a frozen profiling summary
+  // (`durationMs`, per-stage timings, worklist counters, `budgetExceeded`, and
+  // per-function `hotspots` sorted by cost). Default `false` (`trace.stats === null`).
+  profile?: boolean;
+
   // Called once per entry of `trace.warnings` when analysis
   // finishes. The library itself never writes to the console: a
   // parse or walk error is reported as a warning, a soundness
@@ -368,10 +384,47 @@ type Trace = {
   // recovery points).
   warnings: Warning[];
 
-  // True iff the analyser hit a hard error that cut a walk
-  // short. A partial trace still contains everything the
+  // True iff the analyser hit a hard error or caller budget that cut
+  // a walk short. A partial trace still contains everything the
   // analyser learned before the cut.
   partial: boolean;
+
+  // Populated when `options.profile === true`; `null` otherwise.
+  // Deeply frozen and preserved by `query.serializeTrace(trace)`.
+  stats: null | {
+    durationMs: number;
+    stages: { prepareMs: number; parseIrMs: number; worklistMs: number; finalizeMs: number };
+    worklist: {
+      totalSteps: number;
+      totalCalls: number;
+      summaryHits: number;
+      widenings: number;
+      maxVariantsAtBlock: number;
+      maxCallDepth: number;
+    };
+    budgetExceeded: null | {
+      kind: 'timeout-ms' | 'worklist-steps';
+      limit: number;
+      observed: number;
+      fnId: string;
+      fnName: string;
+      blockId: string | null;
+      loc: Location;
+    };
+    hotspots: Array<{
+      fnId: string;
+      name: string;
+      file: string;
+      line: number;
+      steps: number;
+      calls: number;
+      summaryHits: number;
+      widenings: number;
+      maxVariants: number;
+      maxVariantsBlockId: string | null;
+      selfMs: number;
+    }>;
+  };
 };
 ```
 

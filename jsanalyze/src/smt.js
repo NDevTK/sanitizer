@@ -477,6 +477,17 @@ function mkApp(op, argFormulas, opts) {
   });
 }
 
+function toBoolFormula(o) {
+  if (!o) return null;
+  if (o.isBool) return o;
+  if (o.value) return mkConst(concreteTruthiness(o.value));
+  const b = toBoolAst(o);
+  return _mkFormula(b, o.sorts, true, {
+    incompatible: !!o.incompatible,
+    witnessOnly: !!o.witnessOnly,
+  });
+}
+
 function mkNot(o) {
   if (!o) return null;
   if (o.value) return mkConst(!concreteTruthiness(o.value));
@@ -493,6 +504,136 @@ function mkNot(o) {
     true,
     { incompatible: incompat, witnessOnly }
   );
+}
+
+// Extract the residual conjunction `delta` such that `extPath ≡ basePath ∧ delta`.
+// Returns `{ ok: true, delta }` (with `delta === null` when `extPath ≡ basePath`),
+// or `{ ok: false, delta: null }` when `extPath` is not a conjunction extension of `basePath`.
+function extractPathDelta(basePath, extPath) {
+  if (!extPath) return basePath ? { ok: false, delta: null } : { ok: true, delta: null };
+  if (!basePath) return { ok: true, delta: extPath };
+  if (extPath === basePath) return { ok: true, delta: null };
+  const ta = astOf(basePath);
+  const tb = astOf(extPath);
+  if (!ta || !tb) return { ok: false, delta: null };
+  if (astEquals(ta, tb)) return { ok: true, delta: null };
+  const collectConj = (node, out) => {
+    const stk = [node];
+    while (stk.length > 0) {
+      const n = stk.pop();
+      if (n && n.op === 'and' && Array.isArray(n.args)) {
+        for (let i = n.args.length - 1; i >= 0; i--) stk.push(n.args[i]);
+      } else if (n) {
+        out.push(n);
+      }
+    }
+  };
+  const ca = [];
+  const cb = [];
+  collectConj(ta, ca);
+  collectConj(tb, cb);
+  if (cb.length < ca.length) return { ok: false, delta: null };
+  const matched = new Array(cb.length).fill(false);
+  for (let i = 0; i < ca.length; i++) {
+    let found = false;
+    for (let j = 0; j < cb.length; j++) {
+      if (!matched[j] && astEquals(ca[i], cb[j])) {
+        matched[j] = true;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return { ok: false, delta: null };
+  }
+  const rest = [];
+  for (let j = 0; j < cb.length; j++) {
+    if (!matched[j]) rest.push(cb[j]);
+  }
+  if (rest.length === 0) return { ok: true, delta: null };
+  const deltaAst = rest.length === 1 ? rest[0] : { op: 'and', args: rest };
+  const delta = _formulaFromAstSubset(deltaAst, extPath);
+  return { ok: true, delta };
+}
+
+function _formulaFromAstSubset(subAst, srcFormula) {
+  const usedSyms = new Set();
+  const walkSyms = (n) => {
+    if (!n) return;
+    if (n.sym !== undefined) { usedSyms.add(n.sym); return; }
+    if (n.args) for (let i = 0; i < n.args.length; i++) walkSyms(n.args[i]);
+  };
+  walkSyms(subAst);
+  const subSorts = Object.create(null);
+  if (srcFormula && srcFormula.sorts && usedSyms.size > 0) {
+    for (const s of usedSyms) {
+      if (Object.prototype.hasOwnProperty.call(srcFormula.sorts, s)) {
+        subSorts[s] = srcFormula.sorts[s];
+      }
+    }
+    if (Object.keys(subSorts).length < usedSyms.size) {
+      for (const k in srcFormula.sorts) {
+        const q = quoteName(k).slice(1, -1);
+        if (usedSyms.has(q)) subSorts[k] = srcFormula.sorts[k];
+      }
+    }
+  }
+  return _mkFormula(subAst, subSorts, true, {
+    incompatible: !!(srcFormula && srcFormula.incompatible),
+    witnessOnly: !!(srcFormula && srcFormula.witnessOnly),
+  });
+}
+
+// Factor out top-level `and`-conjuncts shared by both `pathA` and `pathB`,
+// returning `{ diffA, diffB }` where `pathA ≡ common ∧ diffA` and
+// `pathB ≡ common ∧ diffB`. Under the joined path `common ∧ (diffA ∨ diffB)`,
+// `ite(pathA, da, db) ≡ ite(diffA, da, db)`, preventing outer caller path
+// conjuncts from leaking into joined heap-cell `ite` formulas.
+function diffPathPrefix(pathA, pathB) {
+  if (!pathA || !pathB || pathA === pathB) return { diffA: null, diffB: null };
+  const ta = astOf(pathA);
+  const tb = astOf(pathB);
+  if (!ta || !tb) return { diffA: pathA, diffB: pathB };
+  if (astEquals(ta, tb)) return { diffA: null, diffB: null };
+  const collectConj = (node, out) => {
+    const stk = [node];
+    while (stk.length > 0) {
+      const n = stk.pop();
+      if (n && n.op === 'and' && Array.isArray(n.args)) {
+        for (let i = n.args.length - 1; i >= 0; i--) stk.push(n.args[i]);
+      } else if (n) {
+        out.push(n);
+      }
+    }
+  };
+  const ca = [];
+  const cb = [];
+  collectConj(ta, ca);
+  collectConj(tb, cb);
+  const matchedA = new Uint8Array(ca.length);
+  const matchedB = new Uint8Array(cb.length);
+  let shared = 0;
+  for (let i = 0; i < ca.length; i++) {
+    for (let j = 0; j < cb.length; j++) {
+      if (!matchedB[j] && astEquals(ca[i], cb[j])) {
+        matchedA[i] = 1;
+        matchedB[j] = 1;
+        shared++;
+        break;
+      }
+    }
+  }
+  if (shared === 0) return { diffA: pathA, diffB: pathB };
+  const remA = [];
+  for (let i = 0; i < ca.length; i++) if (!matchedA[i]) remA.push(ca[i]);
+  const remB = [];
+  for (let j = 0; j < cb.length; j++) if (!matchedB[j]) remB.push(cb[j]);
+  const diffA = remA.length === 0
+    ? null
+    : _formulaFromAstSubset(remA.length === 1 ? remA[0] : { op: 'and', args: remA }, pathA);
+  const diffB = remB.length === 0
+    ? null
+    : _formulaFromAstSubset(remB.length === 1 ? remB[0] : { op: 'and', args: remB }, pathB);
+  return { diffA, diffB };
 }
 
 function mkAnd(a, b) {
@@ -2255,7 +2396,7 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 }
 
 module.exports = {
-  mkSym, mkConst, mkApp, mkNot, mkAnd, mkOr, mkOrMany, mkCmp,
+  mkSym, mkConst, mkApp, toBoolFormula, extractPathDelta, diffPathPrefix, mkNot, mkAnd, mkOr, mkOrMany, mkCmp,
   mkConcat, mkLength, mkContains, mkPrefixOf, mkSuffixOf, mkInRe, mkSubstr,
   mkAt, mkIndexOf, mkLastIndexOf, mkReplace, mkReplaceAll, mkToLower, mkToUpper,
   mkArith, mkIte, mkWitnessOnly,

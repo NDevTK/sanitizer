@@ -43,6 +43,196 @@ function checkAborted(signal) {
 }
 
 /**
+ * Create a mutable per-analyze budget tracker for opt-in `options.budget`.
+ * Returns `null` when no budget was requested (preserving exact unbounded
+ * D14 fixpoint semantics by default).
+ * @param {{ timeoutMs?: number, worklistSteps?: number } | null | undefined} budgetOpt
+ * @returns {object | null}
+ */
+function createBudgetState(budgetOpt) {
+  if (!budgetOpt || typeof budgetOpt !== 'object') return null;
+  const hasTimeout = budgetOpt.timeoutMs != null;
+  const hasSteps = budgetOpt.worklistSteps != null;
+  if (!hasTimeout && !hasSteps) return null;
+  const startedAt = Date.now();
+  return {
+    startedAt,
+    timeoutMs: hasTimeout ? budgetOpt.timeoutMs : null,
+    deadlineMs: hasTimeout ? startedAt + budgetOpt.timeoutMs : null,
+    stepLimit: hasSteps ? budgetOpt.worklistSteps : null,
+    steps: 0,
+    exceeded: null,
+  };
+}
+
+function budgetLocForFn(fn) {
+  const loc = (fn && (fn.location || fn.loc)) || null;
+  if (loc && loc.file) {
+    return {
+      file: loc.file,
+      line: loc.line || 0,
+      col: loc.col || 0,
+      pos: loc.pos || 0,
+    };
+  }
+  return { file: '<budget>', line: 0, col: 0, pos: 0 };
+}
+
+/**
+ * Check whether an opt-in caller budget has been exhausted.
+ * When `countStep` is true, increments the worklist dispatch counter first.
+ * @param {object | null | undefined} budget
+ * @param {object | null | undefined} fn
+ * @param {number | null | undefined} blockId
+ * @param {boolean} [countStep]
+ * @returns {boolean}
+ */
+function checkBudget(budget, fn, blockId, countStep) {
+  if (!budget) return false;
+  if (budget.exceeded) return true;
+  if (countStep) budget.steps++;
+  if (budget.stepLimit != null && budget.steps > budget.stepLimit) {
+    budget.exceeded = Object.freeze({
+      kind: 'worklist-steps',
+      limit: budget.stepLimit,
+      observed: budget.steps,
+      fnId: (fn && fn.id) || null,
+      fnName: (fn && fn.name) || '<anonymous>',
+      blockId: blockId != null ? blockId : null,
+      loc: Object.freeze(budgetLocForFn(fn)),
+    });
+    return true;
+  }
+  if (budget.deadlineMs != null && (!countStep || (budget.steps & 15) === 0)) {
+    const now = Date.now();
+    if (now >= budget.deadlineMs) {
+      budget.exceeded = Object.freeze({
+        kind: 'timeout',
+        limit: budget.timeoutMs,
+        observed: now - budget.startedAt,
+        fnId: (fn && fn.id) || null,
+        fnName: (fn && fn.name) || '<anonymous>',
+        blockId: blockId != null ? blockId : null,
+        loc: Object.freeze(budgetLocForFn(fn)),
+      });
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Create a mutable per-analyze profiler for opt-in `options.profile === true`.
+ * @returns {object}
+ */
+function createProfiler() {
+  return {
+    startedAt: Date.now(),
+    stages: {
+      prepareMs: 0,
+      parseIrMs: 0,
+      worklistMs: 0,
+      finalizeMs: 0,
+    },
+    totalSteps: 0,
+    totalCalls: 0,
+    summaryHits: 0,
+    widenings: 0,
+    maxVariantsAtBlock: 0,
+    maxCallDepth: 0,
+    byFn: new Map(),
+    timeStack: [],
+  };
+}
+
+function getOrCreateFnStat(profiler, fn) {
+  const key = (fn && fn.id) ? fn.id : '<unknown>';
+  let st = profiler.byFn.get(key);
+  if (!st) {
+    const loc = (fn && (fn.location || fn.loc)) || null;
+    st = {
+      fnId: key,
+      name: (fn && fn.name) || '<anonymous>',
+      file: (loc && loc.file) || '<unknown>',
+      line: (loc && loc.line) || 0,
+      steps: 0,
+      calls: 0,
+      summaryHits: 0,
+      widenings: 0,
+      maxVariants: 0,
+      maxVariantsBlockId: null,
+      selfMs: 0,
+    };
+    profiler.byFn.set(key, st);
+  }
+  return st;
+}
+
+function profilerEnterFn(profiler, fn, depth) {
+  profiler.totalCalls++;
+  if (depth > profiler.maxCallDepth) profiler.maxCallDepth = depth;
+  const st = getOrCreateFnStat(profiler, fn);
+  st.calls++;
+  const now = Date.now();
+  profiler.timeStack.push({ st, startedAt: now, childMs: 0 });
+  return st;
+}
+
+function profilerLeaveFn(profiler) {
+  const frame = profiler.timeStack.pop();
+  if (!frame) return;
+  const elapsed = Date.now() - frame.startedAt;
+  const selfDelta = elapsed > frame.childMs ? elapsed - frame.childMs : 0;
+  frame.st.selfMs += selfDelta;
+  if (profiler.timeStack.length > 0) {
+    profiler.timeStack[profiler.timeStack.length - 1].childMs += elapsed;
+  }
+}
+
+function profilerRecordSummaryHit(profiler, fn) {
+  profiler.summaryHits++;
+  const st = getOrCreateFnStat(profiler, fn);
+  st.summaryHits++;
+}
+
+function finalizeProfilerStats(profiler, budget) {
+  const hotspots = Array.from(profiler.byFn.values())
+    .sort((a, b) => (b.steps - a.steps) || (b.selfMs - a.selfMs) || (b.calls - a.calls))
+    .map(s => Object.freeze({
+      fnId: s.fnId,
+      name: s.name,
+      file: s.file,
+      line: s.line,
+      steps: s.steps,
+      calls: s.calls,
+      summaryHits: s.summaryHits,
+      widenings: s.widenings,
+      maxVariants: s.maxVariants,
+      maxVariantsBlockId: s.maxVariantsBlockId,
+      selfMs: s.selfMs,
+    }));
+  return Object.freeze({
+    durationMs: Date.now() - profiler.startedAt,
+    stages: Object.freeze({
+      prepareMs: profiler.stages.prepareMs,
+      parseIrMs: profiler.stages.parseIrMs,
+      worklistMs: profiler.stages.worklistMs,
+      finalizeMs: profiler.stages.finalizeMs,
+    }),
+    worklist: Object.freeze({
+      totalSteps: profiler.totalSteps,
+      totalCalls: profiler.totalCalls,
+      summaryHits: profiler.summaryHits,
+      widenings: profiler.widenings,
+      maxVariantsAtBlock: profiler.maxVariantsAtBlock,
+      maxCallDepth: profiler.maxCallDepth,
+    }),
+    budgetExceeded: (budget && budget.exceeded) || null,
+    hotspots: Object.freeze(hotspots),
+  });
+}
+
+/**
  * Construct a fresh per-unit `AnalysisContext` with every documented slot
  * explicitly initialized to its canonical starting value.
  *
@@ -57,6 +247,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const typeDB = (options && options.typeDB) || DEFAULT_TYPEDB;
   const taintEnabled = !options || options.taint !== false;
   const signal = (env && env.signal) || (options && options.signal) || null;
+  const budget = (env && env.budget) || null;
+  const profiler = (env && env.profiler) || null;
 
   const config = Object.freeze({
     module,
@@ -67,6 +259,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     htmlDomIndex: env.htmlDomIndex || null,
     externalImportSites: env.externalImportSites || null,
     signal,
+    budget,
+    profiler,
   });
 
   const outputs = Object.freeze({
@@ -93,6 +287,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     htmlDomIndex: env.htmlDomIndex || null,
     externalImportSites: env.externalImportSites || null,
     signal,
+    budget,
+    profiler,
 
     // 2. Engine hooks & callbacks
     _analyseFunction: analyseFunction,
@@ -116,6 +312,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     nextFlowId: env.nextFlowId || 1,
     _flowEmitCount: 0,
     _pathObsSeq: 0,
+    _pathPrunedSeq: 0,
+    _sinkObsSeq: 0,
     _mutSeq: 0,
     _mutCount: 0,
     _promiseEpoch: 0,
@@ -130,6 +328,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _currentNewTarget: null,
     _liveSlots: null,
     _slotReadLog: null,
+    _branchTestSyms: null,
     _envCells: null,
     _currentHandlerContext: null,
     _currentEffectiveArgs: null,
@@ -233,5 +432,12 @@ function createAnalysisContext(module, options, env, analyseFunction) {
 module.exports = {
   createAbortError,
   checkAborted,
+  createBudgetState,
+  checkBudget,
+  createProfiler,
+  profilerEnterFn,
+  profilerLeaveFn,
+  profilerRecordSummaryHit,
+  finalizeProfilerStats,
   createAnalysisContext,
 };

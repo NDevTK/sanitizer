@@ -52,6 +52,16 @@ function unionLabels(a, b) {
   if (la.size === 0) return lb;
   if (lb.size === 0) return la;
   if (la === lb) return la;
+  if (lb.size <= la.size) {
+    let sub = true;
+    for (const x of lb) if (!la.has(x)) { sub = false; break; }
+    if (sub) return la;
+  }
+  if (la.size <= lb.size) {
+    let sub = true;
+    for (const x of la) if (!lb.has(x)) { sub = false; break; }
+    if (sub) return lb;
+  }
   const out = new Set(la);
   for (const x of lb) out.add(x);
   return freezeSet(out);
@@ -430,6 +440,16 @@ function normalizeTypeNamesInput(names) {
   return out.size > 0 ? out : null;
 }
 
+const SINGLETON_TYPE_SETS = new Map();
+function singletonTypeSet(name) {
+  let s = SINGLETON_TYPE_SETS.get(name);
+  if (!s) {
+    s = freezeSet([name]);
+    SINGLETON_TYPE_SETS.set(name, s);
+  }
+  return s;
+}
+
 // Return a frozen ReadonlySet<string> of EVERY nominal type carried by `v`.
 // Strictly iterative across Disjuncts.
 function allTypeNames(v) {
@@ -450,7 +470,9 @@ function allTypeNames(v) {
         for (const t of cur.typeNames) acc.add(t);
       }
     }
-    return acc.size > 0 ? freezeSet(acc) : EMPTY_TYPE_NAMES;
+    if (acc.size === 0) return EMPTY_TYPE_NAMES;
+    if (acc.size === 1) { for (const t of acc) return singletonTypeSet(t); }
+    return freezeSet(acc);
   }
   if (v.typeNames && v.typeNames.size > 0) {
     if (!v.typeName || v.typeNames.has(v.typeName)) return v.typeNames;
@@ -459,7 +481,7 @@ function allTypeNames(v) {
     return freezeSet(combined);
   }
   if (v.typeName) {
-    return freezeSet([v.typeName]);
+    return singletonTypeSet(v.typeName);
   }
   return EMPTY_TYPE_NAMES;
 }
@@ -498,7 +520,7 @@ function withTypeNames(v, names) {
   }
   if (v.typeNames && setEquals(v.typeNames, norm)) return v;
   const copy = Object.assign({}, v);
-  copy.typeNames = freezeSet(norm);
+  copy.typeNames = norm.size === 1 ? singletonTypeSet(norm.values().next().value) : freezeSet(norm);
   return Object.freeze(copy);
 }
 
@@ -507,6 +529,10 @@ function withTypeNames(v, names) {
 // TypeDB ancestor, the LUB supertype is also included so both the common
 // supertype and every concrete subtype are preserved.
 function mergeTypeNames(a, b, db) {
+  if (a && b && a.kind !== V.DISJUNCT && b.kind !== V.DISJUNCT &&
+      !a.typeNames && !b.typeNames && a.typeName === b.typeName) {
+    return a.typeName ? singletonTypeSet(a.typeName) : EMPTY_TYPE_NAMES;
+  }
   const ta = allTypeNames(a);
   const tb = allTypeNames(b);
   const typeDB = (db && db.types) ? db : ((db && db.typeDB) ? db.typeDB : null);
@@ -518,6 +544,16 @@ function mergeTypeNames(a, b, db) {
   if (ta.size === 0 && !lub) return tb;
   if (tb.size === 0 && !lub) return ta;
   if (ta === tb && (!lub || ta.has(lub))) return ta;
+  if ((!lub || ta.has(lub)) && tb.size <= ta.size) {
+    let sub = true;
+    for (const t of tb) if (!ta.has(t)) { sub = false; break; }
+    if (sub) return ta;
+  }
+  if ((!lub || tb.has(lub)) && ta.size <= tb.size) {
+    let sub = true;
+    for (const t of ta) if (!tb.has(t)) { sub = false; break; }
+    if (sub) return tb;
+  }
   const out = new Set(ta);
   for (const t of tb) out.add(t);
   if (lub) out.add(lub);
@@ -925,6 +961,28 @@ const SEMANTIC_FACETS = Object.freeze({
         }
         return false;
       }
+      if (!val || (val instanceof Set && val.size === 0) || (Array.isArray(val) && val.length === 0)) {
+        if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
+          delete out.typeNames;
+          return true;
+        }
+        return false;
+      }
+      // Fast path for already-canonical singleton Set (avoids `new Set()` allocation
+      // on the common case where `a` and `b` share the same primary `typeName`).
+      if (val instanceof Set && val.size === 1 && out.typeName) {
+        let only = null;
+        for (const t of val) { only = t; break; }
+        if (only === out.typeName ||
+            (canonicalTypeName(only) || only) === (canonicalTypeName(out.typeName) || out.typeName)) {
+          if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
+            delete out.typeNames;
+            return true;
+          }
+          return false;
+        }
+      }
+      if (val instanceof Set && out.typeNames === val) return false;
       const norm = normalizeTypeNamesInput(val);
       if (!norm || norm.size === 0) {
         if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
@@ -935,15 +993,18 @@ const SEMANTIC_FACETS = Object.freeze({
       }
       // Canonical normal form: omit `typeNames` when it carries only the
       // value's own single `typeName`.
-      if (norm.size === 1 && out.typeName && norm.has(out.typeName)) {
-        if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
-          delete out.typeNames;
-          return true;
+      if (norm.size === 1 && out.typeName) {
+        const primary = canonicalTypeName(out.typeName) || out.typeName;
+        if (norm.has(out.typeName) || norm.has(primary)) {
+          if (Object.prototype.hasOwnProperty.call(out, 'typeNames')) {
+            delete out.typeNames;
+            return true;
+          }
+          return false;
         }
-        return false;
       }
       if (out.typeNames && setEquals(out.typeNames, norm)) return false;
-      out.typeNames = Object.freeze(norm);
+      out.typeNames = norm.size === 1 ? singletonTypeSet(norm.values().next().value) : freezeSet(norm);
       return true;
     },
   }),
@@ -1086,7 +1147,183 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
-  jsonDecoded:   makeMustFlagFacet('jsonDecoded'),
+  jsonDecoded: Object.freeze({
+    name: 'jsonDecoded',
+    kind: 'must-flag',
+    scope: 'opaque',
+    merge(a, b) {
+      return !!(a && a.jsonDecoded && b && b.jsonDecoded);
+    },
+    leq(a, b) {
+      if (!b || !b.jsonDecoded) return true;
+      return !!(a && a.jsonDecoded);
+    },
+    attach(out, val) {
+      if (val) {
+        if (out.jsonDecoded === true) return false;
+        out.jsonDecoded = true;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'jsonDecoded')) {
+        delete out.jsonDecoded;
+        return true;
+      }
+      return false;
+    },
+  }),
+  // Closed under non-Symbol property access on JSON-decoded Object/Array/Function
+  // values when Object/Array/Function prototypes hold no exotic non-JSON values:
+  // `{ undefined, null, boolean, number, string, plain Object, Array, Function }`.
+  jsonOrProto: Object.freeze({
+    name: 'jsonOrProto',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      if (!((a && (a.jsonDecoded || a.jsonOrProto)) || (b && (b.jsonDecoded || b.jsonOrProto)))) return false;
+      const ok = (v) => {
+        if (!v || v.kind === 'bottom') return true;
+        if (v.jsonDecoded || v.jsonOrProto) return true;
+        if (v.kind === 'concrete') return v.value === null || (typeof v.value !== 'object' && typeof v.value !== 'function');
+        if (v.kind === 'interval' || v.kind === 'strPattern') return true;
+        if (v.kind === 'oneOf' && Array.isArray(v.values)) {
+          return v.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+        }
+        if (v.kind === 'opaque' && (
+            v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+            v.typeName === 'Function' || v.typeName === 'GlobalObjectCtor' || v.typeName === 'GlobalArrayCtor')) {
+          return true;
+        }
+        return false;
+      };
+      return ok(a) && ok(b);
+    },
+    leq(a, b) {
+      if (!b || !b.jsonOrProto) return true;
+      if (!a || a.kind === 'bottom') return true;
+      if (a.jsonDecoded || a.jsonOrProto) return true;
+      if (a.kind === 'concrete') return a.value === null || (typeof a.value !== 'object' && typeof a.value !== 'function');
+      if (a.kind === 'interval' || a.kind === 'strPattern') return true;
+      if (a.kind === 'oneOf' && Array.isArray(a.values)) {
+        return a.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+      }
+      if (a.kind === 'opaque' && (
+          a.typeName === 'String' || a.typeName === 'Number' || a.typeName === 'Boolean' ||
+          a.typeName === 'Function' || a.typeName === 'GlobalObjectCtor' || a.typeName === 'GlobalArrayCtor')) {
+        return true;
+      }
+      return false;
+    },
+    attach(out, val) {
+      if (val) {
+        if (out.jsonOrProto === true) return false;
+        out.jsonOrProto = true;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'jsonOrProto')) {
+        delete out.jsonOrProto;
+        return true;
+      }
+      return false;
+    },
+  }),
+  // Non-null proof for untyped Opaque values (e.g. from `x !== null`,
+  // `x != null`, `if (x)`, or `typeof x !== "object"`). Canonicalized to
+  // `V.OPAQUE && !out.typeName` since typed Opaque and other kinds are already
+  // known non-null or track null concretely.
+  notNull: Object.freeze({
+    name: 'notNull',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      const ok = (v) => {
+        if (!v || v.kind === V.BOTTOM) return true;
+        if (v.kind === V.TOP) return false;
+        if (v.kind === V.CONCRETE) return v.value !== null;
+        if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x !== null);
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === V.OPAQUE) return !!(v.notNull || v.typeName || v.boundCall || v.domCell || v.strPattern);
+        return true;
+      };
+      return ok(a) && ok(b);
+    },
+    leq(a, b) {
+      if (!b || !b.notNull) return true;
+      const ok = (v) => {
+        if (!v || v.kind === V.BOTTOM) return true;
+        if (v.kind === V.TOP) return false;
+        if (v.kind === V.CONCRETE) return v.value !== null;
+        if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x !== null);
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === V.OPAQUE) return !!(v.notNull || v.typeName || v.boundCall || v.domCell || v.strPattern);
+        return true;
+      };
+      return ok(a);
+    },
+    attach(out, val) {
+      if (val && out.kind === V.OPAQUE && !out.typeName) {
+        if (out.notNull === true) return false;
+        out.notNull = true;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'notNull')) {
+        delete out.notNull;
+        return true;
+      }
+      return false;
+    },
+  }),
+  // Non-Array proof for untyped or Object-typed Opaque values (ECMA-262 §23.1.2.2
+  // `Array.isArray(x) === false`). Canonicalized to `V.OPAQUE && (!typeName || typeName === 'Object')`.
+  notArray: Object.freeze({
+    name: 'notArray',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      const ok = (v) => {
+        if (!v || v.kind === V.BOTTOM) return true;
+        if (v.kind === V.TOP || v.kind === V.KEY_LIST) return false;
+        if (v.kind === V.CONCRETE || v.kind === V.ONE_OF || v.kind === V.INTERVAL ||
+            v.kind === V.STR_PATTERN || v.kind === V.CLOSURE || v.kind === V.BOUND_METHOD) {
+          return true;
+        }
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === V.OPAQUE) {
+          return !!(v.notArray || (v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy'));
+        }
+        return false;
+      };
+      return ok(a) && ok(b);
+    },
+    leq(a, b) {
+      if (!b || !b.notArray) return true;
+      const ok = (v) => {
+        if (!v || v.kind === V.BOTTOM) return true;
+        if (v.kind === V.TOP || v.kind === V.KEY_LIST) return false;
+        if (v.kind === V.CONCRETE || v.kind === V.ONE_OF || v.kind === V.INTERVAL ||
+            v.kind === V.STR_PATTERN || v.kind === V.CLOSURE || v.kind === V.BOUND_METHOD) {
+          return true;
+        }
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === V.OPAQUE) {
+          return !!(v.notArray || (v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy'));
+        }
+        return false;
+      };
+      return ok(a);
+    },
+    attach(out, val) {
+      if (val && out.kind === V.OPAQUE && (!out.typeName || out.typeName === 'Object')) {
+        if (out.notArray === true) return false;
+        out.notArray = true;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'notArray')) {
+        delete out.notArray;
+        return true;
+      }
+      return false;
+    },
+  }),
   staticDataUrl: makeMustFlagFacet('staticDataUrl'),
 
   blobInfo: Object.freeze({
@@ -1197,6 +1434,84 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
+  // Set of heap `objId`s / ref tokens for which this string key is known to
+  // have been enumerated by `for..in` (ECMA-262 §14.7.5.6 EnumerateObjectProperties):
+  // the key is either an own enumerable property of the receiver or an
+  // enumerable property on its prototype chain (never a non-enumerable built-in
+  // `Object.prototype`/`Array.prototype` property like `__proto__`/`constructor`).
+  forInOf: Object.freeze({
+    name: 'forInOf',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) {
+      const sa = a && a.forInOf;
+      const sb = b && b.forInOf;
+      if (!sa || !sb || sa.size === 0 || sb.size === 0) return null;
+      if (sa === sb) return sa;
+      const inter = [];
+      for (const id of sa) {
+        if (sb.has(id)) inter.push(id);
+      }
+      return inter.length > 0 ? freezeSet(inter) : null;
+    },
+    leq(a, b) {
+      const sb = b && b.forInOf;
+      if (!sb || sb.size === 0) return true;
+      const sa = a && a.forInOf;
+      if (!sa || sa.size < sb.size) return false;
+      for (const id of sb) {
+        if (!sa.has(id)) return false;
+      }
+      return true;
+    },
+    attach(out, val) {
+      if (val && val.size > 0) {
+        if (out.forInOf === val) return false;
+        out.forInOf = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'forInOf')) {
+        delete out.forInOf;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  // Contravariant provenance facet: set to `'__proto__'`, `'constructor'`, or
+  // `'prototype'` on an implicit prototype-chain value produced by dynamic
+  // `obj[key]` ONLY when no own/prototype field or computed write already
+  // produced that value (so the value arises iff `ToPropertyKey(key)` equals
+  // that special property name). Joined by agreement; `a ⊑ b` requires
+  // `!b.implicitProtoKey || a.implicitProtoKey === b.implicitProtoKey`.
+  implicitProtoKey: Object.freeze({
+    name: 'implicitProtoKey',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      const ka = a && a.implicitProtoKey;
+      const kb = b && b.implicitProtoKey;
+      return (ka && ka === kb) ? ka : null;
+    },
+    leq(a, b) {
+      const kb = b && b.implicitProtoKey;
+      if (!kb) return true;
+      return !!(a && a.implicitProtoKey === kb);
+    },
+    attach(out, val) {
+      if (val) {
+        if (out.implicitProtoKey === val) return false;
+        out.implicitProtoKey = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'implicitProtoKey')) {
+        delete out.implicitProtoKey;
+        return true;
+      }
+      return false;
+    },
+  }),
+
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
   _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
   _promiseRejectToken:  makeIdentityFacet('_promiseRejectToken', 'meta-only', false),
@@ -1298,7 +1613,8 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     return true;
   }
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
-    return SEMANTIC_FACETS.typeNames.leq(a, b, db, leqValFn);
+    return SEMANTIC_FACETS.typeNames.leq(a, b, db, leqValFn) &&
+      SEMANTIC_FACETS.implicitProtoKey.leq(a, b, db, leqValFn);
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);

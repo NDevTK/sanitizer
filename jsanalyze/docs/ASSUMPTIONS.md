@@ -734,6 +734,24 @@ surviving taint flows. Use `options.smtTimeoutMs` if Z3 is
 taking too long on pathological formulas; that caps
 individual checks without disabling the whole SMT path.
 
+### `budget-exceeded`
+
+**When raised.** The caller supplied an opt-in `options.budget`
+(`{ timeoutMs?, worklistSteps? }`) and the walk reached that
+limit before converging to fixpoint. Never raised when
+`options.budget` is omitted (D14: zero hidden engine caps).
+
+**Severity.** `soundness` (and sets `trace.partial = true`).
+Unexplored branches, loop iterations, or callbacks beyond the
+cut point may contain missed flows. The location records the
+exact function/block where the budget cut occurred, and
+`options.profile: true` populates `trace.stats.budgetExceeded`
+and `trace.stats.hotspots` so the caller can diagnose where
+time was spent.
+
+**How to narrow.** Raise or remove `options.budget`, or inspect
+`trace.stats.hotspots` to understand why convergence took long.
+
 ---
 
 ## Severity handling

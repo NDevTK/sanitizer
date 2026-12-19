@@ -8,6 +8,7 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
+const { getFunctionById } = require('../primitives.js');
 
 function createArrayBuiltins(deps) {
   const {
@@ -1119,12 +1120,23 @@ function createArrayBuiltins(deps) {
               }
               retLen = D.concrete(info.exactLen + effectiveArgs.length, 'number', loc);
             } else {
+              const fl = info.fields.length;
+              const k = effectiveArgs.length;
+              let oldLo = 0;
+              let oldHi = Infinity;
+              if (fl && fl.kind === D.V.CONCRETE && typeof fl.value === 'number' && Number.isFinite(fl.value) && fl.value >= 0) {
+                oldLo = fl.value;
+                oldHi = fl.value;
+              } else if (fl && fl.kind === D.V.INTERVAL && Number.isFinite(fl.lo) && fl.lo >= 0) {
+                oldLo = fl.lo;
+                oldHi = fl.hi >= oldLo ? fl.hi : Infinity;
+              }
               let acc = info.joinedElems || nf['0'] || null;
-              for (let i = 0; i < effectiveArgs.length; i++) {
+              for (let i = 0; i < k; i++) {
                 acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
               }
-              if (acc) nf['0'] = acc;
-              retLen = D.interval(0, Infinity, loc, undefined, true);
+              if (acc && oldLo === 0) nf['0'] = acc;
+              retLen = D.interval(oldLo + k, oldHi + k, loc, undefined, true);
               if (!nextMeta) nextMeta = Object.create(null);
               if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
               nextMeta.widened = D.concrete(true, 'boolean', loc);
@@ -3173,9 +3185,14 @@ function createArrayBuiltins(deps) {
           if (v.kind === D.V.OPAQUE && v.typeName === 'Array') {
             return D.concrete(true, 'boolean', loc);
           }
+          if (v.kind === D.V.OPAQUE && v.notArray) {
+            return D.concrete(false, 'boolean', loc);
+          }
           if (v.kind === D.V.OPAQUE && v.typeName && v.typeName !== 'Array' && v.typeName !== 'Object') {
             if (v.typeName === 'String' || v.typeName === 'Boolean' ||
                 v.typeName === 'Number' || v.typeName === 'Function' ||
+                v.typeName === 'Symbol' || v.typeName === 'BigInt' ||
+                v.typeName.startsWith('Global') ||
                 (ctx.typeDB && dbType(ctx.typeDB, v.typeName))) {
               return D.concrete(false, 'boolean', loc);
             }
@@ -3184,15 +3201,61 @@ function createArrayBuiltins(deps) {
         };
         const vars = D.disjunctVariants(arg);
         let acc = null;
+        let trueVars = null;
+        let falseVars = null;
+        let unkVars = null;
         for (let i = 0; i < vars.length; i++) {
-          const r = isArrayVariant(vars[i]);
-          if (r) acc = acc ? D.join(acc, r) : r;
+          const v = vars[i];
+          const r = isArrayVariant(v);
+          if (r) {
+            acc = acc ? D.join(acc, r) : r;
+            if (vars.length >= 2) {
+              if (r.kind === D.V.CONCRETE && r.value === true) {
+                if (!trueVars) trueVars = [];
+                trueVars.push(v);
+              } else if (r.kind === D.V.CONCRETE && r.value === false) {
+                if (!falseVars) falseVars = [];
+                falseVars.push(v);
+              } else {
+                if (!unkVars) unkVars = [];
+                unkVars.push(v);
+              }
+            }
+          }
         }
         if (threwRevoked && !sawNonRevoked) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
         if (threwRevoked) state = markMayThrow(state);
-        return { state, value: acc || D.opaque([], 'Boolean', loc) };
+        const outVal = acc || D.opaque([], 'Boolean', loc);
+        if (!threwRevoked && vars.length >= 2 &&
+            instr && !instr.hasSpread && Array.isArray(instr.args) &&
+            typeof instr.args[0] === 'string' && instr.dest != null) {
+          const tBucket = unkVars ? (trueVars ? trueVars.concat(unkVars) : unkVars) : trueVars;
+          const fBucket = unkVars ? (falseVars ? falseVars.concat(unkVars) : unkVars) : falseVars;
+          if (tBucket && tBucket.length > 0 && fBucket && fBucket.length > 0 &&
+              (tBucket.length < vars.length || fBucket.length < vars.length)) {
+            const argReg = instr.args[0];
+            const curFn = (ctx && ctx.module && ctx._currentFnId)
+              ? getFunctionById(ctx.module, ctx._currentFnId)
+              : null;
+            const wantSplit = !curFn || !curFn._ctrlOrRetRegs || curFn._ctrlOrRetRegs.has(instr.dest);
+            if (wantSplit && D.getReg(state, argReg) === arg) {
+              const baseState = D.freezeState(state);
+              const tArg = tBucket.length === 1 ? tBucket[0] : D.joinMany(tBucket, ctx.typeDB);
+              const fArg = fBucket.length === 1 ? fBucket[0] : D.joinMany(fBucket, ctx.typeDB);
+              return {
+                state: baseState,
+                value: outVal,
+                splitOutputs: [
+                  { state: D.setReg(baseState, argReg, tArg), value: D.concrete(true, 'boolean', loc) },
+                  { state: D.setReg(baseState, argReg, fArg), value: D.concrete(false, 'boolean', loc) },
+                ],
+              };
+            }
+          }
+        }
+        return { state, value: outVal };
       }
       if (m === 'from' || (!isTypedArrayCtor && m === 'fromAsync')) {
         const isAsync = m === 'fromAsync';

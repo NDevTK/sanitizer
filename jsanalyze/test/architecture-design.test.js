@@ -8919,6 +8919,349 @@ const tests = [
       }
     },
   },
+  {
+    name: 'design 73: opt-in budget & profile API, trace.stats, implicitProtoKey, own-truthy key exclusion, for-in enumerable exclusions, Disjunct!== soundness, & D87 pure-ECMAScript invariants (D87)',
+    async fn() {
+      // 1a. Option validation for `budget` and `profile`.
+      const badOpts = [
+        { profile: 'yes' },
+        { budget: 'fast' },
+        { budget: [] },
+        { budget: { timeoutMs: 0 } },
+        { budget: { timeoutMs: -5 } },
+        { budget: { timeoutMs: NaN } },
+        { budget: { timeoutMs: Infinity } },
+        { budget: { worklistSteps: 0 } },
+        { budget: { worklistSteps: -1 } },
+        { budget: { worklistSteps: 1.5 } },
+      ];
+      for (const opt of badOpts) {
+        let threw = false;
+        try {
+          await api.analyze('const a = 1;', opt);
+        } catch (err) {
+          threw = err instanceof TypeError;
+        }
+        assert(threw, 'malformed option ' + JSON.stringify(opt) + ' must throw TypeError');
+      }
+
+      // 1b. `profile: true` populates frozen `trace.stats`, `serializeTrace` preserves it,
+      //     and omitting `profile` leaves `trace.stats === null`.
+      const rNoProf = await api.analyze('const x = 1; function inc(n) { return n + 1; } inc(x);', { z3: false });
+      assertEqual(rNoProf.stats, null, 'trace.stats must be null when options.profile is omitted');
+
+      const rProf = await api.analyze(`
+        function inner(v) { return v + 1; }
+        function outer(n) {
+          let acc = 0;
+          for (let i = 0; i < n; i++) acc += inner(i);
+          return acc;
+        }
+        outer(3);
+      `, { z3: false, profile: true });
+      assertEqual(rProf.partial, false, 'unbudgeted profiled run must converge cleanly');
+      assert(rProf.stats && typeof rProf.stats === 'object', 'trace.stats must be populated when profile: true');
+      assert(Object.isFrozen(rProf.stats), 'trace.stats must be frozen');
+      assert(Object.isFrozen(rProf.stats.stages), 'trace.stats.stages must be frozen');
+      assert(Object.isFrozen(rProf.stats.worklist), 'trace.stats.worklist must be frozen');
+      assert(Object.isFrozen(rProf.stats.hotspots), 'trace.stats.hotspots must be frozen');
+      assertEqual(rProf.stats.budgetExceeded, null, 'converged run must have budgetExceeded === null');
+      assert(typeof rProf.stats.durationMs === 'number' && rProf.stats.durationMs >= 0, 'durationMs must be non-negative');
+      assert(rProf.stats.worklist.totalSteps >= 3, 'worklist.totalSteps must record executed steps');
+      assert(rProf.stats.worklist.totalCalls >= 2, 'worklist.totalCalls must record function calls');
+      assert(rProf.stats.hotspots.length >= 2, 'hotspots must list analysed functions');
+      const outerHot = rProf.stats.hotspots.find(h => h.name === 'outer');
+      assert(outerHot && outerHot.file === '<input>.js' && outerHot.line >= 2, 'hotspot must carry real file:line');
+      const serialized = api.query.serializeTrace(rProf);
+      assert(serialized.stats && serialized.stats.worklist.totalSteps === rProf.stats.worklist.totalSteps,
+        'serializeTrace must preserve trace.stats');
+
+      // 1c. `budget: { worklistSteps }` cleanly degrades to `partial: true` + `REASONS.BUDGET_EXCEEDED`.
+      const rBudget = await api.analyze(`
+        function step(x) { return x ? x + 1 : 0; }
+        let s = 0;
+        for (let i = 0; i < 20; i++) {
+          s = step(s + i);
+        }
+        document.body.innerHTML = s ? location.hash : '';
+      `, { z3: false, profile: true, budget: { worklistSteps: 2 } });
+      assertEqual(rBudget.partial, true, 'exceeded worklistSteps budget must set trace.partial = true');
+      const budAssumptions = rBudget.assumptions.filter(a => a.reason === api.REASONS.BUDGET_EXCEEDED);
+      assert(budAssumptions.length >= 1, 'exceeded budget must raise REASONS.BUDGET_EXCEEDED');
+      assertEqual(budAssumptions[0].severity, 'soundness', 'BUDGET_EXCEEDED must have soundness severity');
+      assert(budAssumptions[0].location && budAssumptions[0].location.file, 'BUDGET_EXCEEDED must record a location');
+      assert(rBudget.stats && rBudget.stats.budgetExceeded, 'profiled budget run must populate stats.budgetExceeded');
+      assertEqual(rBudget.stats.budgetExceeded.kind, 'worklist-steps', 'stats.budgetExceeded.kind must be worklist-steps');
+      assertEqual(rBudget.stats.budgetExceeded.limit, 2, 'stats.budgetExceeded.limit must equal 2');
+      assert(rBudget.stats.budgetExceeded.observed >= 2, 'stats.budgetExceeded.observed must be >= limit');
+
+      // 2. Closed built-in `in` (`evalObjectHasKey`) precision & mutated-prototype / Promise instance soundness.
+      const rClosedInSafe = await api.analyze(`
+        const h = location.hash;
+        if ('notAProp' in Promise || 'notAProp' in Object.create) {
+          document.body.innerHTML = h;
+        }
+      `, { z3: false });
+      assertEqual(rClosedInSafe.taintFlows.length, 0,
+        'non-existent property on untouched closed built-in Promise / Object.create must prune branch');
+
+      const closedInMutCases = [
+        ['mutated Promise static prop', `Promise.notAProp = 1; const h = location.hash; if ('notAProp' in Promise) document.body.innerHTML = h;`],
+        ['mutated Function.prototype', `Function.prototype.notAProp = 1; const h = location.hash; if ('notAProp' in Promise) document.body.innerHTML = h;`],
+        ['mutated Object.create prop', `Object.create.notAProp = 1; const h = location.hash; if ('notAProp' in Object.create) document.body.innerHTML = h;`],
+        ['Promise.resolve(1) with Promise.prototype prop', `Promise.prototype.notAProp = 1; const p = Promise.resolve(1); const h = location.hash; if ('notAProp' in p) document.body.innerHTML = h;`],
+        ['Promise.resolve(1) inherits then', `const p = Promise.resolve(1); const h = location.hash; if ('then' in p) document.body.innerHTML = h;`],
+      ];
+      for (const [label, src] of closedInMutCases) {
+        const rm = await api.analyze(src, { z3: false });
+        assert(rm.taintFlows.length >= 1, label + ' must remain reachable for `in` (>= 1 flow)');
+      }
+
+      // 3. Empty-accumulator length correlation & object-flag correlation.
+      const rAccLenSafe = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'ok';
+        const v = new URLSearchParams(location.search).get('v') || 'x';
+        const errs = [];
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') errs.push('bad');
+        const dst = {};
+        if (errs.length === 0) {
+          dst[k] = dst[k] || {};
+          dst[k].polluted = v;
+        }
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rAccLenSafe.taintFlows.length, 0, 'errs.length === 0 guard must preserve !__proto__/!constructor/!prototype');
+
+      const rFlagSafe = await api.analyze(`
+        const q = new URLSearchParams(location.search);
+        const obj = { flag: false };
+        const t = {};
+        if (q.get('m') === '1') {
+          obj.flag = true;
+          t.banner = q.get('v') || '';
+        }
+        if (!obj.flag) document.getElementById('out').innerHTML = t.banner || '';
+      `, { z3: false });
+      assertEqual(rFlagSafe.taintFlows.length, 0, 'contradictory obj.flag vs !obj.flag branch must not leak taint');
+
+      const rFlagVuln = await api.analyze(`
+        const q = new URLSearchParams(location.search);
+        const obj = { flag: false };
+        const t = {};
+        if (q.get('m') === '1') {
+          obj.flag = true;
+          t.banner = q.get('v') || '';
+        }
+        document.getElementById('out').innerHTML = t.banner || '';
+      `, { z3: false });
+      assertEqual(rFlagVuln.taintFlows.length, 1, 'unguarded read after obj.flag write must report 1 flow');
+
+      // 4. Nested short-circuit predicate, detached `Array.isArray`, `notArray`, & `jsonDecoded` Array.constructor.
+      const rDetachedIsArr = await api.analyze(`
+        const isArr = Array.isArray;
+        const raw = JSON.parse(new URLSearchParams(location.search).get('d') || '{}');
+        if (isArr(raw) && raw.constructor !== Array) {
+          document.body.innerHTML = raw[0] || '';
+        }
+      `, { z3: false });
+      assertEqual(rDetachedIsArr.taintFlows.length, 0,
+        'detached Array.isArray + jsonDecoded Array.constructor must prove raw.constructor === Array');
+
+      const rMutArrCtor = await api.analyze(`
+        Array.prototype.constructor = function Fake() {};
+        const isArr = Array.isArray;
+        const raw = JSON.parse(new URLSearchParams(location.search).get('d') || '[]');
+        if (isArr(raw) && raw.constructor !== Array) {
+          document.body.innerHTML = raw[0] || '';
+        }
+      `, { z3: false });
+      assert(rMutArrCtor.taintFlows.length >= 1,
+        'mutating Array.prototype.constructor must invalidate jsonDecoded Array.constructor equality');
+
+      // 5. `_opaqueMetaMutated` precision vs soundness.
+      const rMetaBenign = await api.analyze(`
+        const fn = function() {};
+        Object.defineProperty(fn, 'tag', { value: 1 });
+        const raw = JSON.parse(new URLSearchParams(location.search).get('d') || '{}');
+        if (Object.prototype.toString.call(raw) === '[object Date]') {
+          document.body.innerHTML = String(raw);
+        }
+      `, { z3: false });
+      assertEqual(rMetaBenign.taintFlows.length, 0,
+        'Object.defineProperty on unrelated function must not disable jsonDecoded toStringTag pruning');
+
+      const rMetaMutated = await api.analyze(`
+        const raw = JSON.parse(new URLSearchParams(location.search).get('d') || '{}');
+        if (raw && typeof raw === 'object') {
+          raw[Symbol.toStringTag] = 'Date';
+          if (Object.prototype.toString.call(raw) === '[object Date]') {
+            document.body.innerHTML = String(raw.x || '');
+          }
+        }
+      `, { z3: false });
+      assert(rMetaMutated.taintFlows.length >= 1,
+        'writing Symbol.toStringTag on a JSON object must invalidate jsonDecoded toStringTag pruning');
+
+      // 6. ECMA-262 §14.7.5.6 `for..in` enumerable key exclusions & adversarial soundness.
+      const rForInSafe = await api.analyze(`
+        function merge(dst, src) {
+          for (var k in src) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            var sv = src[k];
+            if (sv && typeof sv === 'object' && dst[k] && typeof dst[k] === 'object') {
+              merge(dst[k], sv);
+            } else {
+              dst[k] = sv;
+            }
+          }
+          return dst;
+        }
+        const payload = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+        merge({}, payload);
+        document.getElementById('out').innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rForInSafe.taintFlows.length, 0, 'guarded for..in deep merge must prove 0 prototype-pollution flows');
+
+      const advForInCases = [
+        ['Object.defineProperty enumerable __proto__', `
+          const v = new URLSearchParams(location.search).get('v') || 'x';
+          const o = {};
+          Object.defineProperty(o, '__proto__', { value: Object.prototype, enumerable: true, writable: true, configurable: true });
+          for (const k in o) { o[k].banner = v; }
+          document.getElementById('out').innerHTML = ({}).banner || '';
+        `],
+        ['delete inside for..in', `
+          const v = new URLSearchParams(location.search).get('v') || 'x';
+          const k0 = new URLSearchParams(location.search).get('k') || 'a';
+          const o = {};
+          Object.defineProperty(o, k0, { value: 1, enumerable: true, configurable: true });
+          for (const k in o) {
+            delete o[k];
+            if (o[k]) o[k].banner = v;
+          }
+          document.getElementById('out').innerHTML = ({}).banner || '';
+        `],
+      ];
+      for (const [label, src] of advForInCases) {
+        const ra = await api.analyze(src, { z3: false });
+        assert(ra.taintFlows.length >= 1, 'adversarial for..in (' + label + ') MUST flag (>= 1 flow)');
+      }
+
+      // 7. ECMA-262 §13.3.2 / §7.1.2 `refineKeyNotInheritedSpecial` own definite truthy keys & negative soundness.
+      const rTruthyTableSafe = await api.analyze(`
+        const blocked = Object.create(null);
+        blocked.__proto__ = true;
+        blocked.constructor = true;
+        blocked.prototype = true;
+        const payload = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+        const dst = {};
+        for (const k of Object.keys(payload)) {
+          if (blocked[k]) continue;
+          const prev = dst[k];
+          if (prev && typeof prev === 'object') prev.banner = payload[k];
+        }
+        document.getElementById('out').innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rTruthyTableSafe.taintFlows.length, 0,
+        'Object.create(null) truthy blocklist table must prove 0 PP flows');
+
+      const rTruthyTableFalse = await api.analyze(`
+        const blocked = { __proto__: true, constructor: false, prototype: true };
+        const payload = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+        const dst = {};
+        for (const k of Object.keys(payload)) {
+          if (blocked[k]) continue;
+          const prev = dst[k];
+          if (prev && prev.prototype) prev.prototype.banner = payload[k];
+        }
+        document.getElementById('out').innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rTruthyTableFalse.taintFlows.length >= 1,
+        'blocklist table with constructor: false MUST still flag prototype pollution');
+
+      // 8. ECMA-262 §10.1.8 `implicitProtoKey` retrospective narrowing (smart-extend pattern) & adversarial soundness.
+      const rRetroSafe = await api.analyze(`
+        function notKeysMerge(dst, src, blockedList) {
+          const skip = {};
+          for (let i = 0; i < blockedList.length; i++) skip[blockedList[i]] = true;
+          for (const k in src) {
+            const dstVal = dst[k];
+            const srcVal = src[k];
+            if (skip[k]) continue;
+            if (dstVal && typeof dstVal === 'object' && srcVal && typeof srcVal === 'object') {
+              notKeysMerge(dstVal, srcVal, blockedList);
+            } else {
+              dst[k] = srcVal;
+            }
+          }
+          return dst;
+        }
+        const payload = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+        const merged = notKeysMerge({}, payload, ['__proto__', 'constructor', 'prototype']);
+        document.getElementById('safe').innerHTML = ({}).banner || '';
+        document.getElementById('direct').innerHTML = merged.banner || '';
+      `, { z3: false });
+      assertEqual(rRetroSafe.taintFlows.length, 1,
+        'retrospective notKeys guard must prove ({}).banner safe and flag merged.banner (1 flow)');
+
+      const advRetroCases = [
+        ['own field holding Object.prototype', `
+          const payload = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+          const skip = { __proto__: true, constructor: true, prototype: true };
+          const dst = { normal: Object.prototype };
+          for (const k in payload) {
+            const dstVal = dst[k];
+            if (skip[k]) continue;
+            if (dstVal && typeof dstVal === 'object') dstVal.banner = payload[k];
+          }
+          document.getElementById('out').innerHTML = ({}).banner || '';
+        `],
+        ['stateful object key toString bypassing retrospective guard', `
+          const v = new URLSearchParams(location.search).get('v') || 'x';
+          let c = 0;
+          const k = { toString() { return c++ === 0 ? '__proto__' : 'ok'; } };
+          const dst = {};
+          const dstVal = dst[k];
+          if (String(k) !== '__proto__' && dstVal && typeof dstVal === 'object') {
+            dstVal.banner = v;
+          }
+          document.getElementById('out').innerHTML = ({}).banner || '';
+        `],
+      ];
+      for (const [label, src] of advRetroCases) {
+        const ra = await api.analyze(src, { z3: false });
+        assert(ra.taintFlows.length >= 1, 'adversarial implicitProtoKey (' + label + ') MUST flag (>= 1 flow)');
+      }
+
+      // 9. `operators.js` `Disjunct([sym, const]) !== '__proto__'` soundness (must NOT collapse to F[true]).
+      const rDisjNeqSound = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const k = qs.get('k') || 'a';
+        const x = qs.get('x') || '';
+        try {
+          if (k === '__proto__') throw new Error('blocked');
+        } catch (e) {
+          document.getElementById('out').innerHTML = x;
+        }
+      `, { z3: false });
+      assertEqual(rDisjNeqSound.taintFlows.length, 1,
+        'Disjunct([sym, const]) !== "__proto__" must not collapse to true and prune catch branch');
+
+      // 10. `Opaque(Number)` relational narrowing + `refinedProps` invalidation on mutation.
+      const rRefinedPropMut = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const cfg = JSON.parse(qs.get('cfg') || '{}');
+        if (cfg && typeof cfg === 'object' && cfg.safe === true) {
+          cfg.safe = false;
+          if (cfg.safe !== true) {
+            document.getElementById('out').innerHTML = qs.get('x') || '';
+          }
+        }
+      `, { z3: false });
+      assertEqual(rRefinedPropMut.taintFlows.length, 1,
+        'mutating a refined property on an Opaque object must invalidate stale refinedProps');
+    },
+  },
 ];
 
 module.exports = { tests };

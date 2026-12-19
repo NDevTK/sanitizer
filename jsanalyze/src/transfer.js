@@ -1043,6 +1043,8 @@ const {
   'markMayThrow', 'markDefiniteThrow', 'instrLoc', 'raiseGeneratorThrow',
   'domCellRead', 'extractValueFormula',
   'builtinProtoChain', 'builtinProtoId', 'builtinInstanceTypeOfCtor', 'propLookupForVariant',
+  'knownBuiltinCtorProps', 'getFnProtoKeys', 'boundMethodCellKey',
+  'strPatternOfKey', 'strPatternMatches', 'strPatternsCouldOverlap',
   'resolveProxyChain', 'invokeCalleeValue', 'isArrayCell', 'inspectArrayCell',
   'isSetCell', 'isGeneratorCell', 'isMapCell',
   'collectSetElements', 'collectMapEntries', 'allocArrayFromValues',
@@ -1187,6 +1189,7 @@ const {
   'resolveCallableTargets', 'resolveProxyChain', 'promiseBoxFor', 'promiseResolverValues',
   'noteAwaitRead', 'replaceHeapCell', 'invokeCalleeValue',
   'collectSetElements', 'collectMapEntries', 'allocArrayFromValues',
+  'resolveOwnKeyRefToken',
 ])));
 
 const {

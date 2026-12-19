@@ -591,6 +591,7 @@ function describeOperand(root) {
 function leadSummary(db, d) {
   if (d.k === 'lit') {
     const s = d._litSum || litSummary(db, d.text);
+    if (!s.built) return { htmlOk: true, html: HTML_DATA, url: '0', uAscii: false };
     return { htmlOk: true, html: s.h, url: s.u, uAscii: !!s.uAscii };
   }
   if (d.k === 'trusted') {
@@ -856,7 +857,9 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
     if (d.k === 'lit') {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
-      const baseKey = 'L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s);
+      const baseKey = s.built
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s))
+        : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
         seen.add(k);

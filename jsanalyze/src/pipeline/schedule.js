@@ -24,6 +24,7 @@ const { extractStaticModuleDeps } = require('./prepare.js');
 const {
   createAnalysisContext: createAnalysisContextCore,
   checkAborted,
+  checkBudget,
 } = require('./context.js');
 
 // --- Jobs: an uncaught exception ends one job, not the program ------------
@@ -452,11 +453,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       }
     }
     const callbacks = ctx._registeredCallbacks || [];
-    if (callbacks.length > 0 && persistedState) {
+    if (callbacks.length > 0 && persistedState && !(ctx.budget && ctx.budget.exceeded)) {
       let iter = 0;
       let fixpointWidened = false;
       while (true) {
         checkAborted(ctx.signal);
+        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
         iter++;
         let iterChanged = false;
         const applyWiden = iter > 1;
@@ -467,6 +469,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         const promiseEpochAtStart = ctx._promiseEpoch || 0;
         for (const cb of callbacks) {
           checkAborted(ctx.signal);
+          if (ctx.budget && checkBudget(ctx.budget, cb && cb.fn, null, false)) break;
           if (cb.opaqueFallback && cb.fn &&
               (!cb.fn.params || cb.fn.params.length === 0) &&
               ctx._syncInvokedZeroArgFns && ctx._syncInvokedZeroArgFns.has(cb.fn.id)) {
@@ -584,13 +587,15 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       }
       result = Object.assign({}, result, { exitState: persistedState });
     }
+    if (ctx.budget && ctx.budget.exceeded) break;
     if (!hasStaleAwaitReads(ctx)) break;
   }
 
   // Opt-in uncalled-function TypeDB pass (used by dom-convert so even
   // uncalled helpers receive full TypeDB resolution for DOM vs plain-object
   // discrimination without emitting reachable taint flows or assumptions).
-  if (options.includeUncalledFunctions && module.functions && result && result.exitState) {
+  if (options.includeUncalledFunctions && module.functions && result && result.exitState &&
+      !(ctx.budget && ctx.budget.exceeded)) {
     await runUncalledFunctionsPass(module, ctx, result.exitState, filename);
   }
 

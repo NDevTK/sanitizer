@@ -192,6 +192,12 @@ const REASONS = Object.freeze({
   // consumers opt in to skipping Z3 by explicitly adding
   // this reason to `options.accept`.
   SMT_SKIPPED: 'smt-skipped',
+
+  // Caller-configured analysis budget (`options.budget`: `timeoutMs` or
+  // `worklistSteps`) was reached before fixpoint convergence. Unexplored
+  // paths or callbacks may contain missed flows, so severity is SOUNDNESS
+  // and `trace.partial` is always set to `true`.
+  BUDGET_EXCEEDED: 'budget-exceeded',
 });
 
 const VALID_REASONS = new Set(Object.values(REASONS));
@@ -257,6 +263,7 @@ const DEFAULT_SEVERITY = Object.freeze({
   'loop-widening':        SEVERITIES.PRECISION,
   'summary-reused':       SEVERITIES.PRECISION,
   'smt-skipped':          SEVERITIES.PRECISION,
+  'budget-exceeded':      SEVERITIES.SOUNDNESS,
 });
 
 // Default accept set for consumers that don't pass an
@@ -293,7 +300,7 @@ const DEFAULT_ACCEPT_LIST = Object.freeze([
   'cryptographic-random', 'unsolvable-math',
   'opaque-call', 'external-module', 'code-from-data',
   'unimplemented', 'heap-escape',
-  'loop-widening', 'summary-reused',
+  'loop-widening', 'summary-reused', 'budget-exceeded',
   // 'smt-skipped' deliberately excluded — opt-in.
 ]);
 const DEFAULT_ACCEPT = freezeSet(DEFAULT_ACCEPT_LIST);

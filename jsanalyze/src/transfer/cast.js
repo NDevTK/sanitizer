@@ -17,6 +17,7 @@ function createCast(deps) {
     propLookupForVariant, resolveCallableTargets, resolveProxyChain, promiseBoxFor,
     promiseResolverValues, noteAwaitRead, replaceHeapCell, invokeCalleeValue,
     collectSetElements, collectMapEntries, allocArrayFromValues,
+    resolveOwnKeyRefToken,
   } = deps;
 
   async function applyCast(ctx, state, instr) {
@@ -889,25 +890,88 @@ function createCast(deps) {
         loc
       );
       let keyLabels = (src && src.labels && src.labels.size > 0) ? src.labels : null;
+      // ECMA-262 §14.7.5.6 (EnumerateObjectProperties): `for..in` enumerates
+      // ONLY enumerable own and inherited string keys; built-in Object.prototype /
+      // Array.prototype / Function.prototype properties (`__proto__`, `constructor`,
+      // `prototype`) are non-enumerable. A `for..in` key can equal one of these
+      // special names only if `src` has a non-Object/Proxy/unknown-proto/opaqueSource
+      // variant, an own enumerable field of that name, a widened `any` slot, or a
+      // `computedWrite` whose `computedWriteKey` does not exclude it.
+      const writtenKeyMayEqual = (kv, propName, guardFact) => {
+        if (!kv || kv.kind === D.V.BOTTOM) return false;
+        if (kv.kind === D.V.DISJUNCT && Array.isArray(kv.variants)) {
+          return kv.variants.some((v) => writtenKeyMayEqual(v, propName, guardFact));
+        }
+        if (kv.kind === D.V.CONCRETE) return String(kv.value) === propName;
+        if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+          return kv.values.some((x) => String(x) === propName);
+        }
+        if (kv.kind === D.V.INTERVAL) return false;
+        if (kv.kind === D.V.OPAQUE && kv.typeName &&
+            kv.typeName !== 'String' && kv.typeName !== 'Object') {
+          return false;
+        }
+        if (kv.sanitizedFor && (kv.sanitizedFor.has(guardFact) || kv.sanitizedFor.has('num'))) return false;
+        return true;
+      };
+      const cellCanEnumSpecial = (c, propName, guardFact) => {
+        if (!c || c.kind === 'Proxy' || c.protoUnknown ||
+            D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any')) {
+          return true;
+        }
+        if (c.fields && hasOwn(c.fields, propName) && !(c.nonEnum && c.nonEnum.has(propName))) {
+          return true;
+        }
+        if (D.cellMeta(c, 'computedWrite')) {
+          const cwk = D.cellMeta(c, 'computedWriteKey');
+          if (!cwk || writtenKeyMayEqual(cwk, propName, guardFact)) return true;
+        }
+        return false;
+      };
+      let canEnumProto = !(src && state && state.heap);
+      let canEnumCtor = canEnumProto;
+      let canEnumPrototype = canEnumProto;
       if (src && state && state.heap) {
         const seenCellIds = new Set();
         const cellWork = [];
         const srcVars = D.disjunctVariants(src);
+        let sawAnyObj = false;
         for (let vi = 0; vi < srcVars.length; vi++) {
           const vv = srcVars[vi];
           if (!vv || vv.kind === D.V.BOTTOM) continue;
           if (vv.labels && vv.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, vv.labels);
-          if (vv.kind === D.V.OBJECT && vv.objId && !seenCellIds.has(vv.objId)) {
-            seenCellIds.add(vv.objId);
-            cellWork.push(vv.objId);
+          if (vv.kind === D.V.OBJECT && vv.objId) {
+            sawAnyObj = true;
+            if (!seenCellIds.has(vv.objId)) {
+              seenCellIds.add(vv.objId);
+              cellWork.push(vv.objId);
+            }
+          } else if (!(vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined))) {
+            canEnumProto = true;
+            canEnumCtor = true;
+            canEnumPrototype = true;
           }
+        }
+        if (!sawAnyObj) {
+          canEnumProto = true;
+          canEnumCtor = true;
+          canEnumPrototype = true;
         }
         const builtinProtos = ['builtin:Object.prototype', 'builtin:Array.prototype', 'builtin:Function.prototype'];
         let sawNullProtoOnly = cellWork.length > 0;
         while (cellWork.length > 0) {
           const cid = cellWork.pop();
           const c = D.overlayGet(state.heap, cid);
-          if (!c) { sawNullProtoOnly = false; continue; }
+          if (!c) {
+            sawNullProtoOnly = false;
+            canEnumProto = true;
+            canEnumCtor = true;
+            canEnumPrototype = true;
+            continue;
+          }
+          if (!canEnumProto && cellCanEnumSpecial(c, '__proto__', '!__proto__')) canEnumProto = true;
+          if (!canEnumCtor && cellCanEnumSpecial(c, 'constructor', '!constructor')) canEnumCtor = true;
+          if (!canEnumPrototype && cellCanEnumSpecial(c, 'prototype', '!prototype')) canEnumPrototype = true;
           const cwk = D.cellMeta(c, 'computedWriteKey');
           if (cwk && cwk.labels && cwk.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, cwk.labels);
           const os = D.cellMeta(c, 'opaqueSource');
@@ -916,12 +980,11 @@ function createCast(deps) {
           if (anyV && anyV.labels && anyV.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, anyV.labels);
           const ml = D.cellMeta(c, 'labels');
           if (ml && ml.size > 0) keyLabels = mergeLabelSets(keyLabels, ml);
-          if (c.proto === null && (!c.protos || c.protos.length === 0)) continue;
-          if (typeof c.proto === 'string') {
-            if (!seenCellIds.has(c.proto)) { seenCellIds.add(c.proto); cellWork.push(c.proto); }
-          } else if (Array.isArray(c.protos) && c.protos.length > 0) {
-            for (let pi = 0; pi < c.protos.length; pi++) {
-              const p = c.protos[pi];
+          if (c.nullProto && !c.protoUnknown) continue;
+          const ps = D.cellProtos(c);
+          if (ps.length > 0 && !c.protoUnknown) {
+            for (let pi = 0; pi < ps.length; pi++) {
+              const p = ps[pi];
               if (typeof p === 'string') {
                 if (!seenCellIds.has(p)) { seenCellIds.add(p); cellWork.push(p); }
               } else if (p !== null) {
@@ -936,6 +999,9 @@ function createCast(deps) {
           for (let bi = 0; bi < builtinProtos.length; bi++) {
             const bc = D.overlayGet(state.heap, builtinProtos[bi]);
             if (!bc) continue;
+            if (!canEnumProto && cellCanEnumSpecial(bc, '__proto__', '!__proto__')) canEnumProto = true;
+            if (!canEnumCtor && cellCanEnumSpecial(bc, 'constructor', '!constructor')) canEnumCtor = true;
+            if (!canEnumPrototype && cellCanEnumSpecial(bc, 'prototype', '!prototype')) canEnumPrototype = true;
             const cwk = D.cellMeta(bc, 'computedWriteKey');
             if (cwk && cwk.labels && cwk.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, cwk.labels);
             const os = D.cellMeta(bc, 'opaqueSource');
@@ -943,8 +1009,38 @@ function createCast(deps) {
           }
         }
       }
+      const forInExcl = [];
+      if (!canEnumProto) forInExcl.push('!__proto__');
+      if (!canEnumCtor) forInExcl.push('!constructor');
+      if (!canEnumPrototype) forInExcl.push('!prototype');
+      let forInOwners = null;
+      if (src && src.kind !== D.V.BOTTOM) {
+        const nonNullVars = D.disjunctVariants(src).filter(v =>
+          v && v.kind !== D.V.BOTTOM &&
+          !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+        );
+        if (nonNullVars.length === 1) {
+          const sv = nonNullVars[0];
+          const sc = (sv.kind === D.V.OBJECT && sv.objId && state && state.heap)
+            ? D.overlayGet(state.heap, sv.objId) : null;
+          if (!sc || sc.kind !== 'Proxy') {
+            const ids = [];
+            if (sv.kind === D.V.OBJECT && sv.objId && (!sc || !sc.isSummary)) {
+              ids.push(sv.objId);
+            }
+            if (resolveOwnKeyRefToken && instr && instr.source != null) {
+              const refTok = resolveOwnKeyRefToken(ctx, state, instr.source, true);
+              if (refTok && ids.indexOf(refTok) === -1) ids.push(refTok);
+            }
+            if (ids.length > 0) forInOwners = D.freezeSet(ids);
+          }
+        }
+      }
+      const dynKeysExtra = { innerType: 'String' };
+      if (forInExcl.length > 0) dynKeysExtra.sanitizedFor = D.freezeSet(forInExcl);
+      if (forInOwners) dynKeysExtra.forInOf = forInOwners;
       const dynKeys = Object.freeze(Object.assign(
-        {}, D.opaque([a.id], 'Array', loc, keyLabels), { innerType: 'String' }
+        {}, D.opaque([a.id], 'Array', loc, keyLabels), dynKeysExtra
       ));
       return D.setReg(state, instr.dest, dynKeys);
     }

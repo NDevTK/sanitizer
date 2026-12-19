@@ -35,6 +35,12 @@ function createEvalOps(deps) {
     builtinProtoId,
     builtinInstanceTypeOfCtor,
     propLookupForVariant,
+    knownBuiltinCtorProps,
+    getFnProtoKeys,
+    boundMethodCellKey,
+    strPatternOfKey,
+    strPatternMatches,
+    strPatternsCouldOverlap,
     resolveProxyChain,
     invokeCalleeValue,
     isArrayCell,
@@ -353,8 +359,11 @@ function createEvalOps(deps) {
   }
 
   function evalObjectHasKey(state, objVal, keyVal, includeProto, loc, db) {
-    const kv0 = unwrapPromiseValue(keyVal);
-    const obj0 = unwrapPromiseValue(objVal);
+    // ECMA-262 §13.10.1 (`in`) and §20.1.3.2 (`hasOwnProperty`) inspect the
+    // Promise object itself (inheriting `Promise.prototype`), never its
+    // fulfilled value; do not unwrap Promises here.
+    const kv0 = keyVal;
+    const obj0 = objVal;
     // Own-property check (`Object.prototype.hasOwnProperty` / `Object.hasOwn`)
     // on JS primitive values: numbers/booleans have zero own properties; strings
     // only have `'length'` and in-bounds integer indices `'0'..length-1`.
@@ -419,24 +428,41 @@ function createEvalOps(deps) {
         }
       }
     }
-    // ECMA-262 §25.5.1: JSON.parse only produces string-keyed data properties
-    // (never Symbol keys). On a plain JSON-decoded object (or spread/rest copy
-    // whose prototype is untouched `Object.prototype`), `Symbol.iterator in obj`
-    // and `Symbol.toStringTag in obj` are `false` unless `Object.prototype`
-    // defines that symbol.
+    // ECMA-262 §25.5.1 + §6.1.5: JSON.parse only produces string-keyed data
+    // properties (never Symbol keys), and string computed writes (`obj[str] = v`)
+    // live in a disjoint key space from Symbols. On a JSON-decoded value whose
+    // prototype chain only inherits standard prototypes without `symKey`,
+    // `symKey in obj` is `false` (for `Symbol.iterator`/`Symbol.unscopables`,
+    // restrict to `typeName === 'Object'` since Array/String define them).
     if (obj0 && kv0 && kv0.kind === D.V.OPAQUE && kv0.typeName === 'Symbol' &&
         kv0.symbolName && kv0.symbolName !== 'any') {
       const symKey = kv0.symbolName;
-      const objProtoCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
-      const objProtoHasSym = !!(includeProto && objProtoCell && (
-        (objProtoCell.symbols && Object.prototype.hasOwnProperty.call(objProtoCell.symbols, symKey)) ||
-        (objProtoCell.symbolGetters && Object.prototype.hasOwnProperty.call(objProtoCell.symbolGetters, symKey)) ||
-        (objProtoCell.symbolSetters && Object.prototype.hasOwnProperty.call(objProtoCell.symbolSetters, symKey)) ||
-        D.cellMeta(objProtoCell, 'any') || D.cellMeta(objProtoCell, 'computedWrite')
-      ));
+      const protoHasSym = (pid) => {
+        if (!includeProto || !state || !state.heap) return false;
+        const pc = D.overlayGet(state.heap, pid);
+        if (!pc) return false;
+        return !!(
+          (pc.symbols && Object.prototype.hasOwnProperty.call(pc.symbols, symKey)) ||
+          (pc.symbolGetters && Object.prototype.hasOwnProperty.call(pc.symbolGetters, symKey)) ||
+          (pc.symbolSetters && Object.prototype.hasOwnProperty.call(pc.symbolSetters, symKey)) ||
+          D.cellMeta(pc, 'anySymbol')
+        );
+      };
+      const objProtoHasSym = protoHasSym('builtin:Object.prototype');
       if (!objProtoHasSym) {
-        if (obj0.kind === D.V.OPAQUE && obj0.jsonDecoded && obj0.typeName === 'Object') {
-          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        if (obj0.kind === D.V.OPAQUE && (obj0.jsonDecoded || obj0.jsonOrProto)) {
+          if (obj0.typeName === 'Object') {
+            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+          }
+          if (symKey !== 'iterator' && symKey !== 'unscopables' &&
+              (!obj0.typeName || obj0.typeName === 'Array' || (obj0.jsonOrProto && obj0.typeName === 'Function')) &&
+              !protoHasSym('builtin:Array.prototype') &&
+              !protoHasSym('builtin:String.prototype') &&
+              !protoHasSym('builtin:Number.prototype') &&
+              !protoHasSym('builtin:Boolean.prototype') &&
+              (!obj0.jsonOrProto || !protoHasSym('builtin:Function.prototype'))) {
+            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+          }
         }
         if (obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap) {
           const c = D.overlayGet(state.heap, obj0.objId);
@@ -444,7 +470,7 @@ function createEvalOps(deps) {
           const anyV = c ? D.cellMeta(c, 'any') : null;
           if (c && (c.kind === 'Object' || c.kind === 'object') && os &&
               !c.protoUnknown && !D.cellMeta(c, 'protoOpaque') &&
-              (!anyV || anyV === os) && !D.cellMeta(c, 'computedWrite') &&
+              (!anyV || anyV === os) && !D.cellMeta(c, 'anySymbol') &&
               (!c.proto || c.proto === 'builtin:Object.prototype') && !c.protos &&
               !(c.symbols && Object.prototype.hasOwnProperty.call(c.symbols, symKey)) &&
               !(c.symbolGetters && Object.prototype.hasOwnProperty.call(c.symbolGetters, symKey)) &&
@@ -452,6 +478,136 @@ function createEvalOps(deps) {
               D.disjunctVariants(os).every(v => v && v.kind === D.V.OPAQUE && v.jsonDecoded && v.typeName === 'Object')) {
             return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
           }
+        }
+      }
+    }
+    const patternFromKeyVariant = (kv) => {
+      if (!kv || kv.kind === D.V.BOTTOM) return null;
+      if (kv.kind === D.V.CONCRETE && kv.value != null &&
+          (typeof kv.value === 'string' || typeof kv.value === 'number' || typeof kv.value === 'boolean')) {
+        const ks = String(kv.value);
+        return { pat: { prefix: ks, suffix: '', exactLength: ks.length }, exact: ks };
+      }
+      const sp = strPatternOfKey(kv);
+      if (sp) return { pat: sp, exact: null };
+      return null;
+    };
+    const cwKeyCouldMatchPat = (cwKey, keyPat) => {
+      if (!cwKey) return true;
+      const wvs = D.disjunctVariants(cwKey);
+      if (wvs.length === 0) return true;
+      for (let i = 0; i < wvs.length; i++) {
+        const wkv = wvs[i];
+        if (!wkv || wkv.kind === D.V.BOTTOM) continue;
+        if (wkv.kind === D.V.CONCRETE) {
+          if (wkv.value === null || (typeof wkv.value !== 'object' && typeof wkv.value !== 'function')) {
+            if (strPatternMatches(keyPat, String(wkv.value))) return true;
+            continue;
+          }
+          return true;
+        }
+        if (wkv.kind === D.V.ONE_OF && Array.isArray(wkv.values) && wkv.values.length > 0) {
+          for (let vi = 0; vi < wkv.values.length; vi++) {
+            const x = wkv.values[vi];
+            if (x !== null && (typeof x === 'object' || typeof x === 'function')) return true;
+            if (strPatternMatches(keyPat, String(x))) return true;
+          }
+          continue;
+        }
+        if (wkv.kind === D.V.OPAQUE && (wkv.typeName === 'Symbol' || wkv.typeName === 'symbol')) {
+          continue;
+        }
+        const wPat = strPatternOfKey(wkv);
+        if (!wPat || strPatternsCouldOverlap(wPat, keyPat)) return true;
+      }
+      return false;
+    };
+    const cellCouldMatchPattern = (cell, keyPat) => {
+      if (!cell) return false;
+      if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'opaqueSource')) {
+        return true;
+      }
+      if (D.cellMeta(cell, 'computedWrite')) {
+        if (cwKeyCouldMatchPat(D.cellMeta(cell, 'computedWriteKey'), keyPat)) return true;
+      }
+      if (cell.fields) {
+        for (const fk in cell.fields) {
+          if (strPatternMatches(keyPat, fk)) return true;
+        }
+      }
+      if (cell.getters) {
+        for (const fk in cell.getters) {
+          if (strPatternMatches(keyPat, fk)) return true;
+        }
+      }
+      if (cell.setters) {
+        for (const fk in cell.setters) {
+          if (strPatternMatches(keyPat, fk)) return true;
+        }
+      }
+      return false;
+    };
+    const untrackedWritesCouldMatchPat = (objTypeName, keyPat) => {
+      if (!state || !state.heap) return false;
+      const scell = D.overlayGet(state.heap, 'dom:__untracked_writes__');
+      if (!scell || !scell.fields) return false;
+      for (const ut in scell.fields) {
+        if (ut === '*' || !objTypeName || ut === objTypeName ||
+            (db && (D.typeChainIncludes(db, objTypeName, ut) || D.typeChainIncludes(db, ut, objTypeName)))) {
+          const cwKey = D.cellMeta(scell, 'key:' + ut);
+          if (cwKeyCouldMatchPat(cwKey, keyPat)) return true;
+        }
+      }
+      return false;
+    };
+    // ECMA-262 §20.1–§27: closed built-in constructors (`Promise`, `Set`, `Map`,
+    // `WeakMap`, `DataView`, `Object`, ...) and built-in bound methods (`Object.create`,
+    // `Function.prototype.toString`, ...) have known finite intrinsic + Function.prototype
+    // + Object.prototype property sets. When a string-pattern or concrete key cannot
+    // match any intrinsic key and no matching write has touched the target, its
+    // prototype chain, or untracked opaque writes, `key in fn` is provably `false`.
+    if (obj0 && kv0 && state && state.heap &&
+        ((obj0.kind === D.V.OPAQUE && obj0.typeName && knownBuiltinCtorProps(obj0.typeName) &&
+          !(obj0.labels && obj0.labels.size > 0)) ||
+         obj0.kind === D.V.BOUND_METHOD)) {
+      const kVars = D.disjunctVariants(kv0);
+      if (kVars.length > 0) {
+        const isBound = obj0.kind === D.V.BOUND_METHOD;
+        const knownSet = isBound ? null : knownBuiltinCtorProps(obj0.typeName);
+        const fnProtoKeys = isBound ? getFnProtoKeys() : null;
+        const tdCtor = !isBound && db ? dbType(db, obj0.typeName) : null;
+        const targetCellKey = isBound
+          ? boundMethodCellKey(obj0)
+          : ((tdCtor && typeof tdCtor.builtinName === 'string') ? ('dom:global:' + tdCtor.builtinName) : null);
+        const targetCell = targetCellKey ? D.overlayGet(state.heap, targetCellKey) : null;
+        const fnProtoCell = includeProto ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+        const objProtoCell = includeProto ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+        let allFalse = true;
+        for (let ki = 0; ki < kVars.length; ki++) {
+          const pk = patternFromKeyVariant(kVars[ki]);
+          if (!pk) { allFalse = false; break; }
+          const keyPat = pk.pat;
+          let matchedKnown = false;
+          if (knownSet) {
+            for (const kn of knownSet) {
+              if (strPatternMatches(keyPat, kn)) { matchedKnown = true; break; }
+            }
+          } else {
+            for (let fi = 0; fi < fnProtoKeys.length; fi++) {
+              if (strPatternMatches(keyPat, fnProtoKeys[fi])) { matchedKnown = true; break; }
+            }
+          }
+          if (matchedKnown ||
+              cellCouldMatchPattern(targetCell, keyPat) ||
+              cellCouldMatchPattern(fnProtoCell, keyPat) ||
+              cellCouldMatchPattern(objProtoCell, keyPat) ||
+              untrackedWritesCouldMatchPat(isBound ? 'Function' : obj0.typeName, keyPat)) {
+            allFalse = false;
+            break;
+          }
+        }
+        if (allFalse) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
         }
       }
     }
@@ -605,6 +761,47 @@ function createEvalOps(deps) {
       let out = D.concrete(has, 'boolean', loc);
       out = D.withFormula(out, SMT.mkConst(has));
       return out;
+    }
+    // String-pattern key on a closed plain object / array / function: if no
+    // own key, prototype key, or standard built-in prototype key can match the
+    // key's prefix/suffix/length pattern, membership is provably `false`.
+    if (kv && (!includeProto || !protoChainUnknown)) {
+      const kVars = D.disjunctVariants(kv);
+      if (kVars.length > 0) {
+        const fnProtoKeys = info.isFn ? getFnProtoKeys() : null;
+        const fnProtoCell = (includeProto && info.isFn && !endsAtNull)
+          ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+        const arrProtoCell = (includeProto && info.isArray && !endsAtNull)
+          ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
+        const arrProtoKeys = (includeProto && info.isArray && !endsAtNull)
+          ? Object.getOwnPropertyNames(Array.prototype) : null;
+        let allFalse = true;
+        for (let ki = 0; ki < kVars.length; ki++) {
+          const pk = patternFromKeyVariant(kVars[ki]);
+          if (!pk) { allFalse = false; break; }
+          const keyPat = pk.pat;
+          let matched = false;
+          for (let i = 0; i < allKeys.length; i++) {
+            if (strPatternMatches(keyPat, allKeys[i])) { matched = true; break; }
+          }
+          if (!matched && info.isFn) {
+            for (let i = 0; i < fnProtoKeys.length; i++) {
+              if (strPatternMatches(keyPat, fnProtoKeys[i])) { matched = true; break; }
+            }
+            if (!matched && cellCouldMatchPattern(fnProtoCell, keyPat)) matched = true;
+          }
+          if (!matched && arrProtoKeys) {
+            for (let i = 0; i < arrProtoKeys.length; i++) {
+              if (strPatternMatches(keyPat, arrProtoKeys[i])) { matched = true; break; }
+            }
+            if (!matched && cellCouldMatchPattern(arrProtoCell, keyPat)) matched = true;
+          }
+          if (matched) { allFalse = false; break; }
+        }
+        if (allFalse) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+      }
     }
     const keyF = extractValueFormula(kv);
     const closedForSymbolic = !(info.maybeAbsentFields && info.maybeAbsentFields.size > 0) &&
@@ -1899,6 +2096,9 @@ function createEvalOps(deps) {
           // string, plain Object, or Array (`typeof null === 'object'`).
           if (v.jsonDecoded) {
             return D.oneOf(['boolean', 'number', 'string', 'object'], 'string', loc);
+          }
+          if (v.jsonOrProto) {
+            return D.oneOf(['undefined', 'boolean', 'number', 'string', 'function', 'object'], 'string', loc);
           }
           return D.oneOf(['undefined', 'boolean', 'number', 'bigint', 'string', 'symbol', 'function', 'object'], 'string', loc);
         }

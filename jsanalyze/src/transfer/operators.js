@@ -55,6 +55,17 @@ function isNumericOnlyValue(v) {
   return false;
 }
 
+function isNonNullishOpaque(v) {
+  if (!v || v.kind !== D.V.OPAQUE) return false;
+  if (v.boundCall || v.strPattern) return true;
+  if (D.truthiness(v) === true) return true;
+  const tn = v.typeName;
+  if (!tn || tn === 'HTMLAllCollection') return false;
+  return tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+    tn === 'BigInt' || tn === 'Symbol' || tn === 'Function' ||
+    tn.startsWith('Global');
+}
+
 // Nullishness check for `a ?? b`:
 //   true  → definitely null or undefined
 //   false → definitely neither null nor undefined
@@ -76,9 +87,13 @@ function nullishness(v) {
     }
     case D.V.OBJECT:
     case D.V.CLOSURE:
+    case D.V.BOUND_METHOD:
+    case D.V.KEY_LIST:
     case D.V.INTERVAL:
     case D.V.STR_PATTERN:
       return false;
+    case D.V.OPAQUE:
+      return isNonNullishOpaque(v) ? false : null;
     case D.V.DISJUNCT: {
       if (!Array.isArray(v.variants) || v.variants.length === 0) return null;
       let anyT = false, anyF = false;
@@ -89,6 +104,7 @@ function nullishness(v) {
         if (vv.kind === D.V.CONCRETE) r = (vv.value === null || vv.value === undefined);
         else if (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD ||
                  vv.kind === D.V.KEY_LIST || vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) r = false;
+        else if (vv.kind === D.V.OPAQUE) r = isNonNullishOpaque(vv) ? false : null;
         else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
           let nT = false, nF = false;
           for (let j = 0; j < vv.values.length; j++) {
@@ -480,6 +496,18 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     if (tagA && tagB && tagA !== tagB) {
       return D.withFormula(D.concrete(op === '!==', 'boolean', loc), SMT.mkConst(op === '!=='));
     }
+    const isNullVal = (v) => !!(v && v.kind === D.V.CONCRETE && v.value === null);
+    const isDefNotNull = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return false;
+      if (v.kind === D.V.DISJUNCT) return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isDefNotNull);
+      if (v.kind === D.V.CONCRETE) return v.value !== null;
+      if (v.kind === D.V.ONE_OF) return Array.isArray(v.values) && v.values.length > 0 && v.values.every(x => x !== null);
+      if (v.kind === D.V.OPAQUE) return !!(v.notNull || v.typeName || v.boundCall || v.domCell || v.strPattern);
+      return true;
+    };
+    if ((isNullVal(a) && isDefNotNull(b)) || (isNullVal(b) && isDefNotNull(a))) {
+      return D.withFormula(D.concrete(op === '!==', 'boolean', loc), SMT.mkConst(op === '!=='));
+    }
   }
 
   // ECMA-262 §7.2.14 (IsLooselyEqual) with null/undefined: `x == null` /
@@ -516,12 +544,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return v.typeName !== 'Proxy' && v.typeName !== 'HTMLAllCollection';
       }
       if (v.kind === D.V.OPAQUE) {
-        if (v.boundCall || v.strPattern) return true;
-        const tn = v.typeName;
-        if (!tn || tn === 'HTMLAllCollection') return false;
-        return tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
-          tn === 'BigInt' || tn === 'Symbol' || tn === 'Function' ||
-          tn.startsWith('Global');
+        return isNonNullishOpaque(v) || !!(v.notNull && v.jsonDecoded);
       }
       return false;
     };
@@ -1142,6 +1165,8 @@ function buildBinOpFormula(op, a, b) {
       if (fo && !fo.incompatible) {
         let acc = null;
         let ok = true;
+        let allSameBoolConst = true;
+        let firstBoolConst = null;
         for (const v of disjSide.disj.variants) {
           const fv = formulaOf(v);
           if (!fv || fv.incompatible) { ok = false; break; }
@@ -1149,9 +1174,18 @@ function buildBinOpFormula(op, a, b) {
           if (isStrictEq && !isGuaranteedNonNaN(v, fv) && !isGuaranteedNonNaN(disjSide.other, fo)) { ok = false; break; }
           const cmp = disjSide.swap ? SMT.mkCmp(op, fo, fv) : SMT.mkCmp(op, fv, fo);
           if (!cmp || cmp.incompatible) { ok = false; break; }
+          if (cmp.value && cmp.value.kind === 'bool') {
+            if (firstBoolConst === null) firstBoolConst = cmp.value.val;
+            else if (firstBoolConst !== cmp.value.val) allSameBoolConst = false;
+          } else {
+            allSameBoolConst = false;
+          }
           acc = acc ? SMT.mkOr(acc, cmp) : cmp;
         }
-        if (ok && acc && !acc.incompatible) return acc;
+        if (ok && acc && !acc.incompatible &&
+            !(acc.value && acc.value.kind === 'bool' && !allSameBoolConst)) {
+          return acc;
+        }
       }
     }
   }

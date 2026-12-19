@@ -115,7 +115,7 @@ const SMT = require("./smt.js");
 const TF = require("./taint-facts.js");
 const GEN = require("./generations.js");
 const { REASONS } = require("./assumptions.js");
-const { checkAborted } = require("./pipeline/context.js");
+const { checkAborted, checkBudget, profilerEnterFn, profilerLeaveFn } = require("./pipeline/context.js");
 const {
   buildDefs,
   computeBlockLiveIn,
@@ -195,7 +195,7 @@ function readShrinkMeasure(state, cand) {
   return null;
 }
 
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand, ownLoopPhiRegs) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand, ownLoopPhiRegs, entryHeap, ctrlLengthRegs) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
@@ -515,7 +515,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs);
+    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs);
     if (!merged) continue;
     const mergedPath = D.joinPaths(existing.path, newState.path);
     const pcChanged = existing.path !== mergedPath &&
@@ -540,9 +540,53 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
         _fromBlock: nextFrom,
       });
     }
+    // When a complementary-path merge simplified `list[i].path` (e.g.
+    // `(P ∧ C1 ∧ C2) ∨ (P ∧ C1 ∧ ¬C2) → P ∧ C1`), cascade against earlier
+    // surviving variants (e.g. `P ∧ ¬C1`) so multi-way short-circuit diamonds
+    // collapse to `P` regardless of branch arrival order.
+    let activeIdx = i;
+    let anyChanged = pcChanged || merged.changed || fromCleared;
+    if (pcChanged) {
+      let cascaded = true;
+      while (cascaded) {
+        cascaded = false;
+        const cur = list[activeIdx];
+        if (!cur) break;
+        for (let cj = 0; cj < candLen; cj++) {
+          const j = candIndices ? candIndices[cj] : cj;
+          if (j === activeIdx) continue;
+          const peer = list[j];
+          if (!peer) continue;
+          const cm = D.tryMergeVariantStates(peer, cur, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs);
+          if (!cm) continue;
+          const cPath = D.joinPaths(peer.path, cur.path);
+          const cSeen = new Set(peer.assumptionIds);
+          const cIds = peer.assumptionIds.slice();
+          for (const id of cur.assumptionIds) {
+            if (!cSeen.has(id)) { cSeen.add(id); cIds.push(id); }
+          }
+          const cFrom = peer._fromBlock === cur._fromBlock ? peer._fromBlock : null;
+          list[j] = D.deriveState(peer, {
+            regs: cm.regs,
+            heap: cm.heap,
+            path: cPath,
+            throws: cm.throws,
+            mutationEpoch: cm.mutationEpoch,
+            dynIdx: cm.dynIdx,
+            assumptionIds: Object.freeze(cIds),
+            _fromBlock: cFrom,
+          });
+          list[activeIdx] = null;
+          activeIdx = j;
+          anyChanged = true;
+          cascaded = true;
+          break;
+        }
+      }
+    }
     // Never re-enqueue a block solely because a DEAD register or audit
     // assumptionId list changed without changing any semantic value.
-    return { added: pcChanged || merged.changed || fromCleared, variantIdx: i };
+    return { added: anyChanged, variantIdx: activeIdx };
   }
   const newIdx = list.length;
   list.push(newState);
@@ -586,6 +630,16 @@ function stripRefinedProps(state) {
 
 async function analyseFunction(module, fn, initialState, ctx) {
   if (ctx && !ctx._analyseFunction) ctx._analyseFunction = analyseFunction;
+  if (ctx && ctx.budget && checkBudget(ctx.budget, fn, null, false)) {
+    return {
+      exitState: initialState,
+      exitVariants: [initialState],
+      thrownStates: [],
+      blockVariants: new Map(),
+      reachedBlocks: new Set(),
+      returnValue: D.opaque([], null, (fn && fn.loc) || null),
+    };
+  }
   const cfg = fn.cfg;
   // Track the currently-walking function so transfer.js can
   // key 'call' scope on the containing handler. Save/restore
@@ -604,6 +658,8 @@ async function analyseFunction(module, fn, initialState, ctx) {
   if (!ctx._fnActStack) ctx._fnActStack = [];
   ctx._fnStack.push(fn);
   ctx._fnActStack.push(++ctx._fnActSeq);
+  const prof = (ctx && ctx.profiler) || null;
+  if (prof) profilerEnterFn(prof, fn, depth + 1);
   const savedJobKey = ctx._jobKey || null;
   const savedInvalidated = ctx._jobInvalidated || null;
   if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
@@ -615,6 +671,7 @@ async function analyseFunction(module, fn, initialState, ctx) {
     const result = await _analyseFunctionBody(module, fn, cfg, entryState, ctx);
     return GEN.leaveJobResult(ctx, entryState, result);
   } finally {
+    if (prof) profilerLeaveFn(prof);
     ctx._fnStack.pop();
     ctx._fnActStack.pop();
     if (depth === 0) {
@@ -1091,7 +1148,8 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   const condForm = (cond && cond.formula && !cond.formula.witnessOnly) ? cond.formula : null;
   let trueEdge = varPath, falseEdge = varPath;
   if (condForm) {
-    trueEdge = varPath ? SMT.mkAnd(varPath, condForm) : condForm;
+    const boolCond = SMT.toBoolFormula(condForm);
+    trueEdge = varPath ? SMT.mkAnd(varPath, boolCond) : boolCond;
     const negCond = SMT.mkNot(condForm);
     falseEdge = varPath ? SMT.mkAnd(varPath, negCond) : negCond;
   }
@@ -1120,9 +1178,34 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   }
   if (condForm || trueState.path !== varPath || falseState.path !== varPath) {
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
+    const bts = ctx._branchTestSyms;
+    if (bts) {
+      if (condForm && condForm.sorts) {
+        for (const sn in condForm.sorts) bts.add(sn);
+      }
+      const addPathDeltaSyms = (p) => {
+        if (!p || p === varPath) return;
+        const dRes = SMT.extractPathDelta(varPath, p);
+        const src = (dRes.ok && dRes.delta) ? dRes.delta : p;
+        if (src && src.sorts) {
+          for (const sn in src.sorts) bts.add(sn);
+        }
+      };
+      addPathDeltaSyms(trueState.path);
+      addPathDeltaSyms(falseState.path);
+    }
   }
-  let trueDead = isFormulaFalse(trueEdge) || refinementContradicts(state, trueState);
-  let falseDead = isFormulaFalse(falseEdge) || refinementContradicts(state, falseState);
+  const trueFormulaDead = isFormulaFalse(trueEdge);
+  const falseFormulaDead = isFormulaFalse(falseEdge);
+  const trueRefDead = refinementContradicts(state, trueState);
+  const falseRefDead = refinementContradicts(state, falseState);
+  let trueDead = trueFormulaDead || trueRefDead;
+  let falseDead = falseFormulaDead || falseRefDead;
+  let prunedByCallerPath = false;
+  if (varPath !== null) {
+    if (trueFormulaDead && !trueRefDead && !(condForm && isFormulaFalse(condForm))) prunedByCallerPath = true;
+    if (falseFormulaDead && !falseRefDead && !(condForm && isFormulaTrue(condForm))) prunedByCallerPath = true;
+  }
 
   // Layer 5 (SMT): if both sides are still reachable
   // after value-level refinement, ask Z3 whether each
@@ -1143,6 +1226,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       const verdict = await ctx.solverCheckPathSat(trueEdge);
       if (verdict === 'unsat') {
         trueDead = true;
+        if (varPath !== null) prunedByCallerPath = true;
       } else if (verdict === 'unknown' && ctx.assumptions) {
         ctx.assumptions.raise(
           REASONS.UNSOLVABLE_MATH,
@@ -1155,6 +1239,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       const verdict = await ctx.solverCheckPathSat(falseEdge);
       if (verdict === 'unsat') {
         falseDead = true;
+        if (varPath !== null) prunedByCallerPath = true;
       } else if (verdict === 'unknown' && ctx.assumptions) {
         ctx.assumptions.raise(
           REASONS.UNSOLVABLE_MATH,
@@ -1165,6 +1250,12 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
     }
   }
 
+  if (prunedByCallerPath) {
+    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+    if (varPath.incompatible || (condForm && condForm.incompatible)) {
+      ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+    }
+  }
   if (!trueDead) {
     enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
   }
@@ -1220,6 +1311,19 @@ function isRefinableBoolReturn(rv, def, s, defs) {
     const fnDef = defs ? defs.get(def.thisArg) : null;
     if (fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty') {
       return true;
+    }
+  }
+  if (def.op === OP.PHI && Array.isArray(def.incoming) && def.incoming.length === 2 &&
+      D.truthiness(rv) === null) {
+    for (let i = 0; i < def.incoming.length; i++) {
+      const inc = def.incoming[i];
+      if (!inc || inc.value == null) continue;
+      const incDef = defs ? defs.get(inc.value) : null;
+      const incVal = s ? D.getReg(s, inc.value) : null;
+      if (isBoolVal(incVal) ||
+          (incDef && incDef.op !== OP.PHI && isRefinableBoolReturn(incVal || D.opaque([], 'Boolean', null), incDef, s, defs))) {
+        return true;
+      }
     }
   }
   return false;
@@ -1283,7 +1387,7 @@ function collectFunctionExitSummary(
           let tEdge = varPath;
           let fEdge = varPath;
           if (condForm) {
-            tEdge = varPath ? SMT.mkAnd(varPath, condForm) : condForm;
+            tEdge = varPath ? SMT.mkAnd(varPath, condForm) : SMT.toBoolFormula(condForm);
             fEdge = varPath ? SMT.mkAnd(varPath, SMT.mkNot(condForm)) : SMT.mkNot(condForm);
           }
           if (isFormulaTrue(tEdge)) tEdge = null;
@@ -1300,22 +1404,63 @@ function collectFunctionExitSummary(
             fEdge = condForm ? SMT.mkAnd(fs.path, SMT.mkNot(condForm)) : fs.path;
             if (isFormulaTrue(fEdge)) fEdge = null;
           }
-          const tDead = isFormulaFalse(tEdge) || refinementContradicts(s, ts);
-          const fDead = isFormulaFalse(fEdge) || refinementContradicts(s, fs);
+          const tFDead = isFormulaFalse(tEdge);
+          const fFDead = isFormulaFalse(fEdge);
+          const tRDead = refinementContradicts(s, ts);
+          const fRDead = refinementContradicts(s, fs);
+          const tDead = tFDead || tRDead;
+          const fDead = fFDead || fRDead;
+          const splitPrunedByCaller = varPath !== null && (
+            (tFDead && !tRDead && !(condForm && isFormulaFalse(condForm))) ||
+            (fFDead && !fRDead && !(condForm && isFormulaTrue(condForm)))
+          );
+          if (splitPrunedByCaller) {
+            ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+            if (varPath.incompatible || (condForm && condForm.incompatible)) {
+              ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+            }
+          }
+          if (ctx._branchTestSyms && (condForm || ts.path !== varPath || fs.path !== varPath)) {
+            const bts = ctx._branchTestSyms;
+            if (condForm && condForm.sorts) {
+              for (const sn in condForm.sorts) bts.add(sn);
+            }
+            const addDelta = (p) => {
+              if (!p || p === varPath) return;
+              const dRes = SMT.extractPathDelta(varPath, p);
+              const src = (dRes.ok && dRes.delta) ? dRes.delta : p;
+              if (src && src.sorts) for (const sn in src.sorts) bts.add(sn);
+            };
+            addDelta(ts.path);
+            addDelta(fs.path);
+          }
           const refined = (tDead !== fDead) ||
             tEdge !== varPath || fEdge !== varPath ||
             ts.dynIdx !== s.dynIdx || fs.dynIdx !== s.dynIdx ||
             paramsChanged(s, ts) || paramsChanged(s, fs);
           if (refined && (!tDead || !fDead)) {
             const loc = (rv.provenance && rv.provenance[0]) || null;
+            const strictBool = isBoolVal(rv);
             if (!tDead) {
-              let tv = D.concrete(true, 'boolean', loc, rv.labels);
-              if (rv.assumptionIds && rv.assumptionIds.length > 0) tv = D.withAssumptionIds(tv, rv.assumptionIds);
+              let tv;
+              if (strictBool) {
+                tv = D.concrete(true, 'boolean', loc, rv.labels);
+                if (rv.assumptionIds && rv.assumptionIds.length > 0) tv = D.withAssumptionIds(tv, rv.assumptionIds);
+              } else {
+                const nt = D.getReg(ts, t.value);
+                tv = (nt && nt.kind !== D.V.BOTTOM) ? nt : D.concrete(true, 'boolean', loc, rv.labels);
+              }
               pushExit(D.withPath(ts, tEdge), tv);
             }
             if (!fDead) {
-              let fv = D.concrete(false, 'boolean', loc, rv.labels);
-              if (rv.assumptionIds && rv.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, rv.assumptionIds);
+              let fv;
+              if (strictBool) {
+                fv = D.concrete(false, 'boolean', loc, rv.labels);
+                if (rv.assumptionIds && rv.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, rv.assumptionIds);
+              } else {
+                const nf = D.getReg(fs, t.value);
+                fv = (nf && nf.kind !== D.V.BOTTOM) ? nf : D.concrete(false, 'boolean', loc, rv.labels);
+              }
               pushExit(D.withPath(fs, fEdge), fv);
             }
             return;
@@ -1522,7 +1667,9 @@ function getFnCfgAnalysis(fn, cfg) {
   if (cached && cached.cfg === cfg) return cached;
   const defs = buildDefs(fn);
   const liveAfterPhis = computeBlockLiveIn(fn, defs);
-  const { ctrlAfterPhis, ctrlProps } = computeControlRelevant(fn, defs);
+  const { ctrlAfterPhis, ctrlProps, ctrlOrRetRegs, ctrlLengthRegs } = computeControlRelevant(fn, defs);
+  fn._ctrlOrRetRegs = ctrlOrRetRegs;
+  fn._ctrlProps = ctrlProps;
   let noMergeRegs = null;
   for (const [, blk] of cfg.blocks) {
     if (blk._exactForInIdx && blk._exactForInIdx.idxReg) {
@@ -2135,6 +2282,7 @@ function getFnCfgAnalysis(fn, cfg) {
     liveAfterPhis,
     ctrlAfterPhis,
     ctrlProps,
+    ctrlLengthRegs,
     noMergeRegs,
     blockOrder,
     backPreds,
@@ -2176,6 +2324,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     liveAfterPhis,
     ctrlAfterPhis,
     ctrlProps,
+    ctrlLengthRegs,
     noMergeRegs,
     blockOrder,
     backPreds,
@@ -3194,8 +3343,26 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       latchJoin,
       exactShrinkSpec,
       outerShrinkCand,
-      ownLoopPhiRegs
+      ownLoopPhiRegs,
+      initialState.heap,
+      ctrlLengthRegs
     );
+
+    if (ctx && ctx.profiler) {
+      const prof = ctx.profiler;
+      const fnStat = prof.byFn.get(fn.id);
+      if (isWideningJoin || latchJoin) {
+        prof.widenings++;
+        if (fnStat) fnStat.widenings++;
+      }
+      const vList = blockVariants.get(blockId);
+      const vLen = vList ? vList.length : 0;
+      if (vLen > prof.maxVariantsAtBlock) prof.maxVariantsAtBlock = vLen;
+      if (fnStat && vLen > fnStat.maxVariants) {
+        fnStat.maxVariants = vLen;
+        fnStat.maxVariantsBlockId = blockId;
+      }
+    }
 
     if (added) enqueueVariant(blockId, variantIdx);
   }
@@ -3219,10 +3386,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // forcing it to null.
   enqueue(cfg.entry, initialState, null);
 
-  // No iteration cap. The value lattice has finite height and
-  // the per-block variant set is bounded by the distinct
-  // (regs, heap) shapes reachable at that block, so the
-  // fixpoint terminates without an artificial limit.
+  const prof = (ctx && ctx.profiler) || null;
+  const fnStat = prof ? prof.byFn.get(fn.id) : null;
+  const budget = (ctx && ctx.budget) || null;
+
+  // No built-in iteration cap (see D14). The value lattice has finite height
+  // and the per-block variant set is bounded structurally; only an opt-in
+  // caller `options.budget` can stop the worklist early (raising BUDGET_EXCEEDED).
   while (pending.length > 0) {
     if (ctx && ctx.signal) {
       checkAborted(ctx.signal);
@@ -3230,6 +3400,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
     const { blockId, variantIdx } = pending.shift();
     queuedKeys.delete(makeKey(blockId, variantIdx));
+    if (budget && checkBudget(budget, fn, blockId, true)) break;
+    if (prof) {
+      prof.totalSteps++;
+      if (fnStat) fnStat.steps++;
+    }
 
     const block = cfg.blocks.get(blockId);
     if (!block) continue;
@@ -3368,7 +3543,37 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               if (instr.thisArg != null) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.thisArg));
               if (instr.args) for (let argi = 0; argi < instr.args.length; argi++) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.args[argi]));
             }
-            if (ctx._hasRefinements && instr.args) {
+            const isAnalyzedOrPureReadCall = (() => {
+              if (instr.op !== OP.CALL || !calleeVal) return false;
+              const cvs = D.disjunctVariants(calleeVal);
+              if (cvs.length === 0) return false;
+              for (let ci = 0; ci < cvs.length; ci++) {
+                const cv = cvs[ci];
+                if (!cv) return false;
+                if (cv.kind === D.V.CLOSURE) continue;
+                if (cv.kind === D.V.BOUND_METHOD) {
+                  const m = cv.methodName;
+                  const o = cv.ownerType;
+                  const ns = cv.namespaceName;
+                  if ((m === 'isArray' && (o === 'GlobalArrayCtor' || o === 'Array' || ns === 'Array')) ||
+                      ((m === 'toString' || m === 'hasOwnProperty' || m === 'propertyIsEnumerable' || m === 'isPrototypeOf') && o === 'Object') ||
+                      ((m === 'getPrototypeOf' || m === 'keys' || m === 'getOwnPropertyNames' || m === 'getOwnPropertySymbols' || m === 'hasOwn' || m === 'is') &&
+                        (o === 'GlobalObjectCtor' || o === 'Object' || ns === 'Object'))) {
+                    continue;
+                  }
+                  if (m === 'call' && o === 'Function' && instr.thisArg != null) {
+                    const fnRecv = D.getReg(curState, instr.thisArg);
+                    if (fnRecv && fnRecv.kind === D.V.BOUND_METHOD && fnRecv.ownerType === 'Object' &&
+                        (fnRecv.methodName === 'toString' || fnRecv.methodName === 'hasOwnProperty' || fnRecv.methodName === 'propertyIsEnumerable')) {
+                      continue;
+                    }
+                  }
+                }
+                return false;
+              }
+              return true;
+            })();
+            if (!isAnalyzedOrPureReadCall && ctx._hasRefinements && instr.args) {
               for (let argi = 0; argi < instr.args.length; argi++) {
                 const av = D.getReg(curState, instr.args[argi]);
                 if (av && av.refinedProps) { dropRefinements = true; break; }

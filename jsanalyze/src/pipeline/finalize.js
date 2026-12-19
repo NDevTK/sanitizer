@@ -21,7 +21,7 @@ const {
   remapLocationField,
   collectHtmlResources,
 } = require('./prepare.js');
-const { checkAborted } = require('./context.js');
+const { checkAborted, checkBudget, finalizeProfilerStats } = require('./context.js');
 
 // Iteratively join two trace-projected Values while preserving `.props` and
 // `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
@@ -483,17 +483,33 @@ function collectDynamicHtmlWriteResources(trace) {
   }
 }
 
-async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal) {
+async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler) {
   const activeSignal = signal || (options && options.signal) || null;
+  const finalizeStart = profiler ? Date.now() : 0;
   checkAborted(activeSignal);
-  if (!smtSkipped) {
+  let effectiveSmtTimeout = smtTimeoutMs;
+  let budgetSkippedSmt = false;
+  if (budgetState) {
+    if (budgetState.exceeded) {
+      budgetSkippedSmt = true;
+    } else if (budgetState.deadlineMs != null) {
+      const rem = budgetState.deadlineMs - Date.now();
+      if (rem <= 0) {
+        checkBudget(budgetState, null, null, false);
+        budgetSkippedSmt = true;
+      } else if (rem < effectiveSmtTimeout) {
+        effectiveSmtTimeout = rem;
+      }
+    }
+  }
+  if (!smtSkipped && !budgetSkippedSmt) {
     await activeSolver.refuteTrace(trace, {
-      timeoutMs: smtTimeoutMs,
+      timeoutMs: effectiveSmtTimeout,
       assumptions,
       signal: activeSignal,
     });
     checkAborted(activeSignal);
-  } else {
+  } else if (smtSkipped) {
     assumptions.raise(
       REASONS.SMT_SKIPPED,
       'Z3 post-pass refutation skipped because consumer accepted smt-skipped',
@@ -526,6 +542,11 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
   }
   if (trace.rejectedAssumptions.length > 0) {
     trace.partial = true;
+  }
+
+  if (profiler) {
+    profiler.stages.finalizeMs = Date.now() - finalizeStart;
+    trace.stats = finalizeProfilerStats(profiler, budgetState);
   }
 
   // A library does not write to the console. Warnings are data

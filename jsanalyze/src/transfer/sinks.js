@@ -775,6 +775,8 @@ function createSinks(deps) {
     if (ctx.taintEnabled === false) return;
     if (!value || !value.labels || value.labels.size === 0) return;
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
+    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
     if (isFromTrustedOrigin(ctx, value)) return;
     // A flow is dropped only when the value's sanitizer / guard facts
     // PROVE it inert for this sink class (see src/taint-facts.js): the
@@ -1664,6 +1666,8 @@ function createSinks(deps) {
       xhrExtraKey;
     if (resolvedMeta && resolvedMeta.effect) {
       ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
+      ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+      ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
     }
     const prev = ctx._callsByKey.get(ck);
     if (prev) {
@@ -1801,6 +1805,8 @@ function createSinks(deps) {
     }
     if (!domType) return;
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
+    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
     if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
       ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
@@ -1858,6 +1864,8 @@ function createSinks(deps) {
     }
     if (!domType) return;
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
+    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
     if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
     const prev = ctx._domMutationsByKey.get(dk);

@@ -117,7 +117,15 @@ function refineForBranch(state, condReg, defs, taken, db, fromBlock, blocks, cur
     } else {
       const s1 = operands.pop();
       const s0 = operands.pop();
-      operands.push((s0 === op.base && s1 === op.base) ? op.base : D.joinStates(s0, s1, db));
+      if (s0 === op.base && s1 === op.base) {
+        operands.push(op.base);
+      } else {
+        const d0 = refinementContradicts(op.base, s0);
+        const d1 = refinementContradicts(op.base, s1);
+        if (d0 && !d1) operands.push(s1);
+        else if (d1 && !d0) operands.push(s0);
+        else operands.push(D.joinStates(s0, s1, db));
+      }
     }
   }
   return operands.pop();
@@ -159,9 +167,12 @@ const NON_ARRAY_OPAQUE_TYPES = new Set([
 
 function isDefiniteArray(state, v) {
   if (!v || v.kind === D.V.BOTTOM) return false;
-  if (v.kind === D.V.OBJECT && v.objId && state && state.heap) {
-    const cell = D.overlayGet(state.heap, v.objId);
-    return !!(cell && cell.kind === 'Array');
+  if (v.kind === D.V.OBJECT && v.objId) {
+    if (v.objId === 'builtin:Array.prototype') return true;
+    if (state && state.heap) {
+      const cell = D.overlayGet(state.heap, v.objId);
+      return !!(cell && cell.kind === 'Array');
+    }
   }
   return v.kind === D.V.OPAQUE && v.typeName === 'Array';
 }
@@ -172,9 +183,12 @@ function isDefiniteNonArray(state, v) {
       v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) {
     return true;
   }
-  if (v.kind === D.V.OBJECT && v.objId && state && state.heap) {
-    const cell = D.overlayGet(state.heap, v.objId);
-    if (cell && cell.kind !== 'Array' && cell.kind !== 'Proxy') return true;
+  if (v.kind === D.V.OBJECT && v.objId) {
+    if (v.objId === 'builtin:Array.prototype') return false;
+    if (state && state.heap) {
+      const cell = D.overlayGet(state.heap, v.objId);
+      if (cell && cell.kind !== 'Array' && cell.kind !== 'Proxy') return true;
+    }
   }
   if (v.kind === D.V.OPAQUE && v.typeName && NON_ARRAY_OPAQUE_TYPES.has(v.typeName)) {
     return true;
@@ -221,6 +235,9 @@ function exactObjectToStringTag(state, v, ctx) {
   }
   if (v.kind === D.V.OBJECT && v.objId && state && state.heap) {
     const cell = D.overlayGet(state.heap, v.objId);
+    if (v.objId === 'builtin:Array.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Array]';
+    }
     if (!cell || cell.kind === 'Proxy' || D.cellMeta(cell, 'opaqueSource')) return null;
     if (hasCustomToStringTag(cell)) return null;
     if (cell.protoUnknown || cell.protos) return null;
@@ -269,7 +286,7 @@ function narrowSingleByTruthiness(v, taken) {
     }
     if (formulaOverride) {
       out = D.withFormula(out, formulaOverride);
-    } else if (v.formula) {
+    } else if (v.formula && !(out.kind === D.V.CONCRETE && (out.value === null || out.value === undefined))) {
       out = D.withFormula(out, v.formula);
     }
     return out;
@@ -331,6 +348,9 @@ function narrowSingleByTruthiness(v, taken) {
       if (!v.typeName && !v.domCell && !v.boundCall && !v.entityId && !v.formula) {
         return preserveMeta(D.oneOf(FALSY_PRIMITIVES, null, v.provenance, v.labels), null);
       }
+    } else if (!v.typeName && !v.notNull) {
+      // ECMA-262 §7.1.2: ToBoolean(null) is false, so any truthy value is !== null.
+      return Object.freeze(Object.assign({}, v, { notNull: true }));
     }
   }
   return v;
@@ -490,7 +510,7 @@ function narrowDisjunctByProp(state, defs, blocks, varReg, keepFieldFn) {
 // Therefore proving `obj[key]` is falsy (`!obj[key]`), `=== undefined`,
 // `== null`, or `typeof obj[key] === 'undefined'` proves primitive `key` is
 // `!__proto__` and `!constructor`.
-function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx) {
+function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUndefinedOnly) {
   if (objReg == null || keyReg == null || !state || !state.heap) return state;
   const objVal = D.getReg(state, objReg);
   const keyVal = D.getReg(state, keyReg);
@@ -518,78 +538,127 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx) {
   }
   const objVars = D.disjunctVariants(objVal);
   if (objVars.length === 0) return state;
-  let excludeProto = true;
-  let excludeCtor = true;
+  let protoInheritedOk = true;
+  let ctorInheritedOk = true;
   if (ctx && ctx._tamperedMethodNames) {
-    if (ctx._tamperedMethodNames.has('__proto__')) excludeProto = false;
-    if (ctx._tamperedMethodNames.has('constructor')) excludeCtor = false;
+    if (ctx._tamperedMethodNames.has('__proto__')) protoInheritedOk = false;
+    if (ctx._tamperedMethodNames.has('constructor')) ctorInheritedOk = false;
   }
+  const cwAllowsKey = (c, fact) => {
+    const cw = D.cellMeta(c, 'computedWrite');
+    if (!cw) return true;
+    if (D.truthiness(cw) === true) return true;
+    const cwKey = D.cellMeta(c, 'computedWriteKey');
+    const cwKeyVars = cwKey ? D.disjunctVariants(cwKey) : [];
+    return cwKeyVars.length > 0 &&
+      cwKeyVars.every(kv => kv && kv.sanitizedFor && kv.sanitizedFor.has(fact));
+  };
   const checkProtoCell = (protoId) => {
     const pc = D.overlayGet(state.heap, protoId);
     if (!pc) return;
-    if (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'computedWrite') ||
-        D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource')) {
-      excludeProto = false;
-      excludeCtor = false;
+    if (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened') ||
+        D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'hasDeletedProp')) {
+      protoInheritedOk = false;
+      ctorInheritedOk = false;
       return;
     }
+    if (!cwAllowsKey(pc, '!__proto__')) protoInheritedOk = false;
+    if (!cwAllowsKey(pc, '!constructor')) ctorInheritedOk = false;
     if ((pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, '__proto__')) ||
         (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, '__proto__'))) {
-      excludeProto = false;
+      protoInheritedOk = false;
     }
     if ((pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, 'constructor')) ||
         (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, 'constructor'))) {
-      excludeCtor = false;
+      ctorInheritedOk = false;
     }
   };
   checkProtoCell('builtin:Object.prototype');
-  let sawArray = false;
-  for (let oi = 0; oi < objVars.length && (excludeProto || excludeCtor); oi++) {
+  let excludeProto = true;
+  let excludeCtor = true;
+  let excludePrototype = true;
+  let sawArrayProtoInherited = false;
+  let sawArrayCtorInherited = false;
+  const ownDefTruthy = (cell, k, fact) => {
+    if (!cell || cell.kind === 'Proxy' || !cell.fields) return false;
+    if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') ||
+        D.cellMeta(cell, 'hasDeletedProp')) return false;
+    if (!cwAllowsKey(cell, fact)) return false;
+    if (!Object.prototype.hasOwnProperty.call(cell.fields, k)) return false;
+    if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) return false;
+    if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, k)) return false;
+    return D.truthiness(cell.fields[k]) === true;
+  };
+  for (let oi = 0; oi < objVars.length && (excludeProto || excludeCtor || excludePrototype); oi++) {
     const ov = objVars[oi];
     if (!ov || ov.kind === D.V.BOTTOM) continue;
-    if (ov.kind !== D.V.OBJECT || !ov.objId || ov.objId.startsWith('builtin:')) {
-      excludeProto = false; excludeCtor = false; break;
+    if (ov.kind !== D.V.OBJECT || !ov.objId) {
+      excludeProto = false; excludeCtor = false; excludePrototype = false; break;
+    }
+    if (ov.objId === 'builtin:Object.prototype') {
+      // `Object.prototype.__proto__` is `null` (not `undefined`, but falsy),
+      // while `Object.prototype.constructor` is truthy `%Object%`.
+      if (!strictUndefinedOnly || !protoInheritedOk) excludeProto = false;
+      if (!ctorInheritedOk) excludeCtor = false;
+      excludePrototype = false;
+      continue;
+    }
+    if (ov.objId === 'builtin:Array.prototype') {
+      if (!protoInheritedOk) excludeProto = false;
+      if (!ctorInheritedOk) excludeCtor = false;
+      sawArrayProtoInherited = true;
+      sawArrayCtorInherited = true;
+      excludePrototype = false;
+      continue;
+    }
+    if (ov.objId.startsWith('builtin:')) {
+      excludeProto = false; excludeCtor = false; excludePrototype = false; break;
     }
     const cell = D.overlayGet(state.heap, ov.objId);
-    if (!cell || cell.kind === 'Proxy' || cell.nullProto || cell.protoUnknown ||
+    if (!cell || cell.kind === 'Proxy' ||
         (cell.kind !== 'Object' && cell.kind !== 'object' && cell.kind !== 'Array')) {
-      excludeProto = false; excludeCtor = false; break;
+      excludeProto = false; excludeCtor = false; excludePrototype = false; break;
+    }
+    if (excludePrototype && !ownDefTruthy(cell, 'prototype', '!prototype')) {
+      excludePrototype = false;
     }
     const protos = D.cellProtos(cell);
-    if (protos.some(p => p === null)) { excludeProto = false; excludeCtor = false; break; }
     const isArr = cell.kind === 'Array';
-    if (isArr) sawArray = true;
-    const inheritsObjProto = protos.length === 0 ||
-      (isArr
-        ? protos.every(p => p === 'builtin:Array.prototype' || p === 'builtin:Object.prototype')
-        : protos.every(p => p === 'builtin:Object.prototype'));
-    if (!inheritsObjProto) { excludeProto = false; excludeCtor = false; break; }
-    if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any')) {
-      excludeProto = false; excludeCtor = false; break;
-    }
-    const cw = D.cellMeta(cell, 'computedWrite');
-    if (cw) {
-      const cwTruthy = D.truthiness(cw) === true;
-      if (!cwTruthy) {
-        const cwKey = D.cellMeta(cell, 'computedWriteKey');
-        const cwKeyVars = cwKey ? D.disjunctVariants(cwKey) : [];
-        const cwExcludes = (fact) => cwKeyVars.length > 0 &&
-          cwKeyVars.every(kv => kv && kv.sanitizedFor && kv.sanitizedFor.has(fact));
-        if (!cwExcludes('!__proto__')) excludeProto = false;
-        if (!cwExcludes('!constructor')) excludeCtor = false;
+    const inheritsObjProto = !cell.nullProto && !cell.protoUnknown &&
+      !protos.some(p => p === null) &&
+      (protos.length === 0 ||
+        (isArr
+          ? protos.every(p => p === 'builtin:Array.prototype' || p === 'builtin:Object.prototype')
+          : protos.every(p => p === 'builtin:Object.prototype'))) &&
+      !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'any');
+    if (excludeProto && !ownDefTruthy(cell, '__proto__', '!__proto__')) {
+      const shadowed = (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, '__proto__')) ||
+        (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, '__proto__'));
+      if (!protoInheritedOk || !inheritsObjProto || shadowed || !cwAllowsKey(cell, '!__proto__')) {
+        excludeProto = false;
+      } else if (isArr) {
+        sawArrayProtoInherited = true;
       }
     }
-    if (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, '__proto__')) excludeProto = false;
-    if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, '__proto__')) excludeProto = false;
-    if (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, 'constructor')) excludeCtor = false;
-    if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, 'constructor')) excludeCtor = false;
+    if (excludeCtor && !ownDefTruthy(cell, 'constructor', '!constructor')) {
+      const shadowed = (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, 'constructor')) ||
+        (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, 'constructor'));
+      if (!ctorInheritedOk || !inheritsObjProto || shadowed || !cwAllowsKey(cell, '!constructor')) {
+        excludeCtor = false;
+      } else if (isArr) {
+        sawArrayCtorInherited = true;
+      }
+    }
   }
-  if (sawArray && (excludeProto || excludeCtor)) {
+  if (sawArrayProtoInherited || sawArrayCtorInherited) {
     checkProtoCell('builtin:Array.prototype');
+    if (sawArrayProtoInherited && !protoInheritedOk) excludeProto = false;
+    if (sawArrayCtorInherited && !ctorInheritedOk) excludeCtor = false;
   }
   const facts = [];
   if (excludeProto) facts.push('!__proto__');
   if (excludeCtor) facts.push('!constructor');
+  if (excludePrototype) facts.push('!prototype');
   if (facts.length === 0) return state;
   return addGuardFacts(state, defs, keyReg, D.freezeSet(facts));
 }
@@ -1193,18 +1262,39 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       }
     }
   }
-  // Array.isArray(x) disjunct narrowing (ECMA-262 §23.1.2.2):
-  if (def.op === OP.CALL && def.methodName === 'isArray' &&
-      def.thisArg != null && def.args && def.args.length >= 1 &&
+  // Array.isArray(x) / detached `var m = Array.isArray; m(x)` narrowing (ECMA-262 §23.1.2.2):
+  if (def.op === OP.CALL && def.args && def.args.length >= 1 &&
       !calleeIsUserFunction(state, def) && !builtinMethodTampered(ctx, state, def)) {
-    const recvVal = D.getReg(state, def.thisArg);
-    if (recvVal && recvVal.typeName === 'GlobalArrayCtor') {
+    let isArrayCall = false;
+    if (def.methodName === 'isArray' && def.thisArg != null) {
+      const recvVal = D.getReg(state, def.thisArg);
+      if (recvVal && recvVal.typeName === 'GlobalArrayCtor') isArrayCall = true;
+    } else if (def.callee != null && !def.methodName) {
+      const calleeVal = D.getReg(state, def.callee);
+      if (calleeVal && calleeVal.kind === D.V.BOUND_METHOD &&
+          calleeVal.methodName === 'isArray' &&
+          (calleeVal.ownerType === 'GlobalArrayCtor' || calleeVal.ownerType === 'Array' ||
+           calleeVal.namespaceName === 'Array')) {
+        isArrayCall = true;
+      }
+    }
+    if (isArrayCall) {
       const targetReg = def.args[0];
       const targetVal = D.getReg(state, targetReg);
-      const tagOpaqueArray = (vv) => {
-        if (!curTaken || !vv || vv.kind !== D.V.OPAQUE ||
-            (vv.typeName && vv.typeName !== 'Object') || vv.domCell) return vv;
-        return Object.freeze(Object.assign({}, vv, { typeName: 'Array' }));
+      const narrowOpaqueArray = (vv) => {
+        if (!vv || vv.kind !== D.V.OPAQUE || vv.domCell) return vv;
+        if (curTaken) {
+          if (vv.notArray) return D.bottom();
+          if (vv.typeName && vv.typeName !== 'Object') return vv;
+          const copy = Object.assign({}, vv, { typeName: 'Array' });
+          if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+          if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+          return Object.freeze(copy);
+        }
+        if ((!vv.typeName || vv.typeName === 'Object') && !vv.notArray) {
+          return Object.freeze(Object.assign({}, vv, { notArray: true }));
+        }
+        return vv;
       };
       if (targetVal && targetVal.kind === D.V.DISJUNCT && Array.isArray(targetVal.variants)) {
         const kept = [];
@@ -1212,9 +1302,9 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         for (let i = 0; i < targetVal.variants.length; i++) {
           const vv = targetVal.variants[i];
           if (curTaken ? !isDefiniteNonArray(state, vv) : !isDefiniteArray(state, vv)) {
-            const nv = tagOpaqueArray(vv);
+            const nv = narrowOpaqueArray(vv);
             if (nv !== vv) changed = true;
-            kept.push(nv);
+            if (nv && nv.kind !== D.V.BOTTOM) kept.push(nv);
           } else {
             changed = true;
           }
@@ -1224,11 +1314,12 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           state = D.setReg(state, targetReg, narrowed);
           return refineClosureCellIfRead(state, defs, targetReg, narrowed);
         }
-      } else if (curTaken && targetVal && targetVal.kind === D.V.OPAQUE &&
-                 (!targetVal.typeName || targetVal.typeName === 'Object') && !targetVal.domCell) {
-        const narrowed = tagOpaqueArray(targetVal);
-        state = D.setReg(state, targetReg, narrowed);
-        return refineClosureCellIfRead(state, defs, targetReg, narrowed);
+      } else if (targetVal && targetVal.kind === D.V.OPAQUE && !targetVal.domCell) {
+        const narrowed = narrowOpaqueArray(targetVal);
+        if (narrowed !== targetVal) {
+          state = D.setReg(state, targetReg, narrowed);
+          return refineClosureCellIfRead(state, defs, targetReg, narrowed);
+        }
       }
     }
   }
@@ -2033,7 +2124,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (wantEq && lit === 'undefined' && !innerBottom) {
       const innerDef = defs.get(innerReg);
       if (innerDef && innerDef.op === OP.GET_INDEX) {
-        state = refineKeyNotInheritedSpecial(state, defs, innerDef.object, innerDef.key, ctx);
+        state = refineKeyNotInheritedSpecial(state, defs, innerDef.object, innerDef.key, ctx, true);
       }
     }
     return state;
@@ -2063,7 +2154,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   if (varDef && varDef.op === OP.GET_INDEX &&
       ((isEq && taken) || (isNeq && !taken)) &&
       (lit === undefined || lit === null)) {
-    state = refineKeyNotInheritedSpecial(state, defs, varDef.object, varDef.key, ctx);
+    const strictUndef = (op === '===' || op === '!==') && lit === undefined;
+    state = refineKeyNotInheritedSpecial(state, defs, varDef.object, varDef.key, ctx, strictUndef);
   }
 
   // Loose equality against `null` / `undefined` (`x != null`, `x == undefined`)
@@ -2342,8 +2434,10 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           if (v.sanitizedFor) o = D.withSanitizedFor(o, v.sanitizedFor);
           const extra = { strPattern: Object.freeze({ prefix: lit, suffix: '', exactLength: lit.length }) };
           if (v.jsonDecoded) extra.jsonDecoded = true;
+          if (v.jsonOrProto) extra.jsonOrProto = true;
           if (v.singletonKeyId) extra.singletonKeyId = v.singletonKeyId;
           if (v.ownKeyOf) extra.ownKeyOf = v.ownKeyOf;
+          if (v.forInOf) extra.forInOf = v.forInOf;
           return Object.freeze(Object.assign({}, o, extra));
         }
         let c = D.concrete(lit, litType === 'null' || litType === 'undefined' ? undefined : litType, v.provenance, v.labels);
@@ -3020,6 +3114,70 @@ function peelStringIdentityReg(state, defs, reg) {
   return innerReg;
 }
 
+function getIndexByKeyMap(defs) {
+  if (!defs) return null;
+  if (defs._getIndexByKey !== undefined) return defs._getIndexByKey;
+  let map = null;
+  for (const [dest, d] of defs) {
+    if (d && d.op === OP.GET_INDEX && !d.superProp && d.key != null) {
+      if (!map) map = new Map();
+      let arr = map.get(d.key);
+      if (!arr) { arr = []; map.set(d.key, arr); }
+      arr.push(dest);
+    }
+  }
+  defs._getIndexByKey = map;
+  return map;
+}
+
+// Retrospectively narrow live `y = t[k]` results when `k` is subsequently
+// proven `!== '__proto__'`, `!== 'constructor'`, or `!== 'prototype'`.
+// Sound because `implicitProtoKey` is attached ONLY when `k` is a primitive
+// key and no own/prototype field or computed write produced that variant, so
+// the variant could have arisen at `GET_INDEX(t, k)` iff `ToPropertyKey(k)`
+// equaled that special name (independent of any later mutations to `t`).
+function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
+  if (!state || !defs || keyReg == null || !tokens) return state;
+  const exProto = tokens.has('!__proto__');
+  const exCtor = tokens.has('!constructor');
+  const exPrototype = tokens.has('!prototype');
+  if (!exProto && !exCtor && !exPrototype) return state;
+  const byKey = getIndexByKeyMap(defs);
+  if (!byKey) return state;
+  const deps = byKey.get(keyReg);
+  if (!deps || deps.length === 0) return state;
+  const isExcluded = (v) => !!(v && v.implicitProtoKey && (
+    (exProto && v.implicitProtoKey === '__proto__') ||
+    (exCtor && v.implicitProtoKey === 'constructor') ||
+    (exPrototype && v.implicitProtoKey === 'prototype')
+  ));
+  for (let i = 0; i < deps.length; i++) {
+    const depReg = deps[i];
+    const dv = D.getReg(state, depReg);
+    if (!dv || dv.kind === D.V.BOTTOM) continue;
+    if (dv.kind === D.V.DISJUNCT && Array.isArray(dv.variants)) {
+      let dropped = false;
+      const kept = [];
+      for (let vi = 0; vi < dv.variants.length; vi++) {
+        const vv = dv.variants[vi];
+        if (isExcluded(vv)) dropped = true;
+        else kept.push(vv);
+      }
+      if (dropped) {
+        const nextDv = kept.length === 0
+          ? D.bottom()
+          : (kept.length === 1 ? kept[0] : D.disjunct(kept, dv.provenance));
+        state = D.setReg(state, depReg, nextDv);
+        state = refineClosureCellIfRead(state, defs, depReg, nextDv);
+      }
+    } else if (isExcluded(dv)) {
+      state = D.setReg(state, depReg, D.bottom());
+      state = refineClosureCellIfRead(state, defs, depReg, D.bottom());
+    }
+  }
+  return state;
+}
+
 // Add guard-established fact tokens to the tainted value in `reg` (and
 // to the property it was read from, so re-reads inside the guarded
 // branch see them), peeling untampered primitive-string identity calls.
@@ -3048,6 +3206,7 @@ function addGuardFacts(state, defs, reg, tokens) {
       state = D.setReg(state, curReg, next);
       state = refineClosureCellIfRead(state, defs, curReg, next);
     }
+    state = refineImplicitProtoKeyReads(state, defs, curReg, add);
     curReg = peelStringIdentityReg(state, defs, curReg);
   }
   return state;
@@ -3455,6 +3614,7 @@ function refinementContradicts(original, refined) {
 module.exports = {
   refineForBranch,
   refineClosureCellIfRead,
+  refineImplicitProtoKeyReads,
   noteMethodTamper,
   refinementContradicts,
   resolveDynRef,

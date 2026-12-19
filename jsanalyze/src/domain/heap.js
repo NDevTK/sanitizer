@@ -10,6 +10,7 @@ const { freezeSet } = require('../immutable.js');
 const SMT = require('../smt.js');
 const {
   bottom,
+  concrete,
   interval,
   join,
   widen,
@@ -437,11 +438,12 @@ function guardedFieldFormula(fa, fb, pathA, pathB) {
   const da = symbolicDenotation(fa);
   const db = symbolicDenotation(fb);
   if (!da || !db) return null;
+  const { diffA, diffB } = SMT.diffPathPrefix(pathA, pathB);
   let ite = null;
-  if (SMT.hasSym(pathA) && !pathA.incompatible) {
-    ite = SMT.mkIte(pathA, da, db);
-  } else if (SMT.hasSym(pathB) && !pathB.incompatible) {
-    ite = SMT.mkIte(pathB, db, da);
+  if (diffA && SMT.hasSym(diffA) && !diffA.incompatible) {
+    ite = SMT.mkIte(diffA, da, db);
+  } else if (diffB && SMT.hasSym(diffB) && !diffB.incompatible) {
+    ite = SMT.mkIte(diffB, db, da);
   }
   if (!ite || ite.incompatible) return null;
   return ite;
@@ -690,6 +692,25 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       else delete cell.meta;
       sameAsA = false;
     }
+  }
+  if (isWidening && isArrKind && fields && fields.length &&
+      fields.length.kind === V.INTERVAL && fields.length.hi === Infinity &&
+      !(cell.meta && cell.meta.widened)) {
+    let elemJoin = (cell.meta && cell.meta.any) || null;
+    for (const fk in fields) {
+      if (fk === 'length') continue;
+      if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+        const fv = fields[fk];
+        if (fv && fv.kind !== V.BOTTOM) {
+          elemJoin = elemJoin ? widen(elemJoin, fv, db) : fv;
+        }
+      }
+    }
+    const nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : Object.create(null);
+    nextMeta.widened = concrete(true, 'boolean', origin);
+    if (elemJoin) nextMeta.any = elemJoin;
+    cell.meta = Object.freeze(nextMeta);
+    sameAsA = false;
   }
   const defaultBuiltinProto = (c) => {
     if (!c || c.isDomCell || c.classChain) return null;
