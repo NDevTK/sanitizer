@@ -790,8 +790,13 @@ function concatPair(db, da, dbb) {
     u = e !== null ? e : 'B';
     uAscii = !!(fb && fb.has(U_ASCII));
   } else if (u !== 'O' && u !== 'S') {
-    u = 'B';
-    uAscii = false;
+    const after = urlAfterArbitrary(u);
+    if (after === 'B') {
+      u = 'B';
+      uAscii = false;
+    } else {
+      u = after;
+    }
   }
   if (u !== 'B') {
     out.add(U_PREFIX + u);

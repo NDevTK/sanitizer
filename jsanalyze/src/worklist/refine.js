@@ -1028,14 +1028,6 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (hasOwnObjReg != null && hasOwnKeyReg != null) {
       const hasOwnObjVal = D.getReg(state, hasOwnObjReg);
       let nextState = state;
-      const ownKeys = extractExactConcreteObjectKeys(
-        nextState, hasOwnObjVal, { includeProto: false }
-      );
-      if (ownKeys !== null) {
-        nextState = refineByConcreteAllowlist(nextState, defs, hasOwnKeyReg, ownKeys, { coerceToString: true });
-        const refinedKey = D.getReg(nextState, hasOwnKeyReg);
-        if (refinedKey && refinedKey.kind === D.V.BOTTOM) return nextState;
-      }
       const hasOwnKeyVal = D.getReg(nextState, hasOwnKeyReg);
       // ECMA-262 §7.1.19: `ToPropertyKey(k)` is pure/deterministic only when `k`
       // is already a primitive (an object with a stateful `toString()` could
@@ -1055,6 +1047,16 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         }
         return false;
       });
+      if (hasOwnKeyIsPrim) {
+        const ownKeys = extractExactConcreteObjectKeys(
+          nextState, hasOwnObjVal, { includeProto: false }
+        );
+        if (ownKeys !== null) {
+          nextState = refineByConcreteAllowlist(nextState, defs, hasOwnKeyReg, ownKeys, { coerceToString: true });
+          const refinedKey = D.getReg(nextState, hasOwnKeyReg);
+          if (refinedKey && refinedKey.kind === D.V.BOTTOM) return nextState;
+        }
+      }
       if (hasOwnKeyIsPrim && hasOwnObjVal && nextState.heap) {
         const objVars = D.disjunctVariants(hasOwnObjVal);
         if (objVars.length > 0) {
@@ -1063,6 +1065,20 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           for (let oi = 0; oi < objVars.length && allPlain; oi++) {
             const ov = objVars[oi];
             if (!ov || ov.kind === D.V.BOTTOM) continue;
+            // ECMA-262 §20.1.3.2 + §7.1.18 (ToObject) + §10.4.3 (StringGetOwnProperty):
+            // null/undefined throw TypeError; Number/Boolean/Symbol/BigInt wrappers
+            // have zero own properties; String wrappers only have own "length" and
+            // integer indices — none can ever have own __proto__/constructor/prototype.
+            if (ov.kind === D.V.CONCRETE && (ov.value === null || (typeof ov.value !== 'object' && typeof ov.value !== 'function'))) continue;
+            if (ov.kind === D.V.ONE_OF && Array.isArray(ov.values) &&
+                ov.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'))) continue;
+            if (ov.kind === D.V.INTERVAL || ov.kind === D.V.STR_PATTERN) continue;
+            if (ov.kind === D.V.OPAQUE && (
+                ov.typeName === 'String' || ov.typeName === 'string' ||
+                ov.typeName === 'Number' || ov.typeName === 'number' ||
+                ov.typeName === 'Boolean' || ov.typeName === 'boolean' ||
+                ov.typeName === 'Symbol' || ov.typeName === 'symbol' ||
+                ov.typeName === 'BigInt' || ov.typeName === 'bigint')) continue;
             if (ov.kind !== D.V.OBJECT || !ov.objId || ov.objId.startsWith('builtin:')) {
               allPlain = false;
               break;
@@ -1076,6 +1092,41 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
             const hasCw = !!D.cellMeta(hc, 'computedWrite');
             const cwKey = hasCw ? D.cellMeta(hc, 'computedWriteKey') : null;
             const cwKeyVars = cwKey ? D.disjunctVariants(cwKey) : [];
+            // ECMA-262 §10.1.9.1 + Annex B §B.2.2.1.2: a normal computed [[Set]]
+            // (`e[k] = v`) on an object whose [[Prototype]] chain always reaches
+            // an intact `Object.prototype.__proto__` accessor invokes the setter
+            // rather than creating an own `"__proto__"` data property. Only
+            // `Object.defineProperty` / computed object-literal / `fromEntries`
+            // (`definedOwnProto`), null-prototype chains, or a mutated
+            // `Object.prototype.__proto__` can introduce an own `"__proto__"`.
+            let canHaveOwnProtoViaCw = false;
+            if (hasCw) {
+              const opCell = D.overlayGet(nextState.heap, 'builtin:Object.prototype');
+              if (hc.nullProto || hc.protoUnknown || D.cellMeta(hc, 'definedOwnProto') ||
+                  (opCell && ((opCell.fields && Object.prototype.hasOwnProperty.call(opCell.fields, '__proto__')) ||
+                    D.cellMeta(opCell, 'hasDeletedProp') || D.cellMeta(opCell, 'computedWrite') ||
+                    D.cellMeta(opCell, 'opaqueSource')))) {
+                canHaveOwnProtoViaCw = true;
+              } else {
+                const pSeen = new Set([ov.objId]);
+                const pQueue = D.cellProtos(hc).slice();
+                for (let qi = 0; qi < pQueue.length && !canHaveOwnProtoViaCw; qi++) {
+                  const pid = pQueue[qi];
+                  if (pid === null) { canHaveOwnProtoViaCw = true; break; }
+                  if (pid === 'builtin:Object.prototype' || pSeen.has(pid)) continue;
+                  pSeen.add(pid);
+                  const pc = D.overlayGet(nextState.heap, pid);
+                  if (!pc || pc.nullProto || pc.protoUnknown ||
+                      (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, '__proto__')) ||
+                      D.cellMeta(pc, 'definedOwnProto') || D.cellMeta(pc, 'opaqueSource')) {
+                    canHaveOwnProtoViaCw = true;
+                    break;
+                  }
+                  const nps = D.cellProtos(pc);
+                  for (let ni = 0; ni < nps.length; ni++) pQueue.push(nps[ni]);
+                }
+              }
+            }
             for (let i = 0; i < SPECIAL_KEY_NAMES.length; i++) {
               if (!absentMask[i]) continue;
               const sk = SPECIAL_KEY_NAMES[i];
@@ -1085,6 +1136,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
                 continue;
               }
               if (hasCw) {
+                if (sk === '__proto__' && !canHaveOwnProtoViaCw) continue;
                 const fact = '!' + sk;
                 const excluded = cwKeyVars.length > 0 &&
                   cwKeyVars.every(kv => kv && kv.sanitizedFor && kv.sanitizedFor.has(fact));
@@ -2180,6 +2232,41 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
       if (refinedSrc !== srcVal) {
         state = D.setReg(state, srcReg, refinedSrc);
         state = refineClosureCellIfRead(state, defs, srcReg, refinedSrc);
+      }
+      if ((varDef.methodName === 'toLowerCase' || varDef.methodName === 'toUpperCase') &&
+          isStringReceiver(refinedSrc)) {
+        const isLower = varDef.methodName === 'toLowerCase';
+        const canonical = isLower ? lit.toLowerCase() : lit.toUpperCase();
+        if (wantMatch) {
+          if (canonical !== lit) {
+            state = D.setReg(state, srcReg, D.bottom());
+            state = refineClosureCellIfRead(state, defs, srcReg, D.bottom());
+          } else if (/^[\x00-\x7f]*$/.test(lit)) {
+            // Exact Unicode case-folding preimage check across U+0000..U+10FFFF:
+            //   - toLowerCase(): only U+212A (Kelvin sign) maps non-ASCII -> 'k'.
+            //   - toUpperCase(): only U+00DF ('SS'), U+0131 ('I'), U+017F ('S'),
+            //     and U+FB00..U+FB06 ('FF','FI','FL','FFI','FFL','ST') map non-ASCII -> ASCII.
+            // For every other ASCII literal, every ECMAScript string satisfying
+            // `s[method]() === lit` is an ASCII case-variant of `lit`, sharing
+            // identical CHAR_TOKENS, WS_CHARS, numeric, and case-insensitive URL DFA states.
+            const pureAsciiPreimage = isLower
+              ? lit.indexOf('k') === -1
+              : (lit.indexOf('I') === -1 && lit.indexOf('S') === -1 &&
+                 lit.indexOf('FF') === -1 && lit.indexOf('FI') === -1 &&
+                 lit.indexOf('FL') === -1 && lit.indexOf('ST') === -1);
+            if (pureAsciiPreimage) {
+              const litFacts = TF.factsFromLiterals([lit]);
+              if (litFacts) state = addGuardFacts(state, defs, srcReg, litFacts);
+            }
+          }
+        } else if (canonical === lit) {
+          const sf = SPECIAL_KEY_FACT_SETS.get(lit.toLowerCase());
+          if (sf && lit === lit.toLowerCase() && isLower) {
+            state = addGuardFacts(state, defs, srcReg, sf);
+          } else if (sf && lit === lit.toUpperCase() && !isLower) {
+            state = addGuardFacts(state, defs, srcReg, sf);
+          }
+        }
       }
     }
   }

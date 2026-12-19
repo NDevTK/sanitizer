@@ -24,7 +24,7 @@ function createObjectBuiltins(deps) {
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries,
     inspectArrayCell, allocArrayFromValues, isCallableValue,
-    resolveDynRef, resolveOwnKeyRefToken,
+    resolveDynRef, resolveOwnKeyRefToken, coerceObjectToPrimitive,
   } = deps;
 
   function isConcreteRegex(v) {
@@ -1020,6 +1020,9 @@ function createObjectBuiltins(deps) {
                           const prevCw = D.cellMeta(tc, 'computedWrite');
                           const nextCw = prevCw ? D.join(prevCw, srcCw) : srcCw;
                           const cwMeta = { computedWrite: nextCw };
+                          if (D.cellMeta(sc, 'definedOwnProto')) {
+                            cwMeta.definedOwnProto = D.concrete(true, 'boolean', loc);
+                          }
                           const prevCwKey = D.cellMeta(tc, 'computedWriteKey');
                           const srcCwKey = D.cellMeta(sc, 'computedWriteKey');
                           if (prevCwKey || srcCwKey) {
@@ -1673,6 +1676,9 @@ function createObjectBuiltins(deps) {
               }
               if (!meta) meta = Object.create(null);
               meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, ev) : ev;
+              if (!(kv && kv.sanitizedFor && kv.sanitizedFor.has('!__proto__'))) {
+                meta.definedOwnProto = D.concrete(true, 'boolean', loc);
+              }
             }
           };
           const absorbPairEntry = (entry, weakOuter) => {
@@ -1698,6 +1704,7 @@ function createObjectBuiltins(deps) {
                 if (!meta) meta = Object.create(null);
                 const valE = D.opaque(reachedE.chainIds, null, loc, reachedE.labels);
                 meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valE) : valE;
+                meta.definedOwnProto = D.concrete(true, 'boolean', loc);
               }
             }
           };
@@ -1717,6 +1724,7 @@ function createObjectBuiltins(deps) {
                 if (web.kind === 'URLSearchParams') {
                   if (!meta) meta = Object.create(null);
                   meta.urlParamsBacked = D.concrete(true, 'boolean', loc);
+                  meta.definedOwnProto = D.concrete(true, 'boolean', loc);
                 } else {
                   objLabels = mergeLabelSets(objLabels, web.taintedLabels);
                 }
@@ -1737,6 +1745,7 @@ function createObjectBuiltins(deps) {
                   }
                   if (!meta) meta = Object.create(null);
                   meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, me.joinedVals) : me.joinedVals;
+                  meta.definedOwnProto = D.concrete(true, 'boolean', loc);
                 }
               } else if (c && (isGeneratorCell(iv, c) || isSetCell(iv, c))) {
                 if (c.entries) {
@@ -1780,6 +1789,7 @@ function createObjectBuiltins(deps) {
                 if (!meta) meta = Object.create(null);
                 const ov = D.opaque(reached.chainIds, null, loc, reached.labels);
                 meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, ov) : ov;
+                meta.definedOwnProto = D.concrete(true, 'boolean', loc);
               }
             }
           }
@@ -1797,7 +1807,16 @@ function createObjectBuiltins(deps) {
         }
         case 'hasOwn': {
           const objArg = unwrapPromiseValue(effectiveArgs[0]);
-          const keyArg = unwrapPromiseValue(effectiveArgs[1]);
+          let keyArg = unwrapPromiseValue(effectiveArgs[1]);
+          if (coerceObjectToPrimitive && keyArg &&
+              D.disjunctVariants(keyArg).some(kv => kv && kv.kind === D.V.OBJECT)) {
+            const kr = await coerceObjectToPrimitive(ctx, state, instr, keyArg, 'string', loc);
+            state = kr.state;
+            if (kr.threw) {
+              return { state, value: D.bottom(), threw: true, thrownValue: kr.thrownValue };
+            }
+            keyArg = kr.value;
+          }
           if (objArg && objArg.kind === D.V.OBJECT && objArg.objId) {
             const pc = D.overlayGet(state.heap, objArg.objId);
             if (pc && pc.kind === 'Proxy') {
@@ -3141,6 +3160,9 @@ function createObjectBuiltins(deps) {
                   ? (prevCwKey ? D.join(prevCwKey, keyMetaVal) : D.opaque([], 'String', loc))
                   : keyMetaVal;
                 updated = D.cellWithMeta(updated, 'computedWriteKey', nextCwKey);
+                if (receiver && !(keyVal && keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'))) {
+                  updated = D.cellWithMeta(updated, 'definedOwnProto', D.concrete(true, 'boolean', loc));
+                }
                 state = replaceHeapCell(state, tgt.objId, updated, true);
               }
             }
@@ -3519,13 +3541,23 @@ function createObjectBuiltins(deps) {
 
     // --- 4b1. Object.prototype.hasOwnProperty (`obj.hasOwnProperty(k)`) ---
     if (m === 'hasOwnProperty' && effectiveArgs.length >= 1) {
+      let keyArg = unwrapPromiseValue(effectiveArgs[0]);
+      if (coerceObjectToPrimitive && keyArg &&
+          D.disjunctVariants(keyArg).some(kv => kv && kv.kind === D.V.OBJECT)) {
+        const kr = await coerceObjectToPrimitive(ctx, state, instr, keyArg, 'string', loc);
+        state = kr.state;
+        if (kr.threw) {
+          return { state, value: D.bottom(), threw: true, thrownValue: kr.thrownValue };
+        }
+        keyArg = kr.value;
+      }
       if (tv && tv.kind === D.V.OBJECT && tv.objId) {
         const pc = D.overlayGet(state.heap, tv.objId);
         if (pc && pc.kind === 'Proxy') {
-          return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), [tv, effectiveArgs[0]], loc, weak, 'hasOwn');
+          return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), [tv, keyArg], loc, weak, 'hasOwn');
         }
       }
-      const resVal = evalObjectHasKey(state, tv, effectiveArgs[0], false, loc, ctx.typeDB);
+      const resVal = evalObjectHasKey(state, tv, keyArg, false, loc, ctx.typeDB);
       if (resVal) return { state, value: resVal };
     }
     // --- 4b1b. Object.prototype.propertyIsEnumerable (`obj.propertyIsEnumerable(k)`) ---

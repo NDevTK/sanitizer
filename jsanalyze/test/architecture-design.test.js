@@ -8731,6 +8731,195 @@ const tests = [
         'adversarial replace(/~/g, () => "") can forge "__proto__" from "__~proto__" and MUST flag (>= 1)');
     },
   },
+  {
+    name: 'design 72: D86 cyclic ToPrimitive O(V+E), nested latchJoin, jsonDecoded non-callability, Unicode case-fold preimage, & hasOwnProperty/dynIdx PutValue soundness',
+    async fn() {
+      // 1a. Cyclic widened-array ToPrimitive must complete in O(V+E) without factorial blowup
+      //     while preserving nested taint and custom toString() side effects.
+      const t0 = Date.now();
+      const rCyclic = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const raw = qs.get('v') || '';
+        let a = ['ok'];
+        let b = [raw];
+        for (let i = 0; i < 6; i++) {
+          if (qs.get('k' + i)) {
+            a = a.concat(b);
+            b = b.concat(a);
+          }
+        }
+        document.getElementById('out').innerHTML = '' + a;
+      `, { z3: false });
+      assert(Date.now() - t0 < 5000, 'cyclic widened-array ToPrimitive must stay fast (<5s)');
+      assertEqual(rCyclic.partial, false, 'cyclic widened-array ToPrimitive must not be partial');
+      assert(rCyclic.taintFlows.length >= 1, 'cyclic widened-array ToPrimitive must preserve nested taint');
+
+      // 1b. Adversarial: custom toString() side effect inside widened array MUST still execute.
+      const rCyclicSideEffect = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const raw = qs.get('v') || '';
+        let leaked = '';
+        const box = { toString() { leaked = raw; return 'safe'; } };
+        const arr = [];
+        for (let i = 0; i < 4; i++) {
+          if (qs.get('k' + i)) arr.push(box);
+        }
+        const s = '' + arr;
+        document.getElementById('out').innerHTML = leaked;
+      `, { z3: false });
+      assert(rCyclicSideEffect.taintFlows.length >= 1,
+        'widened array ToPrimitive must execute nested custom toString() side effects');
+
+      // 2. Nested non-exact inner loop inside outer exact loop preserves outer per-key precision.
+      const rNestedLatch = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const src = { safe: 'hello', bio: qs.get('bio') || '' };
+        const dst = {};
+        for (const k in src) {
+          let acc = src[k];
+          for (let j = 0; j < 20; j++) {
+            if (qs.get('flag')) acc = acc + '!';
+          }
+          dst[k] = acc;
+        }
+        document.getElementById('safe').innerHTML = dst.safe;
+        document.getElementById('unsafe').innerHTML = dst.bio;
+      `, { z3: false });
+      assertEqual(rNestedLatch.partial, false, 'nested latchJoin inside exact outer loop must not be partial');
+      assertEqual(rNestedLatch.taintFlows.length, 1,
+        'nested latchJoin must preserve outer exact loop separation (safe clean, bio tainted)');
+
+      // 3a. jsonDecoded non-callability (ECMA-262 §25.5.1): typeof x === 'function' / instanceof Function pruned.
+      const rJsonNonCall = await api.analyze(`
+        const data = JSON.parse(location.hash.slice(1));
+        if (typeof data === 'function') {
+          document.getElementById('a').innerHTML = data;
+        }
+        if (data instanceof Function) {
+          document.getElementById('b').innerHTML = data;
+        }
+      `, { z3: false });
+      assertEqual(rJsonNonCall.taintFlows.length, 0,
+        'JSON.parse() result cannot satisfy typeof === "function" or instanceof Function (0 flows)');
+
+      // 3b. Adversarial soundness: inherited prototype method (e.g. JSON.parse(s).slice) IS callable!
+      const rJsonProtoMethod = await api.analyze(`
+        const data = JSON.parse(location.hash.slice(1));
+        const fn = data.slice;
+        if (typeof fn === 'function') {
+          document.getElementById('out').innerHTML = data.slice(0);
+        }
+      `, { z3: false });
+      assert(rJsonProtoMethod.taintFlows.length >= 1,
+        'inherited prototype method read off JSON.parse() must remain callable (KNOWN_JSON_PROTO_PROPS)');
+
+      // 4a. Unicode case-fold preimage + concatPair urlAfterArbitrary: http/https scheme proven safe.
+      const rCaseUrl = await api.analyze({
+        'index.html': `<!DOCTYPE html><a id="safe" href="#"></a><a id="unsafe" href="#"></a><script>
+          const qs = new URLSearchParams(location.search);
+          const scheme = qs.get('scheme') || '';
+          const rest = qs.get('rest') || '';
+          if (scheme.toLowerCase() === 'http' || scheme.toLowerCase() === 'https') {
+            let out = '';
+            out += scheme + ':';
+            out += '//' + rest;
+            document.getElementById('safe').href = out;
+          }
+          if (scheme.toLowerCase() === 'HTTP') {
+            document.getElementById('safe').href = rest;
+          }
+          document.getElementById('unsafe').href = scheme + ':' + rest;
+        </script>`,
+      }, { z3: false });
+      assertEqual(rCaseUrl.taintFlows.length, 1,
+        'case-folded http/https + concatPair urlAfterArbitrary must prove safe link clean, prune impossible uppercase target, and flag unsafe link (1 flow)');
+
+      // 4b. Adversarial Unicode preimage soundness: toLowerCase() === 'ok' has non-ASCII preimage U+212A (Kelvin K),
+      //     and toUpperCase() === 'IS' has non-ASCII preimages U+0131 / U+017F -> must NOT over-narrow!
+      const rAdvUnicode = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const k = qs.get('k') || '';
+        const v = qs.get('v') || '';
+        if (k.toLowerCase() === 'ok' && k !== 'ok' && k !== 'OK' && k !== 'Ok' && k !== 'oK') {
+          document.getElementById('a').innerHTML = v;
+        }
+        if (k.toUpperCase() === 'IS' && k !== 'is' && k !== 'IS' && k !== 'Is' && k !== 'iS') {
+          document.getElementById('b').innerHTML = v;
+        }
+      `, { z3: false });
+      assertEqual(rAdvUnicode.taintFlows.length, 2,
+        'Unicode case-folding preimages U+212A (Kelvin) and U+0131/U+017F must remain reachable (2 flows)');
+
+      // 5a. hasOwnProperty + Annex B definedOwnProto + PutValue primitive dynIdx + pre-mutation prevDynEntry
+      //     (madlib-object-utils@0.1.8 patched loop pattern: 0 FP on ({}).polluted, 1 TP on target.polluted).
+      const rHasOwnSafe = await api.analyze(`
+        function setVal(i, l, u) {
+          var a, n, e;
+          for (a = ('' + i).split('.'), e = l, n = a.shift(); n;) {
+            if (n = n.replace('%2E', '.'), e[n] == null && (e[n] = {}), !e.hasOwnProperty(n)) return;
+            a.length === 0 && u != null && (e[n] = u), e = e[n], n = a.shift();
+          }
+        }
+        const qs = new URLSearchParams(location.search);
+        const target = {};
+        setVal(qs.get('path') || 'a.b', target, qs.get('val') || 'ok');
+        const out = {};
+        document.getElementById('safe').innerHTML = out.polluted || '';
+        document.getElementById('unsafe').innerHTML = target.polluted || '';
+      `, { z3: false });
+      assertEqual(rHasOwnSafe.partial, false, 'hasOwnProperty patched loop must not be partial');
+      assertEqual(rHasOwnSafe.taintFlows.length, 1,
+        'hasOwnProperty + Annex B definedOwnProto + PutValue dynIdx must prove ({}).polluted clean and flag target.polluted (1 flow)');
+
+      // 5b. Adversarial negative-soundness for definedOwnProto / nullProto / deleted __proto__ / fromEntries / stateful toString.
+      const advHasOwnCases = [
+        ['Object.defineProperty own __proto__', `
+          const qs = new URLSearchParams(location.search);
+          const k = qs.get('k') || 'a', v = qs.get('v') || 'x', e = {};
+          Object.defineProperty(e, k, { value: Object.prototype, enumerable: true, writable: true, configurable: true });
+          if (e.hasOwnProperty(k)) e[k].polluted = v;
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['Object.create(null) own __proto__', `
+          const qs = new URLSearchParams(location.search);
+          const k = qs.get('k') || 'a', v = qs.get('v') || 'x', e = Object.create(null);
+          e[k] = Object.prototype;
+          if (Object.prototype.hasOwnProperty.call(e, k)) e[k].polluted = v;
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['delete Object.prototype.__proto__', `
+          const qs = new URLSearchParams(location.search);
+          const k = qs.get('k') || 'a', v = qs.get('v') || 'x';
+          delete Object.prototype.__proto__;
+          const e = {};
+          e[k] = Object.prototype;
+          if (Object.prototype.hasOwnProperty.call(e, k)) e[k].polluted = v;
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['Object.fromEntries dynamic own __proto__', `
+          const qs = new URLSearchParams(location.search);
+          const k = qs.get('k') || 'a', v = qs.get('v') || 'x';
+          const e = Object.fromEntries([[k, Object.prototype]]);
+          if (Object.hasOwn(e, k)) e[k].polluted = v;
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+        ['stateful toString key bypassing hasOwnProperty', `
+          const qs = new URLSearchParams(location.search);
+          const v = qs.get('v') || 'x';
+          let c = 0;
+          const e = { ok: {} };
+          const k = { toString() { return c++ === 0 ? 'ok' : '__proto__'; } };
+          if (e.hasOwnProperty(k)) e[k].polluted = v;
+          document.getElementById('out').innerHTML = ({}).polluted || '';
+        `],
+      ];
+      for (const [label, src] of advHasOwnCases) {
+        const ra = await api.analyze(src, { z3: false });
+        assert(ra.taintFlows.length >= 1, 'adversarial ' + label + ' MUST flag (>= 1 flow)');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };
+

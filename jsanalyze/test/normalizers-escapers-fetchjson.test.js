@@ -187,15 +187,24 @@ const tests = [
       const rImpLower = await taintReport.analyze(impLower, { contextUrl: 'https://example.com/' });
       assertEqual(rImpLower.flows.length, 0, 'Layer 5 must refute impossible toLowerCase() === "ADMIN" branch');
 
-      // Reachable normalizer allowlist (`s.toLowerCase() === 'admin'`) keeps the
-      // flow, and PoC synthesis proves XSS infeasible (`verdict: 'infeasible'`).
+      // Pure-ASCII allowlist (`s.toLowerCase() === 'admin'`) is now proven
+      // statically HTML-safe (0 flows) via exact Unicode case-folding preimage;
+      // a literal containing `<` (`s.toLowerCase() === 'a<b'`) still reaches
+      // innerHTML and Z3 PoC synthesis proves XSS infeasible (`verdict: 'infeasible'`).
       const safeLower = `
         const s = location.hash.slice(1);
         if (s.toLowerCase() === 'admin') document.body.innerHTML = s;
       `;
       const rSafeLower = await taintReport.analyze(safeLower, { contextUrl: 'https://example.com/' });
-      assertEqual(rSafeLower.flows.length, 1);
-      assertEqual(rSafeLower.flows[0].poc.verdict, 'infeasible', 'toLowerCase() === "admin" must prove XSS infeasible');
+      assertEqual(rSafeLower.flows.length, 0, 'toLowerCase() === "admin" is statically HTML-safe (0 flows)');
+
+      const tagLower = `
+        const s = location.hash.slice(1);
+        if (s.toLowerCase() === 'a<b') document.body.innerHTML = s;
+      `;
+      const rTagLower = await taintReport.analyze(tagLower, { contextUrl: 'https://example.com/' });
+      assertEqual(rTagLower.flows.length, 1);
+      assertEqual(rTagLower.flows[0].poc.verdict, 'infeasible', 'toLowerCase() === "a<b" must prove XSS infeasible');
 
       const impTrim = `
         const s = location.hash.slice(1);

@@ -189,7 +189,7 @@ function primitiveWrapperOfVariant(ov) {
 // an ordinary extensible Object/Array receiver with no custom accessors or
 // user-modified prototypes, and (when `forWrite` is true) that reading `obj[key]`
 // immediately after `obj[key] = writeVal` yields `storeVal` on normal completion.
-function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, writeVal, prevDynVal, defineOwnOnly) {
+function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, writeVal, prevDynVal, defineOwnOnly, prevCoveredObjIds) {
   if (!state || !state.heap || !objVal || !keyVal || !objRef || !keyRef) return null;
   const objProtoCell = overlayGet(state.heap, 'builtin:Object.prototype');
   if (cellHasAccessors(objProtoCell)) return null;
@@ -257,6 +257,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   const coveredObjIds = [];
   const extraProtoObjIds = [];
   let hasArray = false;
+  let preservedPrimWrite = false;
   let uncoveredCount = 0;
   for (let i = 0; i < ovs.length; i++) {
     const ov = ovs[i];
@@ -266,23 +267,29 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // normal completion, so they do not make the covered set partial.
       continue;
     }
-    // ECMA-262 §6.1 / §10.1.8: pure property reads (`!forWrite`) on primitive
-    // scalars (`String`, `Number`, `Boolean`, `Symbol`, `BigInt`) are
-    // referentially transparent as long as `<Prim>.prototype` carries no
-    // custom accessors or non-standard prototype; adding its builtin cell to
-    // `extraProtoObjIds` invalidates `dynIdx` on any prototype mutation.
-    if (!forWrite) {
-      const primW = primitiveWrapperOfVariant(ov);
-      if (primW) {
+    // ECMA-262 §6.1 / §10.1.8 / §6.2.5.6 (PutValue): pure property reads on
+    // primitive scalars are referentially transparent when `<Prim>.prototype`
+    // carries no custom accessors or non-standard prototype. On property writes
+    // (`forWrite`), primitives are immutable (PutValue either throws TypeError
+    // in strict mode or discards the temporary wrapper in sloppy mode), so if
+    // the prior `dynIdx` entry already bounded `prim:<Prim>` with `prevDynVal`,
+    // keeping `prim:<Prim>` covered and joining `prevDynVal` into `storeVal`
+    // remains 100% sound.
+    const primW = primitiveWrapperOfVariant(ov);
+    if (primW) {
+      const covId = 'prim:' + primW;
+      const canCoverPrim = !forWrite ||
+        (prevDynVal && Array.isArray(prevCoveredObjIds) && prevCoveredObjIds.indexOf(covId) !== -1);
+      if (canCoverPrim) {
         const primProtoId = 'builtin:' + primW + '.prototype';
         const primProtoCell = overlayGet(state.heap, primProtoId);
         const primProtoBad = cellHasAccessors(primProtoCell) ||
           (primProtoCell && (primProtoCell.protoUnknown ||
             cellProtos(primProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype')));
         if (!primProtoBad) {
-          const covId = 'prim:' + primW;
           if (coveredObjIds.indexOf(covId) === -1) coveredObjIds.push(covId);
           if (extraProtoObjIds.indexOf(primProtoId) === -1) extraProtoObjIds.push(primProtoId);
+          if (forWrite) preservedPrimWrite = true;
           continue;
         }
       }
@@ -333,12 +340,37 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     const cellExtraProtos = [];
     if (forWrite && !defineOwnOnly) {
       if (cell.protoUnknown) { uncoveredCount++; continue; }
-      const protos = cellProtos(cell);
-      for (let pi = 0; pi < protos.length; pi++) {
-        const p = protos[pi];
-        if (p !== null && p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype') {
+      // ECMA-262 §10.1.9.1 (OrdinarySetWithOwnDescriptor): writing `o[k] = v`
+      // creates/updates own data property `o[k] = v` across custom prototypes
+      // as long as no prototype in the [[Prototype]] chain is a Proxy, has an
+      // unknown prototype, defines accessors, or has non-writable properties;
+      // every traversed prototype is tracked in `cellExtraProtos` for invalidation.
+      const seenProtos = new Set([ov.objId]);
+      const pQueue = [];
+      const initProtos = cellProtos(cell);
+      for (let pi = 0; pi < initProtos.length; pi++) {
+        const p = initProtos[pi];
+        if (p !== null && p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype' && !seenProtos.has(p)) {
+          seenProtos.add(p);
+          pQueue.push(p);
+        }
+      }
+      for (let qi = 0; qi < pQueue.length; qi++) {
+        const pid = pQueue[qi];
+        const pc = overlayGet(state.heap, pid);
+        if (!pc || pc.kind === 'Proxy' || pc.protoUnknown ||
+            cellHasAccessors(pc) || cellHasNonWritable(pc)) {
           badProto = true;
           break;
+        }
+        cellExtraProtos.push(pid);
+        const nextPs = cellProtos(pc);
+        for (let npi = 0; npi < nextPs.length; npi++) {
+          const np = nextPs[npi];
+          if (np !== null && np !== 'builtin:Object.prototype' && np !== 'builtin:Array.prototype' && !seenProtos.has(np)) {
+            seenProtos.add(np);
+            pQueue.push(np);
+          }
         }
       }
     } else {
@@ -424,6 +456,9 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // other keys/receivers it stores `writeVal`. Joining `Interval(0, 0xFFFFFFFF)`
       // soundly bounds the post-write read without dropping `dynIdx`.
       storeVal = join(writeVal, interval(0, 0xFFFFFFFF, writeVal.provenance, writeVal.labels, true), ctx ? ctx.typeDB : null);
+    }
+    if (preservedPrimWrite && prevDynVal) {
+      storeVal = join(storeVal, prevDynVal, ctx ? ctx.typeDB : null);
     }
   }
 

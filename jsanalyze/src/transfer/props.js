@@ -63,6 +63,13 @@ const CLOSED_ERROR_OPAQUE_TYPES = new Set([
 const PRIMITIVE_OPAQUE_TYPES = new Set([
   'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
 ]);
+const KNOWN_JSON_PROTO_PROPS = new Set([
+  ...KNOWN_PRIM_PROTO_PROPS.String,
+  ...KNOWN_PRIM_PROTO_PROPS.Number,
+  ...KNOWN_PRIM_PROTO_PROPS.Boolean,
+  ...Object.getOwnPropertyNames(Array.prototype),
+  '__proto__',
+]);
 
 const FN_PROTO_KEYS = [
   ...D.OBJECT_PROTO_KEYS,
@@ -1662,7 +1669,8 @@ function createProps(deps) {
             if (etv) return etv;
           }
           let v = D.opaque(chainIds, null, loc, obj.labels);
-          if (obj.jsonDecoded) {
+          if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+              (instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName))) {
             v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
           }
           return D.withFormula(v, childSym);
@@ -1684,8 +1692,7 @@ function createProps(deps) {
         }
         let out = D.opaque(chainIds, null, loc, obj.labels);
         if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
-            (instr.isOwnKey || (instr.propName !== '__proto__' && instr.propName !== 'constructor' &&
-             !(typeof Object.prototype[instr.propName] !== 'undefined')))) {
+            (instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName))) {
           out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
         }
         return out;
@@ -2443,7 +2450,7 @@ function createProps(deps) {
         v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
       );
       const iterVariants = nonNullish.length > 0 ? nonNullish : obj.variants;
-      let joined = null;
+      const collected = [];
       let usedDynCovered = false;
       let newState = state;
       const dynCovId = (v) => {
@@ -2471,7 +2478,7 @@ function createProps(deps) {
           if (!usedDynCovered) {
             usedDynCovered = true;
             if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
-              joined = joined ? D.join(joined, dynEntry.val) : dynEntry.val;
+              collected.push(dynEntry.val);
             }
           }
           continue;
@@ -2479,10 +2486,10 @@ function createProps(deps) {
         newState = await indexLookupForVariant(ctx, newState, variant, instr, loc, key);
         const v = D.getReg(newState, instr.dest);
         if (v && v.kind !== D.V.BOTTOM) {
-          joined = joined ? D.join(joined, v) : v;
+          collected.push(v);
         }
       }
-      return D.setReg(newState, instr.dest, joined || D.bottom());
+      return D.setReg(newState, instr.dest, collected.length > 0 ? D.joinMany(collected, ctx.typeDB) : D.bottom());
     }
     const singleCovId = dynEntry && dynEntry.coveredObjIds
       ? ((obj && obj.kind === D.V.OBJECT && obj.objId) ? obj.objId
@@ -4422,6 +4429,14 @@ function createProps(deps) {
       state = kr.state;
       if (kr.value && kr.value !== key) key = kr.value;
     }
+    // Snapshot pre-write dynIdx entry BEFORE heap mutations run: within a
+    // block `state` is transient (`!state._frozen`), so `writeHeapField`/
+    // `writeHeapMeta` invalidate `state.dynIdx` in-place during the loop below.
+    const preORef = resolveDynRef(ctx, state, instr.object);
+    const preKRef = resolveDynRef(ctx, state, instr.key);
+    const prevDynEntry = (state.dynIdx && preORef && preKRef)
+      ? state.dynIdx[preORef.key + '\0' + preKRef.key]
+      : null;
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {
       return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
@@ -4678,15 +4693,11 @@ function createProps(deps) {
     if (!defineOwnOnly) {
       const oRef = resolveDynRef(ctx, cur, instr.object);
       const kRef = resolveDynRef(ctx, cur, instr.key);
-      const preORef = resolveDynRef(ctx, state, instr.object);
-      const preKRef = resolveDynRef(ctx, state, instr.key);
-      const prevDynEntry = (state.dynIdx && preORef && preKRef)
-        ? state.dynIdx[preORef.key + '\0' + preKRef.key]
-        : null;
       const meta = D.dynIdxKeyAndMeta(
         ctx, cur, obj, key,
         oRef, kRef,
-        true, val, prevDynEntry ? prevDynEntry.val : null
+        true, val, prevDynEntry ? prevDynEntry.val : null,
+        false, prevDynEntry ? prevDynEntry.coveredObjIds : null
       );
       if (meta) {
         cur = D.setDynIdx(cur, meta.dynKey, {

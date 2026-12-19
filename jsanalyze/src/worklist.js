@@ -195,37 +195,61 @@ function readShrinkMeasure(state, cand) {
   return null;
 }
 
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand, ownLoopPhiRegs) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
     blockVariants.set(blockId, list);
   }
+  const outerExactBucketMatches = (existing, candidate, newOuterLen) => {
+    if (outerShrinkCand && newOuterLen !== null) {
+      if (readShrinkMeasure(existing, outerShrinkCand) !== newOuterLen) return false;
+    }
+    if (noMergeRegs && noMergeRegs.size > 0) {
+      for (const nmr of noMergeRegs) {
+        if (ownLoopPhiRegs && ownLoopPhiRegs.has(nmr)) continue;
+        if (liveRegs && !liveRegs.has(nmr)) continue;
+        const va = D.getReg(existing, nmr);
+        const vb = D.getReg(candidate, nmr);
+        if (va === vb || D.equals(va, vb)) continue;
+        // Only split buckets when at least one side is a concrete exact-loop
+        // value (e.g. for-in cursor / bounded array index); widened intervals
+        // collapse into one bucket so D14 finite termination always holds.
+        const aConc = !!(va && va.kind === D.V.CONCRETE);
+        const bConc = !!(vb && vb.kind === D.V.CONCRETE);
+        if (aConc || bConc) return false;
+      }
+    }
+    return true;
+  };
   // Pure back-edge latch join (`continue`-merge block whose outgoing paths
   // all feed directly into a non-exact widening loop back-edge): collapse all
   // intra-iteration `continue` arrivals via widening into one variant before
   // hitting the loop header's widening edge, avoiding N separate back-edge
   // re-walks and preventing N-way `joinPaths` disjunction blowups.
   if (latchJoin) {
-    if (list.length === 0) {
-      list.push(newState);
-      return { added: true, variantIdx: 0 };
-    }
-    const existing = list[0];
+    const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
     const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
-    const joined = D.widenStates(existing, newState, widenOpts);
-    if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
-      const mergedPath = D.widenPaths(existing.path, newState.path);
-      const pcChanged = existing.path !== mergedPath &&
-        !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-      list[0] = D.deriveState(joined, {
-        _fromBlock: existing._fromBlock,
-        path: mergedPath,
-      });
-      return { added: pcChanged, variantIdx: 0 };
+    for (let i = 0; i < list.length; i++) {
+      const existing = list[i];
+      if (!existing) continue;
+      if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
+      const joined = D.widenStates(existing, newState, widenOpts);
+      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+        const mergedPath = D.widenPaths(existing.path, newState.path);
+        const pcChanged = existing.path !== mergedPath &&
+          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+        list[i] = D.deriveState(joined, {
+          _fromBlock: existing._fromBlock,
+          path: mergedPath,
+        });
+        return { added: pcChanged, variantIdx: i };
+      }
+      list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+      return { added: true, variantIdx: i };
     }
-    list[0] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
-    return { added: true, variantIdx: 0 };
+    list.push(newState);
+    return { added: true, variantIdx: list.length - 1 };
   }
   // Exact structurally-finite `for (k in obj)` back-edge join: collapse
   // multiple intra-iteration branch variants that arrive at the header
@@ -311,18 +335,20 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     return { added: true, variantIdx: list.length - 1 };
   }
   // Back-edge widening: fold into any variant with the same
-  // _fromBlock regardless of (regs, heap) equality. Use the
-  // domain's widen operator (D.widenStates), NOT join, so
-  // per-register values that grew along a numeric axis
-  // extrapolate to ±Infinity in one step. That gives the
-  // lattice finite height without any iteration cap /
-  // value-set cap / cartesian-product cap. See D14.
+  // _fromBlock (and matching enclosing outer exact-loop bucket, when nested
+  // inside an exact finite outer loop). Use the domain's widen operator
+  // (D.widenStates), NOT join, so per-register values that grew along a
+  // numeric axis extrapolate to ±Infinity in one step. That gives the
+  // lattice finite height without any iteration cap / value-set cap /
+  // cartesian-product cap. See D14.
   if (wideningJoin) {
+    const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
     const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
     for (let i = 0; i < list.length; i++) {
       const existing = list[i];
       if (!existing) continue;
       if (existing._fromBlock !== newState._fromBlock) continue;
+      if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
       const joined = D.widenStates(existing, newState, widenOpts);
       if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
         // Widening is a no-op on every semantic facet of (liveRegs, heap):
@@ -3062,8 +3088,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
     }
     let latchJoin = false;
-    if (!isBackEdge && widenAllowed && pureBackEdgeLatches.has(blockId) &&
-        !(blockNoMerge && blockNoMerge.size > 0)) {
+    let latchHdrBid = null;
+    if (!isBackEdge && widenAllowed && pureBackEdgeLatches.has(blockId)) {
       const hdrBid = pureBackEdgeLatches.get(blockId);
       const hdrBlk = cfg.blocks.get(hdrBid);
       let hdrIsExactNow = false;
@@ -3097,7 +3123,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
         }
       }
-      if (!hdrIsExactNow) latchJoin = true;
+      if (!hdrIsExactNow) {
+        latchJoin = true;
+        latchHdrBid = hdrBid;
+      }
     }
     let blockKeepDead = keepDeadRegs;
     if (blockKeepDead !== true && fn._branchPhiRefRegs && fn._branchPhiRefRegs.has(blockId)) {
@@ -3115,10 +3144,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         blockKeepDead = combined;
       }
     }
+    const isWideningJoin = isBackEdge && widenAllowed;
     let outerShrinkCand = null;
-    if (exactLoopIdxReg) {
+    if (exactLoopIdxReg || latchJoin || isWideningJoin) {
       const encHdr = shrinkLoopOfBlock.get(blockId);
-      if (encHdr != null && encHdr !== blockId) {
+      if (encHdr != null && encHdr !== blockId && (!latchJoin || encHdr !== latchHdrBid)) {
         const encSls = shrinkLoopStates.get(encHdr);
         if (encSls) {
           if (encSls.locked && !encSls.locked.dead) {
@@ -3134,9 +3164,25 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }
       }
     }
+    let ownLoopPhiRegs = null;
+    if ((latchJoin || isWideningJoin) && blockNoMerge && blockNoMerge.size > 0) {
+      const loopHdrBlk = latchJoin ? cfg.blocks.get(latchHdrBid) : target;
+      if (loopHdrBlk) {
+        if (!loopHdrBlk._ownPhiRegSet) {
+          const ps = new Set();
+          for (let pi = 0; pi < loopHdrBlk.instructions.length; pi++) {
+            const ins = loopHdrBlk.instructions[pi];
+            if (ins.op !== OP.PHI) break;
+            if (ins.dest != null) ps.add(ins.dest);
+          }
+          loopHdrBlk._ownPhiRegSet = ps;
+        }
+        ownLoopPhiRegs = loopHdrBlk._ownPhiRegSet;
+      }
+    }
     const { added, variantIdx } = insertVariant(
       blockVariants, blockId, stamped,
-      isBackEdge && widenAllowed,
+      isWideningJoin,
       liveAfterPhis.get(blockId),
       blockKeepDead,
       exactLoopIdxReg,
@@ -3147,7 +3193,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       singleUseReadRegs,
       latchJoin,
       exactShrinkSpec,
-      outerShrinkCand
+      outerShrinkCand,
+      ownLoopPhiRegs
     );
 
     if (added) enqueueVariant(blockId, variantIdx);

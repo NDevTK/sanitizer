@@ -933,6 +933,43 @@ function createEvalOps(deps) {
   //      `get` traps take precedence).
   //   3. Built-in fast paths (`URLSearchParams`, `URL`, `Error`, `Array`).
   // Zero overhead for non-Object values (immediate return).
+  async function resolveCustomToPrimitive(ctx, state, instr, objVal, hint, loc) {
+    // 1. Custom `obj[Symbol.toPrimitive](hint)` (including Proxy `get` traps / targets)
+    const symRead = await readPropForIter(ctx, state, instr, objVal, { propName: 'toPrimitive', propKind: 'symbol' }, loc);
+    state = symRead.state;
+    if (symRead.revoked) return { state, handled: true, value: D.bottom() };
+    const symFn = symRead.value;
+    if (symFn && D.disjunctVariants(symFn).some(v => v && (v.kind === D.V.CLOSURE || v.boundCall))) {
+      const r = await invokeCalleeValue(
+        ctx, state, instr, symFn, objVal, [D.concrete(hint || 'default', 'string', loc)], loc
+      );
+      return { state: r.state, handled: true, value: r.value };
+    }
+    // 2. OrdinaryToPrimitive: try user-defined `toString` / `valueOf` in spec order
+    //    (takes precedence over built-in Error/URL/Array prototype defaults).
+    const order = hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
+    for (let oi = 0; oi < order.length; oi++) {
+      const mName = order[oi];
+      const fnRead = await readPropForIter(ctx, state, instr, objVal, { propName: mName }, loc);
+      state = fnRead.state;
+      if (fnRead.revoked) return { state, handled: true, value: D.bottom() };
+      const fnVal = fnRead.value;
+      const userClosures = fnVal
+        ? D.disjunctVariants(fnVal).filter(v => v && (v.kind === D.V.CLOSURE || v.boundCall))
+        : [];
+      if (userClosures.length > 0) {
+        const callTarget = userClosures.length === 1 ? userClosures[0] : D.disjunct(userClosures, loc);
+        const r = await invokeCalleeValue(ctx, state, instr, callTarget, objVal, [], loc);
+        state = r.state;
+        const rv = r.value;
+        if (rv && rv.kind !== D.V.OBJECT) {
+          return { state, handled: true, value: rv };
+        }
+      }
+    }
+    return { state, handled: false, value: null };
+  }
+
   async function coerceObjectToPrimitive(ctx, state, instr, val, hint, loc) {
     if (!val || val.kind === D.V.BOTTOM) return { state, value: val };
     if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
@@ -941,16 +978,20 @@ function createEvalOps(deps) {
         if (val.variants[i] && val.variants[i].kind === D.V.OBJECT) { anyObj = true; break; }
       }
       if (!anyObj) return { state, value: val };
-      let joined = null;
+      const outVals = [];
       let curSt = state;
       for (let i = 0; i < val.variants.length; i++) {
-        const r = await coerceObjectToPrimitive(ctx, curSt, instr, val.variants[i], hint, loc);
-        curSt = r.state;
-        if (r.value && r.value.kind !== D.V.BOTTOM) {
-          joined = joined ? D.join(joined, r.value, ctx.typeDB) : r.value;
+        const vv = val.variants[i];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        if (vv.kind !== D.V.OBJECT && vv.kind !== D.V.DISJUNCT) {
+          outVals.push(vv);
+          continue;
         }
+        const r = await coerceObjectToPrimitive(ctx, curSt, instr, vv, hint, loc);
+        curSt = r.state;
+        if (r.value && r.value.kind !== D.V.BOTTOM) outVals.push(r.value);
       }
-      return { state: curSt, value: joined || val };
+      return { state: curSt, value: outVals.length > 0 ? D.joinMany(outVals, ctx.typeDB) : val };
     }
     if (val.kind !== D.V.OBJECT || !val.objId) return { state, value: val };
     const cell = D.overlayGet(state.heap, val.objId);
@@ -960,39 +1001,9 @@ function createEvalOps(deps) {
     if (ctx._inToPrimitive.has(guardKey)) return { state, value: val };
     ctx._inToPrimitive.add(guardKey);
     try {
-      // 1. Custom `obj[Symbol.toPrimitive](hint)` (including Proxy `get` traps / targets)
-      const symRead = await readPropForIter(ctx, state, instr, val, { propName: 'toPrimitive', propKind: 'symbol' }, loc);
-      state = symRead.state;
-      if (symRead.revoked) return { state, value: D.bottom() };
-      const symFn = symRead.value;
-      if (symFn && D.disjunctVariants(symFn).some(v => v && (v.kind === D.V.CLOSURE || v.boundCall))) {
-        const r = await invokeCalleeValue(
-          ctx, state, instr, symFn, val, [D.concrete(hint || 'default', 'string', loc)], loc
-        );
-        return { state: r.state, value: r.value };
-      }
-      // 2. OrdinaryToPrimitive: try user-defined `toString` / `valueOf` in spec order
-      //    (takes precedence over built-in Error/URL/Array prototype defaults).
-      const order = hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
-      for (let oi = 0; oi < order.length; oi++) {
-        const mName = order[oi];
-        const fnRead = await readPropForIter(ctx, state, instr, val, { propName: mName }, loc);
-        state = fnRead.state;
-        if (fnRead.revoked) return { state, value: D.bottom() };
-        const fnVal = fnRead.value;
-        const userClosures = fnVal
-          ? D.disjunctVariants(fnVal).filter(v => v && (v.kind === D.V.CLOSURE || v.boundCall))
-          : [];
-        if (userClosures.length > 0) {
-          const callTarget = userClosures.length === 1 ? userClosures[0] : D.disjunct(userClosures, loc);
-          const r = await invokeCalleeValue(ctx, state, instr, callTarget, val, [], loc);
-          state = r.state;
-          const rv = r.value;
-          if (rv && rv.kind !== D.V.OBJECT) {
-            return { state, value: rv };
-          }
-        }
-      }
+      const custom = await resolveCustomToPrimitive(ctx, state, instr, val, hint, loc);
+      state = custom.state;
+      if (custom.handled) return { state, value: custom.value };
       // Unwrap transparent Proxy target for built-in default coercions below.
       let effVal = val;
       let effCell = cell;
@@ -1039,7 +1050,7 @@ function createEvalOps(deps) {
           let allConc = true;
           const parts = [];
           let labels = effVal.labels || D.EMPTY_LABELS;
-          const ids = effVal.assumptionIds ? effVal.assumptionIds.slice() : [];
+          const idSet = new Set(effVal.assumptionIds || []);
           let firstCoerced = null;
           for (let i = 0; i < info.exactLen; i++) {
             const k = String(i);
@@ -1063,13 +1074,14 @@ function createEvalOps(deps) {
             }
             if (i === 0) firstCoerced = ev;
             if (ev && ev.labels && ev.labels.size > 0) labels = mergeLabelSets(labels, ev.labels);
-            if (ev && ev.assumptionIds) for (const id of ev.assumptionIds) ids.push(id);
+            if (ev && ev.assumptionIds) for (const id of ev.assumptionIds) idSet.add(id);
             if (ev && ev.kind === D.V.CONCRETE) {
               parts.push(ev.value == null ? '' : String(ev.value));
             } else {
               allConc = false;
             }
           }
+          const ids = idSet.size > 0 ? Array.from(idSet) : [];
           if (allConc) {
             const joinedStr = parts.join(',');
             let out = D.withFormula(D.concrete(joinedStr, 'string', loc, labels), SMT.mkConst(joinedStr));
@@ -1081,32 +1093,84 @@ function createEvalOps(deps) {
           }
           return { state, value: D.opaque(ids, 'String', loc, labels) };
         }
-        // Widened or dynamic-length Array: join all tracked elements (coercing
-        // object elements so nested taint and toString side effects survive).
+        // Widened or dynamic-length Array: iteratively traverse all reachable
+        // array elements with a visited object-id set so cyclic widened-array
+        // graphs (e.g. `a = a.concat(b)` across merged objects) run in O(V + E)
+        // instead of O(V!) while preserving every nested taint label, assumption
+        // id, getter, and custom Symbol.toPrimitive/toString/valueOf side effect.
         let labels = effVal.labels || D.EMPTY_LABELS;
-        const ids = effVal.assumptionIds ? effVal.assumptionIds.slice() : [];
-        const absorb = async (v) => {
-          let ev = unwrapPromiseValue(v);
-          if (ev && (ev.kind === D.V.OBJECT || ev.kind === D.V.DISJUNCT)) {
-            const er = await coerceObjectToPrimitive(ctx, state, instr, ev, 'string', loc);
-            state = er.state;
-            ev = er.value;
+        const idSet = new Set(effVal.assumptionIds || []);
+        const absorbMeta = (ev) => {
+          if (!ev) return;
+          if (ev.labels && ev.labels.size > 0) labels = mergeLabelSets(labels, ev.labels);
+          if (ev.assumptionIds) {
+            for (let k = 0; k < ev.assumptionIds.length; k++) idSet.add(ev.assumptionIds[k]);
           }
-          if (ev && ev.labels && ev.labels.size > 0) labels = mergeLabelSets(labels, ev.labels);
-          if (ev && ev.assumptionIds) for (const id of ev.assumptionIds) ids.push(id);
         };
-        if (info.joinedElems) await absorb(info.joinedElems);
-        if (effCell.getters) {
-          for (const gk in effCell.getters) {
-            if (!/^\d+$/.test(gk)) continue;
-            const gVal = effCell.getters[gk];
-            if (gVal && (gVal.kind === D.V.CLOSURE || gVal.boundCall || gVal.kind === D.V.DISJUNCT)) {
-              const gr = await invokeCalleeValue(ctx, state, instr, gVal, effVal, [], loc);
-              state = gr.state;
-              await absorb(gr.value);
+        const seenObjs = new Set([effVal.objId]);
+        if (val.objId !== effVal.objId) seenObjs.add(val.objId);
+        const arrWork = [{ v: effVal, c: effCell, info }];
+        for (let wi = 0; wi < arrWork.length; wi++) {
+          const cur = arrWork[wi];
+          absorbMeta(cur.v);
+          const elemSources = [];
+          if (cur.info.joinedElems) elemSources.push(cur.info.joinedElems);
+          if (cur.c.getters) {
+            for (const gk in cur.c.getters) {
+              if (!/^\d+$/.test(gk)) continue;
+              const gVal = cur.c.getters[gk];
+              if (gVal && (gVal.kind === D.V.CLOSURE || gVal.boundCall || gVal.kind === D.V.DISJUNCT)) {
+                const gr = await invokeCalleeValue(ctx, state, instr, gVal, cur.v, [], loc);
+                state = gr.state;
+                if (gr.value && gr.value.kind !== D.V.BOTTOM) elemSources.push(gr.value);
+              }
+            }
+          }
+          for (let si = 0; si < elemSources.length; si++) {
+            const unwrapped = unwrapPromiseValue(elemSources[si]);
+            const vars = D.disjunctVariants(unwrapped);
+            for (let vi = 0; vi < vars.length; vi++) {
+              const ev = vars[vi];
+              if (!ev || ev.kind === D.V.BOTTOM) continue;
+              if (ev.kind !== D.V.OBJECT || !ev.objId) {
+                absorbMeta(ev);
+                continue;
+              }
+              absorbMeta(ev);
+              if (seenObjs.has(ev.objId)) continue;
+              seenObjs.add(ev.objId);
+              const ec = D.overlayGet(state.heap, ev.objId);
+              if (!ec) continue;
+              const subGuard = ev.objId + ':string';
+              if (ctx._inToPrimitive.has(subGuard)) continue;
+              if (ec.kind !== 'Proxy' && isArrayCell(ev, ec)) {
+                const eInfo = inspectArrayCell(ec);
+                const eIsExact = eInfo.exactLen !== null &&
+                  !D.cellMeta(ec, 'widened') && !D.cellMeta(ec, 'any');
+                if (!eIsExact && !D.cellMeta(ec, 'primitiveValue')) {
+                  ctx._inToPrimitive.add(subGuard);
+                  let subCustom;
+                  try {
+                    subCustom = await resolveCustomToPrimitive(ctx, state, instr, ev, 'string', loc);
+                  } finally {
+                    ctx._inToPrimitive.delete(subGuard);
+                  }
+                  state = subCustom.state;
+                  if (subCustom.handled) {
+                    absorbMeta(subCustom.value);
+                  } else {
+                    arrWork.push({ v: ev, c: ec, info: eInfo });
+                  }
+                  continue;
+                }
+              }
+              const er = await coerceObjectToPrimitive(ctx, state, instr, ev, 'string', loc);
+              state = er.state;
+              absorbMeta(er.value);
             }
           }
         }
+        const ids = idSet.size > 0 ? Array.from(idSet) : [];
         return { state, value: D.opaque(ids, 'String', loc, labels) };
       }
       return { state, value: val };

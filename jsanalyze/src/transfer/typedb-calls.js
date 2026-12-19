@@ -193,6 +193,7 @@ function createTypedbCalls(deps) {
       return true;
     }
     if (v.kind === D.V.OPAQUE) {
+      if (v.jsonDecoded) return true;
       return !!(v.typeName && NON_CALLABLE_OPAQUE_TYPES.has(v.typeName));
     }
     if (v.kind === D.V.OBJECT && v.objId) {

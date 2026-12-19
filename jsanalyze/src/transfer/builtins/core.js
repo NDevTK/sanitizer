@@ -133,6 +133,7 @@ function createCoreBuiltins(deps) {
     const initObjMeta = Object.create(null);
     initObjMeta.computedWrite = seedElems;
     initObjMeta.computedWriteKey = key;
+    initObjMeta.definedOwnProto = D.concrete(true, 'boolean', loc);
     const initObjCell = Object.freeze({
       kind: 'Object',
       fields: Object.freeze(Object.create(null)),

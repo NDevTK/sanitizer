@@ -555,6 +555,10 @@ function refineByTypeCore(value, typeStr, db, negated) {
       delete copy.typeNames;
       return withTypeNames(Object.freeze(copy), kept);
     }
+    if (value.jsonDecoded && !negated &&
+        (typeStr === 'function' || typeStr === 'symbol' || typeStr === 'bigint')) {
+      return BOTTOM_VALUE;
+    }
     if (value.typeName) {
       const expected = typeNameToTypeof(value.typeName, db);
       if (expected && !matches(expected)) return BOTTOM_VALUE;
@@ -608,6 +612,7 @@ function refineInstanceof(value, ctorName, db) {
       if (value.kind === V.OBJECT) {
         return (typeof value.typeName === 'string' && value.typeName.startsWith('class:')) ? value : BOTTOM_VALUE;
       }
+      if (value.jsonDecoded) return BOTTOM_VALUE;
       const cat = typeNameToTypeof(value.typeName, db);
       if (cat === 'function') return value;
       if (cat === 'object') return BOTTOM_VALUE;
@@ -2155,6 +2160,34 @@ function join(a, b, db, _memo) {
     const hit = _pairGet(_memo, a, b);
     if (hit !== undefined) return hit;
   }
+  if (a.kind === V.DISJUNCT && b.kind !== V.DISJUNCT && b.kind !== V.TOP) {
+    if (_disjunctHasExact(a, b)) return _memo ? _pairSet(_memo, a, b, a) : a;
+  } else if (b.kind === V.DISJUNCT && a.kind !== V.DISJUNCT && a.kind !== V.TOP) {
+    if (_disjunctHasExact(b, a)) return _memo ? _pairSet(_memo, a, b, b) : b;
+  } else if (a.kind === V.DISJUNCT && b.kind === V.DISJUNCT) {
+    if (b.variants.length <= a.variants.length) {
+      let allInA = true;
+      for (let i = 0; i < b.variants.length; i++) {
+        if (!_disjunctHasExact(a, b.variants[i])) { allInA = false; break; }
+      }
+      if (allInA && (!b.assumptionIds || b.assumptionIds.length === 0 ||
+          (a.assumptionIds && a.assumptionIds.length >= b.assumptionIds.length &&
+           b.assumptionIds.every(id => a.assumptionIds.indexOf(id) >= 0)))) {
+        return _memo ? _pairSet(_memo, a, b, a) : a;
+      }
+    }
+    if (a.variants.length <= b.variants.length) {
+      let allInB = true;
+      for (let i = 0; i < a.variants.length; i++) {
+        if (!_disjunctHasExact(b, a.variants[i])) { allInB = false; break; }
+      }
+      if (allInB && (!a.assumptionIds || a.assumptionIds.length === 0 ||
+          (b.assumptionIds && b.assumptionIds.length >= a.assumptionIds.length &&
+           a.assumptionIds.every(id => b.assumptionIds.indexOf(id) >= 0)))) {
+        return _memo ? _pairSet(_memo, a, b, b) : b;
+      }
+    }
+  }
   const mergedLabels = unionLabels(a, b);
   const mergedIds = unionAssumptionIds(a, b);
   if (a.kind === V.TOP || b.kind === V.TOP) {
@@ -2162,30 +2195,6 @@ function join(a, b, db, _memo) {
   }
 
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
-    if (_memo) {
-      const hit = _pairGet(_memo, a, b);
-      if (hit !== undefined) return hit;
-    }
-    if (a.kind === V.DISJUNCT && b.kind !== V.DISJUNCT) {
-      if (_disjunctHasExact(a, b)) return _memo ? _pairSet(_memo, a, b, a) : a;
-    } else if (b.kind === V.DISJUNCT && a.kind !== V.DISJUNCT) {
-      if (_disjunctHasExact(b, a)) return _memo ? _pairSet(_memo, a, b, b) : b;
-    } else if (a.kind === V.DISJUNCT && b.kind === V.DISJUNCT) {
-      if (b.variants.length <= a.variants.length) {
-        let allInA = true;
-        for (let i = 0; i < b.variants.length; i++) {
-          if (!_disjunctHasExact(a, b.variants[i])) { allInA = false; break; }
-        }
-        if (allInA) return _memo ? _pairSet(_memo, a, b, a) : a;
-      }
-      if (a.variants.length <= b.variants.length) {
-        let allInB = true;
-        for (let i = 0; i < a.variants.length; i++) {
-          if (!_disjunctHasExact(b, a.variants[i])) { allInB = false; break; }
-        }
-        if (allInB) return _memo ? _pairSet(_memo, a, b, b) : b;
-      }
-    }
     const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
     const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
     let res = disjunct(aVariants.concat(bVariants), mergeProvenance(a, b), db, _memo);
@@ -2505,6 +2514,28 @@ function joinMany(values, db) {
   if (bVal) acc = acc ? join(acc, bVal, db) : bVal;
   if (rest) {
     for (let i = 0; i < rest.length; i++) {
+      if (acc && acc.kind === V.DISJUNCT && rest.length - i > 1) {
+        const batch = [acc];
+        let extraIds = null;
+        if (acc.assumptionIds && acc.assumptionIds.length > 0) {
+          extraIds = new Set(acc.assumptionIds);
+        }
+        for (let j = i; j < rest.length; j++) {
+          const rv = rest[j];
+          batch.push(rv);
+          if (rv && rv.assumptionIds && rv.assumptionIds.length > 0) {
+            if (!extraIds) extraIds = new Set();
+            for (let k = 0; k < rv.assumptionIds.length; k++) extraIds.add(rv.assumptionIds[k]);
+          }
+        }
+        let res = disjunct(batch, null, db);
+        if (extraIds && extraIds.size > (res.assumptionIds ? res.assumptionIds.length : 0)) {
+          const merged = Array.from(extraIds);
+          if (merged.length > 1) merged.sort(cmpIds);
+          res = attachMeta(res, Object.freeze(merged), null);
+        }
+        return res;
+      }
       acc = acc ? join(acc, rest[i], db) : rest[i];
     }
   }
