@@ -568,10 +568,8 @@ function describeOperand(root) {
 //   url:  state string
 function leadSummary(db, d) {
   if (d.k === 'lit') {
-    const sink = { bad: false };
-    const st = htmlRun(db, HTML_DATA, d.text, sink);
-    const ur = urlRunAscii('0', true, d.text);
-    return { htmlOk: true, html: st, url: ur.u, uAscii: ur.ascii };
+    const s = d._litSum || litSummary(db, d.text);
+    return { htmlOk: true, html: s.h, url: s.u, uAscii: !!s.uAscii };
   }
   if (d.k === 'trusted') {
     // A built string carries its end states; an unknown value at the
@@ -593,8 +591,8 @@ function leadSummary(db, d) {
 
 // Summary of `a + b` for one pair of UNTAINTED operand alternatives.
 function concatTrustedPair(db, da, dbb) {
-  const sa = da.k === 'lit' ? litSummary(db, da.text) : (da.built ? da : TRUSTED_ATOM);
-  const sb = dbb.k === 'lit' ? litSummary(db, dbb.text) : (dbb.built ? dbb : TRUSTED_ATOM);
+  const sa = da.k === 'lit' ? (da._litSum || litSummary(db, da.text)) : (da.built ? da : TRUSTED_ATOM);
+  const sb = dbb.k === 'lit' ? (dbb._litSum || litSummary(db, dbb.text)) : (dbb.built ? dbb : TRUSTED_ATOM);
   // Appending nothing, or one unknown well-formed value to another.
   if (!sa.built && !sb.built) return TRUSTED_ATOM;
   if (da.k === 'lit' && da.text === '') return sb;
@@ -764,7 +762,78 @@ function concatPair(db, da, dbb) {
   return freeze(out);
 }
 
+function litTrustedContentMask(s) {
+  let mask = 0;
+  if (s && s.built && s.content) {
+    for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
+      if (s.content.has(TRUSTED_CONTENT[i])) mask |= (1 << i);
+    }
+  }
+  return mask;
+}
 
+function litAtomViolationKey(litText) {
+  if (/[<>"'`:\/\\=]/.test(litText)) return 'M';
+  let mask = 0;
+  for (let i = 0; i < CHAR_TOKENS.length; i++) {
+    if (litText.indexOf(CHAR_TOKENS[i]) !== -1) mask |= (1 << i);
+  }
+  let ws = 0;
+  for (let i = 0; i < WS_CHARS.length; i++) {
+    if (litText.indexOf(WS_CHARS[i]) !== -1) { ws = 1; break; }
+  }
+  const num = /^[0-9]*$/.test(litText) ? 1 : 0;
+  const amp = litText.indexOf('&') !== -1 ? 1 : 0;
+  return mask + ':' + ws + ':' + num + ':' + amp;
+}
+
+function dedupLeftDescriptors(db, das, hasTaintedRight) {
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < das.length; i++) {
+    const d = das[i];
+    if (d.k === 'lit') {
+      const s = litSummary(db, d.text);
+      const isEmpty = d.text === '' ? 'E' : 'N';
+      const baseKey = 'L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s);
+      const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push({ k: 'lit', text: d.text, _litSum: s });
+      }
+    } else if (d.k === 'trusted') {
+      const k = d.built
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d))
+        : 'T|0';
+      if (!seen.has(k)) { seen.add(k); out.push(d); }
+    } else {
+      out.push(d);
+    }
+  }
+  return out;
+}
+
+function prepareRightDescriptors(db, dbs) {
+  const seenLit = new Set();
+  const seenTrusted = new Set();
+  const out = [];
+  for (let i = 0; i < dbs.length; i++) {
+    const d = dbs[i];
+    if (d.k === 'lit') {
+      if (seenLit.has(d.text)) continue;
+      seenLit.add(d.text);
+      out.push({ k: 'lit', text: d.text, _litSum: litSummary(db, d.text) });
+    } else if (d.k === 'trusted') {
+      const k = d.built
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d))
+        : 'T|0';
+      if (!seenTrusted.has(k)) { seenTrusted.add(k); out.push(d); }
+    } else {
+      out.push(d);
+    }
+  }
+  return out;
+}
 
 // Facts of the string concatenation `a + b` of two abstract Values.
 // Returns a frozen token Set or null. `db` is the active TypeDB.
@@ -773,8 +842,16 @@ function concatPair(db, da, dbb) {
 // (null when it is indistinguishable from an unknown well-formed value).
 function concatFacts(db, a, b) {
   if (!db) db = DEFAULT_TYPEDB;
-  const das = describeOperand(a);
-  const dbs = describeOperand(b);
+  let das = describeOperand(a);
+  let dbs = describeOperand(b);
+  if (das.length * dbs.length > 16) {
+    let hasTaintedRight = false;
+    for (let j = 0; j < dbs.length; j++) {
+      if (dbs[j].k === 'tainted') { hasTaintedRight = true; break; }
+    }
+    das = dedupLeftDescriptors(db, das, hasTaintedRight);
+    dbs = prepareRightDescriptors(db, dbs);
+  }
   let acc;            // undefined = no tainted pair seen yet
   let trusted = null; // merged summary of the untainted pairs
   for (let i = 0; i < das.length; i++) {

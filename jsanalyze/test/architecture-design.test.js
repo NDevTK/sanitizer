@@ -7796,6 +7796,221 @@ const tests = [
         'shadowed local String() function must NEVER be peeled (>= 1 flow)');
     },
   },
+
+  {
+    name: 'design 68: closure scalar recursion widening, this-prop dynIdx & typeof split, O(N log N) joinMany/cellHash/concatFacts, & primitive hasOwnProperty',
+    async fn() {
+      const D = require('../src/domain.js');
+      const SMT = require('../src/smt.js');
+
+      // 1. Closure-cell scalar recursion progress & back-edge widening
+      const rSyncFlag = await api.analyze(`
+        let done = false;
+        let out = '';
+        function step() {
+          if (done) {
+            document.body.innerHTML = out;
+            return;
+          }
+          done = true;
+          out = location.hash;
+          step();
+        }
+        step();
+      `, { z3: false });
+      assertEqual(rSyncFlag.partial, false, 'sync closure-flag recursion must complete');
+      assert(rSyncFlag.taintFlows.length >= 1, 'sync closure-flag recursion must reach done===true sink');
+
+      const rAsyncWorker = await api.analyze(`
+        function runAll(items, mapper) {
+          return new Promise((resolve) => {
+            const out = [];
+            let i = 0;
+            function next() {
+              if (i >= items.length) { resolve(out); return; }
+              const idx = i++;
+              Promise.resolve(mapper(items[idx])).then((v) => {
+                out[idx] = v;
+                next();
+              });
+            }
+            next();
+          });
+        }
+        (async () => {
+          const safe = await runAll(['a', 'b'], async (x) => x.toUpperCase());
+          document.getElementById('safe').innerHTML = safe[0];
+          const bad = await runAll([location.hash], async (x) => x);
+          document.getElementById('unsafe').innerHTML = bad[0];
+        })();
+      `, { z3: false });
+      assertEqual(rAsyncWorker.partial, false, 'async recursive Promise worker must complete');
+      assertEqual(rAsyncWorker.taintFlows.length, 1,
+        'async recursive Promise worker must flag only #unsafe (0 FP on #safe)');
+
+      const rAdvInfOsc = await api.analyze(`
+        let x = 0;
+        function osc() {
+          if (x === 1) document.body.innerHTML = location.hash;
+          x = 1 - x;
+          osc();
+        }
+        osc();
+      `, { z3: false });
+      assertEqual(rAdvInfOsc.partial, false, 'oscillating closure-cell recursion must terminate via widening');
+      assert(rAdvInfOsc.taintFlows.length >= 1, 'oscillating closure-cell recursion must preserve sink flow');
+
+      const rAdvInfInc = await api.analyze(`
+        let n = 0;
+        function bump() {
+          if (n > 100) document.body.innerHTML = location.hash;
+          n = n + 1;
+          bump();
+        }
+        bump();
+      `, { z3: false });
+      assertEqual(rAdvInfInc.partial, false, 'unbounded incrementing closure-cell recursion must terminate via widening');
+      assert(rAdvInfInc.taintFlows.length >= 1, 'incrementing closure-cell recursion must preserve sink flow');
+
+      // 2. Plain-object & this-property dynIdx, interprocedural rebindDynIdx, & typeof return splitting
+      const rThisPropTypeof = await api.analyze(`
+        function Node(obj) { this.obj = obj; }
+        Node.prototype.getType = function (k) { return typeof this.obj[k]; };
+        Node.prototype.step = function (k) {
+          if (this.getType(k) !== 'object') {
+            this.obj[k] = {};
+          }
+          this.obj = this.obj[k];
+        };
+        const keys = (new URLSearchParams(location.search).get('p') || 'a.b').split('.');
+        const n = new Node({});
+        for (let i = 0; i < keys.length - 1; i++) {
+          if (keys[i] === '__proto__') break;
+          n.step(keys[i]);
+        }
+        n.obj[keys[keys.length - 1]] = location.hash;
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rThisPropTypeof.partial, false, 'this-property dynIdx + typeof return split must complete');
+      assertEqual(rThisPropTypeof.taintFlows.length, 0,
+        'helper getType(k) !== "object" guard over this.obj[k] must prove 0 prototype-pollution flows');
+
+      // Adversarial negative-soundness control: mutating this.obj between guard and read must invalidate dynIdx
+      const rAdvClobberThis = await api.analyze(`
+        function Node(obj) { this.obj = obj; }
+        Node.prototype.getType = function (k) { return typeof this.obj[k]; };
+        Node.prototype.clobber = function () { this.obj = {}; };
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const n = new Node({});
+        if (n.getType(k) !== 'object') {
+          n.obj[k] = {};
+        }
+        n.clobber();
+        const next = n.obj[k];
+        next.polluted = location.hash;
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assert(rAdvClobberThis.taintFlows.length >= 1,
+        'mutating this.obj after getType(k) guard must invalidate dynIdx and keep >= 1 flow');
+
+      // 3. O(N log N) bulk joinMany with formulas, labels, and assumptionIds
+      const tJoin0 = Date.now();
+      const formulaStrs = [];
+      for (let i = 0; i < 400; i++) {
+        formulaStrs.push(D.withFormula(D.concrete('&e' + i + ';', 'string'), SMT.mkConst('&e' + i + ';')));
+      }
+      const joined400 = D.joinMany(formulaStrs, api.defaultTypeDB);
+      const tJoinMs = Date.now() - tJoin0;
+      assertEqual(joined400.kind, D.V.ONE_OF, 'bulk joinMany over formula-bearing strings must produce OneOf');
+      assertEqual(joined400.values.length, 400, 'bulk joinMany must preserve all 400 distinct strings');
+      assert(tJoinMs < 250, 'bulk joinMany over 400 formula strings must run in O(N log N), took ' + tJoinMs + 'ms');
+
+      const labeledA = D.withAssumptionIds(D.concrete('a', 'string', null, ['src1']), ['a1']);
+      const labeledB = D.withAssumptionIds(D.concrete('b', 'string', null, ['src2']), ['a2']);
+      const joinedLab = D.joinMany([labeledA, labeledB], api.defaultTypeDB);
+      assert(joinedLab.labels.has('src1') && joinedLab.labels.has('src2'), 'bulk joinMany must union labels');
+      assert(joinedLab.assumptionIds.includes('a1') && joinedLab.assumptionIds.includes('a2'),
+        'bulk joinMany must union assumptionIds');
+
+      // 4. O(1) incremental value-map hash (cellCacheFingerprint) & exact cellsEquivalentForCache
+      let cellFwd = Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object' });
+      let cellRev = cellFwd;
+      for (let i = 0; i < 200; i++) {
+        cellFwd = D.cellWithMap(cellFwd, 'fields', 'k' + i, D.concrete('v' + i, 'string'));
+      }
+      for (let i = 199; i >= 0; i--) {
+        cellRev = D.cellWithMap(cellRev, 'fields', 'k' + i, D.concrete('v' + i, 'string'));
+      }
+      assertEqual(D.cellCacheFingerprint(cellFwd), D.cellCacheFingerprint(cellRev),
+        'order-independent incremental map hash must match regardless of insertion order');
+      assertEqual(D.cellsEquivalentForCache(cellFwd, cellRev), true,
+        'cellsEquivalentForCache must return true for identical fields built in opposite order');
+      const cellDiff = D.cellWithMap(cellRev, 'fields', 'k42', D.concrete('changed', 'string'));
+      assertEqual(D.cellsEquivalentForCache(cellFwd, cellDiff), false,
+        'cellsEquivalentForCache must return false when any single field differs');
+      const cellDel1 = D.cellDeleteMap(cellFwd, 'fields', 'k0');
+      const cellDel2 = D.cellDeleteMap(cellRev, 'fields', 'k0');
+      assertEqual(D.cellCacheFingerprint(cellDel1), D.cellCacheFingerprint(cellDel2),
+        'incremental hash after cellDeleteMap must stay order-independent');
+      assertEqual(D.cellsEquivalentForCache(cellDel1, cellDel2), true,
+        'cellsEquivalentForCache must return true after matching cellDeleteMap');
+
+      // 5. concatFacts finite equivalence-class deduplication on large OneOf + adversarial HTML breakout
+      const TF = require('../src/taint-facts.js');
+      const bigA = D.oneOf(Array.from({ length: 300 }, (_, i) => 'a' + i), 'string');
+      const bigB = D.oneOf(Array.from({ length: 300 }, (_, i) => 'b' + i), 'string');
+      const tCat0 = Date.now();
+      const cf = TF.concatFacts(api.defaultTypeDB, bigA, bigB);
+      const tCatMs = Date.now() - tCat0;
+      assert(tCatMs < 250, 'concatFacts over 300x300 OneOf strings must avoid quadratic blowup, took ' + tCatMs + 'ms');
+      assert(cf !== null, 'concatFacts over benign alphanumeric OneOf strings must retain summary facts');
+
+      const rAdvBigConcat = await api.analyze(`
+        const p = Math.random() > 0.5 ? '<div>' : '<img src=';
+        document.body.innerHTML = p + location.hash;
+      `, { z3: false });
+      assert(rAdvBigConcat.taintFlows.length >= 1,
+        'concatFacts deduplication must remain sound when any left alternative opens a tag/attribute');
+
+      // 6. ECMA-262 §10.4.3 / §20.1.3.2 primitive own-property hasOwnProperty & §B.2.2.1.2 String.prototype soundness
+      const rPrimHasOwnSafe = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = Math.random() > 0.5 ? { safe: 'ok' } : 'static-str';
+        if (o.hasOwnProperty(k)) {
+          const v = o[k];
+          if (typeof v === 'object' && v !== null) v.polluted = location.hash;
+        }
+        document.body.innerHTML = ({}).polluted || '';
+      `, { z3: false });
+      assertEqual(rPrimHasOwnSafe.taintFlows.length, 0,
+        'hasOwnProperty(k) on Disjunct(plainObj, string) must not leak inherited Object.prototype');
+
+      const rPrimHasOwnTaintedChar = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || '0';
+        const o = Math.random() > 0.5 ? { a: 'safe' } : location.hash;
+        if (o.hasOwnProperty(k)) {
+          document.body.innerHTML = o[k];
+        }
+      `, { z3: false });
+      assert(rPrimHasOwnTaintedChar.taintFlows.length >= 1,
+        'hasOwnProperty(k) on Disjunct(plainObj, taintedString) must soundly preserve tainted string own-char value');
+
+      // Adversarial negative-soundness control: ECMA-262 Annex B §B.2.2.1.2 step 3
+      // Setting __proto__ on a primitive is a silent no-op even in strict mode, so
+      // reading n[k] afterward still yields String.prototype!
+      const rAdvStrictStrProto = await api.analyze(`
+        'use strict';
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        let n = 'hi';
+        if (!n.hasOwnProperty(k)) n[k] = {};
+        n = n[k];
+        n.polluted = location.hash;
+        document.body.innerHTML = ''.polluted || '';
+      `, { z3: false });
+      assert(rAdvStrictStrProto.taintFlows.length >= 1,
+        'strict-mode prim["__proto__"] = {} is a silent no-op per §B.2.2.1.2 and must flag String.prototype pollution');
+    },
+  },
 ];
 
 module.exports = { tests };

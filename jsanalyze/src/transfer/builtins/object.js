@@ -1462,23 +1462,38 @@ function createObjectBuiltins(deps) {
                 if (maybeAbsentKeys.has(keyOrder[p])) maSeen++;
                 else defCount++;
               }
-              outItems = new Array(items.length);
-              const maFields = new Set();
-              for (let pos = 0; pos < items.length; pos++) {
-                let slotVal = null;
-                for (let p = pos; p < items.length; p++) {
-                  if (p - maBefore[p] <= pos) {
-                    slotVal = slotVal ? D.join(slotVal, items[p]) : items[p];
+              if (defCount === 0) {
+                // Every key is maybe-absent: summarize all items into `meta.any`
+                // with exact bounded length `[0, items.length]` in O(N log N)
+                // instead of materializing N quadratic suffix OneOf slots.
+                outItems = [];
+                arrOpts = {
+                  lengthVal: D.interval(0, items.length, loc, undefined, true),
+                  anyElem: D.joinMany(items, ctx.typeDB),
+                };
+              } else {
+                // `p - maBefore[p]` is monotonically non-decreasing in `p`, so the
+                // reachable items for slot `pos` form a contiguous slice `[pos, right)`
+                // computable via a single two-pointer sweep + bulk `D.joinMany`.
+                outItems = new Array(items.length);
+                const maFields = new Set();
+                let right = 0;
+                for (let pos = 0; pos < items.length; pos++) {
+                  if (right < pos) right = pos;
+                  while (right < items.length && right - maBefore[right] <= pos) right++;
+                  if (right <= pos + 1) {
+                    outItems[pos] = items[pos];
+                  } else {
+                    outItems[pos] = D.joinMany(items.slice(pos, right), ctx.typeDB);
                   }
+                  if (pos >= defCount) maFields.add(String(pos));
                 }
-                outItems[pos] = slotVal || items[pos];
-                if (pos >= defCount) maFields.add(String(pos));
+                arrOpts = {
+                  lengthVal: D.interval(defCount, items.length, loc, undefined, true),
+                  maybeAbsentFields: maFields,
+                  denseBounded: true,
+                };
               }
-              arrOpts = {
-                lengthVal: D.interval(defCount, items.length, loc, undefined, true),
-                maybeAbsentFields: maFields,
-                denseBounded: true,
-              };
             } else if (!dynSrc && !hasUnknownDyn && exactLen != null) {
               arrOpts = { denseBounded: true };
             }

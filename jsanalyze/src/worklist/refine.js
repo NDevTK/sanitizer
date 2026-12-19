@@ -2167,12 +2167,50 @@ function peelSimpleDynRef(state, defs, reg) {
     seen.add(cur);
     const d = defs.get(cur);
     if (!d) break;
-    if (d.op === OP.GET_PROP && d.propName === 'v') {
+    if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !d.superProp && !d.propKind) {
       const cv = D.getReg(state, d.object);
-      if (cv && cv.kind === D.V.OBJECT && cv.objId && state.heap) {
-        const cell = D.overlayGet(state.heap, cv.objId);
-        if (cell && cell.kind === 'ClosureCell') {
-          return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
+      if (cv && state.heap) {
+        if (cv.kind === D.V.OBJECT && cv.objId) {
+          const cell = D.overlayGet(state.heap, cv.objId);
+          if (cell && cell.kind === 'ClosureCell' && d.propName === 'v') {
+            return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
+          }
+          if (cell && (cell.kind === 'Object' || cell.kind === 'object') &&
+              cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, d.propName) &&
+              !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, d.propName))) {
+            if (!cell.isSummary && !D.cellMeta(cell, 'widened') &&
+                !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName))) {
+              return { key: 'p:' + cv.objId + ':' + d.propName, reg: null, cellId: cv.objId };
+            }
+            const objDef = defs.get(d.object);
+            if (objDef && objDef.op === OP.GET_THIS && !objDef.isNewTarget) {
+              return { key: 'rp:this:' + d.propName, reg: null, cellId: cv.objId };
+            }
+            return { key: 'rp:' + d.object + ':' + d.propName, reg: d.object, cellId: cv.objId };
+          }
+        } else if (cv.kind === D.V.DISJUNCT && Array.isArray(cv.variants) && cv.variants.length > 0) {
+          const cids = [];
+          let allPlain = true;
+          for (let vi = 0; vi < cv.variants.length; vi++) {
+            const vv = cv.variants[vi];
+            if (!vv || vv.kind === D.V.BOTTOM) continue;
+            if (vv.kind !== D.V.OBJECT || !vv.objId) { allPlain = false; break; }
+            const c = D.overlayGet(state.heap, vv.objId);
+            if (!c || (c.kind !== 'Object' && c.kind !== 'object') ||
+                !c.fields || !Object.prototype.hasOwnProperty.call(c.fields, d.propName) ||
+                (c.getters && Object.prototype.hasOwnProperty.call(c.getters, d.propName))) {
+              allPlain = false;
+              break;
+            }
+            cids.push(vv.objId);
+          }
+          if (allPlain && cids.length > 0) {
+            const objDef = defs.get(d.object);
+            if (objDef && objDef.op === OP.GET_THIS && !objDef.isNewTarget) {
+              return { key: 'rp:this:' + d.propName, reg: null, cellId: null, cellIds: cids };
+            }
+            return { key: 'rp:' + d.object + ':' + d.propName, reg: d.object, cellId: null, cellIds: cids };
+          }
         }
       }
       break;

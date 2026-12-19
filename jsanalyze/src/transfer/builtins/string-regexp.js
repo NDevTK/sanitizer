@@ -720,7 +720,7 @@ function createStringRegexpBuiltins(deps) {
     if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
         PURE_CONCRETE_STR_METHODS.has(m) &&
         tv.values.every(x => typeof x === 'string')) {
-      let joined = null;
+      const results = [];
       let curState = state;
       let allResolved = true;
       for (let i = 0; i < tv.values.length; i++) {
@@ -730,9 +730,11 @@ function createStringRegexpBuiltins(deps) {
         const r = await handle(ctx, curState, instr, cv, effectiveArgs, loc, true, m);
         if (!r || !r.value) { allResolved = false; break; }
         curState = r.state;
-        joined = joined ? D.join(joined, r.value) : r.value;
+        results.push(r.value);
       }
-      if (allResolved && joined) return { state: curState, value: joined };
+      if (allResolved && results.length > 0) {
+        return { state: curState, value: D.joinMany(results, ctx.typeDB) };
+      }
     }
     // --- 8. Concrete String.prototype methods ---
     if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {

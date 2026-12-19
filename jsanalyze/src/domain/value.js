@@ -2381,11 +2381,12 @@ function join(a, b, db, _memo) {
   return disjunct([a, b], mergeProvenance(a, b), db, _memo);
 }
 
-// O(N log N) bulk lattice join over an array of Values: groups untainted
-// plain Concrete/OneOf primitives by typeName into a single `oneOf()` per
-// primitive type before folding any remaining values via `join()`. Avoids
-// O(N^2 log N) repeated sorting & provenance copying on large tables/arrays
-// (e.g., HTML entity maps with 2000+ entries).
+// O(N log N) bulk lattice join over an array of Values: groups Concrete/OneOf
+// primitives by typeName into a single `oneOf()` per primitive type (preserving
+// exact labels, assumptionIds, sanitizedFor, provenance, and single-value
+// formula semantics identically to pairwise `join()`) before folding any
+// remaining values. Avoids O(N^2 log N) repeated sorting & provenance copying
+// on large tables/arrays (e.g., HTML entity maps with 2000+ entries).
 function joinMany(values, db) {
   if (!values || values.length === 0) return BOTTOM_VALUE;
   if (values.length === 1) return values[0] || BOTTOM_VALUE;
@@ -2403,11 +2404,7 @@ function joinMany(values, db) {
     if (!v || v.kind === V.BOTTOM) continue;
     nonBottomCount++;
     singleVal = v;
-    const isPlainUntainted = (!v.labels || v.labels.size === 0) &&
-      (!v.sanitizedFor || v.sanitizedFor.size === 0) &&
-      (!v.assumptionIds || v.assumptionIds.length === 0) &&
-      !v.formula;
-    if (isPlainUntainted && v.kind === V.CONCRETE) {
+    if (v.kind === V.CONCRETE) {
       const t = typeof v.value;
       if (t === 'string' && v.typeName === 'string') {
         if (!strRaw) { strRaw = []; strSrcs = []; }
@@ -2427,7 +2424,7 @@ function joinMany(values, db) {
         boolSrcs.push(v);
         continue;
       }
-    } else if (isPlainUntainted && v.kind === V.ONE_OF && Array.isArray(v.values)) {
+    } else if (v.kind === V.ONE_OF && Array.isArray(v.values)) {
       if (v.typeName === 'string') {
         if (!strRaw) { strRaw = []; strSrcs = []; }
         for (let j = 0; j < v.values.length; j++) strRaw.push(v.values[j]);
@@ -2455,10 +2452,44 @@ function joinMany(values, db) {
   const collapseBucket = (raw, srcs, typeName) => {
     if (!raw || raw.length === 0) return null;
     if (srcs.length === 1) return srcs[0];
+    let labelSet = null;
+    let idSet = null;
+    for (let i = 0; i < srcs.length; i++) {
+      const s = srcs[i];
+      if (s.labels && s.labels.size > 0) {
+        if (!labelSet) labelSet = new Set();
+        for (const l of s.labels) labelSet.add(l);
+      }
+      if (s.assumptionIds && s.assumptionIds.length > 0) {
+        if (!idSet) idSet = new Set();
+        for (let j = 0; j < s.assumptionIds.length; j++) idSet.add(s.assumptionIds[j]);
+      }
+    }
+    const mergedLabels = labelSet ? freezeLabels(labelSet) : EMPTY_LABELS;
+    let mergedIds = null;
+    if (idSet && idSet.size > 0) {
+      mergedIds = Array.from(idSet);
+      if (mergedIds.length > 1) mergedIds.sort(cmpIds);
+      Object.freeze(mergedIds);
+    }
     const prov = mergeProvenanceMany(srcs);
-    const oo = oneOf(raw, typeName, prov);
-    if (oo.values.length === 1) return concrete(oo.values[0], typeName, prov);
-    return oo;
+    const oo = oneOf(raw, typeName, prov, mergedLabels);
+    if (oo.values.length === 1) {
+      let single = srcs[0];
+      for (let i = 1; i < srcs.length; i++) single = join(single, srcs[i], db);
+      return single;
+    }
+    let mergedSan = null;
+    if (mergedLabels.size > 0) {
+      let cur = srcs[0];
+      for (let i = 1; i < srcs.length; i++) {
+        const nextSan = mergeSanitizedFor(cur, srcs[i], db);
+        if (!nextSan) { mergedSan = null; break; }
+        mergedSan = nextSan;
+        cur = { labels: mergedLabels, sanitizedFor: nextSan };
+      }
+    }
+    return attachMeta(oo, mergedIds, mergedSan);
   };
   let acc = null;
   const sVal = collapseBucket(strRaw, strSrcs, 'string');

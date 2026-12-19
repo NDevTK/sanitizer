@@ -137,6 +137,12 @@
       <option value="ulid-esm">External: ulid 2.3.0 ESM Monotonic IDs (Safe ulid() vs Tainted Note XSS)</option>
       <option value="colord-esm">External: colord 2.9.3 ESM Colors (Safe toHex() vs Tainted Label XSS)</option>
       <option value="big-js-esm">External: big.js 6.2.2 ESM Decimals (Safe Arithmetic vs Tainted Memo XSS)</option>
+      <option value="p-map-esm">External: p-map 7.0.3 ESM Async Mapper (Safe Uppercase vs Tainted Bio XSS)</option>
+      <option value="p-retry-esm">External: p-retry 6.2.1 ESM Async Retry (Fetch Trace, Safe Status vs Bio XSS)</option>
+      <option value="camelcase-esm">External: camelcase 8.0.0 ESM Case Converter (Safe Key vs Tainted Label XSS)</option>
+      <option value="decimal-js-light-esm">External: decimal.js-light 2.5.1 ESM Math (Safe Total vs Tainted Note XSS)</option>
+      <option value="tiny-lru-esm">External: tiny-lru 11.2.9 ESM LRU Cache (Safe Entry vs Tainted Bio XSS)</option>
+      <option value="escape-goat-esm">External: escape-goat 4.0.0 ESM Escaper (htmlEscape Safe vs htmlUnescape &amp; href XSS)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -161,7 +167,7 @@
       <option value="cve-putil-merge-proto-pollution">Insecure: putil-merge 3.0.0 Deep-Merge Prototype Pollution (CVE-2020-28498)</option>
       <option value="cve-property-expr-proto-pollution">Insecure: property-expr 2.0.2 setter() Prototype Pollution (CVE-2020-7707)</option>
       <option value="cve-mpath-proto-pollution">Insecure: mpath 0.5.0 constructor.prototype Bypass Pollution (CVE-2018-16490)</option>
-      <option value="cve-dot-notes-proto-pollution">Insecure: dot-notes 3.2.0 create() Prototype Pollution (CVE-2020-28279)</option>
+      <option value="cve-dot-notes-proto-pollution">Insecure: dot-notes 3.2.0 create() Prototype Pollution (CVE-2020-7717)</option>
       <option value="cve-shvl-proto-pollution">Insecure: shvl 2.0.1 set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28278)</option>
       <option value="cve-merge-objects-proto-pollution">Insecure: merge-objects 1.0.3 Deep-Merge Prototype Pollution (CVE-2020-28499)</option>
       <option value="cve-immer-905-type-confusion-pp">Insecure: immer 9.0.5 applyPatches() Type-Confusion Pollution (CVE-2021-23436)</option>
@@ -207,6 +213,12 @@
       <option value="cve-deep-set-proto-pollution">Insecure: deep-set 1.0.1 deepSet() Prototype Pollution -&gt; DOM XSS (CVE-2020-28276)</option>
       <option value="cve-set-deep-prop-proto-pollution">Insecure: set-deep-prop 1.0.0 setDeepProp() Prototype Pollution -&gt; DOM XSS (CVE-2021-23373)</option>
       <option value="cve-patchmerge-proto-pollution">Insecure: patchmerge 1.0.1 patchmerge() Deep-Merge Prototype Pollution (CVE-2021-25916)</option>
+      <option value="cve-deepref-proto-pollution">Insecure: deepref 1.1.1 deepref.set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28274)</option>
+      <option value="cve-extend2-proto-pollution">Insecure: extend2 1.0.0 extend(true, ...) Prototype Pollution -&gt; DOM XSS (CVE-2021-23568)</option>
+      <option value="cve-confinit-proto-pollution">Insecure: confinit 0.3.0 setDeepProperty() Prototype Pollution -&gt; DOM XSS (CVE-2020-7638)</option>
+      <option value="cve-y18n-proto-pollution">Insecure: y18n 4.0.0 setLocale() + updateLocale() Prototype Pollution (CVE-2020-7774)</option>
+      <option value="cve-set-object-value-proto-pollution">Insecure: set-object-value 0.0.5 Path Write Prototype Pollution -&gt; DOM XSS (CVE-2020-28281)</option>
+      <option value="cve-flattenizer-proto-pollution">Insecure: flattenizer 1.0.5 unflatten() Prototype Pollution -&gt; DOM XSS (CVE-2020-28279)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

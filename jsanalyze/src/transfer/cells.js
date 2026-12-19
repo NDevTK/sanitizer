@@ -212,7 +212,9 @@ function createCells(deps) {
     };
     const lenMayExceedValues = fields.length && fields.length.kind === D.V.INTERVAL &&
       typeof fields.length.hi === 'number' && fields.length.hi > values.length;
-    if (exactLen == null && !(opts && opts.denseBounded) && lenMayExceedValues && definedVals.length > 0) {
+    if (opts && opts.anyElem && opts.anyElem.kind !== D.V.BOTTOM) {
+      cellObj.meta = Object.freeze({ any: opts.anyElem });
+    } else if (exactLen == null && !(opts && opts.denseBounded) && lenMayExceedValues && definedVals.length > 0) {
       const anyElem = definedVals.length === 1
         ? definedVals[0]
         : D.joinMany(definedVals, ctx.typeDB);

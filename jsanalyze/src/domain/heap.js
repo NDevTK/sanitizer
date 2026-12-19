@@ -129,16 +129,41 @@ function cellWithMap(cell, mapName, key, value) {
   const absentProp = mapName === 'fields' ? 'maybeAbsentFields'
     : (mapName === 'entries' ? 'maybeAbsentEntries' : null);
   const hadAbsent = !!(absentProp && cell[absentProp] && cell[absentProp].has(key));
-  if (!hadAbsent && prev && Object.prototype.hasOwnProperty.call(prev, key)) {
-    const pv = prev[key];
-    if (pv === value || (valueEquivalentForMerge(pv, value) && sameAssumptionIds(pv, value))) {
+  const hadPrevKey = !!(prev && Object.prototype.hasOwnProperty.call(prev, key));
+  const prevVal = hadPrevKey ? prev[key] : undefined;
+  if (!hadAbsent && hadPrevKey) {
+    if (prevVal === value || (valueEquivalentForMerge(prevVal, value) && sameAssumptionIds(prevVal, value))) {
       return cell;
     }
   }
   const next = Object.assign(Object.create(null), prev || null);
   next[key] = value;
+  const frozenNext = Object.freeze(next);
+  if (prev) {
+    const ph = _valueMapHashMemo.get(prev);
+    if (ph) {
+      let h1 = ph.h1;
+      let h2 = ph.h2;
+      let count = ph.count;
+      if (hadPrevKey) {
+        h1 = (h1 - mapEntryHash1(key, prevVal)) >>> 0;
+        h2 = (h2 - mapEntryHash2(key, prevVal)) >>> 0;
+      } else {
+        count++;
+      }
+      h1 = (h1 + mapEntryHash1(key, value)) >>> 0;
+      h2 = (h2 + mapEntryHash2(key, value)) >>> 0;
+      _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
+    }
+  } else {
+    _valueMapHashMemo.set(frozenNext, {
+      count: 1,
+      h1: mapEntryHash1(key, value),
+      h2: mapEntryHash2(key, value),
+    });
+  }
   const out = Object.assign({}, cell);
-  out[mapName] = Object.freeze(next);
+  out[mapName] = frozenNext;
   if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
   if (hadAbsent) {
     const cleaned = removeKeyFromSet(cell[absentProp], key);
@@ -169,9 +194,29 @@ function cellDeleteMap(cell, mapName) {
   }
   if (!any) return cell;
   const next = Object.assign(Object.create(null), prev);
-  for (let i = 0; i < delKeys.length; i++) delete next[delKeys[i]];
+  const ph = _valueMapHashMemo.get(prev);
+  let h1 = ph ? ph.h1 : 0;
+  let h2 = ph ? ph.h2 : 0;
+  let count = ph ? ph.count : 0;
+  for (let i = 0; i < delKeys.length; i++) {
+    const k = delKeys[i];
+    if (ph && Object.prototype.hasOwnProperty.call(next, k)) {
+      const pv = next[k];
+      h1 = (h1 - mapEntryHash1(k, pv)) >>> 0;
+      h2 = (h2 - mapEntryHash2(k, pv)) >>> 0;
+      count--;
+    }
+    delete next[k];
+  }
   const patch = Object.create(null);
-  patch[mapName] = (mapName === 'fields' || Object.keys(next).length > 0) ? Object.freeze(next) : undefined;
+  const keepMap = mapName === 'fields' || (ph ? count > 0 : Object.keys(next).length > 0);
+  if (keepMap) {
+    const frozenNext = Object.freeze(next);
+    if (ph) _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
+    patch[mapName] = frozenNext;
+  } else {
+    patch[mapName] = undefined;
+  }
   const out = Object.assign({}, cell, patch);
   if (patch[mapName] === undefined) delete out[mapName];
   if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
@@ -934,8 +979,80 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
 }
 
 const _cellCacheFpMemo = new WeakMap();
+const _valueMapHashMemo = new WeakMap();
 const _classChainIds = new WeakMap();
 let _nextClassChainId = 1;
+
+function fnvMixStr1(seed, s) {
+  let h = seed >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+function fnvMixStr2(seed, s) {
+  let h = seed >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 2246822519) >>> 0;
+  }
+  return h;
+}
+
+function mapEntryHash1(k, v) {
+  const vfp = v ? valueFingerprint(v, true) : '\x00';
+  let h = fnvMixStr1(2166136261, k);
+  h ^= 0x1d;
+  h = Math.imul(h, 16777619) >>> 0;
+  h = fnvMixStr1(h, vfp);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  return h >>> 0;
+}
+
+function mapEntryHash2(k, v) {
+  const vfp = v ? valueFingerprint(v, true) : '\x00';
+  let h = fnvMixStr2(0x9e3779b9, k);
+  h = Math.imul(h ^ 0x1d, 3266489917) >>> 0;
+  h = fnvMixStr2(h, vfp);
+  h ^= h >>> 15;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function valueMapHash(m) {
+  if (!m) return null;
+  const hit = _valueMapHashMemo.get(m);
+  if (hit !== undefined) return hit;
+  let count = 0;
+  let h1 = 0;
+  let h2 = 0;
+  for (const k in m) {
+    if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
+    const v = m[k];
+    count++;
+    h1 = (h1 + mapEntryHash1(k, v)) >>> 0;
+    h2 = (h2 + mapEntryHash2(k, v)) >>> 0;
+  }
+  const res = { count, h1, h2 };
+  if (Object.isFrozen(m)) _valueMapHashMemo.set(m, res);
+  return res;
+}
+
+function setsEqualForCache(a, b) {
+  if (a === b) return true;
+  const sa = a ? a.size : 0;
+  const sb = b ? b.size : 0;
+  if (sa !== sb) return false;
+  if (sa === 0) return true;
+  for (const x of a) {
+    if (!b.has(x)) return false;
+  }
+  return true;
+}
 
 function classChainCacheTag(cc) {
   if (cc == null) return cc === undefined ? 'u' : 'n';
@@ -955,6 +1072,17 @@ function setCacheTag(s) {
   if (s.size === 0) return '0';
   if (s.size === 1) return '1:' + s.values().next().value;
   return s.size + ':' + Array.from(s).sort().join('\x1f');
+}
+
+function cellFlagsTag(c) {
+  return (c.isDomCell ? 1 : 0) |
+    (c.isSummary ? 2 : 0) |
+    (c.frozen ? 4 : 0) |
+    (c.sealed ? 8 : 0) |
+    (c.nonExtensible ? 16 : 0) |
+    (c.protoUnknown ? 32 : 0) |
+    (c.nullProto ? 64 : 0) |
+    ((c.protoUnknown && c.protoMayHaveAccessors === false) ? 128 : 0);
 }
 
 function cellCacheFingerprint(c) {
@@ -977,14 +1105,7 @@ function cellCacheFingerprint(c) {
     c.kind || '',
     c.typeName || '',
     classChainCacheTag(c.classChain),
-    (c.isDomCell ? 1 : 0) |
-      (c.isSummary ? 2 : 0) |
-      (c.frozen ? 4 : 0) |
-      (c.sealed ? 8 : 0) |
-      (c.nonExtensible ? 16 : 0) |
-      (c.protoUnknown ? 32 : 0) |
-      (c.nullProto ? 64 : 0) |
-      ((c.protoUnknown && c.protoMayHaveAccessors === false) ? 128 : 0),
+    cellFlagsTag(c),
     protoTag,
     setCacheTag(c.maybeAbsentFields),
     setCacheTag(c.maybeAbsentEntries),
@@ -996,16 +1117,8 @@ function cellCacheFingerprint(c) {
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const m = c[CELL_VALUE_MAPS[mi]];
     if (!m) { parts.push(''); continue; }
-    const keys = Object.keys(m);
-    if (keys.length === 0) { parts.push(''); continue; }
-    if (keys.length > 1) keys.sort();
-    const mp = new Array(keys.length);
-    for (let ki = 0; ki < keys.length; ki++) {
-      const k = keys[ki];
-      const v = m[k];
-      mp[ki] = k + '\x1d' + (v ? valueFingerprint(v, true) : '\x00');
-    }
-    parts.push(mp.join('\x1e'));
+    const mh = valueMapHash(m);
+    parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
   }
   const fp = parts.join('\x1c');
   if (Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
@@ -1018,7 +1131,39 @@ function cellsEquivalentForCache(ca, cb) {
   if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || ca.classChain !== cb.classChain) {
     return false;
   }
-  return cellCacheFingerprint(ca) === cellCacheFingerprint(cb);
+  if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;
+  if (!cellProtosEqual(ca, cb)) return false;
+  if (!setsEqualForCache(ca.maybeAbsentFields, cb.maybeAbsentFields)) return false;
+  if (!setsEqualForCache(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) return false;
+  if (!setsEqualForCache(ca.nonEnum, cb.nonEnum)) return false;
+  if (!setsEqualForCache(ca.nonEnumSymbols, cb.nonEnumSymbols)) return false;
+  if (!setsEqualForCache(ca.nonWritable, cb.nonWritable)) return false;
+  if (!setsEqualForCache(ca.nonConfig, cb.nonConfig)) return false;
+  if (cellCacheFingerprint(ca) !== cellCacheFingerprint(cb)) return false;
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    const ma = ca[mName];
+    const mb = cb[mName];
+    if (ma === mb) continue;
+    const ha = valueMapHash(ma);
+    const hb = valueMapHash(mb);
+    const caCount = ha ? ha.count : 0;
+    const cbCount = hb ? hb.count : 0;
+    if (caCount !== cbCount) return false;
+    if (caCount === 0) continue;
+    if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
+    for (const k in ma) {
+      if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
+      const va = ma[k];
+      const vb = mb[k];
+      if (va === vb) continue;
+      if ((va ? valueFingerprint(va, true) : '\x00') !== (vb ? valueFingerprint(vb, true) : '\x00')) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 module.exports = {

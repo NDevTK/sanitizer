@@ -42,7 +42,7 @@ const {
 } = require('./heap.js');
 
 const SMT = require('../smt.js');
-const { bottom, interval, join, joinMany, widen, leq, disjunctVariants } = require('./value.js');
+const { bottom, concrete, opaque, interval, join, joinMany, widen, leq, disjunctVariants } = require('./value.js');
 
 const EMPTY_EFFECTS = Object.freeze([]);
 const EMPTY_ASSUMPTION_IDS = Object.freeze([]);
@@ -152,6 +152,38 @@ function valueCannotBeNumber(val) {
   return true;
 }
 
+function primitiveWrapperOfVariant(ov) {
+  if (!ov) return null;
+  if (ov.kind === V.STR_PATTERN) return 'String';
+  if (ov.kind === V.INTERVAL) return 'Number';
+  if (ov.kind === V.OPAQUE && !ov.domCell) {
+    if (ov.typeName === 'String' || ov.typeName === 'string') return 'String';
+    if (ov.typeName === 'Number' || ov.typeName === 'number') return 'Number';
+    if (ov.typeName === 'Boolean' || ov.typeName === 'boolean') return 'Boolean';
+    if (ov.typeName === 'Symbol' || ov.typeName === 'symbol') return 'Symbol';
+    if (ov.typeName === 'BigInt' || ov.typeName === 'bigint') return 'BigInt';
+  }
+  const primOfRaw = (x) => {
+    const t = typeof x;
+    if (t === 'string') return 'String';
+    if (t === 'number') return 'Number';
+    if (t === 'boolean') return 'Boolean';
+    if (t === 'symbol') return 'Symbol';
+    if (t === 'bigint') return 'BigInt';
+    return null;
+  };
+  if (ov.kind === V.CONCRETE) return primOfRaw(ov.value);
+  if (ov.kind === V.ONE_OF && Array.isArray(ov.values) && ov.values.length > 0) {
+    const w0 = primOfRaw(ov.values[0]);
+    if (!w0) return null;
+    for (let i = 1; i < ov.values.length; i++) {
+      if (primOfRaw(ov.values[i]) !== w0) return null;
+    }
+    return w0;
+  }
+  return null;
+}
+
 // Compute canonical `(dynKey, objIds, regs, cells)` for a computed-index
 // access `obj[key]` iff ECMA-262 guarantees pure deterministic `ToPropertyKey`,
 // an ordinary extensible Object/Array receiver with no custom accessors or
@@ -216,10 +248,10 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
 
   // 2. Collect ordinary Object/Array heap cell(s) with no custom accessors,
   //    immutable flags (for writes), or non-builtin prototypes. Any non-ordinary
-  //    variants (Opaque, Proxy, getter objects, primitives) are left uncovered
-  //    so `applyGetIndex` always re-evaluates them fresh (100% sound even for
-  //    stateful getters or opaque receivers) while covered ordinary objects
-  //    retain precise computed-index refinements.
+  //    variants (Opaque, Proxy, getter objects, primitives on write) are left
+  //    uncovered so `applyGetIndex` always re-evaluates them fresh (100% sound
+  //    even for stateful getters or opaque receivers) while covered ordinary
+  //    objects retain precise computed-index refinements.
   const ovs = disjunctVariants(objVal);
   if (ovs.length === 0) return null;
   const coveredObjIds = [];
@@ -233,6 +265,27 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // Nullish receivers throw TypeError on property access and cannot reach
       // normal completion, so they do not make the covered set partial.
       continue;
+    }
+    // ECMA-262 §6.1 / §10.1.8: pure property reads (`!forWrite`) on primitive
+    // scalars (`String`, `Number`, `Boolean`, `Symbol`, `BigInt`) are
+    // referentially transparent as long as `<Prim>.prototype` carries no
+    // custom accessors or non-standard prototype; adding its builtin cell to
+    // `extraProtoObjIds` invalidates `dynIdx` on any prototype mutation.
+    if (!forWrite) {
+      const primW = primitiveWrapperOfVariant(ov);
+      if (primW) {
+        const primProtoId = 'builtin:' + primW + '.prototype';
+        const primProtoCell = overlayGet(state.heap, primProtoId);
+        const primProtoBad = cellHasAccessors(primProtoCell) ||
+          (primProtoCell && (primProtoCell.protoUnknown ||
+            cellProtos(primProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype')));
+        if (!primProtoBad) {
+          const covId = 'prim:' + primW;
+          if (coveredObjIds.indexOf(covId) === -1) coveredObjIds.push(covId);
+          if (extraProtoObjIds.indexOf(primProtoId) === -1) extraProtoObjIds.push(primProtoId);
+          continue;
+        }
+      }
     }
     // ECMA-262 §20.1.2 / §10.1.6.3: `%Object%` is an ordinary function object
     // with no accessors unless mutated on `dom:global:Object` or
@@ -376,10 +429,18 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
 
   const regs = [];
   const cells = [];
+  const addRefCells = (ref) => {
+    if (ref.cellId != null && cells.indexOf(ref.cellId) === -1) cells.push(ref.cellId);
+    if (Array.isArray(ref.cellIds)) {
+      for (let ci = 0; ci < ref.cellIds.length; ci++) {
+        if (cells.indexOf(ref.cellIds[ci]) === -1) cells.push(ref.cellIds[ci]);
+      }
+    }
+  };
   if (objRef.reg != null) regs.push(objRef.reg);
-  if (objRef.cellId != null) cells.push(objRef.cellId);
+  addRefCells(objRef);
   if (keyRef.reg != null && regs.indexOf(keyRef.reg) === -1) regs.push(keyRef.reg);
-  if (keyRef.cellId != null && cells.indexOf(keyRef.cellId) === -1) cells.push(keyRef.cellId);
+  addRefCells(keyRef);
   return {
     dynKey: objRef.key + '\0' + keyRef.key,
     objIds,
@@ -391,11 +452,12 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   };
 }
 
-// Compute the sound join of all OWN property values on plain object(s) `objVal`
-// (excluding inherited Object.prototype members such as `__proto__` / `constructor`),
-// used when `Object.hasOwn(obj, k)` / `Object.prototype.hasOwnProperty.call(obj, k)`
-// is proven true (ECMA-262 §20.1.3.2). Returns `null` when own values cannot be
-// bounded (e.g. opaque/unknown source or getters).
+// Compute the sound join of all OWN property values on plain object(s) and
+// primitive scalars in `objVal` (excluding inherited Object.prototype members
+// such as `__proto__` / `constructor`), used when `Object.hasOwn(obj, k)` /
+// `Object.prototype.hasOwnProperty.call(obj, k)` is proven true (ECMA-262
+// §20.1.3.2 & §10.4.3). Returns `null` when own values cannot be bounded
+// (e.g. opaque/unknown source or getters).
 function collectOwnObjectValues(state, objVal, db) {
   if (!state || !state.heap || !objVal) return null;
   const ovs = disjunctVariants(objVal);
@@ -403,7 +465,26 @@ function collectOwnObjectValues(state, objVal, db) {
   const collected = [];
   for (let i = 0; i < ovs.length; i++) {
     const ov = ovs[i];
-    if (!ov || ov.kind !== V.OBJECT || !ov.objId || String(ov.objId).startsWith('builtin:')) return null;
+    if (!ov || ov.kind === V.BOTTOM) continue;
+    if (ov.kind === V.CONCRETE && (ov.value === null || ov.value === undefined)) {
+      // ToObject(null/undefined) throws TypeError; contributes nothing on true branch.
+      continue;
+    }
+    const primW = primitiveWrapperOfVariant(ov);
+    if (primW) {
+      if (primW === 'String') {
+        // ECMA-262 §10.4.3 StringGetOwnProperty: own keys are character indices
+        // (1-char Strings carrying the string's labels) and `"length"` (uint32).
+        collected.push(opaque(ov.assumptionIds || [], 'String', ov.provenance, ov.labels));
+        collected.push(ov.kind === V.CONCRETE && typeof ov.value === 'string'
+          ? concrete(ov.value.length, 'number', ov.provenance)
+          : interval(0, Infinity, ov.provenance, undefined, true));
+      }
+      // Number / Boolean / Symbol / BigInt wrappers have zero own properties
+      // (hasOwnProperty is always false), so they contribute nothing here.
+      continue;
+    }
+    if (ov.kind !== V.OBJECT || !ov.objId || String(ov.objId).startsWith('builtin:')) return null;
     const cell = overlayGet(state.heap, ov.objId);
     if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object')) return null;
     if (cellHasAccessors(cell)) return null;
@@ -803,7 +884,8 @@ function callStackContains(state, frame) {
       if (!ancestorIntrinsicIds || !ancestorIntrinsicIds.has(id)) { hasFreshIntrinsic = true; break; }
     }
   }
-  if (sameRecFp && !hasFreshIntrinsic) return true;
+  const hasFreshCapScalar = !!frame.hasFreshCapScalar;
+  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar) return true;
   let hasScalarToArrayNorm = false;
   if (seenSameFn && !seenRecursiveSameFn && ancestorPrimSlots && Array.isArray(frame.argPrimArrRoles)) {
     for (let ri = 0; ri < frame.argPrimArrRoles.length; ri++) {
@@ -814,14 +896,14 @@ function callStackContains(state, frame) {
       }
     }
   }
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm) return true;
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar) return true;
   let hasFreshCapFn = false;
   if (frame.capFnIds && frame.capFnIds.size > 0) {
     for (const id of frame.capFnIds) {
       if (!ancestorCapFnIds || !ancestorCapFnIds.has(id)) { hasFreshCapFn = true; break; }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm) return true;
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar) return true;
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
     let hasFreshObj = false;
@@ -880,7 +962,7 @@ function callStackContains(state, frame) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm) return true;
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar) return true;
     }
   }
   return false;

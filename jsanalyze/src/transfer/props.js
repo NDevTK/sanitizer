@@ -357,12 +357,50 @@ function createProps(deps) {
       seen.add(cur);
       const d = defs.get(cur);
       if (!d) break;
-      if (d.op === OP.GET_PROP && d.propName === 'v') {
+      if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !d.superProp && !d.propKind) {
         const cv = D.getReg(state, d.object);
-        if (cv && cv.kind === D.V.OBJECT && cv.objId && state.heap) {
-          const cell = D.overlayGet(state.heap, cv.objId);
-          if (cell && cell.kind === 'ClosureCell') {
-            return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
+        if (cv && state.heap) {
+          if (cv.kind === D.V.OBJECT && cv.objId) {
+            const cell = D.overlayGet(state.heap, cv.objId);
+            if (cell && cell.kind === 'ClosureCell' && d.propName === 'v') {
+              return { key: 'c:' + cv.objId, reg: null, cellId: cv.objId };
+            }
+            if (cell && (cell.kind === 'Object' || cell.kind === 'object') &&
+                cell.fields && hasOwn(cell.fields, d.propName) &&
+                !(cell.getters && hasOwn(cell.getters, d.propName))) {
+              if (!cell.isSummary && !D.cellMeta(cell, 'widened') &&
+                  !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName))) {
+                return { key: 'p:' + cv.objId + ':' + d.propName, reg: null, cellId: cv.objId };
+              }
+              const objDef = defs.get(d.object);
+              if (objDef && objDef.op === OP.GET_THIS && !objDef.isNewTarget) {
+                return { key: 'rp:this:' + d.propName, reg: null, cellId: cv.objId };
+              }
+              return { key: 'rp:' + d.object + ':' + d.propName, reg: d.object, cellId: cv.objId };
+            }
+          } else if (cv.kind === D.V.DISJUNCT && Array.isArray(cv.variants) && cv.variants.length > 0) {
+            const cids = [];
+            let allPlain = true;
+            for (let vi = 0; vi < cv.variants.length; vi++) {
+              const vv = cv.variants[vi];
+              if (!vv || vv.kind === D.V.BOTTOM) continue;
+              if (vv.kind !== D.V.OBJECT || !vv.objId) { allPlain = false; break; }
+              const c = D.overlayGet(state.heap, vv.objId);
+              if (!c || (c.kind !== 'Object' && c.kind !== 'object') ||
+                  !c.fields || !hasOwn(c.fields, d.propName) ||
+                  (c.getters && hasOwn(c.getters, d.propName))) {
+                allPlain = false;
+                break;
+              }
+              cids.push(vv.objId);
+            }
+            if (allPlain && cids.length > 0) {
+              const objDef = defs.get(d.object);
+              if (objDef && objDef.op === OP.GET_THIS && !objDef.isNewTarget) {
+                return { key: 'rp:this:' + d.propName, reg: null, cellId: null, cellIds: cids };
+              }
+              return { key: 'rp:' + d.object + ':' + d.propName, reg: d.object, cellId: null, cellIds: cids };
+            }
           }
         }
         break;
@@ -412,7 +450,7 @@ function createProps(deps) {
   function resolveOwnKeyRefToken(ctx, state, reg, allocate) {
     const ref = resolveDynRef(ctx, state, reg);
     if (!ref) return null;
-    if (ref.cellId != null) {
+    if (ref.cellId != null && ref.key.startsWith('c:')) {
       const cell = (state && state.heap) ? D.overlayGet(state.heap, ref.cellId) : null;
       if (!cell) return null;
       if (!ctx._ownKeyCellUids) {
@@ -2290,6 +2328,19 @@ function createProps(deps) {
         if (!v) return null;
         if (v.kind === D.V.OBJECT && v.objId) return v.objId;
         if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') return 'ctor:GlobalObjectCtor';
+        if (v.kind === D.V.STR_PATTERN) return 'prim:String';
+        if (v.kind === D.V.INTERVAL) return 'prim:Number';
+        if (v.kind === D.V.OPAQUE && !v.domCell && v.typeName && PRIMITIVE_OPAQUE_TYPES.has(v.typeName)) {
+          return 'prim:' + v.typeName;
+        }
+        if (v.kind === D.V.CONCRETE) {
+          const wt = primitiveWrapperType(v.value);
+          if (wt) return 'prim:' + wt;
+        }
+        if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+          const wt = primitiveWrapperType(v.values[0]);
+          if (wt && v.values.every(x => primitiveWrapperType(x) === wt)) return 'prim:' + wt;
+        }
         return null;
       };
       for (const variant of iterVariants) {

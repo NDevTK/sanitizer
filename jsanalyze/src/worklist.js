@@ -126,6 +126,7 @@ const {
 } = require("./worklist/liveness.js");
 const {
   refineForBranch,
+  refineClosureCellIfRead,
   noteMethodTamper,
   refinementContradicts,
   resolveDynRef,
@@ -1164,6 +1165,46 @@ function collectFunctionExitSummary(
               pushExit(D.withPath(fs, fEdge), fv);
             }
             return;
+          }
+        }
+        // ECMA-262 §13.5.3: `typeof x` returns one of at most 8 finite type-tag
+        // strings. When a helper returns `typeof expr` with a multi-tag `OneOf`
+        // and narrowing `expr` by each tag refines a parameter or `dynIdx` entry,
+        // emit discriminated exit splits so callers branching on `getType() === "object"`
+        // observe the narrowed type on each branch.
+        if (canSplitBoolReturn && t.value != null &&
+            rv && rv.kind === D.V.ONE_OF && rv.typeName === 'string' &&
+            Array.isArray(rv.values) && rv.values.length >= 2) {
+          const tDef = defs.get(t.value);
+          if (tDef && tDef.op === OP.UN_OP && tDef.operator === 'typeof' && tDef.operand != null) {
+            const innerReg = tDef.operand;
+            const innerVal = D.getReg(s, innerReg);
+            if (innerVal && innerVal.kind !== D.V.BOTTOM) {
+              const loc = (rv.provenance && rv.provenance[0]) || null;
+              const tagSplits = [];
+              let anyRefined = false;
+              for (let ti = 0; ti < rv.values.length; ti++) {
+                const tag = rv.values[ti];
+                if (typeof tag !== 'string') continue;
+                const narrowed = D.refineByType(innerVal, tag, typeDB);
+                if (!narrowed || narrowed.kind === D.V.BOTTOM) continue;
+                let stTag = s;
+                if (narrowed !== innerVal) {
+                  stTag = D.setReg(stTag, innerReg, narrowed);
+                  stTag = refineClosureCellIfRead(stTag, defs, innerReg, narrowed);
+                }
+                if (stTag.dynIdx !== s.dynIdx || paramsChanged(s, stTag)) anyRefined = true;
+                let tv = D.concrete(tag, 'string', loc, rv.labels);
+                if (rv.assumptionIds && rv.assumptionIds.length > 0) tv = D.withAssumptionIds(tv, rv.assumptionIds);
+                tagSplits.push({ st: stTag, val: tv });
+              }
+              if (anyRefined && tagSplits.length >= 1) {
+                for (let si = 0; si < tagSplits.length; si++) {
+                  pushExit(tagSplits[si].st, tagSplits[si].val);
+                }
+                return;
+              }
+            }
           }
         }
         pushExit(s, rv);

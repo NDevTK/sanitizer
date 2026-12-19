@@ -1923,34 +1923,51 @@ function createInterproc(deps) {
     }
     const isRecursive = anySameFnFrame !== null;
     let effArgsForCall = effectiveArgs;
+    const isStringAtom = (v) => !!(v && (
+      (v.kind === D.V.CONCRETE && typeof v.value === 'string') ||
+      (v.kind === D.V.ONE_OF && v.typeName === 'string') ||
+      (v.kind === D.V.OPAQUE && v.typeName === 'String')
+    ));
+    const isStringScalar = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      const vars = D.disjunctVariants(v);
+      return vars.length > 0 && vars.every(isStringAtom);
+    };
+    const isBoolScalar = (v) => !!(v && (
+      (v.kind === D.V.CONCRETE && typeof v.value === 'boolean') ||
+      (v.kind === D.V.ONE_OF && v.typeName === 'boolean') ||
+      (v.kind === D.V.OPAQUE && v.typeName === 'Boolean')
+    ));
+    const isScalarWideningCandidate = (v) => !!(v && (
+      v.kind === D.V.TOP ||
+      v.kind === D.V.INTERVAL ||
+      (v.kind === D.V.CONCRETE && (typeof v.value === 'number' || typeof v.value === 'string' || typeof v.value === 'boolean')) ||
+      (v.kind === D.V.ONE_OF && (v.typeName === 'number' || v.typeName === 'string' || v.typeName === 'boolean')) ||
+      (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) ||
+      isStringScalar(v)
+    ));
+    const widenScalarPair = (pa, ca) => {
+      if (isStringScalar(pa) && isStringScalar(ca)) {
+        const j = D.join(pa, ca, ctx.typeDB);
+        let wv = D.opaque(j.assumptionIds || [], 'String', loc, j.labels);
+        const sp = D.commonStringPatternOfValues(D.disjunctVariants(pa).concat(D.disjunctVariants(ca)));
+        if (sp) wv = Object.freeze(Object.assign({}, wv, { strPattern: sp }));
+        if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
+        return wv;
+      }
+      if (isBoolScalar(pa) && isBoolScalar(ca)) {
+        const j = D.join(pa, ca, ctx.typeDB);
+        let wv = D.opaque(j.assumptionIds || [], 'Boolean', loc, j.labels);
+        if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
+        return wv;
+      }
+      return D.widen(pa, ca, ctx.typeDB);
+    };
     if (prevRecFrame && prevRecFrame.argVals) {
       const prevArgs = prevRecFrame.argVals;
       const maxLen = Math.max(prevArgs.length, effectiveArgs ? effectiveArgs.length : 0);
       const widenedArgs = [];
       let didWidenAny = false;
-      const isStringAtom = (v) => !!(v && (
-        (v.kind === D.V.CONCRETE && typeof v.value === 'string') ||
-        (v.kind === D.V.ONE_OF && v.typeName === 'string') ||
-        (v.kind === D.V.OPAQUE && v.typeName === 'String')
-      ));
-      const isStringScalar = (v) => {
-        if (!v || v.kind === D.V.BOTTOM) return false;
-        const vars = D.disjunctVariants(v);
-        return vars.length > 0 && vars.every(isStringAtom);
-      };
-      const isBoolScalar = (v) => !!(v && (
-        (v.kind === D.V.CONCRETE && typeof v.value === 'boolean') ||
-        (v.kind === D.V.ONE_OF && v.typeName === 'boolean') ||
-        (v.kind === D.V.OPAQUE && v.typeName === 'Boolean')
-      ));
-      const isScalarWideningCandidate = (v) => !!(v && (
-        v.kind === D.V.TOP ||
-        v.kind === D.V.INTERVAL ||
-        (v.kind === D.V.CONCRETE && (typeof v.value === 'number' || typeof v.value === 'string' || typeof v.value === 'boolean')) ||
-        (v.kind === D.V.ONE_OF && (v.typeName === 'number' || v.typeName === 'string' || v.typeName === 'boolean')) ||
-        (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) ||
-        isStringScalar(v)
-      ));
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = prevArgs[ai] || D.concrete(undefined, undefined, loc);
         const ca = (effectiveArgs && effectiveArgs[ai]) || D.concrete(undefined, undefined, loc);
@@ -1960,21 +1977,7 @@ function createInterproc(deps) {
         // inside `forEach(parentObj, cb)`) would inherit `parentObj` and
         // re-traverse the parent forever!
         if (isScalarWideningCandidate(pa) && isScalarWideningCandidate(ca) && !D.equals(pa, ca)) {
-          if (isStringScalar(pa) && isStringScalar(ca)) {
-            const j = D.join(pa, ca, ctx.typeDB);
-            let wv = D.opaque(j.assumptionIds || [], 'String', loc, j.labels);
-            const sp = D.commonStringPatternOfValues(D.disjunctVariants(pa).concat(D.disjunctVariants(ca)));
-            if (sp) wv = Object.freeze(Object.assign({}, wv, { strPattern: sp }));
-            if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
-            widenedArgs.push(wv);
-          } else if (isBoolScalar(pa) && isBoolScalar(ca)) {
-            const j = D.join(pa, ca, ctx.typeDB);
-            let wv = D.opaque(j.assumptionIds || [], 'Boolean', loc, j.labels);
-            if (j.sanitizedFor && j.sanitizedFor.size > 0) wv = D.withSanitizedFor(wv, j.sanitizedFor);
-            widenedArgs.push(wv);
-          } else {
-            widenedArgs.push(D.widen(pa, ca, ctx.typeDB));
-          }
+          widenedArgs.push(widenScalarPair(pa, ca));
           didWidenAny = true;
         } else {
           widenedArgs.push(ca);
@@ -1986,6 +1989,48 @@ function createInterproc(deps) {
         const normCountW = restIdxW >= 0 ? restIdxW : (calleeFn.params ? calleeFn.params.length : 0);
         for (let pi = 0; pi < normCountW && calleeFn.params && pi < calleeFn.params.length; pi++) {
           calleeInit = D.setReg(calleeInit, calleeFn.params[pi], widenedArgs[pi] || D.concrete(undefined, undefined, loc));
+        }
+      }
+    }
+
+    // Track captured scalar `ClosureCell` values across recursive call-stack
+    // back-edges (`let done = false; function step() { if (done) ...; done = true; step(); }`,
+    // async worker queues like `p-map`). First recursive step with a mutated scalar
+    // cell runs with the exact updated value; subsequent recursive steps widen
+    // changed scalar cells into finite lattice height so termination is guaranteed.
+    let capScalarMap = null;
+    let hasFreshCapScalar = false;
+    if (closureCaptures && closureCaptures.length > 0 && calleeInit.heap) {
+      const baseCapMap = prevRecFrame
+        ? prevRecFrame.capScalarMap
+        : (anySameFnFrame ? anySameFnFrame.capScalarMap : null);
+      for (let ci = 0; ci < closureCaptures.length; ci++) {
+        const cap = closureCaptures[ci];
+        if (!cap || cap.innerReg == null) continue;
+        const ref = D.getReg(calleeInit, cap.innerReg);
+        if (!ref || ref.kind !== D.V.OBJECT || !ref.objId) continue;
+        const cCell = D.overlayGet(calleeInit.heap, ref.objId);
+        if (!cCell || cCell.kind !== 'ClosureCell' || !cCell.fields) continue;
+        const cv = cCell.fields.v;
+        if (!isScalarWideningCandidate(cv)) continue;
+        if (!capScalarMap) capScalarMap = new Map();
+        const prevCv = baseCapMap ? baseCapMap.get(ref.objId) : undefined;
+        if (prevRecFrame && prevCv && !D.leq(cv, prevCv, ctx.typeDB)) {
+          const wv = widenScalarPair(prevCv, cv);
+          capScalarMap.set(ref.objId, wv);
+          if (!D.leq(wv, prevCv, ctx.typeDB)) {
+            hasFreshCapScalar = true;
+            const nf = Object.assign(Object.create(null), cCell.fields);
+            nf.v = wv;
+            calleeInit = writeHeapCell(calleeInit, ref.objId, Object.freeze(Object.assign({}, cCell, {
+              fields: Object.freeze(nf),
+            })));
+          }
+        } else {
+          capScalarMap.set(ref.objId, cv);
+          if (anySameFnFrame && !prevRecFrame && prevCv && !D.equals(prevCv, cv)) {
+            hasFreshCapScalar = true;
+          }
         }
       }
     }
@@ -2219,6 +2264,8 @@ function createInterproc(deps) {
       argScalars,
       argFnIds,
       capFnIds,
+      capScalarMap,
+      hasFreshCapScalar,
       argVals: effArgsForCall ? effArgsForCall.slice() : [],
       thisVal: thisValue || null,
       rootHeap: isRecursive ? null : state.heap,
@@ -2620,6 +2667,100 @@ function createInterproc(deps) {
         }
       }
     }
+    const thisObjIdForDyn = (() => {
+      if (!thisValue || thisValue.kind === D.V.BOTTOM) return null;
+      if (thisValue.kind === D.V.OBJECT && thisValue.objId) return thisValue.objId;
+      if (thisValue.kind === D.V.DISJUNCT && Array.isArray(thisValue.variants) && thisValue.variants.length > 0) {
+        let first = null;
+        for (let vi = 0; vi < thisValue.variants.length; vi++) {
+          const vv = thisValue.variants[vi];
+          if (!vv || vv.kind === D.V.BOTTOM) continue;
+          if (vv.kind !== D.V.OBJECT || !vv.objId) return null;
+          if (!first) first = vv.objId;
+        }
+        return first;
+      }
+      return null;
+    })();
+    const callerThisArgReg = (instr && instr.thisArg != null &&
+      D.getReg(state, instr.thisArg) === thisValue) ? instr.thisArg : null;
+    const callerThisDef = (callerThisArgReg != null && callerFn && callerFn._defs)
+      ? callerFn._defs.get(callerThisArgReg) : null;
+    const callerThisDynKey = (callerThisDef && callerThisDef.op === OP.GET_THIS && !callerThisDef.isNewTarget)
+      ? 'this' : (callerThisArgReg != null ? String(callerThisArgReg) : null);
+    const calleeThisDynKey = calleeFn.isArrow ? null : 'this';
+    let callerToParamDyn = null;
+    let paramToCallerDyn = null;
+    if (instr && Array.isArray(instr.args) &&
+        !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+        Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+      const nMap = Math.min(calleeFn.params.length, instr.args.length);
+      for (let pi = 0; pi < nMap; pi++) {
+        const pReg = calleeFn.params[pi];
+        const aReg = instr.args[pi];
+        if (pReg == null || aReg == null) continue;
+        if (D.getReg(state, aReg) !== effectiveArgs[pi]) continue;
+        if (!callerToParamDyn) {
+          callerToParamDyn = new Map();
+          paramToCallerDyn = new Map();
+        }
+        const aKey = 'r:' + aReg;
+        const pKey = 'r:' + pReg;
+        if (!callerToParamDyn.has(aKey)) callerToParamDyn.set(aKey, { part: pKey, trackReg: pReg });
+        if (!paramToCallerDyn.has(pKey)) paramToCallerDyn.set(pKey, { part: aKey, trackReg: aReg });
+      }
+    }
+    const rebindDynIdx = (srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisObjId, partMap) => {
+      if (!srcDynIdx) return null;
+      const fromPrefix = (fromThisKey != null && toThisKey != null && validThisObjId != null)
+        ? ('rp:' + fromThisKey + ':') : null;
+      const toPrefix = fromPrefix ? ('rp:' + toThisKey + ':') : null;
+      const rebindPart = (part) => {
+        if (part.startsWith('c:') || part.startsWith('p:')) return { part, trackReg: null };
+        if (fromPrefix && part.startsWith(fromPrefix)) {
+          return { part: toPrefix + part.slice(fromPrefix.length), trackReg: toTrackReg };
+        }
+        if (partMap && partMap.has(part)) return partMap.get(part);
+        return null;
+      };
+      let out = null;
+      for (const dk in srcDynIdx) {
+        const sep = dk.indexOf('\0');
+        if (sep === -1) continue;
+        const ro = rebindPart(dk.slice(0, sep));
+        if (!ro) continue;
+        const rk = rebindPart(dk.slice(sep + 1));
+        if (!rk) continue;
+        const e = srcDynIdx[dk];
+        if (!e || !e.val || e.val.kind === D.V.BOTTOM) continue;
+        const regs = [];
+        if (ro.trackReg != null) regs.push(ro.trackReg);
+        if (rk.trackReg != null && regs.indexOf(rk.trackReg) === -1) regs.push(rk.trackReg);
+        if (!out) out = [];
+        out.push({
+          key: ro.part + '\0' + rk.part,
+          entry: {
+            val: e.val,
+            objIds: e.objIds,
+            coveredObjIds: e.coveredObjIds,
+            partial: !!e.partial,
+            regs,
+            cells: e.cells,
+            aliasReg: null,
+          },
+        });
+      }
+      return out;
+    };
+    const entryReboundDynIdx = (!isRecursive && state.dynIdx)
+      ? rebindDynIdx(state.dynIdx, callerThisDynKey, calleeThisDynKey, null, thisObjIdForDyn, callerToParamDyn)
+      : null;
+    if (entryReboundDynIdx && entryReboundDynIdx.length > 0) {
+      for (let di = 0; di < entryReboundDynIdx.length; di++) {
+        calleeInit = D.setDynIdx(calleeInit, entryReboundDynIdx[di].key, entryReboundDynIdx[di].entry);
+      }
+    }
+    const dynIdxBypassCache = !!(entryReboundDynIdx && entryReboundDynIdx.length > 0);
     const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
     const heapTag = heapIdentityTag(calleeInit.heap);
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
@@ -2690,7 +2831,7 @@ function createInterproc(deps) {
     let calleeResult = null;
     let cacheHit = false;
     let isFpHit = false;
-    if (cacheAllowed) {
+    if (cacheAllowed && !dynIdxBypassCache) {
       if (pureCacheKey) {
         const hit = calleeFn._summaryCache.get(pureCacheKey) ||
           (pureAnyPathKey ? calleeFn._summaryCache.get(pureAnyPathKey) : null);
@@ -2756,7 +2897,7 @@ function createInterproc(deps) {
               const list = fpMap.get(D.cellCacheFingerprint(curCell));
               if (!list) continue;
               for (let bi = list.length - 1; bi >= 0; bi--) {
-                if (matchEntrySnap(list[bi], 2)) return list[bi];
+                if (matchEntrySnap(list[bi], 0)) return list[bi];
               }
             }
           }
@@ -3122,6 +3263,24 @@ function createInterproc(deps) {
             if ((hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator) break;
           }
         }
+        if (!hasSanOrTaintSplit && hasDiscriminator) {
+          const dynSig = (st) => {
+            const rb = st && st.dynIdx
+              ? rebindDynIdx(st.dynIdx, calleeThisDynKey, callerThisDynKey, callerThisDynKey === 'this' ? null : callerThisArgReg, thisObjIdForDyn, paramToCallerDyn)
+              : null;
+            if (!rb || rb.length === 0) return '';
+            const parts = [];
+            for (let ri = 0; ri < rb.length; ri++) {
+              parts.push(rb[ri].key + '=' + D.valueFingerprint(rb[ri].entry.val, true));
+            }
+            parts.sort();
+            return parts.join(';');
+          };
+          const d0 = dynSig(evs[0]);
+          for (let vi = 1; vi < evs.length; vi++) {
+            if (dynSig(evs[vi]) !== d0) { hasSanOrTaintSplit = true; break; }
+          }
+        }
         if (ctx._callbackFixpointWidening) return hasSanOrTaintSplit && hasDiscriminator;
         return (hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator;
       })();
@@ -3269,7 +3428,13 @@ function createInterproc(deps) {
           }
         }
       }
-      if (cacheAllowed && !hasDiscriminatedExitSplits && calleeResult && calleeResult.exitState && flowsAfter === flowsBefore) {
+      const exitHasPropagatedDynIdx = !!(
+        !calleeFn.isAsync && !calleeFn.isGenerator &&
+        calleeResult && !calleeResult.alwaysThrows &&
+        calleeResult.exitState && calleeResult.exitState.dynIdx &&
+        rebindDynIdx(calleeResult.exitState.dynIdx, calleeThisDynKey, callerThisDynKey, callerThisDynKey === 'this' ? null : callerThisArgReg, thisObjIdForDyn, paramToCallerDyn)
+      );
+      if (cacheAllowed && !dynIdxBypassCache && !exitHasPropagatedDynIdx && !hasDiscriminatedExitSplits && calleeResult && calleeResult.exitState && flowsAfter === flowsBefore) {
         const heapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) &&
           (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap));
         // Cross-call-site caching is alias-safe whenever the callee does not
@@ -3520,6 +3685,15 @@ function createInterproc(deps) {
             ? D.overlayWithReadLog(calleeExitHeap, parentReadLog)
             : calleeExitHeap;
           state = D.withHeap(state, nextHeap);
+        }
+      }
+    }
+    if (!calleeFn.isAsync && !calleeFn.isGenerator && calleeResult && !calleeResult.alwaysThrows &&
+        calleeResult.exitState && calleeResult.exitState.dynIdx) {
+      const exitDyn = rebindDynIdx(calleeResult.exitState.dynIdx, calleeThisDynKey, callerThisDynKey, callerThisDynKey === 'this' ? null : callerThisArgReg, thisObjIdForDyn, paramToCallerDyn);
+      if (exitDyn && exitDyn.length > 0) {
+        for (let di = 0; di < exitDyn.length; di++) {
+          state = D.setDynIdx(state, exitDyn[di].key, exitDyn[di].entry);
         }
       }
     }
@@ -3776,6 +3950,14 @@ function createInterproc(deps) {
             ? D.overlayWithReadLog(rawVh, parentReadLog)
             : rawVh;
           vs = D.withHeap(vs, nextVh);
+        }
+        if (ev && ev.dynIdx) {
+          const evDyn = rebindDynIdx(ev.dynIdx, calleeThisDynKey, callerThisDynKey, callerThisDynKey === 'this' ? null : callerThisArgReg, thisObjIdForDyn, paramToCallerDyn);
+          if (evDyn && evDyn.length > 0) {
+            for (let di = 0; di < evDyn.length; di++) {
+              vs = D.setDynIdx(vs, evDyn[di].key, evDyn[di].entry);
+            }
+          }
         }
         if (calleeFn._finalSlotRegs) {
           let vEnvSnap = null;
