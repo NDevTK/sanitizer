@@ -1546,7 +1546,11 @@ function createObjectBuiltins(deps) {
                   varKeys.some((vk, idx) => vk !== firstVariantKeys[idx])) {
                 allVariantsSameKeys = false;
               }
-              const os = D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any') || null;
+              const isBoundedTa = !!(c && c.kind === 'TypedArray' && c.fields && c.fields.length &&
+                c.fields.length.kind === D.V.CONCRETE && typeof c.fields.length.value === 'number' &&
+                Number.isInteger(c.fields.length.value) && c.fields.length.value >= 0 &&
+                c.fields.length.value <= 256);
+              const os = D.cellMeta(c, 'opaqueSource') || (isBoundedTa ? null : D.cellMeta(c, 'any')) || null;
               const cw = D.cellMeta(c, 'computedWrite') || null;
               const cwk = D.cellMeta(c, 'computedWriteKey') || null;
               const ds = os || cw || null;

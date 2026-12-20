@@ -10033,6 +10033,348 @@ const tests = [
         'Array with null [[Prototype]] is not instanceof Array (>= 1 flow)');
     },
   },
+  {
+    name: 'design 76: LiveSlotFrame snapshot & ctor cache soundness, exactNoOpFlowReplay, falsy formula & jsonOrProto narrowing, dead fresh-local reclamation & zero-delta canonicalization, TypedArray/Map/Set intrinsics, epoch/cyclic-fp memoization, transitive __proto__ dynIdx, !sub:* indexOf/includes->split, transitive capture recursion, & builtin fixpoint budgets (D90)',
+    async fn() {
+      const api = require('../src/index.js');
+      const D = require('../src/domain.js');
+
+      // 1. LiveSlotFrame snapshot soundness in both regular calls and constructor calls
+      const rCtorLiveSlot = await api.analyze(`
+        let msg = 'safe';
+        function Box() { this.val = msg; }
+        const a = new Box();
+        document.body.innerHTML = a.val;
+        msg = location.hash;
+        const b = new Box();
+        document.body.innerHTML = b.val;
+      `, { z3: false });
+      assertEqual(rCtorLiveSlot.partial, false, 'ctor live-slot test must complete');
+      assert(rCtorLiveSlot.taintFlows.length >= 1,
+        'constructor summary cache MUST invalidate when captured live slot mutates (>= 1 flow)');
+
+      const rFnLiveSlot = await api.analyze(`
+        let cur = 'safe';
+        function readCur() { return cur; }
+        document.body.innerHTML = readCur();
+        cur = location.hash;
+        document.body.innerHTML = readCur();
+      `, { z3: false });
+      assert(rFnLiveSlot.taintFlows.length >= 1,
+        'function summary cache MUST invalidate when captured live slot mutates (>= 1 flow)');
+
+      const rFnLiveSlotSafe = await api.analyze(`
+        let cur = 'safe';
+        function readCur() { return cur; }
+        document.body.innerHTML = readCur();
+        document.body.innerHTML = readCur();
+      `, { z3: false });
+      assertEqual(rFnLiveSlotSafe.taintFlows.length, 0,
+        'untainted live-slot helper called twice must remain 0 flows');
+
+      // 2. exactNoOpFlowReplay soundness across distinct sinks & recursive rollback
+      const rNoOpReplay = await api.analyze(`
+        function render(x) { document.body.innerHTML = x; }
+        const q = new URLSearchParams(location.search);
+        const a = q.get('a') || '';
+        const b = q.get('b') || '';
+        render(a);
+        render(a);
+        render(b);
+      `, { z3: false });
+      assert(rNoOpReplay.taintFlows.length >= 1,
+        'exactNoOpFlowReplay must preserve flows from distinct inputs (>= 1)');
+      const srcParams = new Set();
+      for (const f of rNoOpReplay.taintFlows) {
+        for (const s of (f.source || [])) if (s.queryParam) srcParams.add(s.queryParam);
+      }
+      assert(srcParams.has('a') && srcParams.has('b'),
+        'exactNoOpFlowReplay must preserve both ?a and ?b provenance, got: ' + JSON.stringify([...srcParams]));
+
+      // 3. ECMA-262 §7.1.2 / §13.5.3 / §25.5.1 falsy formula-bearing opaque & jsonOrProto typeof !== 'object'
+      const rFalsyFormulaSafe = await api.analyze(`
+        const x = new URLSearchParams(location.search).get('q');
+        if (!x) {
+          document.body.innerHTML = x || '';
+        }
+      `, { z3: false });
+      assertEqual(rFalsyFormulaSafe.taintFlows.length, 0,
+        'falsy formula-bearing URLSearchParams.get() can only be null or "" (0 flows)');
+
+      const rFalsyFormulaPos = await api.analyze(`
+        const x = new URLSearchParams(location.search).get('q');
+        if (x) {
+          document.body.innerHTML = x;
+        }
+      `, { z3: false });
+      assert(rFalsyFormulaPos.taintFlows.length >= 1,
+        'truthy formula-bearing URLSearchParams.get() must still flag (>= 1 flow)');
+
+      // 4. Dead frame-local Arguments & fresh-local reclamation + zero-delta canonicalization + escape soundness
+      const rZeroDeltaReuse = await api.analyze(`
+        function pureWithLocals(x) {
+          const tmp = { a: x, b: arguments.length };
+          return tmp.b > 0 ? 'ok' : 'no';
+        }
+        const r1 = pureWithLocals(1);
+        const r2 = pureWithLocals(1);
+        document.body.innerHTML = r1 + r2;
+      `, { z3: false, profile: true });
+      assertEqual(rZeroDeltaReuse.taintFlows.length, 0, 'pure helper with local temp & arguments must stay 0 flows');
+      assert(rZeroDeltaReuse.stats && rZeroDeltaReuse.stats.worklist.summaryHits >= 1,
+        'zero-delta overlay canonicalization must allow summary cache hit on 2nd call (>= 1 hit)');
+
+      const rEscapeThrow = await api.analyze(`
+        function failWithLocal() {
+          const box = { msg: location.hash };
+          throw box;
+        }
+        try { failWithLocal(); } catch (e) { document.body.innerHTML = e.msg; }
+      `, { z3: false });
+      assert(rEscapeThrow.taintFlows.length >= 1,
+        'fresh-local cell escaping via thrown exception must NOT be reclaimed (>= 1 flow)');
+
+      const rEscapeProtoSibling = await api.analyze(`
+        function makeSub() {
+          function Sub() {}
+          Sub.prototype.read = function() { return location.hash; };
+          return Sub;
+        }
+        const S = makeSub();
+        document.body.innerHTML = new S().read();
+      `, { z3: false });
+      assert(rEscapeProtoSibling.taintFlows.length >= 1,
+        'returned constructor closure implicit :proto sibling cell must NOT be reclaimed (>= 1 flow)');
+
+      const rEscapeCallback = await api.analyze(`
+        function makeReader() {
+          const secret = { v: location.hash };
+          return function() { return secret.v; };
+        }
+        const fn = makeReader();
+        document.body.innerHTML = fn();
+      `, { z3: false });
+      assert(rEscapeCallback.taintFlows.length >= 1,
+        'fresh-local cell captured by returned closure must NOT be reclaimed (>= 1 flow)');
+
+      const rVoidLazyFnCell = await api.analyze(`
+        function attach(target, k, fn) { Object.defineProperty(target, k, { value: fn }); }
+        function Ctor(el) { this.el = el; }
+        attach(Ctor.prototype, 'render', function(h) { this.el.innerHTML = h; });
+        attach(Ctor, 'make', function(el) { return new Ctor(el); });
+        Ctor.make(document.body).render(location.hash);
+      `, { z3: false });
+      assert(rVoidLazyFnCell.taintFlows.length >= 1,
+        'void helper lazily materializing caller-supplied fnCell/:proto MUST keep it live on exit (>= 1 flow)');
+
+      // 5. ECMA-262 §10.4.5.11 / §10.4.5.15 / §23-24 TypedArray, ArrayBuffer, DataView, Map, Set
+      const rTypedArraySem = await api.analyze(`
+        const ab = new ArrayBuffer(4);
+        const u8 = new Uint8Array(ab);
+        const dv = new DataView(ab);
+        const m = new Map();
+        const s = new Set();
+        // Prototype getter-only intrinsic props are NOT own property names:
+        const u8Keys = Object.getOwnPropertyNames(u8);
+        if (u8Keys.includes('length') || u8Keys.includes('byteLength') || u8Keys.includes('buffer')) {
+          document.body.innerHTML = location.hash;
+        }
+        if (Object.getOwnPropertyNames(m).includes('size') || Object.getOwnPropertyNames(s).includes('size')) {
+          document.body.innerHTML = location.hash;
+        }
+        // Ordinary [[Set]] on getter-only intrinsic props must not overwrite them:
+        try { u8.length = location.hash; } catch (e) {}
+        try { ab.byteLength = location.hash; } catch (e) {}
+        try { dv.byteOffset = location.hash; } catch (e) {}
+        try { m.size = location.hash; } catch (e) {}
+        const dynLen = 'length';
+        try { u8[dynLen] = location.hash; } catch (e) {}
+        document.body.innerHTML = String(u8.length) + String(ab.byteLength) + String(dv.byteOffset) + String(m.size);
+        // IntegerIndexedElementSet coerces numeric-index writes to uint8 number:
+        u8[0] = location.hash;
+        const idx = location.search ? 0 : 1;
+        u8[idx] = { x: location.hash };
+        if (typeof u8[0] !== 'number' || typeof u8[1] !== 'number') {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rTypedArraySem.partial, false, 'TypedArray/Map/Set semantics test must complete');
+      assertEqual(rTypedArraySem.taintFlows.length, 0,
+        'TypedArray/ArrayBuffer/DataView/Map/Set own-key exclusion, getter-only write protection, and IntegerIndexedElementSet coercion must prove 0 flows');
+
+      // 6. Epoch memoization invalidation on prototype tampering & cyclic-root valueFingerprint determinism
+      const rEpochTamper = await api.analyze(`
+        function runMap(arr) { return arr.map(function(x) { return x; })[0]; }
+        const a = runMap(['safe']);
+        document.body.innerHTML = a;
+        Array.prototype.map = function() { return [location.hash]; };
+        const b = runMap(['safe']);
+        document.body.innerHTML = b;
+      `, { z3: false });
+      assert(rEpochTamper.taintFlows.length >= 1,
+        'tampering Array.prototype.map between calls must invalidate memoized epoch cache (>= 1 flow)');
+
+      const cycA = { kind: D.V.CLOSURE, functionId: 'F_cycA', captures: [] };
+      const cycB = { kind: D.V.CLOSURE, functionId: 'F_cycB', captures: [{ slotKey: 'sA', value: cycA }] };
+      cycA.captures.push({ slotKey: 'sB', value: cycB });
+      Object.freeze(cycA.captures);
+      Object.freeze(cycB.captures);
+      Object.freeze(cycA);
+      Object.freeze(cycB);
+      const fp1 = D.valueFingerprint(cycA, false);
+      const fp2 = D.valueFingerprint(cycA, false);
+      assertEqual(fp1, fp2, 'cyclic-root valueFingerprint memoization must return identical fingerprint');
+      const fpNoAsm1 = D.valueFingerprint(cycA, true);
+      const fpNoAsm2 = D.valueFingerprint(cycA, true);
+      assertEqual(fpNoAsm1, fpNoAsm2, 'cyclic-root valueFingerprint (noAsm) must return identical fingerprint');
+
+      // 7. ECMA-262 §B.2.2.1 transitive isPlainObjectInheritingObjProto + adversarial own-__proto__ soundness
+      const rReduceWriteReadSafe = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const path = qs.get('path') || 'a.b';
+        const val = qs.get('val') || '';
+        function step(r, t) {
+          return r && t && r.hasOwnProperty(t) ? r[t] : (r[t] = {}, r[t]);
+        }
+        const parts = path.split('.');
+        const x = parts.slice(0, parts.length - 1).reduce(step, {});
+        x[parts.slice(parts.length - 1)] = val;
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rReduceWriteReadSafe.taintFlows.length, 0,
+        'reduce((r,t) => r.hasOwnProperty(t) ? r[t] : (r[t] = {}, r[t]), {}) cannot pollute Object.prototype (0 flows)');
+
+      const rAdvShadowBefore = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const t = qs.get('t') || 'a';
+        const val = qs.get('val') || '';
+        const v = {};
+        Object.defineProperty(v, '__proto__', { value: val });
+        const r = {};
+        r[t] = v;
+        document.body.innerHTML = r[t];
+      `, { z3: false });
+      assert(rAdvShadowBefore.taintFlows.length >= 1,
+        'own __proto__ data property defined on writeVal before r[t] = v shadows getter on r[t] (>= 1 flow)');
+
+      const rAdvShadowAfter = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const t = qs.get('t') || 'a';
+        const val = qs.get('val') || '';
+        const v = {};
+        const r = {};
+        r[t] = v;
+        Object.defineProperty(v, '__proto__', { value: val });
+        document.body.innerHTML = r[t];
+      `, { z3: false });
+      assert(rAdvShadowAfter.taintFlows.length >= 1,
+        'mutating writeVal with own __proto__ AFTER r[t] = v must invalidate dynIdx (>= 1 flow)');
+
+      // 8. ECMA-262 §22.1.3.7/8/9 !sub:* substring-exclusion via indexOf/includes -> split + adversarial controls
+      const rSubExclSafe = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const p = qs.get('p') || 'a.b';
+        const v = qs.get('v') || '';
+        if (p.indexOf('__proto__') !== -1 || p.includes('constructor') || p.indexOf('prototype') >= 0) throw new Error('blocked');
+        let cur = {};
+        const parts = p.split('.');
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!cur[parts[i]]) cur[parts[i]] = {};
+          cur = cur[parts[i]];
+        }
+        cur[parts[parts.length - 1]] = v;
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rSubExclSafe.taintFlows.length, 0,
+        'indexOf/includes guards on all 3 special keys propagate !sub:* through split() (0 flows)');
+
+      const rSubExclPartialAdv = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const p = qs.get('p') || 'a.b';
+        const v = qs.get('v') || '';
+        if (p.indexOf('__proto__') !== -1) throw new Error('blocked');
+        let cur = {};
+        const parts = p.split('.');
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!cur[parts[i]]) cur[parts[i]] = {};
+          cur = cur[parts[i]];
+        }
+        cur[parts[parts.length - 1]] = v;
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rSubExclPartialAdv.taintFlows.length >= 1,
+        'guarding only indexOf("__proto__") must still catch constructor.prototype pollution (>= 1 flow)');
+
+      const rSubExclOffsetAdv = await api.analyze(`
+        const qs = new URLSearchParams(location.search);
+        const p = qs.get('p') || 'a.b';
+        const v = qs.get('v') || '';
+        if (p.indexOf('__proto__', 1) !== -1 || p.includes('constructor', 1) || p.indexOf('prototype', 1) !== -1) throw new Error('blocked');
+        let cur = {};
+        const parts = p.split('.');
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!cur[parts[i]]) cur[parts[i]] = {};
+          cur = cur[parts[i]];
+        }
+        cur[parts[parts.length - 1]] = v;
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rSubExclOffsetAdv.taintFlows.length >= 1,
+        'indexOf/includes with non-zero fromIndex offset must NOT exclude index-0 "__proto__" (>= 1 flow)');
+
+      // 9. Transitive closure-capture intrinsic detection in recursionFrame (wrap -> f -> n)
+      const rTransCapRec = await api.analyze(`
+        const cfg = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+        function merge(n, src) {
+          if (n === undefined || (typeof n !== 'object' && typeof n !== 'function')) return src;
+          function f(c, l) {
+            const y = n[l];
+            const b = merge(y, c);
+            n[l] = b;
+          }
+          function wrap(s) {
+            const ks = Object.keys(s);
+            for (let i = 0; i < ks.length; i++) f(s[ks[i]], ks[i]);
+          }
+          wrap(src);
+          return n;
+        }
+        merge({}, cfg);
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rTransCapRec.partial, false, 'transitive closure-capture recursive merge must complete');
+      assert(rTransCapRec.taintFlows.length >= 1,
+        'recursive wrapper capturing inner closure capturing Object.prototype target must NOT prematurely cut off (>= 1 flow)');
+
+      // 10. Builtin while (true) fixpoint & custom iterator checkBudget termination guarantee
+      const rBudgetForEach = await api.analyze(`
+        const arr = (location.hash || 'a.b').split('.');
+        let acc = {};
+        arr.forEach(function(seg) {
+          if (acc[seg] === undefined) acc[seg] = {};
+          acc = acc[seg];
+        });
+        document.body.innerHTML = acc.x || '';
+      `, { z3: false, profile: true, budget: { worklistSteps: 8 } });
+      assertEqual(rBudgetForEach.partial, true,
+        'tight worklistSteps budget on Array.prototype.forEach fixpoint must cleanly return partial=true');
+      assert(rBudgetForEach.stats && rBudgetForEach.stats.budgetExceeded && rBudgetForEach.stats.budgetExceeded.kind === 'worklist-steps',
+        'budgetExceeded must report worklist-steps cleanly');
+
+      const rBudgetIter = await api.analyze(`
+        const it = {
+          n: 0,
+          [Symbol.iterator]() { return this; },
+          next() { this.n++; return { value: location.hash, done: false }; }
+        };
+        let s = '';
+        for (const x of it) s += x;
+        document.body.innerHTML = s;
+      `, { z3: false, profile: true, budget: { worklistSteps: 10 } });
+      assertEqual(rBudgetIter.partial, true,
+        'tight worklistSteps budget on infinite custom iterator must cleanly return partial=true');
+    },
+  },
 ];
 
 module.exports = { tests };

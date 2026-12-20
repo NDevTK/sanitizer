@@ -350,7 +350,7 @@ function narrowSingleByTruthiness(v, taken) {
       if (v.typeName === 'BigInt') {
         return preserveMeta(D.concrete(0n, 'bigint', v.provenance, v.labels, v.assumptionIds), null);
       }
-      if (!v.typeName && !v.domCell && !v.boundCall && !v.entityId && !v.formula) {
+      if (!v.typeName && !v.domCell && !v.boundCall && !v.entityId) {
         if (v.objectOrNull) {
           return preserveMeta(D.concrete(null, 'null', v.provenance, v.labels), SMT.mkConst(null));
         }
@@ -2225,6 +2225,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         const needle = D.getReg(state, def.args[0]);
         if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
           state = refineArrayElementsExclude(state, D.getReg(state, def.thisArg), needle.value);
+          state = refineStringNotContains(state, defs, def.thisArg, needle);
         }
       }
     } else if (def.methodName === 'test' || def.methodName === 'exec') {
@@ -3008,6 +3009,13 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         } else {
           const facts = specialKeyFactsFromExcluded(allowed);
           if (facts) state = addGuardFacts(state, defs, idxDef.args[0], facts);
+        }
+      } else if (indexNotInList && idxDef.args.length === 1 &&
+          !calleeIsUserFunction(state, idxDef) && !builtinMethodTampered(ctx, state, idxDef)) {
+        const needle = D.getReg(state, idxDef.args[0]);
+        if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
+          state = refineArrayElementsExclude(state, D.getReg(state, idxDef.thisArg), needle.value);
+          state = refineStringNotContains(state, defs, idxDef.thisArg, needle);
         }
       }
     }
@@ -3977,6 +3985,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         const needle = D.getReg(state, idxDef.args[0]);
         if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
           state = refineArrayElementsExclude(state, D.getReg(state, idxDef.thisArg), needle.value);
+          state = refineStringNotContains(state, defs, idxDef.thisArg, needle);
         }
       }
     }
@@ -4505,13 +4514,58 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
 // Add guard-established fact tokens to the tainted value in `reg` (and
 // to the property it was read from, so re-reads inside the guarded
 // branch see them), peeling untampered primitive-string identity calls.
+function isDefinitePrimitiveString(val) {
+  if (!val || val.kind === D.V.BOTTOM) return false;
+  const vs = D.disjunctVariants(val);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    const vv = vs[i];
+    if (!vv || vv.kind === D.V.BOTTOM) continue;
+    if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') continue;
+    if (vv.kind === D.V.STR_PATTERN) continue;
+    if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') continue;
+    if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+        vv.values.every(x => typeof x === 'string')) continue;
+    return false;
+  }
+  return true;
+}
+
+// ECMA-262 §22.1.3.7 / §22.1.3.8 / §22.1.3.9: when a primitive string `s` does
+// not contain non-empty concrete substring `needle` (`!s.includes(needle)` or
+// `s.indexOf(needle) === -1` / `< 0` with no offset arg), neither `s` nor any
+// contiguous substring of `s` (via `split`, `slice`, `substring`, `trim`, ...)
+// can contain any special key that has `needle` as a substring.
+function refineStringNotContains(state, defs, strReg, needleVal) {
+  if (strReg == null || !needleVal || needleVal.kind !== D.V.CONCRETE ||
+      typeof needleVal.value !== 'string' || needleVal.value.length === 0) {
+    return state;
+  }
+  const strVal = D.getReg(state, strReg);
+  if (!isDefinitePrimitiveString(strVal)) return state;
+  const needle = needleVal.value;
+  let facts = null;
+  for (let i = 0; i < SPECIAL_KEY_NAMES.length; i++) {
+    const sk = SPECIAL_KEY_NAMES[i];
+    if (sk.indexOf(needle) !== -1) {
+      if (!facts) facts = new Set();
+      facts.add('!sub:' + sk);
+      facts.add('!' + sk);
+      facts.add('!str:' + sk);
+    }
+  }
+  if (!facts) return state;
+  return addGuardFacts(state, defs, strReg, facts);
+}
+
 function addGuardFacts(state, defs, reg, tokens) {
   const add = tokens instanceof Set ? tokens : new Set(tokens);
   if (add.size === 0) return state;
   let keyExclOnly = null;
   for (const tok of add) {
     if (tok === '!__proto__' || tok === '!constructor' || tok === '!prototype' ||
-        tok === '!str:__proto__' || tok === '!str:constructor' || tok === '!str:prototype') {
+        tok === '!str:__proto__' || tok === '!str:constructor' || tok === '!str:prototype' ||
+        tok === '!sub:__proto__' || tok === '!sub:constructor' || tok === '!sub:prototype') {
       if (!keyExclOnly) keyExclOnly = new Set();
       keyExclOnly.add(tok);
     }

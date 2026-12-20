@@ -649,6 +649,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
     _flowEmitCount: 0,
+    _flowChangedCount: 0,
+    _recRollbackEpoch: 0,
     _pathObsSeq: 0,
     _pathPrunedSeq: 0,
     _sinkObsSeq: 0,

@@ -9,6 +9,7 @@ const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
 const { getFunctionById } = require('../primitives.js');
+const { checkBudget } = require('../../pipeline/context.js');
 
 function createArrayBuiltins(deps) {
   const {
@@ -2720,6 +2721,10 @@ function createArrayBuiltins(deps) {
                 ? { arrElemAlias: { arrVal: tv, elemArgIdx: 0, idxArgIdx: 1, arrArgIdx: 2 } }
                 : null;
               while (true) {
+                if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+                  if (!rvAcc) rvAcc = D.top(loc);
+                  break;
+                }
                 const r = await invokeCalleeValue(
                   ctx, curState, instr, cb, cbThis,
                   [info.joinedElems, idxVal, tv], loc, elemAliasOpts
@@ -2971,6 +2976,7 @@ function createArrayBuiltins(deps) {
                 ? { arrElemAlias: { arrVal: tv, elemArgIdx: 1, idxArgIdx: 2, arrArgIdx: 3 } }
                 : null;
               while (true) {
+                if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
                 const r = await invokeCalleeValue(
                   ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
                   [curAcc, info.joinedElems, idxVal, tv], loc, elemAliasOpts
@@ -3495,6 +3501,10 @@ function createArrayBuiltins(deps) {
             let rvAcc = null;
             let it = 0;
             while (true) {
+              if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+                if (!rvAcc) rvAcc = D.top(loc);
+                break;
+              }
               const r = await invokeCalleeValue(ctx, curState, instr, mapFn, mapThis, [joinedElem, idxVal], loc);
               const stepVal = isAsync ? unwrapPromiseValue(r.value) : r.value;
               const nextRv = rvAcc
@@ -3637,6 +3647,7 @@ function createArrayBuiltins(deps) {
           let firstRetVal = null;
           let iter = 0;
           while (true) {
+            if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
             const r = await invokeCalleeValue(
               ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
               [curAcc, elem, idxVal, tv], loc
@@ -3710,6 +3721,10 @@ function createArrayBuiltins(deps) {
           !(ctx && ctx._opaqueMetaMutated);
         const wantPredTruth = m === 'every' || isFilterOrFind;
         while (true) {
+          if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+            if (!rvAcc) rvAcc = D.top(loc);
+            break;
+          }
           const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [elem, idxVal, tv], loc);
           if (iter === 0) firstIterState = r.state;
           if (predCanNarrow) {

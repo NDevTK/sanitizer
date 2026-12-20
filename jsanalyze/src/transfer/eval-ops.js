@@ -14,6 +14,7 @@ const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
 const { computeBinOp, binOpThrowInfo, isStringLikeValue } = require('./operators.js');
 const { getFunctionById, siteObjId, classProtoParentId } = require('./primitives.js');
+const { checkBudget } = require('../pipeline/context.js');
 
 const { OBJECT_PROTO_KEYS } = D;
 
@@ -1917,6 +1918,10 @@ function createEvalOps(deps) {
       let exact = true;
       const seenStepSigs = new Set();
       while (true) {
+        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+          exact = false;
+          break;
+        }
         const snap = snapshotIterState(state);
         if (seenStepSigs.has(snap.sig) || snap.outOfBounds) {
           exact = false;

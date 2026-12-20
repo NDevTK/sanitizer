@@ -13,6 +13,7 @@ const BOUNDS = require('../../bounds.js');
 const { computeBinOp } = require('../operators.js');
 const { effectSummaryOf, snapshotEpochs, epochsChanged } = require('../effects.js');
 const { getFunctionById } = require('../primitives.js');
+const { checkBudget } = require('../../pipeline/context.js');
 
 function createStringRegexpBuiltins(deps) {
   const {
@@ -1180,7 +1181,7 @@ function createStringRegexpBuiltins(deps) {
       }
       if (!sepArg || sepArg.kind === D.V.CONCRETE || sepArg.typeName === 'String' || sepReValue) {
         let elemVal = D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);
-        let subFacts = TF.propagate('substring', TF.factsOfValue(tv));
+        let subFacts = TF.propagate('substring', TF.factsOfValue(tv) || tv.sanitizedFor);
         if (joinedElemSan) subFacts = TF.unionFacts(joinedElemSan, subFacts);
         if (subFacts) elemVal = D.withSanitizedFor(elemVal, subFacts);
         if (sepReValue) {
@@ -1972,6 +1973,10 @@ function createStringRegexpBuiltins(deps) {
         if (mayRepeat) {
           let iter = 0;
           while (true) {
+            if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+              if (!rvAcc) rvAcc = D.top(loc);
+              break;
+            }
             const r = await invokeCalleeValue(
               ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
               cbArgs, loc

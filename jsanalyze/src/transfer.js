@@ -1283,7 +1283,7 @@ const {
   'ERROR_CTORS', 'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue',
   'wrapPromiseValue', 'collectReachableHeapTaint', 'extractValueFormula',
   'instrLoc', 'getAnalyseFunction', 'buildArgsFingerprint',
-  'resolveUserFunctionByName', 'resolveCaptureValue', 'buildMergedLiveSlots',
+  'resolveUserFunctionByName', 'resolveCaptureValue', 'buildMergedLiveSlots', 'readLiveSlotFrame',
   'recordCallSite', 'recordStringLiteralArgs', 'maybeEmitSinkFlowForCall',
   'resolveCallReturnViaDB', 'applyCallWrites', 'invokeCalleeValue', 'unwrapBoundCall',
   'buildConcreteRegExpValue', 'constructLiveUrl', 'isArrayCell', 'isMapCell', 'isSetCell',

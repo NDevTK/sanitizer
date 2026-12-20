@@ -94,22 +94,48 @@ function cellHasNonWritable(cell) {
     (cell.meta && cell.meta.hasNonWritable));
 }
 
-function isPlainObjectInheritingObjProto(heap, val) {
+function isPlainObjectInheritingObjProto(heap, val, outCells) {
   if (!val || val.kind === V.BOTTOM) return false;
   const vs = disjunctVariants(val);
   if (vs.length === 0) return false;
   for (let i = 0; i < vs.length; i++) {
     const v = vs[i];
     if (!v || v.kind !== V.OBJECT || !v.objId || String(v.objId).startsWith('builtin:')) return false;
-    const c = overlayGet(heap, v.objId);
-    if (!c) return false;
-    if (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array' && c.kind !== 'array') return false;
-    if (c.nullProto || c.protoUnknown) return false;
-    const protos = cellProtos(c);
-    for (let pi = 0; pi < protos.length; pi++) {
-      const p = protos[pi];
-      if (p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype') return false;
+    const seen = new Set([v.objId]);
+    const queue = [v.objId];
+    let reachesStdProto = false;
+    for (let qi = 0; qi < queue.length; qi++) {
+      const cid = queue[qi];
+      const c = overlayGet(heap, cid);
+      if (!c) return false;
+      if (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array' && c.kind !== 'array') return false;
+      if (c.nullProto || c.protoUnknown) return false;
+      if (cellHasAccessors(c)) return false;
+      // ECMA-262 §B.2.2.1.1: an own data property `"__proto__"` on `v` or any
+      // prototype above `v` shadows `Object.prototype.__proto__` getter on read.
+      if (c.fields && Object.prototype.hasOwnProperty.call(c.fields, '__proto__')) return false;
+      if (c.meta && (c.meta.definedOwnProto || c.meta.opaqueSource)) return false;
+      if (outCells && outCells.indexOf(cid) === -1) outCells.push(cid);
+      const protos = cellProtos(c);
+      if (protos.length === 0) {
+        reachesStdProto = true;
+        continue;
+      }
+      for (let pi = 0; pi < protos.length; pi++) {
+        const p = protos[pi];
+        if (p === null) return false;
+        if (p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype') {
+          reachesStdProto = true;
+          continue;
+        }
+        if (String(p).startsWith('builtin:')) return false;
+        if (!seen.has(p)) {
+          seen.add(p);
+          queue.push(p);
+        }
+      }
     }
+    if (!reachesStdProto) return false;
   }
   return true;
 }
@@ -501,8 +527,14 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // is impossible on this path.
       keyMayBeLength = false;
     }
-    if (!defineOwnOnly && keyMayBeProto && !isPlainObjectInheritingObjProto(state.heap, writeVal)) {
-      return null;
+    if (!defineOwnOnly && keyMayBeProto) {
+      const writeProtoCells = [];
+      if (!isPlainObjectInheritingObjProto(state.heap, writeVal, writeProtoCells)) {
+        return null;
+      }
+      for (let wi = 0; wi < writeProtoCells.length; wi++) {
+        if (objIds.indexOf(writeProtoCells[wi]) === -1) objIds.push(writeProtoCells[wi]);
+      }
     }
     if (hasArray && keyMayBeLength && !isPlainNonArrayObject(state.heap, writeVal)) {
       // ECMA-262 §10.4.2.4: assigning `arr["length"] = writeVal` either throws
@@ -1879,7 +1911,7 @@ function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps) {
   const checkSet = (ids, heap) => {
     for (const id of ids) {
       const c = overlayGetRaw(heap, id);
-      if (!c || (c.kind !== 'Object' && c.kind !== 'object')) return false;
+      if (!c || (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array')) return false;
       if (c.getters || c.setters || cellMeta(c, 'hasAccessor')) return false;
       if (c.protoUnknown || cellMeta(c, 'protoOpaque')) return false;
       allCells.push(c);
@@ -2196,6 +2228,11 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     }
     return true;
   };
+  const sameTopFormula = (a, b) => !!(
+    a && b && a.formula && b.formula &&
+    a.formula.expr === b.formula.expr &&
+    !!a.formula.witnessOnly === !!b.formula.witnessOnly
+  );
   const canJoinRegInMultiMerge = (regKey, va, vb) => {
     if (canJoinNonRelational(va, vb)) return true;
     if (!samePath || (ctrlRegs && ctrlRegs.has(regKey))) return false;
@@ -2204,8 +2241,9 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
     if (hasFormulaRec(va) || hasFormulaRec(vb)) {
       if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
           va.kind === V.ONE_OF || vb.kind === V.ONE_OF) return false;
-      if (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
-          hasPathConstrainedFormula(vb, existing.path, incoming.path)) return false;
+      if (!sameTopFormula(va, vb) &&
+          (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+           hasPathConstrainedFormula(vb, existing.path, incoming.path))) return false;
       const joinedF = join(va, vb);
       if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
     }
@@ -2611,7 +2649,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
   // Inspect differing HeapCell.meta entries for Array or plain data Object cells.
   // Returns null if any structural/must meta entry or relational formula blocks
   // merging; otherwise returns `{ anyDiff, labelsOk, noConcreteDiff }`.
-  const inspectMergeableMeta = (ma, mb, isArr) => {
+  const inspectMergeableMeta = (ma, mb, isArr, isBuiltinMeta) => {
     if (ma === mb) return { anyDiff: false, labelsOk: true, noConcreteDiff: true };
     const a = ma || Object.create(null);
     const b = mb || Object.create(null);
@@ -2629,11 +2667,20 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
       }
       if (valueEquivalentForMerge(va, vb)) return true;
       if (hasFormulaRec(va) || hasFormulaRec(vb)) {
-        if (!samePath || hasPathConstrainedFormula(va, existing.path, incoming.path) ||
-            hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
-          return false;
+        // `computedWriteKey` records a sound over-approximation of written keys
+        // for `cwKeyCouldMatchProp` (key-exclusion / pattern matching). When
+        // one side is absent (`hasA !== hasB`), `join(v, bottom) === v` is
+        // lossless; on builtin/global meta cells its formula is never used for
+        // value-sink correlation.
+        const skipKeyFormulaReject = (mk === 'computedWriteKey' && (hasA !== hasB || isBuiltinMeta)) ||
+          (samePath && sameTopFormula(va, vb));
+        if (!skipKeyFormulaReject) {
+          if (!samePath || hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+              hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+            return false;
+          }
+          noConcreteDiff = false;
         }
-        noConcreteDiff = false;
       }
       if (hasClosureRec(va) && hasClosureRec(vb)) return false;
       if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
@@ -2641,11 +2688,17 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           return false;
         }
       }
-      if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+      if (mk === 'computedWriteKey') {
+        const spA = va && va.strPattern;
+        const spB = vb && vb.strPattern;
+        if (hasA && hasB && (spA || spB) && !valueEquivalentForMerge(va, vb)) {
+          labelsOk = false;
+        }
+      } else if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
         labelsOk = false;
       }
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
-          mk !== 'hasHoles' && mk !== 'writer' &&
+          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'computedWriteKey' &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
       }
@@ -2671,7 +2724,9 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
         if (ca === cb) return true;
         const isDom = isDomCellKey(k);
         const isSummaryAccumulator = (k === 'dom:__untracked_writes__');
-        const isBuiltinOrGlobalMetaCell = !isSummaryAccumulator && (k.startsWith('builtin:') || k.startsWith('dom:global:'));
+        const isBuiltinOrGlobalMetaCell = !isSummaryAccumulator && (
+          k.startsWith('builtin:') || k.startsWith('dom:global:') || k.startsWith('dom:bound:')
+        );
         if (!isDom && !isBuiltinOrGlobalMetaCell && (!ca || !cb)) {
           if (!ca && cb) {
             if (!freshIncomingHeapKeys) freshIncomingHeapKeys = [];
@@ -2731,7 +2786,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           let noConcreteDiff = true;
           let anyDiff = maybeAbsentDiff;
           if (!metaEquiv) {
-            const miRes = inspectMergeableMeta(ca.meta, cb.meta, false);
+            const miRes = inspectMergeableMeta(ca.meta, cb.meta, false, isBuiltinOrGlobalMetaCell);
             if (!miRes) return failOrDead();
             if (miRes.anyDiff) anyDiff = true;
             if (!miRes.labelsOk) labelsOk = false;
@@ -2808,11 +2863,12 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
               if (!valueEquivalentForMerge(va, vb)) {
                 if (hasFormulaRec(va) || hasFormulaRec(vb)) {
                   if (!samePath || f === 'length' ||
-                      hasPathConstrainedFormula(va, existing.path, incoming.path) ||
-                      hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+                      (!sameTopFormula(va, vb) &&
+                        (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                         hasPathConstrainedFormula(vb, existing.path, incoming.path)))) {
                     return failOrDead();
                   }
-                  noConcreteDiff = false;
+                  if (!sameTopFormula(va, vb)) noConcreteDiff = false;
                 }
                 if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {

@@ -28,7 +28,7 @@
 <div class="toolbar">
   <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
   <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
-  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 247 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
+  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 255 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
   <select id="demoPreset" class="mode-select" title="Load a curated security analysis example">
     <option value="default" selected>Demo: Full Page</option>
     <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
@@ -174,6 +174,11 @@
       <option value="object-path-0118-safe-esm">External: object-path 0.11.8 ESM Patched withInheritedProps.set() (Safe CVE-2021-3805 Fix vs Direct Flow)</option>
       <option value="lodash-merge-462-safe-esm">External: lodash.merge 4.6.2 ESM Patched Deep Merge (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
       <option value="lodash-defaultsdeep-461-safe-esm">External: lodash.defaultsdeep 4.6.1 ESM Patched Deep Defaults (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
+      <option value="merge-recursive-003-shallow-safe-esm">External: merge-recursive 0.0.3 ESM Shallow Default Merge (Safe Prototype vs Direct Flow)</option>
+      <option value="deephas-107-safe-esm">External: deephas 1.0.7 ESM Patched Prototype Guard (Safe CVE-2020-28271 Fix vs Direct Flow)</option>
+      <option value="supermixer-103-mixin-safe-esm">External: supermixer 1.0.3 ESM Shallow mixin() (Safe Prototype vs Direct Flow)</option>
+      <option value="defu-615-safe-esm">External: defu 6.1.5 ESM Patched Prototype Shadowing Fix (Safe CVE-2026-35209 Fix vs Direct Flow)</option>
+      <option value="set-in-205-safe-esm">External: set-in 2.0.5 ESM Patched Array-Key Guard (Safe CVE-2026-26021 Fix vs Direct Flow)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -280,6 +285,9 @@
       <option value="cve-fast-json-patch-311-copy-bypass">Insecure: fast-json-patch 3.1.1 copy /constructor + add /c/prototype Bypass (CWE-1321)</option>
       <option value="cve-set-value-301-array-bypass">Insecure: set-value 3.0.1 Array-Key [[&quot;__proto__&quot;]] Guard Bypass -&gt; DOM XSS (CVE-2021-23440)</option>
       <option value="cve-object-path-0115-array-bypass">Insecure: object-path 0.11.5 withInheritedProps.set() Array-Key Bypass -&gt; DOM XSS (CVE-2021-3805)</option>
+      <option value="cve-merge-recursive-003-proto-pollution">Insecure: merge-recursive 0.0.3 recursive() Prototype Pollution -&gt; DOM XSS (CVE-2020-28460)</option>
+      <option value="cve-keyd-134-proto-pollution">Insecure: keyd 1.3.4 keyd().set() Prototype Pollution -&gt; DOM XSS (CVE-2020-28274)</option>
+      <option value="cve-ansi-up-404-osc-xss">Insecure: ansi_up 4.0.4 OSC 8 Hyperlink Quote-Breakout -&gt; DOM XSS (CVE-2021-3377)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

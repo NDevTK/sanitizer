@@ -1207,7 +1207,15 @@ function propagate(mode, facts) {
   }
   if (mode === 'substring') {
     const content = new Set();
-    for (const t of facts) if (isContentToken(t) && t !== T_ENT) content.add(t);
+    for (const t of facts) {
+      if (isContentToken(t) && t !== T_ENT) content.add(t);
+      else if (t === '!sub:__proto__' || t === '!sub:constructor' || t === '!sub:prototype') {
+        content.add(t);
+        const kn = t.slice(5);
+        content.add('!' + kn);
+        content.add('!str:' + kn);
+      }
+    }
     if (!facts.has(T_ATOM)) return freeze(content);
     return closeAtom(content);
   }

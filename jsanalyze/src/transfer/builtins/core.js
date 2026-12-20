@@ -10,6 +10,7 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
+const { checkBudget } = require('../../pipeline/context.js');
 
 function createCoreBuiltins(deps) {
   const {
@@ -177,6 +178,7 @@ function createCoreBuiltins(deps) {
     curState = syncRevivedContainers(curState, rvAcc);
     let iter = 0;
     while (true) {
+      if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
       const r = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, seedElems], loc);
       const nextRv = iter === 0
         ? D.join(rvAcc, r.value, ctx.typeDB)

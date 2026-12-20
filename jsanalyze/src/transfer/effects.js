@@ -420,42 +420,117 @@ function effectSummaryOf(ctx, fn) {
 
 // Structured snapshot of every non-heap side-channel mutation epoch on `ctx`.
 // Single source of truth used by both summary-cache keying and callback purity.
+// Monotonic Set/counter cache keyed per `ctx` avoids O(N log N) Set sorting and
+// tag concatenation on every function call while remaining exact across every
+// mutation or `_jobInvalidated` save/restore.
+const _epochSnapCache = new WeakMap();
+const _EMPTY_EPOCH_SNAP = Object.freeze({
+  mutSeq: 0,
+  mutCount: 0,
+  tamperEpoch: 0,
+  promiseEpoch: 0,
+  hasPromiseBoxes: false,
+  flowEmitCount: 0,
+  builtinProtoTouched: false,
+  opaqueNonEnumMutated: false,
+  jobInvalidatedKey: '',
+  tamperedMethodsKey: '',
+  _tagBase: '',
+  _tagMc: '',
+});
+
 function snapshotEpochs(ctx) {
-  if (!ctx) {
-    return Object.freeze({
-      mutSeq: 0,
-      mutCount: 0,
-      tamperEpoch: 0,
-      promiseEpoch: 0,
-      hasPromiseBoxes: false,
-      flowEmitCount: 0,
-      builtinProtoTouched: false,
-      jobInvalidatedKey: '',
-      tamperedMethodsKey: '',
-    });
-  }
+  if (!ctx) return _EMPTY_EPOCH_SNAP;
+  const mutSeq = ctx._mutSeq || 0;
+  const mutCount = ctx._mutCount || 0;
+  const tamperEpoch = ctx._tamperEpoch || 0;
   const hasPromiseBoxes = !!(ctx._promiseResolveBoxes && ctx._promiseResolveBoxes.size > 0);
-  const jobInvalidatedKey = (ctx._jobInvalidated && ctx._jobInvalidated.size > 0)
-    ? Array.from(ctx._jobInvalidated).sort().join(',')
-    : '';
-  const tamperedMethodsKey = (ctx._tamperedMethodNames && ctx._tamperedMethodNames.size > 0)
-    ? Array.from(ctx._tamperedMethodNames).sort().join(',')
-    : '';
-  return Object.freeze({
-    mutSeq: ctx._mutSeq || 0,
-    mutCount: ctx._mutCount || 0,
-    tamperEpoch: ctx._tamperEpoch || 0,
-    promiseEpoch: hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0,
+  const promiseEpoch = hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0;
+  const flowEmitCount = ctx._flowEmitCount || 0;
+  const builtinProtoTouched = !!ctx._builtinProtoTouched;
+  const opaqueNonEnumMutated = !!ctx._opaqueNonEnumMutated;
+  const jiRef = ctx._jobInvalidated || null;
+  const jiSize = jiRef ? jiRef.size : 0;
+  const tmRef = ctx._tamperedMethodNames || null;
+  const tmSize = tmRef ? tmRef.size : 0;
+  let rec = _epochSnapCache.get(ctx);
+  if (rec &&
+      rec.mutSeq === mutSeq &&
+      rec.mutCount === mutCount &&
+      rec.tamperEpoch === tamperEpoch &&
+      rec.promiseEpoch === promiseEpoch &&
+      rec.hasPromiseBoxes === hasPromiseBoxes &&
+      rec.flowEmitCount === flowEmitCount &&
+      rec.builtinProtoTouched === builtinProtoTouched &&
+      rec.opaqueNonEnumMutated === opaqueNonEnumMutated &&
+      rec.jiRef === jiRef &&
+      rec.jiSize === jiSize &&
+      rec.tmRef === tmRef &&
+      rec.tmSize === tmSize) {
+    return rec.snap;
+  }
+  const jobInvalidatedKey = (rec && rec.jiRef === jiRef && rec.jiSize === jiSize)
+    ? rec.snap.jobInvalidatedKey
+    : (jiSize > 0 ? Array.from(jiRef).sort().join(',') : '');
+  const tamperedMethodsKey = (rec && rec.tmRef === tmRef && rec.tmSize === tmSize)
+    ? rec.snap.tamperedMethodsKey
+    : (tmSize > 0 ? Array.from(tmRef).sort().join(',') : '');
+  const tagBase = (hasPromiseBoxes ? '|pe=' + promiseEpoch : '') +
+    (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
+    (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
+    (tamperEpoch ? '|te=' + tamperEpoch : '') +
+    (builtinProtoTouched ? '|bp=1' : '') +
+    (opaqueNonEnumMutated ? '|one=1' : '');
+  const tagMc = mutCount
+    ? ((hasPromiseBoxes ? '|pe=' + promiseEpoch : '') +
+        (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
+        (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
+        (tamperEpoch ? '|te=' + tamperEpoch : '') +
+        '|mc=' + mutCount +
+        (builtinProtoTouched ? '|bp=1' : '') +
+        (opaqueNonEnumMutated ? '|one=1' : ''))
+    : tagBase;
+  const snap = Object.freeze({
+    mutSeq,
+    mutCount,
+    tamperEpoch,
+    promiseEpoch,
     hasPromiseBoxes,
-    flowEmitCount: ctx._flowEmitCount || 0,
-    builtinProtoTouched: !!ctx._builtinProtoTouched,
-    opaqueNonEnumMutated: !!ctx._opaqueNonEnumMutated,
+    flowEmitCount,
+    builtinProtoTouched,
+    opaqueNonEnumMutated,
     jobInvalidatedKey,
     tamperedMethodsKey,
+    _tagBase: tagBase,
+    _tagMc: tagMc,
   });
+  if (!rec) {
+    rec = {
+      mutSeq, mutCount, tamperEpoch, promiseEpoch, hasPromiseBoxes,
+      flowEmitCount, builtinProtoTouched, opaqueNonEnumMutated,
+      jiRef, jiSize, tmRef, tmSize, snap,
+    };
+    _epochSnapCache.set(ctx, rec);
+  } else {
+    rec.mutSeq = mutSeq;
+    rec.mutCount = mutCount;
+    rec.tamperEpoch = tamperEpoch;
+    rec.promiseEpoch = promiseEpoch;
+    rec.hasPromiseBoxes = hasPromiseBoxes;
+    rec.flowEmitCount = flowEmitCount;
+    rec.builtinProtoTouched = builtinProtoTouched;
+    rec.opaqueNonEnumMutated = opaqueNonEnumMutated;
+    rec.jiRef = jiRef;
+    rec.jiSize = jiSize;
+    rec.tmRef = tmRef;
+    rec.tmSize = tmSize;
+    rec.snap = snap;
+  }
+  return snap;
 }
 
 function epochsChanged(before, after, opts) {
+  if (before === after) return false;
   if (!before || !after) return true;
   if (before.mutSeq !== after.mutSeq) return true;
   if (before.mutCount !== after.mutCount) return true;
@@ -471,6 +546,7 @@ function epochsChanged(before, after, opts) {
 
 function epochCacheTag(ep, includeMutCount) {
   if (!ep) return '';
+  if (ep._tagBase !== undefined) return includeMutCount ? ep._tagMc : ep._tagBase;
   return (ep.hasPromiseBoxes ? '|pe=' + ep.promiseEpoch : '') +
     (ep.jobInvalidatedKey ? '|inv=' + ep.jobInvalidatedKey : '') +
     (ep.tamperedMethodsKey ? '|tm=' + ep.tamperedMethodsKey : '') +

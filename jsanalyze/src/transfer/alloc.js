@@ -75,8 +75,32 @@ function createAlloc(deps) {
     const seen = new Set();
 
     if (cell.fields) {
+      const kKind = cell.kind;
+      // ECMA-262 §10.4.5.11 (IntegerIndexedExoticObject.[[OwnPropertyKeys]]):
+      // TypedArray own indices `0..length-1` precede non-index own string keys.
+      if (kKind === 'TypedArray' && cell.fields.length &&
+          cell.fields.length.kind === D.V.CONCRETE && typeof cell.fields.length.value === 'number' &&
+          Number.isInteger(cell.fields.length.value) && cell.fields.length.value >= 0 &&
+          cell.fields.length.value <= 256) {
+        const taLen = cell.fields.length.value;
+        const isBig = cell.typeName === 'BigInt64Array' || cell.typeName === 'BigUint64Array';
+        const fallbackElem = D.cellMeta(cell, 'any') || (isBig ? D.concrete(0n, 'bigint', loc) : D.concrete(0, 'number', loc));
+        for (let ti = 0; ti < taLen; ti++) {
+          const tk = String(ti);
+          seen.add(tk);
+          const ev = hasOwn(cell.fields, tk) ? cell.fields[tk] : fallbackElem;
+          entries.push({ key: tk, value: ev });
+        }
+      }
       for (const k in cell.fields) {
         if (isArr && k === 'length' && !includeNonEnum) continue;
+        // ECMA-262 §10.4.5.11 / §23-24: `TypedArray.{length,byteLength,byteOffset,buffer,BYTES_PER_ELEMENT}`,
+        // `ArrayBuffer.byteLength`, `DataView.{buffer,byteLength,byteOffset}`, and
+        // `Map`/`Set.size` are prototype-inherited properties, never own properties.
+        if (kKind === 'TypedArray' && (k === 'length' || k === 'byteLength' || k === 'byteOffset' || k === 'buffer' || k === 'BYTES_PER_ELEMENT')) continue;
+        if (kKind === 'ArrayBuffer' && k === 'byteLength') continue;
+        if (kKind === 'DataView' && (k === 'buffer' || k === 'byteLength' || k === 'byteOffset')) continue;
+        if ((kKind === 'Map' || kKind === 'Set') && k === 'size') continue;
         if (seen.has(k)) continue;
         if (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(k)) continue;
         seen.add(k);

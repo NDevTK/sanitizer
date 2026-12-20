@@ -109,9 +109,7 @@ function isSortedIds(arr) {
 
 const IDS_UNION_CACHE = new WeakMap();
 
-function unionAssumptionIds(a, b) {
-  const ia = (a && a.assumptionIds) || null;
-  const ib = (b && b.assumptionIds) || null;
+function unionAssumptionIdArrays(ia, ib) {
   if (!ia || ia.length === 0) return ib || null;
   if (!ib || ib.length === 0) return ia || null;
   if (ia === ib) return ia;
@@ -190,6 +188,10 @@ function unionAssumptionIds(a, b) {
     byB.set(ib, res);
   }
   return res;
+}
+
+function unionAssumptionIds(a, b) {
+  return unionAssumptionIdArrays((a && a.assumptionIds) || null, (b && b.assumptionIds) || null);
 }
 
 function idsSubsetSorted(aIds, bIds) {
@@ -292,6 +294,24 @@ function mergeProvenance(a, b) {
 }
 
 function mergeProvenanceMany(values) {
+  let first = null;
+  let allSame = true;
+  for (let vi = 0; vi < values.length; vi++) {
+    const pv = values[vi] && values[vi].provenance;
+    if (!pv || pv.length === 0) continue;
+    if (first === null) {
+      first = pv;
+    } else if (pv !== first) {
+      if (first.length === 1 && pv.length === 1 &&
+          first[0] && pv[0] && first[0].pos === pv[0].pos && first[0].file === pv[0].file) {
+        continue;
+      }
+      allSame = false;
+      break;
+    }
+  }
+  if (first === null) return EMPTY_PROVENANCE;
+  if (allSame) return first;
   const seen = new Set();
   const out = [];
   for (let vi = 0; vi < values.length; vi++) {
@@ -329,6 +349,7 @@ function freezeSanitizedFor(s) {
 const KEY_EXCL_TOKS = Object.freeze([
   '!__proto__', '!constructor', '!prototype',
   '!str:__proto__', '!str:constructor', '!str:prototype',
+  '!sub:__proto__', '!sub:constructor', '!sub:prototype',
 ]);
 const KEY_EXCL_SET = new Set(KEY_EXCL_TOKS);
 
@@ -342,9 +363,15 @@ function valueExcludesKey(v, tok) {
   }
   if (v.sanitizedFor && v.sanitizedFor.has(tok)) return true;
   const isStrOnly = tok.startsWith('!str:');
-  const keyName = isStrOnly ? tok.slice(5) : tok.slice(1);
+  const isSub = tok.startsWith('!sub:');
+  const keyName = (isStrOnly || isSub) ? tok.slice(5) : tok.slice(1);
+  if (!isSub && v.sanitizedFor && v.sanitizedFor.has('!sub:' + keyName)) return true;
   if (isStrOnly && v.sanitizedFor && v.sanitizedFor.has('!' + keyName)) return true;
   if (v.kind === V.CONCRETE) {
+    if (isSub) {
+      if (v.value !== null && (typeof v.value === 'object' || typeof v.value === 'function')) return false;
+      return String(v.value).indexOf(keyName) === -1;
+    }
     if (isStrOnly) return typeof v.value !== 'string' || v.value !== keyName;
     if (v.value !== null && (typeof v.value === 'object' || typeof v.value === 'function')) return false;
     return String(v.value) !== keyName;
@@ -357,6 +384,11 @@ function valueExcludesKey(v, tok) {
   if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
     for (let i = 0; i < v.values.length; i++) {
       const x = v.values[i];
+      if (isSub) {
+        if (x !== null && (typeof x === 'object' || typeof x === 'function')) return false;
+        if (String(x).indexOf(keyName) !== -1) return false;
+        continue;
+      }
       if (isStrOnly) {
         if (typeof x === 'string' && x === keyName) return false;
         continue;
@@ -371,11 +403,15 @@ function valueExcludesKey(v, tok) {
     if (isStrOnly && tn && tn !== 'String' && tn !== 'string') return true;
     if (tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol') return true;
     if (v.strPattern && typeof v.strPattern.exactLength === 'number') {
-      if (v.strPattern.exactLength !== keyName.length) return true;
-      const p = v.strPattern.prefix || '';
-      if (p.length > 0 && !keyName.startsWith(p)) return true;
-      const s = v.strPattern.suffix || '';
-      if (s.length > 0 && !keyName.endsWith(s)) return true;
+      if (isSub) {
+        if (v.strPattern.exactLength < keyName.length) return true;
+      } else {
+        if (v.strPattern.exactLength !== keyName.length) return true;
+        const p = v.strPattern.prefix || '';
+        if (p.length > 0 && !keyName.startsWith(p)) return true;
+        const s = v.strPattern.suffix || '';
+        if (s.length > 0 && !keyName.endsWith(s)) return true;
+      }
     }
   }
   return false;
@@ -2123,6 +2159,69 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
 // onto `baseVal`. Returns `baseVal` unchanged if no facet differs.
 function attachProductFacets(baseVal, facets) {
   if (!baseVal || baseVal.kind === V.BOTTOM || !facets) return baseVal;
+  let mayChange = false;
+  for (const k in facets) {
+    const f = FACET_BY_NAME[k];
+    if (!f) continue;
+    const val = facets[k];
+    if (k === 'labels') {
+      if (freezeLabels(val) !== baseVal.labels) { mayChange = true; break; }
+    } else if (k === 'sanitizedFor') {
+      const san = freezeSanitizedFor(val);
+      if (san && carriesFacts(baseVal, baseVal.labels)) {
+        if (baseVal.sanitizedFor !== san) { mayChange = true; break; }
+      } else if (Object.prototype.hasOwnProperty.call(baseVal, 'sanitizedFor')) {
+        mayChange = true; break;
+      }
+    } else if (k === 'typeNames') {
+      if (!val || (val instanceof Set && val.size === 0) || (Array.isArray(val) && val.length === 0)) {
+        if (Object.prototype.hasOwnProperty.call(baseVal, 'typeNames')) { mayChange = true; break; }
+      } else if (baseVal.kind === V.TOP || baseVal.kind === V.BOTTOM) {
+        if (Object.prototype.hasOwnProperty.call(baseVal, 'typeNames')) { mayChange = true; break; }
+      } else if (val instanceof Set && baseVal.typeNames === val) {
+        // identical set ref
+      } else if (val instanceof Set && val.size === 1 && baseVal.typeName &&
+                 !Object.prototype.hasOwnProperty.call(baseVal, 'typeNames')) {
+        let only = null;
+        for (const t of val) { only = t; break; }
+        if (only !== baseVal.typeName &&
+            (canonicalTypeName(only) || only) !== (canonicalTypeName(baseVal.typeName) || baseVal.typeName)) {
+          mayChange = true; break;
+        }
+      } else {
+        mayChange = true; break;
+      }
+    } else if (k === 'assumptionIds') {
+      if (!val || val.length === 0) {
+        if ((baseVal.kind === V.OPAQUE || baseVal.kind === V.TOP || baseVal.kind === V.BOUND_METHOD ||
+             baseVal.kind === V.KEY_LIST || baseVal.kind === V.DISJUNCT) &&
+            !(baseVal.assumptionIds && baseVal.assumptionIds.length === 0)) {
+          mayChange = true; break;
+        }
+      } else if (baseVal.assumptionIds !== val) {
+        if (!baseVal.assumptionIds || !arraysShallowEqual(baseVal.assumptionIds, val)) {
+          mayChange = true; break;
+        }
+      }
+    } else if (k === 'provenance') {
+      if (freezeProvenance(val) !== baseVal.provenance) { mayChange = true; break; }
+    } else if (val === baseVal[k]) {
+      // Exact match (note: for guarded must-flags `notNull`/`objectOrNull`/`notArray`,
+      // `baseVal[k] === true` already guarantees the kind guard holds on `baseVal`).
+      if (val == null || val === false) {
+        if (Object.prototype.hasOwnProperty.call(baseVal, k)) { mayChange = true; break; }
+      }
+    } else if ((val == null || val === false ||
+                (val instanceof Set && val.size === 0) ||
+                (Array.isArray(val) && val.length === 0) ||
+                val === '') &&
+               !Object.prototype.hasOwnProperty.call(baseVal, k)) {
+      // Both absent / empty.
+    } else {
+      mayChange = true; break;
+    }
+  }
+  if (!mayChange) return baseVal;
   const out = Object.assign({}, baseVal);
   let changed = false;
   if (Object.prototype.hasOwnProperty.call(facets, 'labels')) {
@@ -2151,6 +2250,7 @@ module.exports = {
   // Assumption IDs
   cmpIds,
   unionAssumptionIds,
+  unionAssumptionIdArrays,
   // Provenance
   freezeProvenance,
   mergeProvenance,

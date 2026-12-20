@@ -19,6 +19,7 @@ const {
   labelsLeq,
   cmpIds,
   unionAssumptionIds,
+  unionAssumptionIdArrays,
   freezeProvenance,
   mergeProvenance,
   mergeProvenanceMany,
@@ -665,6 +666,31 @@ function refineByTypeCore(value, typeStr, db, negated) {
         return names.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), names);
       }
     }
+    if (!value.typeName && value.jsonOrProto) {
+      const JP_TYPEOF = ['object', 'string', 'number', 'boolean', 'function', 'undefined'];
+      const keptT = JP_TYPEOF.filter(matches);
+      if (keptT.length === 0) return BOTTOM_VALUE;
+      if (keptT.indexOf('object') === -1) {
+        const parts = [];
+        const names = [];
+        for (let ki = 0; ki < keptT.length; ki++) {
+          const kt = keptT[ki];
+          if (kt === 'undefined') {
+            parts.push(preserveValueMeta(value, concrete(undefined, undefined, value.provenance, value.labels)));
+          } else {
+            names.push(kt === 'string' ? 'String' : (kt === 'number' ? 'Number' : (kt === 'boolean' ? 'Boolean' : 'Function')));
+          }
+        }
+        if (names.length > 0) {
+          const copy = Object.assign({}, value, { typeName: names[0] });
+          if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+          if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+          if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+          parts.push(names.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), names));
+        }
+        return parts.length === 1 ? parts[0] : disjunct(parts, value.provenance, db);
+      }
+    }
     if (value.typeName) {
       const expected = typeNameToTypeof(value.typeName, db);
       if (expected && !matches(expected)) return BOTTOM_VALUE;
@@ -1190,6 +1216,46 @@ function mergeDuplicateVariant(a, b, db, _memo) {
 }
 
 function disjunct(variants, provenance, db, _memo) {
+  // Fast zero-allocation paths for the overwhelmingly common 2-argument
+  // `disjunct([a, b])` case (from `join` / `widen`) when one side already
+  // contains the exact identical variant reference(s) of the other.
+  if (!provenance && variants.length === 2) {
+    const a = variants[0];
+    const b = variants[1];
+    if (!a || a.kind === V.BOTTOM) {
+      if (!b || b.kind === V.BOTTOM) return BOTTOM_VALUE;
+      return b;
+    }
+    if (!b || b.kind === V.BOTTOM) return a;
+    if (a === b) return a;
+    if (a.kind === V.DISJUNCT && b.kind !== V.DISJUNCT && b.kind !== V.TOP && Array.isArray(a.variants)) {
+      const av = a.variants;
+      for (let i = 0; i < av.length; i++) {
+        if (av[i] === b) return a;
+      }
+    } else if (b.kind === V.DISJUNCT && a.kind !== V.DISJUNCT && a.kind !== V.TOP && Array.isArray(b.variants)) {
+      const bv = b.variants;
+      for (let i = 0; i < bv.length; i++) {
+        if (bv[i] === a) return b;
+      }
+    } else if (a.kind === V.DISJUNCT && b.kind === V.DISJUNCT && Array.isArray(a.variants) && Array.isArray(b.variants)) {
+      const av = a.variants;
+      const bv = b.variants;
+      if (av.length >= bv.length) {
+        let allIn = true;
+        for (let i = 0; i < bv.length; i++) {
+          if (av.indexOf(bv[i]) === -1) { allIn = false; break; }
+        }
+        if (allIn) return a;
+      } else {
+        let allIn = true;
+        for (let i = 0; i < av.length; i++) {
+          if (bv.indexOf(av[i]) === -1) { allIn = false; break; }
+        }
+        if (allIn) return b;
+      }
+    }
+  }
   // Iteratively flatten nested Disjuncts and filter Bottom.
   const flat = [];
   const stack = [];
@@ -1241,20 +1307,24 @@ function disjunct(variants, provenance, db, _memo) {
     return finalSan ? withSanitizedFor(t, finalSan) : t;
   }
   if (flat.length === 0) return BOTTOM_VALUE;
+  if (flat.length === 1) return flat[0];
 
   const seenIdx = new Map();
   const unique = [];
   const uniqueKeys = [];
+  let prevRef = null;
   for (let i = 0; i < flat.length; i++) {
     const v = flat[i];
+    if (v === prevRef) continue;
+    prevRef = v;
     const k = variantKey(v);
-    if (!seenIdx.has(k)) {
+    const idx = seenIdx.get(k);
+    if (idx === undefined) {
       seenIdx.set(k, unique.length);
       unique.push(v);
       uniqueKeys.push(k);
-    } else {
-      const idx = seenIdx.get(k);
-      if (unique[idx] !== v) unique[idx] = mergeDuplicateVariant(unique[idx], v, db, _memo);
+    } else if (unique[idx] !== v) {
+      unique[idx] = mergeDuplicateVariant(unique[idx], v, db, _memo);
     }
   }
 
@@ -1475,7 +1545,7 @@ function disjunct(variants, provenance, db, _memo) {
         if (!singleIds) {
           singleIds = v.assumptionIds;
         } else if (singleIds !== v.assumptionIds) {
-          const merged = unionAssumptionIds({ assumptionIds: singleIds }, v);
+          const merged = unionAssumptionIdArrays(singleIds, v.assumptionIds);
           if (merged === singleIds) {
             // singleIds already subsumes v.assumptionIds
           } else if (merged === v.assumptionIds) {
@@ -1695,14 +1765,23 @@ function canonKey(v) {
   return typeof v + ':' + String(v);
 }
 
+const _fpRootCache = new WeakMap();
+const _fpRootCacheNoAsm = new WeakMap();
+
 // Strictly iterative value fingerprint for C3 summary cache and D7 recursion guard.
 // Immutable Values are memoized in per-mode WeakMaps so repeated calls across
-// shared closure DAGs resolve in O(1) without leaking memory.
+// shared closure DAGs resolve in O(1) without leaking memory. Cyclic roots
+// (e.g. mutually-recursive module closures) are memoized in `_fpRootCache*`,
+// which is consulted only at top-level entry (never for interior back-edges)
+// so output is bit-for-bit identical to a fresh traversal from `root`.
 function valueFingerprint(root, ignoreAssumptions) {
   if (!root) return 'none';
   const cache = ignoreAssumptions ? _fpCacheNoAsm : _fpCache;
   const rootHit = cache.get(root);
   if (rootHit !== undefined) return rootHit;
+  const rootCache = ignoreAssumptions ? _fpRootCacheNoAsm : _fpRootCache;
+  const cycHit = rootCache.get(root);
+  if (cycHit !== undefined) return cycHit;
   const memo = new Map();
   const active = new Set();
   const hasBackEdge = new Set();
@@ -1834,7 +1913,11 @@ function valueFingerprint(root, ignoreAssumptions) {
       cache.set(v, out);
     }
   }
-  return memo.get(root) || cache.get(root);
+  const finalOut = memo.get(root) || cache.get(root);
+  if (typeof root === 'object' && finalOut !== undefined && !cache.has(root)) {
+    rootCache.set(root, finalOut);
+  }
+  return finalOut;
 }
 
 // --- Numeric helpers ------------------------------------------------------

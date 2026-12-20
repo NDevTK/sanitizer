@@ -839,21 +839,39 @@ function createSinks(deps) {
     const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
     if (existingFlow) {
       ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
+      let flowChanged = false;
       if (valVia && valVia.length > 0) {
-        const mergedV = D.mergeVia(existingFlow.via, valVia);
-        existingFlow.via = cleanFlowVia(mergedV);
+        const prevVia = existingFlow.via;
+        const mergedV = D.mergeVia(prevVia, valVia);
+        const nextVia = cleanFlowVia(mergedV);
+        if (!prevVia || nextVia.length !== prevVia.length) {
+          flowChanged = true;
+        } else {
+          for (let vi = 0; vi < nextVia.length; vi++) {
+            if (nextVia[vi] !== prevVia[vi]) { flowChanged = true; break; }
+          }
+        }
+        existingFlow.via = nextVia;
       }
       const oldPath = existingFlow.pathFormula || null;
       const newPath = ctx.currentPath || null;
-      existingFlow.pathFormula = D.joinPaths(oldPath, newPath);
+      const nextPath = D.joinPaths(oldPath, newPath);
+      if (nextPath !== oldPath && (nextPath ? nextPath.expr : null) !== (oldPath ? oldPath.expr : null)) {
+        flowChanged = true;
+      }
+      existingFlow.pathFormula = nextPath;
       const oldF = existingFlow.valueFormula || null;
       const newF = valueFormula || null;
-      if (unconstrained.has(existingFlow) || !newF) {
+      const wasUnconstrained = unconstrained.has(existingFlow);
+      if (wasUnconstrained || !newF) {
+        if (existingFlow.valueFormula !== null || !wasUnconstrained) flowChanged = true;
         existingFlow.valueFormula = null;
         unconstrained.add(existingFlow);
       } else if (!oldF) {
+        if (!wasUnconstrained) flowChanged = true;
         unconstrained.add(existingFlow);
       } else if (oldF.expr !== newF.expr) {
+        flowChanged = true;
         if (oldPath && newPath && oldPath.expr !== newPath.expr && oldF.sort === newF.sort) {
           existingFlow.valueFormula = SMT.mkIte(newPath, newF, oldF);
         } else {
@@ -866,10 +884,14 @@ function createSinks(deps) {
           unconstrained.add(existingFlow);
         }
       }
+      const prevIdsLen = existingFlow.assumptionIds ? existingFlow.assumptionIds.length : 0;
       const idSet = new Set(existingFlow.assumptionIds || []);
       if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
       if (ctx._stateAssumptionIds) for (const id of ctx._stateAssumptionIds) idSet.add(id);
-      existingFlow.assumptionIds = Array.from(idSet);
+      if (idSet.size !== prevIdsLen) {
+        flowChanged = true;
+        existingFlow.assumptionIds = Array.from(idSet);
+      }
       // Merge any newly discovered specific deliveries for existing labels.
       if (existingFlow.source) {
         const seenSrc = new Set();
@@ -885,6 +907,7 @@ function createSinks(deps) {
           for (const d of delivs) {
             const k = label + '|' + d.delivery + '|' + (d.queryParam || '') + '|' + (d.storageKey || '') + '|' + (d.cookieKey || '');
             if (seenSrc.has(k)) continue;
+            flowChanged = true;
             // Upgrade an existing null-delivery placeholder for this label first.
             const placeholder = existingFlow.source.find(s => s.label === label && !s.delivery);
             if (placeholder) {
@@ -909,6 +932,7 @@ function createSinks(deps) {
           }
         }
       }
+      if (flowChanged) ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
       return;
     }
 
@@ -935,6 +959,7 @@ function createSinks(deps) {
     ctx._emittedFlowsByKey.set(sinkKey, flow);
     ctx.taintFlows.push(flow);
     ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
+    ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
   }
 
   // --- Sink classification helpers -----------------------------------------

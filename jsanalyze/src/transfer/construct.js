@@ -129,7 +129,7 @@ function createConstruct(deps) {
     ERROR_CTORS, hasOwn, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
     collectReachableHeapTaint, extractValueFormula, instrLoc,
     getAnalyseFunction, buildArgsFingerprint, resolveUserFunctionByName,
-    resolveCaptureValue, buildMergedLiveSlots,
+    resolveCaptureValue, buildMergedLiveSlots, readLiveSlotFrame,
     recordCallSite, recordStringLiteralArgs, maybeEmitSinkFlowForCall,
     resolveCallReturnViaDB, applyCallWrites, invokeCalleeValue, unwrapBoundCall,
     buildConcreteRegExpValue, constructLiveUrl,
@@ -426,8 +426,10 @@ function createConstruct(deps) {
             }
             elemLen = (bufByteLen - offRes.value) / bpe;
           }
+          const isBigIntTa = ctorBuiltin === 'BigInt64Array' || ctorBuiltin === 'BigUint64Array';
+          const zeroElem = isBigIntTa ? D.concrete(0n, 'bigint', loc) : D.concrete(0, 'number', loc);
           const acAny = D.cellMeta(ac, 'any');
-          if (acAny) taMeta.any = acAny;
+          taMeta.any = acAny ? D.join(acAny, zeroElem) : zeroElem;
         } else if (ac && (isArrayCell(arg0, ac) || ac.kind === 'TypedArray')) {
           const info = inspectArrayCell(ac);
           let srcBackingAny = null;
@@ -469,7 +471,8 @@ function createConstruct(deps) {
         if (idx.kind === 'exact') {
           elemLen = idx.value;
           if (idx.large) state = markMayThrow(state);
-          taMeta.any = D.concrete(0, 'number', loc);
+          const isBigIntTa = ctorBuiltin === 'BigInt64Array' || ctorBuiltin === 'BigUint64Array';
+          taMeta.any = isBigIntTa ? D.concrete(0n, 'bigint', loc) : D.concrete(0, 'number', loc);
         } else {
           if (idx.mayThrow) state = markMayThrow(state);
           if (arg0.labels && arg0.labels.size > 0) {
@@ -2743,7 +2746,7 @@ function createConstruct(deps) {
       const matchSlotSnap = (snap) => {
         if (!snap || snap.length === 0) return true;
         for (let si = 0; si < snap.length; si += 2) {
-          const cur = (mergedLiveSlots && mergedLiveSlots[snap[si]] !== undefined) ? mergedLiveSlots[snap[si]] : undefined;
+          const cur = readLiveSlotFrame(mergedLiveSlots, snap[si]);
           const prev = snap[si + 1];
           if (cur === prev) continue;
           if (!cur || !prev || !D.equals(cur, prev)) return false;
@@ -3010,7 +3013,7 @@ function createConstruct(deps) {
             slotReadSnap = new Array(ctorSlotReadLog.size * 2);
             let ssi = 0;
             for (const sk of ctorSlotReadLog) {
-              const sv = (mergedLiveSlots && mergedLiveSlots[sk] !== undefined) ? mergedLiveSlots[sk] : undefined;
+              const sv = readLiveSlotFrame(mergedLiveSlots, sk);
               if (!inputsHaveRefProps && ctx._hasRefinements && sv && valHasRefinedPropsCtor(sv)) {
                 readCellHasRefProps = true;
               }

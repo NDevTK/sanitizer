@@ -540,6 +540,57 @@ function createProps(deps) {
     return resolveDynRefWithDefs(state, defs, reg);
   }
 
+  // ECMA-262 §23-24: intrinsic getter-only prototype accessors (`set: undefined`)
+  // modelled as fields on built-in exotic cells. Ordinary `[[Set]]` cannot
+  // overwrite them (throws TypeError in strict mode, silent no-op in sloppy mode).
+  function isIntrinsicGetterOnlyProp(cell, prop) {
+    if (!cell) return false;
+    if (cell.kind === 'TypedArray') {
+      return prop === 'length' || prop === 'byteLength' || prop === 'byteOffset' || prop === 'buffer';
+    }
+    if (cell.kind === 'ArrayBuffer') return prop === 'byteLength';
+    if (cell.kind === 'DataView') return prop === 'buffer' || prop === 'byteLength' || prop === 'byteOffset';
+    if (cell.kind === 'Map' || cell.kind === 'Set') return prop === 'size';
+    return false;
+  }
+
+  // ECMA-262 §10.4.5.15 (`IntegerIndexedElementSet`): numeric index writes on
+  // a TypedArray coerce the stored value to its element type (Number or BigInt),
+  // preserving taint labels and assumptions while never storing Object references.
+  function coerceTypedArrayWriteVal(cell, v, originLoc) {
+    if (!v || v.kind === D.V.BOTTOM) return v;
+    const tn = cell && cell.typeName;
+    const isBig = tn === 'BigInt64Array' || tn === 'BigUint64Array';
+    const vars = D.disjunctVariants(v);
+    if (isBig) {
+      if (vars.length > 0 && vars.every(x =>
+        (x.kind === D.V.CONCRETE && typeof x.value === 'bigint') ||
+        (x.kind === D.V.OPAQUE && x.typeName === 'BigInt'))) {
+        return v;
+      }
+      return D.opaque(v.assumptionIds || [], 'BigInt', originLoc, v.labels);
+    }
+    if (vars.length > 0 && vars.every(x =>
+      (x.kind === D.V.CONCRETE && typeof x.value === 'number') ||
+      x.kind === D.V.INTERVAL ||
+      (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 && x.values.every(n => typeof n === 'number')) ||
+      (x.kind === D.V.OPAQUE && x.typeName === 'Number'))) {
+      return v;
+    }
+    let out;
+    if (tn === 'Uint8Array' || tn === 'Uint8ClampedArray') out = D.interval(0, 255, originLoc, v.labels, true);
+    else if (tn === 'Int8Array') out = D.interval(-128, 127, originLoc, v.labels, true);
+    else if (tn === 'Uint16Array') out = D.interval(0, 65535, originLoc, v.labels, true);
+    else if (tn === 'Int16Array') out = D.interval(-32768, 32767, originLoc, v.labels, true);
+    else if (tn === 'Uint32Array') out = D.interval(0, 4294967295, originLoc, v.labels, true);
+    else if (tn === 'Int32Array') out = D.interval(-2147483648, 2147483647, originLoc, v.labels, true);
+    else out = D.opaque(v.assumptionIds || [], 'Number', originLoc, v.labels);
+    if (out.kind === D.V.INTERVAL && v.assumptionIds && v.assumptionIds.length > 0) {
+      out = D.withAssumptionIds(out, v.assumptionIds);
+    }
+    return out;
+  }
+
   function resolveOwnKeyRefToken(ctx, state, reg, allocate) {
     const ref = resolveDynRef(ctx, state, reg);
     if (!ref) return null;
@@ -5752,6 +5803,14 @@ function createProps(deps) {
         }
         if (cell) {
           const isExistingOwn = !!(cell.fields && hasOwn(cell.fields, propName));
+          if (!defineOwnOnly && isIntrinsicGetterOnlyProp(cell, propName)) {
+            // ECMA-262 §23-24: `%TypedArray%.prototype.{length,byteLength,byteOffset,buffer}`,
+            // `ArrayBuffer.prototype.byteLength`, `DataView.prototype.*`, and `Map`/`Set.prototype.size`
+            // are getter-only accessors (`set: undefined`): `[[Set]]` throws TypeError in strict
+            // mode and silently no-ops in sloppy mode.
+            newState = markMayThrow(newState);
+            continue;
+          }
           if (cell.frozen ||
               (cell.nonWritable && cell.nonWritable.has(propName)) ||
               (cell.nonExtensible && !isExistingOwn)) {
@@ -5759,8 +5818,11 @@ function createProps(deps) {
             continue;
           }
         }
+        const effVal = (cell && cell.kind === 'TypedArray' && /^\d+$/.test(propName))
+          ? coerceTypedArrayWriteVal(cell, val, loc)
+          : val;
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
-        const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
+        const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, effVal) : effVal;
         if (defineOwnOnly && cell && ((cell.getters && hasOwn(cell.getters, propName)) ||
             (cell.setters && hasOwn(cell.setters, propName)))) {
           let cleaned = cell;
@@ -5773,7 +5835,7 @@ function createProps(deps) {
           newState = replaceHeapCell(newState, variant.objId, cleaned, useWeak);
         }
         if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
-          recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, val, loc);
+          recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
         }
         newState = writeHeapField(newState, variant.objId, propName, writeVal);
         // Propagate numeric index writes on a TypedArray into its backing
@@ -5784,7 +5846,7 @@ function createProps(deps) {
           const bc = D.overlayGet(newState.heap, cell.fields.buffer.objId);
           if (bc && bc.kind === 'ArrayBuffer') {
             const bPrevAny = D.cellMeta(bc, 'any');
-            const bNextAny = bPrevAny ? D.join(bPrevAny, val) : val;
+            const bNextAny = bPrevAny ? D.join(bPrevAny, effVal) : effVal;
             const wVal = D.concrete(variant.objId, 'string', loc);
             const bPrevW = D.cellMeta(bc, 'writer');
             const bNextW = bPrevW ? D.join(bPrevW, wVal) : wVal;
@@ -6804,16 +6866,17 @@ function createProps(deps) {
         const cellId = (v0.kind === D.V.OBJECT && v0.objId)
           ? v0.objId
           : (((v0.kind === D.V.CLOSURE || v0.boundCall) && v0.fnCell) ? v0.fnCell : null);
-        if (cellId) {
+        if (cellId && !String(cellId).startsWith('builtin:')) {
           const cell = D.overlayGet(state.heap, cellId);
           if (!cell || (cell.kind !== 'Proxy' && cell.kind !== 'Array' && cell.kind !== 'URL' &&
+              cell.kind !== 'TypedArray' && cell.kind !== 'ArrayBuffer' && cell.kind !== 'DataView' &&
+              cell.kind !== 'Map' && cell.kind !== 'Set' &&
               !cell.frozen && !cell.nonExtensible && !cell.nonWritable)) {
             let hasSetter = false;
-            if (cell && cell.setters) {
-              for (let ki = 0; ki < key.values.length; ki++) {
-                if (hasOwn(cell.setters, String(key.values[ki]))) {
-                  hasSetter = true; break;
-                }
+            for (let ki = 0; ki < key.values.length; ki++) {
+              const ksCheck = String(key.values[ki]);
+              if (ksCheck === '__proto__' || (cell && cell.setters && hasOwn(cell.setters, ksCheck))) {
+                hasSetter = true; break;
               }
             }
             if (!hasSetter) {
@@ -6968,6 +7031,7 @@ function createProps(deps) {
         recordProtoPollutionWrite(ctx, targetId, variant, null, key, val, loc);
       }
       const isArr = !isFnDynTarget && (cell.kind === 'Array' || variant.typeName === 'Array');
+      const isTypedArr = !isFnDynTarget && cell.kind === 'TypedArray';
       let wroteAny = false;
       if (isArr && (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep'))) {
         const curCell = D.overlayGet(cur.heap, targetId);
@@ -6975,14 +7039,31 @@ function createProps(deps) {
           cur = replaceHeapCell(cur, targetId, D.cellDeleteMeta(curCell, 'splitSource', 'splitSep'), false);
         }
       }
+      const propagateTypedArrayBufAny = (st, c, cId, elemVal) => {
+        if (!c || c.kind !== 'TypedArray' || !c.fields || !c.fields.buffer ||
+            c.fields.buffer.kind !== D.V.OBJECT || !c.fields.buffer.objId) {
+          return st;
+        }
+        const bc = D.overlayGet(st.heap, c.fields.buffer.objId);
+        if (!bc || bc.kind !== 'ArrayBuffer') return st;
+        const bPrevAny = D.cellMeta(bc, 'any');
+        const bNextAny = bPrevAny ? D.join(bPrevAny, elemVal) : elemVal;
+        const wVal = D.concrete(cId, 'string', loc);
+        const bPrevW = D.cellMeta(bc, 'writer');
+        const bNextW = bPrevW ? D.join(bPrevW, wVal) : wVal;
+        return replaceHeapCell(st, c.fields.buffer.objId, D.cellPatchMaps(bc, {
+          meta: { any: bNextAny, writer: bNextW },
+        }), true);
+      };
       const keyProvenInBounds = isArr && isKeyInBoundsForDenseArray(ctx, cell, targetId, instr.object, key);
       if (key && key.kind === D.V.INTERVAL) {
+        const ivWriteVal = isTypedArr ? coerceTypedArrayWriteVal(cell, val, loc) : val;
         for (const k in cell.fields) {
           const n = Number(k);
           if (!Number.isFinite(n) || !Number.isInteger(n) || String(n) !== k) continue;
           if (n < key.lo || n > key.hi) continue;
           if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
-          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], val));
+          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], ivWriteVal));
           wroteAny = true;
         }
         if (cell.nonExtensible) {
@@ -6991,7 +7072,12 @@ function createProps(deps) {
           if (!wroteAny) {
             const slot = Number.isFinite(key.lo) && key.lo >= 0 ? String(Math.floor(key.lo)) : '0';
             const prev = cell.fields[slot];
-            cur = writeHeapField(cur, targetId, slot, prev ? D.join(prev, val) : val);
+            cur = writeHeapField(cur, targetId, slot, prev ? D.join(prev, ivWriteVal) : ivWriteVal);
+          }
+          if (isTypedArr) {
+            const prevTaAny = D.cellMeta(cell, 'any');
+            cur = writeHeapMeta(cur, targetId, 'any', prevTaAny ? D.join(prevTaAny, ivWriteVal) : ivWriteVal);
+            cur = propagateTypedArrayBufAny(cur, cell, targetId, ivWriteVal);
           }
           if (isArr && !keyProvenInBounds) {
             const curCellH = D.overlayGet(cur.heap, targetId);
@@ -7002,12 +7088,15 @@ function createProps(deps) {
         }
       } else {
         const writeKeyPat = strPatternOfKey(key);
+        const taElemVal = isTypedArr ? coerceTypedArrayWriteVal(cell, val, loc) : null;
         for (const k in cell.fields) {
           if (isArr && k === 'length') continue;
           if (writeKeyPat && !strPatternMatches(writeKeyPat, k)) continue;
           if (!cwKeyCouldMatchProp(key, k)) continue;
+          if (!defineOwnOnly && isIntrinsicGetterOnlyProp(cell, k)) { cur = markMayThrow(cur); continue; }
           if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
-          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], val));
+          const fWriteVal = (isTypedArr && /^\d+$/.test(k)) ? taElemVal : val;
+          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], fWriteVal));
           wroteAny = true;
         }
         if (cell.nonExtensible) {
@@ -7050,32 +7139,54 @@ function createProps(deps) {
           cur = writeHeapField(cur, targetId, 'length', D.interval(minLen, Infinity, loc, undefined, true));
           if (!defineOwnOnly && keyMayBeNonIdx) cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc);
         } else {
-          const prevCw = D.cellMeta(cell, 'computedWrite');
-          cur = writeHeapMeta(cur, targetId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
-          const keyMetaVal = (key && key.kind !== D.V.BOTTOM) ? key : D.opaque([], 'String', loc);
-          const prevCwKey = D.cellMeta(cell, 'computedWriteKey');
-          const nextCwKey = prevCw
-            ? (prevCwKey ? D.join(prevCwKey, keyMetaVal) : D.opaque([], 'String', loc))
-            : keyMetaVal;
-          cur = writeHeapMeta(cur, targetId, 'computedWriteKey', nextCwKey);
-          const prevOmit = D.cellMeta(cell, 'restOmit');
-          if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {
-            const parts = prevOmit.value.split('\0').filter(Boolean);
-            const kept = parts.filter(ok => !cwKeyCouldMatchProp(keyMetaVal, ok));
-            if (kept.length !== parts.length) {
-              const curCellO = D.overlayGet(cur.heap, targetId);
-              if (curCellO) {
-                const patchedO = kept.length > 0
-                  ? D.cellWithMeta(curCellO, 'restOmit', D.concrete('\0' + kept.join('\0') + '\0', 'string', loc))
-                  : D.cellDeleteMeta(curCellO, 'restOmit');
-                cur = replaceHeapCell(cur, targetId, patchedO, false);
+          let taKeyMayBeNonIdx = true;
+          if (isTypedArr) {
+            const prevTaAny = D.cellMeta(cell, 'any');
+            cur = writeHeapMeta(cur, targetId, 'any', prevTaAny ? D.join(prevTaAny, taElemVal) : taElemVal);
+            cur = propagateTypedArrayBufAny(cur, cell, targetId, taElemVal);
+            taKeyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
+              if (!kv || kv.kind === D.V.BOTTOM) return true;
+              if (kv.kind === D.V.INTERVAL) return true;
+              if (kv.kind === D.V.CONCRETE) {
+                return typeof kv.value === 'number' ||
+                  (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
+              }
+              if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+                return kv.values.every(x => typeof x === 'number' ||
+                  (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
+              }
+              if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+              return false;
+            });
+          }
+          if (!isTypedArr || taKeyMayBeNonIdx) {
+            const prevCw = D.cellMeta(cell, 'computedWrite');
+            cur = writeHeapMeta(cur, targetId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
+            const keyMetaVal = (key && key.kind !== D.V.BOTTOM) ? key : D.opaque([], 'String', loc);
+            const prevCwKey = D.cellMeta(cell, 'computedWriteKey');
+            const nextCwKey = prevCw
+              ? (prevCwKey ? D.join(prevCwKey, keyMetaVal) : D.opaque([], 'String', loc))
+              : keyMetaVal;
+            cur = writeHeapMeta(cur, targetId, 'computedWriteKey', nextCwKey);
+            const prevOmit = D.cellMeta(cell, 'restOmit');
+            if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {
+              const parts = prevOmit.value.split('\0').filter(Boolean);
+              const kept = parts.filter(ok => !cwKeyCouldMatchProp(keyMetaVal, ok));
+              if (kept.length !== parts.length) {
+                const curCellO = D.overlayGet(cur.heap, targetId);
+                if (curCellO) {
+                  const patchedO = kept.length > 0
+                    ? D.cellWithMeta(curCellO, 'restOmit', D.concrete('\0' + kept.join('\0') + '\0', 'string', loc))
+                    : D.cellDeleteMeta(curCellO, 'restOmit');
+                  cur = replaceHeapCell(cur, targetId, patchedO, false);
+                }
               }
             }
-          }
-          if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
-            cur = writeHeapMeta(cur, targetId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
-          } else if (!defineOwnOnly) {
-            cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
+            if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
+              cur = writeHeapMeta(cur, targetId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
+            } else if (!defineOwnOnly) {
+              cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
+            }
           }
         }
       }
