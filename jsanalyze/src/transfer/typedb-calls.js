@@ -219,6 +219,23 @@ function createTypedbCalls(deps) {
       if (!tv) return false;
       if (tv.kind === D.V.CLOSURE || tv.kind === D.V.BOUND_METHOD) continue;
       if (tv.kind === D.V.KEY_LIST) continue;
+      if (tv.kind === D.V.OPAQUE && tv.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+          callee && callee.kind === D.V.OPAQUE && callee.jsonDecoded && !callee.unknownMemberOf) {
+        const jsonProtos = (tv.typeName && tv.typeName !== 'Object')
+          ? [tv.typeName]
+          : ['String', 'Array', 'Object', 'Number', 'Boolean'];
+        let protoDirty = false;
+        for (let ji = 0; ji < jsonProtos.length; ji++) {
+          const pCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + jsonProtos[ji] + '.prototype') : null;
+          if (pCell && (D.cellMeta(pCell, 'any') || D.cellMeta(pCell, 'widened') ||
+              D.cellMeta(pCell, 'computedWrite') || D.cellMeta(pCell, 'opaqueSource'))) {
+            protoDirty = true;
+            break;
+          }
+        }
+        if (!protoDirty) continue;
+        return false;
+      }
       if (tv.kind !== D.V.OBJECT || !tv.objId) return false;
       const cell = D.overlayGet(state.heap, tv.objId);
       if (!cell) continue;

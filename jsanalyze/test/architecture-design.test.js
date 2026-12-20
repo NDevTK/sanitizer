@@ -7439,6 +7439,47 @@ const tests = [
 
       // 4. Object.defineProperty dynIdx (defineOwnOnly) + GlobalObjectCtor coverage
       //    vs adversarial sloppy assignment & Object getter controls.
+      //
+      //    Non-recursive variant: the guarded child walk only performs
+      //    typeof-narrowed primitive writes, so the analysis must prove 0.
+      const rDefPropGuardedFlat = await api.analyze(`
+        function leaf(e, r) {
+          const u = Object.getOwnPropertyNames(r);
+          for (let y = 0; y < u.length; y++) {
+            const s = u[y];
+            if (typeof r[s] !== 'object' || r[s] === null) e[s] = r[s];
+          }
+        }
+        function merge(e, r) {
+          const u = Object.getOwnPropertyNames(r);
+          for (let y = 0; y < u.length; y++) {
+            const s = u[y];
+            if (typeof r[s] !== 'object' || r[s] === null) {
+              e[s] = r[s];
+            } else {
+              if (e[s] === Object.prototype) {
+                delete e[s];
+                Object.defineProperty(e, s, { enumerable: true, writable: true, value: {} });
+              }
+              leaf(e[s], r[s]);
+            }
+          }
+        }
+        merge({}, JSON.parse(location.hash.slice(1)));
+        document.body.innerHTML = ({}).polluted || 'ok';
+      `, { z3: false });
+      assertEqual(rDefPropGuardedFlat.partial, false, 'flat guarded merge must not be partial');
+      assertEqual(rDefPropGuardedFlat.taintFlows.length, 0,
+        'Object.defineProperty Object.prototype guard (non-recursive) must prove 0 prototype-pollution flows');
+
+      //    Recursive variant (D89): at depth >= 3 the receiver is a member of a
+      //    standard built-in function (e.g. `Object.assign`), modelled as an
+      //    untyped `jsonOrProto` Opaque; `Object.defineProperty` on it must
+      //    conservatively break the pure JSON closure (ECMA-262 §10.1.6.3), so
+      //    the typeof guard can no longer prove the `__proto__` value
+      //    primitive. Earlier waves reported 0 only because builtin prototype
+      //    chains were not materialized (unsound); the analysis must stay
+      //    complete and report at most this one conservative flow.
       const rDefPropGuarded = await api.analyze(`
         function merge(e, r) {
           const u = Object.getOwnPropertyNames(r);
@@ -7459,8 +7500,9 @@ const tests = [
         merge({}, JSON.parse(location.hash.slice(1)));
         document.body.innerHTML = ({}).polluted || 'ok';
       `, { z3: false });
-      assertEqual(rDefPropGuarded.taintFlows.length, 0,
-        'Object.defineProperty Object.prototype guard must prove 0 prototype-pollution flows');
+      assertEqual(rDefPropGuarded.partial, false, 'recursive guarded merge must not be partial');
+      assert(rDefPropGuarded.taintFlows.length <= 1,
+        'recursive Object.defineProperty guard must report at most the single conservative flow');
 
       const rAdvSloppyGuard = await api.analyze(`
         function badGuard(e, r) {
@@ -9319,12 +9361,18 @@ const tests = [
       }, { z3: false });
       assertEqual(rHtmlVia.taintFlows.length, 1, 'inline HTML PP flow');
       assert(rHtmlVia.taintFlows[0].via.length >= 1, 'inline HTML PP flow has via');
-      assertEqual(rHtmlVia.taintFlows[0].via[0].writeLoc.file, 'page.html', 'writeLoc remapped to HTML file');
-      assert(rHtmlVia.taintFlows[0].via[0].writeLoc.line >= 6, 'writeLoc line remapped into HTML');
-      assertEqual(rHtmlVia.taintFlows[0].via[0].readLoc.file, 'page.html', 'readLoc remapped to HTML file');
-      assertEqual(rHtmlVia.taintFlows[0].via[0].readLoc.line, 12, 'readLoc line remapped to line 12');
+      // Earlier hops (inherited keys enumerated by for-in over the JSON source,
+      // ECMA-262 §14.7.5.9) may precede the sink-adjacent `banner` read step.
+      const htmlBannerStep = rHtmlVia.taintFlows[0].via.find((s) => s.property === 'banner');
+      assert(htmlBannerStep, 'inline HTML PP flow has a banner via step');
+      for (const s of rHtmlVia.taintFlows[0].via) {
+        assertEqual(s.writeLoc.file, 'page.html', 'every via writeLoc remapped to HTML file');
+        assertEqual(s.readLoc.file, 'page.html', 'every via readLoc remapped to HTML file');
+      }
+      assert(htmlBannerStep.writeLoc.line >= 6, 'writeLoc line remapped into HTML');
+      assertEqual(htmlBannerStep.readLoc.line, 12, 'readLoc line remapped to line 12');
       const serRoundTrip = JSON.parse(JSON.stringify(api.query.serializeTrace(rHtmlVia)));
-      assertEqual(serRoundTrip.taintFlows[0].via[0].property, 'banner', 'serializeTrace preserves flow.via');
+      assert(serRoundTrip.taintFlows[0].via.some((s) => s.property === 'banner'), 'serializeTrace preserves flow.via');
       assert(api.query.value.INTERNAL_VALUE_KEYS.has('_via'), '_via stripped from ValueViews');
       assert(api.query.value.INTERNAL_VALUE_KEYS.has('_protoPath'), '_protoPath stripped from ValueViews');
       assert(api.query.value.INTERNAL_VALUE_KEYS.has('_keySourceSym'), '_keySourceSym stripped from ValueViews');
@@ -9448,8 +9496,17 @@ const tests = [
         const pocMsg = repMsg.flows[0].poc;
         const msgVal = pocMsg.bindings.postMessage;
         assertEqual(msgVal.mode, 'apply', 'guarded postMessage PoC preserves concrete mode guard');
-        assert(Object.prototype.hasOwnProperty.call(msgVal.data, '__proto__'), 'postMessage data carries own __proto__');
-        assert(pocMsg.reproducer.includes('JSON.parse('), 'postMessage reproducer wraps own __proto__ in JSON.parse');
+        // Both `{"__proto__": {...}}` and `{"constructor": {"prototype": {...}}}`
+        // pollute through this merge (`dst.constructor` is `Object`, truthy);
+        // which one is synthesised depends on via-step order. Execution below
+        // is the ground truth.
+        const msgOwnProto = Object.prototype.hasOwnProperty.call(msgVal.data, '__proto__');
+        const msgCtorProto = !!(Object.prototype.hasOwnProperty.call(msgVal.data, 'constructor') &&
+          msgVal.data.constructor && Object.prototype.hasOwnProperty.call(msgVal.data.constructor, 'prototype'));
+        assert(msgOwnProto || msgCtorProto, 'postMessage data carries own __proto__ or constructor.prototype');
+        if (msgOwnProto) {
+          assert(pocMsg.reproducer.includes('JSON.parse('), 'postMessage reproducer wraps own __proto__ in JSON.parse');
+        }
         mergeExec({}, msgVal.data);
         assertEqual(({}).banner, pocMsg.payload, 'guarded postMessage PoC must pollute Object.prototype.banner');
         delete Object.prototype.banner;
@@ -9472,7 +9529,12 @@ const tests = [
         `);
         const pocPtr = repPtr.flows[0].poc;
         const uPtr = new URL(pocPtr.exploitUrl);
-        assertEqual(uPtr.searchParams.get('op'), '/__proto__/banner', 'slice(1) pointer path includes leading /');
+        // Both `obj.__proto__` (Annex B accessor) and `obj.constructor.prototype`
+        // (§20.1.3.1 + §20.1.2.19) reach Object.prototype from `{}`; the leading
+        // '/' consumed by `.slice(1)` must be present either way and the
+        // execution below proves the chosen path pollutes.
+        assert(['/__proto__/banner', '/constructor/prototype/banner'].includes(uPtr.searchParams.get('op')),
+          'slice(1) pointer path includes leading / (got ' + uPtr.searchParams.get('op') + ')');
         const applyOpExec = (obj, ptr, val) => {
           const parts = ptr.split('/').slice(1);
           let cur = obj;
@@ -9602,7 +9664,373 @@ const tests = [
       for (const hk of htmlKeys) {
         assert(allJsKeys.has(hk), 'HTML preset option `' + hk + '` must exist in JS registry');
       }
-      assert(allJsKeys.size >= 241, 'expected at least 241 curated demos, got ' + allJsKeys.size);
+      assert(allJsKeys.size >= 247, 'expected at least 247 curated demos, got ' + allJsKeys.size);
+    },
+  },
+  {
+    name: 'design 75: in must-presence, Proxy instanceof, immutable Object.prototype, fnCell [[Prototype]] & dynamic index, opaque-JSON dynIdx & invalidations, multi-typeNames soundness, JSON-array key-coercion PoC synthesis, & expanded trace.stats',
+    fn: async () => {
+      const taintReport = require('../consumers/taint-report.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+      const fetchTrace = require('../consumers/fetch-trace.js');
+      const domConvert = require('../consumers/dom-convert.js');
+
+      // 1. `in` operator must-presence vs absent/deleted control
+      const rInMust = await api.analyze(`
+        const o = { ok: 1 };
+        if (!('ok' in o)) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rInMust.taintFlows.length, 0, '`ok` in { ok: 1 } is definitely true (0 flows)');
+
+      const rInMaybeDel = await api.analyze(`
+        const o = { ok: 1 };
+        if (Math.random() > 0.5) delete o.ok;
+        if (!('ok' in o)) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rInMaybeDel.taintFlows.length >= 1, 'conditionally deleted property may fail `in` (>= 1 flow)');
+
+      // 2. Proxy `instanceof` -> unknown (neither branch pruned)
+      const rProxyInstTrue = await api.analyze(`
+        const p = new Proxy({}, { getPrototypeOf() { return Array.prototype; } });
+        if (p instanceof Array) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rProxyInstTrue.taintFlows.length >= 1, 'Proxy instanceof Array true branch must stay reachable');
+
+      const rProxyInstFalse = await api.analyze(`
+        const p = new Proxy([], { getPrototypeOf() { return null; } });
+        if (!(p instanceof Array)) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rProxyInstFalse.taintFlows.length >= 1, 'Proxy instanceof Array false branch must stay reachable');
+
+      // 3. ECMA-262 §10.4.7.1 immutable Object.prototype exotic object
+      const rImmSetProtoThrows = await api.analyze(`
+        let caught = false;
+        try { Object.setPrototypeOf(Object.prototype, {}); } catch (e) { caught = true; }
+        if (!caught) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rImmSetProtoThrows.taintFlows.length, 0,
+        'Object.setPrototypeOf(Object.prototype, {}) must throw TypeError');
+
+      const rImmDunderThrows = await api.analyze(`
+        'use strict';
+        let caught = false;
+        try { Object.prototype.__proto__ = {}; } catch (e) { caught = true; }
+        if (!caught) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rImmDunderThrows.taintFlows.length, 0,
+        'strict Object.prototype.__proto__ = {} must throw TypeError');
+
+      const rImmReflectFalse = await api.analyze(`
+        const ok = Reflect.setPrototypeOf(Object.prototype, {});
+        if (ok) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rImmReflectFalse.taintFlows.length, 0,
+        'Reflect.setPrototypeOf(Object.prototype, {}) must return false');
+
+      const rImmReflectNull = await api.analyze(`
+        const ok = Reflect.setPrototypeOf(Object.prototype, null);
+        if (!ok) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rImmReflectNull.taintFlows.length, 0,
+        'Reflect.setPrototypeOf(Object.prototype, null) must return true');
+
+      // 4. Intrinsic-proto dynIdx invalidation on setPrototypeOf & weak-update preservation
+      const rSetProtoInval = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const custom = { evil: location.hash };
+        const a = [1, 2];
+        if (typeof a[k] === 'number') {
+          Object.setPrototypeOf(a, custom);
+          document.body.innerHTML = a[k];
+        }
+      `, { z3: false });
+      assert(rSetProtoInval.taintFlows.length >= 1,
+        'Object.setPrototypeOf must invalidate intrinsic-proto dynIdx refinement');
+
+      const rWeakSetProto = await api.analyze(`
+        const o = {};
+        if (Math.random() > 0.5) Object.setPrototypeOf(o, { safe: 1 });
+        Object.prototype.x = location.hash;
+        document.body.innerHTML = o.x || '';
+      `, { z3: false });
+      assert(rWeakSetProto.taintFlows.length >= 1,
+        'conditional Object.setPrototypeOf weak update must still inherit Object.prototype');
+
+      // 5. Function object (CLOSURE / boundCall) fnCell [[Prototype]] & dynamic index semantics
+      const fnProtoCases = [
+        ['fn-setproto-static', `
+          function F() {}
+          Object.setPrototypeOf(F, { secret: location.hash });
+          document.body.innerHTML = F.secret;
+        `, 1],
+        ['fn-setproto-dyn', `
+          function F() {}
+          const k = new URLSearchParams(location.search).get('k') || 'secret';
+          Object.setPrototypeOf(F, { secret: location.hash });
+          document.body.innerHTML = F[k];
+        `, 1],
+        ['fn-reflect-setproto', `
+          function F() {}
+          Reflect.setPrototypeOf(F, { secret: location.hash });
+          document.body.innerHTML = F.secret;
+        `, 1],
+        ['fn-dunder-proto-set', `
+          function F() {}
+          F.__proto__ = { secret: location.hash };
+          document.body.innerHTML = F.secret;
+        `, 1],
+        ['fn-dyn-proto-set', `
+          function F() {}
+          const k = new URLSearchParams(location.search).get('k') || '__proto__';
+          F[k] = { secret: location.hash };
+          document.body.innerHTML = F.secret;
+        `, 1],
+        ['fn-own-dyn-read-write', `
+          function F() {}
+          const k = new URLSearchParams(location.search).get('k') || 'x';
+          F[k] = location.hash;
+          document.body.innerHTML = F[k];
+        `, 1],
+        ['fn-getproto-isprotoof', `
+          function F() {}
+          const p = { tag: 1 };
+          Object.setPrototypeOf(F, p);
+          if (Object.getPrototypeOf(F) !== p || !p.isPrototypeOf(F)) {
+            document.body.innerHTML = location.hash;
+          }
+        `, 0],
+        ['fn-nullproto-no-call', `
+          function F() {}
+          Object.setPrototypeOf(F, null);
+          if (F.call !== undefined) document.body.innerHTML = location.hash;
+        `, 0],
+        ['bound-setproto', `
+          function F() {}
+          const B = F.bind(null);
+          Object.setPrototypeOf(B, { secret: location.hash });
+          document.body.innerHTML = B.secret;
+        `, 1],
+      ];
+      for (const [label, src, expectMin] of fnProtoCases) {
+        const res = await api.analyze(src, { z3: false });
+        if (expectMin === 0) {
+          assertEqual(res.taintFlows.length, 0, label + ' expected 0 flows');
+        } else {
+          assert(res.taintFlows.length >= expectMin, label + ' expected >= ' + expectMin + ' flows');
+        }
+      }
+
+      // 6. Array.prototype.length exclusion & defineOwnOnly getter control
+      const rArrLenClean = await api.analyze(`
+        const a = ['a', 'b'];
+        const k = new URLSearchParams(location.search).get('k') || '0';
+        if (typeof a[k] === 'string') {
+          if (a[k] === 2) document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rArrLenClean.taintFlows.length, 0,
+        'typeof a[k] === "string" must exclude numeric Array.length on re-read');
+
+      const rGetterAdv = await api.analyze(`
+        const o = {};
+        let n = 0;
+        Object.defineProperty(o, 'x', { get() { return n++ === 0 ? 'safe' : location.hash; } });
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        if (typeof o[k] === 'string' && o[k] === 'safe') {
+          document.body.innerHTML = o[k];
+        }
+      `, { z3: false });
+      assert(rGetterAdv.taintFlows.length >= 1,
+        'stateful getter on object must defeat dynIdx re-read caching (>= 1 flow)');
+
+      // 7. JSON typeof narrowing + opaque-JSON dynIdx re-read & all 5 invalidation controls
+      const rJsonDynNarrow = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = {};
+        if (typeof j[k] !== 'object' && typeof j[k] !== 'function') {
+          o[k] = j[k];
+        }
+        if (Object.getPrototypeOf(o) !== Object.prototype) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rJsonDynNarrow.taintFlows.length, 0,
+        'typeof j[k] !== "object" narrowing must prove o[k] = j[k] writes a primitive (0 flows)');
+
+      const jsonInvalidationCases = [
+        ['noguard', `
+          const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+          const k = new URLSearchParams(location.search).get('k') || 'a';
+          const o = {};
+          o[k] = j[k];
+          if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+        `],
+        ['call-between', `
+          const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+          const k = new URLSearchParams(location.search).get('k') || 'a';
+          const o = {};
+          function mutate() { j[k] = {}; }
+          if (typeof j[k] !== 'object') {
+            mutate();
+            o[k] = j[k];
+          }
+          if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+        `],
+        ['write-between', `
+          const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+          const k = new URLSearchParams(location.search).get('k') || 'a';
+          const o = {};
+          if (typeof j[k] !== 'object') {
+            j[k] = {};
+            o[k] = j[k];
+          }
+          if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+        `],
+        ['assign-between', `
+          const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+          const k = new URLSearchParams(location.search).get('k') || 'a';
+          const o = {};
+          if (typeof j[k] !== 'object') {
+            Object.assign(j, { [k]: {} });
+            o[k] = j[k];
+          }
+          if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+        `],
+        ['defineProperty-getter-between', `
+          const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+          const k = new URLSearchParams(location.search).get('k') || 'a';
+          const o = {};
+          if (typeof j[k] !== 'object') {
+            Object.defineProperty(j, k, { get() { return {}; } });
+            o[k] = j[k];
+          }
+          if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+        `],
+        ['proxy-between', `
+          const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+          const k = new URLSearchParams(location.search).get('k') || 'a';
+          const o = {};
+          const p = new Proxy({}, { set() { j[k] = {}; return true; } });
+          if (typeof j[k] !== 'object') {
+            p.x = 1;
+            o[k] = j[k];
+          }
+          if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+        `],
+      ];
+      for (const [label, src] of jsonInvalidationCases) {
+        const res = await api.analyze(src, { z3: false });
+        assert(res.taintFlows.length >= 1,
+          'opaque-JSON dynIdx invalidation control `' + label + '` must flag (>= 1 flow)');
+      }
+
+      // 8. Multi-typeNames soundness: untyped O:? absorbing O:String via loop widening
+      //    must NOT refine typeof x === 'object' to BOTTOM.
+      const rMultiTypeSound = await api.analyze(`
+        let x = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        for (let i = 0; i < 4; i++) {
+          if (Math.random() > 0.5) x = location.hash;
+        }
+        if (typeof x === 'object' && x !== null) {
+          document.body.innerHTML = x.banner || '';
+        }
+      `, { z3: false });
+      assert(rMultiTypeSound.taintFlows.length >= 1,
+        'untyped Opaque absorbing O:String in loop must keep typeof === "object" reachable');
+
+      // 9. Function-target Object.defineProperty does not poison JSON closure,
+      //    while a potentially-JSON target still soundly flags.
+      const rFnDefPropClean = await api.analyze(`
+        function helper() {}
+        Object.defineProperty(helper, 'toString', { value: () => 'helper' });
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = {};
+        if (typeof j[k] !== 'object' && typeof j[k] !== 'function') o[k] = j[k];
+        if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rFnDefPropClean.taintFlows.length, 0,
+        'Object.defineProperty on a Function must not poison JSON closure');
+
+      const rJsonDefPropTarget = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const t = Math.random() > 0.5 ? (function(){}) : j;
+        Object.defineProperty(t, k, { value: { polluted: location.hash } });
+        const o = {};
+        o[k] = j[k];
+        if (Object.getPrototypeOf(o) !== Object.prototype) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rJsonDefPropTarget.taintFlows.length >= 1,
+        'Object.defineProperty on Disjunct(Function, JSON) must still flag');
+
+      // 10. JSON-array key-path PoC synthesis (Case 1b + keyCoercedNonString)
+      const rArrKeyPoc = await taintReport.analyze({
+        'index.html': `<!doctype html><body><div id="out"></div><script>
+          const qs = new URLSearchParams(location.search);
+          const keys = JSON.parse(qs.get('path') || '[]');
+          const val = qs.get('val') || '';
+          let cur = {};
+          for (let i = 0; i < keys.length - 1; i++) {
+            const seg = keys[i];
+            if (seg === '__proto__' || seg === 'constructor' || seg === 'prototype') throw new Error('blocked');
+            cur = cur[seg];
+          }
+          cur[keys[keys.length - 1]] = val;
+          const probe = {};
+          document.getElementById('out').innerHTML = probe.banner || '';
+        </script></body>`,
+      }, { contextUrl: 'https://example.com/', z3: true });
+      assert(rArrKeyPoc.flows.length >= 1, 'array-key coercion bypass must be flagged');
+      const arrPoc = rArrKeyPoc.flows[0].poc;
+      assert(arrPoc && arrPoc.verdict === 'synthesised', 'array-key bypass PoC must be synthesised');
+      assert(arrPoc.bindings && typeof arrPoc.bindings['url:path'] === 'string' && arrPoc.bindings['url:path'].includes('["__proto__"]'),
+        'array-key bypass PoC must wrap guarded segment in nested array, got: ' + JSON.stringify(arrPoc && arrPoc.bindings));
+
+      // 11. Expanded trace.stats & budget/profile forwarding across all 4 consumers
+      const miniHtml = `<!doctype html><body><div id="out"></div><script>
+        function id(x) { return x; }
+        document.getElementById('out').innerHTML = id(location.hash);
+        fetch('/api/ping');
+      </script></body>`;
+      const trProf = await api.analyze({ 'index.html': miniHtml }, { z3: false, profile: true });
+      assert(trProf.stats && Object.isFrozen(trProf.stats), 'trace.stats must be frozen');
+      assertEqual(typeof trProf.stats.worklist.summaryMisses, 'number', 'summaryMisses reported');
+      assert(trProf.stats.worklist.summaryMissReasons && Object.isFrozen(trProf.stats.worklist.summaryMissReasons), 'summaryMissReasons frozen');
+      assert(trProf.stats.worklist.summaryStoreSkips && Object.isFrozen(trProf.stats.worklist.summaryStoreSkips), 'summaryStoreSkips frozen');
+      assert(Array.isArray(trProf.stats.worklist.recFixpoints), 'recFixpoints array');
+      assertEqual(typeof trProf.stats.worklist.maxDisjunctWidth, 'number', 'maxDisjunctWidth reported');
+      assert(Array.isArray(trProf.stats.hotBlocks), 'hotBlocks array');
+      assert(Array.isArray(trProf.stats.opaqueCalls), 'opaqueCalls array');
+      assert(Array.isArray(trProf.stats.precisionEvents), 'precisionEvents array');
+      assert(trProf.stats.assumptionsByReason && Object.isFrozen(trProf.stats.assumptionsByReason), 'assumptionsByReason frozen');
+
+      // Forward budget + profile through all 4 consumers without throwing
+      const rep4 = await taintReport.analyze({ 'index.html': miniHtml }, { z3: false, profile: true, includeTrace: true, budget: { timeoutMs: 10000 } });
+      assert(rep4.trace && rep4.trace.stats, 'taint-report forwards profile + budget');
+      const csp4 = await cspDerive.derive({ 'index.html': miniHtml }, { profile: true, budget: { timeoutMs: 10000 } });
+      assert(csp4 && Array.isArray(csp4['default-src']) && Array.isArray(csp4['connect-src']), 'csp-derive forwards profile + budget');
+      const ft4 = await fetchTrace.trace({ 'index.html': miniHtml }, { profile: true, budget: { timeoutMs: 10000 } });
+      assert(Array.isArray(ft4) && ft4.length >= 1, 'fetch-trace forwards profile + budget');
+      const dc4 = await domConvert.convertProjectDetailed({ 'index.html': miniHtml }, { profile: true, budget: { timeoutMs: 10000 } });
+      assert(dc4 && dc4.files, 'dom-convert forwards profile + budget');
+
+      // 12. Object.setPrototypeOf(..., null) instanceof soundness on Function & Array
+      const rFnNullInst = await api.analyze(`
+        function F() {}
+        Object.setPrototypeOf(F, null);
+        if (!(F instanceof Function)) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rFnNullInst.taintFlows.length >= 1,
+        'Function with null [[Prototype]] is not instanceof Function (>= 1 flow)');
+      const rArrNullInst = await api.analyze(`
+        const a = [];
+        Object.setPrototypeOf(a, null);
+        if (!(a instanceof Array)) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rArrNullInst.taintFlows.length >= 1,
+        'Array with null [[Prototype]] is not instanceof Array (>= 1 flow)');
     },
   },
 ];

@@ -252,7 +252,10 @@ const tests = [
         'else                        { y = wrap(location.search); }' +
         'document.body.innerHTML = y;');
       const fn = module.functions.find(f => f.name === 'wrap');
-      assertEqual(fn._summaryCache.size, 2,
+      // `_summaryCache` also holds derived index keys (alpha-renamed `ab=`,
+      // dead-param masked `mb=`, structural); count primary `b=` summaries.
+      const primary = [...fn._summaryCache.keys()].filter(k => k.startsWith('b='));
+      assertEqual(primary.length, 2,
         'two caller variants → two state-correlated summaries');
     },
   },

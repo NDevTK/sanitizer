@@ -391,6 +391,8 @@ type Trace = {
 
   // Populated when `options.profile === true`; `null` otherwise.
   // Deeply frozen and preserved by `query.serializeTrace(trace)`.
+  // All four consumers (`taint-report`, `csp-derive`, `fetch-trace`,
+  // `dom-convert`) forward `options.budget` and `options.profile`.
   stats: null | {
     durationMs: number;
     stages: { prepareMs: number; parseIrMs: number; worklistMs: number; finalizeMs: number };
@@ -398,8 +400,21 @@ type Trace = {
       totalSteps: number;
       totalCalls: number;
       summaryHits: number;
+      summaryMisses: number;
+      summaryMissReasons: Record<string, number>;
+      summaryStoreSkips: Record<string, number>;
+      recFixpoints: Array<{ fnId: string; name: string; passes: number; converged: boolean; [k: string]: unknown }>;
       widenings: number;
       maxVariantsAtBlock: number;
+      maxDisjunctWidth: number;
+      maxDisjunctSample: null | {
+        fnId: string;
+        fnName: string;
+        blockId: string;
+        reg: string | null;
+        width: number;
+        sample: string[];
+      };
       maxCallDepth: number;
     };
     cache: {
@@ -417,6 +432,41 @@ type Trace = {
       blockId: string | null;
       loc: Location;
     };
+    assumptionsByReason: Record<string, number>;
+    precisionEvents: Array<{
+      flag: string;
+      fnName: string | null;
+      file: string;
+      line: number;
+      col: number;
+      pos: number;
+      target: string | null;
+      key: string | null;
+      detail: string | null;
+    }>;
+    opaqueCalls: Array<{
+      file: string;
+      line: number;
+      col: number;
+      pos: number;
+      details: string;
+      op: string | null;
+      callee: string | null;
+      stack: string[];
+      count: number;
+    }>;
+    hotBlocks: Array<{
+      fnId: string;
+      fnName: string;
+      blockId: string;
+      file: string;
+      line: number;
+      steps: number;
+      maxVariants: number;
+      maxDisjunctWidth: number;
+      widenings: number;
+      mergeRejections: Record<string, { count: number; sampleKey: string | null; samplePair?: unknown[] }>;
+    }>;
     hotspots: Array<{
       fnId: string;
       name: string;
@@ -425,10 +475,17 @@ type Trace = {
       steps: number;
       calls: number;
       summaryHits: number;
+      summaryMisses: number;
+      missReasons: Record<string, number>;
+      storeSkips: Record<string, number>;
+      sampleMissDiff: unknown;
       widenings: number;
       maxVariants: number;
       maxVariantsBlockId: string | null;
+      maxExitVariants: number;
+      maxDepth: number;
       selfMs: number;
+      inclMs: number;
     }>;
   };
 };

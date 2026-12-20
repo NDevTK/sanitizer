@@ -37,6 +37,40 @@ const KNOWN_ERROR_PROPS = new Set([
   'name', 'message', 'stack', 'cause', 'errors',
   'fileName', 'lineNumber', 'columnNumber', 'description', 'number',
 ]);
+// Complete ECMA-262 intrinsic own property sets for closed built-in prototype
+// objects (members not in the set and absent from the heap cell are guaranteed
+// `undefined`).
+const CLOSED_BUILTIN_PROTO_OWN_KEYS = Object.freeze({
+  'builtin:Object.prototype': new Set(D.OBJECT_PROTO_KEYS),
+  'builtin:Function.prototype': new Set([
+    ...D.OBJECT_PROTO_KEYS, 'apply', 'bind', 'call', 'length', 'name', 'arguments', 'caller',
+  ]),
+  'builtin:Boolean.prototype': new Set([...D.OBJECT_PROTO_KEYS]),
+  'builtin:Number.prototype': new Set([
+    ...D.OBJECT_PROTO_KEYS, 'toExponential', 'toFixed', 'toPrecision',
+  ]),
+  'builtin:String.prototype': new Set([
+    ...D.OBJECT_PROTO_KEYS, 'length',
+    'at', 'charAt', 'charCodeAt', 'codePointAt', 'concat', 'endsWith',
+    'includes', 'indexOf', 'isWellFormed', 'lastIndexOf', 'localeCompare',
+    'match', 'matchAll', 'normalize', 'padEnd', 'padStart', 'repeat',
+    'replace', 'replaceAll', 'search', 'slice', 'split', 'startsWith',
+    'substr', 'substring', 'toLocaleLowerCase', 'toLocaleUpperCase',
+    'toLowerCase', 'toUpperCase', 'toWellFormed', 'trim', 'trimEnd',
+    'trimLeft', 'trimRight', 'trimStart',
+    'anchor', 'big', 'blink', 'bold', 'fixed', 'fontcolor', 'fontsize',
+    'italics', 'link', 'small', 'strike', 'sub', 'sup',
+  ]),
+  'builtin:Array.prototype': new Set([
+    ...D.OBJECT_PROTO_KEYS, 'length',
+    'at', 'concat', 'copyWithin', 'entries', 'every', 'fill', 'filter',
+    'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap',
+    'forEach', 'includes', 'indexOf', 'join', 'keys', 'lastIndexOf', 'map',
+    'pop', 'push', 'reduce', 'reduceRight', 'reverse', 'shift', 'slice',
+    'some', 'sort', 'splice', 'toReversed', 'toSorted', 'toSpliced',
+    'unshift', 'values', 'with',
+  ]),
+});
 
 function createCells(deps) {
   const {
@@ -212,16 +246,32 @@ function createCells(deps) {
     };
     const lenMayExceedValues = fields.length && fields.length.kind === D.V.INTERVAL &&
       typeof fields.length.hi === 'number' && fields.length.hi > values.length;
+    let arrMeta = null;
     if (opts && opts.anyElem && opts.anyElem.kind !== D.V.BOTTOM) {
-      cellObj.meta = Object.freeze({ any: opts.anyElem });
+      arrMeta = Object.create(null);
+      arrMeta.any = opts.anyElem;
     } else if (exactLen == null && !(opts && opts.denseBounded) && lenMayExceedValues && definedVals.length > 0) {
       const anyElem = definedVals.length === 1
         ? definedVals[0]
         : D.joinMany(definedVals, ctx.typeDB);
       if (anyElem && anyElem.kind !== D.V.BOTTOM) {
-        cellObj.meta = Object.freeze({ any: anyElem });
+        arrMeta = Object.create(null);
+        arrMeta.any = anyElem;
       }
     }
+    if (exactLen != null && exactLen > 0 && !(arrMeta && arrMeta.any)) {
+      let sparse = definedVals.length < exactLen;
+      if (!sparse) {
+        for (let i = 0; i < exactLen; i++) {
+          if (fields[String(i)] === undefined) { sparse = true; break; }
+        }
+      }
+      if (sparse) {
+        if (!arrMeta) arrMeta = Object.create(null);
+        arrMeta.hasHoles = D.concrete(true, 'boolean', loc);
+      }
+    }
+    if (arrMeta) cellObj.meta = Object.freeze(arrMeta);
     if (opts && opts.maybeAbsentFields && opts.maybeAbsentFields.size > 0) {
       cellObj.maybeAbsentFields = D.freezeSet(opts.maybeAbsentFields);
     }
@@ -483,11 +533,34 @@ function createCells(deps) {
     if (isErrObj && builtinErrorProtoUnknown('builtin:' + (obj.typeName || cell.typeName) + '.prototype')) {
       return false;
     }
-    if (!isArr && !isArgs && !isErrObj && cell.kind !== 'Object' && cell.kind !== 'object') return false;
-    // A TypeDB type name other than Object/Array/Arguments (or a spec-closed Error
-    // queried for a non-Error property) means a built-in instance (Event, DOM, …);
-    // user constructor / class names are not in the DB.
-    if (!isArr && !isArgs && !isErrObj) {
+    const isClosedCollection = (
+      cell.kind === 'Map' || cell.kind === 'Set' ||
+      cell.kind === 'WeakMap' || cell.kind === 'WeakSet'
+    ) && (!obj.typeName || obj.typeName === cell.kind) &&
+      (!cell.typeName || cell.typeName === cell.kind);
+    if (isClosedCollection) {
+      const checkColProto = (id) => {
+        const c = state && state.heap ? D.overlayGet(state.heap, id) : null;
+        return !!(c && (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
+          D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'opaqueSource')));
+      };
+      if (checkColProto('builtin:' + cell.kind + '.prototype') ||
+          checkColProto('builtin:Object.prototype')) {
+        return false;
+      }
+    }
+    const closedBpKeys = (typeof obj.objId === 'string' &&
+      hasOwn(CLOSED_BUILTIN_PROTO_OWN_KEYS, obj.objId))
+      ? CLOSED_BUILTIN_PROTO_OWN_KEYS[obj.objId]
+      : null;
+    const isClosedBuiltinProto = !!(closedBpKeys && typeof propName === 'string' &&
+      !closedBpKeys.has(propName));
+    if (!isArr && !isArgs && !isErrObj && !isClosedCollection && !isClosedBuiltinProto &&
+        cell.kind !== 'Object' && cell.kind !== 'object') return false;
+    // A TypeDB type name other than Object/Array/Arguments (or a spec-closed Error,
+    // ES collection, or built-in prototype queried for an absent property) means a
+    // built-in instance (Event, DOM, …); user constructor / class names are not in the DB.
+    if (!isArr && !isArgs && !isErrObj && !isClosedCollection && !isClosedBuiltinProto) {
       if (obj.typeName && obj.typeName !== 'Object' && dbType(ctx.typeDB, obj.typeName)) return false;
       if (cell.typeName && cell.typeName !== 'Object' && cell.typeName !== obj.typeName &&
           dbType(ctx.typeDB, cell.typeName)) {
@@ -495,7 +568,7 @@ function createCells(deps) {
       }
     }
     if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'urlParamsBacked')) return false;
-    if (!isArr && !isArgs && D.cellMeta(cell, 'any')) return false;
+    if (!isArr && !isArgs && !isClosedCollection && D.cellMeta(cell, 'any')) return false;
     if (cell.builtinBase && !(isClosedErrorProp && CLOSED_ERROR_TYPES.has(cell.builtinBase))) return false;
     if (obj.labels && obj.labels.size > 0) return false;
     const seen = new Set();
@@ -506,7 +579,8 @@ function createCells(deps) {
       seen.add(cur);
       if (cur.startsWith('builtin:')) {
         if (cur === 'builtin:Object.prototype' || cur === 'builtin:Function.prototype' ||
-            (isArr && cur === 'builtin:Array.prototype')) {
+            (isArr && cur === 'builtin:Array.prototype') ||
+            (isClosedCollection && cur === 'builtin:' + cell.kind + '.prototype')) {
           continue;
         }
         if (isClosedErrorProp && CLOSED_ERROR_PROTOS.has(cur) && !builtinErrorProtoUnknown(cur)) {

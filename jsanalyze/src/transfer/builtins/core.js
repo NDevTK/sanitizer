@@ -1165,7 +1165,9 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       thisValue.globalName === 'window' ||
       thisValue.globalName === 'self' ||
       thisValue.globalName === 'globalThis';
-    const gName = TDB.builtinNameOf(ctx.typeDB, callee) || (!thisValue ? instr.calleeName : null);
+    const directBuiltinName = TDB.builtinNameOf(ctx.typeDB, callee);
+    const isDirectOrWin = isWinThis || !!directBuiltinName;
+    const gName = directBuiltinName || (!thisValue ? instr.calleeName : null);
     const mName = thisValue && isWinThis ? instr.methodName : null;
     const effectiveName = gName || mName;
 
@@ -1202,7 +1204,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       return { state, value: D.opaque(reached.chainIds, 'Promise', loc, reached.labels), mayThrow: true };
     }
 
-    if (effectiveName === 'Object' && isWinThis) {
+    if (effectiveName === 'Object' && isDirectOrWin) {
       const allocEmptyObj = () => {
         const oid = siteObjId(ctx, state, instr, 'obj');
         const cell = Object.freeze({
@@ -1227,6 +1229,39 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       for (let i = 0; i < variants.length; i++) {
         const v = variants[i];
         if (!v || v.kind === D.V.BOTTOM) continue;
+        const boxPrimitive = (boxKind, srcVal) => {
+          const bid = siteObjId(ctx, state, instr, 'box_' + boxKind);
+          const bFields = Object.create(null);
+          let bNonEnum = null;
+          let bMeta = null;
+          if (boxKind === 'String') {
+            if (srcVal && srcVal.kind === D.V.CONCRETE && typeof srcVal.value === 'string') {
+              for (let si = 0; si < srcVal.value.length; si++) {
+                bFields[String(si)] = D.concrete(srcVal.value[si], 'string', loc, srcVal.labels);
+              }
+              bFields.length = D.concrete(srcVal.value.length, 'number', loc);
+              bNonEnum = D.freezeSet(['length']);
+            } else {
+              bFields.length = D.interval(0, Infinity, loc, undefined, true);
+              bNonEnum = D.freezeSet(['length']);
+              bMeta = Object.freeze({
+                any: D.opaque((srcVal && srcVal.assumptionIds) || [], 'String', loc, srcVal && srcVal.labels),
+                widened: D.concrete(true, 'boolean', loc),
+              });
+            }
+          }
+          const cellObj = {
+            kind: boxKind,
+            fields: Object.freeze(bFields),
+            proto: 'builtin:' + boxKind + '.prototype',
+            typeName: boxKind,
+            origin: loc,
+          };
+          if (bNonEnum) cellObj.nonEnum = bNonEnum;
+          if (bMeta) cellObj.meta = bMeta;
+          state = writeHeapCell(state, bid, Object.freeze(cellObj));
+          return D.objectRef(bid, boxKind, loc, srcVal && srcVal.labels);
+        };
         let out;
         if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) {
           if (!emptyRef) emptyRef = allocEmptyObj();
@@ -1238,15 +1273,74 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
                    v.typeName !== 'String' && v.typeName !== 'Number' &&
                    v.typeName !== 'Boolean' && v.typeName !== 'BigInt' && v.typeName !== 'Symbol') {
           out = v;
+        } else if (v.kind === D.V.OPAQUE && !v.typeName && (v.jsonDecoded || v.jsonOrProto)) {
+          const base = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
+          out = Object.freeze(Object.assign({}, base, v.jsonDecoded ? { jsonDecoded: true } : { jsonOrProto: true }));
+        } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+          let oneAcc = null;
+          let seenStr = false;
+          let seenNum = false;
+          let seenBool = false;
+          let seenNullish = false;
+          let seenOther = false;
+          for (let oi = 0; oi < v.values.length; oi++) {
+            const x = v.values[oi];
+            if (x === null || x === undefined) seenNullish = true;
+            else if (typeof x === 'string') seenStr = true;
+            else if (typeof x === 'number') seenNum = true;
+            else if (typeof x === 'boolean') seenBool = true;
+            else seenOther = true;
+          }
+          if (seenNullish) {
+            if (!emptyRef) emptyRef = allocEmptyObj();
+            oneAcc = oneAcc ? D.join(oneAcc, emptyRef, ctx.typeDB) : emptyRef;
+          }
+          if (seenStr) {
+            const b = boxPrimitive('String', v);
+            oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
+          }
+          if (seenNum) {
+            const b = boxPrimitive('Number', v);
+            oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
+          }
+          if (seenBool) {
+            const b = boxPrimitive('Boolean', v);
+            oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
+          }
+          if (seenOther || !oneAcc) {
+            const b = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
+            oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
+          }
+          out = oneAcc;
         } else {
-          out = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
+          // ECMA-262 §7.1.18 ToObject: box String/Number/Boolean primitives into
+          // their standard wrapper objects so prototype checks (e.g. `Symbol.toStringTag
+          // in Object(v)`) and `Object.prototype.toString` remain exact.
+          let boxKind = null;
+          if (v.kind === D.V.CONCRETE) {
+            if (typeof v.value === 'string') boxKind = 'String';
+            else if (typeof v.value === 'number') boxKind = 'Number';
+            else if (typeof v.value === 'boolean') boxKind = 'Boolean';
+          } else if (v.kind === D.V.INTERVAL) {
+            boxKind = 'Number';
+          } else if (v.kind === D.V.STR_PATTERN) {
+            boxKind = 'String';
+          } else if (v.kind === D.V.OPAQUE &&
+              (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) {
+            boxKind = v.typeName;
+          }
+          if (boxKind) {
+            out = boxPrimitive(boxKind, v);
+          } else {
+            out = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
+          }
         }
         acc = acc ? D.join(acc, out, ctx.typeDB) : out;
       }
       return { state, value: acc || allocEmptyObj() };
     }
 
-    if (effectiveName === 'Boolean' && isWinThis) {
+    if (effectiveName === 'Boolean' && isDirectOrWin) {
       if (effectiveArgs.length === 0) {
         return { state, value: D.concrete(false, 'boolean', loc) };
       }
@@ -1261,7 +1355,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       return { state, value: wrapNumResult(D.opaque([], 'Boolean', loc), [arg]) };
     }
   
-    if (effectiveName === 'String' && isWinThis) {
+    if (effectiveName === 'String' && isDirectOrWin) {
       if (effectiveArgs.length === 0) {
         return { state, value: D.concrete('', 'string', loc) };
       }
@@ -1310,7 +1404,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       return { state, value: out };
     }
 
-    if (effectiveName === 'Number' && isWinThis) {
+    if (effectiveName === 'Number' && isDirectOrWin) {
       if (effectiveArgs.length === 0) {
         return { state, value: D.withFormula(D.concrete(0, 'number', loc), SMT.mkConst(0)) };
       }
@@ -1337,7 +1431,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     }
 
     if ((effectiveName === 'parseInt' || effectiveName === 'parseFloat' ||
-         effectiveName === 'isNaN' || effectiveName === 'isFinite') && isWinThis) {
+         effectiveName === 'isNaN' || effectiveName === 'isFinite') && isDirectOrWin) {
       let arg0 = unwrapPromiseValue(effectiveArgs[0]);
       if (arg0 && (arg0.kind === D.V.OBJECT || arg0.kind === D.V.DISJUNCT)) {
         const hint = (effectiveName === 'parseInt' || effectiveName === 'parseFloat') ? 'string' : 'number';
@@ -1402,7 +1496,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       }
     }
   
-    if (effectiveName === 'structuredClone' && isWinThis) {
+    if (effectiveName === 'structuredClone' && isDirectOrWin) {
       const arg = effectiveArgs.length > 0 ? effectiveArgs[0] : D.concrete(undefined, undefined, loc);
       return await deepCloneValue(ctx, state, instr, arg || D.concrete(undefined, undefined, loc), loc, new Map());
     }
@@ -1565,7 +1659,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       return { state, value: out, mayThrow: true };
     }
   
-    if (effectiveName === 'RegExp' && isWinThis) {
+    if (effectiveName === 'RegExp' && isDirectOrWin) {
       const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc);
       if (reVal) return { state, value: reVal };
       return null;
@@ -1573,7 +1667,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
 
     // ECMA-262 §23.1.1.1: calling `Array(...values)` as a function is
     // equivalent to `new Array(...values)` with the same arguments.
-    if (effectiveName === 'Array' && isWinThis) {
+    if (effectiveName === 'Array' && isDirectOrWin) {
       const ctorCallee = (callee && TDB.builtinNameOf(ctx.typeDB, callee) === 'Array')
         ? callee
         : D.opaque([], 'GlobalArrayCtor', loc);

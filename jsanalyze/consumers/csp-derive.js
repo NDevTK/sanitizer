@@ -362,6 +362,8 @@ async function derive(input, options) {
     logger: options.logger,
     onCall: options.onCall,
     onFlow: options.onFlow,
+    budget: options.budget,
+    profile: options.profile,
   });
 
   const contextUrl = typeof options.contextUrl === 'string' ? options.contextUrl : null;

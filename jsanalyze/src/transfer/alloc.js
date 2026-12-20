@@ -1027,6 +1027,17 @@ function createAlloc(deps) {
     const cellTypeName = instr.kind === 'Class'
       ? (instr.className || null)
       : null;
+    if (instr.kind === 'Array' && !meta.any && fields.length &&
+        fields.length.kind === D.V.CONCRETE && typeof fields.length.value === 'number' &&
+        Number.isInteger(fields.length.value) && fields.length.value > 0) {
+      for (let ai = 0; ai < fields.length.value; ai++) {
+        if (fields[String(ai)] === undefined) {
+          meta.hasHoles = D.concrete(true, 'boolean', loc);
+          hasMeta = true;
+          break;
+        }
+      }
+    }
     const cellObj = {
       kind: instr.kind || 'object',
       fields: Object.freeze(fields),

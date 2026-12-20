@@ -143,12 +143,90 @@ function createProfiler() {
     totalSteps: 0,
     totalCalls: 0,
     summaryHits: 0,
+    summaryMisses: 0,
     widenings: 0,
     maxVariantsAtBlock: 0,
+    maxDisjunctWidth: 0,
+    maxDisjunctSample: null,
     maxCallDepth: 0,
     byFn: new Map(),
     timeStack: [],
+    opaqueCallMeta: new Map(),
+    precisionEvents: new Map(),
+    missReasons: new Map(),
+    storeSkips: new Map(),
+    recFixpoints: [],
   };
+}
+
+function summarizeProfileValue(v, maxVariants) {
+  if (!v) return 'null';
+  if (typeof v === 'string') return v;
+  const k = v.kind;
+  if (k === 'bottom') return 'bot';
+  if (k === 'top') return 'top';
+  if (k === 'concrete') {
+    if (typeof v.value === 'string') return 'c:' + JSON.stringify(v.value.length > 24 ? v.value.slice(0, 24) + '...' : v.value);
+    if (v.value === undefined) return 'c:undefined';
+    if (v.value === null) return 'c:null';
+    return 'c:' + String(v.value);
+  }
+  if (k === 'interval') return 'Int[' + v.lo + ',' + v.hi + ']';
+  if (k === 'strPattern') return 'Pat(' + (v.prefix || '') + '*' + (v.suffix || '') + ')';
+  if (k === 'oneOf') {
+    const n = Array.isArray(v.values) ? v.values.length : 0;
+    const head = n > 0 ? v.values.slice(0, 4).map(x => typeof x === 'string' ? JSON.stringify(x) : String(x)).join(',') : '';
+    return 'OneOf(' + n + ')[' + head + (n > 4 ? ',...' : '') + ']';
+  }
+  if (k === 'object') return 'Obj(' + (v.objId || v.typeName || '?') + ')';
+  if (k === 'closure') return 'Clos(' + (v.fnId || '?') + ')';
+  if (k === 'boundMethod') return 'BM(' + (v.ownerType || '?') + '.' + (v.methodName || '?') + ')';
+  if (k === 'keyList') return 'KL(' + (v.objId || '?') + ')';
+  if (k === 'opaque') {
+    const flags = (v.jsonDecoded ? ':JD' : (v.jsonOrProto ? ':JP' : '')) +
+      (v.objectOrNull ? ':ON' : '') + (v.notArray ? ':NA' : '') +
+      (v.labels && v.labels.size > 0 ? ':T' : '');
+    return 'O:' + (v.typeName || '?') + flags;
+  }
+  if (k === 'disjunct' && Array.isArray(v.variants)) {
+    const lim = typeof maxVariants === 'number' && maxVariants > 0 ? maxVariants : 6;
+    const head = v.variants.slice(0, lim).map(x => summarizeProfileValue(x, 6)).join('|');
+    return 'Disj(' + v.variants.length + ')[' + head + (v.variants.length > lim ? '|...' : '') + ']';
+  }
+  return String(k || '?');
+}
+
+function profilerRecordOpaqueCall(profiler, loc, op, calleeVal) {
+  if (!profiler || !loc) return;
+  const k = (loc.file || '<unknown>') + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos || 0);
+  if (!profiler.opaqueCallMeta.has(k)) {
+    const stack = profiler.timeStack.length > 0
+      ? Object.freeze(profiler.timeStack.slice(-8).map(f => f.st.name))
+      : Object.freeze([]);
+    profiler.opaqueCallMeta.set(k, {
+      op: op || null,
+      callee: calleeVal !== undefined ? summarizeProfileValue(calleeVal) : null,
+      stack,
+    });
+  }
+}
+
+function profilerRecordPrecisionEvent(profiler, flag, loc, targetVal, keyVal, detail) {
+  if (!profiler || !flag || profiler.precisionEvents.has(flag)) return;
+  const curFnName = profiler.timeStack.length > 0
+    ? profiler.timeStack[profiler.timeStack.length - 1].st.name
+    : null;
+  profiler.precisionEvents.set(flag, Object.freeze({
+    flag,
+    fnName: curFnName,
+    file: (loc && loc.file) || '<unknown>',
+    line: (loc && loc.line) || 0,
+    col: (loc && loc.col) || 0,
+    pos: (loc && loc.pos) || 0,
+    target: targetVal !== undefined ? summarizeProfileValue(targetVal) : null,
+    key: keyVal !== undefined ? summarizeProfileValue(keyVal) : null,
+    detail: detail == null ? null : (typeof detail === 'string' ? detail : summarizeProfileValue(detail, 12)),
+  }));
 }
 
 function getOrCreateFnStat(profiler, fn) {
@@ -164,14 +242,40 @@ function getOrCreateFnStat(profiler, fn) {
       steps: 0,
       calls: 0,
       summaryHits: 0,
+      summaryMisses: 0,
+      missReasons: new Map(),
+      storeSkips: new Map(),
+      lastStoredKeys: null,
+      sampleMissDiff: null,
       widenings: 0,
       maxVariants: 0,
       maxVariantsBlockId: null,
+      maxExitVariants: 0,
+      maxDepth: 0,
       selfMs: 0,
+      inclMs: 0,
+      activeCount: 0,
+      blocks: new Map(),
     };
     profiler.byFn.set(key, st);
   }
   return st;
+}
+
+function getOrCreateBlockStat(fnStat, blockId) {
+  let bs = fnStat.blocks.get(blockId);
+  if (!bs) {
+    bs = {
+      blockId,
+      steps: 0,
+      maxVariants: 0,
+      maxDisjunctWidth: 0,
+      widenings: 0,
+      mergeRejections: new Map(),
+    };
+    fnStat.blocks.set(blockId, bs);
+  }
+  return bs;
 }
 
 function profilerEnterFn(profiler, fn, depth) {
@@ -179,17 +283,24 @@ function profilerEnterFn(profiler, fn, depth) {
   if (depth > profiler.maxCallDepth) profiler.maxCallDepth = depth;
   const st = getOrCreateFnStat(profiler, fn);
   st.calls++;
+  st.activeCount++;
+  if (depth > st.maxDepth) st.maxDepth = depth;
   const now = Date.now();
   profiler.timeStack.push({ st, startedAt: now, childMs: 0 });
   return st;
 }
 
-function profilerLeaveFn(profiler) {
+function profilerLeaveFn(profiler, exitVariantCount) {
   const frame = profiler.timeStack.pop();
   if (!frame) return;
   const elapsed = Date.now() - frame.startedAt;
   const selfDelta = elapsed > frame.childMs ? elapsed - frame.childMs : 0;
   frame.st.selfMs += selfDelta;
+  if (frame.st.activeCount > 0) frame.st.activeCount--;
+  if (frame.st.activeCount === 0) frame.st.inclMs += elapsed;
+  if (typeof exitVariantCount === 'number' && exitVariantCount > frame.st.maxExitVariants) {
+    frame.st.maxExitVariants = exitVariantCount;
+  }
   if (profiler.timeStack.length > 0) {
     profiler.timeStack[profiler.timeStack.length - 1].childMs += elapsed;
   }
@@ -201,9 +312,141 @@ function profilerRecordSummaryHit(profiler, fn) {
   st.summaryHits++;
 }
 
-function finalizeProfilerStats(profiler, budget) {
+function profilerRecordSummaryStore(profiler, fn, keyParts) {
+  if (!profiler || !keyParts) return;
+  const st = getOrCreateFnStat(profiler, fn);
+  st.lastStoredKeys = keyParts;
+}
+
+function profilerRecordSummaryMiss(profiler, fn, reason, curKeyParts) {
+  profiler.summaryMisses++;
+  const st = getOrCreateFnStat(profiler, fn);
+  st.summaryMisses++;
+  let effReason = reason;
+  if (effReason === 'argsOrPathMiss' && curKeyParts && st.lastStoredKeys) {
+    const prev = st.lastStoredKeys;
+    const clip = (s) => {
+      const str = String(s == null ? '' : s);
+      return str.length > 160 ? str.slice(0, 160) + '…' : str;
+    };
+    if (curKeyParts.argsFp !== prev.argsFp) {
+      effReason = 'argsDiff';
+      if (!st.sampleMissDiff) {
+        st.sampleMissDiff = Object.freeze({ field: 'args', prev: clip(prev.argsFp), cur: clip(curKeyParts.argsFp) });
+      }
+    } else if (curKeyParts.epochKey !== prev.epochKey) {
+      effReason = 'epochDiff';
+      if (!st.sampleMissDiff) {
+        st.sampleMissDiff = Object.freeze({ field: 'epoch', prev: clip(prev.epochKey), cur: clip(curKeyParts.epochKey) });
+      }
+    } else if (curKeyParts.pathKey !== prev.pathKey) {
+      effReason = 'pathDiff';
+      if (!st.sampleMissDiff) {
+        st.sampleMissDiff = Object.freeze({ field: 'path', prev: clip(prev.pathKey), cur: clip(curKeyParts.pathKey) });
+      }
+    } else if (curKeyParts.siteId !== prev.siteId) {
+      effReason = 'siteDiff';
+      if (!st.sampleMissDiff) {
+        st.sampleMissDiff = Object.freeze({ field: 'site', prev: clip(prev.siteId), cur: clip(curKeyParts.siteId) });
+      }
+    } else {
+      effReason = 'passMetaDiff';
+    }
+  }
+  if (effReason) {
+    st.missReasons.set(effReason, (st.missReasons.get(effReason) || 0) + 1);
+    profiler.missReasons.set(effReason, (profiler.missReasons.get(effReason) || 0) + 1);
+  }
+}
+
+function profilerRecordSummaryStoreSkip(profiler, fn, reason) {
+  if (!profiler || !reason) return;
+  const st = getOrCreateFnStat(profiler, fn);
+  st.storeSkips.set(reason, (st.storeSkips.get(reason) || 0) + 1);
+  profiler.storeSkips.set(reason, (profiler.storeSkips.get(reason) || 0) + 1);
+}
+
+function profilerRecordRecFixpoint(profiler, fn, pass, converged, reason) {
+  if (!profiler) return;
+  profiler.recFixpoints.push(Object.freeze({
+    fnId: (fn && fn.id) || '<unknown>',
+    fnName: (fn && fn.name) || '<anonymous>',
+    pass,
+    converged: !!converged,
+    reason: reason || null,
+  }));
+}
+
+function profilerRecordStep(profiler, fn, blockId) {
+  profiler.totalSteps++;
+  const st = fn ? profiler.byFn.get(fn.id) : null;
+  if (!st) return;
+  st.steps++;
+  if (blockId != null) {
+    const bs = getOrCreateBlockStat(st, blockId);
+    bs.steps++;
+  }
+}
+
+function profilerRecordBlock(profiler, fn, blockId, liveVariantCount, isWidening, mergeDiag, disjunctWidth, disjunctReg, disjunctVal) {
+  const st = fn ? profiler.byFn.get(fn.id) : null;
+  const dw = typeof disjunctWidth === 'number' ? disjunctWidth : 0;
+  if (isWidening) {
+    profiler.widenings++;
+    if (st) st.widenings++;
+  }
+  if (liveVariantCount > profiler.maxVariantsAtBlock) {
+    profiler.maxVariantsAtBlock = liveVariantCount;
+  }
+  if (dw > profiler.maxDisjunctWidth) {
+    profiler.maxDisjunctWidth = dw;
+    if (disjunctVal && disjunctVal.kind === 'disjunct' && Array.isArray(disjunctVal.variants)) {
+      profiler.maxDisjunctSample = Object.freeze({
+        fnId: st ? st.fnId : ((fn && fn.id) || '<unknown>'),
+        fnName: st ? st.name : ((fn && fn.name) || '<anonymous>'),
+        blockId,
+        reg: disjunctReg || null,
+        width: dw,
+        sample: Object.freeze(disjunctVal.variants.slice(0, 16).map(v => summarizeProfileValue(v))),
+      });
+    }
+  }
+  if (!st) return;
+  if (liveVariantCount > st.maxVariants) {
+    st.maxVariants = liveVariantCount;
+    st.maxVariantsBlockId = blockId;
+  }
+  const hasRej = !!(mergeDiag && mergeDiag.reason);
+  if (liveVariantCount > 1 || isWidening || hasRej || dw > 2) {
+    const bs = getOrCreateBlockStat(st, blockId);
+    if (liveVariantCount > bs.maxVariants) bs.maxVariants = liveVariantCount;
+    if (dw > bs.maxDisjunctWidth) bs.maxDisjunctWidth = dw;
+    if (isWidening) bs.widenings++;
+    if (hasRej) {
+      let entry = bs.mergeRejections.get(mergeDiag.reason);
+      if (!entry) {
+        entry = {
+          count: 0,
+          sampleKey: mergeDiag.key || null,
+          samplePair: mergeDiag.samplePair || null,
+        };
+        bs.mergeRejections.set(mergeDiag.reason, entry);
+      }
+      entry.count++;
+      if (!entry.sampleKey && mergeDiag.key) entry.sampleKey = mergeDiag.key;
+      if (!entry.samplePair && mergeDiag.samplePair) entry.samplePair = mergeDiag.samplePair;
+    }
+  }
+}
+
+function finalizeProfilerStats(profiler, budget, trace) {
+  const freezeCountMap = (m) => {
+    const o = Object.create(null);
+    for (const [k, v] of m.entries()) o[k] = v;
+    return Object.freeze(o);
+  };
   const hotspots = Array.from(profiler.byFn.values())
-    .sort((a, b) => (b.steps - a.steps) || (b.selfMs - a.selfMs) || (b.calls - a.calls))
+    .sort((a, b) => (b.steps - a.steps) || (b.inclMs - a.inclMs) || (b.selfMs - a.selfMs) || (b.calls - a.calls))
     .map(s => Object.freeze({
       fnId: s.fnId,
       name: s.name,
@@ -212,11 +455,84 @@ function finalizeProfilerStats(profiler, budget) {
       steps: s.steps,
       calls: s.calls,
       summaryHits: s.summaryHits,
+      summaryMisses: s.summaryMisses,
+      missReasons: freezeCountMap(s.missReasons),
+      storeSkips: freezeCountMap(s.storeSkips),
+      sampleMissDiff: s.sampleMissDiff || null,
       widenings: s.widenings,
       maxVariants: s.maxVariants,
       maxVariantsBlockId: s.maxVariantsBlockId,
+      maxExitVariants: s.maxExitVariants,
+      maxDepth: s.maxDepth,
       selfMs: s.selfMs,
+      inclMs: s.inclMs,
     }));
+
+  const hotBlocksRaw = [];
+  for (const s of profiler.byFn.values()) {
+    for (const bs of s.blocks.values()) {
+      if (bs.maxVariants <= 1 && bs.widenings === 0 && bs.mergeRejections.size === 0 && bs.maxDisjunctWidth <= 2) continue;
+      const rejObj = Object.create(null);
+      for (const [reason, info] of bs.mergeRejections.entries()) {
+        const rec = { count: info.count, sampleKey: info.sampleKey };
+        if (info.samplePair) rec.samplePair = Object.freeze(info.samplePair.slice());
+        rejObj[reason] = Object.freeze(rec);
+      }
+      hotBlocksRaw.push(Object.freeze({
+        fnId: s.fnId,
+        fnName: s.name,
+        blockId: bs.blockId,
+        file: s.file,
+        line: s.line,
+        steps: bs.steps,
+        maxVariants: bs.maxVariants,
+        maxDisjunctWidth: bs.maxDisjunctWidth,
+        widenings: bs.widenings,
+        mergeRejections: Object.freeze(rejObj),
+      }));
+    }
+  }
+  hotBlocksRaw.sort((a, b) => (b.maxVariants - a.maxVariants) || (b.steps - a.steps) || (b.widenings - a.widenings));
+
+  const assumptionsByReason = Object.create(null);
+  const opaqueMap = new Map();
+  const traceAssumptions = (trace && Array.isArray(trace.assumptions)) ? trace.assumptions : [];
+  for (let i = 0; i < traceAssumptions.length; i++) {
+    const a = traceAssumptions[i];
+    if (!a || !a.reason) continue;
+    assumptionsByReason[a.reason] = (assumptionsByReason[a.reason] || 0) + 1;
+    if (a.reason === 'opaque-call') {
+      const loc = a.location || {};
+      const file = loc.file || '<unknown>';
+      const line = loc.line || 0;
+      const col = loc.col || 0;
+      const pos = loc.pos || 0;
+      const details = a.details || '';
+      const oKey = file + ':' + line + ':' + col + ':' + details;
+      let oEnt = opaqueMap.get(oKey);
+      if (!oEnt) {
+        const meta = profiler.opaqueCallMeta.get(file + ':' + line + ':' + col + ':' + pos) || null;
+        oEnt = {
+          file,
+          line,
+          col,
+          pos,
+          details,
+          op: meta ? meta.op : null,
+          callee: meta ? meta.callee : null,
+          stack: meta && meta.stack ? meta.stack : Object.freeze([]),
+          count: 0,
+        };
+        opaqueMap.set(oKey, oEnt);
+      }
+      oEnt.count++;
+    }
+  }
+  const opaqueCalls = Array.from(opaqueMap.values())
+    .sort((a, b) => (b.count - a.count) || (a.pos - b.pos))
+    .map(o => Object.freeze(o));
+  const precisionEvents = Object.freeze(Array.from(profiler.precisionEvents.values()));
+
   return Object.freeze({
     durationMs: Date.now() - profiler.startedAt,
     stages: Object.freeze({
@@ -229,8 +545,14 @@ function finalizeProfilerStats(profiler, budget) {
       totalSteps: profiler.totalSteps,
       totalCalls: profiler.totalCalls,
       summaryHits: profiler.summaryHits,
+      summaryMisses: profiler.summaryMisses,
+      summaryMissReasons: freezeCountMap(profiler.missReasons),
+      summaryStoreSkips: freezeCountMap(profiler.storeSkips),
+      recFixpoints: Object.freeze(profiler.recFixpoints.slice()),
       widenings: profiler.widenings,
       maxVariantsAtBlock: profiler.maxVariantsAtBlock,
+      maxDisjunctWidth: profiler.maxDisjunctWidth,
+      maxDisjunctSample: profiler.maxDisjunctSample,
       maxCallDepth: profiler.maxCallDepth,
     }),
     cache: Object.freeze({
@@ -240,6 +562,10 @@ function finalizeProfilerStats(profiler, budget) {
       externalMisses: profiler.cache.externalMisses,
     }),
     budgetExceeded: (budget && budget.exceeded) || null,
+    assumptionsByReason: Object.freeze(assumptionsByReason),
+    precisionEvents,
+    opaqueCalls: Object.freeze(opaqueCalls),
+    hotBlocks: Object.freeze(hotBlocksRaw),
     hotspots: Object.freeze(hotspots),
   });
 }
@@ -328,10 +654,15 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _sinkObsSeq: 0,
     _mutSeq: 0,
     _mutCount: 0,
+    // Bumped on every user-function invocation (incl. implicit accessor /
+    // ToPrimitive / Proxy-trap calls) so the worklist can tell an instruction
+    // ran analysed code that may have written to opaque objects.
+    _userInvokeSeq: 0,
     _promiseEpoch: 0,
     _tamperEpoch: 0,
     _refinementEpoch: 0,
     _walkDepth: 0,
+    _inRecPass1: 0,
     _activeArgsCount: new Map(),
     _baseUrlSymSeq: 0,
 
@@ -341,6 +672,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _liveSlots: null,
     _slotReadLog: null,
     _branchTestSyms: null,
+    _calleeCalledFns: null,
     _envCells: null,
     _currentHandlerContext: null,
     _currentEffectiveArgs: null,
@@ -395,6 +727,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _builtinProtoTouched: false,
     _protoWrites: null,
     _opaqueMetaMutated: false,
+    _opaqueNonEnumMutated: false,
+    _opaqueToStringTagMutated: false,
+    _opaqueArrayNonIdxMutated: false,
+    _opaqueJsonPropMutated: false,
+    _opaqueJsonOrProtoMutated: false,
     _tamperedMethodNames: new Set(),
     _tamperedReceivers: new Set(),
     _mutatedLastIndexRegexes: new Set(),
@@ -451,6 +788,14 @@ module.exports = {
   profilerEnterFn,
   profilerLeaveFn,
   profilerRecordSummaryHit,
+  profilerRecordSummaryStore,
+  profilerRecordSummaryMiss,
+  profilerRecordSummaryStoreSkip,
+  profilerRecordRecFixpoint,
+  profilerRecordStep,
+  profilerRecordBlock,
+  profilerRecordOpaqueCall,
+  profilerRecordPrecisionEvent,
   finalizeProfilerStats,
   createAnalysisContext,
 };

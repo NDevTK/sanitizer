@@ -103,6 +103,8 @@ async function trace(input, options) {
     logger: options.logger,
     onCall: options.onCall,
     onFlow: options.onFlow,
+    budget: options.budget,
+    profile: options.profile,
   });
 
   // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls

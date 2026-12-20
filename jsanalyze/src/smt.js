@@ -923,6 +923,10 @@ function mkCmp(op, l, r) {
 
   const la = astOf(l);
   const ra = astOf(r);
+  if (!incompatible && !witnessOnly && l.expr && l.expr === r.expr) {
+    if (op === '==' || op === '===' || op === '<=' || op === '>=') return mkConst(true);
+    if (op === '!=' || op === '!==' || op === '<' || op === '>') return mkConst(false);
+  }
   if (op === '!=' || op === '!==') {
     return _mkFormula(
       { op: 'not', args: [{ op: '=', args: [la, ra] }] },
@@ -2068,6 +2072,8 @@ function tryWitnessSat(formula) {
   if (!boolAst) return false;
   const eqHints = Object.create(null);
   const strHints = Object.create(null);
+  const neqHints = Object.create(null);
+  const symEqPairs = [];
   const symOf = (n) => {
     if (!n || n.sym === undefined) return null;
     const name = n.piped ? unquoteName(n.sym) : n.sym;
@@ -2080,6 +2086,11 @@ function tryWitnessSat(formula) {
     if (n.bool !== undefined) return n.bool;
     return undefined;
   };
+  const noteNeq = (s, c) => {
+    let set = neqHints[s];
+    if (!set) { set = new Set(); neqHints[s] = set; }
+    set.add(c);
+  };
   const visitAtom = (n) => {
     if (!n || !Array.isArray(n.args)) return;
     if (n.op === '=' && n.args.length === 2) {
@@ -2087,6 +2098,14 @@ function tryWitnessSat(formula) {
       if (s0 !== null && c1 !== undefined && eqHints[s0] === undefined) { eqHints[s0] = c1; return; }
       const s1 = symOf(n.args[1]), c0 = constOf(n.args[0]);
       if (s1 !== null && c0 !== undefined && eqHints[s1] === undefined) { eqHints[s1] = c0; return; }
+      if (s0 !== null && s1 !== null && s0 !== s1) symEqPairs.push([s0, s1]);
+    } else if (n.op === 'not' && n.args.length === 1 && n.args[0] && n.args[0].op === '=' &&
+               Array.isArray(n.args[0].args) && n.args[0].args.length === 2) {
+      const a0 = n.args[0].args[0], a1 = n.args[0].args[1];
+      const s0 = symOf(a0), c1 = constOf(a1);
+      if (s0 !== null && c1 !== undefined) { noteNeq(s0, c1); return; }
+      const s1 = symOf(a1), c0 = constOf(a0);
+      if (s1 !== null && c0 !== undefined) { noteNeq(s1, c0); return; }
     } else if ((n.op === 'str.prefixof' || n.op === 'str.suffixof') && n.args.length === 2) {
       const c0 = constOf(n.args[0]), s1 = symOf(n.args[1]);
       if (typeof c0 === 'string' && s1 !== null && strHints[s1] === undefined) strHints[s1] = c0;
@@ -2129,6 +2148,85 @@ function tryWitnessSat(formula) {
   }
   if (_evalSmtAst(boolAst, wNonEmpty, true) === true) return true;
   if (_evalSmtAst(boolAst, wZero, true) === true) return true;
+  // Distinct-per-equivalence-class witness valuation: discharges
+  // `(not (= symA symB))` and `(and (= symA symB) (not (= symA symC)))`
+  // constructively without booting Z3.
+  const parent = Object.create(null);
+  const find = (x) => {
+    let r = x;
+    while (parent[r] !== undefined && parent[r] !== r) r = parent[r];
+    let c = x;
+    while (parent[c] !== undefined && parent[c] !== r) {
+      const next = parent[c];
+      parent[c] = r;
+      c = next;
+    }
+    return r;
+  };
+  for (let i = 0; i < symEqPairs.length; i++) {
+    const ra = find(symEqPairs[i][0]);
+    const rb = find(symEqPairs[i][1]);
+    if (ra !== rb) parent[rb] = ra;
+  }
+  const classEq = Object.create(null);
+  const classStr = Object.create(null);
+  const classNeq = Object.create(null);
+  for (const name in sorts) {
+    const root = find(name);
+    if (eqHints[name] !== undefined && classEq[root] === undefined) classEq[root] = eqHints[name];
+    if (strHints[name] !== undefined && classStr[root] === undefined) classStr[root] = strHints[name];
+    if (neqHints[name]) {
+      let s = classNeq[root];
+      if (!s) { s = new Set(); classNeq[root] = s; }
+      for (const v of neqHints[name]) s.add(v);
+    }
+  }
+  const classVal = Object.create(null);
+  const usedStr = new Set();
+  const usedInt = new Set();
+  let strIdx = 0;
+  let intIdx = 1;
+  let boolIdx = 0;
+  const wDistinct = Object.create(null);
+  for (const name in sorts) {
+    const sort = sorts[name];
+    const root = find(name);
+    if (!Object.prototype.hasOwnProperty.call(classVal, root)) {
+      const eh = classEq[root];
+      const ehOk = (sort === 'String' && typeof eh === 'string') ||
+        (sort === 'Int' && typeof eh === 'number' && Number.isSafeInteger(eh)) ||
+        (sort === 'Bool' && typeof eh === 'boolean');
+      const blocked = classNeq[root];
+      if (ehOk) {
+        classVal[root] = eh;
+        if (sort === 'String') usedStr.add(eh);
+        else if (sort === 'Int') usedInt.add(eh);
+      } else if (sort === 'String') {
+        const sh = classStr[root];
+        let cand = (sh !== undefined && !usedStr.has(sh) && !(blocked && blocked.has(sh))) ? sh : null;
+        while (cand === null) {
+          const c = 'v' + (strIdx++);
+          if (!usedStr.has(c) && !(blocked && blocked.has(c))) cand = c;
+        }
+        usedStr.add(cand);
+        classVal[root] = cand;
+      } else if (sort === 'Bool') {
+        let cand = (boolIdx++ % 2) === 0;
+        if (blocked && blocked.has(cand)) cand = !cand;
+        classVal[root] = cand;
+      } else {
+        let cand = null;
+        while (cand === null) {
+          const c = intIdx++;
+          if (!usedInt.has(c) && !(blocked && blocked.has(c))) cand = c;
+        }
+        usedInt.add(cand);
+        classVal[root] = cand;
+      }
+    }
+    wDistinct[name] = classVal[root];
+  }
+  if (_evalSmtAst(boolAst, wDistinct, true) === true) return true;
   return false;
 }
 

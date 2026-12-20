@@ -115,7 +115,7 @@ const SMT = require("./smt.js");
 const TF = require("./taint-facts.js");
 const GEN = require("./generations.js");
 const { REASONS } = require("./assumptions.js");
-const { checkAborted, checkBudget, profilerEnterFn, profilerLeaveFn } = require("./pipeline/context.js");
+const { checkAborted, checkBudget, profilerEnterFn, profilerLeaveFn, profilerRecordStep, profilerRecordBlock } = require("./pipeline/context.js");
 const {
   buildDefs,
   computeBlockLiveIn,
@@ -195,7 +195,7 @@ function readShrinkMeasure(state, cand) {
   return null;
 }
 
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand, ownLoopPhiRegs, entryHeap, ctrlLengthRegs) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand, ownLoopPhiRegs, entryHeap, ctrlLengthRegs, diagOut) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
@@ -515,8 +515,9 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs);
+    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut);
     if (!merged) continue;
+    if (diagOut) { diagOut.reason = null; diagOut.key = null; }
     const mergedPath = D.joinPaths(existing.path, newState.path);
     const pcChanged = existing.path !== mergedPath &&
       !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
@@ -628,6 +629,28 @@ function stripRefinedProps(state) {
   return next;
 }
 
+// True when a [[Set]] / [[Delete]] on `recv` could reach an object without a
+// heap cell: any variant that is opaque / TOP / a bound or closure value
+// without a tracked cell, or a Proxy cell (whose traps or target may be
+// opaque). Primitives (no observable write, ECMA-262 §6.2.5.6 PutValue) and
+// ordinary heap cells cannot.
+function receiverMayBeNonOrdinary(state, recv) {
+  if (!recv) return true;
+  const vs = D.disjunctVariants(recv);
+  for (let i = 0; i < vs.length; i++) {
+    const v = vs[i];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+        v.kind === D.V.STR_PATTERN) continue;
+    if (v.kind === D.V.OBJECT && v.objId) {
+      const c = state.heap ? D.overlayGet(state.heap, v.objId) : null;
+      if (c && c.kind !== 'Proxy') continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 async function analyseFunction(module, fn, initialState, ctx) {
   if (ctx && !ctx._analyseFunction) ctx._analyseFunction = analyseFunction;
   if (ctx && ctx.budget && checkBudget(ctx.budget, fn, null, false)) {
@@ -663,15 +686,18 @@ async function analyseFunction(module, fn, initialState, ctx) {
   const savedJobKey = ctx._jobKey || null;
   const savedInvalidated = ctx._jobInvalidated || null;
   if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
+  let walkRes = null;
   try {
     if (!isCallbackJob) {
-      return await _analyseFunctionBody(module, fn, cfg, initialState, ctx);
+      walkRes = await _analyseFunctionBody(module, fn, cfg, initialState, ctx);
+      return walkRes;
     }
     const entryState = GEN.enterJob(ctx, initialState);
     const result = await _analyseFunctionBody(module, fn, cfg, entryState, ctx);
-    return GEN.leaveJobResult(ctx, entryState, result);
+    walkRes = GEN.leaveJobResult(ctx, entryState, result);
+    return walkRes;
   } finally {
-    if (prof) profilerLeaveFn(prof);
+    if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
     ctx._fnStack.pop();
     ctx._fnActStack.pop();
     if (depth === 0) {
@@ -1550,9 +1576,34 @@ function collectFunctionExitSummary(
       exitVariantReturns.push(D.concrete(undefined, undefined, null));
     });
   }
+  let exitLiveRegs = null;
+  if (!isTopFn && exitVariants.length > 1) {
+    if (fn._exitLiveRegs !== undefined) {
+      exitLiveRegs = fn._exitLiveRegs;
+    } else {
+      const s = new Set();
+      if (fn._finalSlotRegs) {
+        for (const sk in fn._finalSlotRegs) {
+          if (fn._finalSlotRegs[sk] != null) s.add(fn._finalSlotRegs[sk]);
+        }
+      }
+      if (fn.returns) {
+        for (let ri = 0; ri < fn.returns.length; ri++) {
+          if (fn.returns[ri] != null) s.add(fn.returns[ri]);
+        }
+      }
+      if (fn.name && fn._finalScope) {
+        for (const vn in fn._finalScope) {
+          if (fn._finalScope[vn] != null) s.add(fn._finalScope[vn]);
+        }
+      }
+      fn._exitLiveRegs = s;
+      exitLiveRegs = s;
+    }
+  }
   let exitState = null;
   for (const s of exitVariants) {
-    exitState = exitState ? D.joinStates(exitState, s, typeDB) : s;
+    exitState = exitState ? D.joinStates(exitState, s, typeDB, exitLiveRegs) : s;
   }
   if (!exitState) exitState = initialState;
 
@@ -3329,6 +3380,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         ownLoopPhiRegs = loopHdrBlk._ownPhiRegSet;
       }
     }
+    const profNow = (ctx && ctx.profiler) || null;
+    const mergeDiag = profNow ? { reason: null, key: null } : null;
     const { added, variantIdx } = insertVariant(
       blockVariants, blockId, stamped,
       isWideningJoin,
@@ -3345,23 +3398,34 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       outerShrinkCand,
       ownLoopPhiRegs,
       initialState.heap,
-      ctrlLengthRegs
+      ctrlLengthRegs,
+      mergeDiag
     );
 
-    if (ctx && ctx.profiler) {
-      const prof = ctx.profiler;
-      const fnStat = prof.byFn.get(fn.id);
-      if (isWideningJoin || latchJoin) {
-        prof.widenings++;
-        if (fnStat) fnStat.widenings++;
-      }
+    if (profNow) {
       const vList = blockVariants.get(blockId);
-      const vLen = vList ? vList.length : 0;
-      if (vLen > prof.maxVariantsAtBlock) prof.maxVariantsAtBlock = vLen;
-      if (fnStat && vLen > fnStat.maxVariants) {
-        fnStat.maxVariants = vLen;
-        fnStat.maxVariantsBlockId = blockId;
+      let liveCount = 0;
+      if (vList) {
+        for (let vi = 0; vi < vList.length; vi++) {
+          if (vList[vi]) liveCount++;
+        }
       }
+      let maxDisjW = 0;
+      let maxDisjReg = null;
+      let maxDisjVal = null;
+      const liveSetP = liveAfterPhis.get(blockId);
+      const stCheck = (vList && variantIdx >= 0 && vList[variantIdx]) ? vList[variantIdx] : stamped;
+      if (liveSetP && stCheck && stCheck.regs) {
+        for (const rName of liveSetP) {
+          const rv = D.getReg(stCheck, rName);
+          if (rv && rv.kind === D.V.DISJUNCT && Array.isArray(rv.variants) && rv.variants.length > maxDisjW) {
+            maxDisjW = rv.variants.length;
+            maxDisjReg = rName;
+            maxDisjVal = rv;
+          }
+        }
+      }
+      profilerRecordBlock(profNow, fn, blockId, liveCount, !!(isWideningJoin || latchJoin), mergeDiag, maxDisjW, maxDisjReg, maxDisjVal);
     }
 
     if (added) enqueueVariant(blockId, variantIdx);
@@ -3387,7 +3451,6 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   enqueue(cfg.entry, initialState, null);
 
   const prof = (ctx && ctx.profiler) || null;
-  const fnStat = prof ? prof.byFn.get(fn.id) : null;
   const budget = (ctx && ctx.budget) || null;
 
   // No built-in iteration cap (see D14). The value lattice has finite height
@@ -3401,10 +3464,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const { blockId, variantIdx } = pending.shift();
     queuedKeys.delete(makeKey(blockId, variantIdx));
     if (budget && checkBudget(budget, fn, blockId, true)) break;
-    if (prof) {
-      prof.totalSteps++;
-      if (fnStat) fnStat.steps++;
-    }
+    if (prof) profilerRecordStep(prof, fn, blockId);
 
     const block = cfg.blocks.get(blockId);
     if (!block) continue;
@@ -3543,10 +3603,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               if (instr.thisArg != null) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.thisArg));
               if (instr.args) for (let argi = 0; argi < instr.args.length; argi++) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.args[argi]));
             }
+            let pureReadArgsOnly = false;
             const isAnalyzedOrPureReadCall = (() => {
               if (instr.op !== OP.CALL || !calleeVal) return false;
               const cvs = D.disjunctVariants(calleeVal);
               if (cvs.length === 0) return false;
+              let mutatesOnlyThis = false;
               for (let ci = 0; ci < cvs.length; ci++) {
                 const cv = cvs[ci];
                 if (!cv) return false;
@@ -3556,27 +3618,46 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                   const o = cv.ownerType;
                   const ns = cv.namespaceName;
                   if ((m === 'isArray' && (o === 'GlobalArrayCtor' || o === 'Array' || ns === 'Array')) ||
-                      ((m === 'toString' || m === 'hasOwnProperty' || m === 'propertyIsEnumerable' || m === 'isPrototypeOf') && o === 'Object') ||
-                      ((m === 'getPrototypeOf' || m === 'keys' || m === 'getOwnPropertyNames' || m === 'getOwnPropertySymbols' || m === 'hasOwn' || m === 'is') &&
-                        (o === 'GlobalObjectCtor' || o === 'Object' || ns === 'Object'))) {
+                      (m === 'isView' && (o === 'GlobalArrayBufferCtor' || o === 'ArrayBuffer' || ns === 'ArrayBuffer')) ||
+                      ((m === 'isNaN' || m === 'isFinite' || m === 'isInteger' || m === 'isSafeInteger') &&
+                        (o === 'GlobalNumberCtor' || o === 'Number' || ns === 'Number')) ||
+                      ((m === 'toString' || m === 'valueOf' || m === 'hasOwnProperty' || m === 'propertyIsEnumerable' || m === 'isPrototypeOf') && o === 'Object') ||
+                      ((m === 'getPrototypeOf' || m === 'keys' || m === 'getOwnPropertyNames' || m === 'getOwnPropertySymbols' ||
+                        m === 'getOwnPropertyDescriptor' || m === 'getOwnPropertyDescriptors' ||
+                        m === 'isFrozen' || m === 'isSealed' || m === 'isExtensible' || m === 'hasOwn' || m === 'is') &&
+                        (o === 'GlobalObjectCtor' || o === 'Object' || ns === 'Object')) ||
+                      ((m === 'get' || m === 'has') && (o === 'Map' || o === 'WeakMap')) ||
+                      (m === 'has' && (o === 'Set' || o === 'WeakSet'))) {
+                    continue;
+                  }
+                  if (((m === 'set' || m === 'delete' || m === 'clear') && (o === 'Map' || o === 'WeakMap')) ||
+                      ((m === 'add' || m === 'delete' || m === 'clear') && (o === 'Set' || o === 'WeakSet'))) {
+                    mutatesOnlyThis = true;
                     continue;
                   }
                   if (m === 'call' && o === 'Function' && instr.thisArg != null) {
                     const fnRecv = D.getReg(curState, instr.thisArg);
                     if (fnRecv && fnRecv.kind === D.V.BOUND_METHOD && fnRecv.ownerType === 'Object' &&
-                        (fnRecv.methodName === 'toString' || fnRecv.methodName === 'hasOwnProperty' || fnRecv.methodName === 'propertyIsEnumerable')) {
+                        (fnRecv.methodName === 'toString' || fnRecv.methodName === 'valueOf' ||
+                         fnRecv.methodName === 'hasOwnProperty' || fnRecv.methodName === 'propertyIsEnumerable')) {
                       continue;
                     }
                   }
                 }
                 return false;
               }
+              if (mutatesOnlyThis) {
+                pureReadArgsOnly = true;
+                return false;
+              }
               return true;
             })();
-            if (!isAnalyzedOrPureReadCall && ctx._hasRefinements && instr.args) {
-              for (let argi = 0; argi < instr.args.length; argi++) {
-                const av = D.getReg(curState, instr.args[argi]);
-                if (av && av.refinedProps) { dropRefinements = true; break; }
+            if (!isAnalyzedOrPureReadCall && ctx._hasRefinements) {
+              if (!pureReadArgsOnly && instr.args) {
+                for (let argi = 0; argi < instr.args.length; argi++) {
+                  const av = D.getReg(curState, instr.args[argi]);
+                  if (av && av.refinedProps) { dropRefinements = true; break; }
+                }
               }
               const tv = instr.thisArg != null ? D.getReg(curState, instr.thisArg) : null;
               if (tv && tv.refinedProps) dropRefinements = true;
@@ -3588,6 +3669,19 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             GEN.markOpaqueMutated(ctx, recvVal);
             if (recvVal && recvVal.refinedProps) dropRefinements = true;
           }
+          // ECMA-262: opaque (JSON-decoded) objects have no heap cell, so a
+          // `dynIdx` entry covering them is only valid until an instruction
+          // may have written to one — any call / construction / resumption,
+          // any analysed-code invocation (accessors, ToPrimitive, traps), or a
+          // [[Set]] / [[Delete]] on a receiver that is not an ordinary heap
+          // object (opaque, TOP, Proxy).
+          let opaqueWriteRisk = instr.op === OP.CALL || instr.op === OP.NEW || instr.op === OP.YIELD;
+          if (!opaqueWriteRisk && curState.dynIdx &&
+              (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX ||
+               instr.op === OP.DELETE_PROP || instr.op === OP.DELETE_INDEX)) {
+            opaqueWriteRisk = receiverMayBeNonOrdinary(curState, D.getReg(curState, instr.object));
+          }
+          const userInvokeBefore = ctx._userInvokeSeq || 0;
           const prevHeap = curState.heap;
           curState = await applyInstruction(ctx, curState, instr);
           const splits = ctx._callSplitStates;
@@ -3611,6 +3705,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               }
             }
             let out = st;
+            if (out && out.dynIdx && (opaqueWriteRisk || (ctx._userInvokeSeq || 0) !== userInvokeBefore)) {
+              out = D.dropOpaqueDynIdx(out);
+            }
             if (charScannerTailSlices.size > 0 && instr.dest != null && charScannerTailSlices.has(instr._id)) {
               const tailInfo = charScannerTailSlices.get(instr._id);
               const curT = D.getReg(out, tailInfo.cursorReg);

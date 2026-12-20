@@ -28,7 +28,7 @@
 <div class="toolbar">
   <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
   <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
-  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 241 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
+  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 247 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
   <select id="demoPreset" class="mode-select" title="Load a curated security analysis example">
     <option value="default" selected>Demo: Full Page</option>
     <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
@@ -170,6 +170,10 @@
       <option value="just-unique-esm">External: just-unique 3.2.0 ESM Array Deduplicator (Safe Tag vs Tainted Bio XSS)</option>
       <option value="smart-extend-174-safe-esm">External: smart-extend 1.7.4 ESM Safe notKeys() Guard (Safe Prototype vs Direct Flow)</option>
       <option value="json-schema-040-esm">External: json-schema 0.4.0 ESM Patched Validator (Safe CVE-2021-3918 Fix vs Title XSS)</option>
+      <option value="set-value-401-safe-esm">External: set-value 4.0.1 ESM Patched Guard (Safe CVE-2021-23440 Fix vs Direct Flow)</option>
+      <option value="object-path-0118-safe-esm">External: object-path 0.11.8 ESM Patched withInheritedProps.set() (Safe CVE-2021-3805 Fix vs Direct Flow)</option>
+      <option value="lodash-merge-462-safe-esm">External: lodash.merge 4.6.2 ESM Patched Deep Merge (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
+      <option value="lodash-defaultsdeep-461-safe-esm">External: lodash.defaultsdeep 4.6.1 ESM Patched Deep Defaults (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -274,6 +278,8 @@
       <option value="cve-json-schema-030-proto-pollution">Insecure: json-schema 0.3.0 validate() Prototype Pollution -&gt; DOM XSS (CVE-2021-3918)</option>
       <option value="cve-fast-json-patch-221-proto-pollution">Insecure: fast-json-patch 2.2.1 applyPatch() Prototype Pollution -&gt; DOM XSS (CVE-2021-25945)</option>
       <option value="cve-fast-json-patch-311-copy-bypass">Insecure: fast-json-patch 3.1.1 copy /constructor + add /c/prototype Bypass (CWE-1321)</option>
+      <option value="cve-set-value-301-array-bypass">Insecure: set-value 3.0.1 Array-Key [[&quot;__proto__&quot;]] Guard Bypass -&gt; DOM XSS (CVE-2021-23440)</option>
+      <option value="cve-object-path-0115-array-bypass">Insecure: object-path 0.11.5 withInheritedProps.set() Array-Key Bypass -&gt; DOM XSS (CVE-2021-3805)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

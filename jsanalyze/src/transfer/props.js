@@ -15,6 +15,7 @@ const TF = require('../taint-facts.js');
 const GEN = require('../generations.js');
 const { applySmtCallOp } = require('./operators.js');
 const { noteAccessorClosures } = require('./effects.js');
+const { profilerRecordPrecisionEvent } = require('../pipeline/context.js');
 
 // Complete ECMA-262 + Annex B property name sets for primitive wrapper prototypes
 // (plus Object.prototype). Any property outside these sets on a primitive
@@ -213,6 +214,41 @@ function builtinProtoHasUnknown(state, primType) {
   return false;
 }
 
+// Like `builtinProtoHasUnknown`, except tracked `computedWrite` summaries are
+// excluded when the caller explicitly consults `computedWrite` (or already ran
+// `lookupUserBuiltinProto`).
+function builtinProtoHasOpaqueMeta(state, primType) {
+  if (!state || !state.heap) return false;
+  const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
+  for (let i = 0; i < ids.length; i++) {
+    const c = D.overlayGet(state.heap, ids[i]);
+    if (!c) continue;
+    if (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
+        D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'hasAccessor') ||
+        (c.getters && Object.keys(c.getters).length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ECMA-262 §6.1.7: String-keyed properties and dynamic string writes
+// (`fields`/`any`/`computedWrite`) never collide with Symbol-keyed properties.
+function builtinProtoHasUnknownSymbol(state, primType) {
+  if (!state || !state.heap) return false;
+  const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
+  for (let i = 0; i < ids.length; i++) {
+    const c = D.overlayGet(state.heap, ids[i]);
+    if (!c) continue;
+    if (D.cellMeta(c, 'anySymbol') || D.cellMeta(c, 'opaqueSource') ||
+        D.cellMeta(c, 'hasAccessor') ||
+        (c.symbolGetters && Object.keys(c.symbolGetters).length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function strPatternOfKey(key) {
   if (!key) return null;
   if (key.kind === D.V.STR_PATTERN) {
@@ -371,7 +407,7 @@ function createProps(deps) {
   const {
     hasOwn, dbRoot, dbType, mergeLabelSets, unwrapPromiseValue,
     accessorClosures, CLASS_PROTO_SUFFIX, classPrototypeCells, classBodyMember,
-    classProtoParentId, invokeAccessor, implicitCallInstr, iteratedElementType, iteratedElementTypeForValue,
+    classProtoParentId, intrinsicDefaultParentId, materializeProtoTargetCell, invokeAccessor, implicitCallInstr, iteratedElementType, iteratedElementTypeForValue,
     DEFAULT_ITERATOR_METHOD, RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES,
     markMayThrow, markDefiniteThrow, receiverNullishThrowKind,
     coerceObjectToPrimitive, markEscapedObjIds, markEscapedArgsValue,
@@ -555,6 +591,38 @@ function createProps(deps) {
       return 'reg:' + curFn.id + '#' + actId + ':' + curReg;
     }
     return null;
+  }
+
+  function resolveSummaryArrRegToken(ctx, reg) {
+    if (reg == null || !ctx || !ctx._fnStack || !ctx._fnActStack ||
+        ctx._fnStack.length === 0 || ctx._fnStack.length !== ctx._fnActStack.length) {
+      return null;
+    }
+    const curFn = ctx._fnStack[ctx._fnStack.length - 1];
+    const actId = ctx._fnActStack[ctx._fnActStack.length - 1];
+    if (!curFn || actId == null) return null;
+    const defs = curFn._defs;
+    let cur = reg;
+    if (defs) {
+      const seen = new Set();
+      while (cur != null && !seen.has(cur)) {
+        seen.add(cur);
+        const d = defs.get(cur);
+        if (d && d.op === OP.COPY && d.src != null) { cur = d.src; continue; }
+        break;
+      }
+    }
+    return 'sreg:' + curFn.id + '#' + actId + ':' + cur;
+  }
+
+  function isKeyInBoundsForDenseArray(ctx, cell, objId, objReg, keyVal) {
+    if (!cell || cell.kind !== 'Array' || !keyVal || !keyVal.inBoundsOf) return false;
+    if (D.cellMeta(cell, 'hasDeletedProp') || D.cellMeta(cell, 'lengthShrunk') || D.cellMeta(cell, 'hasHoles')) {
+      return false;
+    }
+    if (!cell.isSummary && keyVal.inBoundsOf.has(objId)) return true;
+    const sTok = resolveSummaryArrRegToken(ctx, objReg);
+    return !!(sTok && keyVal.inBoundsOf.has(sTok));
   }
 
   function deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind) {
@@ -969,6 +1037,10 @@ function createProps(deps) {
           if (pk && hasOwn(state.dynIdx, pk)) dynHit = state.dynIdx[pk];
         }
       }
+      if (dynHit && ctx._opaqueMetaMutated && dynHit.coveredObjIds &&
+          dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1) {
+        dynHit = null;
+      }
       if (dynHit && dynHit.val && dynHit.val.kind !== D.V.BOTTOM) {
         return D.setReg(state, instr.dest, dynHit.val);
       }
@@ -1208,6 +1280,71 @@ function createProps(deps) {
     return { found: false, endsAtNull: allEndAtNull };
   }
 
+  function closureDefaultProtoId(ctx, obj) {
+    if (obj && obj.kind === D.V.CLOSURE && obj.functionId && ctx && ctx.module) {
+      const fn = getFunctionById(ctx.module, obj.functionId);
+      if (fn) {
+        if (fn.isAsync && fn.isGenerator) return 'builtin:AsyncGeneratorFunction.prototype';
+        if (fn.isGenerator) return 'builtin:GeneratorFunction.prototype';
+        if (fn.isAsync) return 'builtin:AsyncFunction.prototype';
+      }
+    }
+    return 'builtin:Function.prototype';
+  }
+
+  function lookupFnCellCustomProto(ctx, state, fnHeapCell, propName, mapName, loc) {
+    if (!fnHeapCell) return undefined;
+    const protos = D.cellProtos(fnHeapCell);
+    if (!fnHeapCell.nullProto && !fnHeapCell.protoUnknown && protos.length === 0) return undefined;
+    const db = ctx ? ctx.typeDB : null;
+    if (mapName !== 'symbols' && propName === '__proto__') {
+      if (fnHeapCell.nullProto && !fnHeapCell.protoUnknown && protos.every(p => p === null)) {
+        return D.concrete(undefined, undefined, loc);
+      }
+      const parts = [];
+      for (let i = 0; i < protos.length; i++) {
+        parts.push(protos[i] === null
+          ? D.concrete(null, 'null', loc)
+          : D.withProtoPath(D.objectRef(protos[i], protoRefTypeName(state, protos[i]), loc), ['__proto__']));
+      }
+      if (fnHeapCell.protoUnknown) {
+        const po = D.cellMeta(fnHeapCell, 'protoOpaque');
+        parts.push((po && po.kind !== D.V.BOTTOM)
+          ? D.withProtoPath(po, ['__proto__'])
+          : D.disjunct([D.opaque([], 'Object', loc), D.concrete(null, 'null', loc)], loc));
+      }
+      return parts.length > 0 ? D.joinMany(parts, db) : D.concrete(undefined, undefined, loc);
+    }
+    const res = lookupInProtoChain(state, protos, propName, mapName, ctx, loc);
+    const parts = [];
+    if (res.found && res.value && res.value.kind !== D.V.BOTTOM) parts.push(res.value);
+    if (fnHeapCell.protoUnknown) {
+      const po = D.cellMeta(fnHeapCell, 'protoOpaque');
+      parts.push((po && po.kind !== D.V.BOTTOM)
+        ? D.opaque(po.assumptionIds || [], null, loc, po.labels)
+        : D.opaque([], null, loc));
+    }
+    if (!res.endsAtNull) {
+      const ch = dynamicProtoChainIds(ctx, state, fnHeapCell.protoUnknown ? [] : protos);
+      const hasFnProto = ch.ids.indexOf('builtin:Function.prototype') !== -1;
+      const bType = hasFnProto ? 'Function' : 'Object';
+      const userDef = lookupUserBuiltinProto(ctx, state, bType, propName, mapName, loc);
+      if (userDef !== undefined) parts.push(userDef);
+      if (mapName !== 'symbols' && db && TDB.lookupMethod(db, bType, propName)) {
+        parts.push(D.boundMethod(bType, propName, loc));
+      }
+      if (ch.unknown) {
+        if (ch.opaques.length === 0) parts.push(D.opaque([], null, loc));
+        for (let oi = 0; oi < ch.opaques.length; oi++) {
+          const po = ch.opaques[oi];
+          parts.push(D.opaque(po.assumptionIds || [], null, loc, po.labels));
+        }
+      }
+    }
+    if (parts.length === 0) return D.concrete(undefined, undefined, loc);
+    return D.joinMany(parts, db);
+  }
+
   function propLookupForVariant(ctx, state, obj, instr, loc) {
     // Disjoint internal metadata read (`super()` reading `meta.ctor`, etc.):
     if (instr.propKind === 'meta') {
@@ -1254,6 +1391,16 @@ function createProps(deps) {
           if (protoHit.found) return protoHit.value;
           if (protoHit.endsAtNull && !cell.protoUnknown && obj.objId !== 'builtin:Object.prototype') endsAtNullProto = true;
         }
+        let symAcc = null;
+        if (cell && cell.protoUnknown) {
+          const po = D.cellMeta(cell, 'protoOpaque');
+          if (po && po.kind !== D.V.BOTTOM) {
+            const poSym = propLookupForVariant(ctx, state, po, instr, loc);
+            if (poSym && poSym.kind !== D.V.BOTTOM) symAcc = poSym;
+          } else {
+            return D.opaque([], null, loc);
+          }
+        }
         const db = ctx.typeDB;
         const isClassCell = !!(cell && cell.kind === 'Class');
         const builtinType = isClassCell ? 'Function'
@@ -1263,22 +1410,25 @@ function createProps(deps) {
                 : ((cell && cell.kind && cell.kind !== 'object' && dbType(db, cell.kind)) ? cell.kind : 'Object'))));
         if (!endsAtNullProto) {
           const userDef = lookupUserBuiltinProto(ctx, state, builtinType, instr.propName, 'symbols', loc);
-          if (userDef !== undefined) return userDef;
+          if (userDef !== undefined) return symAcc ? D.join(symAcc, userDef, db) : userDef;
         }
         if (instr.propName === 'iterator' && !endsAtNullProto && cell &&
             (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray' ||
              cell.kind === 'Map' || cell.kind === 'Set' || cell.kind === 'Generator' ||
              cell.kind === 'Iterator' || cell.kind === 'URLSearchParams' ||
              cell.kind === 'Headers' || cell.kind === 'FormData' || builtinType === 'Array')) {
-          return D.boundMethod(builtinType === 'Object' ? 'Array' : builtinType, DEFAULT_ITERATOR_METHOD,
+          const it = D.boundMethod(builtinType === 'Object' ? 'Array' : builtinType, DEFAULT_ITERATOR_METHOD,
             loc, obj.labels, obj.assumptionIds);
+          return symAcc ? D.join(symAcc, it, db) : it;
         }
-        return D.concrete(undefined, undefined, loc);
+        return symAcc || D.concrete(undefined, undefined, loc);
       }
       if (obj.kind === D.V.CLOSURE && obj.fnCell) {
         const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
         const ownSym = D.cellMapGet(fnHeapCell, 'symbols', instr.propName);
         if (ownSym !== undefined) return ownSym;
+        const customSym = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'symbols', loc);
+        if (customSym !== undefined) return customSym;
         const userFn = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, 'symbols', loc);
         if (userFn !== undefined) return userFn;
         return D.concrete(undefined, undefined, loc);
@@ -1288,6 +1438,13 @@ function createProps(deps) {
           const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
           const ownSym = D.cellMapGet(fnHeapCell, 'symbols', instr.propName);
           if (ownSym !== undefined) return ownSym;
+          const customSym = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'symbols', loc);
+          if (customSym !== undefined) return customSym;
+        }
+        if (obj.domCell) {
+          const domHeapCell = D.overlayGet(state.heap, obj.domCell);
+          const domSym = D.cellMapGet(domHeapCell, 'symbols', instr.propName);
+          if (domSym !== undefined) return domSym;
         }
         if (obj.typeName) {
           const userDef = lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName, 'symbols', loc);
@@ -1297,6 +1454,92 @@ function createProps(deps) {
                obj.typeName === 'FormData' || obj.typeName === 'Array' ||
                obj.typeName === 'Set' || obj.typeName === 'Map' || obj.typeName === 'String')) {
             return D.boundMethod(obj.typeName, DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds);
+          }
+          const closedGlobalCtorInst = obj.typeName === 'GlobalObjectCtor' ? 'Object'
+            : obj.typeName === 'GlobalArrayCtor' ? 'Array'
+            : obj.typeName === 'GlobalFunctionCtor' ? 'Function'
+            : obj.typeName === 'GlobalStringCtor' ? 'String'
+            : obj.typeName === 'GlobalNumberCtor' ? 'Number'
+            : obj.typeName === 'GlobalBooleanCtor' ? 'Boolean'
+            : null;
+          if (closedGlobalCtorInst && instr.propName !== 'any' && !builtinProtoHasUnknownSymbol(state, 'Function')) {
+            const gc = state.heap ? D.overlayGet(state.heap, 'dom:global:' + closedGlobalCtorInst) : null;
+            const gcBad = !!(gc && (D.cellMeta(gc, 'anySymbol') || D.cellMeta(gc, 'opaqueSource') ||
+              D.cellMeta(gc, 'hasAccessor') || (gc.symbolGetters && Object.keys(gc.symbolGetters).length > 0)));
+            if (!gcBad) {
+              const ownG = D.cellMapGet(gc, 'symbols', instr.propName);
+              if (ownG !== undefined) return ownG;
+              const userFn = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, 'symbols', loc);
+              if (userFn !== undefined) return userFn;
+              if (instr.propName === 'species' && closedGlobalCtorInst === 'Array') {
+                return D.opaque(obj.assumptionIds || [], 'GlobalArrayCtor', loc);
+              }
+              if (instr.propName === 'hasInstance') {
+                return D.opaque(obj.assumptionIds || [], 'Function', loc);
+              }
+              return D.concrete(undefined, undefined, loc);
+            }
+          }
+        }
+        const isJsonOrProtoSym = !!(obj.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated));
+        if ((obj.jsonDecoded || isJsonOrProtoSym) && !(ctx && ctx._opaqueToStringTagMutated) &&
+            instr.propName !== 'any' &&
+            (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array' ||
+             obj.typeName === 'String' || obj.typeName === 'Number' || obj.typeName === 'Boolean' ||
+             (isJsonOrProtoSym && obj.typeName === 'Function'))) {
+          const candTypes = obj.typeName === 'Array' ? ['Array']
+            : obj.typeName === 'String' ? ['String']
+            : obj.typeName === 'Number' ? ['Number']
+            : obj.typeName === 'Boolean' ? ['Boolean']
+            : obj.typeName === 'Function' ? ['Function']
+            : (obj.typeName === 'Object' || obj.objectOrNull)
+              ? (isJsonOrProtoSym
+                  ? (obj.notArray ? ['Object', 'Function'] : ['Object', 'Array', 'Function'])
+                  : (obj.notArray ? ['Object'] : ['Object', 'Array']))
+              : (isJsonOrProtoSym
+                  ? (obj.notArray ? ['Object', 'Function', 'String', 'Number', 'Boolean'] : ['Object', 'Array', 'Function', 'String', 'Number', 'Boolean'])
+                  : (obj.notArray ? ['Object', 'String', 'Number', 'Boolean'] : ['Object', 'Array', 'String', 'Number', 'Boolean']));
+          let bailed = false;
+          const results = [];
+          for (let ci = 0; ci < candTypes.length; ci++) {
+            const jt = candTypes[ci];
+            if (builtinProtoHasUnknownSymbol(state, jt)) { bailed = true; break; }
+            if (jt === 'Function' && isJsonOrProtoSym && state.heap) {
+              const gNames = ['Object', 'Array', 'Function', 'String', 'Number', 'Boolean'];
+              for (let gi = 0; gi < gNames.length; gi++) {
+                const gc = D.overlayGet(state.heap, 'dom:global:' + gNames[gi]);
+                if (!gc) continue;
+                if (D.cellMeta(gc, 'anySymbol') || D.cellMeta(gc, 'opaqueSource') ||
+                    D.cellMeta(gc, 'hasAccessor') || (gc.symbolGetters && Object.keys(gc.symbolGetters).length > 0)) {
+                  bailed = true;
+                  break;
+                }
+                const gSym = D.cellMapGet(gc, 'symbols', instr.propName);
+                if (gSym !== undefined) results.push(gSym);
+              }
+              if (bailed) break;
+            }
+            const userDef = lookupUserBuiltinProto(ctx, state, jt, instr.propName, 'symbols', loc);
+            if (userDef !== undefined) {
+              results.push(userDef);
+              continue;
+            }
+            if (instr.propName === 'iterator' && (jt === 'Array' || jt === 'String')) {
+              results.push(D.boundMethod(jt, DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds));
+            } else if (instr.propName === 'unscopables' && jt === 'Array') {
+              bailed = true;
+              break;
+            } else if (instr.propName === 'hasInstance' && jt === 'Function') {
+              results.push(D.opaque(obj.assumptionIds || [], 'Function', loc));
+            } else if (instr.propName === 'species' && jt === 'Function') {
+              results.push(D.opaque(obj.assumptionIds || [], 'GlobalArrayCtor', loc));
+              results.push(D.concrete(undefined, undefined, loc));
+            } else {
+              results.push(D.concrete(undefined, undefined, loc));
+            }
+          }
+          if (!bailed && results.length > 0) {
+            return D.joinMany(results, ctx.typeDB);
           }
         }
         return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
@@ -1339,6 +1582,14 @@ function createProps(deps) {
           return D.concrete(null, 'null', loc);
         }
         const protos = cell ? D.cellProtos(cell) : [];
+        // §10.1.1 OrdinaryGetPrototypeOf over an unknown/opaque [[Prototype]]:
+        // a non-ObjectRef prototype (closure, `Object`, opaque) is kept in
+        // `meta.protoOpaque`; without it the prototype is unbounded.
+        const unknownProtoVal = () => {
+          const po = D.cellMeta(cell, 'protoOpaque');
+          if (po && po.kind !== D.V.BOTTOM) return D.withProtoPath(po, ['__proto__']);
+          return D.opaque([], null, loc);
+        };
         if (protos.length > 0) {
           let pAcc = null;
           for (let pi = 0; pi < protos.length; pi++) {
@@ -1350,8 +1601,13 @@ function createProps(deps) {
           if (cell.protoUnknown) {
             const defP = D.withProtoPath(D.objectRef('builtin:Object.prototype', 'Object', loc), ['__proto__']);
             pAcc = pAcc ? D.join(pAcc, defP, ctx.typeDB) : defP;
+            pAcc = D.join(pAcc, unknownProtoVal(), ctx.typeDB);
           }
           return pAcc;
+        }
+        if (cell && cell.protoUnknown) {
+          const defP = D.withProtoPath(D.objectRef('builtin:Object.prototype', 'Object', loc), ['__proto__']);
+          return D.join(defP, unknownProtoVal(), ctx.typeDB);
         }
         if (obj.objId === 'builtin:AsyncFunction.prototype' ||
             obj.objId === 'builtin:GeneratorFunction.prototype' ||
@@ -1379,20 +1635,58 @@ function createProps(deps) {
         }
       }
       const propAbsentOwn = !!(cell && cell.absentOwn && cell.absentOwn.has(instr.propName));
-      const lookupAfterOwn = (skipOwnNumericSummary) => {
+      const lookupAfterOwn = (skipOwnNumericSummary, skipAnyForProto) => {
         // `C.prototype` of a class, and class-body members read through it.
         if (cell && cell.kind === 'Class' && instr.propName === 'prototype') {
           return D.objectRef(obj.objId + CLASS_PROTO_SUFFIX, 'Object', loc);
         }
         const viaClassBody = classBodyMember(state, obj.objId, instr.propName, 'protoFields');
         if (viaClassBody !== undefined) return viaClassBody;
+        const isNumericPropName = /^\d+$/.test(instr.propName);
+        const anyVal = D.cellMeta(cell, 'any');
+        // ECMA-262 §10.1.8.1 (OrdinaryGet) + §10.4.5.4 (TypedArray.[[Get]]):
+        // Own array/TypedArray numeric elements are consulted BEFORE `[[Prototype]]`.
+        // In-bounds dense elements shadow `Object.prototype` completely; TypedArray
+        // canonical numeric indices NEVER delegate to `[[Prototype]]`; potentially
+        // out-of-bounds plain Array indices join own elements with prototype lookup.
+        if (!skipAnyForProto && !propAbsentOwn && cell &&
+            (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
+            isNumericPropName && (!skipOwnNumericSummary || !!D.cellMeta(cell, 'widened'))) {
+          let taAny = anyVal;
+          if (cell.kind === 'TypedArray' &&
+              cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+            const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+            const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
+            if (bAny) taAny = taAny ? D.join(taAny, bAny) : bAny;
+          }
+          if (taAny) {
+            const numIdx = Number(instr.propName);
+            const lenV = cell.fields ? cell.fields.length : null;
+            const definitelyInBounds = !D.cellMeta(cell, 'hasDeletedProp') &&
+              !D.cellMeta(cell, 'hasHoles') && (
+                (!!instr.keyInBounds && cell.kind === 'Array' && !D.cellMeta(cell, 'lengthShrunk')) ||
+                !!(lenV && (
+                  (lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' && numIdx < lenV.value) ||
+                  (lenV.kind === D.V.INTERVAL && typeof lenV.lo === 'number' && numIdx < lenV.lo)
+                ))
+              );
+            if (definitelyInBounds) return taAny;
+            if (cell.kind === 'TypedArray') return D.join(taAny, D.concrete(undefined, undefined, loc));
+            const protoFb = lookupAfterOwn(true, true);
+            return protoFb && protoFb.kind !== D.V.BOTTOM
+              ? D.join(taAny, protoFb, ctx.typeDB)
+              : D.join(taAny, D.concrete(undefined, undefined, loc));
+          }
+        }
+        // ECMA-262 §10.4.5.4: numeric index reads on a TypedArray never walk `[[Prototype]]`.
+        const skipProtoForTypedArray = !!(cell && cell.kind === 'TypedArray' && isNumericPropName);
         // Walk live `cell.proto` / `cell.protos` prototype DAG (`Object.create(p)`,
         // `new UserCtor()`, `Object.setPrototypeOf(o, p)`) before built-in prototype methods.
         // `builtin:Object.prototype` has `proto: null` (top of the prototype chain),
         // yet its own built-in `Object.prototype.*` methods still resolve via TypeDB.
         let endsAtNullProto = !!(cell && cell.nullProto && !cell.protoUnknown && obj.objId !== 'builtin:Object.prototype');
         const fieldProtos = cell ? D.cellProtos(cell) : [];
-        if (cell && !endsAtNullProto && fieldProtos.length > 0) {
+        if (cell && !skipProtoForTypedArray && !endsAtNullProto && fieldProtos.length > 0) {
           const protoHit = lookupInProtoChain(state, fieldProtos, instr.propName, 'fields', ctx, loc);
           if (protoHit.found) return protoHit.value;
           if (protoHit.endsAtNull && !cell.protoUnknown && obj.objId !== 'builtin:Object.prototype') endsAtNullProto = true;
@@ -1405,9 +1699,33 @@ function createProps(deps) {
             : (((cell && cell.kind === 'Array') || obj.typeName === 'Array') ? 'Array'
               : ((obj.typeName && dbType(db, obj.typeName)) ? obj.typeName
                 : ((cell && cell.kind && cell.kind !== 'object' && dbType(db, cell.kind)) ? cell.kind : 'Object'))));
-        if (!endsAtNullProto) {
+        if (!skipProtoForTypedArray && !endsAtNullProto) {
           const userDef = lookupUserBuiltinProto(ctx, state, builtinType, instr.propName, undefined, loc);
-          if (userDef !== undefined) return userDef;
+          if (userDef !== undefined) {
+            // Preserve own `computedWrite` / `opaqueSource` alongside inherited
+            // `Object.prototype` properties per ECMA-262 §10.1.8.1 (an own write
+            // may shadow the polluted prototype property).
+            let combined = userDef;
+            if (!propAbsentOwn && cell) {
+              const ownCw = D.cellMeta(cell, 'computedWrite');
+              if (ownCw && ownCw.kind !== D.V.BOTTOM &&
+                  typeof instr.propName === 'string' && instr.propName.length > 0) {
+                const cwKey = D.cellMeta(cell, 'computedWriteKey');
+                const omitVal = !D.cellMeta(cell, 'protoOpaque') ? D.cellMeta(cell, 'restOmit') : null;
+                if (cwKeyCouldMatchProp(cwKey, instr.propName) &&
+                    !(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
+                      omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1)) {
+                  combined = D.join(combined, ownCw, db);
+                }
+              }
+              const ownOs = D.cellMeta(cell, 'opaqueSource');
+              if (ownOs && typeof instr.propName === 'string' && instr.propName.length > 0) {
+                const osVal = propLookupForVariant(ctx, state, ownOs, instr, loc);
+                if (osVal && osVal.kind !== D.V.BOTTOM) combined = D.join(combined, osVal, db);
+              }
+            }
+            return combined;
+          }
         }
         // Static members a class inherits from a built-in parent
         // (`class Q extends Array {}; Q.from(x)`, `class P extends Promise {}; P.resolve(v)`).
@@ -1461,27 +1779,6 @@ function createProps(deps) {
             { delivery: 'location-search', queryParam: paramName, typeName: 'URLSearchParams', prop: 'get' }
           );
           return D.withFormula(D.opaque(chainIds, 'String', loc, ['url']), sym);
-        }
-        const anyVal = D.cellMeta(cell, 'any');
-        if (!propAbsentOwn && cell && (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
-            /^\d+$/.test(instr.propName) &&
-            (!skipOwnNumericSummary || !!D.cellMeta(cell, 'widened'))) {
-          let taAny = anyVal;
-          if (cell.kind === 'TypedArray' &&
-              cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
-            const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
-            const bAny = bc && bc.kind === 'ArrayBuffer' ? D.cellMeta(bc, 'any') : null;
-            if (bAny) taAny = taAny ? D.join(taAny, bAny) : bAny;
-          }
-          if (taAny) {
-            const numIdx = Number(instr.propName);
-            const lenV = cell.fields ? cell.fields.length : null;
-            const definitelyInBounds = !!(lenV && (
-              (lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' && numIdx < lenV.value) ||
-              (lenV.kind === D.V.INTERVAL && typeof lenV.lo === 'number' && numIdx < lenV.lo)
-            ));
-            return definitelyInBounds ? taAny : D.join(taAny, D.concrete(undefined, undefined, loc));
-          }
         }
         const opaqueSrc = !propAbsentOwn ? D.cellMeta(cell, 'opaqueSource') : null;
         if (opaqueSrc && typeof instr.propName === 'string' && instr.propName.length > 0) {
@@ -1539,6 +1836,105 @@ function createProps(deps) {
             }
           }
         }
+        let absentOwnFallback = null;
+        if (!endsAtNullProto && instr.propName === 'constructor') {
+          // Instance of a user class: the class object itself.
+          if (cell && Array.isArray(cell.classChain) && cell.classChain.length > 0) {
+            const clsId = cell.classChain[cell.classChain.length - 1];
+            const clsCell = D.overlayGet(state.heap, clsId);
+            absentOwnFallback = D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
+          } else {
+            // Walk the explicit prototype chain per ECMA-262 §10.1.8 + §10.2.5:
+            // only a user constructor's `:proto` object (which carries an
+            // implicit own `constructor`) or an unknown/opaque prototype yields
+            // an untracked constructor; plain objects (`{}`, `Object.create(p)`)
+            // inherit the `constructor` of the built-in prototype(s) they reach.
+            let hasUserCtorProto = false;
+            const reachedBuiltinTypes = new Set();
+            const opaqueProtoCtors = [];
+            let mayReachDefault = !cell || (D.cellProtoIds(cell).length === 0 && !cell.protoUnknown);
+            let mayReachNull = false;
+            if (cell) {
+              if (cell.protoUnknown) {
+                const cpo = D.cellMeta(cell, 'protoOpaque');
+                if (cpo && cpo.kind !== D.V.BOTTOM) {
+                  const poCtor = propLookupForVariant(ctx, state, cpo, instr, loc);
+                  if (poCtor && poCtor.kind !== D.V.BOTTOM) opaqueProtoCtors.push(poCtor);
+                } else {
+                  hasUserCtorProto = true;
+                }
+              }
+              if (!hasUserCtorProto) {
+                const pSeen = new Set([obj.objId]);
+                const rawProtos = D.cellProtos(cell);
+                const pQueue = [];
+                for (let pi = 0; pi < rawProtos.length; pi++) {
+                  if (rawProtos[pi] === null) mayReachNull = true;
+                  else if (typeof rawProtos[pi] === 'string') pQueue.push(rawProtos[pi]);
+                }
+                for (let pi = 0; pi < pQueue.length; pi++) {
+                  const pid = pQueue[pi];
+                  if (pSeen.has(pid)) continue;
+                  pSeen.add(pid);
+                  if (pid.startsWith('builtin:')) {
+                    const m = /^builtin:([^.]+)\.prototype$/.exec(pid);
+                    if (m) reachedBuiltinTypes.add(m[1]);
+                    else hasUserCtorProto = true;
+                    continue;
+                  }
+                  if (pid.endsWith(':proto')) { hasUserCtorProto = true; break; }
+                  const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
+                  if (!pc || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'any')) {
+                    hasUserCtorProto = true; break;
+                  }
+                  if (pc.protoUnknown) {
+                    const pcpo = D.cellMeta(pc, 'protoOpaque');
+                    if (pcpo && pcpo.kind !== D.V.BOTTOM) {
+                      const poCtor = propLookupForVariant(ctx, state, pcpo, instr, loc);
+                      if (poCtor && poCtor.kind !== D.V.BOTTOM) opaqueProtoCtors.push(poCtor);
+                    } else {
+                      hasUserCtorProto = true; break;
+                    }
+                  }
+                  const nextRaw = D.cellProtos(pc);
+                  if (nextRaw.length === 0) {
+                    if (pc.nullProto) mayReachNull = true;
+                    else if (!pc.protoUnknown) mayReachDefault = true;
+                  } else {
+                    for (let npi = 0; npi < nextRaw.length; npi++) {
+                      const np = nextRaw[npi];
+                      if (np === null) mayReachNull = true;
+                      else if (typeof np === 'string' && !pSeen.has(np)) pQueue.push(np);
+                    }
+                  }
+                }
+              }
+            }
+            if (hasUserCtorProto) {
+              absentOwnFallback = unknownBuiltinMember(obj, builtinType, instr.propName, loc);
+            } else {
+              if (mayReachDefault || (reachedBuiltinTypes.size === 0 && opaqueProtoCtors.length === 0 && !mayReachNull)) {
+                reachedBuiltinTypes.add(builtinType);
+              }
+              const ctorParts = opaqueProtoCtors.slice();
+              for (const bt of reachedBuiltinTypes) {
+                const cv = builtinCtorValue(ctx, bt, loc);
+                if (cv) ctorParts.push(D.withProtoPath(cv, ['constructor']));
+                else ctorParts.push(unknownBuiltinMember(obj, bt, instr.propName, loc));
+                const bp = state && state.heap ? D.overlayGet(state.heap, builtinProtoId(bt)) : null;
+                const bpCw = bp ? D.cellMeta(bp, 'computedWrite') : null;
+                if (bpCw && bpCw.kind !== D.V.BOTTOM &&
+                    cwKeyCouldMatchProp(D.cellMeta(bp, 'computedWriteKey'), 'constructor')) {
+                  ctorParts.push(tagProtoPollutionRead(ctx, bpCw, builtinProtoId(bt), 'constructor', loc));
+                }
+              }
+              if (mayReachNull) ctorParts.push(D.concrete(undefined, undefined, loc));
+              absentOwnFallback = ctorParts.length > 0
+                ? D.joinMany(ctorParts, db)
+                : unknownBuiltinMember(obj, builtinType, instr.propName, loc);
+            }
+          }
+        }
         const computedW = (!propAbsentOwn && cell) ? D.cellMeta(cell, 'computedWrite') : null;
         if (computedW && computedW.kind !== D.V.BOTTOM &&
             typeof instr.propName === 'string' && instr.propName.length > 0) {
@@ -1547,30 +1943,43 @@ function createProps(deps) {
           if (cwKeyCouldMatchProp(cwKey, instr.propName) &&
               !(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
                 omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1)) {
-            let cwOut = D.join(computedW, D.concrete(undefined, undefined, loc));
-            if (obj.labels && obj.labels.size > 0) {
+            let cwOut = D.join(computedW, absentOwnFallback || D.concrete(undefined, undefined, loc));
+            if (obj.labels && obj.labels.size > 0 && instr.propName !== 'constructor') {
               cwOut = D.join(cwOut, D.opaque(obj.assumptionIds || [], null, loc, obj.labels));
             }
             return cwOut;
           }
         }
-        if (obj.labels && obj.labels.size > 0) {
-          return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
-        }
-        if (endsAtNullProto) return D.concrete(undefined, undefined, loc);
-        if (instr.propName === 'constructor') {
-          // Instance of a user class: the class object itself.
-          if (cell && Array.isArray(cell.classChain) && cell.classChain.length > 0) {
-            const clsId = cell.classChain[cell.classChain.length - 1];
-            const clsCell = D.overlayGet(state.heap, clsId);
-            return D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
+        // ECMA-262 §10.1.8: when no own `constructor` or matching computedWrite
+        // exists on a heap cell, `.constructor` resolves strictly via its
+        // `[[Prototype]]` chain (`absentOwnFallback`), even when the ObjectRef
+        // itself carries taint labels (e.g. `new Array(taintedLen)` or recursive
+        // summary materialization).
+        if (absentOwnFallback) return absentOwnFallback;
+        // Boxed primitive wrappers (`Object(prim)` / `new String/Number/Boolean`)
+        // carry taint on the wrapper for their boxed primitive value, never on
+        // arbitrary absent properties.
+        if (cell && (cell.kind === 'String' || cell.kind === 'Number' || cell.kind === 'Boolean')) {
+          if (!propAbsentOwn && cell.kind === 'String' && /^\d+$/.test(instr.propName)) {
+            const bp = D.cellMeta(cell, 'primitiveValue');
+            if (bp && bp.kind === D.V.CONCRETE && typeof bp.value === 'string') {
+              const idx = Number(instr.propName);
+              return idx < bp.value.length
+                ? D.concrete(bp.value[idx], 'string', loc, bp.labels)
+                : D.concrete(undefined, undefined, loc);
+            }
+            const anyStr = D.cellMeta(cell, 'any');
+            if (anyStr && anyStr.kind !== D.V.BOTTOM) {
+              return D.join(anyStr, D.concrete(undefined, undefined, loc));
+            }
+            if (bp && bp.kind !== D.V.BOTTOM) {
+              return D.join(
+                D.opaque(bp.assumptionIds || [], 'String', loc, bp.labels),
+                D.concrete(undefined, undefined, loc)
+              );
+            }
           }
-          // Instance of a user constructor function (`cell.proto` / `cell.protos`
-          // holds its prototype object): not tracked back to the closure.
-          const userMade = !!(cell && D.cellProtoIds(cell).some(p => !p.startsWith('builtin:')));
-          const ctorVal = userMade ? null : builtinCtorValue(ctx, builtinType, loc);
-          if (ctorVal) return D.withProtoPath(ctorVal, ['constructor']);
-          return unknownBuiltinMember(obj, builtinType, instr.propName, loc);
+          return D.concrete(undefined, undefined, loc);
         }
         // An element index of an array / typed array. When the array's
         // length is exact, a missing index is a hole. When it is not (the
@@ -1606,10 +2015,24 @@ function createProps(deps) {
                 if (/^\d+$/.test(k)) any = any ? D.join(any, cell.fields[k]) : cell.fields[k];
               }
             }
-            if (any) return D.join(any, D.concrete(undefined, undefined, loc));
+            if (any) {
+              if (obj.labels && obj.labels.size > 0) any = D.withLabels(any, obj.labels);
+              return D.join(any, D.concrete(undefined, undefined, loc));
+            }
+          }
+          if (obj.labels && obj.labels.size > 0) {
+            return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
           }
           return D.concrete(undefined, undefined, loc);
         }
+        if (cell && cell.kind === 'Array' && !/^\d+$/.test(instr.propName) &&
+            isClosedShapeCell(ctx, state, obj, cell, instr.propName)) {
+          return D.concrete(undefined, undefined, loc);
+        }
+        if (obj.labels && obj.labels.size > 0) {
+          return D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
+        }
+        if (endsAtNullProto) return D.concrete(undefined, undefined, loc);
         // ECMA-262 §27.5.2 / §27.6.2: intrinsic `.prototype` links on
         // `%GeneratorFunction.prototype%` and `%AsyncGeneratorFunction.prototype%`
         // (and `%GeneratorPrototype%` / `%AsyncGeneratorPrototype%` methods).
@@ -1649,6 +2072,12 @@ function createProps(deps) {
           }
         }
         if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(instr.propName)) {
+          if (instr.keyInBounds && cell.kind === 'Array' &&
+              /^\d+$/.test(instr.propName) &&
+              !D.cellMeta(cell, 'hasDeletedProp') && !D.cellMeta(cell, 'lengthShrunk') && !D.cellMeta(cell, 'hasHoles')) {
+            const anyV = D.cellMeta(cell, 'any');
+            return anyV && anyV.kind !== D.V.BOTTOM ? D.join(fv, anyV, ctx.typeDB) : fv;
+          }
           const fb = lookupAfterOwn(true);
           return fb && fb.kind !== D.V.BOTTOM ? D.join(fv, fb, ctx.typeDB) : fv;
         }
@@ -1671,6 +2100,15 @@ function createProps(deps) {
         const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
         if (fnHeapCell && fnHeapCell.fields && fnHeapCell.fields[instr.propName] !== undefined) {
           return fnHeapCell.fields[instr.propName];
+        }
+        if (fnHeapCell) {
+          const cw = D.cellMeta(fnHeapCell, 'computedWrite');
+          if (cw && cw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(fnHeapCell, 'computedWriteKey'), instr.propName)) {
+            const customP = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'fields', loc);
+            return D.join(cw, customP !== undefined ? customP : D.concrete(undefined, undefined, loc), db);
+          }
+          const customP = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'fields', loc);
+          if (customP !== undefined) return customP;
         }
       }
       // DOM state channel: a value analyzed code wrote through
@@ -1700,7 +2138,7 @@ function createProps(deps) {
         const outVars = [];
         for (let pi = 0; pi < parts.length; pi++) {
           let v = D.opaque(chainIds, parts[pi], loc, obj.labels);
-          if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated)) {
+          if (obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated))) {
             v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
           }
           if (sym && parts[pi] === 'String') v = D.withFormula(v, sym);
@@ -1711,6 +2149,19 @@ function createProps(deps) {
       const opaqueOwnFallback = () => {
         const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
         const isArrNumProp = obj.typeName === 'Array' && /^\d+$/.test(instr.propName);
+        const canPropagateJsonOrProto = () => !!(
+          (obj.jsonDecoded || obj.jsonOrProto) &&
+          !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+          instr.propKind !== 'symbol' &&
+          (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array' || obj.typeName === 'Function') &&
+          protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
+          (obj.typeName ? true : (
+            protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
+            protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
+            protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)))
+        );
         if (obj.formula && obj.formula.symName &&
             obj.labels && obj.labels.size > 0) {
           const parentName = obj.formula.symName;
@@ -1723,9 +2174,11 @@ function createProps(deps) {
             if (etv) return etv;
           }
           let v = D.opaque(chainIds, null, loc, obj.labels);
-          if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+          if (obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
               (instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName))) {
             v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
+          } else if (canPropagateJsonOrProto()) {
+            v = Object.freeze(Object.assign({}, v, { jsonOrProto: true }));
           }
           return D.withFormula(v, childSym);
         }
@@ -1744,13 +2197,14 @@ function createProps(deps) {
           );
           chainIds.push(a.id);
         }
+        if (isArrNumProp && obj.innerType) {
+          return D.opaque(chainIds, obj.innerType, loc, obj.labels);
+        }
         let out = D.opaque(chainIds, null, loc, obj.labels);
-        if (obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+        if (obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
             (instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName))) {
           out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
-        } else if ((obj.jsonDecoded || obj.jsonOrProto) && !(ctx && ctx._opaqueMetaMutated) &&
-            instr.propKind !== 'symbol' &&
-            (obj.typeName === 'Object' || obj.typeName === 'Array' || obj.typeName === 'Function')) {
+        } else if (canPropagateJsonOrProto()) {
           out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
         }
         return out;
@@ -1767,19 +2221,25 @@ function createProps(deps) {
             return D.withProtoPath(ref, [viaCtor ? 'constructor.prototype' : (instType + '.prototype')]);
           }
         }
+        // ECMA-262 §10.4.2.4 (Array) & §10.4.3.5 (String): `length` is an own
+        // non-configurable data property on every Array/String exotic object
+        // and can never inherit from Array.prototype/String.prototype/Object.prototype.
+        const isOwnNonConfigLength = instr.propName === 'length' && !obj.domCell &&
+          (obj.typeName === 'Array' || obj.typeName === 'String');
         // ECMA-262 §10.1.8.1 (OrdinaryGet): own properties always take
         // precedence over [[Prototype]]. Proven own keys (`Object.keys(o)`)
         // never consult built-in prototypes; Opaque receivers that may hold
         // arbitrary own properties (JSON.parse results, generic Objects,
         // indexed Strings/Arrays, or tainted non-primitive objects) must join
         // their own-property fallback with any inherited prototype value.
-        const userDef = instr.isOwnKey
+        const userDef = (instr.isOwnKey || isOwnNonConfigLength)
           ? undefined
           : lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName, undefined, loc);
         if (userDef !== undefined) {
           const isStrIdx = obj.typeName === 'String' && /^\d+$/.test(instr.propName);
-          const isJsonArrNonIdx = !!(obj.typeName === 'Array' && obj.jsonDecoded &&
-            !(ctx && ctx._opaqueMetaMutated) && !/^\d+$/.test(instr.propName));
+          const isJsonArrNonIdx = !!(obj.typeName === 'Array' &&
+            (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) &&
+            !(ctx && ctx._opaqueArrayNonIdxMutated) && !/^\d+$/.test(instr.propName));
           const mayHaveUnknownOwn = !isJsonArrNonIdx && !!(
             isStrIdx ||
             obj.jsonDecoded ||
@@ -1999,6 +2459,28 @@ function createProps(deps) {
             }
             return D.opaque(obj.assumptionIds || [], rootType, loc, obj.labels);
           }
+          // WHATWG HTML Window: Node.js / core-js-only runtime globals (`process`,
+          // `Buffer`, `require`, `__core-js_shared__`) are not defined on browser
+          // `Window` unless assigned by analyzed code (checked via `domCellRead`
+          // above), declared in a custom TypeDB, exposed via a DOM `id`/`name`,
+          // or potentially installed by an unloaded external script/module.
+          if (instr.propName === 'process' || instr.propName === 'Buffer' ||
+              instr.propName === 'require' || instr.propName === '__core-js_shared__') {
+            const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
+            const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
+              D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
+            const domIdx = ctx.htmlDomIndex;
+            const domHasNamed = !!(domIdx && (
+              domIdx.hasUnloadedExternalScripts ||
+              (domIdx.byId && domIdx.byId.has(instr.propName)) ||
+              (domIdx.byName && domIdx.byName.has(instr.propName))
+            ));
+            const hasUnloadedExt = !!(ctx.externalScripts &&
+              ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+            if (!winUnknown && !domHasNamed && !hasUnloadedExt && !builtinProtoHasUnknown(state, 'Window')) {
+              return D.concrete(undefined, undefined, loc);
+            }
+          }
         }
         // Callable TypeDB globals (`Object`, `Array`, `String`, `XMLHttpRequest`, etc.)
         // inherit `Function.prototype` methods (`call`, `apply`, `bind`, `toString`).
@@ -2022,48 +2504,99 @@ function createProps(deps) {
           return D.concrete(null, 'null', loc);
         }
         if (instr.propName === 'constructor' &&
-            (KNOWN_PRIM_PROTO_PROPS[obj.typeName] || obj.typeName === 'Function') &&
-            !builtinProtoHasUnknown(state, obj.typeName)) {
-          const ctorVal = builtinCtorValue(ctx, obj.typeName, loc);
-          if (ctorVal) return ctorVal;
+            (KNOWN_PRIM_PROTO_PROPS[obj.typeName] || obj.typeName === 'Function')) {
+          const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
+          const ownPOpaque = !!(ownP && (D.cellMeta(ownP, 'any') || D.cellMeta(ownP, 'widened') ||
+            D.cellMeta(ownP, 'opaqueSource') || D.cellMeta(ownP, 'hasAccessor') ||
+            (ownP.getters && Object.keys(ownP.getters).length > 0) ||
+            (ownP.deleted && ownP.deleted.has('constructor'))));
+          if (!ownPOpaque) {
+            const ctorVal = builtinCtorValue(ctx, obj.typeName, loc);
+            if (ctorVal) {
+              const ownCw = ownP ? D.cellMeta(ownP, 'computedWrite') : null;
+              const ownCwMatch = !!(ownCw && ownCw.kind !== D.V.BOTTOM &&
+                cwKeyCouldMatchProp(D.cellMeta(ownP, 'computedWriteKey'), 'constructor'));
+              if (ownCwMatch) {
+                const tagged = tagProtoPollutionRead(ctx, ownCw, 'builtin:' + obj.typeName + '.prototype', 'constructor', loc);
+                return D.join(tagged, ctorVal, db);
+              }
+              return ctorVal;
+            }
+          }
         }
-        // ECMA-262 §25.5.1 + §23.1.3.1: JSON.parse arrays only create integer-index
-        // own properties (`0`, `1`, ...) + `length`, never an own `constructor`, and
-        // `Array.prototype.constructor` shadows `Object.prototype.constructor`.
-        if (instr.propName === 'constructor' &&
-            obj.typeName === 'Array' && obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated)) {
+        // ECMA-262 §25.5.1 + §23.1.3.1: JSON.parse arrays (and Array.prototype)
+        // have no non-standard own `constructor`, and `Array.prototype.constructor`
+        // shadows `Object.prototype.constructor`.
+        if (instr.propName === 'constructor' && obj.typeName === 'Array' &&
+            (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) &&
+            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated))) {
           const ac = state && state.heap ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
           const arrProtoUnknown = !!(ac && (D.cellMeta(ac, 'any') || D.cellMeta(ac, 'widened') ||
-            D.cellMeta(ac, 'computedWrite') || D.cellMeta(ac, 'opaqueSource') ||
+            D.cellMeta(ac, 'opaqueSource') || D.cellMeta(ac, 'hasAccessor') ||
+            (ac.getters && Object.keys(ac.getters).length > 0) ||
             (ac.deleted && ac.deleted.has('constructor'))));
           if (!arrProtoUnknown) {
             const ctorVal = builtinCtorValue(ctx, 'Array', loc);
-            if (ctorVal) return ctorVal;
+            if (ctorVal) {
+              const arrCw = ac ? D.cellMeta(ac, 'computedWrite') : null;
+              if (arrCw && arrCw.kind !== D.V.BOTTOM &&
+                  cwKeyCouldMatchProp(D.cellMeta(ac, 'computedWriteKey'), 'constructor')) {
+                const tagged = tagProtoPollutionRead(ctx, arrCw, 'builtin:Array.prototype', 'constructor', loc);
+                return D.join(tagged, ctorVal, db);
+              }
+              return ctorVal;
+            }
           }
         }
         const knownOpaquePrim = KNOWN_PRIM_PROTO_PROPS[obj.typeName] ||
           (CLOSED_ERROR_OPAQUE_TYPES.has(obj.typeName) ? KNOWN_ERROR_PROTO_SET : null);
         if (knownOpaquePrim && !knownOpaquePrim.has(instr.propName) &&
-            !builtinProtoHasUnknown(state, obj.typeName) &&
-            !(CLOSED_ERROR_OPAQUE_TYPES.has(obj.typeName) && builtinProtoHasUnknown(state, 'Error'))) {
+            !builtinProtoHasOpaqueMeta(state, obj.typeName) &&
+            !(CLOSED_ERROR_OPAQUE_TYPES.has(obj.typeName) && builtinProtoHasOpaqueMeta(state, 'Error'))) {
           const isStrIdx = obj.typeName === 'String' && /^\d+$/.test(instr.propName);
           if (!isStrIdx) {
             return D.concrete(undefined, undefined, loc);
           }
         }
         const knownCtorProps = KNOWN_BUILTIN_CTOR_PROPS[obj.typeName];
-        if (knownCtorProps && !knownCtorProps.has(instr.propName) &&
-            !builtinProtoHasUnknown(state, 'Function')) {
+        if (knownCtorProps) {
           const tdCtor = dbType(db, obj.typeName);
           const globalCellKey = (tdCtor && typeof tdCtor.builtinName === 'string')
             ? ('dom:global:' + tdCtor.builtinName) : null;
           const globalCellVal = globalCellKey ? domCellRead(state, globalCellKey, instr.propName) : null;
           if (globalCellVal) return globalCellVal;
           const gc = globalCellKey && state.heap ? D.overlayGet(state.heap, globalCellKey) : null;
-          const gcUnknown = !!(gc && (D.cellMeta(gc, 'any') || D.cellMeta(gc, 'widened') ||
-            D.cellMeta(gc, 'computedWrite') || D.cellMeta(gc, 'opaqueSource')));
-          if (!gcUnknown) {
-            return D.concrete(undefined, undefined, loc);
+          const gcHasOpaqueMeta = !!(gc && (D.cellMeta(gc, 'any') || D.cellMeta(gc, 'widened') ||
+            D.cellMeta(gc, 'opaqueSource') || D.cellMeta(gc, 'hasAccessor') ||
+            (gc.getters && Object.keys(gc.getters).length > 0)));
+          const gcCw = gc ? D.cellMeta(gc, 'computedWrite') : null;
+          const gcCwMatch = !!(gcCw && gcCw.kind !== D.V.BOTTOM &&
+            cwKeyCouldMatchProp(D.cellMeta(gc, 'computedWriteKey'), instr.propName));
+          if (!gcHasOpaqueMeta && !builtinProtoHasOpaqueMeta(state, 'Function')) {
+            const fnProtoHit = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, undefined, loc);
+            if (!knownCtorProps.has(instr.propName)) {
+              let outV = fnProtoHit !== undefined ? fnProtoHit : D.concrete(undefined, undefined, loc);
+              if (gcCwMatch) outV = D.join(gcCw, outV, db);
+              return outV;
+            }
+            if (instr.propName === 'constructor') {
+              let baseCtor = fnProtoHit !== undefined ? fnProtoHit : builtinCtorValue(ctx, 'Function', loc);
+              const fpc = state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+              const fpCw = fpc ? D.cellMeta(fpc, 'computedWrite') : null;
+              if (fpCw && fpCw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(fpc, 'computedWriteKey'), 'constructor')) {
+                const tFpCw = tagProtoPollutionRead(ctx, fpCw, 'builtin:Function.prototype', 'constructor', loc);
+                baseCtor = baseCtor ? D.join(tFpCw, baseCtor, db) : tFpCw;
+              }
+              if (baseCtor) return gcCwMatch ? D.join(gcCw, baseCtor, db) : baseCtor;
+            }
+            if (instr.propName === 'name' && tdCtor && typeof tdCtor.builtinName === 'string') {
+              const baseName = D.concrete(tdCtor.builtinName, 'string', loc);
+              return gcCwMatch ? D.join(gcCw, baseName, db) : baseName;
+            }
+            if (instr.propName === 'length') {
+              const baseLen = D.opaque([], 'Number', loc);
+              return gcCwMatch ? D.join(gcCw, baseLen, db) : baseLen;
+            }
           }
         }
       }
@@ -2087,6 +2620,56 @@ function createProps(deps) {
       // sym from some other op), we fall back to the
       // unsolvable-math announcement — we don't know enough to
       // reason about its shape.
+      // ECMA-262 §25.5.1: an untyped or `Object`-tagged `jsonDecoded` value
+      // may be a JSON String, Array, plain Object, Number, Boolean, or null.
+      // When reading a known prototype property (e.g. `e.split`, `e.trim`,
+      // `e.flat`, `e.hasOwnProperty`), materialize the matching built-in
+      // prototype methods alongside the non-callable own JSON property value
+      // instead of dropping `jsonDecoded` and falling through to opaque-call.
+      if (db && obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+          !instr.isOwnKey && (!obj.typeName || obj.typeName === 'Object') &&
+          KNOWN_JSON_PROTO_PROPS.has(instr.propName) &&
+          instr.propName !== '__proto__' && instr.propName !== 'constructor' &&
+          instr.propName !== 'length') {
+        const candTypes = (obj.typeName === 'Object' || obj.objectOrNull)
+          ? (obj.notArray ? ['Object'] : ['Object', 'Array'])
+          : (obj.notArray ? ['String', 'Object', 'Number', 'Boolean'] : ['String', 'Array', 'Object', 'Number', 'Boolean']);
+        const protoMembers = [];
+        let bailed = false;
+        for (let ci = 0; ci < candTypes.length; ci++) {
+          const jt = candTypes[ci];
+          if (builtinProtoHasUnknown(state, jt)) { bailed = true; break; }
+          const pCell = state && state.heap ? D.overlayGet(state.heap, builtinProtoId(jt)) : null;
+          if (pCell && pCell.fields && hasOwn(pCell.fields, instr.propName)) {
+            protoMembers.push(pCell.fields[instr.propName]);
+            continue;
+          }
+          const td = dbType(db, jt);
+          if (td && td.methods && hasOwn(td.methods, instr.propName)) {
+            protoMembers.push(D.boundMethod(jt, instr.propName, loc, obj.labels, obj.assumptionIds));
+            continue;
+          }
+          const isUnmodelledPrimMethod =
+            (jt !== 'Object' && jt !== 'Array' &&
+             KNOWN_PRIM_PROTO_PROPS[jt] && KNOWN_PRIM_PROTO_PROPS[jt].has(instr.propName) &&
+             !D.OBJECT_PROTO_KEYS.includes(instr.propName) &&
+             !(td && td.props && hasOwn(td.props, instr.propName))) ||
+            (jt === 'Array' && hasOwn(Array.prototype, instr.propName) &&
+             !D.OBJECT_PROTO_KEYS.includes(instr.propName));
+          if (isUnmodelledPrimMethod) {
+            protoMembers.push(unknownBuiltinMember(obj, jt, instr.propName, loc));
+          }
+        }
+        if (!bailed) {
+          let ownVal = opaqueOwnFallback();
+          if (ownVal && ownVal.kind === D.V.OPAQUE && !ownVal.jsonDecoded) {
+            const copy = Object.assign({}, ownVal, { jsonDecoded: true });
+            if (hasOwn(copy, 'jsonOrProto')) delete copy.jsonOrProto;
+            ownVal = Object.freeze(copy);
+          }
+          return protoMembers.length > 0 ? D.joinMany([ownVal, ...protoMembers], db) : ownVal;
+        }
+      }
       return opaqueOwnFallback();
     }
     // Property access on a primitive: model autoboxing via the
@@ -2132,7 +2715,7 @@ function createProps(deps) {
         if (ctorVal) return D.withProtoPath(ctorVal, ['constructor']);
       }
       const knownSet = KNOWN_PRIM_PROTO_PROPS[primType];
-      if (knownSet && !knownSet.has(instr.propName) && !builtinProtoHasUnknown(state, primType)) {
+      if (knownSet && !knownSet.has(instr.propName) && !builtinProtoHasOpaqueMeta(state, primType)) {
         const isStrIdx = primType === 'String' && /^\d+$/.test(instr.propName);
         if (!isStrIdx) {
           return D.concrete(undefined, undefined, loc);
@@ -2153,12 +2736,15 @@ function createProps(deps) {
       if (fnHeapCell && fnHeapCell.fields && fnHeapCell.fields[instr.propName] !== undefined) {
         return fnHeapCell.fields[instr.propName];
       }
+      const fnCw = fnHeapCell ? D.cellMeta(fnHeapCell, 'computedWrite') : null;
+      const fnCwMatch = (fnCw && fnCw.kind !== D.V.BOTTOM &&
+        instr.propName !== '__proto__' && instr.propName !== 'prototype' &&
+        cwKeyCouldMatchProp(D.cellMeta(fnHeapCell, 'computedWriteKey'), instr.propName)) ? fnCw : null;
       if (instr.propName === '__proto__') {
-        const fn = obj.functionId && ctx && ctx.module ? getFunctionById(ctx.module, obj.functionId) : null;
-        if (fn && fn.isAsync && fn.isGenerator) return D.withProtoPath(D.objectRef('builtin:AsyncGeneratorFunction.prototype', 'Object', loc), ['__proto__']);
-        if (fn && fn.isGenerator) return D.withProtoPath(D.objectRef('builtin:GeneratorFunction.prototype', 'Object', loc), ['__proto__']);
-        if (fn && fn.isAsync) return D.withProtoPath(D.objectRef('builtin:AsyncFunction.prototype', 'Object', loc), ['__proto__']);
-        return D.withProtoPath(D.objectRef('builtin:Function.prototype', 'Function', loc), ['__proto__']);
+        const customProto = lookupFnCellCustomProto(ctx, state, fnHeapCell, '__proto__', 'fields', loc);
+        if (customProto !== undefined) return customProto;
+        const defP = closureDefaultProtoId(ctx, obj);
+        return D.withProtoPath(D.objectRef(defP, defP === 'builtin:Function.prototype' ? 'Function' : 'Object', loc), ['__proto__']);
       }
       if (instr.propName === 'prototype') {
         const fn = obj.functionId && ctx && ctx.module ? getFunctionById(ctx.module, obj.functionId) : null;
@@ -2197,15 +2783,35 @@ function createProps(deps) {
           }
         }
       }
+      const customVal = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'fields', loc);
+      if (customVal !== undefined) {
+        return fnCwMatch ? D.join(fnCwMatch, customVal, ctx.typeDB) : customVal;
+      }
       const userFn = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, undefined, loc);
-      if (userFn !== undefined) return userFn;
+      if (userFn !== undefined) return fnCwMatch ? D.join(fnCwMatch, userFn, ctx.typeDB) : userFn;
       const db = ctx.typeDB;
       if (db && TDB.lookupMethod(db, 'Function', instr.propName)) {
-        return D.boundMethod('Function', instr.propName, loc);
+        const bm = D.boundMethod('Function', instr.propName, loc);
+        return fnCwMatch ? D.join(fnCwMatch, bm, db) : bm;
       }
-      return functionMemberFallback(ctx, obj, instr.propName, loc);
+      const fb = functionMemberFallback(ctx, obj, instr.propName, loc);
+      return fnCwMatch ? D.join(fnCwMatch, fb, db) : fb;
     }
-    // Mixed OneOf / Top: opaque result.
+    if (obj.kind === D.V.ONE_OF && Array.isArray(obj.values) && obj.values.length > 0) {
+      const parts = [];
+      for (let i = 0; i < obj.values.length; i++) {
+        const val = obj.values[i];
+        if (val === null || val === undefined) continue;
+        let cv = D.concrete(val, typeof val, loc, obj.labels);
+        if (obj.assumptionIds && obj.assumptionIds.length > 0) {
+          cv = D.withAssumptionIds(cv, obj.assumptionIds);
+        }
+        const r = propLookupForVariant(ctx, state, cv, instr, loc);
+        if (r && r.kind !== D.V.BOTTOM) parts.push(r);
+      }
+      return parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom();
+    }
+    // Top: opaque result.
     const a = ctx.assumptions.raise(
       REASONS.UNIMPLEMENTED,
       'property access on ' + obj.kind + ' value not yet modeled',
@@ -2351,6 +2957,133 @@ function createProps(deps) {
     return chain;
   }
 
+  // ECMA-262 §10.1.8.1 OrdinaryGet walks the *current* [[Prototype]] chain:
+  // an intrinsic keeps its spec default parent (`intrinsicDefaultParentId`)
+  // until analysed code replaces it via `Object.setPrototypeOf`,
+  // `Reflect.setPrototypeOf` or the Annex B `__proto__` setter, which record
+  // explicit `proto`/`protos`/`protoUnknown` on the heap cell.
+  // Every object on the [[Prototype]] chain(s) starting at `startIds`, in
+  // breadth-first order, following each heap cell's recorded prototypes (or
+  // the intrinsic / allocation-kind default when none are recorded).
+  // `unknown` is set when some link is a Proxy (§10.5.1 [[GetPrototypeOf]] /
+  // §10.5.8 [[Get]] traps), an unknown [[Prototype]] (`protoUnknown`), or an
+  // untracked non-intrinsic object, so callers must join an opaque value
+  // (`protoOpaque` when recorded) for the unknown suffix of the chain.
+  function dynamicProtoChainIds(ctx, state, startIds) {
+    const db = ctx ? ctx.typeDB : null;
+    const ids = [];
+    const opaques = [];
+    let unknown = false;
+    const seen = new Set();
+    const work = startIds.slice();
+    for (let wi = 0; wi < work.length; wi++) {
+      const id = work[wi];
+      if (id === null) continue;
+      if (typeof id !== 'string') { unknown = true; continue; }
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+      const c = state && state.heap ? D.overlayGet(state.heap, id) : null;
+      if (c && c.kind === 'Proxy') { unknown = true; continue; }
+      if (c && c.protoUnknown) {
+        unknown = true;
+        const po = D.cellMeta(c, 'protoOpaque');
+        if (po && po.kind !== D.V.BOTTOM) opaques.push(po);
+      }
+      if (id === 'builtin:Object.prototype') continue;
+      let next = c ? D.cellProtos(c) : [];
+      if (next.length === 0 && !(c && c.protoUnknown)) {
+        const dp = intrinsicDefaultParentId(db, id);
+        const cp = dp === undefined ? classProtoParentId(state, id) : undefined;
+        if (dp !== undefined) {
+          next = [dp];
+        } else if (cp !== undefined) {
+          // Class body members live in the Class cell's `protoFields`, which
+          // field-map consumers of this chain do not read: report unknown.
+          unknown = true;
+          next = [cp];
+        } else if (c && typeof c.kind === 'string' && /^[A-Z]/.test(c.kind)) {
+          next = [builtinProtoId(c.kind)];
+        } else if (c && c.kind === 'object') {
+          next = ['builtin:Object.prototype'];
+        } else {
+          unknown = true;
+        }
+      }
+      for (let ni = 0; ni < next.length; ni++) work.push(next[ni]);
+    }
+    return { ids, unknown, opaques };
+  }
+
+  // Whether `protoId`'s heap cell records a [[Prototype]] other than its spec
+  // default, i.e. `dynamicProtoChainIds` must replace a static TypeDB chain.
+  function intrinsicProtoReplaced(ctx, state, protoId) {
+    const c = state && state.heap ? D.overlayGet(state.heap, protoId) : null;
+    if (!c) return false;
+    if (c.kind === 'Proxy' || c.protoUnknown) return true;
+    const ps = D.cellProtos(c);
+    if (ps.length === 0) return false;
+    const dp = intrinsicDefaultParentId(ctx ? ctx.typeDB : null, protoId);
+    return !(ps.length === 1 && ps[0] === dp);
+  }
+
+  // Push every value a computed-key read `recv[key]` may inherit from the
+  // objects on the current [[Prototype]] chain starting at `startIds` (own
+  // data fields, `any` / computed-write summaries, accessors as opaque), plus
+  // an opaque value for any unknown link. Returns the walked chain.
+  function pushProtoChainIndexMatches(ctx, state, startIds, key, readPat, out, loc) {
+    const ch = dynamicProtoChainIds(ctx, state, startIds);
+    for (let pi = 0; pi < ch.ids.length; pi++) {
+      const pid = ch.ids[pi];
+      const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
+      if (!pc) continue;
+      if (pc.fields) {
+        for (const pk in pc.fields) {
+          if (readPat && !strPatternMatches(readPat, pk)) continue;
+          if (!numericKeyCouldMatchProp(key, pk)) continue;
+          const fv = pc.fields[pk];
+          if (fv && fv.kind !== D.V.BOTTOM) out.push(tagProtoPollutionRead(ctx, fv, pid, pk, loc));
+        }
+      }
+      const anyV = D.cellMeta(pc, 'any');
+      if (anyV && anyV.kind !== D.V.BOTTOM) out.push(tagProtoPollutionRead(ctx, anyV, pid, null, loc));
+      const pCw = D.cellMeta(pc, 'computedWrite');
+      if (pCw && pCw.kind !== D.V.BOTTOM) {
+        const pCwKey = D.cellMeta(pc, 'computedWriteKey');
+        const pCwPat = pCwKey ? strPatternOfKey(pCwKey) : null;
+        if (!keyDisjointFromPattern(key, readPat, pCwPat)) {
+          out.push(tagProtoPollutionRead(ctx, pCw, pid, null, loc));
+        }
+      }
+      if (pc.getters) {
+        for (const pk in pc.getters) {
+          if (readPat && !strPatternMatches(readPat, pk)) continue;
+          if (!numericKeyCouldMatchProp(key, pk)) continue;
+          out.push(D.opaque([], null, loc));
+        }
+      }
+    }
+    if (ch.unknown) {
+      if (ch.opaques.length === 0) out.push(D.opaque([], null, loc));
+      for (let oi = 0; oi < ch.opaques.length; oi++) {
+        const po = ch.opaques[oi];
+        out.push(D.opaque(po.assumptionIds || [], null, loc, po.labels));
+      }
+    }
+    return ch;
+  }
+
+  // [[Prototype]] chain start of a standard global constructor object whose
+  // own properties live on `dom:global:<Name>` (`gc`): %Function.prototype%
+  // unless analysed code replaced it (an unknown replacement pushes an opaque
+  // member value into `out`).
+  function ctorGlobalProtoStart(gc, out, loc) {
+    if (!gc) return ['builtin:Function.prototype'];
+    if (gc.kind === 'Proxy' || gc.protoUnknown) out.push(D.opaque([], null, loc));
+    const gps = D.cellProtos(gc);
+    return gps.length > 0 ? gps : ['builtin:Function.prototype'];
+  }
+
   // `X.prototype` for a TypeDB constructor / interface global: the
   // instance type is what `new X()` returns, else the declared
   // `builtinName`.
@@ -2480,32 +3213,39 @@ function createProps(deps) {
   }
 
   function inferProtoKeyPaths(targetObjId, targetVariant) {
-    const out = [];
-    const seen = new Set();
-    const pushPath = (arr) => {
+    const byKey = new Map();
+    const pushPath = (arr, coercedNonString) => {
       const k = arr.join('.');
-      if (!seen.has(k)) { seen.add(k); out.push(Object.freeze(arr)); }
+      const prev = byKey.get(k);
+      if (!prev) {
+        byKey.set(k, { keyPath: Object.freeze(arr), keyCoercedNonString: !!coercedNonString });
+      } else if (prev.keyCoercedNonString && !coercedNonString) {
+        // Direct string path is reachable, so non-string coercion is not required.
+        byKey.set(k, { keyPath: prev.keyPath, keyCoercedNonString: false });
+      }
     };
     const pps = targetVariant && Array.isArray(targetVariant._protoPath) ? targetVariant._protoPath : null;
     if (pps && pps.length > 0) {
       for (let i = 0; i < pps.length; i++) {
-        const tag = pps[i];
-        if (tag === '__proto__') pushPath(['__proto__']);
-        else if (tag === 'constructor.prototype') pushPath(['constructor', 'prototype']);
-        else if (tag) pushPath([tag]);
+        const rawTag = pps[i];
+        const coerced = typeof rawTag === 'string' && rawTag.endsWith(':coerced');
+        const tag = coerced ? rawTag.slice(0, -':coerced'.length) : rawTag;
+        if (tag === '__proto__') pushPath(['__proto__'], coerced);
+        else if (tag === 'constructor.prototype') pushPath(['constructor', 'prototype'], coerced);
+        else if (tag) pushPath([tag], coerced);
       }
     }
-    if (out.length === 0 && targetVariant && targetVariant.implicitProtoKey) {
-      if (targetVariant.implicitProtoKey === '__proto__') pushPath(['__proto__']);
-      else if (targetVariant.implicitProtoKey === 'prototype') pushPath(['constructor', 'prototype']);
+    if (byKey.size === 0 && targetVariant && targetVariant.implicitProtoKey) {
+      if (targetVariant.implicitProtoKey === '__proto__') pushPath(['__proto__'], false);
+      else if (targetVariant.implicitProtoKey === 'prototype') pushPath(['constructor', 'prototype'], false);
     }
-    if (out.length === 0) {
+    if (byKey.size === 0) {
       const fallbackName = (typeof targetObjId === 'string' && targetObjId.startsWith('builtin:'))
         ? targetObjId.slice('builtin:'.length)
         : 'Object.prototype';
-      pushPath([fallbackName]);
+      pushPath([fallbackName], false);
     }
-    return out;
+    return Array.from(byKey.values());
   }
 
   // Record provenance whenever a tainted write mutates a built-in prototype
@@ -2527,7 +3267,8 @@ function createProps(deps) {
     const valLabels = Array.from(val.labels);
     const locKey = loc ? (loc.file + ':' + loc.pos) : '';
     for (let ki = 0; ki < keyPaths.length; ki++) {
-      const kp = keyPaths[ki];
+      const kpInfo = keyPaths[ki];
+      const kp = kpInfo.keyPath;
       const dupKey = targetName + '|' + (writeProp || '') + '|' + kp.join('.') + '|' + locKey + '|' + (writeKeySymbol || '');
       let existing = null;
       for (let i = 0; i < list.length; i++) {
@@ -2535,11 +3276,13 @@ function createProps(deps) {
       }
       if (existing) {
         for (let li = 0; li < valLabels.length; li++) existing.valLabels.add(valLabels[li]);
+        if (!kpInfo.keyCoercedNonString) existing.keyCoercedNonString = false;
       } else {
         list.push({
           _key: dupKey,
           target: targetName,
           keyPath: kp,
+          keyCoercedNonString: !!kpInfo.keyCoercedNonString,
           writeProp,
           writeKeySymbol,
           writeLoc: loc || null,
@@ -2566,7 +3309,7 @@ function createProps(deps) {
         if (w.valLabels.has(l)) { labelMatch = true; break; }
       }
       if (!labelMatch) continue;
-      steps.push(Object.freeze({
+      const step = {
         kind: 'prototype-pollution',
         target: w.target,
         property: readProp || w.writeProp || null,
@@ -2574,7 +3317,9 @@ function createProps(deps) {
         writeLoc: w.writeLoc || null,
         readLoc: loc || null,
         writeKeySymbol: w.writeKeySymbol || null,
-      }));
+      };
+      if (w.keyCoercedNonString) step.keyCoercedNonString = true;
+      steps.push(Object.freeze(step));
     }
     if (steps.length === 0) return val;
     return D.withVia(val, steps);
@@ -2598,6 +3343,8 @@ function createProps(deps) {
       if (hit !== undefined) {
         return tagProtoPollutionRead(ctx, hit, protoId, propName, loc);
       }
+      const replaced = !!cell && protoId !== 'builtin:Object.prototype' && intrinsicProtoReplaced(ctx, state, protoId);
+      let cwPart = null;
       if (targetMap === 'fields' && cell && typeof propName === 'string' && propName.length > 0 &&
           !hasSpecMember && propName !== 'constructor' && propName !== '__proto__') {
         const cw = D.cellMeta(cell, 'computedWrite');
@@ -2605,9 +3352,45 @@ function createProps(deps) {
           const cwKey = D.cellMeta(cell, 'computedWriteKey');
           if (cwKeyCouldMatchProp(cwKey, propName)) {
             const taggedCw = tagProtoPollutionRead(ctx, cw, protoId, propName, loc);
-            return D.join(taggedCw, D.concrete(undefined, undefined, null), db);
+            if (!replaced) return D.join(taggedCw, D.concrete(undefined, undefined, null), db);
+            cwPart = taggedCw;
           }
         }
+      }
+      // ECMA-262 §10.1.8.1: once analysed code replaced this intrinsic's
+      // [[Prototype]], the rest of the lookup follows the recorded chain
+      // (joining every candidate link soundly over-approximates shadowing).
+      if (replaced) {
+        const parts = cwPart ? [cwPart] : [];
+        const ch = dynamicProtoChainIds(ctx, state, cell.protoUnknown ? [] : D.cellProtos(cell));
+        for (let ci = 0; ci < ch.ids.length; ci++) {
+          const cid = ch.ids[ci];
+          const cc = D.overlayGet(state.heap, cid);
+          const cHit = D.cellMapGet(cc, targetMap, propName);
+          if (cHit !== undefined) parts.push(tagProtoPollutionRead(ctx, cHit, cid, propName, loc));
+          if (cc && cc.getters && targetMap === 'fields' && hasOwn(cc.getters, propName)) parts.push(D.opaque([], null, loc));
+          const isIntrinsic = cid.startsWith('builtin:') && cid.endsWith('.prototype');
+          const owner = isIntrinsic ? cid.slice(8, -10) : null;
+          const specMember = !!(owner && (propName === 'constructor' || propName === '__proto__' ||
+            (db && typeof propName === 'string' && (TDB.lookupProp(db, owner, propName) || TDB.lookupMethod(db, owner, propName)))));
+          if (specMember && cHit === undefined) parts.push(D.opaque([], null, loc));
+          if (cc && targetMap === 'fields' && !specMember && typeof propName === 'string' && propName.length > 0) {
+            const ccw = D.cellMeta(cc, 'computedWrite');
+            if (ccw && ccw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(cc, 'computedWriteKey'), propName)) {
+              parts.push(tagProtoPollutionRead(ctx, ccw, cid, propName, loc));
+            }
+          }
+        }
+        if (cell.kind === 'Proxy' || cell.protoUnknown || ch.unknown) {
+          const pos = ch.opaques.slice();
+          const po = D.cellMeta(cell, 'protoOpaque');
+          if (po && po.kind !== D.V.BOTTOM) pos.push(po);
+          if (pos.length === 0) parts.push(D.opaque([], null, loc));
+          for (let oi = 0; oi < pos.length; oi++) parts.push(D.opaque(pos[oi].assumptionIds || [], null, loc, pos[oi].labels));
+        }
+        if (parts.length === 0) return undefined;
+        parts.push(D.concrete(undefined, undefined, loc));
+        return D.joinMany(parts, db);
       }
     }
     return undefined;
@@ -2706,6 +3489,14 @@ function createProps(deps) {
         const dk = oRef.key + '\0' + kRef.key;
         if (hasOwn(state.dynIdx, dk)) {
           dynEntry = state.dynIdx[dk];
+          // `_opaqueMetaMutated` is flow-insensitive and may have been set
+          // after the entry was made: JSON-opaque coverage no longer holds.
+          if (ctx._opaqueMetaMutated && dynEntry.coveredObjIds &&
+              dynEntry.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1) {
+            dynEntry = null;
+          }
+        }
+        if (dynEntry) {
           if (!dynEntry.partial) {
             return D.setReg(state, instr.dest, dynEntry.val);
           }
@@ -2752,6 +3543,7 @@ function createProps(deps) {
         if (!v) return null;
         if (v.kind === D.V.OBJECT && v.objId) return v.objId;
         if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') return 'ctor:GlobalObjectCtor';
+        if (isJsonOpaqueCovered(ctx, v)) return D.OPAQUE_JSON_COV_ID;
         if (v.kind === D.V.STR_PATTERN) return 'prim:String';
         if (v.kind === D.V.INTERVAL) return 'prim:Number';
         if (v.kind === D.V.OPAQUE && !v.domCell && v.typeName && PRIMITIVE_OPAQUE_TYPES.has(v.typeName)) {
@@ -2788,12 +3580,22 @@ function createProps(deps) {
     }
     const singleCovId = dynEntry && dynEntry.coveredObjIds
       ? ((obj && obj.kind === D.V.OBJECT && obj.objId) ? obj.objId
-        : (obj && obj.kind === D.V.OPAQUE && obj.typeName === 'GlobalObjectCtor' ? 'ctor:GlobalObjectCtor' : null))
+        : (obj && obj.kind === D.V.OPAQUE && obj.typeName === 'GlobalObjectCtor' ? 'ctor:GlobalObjectCtor'
+          : (isJsonOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_COV_ID : null)))
       : null;
     if (singleCovId && dynEntry.coveredObjIds.indexOf(singleCovId) !== -1) {
       return D.setReg(state, instr.dest, dynEntry.val);
     }
     return await indexLookupForVariant(ctx, state, obj, instr, loc, key);
+  }
+
+  // A JSON-decoded opaque Object/Array receiver whose pure reads a `dynIdx`
+  // entry may cover (mirrors `dynIdxKeyAndMeta`'s `OPAQUE_JSON_COV_ID` case).
+  function isJsonOpaqueCovered(ctx, v) {
+    return !!(v && v.kind === D.V.OPAQUE && v.jsonDecoded && !v.domCell &&
+      !(v.typeNames && v.typeNames.size > 1) &&
+      (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array') &&
+      !(ctx && ctx._opaqueMetaMutated));
   }
 
   // Resolve a computed index read against a single (non-disjunct)
@@ -2888,6 +3690,9 @@ function createProps(deps) {
         (exactKStr !== null || (key.kind === D.V.OPAQUE && key.typeName === 'Symbol'))) {
       const isSymKey = key.kind === D.V.OPAQUE && key.typeName === 'Symbol';
       const keyStr = isSymKey ? (key.symbolName || 'any') : exactKStr;
+      const cell1 = state.heap ? D.overlayGet(state.heap, obj.objId) : null;
+      const keyInBounds1 = !isSymKey && /^\d+$/.test(keyStr) &&
+        isKeyInBoundsForDenseArray(ctx, cell1, obj.objId, instr.object, key);
       const getters = accessorClosures(state, obj, 'get', keyStr, isSymKey ? 'symbol' : 'field');
       if (getters.length > 0) {
         let joined = null;
@@ -2906,6 +3711,7 @@ function createProps(deps) {
             propName: keyStr,
             propKind: isSymKey ? 'symbol' : undefined,
             dest: instr.dest,
+            keyInBounds: keyInBounds1,
           }, loc);
           if (fv && fv.kind !== D.V.BOTTOM) {
             joined = joined ? D.join(joined, fv) : fv;
@@ -2918,6 +3724,7 @@ function createProps(deps) {
         propName: keyStr,
         propKind: isSymKey ? 'symbol' : undefined,
         dest: instr.dest,
+        keyInBounds: keyInBounds1,
       }, loc);
       return D.setReg(state, instr.dest, v);
     }
@@ -2965,6 +3772,41 @@ function createProps(deps) {
       }, loc);
       return D.setReg(state, instr.dest, v);
     }
+    if (obj && obj.kind === D.V.ONE_OF && Array.isArray(obj.values) && obj.values.length > 0 && key &&
+        (exactKStr !== null || (key.kind === D.V.OPAQUE && key.typeName === 'Symbol'))) {
+      const isSymKey = key.kind === D.V.OPAQUE && key.typeName === 'Symbol';
+      const parts = [];
+      let sawNullish = false;
+      for (let i = 0; i < obj.values.length; i++) {
+        const val = obj.values[i];
+        if (val === null || val === undefined) { sawNullish = true; continue; }
+        if (!isSymKey && typeof val === 'string') {
+          const idx = Number(exactKStr);
+          if (Number.isInteger(idx) && idx >= 0 && idx < val.length && String(idx) === exactKStr) {
+            let ch = D.concrete(val[idx], 'string', loc, obj.labels);
+            if (obj.assumptionIds && obj.assumptionIds.length > 0) ch = D.withAssumptionIds(ch, obj.assumptionIds);
+            parts.push(ch);
+            continue;
+          }
+        }
+        let cv = D.concrete(val, typeof val, loc, obj.labels);
+        if (obj.assumptionIds && obj.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, obj.assumptionIds);
+        const r = propLookupForVariant(ctx, state, cv, {
+          object: instr.object,
+          propName: isSymKey ? (key.symbolName || 'any') : exactKStr,
+          propKind: isSymKey ? 'symbol' : undefined,
+          dest: instr.dest,
+        }, loc);
+        if (r && r.kind !== D.V.BOTTOM) parts.push(r);
+      }
+      if (sawNullish) {
+        if (parts.length === 0) {
+          return D.setReg(markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), instr.dest, D.bottom());
+        }
+        state = markMayThrow(state);
+      }
+      return D.setReg(state, instr.dest, parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom());
+    }
     if (obj && obj.kind === D.V.CONCRETE && typeof obj.value === 'string' && key) {
       const kPat = strPatternOfKey(key);
       if (kPat && !builtinProtoHasUnknown(state, 'String')) {
@@ -2984,10 +3826,13 @@ function createProps(deps) {
           }
         }
         if (!canMatch && state.heap) {
-          const protoIds = ['builtin:String.prototype', 'builtin:Object.prototype'];
+          const strChain = dynamicProtoChainIds(ctx, state, ['builtin:String.prototype']);
+          if (strChain.unknown) canMatch = true;
+          const protoIds = strChain.ids;
           for (let pi = 0; pi < protoIds.length && !canMatch; pi++) {
             const pc = D.overlayGet(state.heap, protoIds[pi]);
             if (!pc) continue;
+            if (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'computedWrite')) { canMatch = true; break; }
             if (pc.fields) {
               for (const pk in pc.fields) {
                 if (strPatternMatches(kPat, pk)) { canMatch = true; break; }
@@ -3028,10 +3873,202 @@ function createProps(deps) {
     // precise as the lattice allows and produce the exact set
     // of values the read can return.
     if (obj && obj.kind === D.V.OBJECT) {
+      // ECMA-262 §§20.1.3, 20.2.3, 23.1.3, 22.1.3, 21.1.3, 20.3.3:
+      // Closed standard built-in prototypes (`Object.prototype`, `Function.prototype`,
+      // `Array.prototype`, `String.prototype`, `Number.prototype`, `Boolean.prototype`)
+      // have well-defined built-in members even before any user write allocates a
+      // heap cell for them. Handle dynamic non-Symbol indexing directly so
+      // `Object.prototype[k]` / `Function.prototype[k]` never fall through to an
+      // untyped `Opaque(null)` with `REASONS.UNIMPLEMENTED`.
+      if (typeof obj.objId === 'string' && obj.objId.startsWith('builtin:') &&
+          obj.objId.endsWith('.prototype')) {
+        const bpType = obj.objId.slice('builtin:'.length, -'.prototype'.length);
+        const STD_CLOSED_PROTOS = {
+          Object: true, Function: true, Array: true, String: true, Number: true, Boolean: true,
+        };
+        if (hasOwn(STD_CLOSED_PROTOS, bpType) && key && key.kind !== D.V.BOTTOM) {
+          if (key.kind === D.V.ONE_OF && Array.isArray(key.values)) {
+            const collected = [];
+            let newState = state;
+            for (const kv of key.values) {
+              const ks = String(kv);
+              const getters = accessorClosures(newState, obj, 'get', ks, 'field');
+              if (getters.length > 0) {
+                for (const getter of getters) {
+                  const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
+                  newState = r.state;
+                  collected.push(r.value || D.concrete(undefined, undefined, loc));
+                }
+                if (getters.mayMiss) {
+                  collected.push(propLookupForVariant(ctx, newState, obj, {
+                    object: instr.object, propName: ks, dest: instr.dest,
+                  }, loc));
+                }
+              } else {
+                collected.push(propLookupForVariant(ctx, newState, obj, {
+                  object: instr.object, propName: ks, dest: instr.dest,
+                }, loc));
+              }
+            }
+            if (collected.length > 0) {
+              const joined = D.joinMany(collected, ctx.typeDB);
+              if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(newState, instr.dest, joined);
+            }
+          }
+          const keyCouldBeSymBp = !D.disjunctVariants(key).every(kv => kv && (
+            (kv.kind === D.V.CONCRETE && typeof kv.value !== 'symbol') ||
+            (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.every(x => typeof x !== 'symbol')) ||
+            kv.kind === D.V.INTERVAL || kv.kind === D.V.STR_PATTERN ||
+            (kv.kind === D.V.OPAQUE && (
+              kv.jsonDecoded || (kv.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated)) ||
+              kv.typeName === 'String' || kv.typeName === 'string' ||
+              kv.typeName === 'Number' || kv.typeName === 'number' ||
+              kv.typeName === 'Boolean' || kv.typeName === 'boolean' ||
+              kv.typeName === 'BigInt' || kv.typeName === 'bigint' ||
+              kv.typeName === 'Object' || kv.typeName === 'Array' || kv.typeName === 'Function'
+            ))
+          ));
+          {
+            const readPatBp = strPatternOfKey(key);
+            const out = [D.concrete(undefined, undefined, loc)];
+            if (!isDefinitelyNumberVal(key)) {
+              out.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc), { jsonOrProto: true })));
+            }
+            if (keyCouldBeSymBp && bpType === 'Array') {
+              out.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Object', loc), { notArray: true })));
+            }
+            if (keyCouldBeSpecial(key, 'constructor', '!constructor') &&
+                (!readPatBp || strPatternMatches(readPatBp, 'constructor')) &&
+                numericKeyCouldMatchProp(key, 'constructor')) {
+              const ctorV = builtinCtorValue(ctx, bpType, loc);
+              if (ctorV) out.push(ctorV);
+            }
+            if (keyCouldBeSpecial(key, '__proto__', '!__proto__') &&
+                (!readPatBp || strPatternMatches(readPatBp, '__proto__')) &&
+                numericKeyCouldMatchProp(key, '__proto__')) {
+              // §10.1.1 [[GetPrototypeOf]] of the intrinsic reflects any
+              // setPrototypeOf / Annex B `__proto__` mutation recorded on its cell.
+              const bpCell = state.heap ? D.overlayGet(state.heap, obj.objId) : null;
+              const bpProtos = bpCell ? D.cellProtos(bpCell) : [];
+              if (bpCell && (bpProtos.length > 0 || bpCell.protoUnknown || bpCell.nullProto)) {
+                for (let bpi = 0; bpi < bpProtos.length; bpi++) {
+                  out.push(bpProtos[bpi] === null
+                    ? D.concrete(null, 'null', loc)
+                    : D.withProtoPath(D.objectRef(bpProtos[bpi], protoRefTypeName(state, bpProtos[bpi]), loc), ['__proto__']));
+                }
+                if (bpCell.nullProto) out.push(D.concrete(null, 'null', loc));
+                if (bpCell.protoUnknown) {
+                  const bpPo = D.cellMeta(bpCell, 'protoOpaque');
+                  out.push((bpPo && bpPo.kind !== D.V.BOTTOM) ? D.withProtoPath(bpPo, ['__proto__']) : D.opaque([], null, loc));
+                }
+              } else if (bpType === 'Object') {
+                out.push(D.concrete(null, 'null', loc));
+              } else {
+                out.push(D.withProtoPath(D.objectRef('builtin:Object.prototype', 'Object', loc), ['__proto__']));
+              }
+            }
+            if ((bpType === 'Function' || bpType === 'Array' || bpType === 'String') &&
+                (!readPatBp || strPatternMatches(readPatBp, 'length')) &&
+                numericKeyCouldMatchProp(key, 'length')) {
+              out.push(D.concrete(0, 'number', loc));
+            }
+            if (bpType === 'Function' &&
+                (!readPatBp || strPatternMatches(readPatBp, 'name')) &&
+                numericKeyCouldMatchProp(key, 'name')) {
+              out.push(D.concrete('', 'string', loc));
+            }
+            const bpQueue = [obj.objId];
+            if (bpType !== 'Object') bpQueue.push('builtin:Object.prototype');
+            const bpVisited = new Set(bpQueue);
+            for (let bqi = 0; bqi < bpQueue.length; bqi++) {
+              const pid = bpQueue[bqi];
+              const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
+              if (!pc) continue;
+              const isBuiltinPid = typeof pid === 'string' && pid.startsWith('builtin:');
+              if (D.cellMeta(pc, 'hasAccessor')) {
+                out.push(D.opaque([], null, loc));
+              } else if (pc.protoUnknown) {
+                const pcPo = D.cellMeta(pc, 'protoOpaque');
+                if (pcPo && pcPo.kind !== D.V.BOTTOM && !keyCouldBeSymBp &&
+                    !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+                    valueStaysInJsonClosure(state, pcPo, true) &&
+                    protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
+                    protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
+                    protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
+                    protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
+                    protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
+                    protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)) {
+                  out.push(Object.freeze(Object.assign({}, D.opaque([], null, loc, pcPo.labels), { jsonOrProto: true })));
+                } else {
+                  out.push(D.opaque([], null, loc));
+                }
+              }
+              if (pc.fields) {
+                for (const pk in pc.fields) {
+                  if (readPatBp && !strPatternMatches(readPatBp, pk)) continue;
+                  if (!numericKeyCouldMatchProp(key, pk)) continue;
+                  if (!cwKeyCouldMatchProp(key, pk)) continue;
+                  const fv = pc.fields[pk];
+                  if (fv && fv.kind !== D.V.BOTTOM) {
+                    out.push(isBuiltinPid ? tagProtoPollutionRead(ctx, fv, pid, pk, loc) : fv);
+                  }
+                }
+              }
+              if (pc.getters) {
+                for (const pk in pc.getters) {
+                  if (readPatBp && !strPatternMatches(readPatBp, pk)) continue;
+                  if (!numericKeyCouldMatchProp(key, pk)) continue;
+                  if (!cwKeyCouldMatchProp(key, pk)) continue;
+                  out.push(D.opaque([], null, loc));
+                }
+              }
+              const pOpaqueSrc = D.cellMeta(pc, 'opaqueSource');
+              if (pOpaqueSrc && pOpaqueSrc.kind !== D.V.BOTTOM) {
+                out.push(isBuiltinPid ? tagProtoPollutionRead(ctx, pOpaqueSrc, pid, null, loc) : pOpaqueSrc);
+              }
+              const pAny = D.cellMeta(pc, 'any');
+              if (pAny && pAny.kind !== D.V.BOTTOM) {
+                out.push(isBuiltinPid ? tagProtoPollutionRead(ctx, pAny, pid, null, loc) : pAny);
+              }
+              const pCw = D.cellMeta(pc, 'computedWrite');
+              if (pCw && pCw.kind !== D.V.BOTTOM) {
+                const pCwKey = D.cellMeta(pc, 'computedWriteKey');
+                const pCwPat = pCwKey ? strPatternOfKey(pCwKey) : null;
+                if (!keyDisjointFromPattern(key, readPatBp, pCwPat)) {
+                  out.push(isBuiltinPid ? tagProtoPollutionRead(ctx, pCw, pid, null, loc) : pCw);
+                }
+              }
+              if (keyCouldBeSymBp) {
+                if (pc.symbols) {
+                  for (const sk in pc.symbols) {
+                    const sv = pc.symbols[sk];
+                    if (sv && sv.kind !== D.V.BOTTOM) out.push(sv);
+                  }
+                }
+                if (pc.symbolGetters && Object.keys(pc.symbolGetters).length > 0) {
+                  out.push(D.opaque([], null, loc));
+                }
+                const pAnySym = D.cellMeta(pc, 'anySymbol');
+                if (pAnySym && pAnySym.kind !== D.V.BOTTOM) out.push(pAnySym);
+              }
+              const nextProtos = D.cellProtos(pc);
+              for (let npi = 0; npi < nextProtos.length; npi++) {
+                const np = nextProtos[npi];
+                if (np && !bpVisited.has(np)) { bpVisited.add(np); bpQueue.push(np); }
+              }
+            }
+            return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
+          }
+        }
+      }
       const cell = D.overlayGet(state.heap, obj.objId);
       if (cell && cell.fields) {
+        const keyInBoundsDense = isKeyInBoundsForDenseArray(ctx, cell, obj.objId, instr.object, key);
         const lookup = (keyStr) => propLookupForVariant(ctx, state, obj, {
-          object: instr.object, propName: keyStr, dest: instr.dest,
+          object: instr.object,
+          propName: keyStr,
+          dest: instr.dest,
+          keyInBounds: keyInBoundsDense && /^\d+$/.test(keyStr),
         }, loc);
 
         // Case 2: OneOf key.
@@ -3083,12 +4120,15 @@ function createProps(deps) {
             ? D.cellMeta(cell, 'any') : null;
           if (cellAny) collected.push(cellAny);
           const maxFieldKey = highestNumericKey(cell.fields);
-          const rangeSpansMissing =
+          const coveredInBounds = keyInBoundsDense && collected.length > 0 &&
+            (!!cellAny || !!cell.denseBounded || (maxFieldKey !== null && key.lo >= 0 && key.hi <= maxFieldKey));
+          const rangeSpansMissing = !coveredInBounds && (
             maxFieldKey === null ||
             key.lo < 0 ||
             key.hi > maxFieldKey ||
             (Number.isFinite(key.lo) && Number.isFinite(key.hi) &&
-              (Math.floor(key.hi) - Math.ceil(key.lo) + 1) > inRangeCount);
+              (Math.floor(key.hi) - Math.ceil(key.lo) + 1) > inRangeCount)
+          );
           if (rangeSpansMissing) {
             collected.push(D.concrete(undefined, undefined, loc));
           }
@@ -3154,6 +4194,48 @@ function createProps(deps) {
           }
           return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
         }
+        // ECMA-262 §10.4.5.4 (`TypedArray.[[Get]]`): canonical numeric index
+        // reads on a TypedArray NEVER delegate to `[[Prototype]]`; valid
+        // integer indices return the element (Number/BigInt) and out-of-bounds
+        // or non-integer numeric indices return `undefined`.
+        if (cell.kind === 'TypedArray' && key && key.kind !== D.V.BOTTOM) {
+          const isNumVariant = (kv) => {
+            if (!kv || kv.kind === D.V.BOTTOM) return true;
+            if (kv.kind === D.V.INTERVAL) return true;
+            if (kv.kind === D.V.CONCRETE) return typeof kv.value === 'number';
+            if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+              return kv.values.every(x => typeof x === 'number');
+            }
+            if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+            return false;
+          };
+          if (D.disjunctVariants(key).every(isNumVariant)) {
+            const taCollected = [];
+            for (const k in cell.fields) {
+              if (!/^\d+$/.test(k)) continue;
+              const fv = cell.fields[k];
+              if (fv && fv.kind !== D.V.BOTTOM) taCollected.push(fv);
+            }
+            const taAny = D.cellMeta(cell, 'any');
+            if (taAny && taAny.kind !== D.V.BOTTOM) taCollected.push(taAny);
+            if (cell.fields && cell.fields.buffer && cell.fields.buffer.kind === D.V.OBJECT && cell.fields.buffer.objId) {
+              const bc = D.overlayGet(state.heap, cell.fields.buffer.objId);
+              if (bc && bc.kind === 'ArrayBuffer') {
+                const bAny = D.cellMeta(bc, 'any');
+                const bWriter = D.cellMeta(bc, 'writer');
+                const exclusiveSelf = !!(bWriter && bWriter.kind === D.V.CONCRETE && bWriter.value === obj.objId);
+                if (!exclusiveSelf && bAny && bAny.kind !== D.V.BOTTOM) taCollected.push(bAny);
+              }
+            }
+            if (taCollected.length === 0) {
+              const elemType = (obj.typeName === 'BigInt64Array' || obj.typeName === 'BigUint64Array')
+                ? 'BigInt' : 'Number';
+              taCollected.push(D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels));
+            }
+            taCollected.push(D.concrete(undefined, undefined, loc));
+            return D.setReg(state, instr.dest, D.joinMany(taCollected, ctx.typeDB));
+          }
+        }
         const isArrayCell = cell.kind === 'Array' || cell.kind === 'Arguments' || obj.typeName === 'Array';
         const readKeyPat = strPatternOfKey(key);
         const collected = [];
@@ -3218,27 +4300,51 @@ function createProps(deps) {
                     kv.typeName === 'BigInt' || kv.typeName === 'bigint')) return true;
                 return false;
               }));
-            const tagImplicit = (v, ipk) => {
-              const withPath = D.withProtoPath(v, [ipk]);
+            const keyMatchesOnlyCoerced = (propName, guardFact, skipForIn) => {
+              const strExcl = '!str:' + propName;
+              let matched = false;
+              for (let ki = 0; ki < keyVariantsForProto.length; ki++) {
+                const kv = keyVariantsForProto[ki];
+                if ((skipForIn && isForInKeyVariant(kv)) || !keyCouldBeSpecial(kv, propName, guardFact)) continue;
+                matched = true;
+                const exclDirect = !!(
+                  (kv.sanitizedFor && kv.sanitizedFor.has(strExcl)) ||
+                  kv.kind === D.V.OBJECT ||
+                  (kv.kind === D.V.OPAQUE && kv.typeName && kv.typeName !== 'String' && kv.typeName !== 'string')
+                );
+                if (!exclDirect) return false;
+              }
+              return matched;
+            };
+            const tagImplicit = (v, ipk, coercedOnly) => {
+              const withPath = D.withProtoPath(v, [coercedOnly ? ipk + ':coerced' : ipk]);
               return keyIsPrim ? Object.freeze(Object.assign({}, withPath, { implicitProtoKey: ipk })) : withPath;
             };
             if (!(cell.fields && hasOwn(cell.fields, '__proto__')) &&
                 nonOwnKeyCouldBeSpecial('__proto__', '!__proto__', !protoEnumHas('__proto__'))) {
+              const protoCoerced = keyMatchesOnlyCoerced('__proto__', '!__proto__', !protoEnumHas('__proto__'));
               if (protos.length > 0) {
                 for (let pi = 0; pi < protos.length; pi++) {
                   if (protos[pi] !== null) {
-                    collected.push(tagImplicit(D.objectRef(protos[pi], protoRefTypeName(state, protos[pi]), loc), '__proto__'));
+                    collected.push(tagImplicit(D.objectRef(protos[pi], protoRefTypeName(state, protos[pi]), loc), '__proto__', protoCoerced));
                   }
                 }
-                if (cell.protoUnknown) collected.push(tagImplicit(D.objectRef(defProto, defProtoType, loc), '__proto__'));
+                if (cell.protoUnknown) collected.push(tagImplicit(D.objectRef(defProto, defProtoType, loc), '__proto__', protoCoerced));
               } else {
-                collected.push(tagImplicit(D.objectRef(defProto, defProtoType, loc), '__proto__'));
+                collected.push(tagImplicit(D.objectRef(defProto, defProtoType, loc), '__proto__', protoCoerced));
+              }
+              if (cell.protoUnknown) {
+                // §10.1.1: an opaque [[Prototype]] (closure / `Object` / opaque
+                // value from setPrototypeOf) is returned by the `__proto__` getter.
+                const cpoP = D.cellMeta(cell, 'protoOpaque');
+                collected.push(tagImplicit((cpoP && cpoP.kind !== D.V.BOTTOM) ? cpoP : D.opaque([], null, loc), '__proto__', protoCoerced));
               }
             }
             if (!(cell.fields && hasOwn(cell.fields, 'constructor')) &&
                 nonOwnKeyCouldBeSpecial('constructor', '!constructor', !protoEnumHas('constructor')) &&
                 (protos.length === 0 || cell.protoUnknown || protos.indexOf(defProto) !== -1)) {
-              collected.push(tagImplicit(D.opaque([], defCtorType, loc), 'constructor'));
+              const ctorCoerced = keyMatchesOnlyCoerced('constructor', '!constructor', !protoEnumHas('constructor'));
+              collected.push(tagImplicit(D.opaque([], defCtorType, loc), 'constructor', ctorCoerced));
             }
           }
           // ECMA-262 §10.1.8 (OrdinaryGet): dynamic `obj[key]` walks the full
@@ -3261,13 +4367,24 @@ function createProps(deps) {
             }
             const keyIsForInOfObj = keyVariantsForProto.length > 0 &&
               keyVariantsForProto.every(isForInKeyVariant);
-            let anyProtoUnknown = !!cell.protoUnknown;
+            let anyProtoUnknownUnbounded = false;
+            let protoOpaqueAcc = null;
+            const noteProtoUnknownCell = (uc) => {
+              if (!uc || !uc.protoUnknown) return;
+              const po = D.cellMeta(uc, 'protoOpaque');
+              if (po && po.kind !== D.V.BOTTOM) {
+                protoOpaqueAcc = protoOpaqueAcc ? D.join(protoOpaqueAcc, po, ctx.typeDB) : po;
+              } else {
+                anyProtoUnknownUnbounded = true;
+              }
+            };
+            noteProtoUnknownCell(cell);
             for (let qi = 0; qi < pQueue.length; qi++) {
               const pid = pQueue[qi];
               const pc = D.overlayGet(state.heap, pid);
               if (!pc) continue;
               const isBuiltinPid = typeof pid === 'string' && pid.startsWith('builtin:');
-              if (pc.protoUnknown) anyProtoUnknown = true;
+              if (pc.protoUnknown) noteProtoUnknownCell(pc);
               if (pc.fields) {
                 for (const pk in pc.fields) {
                   if (keyIsForInOfObj && pc.nonEnum && pc.nonEnum.has(pk)) continue;
@@ -3308,7 +4425,24 @@ function createProps(deps) {
                 enqueueProto('builtin:Object.prototype');
               }
             }
-            if (anyProtoUnknown) collected.push(D.opaque([], null, loc));
+            if (anyProtoUnknownUnbounded) {
+              collected.push(D.opaque([], null, loc));
+            } else if (protoOpaqueAcc) {
+              const keyMayBeSym = !!(key && key.kind !== D.V.BOTTOM &&
+                D.disjunctVariants(key).some(kv => kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol'));
+              if (!keyMayBeSym && !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+                  valueStaysInJsonClosure(state, protoOpaqueAcc, true) &&
+                  protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
+                  protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
+                  protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
+                  protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
+                  protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
+                  protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)) {
+                collected.push(Object.freeze(Object.assign({}, D.opaque([], null, loc, protoOpaqueAcc.labels), { jsonOrProto: true })));
+              } else {
+                collected.push(D.opaque([], null, loc, protoOpaqueAcc.labels));
+              }
+            }
           }
         }
         const metaOpaqueSrc = D.cellMeta(cell, 'opaqueSource');
@@ -3333,10 +4467,14 @@ function createProps(deps) {
           const withIds = D.withAssumptionIds(joined, [a.id]);
           return D.setReg(state, instr.dest, withIds);
         }
-        // Empty array / plain object cell with no data fields and no custom
-        // prototype: reading an arbitrary index yields `undefined` (matching
-        // the non-empty case above where known fields union with `undefined`).
-        if ((isArrayCell || ((cell.kind === 'Object' || cell.kind === 'object') && !cell.proto && !cell.protos)) &&
+        if ((cell.kind === 'String' || cell.kind === 'Number' || cell.kind === 'Boolean') &&
+            !builtinProtoHasOpaqueMeta(state, cell.kind)) {
+          const boxPrim = primIndexLookup(ctx, state, obj, cell.kind, key, loc);
+          if (boxPrim) return D.setReg(state, instr.dest, boxPrim);
+        }
+        // Empty array / plain object cell with no matching own or inherited
+        // properties after walking the prototype chain yields `undefined`.
+        if ((isArrayCell || ((cell.kind === 'Object' || cell.kind === 'object') && !cell.protoUnknown)) &&
             !(obj.labels && obj.labels.size > 0)) {
           return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
         }
@@ -3362,6 +4500,18 @@ function createProps(deps) {
         if (forInKeySourceSym) ex._keySourceSym = forInKeySourceSym;
         return Object.freeze(Object.assign({}, v, ex));
       };
+      // Symbol-keyed read on an Opaque receiver (`o[Symbol.toStringTag]`,
+      // `o[Symbol.iterator]`): route through propLookupForVariant's symbol
+      // namespace identically to OBJECT/CLOSURE/CONCRETE receivers.
+      if (key && key.kind === D.V.OPAQUE && key.typeName === 'Symbol') {
+        const v = propLookupForVariant(ctx, state, obj, {
+          object: instr.object,
+          propName: key.symbolName || 'any',
+          propKind: 'symbol',
+          dest: instr.dest,
+        }, loc);
+        return D.setReg(state, instr.dest, v);
+      }
       // Concrete key on an Opaque receiver: numeric indexing on a typed
       // iterable (`NodeList[0]`, `HTMLCollection[0]`, `FileList[0]`)
       // yields `iteratesType`; named property access (`document["cookie"]`,
@@ -3458,16 +4608,7 @@ function createProps(deps) {
           const untrackedVal = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, key, null);
           if (untrackedVal && untrackedVal.kind !== D.V.BOTTOM) out.push(untrackedVal);
           if (state.heap) {
-            const protoIds = ['builtin:Function.prototype', 'builtin:Object.prototype'];
-            for (let pi = 0; pi < protoIds.length; pi++) {
-              const pc = D.overlayGet(state.heap, protoIds[pi]);
-              if (!pc || !pc.fields) continue;
-              for (const pk in pc.fields) {
-                if (!numericKeyCouldMatchProp(key, pk)) continue;
-                const fv = pc.fields[pk];
-                if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
-              }
-            }
+            pushProtoChainIndexMatches(ctx, state, ctorGlobalProtoStart(gc, out, loc), key, null, out, loc);
           }
           return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
         }
@@ -3507,50 +4648,16 @@ function createProps(deps) {
           : (obj.formula && obj.formula.symName ? obj.formula.symName : null);
         if (srcSym) fallbackVal = Object.freeze(Object.assign({}, fallbackVal, { _keySourceSym: srcSym }));
       }
-      if ((obj.jsonDecoded || obj.jsonOrProto) && !(ctx && ctx._opaqueMetaMutated) && !elemType) {
+      if ((obj.jsonDecoded || obj.jsonOrProto) && !elemType) {
         const recvRefTok = (instr && instr.object != null)
           ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
           : null;
-        const valIsJsonOrPrim = (v, allowFn) => {
-          if (!v || v.kind === D.V.BOTTOM) return true;
-          return D.disjunctVariants(v).every(vv => {
-            if (!vv || vv.kind === D.V.BOTTOM) return true;
-            if (vv.kind === D.V.CONCRETE) return vv.value === null || (typeof vv.value !== 'object' && typeof vv.value !== 'function');
-            if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) return true;
-            if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
-              return vv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
-            }
-            if (allowFn && (vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD || vv.boundCall)) return true;
-            if (vv.kind === D.V.OPAQUE && (
-                vv.jsonDecoded || (allowFn && vv.jsonOrProto) ||
-                vv.typeName === 'String' || vv.typeName === 'Number' || vv.typeName === 'Boolean' ||
-                (allowFn && (vv.typeName === 'Function' || vv.typeName === 'GlobalObjectCtor' || vv.typeName === 'GlobalArrayCtor')))) {
-              return true;
-            }
-            if (allowFn && vv.kind === D.V.OBJECT && (vv.objId === 'builtin:Object.prototype' || vv.objId === 'builtin:Array.prototype')) {
-              return true;
-            }
-            return false;
-          });
-        };
-        const protoOnlyJson = (pid, enumOnly, allowFn) => {
-          const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
-          if (!pc) return true;
-          if (pc.getters && Object.keys(pc.getters).length > 0) return false;
-          if (D.cellMeta(pc, 'any') && !valIsJsonOrPrim(D.cellMeta(pc, 'any'), allowFn)) return false;
-          if (D.cellMeta(pc, 'computedWrite') && !valIsJsonOrPrim(D.cellMeta(pc, 'computedWrite'), allowFn)) return false;
-          if (pc.fields) {
-            for (const fk in pc.fields) {
-              if (enumOnly && pc.nonEnum && pc.nonEnum.has(fk)) continue;
-              if (!valIsJsonOrPrim(pc.fields[fk], allowFn)) return false;
-            }
-          }
-          return true;
-        };
-        const keyIsForInJson = !!(obj.jsonDecoded && recvRefTok && key && key.kind !== D.V.BOTTOM &&
+        const keyIsForInJson = !!(obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) && recvRefTok && key && key.kind !== D.V.BOTTOM &&
           D.disjunctVariants(key).every(kv => kv && kv.forInOf && kv.forInOf.has(recvRefTok)) &&
-          protoOnlyJson('builtin:Object.prototype', true, false) && protoOnlyJson('builtin:Array.prototype', true, false));
-        const keyIsOwnOrNum = !!(obj.jsonDecoded && key && key.kind !== D.V.BOTTOM && (
+          protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', true, false) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', true, false));
+        const keyIsOwnOrNum = !!(obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+          key && key.kind !== D.V.BOTTOM && (
           key.kind === D.V.INTERVAL ||
           (key.kind === D.V.OPAQUE && key.typeName === 'Number') ||
           keyIsForInJson ||
@@ -3558,18 +4665,183 @@ function createProps(deps) {
         ));
         if (keyIsOwnOrNum) {
           fallbackVal = Object.freeze(Object.assign({}, fallbackVal, { jsonDecoded: true }));
-        } else if ((obj.typeName === 'Object' || obj.typeName === 'Array' || obj.typeName === 'Function') &&
+        } else if (!(ctx && ctx._opaqueJsonOrProtoMutated) &&
+            (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array' || obj.typeName === 'Function') &&
             key && key.kind !== D.V.BOTTOM &&
             !D.disjunctVariants(key).some(kv => kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol') &&
-            protoOnlyJson('builtin:Object.prototype', false, true) &&
-            protoOnlyJson('builtin:Array.prototype', false, true) &&
-            protoOnlyJson('builtin:Function.prototype', false, true)) {
+            protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
+            protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
+            protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
+            (obj.typeName ? true : (
+              protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
+              protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
+              protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)))) {
           fallbackVal = Object.freeze(Object.assign({}, fallbackVal, { jsonOrProto: true }));
         }
       }
-      // ECMA-262 §20.1.2.15: dynamically indexing `%Object%` (`obj.constructor[key]`)
-      // with an unguarded attacker-controlled key that can equal `'prototype'`
-      // resolves `Object.prototype`.
+      // ECMA-262 §20.1.2 / §23.1.2 / §20.2.2: closed standard built-in
+      // constructors (`Object`, `Array`, `Function`, `String`, `Number`,
+      // `Boolean`) have own static methods (`Function`), `name` (`string`),
+      // `length` (`number`), `prototype` (`builtin:<Inst>.prototype`),
+      // `Number` numeric constants, inherited `Function.prototype` /
+      // `Object.prototype` members, and any user writes on `dom:global:<Name>`
+      // or the prototype chain — never an untyped arbitrary object.
+      const CLOSED_CTOR_META = {
+        GlobalObjectCtor:   { name: 'Object',   inst: 'Object',   numConsts: false },
+        GlobalArrayCtor:    { name: 'Array',    inst: 'Array',    numConsts: false },
+        GlobalFunctionCtor: { name: 'Function', inst: 'Function', numConsts: false },
+        GlobalStringCtor:   { name: 'String',   inst: 'String',   numConsts: false },
+        GlobalNumberCtor:   { name: 'Number',   inst: 'Number',   numConsts: true  },
+        GlobalBooleanCtor:  { name: 'Boolean',  inst: 'Boolean',  numConsts: false },
+      };
+      if (obj.typeName && hasOwn(CLOSED_CTOR_META, obj.typeName) && !elemType) {
+        const cm = CLOSED_CTOR_META[obj.typeName];
+        const gc = state.heap ? D.overlayGet(state.heap, 'dom:global:' + cm.name) : null;
+        const fpc = state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+        const opc = state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+        const cellHasOpaqueAccess = (c) => !!(c && (
+          D.cellMeta(c, 'hasAccessor') || D.cellMeta(c, 'opaqueSource') ||
+          (c.getters && Object.keys(c.getters).length > 0) ||
+          (c.symbolGetters && Object.keys(c.symbolGetters).length > 0)
+        ));
+        if (!cellHasOpaqueAccess(gc) && !cellHasOpaqueAccess(fpc) && !cellHasOpaqueAccess(opc)) {
+          const readPatC = strPatternOfKey(key);
+          const keyCouldBeSym = !!(key && key.kind !== D.V.BOTTOM &&
+            D.disjunctVariants(key).some(kv => kv && (kv.kind === D.V.TOP ||
+              (kv.kind === D.V.OPAQUE && (!kv.typeName || kv.typeName === 'Symbol')))));
+          const out = [
+            D.concrete(undefined, undefined, loc),
+            Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc), { jsonOrProto: true })),
+          ];
+          if (cm.inst === 'Array' && keyCouldBeSym) {
+            out.push(D.opaque(obj.assumptionIds || [], 'GlobalArrayCtor', loc));
+          }
+          if ((!readPatC || strPatternMatches(readPatC, 'name')) && numericKeyCouldMatchProp(key, 'name')) {
+            out.push(D.concrete(cm.name, 'string', loc));
+          }
+          if (cm.numConsts) {
+            out.push(D.opaque(obj.assumptionIds || [], 'Number', loc));
+          } else if ((!readPatC || strPatternMatches(readPatC, 'length')) && numericKeyCouldMatchProp(key, 'length')) {
+            out.push(D.concrete(1, 'number', loc));
+          }
+          const keyIsPrimCtor = !!(key && key.kind !== D.V.BOTTOM &&
+            D.disjunctVariants(key).every((kv) => {
+              if (!kv || kv.kind === D.V.BOTTOM) return true;
+              if (kv.kind === D.V.CONCRETE) {
+                return kv.value === null || (typeof kv.value !== 'object' && typeof kv.value !== 'function');
+              }
+              if (kv.kind === D.V.ONE_OF) {
+                return Array.isArray(kv.values) &&
+                  kv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+              }
+              if (kv.kind === D.V.INTERVAL || kv.kind === D.V.STR_PATTERN) return true;
+              if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string' ||
+                  kv.typeName === 'Number' || kv.typeName === 'number' ||
+                  kv.typeName === 'Boolean' || kv.typeName === 'boolean' ||
+                  kv.typeName === 'Symbol' || kv.typeName === 'symbol' ||
+                  kv.typeName === 'BigInt' || kv.typeName === 'bigint')) return true;
+              return false;
+            }));
+          const keyMatchesOnlyCoercedCtor = (propName, guardFact) => {
+            if (!key || key.kind === D.V.BOTTOM) return false;
+            const strExcl = '!str:' + propName;
+            const kvs = D.disjunctVariants(key);
+            let matched = false;
+            for (let ki = 0; ki < kvs.length; ki++) {
+              const kv = kvs[ki];
+              if (!keyCouldBeSpecial(kv, propName, guardFact)) continue;
+              matched = true;
+              const exclDirect = !!(
+                (kv.sanitizedFor && kv.sanitizedFor.has(strExcl)) ||
+                kv.kind === D.V.OBJECT ||
+                (kv.kind === D.V.OPAQUE && kv.typeName && kv.typeName !== 'String' && kv.typeName !== 'string')
+              );
+              if (!exclDirect) return false;
+            }
+            return matched;
+          };
+          if (keyCouldBeSpecial(key, 'prototype', '!prototype') &&
+              (!readPatC || strPatternMatches(readPatC, 'prototype'))) {
+            const objCtorCoerced = !!(obj._protoPath && obj._protoPath.length > 0 &&
+              obj._protoPath.every(p => typeof p === 'string' && p.endsWith(':coerced')));
+            const propCoerced = objCtorCoerced || keyMatchesOnlyCoercedCtor('prototype', '!prototype');
+            const protoPathTag = [propCoerced ? 'constructor.prototype:coerced' : 'constructor.prototype'];
+            const protoRef = D.withProtoPath(D.objectRef(builtinProtoId(cm.inst), cm.inst, loc), protoPathTag);
+            out.push(keyIsPrimCtor
+              ? Object.freeze(Object.assign({}, protoRef, { implicitProtoKey: 'prototype' }))
+              : protoRef);
+          }
+          if (keyCouldBeSpecial(key, '__proto__', '!__proto__') &&
+              (!readPatC || strPatternMatches(readPatC, '__proto__'))) {
+            const protoCoerced = keyMatchesOnlyCoercedCtor('__proto__', '!__proto__');
+            // Annex B `__proto__` getter = [[GetPrototypeOf]] of the constructor.
+            const gcProtos = ctorGlobalProtoStart(gc, out, loc);
+            for (let gpi = 0; gpi < gcProtos.length; gpi++) {
+              const gp = gcProtos[gpi];
+              if (gp === null) { out.push(D.concrete(null, 'null', loc)); continue; }
+              if (typeof gp !== 'string') continue;
+              const fnProtoRef = D.withProtoPath(D.objectRef(gp, protoRefTypeName(state, gp), loc), [protoCoerced ? '__proto__:coerced' : '__proto__']);
+              out.push(keyIsPrimCtor
+                ? Object.freeze(Object.assign({}, fnProtoRef, { implicitProtoKey: '__proto__' }))
+                : fnProtoRef);
+            }
+          }
+          const collectCellMatches = (c, protoIdForTag) => {
+            if (!c) return;
+            if (c.fields) {
+              for (const pk in c.fields) {
+                if (readPatC && !strPatternMatches(readPatC, pk)) continue;
+                if (!numericKeyCouldMatchProp(key, pk)) continue;
+                const fv = c.fields[pk];
+                if (fv && fv.kind !== D.V.BOTTOM) {
+                  out.push(protoIdForTag ? tagProtoPollutionRead(ctx, fv, protoIdForTag, pk, loc) : fv);
+                }
+              }
+            }
+            const anyV = D.cellMeta(c, 'any');
+            if (anyV && anyV.kind !== D.V.BOTTOM) {
+              out.push(protoIdForTag ? tagProtoPollutionRead(ctx, anyV, protoIdForTag, '*', loc) : anyV);
+            }
+            const cw = D.cellMeta(c, 'computedWrite');
+            if (cw && cw.kind !== D.V.BOTTOM) {
+              const cwKey = D.cellMeta(c, 'computedWriteKey');
+              const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
+              if (!keyDisjointFromPattern(key, readPatC, cwPat)) {
+                out.push(protoIdForTag ? tagProtoPollutionRead(ctx, cw, protoIdForTag, '*', loc) : cw);
+              }
+            }
+            if (keyCouldBeSym) {
+              if (c.symbols) {
+                for (const sk in c.symbols) {
+                  const sv = c.symbols[sk];
+                  if (sv && sv.kind !== D.V.BOTTOM) out.push(sv);
+                }
+              }
+              const anySym = D.cellMeta(c, 'anySymbol');
+              if (anySym && anySym.kind !== D.V.BOTTOM) out.push(anySym);
+            }
+          };
+          collectCellMatches(gc, null);
+          const ctorChain = dynamicProtoChainIds(ctx, state, ctorGlobalProtoStart(gc, out, loc));
+          for (let ci = 0; ci < ctorChain.ids.length; ci++) {
+            const cid = ctorChain.ids[ci];
+            const cc = D.overlayGet(state.heap, cid);
+            if (cc && cc.getters && Object.keys(cc.getters).length > 0) out.push(D.opaque([], null, loc));
+            collectCellMatches(cc, cid);
+          }
+          if (ctorChain.unknown) {
+            out.push(D.opaque([], null, loc));
+            for (let oi = 0; oi < ctorChain.opaques.length; oi++) {
+              const po = ctorChain.opaques[oi];
+              out.push(D.opaque(po.assumptionIds || [], null, loc, po.labels));
+            }
+          }
+          const untrackedCtor = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, key, readPatC);
+          if (untrackedCtor && untrackedCtor.kind !== D.V.BOTTOM) out.push(untrackedCtor);
+          return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
+        }
+      }
+      // Fallback for GlobalObjectCtor when a prototype/global has accessors or `any`.
       if (obj.typeName === 'GlobalObjectCtor' && keyCouldBeSpecial(key, 'prototype', '!prototype')) {
         const keyIsPrimCtor = !!(key && key.kind !== D.V.BOTTOM &&
           D.disjunctVariants(key).every((kv) => {
@@ -3653,6 +4925,90 @@ function createProps(deps) {
       return D.setReg(state, instr.dest, fallbackVal);
     }
 
+    // ECMA-262 §10.2 / §10.1.8: dynamic index lookup on a function object
+    // (`fn[k]`) reads matching own properties on `fnCell` (plus `prototype` /
+    // `name` / `length`) and walks its `[[Prototype]]` chain (custom or
+    // default %Function.prototype% -> %Object.prototype%).
+    if (obj && (obj.kind === D.V.CLOSURE || obj.boundCall) && obj.fnCell) {
+      const fnCell = D.overlayGet(state.heap, obj.fnCell);
+      const readPatFn = strPatternOfKey(key);
+      const keyCouldBeSymFn = !!(key && key.kind !== D.V.BOTTOM &&
+        D.disjunctVariants(key).some(kv => kv && (kv.kind === D.V.TOP ||
+          (kv.kind === D.V.OPAQUE && (!kv.typeName || kv.typeName === 'Symbol')))));
+      const outFn = [D.concrete(undefined, undefined, loc)];
+      if (fnCell) {
+        if (fnCell.fields) {
+          for (const fk in fnCell.fields) {
+            if (readPatFn && !strPatternMatches(readPatFn, fk)) continue;
+            if (!numericKeyCouldMatchProp(key, fk)) continue;
+            if (!cwKeyCouldMatchProp(key, fk)) continue;
+            const fv = fnCell.fields[fk];
+            if (fv && fv.kind !== D.V.BOTTOM) outFn.push(fv);
+          }
+        }
+        if (fnCell.getters) {
+          for (const fk in fnCell.getters) {
+            if (readPatFn && !strPatternMatches(readPatFn, fk)) continue;
+            if (!numericKeyCouldMatchProp(key, fk)) continue;
+            outFn.push(D.opaque([], null, loc));
+          }
+        }
+        const fCw = D.cellMeta(fnCell, 'computedWrite');
+        if (fCw && fCw.kind !== D.V.BOTTOM) {
+          const fCwKey = D.cellMeta(fnCell, 'computedWriteKey');
+          const fCwPat = fCwKey ? strPatternOfKey(fCwKey) : null;
+          if (!keyDisjointFromPattern(key, readPatFn, fCwPat)) outFn.push(fCw);
+        }
+        const fAny = D.cellMeta(fnCell, 'any');
+        if (fAny && fAny.kind !== D.V.BOTTOM) outFn.push(fAny);
+        const fSrc = D.cellMeta(fnCell, 'opaqueSource');
+        if (fSrc && fSrc.kind !== D.V.BOTTOM) outFn.push(fSrc);
+        if (keyCouldBeSymFn && fnCell.symbols) {
+          for (const sk in fnCell.symbols) {
+            const sv = fnCell.symbols[sk];
+            if (sv && sv.kind !== D.V.BOTTOM) outFn.push(sv);
+          }
+        }
+      }
+      if ((!readPatFn || strPatternMatches(readPatFn, 'prototype')) &&
+          numericKeyCouldMatchProp(key, 'prototype') && cwKeyCouldMatchProp(key, 'prototype')) {
+        outFn.push(D.objectRef(obj.fnCell + ':proto', 'Object', loc));
+      }
+      if ((!readPatFn || strPatternMatches(readPatFn, 'name')) &&
+          numericKeyCouldMatchProp(key, 'name') && cwKeyCouldMatchProp(key, 'name')) {
+        outFn.push(D.opaque([], 'String', loc));
+      }
+      if ((!readPatFn || strPatternMatches(readPatFn, 'length')) &&
+          numericKeyCouldMatchProp(key, 'length') && cwKeyCouldMatchProp(key, 'length')) {
+        outFn.push(D.opaque([], 'Number', loc));
+      }
+      const fnProtos = fnCell ? D.cellProtos(fnCell) : [];
+      const hasCustomFnProto = !!(fnCell && (fnCell.nullProto || fnCell.protoUnknown || fnProtos.length > 0));
+      if (hasCustomFnProto) {
+        if (fnProtos.length > 0) {
+          pushProtoChainIndexMatches(ctx, state, fnProtos, key, readPatFn, outFn, loc);
+        }
+        if (fnCell.protoUnknown) {
+          const fpo = D.cellMeta(fnCell, 'protoOpaque');
+          outFn.push((fpo && fpo.kind !== D.V.BOTTOM)
+            ? D.opaque(fpo.assumptionIds || [], null, loc, fpo.labels)
+            : D.opaque([], null, loc));
+        }
+        if (keyCouldBeSpecial(key, '__proto__', '!__proto__') && !fnCell.nullProto) {
+          const pv = lookupFnCellCustomProto(ctx, state, fnCell, '__proto__', 'fields', loc);
+          if (pv && pv.kind !== D.V.BOTTOM) outFn.push(pv);
+        }
+      } else {
+        const defFnP = closureDefaultProtoId(ctx, obj);
+        pushProtoChainIndexMatches(ctx, state, [defFnP], key, readPatFn, outFn, loc);
+        outFn.push(D.opaque([], 'Function', loc));
+        if (keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
+          outFn.push(D.withProtoPath(D.objectRef(defFnP, defFnP === 'builtin:Function.prototype' ? 'Function' : 'Object', loc), ['__proto__']));
+        }
+      }
+      return D.setReg(state, instr.dest, D.joinMany(outFn, ctx.typeDB));
+    }
+
     if (obj && obj.kind === D.V.BOUND_METHOD) {
       if (exactKStr !== null) {
         const v = propLookupForVariant(ctx, state, obj, {
@@ -3660,7 +5016,7 @@ function createProps(deps) {
         }, loc);
         return D.setReg(state, instr.dest, v);
       }
-      if (!builtinProtoHasUnknown(state, 'Function')) {
+      if (!builtinProtoHasOpaqueMeta(state, 'Function')) {
         const bmRes = boundMethodIndexLookup(ctx, state, key, loc);
         if (bmRes) return D.setReg(state, instr.dest, bmRes);
       }
@@ -3676,9 +5032,34 @@ function createProps(deps) {
           : (typeof obj.value === 'boolean' ? 'Boolean'
             : (typeof obj.value === 'number' ? 'Number'
               : (typeof obj.value === 'bigint' ? 'BigInt' : 'String'))));
-      if (!builtinProtoHasUnknown(state, pType)) {
+      if (!builtinProtoHasOpaqueMeta(state, pType)) {
         const primRes = primIndexLookup(ctx, state, obj, pType, key, loc);
         if (primRes) return D.setReg(state, instr.dest, primRes);
+      }
+    }
+    if (obj && obj.kind === D.V.ONE_OF && Array.isArray(obj.values) && obj.values.length > 0) {
+      const parts = [];
+      let sawNullish = false;
+      let allHandled = true;
+      for (let i = 0; i < obj.values.length; i++) {
+        const val = obj.values[i];
+        if (val === null || val === undefined) { sawNullish = true; continue; }
+        const pType = primitiveWrapperType(val);
+        if (!pType || builtinProtoHasOpaqueMeta(state, pType)) { allHandled = false; break; }
+        let cv = D.concrete(val, typeof val, loc, obj.labels);
+        if (obj.assumptionIds && obj.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, obj.assumptionIds);
+        const primRes = primIndexLookup(ctx, state, cv, pType, key, loc);
+        if (!primRes) { allHandled = false; break; }
+        if (primRes.kind !== D.V.BOTTOM) parts.push(primRes);
+      }
+      if (allHandled) {
+        if (sawNullish) {
+          if (parts.length === 0) {
+            return D.setReg(markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), instr.dest, D.bottom());
+          }
+          state = markMayThrow(state);
+        }
+        return D.setReg(state, instr.dest, parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom());
       }
     }
 
@@ -3731,26 +5112,9 @@ function createProps(deps) {
       if (anyMethod) out.push(D.boundMethod('Function', null, loc));
     }
     if (state.heap) {
-      const protoIds = ['builtin:Function.prototype', 'builtin:Object.prototype'];
-      for (let pi = 0; pi < protoIds.length; pi++) {
-        const pc = D.overlayGet(state.heap, protoIds[pi]);
-        if (!pc) continue;
-        if (pc.fields) {
-          for (const pk in pc.fields) {
-            if (readPat && !strPatternMatches(readPat, pk)) continue;
-            if (!numericKeyCouldMatchProp(key, pk)) continue;
-            const fv = pc.fields[pk];
-            if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
-          }
-        }
-        if (pc.getters) {
-          for (const pk in pc.getters) {
-            if (readPat && !strPatternMatches(readPat, pk)) continue;
-            if (!numericKeyCouldMatchProp(key, pk)) continue;
-            out.push(D.opaque([], null, loc));
-          }
-        }
-      }
+      // ECMA-262 §10.1.8.1: inherited members come from the *current*
+      // [[Prototype]] chain of the intrinsic (see dynamicProtoChainIds).
+      pushProtoChainIndexMatches(ctx, state, ['builtin:Function.prototype'], key, readPat, out, loc);
     }
     return D.joinMany(out, ctx.typeDB);
   }
@@ -3816,26 +5180,9 @@ function createProps(deps) {
       if (anyMethod) out.push(D.boundMethod('Function', null, loc));
     }
     if (state.heap) {
-      const protoIds = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
-      for (let pi = 0; pi < protoIds.length; pi++) {
-        const pc = D.overlayGet(state.heap, protoIds[pi]);
-        if (!pc) continue;
-        if (pc.fields) {
-          for (const pk in pc.fields) {
-            if (readPat && !strPatternMatches(readPat, pk)) continue;
-            if (!numericKeyCouldMatchProp(key, pk)) continue;
-            const fv = pc.fields[pk];
-            if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
-          }
-        }
-        if (pc.getters) {
-          for (const pk in pc.getters) {
-            if (readPat && !strPatternMatches(readPat, pk)) continue;
-            if (!numericKeyCouldMatchProp(key, pk)) continue;
-            out.push(D.opaque([], null, loc));
-          }
-        }
-      }
+      // ECMA-262 §10.1.8.1: inherited members come from the *current*
+      // [[Prototype]] chain of the intrinsic (see dynamicProtoChainIds).
+      pushProtoChainIndexMatches(ctx, state, ['builtin:' + primType + '.prototype'], key, readPat, out, loc);
     }
     return D.joinMany(out, ctx.typeDB);
   }
@@ -3967,7 +5314,7 @@ function createProps(deps) {
     return cur;
   }
 
-  async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly) {
+  async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
     markEscapedArgsValue(ctx, val);
     obj = unwrapPromiseValue(obj);
     const effReceiver = receiverVal !== undefined ? unwrapPromiseValue(receiverVal) : null;
@@ -4125,13 +5472,36 @@ function createProps(deps) {
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
           newState = writeHeapMap(newState, variant.fnCell, 'symbols', propName, writeVal);
         } else if (variant && variant.kind === D.V.OPAQUE && ctx) {
+          let globalBuiltinCell = null;
           if (variant.typeName && variant.typeName.startsWith('Global')) {
             ctx._builtinProtoTouched = true;
+            const tdG = dbType(ctx.typeDB, variant.typeName);
+            if (tdG && typeof tdG.builtinName === 'string') {
+              globalBuiltinCell = 'dom:global:' + tdG.builtinName;
+            }
+          }
+          const writeSymCell = variant.domCell || globalBuiltinCell;
+          if (writeSymCell) {
+            const cell = D.overlayGet(newState.heap, writeSymCell);
+            if (propName === 'any') {
+              const prevAny = cell ? D.cellMeta(cell, 'anySymbol') : null;
+              newState = writeHeapMeta(newState, writeSymCell, 'anySymbol', prevAny ? D.join(prevAny, val) : val);
+            } else {
+              const oldVal = D.cellMapGet(cell, 'symbols', propName);
+              const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
+              newState = writeHeapMap(newState, writeSymCell, 'symbols', propName, writeVal);
+            }
           }
           const mayBeJsonTarget = !variant.domCell &&
-            (variant.jsonDecoded || !variant.typeName || variant.typeName === 'Object' || variant.typeName === 'Array');
-          if (mayBeJsonTarget && (propName === 'any' || (propName === 'toStringTag' && valueMayBeString(val)))) {
+            (variant.jsonDecoded || variant.jsonOrProto || !variant.typeName ||
+             variant.typeName === 'Object' || variant.typeName === 'Array' || variant.typeName === 'Function');
+          const isNoopToStringTag = propName === 'toStringTag' &&
+            (isSelfTagRestore || (val && val.kind === D.V.CONCRETE && val.value === undefined));
+          if (mayBeJsonTarget && !isNoopToStringTag) {
             ctx._opaqueMetaMutated = true;
+            if (propName !== 'toStringTag' || valueMayBeString(val)) {
+              ctx._opaqueToStringTagMutated = true;
+            }
           }
         }
       }
@@ -4308,26 +5678,70 @@ function createProps(deps) {
           const pvRaw = unwrapPromiseValue(val);
           const protoSet = new Set();
           let protoUnknown = false;
+          let protoUnbounded = false;
+          let protoOpaque = null;
           let protoMayHaveAccessors = false;
+          let mayBePrimOrNull = false;
           for (const pv of D.disjunctVariants(pvRaw)) {
-            if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+            if (!pv || pv.kind === D.V.BOTTOM) continue;
+            if (pv.kind === D.V.CONCRETE && pv.value === null) {
               protoSet.add(null);
-            } else if (pv && pv.kind === D.V.OBJECT && pv.objId) {
+              mayBePrimOrNull = true;
+            } else if (pv.kind === D.V.OBJECT && pv.objId) {
               protoSet.add(pv.objId);
-            } else if (pv && (pv.kind === D.V.TOP || pv.kind === D.V.OPAQUE)) {
-              if (pv.kind === D.V.OPAQUE && pv.typeName && PRIMITIVE_OPAQUE_TYPES.has(pv.typeName)) {
+            } else if (pv.kind === D.V.CLOSURE || pv.kind === D.V.BOUND_METHOD) {
+              protoUnknown = true;
+              if (!protoUnbounded) protoOpaque = protoOpaque ? D.join(protoOpaque, pv, ctx.typeDB) : pv;
+              protoMayHaveAccessors = true;
+            } else if (pv.kind === D.V.TOP || pv.kind === D.V.OPAQUE) {
+              mayBePrimOrNull = true;
+              if (pv.kind === D.V.OPAQUE && pv.typeName && [...D.allTypeNames(pv)].every(tn => PRIMITIVE_OPAQUE_TYPES.has(tn))) {
                 continue;
               }
               protoUnknown = true;
+              if (pv.kind === D.V.TOP) protoUnbounded = true;
+              else if (!protoUnbounded) protoOpaque = protoOpaque ? D.join(protoOpaque, pv, ctx.typeDB) : pv;
               if (!(pv.kind === D.V.OPAQUE &&
                   (pv.jsonDecoded || pv.typeName === 'Date' || pv.typeName === 'RegExp'))) {
                 protoMayHaveAccessors = true;
               }
+            } else {
+              // Primitive concrete / ONE_OF / INTERVAL / STR_PATTERN — §B.2.2.1.2 step 3 ignores primitives.
+              mayBePrimOrNull = true;
             }
           }
-          if (cell && (protoSet.size > 0 || protoUnknown)) {
-            const nextObj = Object.assign({}, cell);
+          if (variant.objId === 'builtin:Object.prototype') {
+            // §10.4.7 %Object.prototype% is an immutable prototype exotic object:
+            // [[SetPrototypeOf]] fails (setter throws TypeError) for every non-null object.
+            if (protoSet.size > 0 || protoUnknown) {
+              if (!useWeak && variants.length === 1 && !mayBePrimOrNull) {
+                return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+              }
+              if (!(protoSet.size === 1 && protoSet.has(null) && !protoUnknown)) newState = markMayThrow(newState);
+            }
+            continue;
+          }
+          // Lazily-materialised intrinsic / class prototype cells still take the mutation.
+          let protoBaseCell = cell;
+          if (!protoBaseCell && (protoSet.size > 0 || protoUnknown)) {
+            protoBaseCell = materializeProtoTargetCell(ctx, newState, variant.objId, loc);
+            // A weak update joins with the spec-default [[Prototype]].
+            if (protoBaseCell && useWeak) newState = replaceHeapCell(newState, variant.objId, protoBaseCell, false);
+          }
+          if (protoBaseCell && (protoSet.size > 0 || protoUnknown)) {
+            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+            const nextObj = Object.assign({}, protoBaseCell);
             D.applyProtoSet(nextObj, protoSet, protoUnknown, protoMayHaveAccessors);
+            if (protoUnknown && !protoUnbounded && protoOpaque && protoOpaque.kind !== D.V.BOTTOM) {
+              const nm = Object.assign(Object.create(null), nextObj.meta || null);
+              nm.protoOpaque = protoOpaque;
+              nextObj.meta = Object.freeze(nm);
+            } else if (nextObj.meta && hasOwn(nextObj.meta, 'protoOpaque')) {
+              const nm = Object.assign(Object.create(null), nextObj.meta);
+              delete nm.protoOpaque;
+              if (Object.keys(nm).length > 0) nextObj.meta = Object.freeze(nm);
+              else delete nextObj.meta;
+            }
             newState = replaceHeapCell(newState, variant.objId, Object.freeze(nextObj), useWeak);
           }
           continue;
@@ -4396,26 +5810,51 @@ function createProps(deps) {
             const nv = unwrapPromiseValue(val);
             const exactN = (nv && nv.kind === D.V.CONCRETE && typeof nv.value === 'number' &&
               Number.isInteger(nv.value) && nv.value >= 0) ? nv.value : null;
-            if (curCell && curCell.fields) {
+            const oldLenV = cell.fields && cell.fields.length;
+            const oldExactLen = (oldLenV && oldLenV.kind === D.V.CONCRETE && typeof oldLenV.value === 'number' &&
+              Number.isInteger(oldLenV.value) && oldLenV.value >= 0) ? oldLenV.value : null;
+            let nextArrCell = curCell;
+            if (nextArrCell && nextArrCell.fields) {
               let nf = null;
-              for (const k in curCell.fields) {
+              for (const k in nextArrCell.fields) {
                 const n = Number(k);
                 if (!Number.isInteger(n) || n < 0 || String(n) !== k) continue;
                 if (exactN !== null && n < exactN) continue;
-                if (!nf) nf = Object.assign(Object.create(null), curCell.fields);
+                if (!nf) nf = Object.assign(Object.create(null), nextArrCell.fields);
                 if (exactN !== null && !useWeak) delete nf[k];
-                else nf[k] = D.join(curCell.fields[k], D.concrete(undefined, undefined, loc));
+                else nf[k] = D.join(nextArrCell.fields[k], D.concrete(undefined, undefined, loc));
               }
               if (nf) {
-                newState = replaceHeapCell(newState, variant.objId, Object.freeze(Object.assign({}, curCell, {
+                nextArrCell = Object.freeze(Object.assign({}, nextArrCell, {
                   fields: Object.freeze(nf),
-                })), false);
+                }));
+              }
+            }
+            if (nextArrCell) {
+              if (exactN === null || oldExactLen === null || exactN < oldExactLen) {
+                nextArrCell = D.cellWithMeta(nextArrCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
+              }
+              if (exactN === null || oldExactLen === null || exactN > oldExactLen) {
+                nextArrCell = D.cellWithMeta(nextArrCell, 'hasHoles', D.concrete(true, 'boolean', loc));
+              }
+              if (nextArrCell !== curCell) {
+                newState = replaceHeapCell(newState, variant.objId, nextArrCell, false);
               }
             }
           }
           const idx = Number(propName);
           if (Number.isInteger(idx) && idx >= 0 && String(idx) === propName) {
             const oldLen = cell.fields && cell.fields.length;
+            const denseAtIdx = idx === 0 || !!(oldLen && (
+              (oldLen.kind === D.V.CONCRETE && typeof oldLen.value === 'number' && idx <= oldLen.value) ||
+              (oldLen.kind === D.V.INTERVAL && typeof oldLen.lo === 'number' && idx <= oldLen.lo)
+            ));
+            if (!denseAtIdx) {
+              const curCell = D.overlayGet(newState.heap, variant.objId);
+              if (curCell && !D.cellMeta(curCell, 'hasHoles')) {
+                newState = replaceHeapCell(newState, variant.objId, D.cellWithMeta(curCell, 'hasHoles', D.concrete(true, 'boolean', loc)), false);
+              }
+            }
             if (oldLen && oldLen.kind === D.V.CONCRETE && typeof oldLen.value === 'number' &&
                 idx + 1 > oldLen.value) {
               const nextLen = D.concrete(idx + 1, 'number', loc);
@@ -4560,6 +5999,72 @@ function createProps(deps) {
         }
       } else if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
         const cell = D.overlayGet(newState.heap, variant.fnCell);
+        if (!defineOwnOnly && propName === '__proto__' && inheritsObjectPrototype(newState.heap, cell)) {
+          if (cell && (cell.frozen || cell.nonExtensible)) {
+            newState = markMayThrow(newState);
+            continue;
+          }
+          const pvRaw = unwrapPromiseValue(val);
+          const protoSet = new Set();
+          let protoUnknown = false;
+          let protoUnbounded = false;
+          let protoOpaque = null;
+          let protoMayHaveAccessors = false;
+          for (const pv of D.disjunctVariants(pvRaw)) {
+            if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
+              protoSet.add(null);
+            } else if (pv && pv.kind === D.V.OBJECT && pv.objId) {
+              protoSet.add(pv.objId);
+            } else if (pv && (pv.kind === D.V.TOP || pv.kind === D.V.OPAQUE || pv.kind === D.V.CLOSURE || pv.kind === D.V.BOUND_METHOD)) {
+              if (pv.kind === D.V.OPAQUE && pv.typeName && [...D.allTypeNames(pv)].every(tn => PRIMITIVE_OPAQUE_TYPES.has(tn))) {
+                continue;
+              }
+              protoUnknown = true;
+              if (pv.kind === D.V.TOP) protoUnbounded = true;
+              else if (!protoUnbounded) protoOpaque = protoOpaque ? D.join(protoOpaque, pv, ctx.typeDB) : pv;
+              if (!(pv.kind === D.V.OPAQUE &&
+                  (pv.jsonDecoded || pv.typeName === 'Date' || pv.typeName === 'RegExp'))) {
+                protoMayHaveAccessors = true;
+              }
+            }
+          }
+          if (protoSet.size > 0 || protoUnknown) {
+            let fnBaseCell = cell;
+            if (!fnBaseCell) {
+              fnBaseCell = Object.freeze({
+                kind: 'object',
+                fields: Object.freeze(Object.create(null)),
+                typeName: 'Function',
+                origin: loc,
+                proto: closureDefaultProtoId(ctx, variant),
+              });
+              if (useWeak) newState = replaceHeapCell(newState, variant.fnCell, fnBaseCell, false);
+            }
+            const nextObj = Object.assign({}, fnBaseCell);
+            D.applyProtoSet(nextObj, protoSet, protoUnknown, protoMayHaveAccessors);
+            if (protoUnknown && !protoUnbounded && protoOpaque && protoOpaque.kind !== D.V.BOTTOM) {
+              const nm = Object.assign(Object.create(null), nextObj.meta || null);
+              nm.protoOpaque = protoOpaque;
+              nextObj.meta = Object.freeze(nm);
+            } else if (nextObj.meta && hasOwn(nextObj.meta, 'protoOpaque')) {
+              const nm = Object.assign(Object.create(null), nextObj.meta);
+              delete nm.protoOpaque;
+              if (Object.keys(nm).length > 0) nextObj.meta = Object.freeze(nm);
+              else delete nextObj.meta;
+            }
+            newState = replaceHeapCell(newState, variant.fnCell, Object.freeze(nextObj), useWeak);
+          }
+          continue;
+        }
+        if (cell) {
+          const isExistingOwn = !!(cell.fields && hasOwn(cell.fields, propName));
+          if (cell.frozen ||
+              (cell.nonWritable && cell.nonWritable.has(propName)) ||
+              (cell.nonExtensible && !isExistingOwn)) {
+            newState = markMayThrow(newState);
+            continue;
+          }
+        }
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, variant.fnCell, propName, writeVal);
@@ -4585,11 +6090,41 @@ function createProps(deps) {
           }
         }
         if (ctx && !variant.domCell &&
-            (variant.jsonDecoded || !variant.typeName || variant.typeName === 'Object' || variant.typeName === 'Array') && (
-            (propName === '__proto__' && propKind !== 'symbol' &&
-              valueCanIntroduceCustomProto(newState, val)) ||
-            (propKind === 'symbol' && (propName === 'any' || (propName === 'toStringTag' && valueMayBeString(val)))))) {
-          ctx._opaqueMetaMutated = true;
+            (variant.jsonDecoded || variant.jsonOrProto || !variant.typeName ||
+             variant.typeName === 'Object' || variant.typeName === 'Array' || variant.typeName === 'Function')) {
+          const mayBeArrTarget = !variant.notArray && (!variant.typeName || variant.typeName === 'Array');
+          const arrProtoChanged = propName === '__proto__' && propKind !== 'symbol' && mayBeArrTarget &&
+            !D.disjunctVariants(val).every(vv =>
+              !vv || vv.kind === D.V.BOTTOM ||
+              (vv.kind === D.V.CONCRETE && (vv.value === null || (typeof vv.value !== 'object' && typeof vv.value !== 'function'))) ||
+              (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Array.prototype'));
+          const isSymWrite = propKind === 'symbol' &&
+            !(propName === 'toStringTag' && val && val.kind === D.V.CONCRETE && val.value === undefined);
+          if ((propName === '__proto__' && propKind !== 'symbol' &&
+                (valueCanIntroduceCustomProto(newState, val) || arrProtoChanged)) ||
+              isSymWrite) {
+            if (!ctx._opaqueMetaMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, variant, propName, propKind === 'symbol' ? 'symbol-write' : 'proto-write');
+            }
+            ctx._opaqueMetaMutated = true;
+          }
+          if (isSymWrite || (propName === '__proto__' && propKind !== 'symbol' && !valueStaysInJsonClosure(newState, val, true))) {
+            if (!ctx._opaqueToStringTagMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, variant, propName, propKind === 'symbol' ? 'symbol-write' : 'proto-write');
+            }
+            ctx._opaqueToStringTagMutated = true;
+          }
+          if (mayBeArrTarget && propKind !== 'symbol' &&
+              (arrProtoChanged || (propName !== '__proto__' &&
+                !(/^(?:0|[1-9]\d*)$/.test(propName) && Number(propName) < 4294967295)))) {
+            if (!ctx._opaqueArrayNonIdxMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueArrayNonIdxMutated', loc, variant, propName, 'set-prop');
+            }
+            ctx._opaqueArrayNonIdxMutated = true;
+          }
+          if (propKind !== 'symbol') {
+            noteOpaquePropWrite(ctx, newState, val, loc, variant, propName);
+          }
         }
         const writeDomCell = variant.domCell || globalBuiltinCell;
         if (writeDomCell) {
@@ -4795,8 +6330,9 @@ function createProps(deps) {
   // to `__proto__` (ECMA-262 Annex B §B.2.2.1.2 ignores primitives, and `null`,
   // plain `{}`/`[]` inheriting standard prototypes, or `jsonDecoded` objects
   // can never introduce custom constructor prototypes like Date/RegExp/Buffer).
-  function valueCanIntroduceCustomProto(state, val) {
+  function valueCanIntroduceCustomProto(state, val, _seenOids) {
     if (!val || val.kind === D.V.BOTTOM) return false;
+    const seen = _seenOids || new Set();
     const vs = D.disjunctVariants(val);
     for (let i = 0; i < vs.length; i++) {
       const v = vs[i];
@@ -4811,19 +6347,46 @@ function createProps(deps) {
       }
       if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) continue;
       if (v.kind === D.V.OPAQUE) {
-        if (v.jsonDecoded) continue;
+        if (v.jsonDecoded || v.jsonOrProto) continue;
         if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
-            v.typeName === 'Symbol' || v.typeName === 'BigInt') continue;
+            v.typeName === 'Symbol' || v.typeName === 'BigInt' || v.typeName === 'Function' ||
+            v.typeName === 'GlobalObjectCtor' || v.typeName === 'GlobalArrayCtor' ||
+            v.typeName === 'GlobalFunctionCtor' || v.typeName === 'GlobalStringCtor' ||
+            v.typeName === 'GlobalNumberCtor' || v.typeName === 'GlobalBooleanCtor') continue;
         return true;
       }
+      if (v.kind === D.V.BOUND_METHOD || v.boundCall) continue;
       if (v.kind === D.V.OBJECT && v.objId) {
-        if (v.objId === 'builtin:Object.prototype' || v.objId === 'builtin:Array.prototype') continue;
+        if (v.objId === 'builtin:Object.prototype' || v.objId === 'builtin:Array.prototype' ||
+            v.objId === 'builtin:Function.prototype' || v.objId === 'builtin:String.prototype' ||
+            v.objId === 'builtin:Number.prototype' || v.objId === 'builtin:Boolean.prototype') continue;
+        if (seen.has(v.objId)) continue;
+        seen.add(v.objId);
         const c = state && state.heap ? D.overlayGet(state.heap, v.objId) : null;
-        if (c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array') &&
-            !c.protoUnknown && !c.classChain) {
-          const ps = D.cellProtos(c);
-          if (ps.every(p => p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype')) {
-            continue;
+        if (c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array' ||
+            c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean') &&
+            !c.classChain &&
+            !(c.getters && Object.keys(c.getters).length > 0) &&
+            !(c.setters && Object.keys(c.setters).length > 0) &&
+            !(c.symbols && Object.keys(c.symbols).length > 0) && !D.cellMeta(c, 'anySymbol')) {
+          const po = D.cellMeta(c, 'protoOpaque');
+          const protoOpaqueOk = c.protoUnknown
+            ? !!(po && po.kind !== D.V.BOTTOM && !valueCanIntroduceCustomProto(state, po, seen))
+            : !(po && po.kind !== D.V.BOTTOM && valueCanIntroduceCustomProto(state, po, seen));
+          if (protoOpaqueOk) {
+            const ps = D.cellProtos(c);
+            let allProtosSafe = true;
+            for (let pi = 0; pi < ps.length; pi++) {
+              const p = ps[pi];
+              if (p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype' ||
+                  p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
+                  p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype') continue;
+              if (typeof p !== 'string' || valueCanIntroduceCustomProto(state, D.objectRef(p, null, null), seen)) {
+                allProtosSafe = false;
+                break;
+              }
+            }
+            if (allProtosSafe) continue;
           }
         }
         return true;
@@ -4833,14 +6396,165 @@ function createProps(deps) {
     return false;
   }
 
+  function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids) {
+    if (!val || val.kind === D.V.BOTTOM) return true;
+    const seen = _seenOids || new Set();
+    const vs = D.disjunctVariants(val);
+    for (let i = 0; i < vs.length; i++) {
+      const vv = vs[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.CONCRETE) {
+        if (vv.value !== null && (typeof vv.value === 'object' || typeof vv.value === 'function')) return false;
+        continue;
+      }
+      if (vv.kind === D.V.ONE_OF) {
+        if (!Array.isArray(vv.values) || !vv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'))) return false;
+        continue;
+      }
+      if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) continue;
+      if (allowProtoFn && (vv.kind === D.V.BOUND_METHOD || vv.boundCall)) continue;
+      if (vv.kind === D.V.OPAQUE) {
+        if (vv.jsonDecoded) continue;
+        if (allowProtoFn && vv.jsonOrProto) continue;
+        if (vv.typeName) {
+          let allOk = true;
+          for (const tn of D.allTypeNames(vv)) {
+            if (tn === 'String' || tn === 'Number' || tn === 'Boolean') continue;
+            if (allowProtoFn && (tn === 'Function' ||
+                tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
+                tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
+                tn === 'GlobalNumberCtor' || tn === 'GlobalBooleanCtor')) continue;
+            allOk = false;
+            break;
+          }
+          if (allOk) continue;
+        }
+        return false;
+      }
+      if (allowProtoFn && vv.kind === D.V.OBJECT && vv.objId) {
+        if (vv.objId === 'builtin:Object.prototype' || vv.objId === 'builtin:Array.prototype' ||
+            vv.objId === 'builtin:Function.prototype' || vv.objId === 'builtin:String.prototype' ||
+            vv.objId === 'builtin:Number.prototype' || vv.objId === 'builtin:Boolean.prototype') {
+          continue;
+        }
+        if (seen.has(vv.objId)) continue;
+        seen.add(vv.objId);
+        const vc = state && state.heap ? D.overlayGet(state.heap, vv.objId) : null;
+        if (!vc || (vc.kind !== 'Object' && vc.kind !== 'object' && vc.kind !== 'Array' &&
+            vc.kind !== 'String' && vc.kind !== 'Number' && vc.kind !== 'Boolean')) return false;
+        if (vc.classChain) return false;
+        const po = D.cellMeta(vc, 'protoOpaque');
+        if (vc.protoUnknown) {
+          if (!po || po.kind === D.V.BOTTOM || !valueStaysInJsonClosure(state, po, true, seen)) return false;
+        } else if (po && po.kind !== D.V.BOTTOM && !valueStaysInJsonClosure(state, po, true, seen)) {
+          return false;
+        }
+        if (vc.typeName && vc.typeName !== 'Object' && vc.typeName !== 'object' && vc.typeName !== 'Array' &&
+            vc.typeName !== 'String' && vc.typeName !== 'Number' && vc.typeName !== 'Boolean') return false;
+        if (vc.getters && Object.keys(vc.getters).length > 0) return false;
+        if ((vc.symbols && Object.keys(vc.symbols).length > 0) || D.cellMeta(vc, 'anySymbol')) return false;
+        const ps = D.cellProtoIds(vc);
+        for (let pi = 0; pi < ps.length; pi++) {
+          const p = ps[pi];
+          if (p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype' ||
+              p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
+              p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype') continue;
+          if (typeof p !== 'string' || !valueStaysInJsonClosure(state, D.objectRef(p, null, null), true, seen)) {
+            return false;
+          }
+        }
+        if (D.cellMeta(vc, 'any') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'any'), true, seen)) return false;
+        if (D.cellMeta(vc, 'computedWrite') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'computedWrite'), true, seen)) return false;
+        if (vc.fields) {
+          for (const fk in vc.fields) {
+            if (!valueStaysInJsonClosure(state, vc.fields[fk], true, seen)) return false;
+          }
+        }
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  const _protoJsonClosureCache = new WeakMap();
+  function protoCellStaysInJsonClosure(state, pid, enumOnly, allowProtoFn) {
+    const h = state && state.heap;
+    if (!h) return true;
+    const useTrieKey = !!(h._trie && !h._mutable && (!h.own || h.own.size === 0));
+    const cacheRoot = useTrieKey ? h._trie : h;
+    const ver = useTrieKey ? 0 : (h._ver || 0);
+    const ck = pid + '|' + (enumOnly ? '1' : '0') + '|' + (allowProtoFn ? '1' : '0');
+    let entry = _protoJsonClosureCache.get(cacheRoot);
+    if (entry && entry.ver === ver) {
+      const hit = entry.map.get(ck);
+      if (hit !== undefined) {
+        if (h._readLog) {
+          const ids = hit.readIds;
+          for (let i = 0; i < ids.length; i++) h._readLog.add(ids[i]);
+        }
+        return hit.ok;
+      }
+    } else {
+      entry = { ver, map: new Map() };
+      _protoJsonClosureCache.set(cacheRoot, entry);
+    }
+    const seen = new Set([pid]);
+    const pc = D.overlayGet(h, pid);
+    let ok = true;
+    if (pc) {
+      if (pc.getters && Object.keys(pc.getters).length > 0) {
+        ok = false;
+      } else if (D.cellMeta(pc, 'any') && !valueStaysInJsonClosure(state, D.cellMeta(pc, 'any'), allowProtoFn, seen)) {
+        ok = false;
+      } else if (D.cellMeta(pc, 'computedWrite') && !valueStaysInJsonClosure(state, D.cellMeta(pc, 'computedWrite'), allowProtoFn, seen)) {
+        ok = false;
+      } else if (pc.fields) {
+        for (const fk in pc.fields) {
+          if (enumOnly && pc.nonEnum && pc.nonEnum.has(fk)) continue;
+          if (!valueStaysInJsonClosure(state, pc.fields[fk], allowProtoFn, seen)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    entry.map.set(ck, { ok, readIds: Array.from(seen) });
+    return ok;
+  }
+
+  function noteOpaquePropWrite(ctx, state, val, loc, targetVal, keyVal) {
+    if (!ctx || !val || val.kind === D.V.BOTTOM) return;
+    if (ctx._opaqueJsonPropMutated && ctx._opaqueJsonOrProtoMutated) return;
+    // ECMA-262 §25.5.1: JSON.parse only creates ordinary Objects / Arrays, so
+    // a definitely-callable opaque target (an inherited prototype method) is
+    // never a JSON-decoded object; it only affects the `jsonOrProto` closure.
+    const tgtMayBeJson = !(targetVal && targetVal.kind === D.V.OPAQUE &&
+      targetVal.typeName === 'Function' && !targetVal.jsonDecoded &&
+      !(targetVal.typeNames && targetVal.typeNames.size > 1));
+    if (tgtMayBeJson && !ctx._opaqueJsonPropMutated && !valueStaysInJsonClosure(state, val, false)) {
+      ctx._opaqueJsonPropMutated = true;
+      if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropMutated', loc, targetVal, keyVal, val);
+    }
+    if (!ctx._opaqueJsonOrProtoMutated && !valueStaysInJsonClosure(state, val, true)) {
+      ctx._opaqueJsonOrProtoMutated = true;
+      if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, targetVal, keyVal, val);
+    }
+  }
+
   // Record a dynamic-key write onto an `OPAQUE` (DOM/host) target so expando
   // singleton keys (`sk:*`), `computedWrite` / `computedWriteKey`, and untracked
   // alias tracking stay sound across `o[k] = v`, `Object.defineProperty`,
   // `Reflect.set`, and `Object.assign`.
-  function recordDynamicOpaqueWrite(ctx, state, variant, key, val, loc, isSingleDomTarget) {
+  function recordDynamicOpaqueWrite(ctx, state, variant, key, val, loc, isSingleDomTarget, defineOwnOnly) {
     if (!variant || (variant.kind !== D.V.OPAQUE && variant.kind !== D.V.BOUND_METHOD) || !val || val.kind === D.V.BOTTOM) return state;
     if (variant.kind === D.V.BOUND_METHOD) {
-      if (ctx) ctx._builtinProtoTouched = true;
+      if (ctx) {
+        if (!ctx._builtinProtoTouched && ctx.profiler) {
+          profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, variant, key, 'bound-method-write');
+        }
+        ctx._builtinProtoTouched = true;
+      }
       const bKey = boundMethodCellKey(variant);
       let cur = state;
       const dcell = D.overlayGet(cur.heap, bKey);
@@ -4856,6 +6570,9 @@ function createProps(deps) {
     }
     let globalBuiltinCell = null;
     if (ctx && variant.typeName && variant.typeName.startsWith('Global')) {
+      if (!ctx._builtinProtoTouched && ctx.profiler) {
+        profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, variant, key, 'global-ctor-write');
+      }
       ctx._builtinProtoTouched = true;
       const tdG = dbType(ctx.typeDB, variant.typeName);
       if (tdG && typeof tdG.builtinName === 'string') {
@@ -4863,14 +6580,59 @@ function createProps(deps) {
       }
     }
     if (ctx && !variant.domCell &&
-        (variant.jsonDecoded || !variant.typeName || variant.typeName === 'Object' || variant.typeName === 'Array') &&
-        (((!key || keyCouldBeSpecial(key, '__proto__', '!__proto__')) &&
-          valueCanIntroduceCustomProto(state, val)) ||
-         (key && D.disjunctVariants(key).some(kv =>
-           kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' &&
-           (!kv.symbolName || kv.symbolName === 'any' ||
-            (kv.symbolName === 'toStringTag' && valueMayBeString(val))))))) {
-      ctx._opaqueMetaMutated = true;
+        (variant.jsonDecoded || variant.jsonOrProto || !variant.typeName ||
+         variant.typeName === 'Object' || variant.typeName === 'Array' || variant.typeName === 'Function')) {
+      const mayBeArrTarget = !variant.notArray && (!variant.typeName || variant.typeName === 'Array');
+      const isCanonArrIdxKey = (kVal) => {
+        if (!kVal || kVal.kind === D.V.BOTTOM) return false;
+        return D.disjunctVariants(kVal).every((kv) => {
+          if (!kv || kv.kind === D.V.BOTTOM) return true;
+          if (kv.kind === D.V.CONCRETE) {
+            const s = typeof kv.value === 'number' ? String(kv.value) : (typeof kv.value === 'string' ? kv.value : null);
+            return !!(s && /^(?:0|[1-9]\d*)$/.test(s) && Number(s) < 4294967295);
+          }
+          if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+            return kv.values.every((x) => {
+              const s = typeof x === 'number' ? String(x) : (typeof x === 'string' ? x : null);
+              return !!(s && /^(?:0|[1-9]\d*)$/.test(s) && Number(s) < 4294967295);
+            });
+          }
+          if (kv.kind === D.V.INTERVAL) {
+            return !!(kv.isInt && typeof kv.lo === 'number' && kv.lo >= 0 &&
+              typeof kv.hi === 'number' && kv.hi <= 4294967294);
+          }
+          return false;
+        });
+      };
+      const arrProtoChanged = !defineOwnOnly && mayBeArrTarget &&
+        (!key || keyCouldBeSpecial(key, '__proto__', '!__proto__')) &&
+        !D.disjunctVariants(val).every(vv =>
+          !vv || vv.kind === D.V.BOTTOM ||
+          (vv.kind === D.V.CONCRETE && (vv.value === null || (typeof vv.value !== 'object' && typeof vv.value !== 'function'))) ||
+          (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Array.prototype'));
+      const isSymDynWrite = !!(key && D.disjunctVariants(key).some(kv =>
+        kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' &&
+        !(kv.symbolName === 'toStringTag' && val && val.kind === D.V.CONCRETE && val.value === undefined)));
+      const isProtoDynWrite = !defineOwnOnly && (!key || keyCouldBeSpecial(key, '__proto__', '!__proto__'));
+      if ((isProtoDynWrite && (valueCanIntroduceCustomProto(state, val) || arrProtoChanged)) || isSymDynWrite) {
+        if (!ctx._opaqueMetaMutated && ctx.profiler) {
+          profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, variant, key, 'dyn-write');
+        }
+        ctx._opaqueMetaMutated = true;
+      }
+      if (isSymDynWrite || (isProtoDynWrite && !valueStaysInJsonClosure(state, val, true))) {
+        if (!ctx._opaqueToStringTagMutated && ctx.profiler) {
+          profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, variant, key, 'dyn-write');
+        }
+        ctx._opaqueToStringTagMutated = true;
+      }
+      if (mayBeArrTarget && (arrProtoChanged || !isCanonArrIdxKey(key))) {
+        if (!ctx._opaqueArrayNonIdxMutated && ctx.profiler) {
+          profilerRecordPrecisionEvent(ctx.profiler, 'opaqueArrayNonIdxMutated', loc, variant, key, 'dyn-write');
+        }
+        ctx._opaqueArrayNonIdxMutated = true;
+      }
+      noteOpaquePropWrite(ctx, state, val, loc, variant, key);
     }
     let cur = state;
     const writeDomCell = variant.domCell || globalBuiltinCell;
@@ -4906,6 +6668,73 @@ function createProps(deps) {
       cur = recordOpaqueWriteSummary(ctx, cur, 'dom:__untracked_writes__', variant.typeName || '*', key, val, loc);
     }
     return cur;
+  }
+
+  // ECMA-262 §B.2.2.1.2 / §10.1.2: a dynamic write `o[k] = v` that may hit
+  // `k === "__proto__"` on an ordinary object inheriting the Annex B
+  // `Object.prototype.__proto__` setter (no own `__proto__`, not null-proto,
+  // not %Object.prototype% itself — an immutable-prototype exotic object) may
+  // replace `o.[[Prototype]]` with any object/null variant of `v`; opaque or
+  // function variants make it unknown (`protoOpaque` bounds it when known).
+  // Primitives are ignored by the setter. The update is weak (the key may
+  // differ), so the spec-default [[Prototype]] is kept alongside.
+  function applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, cellIdOverride) {
+    const targetId = cellIdOverride || variant.objId;
+    if (targetId === 'builtin:Object.prototype' || cell.nullProto ||
+        (cell.fields && hasOwn(cell.fields, '__proto__')) ||
+        !keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
+      return cur;
+    }
+    const addedProtos = [];
+    let addUnknown = false;
+    let addOpaque = null;
+    let addMayHaveAccessors = false;
+    for (const pv of D.disjunctVariants(unwrapPromiseValue(val))) {
+      if (!pv) continue;
+      if (pv.kind === D.V.CONCRETE && pv.value === null) {
+        addedProtos.push(null);
+      } else if (pv.kind === D.V.OBJECT && pv.objId) {
+        if (pv.objId !== targetId) addedProtos.push(pv.objId);
+      } else if (pv.kind === D.V.TOP || pv.kind === D.V.OPAQUE || pv.kind === D.V.CLOSURE || pv.kind === D.V.BOUND_METHOD) {
+        if (pv.kind === D.V.OPAQUE && pv.typeName && [...D.allTypeNames(pv)].every(tn => PRIMITIVE_OPAQUE_TYPES.has(tn))) continue;
+        addUnknown = true;
+        if (pv.kind !== D.V.TOP) addOpaque = addOpaque ? D.join(addOpaque, pv, ctx.typeDB) : pv;
+        if (!(pv.kind === D.V.OPAQUE && (pv.jsonDecoded || pv.typeName === 'Date' || pv.typeName === 'RegExp'))) {
+          addMayHaveAccessors = true;
+        }
+      }
+    }
+    if (addedProtos.length === 0 && !addUnknown) return cur;
+    const curCell = D.overlayGet(cur.heap, targetId);
+    if (!curCell || curCell.frozen || curCell.nonExtensible || curCell.kind === 'Proxy') return cur;
+    const protoSet = new Set(D.cellProtos(curCell));
+    const hadExplicit = protoSet.size > 0 || !!curCell.protoUnknown;
+    if (!hadExplicit) {
+      let dp = cellIdOverride ? closureDefaultProtoId(ctx, variant) : intrinsicDefaultParentId(ctx.typeDB, targetId);
+      if (dp === undefined) dp = classProtoParentId(cur, targetId);
+      if (dp === undefined) {
+        dp = (curCell.kind === 'Array' || variant.typeName === 'Array') ? 'builtin:Array.prototype' : 'builtin:Object.prototype';
+      }
+      protoSet.add(dp);
+    }
+    const sizeBefore = protoSet.size;
+    for (let pi = 0; pi < addedProtos.length; pi++) protoSet.add(addedProtos[pi]);
+    const unknownBefore = !!curCell.protoUnknown;
+    if (protoSet.size === sizeBefore && hadExplicit && (!addUnknown || unknownBefore)) return cur;
+    const nextObj = Object.assign({}, curCell);
+    const nextUnknown = unknownBefore || addUnknown;
+    const nextMayAcc = (unknownBefore && curCell.protoMayHaveAccessors !== false) || (addUnknown && addMayHaveAccessors);
+    D.applyProtoSet(nextObj, protoSet, nextUnknown, nextMayAcc ? undefined : false);
+    if (addUnknown) {
+      const prevPo = D.cellMeta(curCell, 'protoOpaque');
+      const unbounded = !addOpaque || (unknownBefore && !prevPo);
+      const nm = Object.assign(Object.create(null), nextObj.meta || null);
+      if (unbounded) delete nm.protoOpaque;
+      else nm.protoOpaque = prevPo ? D.join(prevPo, addOpaque, ctx.typeDB) : addOpaque;
+      if (Object.keys(nm).length > 0) nextObj.meta = Object.freeze(nm);
+      else delete nextObj.meta;
+    }
+    return replaceHeapCell(cur, targetId, Object.freeze(nextObj), false);
   }
 
   async function applySetIndex(ctx, state, instr) {
@@ -5026,7 +6855,53 @@ function createProps(deps) {
     // per ECMA-262, Symbol keys occupy a disjoint key space and can NEVER
     // overwrite string or array-index properties on `obj`.
     if (key && key.kind === D.V.OPAQUE && key.typeName === 'Symbol') {
-      return await writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly);
+      let isSelfTagRestore = false;
+      if (key.symbolName === 'toStringTag' && instr && instr.object != null && instr.value != null &&
+          ctx && ctx.module && ctx._currentFnId) {
+        const protoHasTag = (pid) => {
+          const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+          return !!(pc && ((pc.symbols && hasOwn(pc.symbols, 'toStringTag')) || D.cellMeta(pc, 'anySymbol')));
+        };
+        if (!protoHasTag('builtin:Object.prototype') && !protoHasTag('builtin:Array.prototype')) {
+          const curFn = getFunctionById(ctx.module, ctx._currentFnId);
+          if (curFn && curFn.cfg && curFn.cfg.blocks) {
+            const findDef = (reg) => {
+              let curR = reg;
+              const seenR = new Set();
+              while (curR != null && !seenR.has(curR)) {
+                seenR.add(curR);
+                let found = null;
+                for (const [, blk] of curFn.cfg.blocks) {
+                  if (!blk || !blk.instructions) continue;
+                  for (let ii = 0; ii < blk.instructions.length; ii++) {
+                    if (blk.instructions[ii] && blk.instructions[ii].dest === curR) {
+                      found = blk.instructions[ii];
+                      break;
+                    }
+                  }
+                  if (found) break;
+                }
+                if (!found) return { reg: curR, def: null };
+                if (found.op === OP.COPY && found.src != null) { curR = found.src; continue; }
+                return { reg: curR, def: found };
+              }
+              return { reg: curR, def: null };
+            };
+            const valInfo = findDef(instr.value);
+            if (valInfo.def && valInfo.def.op === OP.GET_INDEX && valInfo.def.object != null && valInfo.def.key != null) {
+              const targetObjReg = findDef(instr.object).reg;
+              const readObjReg = findDef(valInfo.def.object).reg;
+              const readKeyVal = D.getReg(state, valInfo.def.key);
+              if (targetObjReg === readObjReg &&
+                  readKeyVal && readKeyVal.kind === D.V.OPAQUE &&
+                  readKeyVal.typeName === 'Symbol' && readKeyVal.symbolName === 'toStringTag') {
+                isSelfTagRestore = true;
+              }
+            }
+          }
+        }
+      }
+      return await writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
     }
 
     // Unresolved / interval / opaque key: raise assumption and
@@ -5060,9 +6935,19 @@ function createProps(deps) {
         cur = recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
         continue;
       }
-      if (variant.kind !== D.V.OBJECT) continue;
-      let cell = D.overlayGet(cur.heap, variant.objId);
-      if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
+      const isFnDynTarget = (variant.kind === D.V.CLOSURE || !!variant.boundCall) && !!variant.fnCell;
+      if (variant.kind !== D.V.OBJECT && !isFnDynTarget) continue;
+      const targetId = isFnDynTarget ? variant.fnCell : variant.objId;
+      let cell = D.overlayGet(cur.heap, targetId);
+      if (isFnDynTarget && !cell) {
+        cell = Object.freeze({
+          kind: 'object',
+          fields: Object.freeze(Object.create(null)),
+          typeName: 'Function',
+          origin: loc,
+        });
+        cur = writeHeapCell(cur, targetId, cell);
+      } else if (typeof targetId === 'string' && targetId.startsWith('builtin:')) {
         ctx._builtinProtoTouched = true;
         if (!cell) {
           cell = Object.freeze({
@@ -5071,7 +6956,7 @@ function createProps(deps) {
             typeName: 'Object',
             origin: null,
           });
-          cur = writeHeapCell(cur, variant.objId, cell);
+          cur = writeHeapCell(cur, targetId, cell);
         }
       }
       if (!cell || !cell.fields) continue;
@@ -5079,32 +6964,41 @@ function createProps(deps) {
         cur = markMayThrow(cur);
         continue;
       }
-      if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:') && !cell.nonExtensible) {
-        recordProtoPollutionWrite(ctx, variant.objId, variant, null, key, val, loc);
+      if (typeof targetId === 'string' && targetId.startsWith('builtin:') && !cell.nonExtensible) {
+        recordProtoPollutionWrite(ctx, targetId, variant, null, key, val, loc);
       }
-      const isArr = cell.kind === 'Array' || variant.typeName === 'Array';
+      const isArr = !isFnDynTarget && (cell.kind === 'Array' || variant.typeName === 'Array');
       let wroteAny = false;
       if (isArr && (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep'))) {
-        const curCell = D.overlayGet(cur.heap, variant.objId);
+        const curCell = D.overlayGet(cur.heap, targetId);
         if (curCell) {
-          cur = replaceHeapCell(cur, variant.objId, D.cellDeleteMeta(curCell, 'splitSource', 'splitSep'), false);
+          cur = replaceHeapCell(cur, targetId, D.cellDeleteMeta(curCell, 'splitSource', 'splitSep'), false);
         }
       }
+      const keyProvenInBounds = isArr && isKeyInBoundsForDenseArray(ctx, cell, targetId, instr.object, key);
       if (key && key.kind === D.V.INTERVAL) {
         for (const k in cell.fields) {
           const n = Number(k);
           if (!Number.isFinite(n) || !Number.isInteger(n) || String(n) !== k) continue;
           if (n < key.lo || n > key.hi) continue;
           if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
-          cur = writeHeapField(cur, variant.objId, k, D.join(cell.fields[k], val));
+          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], val));
           wroteAny = true;
         }
         if (cell.nonExtensible) {
           cur = markMayThrow(cur);
-        } else if (!wroteAny) {
-          const slot = Number.isFinite(key.lo) && key.lo >= 0 ? String(Math.floor(key.lo)) : '0';
-          const prev = cell.fields[slot];
-          cur = writeHeapField(cur, variant.objId, slot, prev ? D.join(prev, val) : val);
+        } else {
+          if (!wroteAny) {
+            const slot = Number.isFinite(key.lo) && key.lo >= 0 ? String(Math.floor(key.lo)) : '0';
+            const prev = cell.fields[slot];
+            cur = writeHeapField(cur, targetId, slot, prev ? D.join(prev, val) : val);
+          }
+          if (isArr && !keyProvenInBounds) {
+            const curCellH = D.overlayGet(cur.heap, targetId);
+            if (curCellH && !D.cellMeta(curCellH, 'hasHoles')) {
+              cur = replaceHeapCell(cur, targetId, D.cellWithMeta(curCellH, 'hasHoles', D.concrete(true, 'boolean', loc)), false);
+            }
+          }
         }
       } else {
         const writeKeyPat = strPatternOfKey(key);
@@ -5113,75 +7007,75 @@ function createProps(deps) {
           if (writeKeyPat && !strPatternMatches(writeKeyPat, k)) continue;
           if (!cwKeyCouldMatchProp(key, k)) continue;
           if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
-          cur = writeHeapField(cur, variant.objId, k, D.join(cell.fields[k], val));
+          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], val));
           wroteAny = true;
         }
         if (cell.nonExtensible) {
           cur = markMayThrow(cur);
         } else if (isArr) {
-          if (!wroteAny) cur = writeHeapField(cur, variant.objId, '0', val);
+          if (!wroteAny) cur = writeHeapField(cur, targetId, '0', val);
           const prevAny = D.cellMeta(cell, 'any');
-          cur = writeHeapMeta(cur, variant.objId, 'any', prevAny ? D.join(prevAny, val) : val);
+          cur = writeHeapMeta(cur, targetId, 'any', prevAny ? D.join(prevAny, val) : val);
+          const keyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
+            if (!kv || kv.kind === D.V.BOTTOM) return true;
+            if (kv.kind === D.V.INTERVAL) return true;
+            if (kv.kind === D.V.CONCRETE) {
+              return typeof kv.value === 'number' ||
+                (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
+            }
+            if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+              return kv.values.every(x => typeof x === 'number' ||
+                (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
+            }
+            if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+            return false;
+          });
+          if (keyMayBeNonIdx) {
+            const prevCw = D.cellMeta(cell, 'computedWrite');
+            cur = writeHeapMeta(cur, targetId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
+            const keyMetaVal = (key && key.kind !== D.V.BOTTOM) ? key : D.opaque([], 'String', loc);
+            const prevCwKey = D.cellMeta(cell, 'computedWriteKey');
+            const nextCwKey = prevCw
+              ? (prevCwKey ? D.join(prevCwKey, keyMetaVal) : D.opaque([], 'String', loc))
+              : keyMetaVal;
+            cur = writeHeapMeta(cur, targetId, 'computedWriteKey', nextCwKey);
+          }
+          if (!keyProvenInBounds) {
+            cur = writeHeapMeta(cur, targetId, 'hasHoles', D.concrete(true, 'boolean', loc));
+          }
           const curLen = cell.fields.length;
           const minLen = (curLen && curLen.kind === D.V.CONCRETE && typeof curLen.value === 'number' && curLen.value >= 0)
             ? curLen.value
             : ((curLen && curLen.kind === D.V.INTERVAL && Number.isFinite(curLen.lo) && curLen.lo >= 0) ? curLen.lo : 0);
-          cur = writeHeapField(cur, variant.objId, 'length', D.interval(minLen, Infinity, loc, undefined, true));
+          cur = writeHeapField(cur, targetId, 'length', D.interval(minLen, Infinity, loc, undefined, true));
+          if (!defineOwnOnly && keyMayBeNonIdx) cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc);
         } else {
           const prevCw = D.cellMeta(cell, 'computedWrite');
-          cur = writeHeapMeta(cur, variant.objId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
+          cur = writeHeapMeta(cur, targetId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
           const keyMetaVal = (key && key.kind !== D.V.BOTTOM) ? key : D.opaque([], 'String', loc);
           const prevCwKey = D.cellMeta(cell, 'computedWriteKey');
           const nextCwKey = prevCw
             ? (prevCwKey ? D.join(prevCwKey, keyMetaVal) : D.opaque([], 'String', loc))
             : keyMetaVal;
-          cur = writeHeapMeta(cur, variant.objId, 'computedWriteKey', nextCwKey);
+          cur = writeHeapMeta(cur, targetId, 'computedWriteKey', nextCwKey);
           const prevOmit = D.cellMeta(cell, 'restOmit');
           if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {
             const parts = prevOmit.value.split('\0').filter(Boolean);
             const kept = parts.filter(ok => !cwKeyCouldMatchProp(keyMetaVal, ok));
             if (kept.length !== parts.length) {
-              const curCellO = D.overlayGet(cur.heap, variant.objId);
+              const curCellO = D.overlayGet(cur.heap, targetId);
               if (curCellO) {
                 const patchedO = kept.length > 0
                   ? D.cellWithMeta(curCellO, 'restOmit', D.concrete('\0' + kept.join('\0') + '\0', 'string', loc))
                   : D.cellDeleteMeta(curCellO, 'restOmit');
-                cur = replaceHeapCell(cur, variant.objId, patchedO, false);
+                cur = replaceHeapCell(cur, targetId, patchedO, false);
               }
             }
           }
           if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
-            cur = writeHeapMeta(cur, variant.objId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
-          } else if (!defineOwnOnly && variant.objId !== 'builtin:Object.prototype' &&
-              !cell.nullProto && !(cell.fields && hasOwn(cell.fields, '__proto__')) &&
-              keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
-            // ECMA-262 §B.2.2.1.2: when a dynamic write `o[k] = v` may hit
-            // `k === "__proto__"` on an object inheriting `Object.prototype`,
-            // any object/null variant in `v` can become `o`'s `[[Prototype]]`.
-            const pvRaw = unwrapPromiseValue(val);
-            const addedProtos = [];
-            for (const pv of D.disjunctVariants(pvRaw)) {
-              if (pv && pv.kind === D.V.CONCRETE && pv.value === null) {
-                addedProtos.push(null);
-              } else if (pv && pv.kind === D.V.OBJECT && pv.objId && pv.objId !== variant.objId) {
-                addedProtos.push(pv.objId);
-              }
-            }
-            if (addedProtos.length > 0) {
-              const curCell = D.overlayGet(cur.heap, variant.objId);
-              if (curCell && !curCell.frozen && !curCell.nonExtensible) {
-                const protoSet = new Set(D.cellProtos(curCell));
-                const hadExplicit = protoSet.size > 0;
-                if (!hadExplicit && !curCell.nullProto) protoSet.add('builtin:Object.prototype');
-                const sizeBefore = protoSet.size;
-                for (let pi = 0; pi < addedProtos.length; pi++) protoSet.add(addedProtos[pi]);
-                if (protoSet.size > sizeBefore || (!hadExplicit && protoSet.size > 0 && !(protoSet.size === 1 && protoSet.has('builtin:Object.prototype')))) {
-                  const nextObj = Object.assign({}, curCell);
-                  D.applyProtoSet(nextObj, protoSet, !!curCell.protoUnknown, curCell.protoMayHaveAccessors);
-                  cur = replaceHeapCell(cur, variant.objId, Object.freeze(nextObj), true);
-                }
-              }
-            }
+            cur = writeHeapMeta(cur, targetId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
+          } else if (!defineOwnOnly) {
+            cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
           }
         }
       }
@@ -5266,6 +7160,8 @@ function createProps(deps) {
     globalVarAliasGap,
     applySetIndex,
     applySetGlobal,
+    valueStaysInJsonClosure,
+    protoCellStaysInJsonClosure,
   };
 }
 

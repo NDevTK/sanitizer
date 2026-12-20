@@ -289,6 +289,33 @@ function classProtoParentId(state, protoObjId) {
   return 'builtin:Object.prototype';
 }
 
+// ECMA-262 §10.4.7 / §20.1.3: spec default [[Prototype]] of intrinsic
+// `builtin:<X>.prototype` — its TypeDB `extends` parent's prototype, else
+// %Object.prototype%; %Object.prototype% (an immutable-prototype exotic object)
+// has null. Returns `undefined` for non-intrinsic object IDs.
+function intrinsicDefaultParentId(db, protoId) {
+  if (protoId === 'builtin:Object.prototype') return null;
+  if (typeof protoId !== 'string' || !protoId.startsWith('builtin:') || !protoId.endsWith('.prototype')) return undefined;
+  const td = dbType(db, protoId.slice(8, -10));
+  return (td && typeof td.extends === 'string' && td.extends && td.extends !== protoId.slice(8, -10))
+    ? 'builtin:' + td.extends + '.prototype'
+    : 'builtin:Object.prototype';
+}
+
+// Heap cell for a not-yet-materialised intrinsic (`builtin:<X>.prototype`) or
+// class prototype (`<cls>:proto`) whose [[Prototype]] analysed code is about
+// to replace (§10.1.2 OrdinarySetPrototypeOf), carrying its spec-default
+// [[Prototype]] explicitly so a weak (may) update joins old and new parents.
+// Null for other object IDs.
+function materializeProtoTargetCell(ctx, state, objId, loc) {
+  if (typeof objId !== 'string' || !(objId.startsWith('builtin:') || objId.endsWith(CLASS_PROTO_SUFFIX))) return null;
+  const base = { kind: 'object', fields: Object.freeze(Object.create(null)), typeName: null, origin: loc };
+  let dp = intrinsicDefaultParentId(ctx ? ctx.typeDB : null, objId);
+  if (dp === undefined) dp = classProtoParentId(state, objId);
+  if (dp !== undefined) D.applyProtoSet(base, new Set([dp]), false);
+  return Object.freeze(base);
+}
+
 // Find all accessor closures for `prop` on a receiver (supporting
 // multi-variant Disjunct accessors). An own data property of the
 // same name wins: a class that assigns `this.v = …` in its
@@ -866,11 +893,14 @@ module.exports = {
   classPrototypeCells,
   classBodyMember,
   classProtoParentId,
+  intrinsicDefaultParentId,
+  materializeProtoTargetCell,
   implicitCallInstr,
   iteratedElementType,
   iteratedElementTypeForValue,
   raiseGeneratorThrow,
   getCapturedSlotKeySet,
+  siteContextSuffix,
   currentEnvCellId,
   siteObjId,
   nextObjId,

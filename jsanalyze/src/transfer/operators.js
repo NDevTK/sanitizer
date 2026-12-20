@@ -395,7 +395,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
   }
 
-  if (op === '===' || op === '!==') {
+  if (op === '===' || op === '!==' || op === '==' || op === '!=') {
     const exactStrOf = (v) => {
       if (!v) return null;
       if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return v.value;
@@ -411,7 +411,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const sb = exactStrOf(b);
     if (sa !== null && sb !== null && (a.kind === D.V.OPAQUE || b.kind === D.V.OPAQUE)) {
       const same = sa === sb;
-      return attach(D.concrete(op === '===' ? same : !same, 'boolean', loc));
+      return attach(D.concrete((op === '===' || op === '==') ? same : !same, 'boolean', loc));
     }
   }
 

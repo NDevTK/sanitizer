@@ -1178,15 +1178,27 @@ function createArrayBuiltins(deps) {
                 if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
                 else delete cellObj.maybeAbsentFields;
               }
-              const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+              let newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+              newCell = D.cellWithMeta(newCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
               return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: popped };
             }
             const popped = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
               : D.concrete(undefined, undefined, loc);
-            if (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep')) {
-              state = replaceHeapCell(state, tv.objId, D.cellDeleteMeta(cell, 'splitSource', 'splitSep'), false);
+            const nfPop = Object.assign(Object.create(null), info.fields);
+            const flPop = info.fields.length;
+            if (flPop && flPop.kind === D.V.INTERVAL && typeof flPop.lo === 'number') {
+              const nextLo = Math.max(0, flPop.lo - 1);
+              const nextHi = (!mutWeak && typeof flPop.hi === 'number' && Number.isFinite(flPop.hi))
+                ? Math.max(0, flPop.hi - 1) : flPop.hi;
+              nfPop.length = D.interval(nextLo, nextHi, loc, flPop.labels, flPop.isInt);
+            } else {
+              nfPop.length = D.interval(0, Infinity, loc, undefined, true);
             }
+            let nextPopCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nfPop) }));
+            nextPopCell = D.cellDeleteMeta(nextPopCell, 'splitSource', 'splitSep');
+            nextPopCell = D.cellWithMeta(nextPopCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
+            state = replaceHeapCell(state, tv.objId, nextPopCell, mutWeak);
             return { state, value: popped };
           }
           case 'shift': {
@@ -1221,7 +1233,8 @@ function createArrayBuiltins(deps) {
               });
               if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
               else delete cellObj.maybeAbsentFields;
-              const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+              let newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+              newCell = D.cellWithMeta(newCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
               return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: shifted };
             }
             if (!mutWeak && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
@@ -1273,7 +1286,8 @@ function createArrayBuiltins(deps) {
                   });
                   if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
                   else delete cellObj.maybeAbsentFields;
-                  const newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+                  let newCell = D.cellDeleteMeta(Object.freeze(cellObj), 'splitSource', 'splitSep');
+                  if (maxLen > 0) newCell = D.cellWithMeta(newCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
                   return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: shifted };
                 }
               }
@@ -1281,9 +1295,20 @@ function createArrayBuiltins(deps) {
             const shifted = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
               : D.concrete(undefined, undefined, loc);
-            if (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep')) {
-              state = replaceHeapCell(state, tv.objId, D.cellDeleteMeta(cell, 'splitSource', 'splitSep'), false);
+            const nfShift = Object.assign(Object.create(null), info.fields);
+            const flShift = info.fields.length;
+            if (flShift && flShift.kind === D.V.INTERVAL && typeof flShift.lo === 'number') {
+              const nextLo = Math.max(0, flShift.lo - 1);
+              const nextHi = (!mutWeak && typeof flShift.hi === 'number' && Number.isFinite(flShift.hi))
+                ? Math.max(0, flShift.hi - 1) : flShift.hi;
+              nfShift.length = D.interval(nextLo, nextHi, loc, flShift.labels, flShift.isInt);
+            } else {
+              nfShift.length = D.interval(0, Infinity, loc, undefined, true);
             }
+            let nextShiftCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nfShift) }));
+            nextShiftCell = D.cellDeleteMeta(nextShiftCell, 'splitSource', 'splitSep');
+            nextShiftCell = D.cellWithMeta(nextShiftCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
+            state = replaceHeapCell(state, tv.objId, nextShiftCell, mutWeak);
             return { state, value: shifted };
           }
           case 'unshift': {
@@ -2145,10 +2170,13 @@ function createArrayBuiltins(deps) {
               const cellObj = Object.assign({}, cell, { fields: Object.freeze(nf) });
               if (nextMA.size > 0) cellObj.maybeAbsentFields = D.freezeSet(nextMA);
               else delete cellObj.maybeAbsentFields;
-              const newCell = D.cellDeleteMeta(
+              let newCell = D.cellDeleteMeta(
                 Object.freeze(cellObj),
                 'splitSource', 'splitSep'
               );
+              if (cur.length < len) {
+                newCell = D.cellWithMeta(newCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
+              }
               state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
               const remMA = new Set();
               for (let i = 0; i < removedMA.length; i++) {
@@ -2174,6 +2202,7 @@ function createArrayBuiltins(deps) {
             delete nextMeta.splitSep;
             if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
             nextMeta.widened = D.concrete(true, 'boolean', loc);
+            nextMeta.lengthShrunk = D.concrete(true, 'boolean', loc);
             const newCell = Object.freeze(Object.assign({}, cell, {
               fields: Object.freeze(nf),
               meta: Object.freeze(nextMeta),
@@ -2560,9 +2589,24 @@ function createArrayBuiltins(deps) {
                 } else if (m === 'filter') {
                   const t = D.truthiness(r.value);
                   if (t === true) filtered.push(elem);
-                  else if (t === null) { filterExact = false; filtered.push(elem); }
+                  else if (t === null) {
+                    filterExact = false;
+                    let keptElem = elem;
+                    if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
+                      let acc = null;
+                      let allHaveParam0 = true;
+                      for (let si = 0; si < r.splitOutputs.length; si++) {
+                        const sp = r.splitOutputs[si];
+                        if (!sp || D.truthiness(sp.value) === false) continue;
+                        if (!sp.param0) { allHaveParam0 = false; break; }
+                        acc = acc ? D.join(acc, sp.param0, ctx.typeDB) : sp.param0;
+                      }
+                      if (allHaveParam0 && acc && acc.kind !== D.V.BOTTOM) keptElem = acc;
+                    }
+                    filtered.push(keptElem);
+                  }
                 } else if (isFind) {
-                  const candidate = (m === 'findIndex' || m === 'findLastIndex')
+                  let candidate = (m === 'findIndex' || m === 'findLastIndex')
                     ? D.concrete(i, 'number', loc)
                     : elem;
                   const t = D.truthiness(r.value);
@@ -2571,6 +2615,18 @@ function createArrayBuiltins(deps) {
                     foundDefinite = true;
                     break;
                   } else if (t === null) {
+                    if (m !== 'findIndex' && m !== 'findLastIndex' &&
+                        Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
+                      let acc = null;
+                      let allHaveParam0 = true;
+                      for (let si = 0; si < r.splitOutputs.length; si++) {
+                        const sp = r.splitOutputs[si];
+                        if (!sp || D.truthiness(sp.value) === false) continue;
+                        if (!sp.param0) { allHaveParam0 = false; break; }
+                        acc = acc ? D.join(acc, sp.param0, ctx.typeDB) : sp.param0;
+                      }
+                      if (allHaveParam0 && acc && acc.kind !== D.V.BOTTOM) candidate = acc;
+                    }
                     foundVal = foundVal ? D.join(foundVal, candidate) : candidate;
                     mayHaveExited = true;
                   }
@@ -3159,13 +3215,15 @@ function createArrayBuiltins(deps) {
             v.kind === D.V.BOUND_METHOD || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
             v.kind === D.V.KEY_LIST) {
           res = false;
+        } else if (v.kind === D.V.OPAQUE && (v.jsonDecoded || v.jsonOrProto)) {
+          res = false;
         } else if (v.kind === D.V.OPAQUE && v.typeName) {
           if (v.typeName === 'DataView' || hasOwn(TYPED_ARRAY_BPE, v.typeName)) {
             res = true;
           } else if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
               v.typeName === 'BigInt' || v.typeName === 'Symbol' || v.typeName === 'Function' ||
               v.typeName === 'Array' || v.typeName === 'ArrayBuffer' || v.typeName === 'SharedArrayBuffer' ||
-              v.jsonDecoded) {
+              v.typeName.startsWith('Global')) {
             res = false;
           }
         }
@@ -3646,10 +3704,11 @@ function createArrayBuiltins(deps) {
           return ts.size > 0 ? Array.from(ts).sort() : null;
         };
         let predElemAcc = null;
-        let predCanNarrow = (m === 'some' || m === 'every') &&
+        const isFilterOrFind = m === 'filter' || m === 'find' || m === 'findLast';
+        let predCanNarrow = (m === 'some' || m === 'every' || isFilterOrFind) &&
           tv.kind === D.V.OPAQUE && tv.typeName === 'Array' &&
           !(ctx && ctx._opaqueMetaMutated);
-        const wantPredTruth = m === 'every';
+        const wantPredTruth = m === 'every' || isFilterOrFind;
         while (true) {
           const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [elem, idxVal, tv], loc);
           if (iter === 0) firstIterState = r.state;
@@ -3737,11 +3796,20 @@ function createArrayBuiltins(deps) {
           return { state: res.state, value: res.ref };
         }
         if (m === 'filter') {
-          const res = allocArrayFromValues(ctx, state, instr, 'oafl', [elem], null, loc);
+          if (predCanNarrow && !predElemAcc && D.truthiness(rvAcc) === false) {
+            const emptyRes = allocArrayFromValues(ctx, state, instr, 'oafl', [], null, loc);
+            return { state: emptyRes.state, value: emptyRes.ref };
+          }
+          const outElem = (predCanNarrow && predElemAcc) ? predElemAcc : elem;
+          const res = allocArrayFromValues(ctx, state, instr, 'oafl', [outElem], null, loc);
           return { state: res.state, value: res.ref };
         }
         if (m === 'find' || m === 'findLast') {
-          return { state, value: D.join(elem, D.concrete(undefined, undefined, loc)) };
+          if (predCanNarrow && !predElemAcc && D.truthiness(rvAcc) === false) {
+            return { state, value: D.concrete(undefined, undefined, loc) };
+          }
+          const foundElem = (predCanNarrow && predElemAcc) ? predElemAcc : elem;
+          return { state, value: D.join(foundElem, D.concrete(undefined, undefined, loc)) };
         }
         if (m === 'findIndex' || m === 'findLastIndex') {
           return { state, value: D.interval(-1, Infinity, loc, undefined, true) };

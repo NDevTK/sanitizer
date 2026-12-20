@@ -546,7 +546,7 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
 
   if (profiler) {
     profiler.stages.finalizeMs = Date.now() - finalizeStart;
-    trace.stats = finalizeProfilerStats(profiler, budgetState);
+    trace.stats = finalizeProfilerStats(profiler, budgetState, trace);
   }
 
   // A library does not write to the console. Warnings are data

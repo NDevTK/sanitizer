@@ -299,6 +299,7 @@ function computeModuleEffectSummaries(mod) {
       }
     }
 
+    eff.staticFuncRegs = funcRegToId;
     local.set(fnId, eff);
     directEdges.set(fnId, edges);
     localSlotKeys.set(fnId, slotKeys);
@@ -448,6 +449,7 @@ function snapshotEpochs(ctx) {
     hasPromiseBoxes,
     flowEmitCount: ctx._flowEmitCount || 0,
     builtinProtoTouched: !!ctx._builtinProtoTouched,
+    opaqueNonEnumMutated: !!ctx._opaqueNonEnumMutated,
     jobInvalidatedKey,
     tamperedMethodsKey,
   });
@@ -460,6 +462,7 @@ function epochsChanged(before, after, opts) {
   if (before.tamperEpoch !== after.tamperEpoch) return true;
   if (before.promiseEpoch !== after.promiseEpoch) return true;
   if (before.builtinProtoTouched !== after.builtinProtoTouched) return true;
+  if (before.opaqueNonEnumMutated !== after.opaqueNonEnumMutated) return true;
   if (before.jobInvalidatedKey !== after.jobInvalidatedKey) return true;
   if (before.tamperedMethodsKey !== after.tamperedMethodsKey) return true;
   if (opts && opts.includeFlows && before.flowEmitCount !== after.flowEmitCount) return true;
@@ -473,7 +476,8 @@ function epochCacheTag(ep, includeMutCount) {
     (ep.tamperedMethodsKey ? '|tm=' + ep.tamperedMethodsKey : '') +
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
     (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +
-    (ep.builtinProtoTouched ? '|bp=1' : '');
+    (ep.builtinProtoTouched ? '|bp=1' : '') +
+    (ep.opaqueNonEnumMutated ? '|one=1' : '');
 }
 
 module.exports = {

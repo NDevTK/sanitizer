@@ -1068,11 +1068,15 @@ function createSinks(deps) {
       const desc = resolved.desc;
       const sinkProp = resolved.prop;
       const targetType = resolved.targetType;
-      // TypeDB-declared mutators of an argument object (`Object.assign`).
+      // TypeDB-declared mutators of an argument object (`Object.assign`) or
+      // receiver object (`Array.prototype.reverse`, `sort`, `splice`, `push`, …).
       if (Array.isArray(desc.mutatesArgs)) {
         for (let mi = 0; mi < desc.mutatesArgs.length; mi++) {
           GEN.markOpaqueMutated(ctx, argValues[desc.mutatesArgs[mi]]);
         }
+      }
+      if (desc.mutatesThis && thisValue) {
+        GEN.markOpaqueMutated(ctx, thisValue);
       }
       // TypeDB-declared mutators of a source (`history.pushState`,
       // `localStorage.setItem`, …).

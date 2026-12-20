@@ -16,6 +16,7 @@ const D = require('./domain.js');
 const { REASONS } = require('./assumptions.js');
 const TDB = require('./typedb.js');
 const SMT = require('./smt.js');
+const { profilerRecordOpaqueCall } = require('./pipeline/context.js');
 const {
   computeBinOp, evalJsBinOp,
 } = require('./transfer/operators.js');
@@ -356,6 +357,7 @@ function applyGetGlobal(ctx, state, instr) {
   // Truly unknown identifier (or standard JS builtin under a minimal custom TypeDB).
   // Reading an undeclared global may throw ReferenceError at runtime.
   state = markMayThrow(state);
+  if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'GET_GLOBAL', instr.name);
   const assumption = ctx.assumptions.raise(
     REASONS.OPAQUE_CALL,
     'global identifier `' + instr.name + '` is not in the TypeDB',
@@ -801,6 +803,9 @@ async function applyCall(ctx, state, instr) {
   // Calling a value that is KNOWN not to be a function is a TypeError.
   // "Known" is the operative word: a callee the engine merely has no
   // model for falls through to the unresolved-call fallback below.
+  if (ctx._inRecPass1 > 0 && callee && callee.kind === D.V.BOTTOM) {
+    return D.setReg(state, instr.dest, D.bottom());
+  }
   if (isDefinitelyNotCallable(ctx, state, instr, callee, thisValue)) {
     state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
     return D.setReg(state, instr.dest, D.bottom());
@@ -835,6 +840,9 @@ async function applyCall(ctx, state, instr) {
   const conservativeChain = reached.chainIds.slice();
   const unmodelledOwner = (callee && callee.unknownMemberOf) ||
     (instr.methodName && thisValue ? primitiveTypeOfValue(thisValue) : null);
+  if (ctx.profiler) {
+    profilerRecordOpaqueCall(ctx.profiler, loc, unmodelledOwner ? 'CALL_UNMODELLED' : 'CALL', callee);
+  }
   const a = ctx.assumptions.raise(
     REASONS.OPAQUE_CALL,
     unmodelledOwner
@@ -851,10 +859,44 @@ async function applyCall(ctx, state, instr) {
   if (!unmodelledOwner) {
     recordCallTaintEscapes(ctx, state, instr, loc, callee, thisValue, effectiveArgs,
       unresolvedCalleeReason(ctx, callee), a.id);
+    if (state.heap) {
+      const argPool = thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs;
+      for (let ai = 0; ai < argPool.length; ai++) {
+        for (const av of D.disjunctVariants(argPool[ai])) {
+          if (!av || av.kind !== D.V.OBJECT || !av.objId) continue;
+          const ac = D.overlayGet(state.heap, av.objId);
+          if (ac && ac.kind === 'Array') {
+            const nf = Object.assign(Object.create(null), ac.fields || null);
+            nf.length = D.interval(0, Infinity, loc, undefined, true);
+            const nm = Object.assign(Object.create(null), ac.meta || null);
+            nm.lengthShrunk = D.concrete(true, 'boolean', loc);
+            nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
+            const patched = Object.assign({}, ac, {
+              fields: Object.freeze(nf),
+              meta: Object.freeze(nm),
+            });
+            delete patched.denseBounded;
+            state = replaceHeapCell(state, av.objId, Object.freeze(patched), false);
+          }
+        }
+      }
+    }
   }
   state = markMayThrow(state);
-  return D.setReg(state, instr.dest,
-    D.opaque(conservativeChain, null, loc, conservativeLabels));
+  let opaqueRet = D.opaque(conservativeChain, null, loc, conservativeLabels);
+  if (callee && callee.kind === D.V.OPAQUE && callee.jsonOrProto &&
+      !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+      (!thisValue || valueStaysInJsonClosure(state, thisValue, true)) &&
+      effectiveArgs.every(av => valueStaysInJsonClosure(state, av, true)) &&
+      protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
+      protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
+      protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
+      protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
+      protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
+      protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)) {
+    opaqueRet = Object.freeze(Object.assign({}, opaqueRet, { jsonOrProto: true }));
+  }
+  return D.setReg(state, instr.dest, opaqueRet);
 }
 
 
@@ -1092,10 +1134,12 @@ const {
   applySetProp,
   applySetIndex,
   applySetGlobal,
+  valueStaysInJsonClosure,
+  protoCellStaysInJsonClosure,
 } = _reg.register('props', createProps(_reg.scopedView('props', [
   'hasOwn', 'dbRoot', 'dbType', 'mergeLabelSets', 'unwrapPromiseValue',
   'accessorClosures', 'CLASS_PROTO_SUFFIX', 'classPrototypeCells',
-  'classBodyMember', 'classProtoParentId', 'invokeAccessor', 'implicitCallInstr',
+  'classBodyMember', 'classProtoParentId', 'intrinsicDefaultParentId', 'materializeProtoTargetCell', 'invokeAccessor', 'implicitCallInstr',
   'iteratedElementType', 'iteratedElementTypeForValue',
   'DEFAULT_ITERATOR_METHOD', 'RAW_TEXT_DOM_TYPES', 'RAW_TEXT_TAG_NAMES',
   'markMayThrow', 'markDefiniteThrow',
@@ -1157,6 +1201,7 @@ const {
   'resolveCallDescriptor', 'isDomMutationType', 'isArrayCell',
   'allocArrayFromValues', 'applyBuiltinMethodCall', 'resolveProxyChain',
   'propLookupForVariant', 'writeHeapMeta',
+  'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure',
 ])));
 
 const {

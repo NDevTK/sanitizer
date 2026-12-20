@@ -549,6 +549,8 @@ function computeBlockLiveIn(fn, defs) {
   }
   fn._liveAfterPhis = liveAfterPhis;
   fn._branchPhiRefRegs = branchPhiRefRegs;
+  fn._blockBodyUse = bodyUse;
+  fn._blockPhis = blockPhis;
   return liveAfterPhis;
 }
 

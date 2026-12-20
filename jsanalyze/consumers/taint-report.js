@@ -1018,7 +1018,7 @@ function primaryProtoPollutionStep(flow) {
   if (!via || via.length === 0) return null;
   let fallback = null;
   let propFallback = null;
-  for (let i = 0; i < via.length; i++) {
+  for (let i = via.length - 1; i >= 0; i--) {
     const st = via[i];
     if (!st || st.kind !== 'prototype-pollution') continue;
     if (!fallback) fallback = st;
@@ -1247,6 +1247,84 @@ function shapeProtoPollutionBindings(split, flow, payload, symbolTable, schema, 
       prerequisites,
       viaNote: 'prototype pollution (' + describeViaStep(pp) + '); synthesized key path `' + keyPathStr + '`',
     };
+  }
+
+  // Case 1b: Separate JSON-array path-key source (`JSON.parse(qs.get("path"))`
+  // passed as a key-segment array alongside a distinct value source). Preserve
+  // the existing value delivery (or locate the distinct non-key source from
+  // `flow.source` when `valueFormula` collapsed through recursion) and emit
+  // the key-array delivery (wrapping prototype-traversal segments in 1-element
+  // arrays when `pp.keyCoercedNonString` proves string keys were guarded and
+  // non-string `ToPropertyKey` coercion was required).
+  if (pp.writeKeySymbol && symbolTable[pp.writeKeySymbol]) {
+    const keyAnc = walkSymbolAncestry(pp.writeKeySymbol, childToParent);
+    const keyRootMeta = keyAnc.root ? (symbolTable[keyAnc.root] || null) : null;
+    const keyIsArrayPath = keyAnc.path.length > 0
+      ? isSyntheticZeroTail(keyAnc.path, 0)
+      : Object.values(symbolTable).some((m) => m && m.parent === keyAnc.root && m.prop === '0');
+    if (keyRootMeta && keyIsArrayPath && symbolIsJsonEncoded(keyAnc.root, symbolTable)) {
+      const isKeyDeliv = (d) =>
+        (d.symbol && d.symbol === keyAnc.root) ||
+        (d.delivery && d.delivery === (keyRootMeta.delivery || null) &&
+          (d.queryParam || null) === (keyRootMeta.queryParam || null) &&
+          (d.storageKey || null) === (keyRootMeta.storageKey || null) &&
+          (d.cookieKey || null) === (keyRootMeta.cookieKey || null));
+      const keyMatchIdx = deliveries.findIndex(isKeyDeliv);
+      let hasDistinctVal = deliveries.some((d) => !isKeyDeliv(d) && (d.queryParam || d.storageKey || d.cookieKey || d.symbol));
+      if (!hasDistinctVal && Array.isArray(flow.source)) {
+        const distinctSrc = flow.source.find((s) =>
+          s && (s.queryParam || s.storageKey || s.cookieKey) && !isKeyDeliv(s)
+        );
+        if (distinctSrc) {
+          // Match a symbolTable entry if available so reproducer metadata stays rich.
+          const symEntry = Object.values(symbolTable).find((m) =>
+            m && !m.parent &&
+            (m.delivery || null) === (distinctSrc.delivery || null) &&
+            (m.queryParam || null) === (distinctSrc.queryParam || null) &&
+            (m.storageKey || null) === (distinctSrc.storageKey || null) &&
+            (m.cookieKey || null) === (distinctSrc.cookieKey || null)
+          );
+          deliveries.push({
+            label: distinctSrc.label || (symEntry && symEntry.label) || 'url',
+            delivery: distinctSrc.delivery || null,
+            queryParam: distinctSrc.queryParam || null,
+            storageKey: distinctSrc.storageKey || null,
+            cookieKey: distinctSrc.cookieKey || null,
+            value: payload,
+            symbol: symEntry ? symEntry.name : null,
+          });
+          hasDistinctVal = true;
+        }
+      }
+      if (keyMatchIdx < 0 || hasDistinctVal) {
+        const keyArr = pp.keyCoercedNonString
+          ? ppKeys.slice(0, -1).map((seg) => [seg]).concat([ppKeys[ppKeys.length - 1]])
+          : ppKeys.slice();
+        const keyArrJson = JSON.stringify(keyArr);
+        const keyDeliv = {
+          label: keyRootMeta.label || 'url',
+          delivery: keyRootMeta.delivery || null,
+          queryParam: keyRootMeta.queryParam || null,
+          storageKey: keyRootMeta.storageKey || null,
+          cookieKey: keyRootMeta.cookieKey || null,
+          value: keyArrJson,
+          symbol: keyAnc.root,
+        };
+        if (keyMatchIdx >= 0) {
+          deliveries[keyMatchIdx] = Object.assign({}, deliveries[keyMatchIdx], { value: keyArrJson });
+        } else {
+          deliveries.push(keyDeliv);
+        }
+        const cleaned = dedupeGenericSearchDeliveries(deliveries);
+        const filteredPrereqs = prerequisites.filter((p) => !(p && p.symbol === keyAnc.root));
+        return {
+          bindings: rebuildBindingsFromDeliveries(cleaned),
+          deliveries: cleaned,
+          prerequisites: filteredPrereqs,
+          viaNote: 'prototype pollution (' + describeViaStep(pp) + '); synthesized key path `' + keyArrJson + '`',
+        };
+      }
+    }
   }
 
   // Case 2: Structured / JSON container source (deep-merge / object traversal).
@@ -1675,6 +1753,8 @@ async function analyzeReport(input, options) {
     logger: options.logger,
     onCall: options.onCall,
     onFlow: options.onFlow,
+    budget: options.budget,
+    profile: options.profile,
   });
 
   const enrichedTrace = await synthesisePocs(trace, options);

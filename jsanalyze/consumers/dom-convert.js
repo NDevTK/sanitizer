@@ -906,6 +906,8 @@ async function convertProjectDetailed(files, options) {
       if (options.logger !== undefined) analyzeOpts.logger = options.logger;
       if (options.onCall !== undefined) analyzeOpts.onCall = options.onCall;
       if (options.onFlow !== undefined) analyzeOpts.onFlow = options.onFlow;
+      if (options.budget !== undefined) analyzeOpts.budget = options.budget;
+      if (options.profile !== undefined) analyzeOpts.profile = options.profile;
 
       trace = await analyze(liveFiles, analyzeOpts);
     }

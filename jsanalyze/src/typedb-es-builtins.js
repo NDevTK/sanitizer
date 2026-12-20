@@ -165,6 +165,7 @@ const TYPES = {
   Map: {
     methods: {
       get: { preservesLabelsFromReceiver: true },
+      set: { returnType: 'Map', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
       getOrInsert: { preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
       getOrInsertComputed: { preservesLabelsFromReceiver: true, callbackArgs: [1] },
       has: bool,
@@ -179,6 +180,7 @@ const TYPES = {
   Set: {
     methods: Object.assign(
       {
+        add: { returnType: 'Set', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
         has: bool,
         delete: bool,
         clear: none,
@@ -195,6 +197,7 @@ const TYPES = {
   WeakMap: {
     methods: {
       get: { preservesLabelsFromReceiver: true },
+      set: { returnType: 'WeakMap', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
       getOrInsert: { preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
       getOrInsertComputed: { preservesLabelsFromReceiver: true, callbackArgs: [1] },
       has: bool,
@@ -202,7 +205,11 @@ const TYPES = {
     },
   },
   WeakSet: {
-    methods: { has: bool, delete: bool },
+    methods: {
+      add: { returnType: 'WeakSet', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+      has: bool,
+      delete: bool,
+    },
   },
   WeakRef: { methods: { deref: { preservesLabelsFromReceiver: true } } },
   ArrayBuffer: {

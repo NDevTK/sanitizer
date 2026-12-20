@@ -5,7 +5,7 @@
 
 'use strict';
 
-const { V } = require('./product.js');
+const { V, formulaHasSym } = require('./product.js');
 const { freezeSet } = require('../immutable.js');
 const SMT = require('../smt.js');
 const {
@@ -713,12 +713,16 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
     sameAsA = false;
   }
   const defaultBuiltinProto = (c) => {
-    if (!c || c.isDomCell || c.classChain) return null;
-    if ((c.kind === 'Object' || c.kind === 'object') && !c.typeName) {
+    if (!c || c.isDomCell || c.classChain || c.builtinBase) return null;
+    if ((c.kind === 'Object' || c.kind === 'object') &&
+        (!c.typeName || c.typeName === 'Object' || c.typeName === 'object')) {
       return 'builtin:Object.prototype';
     }
     if ((c.kind === 'Array' || c.kind === 'array') && (!c.typeName || c.typeName === 'Array')) {
       return 'builtin:Array.prototype';
+    }
+    if (c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean') {
+      return 'builtin:' + c.kind + '.prototype';
     }
     return null;
   };
@@ -731,7 +735,7 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   const bDefault = pb.length === 0 && !b.protoUnknown;
   let aDefaultUnknown = false;
   let bDefaultUnknown = false;
-  if (protoSet.size > 0) {
+  if (protoSet.size > 0 || a.protoUnknown || b.protoUnknown) {
     if (aDefault) {
       const defA = defaultBuiltinProto(a);
       if (defA) protoSet.add(defA);
@@ -747,6 +751,18 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   const protoMayHaveAccessors = !!((a.protoUnknown && a.protoMayHaveAccessors !== false) ||
     (b.protoUnknown && b.protoMayHaveAccessors !== false));
   applyProtoSet(cell, protoSet, protoUnknown, protoMayHaveAccessors);
+  const hasUnboundedUnknownProto = protoUnknown && (
+    (a.protoUnknown && !(a.meta && a.meta.protoOpaque)) ||
+    (b.protoUnknown && !(b.meta && b.meta.protoOpaque)) ||
+    aDefaultUnknown || bDefaultUnknown
+  );
+  if (hasUnboundedUnknownProto && cell.meta && hasOwnProp(cell.meta, 'protoOpaque')) {
+    const nextMeta = Object.assign(Object.create(null), cell.meta);
+    delete nextMeta.protoOpaque;
+    if (Object.keys(nextMeta).length > 0) cell.meta = Object.freeze(nextMeta);
+    else delete cell.meta;
+    sameAsA = false;
+  }
   if (sameAsA && !cellProtosEqual(a, cell)) sameAsA = false;
   if (a.classChain && b.classChain && a.classChain === b.classChain) {
     cell.classChain = a.classChain;
@@ -927,12 +943,16 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
   if (ca.protoUnknown && ca.protoMayHaveAccessors !== false && cb.protoMayHaveAccessors === false) return false;
   if (cb.nullProto && !ca.nullProto) return false;
   const defaultBuiltinProto = (c) => {
-    if (!c || c.isDomCell || c.classChain) return null;
-    if ((c.kind === 'Object' || c.kind === 'object') && !c.typeName) {
+    if (!c || c.isDomCell || c.classChain || c.builtinBase) return null;
+    if ((c.kind === 'Object' || c.kind === 'object') &&
+        (!c.typeName || c.typeName === 'Object' || c.typeName === 'object')) {
       return 'builtin:Object.prototype';
     }
     if ((c.kind === 'Array' || c.kind === 'array') && (!c.typeName || c.typeName === 'Array')) {
       return 'builtin:Array.prototype';
+    }
+    if (c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean') {
+      return 'builtin:' + c.kind + '.prototype';
     }
     return null;
   };
@@ -1031,6 +1051,9 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
     if (mName === 'meta') {
       const ma = ca.meta;
       const mb = cb.meta;
+      const aUnboundedProto = !!(ca.protoUnknown && !(ma && hasOwnProp(ma, 'protoOpaque')));
+      const bUnboundedProto = !!(cb.protoUnknown && !(mb && hasOwnProp(mb, 'protoOpaque')));
+      if (aUnboundedProto && !bUnboundedProto) return false;
       if (mb && (hasOwnProp(mb, 'splitSource') || hasOwnProp(mb, 'splitSep'))) {
         if (!ma || !hasOwnProp(ma, 'splitSource') || !hasOwnProp(ma, 'splitSep')) return false;
       }
@@ -1045,6 +1068,7 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
               (!mb || !hasOwnProp(mb, f))) {
             continue;
           }
+          if (f === 'protoOpaque' && bUnboundedProto) continue;
           const va = ma[f] || bottom();
           const vb = (mb && mb[f]) || bottom();
           if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
@@ -1063,8 +1087,9 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
 function valueEquivalentForMerge(a, b) {
   if (a === b) return true;
   if (!equals(a, b)) return false;
-  const fa = a && a.formula ? a.formula : null;
-  const fb = b && b.formula ? b.formula : null;
+  const redundantConstF = (v, f) => !!(f && v && v.kind === V.CONCRETE && !formulaHasSym(f));
+  const fa = (a && a.formula && !redundantConstF(a, a.formula)) ? a.formula : null;
+  const fb = (b && b.formula && !redundantConstF(b, b.formula)) ? b.formula : null;
   if (fa !== fb) {
     if (!fa || !fb) return false;
     if (!!fa.witnessOnly !== !!fb.witnessOnly) return false;

@@ -13,7 +13,7 @@ const { REASONS } = require('../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
 const { getFunctionById, markEscapedArgsValue, noteObjectAllocation } = require('./primitives.js');
 const { snapshotEpochs, epochCacheTag } = require('./effects.js');
-const { profilerRecordSummaryHit } = require('../pipeline/context.js');
+const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 
 // WeakMap metadata attached to expanded argument arrays produced by
 // `expandSpreadArgs` when an unknown-length iterable was spread. Keeps
@@ -647,6 +647,39 @@ function createConstruct(deps) {
       for (let i = 0; i < variants.length; i++) {
         const v = variants[i];
         if (!v || v.kind === D.V.BOTTOM) continue;
+        const boxPrimitive = (boxKind, srcVal) => {
+          const bid = siteObjId(ctx, state, instr, 'box_' + boxKind);
+          const bFields = Object.create(null);
+          let bNonEnum = null;
+          let bMeta = null;
+          if (boxKind === 'String') {
+            if (srcVal && srcVal.kind === D.V.CONCRETE && typeof srcVal.value === 'string') {
+              for (let si = 0; si < srcVal.value.length; si++) {
+                bFields[String(si)] = D.concrete(srcVal.value[si], 'string', loc, srcVal.labels);
+              }
+              bFields.length = D.concrete(srcVal.value.length, 'number', loc);
+              bNonEnum = D.freezeSet(['length']);
+            } else {
+              bFields.length = D.interval(0, Infinity, loc, undefined, true);
+              bNonEnum = D.freezeSet(['length']);
+              bMeta = Object.freeze({
+                any: D.opaque((srcVal && srcVal.assumptionIds) || [], 'String', loc, srcVal && srcVal.labels),
+                widened: D.concrete(true, 'boolean', loc),
+              });
+            }
+          }
+          const cellObj = {
+            kind: boxKind,
+            fields: Object.freeze(bFields),
+            proto: 'builtin:' + boxKind + '.prototype',
+            typeName: boxKind,
+            origin: loc,
+          };
+          if (bNonEnum) cellObj.nonEnum = bNonEnum;
+          if (bMeta) cellObj.meta = bMeta;
+          state = writeHeapCell(state, bid, Object.freeze(cellObj));
+          return D.objectRef(bid, boxKind, loc, srcVal && srcVal.labels);
+        };
         let out;
         if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) {
           if (!emptyRef) emptyRef = allocEmptyObj();
@@ -658,8 +691,36 @@ function createConstruct(deps) {
                    v.typeName !== 'String' && v.typeName !== 'Number' &&
                    v.typeName !== 'Boolean' && v.typeName !== 'BigInt' && v.typeName !== 'Symbol') {
           out = v;
+        } else if (v.kind === D.V.OPAQUE && !v.typeName && (v.jsonDecoded || v.jsonOrProto)) {
+          const base = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
+          out = Object.freeze(Object.assign({}, base, v.jsonDecoded ? { jsonDecoded: true } : { jsonOrProto: true }));
+        } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+          let oneAcc = null;
+          let seenStr = false, seenNum = false, seenBool = false, seenNullish = false, seenOther = false;
+          for (let oi = 0; oi < v.values.length; oi++) {
+            const x = v.values[oi];
+            if (x === null || x === undefined) seenNullish = true;
+            else if (typeof x === 'string') seenStr = true;
+            else if (typeof x === 'number') seenNum = true;
+            else if (typeof x === 'boolean') seenBool = true;
+            else seenOther = true;
+          }
+          if (seenNullish) { if (!emptyRef) emptyRef = allocEmptyObj(); oneAcc = oneAcc ? D.join(oneAcc, emptyRef, ctx.typeDB) : emptyRef; }
+          if (seenStr) { const b = boxPrimitive('String', v); oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b; }
+          if (seenNum) { const b = boxPrimitive('Number', v); oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b; }
+          if (seenBool) { const b = boxPrimitive('Boolean', v); oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b; }
+          if (seenOther || !oneAcc) { const b = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels); oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b; }
+          out = oneAcc;
         } else {
-          out = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
+          let boxKind = null;
+          if (v.kind === D.V.CONCRETE) {
+            if (typeof v.value === 'string') boxKind = 'String';
+            else if (typeof v.value === 'number') boxKind = 'Number';
+            else if (typeof v.value === 'boolean') boxKind = 'Boolean';
+          } else if (v.kind === D.V.INTERVAL) boxKind = 'Number';
+          else if (v.kind === D.V.STR_PATTERN) boxKind = 'String';
+          else if (v.kind === D.V.OPAQUE && (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) boxKind = v.typeName;
+          out = boxKind ? boxPrimitive(boxKind, v) : D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
         }
         acc = acc ? D.join(acc, out, ctx.typeDB) : out;
       }
@@ -858,10 +919,14 @@ function createConstruct(deps) {
           const undef = D.concrete(undefined, undefined, loc);
           const anyVal = anyPossibleElem && elemJoined ? D.join(elemJoined, undef) : undef;
           fields.length = D.interval(lenLo === Infinity ? 0 : lenLo, lenHi === 0 ? 0xFFFFFFFF : lenHi, loc, undefined, true);
+          const naMeta = { widened: D.concrete(true, 'boolean', loc), any: anyVal };
+          if (lenHi > 0 || lenLo === Infinity) {
+            naMeta.hasHoles = D.concrete(true, 'boolean', loc);
+          }
           const cellObj = {
             kind: 'Array',
             fields: Object.freeze(fields),
-            meta: Object.freeze({ widened: D.concrete(true, 'boolean', loc), any: anyVal }),
+            meta: Object.freeze(naMeta),
             typeName: 'Array',
             origin: loc,
           };
@@ -2401,6 +2466,7 @@ function createConstruct(deps) {
          (ctorValue.kind === D.V.OPAQUE && (!ctorValue.typeName || !hasOwn(ctx.typeDB.types || {}, ctorValue.typeName))))) {
       const reachedArgs = collectReachableHeapTaint(state, effectiveArgs);
       if (reachedArgs.labels.size > 0) {
+        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue);
         const a = ctx.assumptions.raise(
           REASONS.OPAQUE_CALL,
           'construction with an unresolved or unanalysed constructor — the instance conservatively inherits all argument labels',
@@ -2685,7 +2751,10 @@ function createConstruct(deps) {
         return true;
       };
       let ctorCacheHit = null;
+      let ctorMissReason = null;
+      const trackCtorMiss = !!(ctx && ctx.profiler);
       if (ctorCacheAllowed && fn._ctorSummaryCache) {
+        if (trackCtorMiss && fn._ctorSummaryCache.size === 0) ctorMissReason = 'cold';
         let heapLookupCache = null;
         const readCellCached = (k) => {
           if (heapLookupCache) {
@@ -2698,13 +2767,19 @@ function createConstruct(deps) {
           return D.overlayGetRaw(rawPreCtorHeap, k);
         };
         const matchEntry = (ce) => {
-          if (ce.requiredMutCount != null && ce.requiredMutCount !== preEp.mutCount) return false;
+          if (ce.requiredMutCount != null && ce.requiredMutCount !== preEp.mutCount) {
+            if (trackCtorMiss) ctorMissReason = 'mutCountDiff';
+            return false;
+          }
           const snap = ce.readSnap;
           const hotIdx = ce._hotIdx || 0;
           if (hotIdx < snap.length) {
             const hc = readCellCached(snap[hotIdx]);
             const hCached = snap[hotIdx + 1];
-            if (hc !== hCached && !D.cellsEquivalentForCache(hc, hCached)) return false;
+            if (hc !== hCached && !D.cellsEquivalentForCache(hc, hCached)) {
+              if (trackCtorMiss) ctorMissReason = 'heapCellDiff';
+              return false;
+            }
           }
           for (let si = 0; si < snap.length; si += 2) {
             if (si === hotIdx) continue;
@@ -2712,10 +2787,15 @@ function createConstruct(deps) {
             const cachedCell = snap[si + 1];
             if (curCell !== cachedCell && !D.cellsEquivalentForCache(curCell, cachedCell)) {
               ce._hotIdx = si;
+              if (trackCtorMiss) ctorMissReason = 'heapCellDiff';
               return false;
             }
           }
-          return matchSlotSnap(ce.slotReadSnap);
+          if (!matchSlotSnap(ce.slotReadSnap)) {
+            if (trackCtorMiss) ctorMissReason = 'slotDiff';
+            return false;
+          }
+          return true;
         };
         const matchBucket = (bKey) => {
           const bucket = fn._ctorSummaryCache.get(bKey);
@@ -2725,7 +2805,10 @@ function createConstruct(deps) {
             for (const [firstId, fpMap] of bucket.byFirst) {
               const curCell = readCellCached(firstId);
               const list = fpMap.get(D.cellCacheFingerprint(curCell));
-              if (!list) continue;
+              if (!list) {
+                if (trackCtorMiss && !ctorMissReason) ctorMissReason = 'heapCellDiff';
+                continue;
+              }
               for (let bi = list.length - 1; bi >= 0; bi--) {
                 if (matchEntry(list[bi])) return list[bi];
               }
@@ -2734,17 +2817,30 @@ function createConstruct(deps) {
           if (bucket.empty) {
             for (let bi = bucket.empty.length - 1; bi >= 0; bi--) {
               const ce = bucket.empty[bi];
-              if ((ce.requiredMutCount == null || ce.requiredMutCount === preEp.mutCount) &&
-                  matchSlotSnap(ce.slotReadSnap)) return ce;
+              if (ce.requiredMutCount != null && ce.requiredMutCount !== preEp.mutCount) {
+                if (trackCtorMiss) ctorMissReason = 'mutCountDiff';
+                continue;
+              }
+              if (!matchSlotSnap(ce.slotReadSnap)) {
+                if (trackCtorMiss) ctorMissReason = 'slotDiff';
+                continue;
+              }
+              return ce;
             }
           }
           return null;
         };
         ctorCacheHit = matchBucket(ctorFpKey) || matchBucket(ctorFpAnyPKey);
+        if (!ctorCacheHit && trackCtorMiss && !ctorMissReason) ctorMissReason = 'argsOrPathMiss';
+      } else if (trackCtorMiss) {
+        ctorMissReason = ctorCacheAllowed ? 'cold' : 'ineligible';
       }
 
+      if (ctx && ctx.profiler) {
+        if (ctorCacheHit) profilerRecordSummaryHit(ctx.profiler, fn);
+        else profilerRecordSummaryMiss(ctx.profiler, fn, ctorMissReason);
+      }
       if (ctorCacheHit) {
-        if (ctx && ctx.profiler) profilerRecordSummaryHit(ctx.profiler, fn);
         if (ctorCacheHit.mutatedRefinements && ctx._hasRefinements) {
           ctx._mutCount = (ctx._mutCount || 0) + 1;
         }
