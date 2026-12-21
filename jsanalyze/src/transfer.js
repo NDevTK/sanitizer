@@ -93,8 +93,16 @@ async function applyInstruction(ctx, state, instr) {
   // (accessors, coercions, iterator steps): see implicitCallInstr.
   const outerInstr = ctx._currentInstr;
   ctx._currentInstr = instr;
+  const prevHeap = state && state.heap;
+  const prevVer = prevHeap ? (prevHeap._ver || 0) : 0;
   const out = await applyInstructionByOp(ctx, state, instr);
   ctx._currentInstr = outerInstr;
+  if (out && out.heap &&
+      (out.heap !== prevHeap || (out.heap._ver || 0) !== prevVer) &&
+      ((ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.size > 0) ||
+       (ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.size > 0))) {
+    verifyJsonEscapedHeapCells(ctx, out, instrLoc(ctx, instr));
+  }
   return out;
 }
 
@@ -1136,6 +1144,7 @@ const {
   applySetGlobal,
   valueStaysInJsonClosure,
   protoCellStaysInJsonClosure,
+  verifyJsonEscapedHeapCells,
 } = _reg.register('props', createProps(_reg.scopedView('props', [
   'hasOwn', 'dbRoot', 'dbType', 'mergeLabelSets', 'unwrapPromiseValue',
   'accessorClosures', 'CLASS_PROTO_SUFFIX', 'classPrototypeCells',
@@ -1265,7 +1274,7 @@ const {
   'mergeOpaqueSourceIntoFields', 'parseSimpleCaptureRegex', 'promiseBoxFor',
   'promiseResolvedWith', 'promiseResolverValues', 'propLookupForVariant',
   'resolveDynRef', 'resolveOwnKeyRefToken',
-  'raiseGeneratorThrow', 'recordDynamicOpaqueWrite', 'recordProtoPollutionWrite', 'recordSourceDelivery', 'replaceHeapCell',
+  'raiseGeneratorThrow', 'recordDynamicOpaqueWrite', 'noteOpaquePropWrite', 'recordProtoPollutionWrite', 'recordSourceDelivery', 'replaceHeapCell',
   'resolveCallReturnViaDB', 'resolveProxyChain', 'serializeUrlSearchParamsValue',
   'siteObjId', 'unwrapPromiseValue', 'withPromiseBox', 'withSpreadTail',
   'wrapPromiseValue', 'writeHeapCell', 'writeHeapField', 'writePropCore',

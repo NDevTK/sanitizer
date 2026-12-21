@@ -10375,6 +10375,182 @@ const tests = [
         'tight worklistSteps budget on infinite custom iterator must cleanly return partial=true');
     },
   },
+  {
+    name: 'design 77: D91 anonymous-fn keepDeadRegs, summary ctxSideEffects replay, unknown-length Array mutators, Object.getOwnPropertySymbols, typeof < "u", jsonDecoded forWrite/escaped-cell soundness, lattice widening, & iterative regex VM',
+    fn: async () => {
+      const D = require('../src/domain.js');
+      const RX = require('../src/regex.js');
+
+      // 1. Anonymous function keepDeadRegs + dead-reg propagation (must NOT narrow caller arg to null)
+      const rAnonKeepDead = await api.analyze(`
+        const kindOf = function(v) {
+          if (v === void 0) return 'undefined';
+          if (v === null) return 'null';
+          return typeof v === 'object' ? 'object' : typeof v;
+        };
+        function merge(dst, src) {
+          for (const k in src) {
+            if (kindOf(dst[k]) === 'object' && kindOf(src[k]) === 'object') {
+              merge(dst[k], src[k]);
+            } else {
+              dst[k] = src[k];
+            }
+          }
+          return dst;
+        }
+        const cfg = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+        merge({}, cfg);
+        const probe = {};
+        if (probe.banner) document.body.innerHTML = probe.banner;
+      `, { z3: false });
+      assertEqual(rAnonKeepDead.partial, false, 'anonymous kindOf + recursive merge must complete');
+      assert(rAnonKeepDead.taintFlows.length >= 1,
+        'anonymous function keepDeadRegs + summary ctxSideEffects replay must catch Object.prototype pollution (>= 1 flow)');
+      assert((rAnonKeepDead.taintFlows[0].via || []).some(v => v.target === 'Object.prototype'),
+        'flow via must attribute Object.prototype pollution after recursive summary cache replay');
+
+      // 2. Unknown-length Array.prototype.shift / pop / unshift / splice soundness & finite height
+      const rShiftLoop = await api.analyze(`
+        function unflat(obj) {
+          const out = {};
+          Object.keys(obj).forEach(function(key) {
+            const parts = key.split('.');
+            let k1 = parts.shift();
+            let k2 = parts[0];
+            let cur = out;
+            for (; k2 !== void 0;) {
+              if (cur[k1] == null) cur[k1] = {};
+              cur = cur[k1];
+              if (parts.length > 0) { k1 = parts.shift(); k2 = parts[0]; }
+            }
+            cur[k1] = obj[key];
+          });
+          return out;
+        }
+        unflat(JSON.parse(new URLSearchParams(location.search).get('data') || '{}'));
+        const probe = {};
+        if (probe.banner) document.body.innerHTML = probe.banner;
+      `, { z3: false });
+      assertEqual(rShiftLoop.partial, false, 'unknown-length shift() loop must complete');
+      assert(rShiftLoop.taintFlows.length >= 1,
+        'Array.prototype.shift() on split() must mark shifted index maybe-absent so post-loop write is reachable (>= 1 flow)');
+
+      const rUnshiftLoop = await api.analyze(`
+        const arr = ['safe'];
+        for (let i = 0; i < (window.n || 0); i++) arr.unshift(location.hash);
+        document.body.innerHTML = arr[1] || '';
+      `, { z3: false });
+      assertEqual(rUnshiftLoop.partial, false, 'unknown-length unshift() loop must terminate with finite height');
+      assert(rUnshiftLoop.taintFlows.length >= 1,
+        'unknown-length unshift() must fold shifted elements into meta.any so arr[1] stays tainted');
+
+      // 3. Object.getOwnPropertySymbols (ECMA-262 §20.1.2.11)
+      const rSyms = await api.analyze(`
+        const j = JSON.parse(location.hash.slice(1) || '{}');
+        const symsJ = Object.getOwnPropertySymbols(j);
+        const symsP = Object.getOwnPropertySymbols({ a: 1 });
+        const lenJ = symsJ.length;
+        const lenP = symsP.length;
+        let ran = false;
+        for (let i = 0; i < symsJ.length; i++) ran = true;
+        if (ran) document.body.innerHTML = location.search;
+      `, { z3: false });
+      assertEqual(rSyms.mayBe.lenJ && rSyms.mayBe.lenJ.value, 0,
+        'Object.getOwnPropertySymbols on clean jsonDecoded value must have exact length 0');
+      assertEqual(rSyms.mayBe.lenP && rSyms.mayBe.lenP.value, 0,
+        'Object.getOwnPropertySymbols on symbol-free heap object must have exact length 0');
+      assertEqual(rSyms.taintFlows.length, 0,
+        'loop over Object.getOwnPropertySymbols(jsonObj) must be unreachable');
+
+      // 4. Relational `typeof f[r] < "u"`, GlobalNumber/GlobalBoolean/GlobalBigInt ctors,
+      //    jsonDecoded dynIdx forWrite + dropOpaqueDynIdx keepKey
+      const rFlatGuard = await api.analyze(`
+        const tagNum = Object.prototype.toString.call(Number);
+        const tagBool = Object.prototype.toString.call(Boolean);
+        function safeUnflat(t) {
+          const j = {};
+          if (Object.prototype.toString.call(t) !== '[object Object]') return t;
+          Object.keys(t).forEach(function(c) {
+            const n = c.split('.');
+            let r = n.shift(), i = n[0], f = j;
+            for (; i !== void 0;) {
+              if (r === '__proto__') return;
+              const m = Object.prototype.toString.call(f[r]);
+              const y = m === '[object Object]' || m === '[object Array]';
+              if (!y && typeof f[r] < 'u') return;
+              if (f[r] == null) f[r] = {};
+              f = f[r];
+              if (n.length > 0) { r = n.shift(); i = n[0]; }
+            }
+            f[r] = safeUnflat(t[c]);
+          });
+          return j;
+        }
+        const out = safeUnflat(JSON.parse(new URLSearchParams(location.search).get('data') || '{}'));
+        document.getElementById('a').innerHTML = ({}).banner || 'clean';
+        document.getElementById('b').innerHTML = out.banner || '';
+      `, { z3: false });
+      assertEqual(rFlatGuard.mayBe.tagNum && rFlatGuard.mayBe.tagNum.value, '[object Function]',
+        'Object.prototype.toString.call(Number) must resolve to [object Function]');
+      assertEqual(rFlatGuard.mayBe.tagBool && rFlatGuard.mayBe.tagBool.value, '[object Function]',
+        'Object.prototype.toString.call(Boolean) must resolve to [object Function]');
+      assertEqual(rFlatGuard.partial, false, 'guarded safeUnflat must complete');
+      assertEqual(rFlatGuard.taintFlows.length, 1,
+        'guarded safeUnflat must have 0 prototype-pollution flows and 1 direct positive-control flow');
+      assertEqual((rFlatGuard.taintFlows[0].via || []).length, 0,
+        'sole flow in guarded safeUnflat must be direct out.banner (no Object.prototype via)');
+
+      // 5. Soundness of JSON-escaped heap-object tracking: mutating a plain heap object
+      //    AFTER storing it into a JSON.parse object must invalidate pure JSON / meta assumptions.
+      const rDeferredMut = await api.analyze(`
+        const o = JSON.parse(location.hash.slice(1) || '{}');
+        const box = {};
+        o.x = box;
+        box.run = function(v) { document.body.innerHTML = v; };
+        o.x.run(location.search);
+      `, { z3: false });
+      assert(rDeferredMut.taintFlows.length >= 1,
+        'deferred function write onto heap object escaped into JSON.parse object must still emit flow');
+
+      const rDeferredGetter = await api.analyze(`
+        const o = JSON.parse(location.hash.slice(1) || '{}');
+        const box = {};
+        o.x = box;
+        Object.defineProperty(box, 'g', { get() { return location.search; } });
+        document.body.innerHTML = o.x.g;
+      `, { z3: false });
+      assert(rDeferredGetter.taintFlows.length >= 1,
+        'deferred getter installed on heap object escaped into JSON.parse object must still emit flow');
+
+      // 6. Lattice soundness: b <= widen(a, b) for multi-typeNames & primitive-subsuming Opaque
+      const opqPrimUnion = Object.freeze(Object.assign({}, D.opaque([], null), {
+        typeNames: D.freezeSet(['String', 'Number']),
+      }));
+      const opqStr = D.opaque([], 'String');
+      const opqBool = D.opaque([], 'Boolean');
+      assertEqual(D.leq(opqStr, opqPrimUnion), true, 'Opaque(String) <= Opaque(typeNames:{String,Number})');
+      assertEqual(D.leq(D.concrete('a', 'string'), opqPrimUnion), true, 'Concrete(string) <= Opaque(typeNames:{String,Number})');
+      assertEqual(D.leq(D.interval(0, 5), opqPrimUnion), true, 'Interval <= Opaque(typeNames:{String,Number})');
+      const wPrim = D.widen(D.concrete('a', 'string'), opqPrimUnion);
+      assertEqual(D.leq(opqPrimUnion, wPrim), true, 'b <= widen(Concrete(string), Opaque(String|Number))');
+      assertEqual(D.leq(D.concrete('a', 'string'), wPrim), true, 'a <= widen(Concrete(string), Opaque(String|Number))');
+      const wUnion = D.widen(opqPrimUnion, opqBool);
+      assertEqual(D.leq(opqPrimUnion, wUnion), true, 'a <= widen(Opaque(String|Number), Opaque(Boolean))');
+      assertEqual(D.leq(opqBool, wUnion), true, 'b <= widen(Opaque(String|Number), Opaque(Boolean))');
+
+      // 7. Iterative step-bounded ECMA-262 §22.2.2 regex VM (backreference + lookahead)
+      const p1 = RX.parseRegex('(a+)\\1(?=b)', '');
+      const bm1 = RX.createBoundedMatcher(p1, 'aab', 10000);
+      assert(bm1 && bm1.ok && bm1.matcher, 'createBoundedMatcher must compile backreference + lookahead');
+      const m1 = bm1.matcher.exec('aab');
+      assert(m1 && m1[0] === 'aa' && m1[1] === 'a',
+        'iterative regex VM must match backreference + positive lookahead accurately');
+      const p2 = RX.parseRegex('^(a+)+$', '');
+      const bm2 = RX.createBoundedMatcher(p2, 'a'.repeat(30) + '!', 500);
+      assert(bm2 && bm2.ok === false && bm2.exceeded === true,
+        'iterative regex VM must halt cleanly with exceeded=true on pathological backtracking');
+    },
+  },
 ];
 
 module.exports = { tests };

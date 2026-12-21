@@ -1406,6 +1406,16 @@ function createSinks(deps) {
     if (rootA === rootB) return rootA;
     if (!rootA) return rootB;
     if (!rootB) return rootA;
+    const pairCache = new WeakMap();
+    const getCached = (x, y) => {
+      const m = pairCache.get(x);
+      return m ? m.get(y) : undefined;
+    };
+    const setCached = (x, y, res) => {
+      let m = pairCache.get(x);
+      if (!m) { m = new WeakMap(); pairCache.set(x, m); }
+      m.set(y, res);
+    };
     let finalResult = null;
     const stack = [{
       kind: 'join',
@@ -1421,6 +1431,12 @@ function createSinks(deps) {
         if (a === b) { fr.deliver(a); continue; }
         if (!a) { fr.deliver(b); continue; }
         if (!b) { fr.deliver(a); continue; }
+        const hit = getCached(a, b);
+        if (hit !== undefined) { fr.deliver(hit); continue; }
+        const deliverCached = (res) => {
+          setCached(a, b, res);
+          fr.deliver(res);
+        };
         if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId) {
           const joined = D.join(a, b);
           if (a.props || b.props || a.entries || b.entries || a.blobContent || b.blobContent) {
@@ -1474,7 +1490,7 @@ function createSinks(deps) {
               entrySlots,
               blobContent: (a.blobContent && !b.blobContent) ? a.blobContent
                 : ((!a.blobContent && b.blobContent) ? b.blobContent : null),
-              deliver: fr.deliver,
+              deliver: deliverCached,
             };
             stack.push(finishFrame);
             if (a.blobContent && b.blobContent) {
@@ -1505,7 +1521,7 @@ function createSinks(deps) {
             }
             continue;
           }
-          fr.deliver(joined);
+          deliverCached(joined);
           continue;
         }
         if (a.kind === D.V.DISJUNCT || b.kind === D.V.DISJUNCT) {
@@ -1530,7 +1546,7 @@ function createSinks(deps) {
               kind: 'disj_finish',
               folded,
               nonObj,
-              deliver: fr.deliver,
+              deliver: deliverCached,
             });
             for (let gi = groupLists.length - 1; gi >= 0; gi--) {
               const list = groupLists[gi];
@@ -1550,7 +1566,7 @@ function createSinks(deps) {
             continue;
           }
         }
-        fr.deliver(D.join(a, b));
+        deliverCached(D.join(a, b));
       } else if (fr.kind === 'fold_group') {
         if (fr.pos >= fr.list.length) {
           fr.deliver(fr.acc);
@@ -1583,10 +1599,7 @@ function createSinks(deps) {
         if (fr.blobContent) extra.blobContent = fr.blobContent;
         fr.deliver(Object.freeze(Object.assign({}, fr.joined, extra)));
       } else if (fr.kind === 'disj_finish') {
-        let nonObjJoined = null;
-        for (let i = 0; i < fr.nonObj.length; i++) {
-          nonObjJoined = nonObjJoined ? D.join(nonObjJoined, fr.nonObj[i]) : fr.nonObj[i];
-        }
+        const nonObjJoined = fr.nonObj.length > 0 ? D.joinMany(fr.nonObj) : null;
         const outVars = fr.folded.slice();
         if (nonObjJoined) {
           const nv = D.disjunctVariants(nonObjJoined);
@@ -1685,9 +1698,11 @@ function createSinks(deps) {
 
     // Only snapshot deep heap fields on arguments for TypeDB effect calls
     // (`fetch`, `XMLHttpRequest`, `Request`, `sendBeacon`, etc.) where consumers
-    // inspect `init.method`/`headers`/`body`; internal user-closure calls never
-    // need deep heap snapshots on `trace.calls`.
-    const needsHeapSnapshot = !!(resolvedMeta.effect != null && state && state.heap);
+    // inspect `init.method`/`headers`/`body`; `code-eval` (`eval`, `Function`,
+    // string timers) and internal user-closure calls never need deep heap
+    // snapshots on `trace.calls`.
+    const needsHeapSnapshot = !!(resolvedMeta.effect != null &&
+      resolvedMeta.effect.kind !== 'code-eval' && state && state.heap);
     const snappedArgs = needsHeapSnapshot
       ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
       : argValues.slice();

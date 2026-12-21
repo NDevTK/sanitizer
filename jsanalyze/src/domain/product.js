@@ -225,12 +225,24 @@ function arraysShallowEqual(a, b) {
 
 // --- Provenance facet helpers ---------------------------------------------
 
+const SINGLE_PROV_CACHE = new WeakMap();
+
 function freezeProvenance(p) {
   if (!p) return EMPTY_PROVENANCE;
   if (Array.isArray(p)) {
     if (p.length === 0) return EMPTY_PROVENANCE;
     if (Object.isFrozen(p)) return p;
+    if (p.length === 1 && p[0] && typeof p[0] === 'object') {
+      let c = SINGLE_PROV_CACHE.get(p[0]);
+      if (!c) { c = Object.freeze([p[0]]); SINGLE_PROV_CACHE.set(p[0], c); }
+      return c;
+    }
     return Object.freeze(p.slice());
+  }
+  if (typeof p === 'object') {
+    let c = SINGLE_PROV_CACHE.get(p);
+    if (!c) { c = Object.freeze([p]); SINGLE_PROV_CACHE.set(p, c); }
+    return c;
   }
   return Object.freeze([p]);
 }
@@ -704,7 +716,12 @@ function mergeTypeNames(a, b, db) {
 //     2. Covariant set: if `a.typeNames` is present, `a.typeNames ⊆ b.typeNames`.
 function typeNamesLeq(a, b, db) {
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    if (a.typeName && !b.typeName) return false;
+    if (a.typeName && !b.typeName) {
+      if (!(isPrimitiveTypeName(a.typeName) && b.typeNames && b.typeNames.has(a.typeName) &&
+            !b.domCell && !b.globalName && !b.entityId && !b.boundCall)) {
+        return false;
+      }
+    }
     if (b.typeName && a.typeName !== b.typeName) {
       if (!(db && a.typeName && typeChainIncludes(db, a.typeName, b.typeName))) return false;
     }
@@ -1321,7 +1338,7 @@ const SEMANTIC_FACETS = Object.freeze({
         tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
         tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
         tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
-        tn === 'GlobalNumberCtor' || tn === 'GlobalBooleanCtor';
+        tn === 'GlobalNumber' || tn === 'GlobalBoolean';
       const ok = (v) => {
         if (!v || v.kind === 'bottom') return true;
         if (v.jsonDecoded || v.jsonOrProto) return true;
@@ -1354,7 +1371,7 @@ const SEMANTIC_FACETS = Object.freeze({
           if (!(tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
               tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
               tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
-              tn === 'GlobalNumberCtor' || tn === 'GlobalBooleanCtor')) {
+              tn === 'GlobalNumber' || tn === 'GlobalBoolean')) {
             return false;
           }
         }
@@ -2256,6 +2273,9 @@ module.exports = {
   mergeProvenance,
   mergeProvenanceMany,
   // Sanitizer / positional facts
+  KEY_EXCL_TOKS,
+  KEY_EXCL_SET,
+  valueExcludesKey,
   carriesFacts,
   freezeSanitizedFor,
   mergeSanitizedFor,

@@ -105,6 +105,7 @@ module.exports = {
   invalidateDynIdxForObj: stateMod.invalidateDynIdxForObj,
   dropOpaqueDynIdx: stateMod.dropOpaqueDynIdx,
   OPAQUE_JSON_COV_ID: stateMod.OPAQUE_JSON_COV_ID,
+  DYN_IDX_STD_CTORS: stateMod.DYN_IDX_STD_CTORS,
   dynIdxKeyAndMeta: stateMod.dynIdxKeyAndMeta,
   collectOwnObjectValues: stateMod.collectOwnObjectValues,
   deriveState: stateMod.deriveState,
@@ -165,4 +166,5 @@ module.exports = {
   inferTypeName: value.inferTypeName,
   canonKey: value.canonKey,
   valueFingerprint: value.valueFingerprint,
+  coercePropertyKeyForMeta: value.coercePropertyKeyForMeta,
 };

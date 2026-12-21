@@ -470,9 +470,13 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
           _fromBlock: nextFrom,
         });
       }
-      // Never re-enqueue a block solely because a DEAD register or audit
-      // assumptionId list grew without changing any semantic value.
-      return { added: fromCleared, variantIdx: i };
+      const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
+      // Re-enqueue when a register in an explicit `keepDeadRegs` Set
+      // (`fn.params`, `_finalSlotRegs`, `_branchPhiRefRegs`, `_finalScope`)
+      // grew so downstream `OP.RETURN` / `BRANCH` refinement blocks do not
+      // retain a stale pre-merge value; ignore untracked dead temps and
+      // audit assumptionId-only changes.
+      return { added: fromCleared || deadPropagate, variantIdx: i };
     }
   }
   let subsumedIdx = -1;
@@ -546,7 +550,8 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     // surviving variants (e.g. `P ∧ ¬C1`) so multi-way short-circuit diamonds
     // collapse to `P` regardless of branch arrival order.
     let activeIdx = i;
-    let anyChanged = pcChanged || merged.changed || fromCleared;
+    const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
+    let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
     if (pcChanged) {
       let cascaded = true;
       while (cascaded) {
@@ -1592,6 +1597,11 @@ function collectFunctionExitSummary(
           if (fn.returns[ri] != null) s.add(fn.returns[ri]);
         }
       }
+      if (fn.params) {
+        for (let pi = 0; pi < fn.params.length; pi++) {
+          if (typeof fn.params[pi] === 'string') s.add(fn.params[pi]);
+        }
+      }
       if (fn.name && fn._finalScope) {
         for (const vn in fn._finalScope) {
           if (fn._finalScope[vn] != null) s.add(fn._finalScope[vn]);
@@ -1804,11 +1814,13 @@ function getFnCfgAnalysis(fn, cfg) {
   }
   const shrinkLoopOfBlock = new Map();
   const shrinkLoopSize = new Map();
+  const allLoopBlocks = new Set();
   for (const [bid] of backPreds) {
-    const blk = cfg.blocks.get(bid);
-    if (!blk || blk._exactForInIdx || exactArrLoops.has(bid)) continue;
     const loopBlocks = collectNaturalLoopBlocks(bid);
     if (!loopBlocks) continue;
+    for (const lb of loopBlocks) allLoopBlocks.add(lb);
+    const blk = cfg.blocks.get(bid);
+    if (!blk || blk._exactForInIdx || exactArrLoops.has(bid)) continue;
     const sz = loopBlocks.size;
     for (const lb of loopBlocks) {
       const prevSz = shrinkLoopSize.get(lb);
@@ -2350,6 +2362,7 @@ function getFnCfgAnalysis(fn, cfg) {
     charScannerMatchBlocks,
     pureBackEdgeLatches,
     singleUseReadRegs,
+    allLoopBlocks,
   };
   _fnCfgAnalysisCache.set(fn, cached);
   return cached;
@@ -2392,21 +2405,34 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     charScannerMatchBlocks,
     pureBackEdgeLatches,
     singleUseReadRegs,
+    allLoopBlocks,
   } = getFnCfgAnalysis(fn, cfg);
   defs._ctx = ctx;
   const isTopFn = !!(module && fn === module.top);
   let keepDeadRegs = false;
   if (isTopFn) {
     keepDeadRegs = true;
-  } else if (fn.name && fn._finalScope) {
-    if (!fn._finalScopeRegs) {
+  } else {
+    if (!fn._keepDeadRegs) {
       const s = new Set();
-      for (const k in fn._finalScope) {
-        if (typeof fn._finalScope[k] === 'string') s.add(fn._finalScope[k]);
+      if (Array.isArray(fn.params)) {
+        for (let pi = 0; pi < fn.params.length; pi++) {
+          if (typeof fn.params[pi] === 'string') s.add(fn.params[pi]);
+        }
       }
-      fn._finalScopeRegs = s;
+      if (fn._finalSlotRegs) {
+        for (const sk in fn._finalSlotRegs) {
+          if (typeof fn._finalSlotRegs[sk] === 'string') s.add(fn._finalSlotRegs[sk]);
+        }
+      }
+      if (fn.name && fn._finalScope) {
+        for (const k in fn._finalScope) {
+          if (typeof fn._finalScope[k] === 'string') s.add(fn._finalScope[k]);
+        }
+      }
+      fn._keepDeadRegs = s;
     }
-    keepDeadRegs = fn._finalScopeRegs.size > 0 ? fn._finalScopeRegs : false;
+    keepDeadRegs = fn._keepDeadRegs.size > 0 ? fn._keepDeadRegs : false;
   }
   let blockPerIterSlots = null;
   if (fn._perIterationMutatedRegToSlot && fn._perIterationMutatedRegToSlot.size > 0) {
@@ -3488,6 +3514,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const currentPath = state.path;
     const prevPath = ctx.currentPath;
     const prevBlockId = ctx.currentBlockId;
+    const prevInLoopBlock = ctx._inLoopBlock;
     const prevStateIds = ctx._stateAssumptionIds;
     const prevForInKey = ctx._activeForInKey;
     let activeForInKey = null;
@@ -3553,6 +3580,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
     ctx.currentPath = currentPath;
     ctx.currentBlockId = blockId;
+    ctx._inLoopBlock = allLoopBlocks.has(blockId);
     ctx._stateAssumptionIds = state.assumptionIds || [];
     ctx._activeForInKey = activeForInKey;
 
@@ -3620,7 +3648,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                   if ((m === 'isArray' && (o === 'GlobalArrayCtor' || o === 'Array' || ns === 'Array')) ||
                       (m === 'isView' && (o === 'GlobalArrayBufferCtor' || o === 'ArrayBuffer' || ns === 'ArrayBuffer')) ||
                       ((m === 'isNaN' || m === 'isFinite' || m === 'isInteger' || m === 'isSafeInteger') &&
-                        (o === 'GlobalNumberCtor' || o === 'Number' || ns === 'Number')) ||
+                        (o === 'GlobalNumber' || o === 'Number' || ns === 'Number')) ||
                       ((m === 'toString' || m === 'valueOf' || m === 'hasOwnProperty' || m === 'propertyIsEnumerable' || m === 'isPrototypeOf') && o === 'Object') ||
                       ((m === 'getPrototypeOf' || m === 'keys' || m === 'getOwnPropertyNames' || m === 'getOwnPropertySymbols' ||
                         m === 'getOwnPropertyDescriptor' || m === 'getOwnPropertyDescriptors' ||
@@ -3683,7 +3711,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
           const userInvokeBefore = ctx._userInvokeSeq || 0;
           const prevHeap = curState.heap;
+          ctx._preservedOpaqueDynKey = null;
           curState = await applyInstruction(ctx, curState, instr);
+          const preservedOpaqueDynKey = ((ctx._userInvokeSeq || 0) === userInvokeBefore)
+            ? ctx._preservedOpaqueDynKey
+            : null;
+          ctx._preservedOpaqueDynKey = null;
           const splits = ctx._callSplitStates;
           ctx._callSplitStates = null;
           if (dropRefinements && (ctx._mutCount || 0) === mutCountBefore) ctx._mutCount = mutCountBefore + 1;
@@ -3706,7 +3739,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             }
             let out = st;
             if (out && out.dynIdx && (opaqueWriteRisk || (ctx._userInvokeSeq || 0) !== userInvokeBefore)) {
-              out = D.dropOpaqueDynIdx(out);
+              out = D.dropOpaqueDynIdx(out, preservedOpaqueDynKey);
             }
             if (charScannerTailSlices.size > 0 && instr.dest != null && charScannerTailSlices.has(instr._id)) {
               const tailInfo = charScannerTailSlices.get(instr._id);
@@ -3786,6 +3819,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     } finally {
       ctx.currentPath = prevPath;
       ctx.currentBlockId = prevBlockId;
+      ctx._inLoopBlock = prevInLoopBlock;
       ctx._stateAssumptionIds = prevStateIds;
       ctx._activeForInKey = prevForInKey;
       ctx._instrThrew = false;

@@ -73,6 +73,14 @@ const STD_INTRINSIC_PROTO_IDS = new Set([
   'builtin:Object.prototype', 'builtin:Function.prototype', 'builtin:Array.prototype',
   'builtin:String.prototype', 'builtin:Number.prototype', 'builtin:Boolean.prototype',
 ]);
+const DYN_IDX_STD_CTORS = Object.freeze({
+  GlobalObjectCtor:   'Object',
+  GlobalArrayCtor:    'Array',
+  GlobalFunctionCtor: 'Function',
+  GlobalStringCtor:   'String',
+  GlobalNumber:       'Number',
+  GlobalBoolean:      'Boolean',
+});
 const DYN_IDX_PRIM_TYPES = new Set([
   'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'null', 'undefined',
 ]);
@@ -270,8 +278,20 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     } else if (kv.kind === V.STR_PATTERN) {
       keyMayBeProto = true;
       keyMayBeLength = true;
-    } else if (kv.kind === V.OPAQUE && kv.typeName && DYN_IDX_PRIM_TYPES.has(kv.typeName)) {
-      if (kv.typeName === 'String') {
+    } else if (kv.kind === V.OPAQUE && (kv.typeName || (kv.typeNames && kv.typeNames.size > 0))) {
+      let allPrim = true;
+      let mayBeStr = false;
+      if (kv.typeNames && kv.typeNames.size > 0) {
+        for (const tn of kv.typeNames) {
+          if (!DYN_IDX_PRIM_TYPES.has(tn)) { allPrim = false; break; }
+          if (tn === 'String') mayBeStr = true;
+        }
+      } else {
+        if (!DYN_IDX_PRIM_TYPES.has(kv.typeName)) allPrim = false;
+        else if (kv.typeName === 'String') mayBeStr = true;
+      }
+      if (!allPrim) return null;
+      if (mayBeStr) {
         if (!(kv.sanitizedFor && (kv.sanitizedFor.has('!__proto__') || kv.sanitizedFor.has('num')))) {
           keyMayBeProto = true;
         }
@@ -332,27 +352,51 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         }
       }
     }
-    // ECMA-262 §20.1.2 / §10.1.6.3: `%Object%` is an ordinary function object
-    // with no accessors unless mutated on `dom:global:Object` or
-    // `Function.prototype`. Pure reads (`!forWrite`) are referentially
-    // transparent, and `Object.defineProperty(Object, k, { value: v })`
-    // (`defineOwnOnly`) either throws TypeError (e.g. non-configurable
-    // `Object.prototype`) or establishes own data property `Object[k] === v`.
-    // Sloppy-mode `Object[k] = v` (`forWrite && !defineOwnOnly`) is excluded
-    // because assigning to non-writable `Object.prototype` silently fails.
-    if (ov.kind === V.OPAQUE && ov.typeName === 'GlobalObjectCtor' &&
+    // ECMA-262 §10.1.8 / §20.1.2 / §20.2.2 / §22.1.2: standard built-in
+    // constructors (`Object`, `Array`, `Function`, `String`, `Number`, `Boolean`)
+    // are ordinary function objects with no accessors unless mutated on
+    // `dom:global:<Name>` or `Function.prototype`. Pure reads (`!forWrite`) are
+    // referentially transparent, and `Object.defineProperty(Ctor, k, { value: v })`
+    // (`defineOwnOnly`) either throws TypeError or establishes own data property
+    // `Ctor[k] === v` (§10.1.6.3).
+    if (ov.kind === V.OPAQUE && ov.typeName &&
+        Object.prototype.hasOwnProperty.call(DYN_IDX_STD_CTORS, ov.typeName) &&
         (!forWrite || defineOwnOnly)) {
+      const gCellId = 'dom:global:' + DYN_IDX_STD_CTORS[ov.typeName];
       const fnProtoCell = overlayGet(state.heap, 'builtin:Function.prototype');
-      const gCell = overlayGet(state.heap, 'dom:global:Object');
+      const gCell = overlayGet(state.heap, gCellId);
       const fnProtoBad = cellHasAccessors(fnProtoCell) ||
         (fnProtoCell && (fnProtoCell.protoUnknown ||
           cellProtos(fnProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype')));
       const gCellBad = cellHasAccessors(gCell) ||
         (gCell && (gCell.protoUnknown || cellProtos(gCell).length > 0));
       if (!fnProtoBad && !gCellBad) {
-        const covId = 'ctor:GlobalObjectCtor';
+        const covId = 'ctor:' + ov.typeName;
         if (coveredObjIds.indexOf(covId) === -1) coveredObjIds.push(covId);
-        if (extraProtoObjIds.indexOf('dom:global:Object') === -1) extraProtoObjIds.push('dom:global:Object');
+        if (extraProtoObjIds.indexOf(gCellId) === -1) extraProtoObjIds.push(gCellId);
+        if (extraProtoObjIds.indexOf('builtin:Function.prototype') === -1) extraProtoObjIds.push('builtin:Function.prototype');
+        if (extraProtoObjIds.indexOf('dom:__untracked_writes__') === -1) extraProtoObjIds.push('dom:__untracked_writes__');
+        continue;
+      }
+    }
+    // ECMA-262 §20.2.3 / §10.3: built-in methods (`BOUND_METHOD`) are ordinary
+    // function objects whose `[[Prototype]]` is `%Function.prototype%` and own
+    // mutations land in `dom:bound:*`. Pure reads (`!forWrite`) are deterministic
+    // while neither `%Function.prototype%` nor `dom:bound:*` carries accessors or
+    // non-standard prototypes.
+    if (!forWrite && ov.kind === V.BOUND_METHOD) {
+      const bKey = 'dom:bound:' + (ov.ownerType || '') + ':' + (ov.namespaceName || '') + ':' + (ov.methodName || '');
+      const fnProtoCell = overlayGet(state.heap, 'builtin:Function.prototype');
+      const bCell = overlayGet(state.heap, bKey);
+      const fnProtoBad = cellHasAccessors(fnProtoCell) ||
+        (fnProtoCell && (fnProtoCell.protoUnknown ||
+          cellProtos(fnProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype')));
+      const bCellBad = cellHasAccessors(bCell) ||
+        (bCell && (bCell.protoUnknown || cellProtos(bCell).length > 0));
+      if (!fnProtoBad && !bCellBad) {
+        const covId = 'bm:' + bKey;
+        if (coveredObjIds.indexOf(covId) === -1) coveredObjIds.push(covId);
+        if (extraProtoObjIds.indexOf(bKey) === -1) extraProtoObjIds.push(bKey);
         if (extraProtoObjIds.indexOf('builtin:Function.prototype') === -1) extraProtoObjIds.push('builtin:Function.prototype');
         if (extraProtoObjIds.indexOf('dom:__untracked_writes__') === -1) extraProtoObjIds.push('dom:__untracked_writes__');
         continue;
@@ -380,25 +424,46 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         continue;
       }
     }
-    // ECMA-262 §25.5.1 JSON.parse (no reviver) + §7.3.5 CreateDataProperty:
-    // a JSON-decoded Object/Array is an ordinary object whose own properties
-    // are plain data properties and whose [[Prototype]] is %Object.prototype%
-    // / %Array.prototype%. OrdinaryGet (§10.1.8.1) with a primitive key is
-    // therefore deterministic while (a) neither standard prototype carries
-    // accessors or a non-standard [[Prototype]] (checked above; both are in
-    // `objIds`), (b) no analysed code installed accessors / prototypes on an
-    // opaque object (`_opaqueMetaMutated`), and (c) no instruction on the
-    // path since the entry was made could have written to an opaque object —
-    // enforced path-sensitively by `dropOpaqueDynIdx`, which the worklist
-    // applies after every CALL / NEW / YIELD, every implicit user-function
-    // invocation, and every [[Set]] / [[Delete]] on a non-ordinary receiver.
-    if (!forWrite && ov.kind === V.OPAQUE && ov.jsonDecoded && !ov.domCell &&
+    // ECMA-262 §25.5.1 JSON.parse (no reviver) + §7.3.5 CreateDataProperty +
+    // §10.1.9.1 OrdinarySetWithOwnDescriptor: a JSON-decoded Object/Array is
+    // an extensible ordinary object whose own properties are writable data
+    // properties and whose [[Prototype]] is %Object.prototype% /
+    // %Array.prototype%. Both OrdinaryGet and OrdinarySet with a primitive key
+    // are deterministic while (a) standard prototypes carry no accessors,
+    // non-writable properties, or non-standard [[Prototype]] (checked above;
+    // both are in `objIds`), (b) no analysed code installed accessors /
+    // non-extensibility / non-writable descriptors / custom prototypes on an
+    // opaque object (`_opaqueMetaMutated`), and (c) no subsequent opaque
+    // mutation occurred (`dropOpaqueDynIdx`). When `!ov.typeName && !ov.objectOrNull`,
+    // `ov` may also be a JSON primitive (strict-mode throws; sloppy-mode no-op
+    // preserving `prevDynVal`), handled identically to `prim:<Prim>`.
+    if (ov.kind === V.OPAQUE && ov.jsonDecoded && !ov.domCell &&
         !(ov.typeNames && ov.typeNames.size > 1) &&
         (!ov.typeName || ov.typeName === 'Object' || ov.typeName === 'Array') &&
         !(ctx && ctx._opaqueMetaMutated)) {
-      if (coveredObjIds.indexOf(OPAQUE_JSON_COV_ID) === -1) coveredObjIds.push(OPAQUE_JSON_COV_ID);
-      if (extraProtoObjIds.indexOf('builtin:Array.prototype') === -1) extraProtoObjIds.push('builtin:Array.prototype');
-      continue;
+      const mayBePrimJson = !ov.typeName && !ov.objectOrNull;
+      let canCoverJson = !forWrite || !mayBePrimJson ||
+        (prevDynVal && Array.isArray(prevCoveredObjIds) && prevCoveredObjIds.indexOf(OPAQUE_JSON_COV_ID) !== -1);
+      if (canCoverJson && forWrite && mayBePrimJson) {
+        const primProtos = ['builtin:String.prototype', 'builtin:Number.prototype', 'builtin:Boolean.prototype'];
+        for (let pi = 0; pi < primProtos.length; pi++) {
+          const ppCell = overlayGet(state.heap, primProtos[pi]);
+          if (cellHasAccessors(ppCell) ||
+              (ppCell && (ppCell.protoUnknown ||
+                cellProtos(ppCell).some(p => p !== null && p !== 'builtin:Object.prototype')))) {
+            canCoverJson = false;
+            break;
+          }
+          if (extraProtoObjIds.indexOf(primProtos[pi]) === -1) extraProtoObjIds.push(primProtos[pi]);
+        }
+      }
+      if (canCoverJson) {
+        if (coveredObjIds.indexOf(OPAQUE_JSON_COV_ID) === -1) coveredObjIds.push(OPAQUE_JSON_COV_ID);
+        if (extraProtoObjIds.indexOf('builtin:Array.prototype') === -1) extraProtoObjIds.push('builtin:Array.prototype');
+        if (!ov.notArray) hasArray = true;
+        if (forWrite && mayBePrimJson) preservedPrimWrite = true;
+        continue;
+      }
     }
     if (ov.kind !== V.OBJECT || !ov.objId || String(ov.objId).startsWith('builtin:')) {
       uncoveredCount++;
@@ -419,12 +484,31 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     let badProto = false;
     const cellExtraProtos = [];
     if (forWrite && !defineOwnOnly) {
-      if (cell.protoUnknown) { uncoveredCount++; continue; }
-      // ECMA-262 §10.1.9.1 (OrdinarySetWithOwnDescriptor): writing `o[k] = v`
-      // creates/updates own data property `o[k] = v` across custom prototypes
-      // as long as no prototype in the [[Prototype]] chain is a Proxy, has an
-      // unknown prototype, defines accessors, or has non-writable properties;
-      // every traversed prototype is tracked in `cellExtraProtos` for invalidation.
+      // ECMA-262 §10.1.9.1 (OrdinarySetWithOwnDescriptor) + §25.5.1: writing
+      // `o[k] = v` creates/updates own data property `o[k] = v` across custom
+      // prototypes as long as no prototype in the [[Prototype]] chain is a
+      // Proxy, defines accessors, has non-writable properties, or is an unknown
+      // non-JSON prototype (JSON.parse values have only writable plain data
+      // properties and standard Object/Array prototypes). Every traversed
+      // prototype is tracked in `cellExtraProtos` for invalidation.
+      let sawJsonUnknownWrite = false;
+      const checkWriteProtoUnknown = (c) => {
+        if (!c.protoUnknown) return true;
+        if (c.protoMayHaveAccessors !== false || (ctx && ctx._opaqueMetaMutated)) return false;
+        const po = cellMeta(c, 'protoOpaque');
+        if (!po || po.kind === V.BOTTOM) return false;
+        const pvs = disjunctVariants(po);
+        if (pvs.length === 0) return false;
+        for (let pi = 0; pi < pvs.length; pi++) {
+          const pv = pvs[pi];
+          if (!pv || pv.kind === V.BOTTOM) continue;
+          if (pv.kind === V.OPAQUE && pv.jsonDecoded) continue;
+          return false;
+        }
+        sawJsonUnknownWrite = true;
+        return true;
+      };
+      if (!checkWriteProtoUnknown(cell)) { uncoveredCount++; continue; }
       const seenProtos = new Set([ov.objId]);
       const pQueue = [];
       const initProtos = cellProtos(cell);
@@ -438,7 +522,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       for (let qi = 0; qi < pQueue.length; qi++) {
         const pid = pQueue[qi];
         const pc = overlayGet(state.heap, pid);
-        if (!pc || pc.kind === 'Proxy' || pc.protoUnknown ||
+        if (!pc || pc.kind === 'Proxy' || !checkWriteProtoUnknown(pc) ||
             cellHasAccessors(pc) || cellHasNonWritable(pc)) {
           badProto = true;
           break;
@@ -452,6 +536,9 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
             pQueue.push(np);
           }
         }
+      }
+      if (!badProto && sawJsonUnknownWrite) {
+        cellExtraProtos.push('dom:__untracked_writes__');
       }
     } else {
       // ECMA-262 §10.1.8: OrdinaryGet is pure/referentially transparent across
@@ -607,13 +694,16 @@ function collectOwnObjectValues(state, objVal, db) {
     }
     if (ov.kind !== V.OBJECT || !ov.objId || String(ov.objId).startsWith('builtin:')) return null;
     const cell = overlayGet(state.heap, ov.objId);
-    if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object')) return null;
+    if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object' && cell.kind !== 'Array')) return null;
     if (cellHasAccessors(cell)) return null;
     if (cellMeta(cell, 'opaqueSource') || cellMeta(cell, 'urlParamsBacked')) return null;
     if (cell.fields) {
       for (const k in cell.fields) {
         if (cell.fields[k]) collected.push(cell.fields[k]);
       }
+    }
+    if (cell.kind === 'Array' && (!cell.fields || !Object.prototype.hasOwnProperty.call(cell.fields, 'length'))) {
+      collected.push(interval(0, Infinity, ov.provenance, undefined, true));
     }
     const cw = cellMeta(cell, 'computedWrite');
     if (cw && cw.kind !== V.BOTTOM) collected.push(cw);
@@ -688,21 +778,33 @@ function invalidateDynIdxForHeap(dynIdx, oldHeap, newHeap) {
 // opaque object (ECMA-262 [[Set]] / [[Delete]] / [[DefineOwnProperty]] reached
 // through a call, an implicit user-function invocation, a resumption, or a
 // write on a non-ordinary receiver).
-function dropOpaqueDynIdx(state) {
+function dropOpaqueDynIdx(state, keepKey) {
   const di = state ? state.dynIdx : null;
   if (!di) return state;
   let hit = false;
   for (const k in di) {
+    if (k === keepKey) continue;
     const e = di[k];
     if (e && e.coveredObjIds && e.coveredObjIds.indexOf(OPAQUE_JSON_COV_ID) !== -1) { hit = true; break; }
   }
   if (!hit) return state;
-  const next = invalidateDynIdxForObj(di, OPAQUE_JSON_COV_ID);
+  let next = null;
+  let kept = 0;
+  for (const k in di) {
+    const e = di[k];
+    if (k !== keepKey && e && e.coveredObjIds && e.coveredObjIds.indexOf(OPAQUE_JSON_COV_ID) !== -1) {
+      continue;
+    }
+    if (!next) next = Object.create(null);
+    next[k] = e;
+    kept++;
+  }
+  const finalDi = kept > 0 ? Object.freeze(next) : null;
   if (!state._frozen) {
-    state.dynIdx = next;
+    state.dynIdx = finalDi;
     return state;
   }
-  return deriveState(state, { dynIdx: next });
+  return deriveState(state, { dynIdx: finalDi });
 }
 
 function invalidateDynIdxForReg(dynIdx, reg) {
@@ -2626,11 +2728,12 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
   // Pure may-summary HeapCell.meta keys whose pointwise join does not drop
   // must-provenance (`splitSource`/`splitSep`/`sk:*`) or structural semantics
   // (`opaqueSource`, `urlParamsBacked`, `proxyTarget`, `hasAccessor`, etc.).
-  const isMergeableMetaKey = (mk, isArr) => (
+  const isMergeableMetaKey = (mk, isArr, isSummaryAcc) => (
     mk === 'computedWrite' || mk === 'computedWriteKey' ||
     mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
-    (isArr && mk === 'writer')
+    (isArr && mk === 'writer') ||
+    (isSummaryAcc && mk.startsWith('key:'))
   );
 
   // True iff a differing value carries a concrete/finite primitive that could
@@ -2649,7 +2752,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
   // Inspect differing HeapCell.meta entries for Array or plain data Object cells.
   // Returns null if any structural/must meta entry or relational formula blocks
   // merging; otherwise returns `{ anyDiff, labelsOk, noConcreteDiff }`.
-  const inspectMergeableMeta = (ma, mb, isArr, isBuiltinMeta) => {
+  const inspectMergeableMeta = (ma, mb, isArr, isBuiltinMeta, isSummaryAcc) => {
     if (ma === mb) return { anyDiff: false, labelsOk: true, noConcreteDiff: true };
     const a = ma || Object.create(null);
     const b = mb || Object.create(null);
@@ -2661,18 +2764,19 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
       const va = hasA ? (a[mk] || bottom()) : bottom();
       const vb = hasB ? (b[mk] || bottom()) : bottom();
       if (hasA && hasB && va === vb) return true;
-      if (!isMergeableMetaKey(mk, isArr)) {
+      if (!isMergeableMetaKey(mk, isArr, isSummaryAcc)) {
         if (hasA !== hasB) return false;
         return valueEquivalentForMerge(va, vb);
       }
       if (valueEquivalentForMerge(va, vb)) return true;
+      const isKeyMeta = mk === 'computedWriteKey' || (isSummaryAcc && mk.startsWith('key:'));
       if (hasFormulaRec(va) || hasFormulaRec(vb)) {
-        // `computedWriteKey` records a sound over-approximation of written keys
-        // for `cwKeyCouldMatchProp` (key-exclusion / pattern matching). When
-        // one side is absent (`hasA !== hasB`), `join(v, bottom) === v` is
-        // lossless; on builtin/global meta cells its formula is never used for
-        // value-sink correlation.
-        const skipKeyFormulaReject = (mk === 'computedWriteKey' && (hasA !== hasB || isBuiltinMeta)) ||
+        // `computedWriteKey` (and `dom:__untracked_writes__` `key:*`) records
+        // a sound over-approximation of written keys for key-exclusion /
+        // pattern matching. When one side is absent (`hasA !== hasB`),
+        // `join(v, bottom) === v` is lossless; on builtin/global/summary meta
+        // cells its formula is never used for value-sink correlation.
+        const skipKeyFormulaReject = (isKeyMeta && (hasA !== hasB || isBuiltinMeta || isSummaryAcc)) ||
           (samePath && sameTopFormula(va, vb));
         if (!skipKeyFormulaReject) {
           if (!samePath || hasPathConstrainedFormula(va, existing.path, incoming.path) ||
@@ -2684,11 +2788,12 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
       }
       if (hasClosureRec(va) && hasClosureRec(vb)) return false;
       if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
-        if (!plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+        if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+            !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
           return false;
         }
       }
-      if (mk === 'computedWriteKey') {
+      if (isKeyMeta) {
         const spA = va && va.strPattern;
         const spB = vb && vb.strPattern;
         if (hasA && hasB && (spA || spB) && !valueEquivalentForMerge(va, vb)) {
@@ -2698,7 +2803,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
         labelsOk = false;
       }
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
-          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'computedWriteKey' &&
+          mk !== 'hasHoles' && mk !== 'writer' && !isKeyMeta &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
       }
@@ -2742,7 +2847,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           }
           return rejectBool('heapCell', k);
         };
-        if (isBuiltinOrGlobalMetaCell && (!ca || !cb)) {
+        if ((isBuiltinOrGlobalMetaCell || isSummaryAccumulator) && (!ca || !cb)) {
           const present = ca || cb;
           const emptyCell = Object.freeze({
             kind: present.kind,
@@ -2786,7 +2891,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           let noConcreteDiff = true;
           let anyDiff = maybeAbsentDiff;
           if (!metaEquiv) {
-            const miRes = inspectMergeableMeta(ca.meta, cb.meta, false, isBuiltinOrGlobalMetaCell);
+            const miRes = inspectMergeableMeta(ca.meta, cb.meta, false, isBuiltinOrGlobalMetaCell, isSummaryAccumulator);
             if (!miRes) return failOrDead();
             if (miRes.anyDiff) anyDiff = true;
             if (!miRes.labelsOk) labelsOk = false;
@@ -2803,6 +2908,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
                 if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
                 if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
+                    !(samePath && (leq(va, vb) || leq(vb, va))) &&
                     !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
                   return failOrDead();
                 }
@@ -2849,10 +2955,17 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
           if (fa !== fb) {
             // Preserve empty-vs-nonempty Array length discrimination whenever
             // `.length` of this array (or a caller-owned array) feeds control flow.
+            // On the same path, if one side's length already subsumes the other
+            // (e.g. `0 ⊑ [0, Infinity]`), joining yields the existing length
+            // without introducing new empty/nonempty ambiguity.
             if (isLengthCtrlArray(k)) {
-              const trA = truthiness(fa.length || bottom());
-              const trB = truthiness(fb.length || bottom());
-              if (trA !== trB) return failOrDead();
+              const la = fa.length || bottom();
+              const lb = fb.length || bottom();
+              const trA = truthiness(la);
+              const trB = truthiness(lb);
+              if (trA !== trB && !(samePath && (leq(la, lb) || leq(lb, la)))) {
+                return failOrDead();
+              }
             }
             const seenA = new Set();
             for (const f in fa) {
@@ -2872,7 +2985,8 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
                 }
                 if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
-                  if (!plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+                  if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
                     return failOrDead();
                   }
                 }
@@ -2938,7 +3052,8 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
                 if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
                 if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
-                  if (!plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+                  if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
                     return failOrDead();
                   }
                 }
@@ -2992,6 +3107,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
               if ((ctrlProps && ctrlProps.has(f)) || hasFormulaRec(va) || hasFormulaRec(vb) ||
                   (hasClosureRec(va) && hasClosureRec(vb)) ||
                   (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
+                    !(samePath && (leq(va, vb) || leq(vb, va))) &&
                     !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) ||
                   hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) {
                 plainAllNonCtrlNonConcrete = false;
@@ -3028,7 +3144,8 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
               if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
               if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
               if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
-                if (!plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+                if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+                    !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
                   return failOrDead();
                 }
               }
@@ -3579,6 +3696,7 @@ module.exports = {
   invalidateDynIdxForObj,
   dropOpaqueDynIdx,
   OPAQUE_JSON_COV_ID,
+  DYN_IDX_STD_CTORS,
   dynIdxKeyAndMeta,
   collectOwnObjectValues,
   unfreezeState,

@@ -243,14 +243,25 @@ function createStringRegexpBuiltins(deps) {
       return null;
     }
     if (!parsed.profile) parsed.profile = RX.executionProfile(parsed);
-    if (!parsed.profile.safe) {
-      noteRegexNotEvaluated(ctx, loc, describe() + ' can backtrack super-linearly (' + parsed.profile.reason + ')');
-      return null;
-    }
     const len = typeof subject === 'string' ? subject.length : 0;
-    if (RX.estimatedSteps(parsed.profile, len) > RX.NATIVE_REGEX_STEP_BUDGET) {
-      noteRegexNotEvaluated(ctx, loc, describe() + ' on a ' + len +
-        '-character string exceeds NATIVE_REGEX_STEP_BUDGET (' + RX.NATIVE_REGEX_STEP_BUDGET + ' steps)');
+    const needsBoundedVm = !parsed.profile.safe ||
+      RX.estimatedSteps(parsed.profile, len) > RX.NATIVE_REGEX_STEP_BUDGET;
+    if (needsBoundedVm) {
+      let vmExceeded = false;
+      if (typeof subject === 'string') {
+        const bm = RX.createBoundedMatcher(parsed, subject, RX.REGEX_VM_STEP_BUDGET);
+        if (bm && bm.ok) return bm.matcher;
+        if (bm && bm.exceeded) vmExceeded = true;
+      }
+      const vmSuffix = vmExceeded
+        ? ' and exceeded REGEX_VM_STEP_BUDGET (' + RX.REGEX_VM_STEP_BUDGET + ' VM steps)'
+        : '';
+      if (!parsed.profile.safe) {
+        noteRegexNotEvaluated(ctx, loc, describe() + ' can backtrack super-linearly (' + parsed.profile.reason + ')' + vmSuffix);
+      } else {
+        noteRegexNotEvaluated(ctx, loc, describe() + ' on a ' + len +
+          '-character string exceeds NATIVE_REGEX_STEP_BUDGET (' + RX.NATIVE_REGEX_STEP_BUDGET + ' steps)' + vmSuffix);
+      }
       return null;
     }
     if (!parsed.hostRe) {
@@ -995,6 +1006,9 @@ function createStringRegexpBuiltins(deps) {
       if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
         charVal = D.withSanitizedFor(charVal, TF.propagate('substring', tv.sanitizedFor));
       }
+      charVal = Object.freeze(Object.assign({}, charVal, {
+        strPattern: Object.freeze({ prefix: '', suffix: '', exactLength: 1 }),
+      }));
       return { state, value: D.disjunct([charVal, D.concrete(undefined, 'undefined', loc)], loc) };
     }
 
@@ -1184,6 +1198,11 @@ function createStringRegexpBuiltins(deps) {
         let subFacts = TF.propagate('substring', TF.factsOfValue(tv) || tv.sanitizedFor);
         if (joinedElemSan) subFacts = TF.unionFacts(joinedElemSan, subFacts);
         if (subFacts) elemVal = D.withSanitizedFor(elemVal, subFacts);
+        if (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value === '') {
+          elemVal = Object.freeze(Object.assign({}, elemVal, {
+            strPattern: Object.freeze({ prefix: '', suffix: '', exactLength: 1 }),
+          }));
+        }
         if (sepReValue) {
           const sepParsed = RX.parseValue(sepReValue);
           if (!sepParsed || !sepParsed.ok || (sepParsed.groupCount || 0) > 0) {
@@ -1355,10 +1374,16 @@ function createStringRegexpBuiltins(deps) {
                 D.concrete(mt.index, 'number', loc),
                 tv,
               ];
+              const savedCbThrew = ctx._instrThrew;
+              ctx._instrThrew = false;
               const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
+              const cbThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
+              ctx._instrThrew = savedCbThrew;
               curState = r.state;
-              if (r.threw) return { state: curState, threw: true, thrownValue: r.thrownValue };
-              if (r.mayThrow) anyMayThrow = true;
+              if (cbThrew) {
+                return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
+              }
+              if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
               const rv = r.value;
               if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') {
                 return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
@@ -1447,10 +1472,16 @@ function createStringRegexpBuiltins(deps) {
                   }));
                   cbArgs.push(D.objectRef(gId, null, loc));
                 }
+                const savedCbThrew = ctx._instrThrew;
+                ctx._instrThrew = false;
                 const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
+                const cbThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
+                ctx._instrThrew = savedCbThrew;
                 curState = r.state;
-                if (r.threw) return { state: curState, threw: true, thrownValue: r.thrownValue };
-                if (r.mayThrow) anyMayThrow = true;
+                if (cbThrew) {
+                  return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
+                }
+                if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
                 const rv = r.value;
                 if (rv && ((rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') ||
                     (rv.kind === D.V.OPAQUE && rv.typeName === 'Symbol'))) {

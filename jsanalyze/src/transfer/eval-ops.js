@@ -1200,7 +1200,12 @@ function createEvalOps(deps) {
         const hasCustomFnProto = !!(fc && (fc.nullProto || fc.protoUnknown || fc.proto || (fc.protos && fc.protos.length > 0)));
         if (!hasCustomFnProto) {
           if (targetBuiltin) {
-            return D.concrete(targetBuiltin === 'Function' || targetBuiltin === 'Object', 'boolean', loc);
+            const fn = ov.functionId && ctx && ctx.module ? getFunctionById(ctx.module, ov.functionId) : null;
+            const effFnType = (fn && fn.isAsync && fn.isGenerator) ? 'AsyncGeneratorFunction'
+              : (fn && fn.isGenerator) ? 'GeneratorFunction'
+              : (fn && fn.isAsync) ? 'AsyncFunction'
+              : 'Function';
+            return D.concrete(builtinProtoChain(db, effFnType).includes(targetBuiltin), 'boolean', loc);
           }
           return D.concrete(false, 'boolean', loc);
         }

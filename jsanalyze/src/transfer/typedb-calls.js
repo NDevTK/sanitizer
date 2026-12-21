@@ -208,18 +208,51 @@ function createTypedbCalls(deps) {
     return false;
   }
 
+  const _knownMethodNamesCache = new WeakMap();
+  function isKnownTypeDBMethod(db, methodName) {
+    if (!db || !db.types || !methodName) return false;
+    let set = _knownMethodNamesCache.get(db);
+    if (!set) {
+      set = new Set();
+      for (const tn in db.types) {
+        const t = db.types[tn];
+        if (t && t.methods) {
+          for (const mn in t.methods) set.add(mn);
+        }
+      }
+      _knownMethodNamesCache.set(db, set);
+    }
+    return set.has(methodName);
+  }
+
   // Is `callee` precisely known to be a non-function at this call?
   function isDefinitelyNotCallable(ctx, state, instr, callee, thisValue) {
     if (!isNonCallableValue(state, callee)) return false;
     if (!instr.methodName || !thisValue) return true;
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 0) return false;
+    const knownMethod = isKnownTypeDBMethod(ctx && ctx.typeDB, instr.methodName);
+    const cellMaySupplyCallable = (c, m) => {
+      if (!c) return false;
+      if (c.kind === 'Proxy' || c.protoUnknown) return true;
+      if (c.getters && hasOwn(c.getters, m)) return true;
+      if (D.cellMeta(c, 'widened')) return true;
+      if (c.fields && hasOwn(c.fields, m) && !isNonCallableValue(state, c.fields[m])) return true;
+      const cw = D.cellMeta(c, 'computedWrite');
+      if (cw && cw.kind !== D.V.BOTTOM && !isNonCallableValue(state, cw)) return true;
+      const anyV = D.cellMeta(c, 'any');
+      if (anyV && anyV.kind !== D.V.BOTTOM && !isNonCallableValue(state, anyV)) return true;
+      const os = D.cellMeta(c, 'opaqueSource');
+      if (os && os.kind !== D.V.BOTTOM && !isNonCallableValue(state, os)) return true;
+      return false;
+    };
+    const m = instr.methodName;
     for (let i = 0; i < variants.length; i++) {
       const tv = variants[i];
       if (!tv) return false;
       if (tv.kind === D.V.CLOSURE || tv.kind === D.V.BOUND_METHOD) continue;
       if (tv.kind === D.V.KEY_LIST) continue;
-      if (tv.kind === D.V.OPAQUE && tv.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+      if (tv.kind === D.V.OPAQUE && tv.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
           callee && callee.kind === D.V.OPAQUE && callee.jsonDecoded && !callee.unknownMemberOf) {
         const jsonProtos = (tv.typeName && tv.typeName !== 'Object')
           ? [tv.typeName]
@@ -227,8 +260,7 @@ function createTypedbCalls(deps) {
         let protoDirty = false;
         for (let ji = 0; ji < jsonProtos.length; ji++) {
           const pCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + jsonProtos[ji] + '.prototype') : null;
-          if (pCell && (D.cellMeta(pCell, 'any') || D.cellMeta(pCell, 'widened') ||
-              D.cellMeta(pCell, 'computedWrite') || D.cellMeta(pCell, 'opaqueSource'))) {
+          if (cellMaySupplyCallable(pCell, m)) {
             protoDirty = true;
             break;
           }
@@ -236,12 +268,97 @@ function createTypedbCalls(deps) {
         if (!protoDirty) continue;
         return false;
       }
+      if (tv.kind === D.V.CONCRETE || tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN ||
+          (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
+           tv.values.every(x => x === null || typeof x !== 'object'))) {
+        if (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) continue;
+        if (!knownMethod || (ctx && ctx._opaqueMetaMutated)) return false;
+        const pTypes = [];
+        if (tv.kind === D.V.INTERVAL) pTypes.push('Number');
+        else if (tv.kind === D.V.STR_PATTERN) pTypes.push('String');
+        else {
+          const vs = tv.kind === D.V.CONCRETE ? [tv.value] : tv.values;
+          for (let vi = 0; vi < vs.length; vi++) {
+            const t = typeof vs[vi];
+            const tn = t === 'string' ? 'String' : t === 'number' ? 'Number' :
+              t === 'boolean' ? 'Boolean' : t === 'bigint' ? 'BigInt' : t === 'symbol' ? 'Symbol' : null;
+            if (tn && pTypes.indexOf(tn) < 0) pTypes.push(tn);
+          }
+        }
+        let dirty = false;
+        for (let pi = 0; pi < pTypes.length; pi++) {
+          if (ctx.typeDB && TDB.lookupMethod(ctx.typeDB, pTypes[pi], m)) { dirty = true; break; }
+          const pc = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + pTypes[pi] + '.prototype') : null;
+          if (cellMaySupplyCallable(pc, m)) { dirty = true; break; }
+        }
+        if (!dirty) {
+          const oc = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+          if ((ctx.typeDB && TDB.lookupMethod(ctx.typeDB, 'Object', m)) || cellMaySupplyCallable(oc, m)) {
+            dirty = true;
+          }
+        }
+        if (!dirty) continue;
+        return false;
+      }
+      if (tv.kind === D.V.OPAQUE && tv.typeName && knownMethod && !(ctx && ctx._opaqueMetaMutated)) {
+        const bn = ctx.typeDB ? TDB.builtinNameOf(ctx.typeDB, tv) : null;
+        const dbMeth = ctx.typeDB ? TDB.lookupMethod(ctx.typeDB, tv.typeName, m) : null;
+        const isSealedType = !!bn || NON_CALLABLE_OPAQUE_TYPES.has(tv.typeName) || tv.typeName === 'Function';
+        if (isSealedType && !dbMeth) {
+          const checkIds = ['builtin:Object.prototype'];
+          if (bn) {
+            checkIds.push('dom:global:' + bn, 'builtin:Function.prototype');
+          } else {
+            checkIds.push('builtin:' + tv.typeName + '.prototype');
+            if (tv.typeName !== 'Error' && tv.typeName.endsWith('Error')) {
+              checkIds.push('builtin:Error.prototype');
+            }
+          }
+          let dirty = !!(ctx.typeDB && TDB.lookupMethod(ctx.typeDB, bn ? 'Function' : 'Object', m));
+          for (let ci = 0; !dirty && ci < checkIds.length; ci++) {
+            const c = state && state.heap ? D.overlayGet(state.heap, checkIds[ci]) : null;
+            if (cellMaySupplyCallable(c, m)) dirty = true;
+          }
+          if (!dirty) continue;
+        }
+        return false;
+      }
       if (tv.kind !== D.V.OBJECT || !tv.objId) return false;
       const cell = D.overlayGet(state.heap, tv.objId);
       if (!cell) continue;
       if (cell.kind === 'Class' || cell.proto === null || cell.nullProto) continue;
-      if (cell.fields && hasOwn(cell.fields, instr.methodName)) continue;
-      if (!isClosedShapeCell(ctx, state, tv, cell, instr.methodName)) return false;
+      if (cell.fields && hasOwn(cell.fields, m)) continue;
+      if (isClosedShapeCell(ctx, state, tv, cell, m)) continue;
+      if (knownMethod && (cell.kind === 'Object' || cell.kind === 'object') &&
+          !(ctx && ctx._opaqueMetaMutated) && !cellMaySupplyCallable(cell, m)) {
+        const protoOk = !(ctx.typeDB && TDB.lookupMethod(ctx.typeDB, 'Object', m));
+        if (protoOk) {
+          const seen = new Set([tv.objId]);
+          const q = D.cellProtos(cell).slice();
+          if (q.length === 0 && tv.objId !== 'builtin:Object.prototype') q.push('builtin:Object.prototype');
+          let dirty = false;
+          for (let qi = 0; !dirty && qi < q.length; qi++) {
+            const pid = q[qi];
+            if (!pid || seen.has(pid)) continue;
+            seen.add(pid);
+            if (typeof pid === 'string' && pid.startsWith('builtin:') && pid.endsWith('.prototype')) {
+              const bpName = pid.slice(8, -10);
+              if (ctx.typeDB && TDB.lookupMethod(ctx.typeDB, bpName, m)) { dirty = true; break; }
+            }
+            const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+            if (cellMaySupplyCallable(pc, m)) { dirty = true; break; }
+            if (pc) {
+              const nps = D.cellProtos(pc);
+              for (let ni = 0; ni < nps.length; ni++) q.push(nps[ni]);
+              if (!pc.nullProto && nps.length === 0 && pid !== 'builtin:Object.prototype') {
+                q.push('builtin:Object.prototype');
+              }
+            }
+          }
+          if (!dirty) continue;
+        }
+      }
+      return false;
     }
     return true;
   }
@@ -257,7 +374,13 @@ function createTypedbCalls(deps) {
     if (callee.kind !== D.V.OPAQUE || !callee.typeName) return null;
     if (callee.typeName === 'GlobalEval') return 'eval';
     if (callee.typeName === 'GlobalSetTimeout' || callee.typeName === 'GlobalSetInterval') return 'timer';
-    return (callee.typeName === 'GlobalFunctionCtor' || TDB.builtinNameOf(ctx.typeDB, callee) === 'Function')
+    const bName = TDB.builtinNameOf(ctx.typeDB, callee);
+    return (callee.typeName === 'GlobalFunctionCtor' ||
+            callee.typeName === 'GlobalAsyncFunctionCtor' ||
+            callee.typeName === 'GlobalGeneratorFunctionCtor' ||
+            callee.typeName === 'GlobalAsyncGeneratorFunctionCtor' ||
+            bName === 'Function' || bName === 'AsyncFunction' ||
+            bName === 'GeneratorFunction' || bName === 'AsyncGeneratorFunction')
       ? 'Function'
       : null;
   }

@@ -1018,6 +1018,7 @@ function primaryProtoPollutionStep(flow) {
   if (!via || via.length === 0) return null;
   let fallback = null;
   let propFallback = null;
+  let ctorFallback = null;
   for (let i = via.length - 1; i >= 0; i--) {
     const st = via[i];
     if (!st || st.kind !== 'prototype-pollution') continue;
@@ -1025,13 +1026,15 @@ function primaryProtoPollutionStep(flow) {
     if (typeof st.property === 'string' && st.property.length > 0) {
       if (!propFallback) propFallback = st;
       const kp = Array.isArray(st.keyPath) ? st.keyPath : [];
-      if ((kp.length === 1 && kp[0] === '__proto__') ||
-          (kp.length === 2 && kp[0] === 'constructor' && kp[1] === 'prototype')) {
+      if (kp.length === 1 && kp[0] === '__proto__') {
         return st;
+      }
+      if (!ctorFallback && kp.length === 2 && kp[0] === 'constructor' && kp[1] === 'prototype') {
+        ctorFallback = st;
       }
     }
   }
-  return propFallback || fallback;
+  return ctorFallback || propFallback || fallback;
 }
 
 function buildProtoKeyChain(pp) {

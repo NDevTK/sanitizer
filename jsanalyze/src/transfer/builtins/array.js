@@ -1186,17 +1186,42 @@ function createArrayBuiltins(deps) {
             const popped = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
               : D.concrete(undefined, undefined, loc);
-            const nfPop = Object.assign(Object.create(null), info.fields);
             const flPop = info.fields.length;
+            let nextPopLo = 0;
+            let nextPopHi = Infinity;
             if (flPop && flPop.kind === D.V.INTERVAL && typeof flPop.lo === 'number') {
-              const nextLo = Math.max(0, flPop.lo - 1);
-              const nextHi = (!mutWeak && typeof flPop.hi === 'number' && Number.isFinite(flPop.hi))
+              nextPopLo = Math.max(0, flPop.lo - 1);
+              nextPopHi = (!mutWeak && typeof flPop.hi === 'number' && Number.isFinite(flPop.hi))
                 ? Math.max(0, flPop.hi - 1) : flPop.hi;
-              nfPop.length = D.interval(nextLo, nextHi, loc, flPop.labels, flPop.isInt);
-            } else {
-              nfPop.length = D.interval(0, Infinity, loc, undefined, true);
             }
-            let nextPopCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nfPop) }));
+            const nfPop = Object.create(null);
+            const nextPopMA = new Set();
+            for (const k in info.fields) {
+              if (k === 'length') continue;
+              if (/^(?:0|[1-9]\d*)$/.test(k)) {
+                const idx = Number(k);
+                if (idx < 0xffffffff) {
+                  if (!mutWeak && Number.isFinite(nextPopHi) && idx >= nextPopHi) continue;
+                  nfPop[k] = info.fields[k];
+                  if ((cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) || idx >= nextPopLo) {
+                    nextPopMA.add(k);
+                  }
+                  continue;
+                }
+              }
+              nfPop[k] = info.fields[k];
+              if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextPopMA.add(k);
+            }
+            nfPop.length = (flPop && flPop.kind === D.V.INTERVAL && typeof flPop.lo === 'number')
+              ? D.interval(nextPopLo, nextPopHi, loc, flPop.labels, flPop.isInt)
+              : D.interval(0, Infinity, loc, undefined, true);
+            const popCellObj = Object.assign({}, cell, { fields: Object.freeze(nfPop) });
+            if (nextPopMA.size > 0) popCellObj.maybeAbsentFields = D.freezeSet(nextPopMA);
+            else delete popCellObj.maybeAbsentFields;
+            let nextPopCell = Object.freeze(popCellObj);
+            if (info.joinedElems && !D.cellMeta(nextPopCell, 'any') && nextPopHi > 0) {
+              nextPopCell = D.cellWithMeta(nextPopCell, 'any', info.joinedElems);
+            }
             nextPopCell = D.cellDeleteMeta(nextPopCell, 'splitSource', 'splitSep');
             nextPopCell = D.cellWithMeta(nextPopCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
             state = replaceHeapCell(state, tv.objId, nextPopCell, mutWeak);
@@ -1293,20 +1318,62 @@ function createArrayBuiltins(deps) {
                 }
               }
             }
+            // ECMA-262 §23.1.3.25: `Array.prototype.shift` on an array of
+            // unknown exact length removes index 0, shifts every index `k >= 1`
+            // down to `k - 1`, and shrinks `length` by 1 (floored at 0). Any
+            // surviving index `>= nextLo` may now be absent (`undefined`), and
+            // when `!mutWeak` any index `>= nextHi` is provably removed.
             const shifted = info.joinedElems
               ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
               : D.concrete(undefined, undefined, loc);
-            const nfShift = Object.assign(Object.create(null), info.fields);
             const flShift = info.fields.length;
+            let nextShiftLo = 0;
+            let nextShiftHi = Infinity;
             if (flShift && flShift.kind === D.V.INTERVAL && typeof flShift.lo === 'number') {
-              const nextLo = Math.max(0, flShift.lo - 1);
-              const nextHi = (!mutWeak && typeof flShift.hi === 'number' && Number.isFinite(flShift.hi))
+              nextShiftLo = Math.max(0, flShift.lo - 1);
+              nextShiftHi = (!mutWeak && typeof flShift.hi === 'number' && Number.isFinite(flShift.hi))
                 ? Math.max(0, flShift.hi - 1) : flShift.hi;
-              nfShift.length = D.interval(nextLo, nextHi, loc, flShift.labels, flShift.isInt);
-            } else {
-              nfShift.length = D.interval(0, Infinity, loc, undefined, true);
             }
-            let nextShiftCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nfShift) }));
+            const nfShift = Object.create(null);
+            const nextShiftMA = new Set();
+            for (const k in info.fields) {
+              if (k === 'length') continue;
+              if (/^(?:0|[1-9]\d*)$/.test(k)) {
+                const idx = Number(k);
+                if (idx < 0xffffffff) {
+                  if (!mutWeak) {
+                    if (idx === 0) continue;
+                    const dstIdx = idx - 1;
+                    if (Number.isFinite(nextShiftHi) && dstIdx >= nextShiftHi) continue;
+                    const dk = String(dstIdx);
+                    nfShift[dk] = info.fields[k];
+                    if ((cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) || dstIdx >= nextShiftLo) {
+                      nextShiftMA.add(dk);
+                    }
+                  } else {
+                    const nextKey = String(idx + 1);
+                    const shiftedIn = hasOwn(info.fields, nextKey) ? info.fields[nextKey] : info.joinedElems;
+                    nfShift[k] = shiftedIn ? D.join(info.fields[k], shiftedIn, ctx.typeDB) : info.fields[k];
+                    if ((cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) || idx >= nextShiftLo) {
+                      nextShiftMA.add(k);
+                    }
+                  }
+                  continue;
+                }
+              }
+              nfShift[k] = info.fields[k];
+              if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextShiftMA.add(k);
+            }
+            nfShift.length = (flShift && flShift.kind === D.V.INTERVAL && typeof flShift.lo === 'number')
+              ? D.interval(nextShiftLo, nextShiftHi, loc, flShift.labels, flShift.isInt)
+              : D.interval(0, Infinity, loc, undefined, true);
+            const shiftCellObj = Object.assign({}, cell, { fields: Object.freeze(nfShift) });
+            if (nextShiftMA.size > 0) shiftCellObj.maybeAbsentFields = D.freezeSet(nextShiftMA);
+            else delete shiftCellObj.maybeAbsentFields;
+            let nextShiftCell = Object.freeze(shiftCellObj);
+            if (info.joinedElems && !D.cellMeta(nextShiftCell, 'any') && nextShiftHi > 0) {
+              nextShiftCell = D.cellWithMeta(nextShiftCell, 'any', info.joinedElems);
+            }
             nextShiftCell = D.cellDeleteMeta(nextShiftCell, 'splitSource', 'splitSep');
             nextShiftCell = D.cellWithMeta(nextShiftCell, 'lengthShrunk', D.concrete(true, 'boolean', loc));
             state = replaceHeapCell(state, tv.objId, nextShiftCell, mutWeak);
@@ -1386,16 +1453,64 @@ function createArrayBuiltins(deps) {
               }
             }
             if (!handledUnshift) {
-              for (const k in info.fields) nf[k] = info.fields[k];
-              let acc = info.joinedElems || nf['0'] || null;
-              for (let i = 0; i < kShift; i++) {
-                acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
+              if (kShift === 0) {
+                return {
+                  state,
+                  value: info.fields.length || D.interval(0, Infinity, loc, undefined, true),
+                };
               }
-              if (acc) nf['0'] = acc;
-              retLen = D.interval(0, Infinity, loc, undefined, true);
+              const flUnshift = info.fields.length;
+              let oldLo = 0;
+              let oldHi = Infinity;
+              if (flUnshift && flUnshift.kind === D.V.INTERVAL && typeof flUnshift.lo === 'number') {
+                oldLo = Math.max(0, flUnshift.lo);
+                oldHi = typeof flUnshift.hi === 'number' && flUnshift.hi >= oldLo ? flUnshift.hi : Infinity;
+              }
+              const nextUnshiftMA = new Set();
+              if (!mutWeak) {
+                for (const k in info.fields) {
+                  if (k === 'length' || /^(?:0|[1-9]\d*)$/.test(k)) continue;
+                  nf[k] = info.fields[k];
+                  if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextUnshiftMA.add(k);
+                }
+                for (let i = 0; i < kShift; i++) nf[String(i)] = effectiveArgs[i];
+                retLen = D.interval(oldLo + kShift, oldHi + kShift, loc, undefined, true);
+              } else {
+                for (const k in info.fields) {
+                  if (k === 'length' || /^(?:0|[1-9]\d*)$/.test(k)) continue;
+                  nf[k] = info.fields[k];
+                  if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) nextUnshiftMA.add(k);
+                }
+                let acc = info.joinedElems || info.fields['0'] || null;
+                for (let i = 0; i < kShift; i++) {
+                  acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
+                }
+                if (acc) {
+                  nf['0'] = acc;
+                  if (oldLo === 0) nextUnshiftMA.add('0');
+                }
+                retLen = D.interval(oldLo, Infinity, loc, undefined, true);
+              }
+              let anyAcc = info.joinedElems || null;
+              for (let i = 0; i < kShift; i++) {
+                anyAcc = anyAcc ? D.join(anyAcc, effectiveArgs[i]) : effectiveArgs[i];
+              }
               if (!nextMeta) nextMeta = Object.create(null);
-              if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
+              if (anyAcc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, anyAcc) : anyAcc;
               nextMeta.widened = D.concrete(true, 'boolean', loc);
+              nf.length = retLen;
+              const cellBase = Object.assign({}, cell, {
+                kind: 'Array',
+                fields: Object.freeze(nf),
+                typeName: 'Array',
+                origin: cell.origin,
+              });
+              if (nextUnshiftMA.size > 0) cellBase.maybeAbsentFields = D.freezeSet(nextUnshiftMA);
+              else delete cellBase.maybeAbsentFields;
+              if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
+              else delete cellBase.meta;
+              const newCell = Object.freeze(cellBase);
+              return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: retLen };
             }
             nf.length = retLen;
             const cellBase = Object.assign({}, cell, {
@@ -2190,12 +2305,18 @@ function createArrayBuiltins(deps) {
               return { state: res.state, value: res.ref };
             }
             const nf = Object.create(null);
+            const nextSpliceMA = cell.maybeAbsentFields ? new Set(cell.maybeAbsentFields) : new Set();
             for (const k in info.fields) nf[k] = info.fields[k];
             let acc = info.joinedElems || nf['0'] || null;
             for (const it of items) acc = acc ? D.join(acc, it) : it;
             if (acc) {
               nf['0'] = acc;
-              for (const k of info.numKeys) nf[String(k)] = acc;
+              nextSpliceMA.add('0');
+              for (const k of info.numKeys) {
+                const sk = String(k);
+                nf[sk] = acc;
+                nextSpliceMA.add(sk);
+              }
             }
             nf.length = D.interval(0, Infinity, loc, undefined, true);
             const nextMeta = Object.assign(Object.create(null), cell.meta || null);
@@ -2204,13 +2325,17 @@ function createArrayBuiltins(deps) {
             if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
             nextMeta.widened = D.concrete(true, 'boolean', loc);
             nextMeta.lengthShrunk = D.concrete(true, 'boolean', loc);
-            const newCell = Object.freeze(Object.assign({}, cell, {
+            const spliceCellObj = Object.assign({}, cell, {
               fields: Object.freeze(nf),
               meta: Object.freeze(nextMeta),
-            }));
+            });
+            if (nextSpliceMA.size > 0) spliceCellObj.maybeAbsentFields = D.freezeSet(nextSpliceMA);
+            else delete spliceCellObj.maybeAbsentFields;
+            const newCell = Object.freeze(spliceCellObj);
             state = replaceHeapCell(state, tv.objId, newCell, mutWeak);
             const res = allocArrayFromValues(
-              ctx, state, instr, 'sp', info.joinedElems ? [info.joinedElems] : [], null, loc
+              ctx, state, instr, 'sp', info.joinedElems ? [info.joinedElems] : [], null, loc,
+              info.joinedElems ? { maybeAbsentFields: new Set(['0']) } : undefined
             );
             return { state: res.state, value: res.ref };
           }
@@ -2720,55 +2845,61 @@ function createArrayBuiltins(deps) {
               const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
                 ? { arrElemAlias: { arrVal: tv, elemArgIdx: 0, idxArgIdx: 1, arrArgIdx: 2 } }
                 : null;
-              while (true) {
-                if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
-                  if (!rvAcc) rvAcc = D.top(loc);
-                  break;
-                }
-                const r = await invokeCalleeValue(
-                  ctx, curState, instr, cb, cbThis,
-                  [info.joinedElems, idxVal, tv], loc, elemAliasOpts
-                );
-                if (filterCanNarrow) {
-                  if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
-                    for (let si = 0; si < r.splitOutputs.length; si++) {
-                      const sp = r.splitOutputs[si];
-                      if (!sp || D.truthiness(sp.value) === false) continue;
-                      if (!sp.param0) { filterCanNarrow = false; break; }
-                      filterKeptAcc = filterKeptAcc
-                        ? D.join(filterKeptAcc, sp.param0, ctx.typeDB)
-                        : sp.param0;
-                    }
-                  } else if (D.truthiness(r.value) !== false) {
-                    filterCanNarrow = false;
+              const prevInLoopArr = ctx._inLoopBlock;
+              ctx._inLoopBlock = true;
+              try {
+                while (true) {
+                  if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+                    if (!rvAcc) rvAcc = D.top(loc);
+                    break;
                   }
-                }
-                if (predCanNarrow) {
-                  if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
-                    for (let si = 0; si < r.splitOutputs.length; si++) {
-                      const sp = r.splitOutputs[si];
-                      if (!sp || D.truthiness(sp.value) !== wantPredTruth) continue;
-                      if (!sp.param0) { predCanNarrow = false; break; }
-                      predElemAcc = predElemAcc
-                        ? D.join(predElemAcc, sp.param0, ctx.typeDB)
-                        : sp.param0;
+                  const r = await invokeCalleeValue(
+                    ctx, curState, instr, cb, cbThis,
+                    [info.joinedElems, idxVal, tv], loc, elemAliasOpts
+                  );
+                  if (filterCanNarrow) {
+                    if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
+                      for (let si = 0; si < r.splitOutputs.length; si++) {
+                        const sp = r.splitOutputs[si];
+                        if (!sp || D.truthiness(sp.value) === false) continue;
+                        if (!sp.param0) { filterCanNarrow = false; break; }
+                        filterKeptAcc = filterKeptAcc
+                          ? D.join(filterKeptAcc, sp.param0, ctx.typeDB)
+                          : sp.param0;
+                      }
+                    } else if (D.truthiness(r.value) !== false) {
+                      filterCanNarrow = false;
                     }
-                  } else if (D.truthiness(r.value) !== !wantPredTruth) {
-                    predCanNarrow = false;
                   }
+                  if (predCanNarrow) {
+                    if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
+                      for (let si = 0; si < r.splitOutputs.length; si++) {
+                        const sp = r.splitOutputs[si];
+                        if (!sp || D.truthiness(sp.value) !== wantPredTruth) continue;
+                        if (!sp.param0) { predCanNarrow = false; break; }
+                        predElemAcc = predElemAcc
+                          ? D.join(predElemAcc, sp.param0, ctx.typeDB)
+                          : sp.param0;
+                      }
+                    } else if (D.truthiness(r.value) !== !wantPredTruth) {
+                      predCanNarrow = false;
+                    }
+                  }
+                  const nextRv = rvAcc
+                    ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
+                    : r.value;
+                  const nextState = iter === 0
+                    ? D.joinStates(curState, r.state, ctx.typeDB)
+                    : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                  const rvConv = iter === 0 || m === 'forEach' || (rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB));
+                  const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                  rvAcc = nextRv;
+                  curState = nextState;
+                  if (rvConv && stConv) break;
+                  iter++;
                 }
-                const nextRv = rvAcc
-                  ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
-                  : r.value;
-                const nextState = iter === 0
-                  ? D.joinStates(curState, r.state, ctx.typeDB)
-                  : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
-                const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
-                const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
-                rvAcc = nextRv;
-                curState = nextState;
-                if (rvConv && stConv) break;
-                iter++;
+              } finally {
+                ctx._inLoopBlock = prevInLoopArr;
               }
               state = curState;
               if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
@@ -2975,24 +3106,30 @@ function createArrayBuiltins(deps) {
               const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
                 ? { arrElemAlias: { arrVal: tv, elemArgIdx: 1, idxArgIdx: 2, arrArgIdx: 3 } }
                 : null;
-              while (true) {
-                if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
-                const r = await invokeCalleeValue(
-                  ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
-                  [curAcc, info.joinedElems, idxVal, tv], loc, elemAliasOpts
-                );
-                const nextAcc = iter === 0
-                  ? D.join(curAcc, r.value, ctx.typeDB)
-                  : D.widen(curAcc, r.value, ctx.typeDB);
-                const nextState = iter === 0
-                  ? D.joinStates(curState, r.state, ctx.typeDB)
-                  : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
-                const accConv = D.leq(nextAcc, curAcc, ctx.typeDB);
-                const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
-                curAcc = nextAcc;
-                curState = nextState;
-                if (accConv && stConv) break;
-                iter++;
+              const prevInLoopRed = ctx._inLoopBlock;
+              ctx._inLoopBlock = true;
+              try {
+                while (true) {
+                  if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+                  const r = await invokeCalleeValue(
+                    ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
+                    [curAcc, info.joinedElems, idxVal, tv], loc, elemAliasOpts
+                  );
+                  const nextAcc = iter === 0
+                    ? D.join(curAcc, r.value, ctx.typeDB)
+                    : D.widen(curAcc, r.value, ctx.typeDB);
+                  const nextState = iter === 0
+                    ? D.joinStates(curState, r.state, ctx.typeDB)
+                    : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                  const accConv = D.leq(nextAcc, curAcc, ctx.typeDB);
+                  const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                  curAcc = nextAcc;
+                  curState = nextState;
+                  if (accConv && stConv) break;
+                  iter++;
+                }
+              } finally {
+                ctx._inLoopBlock = prevInLoopRed;
               }
               return { state: curState, value: curAcc };
             }
@@ -3500,25 +3637,31 @@ function createArrayBuiltins(deps) {
             let curState = state;
             let rvAcc = null;
             let it = 0;
-            while (true) {
-              if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
-                if (!rvAcc) rvAcc = D.top(loc);
-                break;
+            const prevInLoopAf = ctx._inLoopBlock;
+            ctx._inLoopBlock = true;
+            try {
+              while (true) {
+                if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+                  if (!rvAcc) rvAcc = D.top(loc);
+                  break;
+                }
+                const r = await invokeCalleeValue(ctx, curState, instr, mapFn, mapThis, [joinedElem, idxVal], loc);
+                const stepVal = isAsync ? unwrapPromiseValue(r.value) : r.value;
+                const nextRv = rvAcc
+                  ? (it === 0 ? D.join(rvAcc, stepVal, ctx.typeDB) : D.widen(rvAcc, stepVal, ctx.typeDB))
+                  : stepVal;
+                const nextState = it === 0
+                  ? D.joinStates(curState, r.state, ctx.typeDB)
+                  : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                const rvConv = it === 0 || (rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB));
+                const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                rvAcc = nextRv;
+                curState = nextState;
+                if (rvConv && stConv) break;
+                it++;
               }
-              const r = await invokeCalleeValue(ctx, curState, instr, mapFn, mapThis, [joinedElem, idxVal], loc);
-              const stepVal = isAsync ? unwrapPromiseValue(r.value) : r.value;
-              const nextRv = rvAcc
-                ? (it === 0 ? D.join(rvAcc, stepVal, ctx.typeDB) : D.widen(rvAcc, stepVal, ctx.typeDB))
-                : stepVal;
-              const nextState = it === 0
-                ? D.joinStates(curState, r.state, ctx.typeDB)
-                : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
-              const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
-              const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
-              rvAcc = nextRv;
-              curState = nextState;
-              if (rvConv && stConv) break;
-              it++;
+            } finally {
+              ctx._inLoopBlock = prevInLoopAf;
             }
             state = curState;
             elems = rvAcc ? [rvAcc] : [];
@@ -3604,11 +3747,13 @@ function createArrayBuiltins(deps) {
       if (tv.kind === D.V.OPAQUE && tv.typeName && !dbMethod &&
           tv.typeName !== 'Object' && tv.typeName !== 'Array' && tv.typeName !== 'Iterator' &&
           !iteratedElementType(ctx, tv.typeName) &&
-          !(ctx && ctx._builtinProtoTouched) && !(ctx && ctx._opaqueMetaMutated) &&
           (tv.typeName === 'String' || tv.typeName === 'Number' || tv.typeName === 'Boolean' ||
            tv.typeName === 'BigInt' || tv.typeName === 'Symbol' || tv.typeName === 'Function' ||
            (ctx.typeDB && dbType(ctx.typeDB, tv.typeName)))) {
-        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        if (!(ctx && ctx._builtinProtoTouched) && !(ctx && ctx._opaqueMetaMutated)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        return null;
       }
       const hasDedicatedCb = !!(dbMethod && Array.isArray(dbMethod.callbackArgs) && dbMethod.callbackArgs.length > 0);
       const cb = effectiveArgs[0];
@@ -3631,7 +3776,7 @@ function createArrayBuiltins(deps) {
           }
         }
         let idxVal = D.interval(0, Infinity, loc, undefined, true);
-        if (tv.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+        if (tv.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated)) &&
             resolveOwnKeyRefToken && instr && instr.thisArg != null) {
           const ownTok = resolveOwnKeyRefToken(ctx, state, instr.thisArg, false);
           if (ownTok) {
@@ -3646,25 +3791,31 @@ function createArrayBuiltins(deps) {
           let curState = state;
           let firstRetVal = null;
           let iter = 0;
-          while (true) {
-            if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
-            const r = await invokeCalleeValue(
-              ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
-              [curAcc, elem, idxVal, tv], loc
-            );
-            if (iter === 0) firstRetVal = r.value;
-            const nextAcc = iter === 0
-              ? D.join(curAcc, r.value, ctx.typeDB)
-              : D.widen(curAcc, r.value, ctx.typeDB);
-            const nextState = iter === 0
-              ? D.joinStates(curState, r.state, ctx.typeDB)
-              : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
-            const accConv = D.leq(nextAcc, curAcc, ctx.typeDB);
-            const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
-            curAcc = nextAcc;
-            curState = nextState;
-            if (accConv && stConv) break;
-            iter++;
+          const prevInLoopORed = ctx._inLoopBlock;
+          ctx._inLoopBlock = true;
+          try {
+            while (true) {
+              if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+              const r = await invokeCalleeValue(
+                ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
+                [curAcc, elem, idxVal, tv], loc
+              );
+              if (iter === 0) firstRetVal = r.value;
+              const nextAcc = iter === 0
+                ? D.join(curAcc, r.value, ctx.typeDB)
+                : D.widen(curAcc, r.value, ctx.typeDB);
+              const nextState = iter === 0
+                ? D.joinStates(curState, r.state, ctx.typeDB)
+                : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+              const accConv = D.leq(nextAcc, curAcc, ctx.typeDB);
+              const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+              curAcc = nextAcc;
+              curState = nextState;
+              if (accConv && stConv) break;
+              iter++;
+            }
+          } finally {
+            ctx._inLoopBlock = prevInLoopORed;
           }
           if (!curAcc.formula && firstRetVal && firstRetVal.formula &&
               firstRetVal.labels && firstRetVal.labels.size > 0) {
@@ -3718,41 +3869,47 @@ function createArrayBuiltins(deps) {
         const isFilterOrFind = m === 'filter' || m === 'find' || m === 'findLast';
         let predCanNarrow = (m === 'some' || m === 'every' || isFilterOrFind) &&
           tv.kind === D.V.OPAQUE && tv.typeName === 'Array' &&
-          !(ctx && ctx._opaqueMetaMutated);
+          !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated));
         const wantPredTruth = m === 'every' || isFilterOrFind;
-        while (true) {
-          if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
-            if (!rvAcc) rvAcc = D.top(loc);
-            break;
-          }
-          const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [elem, idxVal, tv], loc);
-          if (iter === 0) firstIterState = r.state;
-          if (predCanNarrow) {
-            if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
-              for (let si = 0; si < r.splitOutputs.length; si++) {
-                const sp = r.splitOutputs[si];
-                if (!sp || D.truthiness(sp.value) !== wantPredTruth) continue;
-                if (!sp.param0) { predCanNarrow = false; break; }
-                predElemAcc = predElemAcc
-                  ? D.join(predElemAcc, sp.param0, ctx.typeDB)
-                  : sp.param0;
-              }
-            } else if (D.truthiness(r.value) !== !wantPredTruth) {
-              predCanNarrow = false;
+        const prevInLoopOArr = ctx._inLoopBlock;
+        ctx._inLoopBlock = true;
+        try {
+          while (true) {
+            if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+              if (!rvAcc) rvAcc = D.top(loc);
+              break;
             }
+            const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [elem, idxVal, tv], loc);
+            if (iter === 0) firstIterState = r.state;
+            if (predCanNarrow) {
+              if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
+                for (let si = 0; si < r.splitOutputs.length; si++) {
+                  const sp = r.splitOutputs[si];
+                  if (!sp || D.truthiness(sp.value) !== wantPredTruth) continue;
+                  if (!sp.param0) { predCanNarrow = false; break; }
+                  predElemAcc = predElemAcc
+                    ? D.join(predElemAcc, sp.param0, ctx.typeDB)
+                    : sp.param0;
+                }
+              } else if (D.truthiness(r.value) !== !wantPredTruth) {
+                predCanNarrow = false;
+              }
+            }
+            const nextRv = rvAcc
+              ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
+              : r.value;
+            const nextState = iter === 0
+              ? D.joinStates(curState, r.state, ctx.typeDB)
+              : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+            const rvConv = iter === 0 || m === 'forEach' || (rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB));
+            const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+            rvAcc = nextRv;
+            curState = nextState;
+            if (rvConv && stConv) break;
+            iter++;
           }
-          const nextRv = rvAcc
-            ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
-            : r.value;
-          const nextState = iter === 0
-            ? D.joinStates(curState, r.state, ctx.typeDB)
-            : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
-          const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
-          const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
-          rvAcc = nextRv;
-          curState = nextState;
-          if (rvConv && stConv) break;
-          iter++;
+        } finally {
+          ctx._inLoopBlock = prevInLoopOArr;
         }
         if (firstIterState && firstIterState.heap) {
           const delta = D.overlaysDelta(firstIterState.heap, state.heap);
@@ -3835,7 +3992,7 @@ function createArrayBuiltins(deps) {
         // refine the receiver's `elemTypes` on the truthy (`every`) / falsy (`some`) split.
         if ((m === 'every' || m === 'some') && predCanNarrow && predElemAcc &&
             (state.heap === preIterHeap || D.overlaysDelta(state.heap, preIterHeap).keys.size === 0) &&
-            !(ctx && ctx._opaqueMetaMutated) &&
+            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated)) &&
             instr && instr.thisArg != null && D.getReg(state, instr.thisArg) === tv) {
           const narrowed = extractNarrowedElemTypes(predElemAcc);
           if (narrowed && narrowed.length > 0) {
@@ -3865,10 +4022,183 @@ function createArrayBuiltins(deps) {
     return null;
   }
 
+  const COALESCE_ITER_METHODS = new Set([
+    'forEach', 'map', 'flatMap', 'filter',
+    'find', 'findLast', 'findIndex', 'findLastIndex',
+    'some', 'every', 'reduce', 'reduceRight',
+  ]);
+
+  // Soundly coalesce >= 2 imprecise-length Array / opaque-iterable variants
+  // of a Disjunct receiver into a single fixpoint callback loop (exact small
+  // arrays and non-iterable variants stay in `remaining` for per-variant dispatch).
+  async function coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, m) {
+    if (!COALESCE_ITER_METHODS.has(m) || !Array.isArray(variants) || variants.length < 2) return null;
+    const cb = effectiveArgs[0];
+    if (!cb || cb.kind === D.V.BOTTOM || !isCallableValue(ctx, cb)) return null;
+    const arrProto = state && state.heap ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
+    if (arrProto && ((arrProto.fields && hasOwn(arrProto.fields, m)) || (arrProto.getters && hasOwn(arrProto.getters, m)))) {
+      return null;
+    }
+    const coalescedRecvs = [];
+    const coalescedElems = [];
+    const remaining = [];
+    for (let vi = 0; vi < variants.length; vi++) {
+      const tv = variants[vi];
+      if (!tv || tv.kind === D.V.BOTTOM) continue;
+      if (tv.kind === D.V.OBJECT && tv.objId && state && state.heap) {
+        const cell = D.overlayGet(state.heap, tv.objId);
+        if (cell && isArrayCell(tv, cell) &&
+            !(cell.fields && hasOwn(cell.fields, m)) && !(cell.getters && hasOwn(cell.getters, m)) &&
+            !D.cellMeta(cell, 'computedWrite') && !D.cellMeta(cell, 'opaqueSource')) {
+          const info = inspectArrayCell(cell);
+          if ((info.exactLen === null || info.exactLen > 32) && info.joinedElems) {
+            coalescedRecvs.push(tv);
+            coalescedElems.push(info.joinedElems);
+            continue;
+          }
+        }
+      } else if (tv.kind === D.V.OPAQUE || tv.kind === D.V.TOP) {
+        const dbMethod = (ctx.typeDB && tv.typeName) ? TDB.lookupMethod(ctx.typeDB, tv.typeName, m) : null;
+        const isNonIterableTyped = tv.kind === D.V.OPAQUE && tv.typeName && !dbMethod &&
+          tv.typeName !== 'Object' && tv.typeName !== 'Array' && tv.typeName !== 'Iterator' &&
+          !iteratedElementType(ctx, tv.typeName) &&
+          (tv.typeName === 'String' || tv.typeName === 'Number' || tv.typeName === 'Boolean' ||
+           tv.typeName === 'BigInt' || tv.typeName === 'Symbol' || tv.typeName === 'Function' ||
+           (ctx.typeDB && dbType(ctx.typeDB, tv.typeName)));
+        const hasDedicatedCb = !!(dbMethod && Array.isArray(dbMethod.callbackArgs) && dbMethod.callbackArgs.length > 0);
+        if (!isNonIterableTyped && !hasDedicatedCb) {
+          let elem;
+          if (tv.formula && tv.formula.symName && tv.labels && tv.labels.size > 0) {
+            elem = propLookupForVariant(ctx, state, tv, {
+              object: instr.thisArg, propName: '0', dest: instr.dest, isOwnKey: !!tv.jsonDecoded,
+            }, loc);
+          } else {
+            const elemType = (tv.innerType && dbType(ctx.typeDB, tv.innerType))
+              ? tv.innerType
+              : iteratedElementType(ctx, tv.typeName);
+            elem = D.opaque(tv.assumptionIds || [], elemType, loc, tv.labels);
+            if (tv.labels && tv.labels.size > 0) {
+              elem = D.withSanitizedFor(elem, TF.propagate('substring', TF.factsOfValue(tv)));
+            }
+            if (tv.jsonDecoded) {
+              elem = Object.freeze(Object.assign({}, elem, { jsonDecoded: true }));
+            }
+          }
+          coalescedRecvs.push(tv);
+          coalescedElems.push(elem);
+          continue;
+        }
+      }
+      remaining.push(tv);
+    }
+    if (coalescedRecvs.length < 2) return null;
+    const mergedElem = D.joinMany(coalescedElems, ctx.typeDB);
+    const mergedRecv = D.joinMany(coalescedRecvs, ctx.typeDB);
+    const idxVal = D.interval(0, Infinity, loc, undefined, true);
+    if (m === 'reduce' || m === 'reduceRight') {
+      const hasInit = effectiveArgs.length >= 2;
+      let curAcc = hasInit ? effectiveArgs[1] : mergedElem;
+      let curState = state;
+      let iter = 0;
+      const prevInLoop = ctx._inLoopBlock;
+      ctx._inLoopBlock = true;
+      try {
+        while (true) {
+          if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+          const r = await invokeCalleeValue(
+            ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
+            [curAcc, mergedElem, idxVal, mergedRecv], loc
+          );
+          const nextAcc = iter === 0
+            ? D.join(curAcc, r.value, ctx.typeDB)
+            : D.widen(curAcc, r.value, ctx.typeDB);
+          const nextState = iter === 0
+            ? D.joinStates(curState, r.state, ctx.typeDB)
+            : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+          const accConv = D.leq(nextAcc, curAcc, ctx.typeDB);
+          const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+          curAcc = nextAcc;
+          curState = nextState;
+          if (accConv && stConv) break;
+          iter++;
+        }
+      } finally {
+        ctx._inLoopBlock = prevInLoop;
+      }
+      return { result: { state: curState, value: curAcc }, remaining };
+    }
+    const cbThis = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
+    let curState = state;
+    let rvAcc = null;
+    let iter = 0;
+    const prevInLoop = ctx._inLoopBlock;
+    ctx._inLoopBlock = true;
+    try {
+      while (true) {
+        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+          if (!rvAcc) rvAcc = D.top(loc);
+          break;
+        }
+        const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [mergedElem, idxVal, mergedRecv], loc);
+        const nextRv = rvAcc
+          ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
+          : r.value;
+        const nextState = iter === 0
+          ? D.joinStates(curState, r.state, ctx.typeDB)
+          : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+        const rvConv = iter === 0 || m === 'forEach' || (rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB));
+        const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+        rvAcc = nextRv;
+        curState = nextState;
+        if (rvConv && stConv) break;
+        iter++;
+      }
+    } finally {
+      ctx._inLoopBlock = prevInLoop;
+    }
+    let outVal;
+    let outState = curState;
+    if (m === 'forEach') {
+      outVal = D.concrete(undefined, undefined, loc);
+    } else if (m === 'map') {
+      const res = allocArrayFromValues(ctx, outState, instr, 'cam', [rvAcc], null, loc);
+      outState = res.state;
+      outVal = res.ref;
+    } else if (m === 'flatMap') {
+      const flatVars = D.disjunctVariants(rvAcc);
+      let flatJoined = null;
+      for (let vi = 0; vi < flatVars.length; vi++) {
+        let fv = flatVars[vi];
+        if (fv && fv.kind === D.V.OBJECT && fv.objId) {
+          const subCell = D.overlayGet(outState.heap, fv.objId);
+          if (subCell && isArrayCell(fv, subCell)) {
+            fv = inspectArrayCell(subCell).joinedElems || D.concrete(undefined, undefined, loc);
+          }
+        }
+        if (fv && fv.kind !== D.V.BOTTOM) flatJoined = flatJoined ? D.join(flatJoined, fv, ctx.typeDB) : fv;
+      }
+      const res = allocArrayFromValues(ctx, outState, instr, 'cafm', flatJoined ? [flatJoined] : [], null, loc);
+      outState = res.state;
+      outVal = res.ref;
+    } else if (m === 'filter') {
+      const res = allocArrayFromValues(ctx, outState, instr, 'cafl', [mergedElem], null, loc);
+      outState = res.state;
+      outVal = res.ref;
+    } else if (m === 'find' || m === 'findLast') {
+      outVal = D.join(mergedElem, D.concrete(undefined, undefined, loc));
+    } else if (m === 'findIndex' || m === 'findLastIndex') {
+      outVal = D.interval(-1, Infinity, loc, undefined, true);
+    } else {
+      outVal = D.opaque([], 'Boolean', loc);
+    }
+    return { result: { state: outState, value: outVal }, remaining };
+  }
+
   return {
     handleInstances,
     handleStatics,
     handleOpaqueIter,
+    coalesceSummaryIterVariants,
   };
 }
 

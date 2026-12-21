@@ -110,6 +110,8 @@ function snapshotCtxForRecPass(ctx) {
     opaqueArrayNonIdxMutated: !!ctx._opaqueArrayNonIdxMutated,
     opaqueJsonPropMutated: !!ctx._opaqueJsonPropMutated,
     opaqueJsonOrProtoMutated: !!ctx._opaqueJsonOrProtoMutated,
+    jsonEscapedObjIds: ctx._jsonEscapedObjIds ? new Set(ctx._jsonEscapedObjIds) : null,
+    jsonOrProtoEscapedObjIds: ctx._jsonOrProtoEscapedObjIds ? new Set(ctx._jsonOrProtoEscapedObjIds) : null,
     opaqueCallMetaKeys: (ctx.profiler && ctx.profiler.opaqueCallMeta) ? new Set(ctx.profiler.opaqueCallMeta.keys()) : null,
     precisionEventKeys: (ctx.profiler && ctx.profiler.precisionEvents) ? new Set(ctx.profiler.precisionEvents.keys()) : null,
   };
@@ -171,11 +173,15 @@ function rollbackCtxForRecPass(ctx, snap) {
           ctx._protoWrites.delete(k);
         } else {
           const prevLen = snap.protoLens.get(k);
-          if (arr && arr.length > prevLen) arr.length = prevLen;
+          if (arr && arr.length > prevLen) {
+            arr.length = prevLen;
+            arr._ver = (arr._ver || 0) + 1;
+          }
         }
       }
     }
   }
+  if (ctx._protoReadCache) ctx._protoReadCache.clear();
   if (!snap.builtinProtoTouched) ctx._builtinProtoTouched = false;
   if (!snap.opaqueMetaMutated) ctx._opaqueMetaMutated = false;
   if (!snap.opaqueNonEnumMutated) ctx._opaqueNonEnumMutated = false;
@@ -183,6 +189,18 @@ function rollbackCtxForRecPass(ctx, snap) {
   if (!snap.opaqueArrayNonIdxMutated) ctx._opaqueArrayNonIdxMutated = false;
   if (!snap.opaqueJsonPropMutated) ctx._opaqueJsonPropMutated = false;
   if (!snap.opaqueJsonOrProtoMutated) ctx._opaqueJsonOrProtoMutated = false;
+  if (ctx._jsonEscapedObjIds && snap.jsonEscapedObjIds) {
+    for (const k of Array.from(ctx._jsonEscapedObjIds)) {
+      if (!snap.jsonEscapedObjIds.has(k)) ctx._jsonEscapedObjIds.delete(k);
+    }
+  }
+  if (ctx._jsonEscapedLastCell) ctx._jsonEscapedLastCell.clear();
+  if (ctx._jsonOrProtoEscapedObjIds && snap.jsonOrProtoEscapedObjIds) {
+    for (const k of Array.from(ctx._jsonOrProtoEscapedObjIds)) {
+      if (!snap.jsonOrProtoEscapedObjIds.has(k)) ctx._jsonOrProtoEscapedObjIds.delete(k);
+    }
+  }
+  if (ctx._jsonOrProtoEscapedLastCell) ctx._jsonOrProtoEscapedLastCell.clear();
   if (ctx.profiler && ctx.profiler.opaqueCallMeta && snap.opaqueCallMetaKeys) {
     for (const k of Array.from(ctx.profiler.opaqueCallMeta.keys())) {
       if (!snap.opaqueCallMetaKeys.has(k)) ctx.profiler.opaqueCallMeta.delete(k);
@@ -1074,7 +1092,7 @@ function stripUntypedNullArrayFacets(v) {
 function isSingleAtomNarrowingOf(evAtom, origAtom, db) {
   if (!evAtom || evAtom.kind === D.V.BOTTOM) return true;
   if (!origAtom || origAtom.kind === D.V.BOTTOM) return false;
-  if (D.leq(evAtom, origAtom, db)) return true;
+  if (D.leq(evAtom, origAtom, db, null, true)) return true;
   if (origAtom.kind === D.V.TOP || (origAtom.kind === D.V.OPAQUE && !origAtom.typeName)) {
     if (origAtom.notNull && evAtom.kind === D.V.CONCRETE && evAtom.value === null) return false;
     if (origAtom.objectOrNull && evAtom.kind === D.V.CONCRETE && evAtom.value !== null) return false;
@@ -1100,7 +1118,11 @@ function isValidParamNarrowing(evParam, origArg, heap, db) {
       paramSplitFp(evParam) === paramSplitFp(origArg)) {
     return false;
   }
-  if (D.leq(evParam, origArg, db)) return true;
+  // Ignore provenance-only `assumptionIds` when checking whether `evParam`
+  // narrows `origArg`: summary cache keys strip `assumptionIds`, and callees
+  // may also raise new assumptions during refinement. Replay unions `origArg`'s
+  // own `assumptionIds` back onto the narrowed value so provenance is preserved.
+  if (D.leq(evParam, origArg, db, null, true)) return true;
   // `typeNamesLeq` treats untyped Opaque (`typeName == null`) as NOT subsuming
   // typed Opaque (so `join` preserves nominal types). For return-driven
   // parameter narrowing (`typeof t === "object"`, `Array.isArray(t)`, etc.),
@@ -3528,6 +3550,8 @@ function createInterproc(deps) {
       recFp,
       recParamsFp,
       isRecursive,
+      inLoop: !!(ctx && ctx._inLoopBlock) ||
+        (state.callStack.length > 0 && !!state.callStack[state.callStack.length - 1].inLoop),
       widenedRec: prevRecFrame !== null,
       callSiteId: instr._id,
       forInKey: activeForInKey,
@@ -3793,7 +3817,7 @@ function createInterproc(deps) {
       } else if (rf && rf.pass === 1) {
         rf.cutoffUsedRet = true;
         recRet = D.bottom();
-      } else if (rf && (rf.pass === 2 || rf.pass === 3) && rf.summary) {
+      } else if (rf && rf.pass >= 2 && rf.pass < 6 && rf.summary) {
         if (rf.summary.ret && rf.summary.ret.kind !== D.V.BOTTOM) {
           const mat = materializeRecSummaryVal(state, rf.summary.ret, rf.summary.cells, recChain, reached.labels);
           state = mat.state;
@@ -3881,7 +3905,7 @@ function createInterproc(deps) {
               if (keyMayBeNonIdx) {
                 const prevCw = D.cellMeta(nc, 'computedWrite');
                 nc = D.cellWithMeta(nc, 'computedWrite', prevCw ? D.join(prevCw, writeVal, ctx.typeDB) : writeVal);
-                const keyMeta = (writeKeyVal && writeKeyVal.kind !== D.V.BOTTOM) ? writeKeyVal : D.opaque([], 'String', loc);
+                const keyMeta = D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB);
                 const prevCwKey = D.cellMeta(nc, 'computedWriteKey');
                 nc = D.cellWithMeta(nc, 'computedWriteKey', prevCw ? (prevCwKey ? D.join(prevCwKey, keyMeta, ctx.typeDB) : D.opaque([], 'String', loc)) : keyMeta);
               }
@@ -3898,7 +3922,7 @@ function createInterproc(deps) {
             if (writeVal) {
               nc = D.cellWithMeta(nc, 'computedWrite', writeVal);
               if (writeKeyVal && writeKeyVal.kind !== D.V.BOTTOM) {
-                nc = D.cellWithMeta(nc, 'computedWriteKey', writeKeyVal);
+                nc = D.cellWithMeta(nc, 'computedWriteKey', D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB));
               }
             }
             nc = applySymDelta(applyProtoDelta(nc));
@@ -3931,7 +3955,7 @@ function createInterproc(deps) {
           forEachMutableArgOid((pi, oid) => {
             if (applyEmptyAccWrite(oid, null, null, null, null)) { rf.cutoffUsedArgObj = true; return false; }
           });
-        } else if (rf && (rf.pass === 2 || rf.pass === 3) && rf.summary) {
+        } else if (rf && rf.pass >= 2 && rf.pass < 6 && rf.summary) {
           forEachMutableArgOid((pi, oid) => {
             const c = D.overlayGet(state.heap, oid);
             if (!c || c.frozen) return;
@@ -3971,7 +3995,7 @@ function createInterproc(deps) {
               matSm = { syms: matSyms, anySymbol: matAnySym };
             }
             if (!seenKinds || !seenKinds.has(normKind)) {
-              if (rf.pass === 2) {
+              if (rf.pass < 5) {
                 rf.unseenArgKindHit = true;
               } else {
                 applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);
@@ -5291,6 +5315,26 @@ function createInterproc(deps) {
       const ancestorRecFrame = existingRecRoot;
       const ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
       const recPassSnap = ownRecFixpoint ? snapshotCtxForRecPass(ctx) : null;
+      const snapshotCtxSideEffects = () => {
+        let pwLens = null;
+        if (ctx._protoWrites && ctx._protoWrites.size > 0) {
+          pwLens = new Map();
+          for (const [k, arr] of ctx._protoWrites) pwLens.set(k, arr ? arr.length : 0);
+        }
+        return {
+          bpTouched: !!ctx._builtinProtoTouched,
+          opaqueMeta: !!ctx._opaqueMetaMutated,
+          opaqueNonEnum: !!ctx._opaqueNonEnumMutated,
+          opaqueToStringTag: !!ctx._opaqueToStringTagMutated,
+          opaqueArrayNonIdx: !!ctx._opaqueArrayNonIdxMutated,
+          opaqueJsonProp: !!ctx._opaqueJsonPropMutated,
+          opaqueJsonOrProto: !!ctx._opaqueJsonOrProtoMutated,
+          jsonEscIds: ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.size > 0 ? new Set(ctx._jsonEscapedObjIds) : null,
+          jsonProtoEscIds: ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.size > 0 ? new Set(ctx._jsonOrProtoEscapedObjIds) : null,
+          pwLens,
+        };
+      };
+      let sideEffBefore = snapshotCtxSideEffects();
       let flowsBefore = ctx._flowEmitCount || 0;
       let flowsChangedBefore = ctx._flowChangedCount || 0;
       let taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
@@ -5337,12 +5381,12 @@ function createInterproc(deps) {
         );
         if (ownRecFixpoint.obs.unsafeMeta) {
           if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 1, false, 'unsafeMeta');
-          ownRecFixpoint.pass = 4;
+          ownRecFixpoint.pass = 6;
         } else {
           ownRecFixpoint.summary = ownRecFixpoint.obs;
           ownRecFixpoint.pass = 2;
         }
-        while (ownRecFixpoint.pass <= 4) {
+        while (ownRecFixpoint.pass <= 6) {
           if (checkBudget(ctx.budget, calleeFn, null, false)) {
             if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
             break;
@@ -5356,6 +5400,7 @@ function createInterproc(deps) {
           if (calleeSlotReadLog) calleeSlotReadLog.clear();
           calleeBranchSyms.clear();
           calleeCalledFns.clear();
+          sideEffBefore = snapshotCtxSideEffects();
           flowsBefore = ctx._flowEmitCount || 0;
           flowsChangedBefore = ctx._flowChangedCount || 0;
           taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
@@ -5365,8 +5410,8 @@ function createInterproc(deps) {
           pathPrunedBefore = ctx._pathPrunedSeq || 0;
           sinkObsBefore = ctx._sinkObsSeq || 0;
           calleeResult = await runCalleeWalk(false);
-          if (ownRecFixpoint.pass >= 4) {
-            if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 4, false, 'pass4TopFallback');
+          if (ownRecFixpoint.pass >= 6) {
+            if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 6, false, 'pass6TopFallback');
             break;
           }
           const curExitHeap = (calleeResult && calleeResult.exitState)
@@ -5388,11 +5433,11 @@ function createInterproc(deps) {
             const failR = ownRecFixpoint.unseenArgKindHit ? 'unseenArgKind' : (subDiag && subDiag.reason);
             profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, failR);
           }
-          if (ownRecFixpoint.pass === 2) {
+          if (ownRecFixpoint.pass < 5) {
             ownRecFixpoint.summary = widenRecSummary(ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB);
-            ownRecFixpoint.pass = ownRecFixpoint.summary.unsafeMeta ? 4 : 3;
+            ownRecFixpoint.pass = ownRecFixpoint.summary.unsafeMeta ? 6 : (ownRecFixpoint.pass + 1);
           } else {
-            ownRecFixpoint.pass = 4;
+            ownRecFixpoint.pass = 6;
           }
         }
       }
@@ -7066,6 +7111,60 @@ function createInterproc(deps) {
         }
         const anyPathAllowed = !exactNoOpFlowReplay && (strictPathInvariant || projPathInvariant);
         const siteFreeEntry = !exactNoOpFlowReplay && effHeapClean && !returnsObjRef && !splitHasHeapOrSiteRef;
+        let ctxSideEffects = null;
+        if (sideEffBefore) {
+          const bpFlipped = !sideEffBefore.bpTouched && !!ctx._builtinProtoTouched;
+          const omFlipped = !sideEffBefore.opaqueMeta && !!ctx._opaqueMetaMutated;
+          const oneFlipped = !sideEffBefore.opaqueNonEnum && !!ctx._opaqueNonEnumMutated;
+          const otsFlipped = !sideEffBefore.opaqueToStringTag && !!ctx._opaqueToStringTagMutated;
+          const oanFlipped = !sideEffBefore.opaqueArrayNonIdx && !!ctx._opaqueArrayNonIdxMutated;
+          const ojpFlipped = !sideEffBefore.opaqueJsonProp && !!ctx._opaqueJsonPropMutated;
+          const ojopFlipped = !sideEffBefore.opaqueJsonOrProto && !!ctx._opaqueJsonOrProtoMutated;
+          let pwDelta = null;
+          if (ctx._protoWrites && ctx._protoWrites.size > 0) {
+            for (const [pk, arr] of ctx._protoWrites) {
+              if (!arr || arr.length === 0) continue;
+              const prevLen = sideEffBefore.pwLens ? (sideEffBefore.pwLens.get(pk) || 0) : 0;
+              if (arr.length > prevLen) {
+                if (!pwDelta) pwDelta = [];
+                pwDelta.push([pk, arr.slice(prevLen)]);
+              }
+            }
+          }
+          let jsonEscDelta = null;
+          if (ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.size > 0) {
+            for (const oid of ctx._jsonEscapedObjIds) {
+              if (!sideEffBefore.jsonEscIds || !sideEffBefore.jsonEscIds.has(oid)) {
+                if (!jsonEscDelta) jsonEscDelta = [];
+                jsonEscDelta.push(oid);
+              }
+            }
+          }
+          let jsonProtoEscDelta = null;
+          if (ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.size > 0) {
+            for (const oid of ctx._jsonOrProtoEscapedObjIds) {
+              if (!sideEffBefore.jsonProtoEscIds || !sideEffBefore.jsonProtoEscIds.has(oid)) {
+                if (!jsonProtoEscDelta) jsonProtoEscDelta = [];
+                jsonProtoEscDelta.push(oid);
+              }
+            }
+          }
+          if (bpFlipped || omFlipped || oneFlipped || otsFlipped || oanFlipped || ojpFlipped || ojopFlipped ||
+              pwDelta || jsonEscDelta || jsonProtoEscDelta) {
+            ctxSideEffects = {
+              bpTouched: bpFlipped,
+              opaqueMeta: omFlipped,
+              opaqueNonEnum: oneFlipped,
+              opaqueToStringTag: otsFlipped,
+              opaqueArrayNonIdx: oanFlipped,
+              opaqueJsonProp: ojpFlipped,
+              opaqueJsonOrProto: ojopFlipped,
+              pwDelta,
+              jsonEscDelta,
+              jsonProtoEscDelta,
+            };
+          }
+        }
         const cacheEntry = {
           exitHeap: effHeapClean ? null : rawExitHeap,
           writtenHeapKeys: effHeapClean ? null : writtenHeapKeys,
@@ -7094,6 +7193,7 @@ function createInterproc(deps) {
           alwaysThrows: !!calleeResult.alwaysThrows,
           mayThrow: !!calleeResult.mayThrow,
           heapClean: effHeapClean,
+          ctxSideEffects,
         };
         if (exactNoOpFlowReplay) {
           cacheEntry.exactFlowOnly = true;
@@ -7660,13 +7760,58 @@ function createInterproc(deps) {
     );
     const preCallState = (callerWantsExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
-    if (cacheHit && calleeResult && calleeResult.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
-      for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
-        const wk = calleeResult.writtenHeapKeys[wi];
-        if (D.overlayGetRaw(preCallHeap, wk)) {
-          ctx._singletonObjIds.delete(wk);
-          if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
-          ctx._multiAllocObjIds.add(wk);
+    if (cacheHit && calleeResult) {
+      const se = calleeResult.ctxSideEffects;
+      if (se) {
+        if (se.bpTouched) ctx._builtinProtoTouched = true;
+        if (se.opaqueMeta) ctx._opaqueMetaMutated = true;
+        if (se.opaqueNonEnum) ctx._opaqueNonEnumMutated = true;
+        if (se.opaqueToStringTag) ctx._opaqueToStringTagMutated = true;
+        if (se.opaqueArrayNonIdx) ctx._opaqueArrayNonIdxMutated = true;
+        if (se.opaqueJsonProp) ctx._opaqueJsonPropMutated = true;
+        if (se.opaqueJsonOrProto) ctx._opaqueJsonOrProtoMutated = true;
+        if (se.jsonEscDelta && se.jsonEscDelta.length > 0 && ctx._jsonEscapedObjIds) {
+          for (let ji = 0; ji < se.jsonEscDelta.length; ji++) {
+            const oid = se.jsonEscDelta[ji];
+            ctx._jsonEscapedObjIds.add(oid);
+            if (ctx._jsonEscapedLastCell) ctx._jsonEscapedLastCell.delete(oid);
+          }
+        }
+        if (se.jsonProtoEscDelta && se.jsonProtoEscDelta.length > 0 && ctx._jsonOrProtoEscapedObjIds) {
+          for (let ji = 0; ji < se.jsonProtoEscDelta.length; ji++) {
+            const oid = se.jsonProtoEscDelta[ji];
+            ctx._jsonOrProtoEscapedObjIds.add(oid);
+            if (ctx._jsonOrProtoEscapedLastCell) ctx._jsonOrProtoEscapedLastCell.delete(oid);
+          }
+        }
+        if (se.pwDelta && se.pwDelta.length > 0) {
+          if (!ctx._protoWrites) ctx._protoWrites = new Map();
+          let anyAdded = false;
+          for (let pi = 0; pi < se.pwDelta.length; pi++) {
+            const [pk, entries] = se.pwDelta[pi];
+            let list = ctx._protoWrites.get(pk);
+            if (!list) { list = []; list._ver = 0; ctx._protoWrites.set(pk, list); }
+            for (let ei = 0; ei < entries.length; ei++) {
+              const ent = entries[ei];
+              if (list.indexOf(ent) === -1) {
+                list.push(ent);
+                list._ver = (list._ver || 0) + 1;
+                anyAdded = true;
+              }
+            }
+          }
+          if (anyAdded && ctx._protoReadCache) ctx._protoReadCache.clear();
+        }
+      }
+      if (calleeResult.writtenHeapKeys) {
+        for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
+          const wk = calleeResult.writtenHeapKeys[wi];
+          if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+          if (ctx._singletonObjIds && ctx._singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
+            ctx._singletonObjIds.delete(wk);
+            if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
+            ctx._multiAllocObjIds.add(wk);
+          }
         }
       }
     }
@@ -8052,9 +8197,24 @@ function createInterproc(deps) {
             if (!origArg || D.getReg(preCallState, argReg) !== origArg) continue;
             if (isValidParamNarrowing(val, origArg, preCallState.heap, ctx.typeDB)) {
               let nv = val;
-              if (origArg.assumptionIds && origArg.assumptionIds.length > 0) {
+              const origIds = [];
+              const seenOid = new Set();
+              const collectOrigIds = (v) => {
+                if (!v) return;
+                if (v.assumptionIds) {
+                  for (let i = 0; i < v.assumptionIds.length; i++) {
+                    const id = v.assumptionIds[i];
+                    if (!seenOid.has(id)) { seenOid.add(id); origIds.push(id); }
+                  }
+                }
+                if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+                  for (let vi = 0; vi < v.variants.length; vi++) collectOrigIds(v.variants[vi]);
+                }
+              };
+              collectOrigIds(origArg);
+              if (origIds.length > 0) {
                 const have = new Set(nv.assumptionIds || []);
-                const add = origArg.assumptionIds.filter(id => !have.has(id));
+                const add = origIds.filter(id => !have.has(id));
                 if (add.length > 0) nv = D.withAssumptionIds(nv, (nv.assumptionIds || []).concat(add));
               }
               vs = D.setReg(vs, argReg, nv);
@@ -8952,7 +9112,17 @@ function createInterproc(deps) {
     // Array.prototype.*, and TypeDB static namespace methods (`Object.getPrototypeOf`, `Array.isArray`, ...).
     if (effCallee && effCallee.kind === D.V.BOUND_METHOD) {
       const bmRes = await dispatchBuiltinBoundMethod(ctx, state, syntheticInstr, effCallee, effThis, effArgs, loc);
-      if (bmRes) return bmRes;
+      if (bmRes) {
+        if (bmRes.threw) {
+          const nextSt = markDefiniteThrow(
+            ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+          );
+          return { state: nextSt, value: D.bottom() };
+        }
+        let nextSt = bmRes.state;
+        if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
+        return { state: nextSt, value: bmRes.value };
+      }
     }
     if (effCallee && TDB.builtinNameOf(ctx.typeDB, effCallee)) {
       const gRes = await applyBuiltinMethodCall(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);

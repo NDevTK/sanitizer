@@ -1118,14 +1118,48 @@ function createAlloc(deps) {
       : (instr.kind || null);
     let ref = D.objectRef(objId, refTypeName, loc, allocMeta.labels);
     if (allocMeta.ids.length > 0) ref = D.withAssumptionIds(ref, allocMeta.ids);
+    const allocPreservesDynIdx = !canStrongOverwrite &&
+      (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
+      !cell.protoUnknown &&
+      !(cell.getters && Object.keys(cell.getters).length > 0) &&
+      !(cell.setters && Object.keys(cell.setters).length > 0) &&
+      !(cell.symbolGetters && Object.keys(cell.symbolGetters).length > 0) &&
+      !(cell.symbolSetters && Object.keys(cell.symbolSetters).length > 0) &&
+      !D.cellMeta(cell, 'hasAccessor');
+    const nextDynAfterAlloc = (di) => {
+      if (!di) return null;
+      if (!allocPreservesDynIdx) return D.invalidateDynIdxForObj(di, objId);
+      let next = null;
+      let kept = 0;
+      for (const dk in di) {
+        const entry = di[dk];
+        if (entry && entry.cells && entry.cells.indexOf(objId) !== -1) {
+          if (!next) {
+            next = Object.create(null);
+            for (const pk in di) {
+              if (pk === dk) break;
+              next[pk] = di[pk];
+              kept++;
+            }
+          }
+          continue;
+        }
+        if (next) {
+          next[dk] = entry;
+          kept++;
+        }
+      }
+      if (!next) return di;
+      return kept > 0 ? Object.freeze(next) : null;
+    };
     if (!state._frozen) {
       state.heap.own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
-      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
+      if (state.dynIdx) state.dynIdx = nextDynAfterAlloc(state.dynIdx);
       return D.setReg(state, instr.dest, ref);
     }
     const newHeap = D.overlaySet(state.heap, objId, finalCell);
-    const newState = D.deriveState(state, { heap: newHeap });
+    const newState = D.deriveState(state, { heap: newHeap, dynIdx: nextDynAfterAlloc(state.dynIdx) });
     return D.setReg(newState, instr.dest, ref);
   }
 

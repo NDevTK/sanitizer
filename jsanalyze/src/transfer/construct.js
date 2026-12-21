@@ -13,7 +13,7 @@ const { REASONS } = require('../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
 const { getFunctionById, markEscapedArgsValue, noteObjectAllocation } = require('./primitives.js');
 const { snapshotEpochs, epochCacheTag } = require('./effects.js');
-const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerRecordOpaqueCall } = require('../pipeline/context.js');
+const { checkBudget, profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 
 // WeakMap metadata attached to expanded argument arrays produced by
 // `expandSpreadArgs` when an unknown-length iterable was spread. Keeps
@@ -146,7 +146,7 @@ function createConstruct(deps) {
 
   const TYPED_ARRAY_BPE = Object.freeze({
     Int8Array: 1, Uint8Array: 1, Uint8ClampedArray: 1,
-    Int16Array: 2, Uint16Array: 2,
+    Int16Array: 2, Uint16Array: 2, Float16Array: 2,
     Int32Array: 4, Uint32Array: 4, Float32Array: 4,
     Float64Array: 8, BigInt64Array: 8, BigUint64Array: 8,
   });
@@ -241,6 +241,11 @@ function createConstruct(deps) {
       let allThrew = true;
       let anyThrew = false;
       for (let vi = 0; vi < ctorValue.variants.length; vi++) {
+        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+          outVal = D.top(loc);
+          allThrew = false;
+          break;
+        }
         const cv = ctorValue.variants[vi];
         if (!cv || cv.kind === D.V.BOTTOM) continue;
         if (cv.kind === D.V.CONCRETE || cv.kind === D.V.ONE_OF || cv.kind === D.V.INTERVAL) {

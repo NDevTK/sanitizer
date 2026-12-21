@@ -28,6 +28,13 @@ module.exports = Object.freeze({
   // budget only limits patterns already proven polynomial.
   NATIVE_REGEX_STEP_BUDGET: 5e7,
 
+  // Upper bound on bytecode steps executed by the engine's own iterative
+  // ECMA-262 §22.2.2 regex VM (`src/regex.js#createBoundedMatcher`) when a
+  // program regex is not cleared for the host RegExp engine. Calibrated for
+  // an interpreted JS VM so benign concrete inputs complete in microseconds
+  // while catastrophic inputs abort in milliseconds and fall back to unknown.
+  REGEX_VM_STEP_BUDGET: 5e4,
+
   // Maximum number of strings a finite regex language is expanded into
   // when it becomes an SMT disjunction (`re.test` path predicate), an
   // exact capture-group value set, or an excluded-character list.

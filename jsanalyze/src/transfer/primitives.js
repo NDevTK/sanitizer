@@ -302,6 +302,48 @@ function intrinsicDefaultParentId(db, protoId) {
     : 'builtin:Object.prototype';
 }
 
+const TYPED_ARRAY_CTOR_TYPES = new Set([
+  'GlobalInt8ArrayCtor', 'GlobalUint8ArrayCtor', 'GlobalUint8ClampedArrayCtor',
+  'GlobalInt16ArrayCtor', 'GlobalUint16ArrayCtor',
+  'GlobalInt32ArrayCtor', 'GlobalUint32ArrayCtor',
+  'GlobalFloat16ArrayCtor', 'GlobalFloat32ArrayCtor', 'GlobalFloat64ArrayCtor',
+  'GlobalBigInt64ArrayCtor', 'GlobalBigUint64ArrayCtor',
+]);
+
+const NATIVE_ERROR_CTOR_TYPES = new Set([
+  'GlobalTypeErrorCtor', 'GlobalRangeErrorCtor', 'GlobalSyntaxErrorCtor',
+  'GlobalReferenceErrorCtor', 'GlobalURIErrorCtor', 'GlobalEvalErrorCtor',
+  'GlobalAggregateErrorCtor',
+]);
+
+const FUNCTION_SUBCLASS_CTOR_TYPES = new Set([
+  'GlobalAsyncFunctionCtor', 'GlobalGeneratorFunctionCtor', 'GlobalAsyncGeneratorFunctionCtor',
+]);
+
+const NAMESPACE_GLOBAL_TYPES = new Set([
+  'GlobalMath', 'GlobalJSON', 'GlobalReflect', 'GlobalAtomics', 'GlobalIntl',
+  'GlobalCSS', 'GlobalWebAssembly', 'Console',
+]);
+
+// ECMA-262 §23.2.5 / §20.5.6.2 / §27.3.2 / §27.4.2 / §27.7.2:
+// Default [[Prototype]] of standard built-in constructors and namespaces.
+function builtinCtorDefaultParent(db, typeName) {
+  if (typeof typeName !== 'string' || !typeName) return null;
+  if (TYPED_ARRAY_CTOR_TYPES.has(typeName)) return { kind: 'opaque', typeName: 'GlobalTypedArrayCtor' };
+  if (NATIVE_ERROR_CTOR_TYPES.has(typeName)) return { kind: 'opaque', typeName: 'GlobalErrorCtor' };
+  if (FUNCTION_SUBCLASS_CTOR_TYPES.has(typeName)) return { kind: 'opaque', typeName: 'GlobalFunctionCtor' };
+  if (typeName === 'Function') return { kind: 'proto', objId: 'builtin:Function.prototype', typeName: 'Function' };
+  if (NAMESPACE_GLOBAL_TYPES.has(typeName)) return { kind: 'proto', objId: 'builtin:Object.prototype', typeName: 'Object' };
+  const td = dbType(db, typeName);
+  if (td && (td.call || td.construct || td.prototypeName)) {
+    return { kind: 'proto', objId: 'builtin:Function.prototype', typeName: 'Function' };
+  }
+  if (typeName.startsWith('Global') && typeName.endsWith('Ctor')) {
+    return { kind: 'proto', objId: 'builtin:Function.prototype', typeName: 'Function' };
+  }
+  return null;
+}
+
 // Heap cell for a not-yet-materialised intrinsic (`builtin:<X>.prototype`) or
 // class prototype (`<cls>:proto`) whose [[Prototype]] analysed code is about
 // to replace (§10.1.2 OrdinarySetPrototypeOf), carrying its spec-default
@@ -584,8 +626,8 @@ function siteContextSuffix(state, includeRoot) {
   }
   if (!inCallback && !(top && top.isRecursive) && state.callStack.length >= 2) {
     const parent = state.callStack[state.callStack.length - 2];
-    const parentCs = (parent && !parent.isRecursive && parent.callSiteId != null &&
-      !String(parent.callSiteId).startsWith('cb:'))
+    const parentCs = (parent && !parent.isRecursive && !parent.inLoop &&
+      parent.callSiteId != null && !String(parent.callSiteId).startsWith('cb:'))
       ? parent.callSiteId : null;
     if (parentCs != null && parentCs !== topCs && parentCs !== rootCs) {
       cs += '@p' + parentCs;
@@ -894,6 +936,7 @@ module.exports = {
   classBodyMember,
   classProtoParentId,
   intrinsicDefaultParentId,
+  builtinCtorDefaultParent,
   materializeProtoTargetCell,
   implicitCallInstr,
   iteratedElementType,

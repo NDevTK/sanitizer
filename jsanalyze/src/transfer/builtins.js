@@ -138,11 +138,16 @@ function createBuiltins(deps) {
         (callee.kind === D.V.DISJUNCT && callee.variants.some(v => v && (v.kind === D.V.CLOSURE || v.boundCall))))) {
       return null;
     }
+    const isDirectMemberCall = !!(callee && callee.kind !== D.V.BOUND_METHOD && instr.thisArg);
+    if (isDirectMemberCall && isDefinitelyNotCallable(ctx, state, instr, callee, thisValue)) {
+      return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+    }
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 1) {
       const singleRes = await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
       return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state);
     }
+    const savedInstrThrew = ctx._instrThrew;
     let anyHandled = false;
     let outState = null;
     let outVal = null;
@@ -150,19 +155,69 @@ function createBuiltins(deps) {
     let allThrew = true;
     let anyMayThrow = false;
     let thrownAcc = null;
-    for (const tv of variants) {
+    let baseStateIncluded = false;
+    const joinVariantState = (s) => {
+      if (s === state) {
+        if (baseStateIncluded) return;
+        baseStateIncluded = true;
+      }
+      outState = outState ? D.joinStates(outState, s, ctx.typeDB) : s;
+    };
+    let loopVariants = variants;
+    ctx._instrThrew = false;
+    const coalesced = await _array.coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, instr.methodName);
+    if (coalesced) {
+      anyHandled = true;
+      const cr = coalesced.result;
+      const cDefThrew = !!(cr.threw || ctx._instrThrew || D.isDefiniteThrow(cr.state));
+      if (cDefThrew) {
+        anyThrew = true;
+        const cErr = cr.thrownValue || D.pendingThrown(cr.state) || D.opaque([], 'Error', loc);
+        thrownAcc = thrownAcc ? D.join(thrownAcc, cErr, ctx.typeDB) : cErr;
+        if (cr.state !== state) joinVariantState(cr.state);
+      } else {
+        joinVariantState(cr.state);
+        allThrew = false;
+        if (cr.mayThrow || D.mayThrow(cr.state)) anyMayThrow = true;
+        if (cr.value && cr.value.kind !== D.V.BOTTOM) {
+          outVal = outVal ? D.join(outVal, cr.value, ctx.typeDB) : cr.value;
+        }
+      }
+      loopVariants = coalesced.remaining;
+    }
+    for (const tv of loopVariants) {
+      let cachedTvCallee;
+      let hasCachedTvCallee = false;
+      if (isDirectMemberCall && callee.kind === D.V.DISJUNCT) {
+        cachedTvCallee = propLookupForVariant(ctx, state, tv, {
+          object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
+        }, loc);
+        hasCachedTvCallee = true;
+        if (isDefinitelyNotCallable(ctx, state, instr, cachedTvCallee, tv)) {
+          anyHandled = true;
+          anyThrew = true;
+          const te = D.opaque([], 'TypeError', loc);
+          thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+          continue;
+        }
+      }
+      ctx._instrThrew = false;
       const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
       if (r) {
         anyHandled = true;
-        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        if (r.threw) {
+        const vDefThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
+        if (vDefThrew) {
           anyThrew = true;
-          const tvErr = r.thrownValue || D.opaque([], 'Error', loc);
+          const tvErr = r.thrownValue || D.pendingThrown(r.state) || D.opaque([], 'Error', loc);
           thrownAcc = thrownAcc ? D.join(thrownAcc, tvErr, ctx.typeDB) : tvErr;
+          if (r.state !== state) joinVariantState(r.state);
         } else {
+          joinVariantState(r.state);
           allThrew = false;
-          if (r.mayThrow) anyMayThrow = true;
-          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          if (r.mayThrow || D.mayThrow(r.state)) anyMayThrow = true;
+          if (r.value && r.value.kind !== D.V.BOTTOM) {
+            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          }
         }
       } else {
         // ECMA-262 §13.3.2 / §13.3.6.1: calling a method on `null`/`undefined`,
@@ -173,41 +228,42 @@ function createBuiltins(deps) {
           anyThrew = true;
           const te = D.opaque([], 'TypeError', loc);
           thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
-          outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
           continue;
         }
         const tdbRes = resolveCallReturnViaDB(ctx, state, instr, tv, effectiveArgs, loc, callee, false);
         if (tdbRes) {
           allThrew = false;
           const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc);
-          outState = outState ? D.joinStates(outState, s2, ctx.typeDB) : s2;
+          joinVariantState(s2);
           outVal = outVal ? D.join(outVal, tdbRes.value, ctx.typeDB) : tdbRes.value;
         } else {
-          const tvCallee = propLookupForVariant(ctx, state, tv, {
+          const tvCallee = hasCachedTvCallee ? cachedTvCallee : propLookupForVariant(ctx, state, tv, {
             object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
           }, loc);
           if (isDefinitelyNotCallable(ctx, state, instr, tvCallee, tv)) {
             anyThrew = true;
             const te = D.opaque([], 'TypeError', loc);
             thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
-            outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
             continue;
           }
           allThrew = false;
-          outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
+          joinVariantState(state);
           const reached = collectReachableHeapTaint(state, [tv, ...effectiveArgs]);
           const v2 = D.opaque(reached.chainIds, null, loc, reached.labels);
           outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
         }
       }
     }
+    ctx._instrThrew = savedInstrThrew;
     if (!anyHandled) return null;
     if (anyThrew && allThrew) {
       return { state: outState || state, threw: true, thrownValue: thrownAcc || D.opaque([], 'Error', loc) };
     }
     let finalState = outState || state;
-    if (anyThrew && thrownAcc) {
-      finalState = D.addPendingThrown(finalState, thrownAcc);
+    if (anyThrew) {
+      finalState = D.setDefiniteThrow(finalState, false);
+      finalState = D.setMayThrow(finalState, true);
+      if (thrownAcc) finalState = D.addPendingThrown(finalState, thrownAcc);
     }
     return propagateBuiltinVia(ctx, {
       state: finalState,
