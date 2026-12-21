@@ -3889,12 +3889,11 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   }
   const isPrimSubsumingOpaque = (v, primType, allowStrPattern) => !!(
     v && v.kind === V.OPAQUE &&
-    (v.typeName === primType || (!v.typeName && v.typeNames && v.typeNames.has(primType))) &&
+    (v.typeName === primType || (v.typeNames && v.typeNames.has(primType))) &&
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     (allowStrPattern || !v.strPattern) &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.notMatchRe
+    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom
   );
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' &&
       b.kind === V.OPAQUE && (b.typeName === 'BigInt' || isPrimSubsumingOpaque(b, 'BigInt', false))) {

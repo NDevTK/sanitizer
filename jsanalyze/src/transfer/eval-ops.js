@@ -81,9 +81,31 @@ function createEvalOps(deps) {
     if (v.kind === D.V.OBJECT && v.objId) cellId = v.objId;
     else if (isFn && v.fnCell) cellId = v.fnCell;
     else return null;
+    const isUserCtorProto = v.kind === D.V.OBJECT && typeof cellId === 'string' &&
+      cellId.endsWith(':proto') && (cellId.startsWith('O:fn:') || cellId.startsWith('O:cls:'));
     const cell = D.overlayGet(state.heap, cellId);
     if (!cell || !cell.fields) {
-      return v.kind === D.V.CLOSURE ? { keys: [], nullProto: false, isArray: false, isFn: true, proto: undefined, cell: cell || null } : null;
+      if (v.kind === D.V.CLOSURE) {
+        return { keys: [], nullProto: false, isArray: false, isFn: true, proto: undefined, cell: cell || null };
+      }
+      // ECMA-262 §10.2.5 MakeConstructor: an unmaterialized ordinary constructor
+      // `.prototype` object inherits from `%Object.prototype%` and has a single
+      // non-enumerable own data property `constructor`.
+      if (isUserCtorProto && !cell) {
+        return {
+          keys: includeNonEnum ? ['constructor'] : [],
+          nullProto: false,
+          isArray: false,
+          isArguments: false,
+          isFn: false,
+          proto: undefined,
+          protos: undefined,
+          protoUnknown: false,
+          maybeAbsentFields: null,
+          cell: null,
+        };
+      }
+      return null;
     }
     if (v.kind === D.V.OBJECT && cell.kind !== 'object' && cell.kind !== 'Object' &&
         cell.kind !== 'Array' && cell.kind !== 'Arguments') return null;
@@ -112,6 +134,16 @@ function createEvalOps(deps) {
         keys.push(k);
       }
     }
+    let maybeAbsentFields = cell.maybeAbsentFields || null;
+    if (isUserCtorProto && includeNonEnum && !seen.has('constructor')) {
+      seen.add('constructor');
+      keys.push('constructor');
+      if (D.cellMeta(cell, 'hasDeletedProp')) {
+        const nextMa = maybeAbsentFields ? new Set(maybeAbsentFields) : new Set();
+        nextMa.add('constructor');
+        maybeAbsentFields = nextMa;
+      }
+    }
     const isNullProto = !!(cell.nullProto && !cell.protoUnknown);
     const protos = D.cellProtos(cell);
     return {
@@ -123,7 +155,7 @@ function createEvalOps(deps) {
       proto: cell.proto,
       protos,
       protoUnknown: !!cell.protoUnknown,
-      maybeAbsentFields: cell.maybeAbsentFields || null,
+      maybeAbsentFields,
       cell,
     };
   }
@@ -332,7 +364,7 @@ function createEvalOps(deps) {
     return null;
   }
 
-  function keyMayBeSymbol(kv) {
+  function keyMayBeSymbol(kv, ctx) {
     if (!kv || kv.kind === D.V.BOTTOM) return false;
     const vars = D.disjunctVariants(kv);
     for (let i = 0; i < vars.length; i++) {
@@ -341,7 +373,7 @@ function createEvalOps(deps) {
       if (v.kind === D.V.TOP) return true;
       if (v.kind === D.V.OPAQUE) {
         if (v.typeName === 'Symbol') return true;
-        if (!v.typeName && !v.jsonDecoded) return true;
+        if (!v.typeName && !v.jsonDecoded && !(v.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) return true;
       }
       if (v.kind === D.V.CONCRETE && typeof v.value === 'symbol') return true;
       if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.some(x => typeof x === 'symbol')) {
@@ -351,15 +383,16 @@ function createEvalOps(deps) {
     return false;
   }
 
-  function cellHasSymbolStatus(cell, symName) {
+  function cellHasSymbolStatus(cell, symName, cellId, ctx) {
     if (!cell) return 'no';
     if (D.cellMeta(cell, 'anySymbol')) return 'maybe';
-    // ECMA-262 §6.1.7: String property keys and Symbol property keys occupy
-    // disjoint spaces. Indexed-only kinds' `any`/`widened` metadata tracks
-    // numeric indices, and a `computedWrite` whose `computedWriteKey` cannot
-    // evaluate to a Symbol never creates a Symbol property.
-    const isIndexedOnlyKind = cell.kind === 'Array' || cell.kind === 'Arguments' ||
-      cell.kind === 'TypedArray' || cell.kind === 'String' ||
+    // ECMA-262 §6.1.7 + §23.1.3: String property keys and Symbol property keys
+    // occupy disjoint spaces. Indexed-only kinds (including %Array.prototype%,
+    // which is an Array exotic object) use `any`/`widened` metadata for numeric
+    // indices, and a `computedWrite` whose `computedWriteKey` cannot evaluate
+    // to a Symbol never creates a Symbol property.
+    const isIndexedOnlyKind = cell.kind === 'Array' || cellId === 'builtin:Array.prototype' ||
+      cell.kind === 'Arguments' || cell.kind === 'TypedArray' || cell.kind === 'String' ||
       cell.kind === 'Number' || cell.kind === 'Boolean';
     if (!isIndexedOnlyKind) {
       const anyV = D.cellMeta(cell, 'any');
@@ -373,7 +406,7 @@ function createEvalOps(deps) {
     }
     if (D.cellMeta(cell, 'computedWrite')) {
       const cwKey = D.cellMeta(cell, 'computedWriteKey');
-      if (!cwKey || keyMayBeSymbol(cwKey)) return 'maybe';
+      if (!cwKey || keyMayBeSymbol(cwKey, ctx)) return 'maybe';
     }
     const maps = [cell.symbols, cell.symbolGetters, cell.symbolSetters];
     if (!symName || symName === 'any') {
@@ -598,18 +631,19 @@ function createEvalOps(deps) {
             (obj0.objId === 'builtin:Function.prototype' && symKey !== 'hasInstance')
           ));
           if (isStdNonSymKind && !c.protoUnknown && !D.cellMeta(c, 'protoOpaque')) {
-            const ownSt = cellHasSymbolStatus(c, symKey);
+            const ownSt = cellHasSymbolStatus(c, symKey, obj0.objId, ctx);
             if (ownSt === 'yes') {
               return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
             }
             if (ownSt === 'no') {
               if (!includeProto) {
-                if (c.kind === 'Arguments' && symKey === 'iterator') {
+                if ((c.kind === 'Arguments' && symKey === 'iterator') ||
+                    (obj0.objId === 'builtin:Array.prototype' && (symKey === 'iterator' || symKey === 'unscopables'))) {
                   return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
                 }
                 return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
               }
-              if ((c.kind === 'Array' && (symKey === 'iterator' || symKey === 'unscopables')) ||
+              if (((c.kind === 'Array' || obj0.objId === 'builtin:Array.prototype') && (symKey === 'iterator' || symKey === 'unscopables')) ||
                   ((c.kind === 'String' || c.kind === 'Arguments') && symKey === 'iterator')) {
                 return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
               }
@@ -643,7 +677,7 @@ function createEvalOps(deps) {
                   protoOk = false;
                   break;
                 }
-                const pst = cellHasSymbolStatus(pc, symKey);
+                const pst = cellHasSymbolStatus(pc, symKey, pid, ctx);
                 if (pst === 'yes') { protoYes = true; break; }
                 if (pst === 'maybe') { protoOk = false; break; }
                 const nps = D.cellProtos(pc);
@@ -869,7 +903,7 @@ function createEvalOps(deps) {
     const kv = unwrapPromiseValue(keyVal);
     if (kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol') {
       const symName = (kv.symbolName && kv.symbolName !== 'any') ? kv.symbolName : null;
-      const ownSt = cellHasSymbolStatus(info.cell, symName);
+      const ownSt = cellHasSymbolStatus(info.cell, symName, info.objId || (obj0 && obj0.objId), ctx);
       if (ownSt === 'yes') {
         return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
       }
@@ -908,7 +942,7 @@ function createEvalOps(deps) {
           continue;
         }
         if (pc.kind === 'Proxy' || pc.protoUnknown) { anyMaybe = true; continue; }
-        const pst = cellHasSymbolStatus(pc, symName);
+        const pst = cellHasSymbolStatus(pc, symName, pid, ctx);
         if (pst === 'yes') {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }

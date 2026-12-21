@@ -10853,7 +10853,303 @@ const tests = [
         'Array.isArray(...evilIter) with spread iterator mutating j[k] MUST still invalidate dynIdx');
     },
   },
+  {
+    name: 'design 79: Wave D93 method-tamper, :proto own keys, dead-local/throws, dynIdx summary reuse, capture-slot intrinsics, Array.prototype unscopables/toStringTag, json falsy & lattice widening soundness',
+    async fn() {
+      // 1. ECMA-262 §22.2.6 RegExp.lastIndex vs method tamper & user :proto method ownership
+      const rLastIdxAndUserProto = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const reStateless = /__proto__/;
+        reStateless.lastIndex = 0;
+        function UserBox() {}
+        UserBox.prototype.includes = function() { return false; };
+        if (!['__proto__', 'constructor', 'prototype'].includes(k) && !reStateless.test(k)) {
+          const dst = {};
+          if (dst[k]) dst[k].banner = location.hash;
+          document.body.innerHTML = ({}).banner || '';
+        }
+      `, { z3: false });
+      assertEqual(rLastIdxAndUserProto.taintFlows.length, 0,
+        'stateless RegExp.lastIndex = 0 and UserBox.prototype.includes write must not invalidate built-in Array.prototype.includes or re.test');
+
+      const rStatefulLastIdxAdv = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const reG = /__proto__/g;
+        reG.lastIndex = 99;
+        if (!reG.test(k)) {
+          const dst = {};
+          if (dst[k]) dst[k].banner = location.hash;
+          document.body.innerHTML = ({}).banner || '';
+        }
+      `, { z3: false });
+      assert(rStatefulLastIdxAdv.taintFlows.length >= 1,
+        'stateful RegExp.lastIndex = 99 MUST still invalidate reG.test exclusion');
+
+      const rStatefulMatchAllAdv = await api.analyze(`
+        const reG = /a/g;
+        reG.lastIndex = 99;
+        const ms = [...'a'.matchAll(reG)];
+        if (ms.length === 0) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rStatefulMatchAllAdv.taintFlows.length >= 1,
+        'stateful RegExp.lastIndex = 99 MUST prevent matchAll from falsely folding to lastIndex=0 match');
+
+      const rMethodTamperAdv = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const re = /__proto__/;
+        re.test = function() { return false; };
+        if (!re.test(k)) {
+          const dst = {};
+          if (dst[k]) dst[k].banner = location.hash;
+          document.body.innerHTML = ({}).banner || '';
+        }
+      `, { z3: false });
+      assert(rMethodTamperAdv.taintFlows.length >= 1,
+        're.test override MUST still trigger method tamper and flag bypass');
+
+      const rArrProtoTamperAdv = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        Array.prototype.includes = function() { return false; };
+        if (!['__proto__', 'constructor', 'prototype'].includes(k)) {
+          const dst = {};
+          if (dst[k]) dst[k].banner = location.hash;
+          document.body.innerHTML = ({}).banner || '';
+        }
+      `, { z3: false });
+      assert(rArrProtoTamperAdv.taintFlows.length >= 1,
+        'Array.prototype.includes tamper MUST still invalidate includes guard');
+
+      // 2. ECMA-262 §10.2.5 MakeConstructor :proto own keys (unmaterialized, materialized, and deleted)
+      const rProtoOwnKeys = await api.analyze(`
+        function Foo() {}
+        if (!Object.prototype.hasOwnProperty.call(Foo.prototype, 'constructor')) {
+          document.body.innerHTML = location.hash;
+        }
+        if (Object.prototype.hasOwnProperty.call(Foo.prototype, 'missing')) {
+          document.body.innerHTML = location.hash;
+        }
+        if (Object.keys(Foo.prototype).length !== 0) {
+          document.body.innerHTML = location.hash;
+        }
+        if (!Object.getOwnPropertyNames(Foo.prototype).includes('constructor')) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rProtoOwnKeys.taintFlows.length, 0,
+        'fresh constructor Foo.prototype has exact non-enumerable own key "constructor" and empty Object.keys');
+
+      const rProtoDeleteAdv = await api.analyze(`
+        function Foo() {}
+        delete Foo.prototype.constructor;
+        if (!Object.prototype.hasOwnProperty.call(Foo.prototype, 'constructor')) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rProtoDeleteAdv.taintFlows.length >= 1,
+        'after delete Foo.prototype.constructor, !hasOwnProperty(Foo.prototype, "constructor") MUST stay reachable');
+
+      // 3. Dead-local heap reclamation + live throws.pending preservation & lossless 1-diff throws.pending merge
+      const rDeadLocalReclaim = await api.analyze(`
+        function inner(x) { return x.v; }
+        function helper(s) {
+          const tmp = { v: s, extra: { nested: 1 } };
+          return inner(tmp);
+        }
+        const a = helper('safeA');
+        const b = helper('safeB');
+        if (a !== 'safeA' || b !== 'safeB') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rDeadLocalReclaim.taintFlows.length, 0,
+        'dead fresh-local temporary objects passed to inner helper must reclaim cleanly without losing return precision');
+
+      const rThrowLiveAndMerge = await api.analyze(`
+        function fail(cond, payload) {
+          if (cond) throw { msg: payload };
+          throw { msg: 'benign' };
+        }
+        try {
+          fail(Math.random() > 0.5, location.hash);
+        } catch (e) {
+          document.body.innerHTML = e.msg;
+        }
+      `, { z3: false });
+      assert(rThrowLiveAndMerge.taintFlows.length >= 1,
+        'fresh object escaped via throws.pending and merged across 1-diff throw branches MUST preserve taint');
+
+      // 4. dynIdx-aware summary caching: safe hit preserves refinement, mutating callee invalidates on cached replay
+      const rDynIdxReuseSafe = await api.analyze(`
+        function pureTag(x) { return typeof x; }
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        pureTag(1);
+        if (k !== '__proto__' && typeof j[k] === 'string') {
+          pureTag(2);
+          if (typeof j[k] === 'function') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rDynIdxReuseSafe.taintFlows.length, 0,
+        'pure callee summary hit must preserve caller dynIdx refinement');
+
+      const rDynIdxReplayMutateAdv = await api.analyze(`
+        function clobber(o, key) { o[key] = function() {}; }
+        const a = { x: 'ok' };
+        const b = { y: 'ok' };
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        clobber(a, 'x');
+        if (k !== '__proto__' && typeof b[k] === 'string') {
+          clobber(b, k);
+          if (typeof b[k] === 'function') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rDynIdxReplayMutateAdv.taintFlows.length >= 1,
+        'cached summary replay of mutating callee MUST invalidate caller dynIdx on mutated cell');
+
+      // 5. Capture-slot-scoped argIntrinsicIds: module-scope P = Object must not mask recursive callback capturing n = Object
+      const rCapScopedIntrinsic = await api.analyze(`
+        const P = Object;
+        function walk(depth, cb) {
+          if (depth <= 0) return;
+          if (typeof P === 'function') cb(depth - 1);
+        }
+        function applyObj(target, src, depth) {
+          if (depth <= 0) return;
+          for (const k in src) {
+            const v = src[k];
+            const cur = target[k];
+            if (cur && typeof v === 'object' && v !== null) {
+              walk(depth, function(nextD) { applyObj(cur, v, nextD); });
+            } else {
+              target[k] = v;
+            }
+          }
+        }
+        const payload = JSON.parse(new URLSearchParams(location.search).get('p') || '{}');
+        applyObj({}, payload, 4);
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rCapScopedIntrinsic.taintFlows.length >= 1,
+        'module-scope P = Object capture must not cause false recursion cutoff for callback-captured Object.prototype pollution');
+      assert(rCapScopedIntrinsic.taintFlows.some(f => Array.isArray(f.via) && f.via.length >= 1),
+        'capture-scoped intrinsic recursion must emit prototype-pollution via provenance');
+
+      // 6. ECMA-262 §23.1.3.37 Array.prototype[Symbol.unscopables] jsonOrProto preservation & adversarial override
+      const rUnscopablesClean = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const u = Array.prototype[Symbol.unscopables];
+        const v = Math.random() > 0.5 ? j : u;
+        if (typeof v === 'object' && v !== null && (Symbol.toStringTag in v)) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rUnscopablesClean.taintFlows.length, 0,
+        'untampered Array.prototype[Symbol.unscopables] preserves jsonOrProto so Symbol.toStringTag in v is false');
+
+      const rUnscopablesTamperAdv = await api.analyze(`
+        Array.prototype[Symbol.unscopables] = { [Symbol.toStringTag]: 'Custom' };
+        const u = Array.prototype[Symbol.unscopables];
+        if (typeof u === 'object' && u !== null && (Symbol.toStringTag in u)) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rUnscopablesTamperAdv.taintFlows.length >= 1,
+        'overridden Array.prototype[Symbol.unscopables] with Symbol.toStringTag MUST stay reachable');
+
+      // 7. ECMA-262 §7.1.2 + §25.5.1 falsy refinement for jsonDecoded/jsonOrProto & Annex B §B.2.2.1.2 __proto__ guard
+      const rJsonFalsyClean = await api.analyze(`
+        const v = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        if (!v) {
+          if (typeof v === 'bigint' || typeof v === 'undefined') {
+            document.body.innerHTML = location.hash;
+          }
+        }
+      `, { z3: false });
+      assertEqual(rJsonFalsyClean.taintFlows.length, 0,
+        'falsy JSON.parse output cannot be BigInt (0n) or undefined');
+
+      const rProtoPrimNoToStringTag = await api.analyze(`
+        const o = {};
+        o.__proto__ = 0n;
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        if (typeof j === 'object' && j !== null && (Symbol.toStringTag in j)) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rProtoPrimNoToStringTag.taintFlows.length, 0,
+        'primitive __proto__ assignment is an Annex B no-op and must not flip _opaqueToStringTagMutated');
+
+      const rProtoObjToStringTagAdv = await api.analyze(`
+        const o = {};
+        o.__proto__ = { [Symbol.toStringTag]: 'Custom' };
+        if (Symbol.toStringTag in o) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rProtoObjToStringTagAdv.taintFlows.length >= 1,
+        'object __proto__ assignment with Symbol.toStringTag MUST still make Symbol.toStringTag in o reachable');
+
+      // 8. ECMA-262 §23.1.3 %Array.prototype% symbol status across indexed writes vs explicit symbol write
+      const rArrProtoIdxClean = await api.analyze(`
+        const i = Number(new URLSearchParams(location.search).get('i') || '0');
+        Array.prototype[i] = 'v';
+        const arr = [1, 2];
+        if (Symbol.toStringTag in arr) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rArrProtoIdxClean.taintFlows.length, 0,
+        'numeric indexed write on Array.prototype must not falsely report Symbol.toStringTag in arr');
+
+      const rArrProtoSymAdv = await api.analyze(`
+        Array.prototype[Symbol.toStringTag] = 'CustomArray';
+        const arr = [1, 2];
+        if (Symbol.toStringTag in arr) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rArrProtoSymAdv.taintFlows.length >= 1,
+        'explicit Array.prototype[Symbol.toStringTag] write MUST make Symbol.toStringTag in arr reachable');
+
+      // 9. Lattice soundness: b <= widen(a, b) for prim-subsuming opaques & multi-typeNames + recCellSubsumes meta.any
+      const primA = D.concrete('hello', 'string');
+      const opqNotMatch = Object.freeze(Object.assign({}, D.opaque([], 'String'), {
+        notMatchRe: Object.freeze({ source: 'foo', flags: '' }),
+      }));
+      const opqJson = Object.freeze(Object.assign({}, D.opaque([], null), { jsonDecoded: true }));
+      const opqJsonProto = Object.freeze(Object.assign({}, D.opaque([], null), { jsonOrProto: true }));
+      const opqMulti = Object.freeze(Object.assign({}, D.opaque([], null), {
+        typeNames: D.freezeSet(['String', 'Number']),
+      }));
+      for (const [label, opq] of [
+        ['notMatchRe', opqNotMatch],
+        ['jsonDecoded', opqJson],
+        ['jsonOrProto', opqJsonProto],
+        ['multiTypeNames', opqMulti],
+      ]) {
+        const w1 = D.widen(primA, opq);
+        const w2 = D.widen(opq, primA);
+        assertEqual(D.leq(primA, w1), true, 'primA <= widen(primA, ' + label + ')');
+        assertEqual(D.leq(opq, w1), true, label + ' <= widen(primA, ' + label + ')');
+        assertEqual(D.leq(primA, w2), true, 'primA <= widen(' + label + ', primA)');
+        assertEqual(D.leq(opq, w2), true, label + ' <= widen(' + label + ', primA)');
+      }
+
+      const rRecArrMetaAny = await api.analyze(`
+        function fill(arr, n, val) {
+          if (n <= 0) return arr;
+          arr[n] = val;
+          return fill(arr, n - 1, val);
+        }
+        const n = Number(new URLSearchParams(location.search).get('n') || '2');
+        const out = fill([], n, location.hash);
+        document.body.innerHTML = out[1] || '';
+      `, { z3: false });
+      assertEqual(rRecArrMetaAny.partial, false, 'recursive dynamic-index array filler must converge cleanly');
+      assert(rRecArrMetaAny.taintFlows.length >= 1,
+        'recursive dynamic-index array filler must preserve tainted element flow across widened meta.any');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 

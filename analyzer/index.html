@@ -194,6 +194,9 @@
       <option value="deep-extend-060-safe-esm">External: deep-extend 0.6.0 ESM Patched Deep Merge (Safe CVE-2018-3750 Fix vs Direct Flow)</option>
       <option value="just-extend-421-safe-esm">External: just-extend 4.2.1 ESM Patched extend() (Safe CVE-2021-25945 Fix vs Direct Flow)</option>
       <option value="json-ptr-210-safe-esm">External: json-ptr 2.1.0 ESM Patched JsonPointer.set() (Safe CVE-2020-7766 Fix vs Direct Flow)</option>
+      <option value="lodash-41721-defaultsdeep-safe-esm">External: lodash 4.17.21 Full Bundle _.defaultsDeep() (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
+      <option value="lodash-41721-zipobjectdeep-safe-esm">External: lodash 4.17.21 Full Bundle _.zipObjectDeep() (Safe CVE-2020-8203 Fix vs Direct Flow)</option>
+      <option value="lodash-41721-merge-safe-esm">External: lodash 4.17.21 Full Bundle _.merge() (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -307,6 +310,9 @@
       <option value="cve-lodash-mergewith-461-proto-pollution">Insecure: lodash.mergewith 4.6.1 constructor.prototype Pollution -&gt; DOM XSS (CVE-2019-10744)</option>
       <option value="cve-underscore-1120-variable-rce">Insecure: underscore 1.12.0 _.template() variable Option RCE (CVE-2021-23358)</option>
       <option value="cve-lodash-zipobjectdeep-411-proto-pollution">Insecure: lodash.zipobjectdeep 4.1.1 Prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
+      <option value="cve-lodash-41711-defaultsdeep-proto-pollution">Insecure: lodash 4.17.11 Full Bundle _.defaultsDeep() constructor.prototype Pollution -&gt; DOM XSS (CVE-2019-10744)</option>
+      <option value="cve-lodash-41711-zipobjectdeep-proto-pollution">Insecure: lodash 4.17.11 Full Bundle _.zipObjectDeep() Prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
+      <option value="cve-deep-defaults-105-proto-pollution">Insecure: deep-defaults 1.0.5 Deep-Defaults Prototype Pollution -&gt; DOM XSS (CVE-2020-28270)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

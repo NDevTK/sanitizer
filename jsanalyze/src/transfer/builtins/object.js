@@ -1447,17 +1447,17 @@ function createObjectBuiltins(deps) {
             if (!c) return true;
             if (c.fields) {
               for (const fk in c.fields) {
-                if (hasOwn(c.fields, fk) && (!c.nonEnumerable || !c.nonEnumerable.has(fk))) return false;
+                if (hasOwn(c.fields, fk) && (!c.nonEnum || !c.nonEnum.has(fk))) return false;
               }
             }
             if (c.getters) {
               for (const gk in c.getters) {
-                if (hasOwn(c.getters, gk) && (!c.nonEnumerable || !c.nonEnumerable.has(gk))) return false;
+                if (hasOwn(c.getters, gk) && (!c.nonEnum || !c.nonEnum.has(gk))) return false;
               }
             }
             if (c.setters) {
               for (const sk in c.setters) {
-                if (hasOwn(c.setters, sk) && (!c.nonEnumerable || !c.nonEnumerable.has(sk))) return false;
+                if (hasOwn(c.setters, sk) && (!c.nonEnum || !c.nonEnum.has(sk))) return false;
               }
             }
             return !D.cellMeta(c, 'computedWrite') && !D.cellMeta(c, 'opaqueSource') && !D.cellMeta(c, 'any');
@@ -1559,8 +1559,26 @@ function createObjectBuiltins(deps) {
               ? vv.objId
               : ((vv.kind === D.V.CLOSURE && vv.fnCell) ? vv.fnCell : null);
             const cell = cid ? D.overlayGet(state.heap, cid) : null;
+            const isUserCtorProto = vv.kind === D.V.OBJECT && typeof cid === 'string' &&
+              cid.endsWith(':proto') && (cid.startsWith('O:fn:') || cid.startsWith('O:cls:'));
             if (cell && cell.fields) {
               resolvedCells.push(cell);
+              resolvedVals.push(vv);
+            } else if (isUserCtorProto && !cell) {
+              // ECMA-262 §10.2.5 MakeConstructor: an unmaterialized ordinary
+              // constructor `.prototype` has zero own enumerable properties
+              // and a single non-enumerable own data property `constructor`.
+              if (m !== 'getOwnPropertyNames') {
+                emptyPrimCount++;
+                continue;
+              }
+              const synFields = Object.create(null);
+              synFields.constructor = D.top(loc);
+              resolvedCells.push(Object.freeze({
+                kind: 'object',
+                fields: Object.freeze(synFields),
+                nonEnum: D.freezeSet(['constructor']),
+              }));
               resolvedVals.push(vv);
             } else {
               allHeapCells = false;
@@ -1595,16 +1613,19 @@ function createObjectBuiltins(deps) {
             const keyVariantCount = new Map();
             for (let ci = 0; ci < resolvedCells.length; ci++) {
               const c = resolvedCells[ci];
+              const rv = resolvedVals[ci];
               // Accessor properties are keys too; `values` / `entries`
               // read them (the getter runs), the key lists do not.
-              const own = await enumerableOwnEntries(ctx, state, resolvedVals[ci], c, loc, {
+              const own = await enumerableOwnEntries(ctx, state, rv, c, loc, {
                 includeNonEnumerable: m === 'getOwnPropertyNames',
                 keysOnly: isKeyListOp,
               });
               state = own.state;
               const varKeys = [];
+              let sawCtor = false;
               for (const ent of own.entries) {
                 const k = ent.key;
+                if (k === 'constructor') sawCtor = true;
                 varKeys.push(k);
                 keyVariantCount.set(k, (keyVariantCount.get(k) || 0) + 1);
                 if (c && c.maybeAbsentFields && c.maybeAbsentFields.has(k)) {
@@ -1616,6 +1637,20 @@ function createObjectBuiltins(deps) {
                   valByKey.set(k, ent.value);
                 } else if (!isKeyListOp) {
                   valByKey.set(k, D.join(valByKey.get(k), ent.value));
+                }
+              }
+              if (m === 'getOwnPropertyNames' && !sawCtor &&
+                  rv && rv.kind === D.V.OBJECT && typeof rv.objId === 'string' &&
+                  rv.objId.endsWith(':proto') && (rv.objId.startsWith('O:fn:') || rv.objId.startsWith('O:cls:'))) {
+                varKeys.push('constructor');
+                keyVariantCount.set('constructor', (keyVariantCount.get('constructor') || 0) + 1);
+                if (D.cellMeta(c, 'hasDeletedProp')) {
+                  hasMaybeAbsent = true;
+                  maybeAbsentKeys.add('constructor');
+                }
+                if (!valByKey.has('constructor')) {
+                  keyOrder.push('constructor');
+                  valByKey.set('constructor', null);
                 }
               }
               variantKeyLists.push(varKeys);
@@ -4285,7 +4320,11 @@ function createObjectBuiltins(deps) {
       if (!state.dynIdx || !resolveDynRef || !instr || instr.thisArg == null) return false;
       const oRef = resolveDynRef(ctx, state, instr.thisArg);
       if (!oRef || !oRef.key) return false;
-      const entry = state.dynIdx['own:' + oRef.key + '\0lit:' + ks];
+      const dk = 'own:' + oRef.key + '\0lit:' + ks;
+      const entry = state.dynIdx[dk];
+      if (entry && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
+        ctx._entryDynIdxHit = true;
+      }
       return !!(entry && entry.val && entry.val.kind === D.V.CONCRETE && entry.val.value === true &&
         (!entry.refMarker || GEN.refinementLive(ctx, entry.refMarker)));
     };

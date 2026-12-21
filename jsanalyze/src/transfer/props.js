@@ -687,20 +687,37 @@ function createProps(deps) {
     if (!objVal || objVal.kind !== D.V.OBJECT || objVal.objId == null) {
       return { state, result: D.opaque([], 'Boolean', loc), failed: false };
     }
-    const cell = D.overlayGet(state.heap, objVal.objId);
-    if (!cell) return { state, result: D.opaque([], 'Boolean', loc), failed: false };
     const isSym = propKind === 'symbol';
+    const isUserCtorProto = typeof objVal.objId === 'string' &&
+      objVal.objId.endsWith(':proto') &&
+      (objVal.objId.startsWith('O:fn:') || objVal.objId.startsWith('O:cls:'));
+    const cell = D.overlayGet(state.heap, objVal.objId);
+    if (!cell) {
+      if (isUserCtorProto && !isSym && propName === 'constructor') {
+        const baseProto = Object.freeze({
+          kind: 'object',
+          fields: Object.freeze(Object.create(null)),
+          typeName: 'Object',
+          origin: loc,
+        });
+        const nextProto = D.cellWithMeta(baseProto, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
+        return { state: replaceHeapCell(state, objVal.objId, nextProto, false), result: D.concrete(true, 'boolean', loc), failed: false };
+      }
+      return { state, result: D.opaque([], 'Boolean', loc), failed: false };
+    }
     const dataMap = isSym ? 'symbols' : 'fields';
     const getMap = isSym ? 'symbolGetters' : 'getters';
     const setMap = isSym ? 'symbolSetters' : 'setters';
     const hasData = !!(cell[dataMap] && hasOwn(cell[dataMap], propName));
     const hasGet = !!(cell[getMap] && hasOwn(cell[getMap], propName));
     const hasSet = !!(cell[setMap] && hasOwn(cell[setMap], propName));
+    const hasImplicitCtor = isUserCtorProto && !isSym && propName === 'constructor' &&
+      !D.cellMeta(cell, 'hasDeletedProp');
     const isNonConfig = !!(cell.frozen || cell.sealed ||
       (!isSym && cell.nonConfig && cell.nonConfig.has(propName)) ||
       (!isSym && cell.kind === 'Array' && propName === 'length'));
     if (isNonConfig) {
-      if (hasData || hasGet || hasSet) {
+      if (hasData || hasGet || hasSet || hasImplicitCtor) {
         return { state, result: D.concrete(false, 'boolean', loc), failed: true };
       }
       return { state, result: D.concrete(true, 'boolean', loc), failed: false };
@@ -719,7 +736,7 @@ function createProps(deps) {
     };
     if (!hasData && !hasGet && !hasSet) {
       const omitted = appendRestOmit(cell);
-      if (omitted !== cell) {
+      if (omitted !== cell || hasImplicitCtor) {
         let nextC = omitted;
         if (!D.cellMeta(nextC, 'hasDeletedProp')) {
           nextC = D.cellWithMeta(nextC, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
@@ -952,6 +969,15 @@ function createProps(deps) {
             if (nextVc !== vc) {
               nextState = replaceHeapCell(nextState, v.objId, nextVc, false);
             }
+          } else if (!vc && !isSymKey && typeof v.objId === 'string' &&
+              v.objId.endsWith(':proto') && (v.objId.startsWith('O:fn:') || v.objId.startsWith('O:cls:'))) {
+            const baseProto = Object.freeze({
+              kind: 'object',
+              fields: Object.freeze(Object.create(null)),
+              typeName: 'Object',
+              origin: loc,
+            });
+            nextState = replaceHeapCell(nextState, v.objId, D.cellWithMeta(baseProto, 'hasDeletedProp', D.concrete(true, 'boolean', loc)), false);
           }
         } else if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell) {
           nextState = domCellDeleteSingletonKeys(ctx, nextState, v.domCell, strPatternOfKey(key));
@@ -1081,9 +1107,15 @@ function createProps(deps) {
     if (nullThrow === 'may') state = markMayThrow(state);
     if (!instr.superProp && propNs === 'field' && state.dynIdx && typeof instr.propName === 'string') {
       const oRef = resolveDynRef(ctx, state, instr.object);
-      let dynHit = (oRef && hasOwn(state.dynIdx, oRef.key + '\0lit:' + instr.propName))
-        ? state.dynIdx[oRef.key + '\0lit:' + instr.propName]
-        : null;
+      let dynHitKey = null;
+      let dynHit = null;
+      if (oRef) {
+        const directK = oRef.key + '\0lit:' + instr.propName;
+        if (hasOwn(state.dynIdx, directK)) {
+          dynHitKey = directK;
+          dynHit = state.dynIdx[directK];
+        }
+      }
       if (!dynHit && ctx && ctx.module && ctx._currentFnId != null) {
         const curFn = getFunctionById(ctx.module, ctx._currentFnId);
         const defs = curFn && curFn._defs;
@@ -1092,8 +1124,14 @@ function createProps(deps) {
             typeof objDef.propName === 'string' && objDef.object != null) {
           const baseRef = resolveDynRefWithDefs(state, defs, objDef.object);
           const pk = baseRef ? ('p:' + baseRef.key + '.' + objDef.propName + '\0lit:' + instr.propName) : null;
-          if (pk && hasOwn(state.dynIdx, pk)) dynHit = state.dynIdx[pk];
+          if (pk && hasOwn(state.dynIdx, pk)) {
+            dynHitKey = pk;
+            dynHit = state.dynIdx[pk];
+          }
         }
+      }
+      if (dynHit && dynHitKey && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dynHitKey)) {
+        ctx._entryDynIdxHit = true;
       }
       if (dynHit && ctx._opaqueMetaMutated && dynHit.coveredObjIds &&
           dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1) {
@@ -3741,6 +3779,9 @@ function createProps(deps) {
         const dk = oRef.key + '\0' + kRef.key;
         if (hasOwn(state.dynIdx, dk)) {
           dynEntry = state.dynIdx[dk];
+          if (ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
+            ctx._entryDynIdxHit = true;
+          }
           // `_opaqueMetaMutated` is flow-insensitive and may have been set
           // after the entry was made: JSON-opaque coverage no longer holds.
           if (ctx._opaqueMetaMutated && dynEntry.coveredObjIds &&
@@ -4241,7 +4282,21 @@ function createProps(deps) {
               out.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc), { jsonOrProto: true })));
             }
             if (keyCouldBeSymBp && bpType === 'Array') {
-              out.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Object', loc), { notArray: true })));
+              // ECMA-262 §23.1.3.37: %Array.prototype%[@@unscopables] is an
+              // OrdinaryObjectCreate(null) with only boolean `true` own data
+              // properties (no Symbol keys, no custom @@toStringTag). When
+              // opaque metadata/closure flags are unmutated, it remains strictly
+              // inside the `jsonOrProto` closure.
+              const arrProtoCell = state.heap ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
+              const arrUnscopOverridden = !!(arrProtoCell && (
+                (arrProtoCell.symbols && hasOwn(arrProtoCell.symbols, 'unscopables')) ||
+                (arrProtoCell.symbolGetters && hasOwn(arrProtoCell.symbolGetters, 'unscopables')) ||
+                D.cellMeta(arrProtoCell, 'anySymbol')
+              ));
+              const unscopExtra = (!(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonOrProtoMutated)) && !arrUnscopOverridden)
+                ? { notArray: true, jsonOrProto: true }
+                : { notArray: true };
+              out.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Object', loc), unscopExtra)));
             }
             if (keyCouldBeSpecial(key, 'constructor', '!constructor') &&
                 (!readPatBp || strPatternMatches(readPatBp, 'constructor')) &&
@@ -6657,7 +6712,7 @@ function createProps(deps) {
             }
             ctx._opaqueMetaMutated = true;
           }
-          if (isSymWrite || (propName === '__proto__' && propKind !== 'symbol' && !valueStaysInJsonClosure(newState, val, true))) {
+          if (isSymWrite || (propName === '__proto__' && propKind !== 'symbol' && valueCanIntroduceCustomProto(newState, val))) {
             if (!ctx._opaqueToStringTagMutated && ctx.profiler) {
               profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, variant, propName, propKind === 'symbol' ? 'symbol-write' : 'proto-write');
             }
@@ -7047,9 +7102,16 @@ function createProps(deps) {
     if (vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
         (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
         (vc.meta && vc.meta.hasNonWritable)) return true;
-    if (vc.protoUnknown && vc.protoMayHaveAccessors !== false) return true;
     const po = D.cellMeta(vc, 'protoOpaque');
-    if (po && po.kind !== D.V.BOTTOM && valueCanIntroduceCustomProto(state, po)) return true;
+    if (vc.protoUnknown) {
+      if (!po || po.kind === D.V.BOTTOM) {
+        if (vc.protoMayHaveAccessors !== false) return true;
+      } else if (valueCanIntroduceCustomProto(state, po)) {
+        return true;
+      }
+    } else if (po && po.kind !== D.V.BOTTOM && valueCanIntroduceCustomProto(state, po)) {
+      return true;
+    }
     const ps = D.cellProtoIds(vc);
     for (let pi = 0; pi < ps.length; pi++) {
       const p = ps[pi];
@@ -7282,7 +7344,7 @@ function createProps(deps) {
         }
         ctx._opaqueMetaMutated = true;
       }
-      if (isSymDynWrite || (isProtoDynWrite && !valueStaysInJsonClosure(state, val, true))) {
+      if (isSymDynWrite || (isProtoDynWrite && valueCanIntroduceCustomProto(state, val))) {
         if (!ctx._opaqueToStringTagMutated && ctx.profiler) {
           profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, variant, key, 'dyn-write');
         }
@@ -7414,9 +7476,11 @@ function createProps(deps) {
     // `writeHeapMeta` invalidate `state.dynIdx` in-place during the loop below.
     const preORef = resolveDynRef(ctx, state, instr.object);
     const preKRef = resolveDynRef(ctx, state, instr.key);
-    const prevDynEntry = (state.dynIdx && preORef && preKRef)
-      ? state.dynIdx[preORef.key + '\0' + preKRef.key]
-      : null;
+    const preDynKey = (state.dynIdx && preORef && preKRef) ? (preORef.key + '\0' + preKRef.key) : null;
+    const prevDynEntry = preDynKey ? state.dynIdx[preDynKey] : null;
+    if (prevDynEntry && preDynKey && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(preDynKey)) {
+      ctx._entryDynIdxHit = true;
+    }
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {
       return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);

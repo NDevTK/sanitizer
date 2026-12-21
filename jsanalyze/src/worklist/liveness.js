@@ -77,6 +77,15 @@ function computeBlockLiveIn(fn, defs) {
     const pDef = new Set();
     const phis = [];
 
+    let addedHoistedInBlock = hoistedCaptureRegs.size === 0;
+    const markHoistedLive = () => {
+      if (addedHoistedInBlock) return;
+      addedHoistedInBlock = true;
+      for (const r of hoistedCaptureRegs) {
+        if (!def.has(r)) use.add(r);
+      }
+    };
+
     for (const instr of block.instructions) {
       if (instr.op === OP.PHI) {
         if (instr.dest != null) pDef.add(instr.dest);
@@ -97,30 +106,30 @@ function computeBlockLiveIn(fn, defs) {
           break;
         case OP.GET_PROP:
           ops.push(instr.object, instr.superFallbackThis);
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.GET_INDEX:
           ops.push(instr.object, instr.key, instr.superFallbackThis);
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.SET_PROP:
           ops.push(instr.object, instr.value);
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.SET_INDEX:
           ops.push(instr.object, instr.key, instr.value);
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.SET_GLOBAL:
           ops.push(instr.value);
           break;
         case OP.DELETE_PROP:
           ops.push(instr.object);
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.DELETE_INDEX:
           ops.push(instr.object, instr.key);
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.ALLOC:
           if (instr.entries) {
@@ -174,7 +183,7 @@ function computeBlockLiveIn(fn, defs) {
           if (instr.liveBindings) {
             for (const k in instr.liveBindings) ops.push(instr.liveBindings[k]);
           }
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.NEW:
           ops.push(instr.ctor);
@@ -182,7 +191,7 @@ function computeBlockLiveIn(fn, defs) {
           if (instr.liveBindings) {
             for (const k in instr.liveBindings) ops.push(instr.liveBindings[k]);
           }
-          for (const r of hoistedCaptureRegs) ops.push(r);
+          markHoistedLive();
           break;
         case OP.CAST:
           ops.push(instr.source, instr.catchFallbackReg);
@@ -392,102 +401,166 @@ function computeBlockLiveIn(fn, defs) {
     for (const [bid, pset] of phiDefs) {
       for (const r of pset) defBlockOf.set(r, bid);
     }
-    const fwdCache = new Map();
-    const fwdReach = (startBid) => {
-      let reach = fwdCache.get(startBid);
+    const numBlocks = cfg.blocks.size;
+    const bidList = new Array(numBlocks);
+    const bidToIdx = new Map();
+    let idxSeq = 0;
+    for (const [bid] of cfg.blocks) {
+      bidList[idxSeq] = bid;
+      bidToIdx.set(bid, idxSeq++);
+    }
+    const succIdx = new Array(numBlocks);
+    const predIdx = new Array(numBlocks);
+    const liveArr = new Array(numBlocks);
+    for (let i = 0; i < numBlocks; i++) {
+      const bid = bidList[i];
+      const blk = cfg.blocks.get(bid);
+      liveArr[i] = liveAfterPhis.get(bid) || null;
+      const sc = blk && blk.succs;
+      if (sc && sc.length > 0) {
+        const arr = [];
+        for (let j = 0; j < sc.length; j++) {
+          const si = bidToIdx.get(sc[j]);
+          if (si !== undefined) arr.push(si);
+        }
+        succIdx[i] = arr;
+      } else {
+        succIdx[i] = null;
+      }
+      const pr = blk && blk.preds;
+      if (pr && pr.length > 0) {
+        const arr = [];
+        for (let j = 0; j < pr.length; j++) {
+          const pi = bidToIdx.get(pr[j]);
+          if (pi !== undefined) arr.push(pi);
+        }
+        predIdx[i] = arr;
+      } else {
+        predIdx[i] = null;
+      }
+    }
+    const entryIdx = bidToIdx.get(cfg.entry);
+    const qBuf = new Int32Array(numBlocks);
+    const fwdCache = new Array(numBlocks);
+    const fwdReach = (startIdx) => {
+      let reach = fwdCache[startIdx];
       if (reach) return reach;
-      reach = new Set([startBid]);
-      const q = [startBid];
-      for (let qi = 0; qi < q.length; qi++) {
-        const blk = cfg.blocks.get(q[qi]);
-        if (!blk || !blk.succs) continue;
-        for (let si = 0; si < blk.succs.length; si++) {
-          const sid = blk.succs[si];
-          if (!reach.has(sid)) { reach.add(sid); q.push(sid); }
+      reach = new Uint8Array(numBlocks);
+      reach[startIdx] = 1;
+      let qh = 0, qt = 0;
+      qBuf[qt++] = startIdx;
+      while (qh < qt) {
+        const sc = succIdx[qBuf[qh++]];
+        if (!sc) continue;
+        for (let si = 0; si < sc.length; si++) {
+          const nxt = sc[si];
+          if (!reach[nxt]) { reach[nxt] = 1; qBuf[qt++] = nxt; }
         }
       }
-      fwdCache.set(startBid, reach);
+      fwdCache[startIdx] = reach;
       return reach;
     };
-    // Cache blocks reachable from `cfg.entry` without passing through `skipBid`
-    // to test dominance `doesDom(defBid, useBid)` in O(1) per (defBid, useBid).
-    const reachWithoutDefCache = new Map();
-    const doesDom = (defBid, useBid) => {
-      if (defBid === cfg.entry || defBid === useBid) return true;
-      let without = reachWithoutDefCache.get(defBid);
+    const reachWithoutDefCache = new Array(numBlocks);
+    const doesDom = (defIdx, useIdx) => {
+      if (defIdx === entryIdx || defIdx === useIdx) return true;
+      let without = reachWithoutDefCache[defIdx];
       if (!without) {
-        without = new Set();
-        if (cfg.entry !== defBid) {
-          without.add(cfg.entry);
-          const q = [cfg.entry];
-          for (let qi = 0; qi < q.length; qi++) {
-            const blk = cfg.blocks.get(q[qi]);
-            if (!blk || !blk.succs) continue;
-            for (let si = 0; si < blk.succs.length; si++) {
-              const sid = blk.succs[si];
-              if (sid !== defBid && !without.has(sid)) { without.add(sid); q.push(sid); }
+        without = new Uint8Array(numBlocks);
+        if (entryIdx !== undefined && entryIdx !== defIdx) {
+          without[entryIdx] = 1;
+          let qh = 0, qt = 0;
+          qBuf[qt++] = entryIdx;
+          while (qh < qt) {
+            const sc = succIdx[qBuf[qh++]];
+            if (!sc) continue;
+            for (let si = 0; si < sc.length; si++) {
+              const nxt = sc[si];
+              if (nxt !== defIdx && !without[nxt]) { without[nxt] = 1; qBuf[qt++] = nxt; }
             }
           }
         }
-        reachWithoutDefCache.set(defBid, without);
+        reachWithoutDefCache[defIdx] = without;
       }
-      return !without.has(useBid);
+      return !without[useIdx];
     };
+    const fwdStamp = new Uint32Array(numBlocks);
+    const bwdStamp = new Uint32Array(numBlocks);
+    let curFwdStamp = 0;
+    let curBwdStamp = 0;
     const origEntries = Array.from(branchPhiRefRegs.entries());
     for (let ei = 0; ei < origEntries.length; ei++) {
       const [useBid, refSet] = origEntries[ei];
-      // Group registers by `defBid` so each (defBid, useBid) reachability runs once.
+      const useIdx = bidToIdx.get(useBid);
+      if (useIdx === undefined) continue;
+      // Group registers by `defIdx` so each (defIdx, useIdx) reachability runs once.
       const byDef = new Map();
       for (const r of refSet) {
         const defBid = defBlockOf.get(r) || cfg.entry;
         if (!defBid || defBid === useBid) continue;
-        let arr = byDef.get(defBid);
-        if (!arr) { arr = []; byDef.set(defBid, arr); }
+        const defIdx = bidToIdx.get(defBid);
+        if (defIdx === undefined) continue;
+        let arr = byDef.get(defIdx);
+        if (!arr) { arr = []; byDef.set(defIdx, arr); }
         arr.push(r);
       }
-      for (const [defBid, regs] of byDef) {
-        const doms = doesDom(defBid, useBid);
-        // Forward reachability from `defBid`: for non-dominating defs (e.g.
-        // short-circuit RHS blocks inside a loop), do not expand past `useBid`
+      for (const [defIdx, regs] of byDef) {
+        const doms = doesDom(defIdx, useIdx);
+        // Forward reachability from `defIdx`: for non-dominating defs (e.g.
+        // short-circuit RHS blocks inside a loop), do not expand past `useIdx`
         // so the temporary never leaks across the enclosing loop back-edge.
-        let reach;
+        let reachMask = null;
+        let reachStampVal = 0;
         if (doms) {
-          reach = fwdReach(defBid);
+          reachMask = fwdReach(defIdx);
+          if (!reachMask[useIdx]) continue;
         } else {
-          reach = new Set([defBid]);
-          const fq = [defBid];
-          for (let fi = 0; fi < fq.length; fi++) {
-            const cur = fq[fi];
-            if (cur === useBid) continue;
-            const blk = cfg.blocks.get(cur);
-            if (!blk || !blk.succs) continue;
-            for (let si = 0; si < blk.succs.length; si++) {
-              const sid = blk.succs[si];
-              if (!reach.has(sid)) { reach.add(sid); fq.push(sid); }
+          reachStampVal = ++curFwdStamp;
+          fwdStamp[defIdx] = reachStampVal;
+          let qh = 0, qt = 0;
+          qBuf[qt++] = defIdx;
+          while (qh < qt) {
+            const cur = qBuf[qh++];
+            if (cur === useIdx) continue;
+            const sc = succIdx[cur];
+            if (!sc) continue;
+            for (let si = 0; si < sc.length; si++) {
+              const nxt = sc[si];
+              if (fwdStamp[nxt] !== reachStampVal) {
+                fwdStamp[nxt] = reachStampVal;
+                qBuf[qt++] = nxt;
+              }
+            }
+          }
+          if (fwdStamp[useIdx] !== reachStampVal) continue;
+        }
+        // Backward reachability from `useIdx` stopping at `defIdx` (do not
+        // expand `defIdx`'s predecessors, since crossing `defIdx` overwrites
+        // the SSA register; inside a loop where `defIdx` dominates `useIdx`,
+        // this confines propagation strictly to blocks between `defIdx` and
+        // `useIdx` while still preserving loop-invariant outer defs).
+        const bStampVal = ++curBwdStamp;
+        bwdStamp[useIdx] = bStampVal;
+        let qh = 0, qt = 0;
+        qBuf[qt++] = useIdx;
+        while (qh < qt) {
+          const cur = qBuf[qh++];
+          if (cur === defIdx) continue;
+          const pr = predIdx[cur];
+          if (!pr) continue;
+          for (let pi = 0; pi < pr.length; pi++) {
+            const nxt = pr[pi];
+            if (bwdStamp[nxt] !== bStampVal) {
+              bwdStamp[nxt] = bStampVal;
+              qBuf[qt++] = nxt;
             }
           }
         }
-        if (!reach.has(useBid)) continue;
-        // Backward reachability from `useBid` stopping at `defBid` (do not
-        // expand `defBid`'s predecessors, since crossing `defBid` overwrites
-        // the SSA register; inside a loop where `defBid` dominates `useBid`,
-        // this confines propagation strictly to blocks between `defBid` and
-        // `useBid` while still preserving loop-invariant outer defs).
-        const bwd = new Set([useBid]);
-        const bq = [useBid];
-        for (let bi = 0; bi < bq.length; bi++) {
-          const cur = bq[bi];
-          if (cur === defBid) continue;
-          const curBlk = cfg.blocks.get(cur);
-          if (!curBlk || !curBlk.preds) continue;
-          for (let pi = 0; pi < curBlk.preds.length; pi++) {
-            const pid = curBlk.preds[pi];
-            if (!bwd.has(pid)) { bwd.add(pid); bq.push(pid); }
-          }
-        }
-        for (const bid of bwd) {
-          if (bid === useBid || bid === defBid || !reach.has(bid)) continue;
-          const liveAtBid = liveAfterPhis.get(bid);
+        for (let bi = 1; bi < qt; bi++) {
+          const bIdx = qBuf[bi];
+          if (bIdx === defIdx) continue;
+          if (reachMask ? !reachMask[bIdx] : (fwdStamp[bIdx] !== reachStampVal)) continue;
+          const liveAtBid = liveArr[bIdx];
+          const bid = bidList[bIdx];
           let ps = branchPhiRefRegs.get(bid);
           for (let ri = 0; ri < regs.length; ri++) {
             const r = regs[ri];

@@ -136,6 +136,13 @@ function refineSplit(mode, state, taken, lhsReg, lhsBlock, rhsReg, rhsBlock, syn
 }
 
 const FALSY_PRIMITIVES = Object.freeze([false, 0, -0, 0n, '', null, undefined, NaN]);
+const FALSY_PRIMITIVES_NONNULL = Object.freeze([false, 0, -0, 0n, '', undefined, NaN]);
+// ECMA-262 §25.5.1: JSON.parse can never produce BigInt (0n), undefined, or NaN.
+const FALSY_JSON_PRIMITIVES = Object.freeze([false, 0, -0, '', null]);
+const FALSY_JSON_NONNULL = Object.freeze([false, 0, -0, '']);
+// jsonOrProto admits JSON values + undefined + standard prototype numbers (NaN), never BigInt (0n).
+const FALSY_JSON_PROTO_PRIMITIVES = Object.freeze([false, 0, -0, '', null, undefined, NaN]);
+const FALSY_JSON_PROTO_NONNULL = Object.freeze([false, 0, -0, '', undefined, NaN]);
 const FALSY_NUMBERS = Object.freeze([0, -0, NaN]);
 const SPECIAL_KEY_NAMES = Object.freeze(['__proto__', 'constructor', 'prototype']);
 const SPECIAL_KEY_FACT_SETS = new Map([
@@ -362,9 +369,15 @@ function narrowSingleByTruthiness(v, taken) {
       }
       if (!v.typeName && !v.domCell && !v.boundCall && !v.entityId) {
         if (v.objectOrNull) {
+          if (v.notNull) return D.bottom();
           return preserveMeta(D.concrete(null, 'null', v.provenance, v.labels), SMT.mkConst(null));
         }
-        return preserveMeta(D.oneOf(FALSY_PRIMITIVES, null, v.provenance, v.labels), null);
+        const falsySet = v.jsonDecoded
+          ? (v.notNull ? FALSY_JSON_NONNULL : FALSY_JSON_PRIMITIVES)
+          : (v.jsonOrProto
+            ? (v.notNull ? FALSY_JSON_PROTO_NONNULL : FALSY_JSON_PROTO_PRIMITIVES)
+            : (v.notNull ? FALSY_PRIMITIVES_NONNULL : FALSY_PRIMITIVES));
+        return preserveMeta(D.oneOf(falsySet, null, v.provenance, v.labels), null);
       }
     } else if (!v.typeName) {
       if (v.objectOrNull) {
@@ -4527,6 +4540,9 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       const prevDyn = (outState.dynIdx && Object.prototype.hasOwnProperty.call(outState.dynIdx, meta.dynKey))
         ? outState.dynIdx[meta.dynKey]
         : null;
+      if (prevDyn && rctx && rctx._entryDynIdxKeys && rctx._entryDynIdxKeys.has(meta.dynKey)) {
+        rctx._entryDynIdxHit = true;
+      }
       const aliasReg = (prevDyn && prevDyn.aliasReg && !meta.partial) ? prevDyn.aliasReg : null;
       let nextVal = refinedVal;
       let nextRegs = meta.regs;
@@ -4647,25 +4663,49 @@ function builtinMethodTampered(ctx, state, callDef) {
 }
 
 // Record a property write the engine cannot model that replaces a
-// builtin method: on a concrete regex value, or on `X.prototype`.
+// builtin method: on a concrete regex value (excluding ECMA-262 §22.2.6 own
+// data property `lastIndex`), on a builtin object/prototype (`builtin:*` or
+// `Global*`), or on an unmodeled opaque `.prototype` / `.__proto__`.
+// Writes onto fresh user constructor prototypes (`O:fn:...:proto`, `O:cls:...:proto`)
+// never mutate builtin prototypes and are resolved via heap prototype lookup.
 function noteMethodTamper(ctx, state, defs, instr) {
   if (typeof instr.propName !== 'string') return;
   const recv = D.getReg(state, instr.object);
   if (!recv) return;
-  if (recv.kind === D.V.CONCRETE && recv.value && typeof recv.value === 'object') {
-    if (!ctx._tamperedReceivers) ctx._tamperedReceivers = new WeakSet();
-    ctx._tamperedReceivers.add(recv.value);
-    ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
-    return;
-  }
   const rDef = defs.get(instr.object);
-  const isProtoObject =
-    (recv.kind === D.V.OBJECT && typeof recv.objId === 'string' && recv.objId.startsWith('builtin:')) ||
-    (rDef && rDef.op === OP.GET_PROP && rDef.propName === 'prototype' && recv.kind !== D.V.CLOSURE);
-  if (isProtoObject) {
-    if (!ctx._tamperedMethodNames) ctx._tamperedMethodNames = new Set();
-    ctx._tamperedMethodNames.add(instr.propName);
-    ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+  const isProtoGet = !!(rDef && rDef.op === OP.GET_PROP &&
+    (rDef.propName === 'prototype' || rDef.propName === '__proto__'));
+  const variants = D.disjunctVariants(recv);
+  for (let vi = 0; vi < variants.length; vi++) {
+    const v = variants[vi];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    if (v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object') {
+      if (instr.propName === 'lastIndex' && v.value instanceof RegExp) {
+        const parsed = RX.parseValue(v.value);
+        if (!parsed || !parsed.ok || RX.isStateful(parsed.flags)) {
+          if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
+          ctx._mutatedLastIndexRegexes.add(v.value);
+        }
+        continue;
+      }
+      if (!ctx._tamperedReceivers) ctx._tamperedReceivers = new Set();
+      if (!ctx._tamperedReceivers.has(v.value)) {
+        ctx._tamperedReceivers.add(v.value);
+        ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+      }
+      continue;
+    }
+    const isBuiltinObj = v.kind === D.V.OBJECT && typeof v.objId === 'string' && v.objId.startsWith('builtin:');
+    const isOpaqueBuiltinOrProto =
+      (v.kind === D.V.OPAQUE && (isProtoGet || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))) ||
+      (v.kind === D.V.TOP && isProtoGet);
+    if (isBuiltinObj || isOpaqueBuiltinOrProto) {
+      if (!ctx._tamperedMethodNames) ctx._tamperedMethodNames = new Set();
+      if (!ctx._tamperedMethodNames.has(instr.propName)) {
+        ctx._tamperedMethodNames.add(instr.propName);
+        ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+      }
+    }
   }
 }
 

@@ -2422,11 +2422,13 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
-      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number' || (!b.typeName && b.typeNames))) {
+      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number' || b.typeNames)) {
     if (b.strPattern && !strPatternLeq(a, b)) return false;
     if (b.sliceExcl && !SEMANTIC_FACETS.sliceExcl.leq(a, b)) return false;
     if (b.notMatchRe && !SEMANTIC_FACETS.notMatchRe.leq(a, b)) return false;
     if (b.execMatchPrefix && !SEMANTIC_FACETS.execMatchPrefix.leq(a, b)) return false;
+    if (b.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.leq(a, b)) return false;
+    if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;

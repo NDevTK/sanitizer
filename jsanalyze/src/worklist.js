@@ -2695,6 +2695,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         if (oRef && kRef) {
           const dk = oRef.key + '\0' + kRef.key;
           const dEntry = Object.prototype.hasOwnProperty.call(bs.dynIdx, dk) ? bs.dynIdx[dk] : null;
+          if (dEntry && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
+            ctx._entryDynIdxHit = true;
+          }
           if (dEntry && !dEntry.partial && Array.isArray(dEntry.objIds)) {
             let coversAll = true;
             for (let bvi = 0; bvi < bArrVars.length; bvi++) {

@@ -1239,10 +1239,11 @@ function callStackContains(state, frame) {
   }
   let hasFreshIntrinsic = false;
   if (frame.argIntrinsicIds && frame.argIntrinsicIds.size > 0) {
+    const CTOR_SUF = 'type:GlobalObjectCtor';
     for (const id of frame.argIntrinsicIds) {
-      if ((id === 'type:GlobalObjectCtor' && ancestorIntrinsicIds && ancestorIntrinsicIds.has('builtin:Object.prototype')) ||
-          (id === 'cap:type:GlobalObjectCtor' && ancestorIntrinsicIds && ancestorIntrinsicIds.has('cap:builtin:Object.prototype'))) {
-        continue;
+      if (ancestorIntrinsicIds && id.endsWith(CTOR_SUF)) {
+        const protoPeer = id.slice(0, id.length - CTOR_SUF.length) + 'builtin:Object.prototype';
+        if (ancestorIntrinsicIds.has(protoPeer)) continue;
       }
       if (!ancestorIntrinsicIds || !ancestorIntrinsicIds.has(id)) { hasFreshIntrinsic = true; break; }
     }
@@ -2533,7 +2534,6 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
       if (!samePath && !isCompPaths()) return false;
       if (isPending) {
         if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
-        if (hasObjectRefRec(va) && hasObjectRefRec(vb)) return false;
         if (hasClosureRec(va) && hasClosureRec(vb)) return false;
         if (!samePath && !canJoinNonRelational(va, vb)) return false;
         diffPending = true;
