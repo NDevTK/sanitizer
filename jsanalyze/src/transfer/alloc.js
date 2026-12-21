@@ -1198,6 +1198,26 @@ function createAlloc(deps) {
     // capture-refresh `OP.FUNC` refer to the exact same function cell and
     // `.prototype` object within a given activation.
     const fnCell = siteObjId(ctx, state, { _id: instr.functionId }, 'fn');
+    if (ctx && fnCell) {
+      const topFrame = state.callStack && state.callStack.length > 0
+        ? state.callStack[state.callStack.length - 1]
+        : null;
+      const inAnyLoop = !!(ctx._inLoopBlock || (topFrame && topFrame.inLoop));
+      const curFrameId = topFrame ? topFrame._frameId : 0;
+      if (inAnyLoop || (ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(fnCell))) {
+        if (ctx._singletonFnCells) ctx._singletonFnCells.delete(fnCell);
+        if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(fnCell);
+      } else if (ctx._fnCellOwnerFrame) {
+        const prevFrame = ctx._fnCellOwnerFrame.get(fnCell);
+        if (prevFrame !== undefined && prevFrame !== curFrameId) {
+          if (ctx._singletonFnCells) ctx._singletonFnCells.delete(fnCell);
+          if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(fnCell);
+        } else {
+          ctx._fnCellOwnerFrame.set(fnCell, curFrameId);
+          if (ctx._singletonFnCells) ctx._singletonFnCells.add(fnCell);
+        }
+      }
+    }
     return D.setReg(state, instr.dest,
       D.closure(instr.functionId, captureEntries, loc, undefined, fnCell));
   }

@@ -28,7 +28,7 @@
 <div class="toolbar">
   <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
   <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
-  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 255 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
+  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 294 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
   <select id="demoPreset" class="mode-select" title="Load a curated security analysis example">
     <option value="default" selected>Demo: Full Page</option>
     <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
@@ -197,6 +197,19 @@
       <option value="lodash-41721-defaultsdeep-safe-esm">External: lodash 4.17.21 Full Bundle _.defaultsDeep() (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
       <option value="lodash-41721-zipobjectdeep-safe-esm">External: lodash 4.17.21 Full Bundle _.zipObjectDeep() (Safe CVE-2020-8203 Fix vs Direct Flow)</option>
       <option value="lodash-41721-merge-safe-esm">External: lodash 4.17.21 Full Bundle _.merge() (Safe CVE-2019-10744 Fix vs Direct Flow)</option>
+      <option value="shvl-302-safe-esm">External: shvl 3.0.2 ESM Patched set() (Safe CVE-2020-28278 Fix vs Direct Flow)</option>
+      <option value="undefsafe-205-safe-esm">External: undefsafe 2.0.5 ESM Patched Path Write (Safe CVE-2019-10795 Fix vs Direct Flow)</option>
+      <option value="pathval-111-safe-esm">External: pathval 1.1.1 ESM Patched setPathValue() (Safe CVE-2020-7751 Fix vs Direct Flow)</option>
+      <option value="mpath-084-safe-esm">External: mpath 0.8.4 ESM Patched mpath.set() (Safe CVE-2018-16490 Fix vs Direct Flow)</option>
+      <option value="mixin-deep-201-safe-esm">External: mixin-deep 2.0.1 ESM Patched mixinDeep() (Safe CVE-2019-10746 Fix vs Direct Flow)</option>
+      <option value="extend-302-safe-esm">External: extend 3.0.2 ESM Patched extend(true, ...) (Safe CVE-2018-16492 Fix vs Direct Flow)</option>
+      <option value="merge-options-304-safe-esm">External: merge-options 3.0.4 ESM Patched Option Merge (Safe CVE-2018-3752 Fix vs Direct Flow)</option>
+      <option value="keyget-230-safe-esm">External: keyget 2.3.0 ESM Patched keyget.set() (Safe CVE-2020-28272 Fix vs Direct Flow)</option>
+      <option value="dottie-207-safe-esm">External: dottie 2.0.7 ESM Patched dottie.set() (Safe CVE-2026-27837 Fix vs Direct Flow)</option>
+      <option value="putil-merge-380-safe-esm">External: putil-merge 3.8.0 ESM Patched Deep Merge (Safe CVE-2020-28498 Fix vs Direct Flow)</option>
+      <option value="json-pointer-062-safe-esm">External: json-pointer 0.6.2 ESM Patched pointer.set() (Safe CVE-2020-7709 Fix vs Direct Flow)</option>
+      <option value="set-getter-011-safe-esm">External: set-getter 0.1.1 ESM Patched setGetter() (Safe CVE-2021-25949 Fix vs Direct Flow)</option>
+      <option value="deepmerge-431-safe-esm">External: deepmerge 4.3.1 ESM Safe Deep Merge (Prototype-Safe Merge vs Direct Flow)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -313,6 +326,7 @@
       <option value="cve-lodash-41711-defaultsdeep-proto-pollution">Insecure: lodash 4.17.11 Full Bundle _.defaultsDeep() constructor.prototype Pollution -&gt; DOM XSS (CVE-2019-10744)</option>
       <option value="cve-lodash-41711-zipobjectdeep-proto-pollution">Insecure: lodash 4.17.11 Full Bundle _.zipObjectDeep() Prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
       <option value="cve-deep-defaults-105-proto-pollution">Insecure: deep-defaults 1.0.5 Deep-Defaults Prototype Pollution -&gt; DOM XSS (CVE-2020-28270)</option>
+      <option value="cve-shvl-203-regex-bypass-pp">Insecure: shvl 2.0.3 Whole-String Regex Anchor Guard Bypass -&gt; DOM XSS (CVE-2020-28278 Bypass)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

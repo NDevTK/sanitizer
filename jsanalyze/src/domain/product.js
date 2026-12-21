@@ -1328,9 +1328,12 @@ const SEMANTIC_FACETS = Object.freeze({
           return v.values.every(x => x === null || typeof x === 'string' ||
             typeof x === 'boolean' || typeof x === 'number');
         }
-        if (v.kind === 'opaque' && v.typeName) {
-          for (const tn of allTypeNames(v)) if (!isJsonPrimTypeName(tn)) return false;
-          return true;
+        if (v.kind === 'opaque') {
+          const tns = allTypeNames(v);
+          if (tns && tns.size > 0) {
+            for (const tn of tns) if (!isJsonPrimTypeName(tn)) return false;
+            return true;
+          }
         }
         return false;
       };
@@ -1349,11 +1352,14 @@ const SEMANTIC_FACETS = Object.freeze({
         return a.values.every(x => x === null || typeof x === 'string' ||
           typeof x === 'boolean' || typeof x === 'number');
       }
-      if (a.kind === 'opaque' && a.typeName) {
-        for (const tn of allTypeNames(a)) {
-          if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean') return false;
+      if (a.kind === 'opaque') {
+        const tns = allTypeNames(a);
+        if (tns && tns.size > 0) {
+          for (const tn of tns) {
+            if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean') return false;
+          }
+          return true;
         }
-        return true;
       }
       return false;
     },
@@ -1384,18 +1390,23 @@ const SEMANTIC_FACETS = Object.freeze({
         tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
         tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
         tn === 'GlobalNumber' || tn === 'GlobalBoolean';
+      const isPrimOk = (x) => x === null || x === undefined ||
+        typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number';
       const ok = (v) => {
         if (!v || v.kind === 'bottom') return true;
         if (v.jsonDecoded || v.jsonOrProto) return true;
         if (v.kind === 'boundMethod') return true;
-        if (v.kind === 'concrete') return v.value === null || (typeof v.value !== 'object' && typeof v.value !== 'function');
+        if (v.kind === 'concrete') return isPrimOk(v.value);
         if (v.kind === 'interval' || v.kind === 'strPattern') return true;
         if (v.kind === 'oneOf' && Array.isArray(v.values)) {
-          return v.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+          return v.values.every(isPrimOk);
         }
-        if (v.kind === 'opaque' && v.typeName) {
-          for (const tn of allTypeNames(v)) if (!isClosedTypeName(tn)) return false;
-          return true;
+        if (v.kind === 'opaque') {
+          const tns = allTypeNames(v);
+          if (tns && tns.size > 0) {
+            for (const tn of tns) if (!isClosedTypeName(tn)) return false;
+            return true;
+          }
         }
         return false;
       };
@@ -1406,21 +1417,26 @@ const SEMANTIC_FACETS = Object.freeze({
       if (!a || a.kind === 'bottom') return true;
       if (a.jsonDecoded || a.jsonOrProto) return true;
       if (a.kind === 'boundMethod') return true;
-      if (a.kind === 'concrete') return a.value === null || (typeof a.value !== 'object' && typeof a.value !== 'function');
+      const isPrimOk = (x) => x === null || x === undefined ||
+        typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number';
+      if (a.kind === 'concrete') return isPrimOk(a.value);
       if (a.kind === 'interval' || a.kind === 'strPattern') return true;
       if (a.kind === 'oneOf' && Array.isArray(a.values)) {
-        return a.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+        return a.values.every(isPrimOk);
       }
-      if (a.kind === 'opaque' && a.typeName) {
-        for (const tn of allTypeNames(a)) {
-          if (!(tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
-              tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
-              tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
-              tn === 'GlobalNumber' || tn === 'GlobalBoolean')) {
-            return false;
+      if (a.kind === 'opaque') {
+        const tns = allTypeNames(a);
+        if (tns && tns.size > 0) {
+          for (const tn of tns) {
+            if (!(tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+                tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
+                tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
+                tn === 'GlobalNumber' || tn === 'GlobalBoolean')) {
+              return false;
+            }
           }
+          return true;
         }
-        return true;
       }
       return false;
     },

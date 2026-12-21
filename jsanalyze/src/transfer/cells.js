@@ -138,7 +138,9 @@ function createCells(deps) {
   }
 
   function writeHeapMap(state, objId, mapName, key, value) {
-    let cell = D.overlayGet(state.heap, objId);
+    let cell = (mapName === 'fields' && typeof key === 'string')
+      ? D.overlayGetField(state.heap, objId, key)
+      : D.overlayGet(state.heap, objId);
     if (!cell) {
       const base = {
         kind: 'object',
@@ -878,6 +880,43 @@ function createCells(deps) {
     return { hadProxy, revoked, traps, targets };
   }
 
+  // ECMA-262 §10.4.5.15 (`IntegerIndexedElementSet`): numeric index writes on
+  // a TypedArray coerce the stored value to its element type (Number or BigInt),
+  // preserving taint labels and assumptions while never storing Object references.
+  function coerceTypedArrayWriteVal(cell, v, originLoc) {
+    if (!v || v.kind === D.V.BOTTOM) return v;
+    const tn = cell && cell.typeName;
+    const isBig = tn === 'BigInt64Array' || tn === 'BigUint64Array';
+    const vars = D.disjunctVariants(v);
+    if (isBig) {
+      if (vars.length > 0 && vars.every(x =>
+        (x.kind === D.V.CONCRETE && typeof x.value === 'bigint') ||
+        (x.kind === D.V.OPAQUE && x.typeName === 'BigInt'))) {
+        return v;
+      }
+      return D.opaque(v.assumptionIds || [], 'BigInt', originLoc, v.labels);
+    }
+    if (vars.length > 0 && vars.every(x =>
+      (x.kind === D.V.CONCRETE && typeof x.value === 'number') ||
+      x.kind === D.V.INTERVAL ||
+      (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 && x.values.every(n => typeof n === 'number')) ||
+      (x.kind === D.V.OPAQUE && x.typeName === 'Number'))) {
+      return v;
+    }
+    let out;
+    if (tn === 'Uint8Array' || tn === 'Uint8ClampedArray') out = D.interval(0, 255, originLoc, v.labels, true);
+    else if (tn === 'Int8Array') out = D.interval(-128, 127, originLoc, v.labels, true);
+    else if (tn === 'Uint16Array') out = D.interval(0, 65535, originLoc, v.labels, true);
+    else if (tn === 'Int16Array') out = D.interval(-32768, 32767, originLoc, v.labels, true);
+    else if (tn === 'Uint32Array') out = D.interval(0, 4294967295, originLoc, v.labels, true);
+    else if (tn === 'Int32Array') out = D.interval(-2147483648, 2147483647, originLoc, v.labels, true);
+    else out = D.opaque(v.assumptionIds || [], 'Number', originLoc, v.labels);
+    if (out.kind === D.V.INTERVAL && v.assumptionIds && v.assumptionIds.length > 0) {
+      out = D.withAssumptionIds(out, v.assumptionIds);
+    }
+    return out;
+  }
+
   return {
     writeHeapCell,
     initHeapCell,
@@ -922,6 +961,7 @@ function createCells(deps) {
     domCellSyncDatasetWrite,
     domCellDeleteDatasetKey,
     canonicalDomCell,
+    coerceTypedArrayWriteVal,
   };
 }
 

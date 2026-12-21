@@ -1176,6 +1176,7 @@ const {
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',
+  'coerceTypedArrayWriteVal',
 ])));
 
 const {
@@ -1267,7 +1268,7 @@ const {
   'PROMISE_METHODS',
   'allocArrayFromValues', 'allocChildSym', 'allocSourceSym', 'applyCallWrites',
   'applyConstructValue', 'buildConcreteRegExpValue', 'classifyBlobMime',
-  'coerceObjectToPrimitive', 'collectMapEntries', 'collectReachableHeapTaint',
+  'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal', 'collectMapEntries', 'collectReachableHeapTaint',
   'collectSetElements', 'collectWebPairEntries', 'dbType',
   'deletePropFromObjectCell', 'derivedPromiseBox',
   'enumerableOwnEntries', 'evalObjectHasKey', 'expandSpreadArgs',
@@ -1284,7 +1285,7 @@ const {
   'resolveDynRef', 'resolveOwnKeyRefToken',
   'raiseGeneratorThrow', 'recordDynamicOpaqueWrite', 'noteOpaquePropWrite', 'recordProtoPollutionWrite', 'recordSourceDelivery', 'replaceHeapCell',
   'resolveCallReturnViaDB', 'resolveProxyChain', 'serializeUrlSearchParamsValue',
-  'siteObjId', 'unwrapPromiseValue', 'withPromiseBox', 'withSpreadTail',
+  'siteObjId', 'unwrapPromiseValue', 'valueStaysInJsonClosure', 'withPromiseBox', 'withSpreadTail',
   'wrapPromiseValue', 'writeHeapCell', 'writeHeapField', 'writePropCore',
 ])));
 
@@ -1312,7 +1313,7 @@ const {
   'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
   'recordCallTaintEscapes', 'unresolvedCalleeReason', 'replaceHeapCell',
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'materializeCustomIterable',
-  'coerceObjectToPrimitive',
+  'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
 ])));
 
 const { registry: transferRegistry, moduleGraph: transferModuleGraph } = _reg.finalize();

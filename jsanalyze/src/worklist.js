@@ -181,14 +181,16 @@ async function yieldForAbort(ctx) {
 //     converge at the lattice level rather than spawning
 //     per-iteration variants.
 //   * Otherwise the newcomer is appended and `added` is true.
-function readShrinkMeasure(state, cand) {
+function readShrinkMeasure(state, cand, trackRead) {
   if (!state || !cand) return null;
   if (cand.kind === 'reg') {
     const v = D.getReg(state, cand.reg);
     return (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value.length : null;
   }
   if (cand.kind === 'field') {
-    const c = state.heap ? D.overlayGet(state.heap, cand.objId) : null;
+    const c = state.heap
+      ? (trackRead ? D.overlayGetField(state.heap, cand.objId, cand.prop) : D.overlayGetRaw(state.heap, cand.objId))
+      : null;
     const v = c && c.fields ? c.fields[cand.prop] : null;
     return (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value.length : null;
   }
@@ -3203,7 +3205,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             const v = D.getReg(baked, lr);
             if (!v || v.kind !== D.V.OBJECT || typeof v.objId !== 'string' ||
                 v.objId.startsWith('builtin:') || v.objId.startsWith('dom:')) continue;
-            const c = baked.heap ? D.overlayGet(baked.heap, v.objId) : null;
+            const c = baked.heap ? D.overlayGetRaw(baked.heap, v.objId) : null;
             if (!c || !c.fields || c.kind === 'Array' || D.cellMeta(c, 'widened') || D.cellMeta(c, 'any')) continue;
             for (const prop in c.fields) {
               if (prop === 'length') continue;

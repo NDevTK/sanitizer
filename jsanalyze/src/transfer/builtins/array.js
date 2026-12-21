@@ -24,7 +24,7 @@ function createArrayBuiltins(deps) {
     isArrayCell, inspectArrayCell, allocArrayFromValues,
     isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries, isCallableValue,
-    resolveOwnKeyRefToken,
+    resolveOwnKeyRefToken, coerceTypedArrayWriteVal, valueStaysInJsonClosure,
   } = deps;
 
   function toIntOrZero(n) {
@@ -154,6 +154,7 @@ function createArrayBuiltins(deps) {
       }
     };
     const isBig = taName === 'BigInt64Array' || taName === 'BigUint64Array';
+    const taSpec = { typeName: taName };
     const coerceElem = (raw) => {
       const ev = unwrapPromiseValue(raw);
       if (!ev || ev.kind === D.V.BOTTOM) return D.concrete(isBig ? 0n : 0, isBig ? 'bigint' : 'number', loc);
@@ -165,7 +166,7 @@ function createArrayBuiltins(deps) {
         if (ev.assumptionIds && ev.assumptionIds.length > 0) numVal = D.withAssumptionIds(numVal, ev.assumptionIds);
         return numVal;
       }
-      return ev;
+      return coerceTypedArrayWriteVal(taSpec, ev, loc);
     };
     let elemLen = null;
     if (exact) {
@@ -2723,7 +2724,9 @@ function createArrayBuiltins(deps) {
                       let allHaveParam0 = true;
                       for (let si = 0; si < r.splitOutputs.length; si++) {
                         const sp = r.splitOutputs[si];
-                        if (!sp || D.truthiness(sp.value) === false) continue;
+                        if (!sp || !sp.value || sp.value.kind === D.V.BOTTOM ||
+                            (sp.state && D.isDefiniteThrow(sp.state)) ||
+                            D.truthiness(sp.value) === false) continue;
                         if (!sp.param0) { allHaveParam0 = false; break; }
                         acc = acc ? D.join(acc, sp.param0, ctx.typeDB) : sp.param0;
                       }
@@ -2747,7 +2750,9 @@ function createArrayBuiltins(deps) {
                       let allHaveParam0 = true;
                       for (let si = 0; si < r.splitOutputs.length; si++) {
                         const sp = r.splitOutputs[si];
-                        if (!sp || D.truthiness(sp.value) === false) continue;
+                        if (!sp || !sp.value || sp.value.kind === D.V.BOTTOM ||
+                            (sp.state && D.isDefiniteThrow(sp.state)) ||
+                            D.truthiness(sp.value) === false) continue;
                         if (!sp.param0) { allHaveParam0 = false; break; }
                         acc = acc ? D.join(acc, sp.param0, ctx.typeDB) : sp.param0;
                       }
@@ -2861,7 +2866,9 @@ function createArrayBuiltins(deps) {
                     if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
                       for (let si = 0; si < r.splitOutputs.length; si++) {
                         const sp = r.splitOutputs[si];
-                        if (!sp || D.truthiness(sp.value) === false) continue;
+                        if (!sp || !sp.value || sp.value.kind === D.V.BOTTOM ||
+                            (sp.state && D.isDefiniteThrow(sp.state)) ||
+                            D.truthiness(sp.value) === false) continue;
                         if (!sp.param0) { filterCanNarrow = false; break; }
                         filterKeptAcc = filterKeptAcc
                           ? D.join(filterKeptAcc, sp.param0, ctx.typeDB)
@@ -2875,7 +2882,9 @@ function createArrayBuiltins(deps) {
                     if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
                       for (let si = 0; si < r.splitOutputs.length; si++) {
                         const sp = r.splitOutputs[si];
-                        if (!sp || D.truthiness(sp.value) !== wantPredTruth) continue;
+                        if (!sp || !sp.value || sp.value.kind === D.V.BOTTOM ||
+                            (sp.state && D.isDefiniteThrow(sp.state)) ||
+                            D.truthiness(sp.value) !== wantPredTruth) continue;
                         if (!sp.param0) { predCanNarrow = false; break; }
                         predElemAcc = predElemAcc
                           ? D.join(predElemAcc, sp.param0, ctx.typeDB)
@@ -3695,20 +3704,54 @@ function createArrayBuiltins(deps) {
     // opaque array-like WebIDL collections (`NodeList`, `HTMLCollection`, `NamedNodeMap`,
     // `FileList`, `DOMTokenList`, or typed `Opaque('Array')`): preserve the collection's
     // element type (`innerType`) and taint/sanitizer facts on the returned `Array`.
-    if (tv.kind === D.V.OPAQUE && m === 'slice' &&
+    if (tv.kind === D.V.OPAQUE && (m === 'slice' || m === 'concat') &&
         tv.typeName !== 'String' && tv.typeName !== 'ArrayBuffer' && tv.typeName !== 'SharedArrayBuffer' &&
         !TYPED_ARRAY_BPE[tv.typeName]) {
       const elemType = iteratedElementTypeForValue(ctx, tv);
       if (elemType || tv.typeName === 'Array') {
-        let out = D.opaque(tv.assumptionIds || [], 'Array', loc, tv.labels);
-        if (elemType) out = Object.freeze(Object.assign({}, out, { innerType: elemType }));
-        if (tv.labels && tv.labels.size > 0) {
-          out = D.withSanitizedFor(out, TF.propagate('substring', TF.factsOfValue(tv)));
+        if (m === 'slice') {
+          let out = D.opaque(tv.assumptionIds || [], 'Array', loc, tv.labels);
+          if (elemType) out = Object.freeze(Object.assign({}, out, { innerType: elemType }));
+          if (tv.labels && tv.labels.size > 0) {
+            out = D.withSanitizedFor(out, TF.propagate('substring', TF.factsOfValue(tv)));
+          }
+          if (tv.jsonDecoded && !(ctx && ctx._opaqueJsonPropMutated)) {
+            out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
+          } else if (tv.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+            out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
+          }
+          return { state, value: out };
         }
-        if (tv.jsonDecoded) {
-          out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
+        // ECMA-262 §23.1.3.1 (`Array.prototype.concat`) on an opaque Array:
+        // when prototypes/meta are untampered and all arguments stay in the
+        // jsonOrProto closure (no Proxy / Symbol.isConcatSpreadable getters),
+        // concat has no side effects and yields a plain Array preserving labels
+        // and JSON / jsonOrProto closure.
+        if (!(ctx && (ctx._builtinProtoTouched || ctx._opaqueMetaMutated)) &&
+            effectiveArgs.every(av => valueStaysInJsonClosure(state, av, true))) {
+          let labels = tv.labels || D.EMPTY_LABELS;
+          let ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+          if (effectiveArgs.length > 0) {
+            const reached = collectReachableHeapTaint(state, effectiveArgs);
+            if (reached.labels && reached.labels.size > 0) {
+              labels = mergeLabelSets(labels, reached.labels);
+            }
+            if (reached.chainIds && reached.chainIds.length > 0) {
+              const seen = new Set(ids);
+              for (let ri = 0; ri < reached.chainIds.length; ri++) {
+                if (!seen.has(reached.chainIds[ri])) { seen.add(reached.chainIds[ri]); ids.push(reached.chainIds[ri]); }
+              }
+            }
+          }
+          let out = D.opaque(ids, 'Array', loc, labels);
+          if (tv.jsonDecoded && !(ctx && ctx._opaqueJsonPropMutated) &&
+              effectiveArgs.every(av => valueStaysInJsonClosure(state, av, false))) {
+            out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
+          } else if ((tv.jsonDecoded || tv.jsonOrProto) && !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+            out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
+          }
+          return { state, value: out };
         }
-        return { state, value: out };
       }
     }
     // --- 10. Opaque / JSON-decoded array iteration methods (`forEach`, `map`, `filter`,
@@ -3885,7 +3928,9 @@ function createArrayBuiltins(deps) {
               if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
                 for (let si = 0; si < r.splitOutputs.length; si++) {
                   const sp = r.splitOutputs[si];
-                  if (!sp || D.truthiness(sp.value) !== wantPredTruth) continue;
+                  if (!sp || !sp.value || sp.value.kind === D.V.BOTTOM ||
+                      (sp.state && D.isDefiniteThrow(sp.state)) ||
+                      D.truthiness(sp.value) !== wantPredTruth) continue;
                   if (!sp.param0) { predCanNarrow = false; break; }
                   predElemAcc = predElemAcc
                     ? D.join(predElemAcc, sp.param0, ctx.typeDB)

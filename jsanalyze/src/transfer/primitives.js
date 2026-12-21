@@ -389,7 +389,10 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     }
     return [];
   };
-  const ownCell = D.overlayGet(state.heap, rootId);
+  const isPlainFieldProp = namespace !== 'private' && namespace !== 'symbol' && typeof prop === 'string';
+  const ownCell = isPlainFieldProp
+    ? D.overlayGetField(state.heap, rootId, prop)
+    : D.overlayGet(state.heap, rootId);
   if (!ownCell && !isFnRoot) return [];
   if (namespace === 'private') {
     if (!ownCell) return [];
@@ -432,7 +435,9 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     const curId = work.pop();
     if (!curId || seen.has(curId)) continue;
     seen.add(curId);
-    const cell = curId === rootId ? ownCell : D.overlayGet(state.heap, curId);
+    const cell = curId === rootId
+      ? ownCell
+      : (isPlainFieldProp ? D.overlayGetField(state.heap, curId, prop) : D.overlayGet(state.heap, curId));
     const propAbsentOwn = !!(cell && namespace !== 'symbol' && cell.absentOwn && cell.absentOwn.has(prop));
     if (cell && !propAbsentOwn) {
       if (D.cellMapGet(cell, dataMap, prop) !== undefined) {
@@ -902,7 +907,7 @@ function extractStringCandidates(val) {
 
 function noteObjectAllocation(ctx, state, objId) {
   if (!ctx || !objId) return;
-  const existed = !!(state && state.heap && D.overlayGet(state.heap, objId));
+  const existed = !!(state && state.heap && D.overlayGetRaw(state.heap, objId));
   if (existed) {
     if (ctx._singletonObjIds) ctx._singletonObjIds.delete(objId);
     if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();

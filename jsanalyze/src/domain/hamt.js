@@ -692,9 +692,89 @@ function overlayGetRaw(overlay, key) {
   return undefined;
 }
 
+function createReadLog() {
+  const rl = new Set();
+  rl._full = new Set();
+  rl._fields = new Map();
+  return rl;
+}
+
+function overlayMarkFullRead(overlay, key) {
+  if (!overlay || overlay._readLog === undefined) return;
+  const rl = overlay._readLog;
+  rl.add(key);
+  if (rl._full) rl._full.add(key);
+}
+
+function overlayGetField(overlay, key, propName) {
+  if (!overlay) return undefined;
+  if (overlay._readLog !== undefined) {
+    const rl = overlay._readLog;
+    rl.add(key);
+    if (rl._full) {
+      if (typeof propName !== 'string' || propName.length === 0) {
+        rl._full.add(key);
+      } else if (!rl._full.has(key)) {
+        let fset = rl._fields.get(key);
+        if (!fset) {
+          fset = new Set();
+          rl._fields.set(key, fset);
+        }
+        fset.add(propName);
+      }
+    }
+  }
+  if (overlay._trie !== undefined) {
+    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
+      return overlay.own.get(key);
+    }
+    return trieGet(overlay._trie, key);
+  }
+  let o = overlay;
+  while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
+      return trieGet(o._trie, key);
+    }
+    if (o.own.has(key)) return o.own.get(key);
+    o = o.parent;
+  }
+  return undefined;
+}
+
+function overlayGetStruct(overlay, key) {
+  if (!overlay) return undefined;
+  if (overlay._readLog !== undefined) {
+    const rl = overlay._readLog;
+    rl.add(key);
+    if (rl._full && !rl._full.has(key) && !rl._fields.has(key)) {
+      rl._fields.set(key, new Set());
+    }
+  }
+  if (overlay._trie !== undefined) {
+    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
+      return overlay.own.get(key);
+    }
+    return trieGet(overlay._trie, key);
+  }
+  let o = overlay;
+  while (o) {
+    if (o._trie !== undefined) {
+      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
+      return trieGet(o._trie, key);
+    }
+    if (o.own.has(key)) return o.own.get(key);
+    o = o.parent;
+  }
+  return undefined;
+}
+
 function overlayGet(overlay, key) {
   if (!overlay) return undefined;
-  if (overlay._readLog !== undefined) overlay._readLog.add(key);
+  if (overlay._readLog !== undefined) {
+    overlay._readLog.add(key);
+    if (overlay._readLog._full) overlay._readLog._full.add(key);
+  }
   if (overlay._trie !== undefined) {
     if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
       return overlay.own.get(key);
@@ -715,7 +795,10 @@ function overlayGet(overlay, key) {
 
 function overlayHas(overlay, key) {
   if (!overlay) return false;
-  if (overlay._readLog !== undefined) overlay._readLog.add(key);
+  if (overlay._readLog !== undefined) {
+    overlay._readLog.add(key);
+    if (overlay._readLog._full) overlay._readLog._full.add(key);
+  }
   if (overlay._trie !== undefined) {
     if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) return true;
     return trieHas(overlay._trie, key);
@@ -844,7 +927,11 @@ module.exports = {
   overlayEmpty: createEmptyOverlay,
   overlayChild,
   flushMutableOverlayInPlace,
+  createReadLog,
   overlayGet,
+  overlayGetField,
+  overlayGetStruct,
+  overlayMarkFullRead,
   overlayGetRaw,
   overlayWithReadLog,
   overlayWithoutReadLog,

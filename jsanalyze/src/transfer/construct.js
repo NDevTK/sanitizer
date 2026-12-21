@@ -141,7 +141,7 @@ function createConstruct(deps) {
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
     recordCallTaintEscapes, unresolvedCalleeReason, replaceHeapCell,
     writeHeapCell, initHeapCell, noteCodeFromData, materializeCustomIterable,
-    coerceObjectToPrimitive,
+    coerceObjectToPrimitive, coerceTypedArrayWriteVal,
   } = deps;
 
   const TYPED_ARRAY_BPE = Object.freeze({
@@ -443,19 +443,23 @@ function createConstruct(deps) {
             const sbc = D.overlayGet(state.heap, ac.fields.buffer.objId);
             if (sbc && sbc.kind === 'ArrayBuffer') srcBackingAny = D.cellMeta(sbc, 'any') || null;
           }
+          const taSpec = { typeName: ctorBuiltin };
           if (info.exactLen !== null) {
             elemLen = info.exactLen;
             for (let i = 0; i < info.exactLen; i++) {
               const ev = hasOwn(info.fields, String(i)) ? unwrapPromiseValue(info.fields[String(i)]) : D.concrete(0, 'number', loc);
               fields[String(i)] = (ev && ev.kind === D.V.CONCRETE && typeof ev.value === 'number')
                 ? ev
-                : (ev && ev.kind === D.V.CONCRETE ? D.concrete(Number(ev.value) || 0, 'number', loc, ev.labels) : (ev || D.concrete(0, 'number', loc)));
+                : (ev && ev.kind === D.V.CONCRETE
+                  ? D.concrete(Number(ev.value) || 0, 'number', loc, ev.labels)
+                  : (ev ? coerceTypedArrayWriteVal(taSpec, ev, loc) : D.concrete(0, 'number', loc)));
             }
           } else if (info.joinedElems) {
-            taMeta.any = info.joinedElems;
+            taMeta.any = coerceTypedArrayWriteVal(taSpec, info.joinedElems, loc);
           }
           if (srcBackingAny) {
-            taMeta.any = taMeta.any ? D.join(taMeta.any, srcBackingAny) : srcBackingAny;
+            const cSrc = coerceTypedArrayWriteVal(taSpec, srcBackingAny, loc);
+            taMeta.any = taMeta.any ? D.join(taMeta.any, cSrc) : cSrc;
           }
           if (arg0.labels && arg0.labels.size > 0) taLabels = mergeLabelSets(taLabels, arg0.labels);
         } else {
@@ -2854,7 +2858,9 @@ function createConstruct(deps) {
         }
         if (parentReadLog !== undefined && ctorCacheHit.readSnap) {
           for (let si = 0; si < ctorCacheHit.readSnap.length; si += 2) {
-            parentReadLog.add(ctorCacheHit.readSnap[si]);
+            const rk = ctorCacheHit.readSnap[si];
+            parentReadLog.add(rk);
+            if (parentReadLog._full) parentReadLog._full.add(rk);
           }
         }
         if (parentSlotReadLog && ctorCacheHit.slotReadSnap) {
@@ -2951,7 +2957,7 @@ function createConstruct(deps) {
         continue;
       }
 
-      const ctorReadLog = (ctorCacheAllowed || parentReadLog !== undefined) ? new Set() : null;
+      const ctorReadLog = (ctorCacheAllowed || parentReadLog !== undefined) ? D.createReadLog() : null;
       const ctorSlotReadLog = (ctorCacheAllowed || parentSlotReadLog) ? new Set() : null;
       if (ctorReadLog) {
         calleeInit = D.withHeap(calleeInit, D.overlayWithReadLog(rawPreCtorHeap, ctorReadLog));
@@ -2976,8 +2982,30 @@ function createConstruct(deps) {
         popFrameEnv(ctx, savedFrame);
       }
       if (ctorReadLog && parentReadLog !== undefined) {
-        if (ctorReadLog._fullScan) parentReadLog._fullScan = true;
-        else for (const rk of ctorReadLog) parentReadLog.add(rk);
+        if (ctorReadLog._fullScan) {
+          parentReadLog._fullScan = true;
+        } else {
+          for (const rk of ctorReadLog) {
+            parentReadLog.add(rk);
+            if (!parentReadLog._full) continue;
+            if (!ctorReadLog._full || ctorReadLog._full.has(rk)) {
+              parentReadLog._full.add(rk);
+            } else if (!parentReadLog._full.has(rk)) {
+              const srcFields = ctorReadLog._fields ? ctorReadLog._fields.get(rk) : null;
+              if (srcFields) {
+                let dstFields = parentReadLog._fields.get(rk);
+                if (!dstFields) {
+                  dstFields = new Set();
+                  parentReadLog._fields.set(rk, dstFields);
+                }
+                for (const fnm of srcFields) dstFields.add(fnm);
+              } else {
+                // Struct-only read in ctor: ensure parent tracks struct-only read (empty field set).
+                if (!parentReadLog._fields.has(rk)) parentReadLog._fields.set(rk, new Set());
+              }
+            }
+          }
+        }
       }
       if (ctorSlotReadLog && parentSlotReadLog && ctorSlotReadLog.size > 0) {
         for (const sk of ctorSlotReadLog) parentSlotReadLog.add(sk);

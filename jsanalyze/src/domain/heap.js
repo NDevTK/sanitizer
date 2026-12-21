@@ -1305,6 +1305,274 @@ function cellsEquivalentForCache(ca, cb) {
   return true;
 }
 
+const _cellStructCacheFpMemo = new WeakMap();
+
+function cellStructCacheFingerprint(c) {
+  if (!c) return '';
+  const hit = _cellStructCacheFpMemo.get(c);
+  if (hit !== undefined) return hit;
+  const ps = cellProtos(c);
+  let protoTag;
+  if (ps.length === 0) {
+    protoTag = '';
+  } else if (ps.length === 1) {
+    protoTag = ps[0] === null ? '\x00null' : String(ps[0]);
+  } else {
+    const arr = new Array(ps.length);
+    for (let i = 0; i < ps.length; i++) arr[i] = ps[i] === null ? '\x00null' : String(ps[i]);
+    arr.sort();
+    protoTag = arr.join('\x1f');
+  }
+  const parts = [
+    c.kind || '',
+    c.typeName || '',
+    c.builtinBase || '',
+    classChainCacheTag(c.classChain),
+    cellFlagsTag(c),
+    protoTag,
+    setCacheTag(c.maybeAbsentEntries),
+    setCacheTag(c.nonEnumSymbols),
+  ];
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    if (mName === 'fields') continue;
+    const m = c[mName];
+    if (!m) { parts.push(''); continue; }
+    const mh = valueMapHash(m);
+    parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
+  }
+  const fp = parts.join('\x1c');
+  if (Object.isFrozen(c)) _cellStructCacheFpMemo.set(c, fp);
+  return fp;
+}
+
+function cellStructEquivForFieldCache(ca, cb) {
+  if (ca === cb) return true;
+  if (!ca || !cb) return false;
+  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName ||
+      ca.builtinBase !== cb.builtinBase || ca.classChain !== cb.classChain) {
+    return false;
+  }
+  if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;
+  if (!cellProtosEqual(ca, cb)) return false;
+  if (!setsEqualForCache(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) return false;
+  if (!setsEqualForCache(ca.nonEnumSymbols, cb.nonEnumSymbols)) return false;
+  if (cellStructCacheFingerprint(ca) !== cellStructCacheFingerprint(cb)) return false;
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    if (mName === 'fields') continue;
+    const ma = ca[mName];
+    const mb = cb[mName];
+    if (ma === mb) continue;
+    const ha = valueMapHash(ma);
+    const hb = valueMapHash(mb);
+    const caCount = ha ? ha.count : 0;
+    const cbCount = hb ? hb.count : 0;
+    if (caCount !== cbCount) return false;
+    if (caCount === 0) continue;
+    if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
+    for (const k in ma) {
+      if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
+      const va = ma[k];
+      const vb = mb[k];
+      if (va === vb) continue;
+      if ((va ? valueFingerprint(va, true) : '\x00') !== (vb ? valueFingerprint(vb, true) : '\x00')) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function cellFieldsCacheFingerprint(c, fieldNames) {
+  if (!c) return '';
+  const parts = [cellStructCacheFingerprint(c)];
+  const flds = c.fields;
+  const ma = c.maybeAbsentFields;
+  const ao = c.absentOwn;
+  const ne = c.nonEnum;
+  const nw = c.nonWritable;
+  const nc = c.nonConfig;
+  for (let i = 0; i < fieldNames.length; i++) {
+    const f = fieldNames[i];
+    const flags =
+      (ma && ma.has(f) ? 1 : 0) |
+      (ao && ao.has(f) ? 2 : 0) |
+      (ne && ne.has(f) ? 4 : 0) |
+      (nw && nw.has(f) ? 8 : 0) |
+      (nc && nc.has(f) ? 16 : 0);
+    if (flds && Object.prototype.hasOwnProperty.call(flds, f)) {
+      const v = flds[f];
+      parts.push(flags + ':' + (v ? valueFingerprint(v, true) : '\x00'));
+    } else {
+      parts.push(flags + ':-');
+    }
+  }
+  return parts.join('\x1d');
+}
+
+function cellsFieldsEquivForCache(ca, cb, fieldNames) {
+  if (ca === cb) return true;
+  if (!ca || !cb) return false;
+  if (!cellStructEquivForFieldCache(ca, cb)) return false;
+  const fa = ca.fields;
+  const fb = cb.fields;
+  const maA = ca.maybeAbsentFields;
+  const maB = cb.maybeAbsentFields;
+  const aoA = ca.absentOwn;
+  const aoB = cb.absentOwn;
+  const neA = ca.nonEnum;
+  const neB = cb.nonEnum;
+  const nwA = ca.nonWritable;
+  const nwB = cb.nonWritable;
+  const ncA = ca.nonConfig;
+  const ncB = cb.nonConfig;
+  for (let i = 0; i < fieldNames.length; i++) {
+    const f = fieldNames[i];
+    if (!!(maA && maA.has(f)) !== !!(maB && maB.has(f))) return false;
+    if (!!(aoA && aoA.has(f)) !== !!(aoB && aoB.has(f))) return false;
+    if (!!(neA && neA.has(f)) !== !!(neB && neB.has(f))) return false;
+    if (!!(nwA && nwA.has(f)) !== !!(nwB && nwB.has(f))) return false;
+    if (!!(ncA && ncA.has(f)) !== !!(ncB && ncB.has(f))) return false;
+    const ha = !!(fa && Object.prototype.hasOwnProperty.call(fa, f));
+    const hb = !!(fb && Object.prototype.hasOwnProperty.call(fb, f));
+    if (ha !== hb) return false;
+    if (ha) {
+      const va = fa[f];
+      const vb = fb[f];
+      if (va !== vb && (va ? valueFingerprint(va, true) : '\x00') !== (vb ? valueFingerprint(vb, true) : '\x00')) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function buildCellFieldDeltaPatch(preCell, postCell) {
+  if (!preCell || !postCell) return null;
+  if (!cellStructEquivForFieldCache(preCell, postCell)) return null;
+  if (!setsEqualForCache(preCell.nonEnum, postCell.nonEnum)) return null;
+  if (!setsEqualForCache(preCell.nonWritable, postCell.nonWritable)) return null;
+  if (!setsEqualForCache(preCell.nonConfig, postCell.nonConfig)) return null;
+  const preF = preCell.fields || null;
+  const postF = postCell.fields || null;
+  const preMa = preCell.maybeAbsentFields || null;
+  const postMa = postCell.maybeAbsentFields || null;
+  const preAo = preCell.absentOwn || null;
+  const postAo = postCell.absentOwn || null;
+  const allKeys = new Set();
+  if (preF) for (const k in preF) if (Object.prototype.hasOwnProperty.call(preF, k)) allKeys.add(k);
+  if (postF) for (const k in postF) if (Object.prototype.hasOwnProperty.call(postF, k)) allKeys.add(k);
+  if (preMa) for (const k of preMa) allKeys.add(k);
+  if (postMa) for (const k of postMa) allKeys.add(k);
+  if (preAo) for (const k of preAo) allKeys.add(k);
+  if (postAo) for (const k of postAo) allKeys.add(k);
+  const entries = [];
+  const keys = [];
+  for (const k of allKeys) {
+    const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, k));
+    const hasPost = !!(postF && Object.prototype.hasOwnProperty.call(postF, k));
+    const preV = hadPre ? preF[k] : undefined;
+    const postV = hasPost ? postF[k] : undefined;
+    const preM = !!(preMa && preMa.has(k));
+    const postM = !!(postMa && postMa.has(k));
+    const preA = !!(preAo && preAo.has(k));
+    const postA = !!(postAo && postAo.has(k));
+    if (hadPre === hasPost && preV === postV && preM === postM && preA === postA) continue;
+    entries.push({ key: k, hasVal: hasPost, val: postV, ma: postM, ao: postA });
+    keys.push(k);
+  }
+  return { entries, keys };
+}
+
+function applyCellFieldDeltaPatch(curCell, delta) {
+  if (!curCell || !delta || !delta.entries || delta.entries.length === 0) return curCell;
+  let nextFields = null;
+  let nextMa = null;
+  let nextAo = null;
+  const curF = curCell.fields || null;
+  const curMa = curCell.maybeAbsentFields || null;
+  const curAo = curCell.absentOwn || null;
+  for (let i = 0; i < delta.entries.length; i++) {
+    const e = delta.entries[i];
+    const k = e.key;
+    const hadCur = !!(curF && Object.prototype.hasOwnProperty.call(curF, k));
+    if (e.hasVal) {
+      if (!hadCur || curF[k] !== e.val) {
+        if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
+        nextFields[k] = e.val;
+      }
+    } else if (hadCur) {
+      if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
+      delete nextFields[k];
+    }
+    const curM = !!(curMa && curMa.has(k));
+    if (curM !== e.ma) {
+      if (!nextMa) nextMa = new Set(curMa || []);
+      if (e.ma) nextMa.add(k); else nextMa.delete(k);
+    }
+    const curA = !!(curAo && curAo.has(k));
+    if (curA !== e.ao) {
+      if (!nextAo) nextAo = new Set(curAo || []);
+      if (e.ao) nextAo.add(k); else nextAo.delete(k);
+    }
+  }
+  if (!nextFields && !nextMa && !nextAo) return curCell;
+  const out = Object.assign({}, curCell);
+  if (nextFields) out.fields = Object.freeze(nextFields);
+  if (nextMa) {
+    if (nextMa.size > 0) out.maybeAbsentFields = freezeSet(nextMa);
+    else delete out.maybeAbsentFields;
+  }
+  if (nextAo) {
+    if (nextAo.size > 0) out.absentOwn = freezeSet(nextAo);
+    else delete out.absentOwn;
+  }
+  return Object.freeze(out);
+}
+
+function applyThrownFieldDeltaPatch(curCell, delta, typeDB) {
+  if (!curCell || !delta || !delta.entries || delta.entries.length === 0) {
+    return { cell: curCell, weakened: false };
+  }
+  let nextFields = null;
+  let nextMa = null;
+  const curF = curCell.fields || null;
+  const curMa = curCell.maybeAbsentFields || null;
+  for (let i = 0; i < delta.entries.length; i++) {
+    const e = delta.entries[i];
+    const k = e.key;
+    const sv = (curF && Object.prototype.hasOwnProperty.call(curF, k)) ? curF[k] : undefined;
+    if (e.hasVal) {
+      const tv = e.val;
+      if (tv !== sv) {
+        const jv = (sv && tv) ? join(sv, tv, typeDB) : (tv || sv);
+        if (jv !== sv) {
+          if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
+          nextFields[k] = jv;
+        }
+      }
+      if (!sv && !(curMa && curMa.has(k))) {
+        if (!nextMa) nextMa = new Set(curMa || []);
+        nextMa.add(k);
+      }
+    } else if (sv !== undefined && !(curMa && curMa.has(k))) {
+      if (!nextMa) nextMa = new Set(curMa || []);
+      nextMa.add(k);
+    }
+    if (e.ma && !(curMa && curMa.has(k))) {
+      if (!nextMa) nextMa = new Set(curMa || []);
+      nextMa.add(k);
+    }
+  }
+  if (!nextFields && !nextMa) return { cell: curCell, weakened: false };
+  const out = Object.assign({}, curCell);
+  if (nextFields) out.fields = Object.freeze(nextFields);
+  if (nextMa && nextMa.size > 0) out.maybeAbsentFields = freezeSet(nextMa);
+  return { cell: Object.freeze(out), weakened: true };
+}
+
 module.exports = {
   OBJECT_PROTO_KEYS,
   CELL_VALUE_MAPS,
@@ -1331,4 +1599,11 @@ module.exports = {
   valueMapEquivalentForMerge,
   cellCacheFingerprint,
   cellsEquivalentForCache,
+  cellStructCacheFingerprint,
+  cellStructEquivForFieldCache,
+  cellFieldsCacheFingerprint,
+  cellsFieldsEquivForCache,
+  buildCellFieldDeltaPatch,
+  applyCellFieldDeltaPatch,
+  applyThrownFieldDeltaPatch,
 };

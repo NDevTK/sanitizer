@@ -314,6 +314,20 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return attach(D.concrete(isEqOp, 'boolean', loc));
     }
   }
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
+      a && a.kind === D.V.CLOSURE && b && b.kind === D.V.CLOSURE &&
+      a.fnCell && b.fnCell) {
+    if (a.fnCell !== b.fnCell) {
+      const isEqOp = (op === '===' || op === '==');
+      return attach(D.concrete(!isEqOp, 'boolean', loc));
+    }
+    const isVerifiedSingletonFn = !!(ctx && ctx._singletonFnCells && ctx._singletonFnCells.has(a.fnCell) &&
+      !(ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(a.fnCell)));
+    if (isVerifiedSingletonFn) {
+      const isEqOp = (op === '===' || op === '==');
+      return attach(D.concrete(isEqOp, 'boolean', loc));
+    }
+  }
   // Disjunct vs ObjectRef strict equality (`o[u] === Object.prototype`,
   // `x === SENTINEL`): when every variant in the Disjunct is provably a
   // primitive, distinct allocation site, or incompatible function/global,
@@ -970,10 +984,57 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     return true;
   };
   const plusIsNumber = op === '+' && !plusIsString && isNumPlusSide(a) && isNumPlusSide(b);
+  const plusCannotBeBigInt = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return true;
+    for (const vv of D.disjunctVariants(v)) {
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) continue;
+      if (vv.kind === D.V.CONCRETE) {
+        if (typeof vv.value === 'bigint') return false;
+        if (vv.value !== null && (typeof vv.value === 'object' || typeof vv.value === 'function')) return false;
+        continue;
+      }
+      if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
+        if (!vv.values.every(x => typeof x !== 'bigint' && (x === null || (typeof x !== 'object' && typeof x !== 'function')))) {
+          return false;
+        }
+        continue;
+      }
+      if (vv.kind === D.V.OPAQUE) {
+        if (vv.jsonDecoded || vv.jsonOrProto) continue;
+        const tns = D.allTypeNames(vv);
+        if (tns && tns.size > 0) {
+          let ok = true;
+          for (const tn of tns) {
+            if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean' && tn !== 'Symbol') {
+              ok = false; break;
+            }
+          }
+          if (ok) continue;
+        }
+        return false;
+      }
+      return false;
+    }
+    return true;
+  };
   const fallbackResType = plusIsString ? 'String'
     : (isBoolCmp ? 'Boolean'
       : (isBigIntArith ? 'BigInt'
         : ((isNumericOp || plusIsNumber) ? 'Number' : null)));
+
+  // ECMA-262 §13.15.3: ApplyStringOrNumericBinaryOperator (`+`) always produces
+  // String, Number, or BigInt (or throws TypeError on mixed Number/BigInt).
+  // When either side is a non-BigInt numeric/boolean/null/undefined value (so
+  // BigInt + Number throws TypeError) or neither side can produce BigInt, the
+  // normal return value is strictly `String | Number` (inside JSON closure).
+  if (op === '+' && !fallbackResType) {
+    const noBigInt = isNumPlusSide(a) || isNumPlusSide(b) ||
+      (plusCannotBeBigInt(a) && plusCannotBeBigInt(b));
+    const types = noBigInt ? ['String', 'Number'] : ['String', 'Number', 'BigInt'];
+    const base = D.withTypeNames(D.opaque(chainIds, null, loc, labels), types);
+    return attach(base);
+  }
 
   // Opaque on either side propagates with merged chain + labels
   // (tagging string concatenation with `'String'` and comparisons

@@ -1478,6 +1478,23 @@ function createObjectBuiltins(deps) {
               if (typeof vv.value === 'string' && isKeyListOp) {
                 if (vv.value.length === 0 && m !== 'getOwnPropertyNames') {
                   emptyPrimCount++;
+                } else if (vv.value.length <= 32) {
+                  // ECMA-262 §10.4.3.5 StringOwnPropertyKeys: concrete string own
+                  // keys are exact integer indices `"0".."len-1"` (enumerable)
+                  // plus non-enumerable `"length"`.
+                  const synFields = Object.create(null);
+                  for (let si = 0; si < vv.value.length; si++) {
+                    synFields[String(si)] = D.concrete(vv.value[si], 'string', loc, vv.labels);
+                  }
+                  if (m === 'getOwnPropertyNames') {
+                    synFields.length = D.concrete(vv.value.length, 'number', loc, vv.labels);
+                  }
+                  resolvedCells.push(Object.freeze({
+                    kind: 'object',
+                    fields: Object.freeze(synFields),
+                    nonEnum: m === 'getOwnPropertyNames' ? D.freezeSet(['length']) : undefined,
+                  }));
+                  resolvedVals.push(vv);
                 } else {
                   recordStrPrim(vv);
                 }
@@ -1603,7 +1620,12 @@ function createObjectBuiltins(deps) {
             let keyOrder = [];
             const valByKey = new Map();
             const maybeAbsentKeys = new Set();
-            let dynSrc = stringPrimCount > 0 ? D.opaque(stringPrimIds || [], 'String', loc, stringPrimLabels) : null;
+            let dynSrc = stringPrimCount > 0
+              ? D.withSanitizedFor(
+                D.opaque(stringPrimIds || [], 'String', loc, stringPrimLabels),
+                D.freezeSet(['!__proto__', '!constructor', '!prototype'])
+              )
+              : null;
             let dynKeySrc = dynSrc;
             let hasMaybeAbsent = (emptyPrimCount + stringPrimCount) > 0;
             let hasUnknownDyn = stringPrimCount > 0;

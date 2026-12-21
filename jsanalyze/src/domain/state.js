@@ -2528,6 +2528,15 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
   // under the exact same relational-diff guard as live registers.
   const exThrows = existing.throws || EMPTY_THROWS;
   const inThrows = incoming.throws || EMPTY_THROWS;
+  const canJoinPendingThrows = (va, vb) => {
+    if (canJoinNonRelational(va, vb)) return true;
+    return !!(samePath &&
+      !hasFormulaRec(va) && !hasFormulaRec(vb) &&
+      !(hasClosureRec(va) && hasClosureRec(vb)) &&
+      labelsEqual(va, vb) &&
+      sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor) &&
+      (leq(va, vb) || leq(vb, va)));
+  };
   const recordMetaDiff = (isPending, va, vb) => {
     totalDiffs++;
     if (totalDiffs === 1) {
@@ -2550,7 +2559,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
       }
     }
     if (isPending) {
-      if (!canJoinNonRelational(va, vb)) return false;
+      if (!canJoinPendingThrows(va, vb)) return false;
       if (!canMultiMerge()) return false;
       diffPending = true;
     } else {
@@ -2646,7 +2655,7 @@ function tryMergeVariantStates(existing, incoming, liveRegs, keepDeadRegs, noMer
       } else if (diffPending) {
         const pa = exThrows.pending || bottom();
         const pb = inThrows.pending || bottom();
-        if (!canJoinNonRelational(pa, pb)) return false;
+        if (!canJoinPendingThrows(pa, pb)) return false;
       } else if (diffField && diffField.isWholeCell) {
         const pairAnyPath = !!(diffField.allowAnyPath && entry.isWholeCell && entry.allowAnyPath && !diffReg && !diffPending && !diffMetaScalar);
         if (!diffField.labelsOk || !diffField.noCtrlDiff ||

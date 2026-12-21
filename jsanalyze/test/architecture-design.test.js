@@ -11148,6 +11148,357 @@ const tests = [
         'recursive dynamic-index array filler must preserve tainted element flow across widened meta.any');
     },
   },
+  {
+    name: 'design 80: Wave D94 field-granular summary footprints, throwing split isolation, disjunct/leq/throws compaction, §13.15.3 binary +, §23.2.5.1.3 TypedArray coercion, §23.1.3.1 opaque concat/slice, §7.2.15 singleton closures, & §10.4.3.5/§23.1.3.13 StringOwnPropertyKeys + allowlist narrowing',
+    async fn() {
+      const { SEMANTIC_FACETS } = require('../src/domain/product.js');
+
+      // 1. Throwing splitSummaries replay & cold-walk thrownHeap catch-block isolation
+      const rThrowSplit = await api.analyze(`
+        function checkedWrite(o, v) {
+          o.touched = v;
+          if (v === 'bad') throw new Error('boom');
+          return o.touched;
+        }
+        const a = { touched: 'init' };
+        checkedWrite(a, 'ok');
+        const b = { touched: 'init' };
+        try {
+          checkedWrite(b, Math.random() > 0.5 ? 'bad' : 'ok');
+        } catch (e) {
+          if (b.touched === 'bad') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rThrowSplit.taintFlows.length >= 1,
+        'catch block MUST observe pre-throw heap mutation from throwing split exit');
+
+      const rThrowSplitNoBleed = await api.analyze(`
+        function maybeThrow(o, flag) {
+          if (flag) {
+            o.slot = location.hash;
+            throw new Error('fail');
+          }
+          o.slot = 'safe';
+          return o.slot;
+        }
+        const warm = { slot: '' };
+        try { maybeThrow(warm, Math.random() > 0.5); } catch (e) {}
+        const clean = { slot: '' };
+        maybeThrow(clean, false);
+        document.body.innerHTML = clean.slot;
+      `, { z3: false });
+      assertEqual(rThrowSplitNoBleed.taintFlows.length, 0,
+        'normal exit on cached splitSummaries replay must NOT bleed throwing split mutation into normal continuation');
+
+      // 2. Field-granular summary read/write footprints & ctorReadLog propagation + adversarial invalidation
+      const rFieldGranularPreserves = await api.analyze(`
+        function touchA(o) { o.a = 'done'; return o.a; }
+        const o1 = { a: 'x', b: 'safe' };
+        touchA(o1);
+        const o2 = { a: 'x', b: location.hash };
+        touchA(o2);
+        const o3 = { a: 'x', b: 'clean' };
+        touchA(o3);
+        document.getElementById('clean').innerHTML = o3.b;
+        document.getElementById('tainted').innerHTML = o2.b;
+      `, { z3: false });
+      assertEqual(rFieldGranularPreserves.taintFlows.length, 1,
+        'field-granular summary replay must preserve untouched caller field o2.b taint and o3.b cleanliness');
+
+      const rFieldReadInvalidateAdv = await api.analyze(`
+        function readB(o) { return o.b; }
+        const r1 = readB({ a: 'x', b: 'safe' });
+        const r2 = readB({ a: 'x', b: location.hash });
+        if (r1 !== 'safe') document.body.innerHTML = location.hash;
+        document.getElementById('out').innerHTML = r2;
+      `, { z3: false });
+      assertEqual(rFieldReadInvalidateAdv.taintFlows.length, 1,
+        'reading mutated field o.b MUST invalidate field-granular summary cache and propagate taint');
+
+      const rFullScanInvalidateAdv = await api.analyze(`
+        function joinAll(o) {
+          let s = '';
+          for (const k in o) s += o[k];
+          return s;
+        }
+        const a = joinAll({ x: 'ok' });
+        const b = joinAll({ x: 'ok', y: location.hash });
+        document.getElementById('safe').innerHTML = a;
+        document.getElementById('unsafe').innerHTML = b;
+      `, { z3: false });
+      assertEqual(rFullScanInvalidateAdv.taintFlows.length, 1,
+        'for..in full scan MUST mark full cell read so added property y invalidates summary cache');
+
+      const rCtorReadLogAdv = await api.analyze(`
+        function Box(src) { this.val = src.secret; }
+        function wrapBox(src) { return new Box(src).val; }
+        const s1 = wrapBox({ tag: 1, secret: 'clean' });
+        const s2 = wrapBox({ tag: 1, secret: location.hash });
+        document.getElementById('safe').innerHTML = s1;
+        document.getElementById('unsafe').innerHTML = s2;
+      `, { z3: false });
+      assertEqual(rCtorReadLogAdv.taintFlows.length, 1,
+        'ctorReadLog MUST propagate field read of src.secret to enclosing wrapBox summary');
+
+      const rDeletePatchAdv = await api.analyze(`
+        function strip(o) { delete o.x; }
+        const a = { x: 'a', y: 'ok' };
+        strip(a);
+        const b = { x: 'b', y: 'ok' };
+        strip(b);
+        if (b.x === undefined) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rDeletePatchAdv.taintFlows.length >= 1,
+        'cached summary replay of delete o.x MUST propagate deletion onto caller object b');
+
+      // 3. Field-granular dynIdxSafeHit & escaping closure envSnapshot soundness
+      const rEscapingClosureAdv = await api.analyze(`
+        let msg = 'safe';
+        function makeGetter() { return function() { return msg; }; }
+        const getter = makeGetter();
+        msg = location.hash;
+        document.body.innerHTML = getter();
+      `, { z3: false });
+      assert(rEscapingClosureAdv.taintFlows.length >= 1,
+        'dead freshEnvSnapshot elimination MUST still let escaping closure observe post-mutation lexical binding');
+
+      const rFieldDynIdxSafe = await api.analyze(`
+        function touchOther(o) { o.other = 1; }
+        const o = { a: 'x', other: 0 };
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        touchOther({ a: 'y', other: 0 });
+        if (k === 'a' && typeof o[k] === 'string') {
+          touchOther(o);
+          if (typeof o[k] === 'number') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rFieldDynIdxSafe.taintFlows.length, 0,
+        'field-granular p:<cid>:<prop> dynIdx check must survive summary replay mutating unrelated property');
+
+      // 4. dynamicProtoChainIds.unbounded Proxy + indexKeyCouldBeSymbol + jsonDecoded/jsonOrProto multi-typeNames
+      const rProxyProtoAdv = await api.analyze(`
+        const p = new Proxy({}, {
+          get(target, prop) {
+            if (prop === Symbol.toStringTag) return 'TrapTag';
+            return target[prop];
+          },
+          has(target, prop) { return prop === Symbol.toStringTag; }
+        });
+        const o = Object.create(p);
+        if (Symbol.toStringTag in o) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rProxyProtoAdv.taintFlows.length >= 1,
+        'unbounded Proxy prototype chain MUST keep Symbol.toStringTag in o reachable');
+
+      const rSymKeyAdv = await api.analyze(`
+        const o = {};
+        const k = Math.random() > 0.5 ? Symbol.toStringTag : 'plain';
+        o[k] = 'Custom';
+        if (Symbol.toStringTag in o) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rSymKeyAdv.taintFlows.length >= 1,
+        'dynamic Symbol key write MUST keep Symbol.toStringTag in o reachable');
+
+      const opqJsonBase = Object.freeze(Object.assign({}, D.opaque([], 'String'), { jsonDecoded: true }));
+      const opqJsonProtoBase = Object.freeze(Object.assign({}, D.opaque([], 'String'), { jsonOrProto: true }));
+      const opqStrSym = Object.freeze(Object.assign({}, D.opaque([], null), {
+        typeNames: D.freezeSet(['String', 'Symbol']),
+      }));
+      const opqNumBig = Object.freeze(Object.assign({}, D.opaque([], null), {
+        typeNames: D.freezeSet(['Number', 'BigInt']),
+      }));
+      const opqStrNum = Object.freeze(Object.assign({}, D.opaque([], null), {
+        typeNames: D.freezeSet(['String', 'Number']),
+      }));
+      assertEqual(SEMANTIC_FACETS.jsonDecoded.merge(opqJsonBase, opqStrSym), false,
+        'multi-typeNames including Symbol cannot satisfy jsonDecoded');
+      assertEqual(SEMANTIC_FACETS.jsonOrProto.merge(opqJsonProtoBase, opqNumBig), false,
+        'multi-typeNames including BigInt cannot satisfy jsonOrProto');
+      assertEqual(SEMANTIC_FACETS.jsonDecoded.merge(opqJsonBase, opqStrNum), true,
+        'String|Number multi-typeNames preserves jsonDecoded');
+
+      // 5. Exact disjunct() compaction, leq(OneOf, Disjunct) transitivity, & same-path throws.pending subsumption
+      const opqVia = Object.freeze(Object.assign({}, D.opaque([], 'String'), {
+        _via: Object.freeze([{ target: 'Object.prototype', prop: 'x' }]),
+      }));
+      const compactedVia = D.disjunct([opqVia, D.concrete('hello', 'string')]);
+      assertEqual(compactedVia.kind, D.V.OPAQUE, 'clean Concrete(string) is subsumed by clean Opaque(String)');
+      assert(Array.isArray(compactedVia._via) && compactedVia._via.length === 1,
+        'disjunct() pure-Opaque subsumption must preserve _via provenance');
+
+      const taintedStr = D.concrete('x', 'string', [], ['url']);
+      const noAbsorbTainted = D.disjunct([D.opaque([], 'String'), taintedStr]);
+      assert(noAbsorbTainted.labels && noAbsorbTainted.labels.has('url'),
+        'disjunct() MUST preserve taint labels when compacting clean Opaque with tainted Concrete');
+
+      const oneOfMixed = D.oneOf([1, 5, 'x'], 'mixed');
+      const compactedInt = D.disjunct([D.interval(0, 10), oneOfMixed]);
+      assertEqual(D.leq(oneOfMixed, compactedInt), true,
+        'OneOf must be <= compacted Disjunct(Interval, OneOf)');
+      assertEqual(D.leq(D.oneOf([2, 'abc'], 'mixed'), D.disjunct([D.interval(0, 10), D.opaque([], 'String')])), true,
+        'leq(OneOf, Disjunct) must check each element across Disjunct variants');
+      assertEqual(D.leq(D.concrete(null), D.opaque([], null)), true,
+        'leq(Concrete(null), untyped Opaque(null)) must hold');
+      assertEqual(D.leq(D.oneOf([1, 'a', null]), D.opaque([], null)), true,
+        'leq(mixed OneOf, untyped Opaque(null)) must hold');
+      assertEqual(D.leq(D.interval(0, 10), D.opaque([], null)), true,
+        'leq(Interval, untyped Opaque(null)) must hold');
+
+      const rThrowSubsumed = await api.analyze(`
+        function failSub(cond) {
+          if (cond) throw location.hash;
+          throw 'fallback';
+        }
+        try { failSub(Math.random() > 0.5); }
+        catch (e) { document.body.innerHTML = e; }
+      `, { z3: false });
+      assert(rThrowSubsumed.taintFlows.length >= 1,
+        'same-path throws.pending subsumption merge MUST preserve taint');
+
+      // 6. ECMA-262 §13.15.3 binary + return typing (String | Number vs BigInt)
+      const rPlusType = await api.analyze(`
+        const x = JSON.parse(new URLSearchParams(location.search).get('x') || '0');
+        const r = x + 1;
+        if (typeof r === 'object' || typeof r === 'function' || typeof r === 'symbol' || typeof r === 'bigint' || typeof r === 'undefined') {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rPlusType.taintFlows.length, 0,
+        'ECMA-262 §13.15.3 binary + with numeric operand produces strictly String | Number');
+
+      const rPlusBigIntAdv = await api.analyze(`
+        const a = Math.random() > 0.5 ? 1n : 2n;
+        const b = a + 3n;
+        if (typeof b === 'bigint') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rPlusBigIntAdv.taintFlows.length >= 1,
+        'BigInt + BigInt MUST still remain bigint');
+
+      // 7. ECMA-262 §23.2.5.1.3 / §10.4.5.15 new TypedArray(arr) & TypedArray.from element coercion
+      const rTypedArrayCoerce = await api.analyze(`
+        const u1 = new Uint8Array([{ a: 1 }, '42']);
+        const u2 = Uint8Array.from([{ b: 2 }, '9']);
+        if (typeof u1[0] === 'object' || typeof u1[1] === 'string' || typeof u2[0] === 'object' || typeof u2[1] === 'string') {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rTypedArrayCoerce.taintFlows.length, 0,
+        'new Uint8Array(arr) and Uint8Array.from(arr) must coerce elements to numbers, never raw objects or strings');
+
+      const rTypedArrayTaintAdv = await api.analyze(`
+        const u = Uint8Array.from([location.hash.charCodeAt(0)]);
+        document.body.innerHTML = String.fromCharCode(u[0]);
+      `, { z3: false });
+      assert(rTypedArrayTaintAdv.taintFlows.length >= 1,
+        'TypedArray.from element coercion MUST preserve taint labels through String.fromCharCode');
+
+      // 8. ECMA-262 §23.1.3.1 / §23.1.3.26 opaque Array.prototype.concat / slice jsonOrProto preservation
+      const rOpaqueConcatClean = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '[]');
+        if (Array.isArray(j)) {
+          const c = j.concat([1, 2]);
+          const s = j.slice(0);
+          if ((Symbol.toStringTag in c) || (Symbol.toStringTag in s)) {
+            document.body.innerHTML = location.hash;
+          }
+        }
+      `, { z3: false });
+      assertEqual(rOpaqueConcatClean.taintFlows.length, 0,
+        'untampered opaque Array.prototype.concat and slice preserve jsonOrProto');
+
+      const rOpaqueConcatTaintAdv = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '[]');
+        if (Array.isArray(j)) {
+          const c = j.concat([location.hash]);
+          document.body.innerHTML = c[c.length - 1] || '';
+        }
+      `, { z3: false });
+      assert(rOpaqueConcatTaintAdv.taintFlows.length >= 1,
+        'opaque Array.prototype.concat MUST still propagate taint from concatenated arguments');
+
+      // 9. ECMA-262 §10.1.8.1 / §10.4.5 readExactVariantProp own-property shadowing & TypedArray non-index isolation
+      const rOwnShadowAndTa = await api.analyze(`
+        const proto = Math.random() > 0.5 ? { tag: 'evil' } : Object.create(null);
+        const o = Object.create(proto);
+        o.tag = 'safe';
+        if (o.tag !== 'safe') document.body.innerHTML = location.hash;
+        const u = new Uint8Array(4);
+        const idx = Number(new URLSearchParams(location.search).get('i') || '0');
+        u[idx] = 7;
+        u.label = 'ok';
+        if (typeof u.label === 'number') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rOwnShadowAndTa.taintFlows.length, 0,
+        'own property shadows dynamic prototype and TypedArray indexed meta.any does not leak into non-index properties');
+
+      // 10. ECMA-262 §7.2.15 verified singleton Closure identity narrowing + loop-allocated adversarial control
+      const rSingletonClosure = await api.analyze(`
+        function safeHelper() { return 'ok'; }
+        function otherHelper() { return location.hash; }
+        const fn = Math.random() > 0.5 ? safeHelper : otherHelper;
+        if (fn === safeHelper) {
+          document.body.innerHTML = fn();
+        }
+      `, { z3: false });
+      assertEqual(rSingletonClosure.taintFlows.length, 0,
+        'verified singleton closure equality fn === safeHelper must narrow Disjunct to safeHelper');
+
+      const rLoopClosureAdv = await api.analyze(`
+        const fns = [];
+        for (let i = 0; i < 2; i++) {
+          fns.push(function() { return i; });
+        }
+        if (fns[0] !== fns[1]) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rLoopClosureAdv.taintFlows.length >= 1,
+        'loop-allocated closures MUST NOT be treated as singletons (fns[0] !== fns[1] stays reachable)');
+
+      // 11. ECMA-262 §10.4.3.5 StringOwnPropertyKeys & §23.1.3.13 refineByConcreteAllowlist + tainted allowlist control
+      const rStrKeysAllowlist = await api.analyze(`
+        const obj = Math.random() > 0.5 ? { safeProp: 1 } : '';
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const keys = Object.getOwnPropertyNames(obj);
+        if (keys.indexOf(k) !== -1) {
+          const dst = {};
+          if (dst[k]) dst[k].banner = location.hash;
+          document.body.innerHTML = ({}).banner || '';
+        }
+      `, { z3: false });
+      assertEqual(rStrKeysAllowlist.taintFlows.length, 0,
+        'StringOwnPropertyKeys + refineByConcreteAllowlist must narrow k to {safeProp, length} and exclude __proto__');
+
+      const rTaintedAllowlistAdv = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('x') || '';
+        const allow = ['<img src=x onerror=alert(1)>'];
+        if (allow.includes(raw)) {
+          document.body.innerHTML = raw;
+        }
+      `, { z3: false });
+      assert(rTaintedAllowlistAdv.taintFlows.length >= 1,
+        'refineByConcreteAllowlist MUST preserve taint labels so dangerous allowlisted values still flag DOM XSS');
+
+      const rInAllowlistPreservesExcl = await api.analyze(`
+        const raw = new URLSearchParams(location.search).get('ptr') || '/banner';
+        const val = new URLSearchParams(location.search).get('val') || '';
+        const parts = raw.substring(1).split('/');
+        let cur = {};
+        let last = parts[0];
+        for (let i = 0; i < parts.length - 1; i++) {
+          const seg = parts[i];
+          if (seg === '__proto__' || seg === 'constructor' || seg === 'prototype') continue;
+          last = parts[i + 1];
+          if (!(seg in cur)) cur[seg] = {};
+          cur = cur[seg];
+        }
+        cur[last] = val;
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rInAllowlistPreservesExcl.taintFlows.length, 0,
+        'refineByConcreteAllowlist on (seg in cur) must NOT re-introduce excluded __proto__/constructor/prototype keys');
+    },
+  },
 ];
 
 module.exports = { tests };
