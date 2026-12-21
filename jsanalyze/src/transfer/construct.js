@@ -3214,14 +3214,14 @@ function createConstruct(deps) {
       }
       if (allHaveCell && shapeGroups.size > 1) {
         let escaped = false;
+        const seenRefs = new Set();
         const valRefsObj = (rootVal) => {
-          if (!rootVal) return false;
+          if (!rootVal || seenRefs.has(rootVal)) return false;
           const stack = [rootVal];
-          const seen = new Set();
           while (stack.length > 0) {
             const v = stack.pop();
-            if (!v || typeof v !== 'object' || seen.has(v)) continue;
-            seen.add(v);
+            if (!v || typeof v !== 'object' || seenRefs.has(v)) continue;
+            seenRefs.add(v);
             if (v.kind === D.V.OBJECT && v.objId === objId) return true;
             if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
               for (let i = 0; i < v.variants.length; i++) stack.push(v.variants[i]);

@@ -87,8 +87,8 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CSS,
+  T_WS, T_NUM, T_IDENT_WS, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
@@ -98,6 +98,13 @@ const {
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
   mergePositional: _mergePositional, leqPositional: _leqPositional, htmlTrusted,
 } = require("./domain/positional-facts.js");
+
+// ECMA-262 §15.1 FormalParameters bare-identifier-plus-whitespace alphabet:
+// `[A-Za-z0-9_$\s]`. Any string whose characters lie strictly inside this set
+// contains zero punctuation (`=`, `(`, `)`, `{`, `}`, `[`, `]`, `,`, `;`, `/`,
+// quotes, backticks, `.`) and therefore when parsed as `FormalParameters` can
+// ONLY parse as a single `BindingIdentifier` or throw `SyntaxError`.
+const JS_IDENT_WS_SET = RX.csUnion(RX.CS_WORD, RX.csUnion(RX.csFromChars('$'), RX.CS_SPACE));
 
 function mergePositional(a, b, base, db) {
   return _mergePositional(a, b, base, db || DEFAULT_TYPEDB);
@@ -118,7 +125,11 @@ function closeAtom(tokens) {
     for (let i = 0; i < CHAR_TOKENS.length; i++) set.add(charToken(CHAR_TOKENS[i]));
     set.add(T_WS);
     set.add(C_CODE);
+    set.add(C_CODE_PARAM);
     set.add(C_CSS);
+  }
+  if (set.has(T_IDENT_WS)) {
+    set.add(C_CODE_PARAM);
   }
   // HTML: an atom in the data state.
   if (inertAsText(set) || set.has(T_MARKUP)) {
@@ -150,6 +161,7 @@ function charSetTokens(charSet) {
   for (let i = 0; i < WS_CHARS.length; i++) if (RX.csHas(charSet, WS_CHARS.charCodeAt(i))) ws = true;
   if (!ws) tokens.add(T_WS);
   if (RX.csSubset(charSet, RX.CS_DIGIT)) tokens.add(T_NUM);
+  if (RX.csSubset(charSet, JS_IDENT_WS_SET)) tokens.add(T_IDENT_WS);
   return tokens;
 }
 
@@ -164,6 +176,7 @@ function factsFromLiterals(literals) {
   if (!Array.isArray(literals) || literals.length === 0) return null;
   const tokens = new Set();
   let allNum = true;
+  let allIdentWs = true;
   let allAscii = true;
   let present = '';
   let ws = false;
@@ -179,6 +192,7 @@ function factsFromLiterals(literals) {
     if (!(typeof v === 'number' && Number.isFinite(v)) && typeof v !== 'boolean' && !/^\d+$/.test(s)) {
       allNum = false;
     }
+    if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
     if (!urlPrefixIsAscii(s)) allAscii = false;
     states.add(urlRun('0', s));
   }
@@ -187,6 +201,7 @@ function factsFromLiterals(literals) {
   }
   if (!ws) tokens.add(T_WS);
   if (allNum) tokens.add(T_NUM);
+  if (allIdentWs) tokens.add(T_IDENT_WS);
   if (allAscii) tokens.add(U_ASCII);
   return closeAtomWithUrlStates(tokens, states);
 }
@@ -696,6 +711,7 @@ function concatPair(db, da, dbb) {
         if (litText.indexOf(WS_CHARS[i]) !== -1) { out.delete(T_WS); break; }
       }
       if (!/^[0-9]*$/.test(litText)) out.delete(T_NUM);
+      if (!/^[\w$\s]*$/.test(litText)) out.delete(T_IDENT_WS);
       if (litText.indexOf('&') !== -1) out.delete(T_ENT);
       out.add(T_ATOM);
     }
@@ -817,6 +833,14 @@ function concatPair(db, da, dbb) {
   // --- Code / CSS -----------------------------------------------------
   if (attackerNum || ((!ta || (fa && fa.has(C_CODE))) && (!tb || (fb && fb.has(C_CODE))))) {
     out.add(C_CODE);
+  }
+  const pieceIdentWs = (d, isT, f) => {
+    if (isT) return !!(f && f.has(C_CODE_PARAM));
+    if (d.k === 'lit') return /^[\w$\s]*$/.test(d.text);
+    return false;
+  };
+  if (pieceIdentWs(da, ta, fa) && pieceIdentWs(dbb, tb, fb)) {
+    out.add(C_CODE_PARAM);
   }
   if (attackerNum || ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS))))) {
     out.add(C_CSS);
@@ -1047,6 +1071,7 @@ function joinFacts(db, parts, sepValue, exact) {
   let content;                 // undefined until the first tainted piece
   let allHtml = true;
   let allNum = true;
+  let allIdentWs = true;
   let allAtom = true;
   let anyTainted = false;
   let anyBuilt = false;
@@ -1065,17 +1090,20 @@ function joinFacts(db, parts, sepValue, exact) {
         else { for (const t of Array.from(content)) if (!mine.has(t)) content.delete(t); }
         if (!(f && f.has(C_HTML) && findPrefixed(f, H_PREFIX) === 'data')) allHtml = false;
         if (!(f && f.has(T_NUM))) allNum = false;
+        if (!(f && f.has(C_CODE_PARAM))) allIdentWs = false;
         if (!(f && f.has(T_ATOM))) allAtom = false;
       } else if (d.k === 'lit') {
         const end = htmlRun(db, HTML_DATA, d.text, null);
         if (end.k !== 'data' || end.fo) allHtml = false;
         if (/[<>"'`\/\\=]/.test(d.text)) allAtom = false;
+        if (!/^[\w$\s]*$/.test(d.text)) allIdentWs = false;
         if (content !== undefined) dropTokensViolatedBy(content, d.text);
         literalTexts.push(d.text);
       } else if (d.built) {
         // A built untainted piece must itself be a complete fragment.
         if (!(d.h.k === 'data' && !d.h.fo)) allHtml = false;
         allAtom = false;
+        allIdentWs = false;
         anyBuilt = true;
         if (builtContent === null) builtContent = new Set(d.content);
         else {
@@ -1083,6 +1111,7 @@ function joinFacts(db, parts, sepValue, exact) {
         }
       } else {
         allAtom = false;
+        allIdentWs = false;
       }
     }
   };
@@ -1102,7 +1131,8 @@ function joinFacts(db, parts, sepValue, exact) {
   const out = new Set(content);
   if (allAtom) out.add(T_ATOM);
   if (allHtml) { out.add(C_HTML); out.add(H_PREFIX + 'data'); }
-  if (allNum && out.has(T_NUM)) { out.add(C_CODE); out.add(C_CSS); }
+  if (allNum && out.has(T_NUM)) { out.add(C_CODE); out.add(C_CODE_PARAM); out.add(C_CSS); }
+  if (allIdentWs && out.has(T_IDENT_WS)) out.add(C_CODE_PARAM);
   return freeze(out);
 }
 
@@ -1196,7 +1226,8 @@ function propagate(mode, facts) {
       content.add(C_HTML);
       content.add(H_PREFIX + 'data');
     }
-    if (content.has(T_NUM)) { content.add(C_CODE); content.add(C_CSS); }
+    if (content.has(T_NUM)) { content.add(C_CODE); content.add(C_CODE_PARAM); content.add(C_CSS); }
+    if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
     return freeze(content);
   }
   if (mode === 'repeat') {
@@ -1216,7 +1247,10 @@ function propagate(mode, facts) {
         content.add('!str:' + kn);
       }
     }
-    if (!facts.has(T_ATOM)) return freeze(content);
+    if (!facts.has(T_ATOM)) {
+      if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
+      return freeze(content);
+    }
     return closeAtom(content);
   }
   return null;
@@ -1276,6 +1310,7 @@ function replaceFacts(facts, removed, replacements, global) {
     if ((has(T_WS) || wsRemoved) && !wsInRepl) out.add(T_WS);
   }
   if (has(T_NUM) && repls.every(r => /^[0-9]*$/.test(r))) out.add(T_NUM);
+  if (has(T_IDENT_WS) && !hasDollar && repls.every(r => /^[\w$\s]*$/.test(r))) out.add(T_IDENT_WS);
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals
@@ -1412,6 +1447,7 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
       if ((has(T_WS) || wsRemoved) && rvContent.has(T_WS)) out.add(T_WS);
     }
     if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
+    if (has(T_IDENT_WS) && rvContent.has(T_IDENT_WS)) out.add(T_IDENT_WS);
     const ampHandled = has(T_ENT) || has(charToken('&')) ||
       (isGlobal && removed !== null && removed.indexOf('&') !== -1);
     if (ampHandled && !out.has(charToken('&'))) {
@@ -1459,6 +1495,7 @@ function requiredClass(db, sinkInfo, targetType) {
   if (exploit === 'meta-refresh') return [charToken(':')];
   if ((type === 'url' || type === 'navigation') && exploit === 'url-script') return [C_ORIGIN];
   if (type === 'url' || type === 'navigation') return [C_URL, C_NAV];
+  if (type === 'code' && sinkInfo.formalParam) return [C_CODE, C_CODE_PARAM];
   if (type === 'html') {
     const raw = db && db.rawTextElementSinks;
     if (raw && targetType && Object.prototype.hasOwnProperty.call(raw, targetType)) return [raw[targetType]];
@@ -1501,8 +1538,8 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CSS,
+  T_WS, T_NUM, T_IDENT_WS, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
   // URL automaton
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary,

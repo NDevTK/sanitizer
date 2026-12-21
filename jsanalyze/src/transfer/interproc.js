@@ -213,6 +213,32 @@ function rollbackCtxForRecPass(ctx, snap) {
   }
 }
 
+const _valHasRefinedPropsCache = new WeakMap();
+function valueHasRefinedProps(root) {
+  if (!root || typeof root !== 'object') return false;
+  if (root.refinedProps) return true;
+  if (root.kind !== D.V.DISJUNCT) return false;
+  const hit = _valHasRefinedPropsCache.get(root);
+  if (hit !== undefined) return hit;
+  const st = [root];
+  const seen = new Set();
+  let found = false;
+  while (st.length > 0) {
+    const v = st.pop();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    if (v.refinedProps) { found = true; break; }
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      const subHit = _valHasRefinedPropsCache.get(v);
+      if (subHit === true) { found = true; break; }
+      if (subHit === false) continue;
+      for (let i = 0; i < v.variants.length; i++) st.push(v.variants[i]);
+    }
+  }
+  _valHasRefinedPropsCache.set(root, found);
+  return found;
+}
+
 // Compact iterative signature of flow-attribution metadata (`provenance`,
 // `_via`, `assumptionIds`, `blobInfo`) excluded from `valueFingerprint(..., true)`.
 // Used exclusively to validate `exactFlowOnly` cached summaries whose callee
@@ -3458,7 +3484,8 @@ function createInterproc(deps) {
       }
     };
     const argIntrinsicIds = new Set();
-    const seenIntrinsicClosures = new Set();
+    const seenIntrinsicRootVals = new Set();
+    const seenIntrinsicCapVals = new Set();
     const seenIntrinsicCells = new Set();
     const collectIntrinsicIds = (v, allowClosureCell, allowClosureCaptures, prefix) => {
       if (!v) return;
@@ -3487,13 +3514,17 @@ function createInterproc(deps) {
           argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
         }
       } else if (allowClosureCaptures && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-        if (seenIntrinsicClosures.has(v)) return;
-        seenIntrinsicClosures.add(v);
+        const seenMap = pfx === 'cap:' ? seenIntrinsicCapVals : seenIntrinsicRootVals;
+        if (seenMap.has(v)) return;
+        seenMap.add(v);
         for (let ci = 0; ci < v.captures.length; ci++) {
           const cap = v.captures[ci];
           if (cap && cap.value) collectIntrinsicIds(cap.value, true, true, 'cap:');
         }
       } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        const seenMap = pfx === 'cap:' ? seenIntrinsicCapVals : seenIntrinsicRootVals;
+        if (seenMap.has(v)) return;
+        seenMap.add(v);
         for (let vi = 0; vi < v.variants.length; vi++) {
           collectIntrinsicIds(v.variants[vi], allowClosureCell, allowClosureCaptures, pfx);
         }
@@ -4316,23 +4347,7 @@ function createInterproc(deps) {
     // so unrelated opaque-property writes elsewhere in the program do not bust
     // every function summary cache. On cache hits whose cached walk bumped
     // `_mutCount`, bump `_mutCount` on replay so caller `refinedProps` stay sound.
-    const valHasRefinedProps = (root) => {
-      if (!root || !ctx._hasRefinements) return false;
-      if (root.refinedProps) return true;
-      if (root.kind !== D.V.DISJUNCT) return false;
-      const st = [root];
-      const seen = new Set();
-      while (st.length > 0) {
-        const v = st.pop();
-        if (!v || seen.has(v)) continue;
-        seen.add(v);
-        if (v.refinedProps) return true;
-        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-          for (let i = 0; i < v.variants.length; i++) st.push(v.variants[i]);
-        }
-      }
-      return false;
-    };
+    const valHasRefinedProps = (root) => !!(ctx._hasRefinements && valueHasRefinedProps(root));
     const liveRefPropsFp = (root) => {
       if (!root || !ctx._hasRefinements) return '';
       const parts = [];
@@ -5521,6 +5536,7 @@ function createInterproc(deps) {
             const aid = calleeFreshArgsIds[ai];
             if (ctx._activeArgsCount && ctx._activeArgsCount.get(aid) > 0) continue;
             if (ctx._escapedArgsIds && ctx._escapedArgsIds.has(aid)) continue;
+            if (D.overlayGetRaw(rawPreCallHeap, aid) !== undefined) continue;
             freshArgsSet.add(aid);
           }
         }
@@ -5541,6 +5557,8 @@ function createInterproc(deps) {
             const postVal = D.overlayGetRaw(postH, dk);
             const isFreshLocal = canReclaimFresh && preVal === undefined && postVal &&
               !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:') &&
+              !dk.startsWith('O:fn:') && !dk.startsWith('O:bfn:') && !dk.startsWith('O:cls:') &&
+              !dk.endsWith(':proto') &&
               postVal.kind !== 'ClosureCell' && postVal.kind !== 'Env' && postVal.kind !== 'Generator' &&
               !(ctx._escapedObjIds && ctx._escapedObjIds.has(dk)) &&
               !(ctx._activeArgsCount && ctx._activeArgsCount.get(dk) > 0) &&
@@ -5555,6 +5573,17 @@ function createInterproc(deps) {
         classifyDelta(exitDeltaKeys, rawExitHeap);
         classifyDelta(thrownDeltaKeys, rawThrownHeap);
         if (candDead.size > 0) {
+          // Every `dk` in `candDead` was absent from `rawPreCallHeap`.
+          // If its implicit `:proto` sibling already existed in `rawPreCallHeap`,
+          // that pre-existing cell is live in the caller so `dk` must stay live.
+          for (const dk of candDead) {
+            if (dk.endsWith(':proto')) {
+              const baseId = dk.slice(0, -6);
+              if (D.overlayGetRaw(rawPreCallHeap, baseId) !== undefined) markLiveId(dk);
+            } else if (D.overlayGetRaw(rawPreCallHeap, dk + ':proto') !== undefined) {
+              markLiveId(dk);
+            }
+          }
           const seenVals = new Set();
           const scanLiveVal = (root) => {
             if (!root || seenVals.has(root)) return;
@@ -5569,8 +5598,9 @@ function createInterproc(deps) {
               if (v.boundCall) {
                 if (v.boundCall.target) stk.push(v.boundCall.target);
                 if (v.boundCall.thisArg) stk.push(v.boundCall.thisArg);
-                if (Array.isArray(v.boundCall.boundArgs)) {
-                  for (let bi = 0; bi < v.boundCall.boundArgs.length; bi++) stk.push(v.boundCall.boundArgs[bi]);
+                const bArgs = v.boundCall.boundArgs || v.boundCall.args;
+                if (Array.isArray(bArgs)) {
+                  for (let bi = 0; bi < bArgs.length; bi++) stk.push(bArgs[bi]);
                 }
               }
               if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
@@ -5580,6 +5610,9 @@ function createInterproc(deps) {
                   const cap = v.captures[ci];
                   if (cap) {
                     if (cap.envCellId) markLiveId(cap.envCellId);
+                    if (cap.envCellIds) {
+                      for (const eid of cap.envCellIds) markLiveId(eid);
+                    }
                     if (cap.value) stk.push(cap.value);
                   }
                 }
@@ -5600,6 +5633,9 @@ function createInterproc(deps) {
               const cap = closureCaptures[ci];
               if (!cap) continue;
               if (cap.envCellId) markLiveId(cap.envCellId);
+              if (cap.envCellIds) {
+                for (const eid of cap.envCellIds) markLiveId(eid);
+              }
               if (cap.value) scanLiveVal(cap.value);
               if (cap.innerReg != null) scanLiveVal(D.getReg(calleeInit, cap.innerReg));
             }
@@ -5675,15 +5711,19 @@ function createInterproc(deps) {
               const protoId = id + ':proto';
               if (candDead.has(protoId)) markLiveId(protoId);
             }
+            // Any cell identical to its frozen `rawPreCallHeap` snapshot cannot
+            // reference a fresh cell in `candDead` (absent from `rawPreCallHeap`),
+            // and every modified pre-entry cell is already seeded in `rootIds`.
+            const preC = D.overlayGetRaw(rawPreCallHeap, id);
             const ec = rawExitHeap ? D.overlayGetRaw(rawExitHeap, id) : undefined;
             const tc = rawThrownHeap ? D.overlayGetRaw(rawThrownHeap, id) : undefined;
-            if (ec) scanCellObj(ec);
-            if (tc && tc !== ec) scanCellObj(tc);
+            if (ec && ec !== preC) scanCellObj(ec);
+            if (tc && tc !== ec && tc !== preC) scanCellObj(tc);
             if (Array.isArray(calleeResult.exitVariants)) {
               for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
                 const ev = calleeResult.exitVariants[vi];
                 const vc = (ev && ev.heap) ? D.overlayGetRaw(ev.heap, id) : undefined;
-                if (vc && vc !== ec && vc !== tc) scanCellObj(vc);
+                if (vc && vc !== ec && vc !== tc && vc !== preC) scanCellObj(vc);
               }
             }
           }
@@ -6629,10 +6669,10 @@ function createInterproc(deps) {
           if (!thrownSafeForSplit && siteSplitEligible && thrownAllLocalKinds && thrownHeapKeys && thrownHeapKeys.length > 0) {
             const inputOids = new Set();
             const qOids = [];
+            const seenV = new Set();
             const pushValOids = (root) => {
-              if (!root) return;
+              if (!root || seenV.has(root)) return;
               const stk = [root];
-              const seenV = new Set();
               while (stk.length > 0) {
                 const v = stk.pop();
                 if (!v || seenV.has(v)) continue;

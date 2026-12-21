@@ -2186,7 +2186,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           // or `JSON.parse(atob(location.hash.slice(1)))`), allocate a virtual
           // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
           // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
-          let out = D.opaque(reached.chainIds, 'Object', loc, reached.labels);
+          let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true }));
           if (v && v.formula && v.labels && v.labels.size > 0) {
             const argSymMeta = (v.formula.symName && ctx._symbolTable)
               ? ctx._symbolTable[v.formula.symName]

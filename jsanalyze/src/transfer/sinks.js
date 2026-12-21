@@ -1129,6 +1129,15 @@ function createSinks(deps) {
       }
       // Per-argument sinks: check each descriptor's `args[i].sink`
       // and conditional `args[i].sinkIfArgEquals` (`setAttribute`).
+      // Per ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`), for dynamic
+      // `Function` / `AsyncFunction` / `GeneratorFunction` /
+      // `AsyncGeneratorFunction` calls with fixed arity (`!hasSpread`),
+      // arguments `0 .. argValues.length - 2` are parsed strictly as
+      // `FormalParameters` while only the last argument is `FunctionBody`.
+      const isFnCtor = !!(desc.effect && desc.effect.kind === 'code-eval' &&
+        desc.effect.form === 'function-ctor');
+      const hasSpread = !!(instr && instr.spreadAt && instr.spreadAt.size > 0);
+      const isFormalParamArg = (idx) => isFnCtor && !hasSpread && idx < argValues.length - 1;
       const coveredIndices = new Set();
       if (desc.args && Array.isArray(desc.args)) {
         for (let i = 0; i < desc.args.length && i < argValues.length; i++) {
@@ -1153,6 +1162,7 @@ function createSinks(deps) {
                   prop: sinkProp + '.arg' + i,
                   exploit: effExploit,
                 };
+                if (isFormalParamArg(i)) sinkInfo.formalParam = true;
                 emitTaintFlow(ctx, sinkInfo, loc, arg, targetType);
               }
             }
@@ -1220,12 +1230,14 @@ function createSinks(deps) {
             if (coveredIndices.has(i)) continue;
             const arg = argValues[i];
             if (!arg || !arg.labels || arg.labels.size === 0) continue;
-            emitTaintFlow(ctx, {
+            const restSinkInfo = {
               type: desc.restSink.sink,
               severity,
               prop: sinkProp + '.arg' + i,
               exploit: desc.restSink.exploit || null,
-            }, loc, arg, targetType);
+            };
+            if (isFormalParamArg(i)) restSinkInfo.formalParam = true;
+            emitTaintFlow(ctx, restSinkInfo, loc, arg, targetType);
           }
         }
       }

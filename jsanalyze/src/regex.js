@@ -2892,14 +2892,155 @@ function createBoundedMatcher(parsed, subject, stepBudget) {
   return { ok: true, matcher };
 }
 
+// Iterative post-order computation of mandatory literal prefix and suffix
+// matched by a regex AST node (ECMA-262 §22.2.2). Respects `/i` by only
+// treating case-invariant characters (`ch.toLowerCase() === ch.toUpperCase()`)
+// as literal affixes under ignoreCase. Capped at 16 chars per affix to keep
+// repeated quantifiers bounded.
+function nodeLiteralAffixes(root, flags) {
+  if (!root) return { prefix: '', suffix: '', exact: false };
+  const ignoreCase = !!(flags && (typeof flags === 'string'
+    ? flags.indexOf('i') !== -1
+    : (flags.i || flags.ignoreCase)));
+  const MAX_AFFIX = 16;
+  const results = new WeakMap();
+  const stack = [{ node: root, visited: false }];
+  const lcp = (a, b) => {
+    const n = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    return a.slice(0, i);
+  };
+  const lcs = (a, b) => {
+    const n = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < n && a.charCodeAt(a.length - 1 - i) === b.charCodeAt(b.length - 1 - i)) i++;
+    return i === 0 ? '' : a.slice(a.length - i);
+  };
+  const literalChar = (cp) => {
+    if (typeof cp !== 'number' || cp < 0 || cp > 0xFFFF) return null;
+    if (ignoreCase) {
+      if (cp >= 0x80 || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) return null;
+    }
+    return String.fromCharCode(cp);
+  };
+  const EMPTY = { prefix: '', suffix: '', exact: false };
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const node = item.node;
+    if (!node) continue;
+    if (!item.visited) {
+      stack.push({ node, visited: true });
+      if (node.type === 'seq' && Array.isArray(node.items)) {
+        for (let i = node.items.length - 1; i >= 0; i--) stack.push({ node: node.items[i], visited: false });
+      } else if (node.type === 'alt' && Array.isArray(node.alts)) {
+        for (let i = node.alts.length - 1; i >= 0; i--) stack.push({ node: node.alts[i], visited: false });
+      } else if ((node.type === 'group' || node.type === 'quant') && node.body) {
+        stack.push({ node: node.body, visited: false });
+      }
+      continue;
+    }
+    let res = EMPTY;
+    if (node.type === 'char') {
+      const ch = literalChar(node.cp);
+      res = ch !== null ? { prefix: ch, suffix: ch, exact: true } : EMPTY;
+    } else if (node.type === 'class' && !node.negated && Array.isArray(node.set) &&
+        node.set.length === 1 && node.set[0][0] === node.set[0][1]) {
+      const ch = literalChar(node.set[0][0]);
+      res = ch !== null ? { prefix: ch, suffix: ch, exact: true } : EMPTY;
+    } else if (node.type === 'assert' || node.type === 'look') {
+      res = { prefix: '', suffix: '', exact: true };
+    } else if (node.type === 'group') {
+      res = (node.body && results.get(node.body)) || EMPTY;
+    } else if (node.type === 'seq') {
+      const items = node.items || [];
+      let prefix = '';
+      let exact = true;
+      for (let i = 0; i < items.length; i++) {
+        const r = results.get(items[i]) || EMPTY;
+        if (prefix.length < MAX_AFFIX && r.prefix) {
+          prefix = (prefix + r.prefix).slice(0, MAX_AFFIX);
+        }
+        if (!r.exact) { exact = false; break; }
+      }
+      let suffix = '';
+      if (exact) {
+        suffix = prefix;
+      } else {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const r = results.get(items[i]) || EMPTY;
+          if (suffix.length < MAX_AFFIX && r.suffix) {
+            const combined = r.suffix + suffix;
+            suffix = combined.length > MAX_AFFIX ? combined.slice(combined.length - MAX_AFFIX) : combined;
+          }
+          if (!r.exact) break;
+        }
+      }
+      res = { prefix, suffix, exact };
+    } else if (node.type === 'alt') {
+      const alts = node.alts || [];
+      if (alts.length > 0) {
+        const r0 = results.get(alts[0]) || EMPTY;
+        let prefix = r0.prefix;
+        let suffix = r0.suffix;
+        let allExactSame = r0.exact;
+        for (let i = 1; i < alts.length; i++) {
+          const ri = results.get(alts[i]) || EMPTY;
+          prefix = lcp(prefix, ri.prefix);
+          suffix = lcs(suffix, ri.suffix);
+          if (!ri.exact || ri.prefix !== r0.prefix) allExactSame = false;
+        }
+        res = { prefix, suffix, exact: allExactSame };
+      }
+    } else if (node.type === 'quant') {
+      const body = (node.body && results.get(node.body)) || EMPTY;
+      const min = typeof node.min === 'number' ? node.min : 0;
+      const max = typeof node.max === 'number' ? node.max : Infinity;
+      if (min === 0 && max === 0) {
+        res = { prefix: '', suffix: '', exact: true };
+      } else if (min >= 1) {
+        if (body.exact && body.prefix.length > 0) {
+          const repCount = Math.min(min, Math.ceil(MAX_AFFIX / body.prefix.length));
+          const rep = body.prefix.repeat(repCount);
+          const pre = rep.slice(0, MAX_AFFIX);
+          const suf = rep.length > MAX_AFFIX ? rep.slice(rep.length - MAX_AFFIX) : rep;
+          res = { prefix: pre, suffix: suf, exact: min === max && rep.length <= MAX_AFFIX };
+        } else if (body.exact && body.prefix === '') {
+          res = { prefix: '', suffix: '', exact: true };
+        } else {
+          res = { prefix: body.prefix, suffix: body.suffix, exact: false };
+        }
+      }
+    }
+    results.set(node, res);
+  }
+  return results.get(root) || EMPTY;
+}
+
+function flagsToString(flags) {
+  if (typeof flags === 'string') return flags;
+  if (!flags || typeof flags !== 'object') return '';
+  let out = '';
+  if (flags.d) out += 'd';
+  if (flags.g) out += 'g';
+  if (flags.i) out += 'i';
+  if (flags.m) out += 'm';
+  if (flags.s) out += 's';
+  if (flags.u) out += 'u';
+  if (flags.v) out += 'v';
+  if (flags.y) out += 'y';
+  return out;
+}
+
 module.exports = {
   parseRegex,
   parseValue,
   parseFlags,
+  flagsToString,
   regexSourceOf,
   // character sets
   csNormalize, csFromChars, csUnion, csNegate, csHas, csSize, csIntersects, csSubset,
-  CS_DIGIT, CS_WORD,
+  CS_DIGIT, CS_WORD, CS_SPACE,
   // queries
   atomSet,
   globalRemovedCharSet,
@@ -2917,6 +3058,7 @@ module.exports = {
   guardSummary,
   isStateful,
   captureGroups,
+  nodeLiteralAffixes,
   executionProfile,
   estimatedSteps,
   isSuffixInsensitive,

@@ -648,8 +648,16 @@ async function applyCall(ctx, state, instr) {
     if (builtinRes.mayThrow) nextSt = markMayThrow(nextSt);
     if (builtinRes.splitOutputs && builtinRes.splitOutputs.length >= 2) {
       ctx._callSplitStates = builtinRes.splitOutputs.map(o => {
-        let s = o.state;
-        if (builtinRes.mayThrow) s = markMayThrow(s);
+        const armBase = D.freezeState(o.state);
+        if (o.threw) {
+          const ev = o.thrownValue || D.opaque([], 'TypeError', loc);
+          let ts = D.addPendingThrown(armBase, ev);
+          ts = D.setDefiniteThrow(ts, true);
+          return D.setReg(ts, instr.dest, D.bottom());
+        }
+        let s = armBase;
+        const mThrow = o.mayThrow !== undefined ? o.mayThrow : builtinRes.mayThrow;
+        if (mThrow) s = markMayThrow(s);
         return D.setReg(s, instr.dest, o.value);
       });
     }

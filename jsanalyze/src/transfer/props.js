@@ -7580,6 +7580,8 @@ function createProps(deps) {
     let cur = state;
     const objVariants = D.disjunctVariants(obj);
     const isSingleDomTarget = objVariants.length === 1;
+    let cachedKeyMetaVal = null;
+    const getKeyMetaVal = () => cachedKeyMetaVal || (cachedKeyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null));
     for (const variant of objVariants) {
       if (!variant) continue;
       if (variant.kind === D.V.BOUND_METHOD) {
@@ -7636,7 +7638,8 @@ function createProps(deps) {
       if (isArr && (D.cellMeta(cell, 'splitSource') || D.cellMeta(cell, 'splitSep'))) {
         const curCell = D.overlayGet(cur.heap, targetId);
         if (curCell) {
-          cur = replaceHeapCell(cur, targetId, D.cellDeleteMeta(curCell, 'splitSource', 'splitSep'), false);
+          cell = D.cellDeleteMeta(curCell, 'splitSource', 'splitSep');
+          cur = replaceHeapCell(cur, targetId, cell, false);
         }
       }
       const propagateTypedArrayBufAny = (st, c, cId, elemVal) => {
@@ -7658,13 +7661,28 @@ function createProps(deps) {
       const keyProvenInBounds = isArr && isKeyInBoundsForDenseArray(ctx, cell, targetId, instr.object, key);
       if (key && key.kind === D.V.INTERVAL) {
         const ivWriteVal = isTypedArr ? coerceTypedArrayWriteVal(cell, val, loc) : val;
+        let nf = null;
+        let lastPrev = undefined;
+        let lastJoined = undefined;
         for (const k in cell.fields) {
           const n = Number(k);
           if (!Number.isFinite(n) || !Number.isInteger(n) || String(n) !== k) continue;
           if (n < key.lo || n > key.hi) continue;
           if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
-          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], ivWriteVal));
+          const prev = cell.fields[k];
+          let nextV;
+          if (prev === ivWriteVal) nextV = prev;
+          else if (prev === lastPrev) nextV = lastJoined;
+          else { lastPrev = prev; lastJoined = D.join(prev, ivWriteVal); nextV = lastJoined; }
+          if (nextV !== prev) {
+            if (!nf) nf = Object.create(null);
+            nf[k] = nextV;
+          }
           wroteAny = true;
+        }
+        if (nf) {
+          cell = D.cellPatchMaps(cell, { fields: nf });
+          cur = replaceHeapCell(cur, targetId, cell, false);
         }
         if (cell.nonExtensible) {
           cur = markMayThrow(cur);
@@ -7689,6 +7707,10 @@ function createProps(deps) {
       } else {
         const writeKeyPat = strPatternOfKey(key);
         const taElemVal = isTypedArr ? coerceTypedArrayWriteVal(cell, val, loc) : null;
+        let nf = null;
+        let lastPrev = undefined;
+        let lastWriteV = undefined;
+        let lastJoined = undefined;
         for (const k in cell.fields) {
           if (isArr && k === 'length') continue;
           if (writeKeyPat && !strPatternMatches(writeKeyPat, k)) continue;
@@ -7696,8 +7718,25 @@ function createProps(deps) {
           if (!defineOwnOnly && isIntrinsicGetterOnlyProp(cell, k)) { cur = markMayThrow(cur); continue; }
           if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
           const fWriteVal = (isTypedArr && /^\d+$/.test(k)) ? taElemVal : val;
-          cur = writeHeapField(cur, targetId, k, D.join(cell.fields[k], fWriteVal));
+          const prev = cell.fields[k];
+          let nextV;
+          if (prev === fWriteVal) nextV = prev;
+          else if (prev === lastPrev && fWriteVal === lastWriteV) nextV = lastJoined;
+          else {
+            lastPrev = prev;
+            lastWriteV = fWriteVal;
+            lastJoined = D.join(prev, fWriteVal);
+            nextV = lastJoined;
+          }
+          if (nextV !== prev) {
+            if (!nf) nf = Object.create(null);
+            nf[k] = nextV;
+          }
           wroteAny = true;
+        }
+        if (nf) {
+          cell = D.cellPatchMaps(cell, { fields: nf });
+          cur = replaceHeapCell(cur, targetId, cell, false);
         }
         if (cell.nonExtensible) {
           cur = markMayThrow(cur);
@@ -7722,7 +7761,7 @@ function createProps(deps) {
           if (keyMayBeNonIdx) {
             const prevCw = D.cellMeta(cell, 'computedWrite');
             cur = writeHeapMeta(cur, targetId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
-            const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
+            const keyMetaVal = getKeyMetaVal();
             const prevCwKey = D.cellMeta(cell, 'computedWriteKey');
             const nextCwKey = prevCw
               ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
@@ -7762,7 +7801,7 @@ function createProps(deps) {
           if (!isTypedArr || taKeyMayBeNonIdx) {
             const prevCw = D.cellMeta(cell, 'computedWrite');
             cur = writeHeapMeta(cur, targetId, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
-            const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
+            const keyMetaVal = getKeyMetaVal();
             const prevCwKey = D.cellMeta(cell, 'computedWriteKey');
             const nextCwKey = prevCw
               ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))

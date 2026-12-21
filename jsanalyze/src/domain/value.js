@@ -908,31 +908,127 @@ function refineNotInstanceof(value, ctorName, db) {
 
 // --- Closure capture helpers ----------------------------------------------
 
+const _reachableFnIdsCache = new WeakMap();
+const _EMPTY_FN_ID_SET = freezeSet(new Set());
+
+// Strictly iterative, WeakMap-memoized computation of the set of all closure
+// `functionId`s reachable through `V.CLOSURE.captures` and `V.DISJUNCT.variants`.
+// Eliminates O(|disjunct| * |DAG|) re-scans inside `breakClosureCaptureCycles`
+// on large module bundles (e.g. 300-function lodash DAGs) with zero mutable
+// global state leaks (WeakMap keys are frozen immutable Values).
+function valueReachableFnIds(root) {
+  if (!root || typeof root !== 'object') return _EMPTY_FN_ID_SET;
+  if (root.kind !== V.CLOSURE && root.kind !== V.DISJUNCT) return _EMPTY_FN_ID_SET;
+  const cached = _reachableFnIdsCache.get(root);
+  if (cached !== undefined) return cached;
+  const memo = new Map();
+  const active = new Set();
+  const hasBackEdge = new Set();
+  const stack = [root];
+  while (stack.length > 0) {
+    const v = stack[stack.length - 1];
+    if (!v || typeof v !== 'object' || memo.has(v) || _reachableFnIdsCache.has(v)) {
+      stack.pop();
+      continue;
+    }
+    const k = v.kind;
+    if (k !== V.CLOSURE && k !== V.DISJUNCT) {
+      stack.pop();
+      continue;
+    }
+    let pending = false;
+    if (!active.has(v)) {
+      active.add(v);
+      if (k === V.CLOSURE && Array.isArray(v.captures)) {
+        for (let i = 0; i < v.captures.length; i++) {
+          const cv = v.captures[i] && v.captures[i].value;
+          if (cv && typeof cv === 'object' && (cv.kind === V.CLOSURE || cv.kind === V.DISJUNCT) &&
+              !memo.has(cv) && !_reachableFnIdsCache.has(cv) && !active.has(cv)) {
+            stack.push(cv);
+            pending = true;
+          }
+        }
+      } else if (k === V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let i = 0; i < v.variants.length; i++) {
+          const x = v.variants[i];
+          if (x && typeof x === 'object' && (x.kind === V.CLOSURE || x.kind === V.DISJUNCT) &&
+              !memo.has(x) && !_reachableFnIdsCache.has(x) && !active.has(x)) {
+            stack.push(x);
+            pending = true;
+          }
+        }
+      }
+      if (pending) continue;
+    }
+    stack.pop();
+    let sawCycle = false;
+    let set = null;
+    let owned = false;
+    const addChild = (child) => {
+      if (!child || typeof child !== 'object') return;
+      if (child.kind !== V.CLOSURE && child.kind !== V.DISJUNCT) return;
+      let cs = memo.get(child);
+      if (cs !== undefined) {
+        if (hasBackEdge.has(child)) sawCycle = true;
+      } else {
+        cs = _reachableFnIdsCache.get(child);
+        if (cs === undefined) {
+          sawCycle = true;
+          return;
+        }
+      }
+      if (!cs || cs.size === 0) return;
+      if (set === null) {
+        set = cs;
+        owned = false;
+      } else if (set !== cs) {
+        if (!owned) {
+          set = new Set(set);
+          owned = true;
+        }
+        for (const id of cs) set.add(id);
+      }
+    };
+    if (k === V.CLOSURE) {
+      if (Array.isArray(v.captures)) {
+        for (let i = 0; i < v.captures.length; i++) {
+          const cv = v.captures[i] && v.captures[i].value;
+          if (cv) addChild(cv);
+        }
+      }
+      if (v.functionId != null) {
+        if (set === null) {
+          set = new Set([v.functionId]);
+          owned = true;
+        } else if (!set.has(v.functionId)) {
+          if (!owned) {
+            set = new Set(set);
+            owned = true;
+          }
+          set.add(v.functionId);
+        }
+      }
+    } else if (k === V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) addChild(v.variants[i]);
+    }
+    const res = set || _EMPTY_FN_ID_SET;
+    memo.set(v, res);
+    if (sawCycle) {
+      hasBackEdge.add(v);
+    } else if (Object.isFrozen(v)) {
+      _reachableFnIdsCache.set(v, res);
+    }
+  }
+  return memo.get(root) || _reachableFnIdsCache.get(root) || _EMPTY_FN_ID_SET;
+}
+
 function breakSingleClosureCaptureCycles(val, fnId) {
   if (!val || typeof val !== 'object' || val.kind !== V.CLOSURE) return val;
   if (val.functionId === fnId) {
     return top(val.provenance, val.labels, val.assumptionIds);
   }
   if (!val.captures || val.captures.length === 0) return val;
-  let needsRewrite = false;
-  const scanStack = [val];
-  const visited = new Set();
-  while (scanStack.length > 0) {
-    const cur = scanStack.pop();
-    if (!cur || typeof cur !== 'object' || visited.has(cur)) continue;
-    visited.add(cur);
-    if (cur.kind === V.CLOSURE) {
-      if (cur !== val && cur.functionId === fnId) { needsRewrite = true; break; }
-      if (cur.captures) {
-        for (let i = 0; i < cur.captures.length; i++) {
-          if (cur.captures[i] && cur.captures[i].value) scanStack.push(cur.captures[i].value);
-        }
-      }
-    } else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
-      for (let i = 0; i < cur.variants.length; i++) scanStack.push(cur.variants[i]);
-    }
-  }
-  if (!needsRewrite) return val;
+  if (!valueReachableFnIds(val).has(fnId)) return val;
   return top(val.provenance, val.labels, val.assumptionIds);
 }
 
@@ -941,6 +1037,7 @@ function breakClosureCaptureCycles(val, fnId) {
   if (!val || typeof val !== 'object') return val;
   if (val.kind === V.CLOSURE) return breakSingleClosureCaptureCycles(val, fnId);
   if (val.kind === V.DISJUNCT && Array.isArray(val.variants)) {
+    if (!valueReachableFnIds(val).has(fnId)) return val;
     let changed = false;
     const out = new Array(val.variants.length);
     for (let i = 0; i < val.variants.length; i++) {
@@ -1012,8 +1109,33 @@ function makeCaptureEntry(innerReg, outerReg, slotKey, finalOuterReg, isTopSlot,
   return Object.freeze(entry);
 }
 
+const _widenCache = new WeakMap();
+const _DEFAULT_WIDEN_DB = Object.freeze({});
+
+function _widenCacheMap(db) {
+  const dbKey = db || _DEFAULT_WIDEN_DB;
+  let byA = _widenCache.get(dbKey);
+  if (!byA) { byA = new WeakMap(); _widenCache.set(dbKey, byA); }
+  return byA;
+}
+
+function _widenCacheGet(db, a, b) {
+  const byB = _widenCacheMap(db).get(a);
+  return byB ? byB.get(b) : undefined;
+}
+
+function _widenCacheSet(db, a, b, val) {
+  const byA = _widenCacheMap(db);
+  let byB = byA.get(a);
+  if (!byB) { byB = new WeakMap(); byA.set(a, byB); }
+  byB.set(b, val);
+  return val;
+}
+
 function widenClosurePair(a, b, db, _memo) {
   if (a === b) return a;
+  const cached = _widenCacheGet(db, a, b);
+  if (cached !== undefined) return cached;
   const memo = _memo || new Map();
   const hit = _pairGet(memo, a, b);
   if (hit !== undefined) return hit;
@@ -1108,10 +1230,10 @@ function widenClosurePair(a, b, db, _memo) {
       (facets.fnCell || null) === (a.fnCell || null) &&
       sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
       (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
-    return _pairSet(memo, a, b, a);
+    return _widenCacheSet(db, a, b, _pairSet(memo, a, b, a));
   }
   const base = closure(a.functionId, caps, facets.provenance, facets.labels, facets.fnCell);
-  return _pairSet(memo, a, b, attachProductFacets(base, facets));
+  return _widenCacheSet(db, a, b, _pairSet(memo, a, b, attachProductFacets(base, facets)));
 }
 
 function joinClosureCaptures(capsA, capsB, db, _memo) {
@@ -1450,7 +1572,8 @@ function disjunct(variants, provenance, db, _memo) {
       v && !v.formula && !v.ownKeyOf && !v.forInOf && !v.inBoundsOf && !v.inBoundsNextOf &&
       !v._via && !v._protoPath && !v._keySourceSym && !v.singletonKeyId &&
       !v.refinedProps && !v.implicitProtoKey && !v.hasOwnMeta &&
-      !v.jsonDecoded && !v.jsonOrProto && !v.notArray && !v.objectOrNull
+      !v.jsonDecoded && !v.jsonOrProto && !v.notArray && !v.objectOrNull &&
+      !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe
     );
     const sameMeta = (a, b) => {
       const la = a.labels || EMPTY_LABELS;
@@ -1878,7 +2001,10 @@ function singleVariantKey(v) {
         (v.domCell ? ':D[' + v.domCell + ']' : '') +
         (v.globalName ? ':GN[' + v.globalName + ']' : '') +
         (v.boundCall ? ':BC' : '') +
-        (v.strPattern ? ':SP[' + strPatternKey(v.strPattern) + ']' : '');
+        (v.strPattern ? ':SP[' + strPatternKey(v.strPattern) + ']' : '') +
+        (v.notMatchRe && typeof v.notMatchRe.source === 'string'
+          ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
+          : '');
       if (v.labels && v.labels.size > 0) {
         return base + ':L[' + Array.from(v.labels).sort().join(',') + ']';
       }
@@ -1960,12 +2086,111 @@ function canonKey(v) {
 const _fpRootCache = new WeakMap();
 const _fpRootCacheNoAsm = new WeakMap();
 
+// Pure-JS FIPS 180-4 SHA-256 (base64url) over an injective UTF-16 encoding
+// (`c < 0x80` -> 1 byte; `c >= 0x80` -> 3 bytes with high-bit tag `0x80..0x8F`)
+// used to Merkle-compress large `valueFingerprint` nodes. Guarantees every
+// node's fingerprint is <= 96 characters regardless of closure/disjunct DAG
+// depth (preventing exponential ConsString blowup on large module bundles)
+// with zero mutable global state and zero runtime dependencies.
+const SHA256_K = Object.freeze([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function sha256B64(str) {
+  const n = str.length;
+  let byteLen = 0;
+  for (let i = 0; i < n; i++) {
+    byteLen += str.charCodeAt(i) < 0x80 ? 1 : 3;
+  }
+  const totalLen = ((byteLen + 9 + 63) & ~63);
+  const buf = new Uint8Array(totalLen);
+  let p = 0;
+  for (let i = 0; i < n; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) {
+      buf[p++] = c;
+    } else {
+      buf[p++] = 0x80 | (c >>> 12);
+      buf[p++] = (c >>> 6) & 0x3f;
+      buf[p++] = c & 0x3f;
+    }
+  }
+  buf[p] = 0x80;
+  const hiBits = Math.floor(byteLen / 0x20000000) >>> 0;
+  const loBits = (byteLen << 3) >>> 0;
+  buf[totalLen - 8] = (hiBits >>> 24) & 0xff;
+  buf[totalLen - 7] = (hiBits >>> 16) & 0xff;
+  buf[totalLen - 6] = (hiBits >>> 8) & 0xff;
+  buf[totalLen - 5] = hiBits & 0xff;
+  buf[totalLen - 4] = (loBits >>> 24) & 0xff;
+  buf[totalLen - 3] = (loBits >>> 16) & 0xff;
+  buf[totalLen - 2] = (loBits >>> 8) & 0xff;
+  buf[totalLen - 1] = loBits & 0xff;
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const W = new Int32Array(64);
+  for (let off = 0; off < totalLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + (i << 2);
+      W[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = W[i - 15];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const w2 = W[i - 2];
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + W[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0;
+      d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+  }
+  const digest = new Uint8Array(32);
+  const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
+  for (let i = 0; i < 8; i++) {
+    const w = hs[i];
+    digest[i * 4] = (w >>> 24) & 0xff;
+    digest[i * 4 + 1] = (w >>> 16) & 0xff;
+    digest[i * 4 + 2] = (w >>> 8) & 0xff;
+    digest[i * 4 + 3] = w & 0xff;
+  }
+  let res = '';
+  for (let i = 0; i < 30; i += 3) {
+    const tri = (digest[i] << 16) | (digest[i + 1] << 8) | digest[i + 2];
+    res += B64URL[(tri >>> 18) & 63] + B64URL[(tri >>> 12) & 63] + B64URL[(tri >>> 6) & 63] + B64URL[tri & 63];
+  }
+  const rem = (digest[30] << 8) | digest[31];
+  res += B64URL[(rem >>> 10) & 63] + B64URL[(rem >>> 4) & 63] + B64URL[(rem << 2) & 63];
+  return res;
+}
+
 // Strictly iterative value fingerprint for C3 summary cache and D7 recursion guard.
 // Immutable Values are memoized in per-mode WeakMaps so repeated calls across
 // shared closure DAGs resolve in O(1) without leaking memory. Cyclic roots
 // (e.g. mutually-recursive module closures) are memoized in `_fpRootCache*`,
 // which is consulted only at top-level entry (never for interior back-edges)
 // so output is bit-for-bit identical to a fresh traversal from `root`.
+// Any node whose raw descriptor exceeds 96 characters is Merkle-compressed with
+// SHA-256 (`#H:<base64url>`) so fingerprint size stays O(1) at arbitrary depth.
 function valueFingerprint(root, ignoreAssumptions) {
   if (!root) return 'none';
   const cache = ignoreAssumptions ? _fpCacheNoAsm : _fpCache;
@@ -2070,7 +2295,13 @@ function valueFingerprint(root, ignoreAssumptions) {
         const oonPart = v.objectOrNull ? ':OON' : '';
         const naPart = v.notArray ? ':NA' : '';
         const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + jpPart + nnPart + oonPart + naPart + ipkPart + idsPart + resPart + rejPart + metaPart + formPart;
+        const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
+          ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
+          : '';
+        const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
+          ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
+          : '';
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + jpPart + nnPart + oonPart + naPart + ipkPart + sePart + nmrPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {
@@ -2098,6 +2329,7 @@ function valueFingerprint(root, ignoreAssumptions) {
         out = String(k) + metaPart;
         break;
     }
+    if (out.length > 96) out = '#H:' + sha256B64(out);
     memo.set(v, out);
     if (sawCycle) {
       hasBackEdge.add(v);
@@ -2264,7 +2496,10 @@ function attachWidenKeyAndVia(val, a, b) {
   const mKeySrc = SEMANTIC_FACETS._keySourceSym.merge(a, b);
   const mJd = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonDecoded.merge(a, b);
   const mJp = !mJd && val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonOrProto.merge(a, b);
-  if (!mOwn && !mForIn && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp) return val;
+  const mSe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.sliceExcl.merge(a, b);
+  const mNmr = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.notMatchRe.merge(a, b);
+  const mEmp = val && val.kind === V.INTERVAL && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
+  if (!mOwn && !mForIn && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
@@ -2275,6 +2510,9 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mKeySrc) ex._keySourceSym = mKeySrc;
   if (mJd) ex.jsonDecoded = true;
   if (mJp) ex.jsonOrProto = true;
+  if (mSe) ex.sliceExcl = mSe;
+  if (mNmr) ex.notMatchRe = mNmr;
+  if (mEmp) ex.execMatchPrefix = mEmp;
   return Object.freeze(Object.assign({}, val, ex));
 }
 
@@ -2369,11 +2607,32 @@ function widen(a, b, db, _memo) {
 
   // Disjunct widening
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
+    const cachedW = _widenCacheGet(db, a, b);
+    if (cachedW !== undefined) return cachedW;
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
+    if (a.kind === V.DISJUNCT && !b._via && !b._protoPath && !b._keySourceSym && leq(b, a, db, null, true)) {
+      let hasUnabsorbedPrim = false;
+      const avs = a.variants;
+      if (Array.isArray(avs)) {
+        let hasPrim = false;
+        let hasOpq = false;
+        for (let ai = 0; ai < avs.length; ai++) {
+          const av = avs[ai];
+          if (!av) continue;
+          if (av.kind === V.CONCRETE || av.kind === V.ONE_OF || av.kind === V.INTERVAL) hasPrim = true;
+          else if (av.kind === V.OPAQUE) hasOpq = true;
+          if (hasPrim && hasOpq) { hasUnabsorbedPrim = true; break; }
+        }
+      }
+      if (!hasUnabsorbedPrim) {
+        const stableRes = mergedIds ? attachMeta(a, mergedIds, null) : a;
+        return _widenCacheSet(db, a, b, _pairSet(memo, a, b, stableRes));
+      }
+    }
     if (a.kind !== V.DISJUNCT && isStringPatternOpaque(a) && a.strPattern && leq(b, a, db, memo, true)) {
-      return _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a);
+      return _widenCacheSet(db, a, b, _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a));
     }
     const widenRec = (x, y) => widen(x, y, db, memo);
     const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
@@ -2643,7 +2902,8 @@ function widen(a, b, db, _memo) {
         otherFinal = nextList;
       }
     }
-    return _pairSet(memo, a, b, attachMeta(disjunct(otherFinal, mergeProvenance(a, b), db, memo), mergedIds, null));
+    const resDisj = attachMeta(disjunct(otherFinal, mergeProvenance(a, b), db, memo), mergedIds, null);
+    return _widenCacheSet(db, a, b, _pairSet(memo, a, b, resDisj));
   }
 
   // Same-functionId Closure widening
@@ -2860,8 +3120,9 @@ function join(a, b, db, _memo) {
     const hit = _pairGet(_memo, a, b);
     if (hit !== undefined) return hit;
   }
-  const cacheDisj = !_memo && (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT);
-  if (cacheDisj) {
+  const cachePair = a.kind === V.DISJUNCT || b.kind === V.DISJUNCT ||
+    (a.kind === V.CLOSURE && b.kind === V.CLOSURE);
+  if (cachePair) {
     const cached = _joinCacheGet(db, a, b);
     if (cached !== undefined) return cached;
   }
@@ -2935,7 +3196,7 @@ function join(a, b, db, _memo) {
   const mergedIds = unionAssumptionIds(a, b);
   if (a.kind === V.TOP || b.kind === V.TOP) {
     const res = attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
-    return cacheDisj ? _joinCacheSet(db, a, b, res) : res;
+    return cachePair ? _joinCacheSet(db, a, b, res) : res;
   }
 
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
@@ -3001,6 +3262,10 @@ function join(a, b, db, _memo) {
     }
     if (a.strPattern && b.strPattern &&
         strPatternKey(a.strPattern) !== strPatternKey(b.strPattern)) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+    if ((a.notMatchRe || b.notMatchRe) && !SEMANTIC_FACETS.notMatchRe.merge(a, b) &&
+        (a.sliceExcl || b.sliceExcl || a.strPattern || b.strPattern)) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
@@ -3135,15 +3400,16 @@ function join(a, b, db, _memo) {
           (facets.fnCell || null) === (a.fnCell || null) &&
           sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
           (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
-        return _pairSet(memo, a, b, a);
+        return _joinCacheSet(db, a, b, _pairSet(memo, a, b, a));
       }
       const base = closure(a.functionId, joinedCaps, facets.provenance, facets.labels, facets.fnCell);
-      return _pairSet(memo, a, b, attachProductFacets(base, facets));
+      return _joinCacheSet(db, a, b, _pairSet(memo, a, b, attachProductFacets(base, facets)));
     }
-    return disjunct([a, b], mergeProvenance(a, b), db, _memo);
+    return _joinCacheSet(db, a, b, disjunct([a, b], mergeProvenance(a, b), db, _memo));
   }
 
-  return disjunct([a, b], mergeProvenance(a, b), db, _memo);
+  const outD = disjunct([a, b], mergeProvenance(a, b), db, _memo);
+  return cachePair ? _joinCacheSet(db, a, b, outD) : outD;
 }
 
 // O(N log N) bulk lattice join over an array of Values: groups Concrete/OneOf
@@ -3425,6 +3691,8 @@ function _leqCacheSet(db, ignoreAssumptions, a, b, val) {
   return val;
 }
 
+const _LEQ_IN_PROGRESS = Object.freeze({});
+
 function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return true;
@@ -3437,23 +3705,29 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (a.labels && a.labels.size > 0 && b.sanitizedFor && b.sanitizedFor.size > 0 && !sanitizedForLeq(a, b, db)) {
       return false;
     }
-    if (_memo) {
-      const hit = _pairGet(_memo, a, b);
-      if (hit !== undefined) return hit;
-    } else if (b.kind === V.DISJUNCT) {
+    if (b.kind === V.DISJUNCT) {
       const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
       if (cached !== undefined) return cached;
     }
+    if (_memo) {
+      const hit = _pairGet(_memo, a, b);
+      if (hit !== undefined) return hit;
+    }
     const avs = a.variants;
+    const memo = _memo || ((b.kind === V.DISJUNCT && avs.length >= 4) ? new Map() : null);
     for (let i = 0; i < avs.length; i++) {
-      if (!leq(avs[i], b, db, _memo, ignoreAssumptions)) {
-        if (_memo) return _pairSet(_memo, a, b, false);
-        if (b.kind === V.DISJUNCT) return _leqCacheSet(db, ignoreAssumptions, a, b, false);
+      if (!leq(avs[i], b, db, memo, ignoreAssumptions)) {
+        if (memo) _pairSet(memo, a, b, false);
+        if (b.kind === V.DISJUNCT && (!memo || !memo._hitCycle || !_memo)) {
+          _leqCacheSet(db, ignoreAssumptions, a, b, false);
+        }
         return false;
       }
     }
-    if (_memo) return _pairSet(_memo, a, b, true);
-    if (b.kind === V.DISJUNCT) return _leqCacheSet(db, ignoreAssumptions, a, b, true);
+    if (memo) _pairSet(memo, a, b, true);
+    if (b.kind === V.DISJUNCT && (!memo || !memo._hitCycle || !_memo)) {
+      _leqCacheSet(db, ignoreAssumptions, a, b, true);
+    }
     return true;
   }
   if (b.kind === V.DISJUNCT) {
@@ -3508,7 +3782,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   }
 
   const numFacetsLeq = () =>
-    SEMANTIC_FACETS.inBoundsOf.leq(a, b) && SEMANTIC_FACETS.inBoundsNextOf.leq(a, b);
+    SEMANTIC_FACETS.inBoundsOf.leq(a, b) &&
+    SEMANTIC_FACETS.inBoundsNextOf.leq(a, b) &&
+    SEMANTIC_FACETS.execMatchPrefix.leq(a, b);
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     const av = a.value;
     const bv = b.value;
@@ -3581,17 +3857,21 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
     if (!sanitizedForLeq(a, b, db)) return false;
-    if (!_memo) {
-      const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
-      if (cached !== undefined) return cached;
-    }
+    const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
+    if (cached !== undefined) return cached;
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
-    if (hit !== undefined) return hit;
-    _pairSet(memo, a, b, true);
+    if (hit !== undefined) {
+      if (hit === _LEQ_IN_PROGRESS) {
+        memo._hitCycle = true;
+        return true;
+      }
+      return hit;
+    }
+    _pairSet(memo, a, b, _LEQ_IN_PROGRESS);
     const ok = closureCapturesLeq(a.captures, b.captures, db, memo, ignoreAssumptions);
     _pairSet(memo, a, b, ok);
-    if (!_memo) _leqCacheSet(db, ignoreAssumptions, a, b, ok);
+    if (!_memo || !memo._hitCycle) _leqCacheSet(db, ignoreAssumptions, a, b, ok);
     return ok;
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
@@ -3614,7 +3894,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     (allowStrPattern || !v.strPattern) &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto
+    !v.jsonDecoded && !v.jsonOrProto && !v.notMatchRe
   );
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' &&
       b.kind === V.OPAQUE && (b.typeName === 'BigInt' || isPrimSubsumingOpaque(b, 'BigInt', false))) {
@@ -3724,6 +4004,9 @@ function truthiness(v) {
 // `dom:__untracked_writes__` key metadata: preserves strings, symbols, string
 // patterns, and numeric key ranges while projecting objects/closures/constructors
 // to `Opaque('String')` carrying their labels and assumption IDs.
+const _coerceKeyCache = new WeakMap();
+const _DEFAULT_COERCE_DB = Object.freeze({});
+
 function coercePropertyKeyForMeta(key, loc, db) {
   if (!key || key.kind === V.BOTTOM) return opaque([], 'String', loc);
   const projectStr = (v) => {
@@ -3733,12 +4016,14 @@ function coercePropertyKeyForMeta(key, loc, db) {
     }
     return o;
   };
+  let usedFallbackLoc = false;
   const projectOne = (v) => {
     if (!v || v.kind === V.BOTTOM) return null;
     if (v.kind === V.TOP || v.kind === V.INTERVAL || v.kind === V.STR_PATTERN) return v;
     if (v.kind === V.CONCRETE) {
       if (typeof v.value === 'string' || typeof v.value === 'symbol') return v;
       if (v.value === null || (typeof v.value !== 'object' && typeof v.value !== 'function')) {
+        if (!v.provenance) usedFallbackLoc = true;
         let s = concrete(String(v.value), 'string', v.provenance || loc, v.labels);
         if (v.assumptionIds && v.assumptionIds.length > 0) s = withAssumptionIds(s, v.assumptionIds);
         if (v.sanitizedFor && v.sanitizedFor.size > 0 && carriesFacts(s, s.labels)) {
@@ -3746,6 +4031,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         }
         return s;
       }
+      if (!v.provenance) usedFallbackLoc = true;
       return projectStr(v);
     }
     if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
@@ -3758,6 +4044,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         else { allPrim = false; break; }
       }
       if (allPrim) {
+        if (!v.provenance) usedFallbackLoc = true;
         let oo = oneOf(strs, 'string', v.provenance || loc, v.labels);
         if (v.assumptionIds && v.assumptionIds.length > 0) oo = withAssumptionIds(oo, v.assumptionIds);
         if (v.sanitizedFor && v.sanitizedFor.size > 0 && carriesFacts(oo, oo.labels)) {
@@ -3765,6 +4052,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         }
         return oo;
       }
+      if (!v.provenance) usedFallbackLoc = true;
       return projectStr(v);
     }
     if (v.kind === V.OPAQUE) {
@@ -3773,23 +4061,48 @@ function coercePropertyKeyForMeta(key, loc, db) {
         return v;
       }
       if (!v.typeName && (!v.typeNames || v.typeNames.size === 0)) return v;
+      if (!v.provenance) usedFallbackLoc = true;
       return projectStr(v);
     }
+    if (!v.provenance) usedFallbackLoc = true;
     return projectStr(v);
   };
   if (key.kind !== V.DISJUNCT) {
     return projectOne(key) || opaque([], 'String', loc);
   }
+  const dbKey = db || _DEFAULT_COERCE_DB;
+  let byKey = _coerceKeyCache.get(dbKey);
+  if (byKey) {
+    const hit = byKey.get(key);
+    if (hit !== undefined) return hit;
+  }
   const vs = key.variants;
   let changed = false;
   const out = [];
+  let foldedStr = null;
   for (let i = 0; i < vs.length; i++) {
     const pv = projectOne(vs[i]);
     if (pv !== vs[i]) changed = true;
-    if (pv && pv.kind !== V.BOTTOM) out.push(pv);
+    if (!pv || pv.kind === V.BOTTOM) continue;
+    // Collapse multiple plain projected `Opaque('String')` variants directly
+    // in O(N) instead of letting `joinMany` repeatedly rebuild disjuncts.
+    if (pv.kind === V.OPAQUE && pv.typeName === 'String' &&
+        !pv.entityId && !pv.domCell && !pv.globalName && !pv.innerType &&
+        !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
+        !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf &&
+        !pv.singletonKeyId && !pv.implicitProtoKey && !pv.jsonDecoded && !pv.jsonOrProto) {
+      foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
+    } else {
+      out.push(pv);
+    }
   }
-  if (!changed) return key;
-  return out.length > 0 ? joinMany(out, db) : opaque([], 'String', loc);
+  if (foldedStr) out.push(foldedStr);
+  const res = !changed ? key : (out.length > 0 ? joinMany(out, db) : opaque([], 'String', loc));
+  if (!usedFallbackLoc) {
+    if (!byKey) { byKey = new WeakMap(); _coerceKeyCache.set(dbKey, byKey); }
+    byKey.set(key, res);
+  }
+  return res;
 }
 
 module.exports = {

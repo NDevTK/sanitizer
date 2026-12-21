@@ -3702,8 +3702,35 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           // may have written to one — any call / construction / resumption,
           // any analysed-code invocation (accessors, ToPrimitive, traps), or a
           // [[Set]] / [[Delete]] on a receiver that is not an ordinary heap
-          // object (opaque, TOP, Proxy).
-          let opaqueWriteRisk = instr.op === OP.CALL || instr.op === OP.NEW || instr.op === OP.YIELD;
+          // object (opaque, TOP, Proxy). Strictly pure zero-trap, zero-coercion
+          // predicates without spread arguments (e.g. `Array.isArray`,
+          // `ArrayBuffer.isView`, `Object.is`, `Number.isNaN/isFinite/isInteger/isSafeInteger`)
+          // cannot observe or mutate any object property per ECMA-262.
+          let isPureZeroTrapCall = false;
+          if (instr.op === OP.CALL && !(instr.spreadIndices && instr.spreadIndices.length > 0)) {
+            const cVal = D.getReg(curState, instr.callee);
+            if (cVal && cVal.kind !== D.V.BOTTOM) {
+              const cvs = D.disjunctVariants(cVal);
+              if (cvs.length > 0) {
+                isPureZeroTrapCall = true;
+                for (let ci = 0; ci < cvs.length; ci++) {
+                  const cv = cvs[ci];
+                  if (!cv || cv.kind !== D.V.BOUND_METHOD) { isPureZeroTrapCall = false; break; }
+                  const m = cv.methodName;
+                  const o = cv.ownerType;
+                  const ns = cv.namespaceName;
+                  const okPure =
+                    (m === 'isArray' && (o === 'GlobalArrayCtor' || o === 'Array' || ns === 'Array')) ||
+                    (m === 'isView' && (o === 'GlobalArrayBufferCtor' || o === 'ArrayBuffer' || ns === 'ArrayBuffer')) ||
+                    (m === 'is' && (o === 'GlobalObjectCtor' || o === 'Object' || ns === 'Object')) ||
+                    ((m === 'isNaN' || m === 'isFinite' || m === 'isInteger' || m === 'isSafeInteger') &&
+                      (o === 'GlobalNumber' || o === 'Number' || ns === 'Number'));
+                  if (!okPure) { isPureZeroTrapCall = false; break; }
+                }
+              }
+            }
+          }
+          let opaqueWriteRisk = (instr.op === OP.CALL && !isPureZeroTrapCall) || instr.op === OP.NEW || instr.op === OP.YIELD;
           if (!opaqueWriteRisk && curState.dynIdx &&
               (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX ||
                instr.op === OP.DELETE_PROP || instr.op === OP.DELETE_INDEX)) {

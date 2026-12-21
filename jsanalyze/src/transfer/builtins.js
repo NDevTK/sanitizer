@@ -147,15 +147,19 @@ function createBuiltins(deps) {
       const singleRes = await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
       return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state);
     }
+    state = D.freezeState(state);
     const savedInstrThrew = ctx._instrThrew;
     let anyHandled = false;
     let outState = null;
+    let throwOutState = null;
     let outVal = null;
     let anyThrew = false;
     let allThrew = true;
     let anyMayThrow = false;
     let thrownAcc = null;
     let baseStateIncluded = false;
+    const survivingThis = [];
+    const throwingThis = [];
     const joinVariantState = (s) => {
       if (s === state) {
         if (baseStateIncluded) return;
@@ -163,9 +167,13 @@ function createBuiltins(deps) {
       }
       outState = outState ? D.joinStates(outState, s, ctx.typeDB) : s;
     };
+    const joinThrowState = (s) => {
+      throwOutState = throwOutState ? D.joinStates(throwOutState, s, ctx.typeDB) : s;
+    };
     let loopVariants = variants;
     ctx._instrThrew = false;
     const coalesced = await _array.coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, instr.methodName);
+    const hasCoalesced = !!coalesced;
     if (coalesced) {
       anyHandled = true;
       const cr = coalesced.result;
@@ -174,6 +182,7 @@ function createBuiltins(deps) {
         anyThrew = true;
         const cErr = cr.thrownValue || D.pendingThrown(cr.state) || D.opaque([], 'Error', loc);
         thrownAcc = thrownAcc ? D.join(thrownAcc, cErr, ctx.typeDB) : cErr;
+        joinThrowState(cr.state);
         if (cr.state !== state) joinVariantState(cr.state);
       } else {
         joinVariantState(cr.state);
@@ -196,6 +205,8 @@ function createBuiltins(deps) {
         if (isDefinitelyNotCallable(ctx, state, instr, cachedTvCallee, tv)) {
           anyHandled = true;
           anyThrew = true;
+          throwingThis.push(tv);
+          joinThrowState(state);
           const te = D.opaque([], 'TypeError', loc);
           thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
           continue;
@@ -208,10 +219,12 @@ function createBuiltins(deps) {
         const vDefThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
         if (vDefThrew) {
           anyThrew = true;
+          throwingThis.push(tv);
+          joinThrowState(r.state);
           const tvErr = r.thrownValue || D.pendingThrown(r.state) || D.opaque([], 'Error', loc);
           thrownAcc = thrownAcc ? D.join(thrownAcc, tvErr, ctx.typeDB) : tvErr;
-          if (r.state !== state) joinVariantState(r.state);
         } else {
+          survivingThis.push(tv);
           joinVariantState(r.state);
           allThrew = false;
           if (r.mayThrow || D.mayThrow(r.state)) anyMayThrow = true;
@@ -226,6 +239,8 @@ function createBuiltins(deps) {
         // throws TypeError on that variant rather than returning an opaque value.
         if (tv && tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) {
           anyThrew = true;
+          throwingThis.push(tv);
+          joinThrowState(state);
           const te = D.opaque([], 'TypeError', loc);
           thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
           continue;
@@ -233,6 +248,7 @@ function createBuiltins(deps) {
         const tdbRes = resolveCallReturnViaDB(ctx, state, instr, tv, effectiveArgs, loc, callee, false);
         if (tdbRes) {
           allThrew = false;
+          survivingThis.push(tv);
           const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc);
           joinVariantState(s2);
           outVal = outVal ? D.join(outVal, tdbRes.value, ctx.typeDB) : tdbRes.value;
@@ -242,14 +258,35 @@ function createBuiltins(deps) {
           }, loc);
           if (isDefinitelyNotCallable(ctx, state, instr, tvCallee, tv)) {
             anyThrew = true;
+            throwingThis.push(tv);
+            joinThrowState(state);
             const te = D.opaque([], 'TypeError', loc);
             thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
             continue;
           }
           allThrew = false;
+          survivingThis.push(tv);
           joinVariantState(state);
           const reached = collectReachableHeapTaint(state, [tv, ...effectiveArgs]);
-          const v2 = D.opaque(reached.chainIds, null, loc, reached.labels);
+          let v2 = D.opaque(reached.chainIds, null, loc, reached.labels);
+          if (tv && tv.kind === D.V.OPAQUE && tv.jsonDecoded && !tv.domCell &&
+              instr.methodName === 'slice' &&
+              !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueArrayNonIdxMutated))) {
+            const sliceTampered = (pid) => {
+              const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+              if (!pc) return false;
+              if (D.cellMeta(pc, 'computedWrite') || D.cellMeta(pc, 'any')) return true;
+              return !!(
+                (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, 'slice')) ||
+                (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, 'slice'))
+              );
+            };
+            if (!sliceTampered('builtin:String.prototype') &&
+                !sliceTampered('builtin:Array.prototype') &&
+                !sliceTampered('builtin:Object.prototype')) {
+              v2 = Object.freeze(Object.assign({}, v2, { jsonDecoded: true }));
+            }
+          }
           outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
         }
       }
@@ -257,19 +294,53 @@ function createBuiltins(deps) {
     ctx._instrThrew = savedInstrThrew;
     if (!anyHandled) return null;
     if (anyThrew && allThrew) {
-      return { state: outState || state, threw: true, thrownValue: thrownAcc || D.opaque([], 'Error', loc) };
+      return { state: throwOutState || outState || state, threw: true, thrownValue: thrownAcc || D.opaque([], 'Error', loc) };
     }
     let finalState = outState || state;
     if (anyThrew) {
+      if (throwOutState && throwOutState !== state) {
+        finalState = D.joinStates(finalState, throwOutState, ctx.typeDB);
+      }
       finalState = D.setDefiniteThrow(finalState, false);
       finalState = D.setMayThrow(finalState, true);
       if (thrownAcc) finalState = D.addPendingThrown(finalState, thrownAcc);
     }
-    return propagateBuiltinVia(ctx, {
+    const baseRes = propagateBuiltinVia(ctx, {
       state: finalState,
       value: outVal || D.concrete(undefined, undefined, loc),
       mayThrow: anyThrew || anyMayThrow,
     }, thisValue, effectiveArgs, state);
+    // ECMA-262 §13.3.6.1: when a method call on a Disjunct receiver provably
+    // throws on some variants (`throwingThis`, e.g. `null`/`undefined` or a
+    // non-callable own JSON property) and succeeds on others (`survivingThis`),
+    // split the normal continuation (receiver narrowed to `survivingThis`) from
+    // the throwing continuation (receiver narrowed to `throwingThis`) so both
+    // normal flow and any enclosing `catch` handler stay exact.
+    if (anyThrew && !hasCoalesced && instr.thisArg != null &&
+        survivingThis.length > 0 && throwingThis.length > 0) {
+      const narrowedOk = D.joinMany(survivingThis, ctx.typeDB);
+      const narrowedErr = D.joinMany(throwingThis, ctx.typeDB);
+      // Freeze both arm bases first: `state` is transiently mutable inside
+      // `worklist.js`, so mutating `okSt` and `errSt` without freezing would
+      // alias both arms onto the same mutable state object.
+      const okBase = D.freezeState(outState || state);
+      const errBase = D.freezeState(throwOutState || state);
+      let okSt = D.setDefiniteThrow(okBase, false);
+      if (D.getReg(okSt, instr.thisArg) === thisValue && narrowedOk && narrowedOk !== thisValue) {
+        okSt = D.refineReg(okSt, instr.thisArg, narrowedOk);
+      }
+      let errSt = errBase;
+      if (D.getReg(errSt, instr.thisArg) === thisValue && narrowedErr && narrowedErr !== thisValue) {
+        errSt = D.refineReg(errSt, instr.thisArg, narrowedErr);
+      }
+      return Object.assign({}, baseRes, {
+        splitOutputs: [
+          { state: okSt, value: baseRes.value, mayThrow: anyMayThrow },
+          { state: errSt, value: D.bottom(), threw: true, thrownValue: thrownAcc || D.opaque([], 'TypeError', loc) },
+        ],
+      });
+    }
+    return baseRes;
   }
 
   return {

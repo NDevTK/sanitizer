@@ -998,6 +998,121 @@ function createStringRegexpBuiltins(deps) {
           return { state, value: emptyStr() };
         }
       }
+      // Non-concrete `slice` / `substring`: propagate `execMatchPrefix`
+      // (`s.slice(m.index)` starts with the match's mandatory literal prefix),
+      // `sliceExcl` (`x.slice(p, -q)` recovers guarded key exclusions), and
+      // guaranteed non-overlapping `strPattern` prefix/suffix slices.
+      if ((m === 'slice' || m === 'substring') && tv.kind === D.V.OPAQUE &&
+          (tv.typeName === 'String' || tv.typeName === 'string' || tv.strPattern)) {
+        const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        const a1Undef = !a1 || (a1.kind === D.V.CONCRETE && a1.value === undefined);
+        const SPECIAL_SL = ['__proto__', 'constructor', 'prototype'];
+        const buildSliceOpaque = (nextSp, extraKeyExcl, formulaOpt) => {
+          let outV = D.opaque(tv.assumptionIds ? tv.assumptionIds.slice() : [], 'String', loc, tv.labels);
+          if (formulaOpt) outV = D.withFormula(outV, formulaOpt);
+          let san = tv.sanitizedFor ? TF.propagate('substring', tv.sanitizedFor) : null;
+          if (extraKeyExcl && extraKeyExcl.length > 0) {
+            const s = san ? new Set(san) : new Set();
+            for (let ki = 0; ki < extraKeyExcl.length; ki++) s.add(extraKeyExcl[ki]);
+            san = D.freezeSet(s);
+          }
+          if (san && san.size > 0) outV = D.withSanitizedFor(outV, san);
+          if (nextSp && (nextSp.prefix || nextSp.suffix)) {
+            outV = Object.freeze(Object.assign({}, outV, { strPattern: Object.freeze(nextSp) }));
+          }
+          return outV;
+        };
+        if (a1Undef && a0 && a0.execMatchPrefix && a0.execMatchPrefix.prefix &&
+            a0.execMatchPrefix.subjectVal === tv &&
+            instr && instr.thisArg != null && instr.thisArg === a0.execMatchPrefix.subjectReg) {
+          const pre = a0.execMatchPrefix.prefix;
+          const suf = (tv.strPattern && tv.strPattern.suffix) || '';
+          const extraExcl = [];
+          for (let si = 0; si < SPECIAL_SL.length; si++) {
+            if (!SPECIAL_SL[si].startsWith(pre)) extraExcl.push('!' + SPECIAL_SL[si]);
+          }
+          return { state, value: buildSliceOpaque({ prefix: pre, suffix: suf }, extraExcl, null) };
+        }
+        // `s.slice(0, m.index)` / `s.substring(0, m.index)` for a stateless,
+        // anchor-free, lookahead-free regex `re` provably does not match `re`
+        // (ECMA-262 §22.2.5.2.2: `m.index` is the least match index in `s`).
+        if (a0 && a0.kind === D.V.CONCRETE && a0.value === 0 &&
+            a1 && a1.execMatchPrefix && a1.execMatchPrefix.noMatchRe &&
+            a1.execMatchPrefix.subjectVal === tv &&
+            instr && instr.thisArg != null && instr.thisArg === a1.execMatchPrefix.subjectReg) {
+          const outNm = buildSliceOpaque(
+            (tv.strPattern && tv.strPattern.prefix) ? { prefix: '', suffix: '' } : null,
+            null,
+            null
+          );
+          return {
+            state,
+            value: Object.freeze(Object.assign({}, outNm, { notMatchRe: a1.execMatchPrefix.noMatchRe })),
+          };
+        }
+        if (m === 'slice' && a0 && a1 &&
+            a0.kind === D.V.CONCRETE && typeof a0.value === 'number' && Number.isInteger(a0.value) && a0.value >= 0 &&
+            a1.kind === D.V.CONCRETE && typeof a1.value === 'number' && Number.isInteger(a1.value) && a1.value < 0) {
+          const p = a0.value;
+          const q = -a1.value;
+          let nextSp = null;
+          const extraExcl = [];
+          if (tv.sliceExcl && tv.sliceExcl.p === p && tv.sliceExcl.q === q && tv.sliceExcl.keys) {
+            for (const k of tv.sliceExcl.keys) extraExcl.push('!' + k);
+          }
+          if (tv.strPattern) {
+            const pre = tv.strPattern.prefix || '';
+            const suf = tv.strPattern.suffix || '';
+            const lim = Math.min(pre.length, suf.length);
+            let ov = 0;
+            for (let k = lim; k > 0; k--) {
+              if (pre.endsWith(suf.slice(0, k))) { ov = k; break; }
+            }
+            const minLen = pre.length + suf.length - ov;
+            const nPre = (pre.length > p && minLen >= pre.length + q) ? pre.slice(p) : '';
+            const nSuf = (suf.length > q && minLen >= p + suf.length) ? suf.slice(0, suf.length - q) : '';
+            if (nPre || nSuf) {
+              nextSp = { prefix: nPre, suffix: nSuf };
+              for (let si = 0; si < SPECIAL_SL.length; si++) {
+                const sk = SPECIAL_SL[si];
+                if ((nPre && !sk.startsWith(nPre)) || (nSuf && !sk.endsWith(nSuf))) {
+                  if (extraExcl.indexOf('!' + sk) === -1) extraExcl.push('!' + sk);
+                }
+              }
+            }
+            if (tv.notMatchRe && typeof tv.notMatchRe.source === 'string' &&
+                pre.length >= p && suf.length >= q) {
+              const parsedNm = RX.parseRegex(tv.notMatchRe.source, tv.notMatchRe.flags || '');
+              if (parsedNm && parsedNm.ok && parsedNm.ast) {
+                const head = pre.slice(0, p);
+                const tail = suf.slice(suf.length - q);
+                for (let si = 0; si < SPECIAL_SL.length; si++) {
+                  const sk = SPECIAL_SL[si];
+                  if (extraExcl.indexOf('!' + sk) !== -1) continue;
+                  const cand = head + sk + tail;
+                  const bm = RX.createBoundedMatcher(parsedNm, cand, 2000);
+                  if (bm && bm.ok && bm.matcher && bm.matcher.exec(cand) !== null) {
+                    extraExcl.push('!' + sk);
+                  }
+                }
+              }
+            }
+          }
+          if (nextSp || extraExcl.length > 0) {
+            let sliceF = null;
+            if (tv.formula) {
+              const lenF = SMT.mkLength(tv.formula);
+              if (lenF && !lenF.incompatible) {
+                const startF = SMT.mkConst(p);
+                const endF = SMT.mkArith('-', lenF, SMT.mkConst(q));
+                sliceF = SMT.mkSubstr(tv.formula, startF, SMT.mkArith('-', endF, startF));
+              }
+            }
+            return { state, value: buildSliceOpaque(nextSp, extraExcl, sliceF) };
+          }
+        }
+      }
     }
 
     // --- 8a. String.prototype.at on non-concrete string/index: may be OOB (undefined) ---
@@ -2935,13 +3050,61 @@ function createStringRegexpBuiltins(deps) {
               }
             }
           }
+          const parsedAffixC = reInfo ? RX.parseValue(reInfo.value) : null;
+          const m0AffixC = (parsedAffixC && parsedAffixC.ok && parsedAffixC.ast)
+            ? RX.nodeLiteralAffixes(parsedAffixC.ast, parsedAffixC.flags)
+            : null;
+          const grpNodesC = (parsedAffixC && parsedAffixC.ok && parsedAffixC.ast)
+            ? RX.captureGroups(parsedAffixC.ast)
+            : null;
+          const matchSubjReg = (m === 'exec')
+            ? ((instr && Array.isArray(instr.args) && instr.args.length >= 1 &&
+                !(instr.spreadIndices && instr.spreadIndices.length > 0)) ? instr.args[0] : null)
+            : (instr ? instr.thisArg : null);
+          const mkIndexVal = (m0Aff, parsedReObj) => {
+            let idxVal = D.interval(0, Infinity, loc, undefined, true);
+            const pre = (m0Aff && m0Aff.prefix) || '';
+            const nmRe = (parsedReObj && parsedReObj.ok && parsedReObj.ast &&
+                typeof parsedReObj.pattern === 'string' &&
+                !RX.isStateful(parsedReObj) &&
+                !RX.containsKind(parsedReObj.ast, 'assert') &&
+                !RX.containsKind(parsedReObj.ast, 'look'))
+              ? Object.freeze({ source: parsedReObj.pattern, flags: RX.flagsToString(parsedReObj.flags) })
+              : null;
+            if ((pre || nmRe) && matchSubjReg != null &&
+                unwrapPromiseValue(D.getReg(state, matchSubjReg)) === strVal) {
+              idxVal = Object.freeze(Object.assign({}, idxVal, {
+                execMatchPrefix: Object.freeze({ prefix: pre, noMatchRe: nmRe, subjectReg: matchSubjReg, subjectVal: strVal }),
+              }));
+            }
+            return idxVal;
+          };
+          if (grpNodesC) {
+            for (let gi = 1; gi < elems.length; gi++) {
+              const gn = grpNodesC[gi];
+              if (gn && gn.body && elems[gi] && elems[gi].kind === D.V.OPAQUE && !elems[gi].strPattern) {
+                const ga = RX.nodeLiteralAffixes(gn.body, parsedAffixC.flags);
+                if (ga && (ga.prefix || ga.suffix)) {
+                  elems[gi] = Object.freeze(Object.assign({}, elems[gi], {
+                    strPattern: Object.freeze({ prefix: ga.prefix, suffix: ga.suffix }),
+                  }));
+                  if (gn.name && namedVals[gn.name]) namedVals[gn.name] = elems[gi];
+                }
+              }
+            }
+          }
           let fullVal = D.opaque(chainIds, 'String', loc, strVal.labels);
           if (allExactForFull && fullF) fullVal = D.withFormula(fullVal, fullF);
           fullVal = D.withSanitizedFor(fullVal, TF.propagate('substring', TF.factsOfValue(strVal)));
+          if (m0AffixC && (m0AffixC.prefix || m0AffixC.suffix)) {
+            fullVal = Object.freeze(Object.assign({}, fullVal, {
+              strPattern: Object.freeze({ prefix: m0AffixC.prefix, suffix: m0AffixC.suffix }),
+            }));
+          }
           elems[0] = fullVal;
           const arr = allocArrayFromValues(ctx, state, instr, 're', elems, elems.length, loc);
           state = arr.state;
-          state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+          state = writeHeapField(state, arr.ref.objId, 'index', mkIndexVal(m0AffixC, parsedAffixC));
           state = writeHeapField(state, arr.ref.objId, 'input', strVal);
           if (hasNamed) {
             const gId = siteObjId(ctx, state, instr, 'reg');
@@ -2968,6 +3131,9 @@ function createStringRegexpBuiltins(deps) {
         let nullVal = D.concrete(null, 'null', loc, strVal.labels);
         if (chainIds.length > 0) nullVal = D.withAssumptionIds(nullVal, chainIds);
         const parsedM = RX.parseValue(reInfo.value);
+        const m0AffixD = (parsedM && parsedM.ok && parsedM.ast)
+          ? RX.nodeLiteralAffixes(parsedM.ast, parsedM.flags)
+          : null;
         let matchElem0 = baseStr;
         if (parsedM && parsedM.ok && parsedM.ast && strVal.labels && strVal.labels.size > 0) {
           const m0Facts = TF.unionFacts(
@@ -2977,6 +3143,11 @@ function createStringRegexpBuiltins(deps) {
           if (m0Facts) {
             matchElem0 = D.withSanitizedFor(D.opaque(chainIds, 'String', loc, strVal.labels), m0Facts);
           }
+        }
+        if (m0AffixD && (m0AffixD.prefix || m0AffixD.suffix)) {
+          matchElem0 = Object.freeze(Object.assign({}, matchElem0, {
+            strPattern: Object.freeze({ prefix: m0AffixD.prefix, suffix: m0AffixD.suffix }),
+          }));
         }
         if (m === 'match' && reFlags.indexOf('g') !== -1) {
           const arr = allocArrayFromValues(
@@ -3006,6 +3177,14 @@ function createStringRegexpBuiltins(deps) {
                 cv = D.withSanitizedFor(D.opaque(chainIds, 'String', loc, strVal.labels), gFacts);
               }
             }
+            if (gNode && gNode.body) {
+              const ga = RX.nodeLiteralAffixes(gNode.body, parsedM.flags);
+              if (ga && (ga.prefix || ga.suffix)) {
+                cv = Object.freeze(Object.assign({}, cv, {
+                  strPattern: Object.freeze({ prefix: ga.prefix, suffix: ga.suffix }),
+                }));
+              }
+            }
             if (optGroups.has(gi)) {
               cv = D.disjunct([cv, undefVal], loc);
             }
@@ -3017,7 +3196,24 @@ function createStringRegexpBuiltins(deps) {
           }
           const arr = allocArrayFromValues(ctx, state, instr, 'rms', elems, elems.length, loc);
           state = arr.state;
-          state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+          const matchSubjRegD = (m === 'exec')
+            ? ((instr && Array.isArray(instr.args) && instr.args.length >= 1 &&
+                !(instr.spreadIndices && instr.spreadIndices.length > 0)) ? instr.args[0] : null)
+            : (instr ? instr.thisArg : null);
+          let idxValD = D.interval(0, Infinity, loc, undefined, true);
+          const preD = (m0AffixD && m0AffixD.prefix) || '';
+          const nmReD = (typeof parsedM.pattern === 'string' && !RX.isStateful(parsedM) &&
+              !RX.containsKind(parsedM.ast, 'assert') &&
+              !RX.containsKind(parsedM.ast, 'look'))
+            ? Object.freeze({ source: parsedM.pattern, flags: RX.flagsToString(parsedM.flags) })
+            : null;
+          if ((preD || nmReD) && matchSubjRegD != null &&
+              unwrapPromiseValue(D.getReg(state, matchSubjRegD)) === strVal) {
+            idxValD = Object.freeze(Object.assign({}, idxValD, {
+              execMatchPrefix: Object.freeze({ prefix: preD, noMatchRe: nmReD, subjectReg: matchSubjRegD, subjectVal: strVal }),
+            }));
+          }
+          state = writeHeapField(state, arr.ref.objId, 'index', idxValD);
           state = writeHeapField(state, arr.ref.objId, 'input', strVal);
           if (hasNamed) {
             const gId = siteObjId(ctx, state, instr, 'rmsg');

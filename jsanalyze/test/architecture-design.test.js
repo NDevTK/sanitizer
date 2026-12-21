@@ -10551,6 +10551,308 @@ const tests = [
         'iterative regex VM must halt cleanly with exceeded=true on pathological backtracking');
     },
   },
+  {
+    name: 'design 78: D92 Merkle SHA-256 valueFingerprint, FormalParameters ident-ws/code-param, Disjunct-receiver throw & ArraySetLength null-proto, Object.keys mixed/computedWriteKey soundness, nodeLiteralAffixes/execMatchPrefix/notMatchRe/charAt/sliceExcl reduced-product, & lazy-cell dead-local soundness',
+    fn: async () => {
+      const D = require('../src/domain.js');
+      const RX = require('../src/regex.js');
+
+      // 1. Merkle SHA-256 valueFingerprint: linear time & bounded length on 40-deep diamond closure DAG
+      //    while distinguishing DAGs that differ only at the deepest leaf.
+      const buildDiamond = (leafStr) => {
+        let cur = D.concrete(leafStr, 'string');
+        for (let i = 0; i < 40; i++) {
+          cur = D.closure('F_dag_' + i, [
+            Object.freeze({ name: 'a', value: cur }),
+            Object.freeze({ name: 'b', value: cur }),
+          ]);
+        }
+        return cur;
+      };
+      const tFp0 = Date.now();
+      const dagA = buildDiamond('leafA');
+      const dagB = buildDiamond('leafB');
+      const fpA = D.valueFingerprint(dagA);
+      const fpB = D.valueFingerprint(dagB);
+      const fpMs = Date.now() - tFp0;
+      assert(fpMs < 500, '40-deep diamond closure DAG valueFingerprint must be O(V), took ' + fpMs + 'ms');
+      assert(fpA.length <= 96 && fpB.length <= 96,
+        'Merkle SHA-256 valueFingerprint must stay bounded (<= 96 chars), got ' + fpA.length);
+      assert(fpA !== fpB, 'distinct leaves in 40-deep diamond closure DAG must yield distinct Merkle fingerprints');
+
+      // 2. ECMA-262 §20.2.1.1.1 CreateDynamicFunction FormalParameters vs FunctionBody
+      const rParamSafe = await api.analyze(`
+        const v = new URLSearchParams(location.search).get('v') || 'data';
+        if (/^[$_a-zA-Z][$\\w]*$/.test(v)) {
+          const fn = new Function(v, 'return 1;');
+          document.body.textContent = String(fn({}));
+        }
+      `, { z3: false });
+      assertEqual(rParamSafe.taintFlows.length, 0,
+        'identifier-guarded FormalParameters arg to new Function(v, body) must emit 0 flows');
+
+      const rParamWsSafe = await api.analyze(`
+        const v = new URLSearchParams(location.search).get('v') || 'data';
+        if (/^\\s*[$_a-zA-Z][$\\w]*\\s*$/.test(v)) {
+          const fn = new Function(v, 'return 1;');
+          document.body.textContent = String(fn({}));
+        }
+      `, { z3: false });
+      assertEqual(rParamWsSafe.taintFlows.length, 0,
+        'whitespace-padded identifier FormalParameters arg to new Function(v, body) must emit 0 flows');
+
+      const fnAdvCases = [
+        ['single-arg-body', `
+          const v = new URLSearchParams(location.search).get('v') || 'data';
+          if (/^[$_a-zA-Z][$\\w]*$/.test(v)) new Function(v);
+        `],
+        ['last-arg-body', `
+          const v = new URLSearchParams(location.search).get('v') || 'data';
+          if (/^[$_a-zA-Z][$\\w]*$/.test(v)) new Function('a', v);
+        `],
+        ['unguarded-param', `
+          const v = new URLSearchParams(location.search).get('v') || 'data';
+          new Function(v, 'return 1;');
+        `],
+        ['concat-default-param-bypass', `
+          const v = new URLSearchParams(location.search).get('v') || 'data';
+          if (/^[$_a-zA-Z][$\\w]*$/.test(v)) new Function(v + '=alert(1)', 'return 1;');
+        `],
+      ];
+      for (const [label, src] of fnAdvCases) {
+        const res = await api.analyze(src, { z3: false });
+        assert(res.taintFlows.length >= 1,
+          'CreateDynamicFunction adversarial control `' + label + '` must still emit >= 1 flow');
+      }
+
+      // 3. ECMA-262 §13.3.6.1 Disjunct-receiver method-call throwing-variant narrowing & §10.4.2.4 ArraySetLength null-proto
+      const rDisjNarrow = await api.analyze(`
+        const o = Math.random() > 0.5 ? { a: 1 } : 'safe';
+        const v = o.slice(0);
+        if (typeof o === 'object') document.body.innerHTML = location.hash;
+        document.body.textContent = v;
+      `, { z3: false });
+      assertEqual(rDisjNarrow.taintFlows.length, 0,
+        'normal continuation after o.slice(0) on Disjunct(obj, string) must narrow out throwing obj variant');
+
+      const rDisjTryCatch = await api.analyze(`
+        const o = Math.random() > 0.5 ? { a: 1 } : 'safe';
+        try {
+          const v = o.slice(0);
+          document.body.textContent = v;
+        } catch (e) {
+          if (typeof o === 'object') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rDisjTryCatch.taintFlows.length >= 1,
+        'try/catch around o.slice(0) on Disjunct(obj, string) must keep catch block reachable with throwing obj variant');
+
+      const rArrLenNullProto = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const a = [1, 2];
+        if (k !== '__proto__') {
+          const v = Object.create(null);
+          a[k] = v;
+          if (typeof a[k] === 'number') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rArrLenNullProto.taintFlows.length, 0,
+        'ArraySetLength with Object.create(null) throws TypeError so a[k] cannot read numeric length');
+
+      const rArrLenValueOf = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'x';
+        const a = [1, 2];
+        if (k !== '__proto__') {
+          const v = { valueOf() { return 0; } };
+          a[k] = v;
+          if (typeof a[k] === 'number') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rArrLenValueOf.taintFlows.length >= 1,
+        'ArraySetLength with custom valueOf returning 0 can succeed on k === "length" so typeof a[k] === "number" must stay reachable');
+
+      // 4. ECMA-262 §20.1.2.17 Object.keys mixed variants & computedWriteKey concrete soundness
+      const rKeysMixedClean = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const val = new URLSearchParams(location.search).get('v') || '';
+        const src = {};
+        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') src[k] = val;
+        const pick = Math.random() > 0.5 ? src : (Math.random() > 0.5 ? 'hi' : (Math.random() > 0.5 ? true : Object));
+        const out = {};
+        const ks = Object.keys(pick);
+        for (let i = 0; i < ks.length; i++) {
+          const kk = ks[i];
+          if (typeof pick === 'object' && pick !== null) out[kk] = pick[kk];
+        }
+        document.getElementById('a').innerHTML = ({}).banner || 'clean';
+        document.getElementById('b').innerHTML = out.banner || '';
+      `, { z3: false });
+      assertEqual(rKeysMixedClean.taintFlows.length, 1,
+        'Object.keys over mixed guarded Object/String/boolean/ObjectCtor must emit 0 PP FPs + 1 direct flow');
+      assertEqual((rKeysMixedClean.taintFlows[0].via || []).length, 0,
+        'sole flow from mixed guarded Object.keys must be direct out.banner');
+
+      const rKeysConcCwk = await api.analyze(`
+        const val = new URLSearchParams(location.search).get('v') || '';
+        const src = {};
+        const ck = Math.random() > 0.5 ? 'constructor' : 'safe';
+        src[ck] = { prototype: { banner: val } };
+        const dst = {};
+        const ks = Object.keys(src);
+        for (let i = 0; i < ks.length; i++) {
+          const kk = ks[i];
+          if (dst[kk] && src[kk] && src[kk].prototype) dst[kk].prototype.banner = src[kk].prototype.banner;
+        }
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rKeysConcCwk.taintFlows.length >= 1,
+        'Object.keys when computedWriteKey includes Concrete/OneOf "constructor" MUST NOT falsely claim !constructor');
+
+      // 5. RX.nodeLiteralAffixes + execMatchPrefix + notMatchRe + charAt + sliceExcl round-trip & controls
+      const pBrk = RX.parseRegex('(\\[[^[\\]]*])', '');
+      const affBrk = RX.nodeLiteralAffixes(pBrk.ast, pBrk.flags);
+      assertEqual(affBrk.prefix, '[', 'nodeLiteralAffixes must extract literal prefix "["');
+      assertEqual(affBrk.suffix, ']', 'nodeLiteralAffixes must extract literal suffix "]"');
+
+      const pCi = RX.parseRegex('(\\[a])', 'i');
+      const affCi = RX.nodeLiteralAffixes(pCi.ast, pCi.flags);
+      assertEqual(affCi.prefix, '[', 'case-insensitive prefix keeps case-invariant "[" and stops before "a"');
+      assertEqual(affCi.suffix, ']', 'case-insensitive suffix keeps case-invariant "]" and stops before "a"');
+
+      const rBracketSafe = await api.analyze(`
+        const r = new URLSearchParams(location.search).get('k') || 'a';
+        const val = new URLSearchParams(location.search).get('v') || '';
+        const re1 = /(\\[[^[\\]]*])/;
+        const reG = /(\\[[^[\\]]*])/g;
+        const m0 = re1.exec(r);
+        const head = m0 ? r.slice(0, m0.index) : r;
+        const parts = [];
+        if (head) {
+          if (Object.prototype.hasOwnProperty.call(Object.prototype, head)) return;
+          parts.push(head);
+        }
+        let m;
+        while ((m = reG.exec(r)) !== null) {
+          if (Object.prototype.hasOwnProperty.call(Object.prototype, m[1].slice(1, -1))) return;
+          parts.push(m[1]);
+        }
+        if (m) parts.push('[' + r.slice(m.index) + ']');
+        let cur = val;
+        for (let i = parts.length - 1; i >= 0; --i) {
+          const l = parts[i];
+          const o = l.charAt(0) === '[' && l.charAt(l.length - 1) === ']' ? l.slice(1, -1) : l;
+          const obj = {};
+          if (o !== '__proto__') obj[o] = cur;
+          cur = obj;
+        }
+        const merged = {};
+        if (typeof cur === 'object' && cur !== null) {
+          const ks = Object.keys(cur);
+          for (let j = 0; j < ks.length; j++) {
+            const kk = ks[j];
+            if (Object.prototype.hasOwnProperty.call(merged, kk)) merged[kk] = cur[kk];
+            else merged[kk] = cur[kk];
+          }
+        }
+        document.getElementById('a').innerHTML = ({}).banner || 'clean';
+        document.getElementById('b').innerHTML = merged.banner || '';
+      `, { z3: false });
+      assertEqual(rBracketSafe.partial, false, 'guarded bracket parser must complete');
+      assertEqual(rBracketSafe.taintFlows.length, 1,
+        'guarded bracket parser must emit 0 PP FPs and 1 direct flow');
+      assertEqual((rBracketSafe.taintFlows[0].via || []).length, 0,
+        'sole flow in guarded bracket parser must be direct merged.banner');
+
+      const rBracketVuln = await api.analyze(`
+        const r = new URLSearchParams(location.search).get('k') || 'a';
+        const val = new URLSearchParams(location.search).get('v') || '';
+        const reG = /(\\[[^[\\]]*])/g;
+        const parts = [];
+        let m;
+        while ((m = reG.exec(r)) !== null) parts.push(m[1]);
+        let dst = {};
+        for (let i = 0; i < parts.length; i++) {
+          const l = parts[i];
+          const o = l.charAt(0) === '[' && l.charAt(l.length - 1) === ']' ? l.slice(1, -1) : l;
+          if (i === parts.length - 1) dst[o] = val;
+          else dst = dst[o] || (dst[o] = {});
+        }
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assert(rBracketVuln.taintFlows.length >= 1,
+        'unguarded bracket parser without hasOwnProperty guard MUST still flag prototype pollution');
+
+      // 6. Reduced-product lattice soundness for sliceExcl & notMatchRe
+      const vNmr = Object.freeze(Object.assign({}, D.opaque([], 'String'), {
+        strPattern: Object.freeze({ prefix: '[', suffix: ']' }),
+        notMatchRe: Object.freeze({ source: '(\\[[^[\\]]*])', flags: '' }),
+      }));
+      const vSe = Object.freeze(Object.assign({}, D.opaque([], 'String'), {
+        strPattern: Object.freeze({ prefix: '[', suffix: ']' }),
+        sliceExcl: Object.freeze({ p: 1, q: 1, keys: D.freezeSet(['__proto__', 'constructor']) }),
+      }));
+      const cBad = D.concrete('[constructor]', 'string');
+      const cGood = D.concrete('[foo]', 'string');
+      assertEqual(D.leq(vNmr, vNmr), true, 'notMatchRe reflexivity');
+      assertEqual(D.leq(vSe, vSe), true, 'sliceExcl reflexivity');
+      assertEqual(D.leq(cBad, vNmr), false, 'Concrete("[constructor]") must NOT be <= Opaque(notMatchRe)');
+      assertEqual(D.leq(cBad, vSe), false, 'Concrete("[constructor]") must NOT be <= Opaque(sliceExcl(constructor))');
+      assertEqual(D.leq(cGood, vSe), true, 'Concrete("[foo]") <= Opaque(sliceExcl(constructor))');
+      const jNs = D.join(vNmr, vSe);
+      assertEqual(D.leq(vNmr, jNs), true, 'vNmr <= join(vNmr, vSe)');
+      assertEqual(D.leq(vSe, jNs), true, 'vSe <= join(vNmr, vSe)');
+      const wNs = D.widen(jNs, D.concrete('plain', 'string'));
+      assertEqual(D.leq(vNmr, wNs), true, 'vNmr <= widen(join(vNmr, vSe), "plain")');
+      assertEqual(D.leq(vSe, wNs), true, 'vSe <= widen(join(vNmr, vSe), "plain")');
+      const collapsedOpq = wNs.kind === D.V.DISJUNCT
+        ? wNs.variants.find(v => v && v.kind === D.V.OPAQUE)
+        : wNs;
+      assert(collapsedOpq && collapsedOpq.sliceExcl &&
+          collapsedOpq.sliceExcl.keys.has('constructor') && collapsedOpq.sliceExcl.keys.has('__proto__'),
+        'widen(join(vNmr, vSe), "plain") reduced-product must collapse vNmr+vSe while preserving sliceExcl(__proto__, constructor)');
+
+      // 7. Dead-local reclamation lazy-cell soundness (pre-call object holding closure whose .prototype is mutated inside callee)
+      const rLazyProto = await api.analyze(`
+        function Box(el) { this.el = el; }
+        const holder = { Ctor: Box };
+        function attach(h) {
+          h.Ctor.prototype.render = function(v) { this.el.innerHTML = v; };
+        }
+        attach(holder);
+        new Box(document.body).render(location.hash);
+      `, { z3: false });
+      assert(rLazyProto.taintFlows.length >= 1,
+        'dead-local reclamation must preserve lazily-materialized Ctor.prototype mutated via unmodified holder cell');
+
+      // 8. Pure zero-trap predicates (Array.isArray) preserve opaque dynIdx across reads,
+      //    while spread arguments invoking [Symbol.iterator] still soundly invalidate it.
+      const rIsArrayKeepDyn = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const r = Math.random() > 0.5 ? Object.create(null) : j;
+        if (k !== '__proto__' && Object.prototype.hasOwnProperty.call(r, k)) {
+          if (!Array.isArray(r[k])) {
+            const box = [r[k]];
+            if (typeof box[0] === 'function') document.body.innerHTML = location.hash;
+          }
+        }
+      `, { z3: false });
+      assertEqual(rIsArrayKeepDyn.taintFlows.length, 0,
+        'Array.isArray(r[k]) must not drop hasOwnProperty dynIdx covering jsonDecoded receiver');
+
+      const rSpreadInval = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const evilIter = { [Symbol.iterator]() { j[k] = function() {}; return { next() { return { done: true }; } }; } };
+        if (k !== '__proto__' && Object.prototype.hasOwnProperty.call(j, k)) {
+          Array.isArray(...evilIter);
+          if (typeof j[k] === 'function') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rSpreadInval.taintFlows.length >= 1,
+        'Array.isArray(...evilIter) with spread iterator mutating j[k] MUST still invalidate dynIdx');
+    },
+  },
 ];
 
 module.exports = { tests };

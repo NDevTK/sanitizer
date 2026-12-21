@@ -12,6 +12,7 @@
 
 const { canonicalTypeName, typeLUB } = require('../typedb.js');
 const { freezeSet } = require('../immutable.js');
+const RX = require('../regex.js');
 const { V } = require('./kinds.js');
 const { mergePositional, leqPositional } = require('./positional-facts.js');
 
@@ -414,11 +415,15 @@ function valueExcludesKey(v, tok) {
     const tn = v.typeName;
     if (isStrOnly && tn && tn !== 'String' && tn !== 'string') return true;
     if (tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol') return true;
-    if (v.strPattern && typeof v.strPattern.exactLength === 'number') {
-      if (isSub) {
-        if (v.strPattern.exactLength < keyName.length) return true;
-      } else {
-        if (v.strPattern.exactLength !== keyName.length) return true;
+    if (v.strPattern) {
+      if (typeof v.strPattern.exactLength === 'number') {
+        if (isSub) {
+          if (v.strPattern.exactLength < keyName.length) return true;
+        } else if (v.strPattern.exactLength !== keyName.length) {
+          return true;
+        }
+      }
+      if (!isSub) {
         const p = v.strPattern.prefix || '';
         if (p.length > 0 && !keyName.startsWith(p)) return true;
         const s = v.strPattern.suffix || '';
@@ -1301,16 +1306,56 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
+  // Closed under pure ECMA-262 §25.5.1 JSON values: `{ null, boolean, number,
+  // string, plain JSON Object, plain JSON Array }`. Excludes `undefined`,
+  // `Symbol`, `BigInt`, `Function`, `boundMethod`, and non-JSON Objects.
   jsonDecoded: Object.freeze({
     name: 'jsonDecoded',
-    kind: 'must-flag',
+    kind: 'custom',
     scope: 'opaque',
     merge(a, b) {
-      return !!(a && a.jsonDecoded && b && b.jsonDecoded);
+      if (!((a && a.jsonDecoded) || (b && b.jsonDecoded))) return false;
+      const isJsonPrimTypeName = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean';
+      const ok = (v) => {
+        if (!v || v.kind === 'bottom') return true;
+        if (v.jsonDecoded) return true;
+        if (v.kind === 'concrete') {
+          return v.value === null || typeof v.value === 'string' ||
+            typeof v.value === 'boolean' || typeof v.value === 'number';
+        }
+        if (v.kind === 'interval' || v.kind === 'strPattern') return true;
+        if (v.kind === 'oneOf' && Array.isArray(v.values)) {
+          return v.values.every(x => x === null || typeof x === 'string' ||
+            typeof x === 'boolean' || typeof x === 'number');
+        }
+        if (v.kind === 'opaque' && v.typeName) {
+          for (const tn of allTypeNames(v)) if (!isJsonPrimTypeName(tn)) return false;
+          return true;
+        }
+        return false;
+      };
+      return ok(a) && ok(b);
     },
     leq(a, b) {
       if (!b || !b.jsonDecoded) return true;
-      return !!(a && a.jsonDecoded);
+      if (!a || a.kind === 'bottom') return true;
+      if (a.jsonDecoded) return true;
+      if (a.kind === 'concrete') {
+        return a.value === null || typeof a.value === 'string' ||
+          typeof a.value === 'boolean' || typeof a.value === 'number';
+      }
+      if (a.kind === 'interval' || a.kind === 'strPattern') return true;
+      if (a.kind === 'oneOf' && Array.isArray(a.values)) {
+        return a.values.every(x => x === null || typeof x === 'string' ||
+          typeof x === 'boolean' || typeof x === 'number');
+      }
+      if (a.kind === 'opaque' && a.typeName) {
+        for (const tn of allTypeNames(a)) {
+          if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean') return false;
+        }
+        return true;
+      }
+      return false;
     },
     attach(out, val) {
       if (val) {
@@ -1852,6 +1897,218 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
+  // Contravariant string-slice exclusion facet (ECMA-262 §22.1.3.23):
+  // `{ p: number, q: number, keys: FrozenSet<'__proto__'|'constructor'|'prototype'> }`
+  // records that for every concrete string `x` in this value, `x.slice(p, -q)`
+  // is provably none of `keys` (finite height ≤ 3 keys).
+  sliceExcl: (() => {
+    const SPECIAL = ['__proto__', 'constructor', 'prototype'];
+    const parsedReCache = new Map();
+    const parseStatelessRe = (source, flags) => {
+      const fl = flags || '';
+      if (fl.indexOf('g') !== -1 || fl.indexOf('y') !== -1) return null;
+      const ck = source + '\0' + fl;
+      if (parsedReCache.has(ck)) return parsedReCache.get(ck);
+      const parsed = RX.parseRegex(source, fl);
+      const res = (parsed && parsed.ok && parsed.ast) ? parsed : null;
+      if (parsedReCache.size > 256) parsedReCache.clear();
+      parsedReCache.set(ck, res);
+      return res;
+    };
+    const maxOverlap = (pre, suf) => {
+      const lim = Math.min(pre.length, suf.length);
+      for (let k = lim; k > 0; k--) {
+        if (pre.endsWith(suf.slice(0, k))) return k;
+      }
+      return 0;
+    };
+    const implied = (v, p, q) => {
+      if (!v || v.kind === 'bottom') return new Set(SPECIAL);
+      if (v.sliceExcl && v.sliceExcl.p === p && v.sliceExcl.q === q && v.sliceExcl.keys) {
+        return v.sliceExcl.keys;
+      }
+      if (v.kind === 'concrete' && typeof v.value === 'string') {
+        const sl = v.value.slice(p, -q);
+        const s = new Set();
+        for (let i = 0; i < SPECIAL.length; i++) if (sl !== SPECIAL[i]) s.add(SPECIAL[i]);
+        return s;
+      }
+      if (v.kind === 'oneOf' && v.typeName === 'string' && Array.isArray(v.values)) {
+        const s = new Set();
+        for (let i = 0; i < SPECIAL.length; i++) {
+          const k = SPECIAL[i];
+          if (v.values.every(x => typeof x === 'string' && x.slice(p, -q) !== k)) s.add(k);
+        }
+        return s;
+      }
+      if (v.kind === 'opaque' && v.strPattern) {
+        const pre = v.strPattern.prefix || '';
+        const suf = v.strPattern.suffix || '';
+        const minLen = pre.length + suf.length - maxOverlap(pre, suf);
+        let slicePre = '';
+        let sliceSuf = '';
+        if (pre.length > p && minLen >= pre.length + q) slicePre = pre.slice(p);
+        if (suf.length > q && minLen >= p + suf.length) sliceSuf = suf.slice(0, suf.length - q);
+        let s = null;
+        if (slicePre || sliceSuf) {
+          s = new Set();
+          for (let i = 0; i < SPECIAL.length; i++) {
+            const k = SPECIAL[i];
+            if ((slicePre && !k.startsWith(slicePre)) || (sliceSuf && !k.endsWith(sliceSuf))) s.add(k);
+          }
+        }
+        // Reduced-product implication: if `x` starts with `pre` (len >= p),
+        // ends with `suf` (len >= q), and does NOT match stateless regex `re`,
+        // then `x.slice(p, -q) === k` (for non-empty `k`) forces
+        // `x === pre.slice(0, p) + k + suf.slice(suf.length - q)`. If `re`
+        // matches that exact candidate string, `x.slice(p, -q)` cannot be `k`.
+        if (v.notMatchRe && typeof v.notMatchRe.source === 'string' &&
+            pre.length >= p && suf.length >= q) {
+          const parsedNm = parseStatelessRe(v.notMatchRe.source, v.notMatchRe.flags || '');
+          if (parsedNm) {
+            const head = pre.slice(0, p);
+            const tail = q > 0 ? suf.slice(suf.length - q) : '';
+            for (let i = 0; i < SPECIAL.length; i++) {
+              const k = SPECIAL[i];
+              if (s && s.has(k)) continue;
+              const cand = head + k + tail;
+              const bm = RX.createBoundedMatcher(parsedNm, cand, 2000);
+              if (bm && bm.ok && bm.matcher && bm.matcher.exec(cand) !== null) {
+                if (!s) s = new Set();
+                s.add(k);
+              }
+            }
+          }
+        }
+        if (s && s.size > 0) return s;
+      }
+      return null;
+    };
+    return Object.freeze({
+      name: 'sliceExcl',
+      kind: 'custom',
+      scope: 'opaque',
+      merge(a, b) {
+        const sa = a && a.sliceExcl;
+        const sb = b && b.sliceExcl;
+        if (!sa && !sb) return null;
+        const ref = sa || sb;
+        const p = ref.p;
+        const q = ref.q;
+        const ka = implied(a, p, q);
+        const kb = implied(b, p, q);
+        if (!ka || !kb) return null;
+        const inter = [];
+        for (const k of ka) if (kb.has(k)) inter.push(k);
+        if (inter.length === 0) return null;
+        if (sa && inter.length === sa.keys.size) return sa;
+        if (sb && sb.p === p && sb.q === q && inter.length === sb.keys.size) return sb;
+        inter.sort();
+        return Object.freeze({ p, q, keys: freezeSet(inter) });
+      },
+      leq(a, b) {
+        const sb = b && b.sliceExcl;
+        if (!sb || !sb.keys || sb.keys.size === 0) return true;
+        if (!a || a.kind === 'bottom') return true;
+        const ka = implied(a, sb.p, sb.q);
+        if (!ka) return false;
+        for (const k of sb.keys) if (!ka.has(k)) return false;
+        return true;
+      },
+      attach(out, val) {
+        if (val && val.keys && val.keys.size > 0) {
+          if (out.sliceExcl === val) return false;
+          out.sliceExcl = val;
+          return true;
+        }
+        if (Object.prototype.hasOwnProperty.call(out, 'sliceExcl')) {
+          delete out.sliceExcl;
+          return true;
+        }
+        return false;
+      },
+    });
+  })(),
+
+  // Contravariant match-index prefix facet (ECMA-262 §22.2.5.2.2): attached to
+  // `m.index` of a `RegExp.prototype.exec(s)` / `String.prototype.match(re)`
+  // result when the pattern has a mandatory literal prefix `P`, so `s.slice(m.index)`
+  // provably starts with `P`.
+  execMatchPrefix: Object.freeze({
+    name: 'execMatchPrefix',
+    kind: 'custom',
+    scope: 'meta-only',
+    merge(a, b) {
+      const ea = a && a.execMatchPrefix;
+      const eb = b && b.execMatchPrefix;
+      if (!ea || !eb) return null;
+      if (ea === eb) return ea;
+      const nmSame = (ea.noMatchRe === eb.noMatchRe) ||
+        (ea.noMatchRe && eb.noMatchRe && ea.noMatchRe.source === eb.noMatchRe.source && ea.noMatchRe.flags === eb.noMatchRe.flags);
+      if (ea.prefix === eb.prefix && ea.subjectReg === eb.subjectReg && ea.subjectVal === eb.subjectVal && nmSame) return ea;
+      return null;
+    },
+    leq(a, b) {
+      const eb = b && b.execMatchPrefix;
+      if (!eb) return true;
+      const ea = a && a.execMatchPrefix;
+      if (!ea) return false;
+      if (ea === eb) return true;
+      const nmSame = (ea.noMatchRe === eb.noMatchRe) ||
+        (ea.noMatchRe && eb.noMatchRe && ea.noMatchRe.source === eb.noMatchRe.source && ea.noMatchRe.flags === eb.noMatchRe.flags);
+      return ea.prefix === eb.prefix && ea.subjectReg === eb.subjectReg && ea.subjectVal === eb.subjectVal && nmSame;
+    },
+    attach(out, val) {
+      if (val && (val.prefix || val.noMatchRe)) {
+        if (out.execMatchPrefix === val) return false;
+        out.execMatchPrefix = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'execMatchPrefix')) {
+        delete out.execMatchPrefix;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  // Contravariant non-matching regex facet (ECMA-262 §22.2.5.2): records a
+  // stateless, anchor-free, lookahead-free `{ source, flags }` regex that
+  // provably fails to match any string in this value (e.g. `!re.exec(s)` or
+  // `s.slice(0, re.exec(s).index)`).
+  notMatchRe: Object.freeze({
+    name: 'notMatchRe',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      const na = a && a.notMatchRe;
+      const nb = b && b.notMatchRe;
+      if (!na || !nb) return null;
+      if (na === nb) return na;
+      if (na.source === nb.source && na.flags === nb.flags) return na;
+      return null;
+    },
+    leq(a, b) {
+      const nb = b && b.notMatchRe;
+      if (!nb) return true;
+      const na = a && a.notMatchRe;
+      if (!na) return false;
+      return na === nb || (na.source === nb.source && na.flags === nb.flags);
+    },
+    attach(out, val) {
+      if (val && typeof val.source === 'string') {
+        if (out.notMatchRe === val) return false;
+        out.notMatchRe = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'notMatchRe')) {
+        delete out.notMatchRe;
+        return true;
+      }
+      return false;
+    },
+  }),
+
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
   _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
   _promiseRejectToken:  makeIdentityFacet('_promiseRejectToken', 'meta-only', false),
@@ -2165,8 +2422,11 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
-      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number')) {
+      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number' || (!b.typeName && b.typeNames))) {
     if (b.strPattern && !strPatternLeq(a, b)) return false;
+    if (b.sliceExcl && !SEMANTIC_FACETS.sliceExcl.leq(a, b)) return false;
+    if (b.notMatchRe && !SEMANTIC_FACETS.notMatchRe.leq(a, b)) return false;
+    if (b.execMatchPrefix && !SEMANTIC_FACETS.execMatchPrefix.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;
