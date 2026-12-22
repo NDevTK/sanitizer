@@ -201,7 +201,7 @@ const tests = [
         assert(fs.existsSync(path.join(srcRoot, 'pipeline', sub)),
           'expected modular src/pipeline/' + sub);
       }
-      for (const sub of ['kinds.js', 'positional-facts.js', 'hamt.js', 'product.js', 'value.js', 'heap.js', 'state.js']) {
+      for (const sub of ['kinds.js', 'positional-facts.js', 'hamt.js', 'product.js', 'value.js', 'heap.js', 'dyn-idx.js', 'state.js', 'state-merge.js']) {
         assert(fs.existsSync(path.join(srcRoot, 'domain', sub)),
           'expected modular src/domain/' + sub);
       }

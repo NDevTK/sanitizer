@@ -389,11 +389,16 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
     return { added: true, variantIdx: subsumedIdx };
   }
+  const mergeOpts = {
+    liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
+    singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
+  };
+  const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB);
+    const merged = D.tryMergeVariantStates(existing, newState, mergeOpts);
     if (!merged) continue;
     if (diagOut) { diagOut.reason = null; diagOut.key = null; }
     const mergedPath = D.joinPaths(existing.path, newState.path);
@@ -437,7 +442,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           if (j === activeIdx) continue;
           const peer = list[j];
           if (!peer) continue;
-          const cm = D.tryMergeVariantStates(peer, cur, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs, null, typeDB);
+          const cm = D.tryMergeVariantStates(peer, cur, cascadeMergeOpts);
           if (!cm) continue;
           const cPath = D.joinPaths(peer.path, cur.path);
           const cSeen = new Set(peer.assumptionIds);

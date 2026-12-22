@@ -1,11 +1,13 @@
 // domain.js — abstract domain facade
 //
 // Assembles the acyclic abstract-domain stack under `./domain/`:
-//   * `./domain/hamt.js`    — persistent 32-way bitmap-indexed HAMT overlays
-//   * `./domain/product.js` — declarative Reduced Product Domain & covariant type sets
-//   * `./domain/value.js`   — Value lattice, constructors, refinement, join/widen/leq
-//   * `./domain/heap.js`    — heap cell lattice operations & DOM cell helpers
-//   * `./domain/state.js`   — abstract State construction & state-level lattice ops
+//   * `./domain/hamt.js`        — persistent 32-way bitmap-indexed HAMT overlays
+//   * `./domain/product.js`     — declarative Reduced Product Domain & covariant type sets
+//   * `./domain/value.js`       — Value lattice, constructors, refinement, join/widen/leq
+//   * `./domain/heap.js`        — heap cell lattice operations & DOM cell helpers
+//   * `./domain/dyn-idx.js`     — dynamic computed-index (`state.dynIdx`) tracking & lattice ops
+//   * `./domain/state.js`       — abstract State construction & state-level lattice ops
+//   * `./domain/state-merge.js` — precision-preserving variant merging & live-state subsumption
 //
 // Everything in this stack is pure data + pure functions. Every lattice
 // operation is monotone: `join(a, b) ⊒ a` and `join(a, b) ⊒ b`.
@@ -18,7 +20,9 @@ const hamt = require('./domain/hamt.js');
 const product = require('./domain/product.js');
 const value = require('./domain/value.js');
 const heapMod = require('./domain/heap.js');
+const dynIdxMod = require('./domain/dyn-idx.js');
 const stateMod = require('./domain/state.js');
+const stateMergeMod = require('./domain/state-merge.js');
 
 module.exports = {
   V: product.V,
@@ -107,19 +111,19 @@ module.exports = {
   setMayThrow: stateMod.setMayThrow,
   withMutationEpoch: stateMod.withMutationEpoch,
   setDynIdx: stateMod.setDynIdx,
-  areSameValueRegs: stateMod.areSameValueRegs,
-  findSpecialStableDynKeys: stateMod.findSpecialStableDynKeys,
+  areSameValueRegs: dynIdxMod.areSameValueRegs,
+  findSpecialStableDynKeys: dynIdxMod.findSpecialStableDynKeys,
   addDynIdxSameValReg: stateMod.addDynIdxSameValReg,
   propagateDynIdxSameVal: stateMod.propagateDynIdxSameVal,
-  invalidateDynIdxForObj: stateMod.invalidateDynIdxForObj,
-  invalidateDynIdxForHeap: stateMod.invalidateDynIdxForHeap,
+  invalidateDynIdxForObj: dynIdxMod.invalidateDynIdxForObj,
+  invalidateDynIdxForHeap: dynIdxMod.invalidateDynIdxForHeap,
   dropOpaqueDynIdx: stateMod.dropOpaqueDynIdx,
-  OPAQUE_JSON_COV_ID: stateMod.OPAQUE_JSON_COV_ID,
-  OPAQUE_JSON_OR_PROTO_COV_ID: stateMod.OPAQUE_JSON_OR_PROTO_COV_ID,
-  DYN_IDX_STD_CTORS: stateMod.DYN_IDX_STD_CTORS,
-  keyValueExcludesProp: stateMod.keyValueExcludesProp,
-  dynIdxKeyAndMeta: stateMod.dynIdxKeyAndMeta,
-  collectOwnObjectValues: stateMod.collectOwnObjectValues,
+  OPAQUE_JSON_COV_ID: dynIdxMod.OPAQUE_JSON_COV_ID,
+  OPAQUE_JSON_OR_PROTO_COV_ID: dynIdxMod.OPAQUE_JSON_OR_PROTO_COV_ID,
+  DYN_IDX_STD_CTORS: dynIdxMod.DYN_IDX_STD_CTORS,
+  keyValueExcludesProp: dynIdxMod.keyValueExcludesProp,
+  dynIdxKeyAndMeta: dynIdxMod.dynIdxKeyAndMeta,
+  collectOwnObjectValues: dynIdxMod.collectOwnObjectValues,
   deriveState: stateMod.deriveState,
   joinStates: stateMod.joinStates,
   widenStates: stateMod.widenStates,
@@ -158,11 +162,11 @@ module.exports = {
   widenPaths: stateMod.widenPaths,
   stateLeq: stateMod.stateLeq,
   stateEquals: stateMod.stateEquals,
-  tryMergeVariantStates: stateMod.tryMergeVariantStates,
-  valueCallabilityTag: stateMod.valueCallabilityTag,
-  mergeDeadRegs: stateMod.mergeDeadRegs,
-  liveStateSubsumes: stateMod.liveStateSubsumes,
-  scoreVariantSimilarity: stateMod.scoreVariantSimilarity,
+  tryMergeVariantStates: stateMergeMod.tryMergeVariantStates,
+  valueCallabilityTag: stateMergeMod.valueCallabilityTag,
+  mergeDeadRegs: stateMergeMod.mergeDeadRegs,
+  liveStateSubsumes: stateMergeMod.liveStateSubsumes,
+  scoreVariantSimilarity: stateMergeMod.scoreVariantSimilarity,
   unfreezeState: stateMod.unfreezeState,
   freezeState: stateMod.freezeState,
   // Persistent 32-way HAMT overlay operations

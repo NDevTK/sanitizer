@@ -1,0 +1,2043 @@
+// domain/state-merge.js — Precision-preserving variant state merging,
+// dead-register merging, live-state subsumption, and variant similarity scoring.
+//
+// Pure functions; strictly iterative; zero catch clauses; zero cycles.
+
+'use strict';
+
+const {
+  trieGet,
+  trieForEachDiff,
+  overlayToTrie,
+  overlayGet,
+  overlayGetRaw,
+  overlayMergeMap,
+  overlaysDelta,
+} = require('./hamt.js');
+const {
+  V,
+  labelsEqual,
+  sanitizedForEqual,
+  sanitizedForLeq,
+  formulaHasSym,
+  allTypeNames,
+} = require('./product.js');
+const {
+  CELL_VALUE_MAPS,
+  cellMeta,
+  cellProtos,
+  cellProtosEqual,
+  isDomCellKey,
+  cloneHeapCell,
+  joinObject,
+  objectCellLeq,
+  valueEquivalentForMerge,
+  valueMapEquivalentForMerge,
+} = require('./heap.js');
+const SMT = require('../smt.js');
+const {
+  bottom,
+  join,
+  leq,
+  disjunctVariants,
+  truthiness,
+} = require('./value.js');
+const { joinDynIdx, dynIdxLeq, sameDynIdxKeys } = require('./dyn-idx.js');
+const {
+  EMPTY_THROWS,
+  collectTopConjunctsAst,
+  buildAstHashBucket,
+  astBucketHas,
+  joinEpochs,
+  epochLeq,
+  epochEquals,
+  joinThrows,
+  throwsLeq,
+} = require('./state.js');
+
+function throwsSubsume(bigger, smaller, db, ignoreAssumptions) {
+  const tb = bigger || EMPTY_THROWS;
+  const ts = smaller || EMPTY_THROWS;
+  if (ts === tb) return true;
+  if (!ts.definite && tb.definite) return false;
+  const tsMay = !!(ts.may || ts.definite);
+  const tbMay = !!(tb.may || tb.definite);
+  if (tsMay && !tbMay) return false;
+  if (ts.pending && ts.pending.kind !== V.BOTTOM) {
+    if (!tb.pending || tb.pending.kind === V.BOTTOM) return false;
+    if (!leq(ts.pending, tb.pending, db, null, ignoreAssumptions)) return false;
+    if (!valuePreservesOpaqueTypes(ts.pending, tb.pending)) return false;
+    if (!valuePreservesSymFormula(ts.pending, tb.pending)) return false;
+  }
+  return true;
+}
+
+function hasFormulaRec(v) {
+  if (!v) return false;
+  const stack = [v];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (formulaHasSym(cur.formula)) return true;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+    }
+  }
+  return false;
+}
+
+function hasObjectRefRec(v) {
+  if (!v) return false;
+  const stack = [v];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.kind === V.OBJECT) return true;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+    }
+  }
+  return false;
+}
+
+function hasClosureRec(v) {
+  if (!v) return false;
+  const stack = [v];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.kind === V.CLOSURE) return true;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+    }
+  }
+  return false;
+}
+
+function normPathKeyForMerge(p) {
+  if (!p || !p.expr) return '';
+  const ast = p.ast;
+  if (ast && ast.op === 'or' && Array.isArray(ast.args) && ast.args.length === 2) {
+    const a = ast.args[0], b = ast.args[1];
+    const eq = SMT.astEquals;
+    if (eq && ((a && a.op === 'not' && a.args && a.args.length === 1 && eq(a.args[0], b)) ||
+               (b && b.op === 'not' && b.args && b.args.length === 1 && eq(b.args[0], a)))) {
+      return '';
+    }
+  }
+  return p.expr;
+}
+
+function pathsCollapseCleanly(a, b) {
+  if (!a || !b || a.incompatible || b.incompatible) return false;
+  const astA = SMT.astOf(a);
+  const astB = SMT.astOf(b);
+  if (!astA || !astB) return false;
+  // Fast O(1) direct complement check before splitting conjuncts.
+  if ((astA.op === 'not' && astA.args && astA.args.length === 1 && SMT.astEquals(astA.args[0], astB)) ||
+      (astB.op === 'not' && astB.args && astB.args.length === 1 && SMT.astEquals(astB.args[0], astA))) {
+    return true;
+  }
+  const ca = collectTopConjunctsAst(astA);
+  const cb = collectTopConjunctsAst(astB);
+  if (ca.length !== cb.length) return false;
+  const cbMap = buildAstHashBucket(cb);
+  const seenCommon = new Map();
+  let remA = null;
+  for (let i = 0; i < ca.length; i++) {
+    const ci = ca[i];
+    if (astBucketHas(cbMap, ci) && !astBucketHas(seenCommon, ci)) {
+      const h = SMT.astHash(ci);
+      let bk = seenCommon.get(h);
+      if (!bk) { bk = []; seenCommon.set(h, bk); }
+      bk.push(ci);
+    } else {
+      if (remA !== null) return false;
+      remA = ci;
+    }
+  }
+  if (remA === null) return false;
+  let remB = null;
+  for (let i = 0; i < cb.length; i++) {
+    const ci = cb[i];
+    if (!astBucketHas(seenCommon, ci)) {
+      if (remB !== null) return false;
+      remB = ci;
+    }
+  }
+  if (remB === null) return false;
+  return !!((remA.op === 'not' && remA.args && remA.args.length === 1 && SMT.astEquals(remA.args[0], remB)) ||
+    (remB.op === 'not' && remB.args && remB.args.length === 1 && SMT.astEquals(remB.args[0], remA)));
+}
+
+// Classify a value as strictly callable ('fn'), strictly non-callable object ('obj'),
+// or mixed/primitive/unknown ('') per ECMA-262 §13.5.3 `typeof` and §20.2.3
+// (`typeof Function.prototype === 'function'`).
+function valueCallabilityTag(v, db) {
+  if (!v || v.kind === V.BOTTOM) return '';
+  const vs = disjunctVariants(v);
+  let tag = null;
+  for (let i = 0; i < vs.length; i++) {
+    const u = vs[i];
+    if (!u || u.kind === V.BOTTOM) continue;
+    let ut = null;
+    if (u.kind === V.CLOSURE || u.kind === V.BOUND_METHOD || u.boundCall) {
+      ut = 'fn';
+    } else if (u.kind === V.OBJECT) {
+      ut = ((u.typeName && u.typeName.startsWith('class:')) || u.objId === 'builtin:Function.prototype') ? 'fn' : 'obj';
+    } else if (u.kind === V.KEY_LIST) {
+      ut = 'obj';
+    } else if (u.kind === V.OPAQUE) {
+      if (u.typeName) {
+        const tns = allTypeNames(u);
+        for (const tn of tns) {
+          let ct = null;
+          if (tn === 'Function') ct = 'fn';
+          else if (tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'Symbol' || tn === 'BigInt') return '';
+          else if (db && db.types && Object.prototype.hasOwnProperty.call(db.types, tn)) {
+            const td = db.types[tn];
+            ct = (td && (td.call || td.construct)) ? 'fn' : 'obj';
+          } else if (tn.startsWith('Global') && tn.endsWith('Ctor')) {
+            ct = 'fn';
+          } else {
+            ct = 'obj';
+          }
+          if (ut === null) ut = ct;
+          else if (ut !== ct) return '';
+        }
+      } else if (u.objectOrNull) {
+        ut = 'obj';
+      } else {
+        return '';
+      }
+    } else {
+      return '';
+    }
+    if (!ut) return '';
+    if (tag === null) tag = ut;
+    else if (tag !== ut) return '';
+  }
+  return tag || '';
+}
+
+function hasCallabilityConflict(va, vb, db) {
+  const ca = valueCallabilityTag(va, db);
+  if (!ca) return false;
+  const cb = valueCallabilityTag(vb, db);
+  return !!cb && ca !== cb;
+}
+
+function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps, typeDB) {
+  if (!heapA || !heapB) return false;
+  let hasNonObj = false;
+  const collectIds = (root, out) => {
+    const stk = [root];
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || cur.kind === V.BOTTOM) continue;
+      if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+        continue;
+      }
+      if (cur.kind === V.CONCRETE && cur.value === undefined) continue;
+      if (cur.kind === V.OPAQUE || cur.kind === V.TOP) {
+        if (cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return false;
+        hasNonObj = true;
+        continue;
+      }
+      if (cur.kind !== V.OBJECT || !cur.objId || typeof cur.objId !== 'string') return false;
+      if (cur.typeName && cur.typeName.startsWith('class:')) return false;
+      if (cur.objId.startsWith('builtin:') || cur.objId.startsWith('dom:')) return false;
+      out.add(cur.objId);
+    }
+    return out.size > 0;
+  };
+  const idsA = new Set();
+  const idsB = new Set();
+  if (!collectIds(va, idsA) || !collectIds(vb, idsB)) return false;
+  const allCells = [];
+  const checkSet = (ids, heap) => {
+    for (const id of ids) {
+      const c = overlayGetRaw(heap, id);
+      if (!c || (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array')) return false;
+      if (c.getters || c.setters || cellMeta(c, 'hasAccessor')) return false;
+      if (c.protoUnknown || cellMeta(c, 'protoOpaque')) return false;
+      allCells.push(c);
+    }
+    return true;
+  };
+  if (!checkSet(idsA, heapA) || !checkSet(idsB, heapB)) return false;
+  if (ctrlProps && ctrlProps.size > 0 && allCells.length > 0) {
+    if (hasNonObj) {
+      for (const cp of ctrlProps) {
+        for (let i = 0; i < allCells.length; i++) {
+          if (allCells[i].fields && Object.prototype.hasOwnProperty.call(allCells[i].fields, cp)) {
+            return false;
+          }
+        }
+      }
+    } else if (allCells.length > 1) {
+      const ref0 = allCells[0];
+      for (const cp of ctrlProps) {
+        const v0 = (ref0.fields && Object.prototype.hasOwnProperty.call(ref0.fields, cp)) ? ref0.fields[cp] : null;
+        for (let i = 1; i < allCells.length; i++) {
+          const ci = allCells[i];
+          const vi = (ci.fields && Object.prototype.hasOwnProperty.call(ci.fields, cp)) ? ci.fields[cp] : null;
+          if (v0 === vi) continue;
+          if (!v0 || !vi || !valueEquivalentForMerge(v0, vi)) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function summarizeMergeVal(v) {
+  if (!v) return 'null';
+  if (v.kind === V.BOTTOM) return 'bot';
+  if (v.kind === V.TOP) return 'top';
+  if (v.kind === V.CONCRETE) {
+    if (typeof v.value === 'string') return 'c:' + JSON.stringify(v.value.length > 24 ? v.value.slice(0, 24) + '...' : v.value);
+    if (v.value === undefined) return 'c:undefined';
+    if (v.value === null) return 'c:null';
+    return 'c:' + String(v.value);
+  }
+  if (v.kind === V.INTERVAL) return 'Int[' + v.lo + ',' + v.hi + ']';
+  if (v.kind === V.STR_PATTERN) return 'Pat(' + (v.prefix || '') + '*' + (v.suffix || '') + ')';
+  if (v.kind === V.ONE_OF) {
+    const n = Array.isArray(v.values) ? v.values.length : 0;
+    const head = n > 0 ? v.values.slice(0, 4).map(x => typeof x === 'string' ? JSON.stringify(x) : String(x)).join(',') : '';
+    return 'OneOf(' + n + ')[' + head + (n > 4 ? ',...' : '') + ']';
+  }
+  if (v.kind === V.OBJECT) return 'Obj(' + (v.objId || v.typeName || '?') + ')';
+  if (v.kind === V.CLOSURE) return 'Clos(' + (v.fnId || '?') + ')';
+  if (v.kind === V.BOUND_METHOD) return 'BM(' + (v.ownerType || '?') + '.' + (v.methodName || '?') + ')';
+  if (v.kind === V.KEY_LIST) return 'KL(' + (v.objId || '?') + ')';
+  if (v.kind === V.OPAQUE) {
+    const flags = (v.jsonDecoded ? ':JD' : (v.jsonOrProto ? ':JP' : '')) +
+      (v.objectOrNull ? ':ON' : '') + (v.notArray ? ':NA' : '') +
+      (v.labels && v.labels.size > 0 ? ':T' : '');
+    return 'O:' + (v.typeName || '?') + flags;
+  }
+  if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+    const head = v.variants.slice(0, 5).map(summarizeMergeVal).join('|');
+    return 'Disj(' + v.variants.length + ')[' + head + (v.variants.length > 5 ? '|...' : '') + ']';
+  }
+  return String(v.kind || '?');
+}
+
+/**
+ * Attempt a precision-preserving 0-diff / 1-diff merge of two variant states.
+ *
+ * @param {object} existing
+ * @param {object} incoming
+ * @param {object} [opts]
+ * @returns {object | null}
+ */
+function tryMergeVariantStates(existing, incoming, opts) {
+  const {
+    liveRegs = null,
+    keepDeadRegs = null,
+    noMergeRegs = null,
+    ctrlRegs = null,
+    ctrlProps = null,
+    singleUseReadRegs = null,
+    entryHeap = null,
+    ctrlLengthRegs = null,
+    diagOut = null,
+    typeDB = null,
+  } = opts || {};
+  const reject = (reason, key, va, vb) => {
+    if (diagOut) {
+      diagOut.reason = reason;
+      diagOut.key = key || null;
+      diagOut.samplePair = (va !== undefined || vb !== undefined)
+        ? [summarizeMergeVal(va), summarizeMergeVal(vb)]
+        : null;
+    }
+    return null;
+  };
+  const rejectBool = (reason, key, va, vb) => {
+    if (diagOut) {
+      diagOut.reason = reason;
+      diagOut.key = key || null;
+      diagOut.samplePair = (va !== undefined || vb !== undefined)
+        ? [summarizeMergeVal(va), summarizeMergeVal(vb)]
+        : null;
+    }
+    return false;
+  };
+  let diffReg = null;
+  let diffField = null;
+  let extraDiffRegs = null;
+  let extraDiffFields = null;
+  let totalDiffs = 0;
+  let freshIncomingHeapKeys = null;
+  let deadHeapMerges = null;
+  let diffPending = false;
+  let diffMetaScalar = false;
+  let diffThrowsMay = false;
+  const pcA = normPathKeyForMerge(existing.path);
+  const pcB = normPathKeyForMerge(incoming.path);
+  const samePath = (pcA === pcB);
+  let _compChecked = false;
+  let _compResult = false;
+  const isCompPaths = () => {
+    if (samePath) return false;
+    if (!_compChecked) {
+      _compChecked = true;
+      _compResult = !!(ctrlRegs && pathsCollapseCleanly(existing.path, incoming.path));
+    }
+    return _compResult;
+  };
+  const canMultiMerge = () => !!(ctrlRegs && (samePath || isCompPaths()));
+  const specialKeyBits = (v) => {
+    if (!v || v.kind === V.BOTTOM) return 0;
+    let bits = 0;
+    const stk = [v];
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || cur.kind === V.BOTTOM) continue;
+      if (cur.kind === V.CONCRETE && typeof cur.value === 'string') {
+        if (cur.value === '__proto__') bits |= 1;
+        else if (cur.value === 'constructor') bits |= 2;
+        else if (cur.value === 'prototype') bits |= 4;
+      } else if (cur.kind === V.ONE_OF && Array.isArray(cur.values)) {
+        for (let i = 0; i < cur.values.length; i++) {
+          const x = cur.values[i];
+          if (x === '__proto__') bits |= 1;
+          else if (x === 'constructor') bits |= 2;
+          else if (x === 'prototype') bits |= 4;
+        }
+      } else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+      }
+    }
+    return bits;
+  };
+  const hasSpecialProtoKeyConflict = (va, vb) => {
+    const ba = specialKeyBits(va);
+    const bb = specialKeyBits(vb);
+    return (ba !== 0 || bb !== 0) && ba !== bb;
+  };
+  const canJoinNonRelational = (va, vb) =>
+    !hasFormulaRec(va) && !hasFormulaRec(vb) &&
+    !(hasObjectRefRec(va) && hasObjectRefRec(vb)) &&
+    !(hasClosureRec(va) && hasClosureRec(vb)) &&
+    !hasCallabilityConflict(va, vb, typeDB) &&
+    !hasSpecialProtoKeyConflict(va, vb) &&
+    labelsEqual(va, vb) &&
+    sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor);
+  const hasPathConstrainedFormula = (v, pa, pb) => {
+    if (!v) return false;
+    const sa = pa && pa.sorts ? pa.sorts : null;
+    const sb = pb && pb.sorts ? pb.sorts : null;
+    if (!sa && !sb) return false;
+    const stack = [v];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.formula && cur.formula.sorts) {
+        for (const sn in cur.formula.sorts) {
+          if ((sa && Object.prototype.hasOwnProperty.call(sa, sn)) ||
+              (sb && Object.prototype.hasOwnProperty.call(sb, sn))) {
+            return true;
+          }
+        }
+      }
+      if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+      }
+    }
+    return false;
+  };
+  const canJoinFieldNonRelational = (va, vb, isPlainObj) => {
+    if (canJoinNonRelational(va, vb)) return true;
+    if (!samePath || !isPlainObj) return false;
+    if (hasObjectRefRec(va) && hasObjectRefRec(vb)) return false;
+    if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+    if (hasCallabilityConflict(va, vb, typeDB)) return false;
+    if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+    return !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
+      !hasPathConstrainedFormula(vb, existing.path, incoming.path);
+  };
+  const hasConcretePrimVal = (v, ignoreUndef) => {
+    if (!v || v.kind === V.BOTTOM) return false;
+    if (v.kind === V.CONCRETE) return !(ignoreUndef && v.value === undefined);
+    if (v.kind === V.ONE_OF) {
+      if (!ignoreUndef) return true;
+      return Array.isArray(v.values) && v.values.some(x => x !== undefined);
+    }
+    if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) {
+        if (hasConcretePrimVal(v.variants[i], ignoreUndef)) return true;
+      }
+    }
+    return false;
+  };
+  const homogeneousPlainObjMergeable = (regKey, va, vb, allowCtrlReg) => {
+    if (!samePath) return false;
+    if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+    // Fast exact case: if `va` and `vb` carry the exact same set of OBJECT
+    // refs (same objId, labels, sanitizedFor, implicitProtoKey) and only differ
+    // in non-closure/non-DOM/non-callable opaque or undefined siblings, joining
+    // them introduces zero new heap aliasing.
+    const extractObjSigSet = (root) => {
+      const sigs = new Set();
+      const stk = [root];
+      while (stk.length > 0) {
+        const cur = stk.pop();
+        if (!cur || cur.kind === V.BOTTOM) continue;
+        if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+          for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+          continue;
+        }
+        if (cur.kind === V.CONCRETE && cur.value === undefined) continue;
+        if (cur.kind === V.OPAQUE) {
+          if (cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return null;
+          continue;
+        }
+        if (cur.kind !== V.OBJECT || !cur.objId || typeof cur.objId !== 'string') return null;
+        const lbl = cur.labels && cur.labels.size > 0 ? Array.from(cur.labels).sort().join(',') : '';
+        const san = cur.sanitizedFor && cur.sanitizedFor.size > 0 ? Array.from(cur.sanitizedFor).sort().join(',') : '';
+        const ipk = cur.implicitProtoKey || '';
+        const vid = cur.valId || '';
+        sigs.add(cur.objId + '|' + lbl + '|' + san + '|' + ipk + '|' + vid);
+      }
+      return sigs.size > 0 ? sigs : null;
+    };
+    if (allowCtrlReg || !(ctrlRegs && ctrlRegs.has(regKey))) {
+      const sigA = extractObjSigSet(va);
+      const sigB = sigA ? extractObjSigSet(vb) : null;
+      if (sigA && sigB && sigA.size === sigB.size) {
+        let sameSigs = true;
+        for (const s of sigA) {
+          if (!sigB.has(s)) { sameSigs = false; break; }
+        }
+        if (sameSigs) return true;
+      }
+    }
+    if (ctrlRegs && ctrlRegs.has(regKey)) return false;
+    const collect = (root, heap, outCells) => {
+      const stk = [root];
+      let sawObj = false;
+      while (stk.length > 0) {
+        const cur = stk.pop();
+        if (!cur || cur.kind === V.BOTTOM) continue;
+        if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+          for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+          continue;
+        }
+        if (cur.kind === V.CONCRETE && cur.value === undefined) continue;
+        if (cur.kind === V.OPAQUE) {
+          if (cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return false;
+          continue;
+        }
+        if (cur.kind !== V.OBJECT || !cur.objId || typeof cur.objId !== 'string') return false;
+        if (cur.typeName && cur.typeName.startsWith('class:')) return false;
+        // Standard Object/Array prototypes are non-callable ordinary objects;
+        // Function.prototype is a built-in function object (ECMA-262 §20.2.3)
+        // with `typeof === 'function'` and `.constructor === Function`.
+        const isStdProto = cur.objId === 'builtin:Object.prototype' ||
+          cur.objId === 'builtin:Array.prototype';
+        if (!isStdProto && (cur.objId.startsWith('builtin:') || cur.objId.startsWith('dom:') || cur.objId.startsWith('env:'))) {
+          return false;
+        }
+        let c = overlayGetRaw(heap, cur.objId);
+        if (!c) {
+          if (!isStdProto) return false;
+          c = { kind: 'Object', fields: null, meta: null, _isStdProto: true };
+        } else {
+          if (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array') return false;
+          if (c.getters || c.setters || cellMeta(c, 'hasAccessor') || c.protoUnknown || cellMeta(c, 'protoOpaque')) return false;
+          const ps = cellProtos(c);
+          for (let pi = 0; pi < ps.length; pi++) {
+            if (ps[pi] !== null && ps[pi] !== 'builtin:Object.prototype' &&
+                ps[pi] !== 'builtin:Array.prototype') {
+              return false;
+            }
+          }
+          if (isStdProto) c = Object.assign({ _isStdProto: true }, c);
+        }
+        outCells.push(c);
+        sawObj = true;
+      }
+      return sawObj;
+    };
+    const cellsA = [];
+    const cellsB = [];
+    if (!collect(va, existing.heap, cellsA) || !collect(vb, incoming.heap, cellsB)) return false;
+    const allCells = cellsA.concat(cellsB);
+    // Require identical joined taint-label sets across user cells (never merge a
+    // clean user object/array with a tainted one, nor cells with differing non-empty
+    // computedWrite/any taint). Standard Object/Array prototypes are inherited by
+    // every plain object/array so their labels already reach every sibling cell.
+    const cellLabelSig = (c) => {
+      const ls = new Set();
+      const addV = (v) => {
+        if (v && v.labels) for (const l of v.labels) ls.add(l);
+      };
+      if (c.fields) {
+        for (const k in c.fields) addV(c.fields[k]);
+      }
+      if (c.meta) {
+        addV(c.meta.any);
+        addV(c.meta.computedWrite);
+        addV(c.meta.opaqueSource);
+      }
+      return ls.size === 0 ? '' : Array.from(ls).sort().join(',');
+    };
+    let refLblSig = null;
+    for (let i = 0; i < allCells.length; i++) {
+      if (allCells[i]._isStdProto) continue;
+      const sig = cellLabelSig(allCells[i]);
+      if (refLblSig === null) refLblSig = sig;
+      else if (sig !== refLblSig) return false;
+    }
+    const allWidenedArrays = allCells.length > 0 &&
+      allCells.every(c => c.kind === 'Array') &&
+      allCells.some(c => cellMeta(c, 'widened') || cellMeta(c, 'any'));
+    // Reject if any pair of cells has disagreeing concrete primitive fields
+    // (e.g. `{ safe: true }` vs `{ safe: false }`) or differing ctrlProps.
+    const fieldVals = Object.create(null);
+    for (let i = 0; i < allCells.length; i++) {
+      const f = allCells[i].fields;
+      if (!f) continue;
+      const isArr = allCells[i].kind === 'Array';
+      for (const k in f) {
+        if (isArr && k === 'length') continue;
+        const fv = f[k];
+        if (!fv || fv.kind === V.BOTTOM) continue;
+        const isArrIdx = isArr && /^\d+$/.test(k);
+        if (allWidenedArrays && isArrIdx && !(ctrlProps && ctrlProps.has(k))) continue;
+        if (hasConcretePrimVal(fv, isArrIdx) || (ctrlProps && ctrlProps.has(k))) {
+          if (Object.prototype.hasOwnProperty.call(fieldVals, k)) {
+            if (!valueEquivalentForMerge(fieldVals[k], fv)) return false;
+          } else {
+            fieldVals[k] = fv;
+          }
+        }
+      }
+    }
+    // Also require any field recorded in fieldVals to exist consistently across
+    // all cells (so `{ safe: true }` doesn't merge with `{}`).
+    for (const k in fieldVals) {
+      for (let i = 0; i < allCells.length; i++) {
+        const f = allCells[i].fields;
+        if (!f || !Object.prototype.hasOwnProperty.call(f, k) ||
+            !valueEquivalentForMerge(fieldVals[k], f[k])) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const sameTopFormula = (a, b) => !!(
+    a && b && a.formula && b.formula &&
+    a.formula.expr === b.formula.expr &&
+    !!a.formula.witnessOnly === !!b.formula.witnessOnly
+  );
+  const canJoinRegInMultiMerge = (regKey, va, vb) => {
+    if (canJoinNonRelational(va, vb)) return true;
+    if (!samePath || (ctrlRegs && ctrlRegs.has(regKey))) return false;
+    if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+    if (hasCallabilityConflict(va, vb, typeDB)) return false;
+    if (hasSpecialProtoKeyConflict(va, vb)) return false;
+    if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+    if (hasFormulaRec(va) || hasFormulaRec(vb)) {
+      if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
+          va.kind === V.ONE_OF || vb.kind === V.ONE_OF) return false;
+      if (!sameTopFormula(va, vb) &&
+          (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+           hasPathConstrainedFormula(vb, existing.path, incoming.path))) return false;
+      const joinedF = join(va, vb);
+      if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+    }
+    if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
+      return homogeneousPlainObjMergeable(regKey, va, vb);
+    }
+    return true;
+  };
+
+  if (existing.regs !== incoming.regs && liveRegs && liveRegs.size > 0) {
+    const ta = overlayToTrie(existing.regs);
+    const tb = overlayToTrie(incoming.regs);
+    if (ta !== tb) {
+      // Fast O(1) rejection: any differing register in `noMergeRegs` (such as
+      // an exact-finite loop index `idx = 0..N`) forbids merging immediately.
+      if (noMergeRegs && noMergeRegs.size > 0) {
+        for (const k of noMergeRegs) {
+          if (!liveRegs.has(k)) continue;
+          const va = trieGet(ta, k) || bottom();
+          const vb = trieGet(tb, k) || bottom();
+          if (va !== vb && !valueEquivalentForMerge(va, vb)) return reject('noMergeReg', k, va, vb);
+        }
+      }
+      const checkLiveRegDiff = (k, va, vb) => {
+        if (va === vb) return true;
+        if (!valueEquivalentForMerge(va, vb)) {
+          if (noMergeRegs && noMergeRegs.has(k)) return rejectBool('noMergeReg', k, va, vb);
+          totalDiffs++;
+          if (totalDiffs === 1) {
+            diffReg = { key: k, va, vb };
+          } else {
+            if (totalDiffs === 2 && diffReg) {
+              if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+                  !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+                  !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
+                return rejectBool('multiRegDiff', diffReg.key + ',' + k, diffReg.va, diffReg.vb);
+              }
+            }
+            if (!ctrlRegs || ctrlRegs.has(k) || !canJoinRegInMultiMerge(k, va, vb)) {
+              return rejectBool('multiRegDiff', k, va, vb);
+            }
+            if (!canMultiMerge()) return rejectBool('multiRegPath', k, va, vb);
+            if (!extraDiffRegs) extraDiffRegs = [];
+            extraDiffRegs.push({ key: k, va, vb });
+          }
+        }
+        return true;
+      };
+      if (liveRegs.size > 12) {
+        const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+          if (!liveRegs.has(k)) return true;
+          return checkLiveRegDiff(k, rawA || bottom(), rawB || bottom());
+        });
+        if (!okRegs) return null;
+      } else {
+        for (const k of liveRegs) {
+          const va = trieGet(ta, k) || bottom();
+          const vb = trieGet(tb, k) || bottom();
+          if (!checkLiveRegDiff(k, va, vb)) return null;
+        }
+      }
+    }
+  }
+
+  // Account for differences in first-class `throws` and `mutationEpoch` fields
+  // under the exact same relational-diff guard as live registers.
+  const exThrows = existing.throws || EMPTY_THROWS;
+  const inThrows = incoming.throws || EMPTY_THROWS;
+  const canJoinPendingThrows = (va, vb) => {
+    if (canJoinNonRelational(va, vb)) return true;
+    return !!(samePath &&
+      !hasFormulaRec(va) && !hasFormulaRec(vb) &&
+      !(hasClosureRec(va) && hasClosureRec(vb)) &&
+      labelsEqual(va, vb) &&
+      sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor) &&
+      (leq(va, vb) || leq(vb, va)));
+  };
+  const recordMetaDiff = (isPending, va, vb) => {
+    totalDiffs++;
+    if (totalDiffs === 1) {
+      if (!samePath && !isCompPaths()) return false;
+      if (isPending) {
+        if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
+        if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+        if (!samePath && !canJoinNonRelational(va, vb)) return false;
+        diffPending = true;
+      } else {
+        diffMetaScalar = true;
+      }
+      return true;
+    }
+    if (totalDiffs === 2 && diffReg) {
+      if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+          !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+          !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
+        return false;
+      }
+    }
+    if (isPending) {
+      if (!canJoinPendingThrows(va, vb)) return false;
+      if (!canMultiMerge()) return false;
+      diffPending = true;
+    } else {
+      if (!canMultiMerge()) return false;
+      diffMetaScalar = true;
+    }
+    return true;
+  };
+  if (exThrows !== inThrows) {
+    const pa = exThrows.pending || bottom();
+    const pb = inThrows.pending || bottom();
+    if (pa !== pb && !valueEquivalentForMerge(pa, pb)) {
+      if (!recordMetaDiff(true, pa, pb)) return reject('throwsPending', diffReg ? diffReg.key : null, pa, pb);
+    }
+    if (exThrows.definite !== inThrows.definite) {
+      if (!samePath) return reject('throwsDefinitePath', null);
+      if (!recordMetaDiff(false, null, null)) return reject('throwsDefinite', diffReg ? diffReg.key : null);
+    }
+    if (exThrows.may !== inThrows.may) {
+      diffThrowsMay = true;
+    }
+  }
+  if (!epochEquals(existing.mutationEpoch, incoming.mutationEpoch)) {
+    if (!recordMetaDiff(false, null, null)) return reject('mutationEpoch', diffReg ? diffReg.key : null);
+  }
+
+  const sameExactFormula = (va, vb) => {
+    let refAst = null;
+    const checkAll = (root) => {
+      let count = 0;
+      const stack = [root];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (!cur || cur.kind === V.BOTTOM) continue;
+        if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+          for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+          continue;
+        }
+        count++;
+        if (!cur.formula) return false;
+        const ast = SMT.astOf(cur.formula);
+        if (!ast) return false;
+        if (refAst === null) refAst = ast;
+        else if (!SMT.astEquals(refAst, ast)) return false;
+      }
+      return count > 0;
+    };
+    return checkAll(va) && checkAll(vb);
+  };
+
+  if (totalDiffs === 1 && diffReg) {
+    if (noMergeRegs && noMergeRegs.has(diffReg.key)) return reject('noMergeReg', diffReg.key, diffReg.va, diffReg.vb);
+    if (!samePath) {
+      if (!ctrlRegs || ctrlRegs.has(diffReg.key) || !canJoinNonRelational(diffReg.va, diffReg.vb) || !isCompPaths()) {
+        return reject('regPathMismatch', diffReg.key, diffReg.va, diffReg.vb);
+      }
+    }
+    if (hasFormulaRec(diffReg.va) || hasFormulaRec(diffReg.vb)) {
+      const regUnconstrained = !!(samePath &&
+        labelsEqual(diffReg.va, diffReg.vb) &&
+        sanitizedForEqual(diffReg.va && diffReg.va.sanitizedFor, diffReg.vb && diffReg.vb.sanitizedFor) &&
+        diffReg.va.kind !== V.CONCRETE && diffReg.vb.kind !== V.CONCRETE &&
+        diffReg.va.kind !== V.ONE_OF && diffReg.vb.kind !== V.ONE_OF &&
+        !hasPathConstrainedFormula(diffReg.va, existing.path, incoming.path) &&
+        !hasPathConstrainedFormula(diffReg.vb, existing.path, incoming.path));
+      if (!regUnconstrained && !sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+      const joinedF = join(diffReg.va, diffReg.vb);
+      if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
+        return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+      }
+    }
+    const allowSingleReadObj = !!(samePath && singleUseReadRegs && singleUseReadRegs.has(diffReg.key));
+    if (!allowSingleReadObj && hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb) &&
+        !homogeneousPlainObjMergeable(diffReg.key, diffReg.va, diffReg.vb, true)) {
+      return reject('regObjectRef', diffReg.key, diffReg.va, diffReg.vb);
+    }
+    if (!allowSingleReadObj && hasCallabilityConflict(diffReg.va, diffReg.vb, typeDB)) {
+      return reject('regCallability', diffReg.key, diffReg.va, diffReg.vb);
+    }
+    if (hasSpecialProtoKeyConflict(diffReg.va, diffReg.vb)) {
+      return reject('regSpecialProtoKey', diffReg.key, diffReg.va, diffReg.vb);
+    }
+    if (hasClosureRec(diffReg.va) && hasClosureRec(diffReg.vb)) return reject('regClosure', diffReg.key, diffReg.va, diffReg.vb);
+  }
+
+  const recordFieldDiff = (entry) => {
+    totalDiffs++;
+    if (totalDiffs === 1) {
+      diffField = entry;
+      return true;
+    }
+    if (totalDiffs === 2) {
+      if (diffReg) {
+        if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+            !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+            !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
+          return false;
+        }
+      } else if (diffPending) {
+        const pa = exThrows.pending || bottom();
+        const pb = inThrows.pending || bottom();
+        if (!canJoinPendingThrows(pa, pb)) return false;
+      } else if (diffField && diffField.isWholeCell) {
+        const pairAnyPath = !!(diffField.allowAnyPath && entry.isWholeCell && entry.allowAnyPath && !diffReg && !diffPending && !diffMetaScalar);
+        if (!diffField.labelsOk || !diffField.noCtrlDiff ||
+            (!samePath && !pairAnyPath && !(diffField.allowCompPath && isCompPaths()))) {
+          return false;
+        }
+      } else if (diffField) {
+        if ((!samePath && !(diffField.isPlainDataObj && isCompPaths())) ||
+            (ctrlProps && ctrlProps.has(diffField.field)) ||
+            !canJoinFieldNonRelational(diffField.va, diffField.vb, diffField.isPlainDataObj)) {
+          return false;
+        }
+      }
+    }
+    const allAnyPathWholeCells = !!(entry.isWholeCell && entry.allowAnyPath &&
+      !diffReg && !diffPending && !diffMetaScalar &&
+      (!diffField || (diffField.isWholeCell && diffField.allowAnyPath)) &&
+      (!extraDiffFields || extraDiffFields.every(ef => ef.isWholeCell && ef.allowAnyPath)));
+    if (entry.isWholeCell) {
+      if (!entry.labelsOk || !entry.noCtrlDiff ||
+          (!samePath && !allAnyPathWholeCells && !(entry.allowCompPath && isCompPaths()))) {
+        return false;
+      }
+    } else {
+      if ((!samePath && !(entry.isPlainDataObj && isCompPaths())) ||
+          (ctrlProps && ctrlProps.has(entry.field)) ||
+          !canJoinFieldNonRelational(entry.va, entry.vb, entry.isPlainDataObj)) {
+        return false;
+      }
+    }
+    if (!allAnyPathWholeCells && !canMultiMerge()) return false;
+    if (!extraDiffFields) extraDiffFields = [];
+    extraDiffFields.push(entry);
+    return true;
+  };
+
+  let _reachableHeapIds = undefined;
+  const isDeadLocalHeapCell = (k, ca, cb) => {
+    if (!entryHeap || keepDeadRegs === true) return false;
+    if (isDomCellKey(k) || k.startsWith('builtin:') || k.startsWith('env:')) return false;
+    if ((ca && ca.kind === 'ClosureCell') || (cb && cb.kind === 'ClosureCell')) return false;
+    if (overlayGetRaw(entryHeap, k)) return false;
+    if (_reachableHeapIds === undefined) {
+      const reach = new Set();
+      const queue = [];
+      const addId = (id) => {
+        if (typeof id === 'string' && !reach.has(id)) { reach.add(id); queue.push(id); }
+      };
+      const seenVals = new Set();
+      const addVal = (root) => {
+        if (!root || seenVals.has(root)) return;
+        const stk = [root];
+        while (stk.length > 0) {
+          const cur = stk.pop();
+          if (!cur || cur.kind === V.BOTTOM || seenVals.has(cur)) continue;
+          seenVals.add(cur);
+          if (cur.kind === V.OBJECT && cur.objId) addId(cur.objId);
+          else if (cur.kind === V.CLOSURE) {
+            if (cur.fnCell) addId(cur.fnCell);
+            if (Array.isArray(cur.captures)) {
+              for (let i = 0; i < cur.captures.length; i++) {
+                const cap = cur.captures[i];
+                if (cap) {
+                  if (cap.envCellId) addId(cap.envCellId);
+                  if (cap.envCellIds) {
+                    for (const eid of cap.envCellIds) addId(eid);
+                  }
+                  if (cap.value && !seenVals.has(cap.value)) stk.push(cap.value);
+                }
+              }
+            }
+          } else if (cur.kind === V.OPAQUE && cur.domCell) addId(cur.domCell);
+          else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+            for (let i = 0; i < cur.variants.length; i++) {
+              const vv = cur.variants[i];
+              if (vv && !seenVals.has(vv)) stk.push(vv);
+            }
+          }
+          if (cur.boundCall) {
+            if (cur.boundCall.target) stk.push(cur.boundCall.target);
+            if (cur.boundCall.thisArg) stk.push(cur.boundCall.thisArg);
+            const bArgs = cur.boundCall.boundArgs || cur.boundCall.args;
+            if (Array.isArray(bArgs)) {
+              for (let i = 0; i < bArgs.length; i++) stk.push(bArgs[i]);
+            }
+          }
+          if (cur.resolutionValue) stk.push(cur.resolutionValue);
+          if (cur.rejectionValue) stk.push(cur.rejectionValue);
+        }
+      };
+      if (liveRegs) {
+        const ta = overlayToTrie(existing.regs);
+        const tb = overlayToTrie(incoming.regs);
+        for (const r of liveRegs) {
+          addVal(trieGet(ta, r));
+          addVal(trieGet(tb, r));
+        }
+      }
+      if (keepDeadRegs instanceof Set) {
+        const ta = overlayToTrie(existing.regs);
+        const tb = overlayToTrie(incoming.regs);
+        for (const r of keepDeadRegs) {
+          addVal(trieGet(ta, r));
+          addVal(trieGet(tb, r));
+        }
+      }
+      if (exThrows.pending) addVal(exThrows.pending);
+      if (inThrows.pending) addVal(inThrows.pending);
+      const addDynRoots = (dm) => {
+        if (!dm) return;
+        for (const dk in dm) {
+          const entry = dm[dk];
+          if (entry) { addVal(entry.val); addVal(entry.obj); addVal(entry.key); }
+        }
+      };
+      addDynRoots(existing.dynIdx);
+      addDynRoots(incoming.dynIdx);
+      const enTrie = overlayToTrie(entryHeap);
+      const exTrie = overlayToTrie(existing.heap);
+      const inTrie = overlayToTrie(incoming.heap);
+      const addModifiedRoot = (hk, hc, enC) => {
+        if (!hc || typeof hk !== 'string') return;
+        if (enC !== undefined || isDomCellKey(hk) || hk.startsWith('builtin:') || hk.startsWith('env:') || hc.kind === 'ClosureCell') {
+          addId(hk);
+        }
+      };
+      if (exTrie !== enTrie) {
+        trieForEachDiff(enTrie, exTrie, (hk, enC, exC) => {
+          addModifiedRoot(hk, exC, enC);
+          return true;
+        });
+      }
+      if (inTrie !== enTrie) {
+        trieForEachDiff(enTrie, inTrie, (hk, enC, inC) => {
+          addModifiedRoot(hk, inC, enC);
+          return true;
+        });
+      }
+      const scanCell = (c) => {
+        if (!c) return;
+        const ps = cellProtos(c);
+        for (let i = 0; i < ps.length; i++) if (typeof ps[i] === 'string') addId(ps[i]);
+        for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+          const m = c[CELL_VALUE_MAPS[mi]];
+          if (!m) continue;
+          for (const fk in m) addVal(m[fk]);
+        }
+      };
+      for (let qi = 0; qi < queue.length; qi++) {
+        const id = queue[qi];
+        const enC = trieGet(enTrie, id);
+        const exC = trieGet(exTrie, id);
+        const inC = trieGet(inTrie, id);
+        // Any cell identical to its frozen entryHeap snapshot cannot reference
+        // a fresh post-entry cell `k` (all its references existed at entry; any
+        // subsequently mutated pre-entry target is already seeded above).
+        if (exC === enC && inC === enC) continue;
+        if (exC !== enC) scanCell(exC);
+        if (inC !== enC && inC !== exC) scanCell(inC);
+      }
+      _reachableHeapIds = reach;
+    }
+    return !_reachableHeapIds.has(k);
+  };
+
+  let _ctrlLengthObjIds = undefined;
+  const isLengthCtrlArray = (k) => {
+    if (!ctrlProps || !ctrlProps.has('length')) return false;
+    if (!ctrlLengthRegs) return true;
+    if (entryHeap && overlayGetRaw(entryHeap, k)) return true;
+    if (_ctrlLengthObjIds === undefined) {
+      const ids = new Set();
+      const seenLenVals = new Set();
+      const collectIds = (root, h) => {
+        if (!root || seenLenVals.has(root)) return;
+        const stk = [root];
+        while (stk.length > 0) {
+          const cur = stk.pop();
+          if (!cur || cur.kind === V.BOTTOM || seenLenVals.has(cur)) continue;
+          seenLenVals.add(cur);
+          if (cur.kind === V.OBJECT && cur.objId) {
+            if (!ids.has(cur.objId)) {
+              ids.add(cur.objId);
+              const cc = h && overlayGetRaw(h, cur.objId);
+              if (cc && cc.kind === 'ClosureCell' && cc.fields && cc.fields.v) stk.push(cc.fields.v);
+            }
+          } else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+            for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+          }
+        }
+      };
+      const ta = overlayToTrie(existing.regs);
+      const tb = overlayToTrie(incoming.regs);
+      for (const r of ctrlLengthRegs) {
+        collectIds(trieGet(ta, r), existing.heap);
+        collectIds(trieGet(tb, r), incoming.heap);
+      }
+      _ctrlLengthObjIds = ids;
+    }
+    return _ctrlLengthObjIds.has(k);
+  };
+
+  // Pure may-summary HeapCell.meta keys whose pointwise join does not drop
+  // must-provenance (`splitSource`/`splitSep`/`sk:*`) or structural semantics
+  // (`opaqueSource`, `urlParamsBacked`, `proxyTarget`, `hasAccessor`, etc.).
+  const isMergeableMetaKey = (mk, isArr, isSummaryAcc) => (
+    mk === 'computedWrite' || mk === 'computedWriteKey' ||
+    mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||
+    mk === 'lengthShrunk' || mk === 'hasHoles' ||
+    (isArr && mk === 'writer') ||
+    (isSummaryAcc && mk.startsWith('key:'))
+  );
+
+  // True iff a differing value carries a concrete/finite primitive that could
+  // correlate with a path condition in a downstream equality check.
+  const hasConcretePrimDiff = (v) => {
+    if (!v || v.kind === V.BOTTOM) return false;
+    if (v.kind === V.CONCRETE || v.kind === V.ONE_OF) return true;
+    if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) {
+        if (hasConcretePrimDiff(v.variants[i])) return true;
+      }
+    }
+    return false;
+  };
+
+  // Inspect differing HeapCell.meta entries for Array or plain data Object cells.
+  // Returns null if any structural/must meta entry or relational formula blocks
+  // merging; otherwise returns `{ anyDiff, labelsOk, noConcreteDiff }`.
+  const inspectMergeableMeta = (ma, mb, isArr, isBuiltinMeta, isSummaryAcc) => {
+    if (ma === mb) return { anyDiff: false, labelsOk: true, noConcreteDiff: true };
+    const a = ma || Object.create(null);
+    const b = mb || Object.create(null);
+    let anyDiff = false;
+    let labelsOk = true;
+    let noConcreteDiff = true;
+    const seen = new Set();
+    const checkKey = (mk, hasA, hasB) => {
+      const va = hasA ? (a[mk] || bottom()) : bottom();
+      const vb = hasB ? (b[mk] || bottom()) : bottom();
+      if (hasA && hasB && va === vb) return true;
+      if (!isMergeableMetaKey(mk, isArr, isSummaryAcc)) {
+        if (hasA !== hasB) return false;
+        return valueEquivalentForMerge(va, vb);
+      }
+      if (valueEquivalentForMerge(va, vb)) return true;
+      const isKeyMeta = mk === 'computedWriteKey' || (isSummaryAcc && mk.startsWith('key:'));
+      if (hasFormulaRec(va) || hasFormulaRec(vb)) {
+        // `computedWriteKey` (and `dom:__untracked_writes__` `key:*`) records
+        // a sound over-approximation of written keys for key-exclusion /
+        // pattern matching. When one side is absent (`hasA !== hasB`),
+        // `join(v, bottom) === v` is lossless; on builtin/global/summary meta
+        // cells its formula is never used for value-sink correlation.
+        const skipKeyFormulaReject = (isKeyMeta && (hasA !== hasB || isBuiltinMeta || isSummaryAcc)) ||
+          (samePath && sameTopFormula(va, vb));
+        if (!skipKeyFormulaReject) {
+          if (!samePath || hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+              hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+            return false;
+          }
+          noConcreteDiff = false;
+        }
+      }
+      if (hasClosureRec(va) && hasClosureRec(vb)) return false;
+      if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
+        if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+            !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+          return false;
+        }
+      }
+      if (isKeyMeta) {
+        const spA = va && va.strPattern;
+        const spB = vb && vb.strPattern;
+        if (hasA && hasB && (spA || spB) && !valueEquivalentForMerge(va, vb)) {
+          labelsOk = false;
+        }
+      } else if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+        labelsOk = false;
+      }
+      if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
+          mk !== 'hasHoles' && mk !== 'writer' && !isKeyMeta &&
+          (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
+        noConcreteDiff = false;
+      }
+      anyDiff = true;
+      return true;
+    };
+    for (const mk in a) {
+      seen.add(mk);
+      if (!checkKey(mk, true, Object.prototype.hasOwnProperty.call(b, mk))) return null;
+    }
+    for (const mk in b) {
+      if (seen.has(mk)) continue;
+      if (!checkKey(mk, false, true)) return null;
+    }
+    return { anyDiff, labelsOk, noConcreteDiff };
+  };
+
+  if (existing.heap !== incoming.heap) {
+    const ha = overlayToTrie(existing.heap);
+    const hb = overlayToTrie(incoming.heap);
+    if (ha !== hb) {
+      const ok = trieForEachDiff(ha, hb, (k, ca, cb) => {
+        if (ca === cb) return true;
+        const isDom = isDomCellKey(k);
+        const isSummaryAccumulator = (k === 'dom:__untracked_writes__');
+        const isBuiltinOrGlobalMetaCell = !isSummaryAccumulator && (
+          k.startsWith('builtin:') || k.startsWith('dom:global:') || k.startsWith('dom:bound:')
+        );
+        if (!isDom && !isBuiltinOrGlobalMetaCell && (!ca || !cb)) {
+          if (!ca && cb) {
+            if (!freshIncomingHeapKeys) freshIncomingHeapKeys = [];
+            freshIncomingHeapKeys.push(k);
+          }
+          return true;
+        }
+        const failOrDead = () => {
+          if (isDeadLocalHeapCell(k, ca, cb)) {
+            if (!deadHeapMerges) deadHeapMerges = [];
+            deadHeapMerges.push({ cellKey: k, ca, cb });
+            return true;
+          }
+          return rejectBool('heapCell', k);
+        };
+        if ((isBuiltinOrGlobalMetaCell || isSummaryAccumulator) && (!ca || !cb)) {
+          const present = ca || cb;
+          const emptyCell = Object.freeze({
+            kind: present.kind,
+            typeName: present.typeName,
+            proto: present.proto,
+            protos: present.protos,
+            nullProto: present.nullProto,
+            protoUnknown: false,
+            fields: Object.freeze(Object.create(null)),
+            meta: Object.freeze(Object.create(null)),
+          });
+          if (!ca) ca = emptyCell;
+          if (!cb) cb = emptyCell;
+        }
+        if ((isDom && !isSummaryAccumulator && !isBuiltinOrGlobalMetaCell) || !ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
+          return failOrDead();
+        }
+        const setsEq = (sa, sb) => {
+          if (sa === sb) return true;
+          if (!sa || !sb || sa.size !== sb.size) return false;
+          for (const x of sa) if (!sb.has(x)) return false;
+          return true;
+        };
+        if (!setsEq(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) {
+          return failOrDead();
+        }
+        // Check all non-fields, non-meta compartments strictly (`mi >= 2`).
+        for (let mi = 2; mi < CELL_VALUE_MAPS.length; mi++) {
+          const mName = CELL_VALUE_MAPS[mi];
+          if (!valueMapEquivalentForMerge(ca[mName], cb[mName])) return failOrDead();
+        }
+        const isPlainDataObj = !isDom && !k.startsWith('builtin:') && !k.startsWith('env:') &&
+          (ca.kind === 'Object' || ca.kind === 'object') &&
+          !ca.getters && !ca.setters && !cb.getters && !cb.setters;
+        const metaEquiv = valueMapEquivalentForMerge(ca.meta, cb.meta);
+        const maybeAbsentDiff = !setsEq(ca.maybeAbsentFields, cb.maybeAbsentFields);
+        const fa = ca.fields || Object.create(null);
+        const fb = cb.fields || Object.create(null);
+        if (isSummaryAccumulator || isBuiltinOrGlobalMetaCell) {
+          let labelsOk = true;
+          let noConcreteDiff = true;
+          let anyDiff = maybeAbsentDiff;
+          if (!metaEquiv) {
+            const miRes = inspectMergeableMeta(ca.meta, cb.meta, false, isBuiltinOrGlobalMetaCell, isSummaryAccumulator);
+            if (!miRes) return failOrDead();
+            if (miRes.anyDiff) anyDiff = true;
+            if (!miRes.labelsOk) labelsOk = false;
+            if (!miRes.noConcreteDiff) noConcreteDiff = false;
+          }
+          if (fa !== fb) {
+            const seenU = new Set();
+            for (const f in fa) {
+              seenU.add(f);
+              const va = fa[f] || bottom();
+              const vb = fb[f] || bottom();
+              if (va === vb) continue;
+              if (!valueEquivalentForMerge(va, vb)) {
+                if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
+                if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
+                if (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
+                    !(samePath && (leq(va, vb) || leq(vb, va))) &&
+                    !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+                  return failOrDead();
+                }
+                if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) labelsOk = false;
+                if (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) noConcreteDiff = false;
+                anyDiff = true;
+              }
+            }
+            for (const f in fb) {
+              if (seenU.has(f)) continue;
+              const vb = fb[f] || bottom();
+              if (!valueEquivalentForMerge(bottom(), vb)) {
+                if (hasFormulaRec(vb)) return failOrDead();
+                if (!labelsEqual(bottom(), vb)) labelsOk = false;
+                if (hasConcretePrimDiff(vb)) noConcreteDiff = false;
+                anyDiff = true;
+              }
+            }
+          }
+          if (anyDiff) {
+            if ((totalDiffs >= 1 || !samePath) && !labelsOk) return failOrDead();
+            const allowAnyPath = !!(labelsOk && noConcreteDiff);
+            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff: true, allowCompPath: labelsOk, allowAnyPath })) return failOrDead();
+          }
+          return true;
+        }
+        if (!metaEquiv && ca.kind !== 'Array' && !isPlainDataObj) {
+          return failOrDead();
+        }
+        if (maybeAbsentDiff && ca.kind !== 'Array' && !isPlainDataObj) {
+          return failOrDead();
+        }
+        if (ca.kind === 'Array') {
+          let anyDiff = maybeAbsentDiff;
+          let labelsOk = true;
+          let noConcreteDiff = true;
+          if (!metaEquiv) {
+            const miRes = inspectMergeableMeta(ca.meta, cb.meta, true);
+            if (!miRes) return failOrDead();
+            if (miRes.anyDiff) anyDiff = true;
+            if (!miRes.labelsOk) labelsOk = false;
+            if (!miRes.noConcreteDiff) noConcreteDiff = false;
+          }
+          if (fa !== fb) {
+            // Preserve empty-vs-nonempty Array length discrimination whenever
+            // `.length` of this array (or a caller-owned array) feeds control flow.
+            // On the same path, if one side's length already subsumes the other
+            // (e.g. `0 ⊑ [0, Infinity]`), joining yields the existing length
+            // without introducing new empty/nonempty ambiguity.
+            if (isLengthCtrlArray(k)) {
+              const la = fa.length || bottom();
+              const lb = fb.length || bottom();
+              const trA = truthiness(la);
+              const trB = truthiness(lb);
+              if (trA !== trB && !(samePath && (leq(la, lb) || leq(lb, la)))) {
+                return failOrDead();
+              }
+            }
+            const seenA = new Set();
+            for (const f in fa) {
+              seenA.add(f);
+              const va = fa[f] || bottom();
+              const vb = fb[f] || bottom();
+              if (va === vb) continue;
+              if (!valueEquivalentForMerge(va, vb)) {
+                if (hasFormulaRec(va) || hasFormulaRec(vb)) {
+                  if (!samePath || f === 'length' ||
+                      (!sameTopFormula(va, vb) &&
+                        (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                         hasPathConstrainedFormula(vb, existing.path, incoming.path)))) {
+                    return failOrDead();
+                  }
+                  if (!sameTopFormula(va, vb)) noConcreteDiff = false;
+                }
+                if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
+                if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
+                  if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
+                    return failOrDead();
+                  }
+                }
+                if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+                  labelsOk = false;
+                }
+                if (f !== 'length' && (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
+                  noConcreteDiff = false;
+                }
+                anyDiff = true;
+              }
+            }
+            for (const f in fb) {
+              if (seenA.has(f)) continue;
+              const vb = fb[f] || bottom();
+              if (!valueEquivalentForMerge(bottom(), vb)) {
+                if (hasFormulaRec(vb)) {
+                  if (!samePath || f === 'length' ||
+                      hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+                    return failOrDead();
+                  }
+                  noConcreteDiff = false;
+                }
+                if (!labelsEqual(bottom(), vb)) labelsOk = false;
+                if (f !== 'length' && hasConcretePrimDiff(vb)) noConcreteDiff = false;
+                anyDiff = true;
+              }
+            }
+          }
+          if (anyDiff) {
+            if ((totalDiffs >= 1 || !samePath) && !labelsOk) return failOrDead();
+            const allowAnyPath = !!(labelsOk && noConcreteDiff);
+            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff: true, allowCompPath: labelsOk, allowAnyPath })) return failOrDead();
+            return true;
+          }
+          return true;
+        }
+        if (isPlainDataObj && (!metaEquiv || maybeAbsentDiff)) {
+          let anyDiff = maybeAbsentDiff;
+          let labelsOk = true;
+          let noCtrlDiff = true;
+          let noConcreteDiff = true;
+          if (!metaEquiv) {
+            const miRes = inspectMergeableMeta(ca.meta, cb.meta, false);
+            if (!miRes) return failOrDead();
+            if (miRes.anyDiff) anyDiff = true;
+            if (!miRes.labelsOk) labelsOk = false;
+            if (!miRes.noConcreteDiff) noConcreteDiff = false;
+          }
+          if (fa !== fb) {
+            const seenO = new Set();
+            for (const f in fa) {
+              seenO.add(f);
+              const hasB = Object.prototype.hasOwnProperty.call(fb, f);
+              const va = fa[f] || bottom();
+              const vb = hasB ? (fb[f] || bottom()) : bottom();
+              if (hasB && va === vb) continue;
+              if (!hasB || !valueEquivalentForMerge(va, vb)) {
+                if (ctrlProps && ctrlProps.has(f)) {
+                  if (!hasB || !samePath || totalDiffs >= 1) return failOrDead();
+                  noCtrlDiff = false;
+                }
+                if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
+                if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
+                if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
+                  if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+                      !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB)) {
+                    return failOrDead();
+                  }
+                }
+                if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+                  labelsOk = false;
+                }
+                if (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) noConcreteDiff = false;
+                anyDiff = true;
+              }
+            }
+            for (const f in fb) {
+              if (seenO.has(f)) continue;
+              const vb = fb[f] || bottom();
+              if (ctrlProps && ctrlProps.has(f)) return failOrDead();
+              if (!valueEquivalentForMerge(bottom(), vb)) {
+                if (hasFormulaRec(vb)) return failOrDead();
+                if (!labelsEqual(bottom(), vb)) labelsOk = false;
+                if (hasConcretePrimDiff(vb)) noConcreteDiff = false;
+                anyDiff = true;
+              }
+            }
+          }
+          if (anyDiff) {
+            const allowCompPath = labelsOk && noCtrlDiff;
+            const allowAnyPath = !!(allowCompPath && noConcreteDiff);
+            if ((totalDiffs >= 1 || !samePath) && !labelsOk) return failOrDead();
+            if (!samePath && !allowCompPath) return failOrDead();
+            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff, allowCompPath, allowAnyPath })) return failOrDead();
+            return true;
+          }
+          return true;
+        }
+        if (fa === fb) return true;
+        const seenF = new Set();
+        let plainMissingKey = false;
+        let plainAllNonCtrlNonConcrete = isPlainDataObj;
+        let plainAnyDiff = false;
+        let plainLabelsOk = true;
+        for (const f in fa) {
+          seenF.add(f);
+          if (!Object.prototype.hasOwnProperty.call(fb, f)) {
+            if (!isPlainDataObj) return failOrDead();
+            plainMissingKey = true;
+            break;
+          }
+          if (plainAllNonCtrlNonConcrete) {
+            const va = fa[f] || bottom();
+            const vb = fb[f] || bottom();
+            if (va !== vb && !valueEquivalentForMerge(va, vb)) {
+              plainAnyDiff = true;
+              if ((ctrlProps && ctrlProps.has(f)) || hasFormulaRec(va) || hasFormulaRec(vb) ||
+                  (hasClosureRec(va) && hasClosureRec(vb)) ||
+                  (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
+                    !(samePath && (leq(va, vb) || leq(vb, va))) &&
+                    !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB)) ||
+                  hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) {
+                plainAllNonCtrlNonConcrete = false;
+              } else if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+                plainLabelsOk = false;
+              }
+            }
+          }
+        }
+        if (!plainMissingKey && isPlainDataObj) {
+          for (const f in fb) {
+            if (!seenF.has(f)) { plainMissingKey = true; break; }
+          }
+        }
+        if (!plainMissingKey && plainAnyDiff && plainAllNonCtrlNonConcrete && plainLabelsOk) {
+          if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: true, noCtrlDiff: true, allowCompPath: true, allowAnyPath: true })) {
+            return failOrDead();
+          }
+          return true;
+        }
+        if (plainMissingKey) {
+          let labelsOk = true;
+          let anyDiff = false;
+          let noConcreteDiff = true;
+          const seenP = new Set();
+          for (const f in fa) {
+            seenP.add(f);
+            const hasB = Object.prototype.hasOwnProperty.call(fb, f);
+            const va = fa[f] || bottom();
+            const vb = hasB ? (fb[f] || bottom()) : bottom();
+            if (hasB && va === vb) continue;
+            if (!hasB || !valueEquivalentForMerge(va, vb)) {
+              if (ctrlProps && ctrlProps.has(f)) return failOrDead();
+              if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
+              if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
+              if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
+                if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+                    !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB)) {
+                  return failOrDead();
+                }
+              }
+              if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+                labelsOk = false;
+              }
+              if (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) noConcreteDiff = false;
+              anyDiff = true;
+            }
+          }
+          for (const f in fb) {
+            if (seenP.has(f)) continue;
+            const vb = fb[f] || bottom();
+            if (ctrlProps && ctrlProps.has(f)) return failOrDead();
+            if (!valueEquivalentForMerge(bottom(), vb)) {
+              if (hasFormulaRec(vb)) return failOrDead();
+              if (!labelsEqual(bottom(), vb)) labelsOk = false;
+              if (hasConcretePrimDiff(vb)) noConcreteDiff = false;
+              anyDiff = true;
+            }
+          }
+          if (anyDiff) {
+            if ((totalDiffs >= 1 || !samePath) && !labelsOk) return failOrDead();
+            const allowAnyPath = !!(labelsOk && noConcreteDiff);
+            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff: true, allowCompPath: labelsOk, allowAnyPath })) return failOrDead();
+          }
+          return true;
+        }
+        for (const f in fa) {
+          const va = fa[f] || bottom();
+          const vb = fb[f] || bottom();
+          if (va === vb) continue;
+          if (!valueEquivalentForMerge(va, vb)) {
+            if (!recordFieldDiff({ cellKey: k, field: f, va, vb, ca, isPlainDataObj })) return failOrDead();
+          }
+        }
+        for (const f in fb) {
+          if (seenF.has(f)) continue;
+          return failOrDead();
+        }
+        return true;
+      });
+      if (!ok) return null;
+    }
+  }
+
+  if (diffThrowsMay && totalDiffs === 0 && !samePath && !isCompPaths()) {
+    return reject('throwsMayPath', null);
+  }
+  if (totalDiffs === 1 && diffField) {
+    const fKey = diffField.cellKey + (diffField.field ? '.' + diffField.field : '');
+    const sharedEntryConcrete = !!(diffField.isPlainDataObj && entryHeap &&
+      overlayGetRaw(entryHeap, diffField.cellKey) &&
+      (hasConcretePrimDiff(diffField.va) || hasConcretePrimDiff(diffField.vb)));
+    if (!samePath && !(diffField.isWholeCell && diffField.allowAnyPath) &&
+        !(((diffField.isWholeCell && diffField.allowCompPath) ||
+           (diffField.isPlainDataObj && !sharedEntryConcrete &&
+            !(ctrlProps && ctrlProps.has(diffField.field)) &&
+            canJoinNonRelational(diffField.va, diffField.vb))) && isCompPaths())) {
+      return reject('fieldPathMismatch', fKey);
+    }
+    if (!diffField.isWholeCell) {
+      if (hasFormulaRec(diffField.va) || hasFormulaRec(diffField.vb)) {
+        const plainUnconstrained = !!(samePath && diffField.isPlainDataObj &&
+          !(ctrlProps && ctrlProps.has(diffField.field)) &&
+          labelsEqual(diffField.va, diffField.vb) &&
+          sanitizedForEqual(diffField.va && diffField.va.sanitizedFor, diffField.vb && diffField.vb.sanitizedFor) &&
+          !hasPathConstrainedFormula(diffField.va, existing.path, incoming.path) &&
+          !hasPathConstrainedFormula(diffField.vb, existing.path, incoming.path));
+        if (!plainUnconstrained) {
+          if (!sameExactFormula(diffField.va, diffField.vb)) return reject('fieldFormula', fKey);
+          const joinedF = join(diffField.va, diffField.vb);
+          if (!valuePreservesSymFormula(diffField.va, joinedF) || !valuePreservesSymFormula(diffField.vb, joinedF)) {
+            return reject('fieldFormula', fKey);
+          }
+        }
+      }
+      if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb)) return reject('fieldObjectRef', fKey);
+      if (hasClosureRec(diffField.va) && hasClosureRec(diffField.vb)) return reject('fieldClosure', fKey);
+    }
+  }
+
+  let regsOwn = null;
+  let liveChanged = false;
+  const applyRegMerge = (entry) => {
+    if (leq(entry.vb, entry.va)) return;
+    const joined = join(entry.va, entry.vb);
+    if (!leq(joined, entry.va)) {
+      if (!regsOwn) regsOwn = new Map();
+      regsOwn.set(entry.key, joined);
+      liveChanged = true;
+    }
+  };
+  if (diffReg) applyRegMerge(diffReg);
+  if (extraDiffRegs) {
+    for (let i = 0; i < extraDiffRegs.length; i++) applyRegMerge(extraDiffRegs[i]);
+  }
+  const deadMerge = keepDeadRegs
+    ? mergeDeadRegs(existing, incoming, liveRegs, keepDeadRegs)
+    : { regs: existing.regs, changed: false };
+  let mergedRegs = deadMerge.changed ? deadMerge.regs : existing.regs;
+  if (regsOwn) {
+    mergedRegs = overlayMergeMap(mergedRegs, regsOwn);
+  }
+
+  let heapOwn = null;
+  const applyFieldMerge = (entry) => {
+    if (entry.isWholeCell) {
+      const nextCell = joinObject(entry.ca, entry.cb, existing.path, incoming.path, null, join);
+      if (!objectCellLeq(nextCell, entry.ca)) {
+        if (!heapOwn) heapOwn = new Map();
+        heapOwn.set(entry.cellKey, nextCell);
+        liveChanged = true;
+      }
+      return;
+    }
+    if (leq(entry.vb, entry.va)) return;
+    const joined = join(entry.va, entry.vb);
+    if (!leq(joined, entry.va)) {
+      if (!heapOwn) heapOwn = new Map();
+      const baseCell = heapOwn.get(entry.cellKey) || entry.ca;
+      const update = Object.create(null);
+      update[entry.field] = joined;
+      heapOwn.set(entry.cellKey, cloneHeapCell(baseCell, update));
+      liveChanged = true;
+    }
+  };
+  if (diffField) applyFieldMerge(diffField);
+  if (extraDiffFields) {
+    for (let i = 0; i < extraDiffFields.length; i++) applyFieldMerge(extraDiffFields[i]);
+  }
+  if (deadHeapMerges) {
+    for (let i = 0; i < deadHeapMerges.length; i++) {
+      const dm = deadHeapMerges[i];
+      const nextCell = joinObject(dm.ca, dm.cb, existing.path, incoming.path, null, join);
+      if (!objectCellLeq(nextCell, dm.ca)) {
+        if (!heapOwn) heapOwn = new Map();
+        heapOwn.set(dm.cellKey, nextCell);
+      }
+    }
+  }
+  if (freshIncomingHeapKeys) {
+    if (!heapOwn) heapOwn = new Map();
+    for (let i = 0; i < freshIncomingHeapKeys.length; i++) {
+      const fk = freshIncomingHeapKeys[i];
+      heapOwn.set(fk, overlayGetRaw(incoming.heap, fk));
+    }
+    if (totalDiffs >= 1) liveChanged = true;
+  }
+  const mergedHeap = heapOwn ? overlayMergeMap(existing.heap, heapOwn) : existing.heap;
+
+  let mergedThrows = exThrows;
+  if (exThrows !== inThrows && (diffPending || diffMetaScalar || diffThrowsMay)) {
+    const joinedT = joinThrows(exThrows, inThrows, join, null);
+    if (!throwsLeq(joinedT, exThrows, null)) {
+      mergedThrows = joinedT;
+      liveChanged = true;
+    }
+  }
+  let mergedEpoch = existing.mutationEpoch || null;
+  if (!epochLeq(incoming.mutationEpoch, mergedEpoch)) {
+    mergedEpoch = joinEpochs(mergedEpoch, incoming.mutationEpoch);
+    liveChanged = true;
+  }
+  let mergedDynIdx = existing.dynIdx || null;
+  if (existing.dynIdx !== incoming.dynIdx) {
+    if (!sameDynIdxKeys(existing.dynIdx, incoming.dynIdx)) return reject('dynIdxKeys', null);
+    const joinedD = joinDynIdx(existing.dynIdx, incoming.dynIdx, join, null);
+    const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, null) ||
+      !dynIdxLeq(existing.dynIdx, incoming.dynIdx, null);
+    if (dynDiffers) {
+      if (totalDiffs >= 1 || pcA !== pcB) return reject('dynIdxDiff', null);
+      mergedDynIdx = joinedD;
+      liveChanged = true;
+    }
+  }
+
+  return {
+    regs: mergedRegs,
+    heap: mergedHeap,
+    throws: mergedThrows,
+    mutationEpoch: mergedEpoch,
+    dynIdx: mergedDynIdx,
+    changed: liveChanged,
+    deadChanged: deadMerge.changed,
+  };
+}
+
+function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
+  if (existing.regs === incoming.regs) {
+    return { regs: existing.regs, changed: false };
+  }
+  let own = null;
+  let changed = false;
+  if (deadFilter instanceof Set) {
+    const ta = overlayToTrie(existing.regs);
+    const tb = overlayToTrie(incoming.regs);
+    if (ta === tb) return { regs: existing.regs, changed: false };
+    const mergeKey = (k, va, vb) => {
+      if (va === vb || !vb || vb.kind === V.BOTTOM) return;
+      if (!va || va.kind === V.BOTTOM) {
+        if (!own) own = new Map();
+        own.set(k, vb);
+        changed = true;
+      } else {
+        if (leq(vb, va)) return;
+        const joined = join(va, vb);
+        if (!leq(joined, va)) {
+          if (!own) own = new Map();
+          own.set(k, joined);
+          changed = true;
+        }
+      }
+    };
+    if (deadFilter.size > 12) {
+      trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+        if (!deadFilter.has(k) || (liveRegs && liveRegs.has(k))) return true;
+        mergeKey(k, rawA, rawB);
+        return true;
+      });
+    } else {
+      for (const k of deadFilter) {
+        if (liveRegs && liveRegs.has(k)) continue;
+        mergeKey(k, trieGet(ta, k), trieGet(tb, k));
+      }
+    }
+    if (!own) return { regs: existing.regs, changed: false };
+    return { regs: overlayMergeMap(existing.regs, own), changed };
+  }
+  const delta = overlaysDelta(existing.regs, incoming.regs);
+  for (const k of delta.keys) {
+    if (liveRegs && liveRegs.has(k)) continue;
+    const va = overlayGet(existing.regs, k);
+    const vb = overlayGet(incoming.regs, k);
+    if (!vb || vb.kind === V.BOTTOM) continue;
+    if (!va || va.kind === V.BOTTOM) {
+      if (!own) own = new Map();
+      own.set(k, vb);
+      changed = true;
+    } else {
+      if (leq(vb, va)) continue;
+      const joined = join(va, vb);
+      if (!leq(joined, va)) {
+        if (!own) own = new Map();
+        own.set(k, joined);
+        changed = true;
+      }
+    }
+  }
+  if (!own) return { regs: existing.regs, changed: false };
+  return { regs: overlayMergeMap(existing.regs, own), changed };
+}
+
+// Strictly iterative check: true iff every symbolic formula carried by `a`
+// is preserved in `b`. When `alphaCtx` is supplied (from `liveStateSubsumes`),
+// bare atomic symbols not constrained by `path` or compound formulas may be
+// matched bijectively (`aSym <-> bSym`) across registers and heap cells with
+// matching sort, witnessOnly flag, and taint labels.
+function valuePreservesSymFormula(a, b, alphaCtx) {
+  if (!hasFormulaRec(a)) return true;
+  if (!b) return false;
+  const bAsts = new Map();
+  let bBareSyms = null;
+  const bStack = [b];
+  while (bStack.length > 0) {
+    const cur = bStack.pop();
+    if (!cur) continue;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) bStack.push(cur.variants[i]);
+    } else if (cur.formula) {
+      const ast = SMT.astOf(cur.formula);
+      if (ast) {
+        const h = SMT.astHash(ast);
+        let bk = bAsts.get(h);
+        if (!bk) { bk = []; bAsts.set(h, bk); }
+        bk.push(ast);
+        if (alphaCtx && ast.sym !== undefined && cur.formula.symName) {
+          if (!bBareSyms) bBareSyms = [];
+          bBareSyms.push(cur);
+        }
+      }
+    }
+  }
+  const aStack = [a];
+  while (aStack.length > 0) {
+    const cur = aStack.pop();
+    if (!cur) continue;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) aStack.push(cur.variants[i]);
+    } else if (formulaHasSym(cur.formula)) {
+      const ast = SMT.astOf(cur.formula);
+      if (!ast) return false;
+      const bk = bAsts.get(SMT.astHash(ast));
+      let hit = false;
+      if (bk) {
+        for (let i = 0; i < bk.length; i++) {
+          if (SMT.astEquals(bk[i], ast)) { hit = true; break; }
+        }
+      }
+      if (hit) {
+        if (alphaCtx) {
+          if (ast.sym !== undefined && cur.formula.symName) {
+            const sn = cur.formula.symName;
+            const mapped = alphaCtx.fwd.get(sn);
+            if (mapped !== undefined && mapped !== sn) return false;
+            const rev = alphaCtx.rev.get(sn);
+            if (rev !== undefined && rev !== sn) return false;
+            alphaCtx.fwd.set(sn, sn);
+            alphaCtx.rev.set(sn, sn);
+          } else if (cur.formula.sorts) {
+            for (const sn in cur.formula.sorts) {
+              const mapped = alphaCtx.fwd.get(sn);
+              if (mapped !== undefined && mapped !== sn) return false;
+              const rev = alphaCtx.rev.get(sn);
+              if (rev !== undefined && rev !== sn) return false;
+              alphaCtx.fwd.set(sn, sn);
+              alphaCtx.rev.set(sn, sn);
+            }
+          }
+        }
+        continue;
+      }
+      if (!alphaCtx || ast.sym === undefined || !cur.formula.symName) {
+        return false;
+      }
+      const snA = cur.formula.symName;
+      if (alphaCtx.pathSyms && alphaCtx.pathSyms.has(snA)) return false;
+      if (bBareSyms) {
+        const existingTarget = alphaCtx.fwd.get(snA);
+        let matchedTarget = null;
+        for (let bi = 0; bi < bBareSyms.length; bi++) {
+          const bv = bBareSyms[bi];
+          const snB = bv.formula.symName;
+          if (alphaCtx.pathSyms && alphaCtx.pathSyms.has(snB)) continue;
+          if (existingTarget !== undefined && snB !== existingTarget) continue;
+          if (existingTarget === undefined) {
+            const revOwner = alphaCtx.rev.get(snB);
+            if (revOwner !== undefined && revOwner !== snA) continue;
+          }
+          if (!!cur.formula.witnessOnly !== !!bv.formula.witnessOnly) continue;
+          if (!!cur.formula.isBool !== !!bv.formula.isBool) continue;
+          if (!!cur.formula.stringResult !== !!bv.formula.stringResult) continue;
+          if (!labelsEqual(cur, bv)) continue;
+          matchedTarget = snB;
+          break;
+        }
+        if (matchedTarget !== null) {
+          alphaCtx.fwd.set(snA, matchedTarget);
+          alphaCtx.rev.set(matchedTarget, snA);
+          continue;
+        }
+      }
+      // Widened `bigger` state may have dropped an unconstrained bare symbol
+      // (joining two distinct iteration symbols `_4` and `_6` into an opaque
+      // without formula). If `snA` is not constrained by `smaller.path` or
+      // pinned to a compound formula, and `b` carries a subsuming `OPAQUE`/`TOP`
+      // variant with matching taint labels, `b` soundly over-approximates `a`.
+      if (alphaCtx.fwd.get(snA) === undefined) {
+        const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
+        let matchedWidened = false;
+        for (let bi = 0; bi < bVars.length; bi++) {
+          const bv = bVars[bi];
+          if (!bv || (bv.kind !== V.OPAQUE && bv.kind !== V.TOP)) continue;
+          if (bv.formula) continue;
+          if (labelsEqual(cur, bv) && sanitizedForLeq(cur, bv, null)) {
+            matchedWidened = true;
+            break;
+          }
+        }
+        if (matchedWidened) continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+// True iff every nominal type carried by a typed V.OPAQUE variant in `a`
+// is present in `allTypeNames(vb)` for some V.OPAQUE variant in `b` (or
+// `b.kind === V.TOP`). Uses covariant `allTypeNames` so widened opaques that
+// preserve subtype sets cleanly subsume pre-widening subtype variants while
+// never discarding sink-bearing subtypes.
+function valuePreservesOpaqueTypes(a, b) {
+  if (!a || a.kind === V.BOTTOM) return true;
+  if (!b) return false;
+  if (b.kind === V.TOP) return true;
+  const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
+  const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
+  let bOpaqueTypes = null;
+  for (let j = 0; j < bVars.length; j++) {
+    const vb = bVars[j];
+    if (!vb || vb.kind !== V.OPAQUE) continue;
+    const tns = allTypeNames(vb);
+    if (tns.size > 0) {
+      if (!bOpaqueTypes) bOpaqueTypes = new Set(tns);
+      else for (const t of tns) bOpaqueTypes.add(t);
+    }
+  }
+  for (let i = 0; i < aVars.length; i++) {
+    const va = aVars[i];
+    if (!va || va.kind !== V.OPAQUE) continue;
+    const aTypes = allTypeNames(va);
+    if (aTypes.size === 0) continue;
+    if (!bOpaqueTypes) return false;
+    for (const t of aTypes) {
+      if (!bOpaqueTypes.has(t)) return false;
+    }
+  }
+  return true;
+}
+
+function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
+  if (smaller.path !== bigger.path) {
+    if (!smaller.path || !bigger.path) return false;
+    const astA = SMT.astOf(smaller.path);
+    const astB = SMT.astOf(bigger.path);
+    if (!astA || !astB || !SMT.astEquals(astA, astB)) return false;
+  }
+  if (!throwsSubsume(bigger.throws, smaller.throws, db, ignoreAssumptions)) return false;
+  if (!epochLeq(smaller.mutationEpoch, bigger.mutationEpoch)) return false;
+  if (!dynIdxLeq(smaller.dynIdx, bigger.dynIdx, db, ignoreAssumptions)) return false;
+  let alphaCtx = null;
+  const getAlphaCtx = () => {
+    if (!alphaCtx) {
+      let pathSyms = null;
+      if (smaller.path && smaller.path.sorts) {
+        pathSyms = new Set(Object.keys(smaller.path.sorts));
+      }
+      alphaCtx = { fwd: new Map(), rev: new Map(), pathSyms };
+    }
+    return alphaCtx;
+  };
+  if (smaller.regs !== bigger.regs && liveRegs && liveRegs.size > 0) {
+    const ta = overlayToTrie(smaller.regs);
+    const tb = overlayToTrie(bigger.regs);
+    if (ta !== tb) {
+      if (liveRegs.size > 12) {
+        const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+          if (!liveRegs.has(k)) return true;
+          const va = rawA || bottom();
+          const vb = rawB || bottom();
+          if (va === vb) return true;
+          if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
+          if (!valuePreservesOpaqueTypes(va, vb)) return false;
+          if (!valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+          return true;
+        });
+        if (!okRegs) return false;
+      } else {
+        for (const k of liveRegs) {
+          const va = trieGet(ta, k) || bottom();
+          const vb = trieGet(tb, k) || bottom();
+          if (va === vb) continue;
+          if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
+          if (!valuePreservesOpaqueTypes(va, vb)) return false;
+          if (!valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+        }
+      }
+    }
+  }
+  if (smaller.heap !== bigger.heap) {
+    const ha = overlayToTrie(smaller.heap);
+    const hb = overlayToTrie(bigger.heap);
+    if (ha !== hb) {
+      const okHeap = trieForEachDiff(ha, hb, (k, ca, cb) => {
+        if (!ca || ca === cb) return true;
+        if (!cb) return false;
+        if (ca.kind && cb.kind && ca.kind !== cb.kind) return false;
+        if (cb.typeName && ca.typeName !== cb.typeName) return false;
+        if (!objectCellLeq(ca, cb, db, ignoreAssumptions)) return false;
+        for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+          const mName = CELL_VALUE_MAPS[mi];
+          const ma = ca[mName];
+          const mb = cb[mName];
+          if (!ma || ma === mb) continue;
+          let lastA = null;
+          let lastB = null;
+          for (const f in ma) {
+            const va = ma[f] || bottom();
+            const vb = (mb && mb[f]) || bottom();
+            if (va === vb || (va === lastA && vb === lastB)) continue;
+            if (!valuePreservesOpaqueTypes(va, vb)) return false;
+            if (!valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+            lastA = va;
+            lastB = vb;
+          }
+        }
+        return true;
+      });
+      if (!okHeap) return false;
+    }
+  }
+  if (alphaCtx && alphaCtx.fwd.size > 0 && liveRegs && liveRegs.size > 0) {
+    let renamedSyms = null;
+    for (const [snA, snB] of alphaCtx.fwd) {
+      if (snA !== snB) {
+        if (!renamedSyms) renamedSyms = new Set();
+        renamedSyms.add(snA);
+        renamedSyms.add(snB);
+      }
+    }
+    if (renamedSyms) {
+      const ta = overlayToTrie(smaller.regs);
+      const tb = overlayToTrie(bigger.regs);
+      for (const k of liveRegs) {
+        const va = trieGet(ta, k);
+        if (!va || va !== trieGet(tb, k)) continue;
+        const stk = [va];
+        while (stk.length > 0) {
+          const cur = stk.pop();
+          if (!cur) continue;
+          if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+            for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+          } else if (cur.formula && cur.formula.sorts) {
+            for (const sn in cur.formula.sorts) {
+              if (renamedSyms.has(sn)) return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function scoreVariantSimilarity(a, b, liveRegs) {
+  if (!liveRegs || liveRegs.size === 0) return 0;
+  if (a.regs === b.regs) return liveRegs.size * 4;
+  const ta = overlayToTrie(a.regs);
+  const tb = overlayToTrie(b.regs);
+  if (ta === tb) return liveRegs.size * 4;
+  if (liveRegs.size > 12) {
+    let score = liveRegs.size * 4;
+    trieForEachDiff(ta, tb, (rName, rawA, rawB) => {
+      if (!liveRegs.has(rName)) return true;
+      const va = rawA || bottom();
+      const vb = rawB || bottom();
+      if (va === vb) return true;
+      if (va && vb && va.kind === vb.kind) {
+        score -= (va.kind === V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 3;
+      } else {
+        score -= 4;
+      }
+      return true;
+    });
+    return score;
+  }
+  let score = 0;
+  for (const rName of liveRegs) {
+    const va = trieGet(ta, rName) || bottom();
+    const vb = trieGet(tb, rName) || bottom();
+    if (va === vb) score += 4;
+    else if (va && vb && va.kind === vb.kind) {
+      score += (va.kind === V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 1;
+    }
+  }
+  return score;
+}
+
+module.exports = {
+  tryMergeVariantStates,
+  valueCallabilityTag,
+  mergeDeadRegs,
+  liveStateSubsumes,
+  scoreVariantSimilarity,
+};
