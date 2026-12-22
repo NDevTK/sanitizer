@@ -882,6 +882,12 @@ the same contract — hitting it falls back to the conservative result
 | `JSON_DEPTH_MAX` | finite-height lattice cap for the `jsonDepth` reduced-product facet (`domain/product.js`) | deeper intervals widen conservatively to `Infinity` |
 | `VIA_HEAP_TRAVERSAL_LIMIT` | reachable heap cells scanned during prototype-pollution `_via` provenance propagation (`transfer/builtins.js`) | deeper cells left unscanned (preserving ancestor `_via` on truncated nodes); `heap-escape` assumption naming it |
 | `PROMISE_UNWRAP_STEP_LIMIT` | unwrapping iterations over nested promises/thenables in `extractPromiseOutcomes` (`transfer/builtins/core.js`) | remaining queued values folded conservatively with all labels preserved; `unimplemented` assumption naming it |
+| `CONCRETE_JSON_NODE_LIMIT` | heap nodes visited when concretely folding `JSON.stringify` (`transfer/builtins/core.js`) | falls back to symbolic `String` with all labels preserved; `unsolvable-math` assumption naming it |
+| `CONCRETE_JSON_DEPTH_LIMIT` | object/array nesting depth folded by concrete `JSON.stringify` (`transfer/builtins/core.js`) | falls back to symbolic `String` with all labels preserved; `unsolvable-math` assumption naming it |
+| `RECURSION_FIXPOINT_MAX_PASSES` | outer fixpoint passes for recursive function summaries (`transfer/interproc/{callee-walk,recursion-cutoff}.js`) | falls back to conservative top summary; `unimplemented` assumption naming it |
+| `MAX_EPOCH_SET` | finite-height lattice cap for tracked mutation-epoch sets (`domain/state.js`) | sets above bound widen conservatively to `EPOCH_TOP` (`*`) |
+
+Every runtime cap raises its assumption through the shared `BOUNDS.bounded(...)` helper in `src/bounds.js` so hitting any bound always emits a visible assumption naming the constant.
 
 Branch refinement of `&&` / `||` chains has no nesting cap any more: it
 is driven by an explicit stack.

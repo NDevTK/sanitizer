@@ -815,16 +815,14 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const productSize = a.values.length * b.values.length;
     if (productSize > BOUNDS.ONEOF_PRODUCT_LIMIT) {
       let ids = chainIds;
-      if (ctx && ctx.assumptions) {
-        const asm = ctx.assumptions.raise(
-          REASONS.UNSOLVABLE_MATH,
-          'OneOf Cartesian product (' + productSize + ') exceeded ONEOF_PRODUCT_LIMIT (' +
-            BOUNDS.ONEOF_PRODUCT_LIMIT + ') for operator "' + op + '"',
-          loc,
-          { op, productSize, limit: BOUNDS.ONEOF_PRODUCT_LIMIT }
-        );
-        ids = chainIds.concat([asm.id]);
-      }
+      const asm = BOUNDS.bounded(
+        ctx, REASONS.UNSOLVABLE_MATH, 'ONEOF_PRODUCT_LIMIT',
+        'OneOf Cartesian product (' + productSize + ') exceeded ONEOF_PRODUCT_LIMIT (' +
+          BOUNDS.ONEOF_PRODUCT_LIMIT + ') for operator "' + op + '"',
+        loc,
+        { op, productSize, limit: BOUNDS.ONEOF_PRODUCT_LIMIT }
+      );
+      if (asm) ids = chainIds.concat([asm.id]);
       if (!plusIsString && (op === '+' || op === '-' || op === '*') &&
           a.values.every(x => typeof x === 'number' && !Number.isNaN(x)) &&
           b.values.every(x => typeof x === 'number' && !Number.isNaN(x))) {

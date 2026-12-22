@@ -7,6 +7,8 @@
 'use strict';
 
 const D = require('../../domain.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
 const {
   attachParamValId,
   cloneRecPassObs,
@@ -415,7 +417,8 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       ownRecFixpoint.pass = 2;
     }
-    while (ownRecFixpoint.pass <= 6) {
+    const maxRecPasses = BOUNDS.RECURSION_FIXPOINT_MAX_PASSES;
+    while (ownRecFixpoint.pass <= maxRecPasses) {
       if (checkBudget(ctx.budget, calleeFn, null, false)) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
         break;
@@ -449,8 +452,14 @@ async function runCalleeWalkAndFixpoint(args) {
       pathPrunedBefore = ctx.epochs.pathPruned || 0;
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       calleeResult = await runCalleeWalk(false);
-      if (ownRecFixpoint.pass >= 6) {
-        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 6, false, 'pass6TopFallback');
+      if (ownRecFixpoint.pass >= maxRecPasses) {
+        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, maxRecPasses, false, 'pass6TopFallback');
+        BOUNDS.bounded(
+          ctx, REASONS.UNIMPLEMENTED, 'RECURSION_FIXPOINT_MAX_PASSES',
+          'recursive fixpoint for `' + (calleeFn.name || calleeFn.id) + '` exceeded RECURSION_FIXPOINT_MAX_PASSES (' +
+            maxRecPasses + ') — fell back to conservative top summary',
+          loc
+        );
         break;
       }
       const curExitHeap = (calleeResult && calleeResult.exitState)
@@ -486,7 +495,7 @@ async function runCalleeWalkAndFixpoint(args) {
           : (ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason));
         profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, failR);
       }
-      if (ownRecFixpoint.pass < 5) {
+      if (ownRecFixpoint.pass < maxRecPasses - 1) {
         ownRecFixpoint.summary = widenRecSummary(ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB);
         let anyUnsafe = !!ownRecFixpoint.summary.unsafeMeta;
         if (ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) {
@@ -504,9 +513,9 @@ async function runCalleeWalkAndFixpoint(args) {
           }
           ownRecFixpoint.sccSummaries = nextSccSums;
         }
-        ownRecFixpoint.pass = anyUnsafe ? 6 : (ownRecFixpoint.pass + 1);
+        ownRecFixpoint.pass = anyUnsafe ? maxRecPasses : (ownRecFixpoint.pass + 1);
       } else {
-        ownRecFixpoint.pass = 6;
+        ownRecFixpoint.pass = maxRecPasses;
       }
     }
     }

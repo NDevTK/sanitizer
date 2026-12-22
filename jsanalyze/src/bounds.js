@@ -103,4 +103,39 @@ module.exports = Object.freeze({
   // object or a long concrete string) widen conservatively on the back edge
   // and raise a `loop-widening` assumption naming the bound.
   MAX_EXACT_LOOP_ITERATIONS: 64,
+
+  // Maximum heap nodes visited by `serializeConcreteHeapJson` when folding
+  // `JSON.stringify` on acyclic concrete objects/arrays (`transfer/builtins/core.js`).
+  // Exceeding this falls back to symbolic `String` (keeping all labels) and
+  // raises an `unsolvable-math` assumption naming the bound.
+  CONCRETE_JSON_NODE_LIMIT: 256,
+
+  // Maximum object/array nesting depth folded by `serializeConcreteHeapJson`
+  // (`transfer/builtins/core.js`). Exceeding this falls back to symbolic
+  // `String` (keeping all labels) and raises an `unsolvable-math` assumption.
+  CONCRETE_JSON_DEPTH_LIMIT: 16,
+
+  // Maximum outer fixpoint passes for recursive function summaries in
+  // `transfer/interproc/{callee-walk,recursion-cutoff}.js` before falling
+  // back to the conservative top summary (raising `unimplemented`).
+  RECURSION_FIXPOINT_MAX_PASSES: 6,
+
+  // Finite-height lattice bound for tracked mutation-epoch sets in
+  // `domain/state.js`. Sets exceeding this bound widen conservatively to
+  // `EPOCH_TOP` (may-have-changed).
+  MAX_EPOCH_SET: 16,
+
+  // Uniform helper for raising a visible assumption whenever any named bound
+  // in `bounds.js` is hit. Always includes the constant name and its value so
+  // consumers and tests can audit every bounded approximation deterministically.
+  bounded(ctx, reason, boundName, detail, loc, extra) {
+    if (!ctx || !ctx.assumptions) return null;
+    const limit = this[boundName];
+    const effLoc = loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 };
+    const msg = detail.indexOf(boundName) !== -1
+      ? detail
+      : detail + ' (' + boundName + '=' + limit + ')';
+    return ctx.assumptions.raise(reason, msg, effLoc, extra);
+  },
 });
+

@@ -13,7 +13,8 @@
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
-const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = require('../bounds.js');
+const BOUNDS = require('../bounds.js');
+const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = BOUNDS;
 const PRIM = require('./primitives.js');
 
 const DOM_POOL_CELL = 'dom:pool';
@@ -1023,9 +1024,9 @@ function createCells(deps) {
       nextState = replaceHeapCell(nextState, oid, Object.freeze(patched), false);
       mutatedKeys.add(oid);
     }
-    if (hitLimit && ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.HEAP_ESCAPE,
+    if (hitLimit) {
+      BOUNDS.bounded(
+        ctx, REASONS.HEAP_ESCAPE, 'OPAQUE_ARG_MUTATION_CELL_LIMIT',
         'opaque-call argument mutation traversal hit OPAQUE_ARG_MUTATION_CELL_LIMIT (' +
           OPAQUE_ARG_MUTATION_CELL_LIMIT + ') — deeper reachable objects were not marked',
         loc

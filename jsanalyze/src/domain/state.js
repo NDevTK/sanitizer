@@ -42,8 +42,8 @@ const EMPTY_THROWS = Object.freeze({
   definite: false,
   may: false,
 });
+const { MAX_EPOCH_SET } = require('../bounds.js');
 const EPOCH_TOP = '*';
-const MAX_EPOCH_SET = 16;
 const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
 
 function dropOpaqueDynIdx(state, keepKey) {

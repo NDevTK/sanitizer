@@ -177,12 +177,12 @@ function createBuiltins(deps) {
       const os = D.cellMeta(cell, 'opaqueSource');
       if (os) enqueueVal(os);
     }
-    if (truncated && ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.HEAP_ESCAPE,
+    if (truncated) {
+      BOUNDS.bounded(
+        ctx, REASONS.HEAP_ESCAPE, 'VIA_HEAP_TRAVERSAL_LIMIT',
         'prototype-pollution provenance label traversal exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
           BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper nested cells were not scanned',
-        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+        loc
       );
     }
   }
@@ -269,12 +269,12 @@ function createBuiltins(deps) {
     if (Array.isArray(effectiveArgs)) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) collectFromVal(effectiveArgs[ai]);
     }
-    if (truncated && ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.HEAP_ESCAPE,
+    if (truncated) {
+      BOUNDS.bounded(
+        ctx, REASONS.HEAP_ESCAPE, 'VIA_HEAP_TRAVERSAL_LIMIT',
         'prototype-pollution provenance propagation exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
           BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper argument cells were not scanned',
-        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+        loc
       );
     }
     if (outVia.length === 0) return res;

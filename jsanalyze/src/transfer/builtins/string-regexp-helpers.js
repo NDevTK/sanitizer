@@ -270,14 +270,12 @@ function createStringRegexpHelpers(deps) {
   // call is left to the symbolic path and the skip is recorded.
   function withinFoldLimit(ctx, loc, length) {
     if (length <= BOUNDS.CONCRETE_STRING_FOLD_LIMIT) return true;
-    if (ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.UNSOLVABLE_MATH,
-        'concrete string of ' + length + ' characters not materialised: exceeds CONCRETE_STRING_FOLD_LIMIT (' +
-          BOUNDS.CONCRETE_STRING_FOLD_LIMIT + ') — the result is treated as unknown (taint preserved)',
-        loc
-      );
-    }
+    BOUNDS.bounded(
+      ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_STRING_FOLD_LIMIT',
+      'concrete string of ' + length + ' characters not materialised: exceeds CONCRETE_STRING_FOLD_LIMIT (' +
+        BOUNDS.CONCRETE_STRING_FOLD_LIMIT + ') — the result is treated as unknown (taint preserved)',
+      loc
+    );
     return false;
   }
 

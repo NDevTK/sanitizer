@@ -725,15 +725,13 @@ function createCoreBuiltins(deps) {
       const addId = (id) => {
         if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
       };
-      if (ctx && ctx.assumptions) {
-        const a = ctx.assumptions.raise(
-          REASONS.UNIMPLEMENTED,
-          'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
-            BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
-          loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
-        );
-        addId(a.id);
-      }
+      const a = BOUNDS.bounded(
+        ctx, REASONS.UNIMPLEMENTED, 'PROMISE_UNWRAP_STEP_LIMIT',
+        'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
+          BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
+        loc
+      );
+      if (a) addId(a.id);
       const remSeen = new Set();
       const remStack = queue.slice();
       while (remStack.length > 0) {
@@ -1042,7 +1040,7 @@ function createCoreBuiltins(deps) {
   // Strictly iterative concrete JSON serializer for acyclic plain Object / Array
   // heap cells containing only concrete primitives. Returns `null` if any field is
   // non-concrete, opaque, dynamic, cyclic, or exceeds bounds.
-  function serializeConcreteHeapJson(state, rootVal, propWhitelist) {
+  function serializeConcreteHeapJson(state, rootVal, propWhitelist, ctx, loc) {
     if (!state || !state.heap || !rootVal) return null;
     const active = new Set();
     const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
@@ -1060,7 +1058,24 @@ function createCoreBuiltins(deps) {
         out.push(item.text);
         continue;
       }
-      if (++nodes > 256 || item.depth > 16) return null;
+      if (++nodes > BOUNDS.CONCRETE_JSON_NODE_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_NODE_LIMIT',
+          'JSON.stringify concrete fold exceeded CONCRETE_JSON_NODE_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_NODE_LIMIT + ') — result treated as symbolic String (taint preserved)',
+          loc
+        );
+        return null;
+      }
+      if (item.depth > BOUNDS.CONCRETE_JSON_DEPTH_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_DEPTH_LIMIT',
+          'JSON.stringify concrete fold exceeded CONCRETE_JSON_DEPTH_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_DEPTH_LIMIT + ') — result treated as symbolic String (taint preserved)',
+          loc
+        );
+        return null;
+      }
       const v = unwrapPromiseValue(item.val);
       if (!v) return null;
       if (v.kind === D.V.CONCRETE) {
@@ -2150,7 +2165,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         // primitive values (so `fetch(url, { body: JSON.stringify({ user: "alice" }) })`
         // exposes its exact JSON body to fetch-trace / Copy cURL and constant checks fold).
         if (allowConcreteFold && arg && arg.kind === D.V.OBJECT && arg.objId) {
-          const concreteJson = serializeConcreteHeapJson(state, arg, propWhitelist);
+          const concreteJson = serializeConcreteHeapJson(state, arg, propWhitelist, ctx, loc);
           if (concreteJson !== null) {
             let out = D.concrete(concreteJson, 'string', loc, reached.labels);
             if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);

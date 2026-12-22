@@ -2258,7 +2258,42 @@ module.exports = Object.freeze({
   // object or a long concrete string) widen conservatively on the back edge
   // and raise a `loop-widening` assumption naming the bound.
   MAX_EXACT_LOOP_ITERATIONS: 64,
+
+  // Maximum heap nodes visited by `serializeConcreteHeapJson` when folding
+  // `JSON.stringify` on acyclic concrete objects/arrays (`transfer/builtins/core.js`).
+  // Exceeding this falls back to symbolic `String` (keeping all labels) and
+  // raises an `unsolvable-math` assumption naming the bound.
+  CONCRETE_JSON_NODE_LIMIT: 256,
+
+  // Maximum object/array nesting depth folded by `serializeConcreteHeapJson`
+  // (`transfer/builtins/core.js`). Exceeding this falls back to symbolic
+  // `String` (keeping all labels) and raises an `unsolvable-math` assumption.
+  CONCRETE_JSON_DEPTH_LIMIT: 16,
+
+  // Maximum outer fixpoint passes for recursive function summaries in
+  // `transfer/interproc/{callee-walk,recursion-cutoff}.js` before falling
+  // back to the conservative top summary (raising `unimplemented`).
+  RECURSION_FIXPOINT_MAX_PASSES: 6,
+
+  // Finite-height lattice bound for tracked mutation-epoch sets in
+  // `domain/state.js`. Sets exceeding this bound widen conservatively to
+  // `EPOCH_TOP` (may-have-changed).
+  MAX_EPOCH_SET: 16,
+
+  // Uniform helper for raising a visible assumption whenever any named bound
+  // in `bounds.js` is hit. Always includes the constant name and its value so
+  // consumers and tests can audit every bounded approximation deterministically.
+  bounded(ctx, reason, boundName, detail, loc, extra) {
+    if (!ctx || !ctx.assumptions) return null;
+    const limit = this[boundName];
+    const effLoc = loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 };
+    const msg = detail.indexOf(boundName) !== -1
+      ? detail
+      : detail + ' (' + boundName + '=' + limit + ')';
+    return ctx.assumptions.raise(reason, msg, effLoc, extra);
+  },
 });
+
 
   };
 
@@ -43178,8 +43213,8 @@ const EMPTY_THROWS = Object.freeze({
   definite: false,
   may: false,
 });
+const { MAX_EPOCH_SET } = require('../bounds.js');
 const EPOCH_TOP = '*';
-const MAX_EPOCH_SET = 16;
 const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
 
 function dropOpaqueDynIdx(state, keepKey) {
@@ -69238,12 +69273,12 @@ function createBuiltins(deps) {
       const os = D.cellMeta(cell, 'opaqueSource');
       if (os) enqueueVal(os);
     }
-    if (truncated && ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.HEAP_ESCAPE,
+    if (truncated) {
+      BOUNDS.bounded(
+        ctx, REASONS.HEAP_ESCAPE, 'VIA_HEAP_TRAVERSAL_LIMIT',
         'prototype-pollution provenance label traversal exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
           BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper nested cells were not scanned',
-        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+        loc
       );
     }
   }
@@ -69330,12 +69365,12 @@ function createBuiltins(deps) {
     if (Array.isArray(effectiveArgs)) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) collectFromVal(effectiveArgs[ai]);
     }
-    if (truncated && ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.HEAP_ESCAPE,
+    if (truncated) {
+      BOUNDS.bounded(
+        ctx, REASONS.HEAP_ESCAPE, 'VIA_HEAP_TRAVERSAL_LIMIT',
         'prototype-pollution provenance propagation exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
           BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper argument cells were not scanned',
-        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+        loc
       );
     }
     if (outVia.length === 0) return res;
@@ -70778,7 +70813,8 @@ module.exports = { createCast };
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
-const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = require('../bounds.js');
+const BOUNDS = require('../bounds.js');
+const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = BOUNDS;
 const PRIM = require('./primitives.js');
 
 const DOM_POOL_CELL = 'dom:pool';
@@ -71788,9 +71824,9 @@ function createCells(deps) {
       nextState = replaceHeapCell(nextState, oid, Object.freeze(patched), false);
       mutatedKeys.add(oid);
     }
-    if (hitLimit && ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.HEAP_ESCAPE,
+    if (hitLimit) {
+      BOUNDS.bounded(
+        ctx, REASONS.HEAP_ESCAPE, 'OPAQUE_ARG_MUTATION_CELL_LIMIT',
         'opaque-call argument mutation traversal hit OPAQUE_ARG_MUTATION_CELL_LIMIT (' +
           OPAQUE_ARG_MUTATION_CELL_LIMIT + ') — deeper reachable objects were not marked',
         loc
@@ -82325,16 +82361,14 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const productSize = a.values.length * b.values.length;
     if (productSize > BOUNDS.ONEOF_PRODUCT_LIMIT) {
       let ids = chainIds;
-      if (ctx && ctx.assumptions) {
-        const asm = ctx.assumptions.raise(
-          REASONS.UNSOLVABLE_MATH,
-          'OneOf Cartesian product (' + productSize + ') exceeded ONEOF_PRODUCT_LIMIT (' +
-            BOUNDS.ONEOF_PRODUCT_LIMIT + ') for operator "' + op + '"',
-          loc,
-          { op, productSize, limit: BOUNDS.ONEOF_PRODUCT_LIMIT }
-        );
-        ids = chainIds.concat([asm.id]);
-      }
+      const asm = BOUNDS.bounded(
+        ctx, REASONS.UNSOLVABLE_MATH, 'ONEOF_PRODUCT_LIMIT',
+        'OneOf Cartesian product (' + productSize + ') exceeded ONEOF_PRODUCT_LIMIT (' +
+          BOUNDS.ONEOF_PRODUCT_LIMIT + ') for operator "' + op + '"',
+        loc,
+        { op, productSize, limit: BOUNDS.ONEOF_PRODUCT_LIMIT }
+      );
+      if (asm) ids = chainIds.concat([asm.id]);
       if (!plusIsString && (op === '+' || op === '-' || op === '*') &&
           a.values.every(x => typeof x === 'number' && !Number.isNaN(x)) &&
           b.values.every(x => typeof x === 'number' && !Number.isNaN(x))) {
@@ -96455,15 +96489,13 @@ function createCoreBuiltins(deps) {
       const addId = (id) => {
         if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
       };
-      if (ctx && ctx.assumptions) {
-        const a = ctx.assumptions.raise(
-          REASONS.UNIMPLEMENTED,
-          'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
-            BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
-          loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
-        );
-        addId(a.id);
-      }
+      const a = BOUNDS.bounded(
+        ctx, REASONS.UNIMPLEMENTED, 'PROMISE_UNWRAP_STEP_LIMIT',
+        'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
+          BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
+        loc
+      );
+      if (a) addId(a.id);
       const remSeen = new Set();
       const remStack = queue.slice();
       while (remStack.length > 0) {
@@ -96772,7 +96804,7 @@ function createCoreBuiltins(deps) {
   // Strictly iterative concrete JSON serializer for acyclic plain Object / Array
   // heap cells containing only concrete primitives. Returns `null` if any field is
   // non-concrete, opaque, dynamic, cyclic, or exceeds bounds.
-  function serializeConcreteHeapJson(state, rootVal, propWhitelist) {
+  function serializeConcreteHeapJson(state, rootVal, propWhitelist, ctx, loc) {
     if (!state || !state.heap || !rootVal) return null;
     const active = new Set();
     const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
@@ -96790,7 +96822,24 @@ function createCoreBuiltins(deps) {
         out.push(item.text);
         continue;
       }
-      if (++nodes > 256 || item.depth > 16) return null;
+      if (++nodes > BOUNDS.CONCRETE_JSON_NODE_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_NODE_LIMIT',
+          'JSON.stringify concrete fold exceeded CONCRETE_JSON_NODE_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_NODE_LIMIT + ') — result treated as symbolic String (taint preserved)',
+          loc
+        );
+        return null;
+      }
+      if (item.depth > BOUNDS.CONCRETE_JSON_DEPTH_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_DEPTH_LIMIT',
+          'JSON.stringify concrete fold exceeded CONCRETE_JSON_DEPTH_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_DEPTH_LIMIT + ') — result treated as symbolic String (taint preserved)',
+          loc
+        );
+        return null;
+      }
       const v = unwrapPromiseValue(item.val);
       if (!v) return null;
       if (v.kind === D.V.CONCRETE) {
@@ -97880,7 +97929,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         // primitive values (so `fetch(url, { body: JSON.stringify({ user: "alice" }) })`
         // exposes its exact JSON body to fetch-trace / Copy cURL and constant checks fold).
         if (allowConcreteFold && arg && arg.kind === D.V.OBJECT && arg.objId) {
-          const concreteJson = serializeConcreteHeapJson(state, arg, propWhitelist);
+          const concreteJson = serializeConcreteHeapJson(state, arg, propWhitelist, ctx, loc);
           if (concreteJson !== null) {
             let out = D.concrete(concreteJson, 'string', loc, reached.labels);
             if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
@@ -105120,14 +105169,12 @@ function createStringRegexpHelpers(deps) {
   // call is left to the symbolic path and the skip is recorded.
   function withinFoldLimit(ctx, loc, length) {
     if (length <= BOUNDS.CONCRETE_STRING_FOLD_LIMIT) return true;
-    if (ctx && ctx.assumptions) {
-      ctx.assumptions.raise(
-        REASONS.UNSOLVABLE_MATH,
-        'concrete string of ' + length + ' characters not materialised: exceeds CONCRETE_STRING_FOLD_LIMIT (' +
-          BOUNDS.CONCRETE_STRING_FOLD_LIMIT + ') — the result is treated as unknown (taint preserved)',
-        loc
-      );
-    }
+    BOUNDS.bounded(
+      ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_STRING_FOLD_LIMIT',
+      'concrete string of ' + length + ' characters not materialised: exceeds CONCRETE_STRING_FOLD_LIMIT (' +
+        BOUNDS.CONCRETE_STRING_FOLD_LIMIT + ') — the result is treated as unknown (taint preserved)',
+      loc
+    );
     return false;
   }
 
@@ -112207,6 +112254,8 @@ module.exports = Object.freeze({
 'use strict';
 
 const D = require('../../domain.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
 const {
   attachParamValId,
   cloneRecPassObs,
@@ -112615,7 +112664,8 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       ownRecFixpoint.pass = 2;
     }
-    while (ownRecFixpoint.pass <= 6) {
+    const maxRecPasses = BOUNDS.RECURSION_FIXPOINT_MAX_PASSES;
+    while (ownRecFixpoint.pass <= maxRecPasses) {
       if (checkBudget(ctx.budget, calleeFn, null, false)) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
         break;
@@ -112649,8 +112699,14 @@ async function runCalleeWalkAndFixpoint(args) {
       pathPrunedBefore = ctx.epochs.pathPruned || 0;
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       calleeResult = await runCalleeWalk(false);
-      if (ownRecFixpoint.pass >= 6) {
-        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 6, false, 'pass6TopFallback');
+      if (ownRecFixpoint.pass >= maxRecPasses) {
+        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, maxRecPasses, false, 'pass6TopFallback');
+        BOUNDS.bounded(
+          ctx, REASONS.UNIMPLEMENTED, 'RECURSION_FIXPOINT_MAX_PASSES',
+          'recursive fixpoint for `' + (calleeFn.name || calleeFn.id) + '` exceeded RECURSION_FIXPOINT_MAX_PASSES (' +
+            maxRecPasses + ') — fell back to conservative top summary',
+          loc
+        );
         break;
       }
       const curExitHeap = (calleeResult && calleeResult.exitState)
@@ -112686,7 +112742,7 @@ async function runCalleeWalkAndFixpoint(args) {
           : (ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason));
         profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, failR);
       }
-      if (ownRecFixpoint.pass < 5) {
+      if (ownRecFixpoint.pass < maxRecPasses - 1) {
         ownRecFixpoint.summary = widenRecSummary(ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB);
         let anyUnsafe = !!ownRecFixpoint.summary.unsafeMeta;
         if (ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) {
@@ -112704,9 +112760,9 @@ async function runCalleeWalkAndFixpoint(args) {
           }
           ownRecFixpoint.sccSummaries = nextSccSums;
         }
-        ownRecFixpoint.pass = anyUnsafe ? 6 : (ownRecFixpoint.pass + 1);
+        ownRecFixpoint.pass = anyUnsafe ? maxRecPasses : (ownRecFixpoint.pass + 1);
       } else {
-        ownRecFixpoint.pass = 6;
+        ownRecFixpoint.pass = maxRecPasses;
       }
     }
     }
@@ -115330,6 +115386,7 @@ module.exports = Object.freeze({
 
 const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
+const BOUNDS = require('../../bounds.js');
 const { REASONS } = require('../../assumptions.js');
 const { effectSummaryOf } = require('../effects.js');
 const {
@@ -115576,7 +115633,8 @@ function handleRecursionCutoff(args) {
     rf.cutoffHit = true;
     rf.cutoffCount++;
   }
-  const cutoffNeedsUnderApprox = !!(rf && (rf.pass === 1 || (rf.pass < 6 && !cutoffSummary)));
+  const maxRecPasses = BOUNDS.RECURSION_FIXPOINT_MAX_PASSES;
+  const cutoffNeedsUnderApprox = !!(rf && (rf.pass === 1 || (rf.pass < maxRecPasses && !cutoffSummary)));
   const hasRetSpec = !!(retSpec && retSpec.length > 0);
   let recRet = recTaint;
   if (hasRetSpec) {
@@ -115596,7 +115654,7 @@ function handleRecursionCutoff(args) {
   } else if (cutoffNeedsUnderApprox) {
     rf.cutoffUsedRet = true;
     recRet = D.bottom();
-  } else if (rf && rf.pass >= 2 && rf.pass < 6 && cutoffSummary) {
+  } else if (rf && rf.pass >= 2 && rf.pass < maxRecPasses && cutoffSummary) {
     if (cutoffSummary.ret && cutoffSummary.ret.kind !== D.V.BOTTOM) {
       const mat = materializeRecSummaryVal(state, cutoffSummary.ret, cutoffSummary.cells, recChain, reached.labels);
       state = mat.state;
@@ -115734,7 +115792,7 @@ function handleRecursionCutoff(args) {
       forEachMutableArgOid((pi, oid) => {
         if (applyEmptyAccWrite(oid, null, null, null, null)) { rf.cutoffUsedArgObj = true; return false; }
       });
-    } else if (rf && rf.pass >= 2 && rf.pass < 6 && cutoffSummary) {
+    } else if (rf && rf.pass >= 2 && rf.pass < maxRecPasses && cutoffSummary) {
       forEachMutableArgOid((pi, oid) => {
         const c = D.overlayGet(state.heap, oid);
         if (!c || c.frozen) return;
@@ -115774,7 +115832,7 @@ function handleRecursionCutoff(args) {
           matSm = { syms: matSyms, anySymbol: matAnySym };
         }
         if (!seenKinds || !seenKinds.has(normKind)) {
-          if (rf.pass < 5) {
+          if (rf.pass < maxRecPasses - 1) {
             rf.unseenArgKindHit = true;
           } else {
             applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);

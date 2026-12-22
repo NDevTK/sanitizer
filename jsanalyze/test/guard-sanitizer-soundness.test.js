@@ -892,14 +892,18 @@ const tests = [
       const fs = require('fs');
       const path = require('path');
       const BOUNDS = require('../src/bounds.js');
-      assertEqual(Object.keys(BOUNDS).sort().join(','),
-        'CONCRETE_STRING_FOLD_LIMIT,DEFAULT_ANALYSIS_TIMEOUT_MS,JSON_DEPTH_MAX,MAX_BLOCK_VARIANTS,' +
-        'MAX_EXACT_LOOP_ITERATIONS,NATIVE_REGEX_STEP_BUDGET,ONEOF_PRODUCT_LIMIT,OPAQUE_ARG_MUTATION_CELL_LIMIT,' +
-        'PROMISE_UNWRAP_STEP_LIMIT,REGEX_FINITE_LANGUAGE_LIMIT,REGEX_VM_STEP_BUDGET,' +
-        'SPLIT_SYMBOLIC_PIECES,VIA_HEAP_TRAVERSAL_LIMIT,WITNESS_DECODER_NESTING_LIMIT');
+      const boundNames = Object.keys(BOUNDS).filter(k => typeof BOUNDS[k] === 'number').sort();
+      assertEqual(boundNames.join(','),
+        'CONCRETE_JSON_DEPTH_LIMIT,CONCRETE_JSON_NODE_LIMIT,CONCRETE_STRING_FOLD_LIMIT,' +
+        'DEFAULT_ANALYSIS_TIMEOUT_MS,JSON_DEPTH_MAX,MAX_BLOCK_VARIANTS,MAX_EPOCH_SET,' +
+        'MAX_EXACT_LOOP_ITERATIONS,NATIVE_REGEX_STEP_BUDGET,ONEOF_PRODUCT_LIMIT,' +
+        'OPAQUE_ARG_MUTATION_CELL_LIMIT,PROMISE_UNWRAP_STEP_LIMIT,RECURSION_FIXPOINT_MAX_PASSES,' +
+        'REGEX_FINITE_LANGUAGE_LIMIT,REGEX_VM_STEP_BUDGET,SPLIT_SYMBOLIC_PIECES,' +
+        'VIA_HEAP_TRAVERSAL_LIMIT,WITNESS_DECODER_NESTING_LIMIT');
+      assertEqual(typeof BOUNDS.bounded, 'function', 'src/bounds.js exports the shared bounded() helper');
       assert(Object.isFrozen(BOUNDS), 'bounds are constants');
       const doc = fs.readFileSync(path.join(__dirname, '..', 'docs', 'DESIGN-DECISIONS.md'), 'utf8');
-      for (const name of Object.keys(BOUNDS)) {
+      for (const name of boundNames) {
         assert(doc.indexOf(name) !== -1, name + ' must be documented in DESIGN-DECISIONS.md');
       }
       // The files of this layer contain no other numeric caps of the
@@ -909,8 +913,9 @@ const tests = [
         'worklist/exit-summary.js', 'worklist/loop-exit-narrow.js',
         'regex.js', 'taint-facts.js', 'generations.js', 'smt.js', 'z3.js', 'typedb.js',
         'transfer/operators.js', 'transfer/selectors.js', 'transfer/sinks.js',
-        'transfer/builtins/string-regexp-helpers.js', 'transfer/builtins/string-replace.js',
-        'transfer/builtins/string-match.js', 'transfer/builtins/string-regexp.js'];
+        'transfer/builtins/core.js', 'transfer/builtins/string-regexp-helpers.js',
+        'transfer/builtins/string-replace.js', 'transfer/builtins/string-match.js',
+        'transfer/builtins/string-regexp.js'];
       for (const rel of files) {
         const src = fs.readFileSync(path.join(SRC, rel), 'utf8');
         assert(!/\bdepth\s*(?:>|>=)\s*\d/.test(src), rel + ': numeric depth cap');
@@ -918,7 +923,7 @@ const tests = [
         assert(!/\.length\s*>=?\s*8\)\s*return null/.test(src), rel + ': inline expansion cap');
         assert(!/\bi\s*<\s*6\s*;/.test(src), rel + ': inline piece-count cap');
       }
-      // Hitting a bound during analysis raises an assumption naming it.
+      // Hitting a bound during analysis raises an assumption naming it (and keeps flows).
       const big = await analyze('var s = "ab".repeat(100000); var p = "x".padStart(100000, "y"); document.body.innerHTML = location.hash + s;');
       assert(big.assumptions.some(a => /CONCRETE_STRING_FOLD_LIMIT/.test(a.details)),
         'string fold bound must be visible');
@@ -929,6 +934,29 @@ const tests = [
       assert(wide.assumptions.some(a => /REGEX_FINITE_LANGUAGE_LIMIT/.test(a.details)),
         'finite-language expansion bound must be visible');
       assert(query.taintFlows(wide).length >= 1);
+      // CONCRETE_JSON_DEPTH_LIMIT trigger (> 16 nested concrete objects)
+      const deepJsonExpr = '{"a":'.repeat(20) + '1' + '}'.repeat(20);
+      const deepJson = await analyze('var s = JSON.stringify(' + deepJsonExpr + '); document.body.innerHTML = location.hash + s;', { z3: false });
+      assert(deepJson.assumptions.some(a => /CONCRETE_JSON_DEPTH_LIMIT/.test(a.details)),
+        'JSON depth fold bound must raise CONCRETE_JSON_DEPTH_LIMIT assumption');
+      assert(query.taintFlows(deepJson).length >= 1);
+      // CONCRETE_JSON_NODE_LIMIT trigger (> 256 concrete array elements)
+      const wideJson = await analyze('var s = JSON.stringify([' + Array(270).fill('1').join(',') + ']); document.body.innerHTML = location.hash + s;', { z3: false });
+      assert(wideJson.assumptions.some(a => /CONCRETE_JSON_NODE_LIMIT/.test(a.details)),
+        'JSON node fold bound must raise CONCRETE_JSON_NODE_LIMIT assumption');
+      assert(query.taintFlows(wideJson).length >= 1);
+      // OPAQUE_ARG_MUTATION_CELL_LIMIT trigger (> 64 distinct reachable heap objects passed to opaque callee)
+      const chainLines = ['var root = {};'];
+      for (let i = 0; i < 70; i++) chainLines.push('root.k' + i + ' = { v: ' + i + ' };');
+      chainLines.push('unknownOpaqueFn(root, location.hash); document.body.innerHTML = location.hash;');
+      const opqDeep = await analyze(chainLines.join('\n'), { z3: false });
+      assert(opqDeep.assumptions.some(a => /OPAQUE_ARG_MUTATION_CELL_LIMIT/.test(a.details)),
+        'opaque-call deep arg mutation must raise OPAQUE_ARG_MUTATION_CELL_LIMIT assumption');
+      // MAX_EXACT_LOOP_ITERATIONS trigger (> 64-element concrete array loop widens visibly)
+      const longLoop = await analyze('var a = [' + Array(70).fill('1').join(',') + ']; var acc = 0; for (var i = 0; i < a.length; i++) acc += a[i]; document.body.innerHTML = location.hash + acc;', { z3: false });
+      assert(longLoop.assumptions.some(a => /MAX_EXACT_LOOP_ITERATIONS/.test(a.details)),
+        'long concrete loop must raise MAX_EXACT_LOOP_ITERATIONS assumption');
+      assert(query.taintFlows(longLoop).length >= 1);
     },
   },
 
