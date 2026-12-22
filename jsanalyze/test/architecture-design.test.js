@@ -228,15 +228,14 @@ const tests = [
 
       // snapshotEpochs / epochsChanged tracks every non-heap side-channel epoch uniformly
       const mockCtx = {
-        _mutSeq: 1, _mutCount: 0, _promiseEpoch: 2,
+        epochs: { mutSeq: 1, mutCount: 0, promise: 2, flowEmit: 0 },
         events: { promiseResolveBoxes: new Map([['p1', {}]]) },
-        _flowEmitCount: 0,
         tamper: { epoch: 0, builtinProtoTouched: false, methodNames: new Set() },
         gens: { jobInvalidated: new Set() },
       };
       const ep0 = T.snapshotEpochs(mockCtx);
       assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx)), false);
-      mockCtx._flowEmitCount = 1;
+      mockCtx.epochs.flowEmit = 1;
       assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx)), false, 'flowEmitCount ignored unless includeFlows:true');
       assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx), { includeFlows: true }), true);
       mockCtx.tamper.methodNames.add('replace');

@@ -543,7 +543,7 @@ function invalidateSource(ctx, label) {
   if (!label) return;
   const g = ctx.gens;
   if (!g.jobInvalidated) g.jobInvalidated = new Set();
-  if (!g.jobInvalidated.has(label)) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
+  if (!g.jobInvalidated.has(label)) ctx.epochs.mutSeq = (ctx.epochs.mutSeq || 0) + 1;
   g.jobInvalidated.add(label);
   markStackJobSensitive(ctx);
 }
@@ -568,10 +568,10 @@ function invalidateSource(ctx, label) {
 // the whole group.
 //
 // Two counters record the events:
-//   `ctx._mutSeq`   a symbol / source label was marked for the first
+//   `ctx.epochs.mutSeq`   a symbol / source label was marked for the first
 //                    time — the worklist stamps the state so code after
 //                    the event is re-walked with the new versions;
-//   `ctx._mutCount` an object that carries (or may alias one that
+//   `ctx.epochs.mutCount` an object that carries (or may alias one that
 //                    carries) a value-level refinement (`refinedProps`)
 //                    may have been written — refinements made before the
 //                    event are dead (`refinementLive`).
@@ -643,8 +643,8 @@ function markOpaqueMutated(ctx, value) {
   }
   // Only a NEWLY marked symbol is a re-walk event: afterwards its reads
   // are per-site anyway.
-  if (any) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
-  if (touchesRefinement) ctx._mutCount = (ctx._mutCount || 0) + 1;
+  if (any) ctx.epochs.mutSeq = (ctx.epochs.mutSeq || 0) + 1;
+  if (touchesRefinement) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
   return any;
 }
 
@@ -653,7 +653,7 @@ function markOpaqueMutated(ctx, value) {
 function noteRefinement(ctx, recv, map) {
   if (!ctx) return;
   const g = ctx.gens;
-  g.refinementEpoch.set(map, ctx._mutCount || 0);
+  g.refinementEpoch.set(map, ctx.epochs.mutCount || 0);
   g.hasRefinements = true;
   if (recv && recv.formula && recv.formula.sorts) {
     for (const s in recv.formula.sorts) g.refinedGroups.add(aliasGroupKey(ctx, s));
@@ -669,7 +669,7 @@ function refinementLive(ctx, map) {
   if (!map) return false;
   const ep = ctx && ctx.gens && ctx.gens.refinementEpoch;
   if (!ep || !ep.has(map)) return true;
-  return ep.get(map) === (ctx._mutCount || 0);
+  return ep.get(map) === (ctx.epochs.mutCount || 0);
 }
 
 function isMutatedSym(ctx, name) {

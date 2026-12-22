@@ -327,11 +327,11 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                 if (cv && cv.kind === D.V.OBJECT && cv.objId && nextState.heap) {
                   const cc = D.overlayGet(nextState.heap, cv.objId);
                   if (cc) {
-                    if (!ctx._ownKeyCellUids) ctx._ownKeyCellUids = new WeakMap();
-                    let uid = ctx._ownKeyCellUids.get(cc);
+                    if (!ctx.caches.ownKeyCellUids) ctx.caches.ownKeyCellUids = new WeakMap();
+                    let uid = ctx.caches.ownKeyCellUids.get(cc);
                     if (uid === undefined) {
-                      uid = ++ctx._ownKeyCellUidSeq;
-                      ctx._ownKeyCellUids.set(cc, uid);
+                      uid = ++ctx.epochs.ownKeyCellUid;
+                      ctx.caches.ownKeyCellUids.set(cc, uid);
                     }
                     ownTokens.push('cell:' + cv.objId + '#' + uid);
                   }

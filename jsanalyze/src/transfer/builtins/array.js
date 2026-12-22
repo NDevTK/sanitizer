@@ -1731,8 +1731,8 @@ function createArrayBuiltins(deps) {
               }
               if (needle === replStr && info.joinedElems &&
                   info.joinedElems.sanitizedFor && info.joinedElems.sanitizedFor.size > 0) {
-                if (!ctx._joinedSplitMeta) ctx._joinedSplitMeta = new WeakMap();
-                ctx._joinedSplitMeta.set(outVal, Object.freeze({ sep: needle, elem: info.joinedElems }));
+                if (!ctx.caches.joinedSplitMeta) ctx.caches.joinedSplitMeta = new WeakMap();
+                ctx.caches.joinedSplitMeta.set(outVal, Object.freeze({ sep: needle, elem: info.joinedElems }));
               }
               return { state, value: outVal };
             }
@@ -3061,8 +3061,8 @@ function createArrayBuiltins(deps) {
                     tv && tv.objId && D.overlayGet(res.state.heap, tv.objId) === preIterCell) {
                   const resCell = D.overlayGet(res.state.heap, res.ref.objId);
                   if (resCell) {
-                    if (!ctx._filterMeta) ctx._filterMeta = new WeakMap();
-                    ctx._filterMeta.set(resCell, Object.freeze({
+                    if (!ctx.caches.filterMeta) ctx.caches.filterMeta = new WeakMap();
+                    ctx.caches.filterMeta.set(resCell, Object.freeze({
                       srcId: tv.objId,
                       srcCell: preIterCell,
                       keptElem,

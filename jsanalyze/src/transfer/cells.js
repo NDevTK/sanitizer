@@ -648,8 +648,8 @@ function createCells(deps) {
   function isDomStateHolder(ctx, v) {
     if (!v || v.kind !== D.V.OPAQUE || !v.typeName) return false;
     if (v.typeName === 'DOMStringMap') return true;
-    if (!ctx._domNodeTypeCache) ctx._domNodeTypeCache = new Map();
-    const cached = ctx._domNodeTypeCache.get(v.typeName);
+    if (!ctx.caches.domNodeType) ctx.caches.domNodeType = new Map();
+    const cached = ctx.caches.domNodeType.get(v.typeName);
     if (cached !== undefined) return cached;
     let t = v.typeName;
     let isNode = false;
@@ -660,7 +660,7 @@ function createCells(deps) {
       const desc = dbType(ctx.typeDB, t);
       t = desc ? (desc.extends || null) : null;
     }
-    ctx._domNodeTypeCache.set(v.typeName, isNode);
+    ctx.caches.domNodeType.set(v.typeName, isNode);
     return isNode;
   }
 
@@ -1032,7 +1032,7 @@ function createCells(deps) {
       );
     }
     if (mutatedKeys.size > 0) {
-      if (ctx) ctx._mutCount = (ctx._mutCount || 0) + 1;
+      if (ctx) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
       if (nextState.dynIdx) {
         const nextDyn = D.invalidateDynIdxForHeap(nextState.dynIdx, prevHeap, nextState.heap, mutatedKeys);
         if (nextDyn !== nextState.dynIdx) {

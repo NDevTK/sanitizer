@@ -62,7 +62,7 @@ function createPromiseHelpers(deps, hooks) {
   //     parameter is read from the box each time it is walked;
   //   * the callback's return value settles the DERIVED promise's box,
   //     so chains propagate;
-  //   * `ctx._promiseEpoch` counts box growth, and the driver keeps
+  //   * `ctx.epochs.promise` counts box growth, and the driver keeps
   //     iterating while it changes (and re-walks the top level when a
   //     top-level `await` read a box that later grew).
   function promiseBoxFor(ctx, key, sites) {
@@ -240,7 +240,7 @@ function createPromiseHelpers(deps, hooks) {
       const grew = !prev || !D.leq(next, prev, ctx.typeDB, null, true);
       if (grew) {
         b[slot] = next;
-        ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+        ctx.epochs.promise = (ctx.epochs.promise || 0) + 1;
         if (shouldWiden && ctx.assumptions) {
           ctx.assumptions.raise(
             REASONS.LOOP_WIDENING,

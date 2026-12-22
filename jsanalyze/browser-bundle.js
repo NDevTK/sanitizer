@@ -7159,7 +7159,7 @@ function invalidateSource(ctx, label) {
   if (!label) return;
   const g = ctx.gens;
   if (!g.jobInvalidated) g.jobInvalidated = new Set();
-  if (!g.jobInvalidated.has(label)) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
+  if (!g.jobInvalidated.has(label)) ctx.epochs.mutSeq = (ctx.epochs.mutSeq || 0) + 1;
   g.jobInvalidated.add(label);
   markStackJobSensitive(ctx);
 }
@@ -7184,10 +7184,10 @@ function invalidateSource(ctx, label) {
 // the whole group.
 //
 // Two counters record the events:
-//   `ctx._mutSeq`   a symbol / source label was marked for the first
+//   `ctx.epochs.mutSeq`   a symbol / source label was marked for the first
 //                    time — the worklist stamps the state so code after
 //                    the event is re-walked with the new versions;
-//   `ctx._mutCount` an object that carries (or may alias one that
+//   `ctx.epochs.mutCount` an object that carries (or may alias one that
 //                    carries) a value-level refinement (`refinedProps`)
 //                    may have been written — refinements made before the
 //                    event are dead (`refinementLive`).
@@ -7259,8 +7259,8 @@ function markOpaqueMutated(ctx, value) {
   }
   // Only a NEWLY marked symbol is a re-walk event: afterwards its reads
   // are per-site anyway.
-  if (any) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
-  if (touchesRefinement) ctx._mutCount = (ctx._mutCount || 0) + 1;
+  if (any) ctx.epochs.mutSeq = (ctx.epochs.mutSeq || 0) + 1;
+  if (touchesRefinement) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
   return any;
 }
 
@@ -7269,7 +7269,7 @@ function markOpaqueMutated(ctx, value) {
 function noteRefinement(ctx, recv, map) {
   if (!ctx) return;
   const g = ctx.gens;
-  g.refinementEpoch.set(map, ctx._mutCount || 0);
+  g.refinementEpoch.set(map, ctx.epochs.mutCount || 0);
   g.hasRefinements = true;
   if (recv && recv.formula && recv.formula.sorts) {
     for (const s in recv.formula.sorts) g.refinedGroups.add(aliasGroupKey(ctx, s));
@@ -7285,7 +7285,7 @@ function refinementLive(ctx, map) {
   if (!map) return false;
   const ep = ctx && ctx.gens && ctx.gens.refinementEpoch;
   if (!ep || !ep.has(map)) return true;
-  return ep.get(map) === (ctx._mutCount || 0);
+  return ep.get(map) === (ctx.epochs.mutCount || 0);
 }
 
 function isMutatedSym(ctx, name) {
@@ -29245,7 +29245,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   ctx._walkDepth = depth + 1;
   if (!ctx._fnStack) ctx._fnStack = [];
   if (!ctx._fnActStack) ctx._fnActStack = [];
-  const actId = (opts && opts.actId != null) ? opts.actId : (++ctx._fnActSeq);
+  const actId = (opts && opts.actId != null) ? opts.actId : (++ctx.epochs.fnAct);
   ctx._fnStack.push(fn);
   ctx._fnActStack.push(actId);
   const prof = (ctx && ctx.profiler) || null;
@@ -29787,7 +29787,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
     if (isFormulaTrue(falseEdge)) falseEdge = null;
   }
   if (condForm || trueState.path !== varPath || falseState.path !== varPath) {
-    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
+    ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     const bts = ctx._branchTestSyms;
     if (bts) {
       if (condForm && condForm.sorts) {
@@ -29861,9 +29861,9 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   }
 
   if (prunedByCallerPath) {
-    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
     if (varPath.incompatible || (condForm && condForm.incompatible)) {
-      ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+      ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
   }
   if (!trueDead) {
@@ -30025,9 +30025,9 @@ function collectFunctionExitSummary(
             (fFDead && !fRDead && !(condForm && isFormulaTrue(condForm)))
           );
           if (splitPrunedByCaller) {
-            ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+            ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
             if (varPath.incompatible || (condForm && condForm.incompatible)) {
-              ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+              ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
           if (ctx._branchTestSyms && (condForm || ts.path !== varPath || fs.path !== varPath)) {
@@ -32518,8 +32518,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           ctx._instrThrew = false;
           ctx._callSplitStates = null;
           ctx._curInstrId = instr._id;
-          const mutSeqBefore = ctx._mutSeq || 0;
-          const mutCountBefore = ctx._mutCount || 0;
+          const mutSeqBefore = ctx.epochs.mutSeq || 0;
+          const mutCountBefore = ctx.epochs.mutCount || 0;
           let dropRefinements = false;
           if (instr.op === OP.CALL || instr.op === OP.NEW) {
             const calleeVal = D.getReg(curState, instr.op === OP.CALL ? instr.callee : instr.ctor);
@@ -32642,11 +32642,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                instr.op === OP.DELETE_PROP || instr.op === OP.DELETE_INDEX)) {
             opaqueWriteRisk = receiverMayBeNonOrdinary(curState, D.getReg(curState, instr.object));
           }
-          const userInvokeBefore = ctx._userInvokeSeq || 0;
+          const userInvokeBefore = ctx.epochs.userInvoke || 0;
           const prevHeap = curState.heap;
           ctx._preservedOpaqueDynKey = null;
           curState = await applyInstruction(ctx, curState, instr);
-          const preservedOpaqueDynKey = ((ctx._userInvokeSeq || 0) === userInvokeBefore)
+          const preservedOpaqueDynKey = ((ctx.epochs.userInvoke || 0) === userInvokeBefore)
             ? ctx._preservedOpaqueDynKey
             : null;
           ctx._preservedOpaqueDynKey = null;
@@ -32657,8 +32657,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                (splits && splits.some(s => s && s.heap !== prevHeap)))) {
             dropRefinements = true;
           }
-          if (dropRefinements && (ctx._mutCount || 0) === mutCountBefore) ctx._mutCount = mutCountBefore + 1;
-          const postMutated = (ctx._mutSeq || 0) !== mutSeqBefore || (ctx._mutCount || 0) !== mutCountBefore;
+          if (dropRefinements && (ctx.epochs.mutCount || 0) === mutCountBefore) ctx.epochs.mutCount = mutCountBefore + 1;
+          const postMutated = (ctx.epochs.mutSeq || 0) !== mutSeqBefore || (ctx.epochs.mutCount || 0) !== mutCountBefore;
           const finalizeStep = (st) => {
             if (universalGuardLoopOfBlock.has(blockId) && st && st.heap !== prevHeap) {
               const hdrs = universalGuardLoopOfBlock.get(blockId);
@@ -32676,7 +32676,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               }
             }
             let out = st;
-            if (out && out.dynIdx && (opaqueWriteRisk || (ctx._userInvokeSeq || 0) !== userInvokeBefore)) {
+            if (out && out.dynIdx && (opaqueWriteRisk || (ctx.epochs.userInvoke || 0) !== userInvokeBefore)) {
               out = D.dropOpaqueDynIdx(out, preservedOpaqueDynKey);
             }
             if (charScannerTailSlices.size > 0 && instr.dest != null && charScannerTailSlices.has(instr._id)) {
@@ -32696,7 +32696,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             }
             if (postMutated) {
               if (ctx.gens.hasRefinements) out = stripRefinedProps(out);
-              if ((ctx._mutSeq || 0) !== mutSeqBefore) {
+              if ((ctx.epochs.mutSeq || 0) !== mutSeqBefore) {
                 out = D.withMutationEpoch(out, instr._id);
               }
             }
@@ -65827,6 +65827,38 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     protoReadCache: null,
   });
 
+  // Sealed monotonic epoch & sequence counters (replaces 15 flat ctx._* fields).
+  // `userInvoke` is bumped on every user-function invocation (incl. implicit
+  // accessor / ToPrimitive / Proxy-trap calls) so the worklist can tell an
+  // instruction ran analysed code that may have written to opaque objects.
+  const epochs = Object.seal({
+    flowEmit: 0,
+    flowChanged: 0,
+    recRollback: 0,
+    pathObs: 0,
+    pathPruned: 0,
+    sinkObs: 0,
+    mutSeq: 0,
+    mutCount: 0,
+    userInvoke: 0,
+    promise: 0,
+    arrShrink: 0,
+    baseUrlSym: 0,
+    ownKeyCellUid: 0,
+    recFrameId: 0,
+    fnAct: 0,
+  });
+
+  // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).
+  const caches = Object.seal({
+    domType: new Map(),
+    domNodeType: new Map(),
+    dynamicFn: null,
+    filterMeta: null,
+    joinedSplitMeta: null,
+    ownKeyCellUids: null,
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -65839,6 +65871,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     alloc,
     opaque,
     tamper,
+    epochs,
+    caches,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -65868,29 +65902,14 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     stringLiterals: outputs.stringLiterals,
     domMutations: outputs.domMutations,
 
-    // 4. Monotonic IDs & epoch counters
+    // 4. Monotonic IDs & recursion flags
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
-    _flowEmitCount: 0,
-    _flowChangedCount: 0,
-    _recRollbackEpoch: 0,
-    _pathObsSeq: 0,
-    _pathPrunedSeq: 0,
-    _sinkObsSeq: 0,
-    _mutSeq: 0,
-    _mutCount: 0,
     _refinedObj: false,
-    // Bumped on every user-function invocation (incl. implicit accessor /
-    // ToPrimitive / Proxy-trap calls) so the worklist can tell an instruction
-    // ran analysed code that may have written to opaque objects.
-    _userInvokeSeq: 0,
-    _promiseEpoch: 0,
     _walkDepth: 0,
     _inRecPass1: 0,
     _activeArgsCount: new Map(),
-    _dynamicFnCache: null,
-    _baseUrlSymSeq: 0,
 
     // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
     _currentThisValue: null,
@@ -65929,11 +65948,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _invokedFns: new Set(),
     _syncInvokedZeroArgFns: new Set(),
     _generatorMeta: new Map(),
-    _filterMeta: null,
-    _joinedSplitMeta: null,
-    _ownKeyCellUids: null,
-    _ownKeyCellUidSeq: 0,
-    _recFrameIdSeq: 0,
     _entryDynIdxKeys: null,
     _entryDynIdxHit: false,
     _sameValRegPairs: null,
@@ -65943,12 +65957,10 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _reachedBlocks: new Set(),
     _fnStack: [],
     _fnActStack: [],
-    _fnActSeq: 0,
     _fnParamSregMap: null,
     _callerRegsStack: [],
     _deadGcObjIds: null,
     _stackAllocObjIds: null,
-    _arrShrinkEpoch: 0,
     _frameShrunkArrLength: false,
     _lenReadShrinkEpoch: null,
     _valIdBaseHeap: null,
@@ -65956,8 +65968,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _liveTopState: null,
     _inTopLevelWalk: false,
     _callbackFixpointWidening: false,
-    _domTypeCache: new Map(),
-    _domNodeTypeCache: new Map(),
     _paramIdSet: new Set(),
 
     // 7. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
@@ -68772,8 +68782,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         // Promise boxes live outside the abstract state: a callback
         // that settled one changed what other reactions will read,
         // so another pass is needed even if the heap did not move.
-        const promiseEpochAtStart = ctx._promiseEpoch || 0;
-        const mutCountAtStart = ctx._mutCount || 0;
+        const promiseEpochAtStart = ctx.epochs.promise || 0;
+        const mutCountAtStart = ctx.epochs.mutCount || 0;
         const tamperEpochAtStart = ctx.tamper.epoch || 0;
         const bpTouchedAtStart = !!ctx.tamper.builtinProtoTouched;
         const pathAtStart = persistedState.path;
@@ -68808,8 +68818,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           // Skip re-walking a callback whose read heap footprint, side-channel
           // epochs, and captures are pointer-identical to its previous walk:
           // walking it again is guaranteed to produce the exact same state.
-          const curPromiseEp = ctx._promiseEpoch || 0;
-          const curMutCount = ctx._mutCount || 0;
+          const curPromiseEp = ctx.epochs.promise || 0;
+          const curMutCount = ctx.epochs.mutCount || 0;
           const curTamperEp = ctx.tamper.epoch || 0;
           const curBpTouched = !!ctx.tamper.builtinProtoTouched;
           if (iter > 1 && !cb._dirty && cb._lastReadSnap && !cb.promiseBox &&
@@ -68843,8 +68853,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (!cbEnd) { registerWatchers(cb, null); continue; }
           const cleanCbHeap = D.overlayWithoutReadLog(cbEnd.heap);
           if (!cbReadLog._fullScan && !cb.promiseBox &&
-              (ctx._promiseEpoch || 0) === curPromiseEp &&
-              (ctx._mutCount || 0) === curMutCount &&
+              (ctx.epochs.promise || 0) === curPromiseEp &&
+              (ctx.epochs.mutCount || 0) === curMutCount &&
               (ctx.tamper.epoch || 0) === curTamperEp &&
               !!ctx.tamper.builtinProtoTouched === curBpTouched) {
             const snap = new Array(cbReadLog.size * 2);
@@ -68920,11 +68930,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             }
           }
         }
-        if ((ctx._promiseEpoch || 0) !== promiseEpochAtStart) {
+        if ((ctx.epochs.promise || 0) !== promiseEpochAtStart) {
           iterChanged = true;
           nextAllDirty = true;
         }
-        if ((ctx._mutCount || 0) !== mutCountAtStart ||
+        if ((ctx.epochs.mutCount || 0) !== mutCountAtStart ||
             (ctx.tamper.epoch || 0) !== tamperEpochAtStart ||
             !!ctx.tamper.builtinProtoTouched !== bpTouchedAtStart ||
             persistedState.path !== pathAtStart) {
@@ -72563,8 +72573,8 @@ function createCells(deps) {
   function isDomStateHolder(ctx, v) {
     if (!v || v.kind !== D.V.OPAQUE || !v.typeName) return false;
     if (v.typeName === 'DOMStringMap') return true;
-    if (!ctx._domNodeTypeCache) ctx._domNodeTypeCache = new Map();
-    const cached = ctx._domNodeTypeCache.get(v.typeName);
+    if (!ctx.caches.domNodeType) ctx.caches.domNodeType = new Map();
+    const cached = ctx.caches.domNodeType.get(v.typeName);
     if (cached !== undefined) return cached;
     let t = v.typeName;
     let isNode = false;
@@ -72575,7 +72585,7 @@ function createCells(deps) {
       const desc = dbType(ctx.typeDB, t);
       t = desc ? (desc.extends || null) : null;
     }
-    ctx._domNodeTypeCache.set(v.typeName, isNode);
+    ctx.caches.domNodeType.set(v.typeName, isNode);
     return isNode;
   }
 
@@ -72947,7 +72957,7 @@ function createCells(deps) {
       );
     }
     if (mutatedKeys.size > 0) {
-      if (ctx) ctx._mutCount = (ctx._mutCount || 0) + 1;
+      if (ctx) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
       if (nextState.dynIdx) {
         const nextDyn = D.invalidateDynIdxForHeap(nextState.dynIdx, prevHeap, nextState.heap, mutatedKeys);
         if (nextDyn !== nextState.dynIdx) {
@@ -75697,7 +75707,7 @@ function createConstruct(deps) {
     const valHasRefinedPropsCtor = (root, entryMutCount) => {
       if (!root || !ctx.gens.hasRefinements) return false;
       const epMap = ctx.gens.refinementEpoch;
-      const wantEp = entryMutCount != null ? entryMutCount : (ctx._mutCount || 0);
+      const wantEp = entryMutCount != null ? entryMutCount : (ctx.epochs.mutCount || 0);
       if (root.refinedProps && epMap.get(root.refinedProps) === wantEp) return true;
       if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
       const st = [root];
@@ -75932,7 +75942,7 @@ function createConstruct(deps) {
       }
       if (ctorCacheHit) {
         if (ctorCacheHit.mutatedRefinements && ctx.gens.hasRefinements) {
-          ctx._mutCount = (ctx._mutCount || 0) + 1;
+          ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
         }
         if (parentReadLog !== undefined && ctorCacheHit.readSnap) {
           for (let si = 0; si < ctorCacheHit.readSnap.length; si += 2) {
@@ -76049,9 +76059,9 @@ function createConstruct(deps) {
         _frameArgsIds: null,
         _sameValRegPairs: null,
       });
-      const flowsBefore = ctx._flowEmitCount || 0;
+      const flowsBefore = ctx.epochs.flowEmit || 0;
       const cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
-      const pathObsBefore = ctx._pathObsSeq || 0;
+      const pathObsBefore = ctx.epochs.pathObs || 0;
       let calleeResult;
       try {
         const analyse = getAnalyseFunction(ctx);
@@ -76097,7 +76107,7 @@ function createConstruct(deps) {
       const ctorRet = (calleeResult && calleeResult.exitState)
         ? computeCtorReturn(fn, calleeResult.exitState)
         : null;
-      const flowsAfter = ctx._flowEmitCount || 0;
+      const flowsAfter = ctx.epochs.flowEmit || 0;
       const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const postEp = snapshotEpochs(ctx);
       if (ctorCacheAllowed && calleeResult && calleeResult.exitState &&
@@ -76176,7 +76186,7 @@ function createConstruct(deps) {
             readSnap[si++] = rc;
           }
           const ctorHasThrown = !!(calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM);
-          const pathInvariant = (ctx._pathObsSeq || 0) === pathObsBefore && !ctorHasThrown;
+          const pathInvariant = (ctx.epochs.pathObs || 0) === pathObsBefore && !ctorHasThrown;
           const ce = {
             writtenHeapKeys: writtenHeapKeys.length > 0 ? writtenHeapKeys : null,
             writtenPatch,
@@ -77312,12 +77322,12 @@ const _EMPTY_EPOCH_SNAP = Object.freeze({
 
 function snapshotEpochs(ctx) {
   if (!ctx) return _EMPTY_EPOCH_SNAP;
-  const mutSeq = ctx._mutSeq || 0;
-  const mutCount = ctx._mutCount || 0;
+  const mutSeq = (ctx.epochs && ctx.epochs.mutSeq) || 0;
+  const mutCount = (ctx.epochs && ctx.epochs.mutCount) || 0;
   const tamperEpoch = (ctx.tamper && ctx.tamper.epoch) || 0;
   const hasPromiseBoxes = !!(ctx.events && ctx.events.promiseResolveBoxes.size > 0);
-  const promiseEpoch = hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0;
-  const flowEmitCount = ctx._flowEmitCount || 0;
+  const promiseEpoch = hasPromiseBoxes ? ((ctx.epochs && ctx.epochs.promise) || 0) : 0;
+  const flowEmitCount = (ctx.epochs && ctx.epochs.flowEmit) || 0;
   const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
   const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
   const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);
@@ -80792,7 +80802,7 @@ function createInterproc(deps) {
   // Walk a resolved user function with the given `thisValue` and
   // expanded `effectiveArgs`, returning `{ state, value }`.
   async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
-    ctx._userInvokeSeq = (ctx._userInvokeSeq || 0) + 1;
+    ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
     const parentCalledFns = ctx._calleeCalledFns || null;
     const parentRootHeapUsedFns = ctx._ancRootHeapUsedFns || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);
@@ -81452,7 +81462,7 @@ function createInterproc(deps) {
               }
               if (u.inBoundsOf && sregRootToParamIndices.size > 0) {
                 let uHitInB = false;
-                const curSeEp = (ctx && ctx._arrShrinkEpoch) || 0;
+                const curSeEp = (ctx && ctx.epochs.arrShrink) || 0;
                 for (const rawTok of u.inBoundsOf) {
                   let tok = rawTok;
                   if (typeof rawTok === 'string') {
@@ -81610,7 +81620,7 @@ function createInterproc(deps) {
       return parts.join('');
     };
     // Structured snapshot of every non-heap side-channel mutation epoch on `ctx`.
-    // `ctx._mutCount` is strictly the `refinedProps` liveness epoch; include it
+    // `ctx.epochs.mutCount` is strictly the `refinedProps` liveness epoch; include it
     // in `epochKey` only when the call's inputs actually carry live `refinedProps`,
     // so unrelated opaque-property writes elsewhere in the program do not bust
     // every function summary cache. On cache hits whose cached walk bumped
@@ -81753,7 +81763,7 @@ function createInterproc(deps) {
     };
     const exactFlowOk = (e) => {
       if (!e || !e.exactFlowOnly) return true;
-      if (e.exactFlowRollbackEpoch !== (ctx._recRollbackEpoch || 0)) return false;
+      if (e.exactFlowRollbackEpoch !== (ctx.epochs.recRollback || 0)) return false;
       if (e.exactFlowTaintArr !== ctx.taintFlows) return false;
       if (e.exactFlowTaintEnabled !== (ctx.taintEnabled !== false)) return false;
       return e.exactFlowInputKey === getFlowInputKey();
@@ -85686,7 +85696,7 @@ module.exports = {
   noteObjectAllocation,
   noteArrayLengthShrunk(ctx) {
     if (!ctx) return;
-    ctx._arrShrinkEpoch = (ctx._arrShrinkEpoch || 0) + 1;
+    ctx.epochs.arrShrink = (ctx.epochs.arrShrink || 0) + 1;
     ctx._frameShrunkArrLength = true;
   },
 };
@@ -85889,15 +85899,15 @@ function createProps(deps) {
     if (ref.cellId != null && ref.key.startsWith('c:')) {
       const cell = (state && state.heap) ? D.overlayGet(state.heap, ref.cellId) : null;
       if (!cell) return null;
-      if (!ctx._ownKeyCellUids) {
+      if (!ctx.caches.ownKeyCellUids) {
         if (!allocate) return null;
-        ctx._ownKeyCellUids = new WeakMap();
+        ctx.caches.ownKeyCellUids = new WeakMap();
       }
-      let uid = ctx._ownKeyCellUids.get(cell);
+      let uid = ctx.caches.ownKeyCellUids.get(cell);
       if (uid === undefined) {
         if (!allocate) return null;
-        uid = ++ctx._ownKeyCellUidSeq;
-        ctx._ownKeyCellUids.set(cell, uid);
+        uid = ++ctx.epochs.ownKeyCellUid;
+        ctx.caches.ownKeyCellUids.set(cell, uid);
       }
       return 'cell:' + ref.cellId + '#' + uid;
     }
@@ -86037,7 +86047,7 @@ function createProps(deps) {
       return cellHasLengthShrunk ? null : tok;
     }
     const ep = Number(tok.slice(seIdx + 4));
-    return (Number.isInteger(ep) && ep === ((ctx && ctx._arrShrinkEpoch) || 0))
+    return (Number.isInteger(ep) && ep === ((ctx && ctx.epochs.arrShrink) || 0))
       ? tok.slice(0, seIdx)
       : null;
   }
@@ -88350,9 +88360,9 @@ function createSinks(deps) {
     if (!ctx.taintFlows) return;
     if (ctx.taintEnabled === false) return;
     if (!value || !value.labels || value.labels.size === 0) return;
-    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+    ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+    ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     if (isFromTrustedOrigin(ctx, value)) return;
     // A flow is dropped only when the value's sanitizer / guard facts
     // PROVE it inert for this sink class (see src/taint-facts.js): the
@@ -88413,7 +88423,7 @@ function createSinks(deps) {
     const unconstrained = ctx.dedup.unconstrainedFlows;
     const existingFlow = ctx.dedup.emittedFlowsByKey.get(sinkKey);
     if (existingFlow) {
-      ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
+      ctx.epochs.flowEmit = (ctx.epochs.flowEmit || 0) + 1;
       let flowChanged = false;
       if (valVia && valVia.length > 0) {
         const prevVia = existingFlow.via;
@@ -88507,7 +88517,7 @@ function createSinks(deps) {
           }
         }
       }
-      if (flowChanged) ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
+      if (flowChanged) ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
       return;
     }
 
@@ -88533,8 +88543,8 @@ function createSinks(deps) {
     if (!valueFormula) unconstrained.add(flow);
     ctx.dedup.emittedFlowsByKey.set(sinkKey, flow);
     ctx.taintFlows.push(flow);
-    ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
-    ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
+    ctx.epochs.flowEmit = (ctx.epochs.flowEmit || 0) + 1;
+    ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
   }
 
   // --- Sink classification helpers -----------------------------------------
@@ -89311,9 +89321,9 @@ function createSinks(deps) {
       '|' + (isConstruct ? '1' : '0') +
       xhrExtraKey;
     if (resolvedMeta && resolvedMeta.effect) {
-      ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-      ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-      ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+      ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+      ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+      ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
     const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
@@ -89450,9 +89460,9 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
-    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+    ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+    ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
       ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
       : '';
@@ -89508,9 +89518,9 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
-    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+    ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+    ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
     const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
@@ -89545,22 +89555,22 @@ function createSinks(deps) {
   function isDomMutationType(ctx, typeName) {
     if (!typeName) return false;
     if (!ctx.typeDB || !ctx.typeDB.types) return false;
-    if (!ctx._domTypeCache) ctx._domTypeCache = new Map();
-    const cached = ctx._domTypeCache.get(typeName);
+    if (!ctx.caches.domType) ctx.caches.domType = new Map();
+    const cached = ctx.caches.domType.get(typeName);
     if (cached !== undefined) return cached;
     let t = typeName;
     const visited = new Set();
     while (t && !visited.has(t)) {
       visited.add(t);
       if (DOM_ROOT_TYPES.has(t)) {
-        ctx._domTypeCache.set(typeName, true);
+        ctx.caches.domType.set(typeName, true);
         return true;
       }
       const desc = dbType(ctx.typeDB, t);
       if (!desc) break;
       t = desc.extends || null;
     }
-    ctx._domTypeCache.set(typeName, false);
+    ctx.caches.domType.set(typeName, false);
     return false;
   }
 
@@ -90156,11 +90166,11 @@ function createTypedbCalls(deps) {
     }
     const bodyStr = args.length > 0 ? String(unwrapPromiseValue(args[args.length - 1]).value) : '';
     const cacheKey = kind + '\0' + paramStrs.join('\x1f') + '\0' + bodyStr;
-    if (!ctx._dynamicFnCache) ctx._dynamicFnCache = new Map();
-    let entry = ctx._dynamicFnCache.get(cacheKey);
+    if (!ctx.caches.dynamicFn) ctx.caches.dynamicFn = new Map();
+    let entry = ctx.caches.dynamicFn.get(cacheKey);
     if (!entry) {
       entry = compileDynamicFunction(ctx.module, kind, paramStrs, bodyStr, (loc && loc.file) || '<dynamic-function>');
-      ctx._dynamicFnCache.set(cacheKey, entry);
+      ctx.caches.dynamicFn.set(cacheKey, entry);
     }
     if (!entry) return null;
     if (entry.syntaxError) return { syntaxError: true, value: null };
@@ -92429,8 +92439,8 @@ function createArrayBuiltins(deps) {
               }
               if (needle === replStr && info.joinedElems &&
                   info.joinedElems.sanitizedFor && info.joinedElems.sanitizedFor.size > 0) {
-                if (!ctx._joinedSplitMeta) ctx._joinedSplitMeta = new WeakMap();
-                ctx._joinedSplitMeta.set(outVal, Object.freeze({ sep: needle, elem: info.joinedElems }));
+                if (!ctx.caches.joinedSplitMeta) ctx.caches.joinedSplitMeta = new WeakMap();
+                ctx.caches.joinedSplitMeta.set(outVal, Object.freeze({ sep: needle, elem: info.joinedElems }));
               }
               return { state, value: outVal };
             }
@@ -93759,8 +93769,8 @@ function createArrayBuiltins(deps) {
                     tv && tv.objId && D.overlayGet(res.state.heap, tv.objId) === preIterCell) {
                   const resCell = D.overlayGet(res.state.heap, res.ref.objId);
                   if (resCell) {
-                    if (!ctx._filterMeta) ctx._filterMeta = new WeakMap();
-                    ctx._filterMeta.set(resCell, Object.freeze({
+                    if (!ctx.caches.filterMeta) ctx.caches.filterMeta = new WeakMap();
+                    ctx.caches.filterMeta.set(resCell, Object.freeze({
                       srcId: tv.objId,
                       srcCell: preIterCell,
                       keptElem,
@@ -97183,7 +97193,7 @@ function createCoreBuiltins(deps) {
       const next = prev ? D.join(prev, val) : val;
       if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
         dbox[slot] = next;
-        ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+        ctx.epochs.promise = (ctx.epochs.promise || 0) + 1;
       }
     };
     if (passFulfil) {
@@ -105856,10 +105866,10 @@ function createStringRegexpBuiltins(deps) {
           return { state, value: res.ref };
         }
       }
-      const joinedMeta = (ctx && ctx._joinedSplitMeta && sepArg &&
+      const joinedMeta = (ctx && ctx.caches.joinedSplitMeta && sepArg &&
         sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
         sepArg.value.length > 0 && (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined)))
-        ? ctx._joinedSplitMeta.get(tv)
+        ? ctx.caches.joinedSplitMeta.get(tv)
         : null;
       const joinedElemSan = (joinedMeta && joinedMeta.sep === sepArg.value &&
         joinedMeta.elem && joinedMeta.elem.sanitizedFor && joinedMeta.elem.sanitizedFor.size > 0)
@@ -108000,7 +108010,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             // `http:` or `https:`, so prefixing a plain standalone symbol with
             // `"http"` covers both `http://...` and `https://...` without nesting
             // a second `js.urlOrigin(...)` UF or attaching child fields to `Location`.
-            const seq = (ctx._baseUrlSymSeq = (ctx._baseUrlSymSeq || 0) + 1);
+            const seq = (ctx.epochs.baseUrlSym = (ctx.epochs.baseUrlSym || 0) + 1);
             const restSym = SMT.mkSym('__urlBaseRest_' + seq, 'String');
             baseOriginF = SMT.mkConcat(SMT.mkConst('http'), restSym);
             baseDirF = SMT.mkConcat(baseOriginF, SMT.mkConst('/'));
@@ -110780,15 +110790,15 @@ async function buildCallReturn(args) {
           ? (callerPath ? SMT.mkAnd(callerPath, sb.pathDelta) : sb.pathDelta)
           : callerPath;
       } else {
-        ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+        ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
         bPath = sb.absPath;
       }
       if (bPath && bPath.value && bPath.value.kind === 'bool') {
         if (bPath.value.val === false) {
           if (callerPath !== null) {
-            ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+            ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
             if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
-              ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+              ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
           continue;
@@ -110800,9 +110810,9 @@ async function buildCallReturn(args) {
         const verdict = await ctx.solverCheckPathSat(bPath);
         if (verdict === 'unsat') {
           if (callerPath !== null) {
-            ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+            ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
             if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
-              ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+              ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
           continue;
@@ -112801,14 +112811,14 @@ async function runCalleeWalkAndFixpoint(args) {
     };
   };
   let sideEffBefore = snapshotCtxSideEffects();
-  let flowsBefore = ctx._flowEmitCount || 0;
-  let flowsChangedBefore = ctx._flowChangedCount || 0;
+  let flowsBefore = ctx.epochs.flowEmit || 0;
+  let flowsChangedBefore = ctx.epochs.flowChanged || 0;
   let taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   let innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
   let cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
-  let pathObsBefore = ctx._pathObsSeq || 0;
-  let pathPrunedBefore = ctx._pathPrunedSeq || 0;
-  let sinkObsBefore = ctx._sinkObsSeq || 0;
+  let pathObsBefore = ctx.epochs.pathObs || 0;
+  let pathPrunedBefore = ctx.epochs.pathPruned || 0;
+  let sinkObsBefore = ctx.epochs.sinkObs || 0;
   let calleeFreshArgsIds = null;
   let calleeHitEntryDynIdx = false;
   const runCalleeWalk = async (isSpecPass1) => {
@@ -112845,7 +112855,7 @@ async function runCalleeWalkAndFixpoint(args) {
       let mintedVidPrefix = null;
       let walkBaseHeap = null;
       if (needPreAct) {
-        const preActId = ++ctx._fnActSeq;
+        const preActId = ++ctx.epochs.fnAct;
         if (entryParamSregBindings && entryParamSregBindings.length > 0) {
           if (!ctx._fnParamSregMap) ctx._fnParamSregMap = new Map();
           pushedSregKeys = [];
@@ -112878,7 +112888,7 @@ async function runCalleeWalkAndFixpoint(args) {
               entryTokMap.set(ibTok, reps);
             }
           }
-          const entrySeOpt = { keepEpoch: (ctx && ctx._arrShrinkEpoch) || 0 };
+          const entrySeOpt = { keepEpoch: (ctx && ctx.epochs.arrShrink) || 0 };
           for (let i = 0; i < entryKeyOwnerRel.argIndices.length; i++) {
             const ai = entryKeyOwnerRel.argIndices[i];
             const pReg = calleeFn.params[ai];
@@ -113149,14 +113159,14 @@ async function runCalleeWalkAndFixpoint(args) {
       calleeCalledFns.clear();
       calleeRootHeapUsedFns.clear();
       sideEffBefore = snapshotCtxSideEffects();
-      flowsBefore = ctx._flowEmitCount || 0;
-      flowsChangedBefore = ctx._flowChangedCount || 0;
+      flowsBefore = ctx.epochs.flowEmit || 0;
+      flowsChangedBefore = ctx.epochs.flowChanged || 0;
       taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
       innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
       cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
-      pathObsBefore = ctx._pathObsSeq || 0;
-      pathPrunedBefore = ctx._pathPrunedSeq || 0;
-      sinkObsBefore = ctx._sinkObsSeq || 0;
+      pathObsBefore = ctx.epochs.pathObs || 0;
+      pathPrunedBefore = ctx.epochs.pathPruned || 0;
+      sinkObsBefore = ctx.epochs.sinkObs || 0;
       calleeResult = await runCalleeWalk(false);
       if (ownRecFixpoint.pass >= 6) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 6, false, 'pass6TopFallback');
@@ -113298,8 +113308,8 @@ async function runCalleeWalkAndFixpoint(args) {
   if (parentBranchTestSyms && calleeBranchSyms.size > 0) {
     for (const sn of calleeBranchSyms) parentBranchTestSyms.add(sn);
   }
-  const flowsAfter = ctx._flowEmitCount || 0;
-  const flowsChangedAfter = ctx._flowChangedCount || 0;
+  const flowsAfter = ctx.epochs.flowEmit || 0;
+  const flowsChangedAfter = ctx.epochs.flowChanged || 0;
   const taintEscapesAfter = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   const innerHtmlAfter = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
   const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
@@ -113324,7 +113334,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
     }
     const canonHit = { mapped: false };
-    const storeSeOpt = { fromEpoch: (ctx && ctx._arrShrinkEpoch) || 0, toTag: 'EXIT' };
+    const storeSeOpt = { fromEpoch: (ctx && ctx.epochs.arrShrink) || 0, toTag: 'EXIT' };
     const nextRet = remapValKeyOwners(calleeResult.returnValue, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
     let nextRawExitHeap = rawExitHeap;
     if (rawExitHeap && rawExitHeap !== rawPreCallHeap) {
@@ -113422,7 +113432,7 @@ async function runCalleeWalkAndFixpoint(args) {
   if (freshEnvSnapshot &&
       cbsAfter === cbsBefore &&
       !calleeFn.isGenerator && !calleeFn.isAsync &&
-      (ctx._promiseEpoch || 0) === preEp.promiseEpoch &&
+      (ctx.epochs.promise || 0) === preEp.promiseEpoch &&
       !D.overlayGetRaw(rawPreCallHeap, calleeEnvCellId)) {
     const envSeenVals = new Set();
     const envSeenCells = new Set();
@@ -113543,7 +113553,7 @@ async function runCalleeWalkAndFixpoint(args) {
       cbsAfter === cbsBefore &&
       !calleeFn.isGenerator &&
       !calleeFn.isAsync &&
-      (ctx._promiseEpoch || 0) === preEp.promiseEpoch
+      (ctx.epochs.promise || 0) === preEp.promiseEpoch
     );
     const exitDeltaKeys = (rawExitHeap && rawExitHeap !== rawPreCallHeap)
       ? D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys
@@ -114970,7 +114980,7 @@ function replayAndRemapCalleeResult(args) {
         if (sToks.length > 0) canonToCaller.set('sp:' + pi, sToks);
       }
     }
-    const hitSeOpt = { fromTag: 'EXIT', toEpoch: (ctx && ctx._arrShrinkEpoch) || 0 };
+    const hitSeOpt = { fromTag: 'EXIT', toEpoch: (ctx && ctx.epochs.arrShrink) || 0 };
     const remapPatchMap = (pm) => {
       if (!pm || pm.size === 0) return pm;
       let out = null;
@@ -115518,7 +115528,7 @@ function createPromiseHelpers(deps, hooks) {
   //     parameter is read from the box each time it is walked;
   //   * the callback's return value settles the DERIVED promise's box,
   //     so chains propagate;
-  //   * `ctx._promiseEpoch` counts box growth, and the driver keeps
+  //   * `ctx.epochs.promise` counts box growth, and the driver keeps
   //     iterating while it changes (and re-walks the top level when a
   //     top-level `await` read a box that later grew).
   function promiseBoxFor(ctx, key, sites) {
@@ -115696,7 +115706,7 @@ function createPromiseHelpers(deps, hooks) {
       const grew = !prev || !D.leq(next, prev, ctx.typeDB, null, true);
       if (grew) {
         b[slot] = next;
-        ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+        ctx.epochs.promise = (ctx.epochs.promise || 0) + 1;
         if (shouldWiden && ctx.assumptions) {
           ctx.assumptions.raise(
             REASONS.LOOP_WIDENING,
@@ -115841,7 +115851,7 @@ function handleRecursionCutoff(args) {
         if (effArgsForCall[ai] && effArgsForCall[ai].refinedProps) { hasRp = true; break; }
       }
     }
-    if (hasRp) ctx._mutCount = (ctx._mutCount || 0) + 1;
+    if (hasRp) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
   }
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,
@@ -116848,7 +116858,7 @@ function buildRecursionFrame(args) {
   const existingRecRoot = findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey);
   const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
   const recursionFrame = {
-    _frameId: (ctx._recFrameIdSeq = (ctx._recFrameIdSeq || 0) + 1),
+    _frameId: (ctx.epochs.recFrameId = (ctx.epochs.recFrameId || 0) + 1),
     funcId: calleeFn.id,
     argsFp: recFp,
     recFp,
@@ -117737,8 +117747,8 @@ function snapshotCtxForRecPass(ctx) {
   return {
     taintFlowsLen: ctx.taintFlows ? ctx.taintFlows.length : 0,
     emittedFlowKeys: new Set(ctx.dedup.emittedFlowsByKey.keys()),
-    flowEmitCount: ctx._flowEmitCount || 0,
-    flowChangedCount: ctx._flowChangedCount || 0,
+    flowEmitCount: ctx.epochs.flowEmit || 0,
+    flowChangedCount: ctx.epochs.flowChanged || 0,
     taintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
     taintEscapeKeys: new Set(ctx.dedup.taintEscapesByKey.keys()),
     innerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
@@ -117776,9 +117786,9 @@ function rollbackCtxForRecPass(ctx, snap) {
       if (!snap.emittedFlowKeys.has(k)) ctx.dedup.emittedFlowsByKey.delete(k);
     }
   }
-  ctx._flowEmitCount = snap.flowEmitCount;
-  ctx._flowChangedCount = snap.flowChangedCount;
-  ctx._recRollbackEpoch = (ctx._recRollbackEpoch || 0) + 1;
+  ctx.epochs.flowEmit = snap.flowEmitCount;
+  ctx.epochs.flowChanged = snap.flowChangedCount;
+  ctx.epochs.recRollback = (ctx.epochs.recRollback || 0) + 1;
   if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
   if (snap.taintEscapeKeys) {
     for (const k of Array.from(ctx.dedup.taintEscapesByKey.keys())) {
@@ -117900,7 +117910,7 @@ function valueHasRefinedProps(root) {
 // Returns true iff `root` carries a `refinedProps` map whose liveness was
 // epoch-bound to `entryMutCount` at call entry. Permanent refinements (absent
 // from `ctx._refinementEpoch`) stay live forever and already-expired ones
-// (`epoch < entryMutCount`) stay dead forever because `ctx._mutCount` is
+// (`epoch < entryMutCount`) stay dead forever because `ctx.epochs.mutCount` is
 // strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {
   if (!ctx || !ctx.gens || !ctx.gens.hasRefinements || !root || typeof root !== 'object') return false;
@@ -120301,7 +120311,7 @@ function lookupCallSummary(args) {
       for (const fid of calleeResult.rootHeapUsedFns) parentRootHeapUsedFns.add(fid);
     }
     if (calleeResult && calleeResult.mutatedRefinements && ctx.gens.hasRefinements) {
-      ctx._mutCount = (ctx._mutCount || 0) + 1;
+      ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
     }
     if (parentBranchTestSyms && calleeResult) {
       if (calleeResult.testedSyms) {
@@ -120925,11 +120935,11 @@ function storeCallSummary(args) {
       }
     }
     const strictPathInvariant = splitSummaries
-      ? (splitAllCleanDelta && thrownPathClean && (ctx._pathPrunedSeq || 0) === pathPrunedBefore &&
-          (ctx._sinkObsSeq || 0) === sinkObsBefore &&
+      ? (splitAllCleanDelta && thrownPathClean && (ctx.epochs.pathPruned || 0) === pathPrunedBefore &&
+          (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
           cbsAfter === cbsBefore && !freshStrengthenedPath)
-      : (thrownPathClean && (ctx._pathObsSeq || 0) === pathObsBefore &&
-          (ctx._sinkObsSeq || 0) === sinkObsBefore &&
+      : (thrownPathClean && (ctx.epochs.pathObs || 0) === pathObsBefore &&
+          (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
           cbsAfter === cbsBefore && !freshStrengthenedPath);
     // Projected-path summary invariance: when the callee emitted no
     // sinks/DOM mutations/callbacks/non-projectable prunes, preserved the
@@ -120945,7 +120955,7 @@ function storeCallSummary(args) {
     let testedSymsForEntry = null;
     let projPathKeyForEntry = '';
     if (!strictPathInvariant && thrownPathClean &&
-        (ctx._sinkObsSeq || 0) === sinkObsBefore &&
+        (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
         cbsAfter === cbsBefore && !freshStrengthenedPath &&
         (!splitSummaries || splitAllCleanDelta)) {
       const sameExitP = splitSummaries || calleeResult.alwaysThrows ||
@@ -121223,7 +121233,7 @@ function storeCallSummary(args) {
     };
     if (exactNoOpFlowReplay) {
       cacheEntry.exactFlowOnly = true;
-      cacheEntry.exactFlowRollbackEpoch = ctx._recRollbackEpoch || 0;
+      cacheEntry.exactFlowRollbackEpoch = ctx.epochs.recRollback || 0;
       cacheEntry.exactFlowTaintArr = ctx.taintFlows;
       cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
       cacheEntry.exactFlowInputKey = getFlowInputKey();
@@ -125357,7 +125367,7 @@ function createGetProp(deps, hooks) {
   async function applyGetProp(ctx, state, instr) {
     if (ctx && instr && instr.propName === 'length' && instr.dest != null && !instr.propKind) {
       if (!ctx._lenReadShrinkEpoch) ctx._lenReadShrinkEpoch = new Map();
-      ctx._lenReadShrinkEpoch.set(instr.dest, ctx._arrShrinkEpoch || 0);
+      ctx._lenReadShrinkEpoch.set(instr.dest, ctx.epochs.arrShrink || 0);
     }
     const loc = instrLoc(ctx, instr);
     let obj = D.getReg(state, instr.object);
@@ -132728,7 +132738,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     // ECMA-262 §23.1.3.7: `t.filter(pred).length === t.length` (when neither
     // array was mutated after `filter()`) holds iff `t` has no holes and every
     // element of `t` satisfied `pred`. Narrow `t`'s elements to `keptElem`.
-    if (ctx && ctx._filterMeta && state.heap &&
+    if (ctx && ctx.caches.filterMeta && state.heap &&
         lDef && lDef.op === OP.GET_PROP && lDef.propName === 'length' &&
         rDef && rDef.op === OP.GET_PROP && rDef.propName === 'length') {
       const tryNarrowFilterLen = (filtObjReg, srcObjReg) => {
@@ -132737,7 +132747,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         if (!fv || fv.kind !== D.V.OBJECT || !fv.objId ||
             !sv || sv.kind !== D.V.OBJECT || !sv.objId) return null;
         const fc = D.overlayGet(state.heap, fv.objId);
-        const fm = fc ? ctx._filterMeta.get(fc) : null;
+        const fm = fc ? ctx.caches.filterMeta.get(fc) : null;
         if (!fm || fm.srcId !== sv.objId) return null;
         const sc = D.overlayGet(state.heap, sv.objId);
         if (!sc || sc !== fm.srcCell || !sc.fields) return null;
@@ -134435,7 +134445,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       if (!arrV || arrV.kind === D.V.BOTTOM) return state;
       const singleObj = arrV.kind === D.V.OBJECT && arrV.objId ? arrV : null;
       const singleCell = singleObj ? D.overlayGet(state.heap, singleObj.objId) : null;
-      const curShrinkEp = (ctx && ctx._arrShrinkEpoch) || 0;
+      const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
       const lenReadEp = (ctx && ctx._lenReadShrinkEpoch && d.dest != null) ? ctx._lenReadShrinkEpoch.get(d.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
@@ -135484,11 +135494,11 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                 if (cv && cv.kind === D.V.OBJECT && cv.objId && nextState.heap) {
                   const cc = D.overlayGet(nextState.heap, cv.objId);
                   if (cc) {
-                    if (!ctx._ownKeyCellUids) ctx._ownKeyCellUids = new WeakMap();
-                    let uid = ctx._ownKeyCellUids.get(cc);
+                    if (!ctx.caches.ownKeyCellUids) ctx.caches.ownKeyCellUids = new WeakMap();
+                    let uid = ctx.caches.ownKeyCellUids.get(cc);
                     if (uid === undefined) {
-                      uid = ++ctx._ownKeyCellUidSeq;
-                      ctx._ownKeyCellUids.set(cc, uid);
+                      uid = ++ctx.epochs.ownKeyCellUid;
+                      ctx.caches.ownKeyCellUids.set(cc, uid);
                     }
                     ownTokens.push('cell:' + cv.objId + '#' + uid);
                   }
@@ -139475,7 +139485,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
       if (!arrV || arrV.kind === D.V.BOTTOM) return st;
       const singleObj = arrV.kind === D.V.OBJECT && arrV.objId ? arrV : null;
       const singleCell = singleObj ? D.overlayGet(st.heap, singleObj.objId) : null;
-      const curShrinkEp = (ctx && ctx._arrShrinkEpoch) || 0;
+      const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
       const lenReadEp = (ctx && ctx._lenReadShrinkEpoch && lenDef.dest != null) ? ctx._lenReadShrinkEpoch.get(lenDef.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&

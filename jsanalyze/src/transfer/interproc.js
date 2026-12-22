@@ -283,7 +283,7 @@ function createInterproc(deps) {
   // Walk a resolved user function with the given `thisValue` and
   // expanded `effectiveArgs`, returning `{ state, value }`.
   async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
-    ctx._userInvokeSeq = (ctx._userInvokeSeq || 0) + 1;
+    ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
     const parentCalledFns = ctx._calleeCalledFns || null;
     const parentRootHeapUsedFns = ctx._ancRootHeapUsedFns || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);
@@ -943,7 +943,7 @@ function createInterproc(deps) {
               }
               if (u.inBoundsOf && sregRootToParamIndices.size > 0) {
                 let uHitInB = false;
-                const curSeEp = (ctx && ctx._arrShrinkEpoch) || 0;
+                const curSeEp = (ctx && ctx.epochs.arrShrink) || 0;
                 for (const rawTok of u.inBoundsOf) {
                   let tok = rawTok;
                   if (typeof rawTok === 'string') {
@@ -1101,7 +1101,7 @@ function createInterproc(deps) {
       return parts.join('');
     };
     // Structured snapshot of every non-heap side-channel mutation epoch on `ctx`.
-    // `ctx._mutCount` is strictly the `refinedProps` liveness epoch; include it
+    // `ctx.epochs.mutCount` is strictly the `refinedProps` liveness epoch; include it
     // in `epochKey` only when the call's inputs actually carry live `refinedProps`,
     // so unrelated opaque-property writes elsewhere in the program do not bust
     // every function summary cache. On cache hits whose cached walk bumped
@@ -1244,7 +1244,7 @@ function createInterproc(deps) {
     };
     const exactFlowOk = (e) => {
       if (!e || !e.exactFlowOnly) return true;
-      if (e.exactFlowRollbackEpoch !== (ctx._recRollbackEpoch || 0)) return false;
+      if (e.exactFlowRollbackEpoch !== (ctx.epochs.recRollback || 0)) return false;
       if (e.exactFlowTaintArr !== ctx.taintFlows) return false;
       if (e.exactFlowTaintEnabled !== (ctx.taintEnabled !== false)) return false;
       return e.exactFlowInputKey === getFlowInputKey();

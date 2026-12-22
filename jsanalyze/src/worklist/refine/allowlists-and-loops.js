@@ -862,7 +862,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       if (!arrV || arrV.kind === D.V.BOTTOM) return state;
       const singleObj = arrV.kind === D.V.OBJECT && arrV.objId ? arrV : null;
       const singleCell = singleObj ? D.overlayGet(state.heap, singleObj.objId) : null;
-      const curShrinkEp = (ctx && ctx._arrShrinkEpoch) || 0;
+      const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
       const lenReadEp = (ctx && ctx._lenReadShrinkEpoch && d.dest != null) ? ctx._lenReadShrinkEpoch.get(d.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&

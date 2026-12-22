@@ -92,14 +92,14 @@ async function runCalleeWalkAndFixpoint(args) {
     };
   };
   let sideEffBefore = snapshotCtxSideEffects();
-  let flowsBefore = ctx._flowEmitCount || 0;
-  let flowsChangedBefore = ctx._flowChangedCount || 0;
+  let flowsBefore = ctx.epochs.flowEmit || 0;
+  let flowsChangedBefore = ctx.epochs.flowChanged || 0;
   let taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   let innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
   let cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
-  let pathObsBefore = ctx._pathObsSeq || 0;
-  let pathPrunedBefore = ctx._pathPrunedSeq || 0;
-  let sinkObsBefore = ctx._sinkObsSeq || 0;
+  let pathObsBefore = ctx.epochs.pathObs || 0;
+  let pathPrunedBefore = ctx.epochs.pathPruned || 0;
+  let sinkObsBefore = ctx.epochs.sinkObs || 0;
   let calleeFreshArgsIds = null;
   let calleeHitEntryDynIdx = false;
   const runCalleeWalk = async (isSpecPass1) => {
@@ -136,7 +136,7 @@ async function runCalleeWalkAndFixpoint(args) {
       let mintedVidPrefix = null;
       let walkBaseHeap = null;
       if (needPreAct) {
-        const preActId = ++ctx._fnActSeq;
+        const preActId = ++ctx.epochs.fnAct;
         if (entryParamSregBindings && entryParamSregBindings.length > 0) {
           if (!ctx._fnParamSregMap) ctx._fnParamSregMap = new Map();
           pushedSregKeys = [];
@@ -169,7 +169,7 @@ async function runCalleeWalkAndFixpoint(args) {
               entryTokMap.set(ibTok, reps);
             }
           }
-          const entrySeOpt = { keepEpoch: (ctx && ctx._arrShrinkEpoch) || 0 };
+          const entrySeOpt = { keepEpoch: (ctx && ctx.epochs.arrShrink) || 0 };
           for (let i = 0; i < entryKeyOwnerRel.argIndices.length; i++) {
             const ai = entryKeyOwnerRel.argIndices[i];
             const pReg = calleeFn.params[ai];
@@ -440,14 +440,14 @@ async function runCalleeWalkAndFixpoint(args) {
       calleeCalledFns.clear();
       calleeRootHeapUsedFns.clear();
       sideEffBefore = snapshotCtxSideEffects();
-      flowsBefore = ctx._flowEmitCount || 0;
-      flowsChangedBefore = ctx._flowChangedCount || 0;
+      flowsBefore = ctx.epochs.flowEmit || 0;
+      flowsChangedBefore = ctx.epochs.flowChanged || 0;
       taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
       innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
       cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
-      pathObsBefore = ctx._pathObsSeq || 0;
-      pathPrunedBefore = ctx._pathPrunedSeq || 0;
-      sinkObsBefore = ctx._sinkObsSeq || 0;
+      pathObsBefore = ctx.epochs.pathObs || 0;
+      pathPrunedBefore = ctx.epochs.pathPruned || 0;
+      sinkObsBefore = ctx.epochs.sinkObs || 0;
       calleeResult = await runCalleeWalk(false);
       if (ownRecFixpoint.pass >= 6) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 6, false, 'pass6TopFallback');
@@ -589,8 +589,8 @@ async function runCalleeWalkAndFixpoint(args) {
   if (parentBranchTestSyms && calleeBranchSyms.size > 0) {
     for (const sn of calleeBranchSyms) parentBranchTestSyms.add(sn);
   }
-  const flowsAfter = ctx._flowEmitCount || 0;
-  const flowsChangedAfter = ctx._flowChangedCount || 0;
+  const flowsAfter = ctx.epochs.flowEmit || 0;
+  const flowsChangedAfter = ctx.epochs.flowChanged || 0;
   const taintEscapesAfter = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   const innerHtmlAfter = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
   const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
@@ -615,7 +615,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
     }
     const canonHit = { mapped: false };
-    const storeSeOpt = { fromEpoch: (ctx && ctx._arrShrinkEpoch) || 0, toTag: 'EXIT' };
+    const storeSeOpt = { fromEpoch: (ctx && ctx.epochs.arrShrink) || 0, toTag: 'EXIT' };
     const nextRet = remapValKeyOwners(calleeResult.returnValue, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
     let nextRawExitHeap = rawExitHeap;
     if (rawExitHeap && rawExitHeap !== rawPreCallHeap) {
@@ -713,7 +713,7 @@ async function runCalleeWalkAndFixpoint(args) {
   if (freshEnvSnapshot &&
       cbsAfter === cbsBefore &&
       !calleeFn.isGenerator && !calleeFn.isAsync &&
-      (ctx._promiseEpoch || 0) === preEp.promiseEpoch &&
+      (ctx.epochs.promise || 0) === preEp.promiseEpoch &&
       !D.overlayGetRaw(rawPreCallHeap, calleeEnvCellId)) {
     const envSeenVals = new Set();
     const envSeenCells = new Set();
@@ -834,7 +834,7 @@ async function runCalleeWalkAndFixpoint(args) {
       cbsAfter === cbsBefore &&
       !calleeFn.isGenerator &&
       !calleeFn.isAsync &&
-      (ctx._promiseEpoch || 0) === preEp.promiseEpoch
+      (ctx.epochs.promise || 0) === preEp.promiseEpoch
     );
     const exitDeltaKeys = (rawExitHeap && rawExitHeap !== rawPreCallHeap)
       ? D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys

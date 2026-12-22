@@ -550,7 +550,7 @@ function buildRecursionFrame(args) {
   const existingRecRoot = findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey);
   const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
   const recursionFrame = {
-    _frameId: (ctx._recFrameIdSeq = (ctx._recFrameIdSeq || 0) + 1),
+    _frameId: (ctx.epochs.recFrameId = (ctx.epochs.recFrameId || 0) + 1),
     funcId: calleeFn.id,
     argsFp: recFp,
     recFp,

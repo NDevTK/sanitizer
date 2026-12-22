@@ -770,9 +770,9 @@ function createSinks(deps) {
     if (!ctx.taintFlows) return;
     if (ctx.taintEnabled === false) return;
     if (!value || !value.labels || value.labels.size === 0) return;
-    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+    ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+    ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     if (isFromTrustedOrigin(ctx, value)) return;
     // A flow is dropped only when the value's sanitizer / guard facts
     // PROVE it inert for this sink class (see src/taint-facts.js): the
@@ -833,7 +833,7 @@ function createSinks(deps) {
     const unconstrained = ctx.dedup.unconstrainedFlows;
     const existingFlow = ctx.dedup.emittedFlowsByKey.get(sinkKey);
     if (existingFlow) {
-      ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
+      ctx.epochs.flowEmit = (ctx.epochs.flowEmit || 0) + 1;
       let flowChanged = false;
       if (valVia && valVia.length > 0) {
         const prevVia = existingFlow.via;
@@ -927,7 +927,7 @@ function createSinks(deps) {
           }
         }
       }
-      if (flowChanged) ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
+      if (flowChanged) ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
       return;
     }
 
@@ -953,8 +953,8 @@ function createSinks(deps) {
     if (!valueFormula) unconstrained.add(flow);
     ctx.dedup.emittedFlowsByKey.set(sinkKey, flow);
     ctx.taintFlows.push(flow);
-    ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
-    ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
+    ctx.epochs.flowEmit = (ctx.epochs.flowEmit || 0) + 1;
+    ctx.epochs.flowChanged = (ctx.epochs.flowChanged || 0) + 1;
   }
 
   // --- Sink classification helpers -----------------------------------------
@@ -1731,9 +1731,9 @@ function createSinks(deps) {
       '|' + (isConstruct ? '1' : '0') +
       xhrExtraKey;
     if (resolvedMeta && resolvedMeta.effect) {
-      ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-      ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-      ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+      ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+      ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+      ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
     const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
@@ -1870,9 +1870,9 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
-    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+    ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+    ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
       ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
       : '';
@@ -1928,9 +1928,9 @@ function createSinks(deps) {
       if (isDomMutationType(ctx, tn)) { domType = tn; break; }
     }
     if (!domType) return;
-    ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
-    ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
-    ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+    ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+    ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
     const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
@@ -1965,22 +1965,22 @@ function createSinks(deps) {
   function isDomMutationType(ctx, typeName) {
     if (!typeName) return false;
     if (!ctx.typeDB || !ctx.typeDB.types) return false;
-    if (!ctx._domTypeCache) ctx._domTypeCache = new Map();
-    const cached = ctx._domTypeCache.get(typeName);
+    if (!ctx.caches.domType) ctx.caches.domType = new Map();
+    const cached = ctx.caches.domType.get(typeName);
     if (cached !== undefined) return cached;
     let t = typeName;
     const visited = new Set();
     while (t && !visited.has(t)) {
       visited.add(t);
       if (DOM_ROOT_TYPES.has(t)) {
-        ctx._domTypeCache.set(typeName, true);
+        ctx.caches.domType.set(typeName, true);
         return true;
       }
       const desc = dbType(ctx.typeDB, t);
       if (!desc) break;
       t = desc.extends || null;
     }
-    ctx._domTypeCache.set(typeName, false);
+    ctx.caches.domType.set(typeName, false);
     return false;
   }
 

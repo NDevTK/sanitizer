@@ -144,7 +144,7 @@ function replayAndRemapCalleeResult(args) {
         if (sToks.length > 0) canonToCaller.set('sp:' + pi, sToks);
       }
     }
-    const hitSeOpt = { fromTag: 'EXIT', toEpoch: (ctx && ctx._arrShrinkEpoch) || 0 };
+    const hitSeOpt = { fromTag: 'EXIT', toEpoch: (ctx && ctx.epochs.arrShrink) || 0 };
     const remapPatchMap = (pm) => {
       if (!pm || pm.size === 0) return pm;
       let out = null;

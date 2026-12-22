@@ -44,7 +44,7 @@ function createGetProp(deps, hooks) {
   async function applyGetProp(ctx, state, instr) {
     if (ctx && instr && instr.propName === 'length' && instr.dest != null && !instr.propKind) {
       if (!ctx._lenReadShrinkEpoch) ctx._lenReadShrinkEpoch = new Map();
-      ctx._lenReadShrinkEpoch.set(instr.dest, ctx._arrShrinkEpoch || 0);
+      ctx._lenReadShrinkEpoch.set(instr.dest, ctx.epochs.arrShrink || 0);
     }
     const loc = instrLoc(ctx, instr);
     let obj = D.getReg(state, instr.object);

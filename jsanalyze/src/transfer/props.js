@@ -193,15 +193,15 @@ function createProps(deps) {
     if (ref.cellId != null && ref.key.startsWith('c:')) {
       const cell = (state && state.heap) ? D.overlayGet(state.heap, ref.cellId) : null;
       if (!cell) return null;
-      if (!ctx._ownKeyCellUids) {
+      if (!ctx.caches.ownKeyCellUids) {
         if (!allocate) return null;
-        ctx._ownKeyCellUids = new WeakMap();
+        ctx.caches.ownKeyCellUids = new WeakMap();
       }
-      let uid = ctx._ownKeyCellUids.get(cell);
+      let uid = ctx.caches.ownKeyCellUids.get(cell);
       if (uid === undefined) {
         if (!allocate) return null;
-        uid = ++ctx._ownKeyCellUidSeq;
-        ctx._ownKeyCellUids.set(cell, uid);
+        uid = ++ctx.epochs.ownKeyCellUid;
+        ctx.caches.ownKeyCellUids.set(cell, uid);
       }
       return 'cell:' + ref.cellId + '#' + uid;
     }
@@ -341,7 +341,7 @@ function createProps(deps) {
       return cellHasLengthShrunk ? null : tok;
     }
     const ep = Number(tok.slice(seIdx + 4));
-    return (Number.isInteger(ep) && ep === ((ctx && ctx._arrShrinkEpoch) || 0))
+    return (Number.isInteger(ep) && ep === ((ctx && ctx.epochs.arrShrink) || 0))
       ? tok.slice(0, seIdx)
       : null;
   }

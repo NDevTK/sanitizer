@@ -2683,7 +2683,7 @@ function createConstruct(deps) {
     const valHasRefinedPropsCtor = (root, entryMutCount) => {
       if (!root || !ctx.gens.hasRefinements) return false;
       const epMap = ctx.gens.refinementEpoch;
-      const wantEp = entryMutCount != null ? entryMutCount : (ctx._mutCount || 0);
+      const wantEp = entryMutCount != null ? entryMutCount : (ctx.epochs.mutCount || 0);
       if (root.refinedProps && epMap.get(root.refinedProps) === wantEp) return true;
       if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
       const st = [root];
@@ -2918,7 +2918,7 @@ function createConstruct(deps) {
       }
       if (ctorCacheHit) {
         if (ctorCacheHit.mutatedRefinements && ctx.gens.hasRefinements) {
-          ctx._mutCount = (ctx._mutCount || 0) + 1;
+          ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
         }
         if (parentReadLog !== undefined && ctorCacheHit.readSnap) {
           for (let si = 0; si < ctorCacheHit.readSnap.length; si += 2) {
@@ -3035,9 +3035,9 @@ function createConstruct(deps) {
         _frameArgsIds: null,
         _sameValRegPairs: null,
       });
-      const flowsBefore = ctx._flowEmitCount || 0;
+      const flowsBefore = ctx.epochs.flowEmit || 0;
       const cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
-      const pathObsBefore = ctx._pathObsSeq || 0;
+      const pathObsBefore = ctx.epochs.pathObs || 0;
       let calleeResult;
       try {
         const analyse = getAnalyseFunction(ctx);
@@ -3083,7 +3083,7 @@ function createConstruct(deps) {
       const ctorRet = (calleeResult && calleeResult.exitState)
         ? computeCtorReturn(fn, calleeResult.exitState)
         : null;
-      const flowsAfter = ctx._flowEmitCount || 0;
+      const flowsAfter = ctx.epochs.flowEmit || 0;
       const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const postEp = snapshotEpochs(ctx);
       if (ctorCacheAllowed && calleeResult && calleeResult.exitState &&
@@ -3162,7 +3162,7 @@ function createConstruct(deps) {
             readSnap[si++] = rc;
           }
           const ctorHasThrown = !!(calleeResult.thrownValue && calleeResult.thrownValue.kind !== D.V.BOTTOM);
-          const pathInvariant = (ctx._pathObsSeq || 0) === pathObsBefore && !ctorHasThrown;
+          const pathInvariant = (ctx.epochs.pathObs || 0) === pathObsBefore && !ctorHasThrown;
           const ce = {
             writtenHeapKeys: writtenHeapKeys.length > 0 ? writtenHeapKeys : null,
             writtenPatch,

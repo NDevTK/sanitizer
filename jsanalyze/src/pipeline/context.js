@@ -931,6 +931,38 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     protoReadCache: null,
   });
 
+  // Sealed monotonic epoch & sequence counters (replaces 15 flat ctx._* fields).
+  // `userInvoke` is bumped on every user-function invocation (incl. implicit
+  // accessor / ToPrimitive / Proxy-trap calls) so the worklist can tell an
+  // instruction ran analysed code that may have written to opaque objects.
+  const epochs = Object.seal({
+    flowEmit: 0,
+    flowChanged: 0,
+    recRollback: 0,
+    pathObs: 0,
+    pathPruned: 0,
+    sinkObs: 0,
+    mutSeq: 0,
+    mutCount: 0,
+    userInvoke: 0,
+    promise: 0,
+    arrShrink: 0,
+    baseUrlSym: 0,
+    ownKeyCellUid: 0,
+    recFrameId: 0,
+    fnAct: 0,
+  });
+
+  // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).
+  const caches = Object.seal({
+    domType: new Map(),
+    domNodeType: new Map(),
+    dynamicFn: null,
+    filterMeta: null,
+    joinedSplitMeta: null,
+    ownKeyCellUids: null,
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -943,6 +975,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     alloc,
     opaque,
     tamper,
+    epochs,
+    caches,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -972,29 +1006,14 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     stringLiterals: outputs.stringLiterals,
     domMutations: outputs.domMutations,
 
-    // 4. Monotonic IDs & epoch counters
+    // 4. Monotonic IDs & recursion flags
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
-    _flowEmitCount: 0,
-    _flowChangedCount: 0,
-    _recRollbackEpoch: 0,
-    _pathObsSeq: 0,
-    _pathPrunedSeq: 0,
-    _sinkObsSeq: 0,
-    _mutSeq: 0,
-    _mutCount: 0,
     _refinedObj: false,
-    // Bumped on every user-function invocation (incl. implicit accessor /
-    // ToPrimitive / Proxy-trap calls) so the worklist can tell an instruction
-    // ran analysed code that may have written to opaque objects.
-    _userInvokeSeq: 0,
-    _promiseEpoch: 0,
     _walkDepth: 0,
     _inRecPass1: 0,
     _activeArgsCount: new Map(),
-    _dynamicFnCache: null,
-    _baseUrlSymSeq: 0,
 
     // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
     _currentThisValue: null,
@@ -1033,11 +1052,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _invokedFns: new Set(),
     _syncInvokedZeroArgFns: new Set(),
     _generatorMeta: new Map(),
-    _filterMeta: null,
-    _joinedSplitMeta: null,
-    _ownKeyCellUids: null,
-    _ownKeyCellUidSeq: 0,
-    _recFrameIdSeq: 0,
     _entryDynIdxKeys: null,
     _entryDynIdxHit: false,
     _sameValRegPairs: null,
@@ -1047,12 +1061,10 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _reachedBlocks: new Set(),
     _fnStack: [],
     _fnActStack: [],
-    _fnActSeq: 0,
     _fnParamSregMap: null,
     _callerRegsStack: [],
     _deadGcObjIds: null,
     _stackAllocObjIds: null,
-    _arrShrinkEpoch: 0,
     _frameShrunkArrLength: false,
     _lenReadShrinkEpoch: null,
     _valIdBaseHeap: null,
@@ -1060,8 +1072,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _liveTopState: null,
     _inTopLevelWalk: false,
     _callbackFixpointWidening: false,
-    _domTypeCache: new Map(),
-    _domNodeTypeCache: new Map(),
     _paramIdSet: new Set(),
 
     // 7. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)

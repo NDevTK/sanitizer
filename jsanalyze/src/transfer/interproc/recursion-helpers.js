@@ -830,8 +830,8 @@ function snapshotCtxForRecPass(ctx) {
   return {
     taintFlowsLen: ctx.taintFlows ? ctx.taintFlows.length : 0,
     emittedFlowKeys: new Set(ctx.dedup.emittedFlowsByKey.keys()),
-    flowEmitCount: ctx._flowEmitCount || 0,
-    flowChangedCount: ctx._flowChangedCount || 0,
+    flowEmitCount: ctx.epochs.flowEmit || 0,
+    flowChangedCount: ctx.epochs.flowChanged || 0,
     taintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
     taintEscapeKeys: new Set(ctx.dedup.taintEscapesByKey.keys()),
     innerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
@@ -869,9 +869,9 @@ function rollbackCtxForRecPass(ctx, snap) {
       if (!snap.emittedFlowKeys.has(k)) ctx.dedup.emittedFlowsByKey.delete(k);
     }
   }
-  ctx._flowEmitCount = snap.flowEmitCount;
-  ctx._flowChangedCount = snap.flowChangedCount;
-  ctx._recRollbackEpoch = (ctx._recRollbackEpoch || 0) + 1;
+  ctx.epochs.flowEmit = snap.flowEmitCount;
+  ctx.epochs.flowChanged = snap.flowChangedCount;
+  ctx.epochs.recRollback = (ctx.epochs.recRollback || 0) + 1;
   if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
   if (snap.taintEscapeKeys) {
     for (const k of Array.from(ctx.dedup.taintEscapesByKey.keys())) {
@@ -993,7 +993,7 @@ function valueHasRefinedProps(root) {
 // Returns true iff `root` carries a `refinedProps` map whose liveness was
 // epoch-bound to `entryMutCount` at call entry. Permanent refinements (absent
 // from `ctx._refinementEpoch`) stay live forever and already-expired ones
-// (`epoch < entryMutCount`) stay dead forever because `ctx._mutCount` is
+// (`epoch < entryMutCount`) stay dead forever because `ctx.epochs.mutCount` is
 // strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {
   if (!ctx || !ctx.gens || !ctx.gens.hasRefinements || !root || typeof root !== 'object') return false;

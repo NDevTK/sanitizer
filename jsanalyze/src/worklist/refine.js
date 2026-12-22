@@ -595,7 +595,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     // ECMA-262 §23.1.3.7: `t.filter(pred).length === t.length` (when neither
     // array was mutated after `filter()`) holds iff `t` has no holes and every
     // element of `t` satisfied `pred`. Narrow `t`'s elements to `keptElem`.
-    if (ctx && ctx._filterMeta && state.heap &&
+    if (ctx && ctx.caches.filterMeta && state.heap &&
         lDef && lDef.op === OP.GET_PROP && lDef.propName === 'length' &&
         rDef && rDef.op === OP.GET_PROP && rDef.propName === 'length') {
       const tryNarrowFilterLen = (filtObjReg, srcObjReg) => {
@@ -604,7 +604,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         if (!fv || fv.kind !== D.V.OBJECT || !fv.objId ||
             !sv || sv.kind !== D.V.OBJECT || !sv.objId) return null;
         const fc = D.overlayGet(state.heap, fv.objId);
-        const fm = fc ? ctx._filterMeta.get(fc) : null;
+        const fm = fc ? ctx.caches.filterMeta.get(fc) : null;
         if (!fm || fm.srcId !== sv.objId) return null;
         const sc = D.overlayGet(state.heap, sv.objId);
         if (!sc || sc !== fm.srcCell || !sc.fields) return null;

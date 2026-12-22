@@ -1255,10 +1255,10 @@ function createStringRegexpBuiltins(deps) {
           return { state, value: res.ref };
         }
       }
-      const joinedMeta = (ctx && ctx._joinedSplitMeta && sepArg &&
+      const joinedMeta = (ctx && ctx.caches.joinedSplitMeta && sepArg &&
         sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
         sepArg.value.length > 0 && (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined)))
-        ? ctx._joinedSplitMeta.get(tv)
+        ? ctx.caches.joinedSplitMeta.get(tv)
         : null;
       const joinedElemSan = (joinedMeta && joinedMeta.sep === sepArg.value &&
         joinedMeta.elem && joinedMeta.elem.sanitizedFor && joinedMeta.elem.sanitizedFor.size > 0)

@@ -67,15 +67,15 @@ async function buildCallReturn(args) {
           ? (callerPath ? SMT.mkAnd(callerPath, sb.pathDelta) : sb.pathDelta)
           : callerPath;
       } else {
-        ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+        ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
         bPath = sb.absPath;
       }
       if (bPath && bPath.value && bPath.value.kind === 'bool') {
         if (bPath.value.val === false) {
           if (callerPath !== null) {
-            ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+            ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
             if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
-              ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+              ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
           continue;
@@ -87,9 +87,9 @@ async function buildCallReturn(args) {
         const verdict = await ctx.solverCheckPathSat(bPath);
         if (verdict === 'unsat') {
           if (callerPath !== null) {
-            ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
+            ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
             if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
-              ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
+              ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
           continue;

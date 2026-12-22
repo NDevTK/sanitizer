@@ -610,7 +610,7 @@ function createCoreBuiltins(deps) {
       const next = prev ? D.join(prev, val) : val;
       if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
         dbox[slot] = next;
-        ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+        ctx.epochs.promise = (ctx.epochs.promise || 0) + 1;
       }
     };
     if (passFulfil) {

@@ -1226,7 +1226,7 @@ module.exports = {
   noteObjectAllocation,
   noteArrayLengthShrunk(ctx) {
     if (!ctx) return;
-    ctx._arrShrinkEpoch = (ctx._arrShrinkEpoch || 0) + 1;
+    ctx.epochs.arrShrink = (ctx.epochs.arrShrink || 0) + 1;
     ctx._frameShrunkArrLength = true;
   },
 };

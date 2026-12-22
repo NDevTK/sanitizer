@@ -451,11 +451,11 @@ function createTypedbCalls(deps) {
     }
     const bodyStr = args.length > 0 ? String(unwrapPromiseValue(args[args.length - 1]).value) : '';
     const cacheKey = kind + '\0' + paramStrs.join('\x1f') + '\0' + bodyStr;
-    if (!ctx._dynamicFnCache) ctx._dynamicFnCache = new Map();
-    let entry = ctx._dynamicFnCache.get(cacheKey);
+    if (!ctx.caches.dynamicFn) ctx.caches.dynamicFn = new Map();
+    let entry = ctx.caches.dynamicFn.get(cacheKey);
     if (!entry) {
       entry = compileDynamicFunction(ctx.module, kind, paramStrs, bodyStr, (loc && loc.file) || '<dynamic-function>');
-      ctx._dynamicFnCache.set(cacheKey, entry);
+      ctx.caches.dynamicFn.set(cacheKey, entry);
     }
     if (!entry) return null;
     if (entry.syntaxError) return { syntaxError: true, value: null };

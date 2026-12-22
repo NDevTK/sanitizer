@@ -523,11 +523,11 @@ function storeCallSummary(args) {
       }
     }
     const strictPathInvariant = splitSummaries
-      ? (splitAllCleanDelta && thrownPathClean && (ctx._pathPrunedSeq || 0) === pathPrunedBefore &&
-          (ctx._sinkObsSeq || 0) === sinkObsBefore &&
+      ? (splitAllCleanDelta && thrownPathClean && (ctx.epochs.pathPruned || 0) === pathPrunedBefore &&
+          (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
           cbsAfter === cbsBefore && !freshStrengthenedPath)
-      : (thrownPathClean && (ctx._pathObsSeq || 0) === pathObsBefore &&
-          (ctx._sinkObsSeq || 0) === sinkObsBefore &&
+      : (thrownPathClean && (ctx.epochs.pathObs || 0) === pathObsBefore &&
+          (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
           cbsAfter === cbsBefore && !freshStrengthenedPath);
     // Projected-path summary invariance: when the callee emitted no
     // sinks/DOM mutations/callbacks/non-projectable prunes, preserved the
@@ -543,7 +543,7 @@ function storeCallSummary(args) {
     let testedSymsForEntry = null;
     let projPathKeyForEntry = '';
     if (!strictPathInvariant && thrownPathClean &&
-        (ctx._sinkObsSeq || 0) === sinkObsBefore &&
+        (ctx.epochs.sinkObs || 0) === sinkObsBefore &&
         cbsAfter === cbsBefore && !freshStrengthenedPath &&
         (!splitSummaries || splitAllCleanDelta)) {
       const sameExitP = splitSummaries || calleeResult.alwaysThrows ||
@@ -821,7 +821,7 @@ function storeCallSummary(args) {
     };
     if (exactNoOpFlowReplay) {
       cacheEntry.exactFlowOnly = true;
-      cacheEntry.exactFlowRollbackEpoch = ctx._recRollbackEpoch || 0;
+      cacheEntry.exactFlowRollbackEpoch = ctx.epochs.recRollback || 0;
       cacheEntry.exactFlowTaintArr = ctx.taintFlows;
       cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
       cacheEntry.exactFlowInputKey = getFlowInputKey();

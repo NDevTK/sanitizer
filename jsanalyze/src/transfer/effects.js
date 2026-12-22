@@ -441,12 +441,12 @@ const _EMPTY_EPOCH_SNAP = Object.freeze({
 
 function snapshotEpochs(ctx) {
   if (!ctx) return _EMPTY_EPOCH_SNAP;
-  const mutSeq = ctx._mutSeq || 0;
-  const mutCount = ctx._mutCount || 0;
+  const mutSeq = (ctx.epochs && ctx.epochs.mutSeq) || 0;
+  const mutCount = (ctx.epochs && ctx.epochs.mutCount) || 0;
   const tamperEpoch = (ctx.tamper && ctx.tamper.epoch) || 0;
   const hasPromiseBoxes = !!(ctx.events && ctx.events.promiseResolveBoxes.size > 0);
-  const promiseEpoch = hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0;
-  const flowEmitCount = ctx._flowEmitCount || 0;
+  const promiseEpoch = hasPromiseBoxes ? ((ctx.epochs && ctx.epochs.promise) || 0) : 0;
+  const flowEmitCount = (ctx.epochs && ctx.epochs.flowEmit) || 0;
   const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
   const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
   const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);

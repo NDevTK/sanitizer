@@ -32,7 +32,7 @@ function handleRecursionCutoff(args) {
         if (effArgsForCall[ai] && effArgsForCall[ai].refinedProps) { hasRp = true; break; }
       }
     }
-    if (hasRp) ctx._mutCount = (ctx._mutCount || 0) + 1;
+    if (hasRp) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
   }
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,

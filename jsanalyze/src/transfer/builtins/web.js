@@ -162,7 +162,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             // `http:` or `https:`, so prefixing a plain standalone symbol with
             // `"http"` covers both `http://...` and `https://...` without nesting
             // a second `js.urlOrigin(...)` UF or attaching child fields to `Location`.
-            const seq = (ctx._baseUrlSymSeq = (ctx._baseUrlSymSeq || 0) + 1);
+            const seq = (ctx.epochs.baseUrlSym = (ctx.epochs.baseUrlSym || 0) + 1);
             const restSym = SMT.mkSym('__urlBaseRest_' + seq, 'String');
             baseOriginF = SMT.mkConcat(SMT.mkConst('http'), restSym);
             baseDirF = SMT.mkConcat(baseOriginF, SMT.mkConst('/'));

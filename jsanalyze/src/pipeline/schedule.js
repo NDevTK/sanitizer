@@ -525,8 +525,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         // Promise boxes live outside the abstract state: a callback
         // that settled one changed what other reactions will read,
         // so another pass is needed even if the heap did not move.
-        const promiseEpochAtStart = ctx._promiseEpoch || 0;
-        const mutCountAtStart = ctx._mutCount || 0;
+        const promiseEpochAtStart = ctx.epochs.promise || 0;
+        const mutCountAtStart = ctx.epochs.mutCount || 0;
         const tamperEpochAtStart = ctx.tamper.epoch || 0;
         const bpTouchedAtStart = !!ctx.tamper.builtinProtoTouched;
         const pathAtStart = persistedState.path;
@@ -561,8 +561,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           // Skip re-walking a callback whose read heap footprint, side-channel
           // epochs, and captures are pointer-identical to its previous walk:
           // walking it again is guaranteed to produce the exact same state.
-          const curPromiseEp = ctx._promiseEpoch || 0;
-          const curMutCount = ctx._mutCount || 0;
+          const curPromiseEp = ctx.epochs.promise || 0;
+          const curMutCount = ctx.epochs.mutCount || 0;
           const curTamperEp = ctx.tamper.epoch || 0;
           const curBpTouched = !!ctx.tamper.builtinProtoTouched;
           if (iter > 1 && !cb._dirty && cb._lastReadSnap && !cb.promiseBox &&
@@ -596,8 +596,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (!cbEnd) { registerWatchers(cb, null); continue; }
           const cleanCbHeap = D.overlayWithoutReadLog(cbEnd.heap);
           if (!cbReadLog._fullScan && !cb.promiseBox &&
-              (ctx._promiseEpoch || 0) === curPromiseEp &&
-              (ctx._mutCount || 0) === curMutCount &&
+              (ctx.epochs.promise || 0) === curPromiseEp &&
+              (ctx.epochs.mutCount || 0) === curMutCount &&
               (ctx.tamper.epoch || 0) === curTamperEp &&
               !!ctx.tamper.builtinProtoTouched === curBpTouched) {
             const snap = new Array(cbReadLog.size * 2);
@@ -673,11 +673,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             }
           }
         }
-        if ((ctx._promiseEpoch || 0) !== promiseEpochAtStart) {
+        if ((ctx.epochs.promise || 0) !== promiseEpochAtStart) {
           iterChanged = true;
           nextAllDirty = true;
         }
-        if ((ctx._mutCount || 0) !== mutCountAtStart ||
+        if ((ctx.epochs.mutCount || 0) !== mutCountAtStart ||
             (ctx.tamper.epoch || 0) !== tamperEpochAtStart ||
             !!ctx.tamper.builtinProtoTouched !== bpTouchedAtStart ||
             persistedState.path !== pathAtStart) {
