@@ -87,8 +87,8 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
@@ -127,9 +127,18 @@ function closeAtom(tokens) {
     set.add(C_CODE);
     set.add(C_CODE_PARAM);
     set.add(C_CSS);
+    set.add(C_PATH);
+    set.add(C_COMMAND);
   }
   if (set.has(T_IDENT_WS)) {
     set.add(C_CODE_PARAM);
+  }
+  if (set.has(T_PATH_SEG)) {
+    set.add(C_PATH);
+  }
+  if (set.has(T_SHELL_SAFE)) {
+    set.add(C_COMMAND);
+    set.add(C_PATH);
   }
   // HTML: an atom in the data state.
   if (inertAsText(set) || set.has(T_MARKUP)) {
@@ -162,6 +171,11 @@ function charSetTokens(charSet) {
   if (!ws) tokens.add(T_WS);
   if (RX.csSubset(charSet, RX.CS_DIGIT)) tokens.add(T_NUM);
   if (RX.csSubset(charSet, JS_IDENT_WS_SET)) tokens.add(T_IDENT_WS);
+  if (!RX.csHas(charSet, 0x2F) && !RX.csHas(charSet, 0x5C) && !RX.csHas(charSet, 0x3A) &&
+      !RX.csHas(charSet, 0x2E) && !RX.csHas(charSet, 0x00)) {
+    tokens.add(T_PATH_SEG);
+  }
+  if (RX.csSubset(charSet, RX.CS_WORD)) tokens.add(T_SHELL_SAFE);
   return tokens;
 }
 
@@ -177,6 +191,8 @@ function factsFromLiterals(literals) {
   const tokens = new Set();
   let allNum = true;
   let allIdentWs = true;
+  let allPathSeg = true;
+  let allShellSafe = true;
   let allAscii = true;
   let present = '';
   let ws = false;
@@ -193,6 +209,13 @@ function factsFromLiterals(literals) {
       allNum = false;
     }
     if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
+    const trimmed = s.trim();
+    if (/[\/\\:\0]|\.\./.test(s) ||
+        (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.')) ||
+        (trimmed.length > 0 && (trimmed[0] === '.' || trimmed[trimmed.length - 1] === '.'))) {
+      allPathSeg = false;
+    }
+    if (!/^[A-Za-z0-9_]*$/.test(s)) allShellSafe = false;
     if (!urlPrefixIsAscii(s)) allAscii = false;
     states.add(urlRun('0', s));
   }
@@ -202,6 +225,8 @@ function factsFromLiterals(literals) {
   if (!ws) tokens.add(T_WS);
   if (allNum) tokens.add(T_NUM);
   if (allIdentWs) tokens.add(T_IDENT_WS);
+  if (allPathSeg) tokens.add(T_PATH_SEG);
+  if (allShellSafe) tokens.add(T_SHELL_SAFE);
   if (allAscii) tokens.add(U_ASCII);
   return closeAtomWithUrlStates(tokens, states);
 }
@@ -712,6 +737,11 @@ function concatPair(db, da, dbb) {
       }
       if (!/^[0-9]*$/.test(litText)) out.delete(T_NUM);
       if (!/^[\w$\s]*$/.test(litText)) out.delete(T_IDENT_WS);
+      if (/[\/\\:\0]|\.\./.test(litText) ||
+          (litText.length > 0 && (litText[0] === '.' || litText[litText.length - 1] === '.'))) {
+        out.delete(T_PATH_SEG);
+      }
+      if (!/^[A-Za-z0-9_]*$/.test(litText)) out.delete(T_SHELL_SAFE);
       if (litText.indexOf('&') !== -1) out.delete(T_ENT);
       out.add(T_ATOM);
     }
@@ -830,7 +860,7 @@ function concatPair(db, da, dbb) {
     }
   }
 
-  // --- Code / CSS -----------------------------------------------------
+  // --- Code / CSS / Path / Command ------------------------------------
   if (attackerNum || ((!ta || (fa && fa.has(C_CODE))) && (!tb || (fb && fb.has(C_CODE))))) {
     out.add(C_CODE);
   }
@@ -844,6 +874,12 @@ function concatPair(db, da, dbb) {
   }
   if (attackerNum || ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS))))) {
     out.add(C_CSS);
+  }
+  if (attackerNum || ((!ta || (fa && fa.has(C_PATH))) && (!tb || (fb && fb.has(C_PATH))))) {
+    out.add(C_PATH);
+  }
+  if (attackerNum || ((!ta || (fa && fa.has(C_COMMAND))) && (!tb || (fb && fb.has(C_COMMAND))))) {
+    out.add(C_COMMAND);
   }
   return freeze(out);
 }
@@ -1131,8 +1167,10 @@ function joinFacts(db, parts, sepValue, exact) {
   const out = new Set(content);
   if (allAtom) out.add(T_ATOM);
   if (allHtml) { out.add(C_HTML); out.add(H_PREFIX + 'data'); }
-  if (allNum && out.has(T_NUM)) { out.add(C_CODE); out.add(C_CODE_PARAM); out.add(C_CSS); }
+  if (allNum && out.has(T_NUM)) { out.add(C_CODE); out.add(C_CODE_PARAM); out.add(C_CSS); out.add(C_PATH); out.add(C_COMMAND); }
   if (allIdentWs && out.has(T_IDENT_WS)) out.add(C_CODE_PARAM);
+  if (out.has(T_PATH_SEG)) out.add(C_PATH);
+  if (out.has(T_SHELL_SAFE)) { out.add(C_COMMAND); out.add(C_PATH); }
   return freeze(out);
 }
 
@@ -1226,8 +1264,10 @@ function propagate(mode, facts) {
       content.add(C_HTML);
       content.add(H_PREFIX + 'data');
     }
-    if (content.has(T_NUM)) { content.add(C_CODE); content.add(C_CODE_PARAM); content.add(C_CSS); }
+    if (content.has(T_NUM)) { content.add(C_CODE); content.add(C_CODE_PARAM); content.add(C_CSS); content.add(C_PATH); content.add(C_COMMAND); }
     if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
+    if (content.has(T_PATH_SEG) && facts.has(C_PATH)) content.add(C_PATH);
+    if (content.has(T_SHELL_SAFE) && facts.has(C_COMMAND)) content.add(C_COMMAND);
     return freeze(content);
   }
   if (mode === 'repeat') {
@@ -1239,7 +1279,7 @@ function propagate(mode, facts) {
   if (mode === 'substring') {
     const content = new Set();
     for (const t of facts) {
-      if (isContentToken(t) && t !== T_ENT) content.add(t);
+      if (isContentToken(t) && t !== T_ENT && t !== T_PATH_SEG) content.add(t);
       else if (t === '!sub:__proto__' || t === '!sub:constructor' || t === '!sub:prototype') {
         content.add(t);
         const kn = t.slice(5);
@@ -1249,6 +1289,8 @@ function propagate(mode, facts) {
     }
     if (!facts.has(T_ATOM)) {
       if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
+      if (content.has(T_SHELL_SAFE) && facts.has(C_COMMAND)) content.add(C_COMMAND);
+      if (content.has(T_SHELL_SAFE) && facts.has(C_PATH)) content.add(C_PATH);
       return freeze(content);
     }
     return closeAtom(content);
@@ -1311,6 +1353,8 @@ function replaceFacts(facts, removed, replacements, global) {
   }
   if (has(T_NUM) && repls.every(r => /^[0-9]*$/.test(r))) out.add(T_NUM);
   if (has(T_IDENT_WS) && !hasDollar && repls.every(r => /^[\w$\s]*$/.test(r))) out.add(T_IDENT_WS);
+  if (has(T_PATH_SEG) && !hasDollar && repls.every(r => r.length > 0 && !/[\/\\:\0.]/.test(r))) out.add(T_PATH_SEG);
+  if (has(T_SHELL_SAFE) && !hasDollar && repls.every(r => /^[A-Za-z0-9_]*$/.test(r))) out.add(T_SHELL_SAFE);
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals

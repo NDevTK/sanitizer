@@ -520,6 +520,123 @@ const tests = [
       }
     },
   },
+  {
+    name: 'node platform: path and command sink sanitization facts (numeric casts, allowlists, regex guards, bypass preservation)',
+    async fn() {
+      const check = async (code, expectedFlows, label) => {
+        const trace = await api.analyze(code, { platform: 'node', z3: false });
+        assertEqual(trace.warnings.length, 0, label + ' warnings: ' + JSON.stringify(trace.warnings));
+        assertEqual(api.query.taintFlows(trace).length, expectedFlows, label);
+      };
+
+      // True negatives: provably inert for path traversal or shell command injection.
+      await check(`
+        const fs = require('node:fs');
+        const id = parseInt(process.argv[2], 10);
+        fs.readFileSync('/data/' + id + '.json', 'utf8');
+      `, 0, 'parseInt numeric cast into fs path must be inert');
+
+      await check(`
+        const fs = require('node:fs');
+        const name = process.argv[2] || '';
+        if (['a.json', 'b.json'].includes(name)) {
+          fs.readFileSync('/app/' + name, 'utf8');
+        }
+      `, 0, 'safe filename allowlist into fs path must be inert');
+
+      await check(`
+        const fs = require('node:fs');
+        const slug = process.argv[2] || '';
+        if (/^[a-z0-9_-]+$/i.test(slug)) {
+          fs.readFileSync('/data/' + slug + '.json', 'utf8');
+        }
+      `, 0, 'dot/slash-free regex guard into fs path must be inert');
+
+      await check(`
+        const cp = require('node:child_process');
+        const id = process.argv[2] || '';
+        if (/^[a-z0-9_]+$/i.test(id)) {
+          cp.execSync('git show ' + id);
+        }
+      `, 0, 'strict ASCII word regex guard into shell command must be inert');
+
+      await check(`
+        const cp = require('node:child_process');
+        const sub = process.argv[2] || '';
+        if (['status', 'log'].includes(sub)) {
+          cp.execSync('git ' + sub);
+        }
+      `, 0, 'safe subcommand allowlist into shell command must be inert');
+
+      await check(`
+        const cp = require('node:child_process');
+        cp.execFileSync('git', ['log', process.argv[2]]);
+      `, 0, 'execFileSync with constant binary and argv array must be inert');
+
+      await check(`
+        const http = require('node:http');
+        http.createServer((req, res) => {
+          const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+          const esc = (req.url || '').replace(/[&<>"']/g, c => map[c]);
+          res.end('<p>' + esc + '</p>');
+        });
+      `, 0, 'HTML-escaped req.url into res.end must be inert');
+
+      // True positives: subtle bypasses must NOT be falsely suppressed.
+      await check(`
+        const fs = require('node:fs');
+        const name = process.argv[2] || '';
+        if (['a.json', '../etc/passwd'].includes(name)) {
+          fs.readFileSync('/app/' + name, 'utf8');
+        }
+      `, 1, 'allowlist containing ../ traversal must remain flagged');
+
+      await check(`
+        const fs = require('node:fs');
+        const seg = encodeURIComponent(process.argv[2] || '');
+        fs.readFileSync('/data/' + seg, 'utf8');
+      `, 1, 'encodeURIComponent allows .. and must remain flagged for fs path');
+
+      await check(`
+        const cp = require('node:child_process');
+        const arg = encodeURIComponent(process.argv[2] || '');
+        cp.execSync('echo ' + arg);
+      `, 1, 'encodeURIComponent allows quotes/parens and must remain flagged for shell command');
+
+      await check(`
+        const fs = require('node:fs');
+        const slug = process.argv[2] || '';
+        if (/^[a-z0-9.]+$/i.test(slug)) {
+          fs.readFileSync('/data/' + slug, 'utf8');
+        }
+      `, 1, 'regex allowing dots permits .. traversal and must remain flagged');
+
+      await check(`
+        const cp = require('node:child_process');
+        const id = process.argv[2] || '';
+        if (/^[a-z0-9_-]+$/i.test(id)) {
+          cp.execSync('git show ' + id);
+        }
+      `, 1, 'regex allowing leading dash permits flag injection and must remain flagged');
+
+      await check(`
+        const fs = require('node:fs');
+        const name = process.argv[2] || '';
+        if (['a.json', 'b.json'].includes(name)) {
+          const dot = name.slice(1, 2);
+          fs.readFileSync('/data/' + dot + dot + '/secret', 'utf8');
+        }
+      `, 1, 'substring slice of filename allowlist can extract dot and must remain flagged');
+
+      await check(`
+        const cp = require('node:child_process');
+        const sub = process.argv[2] || '';
+        if (['status', 'log; id'].includes(sub)) {
+          cp.execSync('git ' + sub);
+        }
+      `, 1, 'command allowlist containing shell metacharacter must remain flagged');
+    },
+  },
 ];
 
 module.exports = { tests };

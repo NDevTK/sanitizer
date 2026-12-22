@@ -614,6 +614,170 @@ const FLOW_CASES = [
         .then(text => { document.getElementById('out').textContent = text; });
     `,
   },
+
+  // --- Opt-in Node.js Platform (CLI, HTTP, FS, VM, node_modules, CJS/ESM) ---
+  {
+    id: 'node-argv-execsync-tp',
+    category: 'node',
+    expectedVuln: true,
+    options: { platform: 'node', z3: false },
+    code: `
+      const { execSync } = require('node:child_process');
+      execSync('git log ' + process.argv[2]);
+    `,
+  },
+  {
+    id: 'node-execsync-const-tn',
+    category: 'node',
+    expectedVuln: false,
+    options: { platform: 'node', z3: false },
+    code: `
+      const { execSync } = require('node:child_process');
+      execSync('git status');
+    `,
+  },
+  {
+    id: 'node-execfilesync-argv-array-tn',
+    category: 'node',
+    expectedVuln: false,
+    options: { platform: 'node', z3: false },
+    code: `
+      const { execFileSync } = require('node:child_process');
+      execFileSync('git', ['log', process.argv[2]]);
+    `,
+  },
+  {
+    id: 'node-env-fs-traversal-tp',
+    category: 'node',
+    expectedVuln: true,
+    options: { platform: 'node', z3: false },
+    code: `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      fs.readFileSync(path.join('/app/configs', process.env.CFG || ''), 'utf8');
+    `,
+  },
+  {
+    id: 'node-fs-parseint-id-tn',
+    category: 'node',
+    expectedVuln: false,
+    options: { platform: 'node', z3: false },
+    code: `
+      const fs = require('node:fs');
+      const id = parseInt(process.argv[2], 10);
+      fs.readFileSync('/data/' + id + '.json', 'utf8');
+    `,
+  },
+  {
+    id: 'node-fs-allowlist-tn',
+    category: 'node',
+    expectedVuln: false,
+    options: { platform: 'node', z3: false },
+    code: `
+      const fs = require('node:fs');
+      const name = process.argv[2] || '';
+      if (['a.json', 'b.json'].includes(name)) {
+        fs.readFileSync('/app/' + name, 'utf8');
+      }
+    `,
+  },
+  {
+    id: 'node-http-req-vm-rce-tp',
+    category: 'node',
+    expectedVuln: true,
+    options: { platform: 'node', z3: false },
+    code: `
+      const http = require('node:http');
+      const vm = require('node:vm');
+      http.createServer((req, res) => {
+        vm.runInNewContext(req.headers['x-expr']);
+        res.end('ok');
+      });
+    `,
+  },
+  {
+    id: 'node-http-req-res-xss-tp',
+    category: 'node',
+    expectedVuln: true,
+    options: { platform: 'node', z3: false },
+    code: `
+      const http = require('node:http');
+      http.createServer((req, res) => {
+        res.end('<h1>' + req.url + '</h1>');
+      });
+    `,
+  },
+  {
+    id: 'node-http-req-res-escaped-tn',
+    category: 'node',
+    expectedVuln: false,
+    options: { platform: 'node', z3: false },
+    code: `
+      const http = require('node:http');
+      http.createServer((req, res) => {
+        const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        const esc = (req.url || '').replace(/[&<>"']/g, c => map[c]);
+        res.end('<p>' + esc + '</p>');
+      });
+    `,
+  },
+  {
+    id: 'node-cjs-top-return-dead-tn',
+    category: 'node',
+    expectedVuln: false,
+    options: { platform: 'node', z3: false },
+    code: `
+      const cp = require('node:child_process');
+      module.exports = { ok: true };
+      return;
+      cp.execSync(process.argv[2]);
+    `,
+  },
+  {
+    id: 'node-modules-transitive-cjs-tp',
+    category: 'node',
+    expectedVuln: true,
+    options: { platform: 'node', z3: false },
+    code: {
+      'src/app.js': `
+        const runner = require('shell-runner');
+        runner.run(process.argv[2]);
+      `,
+      'node_modules/shell-runner/package.json': JSON.stringify({
+        name: 'shell-runner',
+        main: './lib/run.js',
+      }),
+      'node_modules/shell-runner/lib/run.js': `
+        const sh = require('sh-core');
+        exports.run = function (arg) { return sh.exec('echo ' + arg); };
+      `,
+      'node_modules/shell-runner/node_modules/sh-core/index.js': `
+        const cp = require('node:child_process');
+        exports.exec = function (cmd) { return cp.execSync(cmd); };
+      `,
+    },
+  },
+  {
+    id: 'node-esm-imports-cjs-fs-tp',
+    category: 'node',
+    expectedVuln: true,
+    options: { platform: 'node', z3: false },
+    code: {
+      'package.json': JSON.stringify({
+        name: 'demo-app',
+        type: 'module',
+        imports: { '#reader': './lib/reader.cjs' },
+      }),
+      'app.mjs': `
+        import reader from '#reader';
+        reader.load(process.env.TARGET_FILE);
+      `,
+      'lib/reader.cjs': `
+        const fs = require('node:fs');
+        exports.load = function (p) { return fs.readFileSync(p, 'utf8'); };
+      `,
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

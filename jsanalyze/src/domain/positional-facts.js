@@ -26,6 +26,8 @@ const WS_CHARS = '\t\n\f\r ';
 const T_WS = '!ws';
 const T_NUM = 'num';
 const T_IDENT_WS = 'ident-ws';
+const T_PATH_SEG = 'path-seg';
+const T_SHELL_SAFE = 'shell-safe';
 const T_ENT = '&ent';
 const T_ATOM = 'atom';
 const T_MARKUP = 'markup';
@@ -40,6 +42,8 @@ const C_ORIGIN = 'url-origin';
 const C_CODE = 'code';
 const C_CODE_PARAM = 'code-param';
 const C_CSS = 'css';
+const C_PATH = 'path';
+const C_COMMAND = 'command';
 
 function charToken(c) { return '!' + c; }
 
@@ -57,7 +61,8 @@ function inertAsText(facts) {
 }
 
 function isContentToken(t) {
-  return t === T_WS || t === T_NUM || t === T_IDENT_WS || t === T_ENT ||
+  return t === T_WS || t === T_NUM || t === T_IDENT_WS || t === T_PATH_SEG ||
+    t === T_SHELL_SAFE || t === T_ENT ||
     (t.length === 2 && t[0] === '!' && CHAR_TOKENS.indexOf(t[1]) !== -1);
 }
 
@@ -1061,13 +1066,15 @@ function dropTokensViolatedBy(content, text) {
   }
   if (!/^[0-9]*$/.test(text)) content.delete(T_NUM);
   if (!/^[\w$\s]*$/.test(text)) content.delete(T_IDENT_WS);
+  if (/[\/\\:\0]|\.\./.test(text) || text[0] === '.' || text[text.length - 1] === '.') content.delete(T_PATH_SEG);
+  if (!/^[A-Za-z0-9_]*$/.test(text)) content.delete(T_SHELL_SAFE);
   if (text.indexOf('&') !== -1) content.delete(T_ENT);
 }
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
