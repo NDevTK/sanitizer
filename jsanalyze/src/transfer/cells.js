@@ -303,7 +303,7 @@ function createCells(deps) {
     const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
     const canStrong = !existing ||
       (!inRecReentry &&
-       !(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !ctx.alloc.escapedObjIds.has(objId) &&
        !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId, excludeReg)));
     const nextState = canStrong
       ? replaceHeapCell(state, objId, cell, false)

@@ -2494,15 +2494,12 @@ function createEvalOps(deps) {
         result.freshExpando &&
         !(result.labels && result.labels.size > 0) && ctx && instr && instr._id != null) {
       const skId = siteObjId(ctx, state, instr, 'sk');
-      if (!ctx._seenSingletonKeyIds) ctx._seenSingletonKeyIds = new Set();
-      if (!ctx._multiSingletonKeyIds) ctx._multiSingletonKeyIds = new Set();
-      if (ctx._seenSingletonKeyIds.has(skId)) {
-        ctx._multiSingletonKeyIds.add(skId);
+      if (ctx.alloc.seenSingletonKeyIds.has(skId)) {
+        ctx.alloc.multiSingletonKeyIds.add(skId);
       } else {
-        ctx._seenSingletonKeyIds.add(skId);
+        ctx.alloc.seenSingletonKeyIds.add(skId);
         if (result.strPattern) {
-          if (!ctx._singletonKeyPatterns) ctx._singletonKeyPatterns = new Map();
-          ctx._singletonKeyPatterns.set(skId, result.strPattern);
+          ctx.alloc.singletonKeyPatterns.set(skId, result.strPattern);
         }
         result = Object.freeze(Object.assign({}, result, { singletonKeyId: skId }));
       }

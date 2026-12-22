@@ -671,14 +671,14 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     const isVerifiedSingletonObj = (v) => !!(
       v && v.kind === D.V.OBJECT && v.objId && (
         v.objId.startsWith('builtin:') ||
-        (ctx && ctx._singletonObjIds && ctx._singletonObjIds.has(v.objId) &&
-         !(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(v.objId)))
+        (ctx && ctx.alloc && ctx.alloc.singletonObjIds.has(v.objId) &&
+         !ctx.alloc.multiAllocObjIds.has(v.objId))
       )
     );
     const isVerifiedSingletonFn = (v) => !!(
       v && v.kind === D.V.CLOSURE && v.fnCell &&
-      ctx && ctx._singletonFnCells && ctx._singletonFnCells.has(v.fnCell) &&
-      !(ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(v.fnCell))
+      ctx && ctx.alloc && ctx.alloc.singletonFnCells.has(v.fnCell) &&
+      !ctx.alloc.multiAllocFnCells.has(v.fnCell)
     );
     const isSingletonIdentity = (v) => !!(
       v && (

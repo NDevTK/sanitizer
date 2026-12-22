@@ -884,6 +884,24 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     originSymsByEvent: Object.create(null),
   });
 
+  // Sealed allocation, escape, singleton-identity & heap-id tables (replaces 14 flat ctx._* fields).
+  const alloc = Object.seal({
+    escapedObjIds: new Set(),
+    escapedArgsIds: new Set(),
+    singletonObjIds: new Set(),
+    multiAllocObjIds: new Set(),
+    singletonFnCells: new Set(),
+    multiAllocFnCells: new Set(),
+    fnCellOwnerFrame: new Map(),
+    seenSingletonKeyIds: new Set(),
+    multiSingletonKeyIds: new Set(),
+    singletonKeyPatterns: new Map(),
+    rootHeapIds: new WeakMap(),
+    rootHeapIdSeq: 0,
+    heapIdMap: new WeakMap(),
+    nextHeapId: 1,
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -893,6 +911,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     events,
     cjs,
     symbols,
+    alloc,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -984,25 +1003,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _invokedFns: new Set(),
     _syncInvokedZeroArgFns: new Set(),
     _generatorMeta: new Map(),
-    _escapedObjIds: new Set(),
-    _escapedArgsIds: new Set(),
-    _singletonObjIds: new Set(),
-    _multiAllocObjIds: new Set(),
-    _singletonFnCells: new Set(),
-    _multiAllocFnCells: new Set(),
-    _fnCellOwnerFrame: new Map(),
-    _seenSingletonKeyIds: new Set(),
-    _multiSingletonKeyIds: new Set(),
     _filterMeta: null,
     _joinedSplitMeta: null,
     _ownKeyCellUids: null,
     _ownKeyCellUidSeq: 0,
     _recFrameIdSeq: 0,
-    _rootHeapIds: new WeakMap(),
-    _rootHeapIdSeq: 0,
-    _heapIdMap: new WeakMap(),
-    _nextHeapId: 1,
-    _singletonKeyPatterns: new Map(),
     _accessorSlotKeys: new Set(),
     _accessorSlotKeysWildcard: false,
     _builtinProtoTouched: false,

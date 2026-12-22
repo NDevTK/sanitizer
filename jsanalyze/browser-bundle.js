@@ -25172,7 +25172,7 @@ function applyGetArgs(ctx, state, instr) {
   if (ctx._currentEffectiveArgs) {
     const objId = siteObjId(ctx, state, instr, 'args');
     const isActive = !!(ctx._activeArgsCount && ctx._activeArgsCount.get(objId) > 0);
-    const isEscaped = !!(ctx._escapedArgsIds && ctx._escapedArgsIds.has(objId));
+    const isEscaped = ctx.alloc.escapedArgsIds.has(objId);
     const spreadTail = getSpreadTail(ctx._currentEffectiveArgs);
     const fields = Object.create(null);
     const cellObj = {
@@ -65780,6 +65780,24 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     originSymsByEvent: Object.create(null),
   });
 
+  // Sealed allocation, escape, singleton-identity & heap-id tables (replaces 14 flat ctx._* fields).
+  const alloc = Object.seal({
+    escapedObjIds: new Set(),
+    escapedArgsIds: new Set(),
+    singletonObjIds: new Set(),
+    multiAllocObjIds: new Set(),
+    singletonFnCells: new Set(),
+    multiAllocFnCells: new Set(),
+    fnCellOwnerFrame: new Map(),
+    seenSingletonKeyIds: new Set(),
+    multiSingletonKeyIds: new Set(),
+    singletonKeyPatterns: new Map(),
+    rootHeapIds: new WeakMap(),
+    rootHeapIdSeq: 0,
+    heapIdMap: new WeakMap(),
+    nextHeapId: 1,
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -65789,6 +65807,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     events,
     cjs,
     symbols,
+    alloc,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -65880,25 +65899,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _invokedFns: new Set(),
     _syncInvokedZeroArgFns: new Set(),
     _generatorMeta: new Map(),
-    _escapedObjIds: new Set(),
-    _escapedArgsIds: new Set(),
-    _singletonObjIds: new Set(),
-    _multiAllocObjIds: new Set(),
-    _singletonFnCells: new Set(),
-    _multiAllocFnCells: new Set(),
-    _fnCellOwnerFrame: new Map(),
-    _seenSingletonKeyIds: new Set(),
-    _multiSingletonKeyIds: new Set(),
     _filterMeta: null,
     _joinedSplitMeta: null,
     _ownKeyCellUids: null,
     _ownKeyCellUidSeq: 0,
     _recFrameIdSeq: 0,
-    _rootHeapIds: new WeakMap(),
-    _rootHeapIdSeq: 0,
-    _heapIdMap: new WeakMap(),
-    _nextHeapId: 1,
-    _singletonKeyPatterns: new Map(),
     _accessorSlotKeys: new Set(),
     _accessorSlotKeysWildcard: false,
     _builtinProtoTouched: false,
@@ -70128,7 +70133,7 @@ function createAlloc(deps) {
     const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
     let canStrongOverwrite = !existingCell ||
       (!inRecReentry &&
-       !(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !ctx.alloc.escapedObjIds.has(objId) &&
        !stateRegsMentionObjId(state, objId, excludeReg));
     if (!canStrongOverwrite && existingCell && !inRecReentry &&
         objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
@@ -70229,17 +70234,17 @@ function createAlloc(deps) {
         : null;
       const inAnyLoop = !!(ctx._inLoopBlock || (topFrame && topFrame.inLoop));
       const curFrameId = topFrame ? topFrame._frameId : 0;
-      if (inAnyLoop || (ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(fnCell))) {
-        if (ctx._singletonFnCells) ctx._singletonFnCells.delete(fnCell);
-        if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(fnCell);
-      } else if (ctx._fnCellOwnerFrame) {
-        const prevFrame = ctx._fnCellOwnerFrame.get(fnCell);
+      if (inAnyLoop || ctx.alloc.multiAllocFnCells.has(fnCell)) {
+        ctx.alloc.singletonFnCells.delete(fnCell);
+        ctx.alloc.multiAllocFnCells.add(fnCell);
+      } else {
+        const prevFrame = ctx.alloc.fnCellOwnerFrame.get(fnCell);
         if (prevFrame !== undefined && prevFrame !== curFrameId) {
-          if (ctx._singletonFnCells) ctx._singletonFnCells.delete(fnCell);
-          if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(fnCell);
+          ctx.alloc.singletonFnCells.delete(fnCell);
+          ctx.alloc.multiAllocFnCells.add(fnCell);
         } else {
-          ctx._fnCellOwnerFrame.set(fnCell, curFrameId);
-          if (ctx._singletonFnCells) ctx._singletonFnCells.add(fnCell);
+          ctx.alloc.fnCellOwnerFrame.set(fnCell, curFrameId);
+          ctx.alloc.singletonFnCells.add(fnCell);
         }
       }
     }
@@ -72203,7 +72208,7 @@ function createCells(deps) {
     const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
     const canStrong = !existing ||
       (!inRecReentry &&
-       !(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !ctx.alloc.escapedObjIds.has(objId) &&
        !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId, excludeReg)));
     const nextState = canStrong
       ? replaceHeapCell(state, objId, cell, false)
@@ -75936,13 +75941,12 @@ function createConstruct(deps) {
           'constructor call to `' + (fn.name || fn.id) + '` replayed from summary cache instead of walking fresh',
           loc
         );
-        if (ctorCacheHit.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
+        if (ctorCacheHit.writtenHeapKeys && ctx.alloc.singletonObjIds.size > 0) {
           for (let wi = 0; wi < ctorCacheHit.writtenHeapKeys.length; wi++) {
             const wk = ctorCacheHit.writtenHeapKeys[wi];
             if (D.overlayGetRaw(rawPreCtorHeap, wk)) {
-              ctx._singletonObjIds.delete(wk);
-              if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
-              ctx._multiAllocObjIds.add(wk);
+              ctx.alloc.singletonObjIds.delete(wk);
+              ctx.alloc.multiAllocObjIds.add(wk);
             }
           }
         }
@@ -79937,15 +79941,12 @@ function createEvalOps(deps) {
         result.freshExpando &&
         !(result.labels && result.labels.size > 0) && ctx && instr && instr._id != null) {
       const skId = siteObjId(ctx, state, instr, 'sk');
-      if (!ctx._seenSingletonKeyIds) ctx._seenSingletonKeyIds = new Set();
-      if (!ctx._multiSingletonKeyIds) ctx._multiSingletonKeyIds = new Set();
-      if (ctx._seenSingletonKeyIds.has(skId)) {
-        ctx._multiSingletonKeyIds.add(skId);
+      if (ctx.alloc.seenSingletonKeyIds.has(skId)) {
+        ctx.alloc.multiSingletonKeyIds.add(skId);
       } else {
-        ctx._seenSingletonKeyIds.add(skId);
+        ctx.alloc.seenSingletonKeyIds.add(skId);
         if (result.strPattern) {
-          if (!ctx._singletonKeyPatterns) ctx._singletonKeyPatterns = new Map();
-          ctx._singletonKeyPatterns.set(skId, result.strPattern);
+          ctx.alloc.singletonKeyPatterns.set(skId, result.strPattern);
         }
         result = Object.freeze(Object.assign({}, result, { singletonKeyId: skId }));
       }
@@ -80641,12 +80642,11 @@ function createInterproc(deps) {
   // heap write between two calls in the same basic block always
   // invalidates the summary cache key.
   function heapIdentityTag(ctx, heap) {
-    if (!heap || !ctx) return '0';
-    let idMap = ctx._heapIdMap;
-    if (!idMap) { idMap = new WeakMap(); ctx._heapIdMap = idMap; }
+    if (!heap || !ctx || !ctx.alloc) return '0';
+    const idMap = ctx.alloc.heapIdMap;
     const nextId = () => {
-      const id = ctx._nextHeapId || 1;
-      ctx._nextHeapId = id + 1;
+      const id = ctx.alloc.nextHeapId || 1;
+      ctx.alloc.nextHeapId = id + 1;
       return id;
     };
     if (heap._trie !== undefined) {
@@ -82762,7 +82762,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // Singleton built-in prototype & single-allocation object identity
   // (`Object.getPrototypeOf({}) === Object.prototype`, `e === np`, etc.):
   // `builtin:*` cells and allocation sites proved to execute at most once
-  // (`ctx._singletonObjIds && !ctx._multiAllocObjIds`) represent unique
+  // (`ctx.alloc.singletonObjIds && !ctx.alloc.multiAllocObjIds`) represent unique
   // runtime objects, so reference equality is exact.
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
       a && a.kind === D.V.OBJECT && b && b.kind === D.V.OBJECT &&
@@ -82774,8 +82774,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
     const isVerifiedSingleton = a.objId.startsWith('builtin:') ||
       (a.typeName && a.typeName.startsWith('class:') && !a.objId.includes('@')) ||
-      !!(ctx && ctx._singletonObjIds && ctx._singletonObjIds.has(a.objId) &&
-         !(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(a.objId)));
+      !!(ctx && ctx.alloc && ctx.alloc.singletonObjIds.has(a.objId) &&
+         !ctx.alloc.multiAllocObjIds.has(a.objId));
     if (isVerifiedSingleton) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(isEqOp, 'boolean', loc));
@@ -82788,8 +82788,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
-    const isVerifiedSingletonFn = !!(ctx && ctx._singletonFnCells && ctx._singletonFnCells.has(a.fnCell) &&
-      !(ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(a.fnCell)));
+    const isVerifiedSingletonFn = !!(ctx && ctx.alloc && ctx.alloc.singletonFnCells.has(a.fnCell) &&
+      !ctx.alloc.multiAllocFnCells.has(a.fnCell));
     if (isVerifiedSingletonFn) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(isEqOp, 'boolean', loc));
@@ -85353,18 +85353,16 @@ function receiverNullishThrowKind(val) {
 // --- Escape tracking ----------------------------------------------------
 
 function markEscapedObjIds(ctx, val) {
-  if (!val || !ctx || typeof val !== 'object') return;
+  if (!val || !ctx || !ctx.alloc || typeof val !== 'object') return;
   if (val.kind === D.V.OBJECT && val.objId) {
-    if (!ctx._escapedObjIds) ctx._escapedObjIds = new Set();
-    ctx._escapedObjIds.add(val.objId);
+    ctx.alloc.escapedObjIds.add(val.objId);
     return;
   }
   if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
     for (let i = 0; i < val.variants.length; i++) {
       const v = val.variants[i];
       if (v && v.kind === D.V.OBJECT && v.objId) {
-        if (!ctx._escapedObjIds) ctx._escapedObjIds = new Set();
-        ctx._escapedObjIds.add(v.objId);
+        ctx.alloc.escapedObjIds.add(v.objId);
       }
     }
   }
@@ -85574,8 +85572,7 @@ function markEscapedArgsValue(ctx, val, onlyInactive) {
     seen.add(v);
     if (v.kind === D.V.OBJECT && v.objId && v.objId.startsWith('O:args:')) {
       if (!onlyInactive || !(ctx._activeArgsCount && ctx._activeArgsCount.get(v.objId) > 0)) {
-        if (!ctx._escapedArgsIds) ctx._escapedArgsIds = new Set();
-        ctx._escapedArgsIds.add(v.objId);
+        if (ctx.alloc) ctx.alloc.escapedArgsIds.add(v.objId);
       }
       continue;
     }
@@ -85624,15 +85621,13 @@ function extractStringCandidates(val) {
 }
 
 function noteObjectAllocation(ctx, state, objId) {
-  if (!ctx || !objId) return;
+  if (!ctx || !ctx.alloc || !objId) return;
   const existed = !!(state && state.heap && D.overlayGetRaw(state.heap, objId));
   if (existed) {
-    if (ctx._singletonObjIds) ctx._singletonObjIds.delete(objId);
-    if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
-    ctx._multiAllocObjIds.add(objId);
-  } else if (!(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(objId))) {
-    if (!ctx._singletonObjIds) ctx._singletonObjIds = new Set();
-    ctx._singletonObjIds.add(objId);
+    ctx.alloc.singletonObjIds.delete(objId);
+    ctx.alloc.multiAllocObjIds.add(objId);
+  } else if (!ctx.alloc.multiAllocObjIds.has(objId)) {
+    ctx.alloc.singletonObjIds.add(objId);
   }
 }
 
@@ -110153,8 +110148,8 @@ function createBuiltinDispatch(deps, hooks) {
           }
           const expRef = D.objectRef(expId, 'Object', loc);
           const modRef = D.objectRef(modId, 'Object', loc);
-          if (!ctx._multiAllocObjIds.has(expId)) ctx._singletonObjIds.add(expId);
-          if (!ctx._multiAllocObjIds.has(modId)) ctx._singletonObjIds.add(modId);
+          if (!ctx.alloc.multiAllocObjIds.has(expId)) ctx.alloc.singletonObjIds.add(expId);
+          if (!ctx.alloc.multiAllocObjIds.has(modId)) ctx.alloc.singletonObjIds.add(modId);
           curState = writeHeapCell(curState, expId, Object.freeze({
             kind: 'Object',
             fields: Object.freeze(Object.create(null)),
@@ -113551,7 +113546,7 @@ async function runCalleeWalkAndFixpoint(args) {
       for (let ai = 0; ai < calleeFreshArgsIds.length; ai++) {
         const aid = calleeFreshArgsIds[ai];
         if (ctx._activeArgsCount && ctx._activeArgsCount.get(aid) > 0) continue;
-        if (ctx._escapedArgsIds && ctx._escapedArgsIds.has(aid)) continue;
+        if (ctx.alloc.escapedArgsIds.has(aid)) continue;
         if (D.overlayGetRaw(rawPreCallHeap, aid) !== undefined) continue;
         freshArgsSet.add(aid);
       }
@@ -113577,7 +113572,7 @@ async function runCalleeWalkAndFixpoint(args) {
           !dk.endsWith(':proto') &&
           postVal.kind !== 'ClosureCell' && postVal.kind !== 'Env' && postVal.kind !== 'Generator' &&
           !(ctx._activeArgsCount && ctx._activeArgsCount.get(dk) > 0) &&
-          !(ctx._escapedArgsIds && ctx._escapedArgsIds.has(dk));
+          !ctx.alloc.escapedArgsIds.has(dk);
         if (isFreshLocal) {
           candDead.add(dk);
         } else {
@@ -114893,22 +114888,21 @@ function replayAndRemapCalleeResult(args) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
         const wk = calleeResult.writtenHeapKeys[wi];
         if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx._builtinProtoTouched = true;
-        if (ctx._singletonObjIds && ctx._singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
-          ctx._singletonObjIds.delete(wk);
-          if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
-          ctx._multiAllocObjIds.add(wk);
+        if (ctx.alloc.singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
+          ctx.alloc.singletonObjIds.delete(wk);
+          ctx.alloc.multiAllocObjIds.add(wk);
         }
       }
     }
-    if (ctx._singletonFnCells && ctx._singletonFnCells.size > 0) {
+    if (ctx.alloc.singletonFnCells.size > 0) {
       const dropFnCellsFromVal = (root) => {
         if (!root || root.kind === D.V.BOTTOM) return;
         const vs = D.disjunctVariants(root);
         for (let vi = 0; vi < vs.length; vi++) {
           const vv = vs[vi];
-          if (vv && vv.kind === D.V.CLOSURE && vv.fnCell && ctx._singletonFnCells.has(vv.fnCell)) {
-            ctx._singletonFnCells.delete(vv.fnCell);
-            if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(vv.fnCell);
+          if (vv && vv.kind === D.V.CLOSURE && vv.fnCell && ctx.alloc.singletonFnCells.has(vv.fnCell)) {
+            ctx.alloc.singletonFnCells.delete(vv.fnCell);
+            ctx.alloc.multiAllocFnCells.add(vv.fnCell);
           }
         }
       };
@@ -117298,12 +117292,11 @@ function findMutualRecHeadForCutoff(callStack, rootRecFrame) {
 }
 
 function getRootHeapId(ctx, h) {
-  if (!h || !ctx) return 0;
-  if (!ctx._rootHeapIds) ctx._rootHeapIds = new WeakMap();
-  let id = ctx._rootHeapIds.get(h);
+  if (!h || !ctx || !ctx.alloc) return 0;
+  let id = ctx.alloc.rootHeapIds.get(h);
   if (id === undefined) {
-    id = (ctx._rootHeapIdSeq = (ctx._rootHeapIdSeq || 0) + 1);
-    ctx._rootHeapIds.set(h, id);
+    id = (ctx.alloc.rootHeapIdSeq = (ctx.alloc.rootHeapIdSeq || 0) + 1);
+    ctx.alloc.rootHeapIds.set(h, id);
   }
   return id;
 }
@@ -121991,7 +121984,7 @@ function createDeleteProp(deps) {
     for (const mk in dcell.meta) {
       if (!mk.startsWith('sk:')) continue;
       const sid = mk.slice(3);
-      const pat = ctx._singletonKeyPatterns ? ctx._singletonKeyPatterns.get(sid) : null;
+      const pat = ctx.alloc.singletonKeyPatterns.get(sid) || null;
       if (!delPat || strPatternsCouldOverlap(pat, delPat)) delKeys.push(mk);
     }
     if (delKeys.length === 0) return state;
@@ -124969,7 +124962,7 @@ function createGetIndex(deps, hooks) {
       if (obj.domCell && !elemType) {
         const dcell = D.overlayGet(state.heap, obj.domCell);
         if (dcell && key && key.singletonKeyId &&
-            !(ctx._multiSingletonKeyIds && ctx._multiSingletonKeyIds.has(key.singletonKeyId))) {
+            !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId)) {
           const skVal = D.cellMeta(dcell, 'sk:' + key.singletonKeyId);
           if (skVal && skVal.kind !== D.V.BOTTOM) {
             return D.setReg(state, instr.dest, untrackedVal ? D.join(skVal, untrackedVal, ctx.typeDB) : skVal);
@@ -129331,7 +129324,7 @@ function createSetProp(deps, hooks) {
           if (cell && cell.meta && val && val.kind !== D.V.BOTTOM) {
             for (const mk in cell.meta) {
               if (!mk.startsWith('sk:')) continue;
-              const pat = ctx._singletonKeyPatterns ? ctx._singletonKeyPatterns.get(mk.slice(3)) : null;
+              const pat = ctx.alloc.singletonKeyPatterns.get(mk.slice(3)) || null;
               if (!pat || strPatternMatches(pat, propName)) {
                 newState = writeHeapMeta(newState, writeDomCell, mk, D.join(cell.meta[mk], val));
               }
@@ -130093,7 +130086,7 @@ function createSetProp(deps, hooks) {
     const writeDomCell = variant.domCell || globalBuiltinCell;
     if (writeDomCell) {
       const writeSkId = (key && key.singletonKeyId &&
-        !(ctx && ctx._multiSingletonKeyIds && ctx._multiSingletonKeyIds.has(key.singletonKeyId)))
+        !(ctx && ctx.alloc && ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId)))
         ? key.singletonKeyId : null;
       const domWritePat = strPatternOfKey(key);
       const dcell = D.overlayGet(cur.heap, writeDomCell);
@@ -130110,7 +130103,7 @@ function createSetProp(deps, hooks) {
           if (!mk.startsWith('sk:')) continue;
           const existingSid = mk.slice(3);
           if (writeSkId && isSingleDomTarget && existingSid === writeSkId) continue;
-          const existingPat = ctx && ctx._singletonKeyPatterns ? ctx._singletonKeyPatterns.get(existingSid) : null;
+          const existingPat = ctx && ctx.alloc ? ctx.alloc.singletonKeyPatterns.get(existingSid) : null;
           if (strPatternsCouldOverlap(existingPat, domWritePat)) {
             cur = writeHeapMeta(cur, writeDomCell, mk, D.join(dcell.meta[mk], val));
           }
@@ -132801,14 +132794,14 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     const isVerifiedSingletonObj = (v) => !!(
       v && v.kind === D.V.OBJECT && v.objId && (
         v.objId.startsWith('builtin:') ||
-        (ctx && ctx._singletonObjIds && ctx._singletonObjIds.has(v.objId) &&
-         !(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(v.objId)))
+        (ctx && ctx.alloc && ctx.alloc.singletonObjIds.has(v.objId) &&
+         !ctx.alloc.multiAllocObjIds.has(v.objId))
       )
     );
     const isVerifiedSingletonFn = (v) => !!(
       v && v.kind === D.V.CLOSURE && v.fnCell &&
-      ctx && ctx._singletonFnCells && ctx._singletonFnCells.has(v.fnCell) &&
-      !(ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(v.fnCell))
+      ctx && ctx.alloc && ctx.alloc.singletonFnCells.has(v.fnCell) &&
+      !ctx.alloc.multiAllocFnCells.has(v.fnCell)
     );
     const isSingletonIdentity = (v) => !!(
       v && (
@@ -134465,7 +134458,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
         ? (rawBoundsTok + '@se:' + curShrinkEp)
         : rawBoundsTok;
       const ac = singleDenseNonSummary ? singleCell : null;
-      const escaped = !!(ac && ctx && ctx._escapedObjIds && ctx._escapedObjIds.has(singleObj.objId));
+      const escaped = !!(ac && ctx && ctx.alloc && ctx.alloc.escapedObjIds.has(singleObj.objId));
       if (!decPhi && ac) {
         if (!D.leq(origVal, ac.fields.length, db) || !D.leq(ac.fields.length, origVal, db)) return state;
       }
@@ -139807,7 +139800,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         const arrV = D.getReg(state, arrReg);
         if (arrV && arrV.kind === D.V.OBJECT && arrV.objId) {
           const ac = D.overlayGet(state.heap, arrV.objId);
-          const escaped = !!(ctx && ctx._escapedObjIds && ctx._escapedObjIds.has(arrV.objId));
+          const escaped = !!(ctx && ctx.alloc && ctx.alloc.escapedObjIds.has(arrV.objId));
           if (ac && ac.kind === 'Array' && !ac.isSummary && ac.fields &&
               ac.fields.length && D.leq(varValue, ac.fields.length) && D.leq(ac.fields.length, varValue) &&
               !D.cellMeta(ac, 'hasDeletedProp') && !D.cellMeta(ac, 'hasHoles') &&

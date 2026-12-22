@@ -895,7 +895,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
         ? (rawBoundsTok + '@se:' + curShrinkEp)
         : rawBoundsTok;
       const ac = singleDenseNonSummary ? singleCell : null;
-      const escaped = !!(ac && ctx && ctx._escapedObjIds && ctx._escapedObjIds.has(singleObj.objId));
+      const escaped = !!(ac && ctx && ctx.alloc && ctx.alloc.escapedObjIds.has(singleObj.objId));
       if (!decPhi && ac) {
         if (!D.leq(origVal, ac.fields.length, db) || !D.leq(ac.fields.length, origVal, db)) return state;
       }

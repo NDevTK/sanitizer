@@ -2937,13 +2937,12 @@ function createConstruct(deps) {
           'constructor call to `' + (fn.name || fn.id) + '` replayed from summary cache instead of walking fresh',
           loc
         );
-        if (ctorCacheHit.writtenHeapKeys && ctx._singletonObjIds && ctx._singletonObjIds.size > 0) {
+        if (ctorCacheHit.writtenHeapKeys && ctx.alloc.singletonObjIds.size > 0) {
           for (let wi = 0; wi < ctorCacheHit.writtenHeapKeys.length; wi++) {
             const wk = ctorCacheHit.writtenHeapKeys[wi];
             if (D.overlayGetRaw(rawPreCtorHeap, wk)) {
-              ctx._singletonObjIds.delete(wk);
-              if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
-              ctx._multiAllocObjIds.add(wk);
+              ctx.alloc.singletonObjIds.delete(wk);
+              ctx.alloc.multiAllocObjIds.add(wk);
             }
           }
         }

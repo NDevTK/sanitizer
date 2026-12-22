@@ -187,7 +187,7 @@ function createDeleteProp(deps) {
     for (const mk in dcell.meta) {
       if (!mk.startsWith('sk:')) continue;
       const sid = mk.slice(3);
-      const pat = ctx._singletonKeyPatterns ? ctx._singletonKeyPatterns.get(sid) : null;
+      const pat = ctx.alloc.singletonKeyPatterns.get(sid) || null;
       if (!delPat || strPatternsCouldOverlap(pat, delPat)) delKeys.push(mk);
     }
     if (delKeys.length === 0) return state;

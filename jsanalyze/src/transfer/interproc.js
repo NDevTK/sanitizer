@@ -143,12 +143,11 @@ function createInterproc(deps) {
   // heap write between two calls in the same basic block always
   // invalidates the summary cache key.
   function heapIdentityTag(ctx, heap) {
-    if (!heap || !ctx) return '0';
-    let idMap = ctx._heapIdMap;
-    if (!idMap) { idMap = new WeakMap(); ctx._heapIdMap = idMap; }
+    if (!heap || !ctx || !ctx.alloc) return '0';
+    const idMap = ctx.alloc.heapIdMap;
     const nextId = () => {
-      const id = ctx._nextHeapId || 1;
-      ctx._nextHeapId = id + 1;
+      const id = ctx.alloc.nextHeapId || 1;
+      ctx.alloc.nextHeapId = id + 1;
       return id;
     };
     if (heap._trie !== undefined) {

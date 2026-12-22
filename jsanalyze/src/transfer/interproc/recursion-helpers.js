@@ -395,12 +395,11 @@ function findMutualRecHeadForCutoff(callStack, rootRecFrame) {
 }
 
 function getRootHeapId(ctx, h) {
-  if (!h || !ctx) return 0;
-  if (!ctx._rootHeapIds) ctx._rootHeapIds = new WeakMap();
-  let id = ctx._rootHeapIds.get(h);
+  if (!h || !ctx || !ctx.alloc) return 0;
+  let id = ctx.alloc.rootHeapIds.get(h);
   if (id === undefined) {
-    id = (ctx._rootHeapIdSeq = (ctx._rootHeapIdSeq || 0) + 1);
-    ctx._rootHeapIds.set(h, id);
+    id = (ctx.alloc.rootHeapIdSeq = (ctx.alloc.rootHeapIdSeq || 0) + 1);
+    ctx.alloc.rootHeapIds.set(h, id);
   }
   return id;
 }

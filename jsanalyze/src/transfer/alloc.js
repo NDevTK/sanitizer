@@ -1154,7 +1154,7 @@ function createAlloc(deps) {
     const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
     let canStrongOverwrite = !existingCell ||
       (!inRecReentry &&
-       !(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
+       !ctx.alloc.escapedObjIds.has(objId) &&
        !stateRegsMentionObjId(state, objId, excludeReg));
     if (!canStrongOverwrite && existingCell && !inRecReentry &&
         objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
@@ -1255,17 +1255,17 @@ function createAlloc(deps) {
         : null;
       const inAnyLoop = !!(ctx._inLoopBlock || (topFrame && topFrame.inLoop));
       const curFrameId = topFrame ? topFrame._frameId : 0;
-      if (inAnyLoop || (ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(fnCell))) {
-        if (ctx._singletonFnCells) ctx._singletonFnCells.delete(fnCell);
-        if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(fnCell);
-      } else if (ctx._fnCellOwnerFrame) {
-        const prevFrame = ctx._fnCellOwnerFrame.get(fnCell);
+      if (inAnyLoop || ctx.alloc.multiAllocFnCells.has(fnCell)) {
+        ctx.alloc.singletonFnCells.delete(fnCell);
+        ctx.alloc.multiAllocFnCells.add(fnCell);
+      } else {
+        const prevFrame = ctx.alloc.fnCellOwnerFrame.get(fnCell);
         if (prevFrame !== undefined && prevFrame !== curFrameId) {
-          if (ctx._singletonFnCells) ctx._singletonFnCells.delete(fnCell);
-          if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(fnCell);
+          ctx.alloc.singletonFnCells.delete(fnCell);
+          ctx.alloc.multiAllocFnCells.add(fnCell);
         } else {
-          ctx._fnCellOwnerFrame.set(fnCell, curFrameId);
-          if (ctx._singletonFnCells) ctx._singletonFnCells.add(fnCell);
+          ctx.alloc.fnCellOwnerFrame.set(fnCell, curFrameId);
+          ctx.alloc.singletonFnCells.add(fnCell);
         }
       }
     }

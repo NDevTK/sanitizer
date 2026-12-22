@@ -2767,7 +2767,7 @@ function createGetIndex(deps, hooks) {
       if (obj.domCell && !elemType) {
         const dcell = D.overlayGet(state.heap, obj.domCell);
         if (dcell && key && key.singletonKeyId &&
-            !(ctx._multiSingletonKeyIds && ctx._multiSingletonKeyIds.has(key.singletonKeyId))) {
+            !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId)) {
           const skVal = D.cellMeta(dcell, 'sk:' + key.singletonKeyId);
           if (skVal && skVal.kind !== D.V.BOTTOM) {
             return D.setReg(state, instr.dest, untrackedVal ? D.join(skVal, untrackedVal, ctx.typeDB) : skVal);

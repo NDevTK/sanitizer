@@ -176,8 +176,8 @@ function createBuiltinDispatch(deps, hooks) {
           }
           const expRef = D.objectRef(expId, 'Object', loc);
           const modRef = D.objectRef(modId, 'Object', loc);
-          if (!ctx._multiAllocObjIds.has(expId)) ctx._singletonObjIds.add(expId);
-          if (!ctx._multiAllocObjIds.has(modId)) ctx._singletonObjIds.add(modId);
+          if (!ctx.alloc.multiAllocObjIds.has(expId)) ctx.alloc.singletonObjIds.add(expId);
+          if (!ctx.alloc.multiAllocObjIds.has(modId)) ctx.alloc.singletonObjIds.add(modId);
           curState = writeHeapCell(curState, expId, Object.freeze({
             kind: 'Object',
             fields: Object.freeze(Object.create(null)),

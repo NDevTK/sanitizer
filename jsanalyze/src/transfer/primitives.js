@@ -903,18 +903,16 @@ function receiverNullishThrowKind(val) {
 // --- Escape tracking ----------------------------------------------------
 
 function markEscapedObjIds(ctx, val) {
-  if (!val || !ctx || typeof val !== 'object') return;
+  if (!val || !ctx || !ctx.alloc || typeof val !== 'object') return;
   if (val.kind === D.V.OBJECT && val.objId) {
-    if (!ctx._escapedObjIds) ctx._escapedObjIds = new Set();
-    ctx._escapedObjIds.add(val.objId);
+    ctx.alloc.escapedObjIds.add(val.objId);
     return;
   }
   if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
     for (let i = 0; i < val.variants.length; i++) {
       const v = val.variants[i];
       if (v && v.kind === D.V.OBJECT && v.objId) {
-        if (!ctx._escapedObjIds) ctx._escapedObjIds = new Set();
-        ctx._escapedObjIds.add(v.objId);
+        ctx.alloc.escapedObjIds.add(v.objId);
       }
     }
   }
@@ -1124,8 +1122,7 @@ function markEscapedArgsValue(ctx, val, onlyInactive) {
     seen.add(v);
     if (v.kind === D.V.OBJECT && v.objId && v.objId.startsWith('O:args:')) {
       if (!onlyInactive || !(ctx._activeArgsCount && ctx._activeArgsCount.get(v.objId) > 0)) {
-        if (!ctx._escapedArgsIds) ctx._escapedArgsIds = new Set();
-        ctx._escapedArgsIds.add(v.objId);
+        if (ctx.alloc) ctx.alloc.escapedArgsIds.add(v.objId);
       }
       continue;
     }
@@ -1174,15 +1171,13 @@ function extractStringCandidates(val) {
 }
 
 function noteObjectAllocation(ctx, state, objId) {
-  if (!ctx || !objId) return;
+  if (!ctx || !ctx.alloc || !objId) return;
   const existed = !!(state && state.heap && D.overlayGetRaw(state.heap, objId));
   if (existed) {
-    if (ctx._singletonObjIds) ctx._singletonObjIds.delete(objId);
-    if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
-    ctx._multiAllocObjIds.add(objId);
-  } else if (!(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(objId))) {
-    if (!ctx._singletonObjIds) ctx._singletonObjIds = new Set();
-    ctx._singletonObjIds.add(objId);
+    ctx.alloc.singletonObjIds.delete(objId);
+    ctx.alloc.multiAllocObjIds.add(objId);
+  } else if (!ctx.alloc.multiAllocObjIds.has(objId)) {
+    ctx.alloc.singletonObjIds.add(objId);
   }
 }
 

@@ -295,7 +295,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // Singleton built-in prototype & single-allocation object identity
   // (`Object.getPrototypeOf({}) === Object.prototype`, `e === np`, etc.):
   // `builtin:*` cells and allocation sites proved to execute at most once
-  // (`ctx._singletonObjIds && !ctx._multiAllocObjIds`) represent unique
+  // (`ctx.alloc.singletonObjIds && !ctx.alloc.multiAllocObjIds`) represent unique
   // runtime objects, so reference equality is exact.
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
       a && a.kind === D.V.OBJECT && b && b.kind === D.V.OBJECT &&
@@ -307,8 +307,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
     const isVerifiedSingleton = a.objId.startsWith('builtin:') ||
       (a.typeName && a.typeName.startsWith('class:') && !a.objId.includes('@')) ||
-      !!(ctx && ctx._singletonObjIds && ctx._singletonObjIds.has(a.objId) &&
-         !(ctx._multiAllocObjIds && ctx._multiAllocObjIds.has(a.objId)));
+      !!(ctx && ctx.alloc && ctx.alloc.singletonObjIds.has(a.objId) &&
+         !ctx.alloc.multiAllocObjIds.has(a.objId));
     if (isVerifiedSingleton) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(isEqOp, 'boolean', loc));
@@ -321,8 +321,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
-    const isVerifiedSingletonFn = !!(ctx && ctx._singletonFnCells && ctx._singletonFnCells.has(a.fnCell) &&
-      !(ctx._multiAllocFnCells && ctx._multiAllocFnCells.has(a.fnCell)));
+    const isVerifiedSingletonFn = !!(ctx && ctx.alloc && ctx.alloc.singletonFnCells.has(a.fnCell) &&
+      !ctx.alloc.multiAllocFnCells.has(a.fnCell));
     if (isVerifiedSingletonFn) {
       const isEqOp = (op === '===' || op === '==');
       return attach(D.concrete(isEqOp, 'boolean', loc));

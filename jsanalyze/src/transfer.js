@@ -411,7 +411,7 @@ function applyGetArgs(ctx, state, instr) {
   if (ctx._currentEffectiveArgs) {
     const objId = siteObjId(ctx, state, instr, 'args');
     const isActive = !!(ctx._activeArgsCount && ctx._activeArgsCount.get(objId) > 0);
-    const isEscaped = !!(ctx._escapedArgsIds && ctx._escapedArgsIds.has(objId));
+    const isEscaped = ctx.alloc.escapedArgsIds.has(objId);
     const spreadTail = getSpreadTail(ctx._currentEffectiveArgs);
     const fields = Object.create(null);
     const cellObj = {

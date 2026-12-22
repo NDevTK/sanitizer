@@ -1178,7 +1178,7 @@ function createSetProp(deps, hooks) {
           if (cell && cell.meta && val && val.kind !== D.V.BOTTOM) {
             for (const mk in cell.meta) {
               if (!mk.startsWith('sk:')) continue;
-              const pat = ctx._singletonKeyPatterns ? ctx._singletonKeyPatterns.get(mk.slice(3)) : null;
+              const pat = ctx.alloc.singletonKeyPatterns.get(mk.slice(3)) || null;
               if (!pat || strPatternMatches(pat, propName)) {
                 newState = writeHeapMeta(newState, writeDomCell, mk, D.join(cell.meta[mk], val));
               }
@@ -1940,7 +1940,7 @@ function createSetProp(deps, hooks) {
     const writeDomCell = variant.domCell || globalBuiltinCell;
     if (writeDomCell) {
       const writeSkId = (key && key.singletonKeyId &&
-        !(ctx && ctx._multiSingletonKeyIds && ctx._multiSingletonKeyIds.has(key.singletonKeyId)))
+        !(ctx && ctx.alloc && ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId)))
         ? key.singletonKeyId : null;
       const domWritePat = strPatternOfKey(key);
       const dcell = D.overlayGet(cur.heap, writeDomCell);
@@ -1957,7 +1957,7 @@ function createSetProp(deps, hooks) {
           if (!mk.startsWith('sk:')) continue;
           const existingSid = mk.slice(3);
           if (writeSkId && isSingleDomTarget && existingSid === writeSkId) continue;
-          const existingPat = ctx && ctx._singletonKeyPatterns ? ctx._singletonKeyPatterns.get(existingSid) : null;
+          const existingPat = ctx && ctx.alloc ? ctx.alloc.singletonKeyPatterns.get(existingSid) : null;
           if (strPatternsCouldOverlap(existingPat, domWritePat)) {
             cur = writeHeapMeta(cur, writeDomCell, mk, D.join(dcell.meta[mk], val));
           }

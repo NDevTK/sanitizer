@@ -445,7 +445,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         const arrV = D.getReg(state, arrReg);
         if (arrV && arrV.kind === D.V.OBJECT && arrV.objId) {
           const ac = D.overlayGet(state.heap, arrV.objId);
-          const escaped = !!(ctx && ctx._escapedObjIds && ctx._escapedObjIds.has(arrV.objId));
+          const escaped = !!(ctx && ctx.alloc && ctx.alloc.escapedObjIds.has(arrV.objId));
           if (ac && ac.kind === 'Array' && !ac.isSummary && ac.fields &&
               ac.fields.length && D.leq(varValue, ac.fields.length) && D.leq(ac.fields.length, varValue) &&
               !D.cellMeta(ac, 'hasDeletedProp') && !D.cellMeta(ac, 'hasHoles') &&

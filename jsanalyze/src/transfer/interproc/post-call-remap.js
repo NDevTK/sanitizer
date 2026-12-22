@@ -72,22 +72,21 @@ function replayAndRemapCalleeResult(args) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
         const wk = calleeResult.writtenHeapKeys[wi];
         if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx._builtinProtoTouched = true;
-        if (ctx._singletonObjIds && ctx._singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
-          ctx._singletonObjIds.delete(wk);
-          if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
-          ctx._multiAllocObjIds.add(wk);
+        if (ctx.alloc.singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
+          ctx.alloc.singletonObjIds.delete(wk);
+          ctx.alloc.multiAllocObjIds.add(wk);
         }
       }
     }
-    if (ctx._singletonFnCells && ctx._singletonFnCells.size > 0) {
+    if (ctx.alloc.singletonFnCells.size > 0) {
       const dropFnCellsFromVal = (root) => {
         if (!root || root.kind === D.V.BOTTOM) return;
         const vs = D.disjunctVariants(root);
         for (let vi = 0; vi < vs.length; vi++) {
           const vv = vs[vi];
-          if (vv && vv.kind === D.V.CLOSURE && vv.fnCell && ctx._singletonFnCells.has(vv.fnCell)) {
-            ctx._singletonFnCells.delete(vv.fnCell);
-            if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(vv.fnCell);
+          if (vv && vv.kind === D.V.CLOSURE && vv.fnCell && ctx.alloc.singletonFnCells.has(vv.fnCell)) {
+            ctx.alloc.singletonFnCells.delete(vv.fnCell);
+            ctx.alloc.multiAllocFnCells.add(vv.fnCell);
           }
         }
       };

@@ -847,7 +847,7 @@ async function runCalleeWalkAndFixpoint(args) {
       for (let ai = 0; ai < calleeFreshArgsIds.length; ai++) {
         const aid = calleeFreshArgsIds[ai];
         if (ctx._activeArgsCount && ctx._activeArgsCount.get(aid) > 0) continue;
-        if (ctx._escapedArgsIds && ctx._escapedArgsIds.has(aid)) continue;
+        if (ctx.alloc.escapedArgsIds.has(aid)) continue;
         if (D.overlayGetRaw(rawPreCallHeap, aid) !== undefined) continue;
         freshArgsSet.add(aid);
       }
@@ -873,7 +873,7 @@ async function runCalleeWalkAndFixpoint(args) {
           !dk.endsWith(':proto') &&
           postVal.kind !== 'ClosureCell' && postVal.kind !== 'Env' && postVal.kind !== 'Generator' &&
           !(ctx._activeArgsCount && ctx._activeArgsCount.get(dk) > 0) &&
-          !(ctx._escapedArgsIds && ctx._escapedArgsIds.has(dk));
+          !ctx.alloc.escapedArgsIds.has(dk);
         if (isFreshLocal) {
           candDead.add(dk);
         } else {
