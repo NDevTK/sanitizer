@@ -961,6 +961,46 @@ async function derive(input, options) {
 
   const needsUnsafeInline = needsUnsafeInlineScript || needsUnsafeInlineStyle || hasLegacyHtmlWrite;
 
+  // Warn when attacker-controlled input widens an active-code or base-URL
+  // directive to a wildcard or dangerous scheme (`*`, `data:`, `blob:`,
+  // `filesystem:`): the derived policy permits execution of the page as-is,
+  // but offers no XSS protection until the dynamic URL in code is fixed.
+  const securityWarnings = [];
+  const TAINT_WARN_DIRS = ['script-src', 'object-src', 'base-uri', 'worker-src'];
+  const TAINT_WARN_ORIGINS = new Set(['*', 'data:', 'blob:', 'filesystem:']);
+  for (const dir of TAINT_WARN_DIRS) {
+    const entries = sources[dir];
+    if (!Array.isArray(entries) || entries.length === 0) continue;
+    const byOrigin = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || !TAINT_WARN_ORIGINS.has(entry.origin)) continue;
+      if (!Array.isArray(entry.labels) || entry.labels.length === 0) continue;
+      let rec = byOrigin.get(entry.origin);
+      if (!rec) {
+        rec = { labels: new Set(), site: entry.site || null };
+        byOrigin.set(entry.origin, rec);
+      }
+      for (let li = 0; li < entry.labels.length; li++) rec.labels.add(entry.labels[li]);
+    }
+    for (const [origin, rec] of byOrigin) {
+      const labels = Array.from(rec.labels).sort();
+      securityWarnings.push({
+        severity: 'warning',
+        code: 'tainted-csp-directive',
+        directive: dir,
+        origin,
+        labels,
+        site: rec.site,
+        message: '`' + dir + '` includes `' + origin + '` derived from attacker-controlled input (' +
+          labels.join(', ') + ') — this policy offers no XSS protection for that sink; ' +
+          'constrain or fix the dynamic URL in code rather than relaxing CSP',
+      });
+    }
+  }
+  const baseWarnings = Array.isArray(trace.warnings) ? trace.warnings : [];
+  const allWarnings = securityWarnings.length > 0 ? baseWarnings.concat(securityWarnings) : baseWarnings;
+
   const policy = {
     schemaVersion: '1',
     'default-src':     Array.from(defaultSrc).sort(),
@@ -982,7 +1022,7 @@ async function derive(input, options) {
     'report-unsafe-eval':          needsUnsafeEval,
     meta: { sources },
     partial:  trace.partial,
-    warnings: trace.warnings,
+    warnings: allWarnings,
   };
   if (manifestSrc.size > 0) {
     manifestSrc.add("'self'");
@@ -1029,7 +1069,10 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (locked) {
               if (locked !== "'self'") {
                 set.add(locked);
-                sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+                const lbls = V.labels(x);
+                sources.push(lbls.length > 0
+                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
+                  : { origin: locked, site, source: 'strPattern.prefix' });
               }
               return;
             }
@@ -1048,7 +1091,10 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (locked) {
               if (locked !== "'self'") {
                 set.add(locked);
-                sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+                const lbls = V.labels(x);
+                sources.push(lbls.length > 0
+                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
+                  : { origin: locked, site, source: 'strPattern.prefix' });
               }
               return;
             }
@@ -1059,7 +1105,10 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (locked) {
               if (locked !== "'self'") {
                 set.add(locked);
-                sources.push({ origin: locked, site, source: 'formula.prefix' });
+                const lbls = V.labels(x);
+                sources.push(lbls.length > 0
+                  ? { origin: locked, site, source: 'formula.prefix', labels: lbls }
+                  : { origin: locked, site, source: 'formula.prefix' });
               }
               return;
             }

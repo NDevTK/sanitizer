@@ -138,6 +138,80 @@ const tests = [
       assertEqual(DEFAULT_SEVERITY['heap-escape'], 'soundness');
     },
   },
+  {
+    name: 'opaque-call links its assumption id to fields read from mutable objects passed as arguments',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      const tr = await analyze(
+        'var o = {}; unknownFn(o, location.hash); document.body.innerHTML = o.x;',
+        { z3: false }
+      );
+      const aById = new Map(tr.assumptions.map(a => [a.id, a]));
+      const sinkVal = tr.innerHtmlAssignments[0] && tr.innerHtmlAssignments[0].value;
+      assert(sinkVal && sinkVal.kind !== 'concrete', 'o.x must not be projected as an exact concrete value');
+      assert(Array.isArray(sinkVal.assumptionIds) && sinkVal.assumptionIds.some(id => {
+        const a = aById.get(id);
+        return a && a.reason === 'opaque-call';
+      }), 'o.x must carry the opaque-call assumption id: ' + JSON.stringify(sinkVal.assumptionIds));
+    },
+  },
+  {
+    name: 'opaque-call links its assumption id to pre-populated and nested fields, but leaves Object.freeze intact',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      const trMut = await analyze(
+        'var o = { x: "safe", inner: {} }; unknownFn(o, location.hash); ' +
+        'document.getElementById("a").innerHTML = o.x; ' +
+        'document.getElementById("b").innerHTML = o.inner.y;',
+        { z3: false }
+      );
+      const aById = new Map(trMut.assumptions.map(a => [a.id, a]));
+      assertEqual(trMut.innerHtmlAssignments.length, 2);
+      for (const assign of trMut.innerHtmlAssignments) {
+        assert(assign.value.kind !== 'concrete', 'mutated field must not stay exact concrete');
+        assert(assign.value.assumptionIds.some(id => aById.get(id)?.reason === 'opaque-call'),
+          'mutated field must carry opaque-call assumption');
+      }
+      const trFrozen = await analyze(
+        'var o = Object.freeze({ x: "safe" }); unknownFn(o, location.hash); document.body.innerHTML = o.x;',
+        { z3: false }
+      );
+      const frozenVal = trFrozen.innerHtmlAssignments[0] && trFrozen.innerHtmlAssignments[0].value;
+      assertEqual(frozenVal.kind, 'concrete', 'Object.freeze property cannot be mutated by opaque call');
+      assertEqual(frozenVal.value, 'safe');
+    },
+  },
+  {
+    name: 'opaque-call links its soundness assumption id to callbacks passed to an opaque callee',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      const tr = await analyze(
+        'lib.on("message", function(e) { document.body.innerHTML = e.data; });',
+        { z3: false }
+      );
+      const aById = new Map(tr.assumptions.map(a => [a.id, a]));
+      const sinkVal = tr.innerHtmlAssignments[0] && tr.innerHtmlAssignments[0].value;
+      assert(sinkVal && Array.isArray(sinkVal.assumptionIds) && sinkVal.assumptionIds.some(id => {
+        const a = aById.get(id);
+        return a && a.reason === 'opaque-call' && a.severity === 'soundness';
+      }), 'callback parameter read at sink must carry soundness-severity opaque-call assumption');
+    },
+  },
+  {
+    name: 'opaque-call links its assumption id to mutable objects passed to an unresolved constructor',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      const tr = await analyze(
+        'var o = {}; new UnknownCtor(o); document.body.innerHTML = o.x;',
+        { z3: false }
+      );
+      const aById = new Map(tr.assumptions.map(a => [a.id, a]));
+      const sinkVal = tr.innerHtmlAssignments[0] && tr.innerHtmlAssignments[0].value;
+      assert(sinkVal && sinkVal.kind !== 'concrete', 'o.x must not stay exact concrete after new UnknownCtor(o)');
+      assert(sinkVal.assumptionIds.some(id => aById.get(id)?.reason === 'opaque-call'),
+        'o.x must carry opaque-call assumption after new UnknownCtor(o)');
+    },
+  },
 ];
 
 module.exports = { tests };

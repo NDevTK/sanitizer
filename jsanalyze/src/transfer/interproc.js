@@ -2618,7 +2618,7 @@ function createInterproc(deps) {
     resolveProxyChain, propLookupForVariant, writeHeapMeta,
     valueStaysInJsonClosure, protoCellStaysInJsonClosure, cellHasCustomProtoForMeta,
     resolveOwnKeyRefToken, resolveSummaryArrRegToken, canonicalSregRoot, isObjIdDeadGarbage,
-    implicitCallInstr,
+    implicitCallInstr, applyOpaqueCallArgEffects,
   } = deps;
 
   // --- SetProp / SetIndex / SetGlobal -------------------------------------
@@ -3679,6 +3679,10 @@ function createInterproc(deps) {
           }
         }
       }
+      if (callOpts && callOpts.opaqueCallAssumptionId != null && prev.opaqueCallAssumptionId == null) {
+        prev.opaqueCallAssumptionId = callOpts.opaqueCallAssumptionId;
+        changed = true;
+      }
       if (changed) prev._dirty = true;
       return;
     }
@@ -3693,6 +3697,7 @@ function createInterproc(deps) {
       registrationLoc: loc,
       registrationPath: ctx.currentPath || null,
       opaqueFallback: !!opaqueFallback,
+      opaqueCallAssumptionId: (callOpts && callOpts.opaqueCallAssumptionId != null) ? callOpts.opaqueCallAssumptionId : null,
       native: nativeCallee,
       thisValue: cbThis,
       boundArgs,
@@ -3803,9 +3808,11 @@ function createInterproc(deps) {
         continue;
       }
       const typeName = (pi === 0 && cb.firstParamType) ? cb.firstParamType : null;
-      const paramKey = cb.fn.id + ':' + paramReg;
+      const paramKey = cb.fn.id + ':' + paramReg + (cb.opaqueFallback ? ':opq' : '');
       let aId;
-      if (!ctx._calledParamAssumptions.has(paramKey)) {
+      if (cb.opaqueFallback && cb.opaqueCallAssumptionId != null) {
+        aId = cb.opaqueCallAssumptionId;
+      } else if (!ctx._calledParamAssumptions.has(paramKey)) {
         // An entry point's caller is code outside the analysis: what it
         // passes is unknown, and walking with an untainted placeholder
         // can miss a flow that depends on it — a soundness assumption.
@@ -3817,12 +3824,18 @@ function createInterproc(deps) {
             cb.registrationLoc,
             { severity: 'soundness' }
           )
-          : ctx.assumptions.raise(
-            REASONS.UI_INTERACTION,
-            'callback argument is supplied by the runtime — walking with an Opaque placeholder' +
-              (typeName ? ' typed as ' + typeName : ''),
-            cb.registrationLoc
-          );
+          : cb.opaqueFallback
+            ? ctx.assumptions.raise(
+              REASONS.OPAQUE_CALL,
+              'callback argument is supplied by an unresolved/opaque callee — walking with an Opaque placeholder',
+              cb.registrationLoc
+            )
+            : ctx.assumptions.raise(
+              REASONS.UI_INTERACTION,
+              'callback argument is supplied by the runtime — walking with an Opaque placeholder' +
+                (typeName ? ' typed as ' + typeName : ''),
+              cb.registrationLoc
+            );
         aId = a.id;
         ctx._calledParamAssumptions.add(paramKey);
         ctx._calledParamAssumptionIds = ctx._calledParamAssumptionIds || Object.create(null);
@@ -13482,6 +13495,14 @@ function createInterproc(deps) {
       (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
        (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
     if (isUnknownCallable) {
+      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee);
+      const a = ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
+        loc,
+        { chain: chain.length > 0 ? chain : undefined }
+      );
+      chain.push(a.id);
       for (let ai = 0; ai < effArgs.length; ai++) {
         const av = effArgs[ai];
         if (!av) continue;
@@ -13491,19 +13512,14 @@ function createInterproc(deps) {
             native: target.native,
             thisValue: target.hasBoundThis ? target.thisValue : null,
             boundArgs: target.boundArgs,
+            opaqueCallAssumptionId: a.id,
           });
         }
       }
-      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee);
-      const a = ctx.assumptions.raise(
-        REASONS.OPAQUE_CALL,
-        'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
-        loc,
-        { chain: chain.length > 0 ? chain : undefined }
-      );
-      chain.push(a.id);
       recordCallTaintEscapes(ctx, state, syntheticInstr, loc, effCallee, effThis, effArgs,
         unresolvedCalleeReason(ctx, effCallee), a.id);
+      const argPool = effThis ? [effThis, ...effArgs] : effArgs;
+      state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
     }
     let retVal = D.opaque(chain, null, loc, reached.labels);
     if (effCallee && effCallee.kind === D.V.OPAQUE && effCallee.jsonOrProto &&

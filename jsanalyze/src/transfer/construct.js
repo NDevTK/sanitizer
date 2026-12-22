@@ -141,7 +141,7 @@ function createConstruct(deps) {
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
     recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell,
     writeHeapCell, initHeapCell, noteCodeFromData, tryCompileDynamicFunction, materializeCustomIterable,
-    coerceObjectToPrimitive, coerceTypedArrayWriteVal,
+    coerceObjectToPrimitive, coerceTypedArrayWriteVal, applyOpaqueCallArgEffects,
   } = deps;
 
   const TYPED_ARRAY_BPE = Object.freeze({
@@ -2523,7 +2523,11 @@ function createConstruct(deps) {
         (!ctorValue || ctorValue.kind === D.V.TOP || ctorValue.kind === D.V.BOTTOM ||
          (ctorValue.kind === D.V.OPAQUE && (!ctorValue.typeName || !hasOwn(ctx.typeDB.types || {}, ctorValue.typeName))))) {
       const reachedArgs = collectReachableHeapTaint(state, effectiveArgs);
-      if (reachedArgs.labels.size > 0) {
+      const hasMutableObjArg = effectiveArgs.some(av => av && D.disjunctVariants(av).some(v =>
+        v && v.kind === D.V.OBJECT && v.objId &&
+        !v.objId.startsWith('builtin:') && !v.objId.startsWith('dom:') && !v.objId.startsWith('env:')
+      ));
+      if (reachedArgs.labels.size > 0 || hasMutableObjArg) {
         if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue);
         const a = ctx.assumptions.raise(
           REASONS.OPAQUE_CALL,
@@ -2531,8 +2535,11 @@ function createConstruct(deps) {
           loc,
           { chain: reachedArgs.chainIds.length > 0 ? reachedArgs.chainIds : undefined }
         );
-        recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
-          unresolvedCalleeReason(ctx, ctorValue), a.id);
+        if (reachedArgs.labels.size > 0) {
+          recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
+            unresolvedCalleeReason(ctx, ctorValue), a.id);
+        }
+        state = applyOpaqueCallArgEffects(ctx, state, effectiveArgs, a.id, loc);
         thisRef = D.withAssumptionIds(D.withLabels(thisRef, reachedArgs.labels), reachedArgs.chainIds.concat([a.id]));
       }
     }

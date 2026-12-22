@@ -60,4 +60,9 @@ module.exports = Object.freeze({
   // Exceeding this falls back conservatively (preserving labels, types,
   // and coarse bounds) and raises an `unsolvable-math` assumption.
   ONEOF_PRODUCT_LIMIT: 1024,
+
+  // Maximum number of reachable mutable heap cells traversed when propagating
+  // an `opaque-call` assumption into objects passed to an unresolved callee.
+  // Exceeding this raises an explicit `heap-escape` assumption naming the bound.
+  OPAQUE_ARG_MUTATION_CELL_LIMIT: 64,
 });

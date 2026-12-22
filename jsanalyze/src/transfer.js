@@ -1047,19 +1047,6 @@ async function applyCall(ctx, state, instr) {
   //   2. Any argument's (and reachable heap field's) labels could flow to
   //      the return value AND any argument's assumption chain could carry
   //      forward.
-  const opaqueCbStart = (instr.methodName === 'call' || instr.methodName === 'apply') ? 1 : 0;
-  for (let ai = opaqueCbStart; ai < effectiveArgs.length; ai++) {
-    const av = effectiveArgs[ai];
-    if (!av) continue;
-    const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
-    for (const target of cbTargets) {
-      await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
-        native: target.native,
-        thisValue: target.hasBoundThis ? target.thisValue : null,
-        boundArgs: target.boundArgs,
-      });
-    }
-  }
   const reached = collectReachableHeapTaint(
     state, thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs
   );
@@ -1080,35 +1067,28 @@ async function applyCall(ctx, state, instr) {
     { chain: conservativeChain.length > 0 ? conservativeChain : undefined }
   );
   conservativeChain.push(a.id);
+  const opaqueCbStart = (instr.methodName === 'call' || instr.methodName === 'apply') ? 1 : 0;
+  for (let ai = opaqueCbStart; ai < effectiveArgs.length; ai++) {
+    const av = effectiveArgs[ai];
+    if (!av) continue;
+    const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
+    for (const target of cbTargets) {
+      await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
+        native: target.native,
+        thisValue: target.hasBoundThis ? target.thisValue : null,
+        boundArgs: target.boundArgs,
+        opaqueCallAssumptionId: a.id,
+      });
+    }
+  }
   // Tainted data handed to code outside the analysis is recorded as a
   // taint escape. A built-in member that merely lacks a model is not
   // "outside": its result keeps the taint and the flow continues.
   if (!unmodelledOwner) {
     recordCallTaintEscapes(ctx, state, instr, loc, callee, thisValue, effectiveArgs,
       unresolvedCalleeReason(ctx, callee), a.id);
-    if (state.heap) {
-      const argPool = thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs;
-      for (let ai = 0; ai < argPool.length; ai++) {
-        for (const av of D.disjunctVariants(argPool[ai])) {
-          if (!av || av.kind !== D.V.OBJECT || !av.objId) continue;
-          const ac = D.overlayGet(state.heap, av.objId);
-          if (ac && ac.kind === 'Array') {
-            const nf = Object.assign(Object.create(null), ac.fields || null);
-            nf.length = D.interval(0, Infinity, loc, undefined, true);
-            const nm = Object.assign(Object.create(null), ac.meta || null);
-            nm.lengthShrunk = D.concrete(true, 'boolean', loc);
-            nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
-            PRIM.noteArrayLengthShrunk(ctx);
-            const patched = Object.assign({}, ac, {
-              fields: Object.freeze(nf),
-              meta: Object.freeze(nm),
-            });
-            delete patched.denseBounded;
-            state = replaceHeapCell(state, av.objId, Object.freeze(patched), false);
-          }
-        }
-      }
-    }
+    const argPool = thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs;
+    state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
   }
   state = markMayThrow(state);
   let opaqueRet = D.opaque(conservativeChain, null, loc, conservativeLabels);
@@ -1278,6 +1258,7 @@ const {
   writeHeapMap,
   writeHeapField,
   writeHeapMeta,
+  applyOpaqueCallArgEffects,
   isArrayCell,
   inspectArrayCell,
   allocArrayFromValues,
@@ -1433,6 +1414,7 @@ const {
   'propLookupForVariant', 'writeHeapMeta',
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
+  'applyOpaqueCallArgEffects',
 ])));
 
 const {
@@ -1526,6 +1508,7 @@ const {
   'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
   'recordCallTaintEscapes', 'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'tryCompileDynamicFunction', 'materializeCustomIterable',
+  'applyOpaqueCallArgEffects',
   'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
 ])));
 

@@ -96,6 +96,29 @@ const tests = [
       assertEqual(csp.originOf('users'), null);
     },
   },
+  {
+    name: 'csp: warns when attacker-controlled input widens script-src to * or data:',
+    fn: async () => {
+      const pStar = await csp.derive(
+        'var s = document.createElement("script"); s.src = location.hash.slice(1); document.head.appendChild(s);'
+      );
+      assert(pStar['script-src'].includes('*'), 'script-src should include *');
+      const wStar = (pStar.warnings || []).find(w => w.code === 'tainted-csp-directive' && w.directive === 'script-src' && w.origin === '*');
+      assert(wStar && wStar.labels.includes('url'), 'expected tainted-csp-directive warning for script-src *: ' + JSON.stringify(pStar.warnings));
+
+      const pData = await csp.derive(
+        'var s = document.createElement("script"); s.src = "data:text/javascript," + location.hash.slice(1); document.head.appendChild(s);'
+      );
+      assert(pData['script-src'].includes('data:'), 'script-src should include data:');
+      const wData = (pData.warnings || []).find(w => w.code === 'tainted-csp-directive' && w.directive === 'script-src' && w.origin === 'data:');
+      assert(wData && wData.labels.includes('url'), 'expected tainted-csp-directive warning for script-src data:: ' + JSON.stringify(pData.warnings));
+
+      const pClean = await csp.derive(
+        'var s = document.createElement("script"); s.src = "https://cdn.example.com/a.js"; document.head.appendChild(s);'
+      );
+      assert(!(pClean.warnings || []).some(w => w.code === 'tainted-csp-directive'), 'clean static script-src must not emit tainted-csp-directive warning');
+    },
+  },
 ];
 
 module.exports = { tests };

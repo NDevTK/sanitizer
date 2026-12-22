@@ -1012,6 +1012,11 @@ module.exports = Object.freeze({
   // Exceeding this falls back conservatively (preserving labels, types,
   // and coarse bounds) and raises an `unsolvable-math` assumption.
   ONEOF_PRODUCT_LIMIT: 1024,
+
+  // Maximum number of reachable mutable heap cells traversed when propagating
+  // an `opaque-call` assumption into objects passed to an unresolved callee.
+  // Exceeding this raises an explicit `heap-escape` assumption naming the bound.
+  OPAQUE_ARG_MUTATION_CELL_LIMIT: 64,
 });
 
   };
@@ -22939,19 +22944,6 @@ async function applyCall(ctx, state, instr) {
   //   2. Any argument's (and reachable heap field's) labels could flow to
   //      the return value AND any argument's assumption chain could carry
   //      forward.
-  const opaqueCbStart = (instr.methodName === 'call' || instr.methodName === 'apply') ? 1 : 0;
-  for (let ai = opaqueCbStart; ai < effectiveArgs.length; ai++) {
-    const av = effectiveArgs[ai];
-    if (!av) continue;
-    const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
-    for (const target of cbTargets) {
-      await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
-        native: target.native,
-        thisValue: target.hasBoundThis ? target.thisValue : null,
-        boundArgs: target.boundArgs,
-      });
-    }
-  }
   const reached = collectReachableHeapTaint(
     state, thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs
   );
@@ -22972,35 +22964,28 @@ async function applyCall(ctx, state, instr) {
     { chain: conservativeChain.length > 0 ? conservativeChain : undefined }
   );
   conservativeChain.push(a.id);
+  const opaqueCbStart = (instr.methodName === 'call' || instr.methodName === 'apply') ? 1 : 0;
+  for (let ai = opaqueCbStart; ai < effectiveArgs.length; ai++) {
+    const av = effectiveArgs[ai];
+    if (!av) continue;
+    const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
+    for (const target of cbTargets) {
+      await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
+        native: target.native,
+        thisValue: target.hasBoundThis ? target.thisValue : null,
+        boundArgs: target.boundArgs,
+        opaqueCallAssumptionId: a.id,
+      });
+    }
+  }
   // Tainted data handed to code outside the analysis is recorded as a
   // taint escape. A built-in member that merely lacks a model is not
   // "outside": its result keeps the taint and the flow continues.
   if (!unmodelledOwner) {
     recordCallTaintEscapes(ctx, state, instr, loc, callee, thisValue, effectiveArgs,
       unresolvedCalleeReason(ctx, callee), a.id);
-    if (state.heap) {
-      const argPool = thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs;
-      for (let ai = 0; ai < argPool.length; ai++) {
-        for (const av of D.disjunctVariants(argPool[ai])) {
-          if (!av || av.kind !== D.V.OBJECT || !av.objId) continue;
-          const ac = D.overlayGet(state.heap, av.objId);
-          if (ac && ac.kind === 'Array') {
-            const nf = Object.assign(Object.create(null), ac.fields || null);
-            nf.length = D.interval(0, Infinity, loc, undefined, true);
-            const nm = Object.assign(Object.create(null), ac.meta || null);
-            nm.lengthShrunk = D.concrete(true, 'boolean', loc);
-            nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
-            PRIM.noteArrayLengthShrunk(ctx);
-            const patched = Object.assign({}, ac, {
-              fields: Object.freeze(nf),
-              meta: Object.freeze(nm),
-            });
-            delete patched.denseBounded;
-            state = replaceHeapCell(state, av.objId, Object.freeze(patched), false);
-          }
-        }
-      }
-    }
+    const argPool = thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs;
+    state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
   }
   state = markMayThrow(state);
   let opaqueRet = D.opaque(conservativeChain, null, loc, conservativeLabels);
@@ -23170,6 +23155,7 @@ const {
   writeHeapMap,
   writeHeapField,
   writeHeapMeta,
+  applyOpaqueCallArgEffects,
   isArrayCell,
   inspectArrayCell,
   allocArrayFromValues,
@@ -23325,6 +23311,7 @@ const {
   'propLookupForVariant', 'writeHeapMeta',
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
+  'applyOpaqueCallArgEffects',
 ])));
 
 const {
@@ -23418,6 +23405,7 @@ const {
   'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
   'recordCallTaintEscapes', 'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'tryCompileDynamicFunction', 'materializeCustomIterable',
+  'applyOpaqueCallArgEffects',
   'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
 ])));
 
@@ -68149,6 +68137,8 @@ module.exports = { createCast };
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
+const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = require('../bounds.js');
+const PRIM = require('./primitives.js');
 
 const DOM_POOL_CELL = 'dom:pool';
 const DOM_TEXT_WRITE_PROPS = new Set([
@@ -69067,6 +69057,116 @@ function createCells(deps) {
     return out;
   }
 
+  // Propagate an `opaque-call` assumption into every reachable mutable heap
+  // object passed as `this` or an argument to an unresolved callee: writable
+  // own fields and dynamic `computedWrite` join with an unlabelled opaque
+  // value carrying `assumptionId`, so subsequent reads are never projected as
+  // exact concrete values without the `opaque-call` assumption in their chain.
+  function applyOpaqueCallArgEffects(ctx, state, roots, assumptionId, loc) {
+    if (!state || !state.heap || assumptionId == null || !Array.isArray(roots) || roots.length === 0) {
+      return state;
+    }
+    const opqVal = D.opaque([assumptionId], null, loc);
+    const seenIds = new Set();
+    const queue = [];
+    const enqueueVal = (val) => {
+      if (!val || val.kind === D.V.BOTTOM) return;
+      for (const v of D.disjunctVariants(val)) {
+        if (!v || v.kind !== D.V.OBJECT || !v.objId) continue;
+        const oid = v.objId;
+        if (seenIds.has(oid)) continue;
+        if (oid.startsWith('builtin:') || oid.startsWith('dom:') || oid.startsWith('env:') ||
+            oid.startsWith('O:fn:') || oid.startsWith('O:bfn:') || oid.startsWith('O:cls:')) {
+          continue;
+        }
+        seenIds.add(oid);
+        queue.push(oid);
+      }
+    };
+    for (let i = 0; i < roots.length; i++) enqueueVal(roots[i]);
+    if (queue.length === 0) return state;
+
+    const prevHeap = state.heap;
+    const mutatedKeys = new Set();
+    let processed = 0;
+    let nextState = state;
+    let hitLimit = false;
+    while (queue.length > 0) {
+      if (processed >= OPAQUE_ARG_MUTATION_CELL_LIMIT) {
+        hitLimit = true;
+        break;
+      }
+      const oid = queue.shift();
+      const ac = D.overlayGet(nextState.heap, oid);
+      if (!ac) continue;
+      if (ac.isDomCell || ac.kind === 'ClosureCell' || ac.kind === 'Env' ||
+          ac.kind === 'ModuleNamespace' || ac.kind === 'RegExp' || ac.kind === 'Date' ||
+          ac.kind === 'Promise' || ac.kind === 'Function' || ac.kind === 'Generator') {
+        continue;
+      }
+      D.forEachCellValue(ac, enqueueVal);
+      if (ac.frozen) continue;
+      processed++;
+
+      const nf = Object.assign(Object.create(null), ac.fields || null);
+      if (ac.fields) {
+        for (const fk in ac.fields) {
+          if (ac.kind === 'Array' && fk === 'length') continue;
+          if (ac.nonWritable && ac.nonWritable.has(fk)) continue;
+          nf[fk] = D.join(ac.fields[fk], opqVal, ctx.typeDB);
+        }
+      }
+      const nm = Object.assign(Object.create(null), ac.meta || null);
+      if (!ac.nonExtensible && !ac.sealed) {
+        nm.computedWrite = nm.computedWrite ? D.join(nm.computedWrite, opqVal, ctx.typeDB) : opqVal;
+        nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
+      }
+      if (ac.kind === 'Array') {
+        nf.length = D.interval(0, Infinity, loc, undefined, true);
+        nm.lengthShrunk = D.concrete(true, 'boolean', loc);
+        nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
+        PRIM.noteArrayLengthShrunk(ctx);
+      }
+      const patched = Object.assign({}, ac, {
+        fields: Object.freeze(nf),
+        meta: Object.freeze(nm),
+      });
+      if (ac.kind === 'Array') delete patched.denseBounded;
+      if (ac.kind === 'Map') {
+        const nextMapVals = ac.mapVals ? Object.assign(Object.create(null), ac.mapVals) : null;
+        if (nextMapVals) {
+          for (const mk in nextMapVals) {
+            nextMapVals[mk] = D.join(nextMapVals[mk], opqVal, ctx.typeDB);
+          }
+          patched.mapVals = Object.freeze(nextMapVals);
+        }
+        patched.mapAnyVal = ac.mapAnyVal ? D.join(ac.mapAnyVal, opqVal, ctx.typeDB) : opqVal;
+      } else if (ac.kind === 'Set') {
+        patched.setAnyVal = ac.setAnyVal ? D.join(ac.setAnyVal, opqVal, ctx.typeDB) : opqVal;
+      }
+      nextState = replaceHeapCell(nextState, oid, Object.freeze(patched), false);
+      mutatedKeys.add(oid);
+    }
+    if (hitLimit && ctx && ctx.assumptions) {
+      ctx.assumptions.raise(
+        REASONS.HEAP_ESCAPE,
+        'opaque-call argument mutation traversal hit OPAQUE_ARG_MUTATION_CELL_LIMIT (' +
+          OPAQUE_ARG_MUTATION_CELL_LIMIT + ') — deeper reachable objects were not marked',
+        loc
+      );
+    }
+    if (mutatedKeys.size > 0) {
+      if (ctx) ctx._mutCount = (ctx._mutCount || 0) + 1;
+      if (nextState.dynIdx) {
+        const nextDyn = D.invalidateDynIdxForHeap(nextState.dynIdx, prevHeap, nextState.heap, mutatedKeys);
+        if (nextDyn !== nextState.dynIdx) {
+          nextState = Object.freeze(Object.assign({}, nextState, { dynIdx: nextDyn }));
+        }
+      }
+    }
+    return nextState;
+  }
+
   return {
     writeHeapCell,
     initHeapCell,
@@ -69074,6 +69174,7 @@ function createCells(deps) {
     writeHeapMap,
     writeHeapField,
     writeHeapMeta,
+    applyOpaqueCallArgEffects,
     isArrayCell,
     inspectArrayCell,
     allocArrayFromValues,
@@ -69263,7 +69364,7 @@ function createConstruct(deps) {
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
     recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell,
     writeHeapCell, initHeapCell, noteCodeFromData, tryCompileDynamicFunction, materializeCustomIterable,
-    coerceObjectToPrimitive, coerceTypedArrayWriteVal,
+    coerceObjectToPrimitive, coerceTypedArrayWriteVal, applyOpaqueCallArgEffects,
   } = deps;
 
   const TYPED_ARRAY_BPE = Object.freeze({
@@ -71645,7 +71746,11 @@ function createConstruct(deps) {
         (!ctorValue || ctorValue.kind === D.V.TOP || ctorValue.kind === D.V.BOTTOM ||
          (ctorValue.kind === D.V.OPAQUE && (!ctorValue.typeName || !hasOwn(ctx.typeDB.types || {}, ctorValue.typeName))))) {
       const reachedArgs = collectReachableHeapTaint(state, effectiveArgs);
-      if (reachedArgs.labels.size > 0) {
+      const hasMutableObjArg = effectiveArgs.some(av => av && D.disjunctVariants(av).some(v =>
+        v && v.kind === D.V.OBJECT && v.objId &&
+        !v.objId.startsWith('builtin:') && !v.objId.startsWith('dom:') && !v.objId.startsWith('env:')
+      ));
+      if (reachedArgs.labels.size > 0 || hasMutableObjArg) {
         if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue);
         const a = ctx.assumptions.raise(
           REASONS.OPAQUE_CALL,
@@ -71653,8 +71758,11 @@ function createConstruct(deps) {
           loc,
           { chain: reachedArgs.chainIds.length > 0 ? reachedArgs.chainIds : undefined }
         );
-        recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
-          unresolvedCalleeReason(ctx, ctorValue), a.id);
+        if (reachedArgs.labels.size > 0) {
+          recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
+            unresolvedCalleeReason(ctx, ctorValue), a.id);
+        }
+        state = applyOpaqueCallArgEffects(ctx, state, effectiveArgs, a.id, loc);
         thisRef = D.withAssumptionIds(D.withLabels(thisRef, reachedArgs.labels), reachedArgs.chainIds.concat([a.id]));
       }
     }
@@ -79232,7 +79340,7 @@ function createInterproc(deps) {
     resolveProxyChain, propLookupForVariant, writeHeapMeta,
     valueStaysInJsonClosure, protoCellStaysInJsonClosure, cellHasCustomProtoForMeta,
     resolveOwnKeyRefToken, resolveSummaryArrRegToken, canonicalSregRoot, isObjIdDeadGarbage,
-    implicitCallInstr,
+    implicitCallInstr, applyOpaqueCallArgEffects,
   } = deps;
 
   // --- SetProp / SetIndex / SetGlobal -------------------------------------
@@ -80293,6 +80401,10 @@ function createInterproc(deps) {
           }
         }
       }
+      if (callOpts && callOpts.opaqueCallAssumptionId != null && prev.opaqueCallAssumptionId == null) {
+        prev.opaqueCallAssumptionId = callOpts.opaqueCallAssumptionId;
+        changed = true;
+      }
       if (changed) prev._dirty = true;
       return;
     }
@@ -80307,6 +80419,7 @@ function createInterproc(deps) {
       registrationLoc: loc,
       registrationPath: ctx.currentPath || null,
       opaqueFallback: !!opaqueFallback,
+      opaqueCallAssumptionId: (callOpts && callOpts.opaqueCallAssumptionId != null) ? callOpts.opaqueCallAssumptionId : null,
       native: nativeCallee,
       thisValue: cbThis,
       boundArgs,
@@ -80417,9 +80530,11 @@ function createInterproc(deps) {
         continue;
       }
       const typeName = (pi === 0 && cb.firstParamType) ? cb.firstParamType : null;
-      const paramKey = cb.fn.id + ':' + paramReg;
+      const paramKey = cb.fn.id + ':' + paramReg + (cb.opaqueFallback ? ':opq' : '');
       let aId;
-      if (!ctx._calledParamAssumptions.has(paramKey)) {
+      if (cb.opaqueFallback && cb.opaqueCallAssumptionId != null) {
+        aId = cb.opaqueCallAssumptionId;
+      } else if (!ctx._calledParamAssumptions.has(paramKey)) {
         // An entry point's caller is code outside the analysis: what it
         // passes is unknown, and walking with an untainted placeholder
         // can miss a flow that depends on it — a soundness assumption.
@@ -80431,12 +80546,18 @@ function createInterproc(deps) {
             cb.registrationLoc,
             { severity: 'soundness' }
           )
-          : ctx.assumptions.raise(
-            REASONS.UI_INTERACTION,
-            'callback argument is supplied by the runtime — walking with an Opaque placeholder' +
-              (typeName ? ' typed as ' + typeName : ''),
-            cb.registrationLoc
-          );
+          : cb.opaqueFallback
+            ? ctx.assumptions.raise(
+              REASONS.OPAQUE_CALL,
+              'callback argument is supplied by an unresolved/opaque callee — walking with an Opaque placeholder',
+              cb.registrationLoc
+            )
+            : ctx.assumptions.raise(
+              REASONS.UI_INTERACTION,
+              'callback argument is supplied by the runtime — walking with an Opaque placeholder' +
+                (typeName ? ' typed as ' + typeName : ''),
+              cb.registrationLoc
+            );
         aId = a.id;
         ctx._calledParamAssumptions.add(paramKey);
         ctx._calledParamAssumptionIds = ctx._calledParamAssumptionIds || Object.create(null);
@@ -90096,6 +90217,14 @@ function createInterproc(deps) {
       (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
        (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
     if (isUnknownCallable) {
+      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee);
+      const a = ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
+        loc,
+        { chain: chain.length > 0 ? chain : undefined }
+      );
+      chain.push(a.id);
       for (let ai = 0; ai < effArgs.length; ai++) {
         const av = effArgs[ai];
         if (!av) continue;
@@ -90105,19 +90234,14 @@ function createInterproc(deps) {
             native: target.native,
             thisValue: target.hasBoundThis ? target.thisValue : null,
             boundArgs: target.boundArgs,
+            opaqueCallAssumptionId: a.id,
           });
         }
       }
-      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee);
-      const a = ctx.assumptions.raise(
-        REASONS.OPAQUE_CALL,
-        'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
-        loc,
-        { chain: chain.length > 0 ? chain : undefined }
-      );
-      chain.push(a.id);
       recordCallTaintEscapes(ctx, state, syntheticInstr, loc, effCallee, effThis, effArgs,
         unresolvedCalleeReason(ctx, effCallee), a.id);
+      const argPool = effThis ? [effThis, ...effArgs] : effArgs;
+      state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
     }
     let retVal = D.opaque(chain, null, loc, reached.labels);
     if (effCallee && effCallee.kind === D.V.OPAQUE && effCallee.jsonOrProto &&
@@ -135943,6 +136067,46 @@ async function derive(input, options) {
 
   const needsUnsafeInline = needsUnsafeInlineScript || needsUnsafeInlineStyle || hasLegacyHtmlWrite;
 
+  // Warn when attacker-controlled input widens an active-code or base-URL
+  // directive to a wildcard or dangerous scheme (`*`, `data:`, `blob:`,
+  // `filesystem:`): the derived policy permits execution of the page as-is,
+  // but offers no XSS protection until the dynamic URL in code is fixed.
+  const securityWarnings = [];
+  const TAINT_WARN_DIRS = ['script-src', 'object-src', 'base-uri', 'worker-src'];
+  const TAINT_WARN_ORIGINS = new Set(['*', 'data:', 'blob:', 'filesystem:']);
+  for (const dir of TAINT_WARN_DIRS) {
+    const entries = sources[dir];
+    if (!Array.isArray(entries) || entries.length === 0) continue;
+    const byOrigin = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || !TAINT_WARN_ORIGINS.has(entry.origin)) continue;
+      if (!Array.isArray(entry.labels) || entry.labels.length === 0) continue;
+      let rec = byOrigin.get(entry.origin);
+      if (!rec) {
+        rec = { labels: new Set(), site: entry.site || null };
+        byOrigin.set(entry.origin, rec);
+      }
+      for (let li = 0; li < entry.labels.length; li++) rec.labels.add(entry.labels[li]);
+    }
+    for (const [origin, rec] of byOrigin) {
+      const labels = Array.from(rec.labels).sort();
+      securityWarnings.push({
+        severity: 'warning',
+        code: 'tainted-csp-directive',
+        directive: dir,
+        origin,
+        labels,
+        site: rec.site,
+        message: '`' + dir + '` includes `' + origin + '` derived from attacker-controlled input (' +
+          labels.join(', ') + ') — this policy offers no XSS protection for that sink; ' +
+          'constrain or fix the dynamic URL in code rather than relaxing CSP',
+      });
+    }
+  }
+  const baseWarnings = Array.isArray(trace.warnings) ? trace.warnings : [];
+  const allWarnings = securityWarnings.length > 0 ? baseWarnings.concat(securityWarnings) : baseWarnings;
+
   const policy = {
     schemaVersion: '1',
     'default-src':     Array.from(defaultSrc).sort(),
@@ -135964,7 +136128,7 @@ async function derive(input, options) {
     'report-unsafe-eval':          needsUnsafeEval,
     meta: { sources },
     partial:  trace.partial,
-    warnings: trace.warnings,
+    warnings: allWarnings,
   };
   if (manifestSrc.size > 0) {
     manifestSrc.add("'self'");
@@ -136011,7 +136175,10 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (locked) {
               if (locked !== "'self'") {
                 set.add(locked);
-                sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+                const lbls = V.labels(x);
+                sources.push(lbls.length > 0
+                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
+                  : { origin: locked, site, source: 'strPattern.prefix' });
               }
               return;
             }
@@ -136030,7 +136197,10 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (locked) {
               if (locked !== "'self'") {
                 set.add(locked);
-                sources.push({ origin: locked, site, source: 'strPattern.prefix' });
+                const lbls = V.labels(x);
+                sources.push(lbls.length > 0
+                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
+                  : { origin: locked, site, source: 'strPattern.prefix' });
               }
               return;
             }
@@ -136041,7 +136211,10 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (locked) {
               if (locked !== "'self'") {
                 set.add(locked);
-                sources.push({ origin: locked, site, source: 'formula.prefix' });
+                const lbls = V.labels(x);
+                sources.push(lbls.length > 0
+                  ? { origin: locked, site, source: 'formula.prefix', labels: lbls }
+                  : { origin: locked, site, source: 'formula.prefix' });
               }
               return;
             }

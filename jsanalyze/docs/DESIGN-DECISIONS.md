@@ -866,6 +866,7 @@ the same contract — hitting it falls back to the conservative result
 | `SPLIT_SYMBOLIC_PIECES` | leading `split` pieces that get their own SMT symbol | later pieces are tainted elements without a symbol |
 | `WITNESS_DECODER_NESTING_LIMIT` | decoder / virtual-root nesting peeled by the PoC witness solver | witness status `unknown`; never affects which flows are reported |
 | `ONEOF_PRODUCT_LIMIT` | cardinality of a `OneOf × OneOf` cartesian product in binary operators (`transfer/operators.js`) | conservative fallback (preserving labels/types/bounds); `unsolvable-math` assumption naming it |
+| `OPAQUE_ARG_MUTATION_CELL_LIMIT` | reachable mutable heap cells traversed when propagating an `opaque-call` assumption into argument objects (`transfer/cells.js`) | deeper cells left unmarked; `heap-escape` assumption naming it |
 
 Branch refinement of `&&` / `||` chains has no nesting cap any more: it
 is driven by an explicit stack.

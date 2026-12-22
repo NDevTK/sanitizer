@@ -13,6 +13,8 @@
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
+const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = require('../bounds.js');
+const PRIM = require('./primitives.js');
 
 const DOM_POOL_CELL = 'dom:pool';
 const DOM_TEXT_WRITE_PROPS = new Set([
@@ -931,6 +933,116 @@ function createCells(deps) {
     return out;
   }
 
+  // Propagate an `opaque-call` assumption into every reachable mutable heap
+  // object passed as `this` or an argument to an unresolved callee: writable
+  // own fields and dynamic `computedWrite` join with an unlabelled opaque
+  // value carrying `assumptionId`, so subsequent reads are never projected as
+  // exact concrete values without the `opaque-call` assumption in their chain.
+  function applyOpaqueCallArgEffects(ctx, state, roots, assumptionId, loc) {
+    if (!state || !state.heap || assumptionId == null || !Array.isArray(roots) || roots.length === 0) {
+      return state;
+    }
+    const opqVal = D.opaque([assumptionId], null, loc);
+    const seenIds = new Set();
+    const queue = [];
+    const enqueueVal = (val) => {
+      if (!val || val.kind === D.V.BOTTOM) return;
+      for (const v of D.disjunctVariants(val)) {
+        if (!v || v.kind !== D.V.OBJECT || !v.objId) continue;
+        const oid = v.objId;
+        if (seenIds.has(oid)) continue;
+        if (oid.startsWith('builtin:') || oid.startsWith('dom:') || oid.startsWith('env:') ||
+            oid.startsWith('O:fn:') || oid.startsWith('O:bfn:') || oid.startsWith('O:cls:')) {
+          continue;
+        }
+        seenIds.add(oid);
+        queue.push(oid);
+      }
+    };
+    for (let i = 0; i < roots.length; i++) enqueueVal(roots[i]);
+    if (queue.length === 0) return state;
+
+    const prevHeap = state.heap;
+    const mutatedKeys = new Set();
+    let processed = 0;
+    let nextState = state;
+    let hitLimit = false;
+    while (queue.length > 0) {
+      if (processed >= OPAQUE_ARG_MUTATION_CELL_LIMIT) {
+        hitLimit = true;
+        break;
+      }
+      const oid = queue.shift();
+      const ac = D.overlayGet(nextState.heap, oid);
+      if (!ac) continue;
+      if (ac.isDomCell || ac.kind === 'ClosureCell' || ac.kind === 'Env' ||
+          ac.kind === 'ModuleNamespace' || ac.kind === 'RegExp' || ac.kind === 'Date' ||
+          ac.kind === 'Promise' || ac.kind === 'Function' || ac.kind === 'Generator') {
+        continue;
+      }
+      D.forEachCellValue(ac, enqueueVal);
+      if (ac.frozen) continue;
+      processed++;
+
+      const nf = Object.assign(Object.create(null), ac.fields || null);
+      if (ac.fields) {
+        for (const fk in ac.fields) {
+          if (ac.kind === 'Array' && fk === 'length') continue;
+          if (ac.nonWritable && ac.nonWritable.has(fk)) continue;
+          nf[fk] = D.join(ac.fields[fk], opqVal, ctx.typeDB);
+        }
+      }
+      const nm = Object.assign(Object.create(null), ac.meta || null);
+      if (!ac.nonExtensible && !ac.sealed) {
+        nm.computedWrite = nm.computedWrite ? D.join(nm.computedWrite, opqVal, ctx.typeDB) : opqVal;
+        nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
+      }
+      if (ac.kind === 'Array') {
+        nf.length = D.interval(0, Infinity, loc, undefined, true);
+        nm.lengthShrunk = D.concrete(true, 'boolean', loc);
+        nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
+        PRIM.noteArrayLengthShrunk(ctx);
+      }
+      const patched = Object.assign({}, ac, {
+        fields: Object.freeze(nf),
+        meta: Object.freeze(nm),
+      });
+      if (ac.kind === 'Array') delete patched.denseBounded;
+      if (ac.kind === 'Map') {
+        const nextMapVals = ac.mapVals ? Object.assign(Object.create(null), ac.mapVals) : null;
+        if (nextMapVals) {
+          for (const mk in nextMapVals) {
+            nextMapVals[mk] = D.join(nextMapVals[mk], opqVal, ctx.typeDB);
+          }
+          patched.mapVals = Object.freeze(nextMapVals);
+        }
+        patched.mapAnyVal = ac.mapAnyVal ? D.join(ac.mapAnyVal, opqVal, ctx.typeDB) : opqVal;
+      } else if (ac.kind === 'Set') {
+        patched.setAnyVal = ac.setAnyVal ? D.join(ac.setAnyVal, opqVal, ctx.typeDB) : opqVal;
+      }
+      nextState = replaceHeapCell(nextState, oid, Object.freeze(patched), false);
+      mutatedKeys.add(oid);
+    }
+    if (hitLimit && ctx && ctx.assumptions) {
+      ctx.assumptions.raise(
+        REASONS.HEAP_ESCAPE,
+        'opaque-call argument mutation traversal hit OPAQUE_ARG_MUTATION_CELL_LIMIT (' +
+          OPAQUE_ARG_MUTATION_CELL_LIMIT + ') — deeper reachable objects were not marked',
+        loc
+      );
+    }
+    if (mutatedKeys.size > 0) {
+      if (ctx) ctx._mutCount = (ctx._mutCount || 0) + 1;
+      if (nextState.dynIdx) {
+        const nextDyn = D.invalidateDynIdxForHeap(nextState.dynIdx, prevHeap, nextState.heap, mutatedKeys);
+        if (nextDyn !== nextState.dynIdx) {
+          nextState = Object.freeze(Object.assign({}, nextState, { dynIdx: nextDyn }));
+        }
+      }
+    }
+    return nextState;
+  }
+
   return {
     writeHeapCell,
     initHeapCell,
@@ -938,6 +1050,7 @@ function createCells(deps) {
     writeHeapMap,
     writeHeapField,
     writeHeapMeta,
+    applyOpaqueCallArgEffects,
     isArrayCell,
     inspectArrayCell,
     allocArrayFromValues,
