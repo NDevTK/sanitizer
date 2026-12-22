@@ -1772,9 +1772,9 @@ function createInterproc(deps) {
         return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
       }
     }
-    if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx._promiseResolveBoxes) {
+    if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
       const isReject = !effCallee._promiseResolveToken;
-      const box = ctx._promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
+      const box = ctx.events.promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
       if (box) {
         state = await settlePromiseBox(ctx, state, instr, box, isReject,
           effArgs[0] || D.concrete(undefined, undefined, loc), loc);

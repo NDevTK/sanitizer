@@ -852,12 +852,30 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     refinementEpoch: new WeakMap(),
   });
 
+  // Sealed callback, event, channel & promise registries (replaces 13 flat ctx._* fields).
+  const events = Object.seal({
+    registeredCallbacks: [],
+    registeredCallbackKeys: new Set(),
+    registeredCallbackBySite: new Map(),
+    registeredCallbackByBaseSite: new Map(),
+    entryClassesDone: new Set(),
+    promiseResolveBoxes: new Map(),
+    awaitReads: null,
+    channelListeners: new Map(),
+    channelMessages: new Map(),
+    channelFired: new Set(),
+    customEventListeners: new Map(),
+    dispatchedEvents: new Map(),
+    dispatchedFired: new Set(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
     outputs,
     dedup,
     gens,
+    events,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -947,20 +965,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
 
     // 6. Whole-program runtime tables, registries & caches
     _invokedFns: new Set(),
-    _registeredCallbacks: [],
-    _registeredCallbackKeys: new Set(),
-    _registeredCallbackBySite: new Map(),
-    _registeredCallbackByBaseSite: new Map(),
     _syncInvokedZeroArgFns: new Set(),
-    _entryClassesDone: new Set(),
-    _promiseResolveBoxes: new Map(),
-    _awaitReads: [],
-    _channelListeners: new Map(),
-    _channelMessages: new Map(),
-    _channelFired: new Set(),
-    _customEventListeners: new Map(),
-    _dispatchedEvents: new Map(),
-    _dispatchedFired: new Set(),
     _generatorMeta: new Map(),
     _escapedObjIds: new Set(),
     _escapedArgsIds: new Set(),

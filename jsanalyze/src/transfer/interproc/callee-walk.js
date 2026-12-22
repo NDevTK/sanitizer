@@ -96,7 +96,7 @@ async function runCalleeWalkAndFixpoint(args) {
   let flowsChangedBefore = ctx._flowChangedCount || 0;
   let taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   let innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
-  let cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+  let cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
   let pathObsBefore = ctx._pathObsSeq || 0;
   let pathPrunedBefore = ctx._pathPrunedSeq || 0;
   let sinkObsBefore = ctx._sinkObsSeq || 0;
@@ -444,7 +444,7 @@ async function runCalleeWalkAndFixpoint(args) {
       flowsChangedBefore = ctx._flowChangedCount || 0;
       taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
       innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
-      cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       pathObsBefore = ctx._pathObsSeq || 0;
       pathPrunedBefore = ctx._pathPrunedSeq || 0;
       sinkObsBefore = ctx._sinkObsSeq || 0;
@@ -593,7 +593,7 @@ async function runCalleeWalkAndFixpoint(args) {
   const flowsChangedAfter = ctx._flowChangedCount || 0;
   const taintEscapesAfter = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   const innerHtmlAfter = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
-  const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+  const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
   let rawExitHeap = (calleeResult && calleeResult.exitState)
     ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
     : null;
@@ -973,11 +973,11 @@ async function runCalleeWalkAndFixpoint(args) {
           }
         }
       }
-      if (ctx._dispatchedEvents && ctx._dispatchedEvents.size > 0) {
-        for (const evVal of ctx._dispatchedEvents.values()) scanLiveVal(evVal);
+      if (ctx.events.dispatchedEvents.size > 0) {
+        for (const evVal of ctx.events.dispatchedEvents.values()) scanLiveVal(evVal);
       }
-      if (ctx._channelMessages && ctx._channelMessages.size > 0) {
-        for (const msgList of ctx._channelMessages.values()) {
+      if (ctx.events.channelMessages.size > 0) {
+        for (const msgList of ctx.events.channelMessages.values()) {
           if (Array.isArray(msgList)) {
             for (let mi = 0; mi < msgList.length; mi++) scanLiveVal(msgList[mi]);
           }

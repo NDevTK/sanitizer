@@ -24001,9 +24001,9 @@ async function applyCall(ctx, state, instr) {
 
   // Synthetic `resolve(val)` / `reject(err)` tokens created by
   // `new Promise(executor)` or `Promise.withResolvers()`.
-  if (callee && (callee._promiseResolveToken || callee._promiseRejectToken) && ctx._promiseResolveBoxes) {
+  if (callee && (callee._promiseResolveToken || callee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
     const isReject = !callee._promiseResolveToken;
-    const box = ctx._promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
+    const box = ctx.events.promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
     if (box) {
       state = await settlePromiseBox(ctx, state, instr, box, isReject,
         effectiveArgs[0] || D.concrete(undefined, undefined, loc), loc);
@@ -64410,12 +64410,30 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     refinementEpoch: new WeakMap(),
   });
 
+  // Sealed callback, event, channel & promise registries (replaces 13 flat ctx._* fields).
+  const events = Object.seal({
+    registeredCallbacks: [],
+    registeredCallbackKeys: new Set(),
+    registeredCallbackBySite: new Map(),
+    registeredCallbackByBaseSite: new Map(),
+    entryClassesDone: new Set(),
+    promiseResolveBoxes: new Map(),
+    awaitReads: null,
+    channelListeners: new Map(),
+    channelMessages: new Map(),
+    channelFired: new Set(),
+    customEventListeners: new Map(),
+    dispatchedEvents: new Map(),
+    dispatchedFired: new Set(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
     outputs,
     dedup,
     gens,
+    events,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -64505,20 +64523,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
 
     // 6. Whole-program runtime tables, registries & caches
     _invokedFns: new Set(),
-    _registeredCallbacks: [],
-    _registeredCallbackKeys: new Set(),
-    _registeredCallbackBySite: new Map(),
-    _registeredCallbackByBaseSite: new Map(),
     _syncInvokedZeroArgFns: new Set(),
-    _entryClassesDone: new Set(),
-    _promiseResolveBoxes: new Map(),
-    _awaitReads: [],
-    _channelListeners: new Map(),
-    _channelMessages: new Map(),
-    _channelFired: new Set(),
-    _customEventListeners: new Map(),
-    _dispatchedEvents: new Map(),
-    _dispatchedFired: new Set(),
     _generatorMeta: new Map(),
     _escapedObjIds: new Set(),
     _escapedArgsIds: new Set(),
@@ -66794,7 +66799,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   const savedDomMut = ctx.domMutations;
   const savedDomMutByKey = ctx.dedup.domMutationsByKey;
   const savedAssumptions = ctx.assumptions;
-  const savedCbs = ctx._registeredCallbacks;
+  const savedCbs = ctx.events.registeredCallbacks;
   const savedStrLits = ctx.stringLiterals;
   const savedStrLitKeys = ctx.dedup.stringLiteralKeys;
   const uncalledCalls = [];
@@ -66803,7 +66808,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
     ctx.domMutations = [];
     ctx.dedup.domMutationsByKey = new Map();
     ctx.assumptions = new AssumptionTracker();
-    ctx._registeredCallbacks = [];
+    ctx.events.registeredCallbacks = [];
     ctx.stringLiterals = [];
     ctx.dedup.stringLiteralKeys = new Set();
     for (const ufn of module.functions) {
@@ -66848,7 +66853,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
     ctx.domMutations = savedDomMut;
     ctx.dedup.domMutationsByKey = savedDomMutByKey;
     ctx.assumptions = savedAssumptions;
-    ctx._registeredCallbacks = savedCbs;
+    ctx.events.registeredCallbacks = savedCbs;
     ctx.stringLiterals = savedStrLits;
     ctx.dedup.stringLiteralKeys = savedStrLitKeys;
   }
@@ -66870,12 +66875,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   let topPass = 0;
   for (;;) {
     topPass++;
-    ctx._awaitReads = null;
+    ctx.events.awaitReads = null;
     ctx._callbackFixpointWidening = topPass > 1;
     // Pass 0: module top. During this walk, every callback
     // registration (addEventListener, .then, setTimeout-
     // with-function, etc.) records a CallbackRegistration on
-    // ctx._registeredCallbacks — but walkCallback no longer
+    // ctx.events.registeredCallbacks — but walkCallback no longer
     // WALKS the callback here. The fixpoint loop below walks
     // every registered callback repeatedly against the
     // accumulated post-top heap until the global state stops
@@ -66960,7 +66965,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         );
       }
     }
-    const callbacks = ctx._registeredCallbacks || [];
+    const callbacks = ctx.events.registeredCallbacks || [];
     if (callbacks.length > 0 && persistedState && !(ctx.budget && ctx.budget.exceeded)) {
       // Prune dead module.top temporaries once before entering the callback loop
       // so individual non-allocating callbacks do not repeat a full-heap GC scan.
@@ -73944,7 +73949,7 @@ function createConstruct(deps) {
     }
 
     const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
-    const callbacksBefore = ctx && ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+    const callbacksBefore = ctx && ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
   
     let lastExitState = null;
     let lastExitVariants = null;
@@ -74308,7 +74313,7 @@ function createConstruct(deps) {
         _sameValRegPairs: null,
       });
       const flowsBefore = ctx._flowEmitCount || 0;
-      const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      const cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const pathObsBefore = ctx._pathObsSeq || 0;
       let calleeResult;
       try {
@@ -74356,7 +74361,7 @@ function createConstruct(deps) {
         ? computeCtorReturn(fn, calleeResult.exitState)
         : null;
       const flowsAfter = ctx._flowEmitCount || 0;
-      const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const postEp = snapshotEpochs(ctx);
       if (ctorCacheAllowed && calleeResult && calleeResult.exitState &&
           flowsAfter === flowsBefore && cbsAfter === cbsBefore &&
@@ -74561,7 +74566,7 @@ function createConstruct(deps) {
     // distinct shapes into one cell with `maybeAbsentFields`.
     if (!existedBefore && resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === objId &&
         lastExitState && lastExitVariants && lastExitVariants.length > 1 &&
-        !(ctx && ctx._registeredCallbacks && ctx._registeredCallbacks.length !== callbacksBefore)) {
+        !(ctx && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length !== callbacksBefore)) {
       const shapeGroups = new Map();
       let allHaveCell = true;
       for (let vi = 0; vi < lastExitVariants.length; vi++) {
@@ -75573,7 +75578,7 @@ function snapshotEpochs(ctx) {
   const mutSeq = ctx._mutSeq || 0;
   const mutCount = ctx._mutCount || 0;
   const tamperEpoch = ctx._tamperEpoch || 0;
-  const hasPromiseBoxes = !!(ctx._promiseResolveBoxes && ctx._promiseResolveBoxes.size > 0);
+  const hasPromiseBoxes = !!(ctx.events && ctx.events.promiseResolveBoxes.size > 0);
   const promiseEpoch = hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0;
   const flowEmitCount = ctx._flowEmitCount || 0;
   const builtinProtoTouched = !!ctx._builtinProtoTouched;
@@ -80542,9 +80547,9 @@ function createInterproc(deps) {
         return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
       }
     }
-    if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx._promiseResolveBoxes) {
+    if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
       const isReject = !effCallee._promiseResolveToken;
-      const box = ctx._promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
+      const box = ctx.events.promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
       if (box) {
         state = await settlePromiseBox(ctx, state, instr, box, isReject,
           effArgs[0] || D.concrete(undefined, undefined, loc), loc);
@@ -83803,7 +83808,7 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
       if (valueMentionsObjId(ctx._currentGeneratorYields[gi], objId)) return false;
     }
   }
-  const cbs = ctx._registeredCallbacks;
+  const cbs = ctx.events.registeredCallbacks;
   if (Array.isArray(cbs) && cbs.length > 0) {
     for (let ci = 0; ci < cbs.length; ci++) {
       const cb = cbs[ci];
@@ -106360,18 +106365,17 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           }
         }
         if (!evType) continue;
-        if (!ctx._dispatchedEvents) ctx._dispatchedEvents = new Map();
-        const prevEv = ctx._dispatchedEvents.get(evType);
-        ctx._dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
-        if (ctx._customEventListeners && ctx._customEventListeners.has(evType)) {
-          if (!ctx._dispatchedFired) ctx._dispatchedFired = new Set();
-          const listeners = ctx._customEventListeners.get(evType);
+        const evs = ctx.events;
+        const prevEv = evs.dispatchedEvents.get(evType);
+        evs.dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
+        if (evs.customEventListeners.has(evType)) {
+          const listeners = evs.customEventListeners.get(evType);
           const evFp = D.valueFingerprint(evVar) + detailFp;
           for (let li = 0; li < listeners.length; li++) {
             const item = listeners[li];
             const fireKey = evType + ':' + item.cb.functionId + ':' + evFp;
-            if (ctx._dispatchedFired.has(fireKey)) continue;
-            ctx._dispatchedFired.add(fireKey);
+            if (evs.dispatchedFired.has(fireKey)) continue;
+            evs.dispatchedFired.add(fireKey);
             const r = await invokeCalleeValue(
               ctx, state, item.instr || instr, item.cb,
               item.thisValue || tv || D.concrete(undefined, undefined, loc),
@@ -106421,21 +106425,20 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
         }
         const fp = D.valueFingerprint(payload);
-        if (!ctx._channelMessages) ctx._channelMessages = new Map();
-        let msgList = ctx._channelMessages.get(targetChanKey);
-        if (!msgList) { msgList = []; ctx._channelMessages.set(targetChanKey, msgList); }
+        const evs = ctx.events;
+        let msgList = evs.channelMessages.get(targetChanKey);
+        if (!msgList) { msgList = []; evs.channelMessages.set(targetChanKey, msgList); }
         if (!msgList.some(entry => entry.senderObjId === tv.objId && entry.fp === fp)) {
           msgList.push({ evRef, senderObjId: tv.objId, fp });
         }
-        if (ctx._channelListeners && ctx._channelListeners.has(targetChanKey)) {
-          if (!ctx._channelFired) ctx._channelFired = new Set();
-          const listeners = ctx._channelListeners.get(targetChanKey);
+        if (evs.channelListeners.has(targetChanKey)) {
+          const listeners = evs.channelListeners.get(targetChanKey);
           for (let li = 0; li < listeners.length; li++) {
             const item = listeners[li];
             if (isBroadcast && item.ownerObjId === tv.objId) continue;
             const fireKey = targetChanKey + ':' + item.cb.functionId + ':' + fp;
-            if (ctx._channelFired.has(fireKey)) continue;
-            ctx._channelFired.add(fireKey);
+            if (evs.channelFired.has(fireKey)) continue;
+            evs.channelFired.add(fireKey);
             const r = await invokeCalleeValue(
               ctx, state, item.instr || instr, item.cb,
               item.thisValue || D.concrete(undefined, undefined, loc),
@@ -109518,21 +109521,20 @@ function createCallbackHelpers(deps, hooks) {
 
   async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue) {
     if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
-    if (!ctx._channelListeners) ctx._channelListeners = new Map();
-    let list = ctx._channelListeners.get(chanInfo.key);
-    if (!list) { list = []; ctx._channelListeners.set(chanInfo.key, list); }
+    const evs = ctx.events;
+    let list = evs.channelListeners.get(chanInfo.key);
+    if (!list) { list = []; evs.channelListeners.set(chanInfo.key, list); }
     if (!list.some(item => item.cb.functionId === cb.functionId && item.ownerObjId === chanInfo.ownerObjId)) {
       list.push({ cb, loc, instr: instr || null, thisValue: thisValue || null, ownerObjId: chanInfo.ownerObjId });
     }
-    if (ctx._channelMessages && ctx._channelMessages.has(chanInfo.key)) {
-      if (!ctx._channelFired) ctx._channelFired = new Set();
-      const msgs = ctx._channelMessages.get(chanInfo.key);
+    if (evs.channelMessages.has(chanInfo.key)) {
+      const msgs = evs.channelMessages.get(chanInfo.key);
       for (let mi = 0; mi < msgs.length; mi++) {
         const msg = msgs[mi];
         if (chanInfo.isBroadcast && msg.senderObjId === chanInfo.ownerObjId) continue;
         const fireKey = chanInfo.key + ':' + cb.functionId + ':' + msg.fp;
-        if (ctx._channelFired.has(fireKey)) continue;
-        ctx._channelFired.add(fireKey);
+        if (evs.channelFired.has(fireKey)) continue;
+        evs.channelFired.add(fireKey);
         const r = await invokeCalleeValue(
           ctx, state, instr || { _id: 'ch_ev' }, cb,
           thisValue || D.concrete(undefined, undefined, loc),
@@ -109815,14 +109817,14 @@ function createCallbackHelpers(deps, hooks) {
               await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv);
             }
             if (eventName) {
-              if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
-              let list = ctx._customEventListeners.get(eventName);
-              if (!list) { list = []; ctx._customEventListeners.set(eventName, list); }
+              const evs = ctx.events;
+              let list = evs.customEventListeners.get(eventName);
+              if (!list) { list = []; evs.customEventListeners.set(eventName, list); }
               if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
                 list.push({ cb: v, loc, instr, thisValue: callOpts.thisValue || tv || null });
               }
-              if (!cbParamVal && ctx._dispatchedEvents && ctx._dispatchedEvents.has(eventName)) {
-                cbParamVal = ctx._dispatchedEvents.get(eventName);
+              if (!cbParamVal && evs.dispatchedEvents.has(eventName)) {
+                cbParamVal = evs.dispatchedEvents.get(eventName);
                 if (!cbParamType && cbParamVal && cbParamVal.typeName) {
                   cbParamType = cbParamVal.typeName;
                 }
@@ -109882,7 +109884,7 @@ function createCallbackHelpers(deps, hooks) {
 
   // walkCallback — REGISTRATION ONLY (post-fixpoint redesign).
   //
-  // Records the callback on `ctx._registeredCallbacks` so the
+  // Records the callback on `ctx.events.registeredCallbacks` so the
   // whole-program fixpoint driver (src/index.js) can re-walk it
   // against the accumulated post-top heap.
   // Resolve a single closure capture entry against the live caller
@@ -110205,9 +110207,8 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   async function registerEntryClass(ctx, state, classRef, classCell, name, onlyIfUncalled) {
-    if (!ctx._entryClassesDone) ctx._entryClassesDone = new Set();
-    if (ctx._entryClassesDone.has(classRef.objId)) return state;
-    ctx._entryClassesDone.add(classRef.objId);
+    if (ctx.events.entryClassesDone.has(classRef.objId)) return state;
+    ctx.events.entryClassesDone.add(classRef.objId);
     // Construct one instance with unknown arguments.
     const ctorVal = D.cellMeta(classCell, 'ctor');
     const ctorFn = (ctorVal && ctorVal.kind === D.V.CLOSURE && ctorVal.functionId)
@@ -110321,8 +110322,7 @@ function createCallbackHelpers(deps, hooks) {
       for (let i = 0; i < boundArgs.length; i++) markEscapedArgsValue(ctx, boundArgs[i]);
     }
 
-    if (!ctx._registeredCallbacks) ctx._registeredCallbacks = [];
-    if (!ctx._registeredCallbackBySite) ctx._registeredCallbackBySite = new Map();
+    const evs = ctx.events;
     const capFp = resolvedCaptures.length > 0
       ? resolvedCaptures.map(rc => rc.innerReg + '=' + D.valueFingerprint(rc.value)).join(',')
       : '';
@@ -110354,9 +110354,8 @@ function createCallbackHelpers(deps, hooks) {
         (loc && loc.file ? loc.file : '') + ':' +
         (loc && loc.pos != null ? loc.pos : 0) +
         '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp);
-    if (!ctx._registeredCallbackKeys) ctx._registeredCallbackKeys = new Set();
-    if (ctx._registeredCallbackKeys.has(key)) return;
-    ctx._registeredCallbackKeys.add(key);
+    if (evs.registeredCallbackKeys.has(key)) return;
+    evs.registeredCallbackKeys.add(key);
 
     // Merge re-registrations of the exact same `(fn, site, event, firstParamType,
     // path, taintSig)` in place (joining captures/args) rather than appending
@@ -110402,9 +110401,8 @@ function createCallbackHelpers(deps, hooks) {
       '|bn=' + (boundArgs ? boundArgs.length : 0) +
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
-    if (!ctx._registeredCallbackByBaseSite) ctx._registeredCallbackByBaseSite = new Map();
-    const prev = ctx._registeredCallbackBySite.get(siteKey) ||
-      (ctx._callbackFixpointWidening ? ctx._registeredCallbackByBaseSite.get(baseSiteKey) : null);
+    const prev = evs.registeredCallbackBySite.get(siteKey) ||
+      (ctx._callbackFixpointWidening ? evs.registeredCallbackByBaseSite.get(baseSiteKey) : null);
     if (prev) {
       const comb = ctx._callbackFixpointWidening ? D.widen : D.join;
       let changed = false;
@@ -110489,11 +110487,11 @@ function createCallbackHelpers(deps, hooks) {
       entryPoint: (callOpts && callOpts.entryPoint) || null,
       onlyIfUncalled: !!(callOpts && callOpts.onlyIfUncalled),
     };
-    ctx._registeredCallbackBySite.set(siteKey, entry);
-    if (!ctx._registeredCallbackByBaseSite.has(baseSiteKey)) {
-      ctx._registeredCallbackByBaseSite.set(baseSiteKey, entry);
+    evs.registeredCallbackBySite.set(siteKey, entry);
+    if (!evs.registeredCallbackByBaseSite.has(baseSiteKey)) {
+      evs.registeredCallbackByBaseSite.set(baseSiteKey, entry);
     }
-    ctx._registeredCallbacks.push(entry);
+    evs.registeredCallbacks.push(entry);
   }
 
   // The Event object a listener receives, as far as the registration
@@ -110895,7 +110893,7 @@ async function runCalleeWalkAndFixpoint(args) {
   let flowsChangedBefore = ctx._flowChangedCount || 0;
   let taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   let innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
-  let cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+  let cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
   let pathObsBefore = ctx._pathObsSeq || 0;
   let pathPrunedBefore = ctx._pathPrunedSeq || 0;
   let sinkObsBefore = ctx._sinkObsSeq || 0;
@@ -111243,7 +111241,7 @@ async function runCalleeWalkAndFixpoint(args) {
       flowsChangedBefore = ctx._flowChangedCount || 0;
       taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
       innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
-      cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       pathObsBefore = ctx._pathObsSeq || 0;
       pathPrunedBefore = ctx._pathPrunedSeq || 0;
       sinkObsBefore = ctx._sinkObsSeq || 0;
@@ -111392,7 +111390,7 @@ async function runCalleeWalkAndFixpoint(args) {
   const flowsChangedAfter = ctx._flowChangedCount || 0;
   const taintEscapesAfter = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
   const innerHtmlAfter = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
-  const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+  const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
   let rawExitHeap = (calleeResult && calleeResult.exitState)
     ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
     : null;
@@ -111772,11 +111770,11 @@ async function runCalleeWalkAndFixpoint(args) {
           }
         }
       }
-      if (ctx._dispatchedEvents && ctx._dispatchedEvents.size > 0) {
-        for (const evVal of ctx._dispatchedEvents.values()) scanLiveVal(evVal);
+      if (ctx.events.dispatchedEvents.size > 0) {
+        for (const evVal of ctx.events.dispatchedEvents.values()) scanLiveVal(evVal);
       }
-      if (ctx._channelMessages && ctx._channelMessages.size > 0) {
-        for (const msgList of ctx._channelMessages.values()) {
+      if (ctx.events.channelMessages.size > 0) {
+        for (const msgList of ctx.events.channelMessages.values()) {
           if (Array.isArray(msgList)) {
             for (let mi = 0; mi < msgList.length; mi++) scanLiveVal(msgList[mi]);
           }
@@ -113613,8 +113611,7 @@ function createPromiseHelpers(deps, hooks) {
   //     iterating while it changes (and re-walks the top level when a
   //     top-level `await` read a box that later grew).
   function promiseBoxFor(ctx, key, sites) {
-    if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
-    let box = ctx._promiseResolveBoxes.get(key);
+    let box = ctx.events.promiseResolveBoxes.get(key);
     if (!box) {
       box = {
         key,
@@ -113629,7 +113626,7 @@ function createPromiseHelpers(deps, hooks) {
         _activeSettling: 0,
         _widenedCycle: false,
       };
-      ctx._promiseResolveBoxes.set(key, box);
+      ctx.events.promiseResolveBoxes.set(key, box);
     } else if (sites) {
       for (const s of sites) box.sites.add(s);
     }
@@ -113848,15 +113845,16 @@ function createPromiseHelpers(deps, hooks) {
 
   function noteAwaitRead(ctx, box) {
     if (!ctx._inTopLevelWalk) return;
-    if (!ctx._awaitReads) ctx._awaitReads = new Map();
-    ctx._awaitReads.set(box, promiseBoxFingerprint(box));
+    if (!ctx.events.awaitReads) ctx.events.awaitReads = new Map();
+    ctx.events.awaitReads.set(box, promiseBoxFingerprint(box));
   }
 
   // True when some promise box awaited during the top-level walk has
   // since been settled with more than that `await` saw.
   function hasStaleAwaitReads(ctx) {
-    if (!ctx._awaitReads) return false;
-    for (const [box, fp] of ctx._awaitReads) {
+    const reads = ctx.events.awaitReads;
+    if (!reads) return false;
+    for (const [box, fp] of reads) {
       if (promiseBoxFingerprint(box) !== fp) return true;
     }
     return false;
@@ -113865,8 +113863,7 @@ function createPromiseHelpers(deps, hooks) {
   // Values the promise boxes keep alive (heap GC roots for the driver).
   function promiseBoxRoots(ctx) {
     const out = [];
-    if (!ctx._promiseResolveBoxes) return out;
-    for (const box of ctx._promiseResolveBoxes.values()) {
+    for (const box of ctx.events.promiseResolveBoxes.values()) {
       if (box.value) out.push(box.value);
       if (box.rejected) out.push(box.rejected);
       for (const w of box.onFulfilled) if (w.cb) out.push(w.cb);
@@ -115840,10 +115837,10 @@ function snapshotCtxForRecPass(ctx) {
     callKeys: new Set(ctx.dedup.callsByKey.keys()),
     domMutLen: ctx.domMutations ? ctx.domMutations.length : 0,
     domMutKeys: new Set(ctx.dedup.domMutationsByKey.keys()),
-    regCbsLen: ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0,
-    regCbKeys: ctx._registeredCallbackKeys ? new Set(ctx._registeredCallbackKeys) : null,
-    regCbBySiteKeys: ctx._registeredCallbackBySite ? new Set(ctx._registeredCallbackBySite.keys()) : null,
-    regCbByBaseSiteKeys: ctx._registeredCallbackByBaseSite ? new Set(ctx._registeredCallbackByBaseSite.keys()) : null,
+    regCbsLen: ctx.events.registeredCallbacks.length,
+    regCbKeys: new Set(ctx.events.registeredCallbackKeys),
+    regCbBySiteKeys: new Set(ctx.events.registeredCallbackBySite.keys()),
+    regCbByBaseSiteKeys: new Set(ctx.events.registeredCallbackByBaseSite.keys()),
     protoLens,
     builtinProtoTouched: !!ctx._builtinProtoTouched,
     opaqueMetaMutated: !!ctx._opaqueMetaMutated,
@@ -115892,20 +115889,20 @@ function rollbackCtxForRecPass(ctx, snap) {
       if (!snap.domMutKeys.has(k)) ctx.dedup.domMutationsByKey.delete(k);
     }
   }
-  if (ctx._registeredCallbacks && ctx._registeredCallbacks.length > snap.regCbsLen) ctx._registeredCallbacks.length = snap.regCbsLen;
-  if (ctx._registeredCallbackKeys && snap.regCbKeys) {
-    for (const k of Array.from(ctx._registeredCallbackKeys)) {
-      if (!snap.regCbKeys.has(k)) ctx._registeredCallbackKeys.delete(k);
+  if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
+  if (snap.regCbKeys) {
+    for (const k of Array.from(ctx.events.registeredCallbackKeys)) {
+      if (!snap.regCbKeys.has(k)) ctx.events.registeredCallbackKeys.delete(k);
     }
   }
-  if (ctx._registeredCallbackBySite && snap.regCbBySiteKeys) {
-    for (const k of Array.from(ctx._registeredCallbackBySite.keys())) {
-      if (!snap.regCbBySiteKeys.has(k)) ctx._registeredCallbackBySite.delete(k);
+  if (snap.regCbBySiteKeys) {
+    for (const k of Array.from(ctx.events.registeredCallbackBySite.keys())) {
+      if (!snap.regCbBySiteKeys.has(k)) ctx.events.registeredCallbackBySite.delete(k);
     }
   }
-  if (ctx._registeredCallbackByBaseSite && snap.regCbByBaseSiteKeys) {
-    for (const k of Array.from(ctx._registeredCallbackByBaseSite.keys())) {
-      if (!snap.regCbByBaseSiteKeys.has(k)) ctx._registeredCallbackByBaseSite.delete(k);
+  if (snap.regCbByBaseSiteKeys) {
+    for (const k of Array.from(ctx.events.registeredCallbackByBaseSite.keys())) {
+      if (!snap.regCbByBaseSiteKeys.has(k)) ctx.events.registeredCallbackByBaseSite.delete(k);
     }
   }
   if (ctx._protoWrites) {

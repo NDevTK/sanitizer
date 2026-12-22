@@ -66,8 +66,7 @@ function createPromiseHelpers(deps, hooks) {
   //     iterating while it changes (and re-walks the top level when a
   //     top-level `await` read a box that later grew).
   function promiseBoxFor(ctx, key, sites) {
-    if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
-    let box = ctx._promiseResolveBoxes.get(key);
+    let box = ctx.events.promiseResolveBoxes.get(key);
     if (!box) {
       box = {
         key,
@@ -82,7 +81,7 @@ function createPromiseHelpers(deps, hooks) {
         _activeSettling: 0,
         _widenedCycle: false,
       };
-      ctx._promiseResolveBoxes.set(key, box);
+      ctx.events.promiseResolveBoxes.set(key, box);
     } else if (sites) {
       for (const s of sites) box.sites.add(s);
     }
@@ -301,15 +300,16 @@ function createPromiseHelpers(deps, hooks) {
 
   function noteAwaitRead(ctx, box) {
     if (!ctx._inTopLevelWalk) return;
-    if (!ctx._awaitReads) ctx._awaitReads = new Map();
-    ctx._awaitReads.set(box, promiseBoxFingerprint(box));
+    if (!ctx.events.awaitReads) ctx.events.awaitReads = new Map();
+    ctx.events.awaitReads.set(box, promiseBoxFingerprint(box));
   }
 
   // True when some promise box awaited during the top-level walk has
   // since been settled with more than that `await` saw.
   function hasStaleAwaitReads(ctx) {
-    if (!ctx._awaitReads) return false;
-    for (const [box, fp] of ctx._awaitReads) {
+    const reads = ctx.events.awaitReads;
+    if (!reads) return false;
+    for (const [box, fp] of reads) {
       if (promiseBoxFingerprint(box) !== fp) return true;
     }
     return false;
@@ -318,8 +318,7 @@ function createPromiseHelpers(deps, hooks) {
   // Values the promise boxes keep alive (heap GC roots for the driver).
   function promiseBoxRoots(ctx) {
     const out = [];
-    if (!ctx._promiseResolveBoxes) return out;
-    for (const box of ctx._promiseResolveBoxes.values()) {
+    for (const box of ctx.events.promiseResolveBoxes.values()) {
       if (box.value) out.push(box.value);
       if (box.rejected) out.push(box.rejected);
       for (const w of box.onFulfilled) if (w.cb) out.push(w.cb);

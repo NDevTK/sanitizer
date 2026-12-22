@@ -538,9 +538,9 @@ async function applyCall(ctx, state, instr) {
 
   // Synthetic `resolve(val)` / `reject(err)` tokens created by
   // `new Promise(executor)` or `Promise.withResolvers()`.
-  if (callee && (callee._promiseResolveToken || callee._promiseRejectToken) && ctx._promiseResolveBoxes) {
+  if (callee && (callee._promiseResolveToken || callee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
     const isReject = !callee._promiseResolveToken;
-    const box = ctx._promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
+    const box = ctx.events.promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
     if (box) {
       state = await settlePromiseBox(ctx, state, instr, box, isReject,
         effectiveArgs[0] || D.concrete(undefined, undefined, loc), loc);

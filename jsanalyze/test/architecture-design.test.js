@@ -229,7 +229,7 @@ const tests = [
       // snapshotEpochs / epochsChanged tracks every non-heap side-channel epoch uniformly
       const mockCtx = {
         _mutSeq: 1, _mutCount: 0, _tamperEpoch: 0, _promiseEpoch: 2,
-        _promiseResolveBoxes: new Map([['p1', {}]]),
+        events: { promiseResolveBoxes: new Map([['p1', {}]]) },
         _flowEmitCount: 0, _builtinProtoTouched: false,
         gens: { jobInvalidated: new Set() }, _tamperedMethodNames: new Set(),
       };

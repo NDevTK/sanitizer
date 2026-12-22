@@ -145,21 +145,20 @@ function createCallbackHelpers(deps, hooks) {
 
   async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue) {
     if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
-    if (!ctx._channelListeners) ctx._channelListeners = new Map();
-    let list = ctx._channelListeners.get(chanInfo.key);
-    if (!list) { list = []; ctx._channelListeners.set(chanInfo.key, list); }
+    const evs = ctx.events;
+    let list = evs.channelListeners.get(chanInfo.key);
+    if (!list) { list = []; evs.channelListeners.set(chanInfo.key, list); }
     if (!list.some(item => item.cb.functionId === cb.functionId && item.ownerObjId === chanInfo.ownerObjId)) {
       list.push({ cb, loc, instr: instr || null, thisValue: thisValue || null, ownerObjId: chanInfo.ownerObjId });
     }
-    if (ctx._channelMessages && ctx._channelMessages.has(chanInfo.key)) {
-      if (!ctx._channelFired) ctx._channelFired = new Set();
-      const msgs = ctx._channelMessages.get(chanInfo.key);
+    if (evs.channelMessages.has(chanInfo.key)) {
+      const msgs = evs.channelMessages.get(chanInfo.key);
       for (let mi = 0; mi < msgs.length; mi++) {
         const msg = msgs[mi];
         if (chanInfo.isBroadcast && msg.senderObjId === chanInfo.ownerObjId) continue;
         const fireKey = chanInfo.key + ':' + cb.functionId + ':' + msg.fp;
-        if (ctx._channelFired.has(fireKey)) continue;
-        ctx._channelFired.add(fireKey);
+        if (evs.channelFired.has(fireKey)) continue;
+        evs.channelFired.add(fireKey);
         const r = await invokeCalleeValue(
           ctx, state, instr || { _id: 'ch_ev' }, cb,
           thisValue || D.concrete(undefined, undefined, loc),
@@ -442,14 +441,14 @@ function createCallbackHelpers(deps, hooks) {
               await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv);
             }
             if (eventName) {
-              if (!ctx._customEventListeners) ctx._customEventListeners = new Map();
-              let list = ctx._customEventListeners.get(eventName);
-              if (!list) { list = []; ctx._customEventListeners.set(eventName, list); }
+              const evs = ctx.events;
+              let list = evs.customEventListeners.get(eventName);
+              if (!list) { list = []; evs.customEventListeners.set(eventName, list); }
               if (!list.some(item => item.cb.functionId === v.functionId && item.loc === loc)) {
                 list.push({ cb: v, loc, instr, thisValue: callOpts.thisValue || tv || null });
               }
-              if (!cbParamVal && ctx._dispatchedEvents && ctx._dispatchedEvents.has(eventName)) {
-                cbParamVal = ctx._dispatchedEvents.get(eventName);
+              if (!cbParamVal && evs.dispatchedEvents.has(eventName)) {
+                cbParamVal = evs.dispatchedEvents.get(eventName);
                 if (!cbParamType && cbParamVal && cbParamVal.typeName) {
                   cbParamType = cbParamVal.typeName;
                 }
@@ -509,7 +508,7 @@ function createCallbackHelpers(deps, hooks) {
 
   // walkCallback — REGISTRATION ONLY (post-fixpoint redesign).
   //
-  // Records the callback on `ctx._registeredCallbacks` so the
+  // Records the callback on `ctx.events.registeredCallbacks` so the
   // whole-program fixpoint driver (src/index.js) can re-walk it
   // against the accumulated post-top heap.
   // Resolve a single closure capture entry against the live caller
@@ -832,9 +831,8 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   async function registerEntryClass(ctx, state, classRef, classCell, name, onlyIfUncalled) {
-    if (!ctx._entryClassesDone) ctx._entryClassesDone = new Set();
-    if (ctx._entryClassesDone.has(classRef.objId)) return state;
-    ctx._entryClassesDone.add(classRef.objId);
+    if (ctx.events.entryClassesDone.has(classRef.objId)) return state;
+    ctx.events.entryClassesDone.add(classRef.objId);
     // Construct one instance with unknown arguments.
     const ctorVal = D.cellMeta(classCell, 'ctor');
     const ctorFn = (ctorVal && ctorVal.kind === D.V.CLOSURE && ctorVal.functionId)
@@ -948,8 +946,7 @@ function createCallbackHelpers(deps, hooks) {
       for (let i = 0; i < boundArgs.length; i++) markEscapedArgsValue(ctx, boundArgs[i]);
     }
 
-    if (!ctx._registeredCallbacks) ctx._registeredCallbacks = [];
-    if (!ctx._registeredCallbackBySite) ctx._registeredCallbackBySite = new Map();
+    const evs = ctx.events;
     const capFp = resolvedCaptures.length > 0
       ? resolvedCaptures.map(rc => rc.innerReg + '=' + D.valueFingerprint(rc.value)).join(',')
       : '';
@@ -981,9 +978,8 @@ function createCallbackHelpers(deps, hooks) {
         (loc && loc.file ? loc.file : '') + ':' +
         (loc && loc.pos != null ? loc.pos : 0) +
         '|e=' + evKey + '|p=' + pathKey + '|c=' + capFp + '|a=' + paramFp);
-    if (!ctx._registeredCallbackKeys) ctx._registeredCallbackKeys = new Set();
-    if (ctx._registeredCallbackKeys.has(key)) return;
-    ctx._registeredCallbackKeys.add(key);
+    if (evs.registeredCallbackKeys.has(key)) return;
+    evs.registeredCallbackKeys.add(key);
 
     // Merge re-registrations of the exact same `(fn, site, event, firstParamType,
     // path, taintSig)` in place (joining captures/args) rather than appending
@@ -1029,9 +1025,8 @@ function createCallbackHelpers(deps, hooks) {
       '|bn=' + (boundArgs ? boundArgs.length : 0) +
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
-    if (!ctx._registeredCallbackByBaseSite) ctx._registeredCallbackByBaseSite = new Map();
-    const prev = ctx._registeredCallbackBySite.get(siteKey) ||
-      (ctx._callbackFixpointWidening ? ctx._registeredCallbackByBaseSite.get(baseSiteKey) : null);
+    const prev = evs.registeredCallbackBySite.get(siteKey) ||
+      (ctx._callbackFixpointWidening ? evs.registeredCallbackByBaseSite.get(baseSiteKey) : null);
     if (prev) {
       const comb = ctx._callbackFixpointWidening ? D.widen : D.join;
       let changed = false;
@@ -1116,11 +1111,11 @@ function createCallbackHelpers(deps, hooks) {
       entryPoint: (callOpts && callOpts.entryPoint) || null,
       onlyIfUncalled: !!(callOpts && callOpts.onlyIfUncalled),
     };
-    ctx._registeredCallbackBySite.set(siteKey, entry);
-    if (!ctx._registeredCallbackByBaseSite.has(baseSiteKey)) {
-      ctx._registeredCallbackByBaseSite.set(baseSiteKey, entry);
+    evs.registeredCallbackBySite.set(siteKey, entry);
+    if (!evs.registeredCallbackByBaseSite.has(baseSiteKey)) {
+      evs.registeredCallbackByBaseSite.set(baseSiteKey, entry);
     }
-    ctx._registeredCallbacks.push(entry);
+    evs.registeredCallbacks.push(entry);
   }
 
   // The Event object a listener receives, as far as the registration

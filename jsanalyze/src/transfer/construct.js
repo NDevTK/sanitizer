@@ -2673,7 +2673,7 @@ function createConstruct(deps) {
     }
 
     const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
-    const callbacksBefore = ctx && ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+    const callbacksBefore = ctx && ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
   
     let lastExitState = null;
     let lastExitVariants = null;
@@ -3037,7 +3037,7 @@ function createConstruct(deps) {
         _sameValRegPairs: null,
       });
       const flowsBefore = ctx._flowEmitCount || 0;
-      const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      const cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const pathObsBefore = ctx._pathObsSeq || 0;
       let calleeResult;
       try {
@@ -3085,7 +3085,7 @@ function createConstruct(deps) {
         ? computeCtorReturn(fn, calleeResult.exitState)
         : null;
       const flowsAfter = ctx._flowEmitCount || 0;
-      const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const postEp = snapshotEpochs(ctx);
       if (ctorCacheAllowed && calleeResult && calleeResult.exitState &&
           flowsAfter === flowsBefore && cbsAfter === cbsBefore &&
@@ -3290,7 +3290,7 @@ function createConstruct(deps) {
     // distinct shapes into one cell with `maybeAbsentFields`.
     if (!existedBefore && resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === objId &&
         lastExitState && lastExitVariants && lastExitVariants.length > 1 &&
-        !(ctx && ctx._registeredCallbacks && ctx._registeredCallbacks.length !== callbacksBefore)) {
+        !(ctx && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length !== callbacksBefore)) {
       const shapeGroups = new Map();
       let allHaveCell = true;
       for (let vi = 0; vi < lastExitVariants.length; vi++) {

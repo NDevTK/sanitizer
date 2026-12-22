@@ -289,7 +289,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   const savedDomMut = ctx.domMutations;
   const savedDomMutByKey = ctx.dedup.domMutationsByKey;
   const savedAssumptions = ctx.assumptions;
-  const savedCbs = ctx._registeredCallbacks;
+  const savedCbs = ctx.events.registeredCallbacks;
   const savedStrLits = ctx.stringLiterals;
   const savedStrLitKeys = ctx.dedup.stringLiteralKeys;
   const uncalledCalls = [];
@@ -298,7 +298,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
     ctx.domMutations = [];
     ctx.dedup.domMutationsByKey = new Map();
     ctx.assumptions = new AssumptionTracker();
-    ctx._registeredCallbacks = [];
+    ctx.events.registeredCallbacks = [];
     ctx.stringLiterals = [];
     ctx.dedup.stringLiteralKeys = new Set();
     for (const ufn of module.functions) {
@@ -343,7 +343,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
     ctx.domMutations = savedDomMut;
     ctx.dedup.domMutationsByKey = savedDomMutByKey;
     ctx.assumptions = savedAssumptions;
-    ctx._registeredCallbacks = savedCbs;
+    ctx.events.registeredCallbacks = savedCbs;
     ctx.stringLiterals = savedStrLits;
     ctx.dedup.stringLiteralKeys = savedStrLitKeys;
   }
@@ -365,12 +365,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   let topPass = 0;
   for (;;) {
     topPass++;
-    ctx._awaitReads = null;
+    ctx.events.awaitReads = null;
     ctx._callbackFixpointWidening = topPass > 1;
     // Pass 0: module top. During this walk, every callback
     // registration (addEventListener, .then, setTimeout-
     // with-function, etc.) records a CallbackRegistration on
-    // ctx._registeredCallbacks — but walkCallback no longer
+    // ctx.events.registeredCallbacks — but walkCallback no longer
     // WALKS the callback here. The fixpoint loop below walks
     // every registered callback repeatedly against the
     // accumulated post-top heap until the global state stops
@@ -455,7 +455,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         );
       }
     }
-    const callbacks = ctx._registeredCallbacks || [];
+    const callbacks = ctx.events.registeredCallbacks || [];
     if (callbacks.length > 0 && persistedState && !(ctx.budget && ctx.budget.exceeded)) {
       // Prune dead module.top temporaries once before entering the callback loop
       // so individual non-allocating callbacks do not repeat a full-heap GC scan.

@@ -841,10 +841,10 @@ function snapshotCtxForRecPass(ctx) {
     callKeys: new Set(ctx.dedup.callsByKey.keys()),
     domMutLen: ctx.domMutations ? ctx.domMutations.length : 0,
     domMutKeys: new Set(ctx.dedup.domMutationsByKey.keys()),
-    regCbsLen: ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0,
-    regCbKeys: ctx._registeredCallbackKeys ? new Set(ctx._registeredCallbackKeys) : null,
-    regCbBySiteKeys: ctx._registeredCallbackBySite ? new Set(ctx._registeredCallbackBySite.keys()) : null,
-    regCbByBaseSiteKeys: ctx._registeredCallbackByBaseSite ? new Set(ctx._registeredCallbackByBaseSite.keys()) : null,
+    regCbsLen: ctx.events.registeredCallbacks.length,
+    regCbKeys: new Set(ctx.events.registeredCallbackKeys),
+    regCbBySiteKeys: new Set(ctx.events.registeredCallbackBySite.keys()),
+    regCbByBaseSiteKeys: new Set(ctx.events.registeredCallbackByBaseSite.keys()),
     protoLens,
     builtinProtoTouched: !!ctx._builtinProtoTouched,
     opaqueMetaMutated: !!ctx._opaqueMetaMutated,
@@ -893,20 +893,20 @@ function rollbackCtxForRecPass(ctx, snap) {
       if (!snap.domMutKeys.has(k)) ctx.dedup.domMutationsByKey.delete(k);
     }
   }
-  if (ctx._registeredCallbacks && ctx._registeredCallbacks.length > snap.regCbsLen) ctx._registeredCallbacks.length = snap.regCbsLen;
-  if (ctx._registeredCallbackKeys && snap.regCbKeys) {
-    for (const k of Array.from(ctx._registeredCallbackKeys)) {
-      if (!snap.regCbKeys.has(k)) ctx._registeredCallbackKeys.delete(k);
+  if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
+  if (snap.regCbKeys) {
+    for (const k of Array.from(ctx.events.registeredCallbackKeys)) {
+      if (!snap.regCbKeys.has(k)) ctx.events.registeredCallbackKeys.delete(k);
     }
   }
-  if (ctx._registeredCallbackBySite && snap.regCbBySiteKeys) {
-    for (const k of Array.from(ctx._registeredCallbackBySite.keys())) {
-      if (!snap.regCbBySiteKeys.has(k)) ctx._registeredCallbackBySite.delete(k);
+  if (snap.regCbBySiteKeys) {
+    for (const k of Array.from(ctx.events.registeredCallbackBySite.keys())) {
+      if (!snap.regCbBySiteKeys.has(k)) ctx.events.registeredCallbackBySite.delete(k);
     }
   }
-  if (ctx._registeredCallbackByBaseSite && snap.regCbByBaseSiteKeys) {
-    for (const k of Array.from(ctx._registeredCallbackByBaseSite.keys())) {
-      if (!snap.regCbByBaseSiteKeys.has(k)) ctx._registeredCallbackByBaseSite.delete(k);
+  if (snap.regCbByBaseSiteKeys) {
+    for (const k of Array.from(ctx.events.registeredCallbackByBaseSite.keys())) {
+      if (!snap.regCbByBaseSiteKeys.has(k)) ctx.events.registeredCallbackByBaseSite.delete(k);
     }
   }
   if (ctx._protoWrites) {

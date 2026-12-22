@@ -1081,7 +1081,7 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
       if (valueMentionsObjId(ctx._currentGeneratorYields[gi], objId)) return false;
     }
   }
-  const cbs = ctx._registeredCallbacks;
+  const cbs = ctx.events.registeredCallbacks;
   if (Array.isArray(cbs) && cbs.length > 0) {
     for (let ci = 0; ci < cbs.length; ci++) {
       const cb = cbs[ci];

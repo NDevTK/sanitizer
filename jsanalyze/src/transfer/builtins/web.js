@@ -254,18 +254,17 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           }
         }
         if (!evType) continue;
-        if (!ctx._dispatchedEvents) ctx._dispatchedEvents = new Map();
-        const prevEv = ctx._dispatchedEvents.get(evType);
-        ctx._dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
-        if (ctx._customEventListeners && ctx._customEventListeners.has(evType)) {
-          if (!ctx._dispatchedFired) ctx._dispatchedFired = new Set();
-          const listeners = ctx._customEventListeners.get(evType);
+        const evs = ctx.events;
+        const prevEv = evs.dispatchedEvents.get(evType);
+        evs.dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
+        if (evs.customEventListeners.has(evType)) {
+          const listeners = evs.customEventListeners.get(evType);
           const evFp = D.valueFingerprint(evVar) + detailFp;
           for (let li = 0; li < listeners.length; li++) {
             const item = listeners[li];
             const fireKey = evType + ':' + item.cb.functionId + ':' + evFp;
-            if (ctx._dispatchedFired.has(fireKey)) continue;
-            ctx._dispatchedFired.add(fireKey);
+            if (evs.dispatchedFired.has(fireKey)) continue;
+            evs.dispatchedFired.add(fireKey);
             const r = await invokeCalleeValue(
               ctx, state, item.instr || instr, item.cb,
               item.thisValue || tv || D.concrete(undefined, undefined, loc),
@@ -315,21 +314,20 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           if (reached.chainIds.length > 0) evRef = D.withAssumptionIds(evRef, reached.chainIds);
         }
         const fp = D.valueFingerprint(payload);
-        if (!ctx._channelMessages) ctx._channelMessages = new Map();
-        let msgList = ctx._channelMessages.get(targetChanKey);
-        if (!msgList) { msgList = []; ctx._channelMessages.set(targetChanKey, msgList); }
+        const evs = ctx.events;
+        let msgList = evs.channelMessages.get(targetChanKey);
+        if (!msgList) { msgList = []; evs.channelMessages.set(targetChanKey, msgList); }
         if (!msgList.some(entry => entry.senderObjId === tv.objId && entry.fp === fp)) {
           msgList.push({ evRef, senderObjId: tv.objId, fp });
         }
-        if (ctx._channelListeners && ctx._channelListeners.has(targetChanKey)) {
-          if (!ctx._channelFired) ctx._channelFired = new Set();
-          const listeners = ctx._channelListeners.get(targetChanKey);
+        if (evs.channelListeners.has(targetChanKey)) {
+          const listeners = evs.channelListeners.get(targetChanKey);
           for (let li = 0; li < listeners.length; li++) {
             const item = listeners[li];
             if (isBroadcast && item.ownerObjId === tv.objId) continue;
             const fireKey = targetChanKey + ':' + item.cb.functionId + ':' + fp;
-            if (ctx._channelFired.has(fireKey)) continue;
-            ctx._channelFired.add(fireKey);
+            if (evs.channelFired.has(fireKey)) continue;
+            evs.channelFired.add(fireKey);
             const r = await invokeCalleeValue(
               ctx, state, item.instr || instr, item.cb,
               item.thisValue || D.concrete(undefined, undefined, loc),
