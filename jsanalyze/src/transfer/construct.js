@@ -321,7 +321,7 @@ function createConstruct(deps) {
       for (const cv of ctorVariants) {
         const r = resolveCallReturnViaDB(ctx, tdbState, newInstr, null, effectiveArgs, loc, cv, true);
         if (r) {
-          tdbState = applyCallWrites(ctx, tdbState, null, effectiveArgs, r.desc, loc);
+          tdbState = applyCallWrites(ctx, tdbState, null, effectiveArgs, r.desc, loc, r.callName, r.value);
           tdbValues.push(r.value);
         }
       }

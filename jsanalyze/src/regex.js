@@ -1719,6 +1719,109 @@ function prefixTestRefuted(parsed, prefix) {
   return cur.size === 0;
 }
 
+// Sound regular-language intersection emptiness check: given a parsed regex and
+// a sequence of concatenation pieces `P_0 ... P_{k-1}` where each piece is
+// either `{ kind: 'lit', value: string }` or `{ kind: 'sym', excluded: Set<number> }`
+// (meaning `(Sigma \ excluded)*`), returns `true` ONLY when `L(re) ∩ L(P_0 ... P_{k-1}) = ∅`
+// — proving `re.test(s)` is mathematically guaranteed `false` for every runtime
+// string `s` matching the piece pattern.
+//
+// `buildNfa` strictly over-approximates lookarounds, backreferences, interior
+// assertions, and bounded quantifiers, so if the NFA simulation never reaches
+// `accept`, no real match can exist. Runs in O(|pieces| * (|V| + |E|)).
+function concatPiecesTestRefuted(parsed, pieces) {
+  if (!parsed || !parsed.ok || !Array.isArray(pieces) || pieces.length === 0) return false;
+  if (parsed.flags.y) return false;
+  const sp = splitAnchors(parsed.ast, parsed.flags);
+  if (!sp || !sp.body) return false;
+  const startAnc = !parsed.flags.m && !!sp.start;
+  const endAnc = !parsed.flags.m && !!sp.end;
+  const unicode = !!(parsed.flags.u || parsed.flags.v);
+  const nfa = buildNfa(sp.body, parsed.flags);
+  const epsClose = (seeds) => {
+    const set = new Set();
+    const q = [];
+    for (let i = 0; i < seeds.length; i++) {
+      if (!set.has(seeds[i])) { set.add(seeds[i]); q.push(seeds[i]); }
+    }
+    while (q.length > 0) {
+      const s = q.pop();
+      const es = nfa.eps[s];
+      for (let i = 0; i < es.length; i++) {
+        if (!set.has(es[i])) { set.add(es[i]); q.push(es[i]); }
+      }
+    }
+    return set;
+  };
+  const startClosure = epsClose([nfa.start]);
+  const csHasCharOutside = (set, excl) => {
+    if (set === null) return true;
+    if (!excl || excl.size === 0) return set.length > 0;
+    for (let i = 0; i < set.length; i++) {
+      const lo = set[i][0];
+      const hi = set[i][1];
+      if (hi - lo + 1 > excl.size) return true;
+      for (let cp = lo; cp <= hi; cp++) {
+        if (!excl.has(cp)) return true;
+      }
+    }
+    return false;
+  };
+  let cur = new Set(startClosure);
+  if (!endAnc && cur.has(nfa.accept)) return false;
+  for (let pi = 0; pi < pieces.length; pi++) {
+    const piece = pieces[pi];
+    if (piece.kind === 'lit') {
+      const str = piece.value;
+      let pos = 0;
+      while (pos < str.length) {
+        if (!startAnc) {
+          for (const sc of startClosure) cur.add(sc);
+        }
+        const cp = unicode ? str.codePointAt(pos) : str.charCodeAt(pos);
+        pos += (unicode && cp > 0xffff) ? 2 : 1;
+        const nextSeeds = [];
+        for (const s of cur) {
+          const trs = nfa.trans[s];
+          for (let i = 0; i < trs.length; i++) {
+            const t = trs[i];
+            if (t.set === null || csHas(t.set, cp)) nextSeeds.push(t.to);
+          }
+        }
+        cur = epsClose(nextSeeds);
+        if (!endAnc && cur.has(nfa.accept)) return false;
+        if (startAnc && cur.size === 0) return true;
+      }
+    } else {
+      const excl = piece.excluded;
+      if (!startAnc) {
+        for (const sc of startClosure) cur.add(sc);
+      }
+      const q = Array.from(cur);
+      while (q.length > 0) {
+        const s = q.pop();
+        const es = nfa.eps[s];
+        for (let i = 0; i < es.length; i++) {
+          if (!cur.has(es[i])) { cur.add(es[i]); q.push(es[i]); }
+        }
+        const trs = nfa.trans[s];
+        for (let i = 0; i < trs.length; i++) {
+          const t = trs[i];
+          if (!cur.has(t.to) && csHasCharOutside(t.set, excl)) {
+            cur.add(t.to);
+            q.push(t.to);
+          }
+        }
+      }
+      if (!endAnc && cur.has(nfa.accept)) return false;
+    }
+  }
+  if (!startAnc) {
+    for (const sc of startClosure) cur.add(sc);
+  }
+  return !cur.has(nfa.accept);
+}
+
 // Sound prefix-locked capture-group analysis for non-global, non-sticky,
 // non-multiline, lookaround/backref/suffix-assert-free RegExps evaluated on
 // any string `P + u` starting with concrete `prefix`.
@@ -3063,6 +3166,7 @@ module.exports = {
   estimatedSteps,
   isSuffixInsensitive,
   prefixTestRefuted,
+  concatPiecesTestRefuted,
   analyzePrefixLockedExec,
   createBoundedMatcher,
   NATIVE_REGEX_STEP_BUDGET,

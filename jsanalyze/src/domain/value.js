@@ -726,6 +726,7 @@ function disjunct(variants, provenance, db, _memo) {
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
+      !v.domHtml && !v.domEmpty && !v.domSelfTag &&
       !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
     );
     const sameLabelsAndSan = (a, b) => {
@@ -1467,7 +1468,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domSelfTag);
 }
 
 function isStringPatternOpaque(v) {
@@ -1476,7 +1477,7 @@ function isStringPatternOpaque(v) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domSelfTag);
 }
 
 function commonStringPatternOfValues(vals) {
@@ -1577,7 +1578,10 @@ function attachWidenKeyAndVia(val, a, b) {
   const mSe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.sliceExcl.merge(a, b);
   const mNmr = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.notMatchRe.merge(a, b);
   const mEmp = val && val.kind === V.INTERVAL && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
-  if (!mOwn && !mForIn && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp) return val;
+  const mDh = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domHtml.merge(a, b);
+  const mDe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domEmpty.merge(a, b);
+  const mDst = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domSelfTag.merge(a, b);
+  if (!mOwn && !mForIn && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDst) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
@@ -1592,6 +1596,9 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mSe) ex.sliceExcl = mSe;
   if (mNmr) ex.notMatchRe = mNmr;
   if (mEmp) ex.execMatchPrefix = mEmp;
+  if (mDh) ex.domHtml = mDh;
+  if (mDe) ex.domEmpty = true;
+  if (mDst) ex.domSelfTag = mDst;
   return Object.freeze(Object.assign({}, val, ex));
 }
 
@@ -2849,7 +2856,8 @@ function coercePropertyKeyForMeta(key, loc, db) {
         !pv.entityId && !pv.domCell && !pv.globalName && !pv.innerType &&
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
         !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf &&
-        !pv.singletonKeyId && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto) {
+        !pv.singletonKeyId && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
+        !pv.domHtml && !pv.domEmpty && !pv.domSelfTag) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
     } else {
       out.push(pv);

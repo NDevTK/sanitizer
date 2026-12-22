@@ -45,6 +45,12 @@ function createTypedbCalls(deps) {
     domCellSyncAttrWrite,
     domCellDeleteAttr,
     canonicalDomCell,
+    isTrackedDomSubtreeCell,
+    domSubtreeInitCell,
+    domSubtreeMutateCell,
+    domSubtreeLinkChild,
+    domHtmlOfNodeValue,
+    invalidateAllCelDomSubtreeHtml,
   } = deps;
 
   // --- Taint escapes -------------------------------------------------------
@@ -570,6 +576,12 @@ function createTypedbCalls(deps) {
       const tagType = tagArg && db.tagMap ? db.tagMap[tagArg.toLowerCase()] : null;
       if (tagType && dbType(db, tagType)) inferredInnerTypes = [tagType];
     } else if ((callName === 'item' || callName === 'namedItem') && returnType === 'HTMLElement' && thisValue) {
+      const nonNullTv = D.disjunctVariants(thisValue).filter(
+        v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+      );
+      if (nonNullTv.length > 0 && nonNullTv.every(v => v && v.kind === D.V.OPAQUE && v.domEmpty)) {
+        return { value: D.concrete(null, 'null', loc), desc: desc, chainIds: [], callName };
+      }
       const itemTypes = [];
       const seenItem = new Set();
       for (const tv of D.disjunctVariants(thisValue)) {
@@ -581,6 +593,29 @@ function createTypedbCalls(deps) {
       }
       if (itemTypes.length === 1) returnType = itemTypes[0];
       else if (itemTypes.length > 1) multiReturnTypes = itemTypes;
+    }
+
+    // WHATWG DOM §4.4: `appendChild(node)`, `insertBefore(node, child)`,
+    // `removeChild(child)` return their node argument (`arg0`);
+    // `replaceChild(node, child)` returns the replaced `child` (`arg1`).
+    if ((callName === 'appendChild' || callName === 'insertBefore' ||
+         callName === 'removeChild' || callName === 'replaceChild') &&
+        returnType === 'Node' && thisValue) {
+      const retIdx = callName === 'replaceChild' ? 1 : 0;
+      const retArg = argValues[retIdx];
+      if (retArg && retArg.kind !== D.V.BOTTOM) {
+        const nonNullArgVars = D.disjunctVariants(retArg).filter(
+          v => v && v.kind !== D.V.BOTTOM &&
+            !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+        );
+        if (nonNullArgVars.length > 0 && nonNullArgVars.every(v =>
+            v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT)) {
+          const retVal = nonNullArgVars.length === 1
+            ? nonNullArgVars[0]
+            : D.disjunct(nonNullArgVars, loc, db);
+          return { value: retVal, desc: desc, chainIds: [], callName };
+        }
+      }
     }
 
     // Named DOM-state accessor (`el.getAttribute("data-x")`): when
@@ -611,7 +646,7 @@ function createTypedbCalls(deps) {
           }
         }
         if (trackedDomAcc && !hasUntrackedDom) {
-          return { value: trackedDomAcc, desc: desc, chainIds: [] };
+          return { value: trackedDomAcc, desc: desc, chainIds: [], callName };
         }
       }
     }
@@ -787,6 +822,8 @@ function createTypedbCalls(deps) {
       result = Object.freeze(Object.assign({}, result, extra));
     }
 
+    const isDocReceiver = !!(thisValue && (thisValue.typeName === 'Document' ||
+      thisValue.typeName === 'HTMLDocument' || thisValue.typeName === 'XMLDocument'));
     if (desc.domIdentity) {
       const cell = domCellKey(desc.domIdentity,
         (thisValue && thisValue.typeName) || resolved.targetType || instr.calleeName || '',
@@ -796,12 +833,94 @@ function createTypedbCalls(deps) {
       const canonCell = canonicalDomCell(cell, resolved.prop || instr.methodName || instr.calleeName || '',
         argStrings, thisValue && thisValue.domCell);
       if (canonCell) result = D.withDomCell(result, canonCell);
-    } else if ((instr.methodName === 'createElement' || instr.methodName === 'createElementNS') &&
-        thisValue && (thisValue.typeName === 'Document' || thisValue.typeName === 'HTMLDocument' || thisValue.typeName === 'XMLDocument')) {
-      const tagArg = instr.methodName === 'createElementNS' ? argStrings[1] : argStrings[0];
+    } else if ((callName === 'createElement' || callName === 'createElementNS') && isDocReceiver) {
+      const tagArg = callName === 'createElementNS' ? argStrings[1] : argStrings[0];
       const isRawTag = !tagArg || RAW_TEXT_TAG_NAMES.has(tagArg.toLowerCase());
       const cellPrefix = isRawTag ? 'cel:raw:' : 'cel:';
       result = D.withDomCell(result, cellPrefix + siteObjId(ctx, state, instr, 'cel'));
+      if (tagArg) {
+        result = Object.freeze(Object.assign({}, result, { domSelfTag: tagArg.toLowerCase() }));
+      }
+    } else if (callName === 'createDocumentFragment' && isDocReceiver) {
+      result = D.withDomCell(result, 'cel:frag:' + siteObjId(ctx, state, instr, 'cel'));
+      result = Object.freeze(Object.assign({}, result, { domSelfTag: '#document-fragment' }));
+    } else if (callName === 'createTextNode' && isDocReceiver) {
+      result = Object.freeze(Object.assign({}, result, { domSelfTag: '#text', domHtml: D.EMPTY_DOM_HTML }));
+    } else if (callName === 'createComment' && isDocReceiver) {
+      result = Object.freeze(Object.assign({}, result, { domSelfTag: '#comment', domHtml: D.EMPTY_DOM_HTML }));
+    }
+
+    // Preserve HTML5 tag-set facet across String case folds (`node.nodeName.toLowerCase()`).
+    if ((callName === 'toLowerCase' || callName === 'toUpperCase') &&
+        thisValue && thisValue.kind === D.V.OPAQUE && thisValue.domHtml) {
+      result = Object.freeze(Object.assign({}, result, { domHtml: thisValue.domHtml }));
+    }
+
+    // `cloneNode(deep)`: preserve receiver's type, self tag, and (when shallow,
+    // empty; when deep/unknown, tracked subtree) HTML5 tag-set.
+    if (callName === 'cloneNode' && thisValue && thisValue.kind === D.V.OPAQUE) {
+      const deepArg = argValues.length >= 1 ? argValues[0] : null;
+      const isShallow = !deepArg || D.truthiness(deepArg) === false;
+      const cloneEx = {};
+      if (thisValue.typeName && returnType === 'Node') cloneEx.typeName = thisValue.typeName;
+      if (thisValue.domSelfTag) cloneEx.domSelfTag = thisValue.domSelfTag;
+      if (isShallow) {
+        cloneEx.domHtml = D.EMPTY_DOM_HTML;
+      } else if (thisValue.domCell && isTrackedDomSubtreeCell(thisValue.domCell)) {
+        const tc = D.overlayGet(state.heap, thisValue.domCell);
+        const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
+        if (sub && sub.domHtml) cloneEx.domHtml = sub.domHtml;
+      } else if (thisValue.domHtml) {
+        cloneEx.domHtml = thisValue.domHtml;
+      }
+      if (Object.keys(cloneEx).length > 0) {
+        result = Object.freeze(Object.assign({}, result, cloneEx));
+      }
+    }
+
+    // HTML5 detached-subtree tag-set emptiness decision for descendant tag
+    // queries (`el.getElementsByTagName("script")`, `frag.querySelectorAll("script")`).
+    if ((callName === 'getElementsByTagName' || callName === 'getElementsByTagNameNS' ||
+         callName === 'querySelectorAll') &&
+        (returnType === 'HTMLCollection' || returnType === 'NodeList') && thisValue) {
+      let queryTag = null;
+      if (callName === 'getElementsByTagName') queryTag = argStrings[0];
+      else if (callName === 'getElementsByTagNameNS') queryTag = argStrings[1];
+      else if (callName === 'querySelectorAll' && argStrings[0]) {
+        const sm = /^\s*([a-z][a-z0-9-]*)\s*$/i.exec(argStrings[0]);
+        if (sm) queryTag = sm[1];
+      }
+      if (queryTag) {
+        const rawVars = D.disjunctVariants(thisValue);
+        const nonNullVars = rawVars.filter(
+          v => v && v.kind !== D.V.BOTTOM &&
+            !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+        );
+        let allEmpty = nonNullVars.length > 0;
+        for (let vi = 0; vi < nonNullVars.length && allEmpty; vi++) {
+          const tv = nonNullVars[vi];
+          if (tv.kind !== D.V.OPAQUE) { allEmpty = false; break; }
+          let tvDh = null;
+          if (tv.domCell) {
+            if (!isTrackedDomSubtreeCell(tv.domCell)) { allEmpty = false; break; }
+            const tc = D.overlayGet(state.heap, tv.domCell);
+            const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
+            if (!sub || !sub.domHtml) { allEmpty = false; break; }
+            tvDh = sub.domHtml;
+          } else if (tv.domHtml) {
+            tvDh = tv.domHtml;
+          } else if (tv.domSelfTag === '#text' || tv.domSelfTag === '#comment') {
+            tvDh = D.EMPTY_DOM_HTML;
+          } else {
+            allEmpty = false;
+            break;
+          }
+          if (!D.domHtmlCannotContainTag(tvDh, queryTag)) allEmpty = false;
+        }
+        if (allEmpty) {
+          result = Object.freeze(Object.assign({}, result, { domEmpty: true }));
+        }
+      }
     }
 
     if (desc.smtOp) {
@@ -873,12 +992,69 @@ function createTypedbCalls(deps) {
       result = D.disjunct([result, D.concrete(null, 'null', loc)], loc, db);
     }
 
-    return { value: result, desc: desc, chainIds: chainIds };
+    return { value: result, desc: desc, chainIds: chainIds, callName };
   }
 
-  function applyCallWrites(ctx, state, thisValue, argValues, desc, loc) {
+  function applyCallWrites(ctx, state, thisValue, argValues, desc, loc, callName, resultVal) {
     if (!desc) return state;
     const db = ctx.typeDB;
+    if (resultVal && resultVal.kind === D.V.OPAQUE && resultVal.domCell &&
+        (callName === 'createElement' || callName === 'createElementNS' ||
+         callName === 'createDocumentFragment')) {
+      state = domSubtreeInitCell(state, resultVal.domCell, loc);
+    }
+    if ((callName === 'appendChild' || callName === 'insertBefore' || callName === 'replaceChild') &&
+        thisValue && argValues.length >= 1) {
+      const inserted = argValues[0];
+      const childDh = domHtmlOfNodeValue(state, inserted);
+      const pVars = D.disjunctVariants(thisValue);
+      const weak = pVars.length > 1;
+      for (let pi = 0; pi < pVars.length; pi++) {
+        const pv = pVars[pi];
+        if (!pv || pv.kind === D.V.BOTTOM ||
+            (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
+        if (pv.kind === D.V.OPAQUE && pv.domCell) {
+          if (isTrackedDomSubtreeCell(pv.domCell)) {
+            state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc);
+            const cVars = D.disjunctVariants(inserted);
+            for (let ci = 0; ci < cVars.length; ci++) {
+              const cv = cVars[ci];
+              if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
+                state = domSubtreeLinkChild(state, pv.domCell, cv.domCell, loc);
+              }
+            }
+          }
+        } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
+            (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
+          state = invalidateAllCelDomSubtreeHtml(state);
+        }
+      }
+    } else if ((callName === 'insertAdjacentHTML' || callName === 'insertAdjacentElement' ||
+                callName === 'append' || callName === 'prepend' ||
+                callName === 'replaceChildren' || callName === 'setHTMLUnsafe' ||
+                callName === 'before' || callName === 'after' || callName === 'replaceWith') &&
+               thisValue) {
+      const pVars = D.disjunctVariants(thisValue);
+      const weak = pVars.length > 1;
+      for (let pi = 0; pi < pVars.length; pi++) {
+        const pv = pVars[pi];
+        if (!pv || pv.kind === D.V.BOTTOM ||
+            (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
+        if (pv.kind === D.V.OPAQUE && pv.domCell) {
+          if (isTrackedDomSubtreeCell(pv.domCell)) {
+            if (callName === 'insertAdjacentHTML' && argValues.length >= 2) {
+              const adjDh = D.domHtmlFromValue(argValues[1]);
+              state = domSubtreeMutateCell(state, pv.domCell, adjDh, adjDh ? 'append' : 'clear', weak, loc);
+            } else {
+              state = domSubtreeMutateCell(state, pv.domCell, null, 'clear', weak, loc);
+            }
+          }
+        } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
+            (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
+          state = invalidateAllCelDomSubtreeHtml(state);
+        }
+      }
+    }
     if (desc.domStateWrite && thisValue) {
       const argStrings = argValues.map(v =>
         (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value : null);

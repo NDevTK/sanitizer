@@ -101,22 +101,31 @@ function createStringMatchBuiltins(deps, helpers) {
                 outBools.push(bv);
               }
               if (!allDecided) break;
-            } else if (!isGlobalOnly && v.kind === D.V.OPAQUE && v.strPattern &&
-                typeof v.strPattern.prefix === 'string' && v.strPattern.prefix.length > 0 &&
-                !parsed.flags.m) {
-              if (RX.prefixTestRefuted(parsed, v.strPattern.prefix)) {
+            } else if (v.kind === D.V.OPAQUE) {
+              const pieces = !(isGlobalOnly && hasUnicodeFlag) ? D.extractConcatPiecesForRefutation(v) : null;
+              if (pieces && RX.concatPiecesTestRefuted(parsed, pieces)) {
                 let fv = D.concrete(false, 'boolean', loc, v.labels);
                 if (v.assumptionIds && v.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, v.assumptionIds);
                 outBools.push(fv);
-              } else if (RX.isSuffixInsensitive(parsed.ast)) {
-                const reObj = nativeRegexFor(ctx, tv.value, v.strPattern.prefix, loc);
-                if (reObj) {
-                  const res = reObj.test(v.strPattern.prefix);
-                  reObj.lastIndex = 0;
-                  if (res) {
-                    let tvBool = D.concrete(true, 'boolean', loc, v.labels);
-                    if (v.assumptionIds && v.assumptionIds.length > 0) tvBool = D.withAssumptionIds(tvBool, v.assumptionIds);
-                    outBools.push(tvBool);
+              } else if (!isGlobalOnly && v.strPattern &&
+                  typeof v.strPattern.prefix === 'string' && v.strPattern.prefix.length > 0 &&
+                  !parsed.flags.m) {
+                if (RX.prefixTestRefuted(parsed, v.strPattern.prefix)) {
+                  let fv = D.concrete(false, 'boolean', loc, v.labels);
+                  if (v.assumptionIds && v.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, v.assumptionIds);
+                  outBools.push(fv);
+                } else if (RX.isSuffixInsensitive(parsed.ast)) {
+                  const reObj = nativeRegexFor(ctx, tv.value, v.strPattern.prefix, loc);
+                  if (reObj) {
+                    const res = reObj.test(v.strPattern.prefix);
+                    reObj.lastIndex = 0;
+                    if (res) {
+                      let tvBool = D.concrete(true, 'boolean', loc, v.labels);
+                      if (v.assumptionIds && v.assumptionIds.length > 0) tvBool = D.withAssumptionIds(tvBool, v.assumptionIds);
+                      outBools.push(tvBool);
+                    } else {
+                      allDecided = false; break;
+                    }
                   } else {
                     allDecided = false; break;
                   }
@@ -333,6 +342,14 @@ function createStringMatchBuiltins(deps, helpers) {
           }
           if (allFolded && outVals.length > 0) {
             return { state, value: D.joinMany(outVals, ctx.typeDB) };
+          }
+        } else if (tv.kind === D.V.OPAQUE) {
+          const parsedSearch = RX.parseValue(searchReVal);
+          const pieces = parsedSearch && parsedSearch.ok ? D.extractConcatPiecesForRefutation(tv) : null;
+          if (pieces && RX.concatPiecesTestRefuted(parsedSearch, pieces)) {
+            let neg = D.withFormula(D.concrete(-1, 'number', loc, mergedLabels), SMT.mkConst(-1));
+            if (chainIds.length > 0) neg = D.withAssumptionIds(neg, chainIds);
+            return { state, value: neg };
           }
         }
       }
@@ -643,6 +660,19 @@ function createStringMatchBuiltins(deps, helpers) {
             return { state, value: D.disjunct([arrRef, nv], loc) };
           }
           return { state, value: arrRef };
+        }
+      }
+      // (b1) Sound regular-language intersection emptiness refutation on concat/sanitized Opaque('String').
+      if (!isMatchAll && reInfo && !reTampered && strVal && strVal.kind === D.V.OPAQUE) {
+        const parsedRef = RX.parseValue(reInfo.value);
+        if (parsedRef && parsedRef.ok && !parsedRef.flags.y &&
+            !(parsedRef.flags.g && (parsedRef.flags.u || parsedRef.flags.v))) {
+          const pieces = D.extractConcatPiecesForRefutation(strVal);
+          if (pieces && RX.concatPiecesTestRefuted(parsedRef, pieces)) {
+            let nv = D.concrete(null, 'null', loc, strVal.labels);
+            if (strVal.assumptionIds && strVal.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, strVal.assumptionIds);
+            return { state, value: nv };
+          }
         }
       }
       // (b2) Sound prefix-locked evaluation on `Opaque('String')` carrying `strPattern.prefix`.

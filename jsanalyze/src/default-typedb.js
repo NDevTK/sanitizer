@@ -411,6 +411,9 @@ const DEFAULT_TYPE_DB = {
     },
     StyleSheetList: {
       iteratesType: 'CSSStyleSheet',
+      props: {
+        length: { readType: 'Number' },
+      },
       methods: {
         item: { returnType: 'CSSStyleSheet' },
       },
@@ -959,6 +962,9 @@ const DEFAULT_TYPE_DB = {
       // `el` as an HTMLElement (see typed-iterable handler
       // in applyMethod).
       iteratesType: 'HTMLElement',
+      props: {
+        length: { readType: 'Number' },
+      },
       methods: {
         item:         { returnType: 'HTMLElement' },
         namedItem:    { returnType: 'HTMLElement' },
@@ -966,6 +972,9 @@ const DEFAULT_TYPE_DB = {
     },
     NodeList: {
       iteratesType: 'HTMLElement',
+      props: {
+        length: { readType: 'Number' },
+      },
       methods: {
         item:    { returnType: 'HTMLElement' },
         forEach: { args: [{ usesReceiverIteratesType: true }], callbackArgs: [0] },
@@ -1491,6 +1500,9 @@ const DEFAULT_TYPE_DB = {
     },
     FileList: {
       iteratesType: 'File',
+      props: {
+        length: { readType: 'Number' },
+      },
       methods: {
         item: { returnType: 'File' },
       },

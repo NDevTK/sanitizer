@@ -29,6 +29,7 @@ const heapMod = require('./domain/heap.js');
 const dynIdxMod = require('./domain/dyn-idx.js');
 const stateMod = require('./domain/state.js');
 const stateMergeMod = require('./domain/state-merge.js');
+const domHtmlMod = require('./domain/dom-html.js');
 
 module.exports = {
   V: product.V,
@@ -203,4 +204,13 @@ module.exports = {
   canonKey: valueCore.canonKey,
   valueFingerprint: valueCore.valueFingerprint,
   coercePropertyKeyForMeta: value.coercePropertyKeyForMeta,
+  // HTML5 finite tag-set lattice & concat piece extraction
+  EMPTY_DOM_HTML: domHtmlMod.EMPTY_DOM_HTML,
+  HTML5_IMPLIED_OR_ALIAS_TAGS: domHtmlMod.HTML5_IMPLIED_OR_ALIAS_TAGS,
+  extractConcatPiecesForRefutation: domHtmlMod.extractConcatPiecesForRefutation,
+  domHtmlFromLiteralTag: domHtmlMod.domHtmlFromLiteralTag,
+  domHtmlFromValue: domHtmlMod.domHtmlFromValue,
+  mergeDomHtml: domHtmlMod.mergeDomHtml,
+  domHtmlLeq: domHtmlMod.domHtmlLeq,
+  domHtmlCannotContainTag: domHtmlMod.domHtmlCannotContainTag,
 };

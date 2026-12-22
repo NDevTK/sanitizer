@@ -404,7 +404,7 @@ function createBuiltins(deps) {
         if (tdbRes) {
           allThrew = false;
           survivingThis.push(tv);
-          const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc);
+          const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
           joinVariantState(s2);
           outVal = outVal ? D.join(outVal, tdbRes.value, ctx.typeDB) : tdbRes.value;
         } else {

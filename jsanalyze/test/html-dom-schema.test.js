@@ -118,6 +118,136 @@ const tests = [
         'self-closing <img ... onerror="eval(...)" /> must be extracted and caught: ' + JSON.stringify(props));
     },
   },
+
+  {
+    name: 'HTML5 detached-subtree domHtml lattice proves script-free fragment queries empty (length 0, item null, index undefined, tagName compare false)',
+    async fn() {
+      const code = `
+        var raw = location.hash.slice(1);
+        var esc = raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+        var frag = document.createDocumentFragment();
+        var tmp = frag.appendChild(document.createElement("div"));
+        tmp.innerHTML = '<div title="' + esc + '"><span>ok</span></div>';
+        var nodes = [];
+        var i = tmp.childNodes.length;
+        while (i--) {
+          nodes.push(tmp.childNodes[i]);
+        }
+        tmp.textContent = "";
+        for (var j = 0; j < nodes.length; j++) {
+          frag.appendChild(nodes[j]);
+        }
+        var scriptsQ = frag.querySelectorAll("script");
+        if (scriptsQ.length > 0) eval(raw);
+        if (scriptsQ.item(0)) eval(raw);
+        if (scriptsQ[0]) eval(raw);
+
+        var div2 = document.createElement("div");
+        div2.innerHTML = '<div title="' + esc + '">ok</div>';
+        var scriptsT = div2.getElementsByTagName("script");
+        if (scriptsT.length > 0) eval(raw);
+        if (div2.firstChild && div2.firstChild.nodeName.toLowerCase() === "script") eval(raw);
+      `;
+      const trace = await analyze(code);
+      assertEqual(trace.taintFlows.length, 0,
+        'script-free detached fragment and element must prove script queries empty with 0 flows, got ' + trace.taintFlows.length);
+    },
+  },
+
+  {
+    name: 'HTML5 detached-subtree domHtml soundness: post-append mutation, mid-open-tag, implied HTML5 tags, untracked descendant, and opaque-call invalidation',
+    async fn() {
+      const evalFlows = (tr) => tr.taintFlows.filter(f => f.sink && f.sink.prop === 'eval.arg0');
+
+      // 1. Post-append child mutation must propagate upward to parent fragment.
+      const tParent = await analyze(`
+        var raw = location.hash.slice(1);
+        var frag = document.createDocumentFragment();
+        var child = frag.appendChild(document.createElement("div"));
+        child.innerHTML = "<script>1</script>";
+        if (frag.querySelectorAll("script").length > 0) eval(raw);
+      `, { z3: false });
+      assertEqual(evalFlows(tParent).length, 1, 'post-append child.innerHTML mutation must invalidate/propagate parent fragment domSubtreeHtml');
+
+      // 2. Mid-open-tag literal "<" before dynamic piece -> TOP (soundly reachable; also flags innerHTML XSS).
+      const tMidTag = await analyze(`
+        var raw = location.hash.slice(1);
+        var esc = raw.replace(/</g, "&lt;");
+        var d = document.createElement("div");
+        d.innerHTML = "<" + esc + ">x";
+        if (d.getElementsByTagName("script").length > 0) eval(raw);
+      `, { z3: false });
+      assertEqual(evalFlows(tMidTag).length, 1, 'mid-open-tag "<" + esc must widen domHtml to TOP so eval branch stays reachable');
+      assert(tMidTag.taintFlows.some(f => f.sink && f.sink.prop === 'innerHTML'),
+        'mid-open-tag "<" + esc must also report the innerHTML tag-injection flow');
+
+      // 3. HTML5 §13.2.6 implied/alias tags: </p> creates <p>, <image> parses as <img>.
+      const tImplied = await analyze(`
+        var raw = location.hash.slice(1);
+        var d = document.createElement("div");
+        d.innerHTML = "</p><image src=x>";
+        if (d.getElementsByTagName("p").length > 0) eval(raw);
+        if (d.getElementsByTagName("img").length > 0) eval(raw);
+      `, { z3: false });
+      assertEqual(evalFlows(tImplied).length, 2, 'HTML5 implied </p> -> p and alias <image> -> img must NOT be refuted');
+
+      // 4. Untracked descendant mutation must soundly invalidate tracked cel: subtrees.
+      const tUntracked = await analyze(`
+        var raw = location.hash.slice(1);
+        var frag = document.createDocumentFragment();
+        var a = frag.appendChild(document.createElement("div"));
+        a.innerHTML = "<span>ok</span>";
+        a.firstChild.innerHTML = "<script>1</script>";
+        if (frag.querySelectorAll("script").length > 0) eval(raw);
+      `, { z3: false });
+      assertEqual(evalFlows(tUntracked).length, 1, 'untracked descendant .innerHTML write must invalidate parent fragment domSubtreeHtml');
+
+      // 5. Passing tracked cel: fragment to an opaque call must invalidate domSubtreeHtml.
+      const tOpaque = await analyze(`
+        var raw = location.hash.slice(1);
+        var frag = document.createDocumentFragment();
+        var a = frag.appendChild(document.createElement("div"));
+        a.innerHTML = "<span>ok</span>";
+        unknownExternalMutator(frag);
+        if (frag.querySelectorAll("script").length > 0) eval(raw);
+      `, { z3: false });
+      assertEqual(evalFlows(tOpaque).length, 1, 'opaque call receiving tracked fragment must invalidate domSubtreeHtml');
+    },
+  },
+
+  {
+    name: 'WHATWG DOM §4.4 return values, DocumentFragment query invariants, and WebIDL length/window invariants stay precise and sound',
+    async fn() {
+      // appendChild / insertBefore / removeChild return arg0; replaceChild returns arg1;
+      // DocumentFragment has no getElementsByTagName; NodeList has "length" in nl === true and nl.window === undefined.
+      const precise = `
+        var raw = location.hash.slice(1);
+        var frag = document.createDocumentFragment();
+        var d = document.createElement("div");
+        var ret = frag.appendChild(d);
+        if (ret.nodeName !== "DIV") eval(raw);
+        if (typeof frag.getElementsByTagName !== "undefined") eval(raw);
+        var nl = d.querySelectorAll("script");
+        if (!("length" in nl)) eval(raw);
+        if (nl === nl.window) eval(raw);
+      `;
+      const tPrecise = await analyze(precise);
+      assertEqual(tPrecise.taintFlows.length, 0,
+        'DOM §4.4 appendChild return, DocumentFragment query absence, and WebIDL length/window must hold with 0 FPs, got ' + tPrecise.taintFlows.length);
+
+      // Soundness: if code explicitly writes nl.window = nl, nl === nl.window must remain reachable!
+      const writtenWindow = `
+        var raw = location.hash.slice(1);
+        var d = document.createElement("div");
+        var nl = d.querySelectorAll("script");
+        nl.window = nl;
+        if (nl === nl.window) eval(raw);
+      `;
+      const tWritten = await analyze(writtenWindow);
+      assertEqual(tWritten.taintFlows.length, 1,
+        'explicit write to nl.window must invalidate unwritten-.window assumption and catch flow');
+    },
+  },
 ];
 
 module.exports = { tests };

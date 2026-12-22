@@ -33,7 +33,7 @@ const {
 
 function createGetProp(deps, hooks) {
   const {
-    CLASS_PROTO_SUFFIX, DEFAULT_ITERATOR_METHOD, accessorClosures, allocChildSym, allocSourceSym, classBodyMember, classProtoParentId, classPrototypeCells, dbRoot, dbType, domCellKey, domCellRead, domStateFallbackRead, formulaForValue, getFunctionById, hasOwn, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isClosedShapeCell, iteratedElementTypeForValue, markDefiniteThrow, markMayThrow, parentScopeFromSym, readTypeToSort, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, unwrapPromiseValue
+    CLASS_PROTO_SUFFIX, DEFAULT_ITERATOR_METHOD, accessorClosures, allocChildSym, allocSourceSym, classBodyMember, classProtoParentId, classPrototypeCells, dbRoot, dbType, domCellKey, domCellRead, domStateFallbackRead, formulaForValue, getFunctionById, hasOwn, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isClosedShapeCell, isTrackedDomSubtreeCell, iteratedElementTypeForValue, markDefiniteThrow, markMayThrow, parentScopeFromSym, readTypeToSort, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, unwrapPromiseValue
   } = deps;
   const {
     attachViaIfFlowCarrier, builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId, concreteRegExpProp, dynamicProtoChainIds, functionMemberFallback, globalVarAliasGap, lookupUserBuiltinProto, nextJsonDepthForRead, primitiveTypeOfValue, protoCellStaysInJsonClosure, protoOpaqueReadValue, readOpaqueWriteSummary, resolveDynRef, resolveDynRefWithDefs, tagProtoPollutionRead, unknownBuiltinMember
@@ -1713,6 +1713,10 @@ function createGetProp(deps, hooks) {
           if (!mayHaveUnknownOwn) return userDef;
           return D.join(opaqueOwnFallback(), userDef, db);
         }
+        if (obj.domEmpty) {
+          if (instr.propName === 'length') return D.concrete(0, 'number', loc);
+          if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
+        }
         // Standard DOM Node/Element metadata derivable directly from the TypeDB
         // inheritance chain and `db.tagMap` (e.g. `HTMLButtonElement.nodeType === 1`,
         // `HTMLButtonElement.nodeName === 'BUTTON'`, `Document.nodeType === 9`).
@@ -1735,11 +1739,22 @@ function createGetProp(deps, hooks) {
             if (isElement) return D.concrete(1, 'number', loc);
             if (isDocument) return D.concrete(9, 'number', loc);
             if (obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') return D.concrete(11, 'number', loc);
-            if (obj.typeName === 'Text') return D.concrete(3, 'number', loc);
-            if (obj.typeName === 'Comment') return D.concrete(8, 'number', loc);
+            if (obj.typeName === 'Text' || obj.domSelfTag === '#text') return D.concrete(3, 'number', loc);
+            if (obj.typeName === 'Comment' || obj.domSelfTag === '#comment') return D.concrete(8, 'number', loc);
             if (obj.typeName === 'Attr') return D.concrete(2, 'number', loc);
+          } else if (obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') {
+            if (instr.propName === 'nodeName') return D.concrete('#document-fragment', 'string', loc);
+            return D.concrete(undefined, undefined, loc);
+          } else if (obj.typeName === 'Text' || obj.domSelfTag === '#text') {
+            if (instr.propName === 'nodeName') return D.concrete('#text', 'string', loc);
+            return D.concrete(undefined, undefined, loc);
+          } else if (obj.typeName === 'Comment' || obj.domSelfTag === '#comment') {
+            if (instr.propName === 'nodeName') return D.concrete('#comment', 'string', loc);
+            return D.concrete(undefined, undefined, loc);
           } else if (isElement) {
-            let uniqueTag = uniqueTagForElementType(db, obj.typeName);
+            let uniqueTag = (obj.domSelfTag && obj.domSelfTag.charCodeAt(0) !== 35)
+              ? obj.domSelfTag
+              : uniqueTagForElementType(db, obj.typeName);
             if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
               const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
               if (m) {
@@ -1751,9 +1766,18 @@ function createGetProp(deps, hooks) {
               const s = instr.propName === 'localName' ? uniqueTag : uniqueTag.toUpperCase();
               return D.concrete(s, 'string', loc);
             }
+            if (obj.domHtml) {
+              return Object.freeze(Object.assign({},
+                D.opaque(obj.assumptionIds || [], 'String', loc, obj.labels),
+                { domHtml: obj.domHtml }));
+            }
           } else if (isDocument) {
             if (instr.propName === 'nodeName') return D.concrete('#document', 'string', loc);
-            if (instr.propName === 'tagName') return D.concrete(undefined, undefined, loc);
+            if (instr.propName === 'tagName' || instr.propName === 'localName') return D.concrete(undefined, undefined, loc);
+          } else if (instr.propName === 'nodeName' && obj.domHtml) {
+            return Object.freeze(Object.assign({},
+              D.opaque(obj.assumptionIds || [], 'String', loc, obj.labels),
+              { domHtml: obj.domHtml }));
           }
         }
         const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
@@ -1893,6 +1917,25 @@ function createGetProp(deps, hooks) {
             v = D.withSanitizedFor(v, TF.closeAtom([TF.U_PREFIX + 'W']));
           }
           if (resultFormula) v = D.withFormula(v, resultFormula);
+          if (instr.propName === 'childNodes' || instr.propName === 'children' ||
+              instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+              instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild') {
+            let subDh = null;
+            if (obj.domCell) {
+              if (isTrackedDomSubtreeCell(obj.domCell)) {
+                const tc = D.overlayGet(state.heap, obj.domCell);
+                const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
+                if (sub && sub.domHtml) subDh = sub.domHtml;
+              }
+            } else if (obj.domHtml) {
+              subDh = obj.domHtml;
+            } else if (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') {
+              subDh = D.EMPTY_DOM_HTML;
+            }
+            if (subDh) {
+              v = Object.freeze(Object.assign({}, v, { domHtml: subDh }));
+            }
+          }
           if (obj.domCell === 'dom:global:document' && instr.propName === 'defaultView') {
             return D.withDomCell(D.opaque(chainIds, 'Window', loc, resultLabels), 'dom:global:window');
           }
@@ -1954,9 +1997,12 @@ function createGetProp(deps, hooks) {
         if (obj.typeName === 'HTMLCollection' && instr.propName !== 'length' &&
             instr.propName !== 'constructor' && instr.propName !== 'toString' &&
             instr.propName !== '__proto__') {
+          if (obj.domEmpty) return D.concrete(undefined, undefined, loc);
           const elemType = iteratedElementTypeForValue(ctx, obj);
           if (elemType) {
-            return D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
+            let ev = D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
+            if (obj.domHtml) ev = Object.freeze(Object.assign({}, ev, { domHtml: obj.domHtml }));
+            return ev;
           }
         }
         // Standard WHATWG DOM Living Standard invariants on Document:
@@ -1965,6 +2011,53 @@ function createGetProp(deps, hooks) {
         if (obj.typeName === 'Document' &&
             (instr.propName === 'parentNode' || instr.propName === 'parentElement' || instr.propName === 'ownerDocument')) {
           return D.concrete(null, 'null', loc);
+        }
+        // WHATWG DOM Living Standard (§4.4/§4.9/§4.11):
+        // - `DocumentFragment` / `ShadowRoot` do not define `getElementsByTagName*`
+        //   or `getElementsByClassName`.
+        // - `Text` / `Comment` (`CharacterData`) define no DOM query methods.
+        // - An abstract `Node` (`firstChild`, `lastChild`) is either an `Element`
+        //   (inheriting `Element.prototype`'s query methods) or a non-Element node
+        //   where those properties are `undefined`.
+        if (!builtinProtoHasUnknown(state, obj.typeName)) {
+          if ((obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') &&
+              (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+               instr.propName === 'getElementsByClassName')) {
+            return D.concrete(undefined, undefined, loc);
+          }
+          if ((obj.typeName === 'Text' || obj.typeName === 'Comment' ||
+               obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') &&
+              (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+               instr.propName === 'getElementsByClassName' || instr.propName === 'querySelectorAll' ||
+               instr.propName === 'querySelector')) {
+            return D.concrete(undefined, undefined, loc);
+          }
+          if (obj.typeName === 'Node' &&
+              (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+               instr.propName === 'getElementsByClassName' || instr.propName === 'querySelectorAll' ||
+               instr.propName === 'querySelector')) {
+            return D.disjunct([
+              D.boundMethod('Element', instr.propName, loc, obj.labels, obj.assumptionIds),
+              D.concrete(undefined, undefined, loc),
+            ], loc);
+          }
+          // HTML Living Standard §7.2: `.window` is defined on `Window`, not on
+          // DOM collection/node interfaces (unless added as an expando or on the
+          // prototype chain, checked via `domCellRead`, `lookupUserBuiltinProto`,
+          // and `readOpaqueWriteSummary`).
+          if (instr.propName === 'window' &&
+              (obj.typeName === 'NodeList' || obj.typeName === 'HTMLCollection' ||
+               obj.typeName === 'FileList' || obj.typeName === 'StyleSheetList' ||
+               obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap' ||
+               D.typeChainIncludes(db, obj.typeName, 'Node'))) {
+            const winWrite = readOpaqueWriteSummary(
+              ctx, state, 'dom:__untracked_writes__', obj.typeName,
+              D.concrete('window', 'string', loc), null
+            );
+            if (!winWrite || winWrite.kind === D.V.BOTTOM) {
+              return D.concrete(undefined, undefined, loc);
+            }
+          }
         }
         if (instr.propName === 'constructor' &&
             (KNOWN_PRIM_PROTO_PROPS[obj.typeName] || obj.typeName === 'Function')) {

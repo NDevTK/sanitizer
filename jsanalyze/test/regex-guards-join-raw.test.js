@@ -167,6 +167,64 @@ const tests = [
       assert(rCodec.flows[0].poc.bindings.url.startsWith('#'), 'TextEncoder/TextDecoder PoC must keep exact # fragment binding');
     },
   },
+  {
+    name: 'Thompson NFA concatPiecesTestRefuted refutes impossible tag regexes on escaped concat strings across test/search/exec/match',
+    async fn() {
+      const safeCode = `
+        var raw = location.hash.slice(1);
+        var esc = raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+        var html = '<div title="' + esc + '">ok</div>';
+        if (/<script|<style|<link/i.test(html)) {
+          eval(raw);
+        }
+        if (html.search(/<script/i) !== -1) {
+          eval(raw);
+        }
+        if (/<script/i.exec(html)) {
+          eval(raw);
+        }
+        if (html.match(/<script/i)) {
+          eval(raw);
+        }
+      `;
+      const tSafe = await analyze(safeCode, { z3: false });
+      assertEqual(tSafe.taintFlows.length, 0,
+        'escaped concat string must refute /<script/i across test/search/exec/match, got ' + tSafe.taintFlows.length);
+    },
+  },
+  {
+    name: 'Thompson NFA concatPiecesTestRefuted stays sound when literal boundary or unescaped dynamic piece can match',
+    async fn() {
+      // Mid-tag literal "<" followed by dynamic piece (which only excluded "<" and "&") can spell "<script".
+      const midTag = `
+        var raw = location.hash.slice(1);
+        var esc = raw.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+        var html = '<' + esc + '>';
+        if (/<script/i.test(html)) eval(raw);
+      `;
+      const tMid = await analyze(midTag, { z3: false });
+      assertEqual(tMid.taintFlows.length, 1, 'mid-tag "<" + esc can match /<script/i and must NOT be refuted');
+
+      // Literal piece itself matches /<script/i.
+      const litMatch = `
+        var raw = location.hash.slice(1);
+        var esc = raw.replace(/</g, "&lt;");
+        var html = '<script>' + esc + '</script>';
+        if (/<script/i.test(html)) eval(raw);
+      `;
+      const tLit = await analyze(litMatch, { z3: false });
+      assertEqual(tLit.taintFlows.length, 1, 'literal <script> prefix must NOT be refuted');
+
+      // Unescaped dynamic piece can contain "<script".
+      const unescaped = `
+        var raw = location.hash.slice(1);
+        var html = '<div>' + raw + '</div>';
+        if (/<script/i.test(html)) eval(raw);
+      `;
+      const tUnesc = await analyze(unescaped, { z3: false });
+      assertEqual(tUnesc.taintFlows.length, 1, 'unescaped dynamic piece must NOT be refuted');
+    },
+  },
 ];
 
 module.exports = { tests };

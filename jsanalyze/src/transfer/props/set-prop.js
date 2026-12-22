@@ -28,7 +28,7 @@ const {
 
 function createSetProp(deps, hooks) {
   const {
-    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, emitTaintFlow, extractStringCandidates, formulaForValue, getFunctionById, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, markDefiniteThrow, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitDynamicDomWriteSink, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
+    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeMutateCell, emitTaintFlow, extractStringCandidates, formulaForValue, getFunctionById, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitDynamicDomWriteSink, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
     closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef, resolveOwnKeyRefToken
@@ -1186,8 +1186,8 @@ function createSetProp(deps, hooks) {
           }
         }
         const writeDomCell = variant.domCell || globalBuiltinCell;
-        if (!writeDomCell && variant.typeName === 'Function' && propKind !== 'symbol') {
-          newState = recordOpaqueWriteSummary(ctx, newState, 'dom:__untracked_writes__', 'Function',
+        if (!writeDomCell && (variant.typeName === 'Function' || propName === 'window') && propKind !== 'symbol') {
+          newState = recordOpaqueWriteSummary(ctx, newState, 'dom:__untracked_writes__', variant.typeName || '*',
             D.concrete(propName, 'string', loc), val, loc);
         }
         if (writeDomCell) {
@@ -1207,11 +1207,22 @@ function createSetProp(deps, hooks) {
           if (variant.typeName === 'DOMStringMap') {
             newState = domCellSyncDatasetWrite(newState, writeDomCell, propName, val, useWeak, ctx.typeDB);
           }
+          if (isTrackedDomSubtreeCell(writeDomCell)) {
+            if (propName === 'innerHTML') {
+              const dh = D.domHtmlFromValue(val);
+              newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc);
+            } else if (propName === 'outerHTML') {
+              newState = domSubtreeMutateCell(newState, writeDomCell, null, 'clear', useWeak, loc);
+            }
+          }
           // HTML5 text-node serialization (`el.textContent = s; return el.innerHTML`):
           // escapes `&`, `<`, `>` ONLY on normal elements — does NOT escape `"` or `'`,
           // and does NOT escape AT ALL on raw-text / script-data elements (`style`,
           // `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`, `noscript`).
           if ((propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
+            if (isTrackedDomSubtreeCell(writeDomCell)) {
+              newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc);
+            }
             let isRawTextElem = !!(
               (variant.typeName && RAW_TEXT_DOM_TYPES.has(variant.typeName)) ||
               (typeof variant.domCell === 'string' && variant.domCell.startsWith('cel:raw:'))
@@ -1251,21 +1262,30 @@ function createSetProp(deps, hooks) {
             const nextIh = (useWeak && oldIh !== undefined) ? D.join(oldIh, htmlEscVal) : htmlEscVal;
             newState = writeHeapField(newState, variant.domCell, 'innerHTML', nextIh);
           }
-        } else if (!registeredOnHandler) {
-          const he = ctx.assumptions.raise(
-            REASONS.HEAP_ESCAPE,
-            'property write on opaque object — mutation not tracked',
-            loc,
-            { affects: propName, chain: variant.assumptionIds }
-          );
-          // Tainted data stored on an object of unknown origin (not a
-          // platform type the TypeDB describes) has left the analysed code.
-          if (!variant.typeName || !dbType(ctx.typeDB, variant.typeName)) {
-            recordTaintEscape(ctx, newState, loc, {
-              value: val, role: 'property', argIndex: null,
-              callee: (variant.globalName || '<expr>') + '.' + propName,
-              reason: REASONS.HEAP_ESCAPE, assumptionId: he.id,
-            });
+        } else {
+          if ((propName === 'innerHTML' || propName === 'outerHTML') &&
+              (!variant.typeName || D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Node'))) {
+            const writeDh = D.domHtmlFromValue(val);
+            if (!writeDh || writeDh.tags.size > 0) {
+              newState = invalidateAllCelDomSubtreeHtml(newState);
+            }
+          }
+          if (!registeredOnHandler) {
+            const he = ctx.assumptions.raise(
+              REASONS.HEAP_ESCAPE,
+              'property write on opaque object — mutation not tracked',
+              loc,
+              { affects: propName, chain: variant.assumptionIds }
+            );
+            // Tainted data stored on an object of unknown origin (not a
+            // platform type the TypeDB describes) has left the analysed code.
+            if (!variant.typeName || !dbType(ctx.typeDB, variant.typeName)) {
+              recordTaintEscape(ctx, newState, loc, {
+                value: val, role: 'property', argIndex: null,
+                callee: (variant.globalName || '<expr>') + '.' + propName,
+                reason: REASONS.HEAP_ESCAPE, assumptionId: he.id,
+              });
+            }
           }
         }
       }
@@ -1986,7 +2006,18 @@ function createSetProp(deps, hooks) {
       if (writeSkId && isSingleDomTarget) {
         cur = writeHeapMeta(cur, writeDomCell, 'sk:' + writeSkId, val);
       }
+      if (isTrackedDomSubtreeCell(writeDomCell) &&
+          (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
+        cur = domSubtreeMutateCell(cur, writeDomCell, null, 'clear', true, loc);
+      }
     } else if (ctx) {
+      if ((!variant.typeName || D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Node')) &&
+          (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
+        const writeDh = D.domHtmlFromValue(val);
+        if (!writeDh || writeDh.tags.size > 0) {
+          cur = invalidateAllCelDomSubtreeHtml(cur);
+        }
+      }
       cur = recordOpaqueWriteSummary(ctx, cur, 'dom:__untracked_writes__', variant.typeName || '*', key, val, loc);
     }
     return cur;

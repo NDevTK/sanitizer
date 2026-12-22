@@ -1028,6 +1028,167 @@ function createCells(deps) {
   // own fields and dynamic `computedWrite` join with an unlabelled opaque
   // value carrying `assumptionId`, so subsequent reads are never projected as
   // exact concrete values without the `opaque-call` assumption in their chain.
+  function isTrackedDomSubtreeCell(cellId) {
+    return typeof cellId === 'string' && cellId.startsWith('cel:') && !cellId.startsWith('cel:raw:');
+  }
+
+  function makeDomSubtreeMetaVal(dh, loc) {
+    return Object.freeze(Object.assign({}, D.opaque([], 'Node', loc), { domHtml: dh }));
+  }
+
+  function clearDomSubtreeMeta(state, cellId) {
+    const c = D.overlayGet(state.heap, cellId);
+    if (!c || !c.meta || !hasOwn(c.meta, 'domSubtreeHtml')) return state;
+    return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domSubtreeHtml'), false);
+  }
+
+  function invalidateAllCelDomSubtreeHtml(state) {
+    if (!state || !state.heap) return state;
+    const toClear = [];
+    D.overlayForEach(state.heap, (cell, key) => {
+      if (isTrackedDomSubtreeCell(key) && cell && cell.meta && hasOwn(cell.meta, 'domSubtreeHtml')) {
+        toClear.push(key);
+      }
+    });
+    for (let i = 0; i < toClear.length; i++) {
+      state = clearDomSubtreeMeta(state, toClear[i]);
+    }
+    return state;
+  }
+
+  function propagateDomSubtreeToAncestors(state, startCellId, addedDh, loc) {
+    const queue = [startCellId];
+    const visited = new Set([startCellId]);
+    while (queue.length > 0) {
+      const cid = queue.shift();
+      const c = D.overlayGet(state.heap, cid);
+      const pVal = c && c.meta ? c.meta.domParentCell : null;
+      if (!pVal || pVal.kind === D.V.BOTTOM) continue;
+      let parentIds = null;
+      if (pVal.kind === D.V.CONCRETE && typeof pVal.value === 'string') {
+        parentIds = [pVal.value];
+      } else if (pVal.kind === D.V.ONE_OF && pVal.typeName === 'string' && Array.isArray(pVal.values)) {
+        parentIds = pVal.values;
+      } else {
+        return invalidateAllCelDomSubtreeHtml(state);
+      }
+      for (let i = 0; i < parentIds.length; i++) {
+        const pid = parentIds[i];
+        if (!isTrackedDomSubtreeCell(pid) || visited.has(pid)) continue;
+        visited.add(pid);
+        const pc = D.overlayGet(state.heap, pid);
+        const curMeta = pc && pc.meta ? pc.meta.domSubtreeHtml : null;
+        if (curMeta && curMeta.domHtml) {
+          if (addedDh) {
+            const merged = D.mergeDomHtml(curMeta.domHtml, addedDh);
+            if (merged !== curMeta.domHtml) {
+              state = merged
+                ? writeHeapMeta(state, pid, 'domSubtreeHtml', makeDomSubtreeMetaVal(merged, loc))
+                : clearDomSubtreeMeta(state, pid);
+            }
+          } else {
+            state = clearDomSubtreeMeta(state, pid);
+          }
+        }
+        queue.push(pid);
+      }
+    }
+    return state;
+  }
+
+  function domSubtreeInitCell(state, cellId, loc) {
+    if (!isTrackedDomSubtreeCell(cellId)) return state;
+    const existing = D.overlayGet(state.heap, cellId);
+    if (existing) {
+      if (!existing.isSummary) {
+        state = replaceHeapCell(state, cellId, Object.freeze(Object.assign({}, existing, { isSummary: true })), false);
+      }
+      return state;
+    }
+    return writeHeapMeta(state, cellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(D.EMPTY_DOM_HTML, loc));
+  }
+
+  function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc) {
+    if (!isTrackedDomSubtreeCell(cellId)) return state;
+    const cell = D.overlayGet(state.heap, cellId);
+    const prevMeta = cell && cell.meta ? cell.meta.domSubtreeHtml : null;
+    const prevDh = prevMeta && prevMeta.domHtml ? prevMeta.domHtml : null;
+    const effWeak = !!weak || !!(cell && cell.isSummary);
+    let nextDh;
+    if (mode === 'clear' || !dh) {
+      nextDh = null;
+    } else if (mode === 'append') {
+      nextDh = prevDh ? D.mergeDomHtml(prevDh, dh) : null;
+    } else {
+      nextDh = (effWeak && cell) ? (prevDh ? D.mergeDomHtml(prevDh, dh) : null) : dh;
+    }
+    if (nextDh) {
+      if (!prevDh || prevDh.key !== nextDh.key) {
+        state = writeHeapMeta(state, cellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(nextDh, loc));
+      }
+    } else {
+      state = clearDomSubtreeMeta(state, cellId);
+    }
+    if (mode === 'clear' || !dh || dh.tags.size > 0) {
+      state = propagateDomSubtreeToAncestors(state, cellId, dh || null, loc);
+    }
+    return state;
+  }
+
+  function domSubtreeLinkChild(state, parentCellId, childCellId, loc) {
+    if (!isTrackedDomSubtreeCell(parentCellId) || !isTrackedDomSubtreeCell(childCellId)) return state;
+    if (parentCellId === childCellId) return state;
+    const cc = D.overlayGet(state.heap, childCellId);
+    const prevP = cc && cc.meta ? cc.meta.domParentCell : null;
+    const pRef = D.concrete(parentCellId, 'string', loc);
+    const nextP = prevP ? D.join(prevP, pRef) : pRef;
+    if (prevP === nextP) return state;
+    return writeHeapMeta(state, childCellId, 'domParentCell', nextP);
+  }
+
+  function domHtmlOfNodeValue(state, val) {
+    if (!val || val.kind === D.V.BOTTOM) return D.EMPTY_DOM_HTML;
+    const vars = D.disjunctVariants(val);
+    let acc = D.EMPTY_DOM_HTML;
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
+      if (v.kind !== D.V.OPAQUE) return null;
+      let vDh = null;
+      if (v.domCell) {
+        if (!isTrackedDomSubtreeCell(v.domCell)) return null;
+        const cc = D.overlayGet(state.heap, v.domCell);
+        const subMeta = cc && cc.meta ? cc.meta.domSubtreeHtml : null;
+        if (!subMeta || !subMeta.domHtml) return null;
+        vDh = subMeta.domHtml;
+        if (v.domSelfTag) {
+          const selfDh = D.domHtmlFromLiteralTag(v.domSelfTag);
+          if (!selfDh) return null;
+          vDh = D.mergeDomHtml(vDh, selfDh);
+        } else if (v.typeName !== 'DocumentFragment' && v.typeName !== 'ShadowRoot' &&
+                   v.typeName !== 'Text' && v.typeName !== 'Comment') {
+          return null;
+        }
+      } else if (v.domHtml) {
+        vDh = v.domHtml;
+        if (v.domSelfTag) {
+          const selfDh = D.domHtmlFromLiteralTag(v.domSelfTag);
+          if (!selfDh) return null;
+          vDh = D.mergeDomHtml(vDh, selfDh);
+        }
+      } else if (v.domSelfTag === '#text' || v.domSelfTag === '#comment') {
+        vDh = D.EMPTY_DOM_HTML;
+      } else {
+        return null;
+      }
+      if (!vDh) return null;
+      acc = D.mergeDomHtml(acc, vDh);
+      if (!acc) return null;
+    }
+    return acc;
+  }
+
   function applyOpaqueCallArgEffects(ctx, state, roots, assumptionId, loc) {
     if (!state || !state.heap || assumptionId == null || !Array.isArray(roots) || roots.length === 0) {
       return state;
@@ -1035,10 +1196,16 @@ function createCells(deps) {
     const opqVal = D.opaque([assumptionId], null, loc);
     const seenIds = new Set();
     const queue = [];
+    const celInvalidate = [];
     const enqueueVal = (val) => {
       if (!val || val.kind === D.V.BOTTOM) return;
       for (const v of D.disjunctVariants(val)) {
-        if (!v || v.kind !== D.V.OBJECT || !v.objId) continue;
+        if (!v) continue;
+        if (v.kind === D.V.OPAQUE && v.domCell && isTrackedDomSubtreeCell(v.domCell)) {
+          celInvalidate.push(v.domCell);
+          continue;
+        }
+        if (v.kind !== D.V.OBJECT || !v.objId) continue;
         const oid = v.objId;
         if (seenIds.has(oid)) continue;
         if (oid.startsWith('builtin:') || oid.startsWith('dom:') || oid.startsWith('env:') ||
@@ -1050,7 +1217,7 @@ function createCells(deps) {
       }
     };
     for (let i = 0; i < roots.length; i++) enqueueVal(roots[i]);
-    if (queue.length === 0) return state;
+    if (queue.length === 0 && celInvalidate.length === 0) return state;
 
     const prevHeap = state.heap;
     const mutatedKeys = new Set();
@@ -1112,6 +1279,9 @@ function createCells(deps) {
       }
       nextState = replaceHeapCell(nextState, oid, Object.freeze(patched), false);
       mutatedKeys.add(oid);
+    }
+    for (let ci = 0; ci < celInvalidate.length; ci++) {
+      nextState = domSubtreeMutateCell(nextState, celInvalidate[ci], null, 'clear', true, loc);
     }
     if (hitLimit) {
       BOUNDS.bounded(
@@ -1177,6 +1347,12 @@ function createCells(deps) {
     domCellSyncDatasetWrite,
     domCellDeleteDatasetKey,
     canonicalDomCell,
+    isTrackedDomSubtreeCell,
+    domSubtreeInitCell,
+    domSubtreeMutateCell,
+    domSubtreeLinkChild,
+    domHtmlOfNodeValue,
+    invalidateAllCelDomSubtreeHtml,
     coerceTypedArrayWriteVal,
   };
 }

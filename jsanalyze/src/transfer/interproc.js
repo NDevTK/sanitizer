@@ -1908,7 +1908,7 @@ function createInterproc(deps) {
       if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
         await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
       }
-      const nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc);
+      const nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
       return { state: nextState, value: tdbRes.value };
     }
     if (isDefinitelyNotCallable(ctx, state, syntheticInstr, effCallee, effThis)) {

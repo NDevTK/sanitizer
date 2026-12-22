@@ -1057,6 +1057,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     mk === 'computedWrite' || mk === 'computedWriteKey' ||
     mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
+    mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
     (isArr && mk === 'writer') ||
     (isSummaryAcc && mk.startsWith('key:'))
   );
@@ -1128,7 +1129,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         labelsOk = false;
       }
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
-          mk !== 'hasHoles' && mk !== 'writer' && !isKeyMeta &&
+          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'domSubtreeHtml' && mk !== 'domParentCell' && !isKeyMeta &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
       }
@@ -1154,6 +1155,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         if (ca === cb) return true;
         const isDom = isDomCellKey(k);
         const isSummaryAccumulator = (k === 'dom:__untracked_writes__');
+        const isTrackedCelCell = typeof k === 'string' && k.startsWith('cel:');
         const isBuiltinOrGlobalMetaCell = !isSummaryAccumulator && (
           k.startsWith('builtin:') || k.startsWith('dom:global:') || k.startsWith('dom:bound:')
         );
@@ -1187,7 +1189,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
           if (!ca) ca = emptyCell;
           if (!cb) cb = emptyCell;
         }
-        if ((isDom && !isSummaryAccumulator && !isBuiltinOrGlobalMetaCell) || !ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
+        if ((isDom && !isSummaryAccumulator && !isBuiltinOrGlobalMetaCell && !isTrackedCelCell) || !ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
           return failOrDead();
         }
         const setsEq = (sa, sb) => {
@@ -1211,6 +1213,19 @@ function tryMergeVariantStates(existing, incoming, opts) {
         const maybeAbsentDiff = !setsEq(ca.maybeAbsentFields, cb.maybeAbsentFields);
         const fa = ca.fields || Object.create(null);
         const fb = cb.fields || Object.create(null);
+        if (isTrackedCelCell) {
+          if (maybeAbsentDiff || !valueMapEquivalentForMerge(fa, fb)) return failOrDead();
+          if (!metaEquiv) {
+            const miRes = inspectMergeableMeta(ca.meta, cb.meta, false, false, false);
+            if (!miRes) return failOrDead();
+            if (miRes.anyDiff) {
+              if ((totalDiffs >= 1 || !samePath) && !miRes.labelsOk) return failOrDead();
+              const allowAnyPath = !!(miRes.labelsOk && miRes.noConcreteDiff);
+              if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: miRes.labelsOk, noCtrlDiff: true, allowCompPath: miRes.labelsOk, allowAnyPath })) return failOrDead();
+            }
+          }
+          return true;
+        }
         if (isSummaryAccumulator || isBuiltinOrGlobalMetaCell) {
           let labelsOk = true;
           let noConcreteDiff = true;

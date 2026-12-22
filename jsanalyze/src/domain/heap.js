@@ -766,6 +766,14 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
         delete nextMeta[mk];
       }
     }
+    if (hasOwnProp(cell.meta, 'domSubtreeHtml')) {
+      const bothDh = hasOwnProp(a.meta, 'domSubtreeHtml') && hasOwnProp(b.meta, 'domSubtreeHtml') &&
+        cell.meta.domSubtreeHtml && cell.meta.domSubtreeHtml.domHtml != null;
+      if (!bothDh) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.domSubtreeHtml;
+      }
+    }
     if (nextMeta) {
       if (Object.keys(nextMeta).length > 0) cell.meta = Object.freeze(nextMeta);
       else delete cell.meta;
@@ -1224,6 +1232,9 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
       if (mb && (hasOwnProp(mb, 'splitSource') || hasOwnProp(mb, 'splitSep'))) {
         if (!ma || !hasOwnProp(ma, 'splitSource') || !hasOwnProp(ma, 'splitSep')) return false;
       }
+      if (mb && hasOwnProp(mb, 'domSubtreeHtml') && (!ma || !hasOwnProp(ma, 'domSubtreeHtml'))) {
+        return false;
+      }
       if (mb) {
         for (const f in mb) {
           if (f.startsWith('sk:') && (!ma || !hasOwnProp(ma, f))) return false;
@@ -1231,7 +1242,7 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
       }
       if (ma && ma !== mb) {
         for (const f in ma) {
-          if ((f === 'splitSource' || f === 'splitSep' || f.startsWith('sk:')) &&
+          if ((f === 'splitSource' || f === 'splitSep' || f === 'domSubtreeHtml' || f.startsWith('sk:')) &&
               (!mb || !hasOwnProp(mb, f))) {
             continue;
           }

@@ -613,6 +613,26 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       const same = sa === sb;
       return attach(D.concrete((op === '===' || op === '==') ? same : !same, 'boolean', loc));
     }
+    // HTML5 finite tag-set refutation on `node.nodeName === 'SCRIPT'` or
+    // `node.nodeName.toLowerCase() === 'script'` when `domHtml` excludes the tag.
+    if (sa !== null && b && b.kind !== D.V.BOTTOM) {
+      const bVars = D.disjunctVariants(b);
+      if (bVars.length > 0 && bVars.every(v =>
+          (v.kind === D.V.CONCRETE && typeof v.value === 'string' && v.value !== sa) ||
+          (v.kind === D.V.OPAQUE && v.typeName === 'String' && v.domHtml && D.domHtmlCannotContainTag(v.domHtml, sa)))) {
+        const isEqOp = (op === '===' || op === '==');
+        return attach(D.concrete(!isEqOp, 'boolean', loc));
+      }
+    }
+    if (sb !== null && a && a.kind !== D.V.BOTTOM) {
+      const aVars = D.disjunctVariants(a);
+      if (aVars.length > 0 && aVars.every(v =>
+          (v.kind === D.V.CONCRETE && typeof v.value === 'string' && v.value !== sb) ||
+          (v.kind === D.V.OPAQUE && v.typeName === 'String' && v.domHtml && D.domHtmlCannotContainTag(v.domHtml, sb)))) {
+        const isEqOp = (op === '===' || op === '==');
+        return attach(D.concrete(!isEqOp, 'boolean', loc));
+      }
+    }
   }
 
   // Disjoint type identity: a plain heap Object literal (`{}`) can never be

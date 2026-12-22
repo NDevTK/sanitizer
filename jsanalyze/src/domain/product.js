@@ -16,6 +16,13 @@ const { JSON_DEPTH_MAX } = require('../bounds.js');
 const RX = require('../regex.js');
 const { V } = require('./kinds.js');
 const { mergePositional, leqPositional } = require('./positional-facts.js');
+const {
+  EMPTY_DOM_HTML,
+  domHtmlFromLiteralTag,
+  mergeDomHtml,
+  domHtmlLeq,
+  domHtmlCannotContainTag,
+} = require('./dom-html.js');
 
 // --- Shared empty frozen sentinels ----------------------------------------
 
@@ -2253,6 +2260,64 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
+  domHtml: Object.freeze({
+    name: 'domHtml',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      const domHtmlOfSide = (v, other) => {
+        if (!v) return null;
+        if (v.domHtml) return v.domHtml;
+        if (other && other.typeName === 'String') {
+          if (v.kind === V.CONCRETE && typeof v.value === 'string') {
+            const lc = v.value.toLowerCase();
+            return /^[a-z][a-z0-9-]*$/.test(lc) ? domHtmlFromLiteralTag(lc) : EMPTY_DOM_HTML;
+          }
+          if (v.kind === V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values)) {
+            let acc = EMPTY_DOM_HTML;
+            for (let i = 0; i < v.values.length; i++) {
+              if (typeof v.values[i] !== 'string') return null;
+              const lc = v.values[i].toLowerCase();
+              if (/^[a-z][a-z0-9-]*$/.test(lc)) acc = mergeDomHtml(acc, domHtmlFromLiteralTag(lc));
+            }
+            return acc;
+          }
+        }
+        return null;
+      };
+      return mergeDomHtml(domHtmlOfSide(a, b), domHtmlOfSide(b, a));
+    },
+    leq(a, b) {
+      const hb = b && b.domHtml;
+      if (!hb) return true;
+      if (a && a.kind === V.OPAQUE) return domHtmlLeq(a.domHtml, hb);
+      if (b.typeName === 'String' && a && a.kind === V.CONCRETE && typeof a.value === 'string') {
+        return !domHtmlCannotContainTag(hb, a.value);
+      }
+      if (b.typeName === 'String' && a && a.kind === V.ONE_OF && a.typeName === 'string' && Array.isArray(a.values)) {
+        for (let i = 0; i < a.values.length; i++) {
+          if (typeof a.values[i] !== 'string' || domHtmlCannotContainTag(hb, a.values[i])) return false;
+        }
+        return true;
+      }
+      return false;
+    },
+    attach(out, val) {
+      if (val && val.tags) {
+        if (out.domHtml === val) return false;
+        out.domHtml = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'domHtml')) {
+        delete out.domHtml;
+        return true;
+      }
+      return false;
+    },
+  }),
+  domEmpty: makeMustFlagFacet('domEmpty'),
+  domSelfTag: makeIdentityFacet('domSelfTag', 'opaque', true),
+
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
   _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
   _promiseRejectToken:  makeIdentityFacet('_promiseRejectToken', 'meta-only', false),
@@ -2585,6 +2650,9 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.leq(a, b)) return false;
     if (b.jsonDepth && !SEMANTIC_FACETS.jsonDepth.leq(a, b)) return false;
     if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
+    if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
+    if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
+    if (b.domSelfTag && !SEMANTIC_FACETS.domSelfTag.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;

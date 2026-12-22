@@ -1944,11 +1944,13 @@ function createGetIndex(deps, hooks) {
         typeof obj._keySourceSym === 'string' && obj._keySourceSym.length > 0)
         ? obj._keySourceSym : null;
       const attachForInKeySan = (v) => {
-        if (!forInKeySan && !forInKeyOwners && !forInKeySourceSym) return v;
+        const carryDomHtml = (elemType && obj.domHtml) ? obj.domHtml : null;
+        if (!forInKeySan && !forInKeyOwners && !forInKeySourceSym && !carryDomHtml) return v;
         const ex = {};
         if (forInKeySan) ex.sanitizedFor = forInKeySan;
         if (forInKeyOwners) ex.forInOf = forInKeyOwners;
         if (forInKeySourceSym) ex._keySourceSym = forInKeySourceSym;
+        if (carryDomHtml) ex.domHtml = carryDomHtml;
         return Object.freeze(Object.assign({}, v, ex));
       };
       // Symbol-keyed read on an Opaque receiver (`o[Symbol.toStringTag]`,
@@ -2007,6 +2009,9 @@ function createGetIndex(deps, hooks) {
       };
       if (exactKStr !== null) {
         const keyStr = exactKStr;
+        if (obj.domEmpty && /^\d+$/.test(keyStr)) {
+          return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+        }
         if (elemType && /^\d+$/.test(keyStr)) {
           return D.setReg(state, instr.dest,
             attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels)));
@@ -2053,14 +2058,19 @@ function createGetIndex(deps, hooks) {
           const isOwnOneOf = oneOfOwnKey ||
             (oneOfForIn && forInKeyProvesOwnOnJson(keyStr)) ||
             !!(oneOfInBounds && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < 4294967295);
-          const v = (elemType && /^\d+$/.test(keyStr))
-            ? attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels))
-            : propLookupForVariant(ctx, state, obj, {
-                object: instr.object, propName: keyStr, dest: instr.dest, isOwnKey: isOwnOneOf,
-              }, loc);
+          const v = (obj.domEmpty && /^\d+$/.test(keyStr))
+            ? D.concrete(undefined, undefined, loc)
+            : (elemType && /^\d+$/.test(keyStr))
+              ? attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels))
+              : propLookupForVariant(ctx, state, obj, {
+                  object: instr.object, propName: keyStr, dest: instr.dest, isOwnKey: isOwnOneOf,
+                }, loc);
           if (v && v.kind !== D.V.BOTTOM) collected.push(v);
         }
         if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
+      }
+      if (obj.domEmpty && isDefinitelyNumberVal(key)) {
+        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
       // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):
       // synthesize a 2-element `[key, val]` array carrying the collection's

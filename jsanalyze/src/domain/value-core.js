@@ -562,7 +562,10 @@ function singleVariantKey(v) {
         (v.strPattern ? ':SP[' + strPatternKey(v.strPattern) + ']' : '') +
         (v.notMatchRe && typeof v.notMatchRe.source === 'string'
           ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
-          : '');
+          : '') +
+        (v.domHtml ? ':DH[' + v.domHtml.key + ']' : '') +
+        (v.domEmpty ? ':DE' : '') +
+        (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '');
       if (v.labels && v.labels.size > 0) {
         return base + ':L[' + Array.from(v.labels).sort().join(',') + ']';
       }
@@ -865,7 +868,10 @@ function valueFingerprint(root, ignoreAssumptions) {
         const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
           ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
           : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + idsPart + resPart + rejPart + metaPart + formPart;
+        const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
+        const dePart = v.domEmpty ? ':DE' : '';
+        const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {

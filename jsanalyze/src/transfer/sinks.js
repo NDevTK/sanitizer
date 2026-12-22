@@ -1251,6 +1251,16 @@ function createSinks(deps) {
       if (desc) {
         return { desc, prop: instr.methodName, targetType: thisValue.typeName };
       }
+      if (thisValue.typeName === 'Node' &&
+          thisValue.domSelfTag !== '#text' && thisValue.domSelfTag !== '#comment' &&
+          (instr.methodName === 'getElementsByTagName' || instr.methodName === 'getElementsByTagNameNS' ||
+           instr.methodName === 'getElementsByClassName' || instr.methodName === 'querySelectorAll' ||
+           instr.methodName === 'querySelector')) {
+        const elDesc = TDB.lookupMethod(db, 'Element', instr.methodName);
+        if (elDesc) {
+          return { desc: elDesc, prop: instr.methodName, targetType: 'Element' };
+        }
+      }
     }
     if (callee && callee.kind === D.V.BOUND_METHOD) {
       const desc = TDB.lookupMethod(db, callee.ownerType, callee.methodName);
@@ -2071,10 +2081,20 @@ function createSinks(deps) {
       if (sinkInfo && sinkInfo.type === 'html') { htmlType = tn; break; }
     }
     if (!htmlType) return;
+    const ihFile = loc ? loc.file : null;
+    const ihPos = loc ? loc.pos : null;
+    const list = ctx.innerHtmlAssignments;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const prev = list[i];
+      if (!prev || prev.kind !== propName || prev.targetType !== htmlType) continue;
+      if ((prev.location ? prev.location.file : null) !== ihFile ||
+          (prev.location ? prev.location.pos : null) !== ihPos) continue;
+      if (val && prev.value && D.leq(val, prev.value, ctx.typeDB)) return;
+    }
     const labels = val && val.labels
       ? Array.from(val.labels).sort()
       : [];
-    ctx.innerHtmlAssignments.push({
+    list.push({
       kind: propName,
       targetType: htmlType,
       value: val,

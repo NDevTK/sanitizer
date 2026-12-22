@@ -1036,14 +1036,15 @@ async function applyCall(ctx, state, instr) {
   // information survives the call.
   let tdbResult = null;
   let tdbDesc = null;
+  let tdbCallName = null;
   if (thisValue && thisValue.kind === D.V.DISJUNCT) {
     const perVariantResults = [];
-    const perVariantDescs = [];
+    const perVariantEntries = [];
     for (const thisVariant of thisValue.variants) {
       const r = resolveCallReturnViaDB(ctx, state, instr, thisVariant, effectiveArgs, loc, callee, false);
       if (r) {
         perVariantResults.push(r.value);
-        perVariantDescs.push(r.desc);
+        perVariantEntries.push(r);
       }
     }
     if (perVariantResults.length > 0) {
@@ -1055,8 +1056,8 @@ async function applyCall(ctx, state, instr) {
       // variant whose runtime path isn't actually taken still
       // contributes its writes. This matches how the engine
       // handles other per-variant effects.
-      for (const d of perVariantDescs) {
-        state = applyCallWrites(ctx, state, thisValue, effectiveArgs, d, loc);
+      for (const entry of perVariantEntries) {
+        state = applyCallWrites(ctx, state, thisValue, effectiveArgs, entry.desc, loc, entry.callName, entry.value);
       }
     }
   } else {
@@ -1064,11 +1065,12 @@ async function applyCall(ctx, state, instr) {
     if (r) {
       tdbResult = r.value;
       tdbDesc = r.desc;
+      tdbCallName = r.callName;
     }
   }
   if (tdbResult) {
     if (tdbDesc) {
-      state = applyCallWrites(ctx, state, thisValue, effectiveArgs, tdbDesc, loc);
+      state = applyCallWrites(ctx, state, thisValue, effectiveArgs, tdbDesc, loc, tdbCallName, tdbResult);
     }
     state = markMayThrow(state);
     return D.setReg(state, instr.dest, tdbResult);
@@ -1374,7 +1376,9 @@ const {
   'extractValueFormula', 'attributeTaintSources', 'resolveCallDescriptor',
   'isClosedShapeCell', 'writeHeapField', 'domPoolWrite',
   'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
-  'canonicalDomCell',
+  'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
+  'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
+  'invalidateAllCelDomSubtreeHtml',
 ])));
 
 const {
@@ -1419,6 +1423,7 @@ const {
   'writeHeapField', 'writeHeapMeta', 'isDomStateHolder',
   'domPoolKindOfProp', 'domPoolWrite', 'domStateFallbackRead',
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
+  'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'invalidateAllCelDomSubtreeHtml',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',
   'coerceTypedArrayWriteVal',
