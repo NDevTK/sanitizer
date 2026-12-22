@@ -231,7 +231,7 @@ const tests = [
         _mutSeq: 1, _mutCount: 0, _tamperEpoch: 0, _promiseEpoch: 2,
         _promiseResolveBoxes: new Map([['p1', {}]]),
         _flowEmitCount: 0, _builtinProtoTouched: false,
-        _jobInvalidated: new Set(), _tamperedMethodNames: new Set(),
+        gens: { jobInvalidated: new Set() }, _tamperedMethodNames: new Set(),
       };
       const ep0 = T.snapshotEpochs(mockCtx);
       assertEqual(T.epochsChanged(ep0, T.snapshotEpochs(mockCtx)), false);
@@ -442,9 +442,11 @@ const tests = [
         ['html-templates', htmlTemplates],
         ['poc-oracle', pocOracle],
       ];
+      assertEqual(pkg.exports['./core'], './src/index.js');
+      assertEqual(pkg.exports['./security'], './security.js');
+      assert(Object.isFrozen(require('..').security), 'root.security namespace must be frozen');
       for (const [sub, modObj] of consumerModules) {
-        assertEqual(pkg.exports['./consumers/' + sub], './consumers/' + sub + '.js');
-        assertEqual(pkg.exports['./consumers/' + sub + '.js'], './consumers/' + sub + '.js');
+        assertEqual(pkg.exports['./security/' + sub], './consumers/' + sub + '.js');
         assert(!fs.existsSync(path.join(rootDir, 'consumers', sub + '.d.ts')),
           'unenforced consumers/' + sub + '.d.ts must be removed');
         assert(Object.isFrozen(modObj), 'consumers/' + sub + '.js exports must be frozen');

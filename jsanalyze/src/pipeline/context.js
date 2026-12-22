@@ -821,10 +821,43 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     domMutations: [],
   });
 
+  // Sealed per-run collector dedup indices (replaces 6 flat ctx._* fields).
+  const dedup = Object.seal({
+    emittedFlowsByKey: new Map(),
+    unconstrainedFlows: new WeakSet(),
+    taintEscapesByKey: new Map(),
+    callsByKey: new Map(),
+    domMutationsByKey: new Map(),
+    stringLiteralKeys: new Set(),
+  });
+
+  // Sealed job-generation, alias-group & refinement tracking owned by
+  // `src/generations.js` (replaces 12 flat ctx._* fields).
+  const gens = Object.seal({
+    current: new Set(),        // base names of per-invocation symbols
+    instances: new Map(),      // instance name -> base name
+    cells: new Set(),          // heap cell ids some callback job wrote
+    clean: new WeakSet(),      // cell objects known to hold no family symbol
+    renamed: new WeakMap(),    // instantiated cell object -> original cell object
+    jobKey: null,
+    jobInvalidated: null,
+    jobSensitiveFns: new Set(),
+    aliasGroups: new Map(),
+    aliasGroupOf: new Map(),
+    mutatedGroups: new Set(),
+    mutatedSyms: new Set(),
+    refinedGroups: new Set(),
+    refinedUnnamed: false,
+    hasRefinements: false,
+    refinementEpoch: new WeakMap(),
+  });
+
   return {
-    // Structured read-only group handles
+    // Structured read-only / sealed group handles
     config,
     outputs,
+    dedup,
+    gens,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -873,7 +906,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _userInvokeSeq: 0,
     _promiseEpoch: 0,
     _tamperEpoch: 0,
-    _refinementEpoch: 0,
     _walkDepth: 0,
     _inRecPass1: 0,
     _activeArgsCount: new Map(),
@@ -913,7 +945,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _preservedOpaqueDynKey: null,
     _idxProtoDedup: null,
 
-    // 6. Whole-program runtime tables, registries & dedup indices
+    // 6. Whole-program runtime tables, registries & caches
     _invokedFns: new Set(),
     _registeredCallbacks: [],
     _registeredCallbackKeys: new Set(),
@@ -978,12 +1010,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _deliveryByLabel: Object.create(null),
     _deliveryByAssumptionId: Object.create(null),
     _originSymsByEvent: Object.create(null),
-    _emittedFlowsByKey: new Map(),
-    _unconstrainedFlows: new WeakSet(),
-    _taintEscapesByKey: new Map(),
-    _callsByKey: new Map(),
-    _domMutationsByKey: new Map(),
-    _stringLiteralKeys: new Set(),
     _calledParamAssumptions: new Set(),
     _calledParamAssumptionIds: Object.create(null),
     _fnMayBe: Object.create(null),
@@ -1006,21 +1032,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _domTypeCache: new Map(),
     _domNodeTypeCache: new Map(),
     _paramIdSet: new Set(),
-    _jobKey: null,
-    _jobInvalidated: null,
 
-    // 7. Job-generation & opaque-mutation tracking (owned by src/generations.js)
-    _gen: null,
-    _aliasGroups: null,
-    _aliasGroupOf: null,
-    _jobSensitiveFns: null,
-    _mutatedGroups: null,
-    _mutatedSyms: null,
-    _refinedGroups: null,
-    _refinedUnnamed: false,
-    _hasRefinements: false,
-
-    // 8. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
+    // 7. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
     _lastAbortYieldAt: Date.now(),
   };
 }

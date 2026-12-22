@@ -92,8 +92,7 @@ function createTypedbCalls(deps) {
     if (!proto) return;
     const key = (loc && loc.file ? loc.file : '') + ':' + (loc && loc.pos != null ? loc.pos : -1) +
       '|' + spec.role + '|' + (spec.argIndex != null ? spec.argIndex : '');
-    if (!ctx._taintEscapesByKey) ctx._taintEscapesByKey = new Map();
-    const prev = ctx._taintEscapesByKey.get(key);
+    const prev = ctx.dedup.taintEscapesByKey.get(key);
     if (prev) {
       const seen = new Set(prev.source.map(s => s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '')));
       for (const s of proto.source) {
@@ -121,7 +120,7 @@ function createTypedbCalls(deps) {
       assumptionIds: ids,
       pathFormula: proto.pathFormula,
     };
-    ctx._taintEscapesByKey.set(key, rec);
+    ctx.dedup.taintEscapesByKey.set(key, rec);
     ctx.taintEscapes.push(rec);
   }
 

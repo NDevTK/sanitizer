@@ -1109,10 +1109,11 @@ function createInterproc(deps) {
     // `_mutCount`, bump `_mutCount` on replay so caller `refinedProps` stay sound.
     const valHasRefinedProps = (root, entryMutCount) => valueHasLiveEpochRefinedProps(ctx, root, entryMutCount);
     const liveRefPropsFp = (root) => {
-      if (!root || !ctx._hasRefinements) return '';
+      if (!root || !ctx.gens.hasRefinements) return '';
       const parts = [];
       const st = [root];
       const seen = new Set();
+      const epMap = ctx.gens.refinementEpoch;
       while (st.length > 0) {
         const v = st.pop();
         if (!v || seen.has(v)) continue;
@@ -1120,7 +1121,7 @@ function createInterproc(deps) {
         if (v.refinedProps && GEN.refinementLive(ctx, v.refinedProps)) {
           const ks = Object.keys(v.refinedProps).sort();
           if (ks.length > 0) {
-            const pfx = (ctx._refinementEpoch && ctx._refinementEpoch.has(v.refinedProps)) ? '*' : '!';
+            const pfx = epMap.has(v.refinedProps) ? '*' : '!';
             let s = pfx + '{';
             for (let ki = 0; ki < ks.length; ki++) {
               if (ki > 0) s += ',';
@@ -1140,7 +1141,7 @@ function createInterproc(deps) {
     let rpThisPart = '';
     let rpArgParts = null;
     let rpCapParts = null;
-    if (ctx._hasRefinements) {
+    if (ctx.gens.hasRefinements) {
       const rpParts = [];
       const tRp = noThisSafe ? '' : liveRefPropsFp(thisValue);
       if (tRp) { rpThisPart = 't:' + tRp; rpParts.push(rpThisPart); }

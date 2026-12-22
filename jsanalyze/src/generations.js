@@ -53,20 +53,11 @@ const SMT = require('./smt.js');
 const INSTANCE_MARK = '@prev:';
 
 function gen(ctx) {
-  if (!ctx._gen) {
-    ctx._gen = {
-      current: new Set(),        // base names of per-invocation symbols
-      instances: new Map(),      // instance name -> base name
-      cells: new Set(),          // heap cell ids some callback job wrote
-      clean: new WeakSet(),      // cell objects known to hold no family symbol
-      renamed: new WeakMap(),    // instantiated cell object -> original cell object
-    };
-  }
-  return ctx._gen;
+  return ctx.gens;
 }
 
 function markCurrent(ctx, name) {
-  const g = gen(ctx);
+  const g = ctx.gens;
   if (!g.current.has(name)) {
     g.current.add(name);
     g.clean = new WeakSet();
@@ -74,16 +65,16 @@ function markCurrent(ctx, name) {
 }
 
 function isCurrent(ctx, name) {
-  return !!(ctx._gen && ctx._gen.current.has(name));
+  return !!(ctx && ctx.gens && ctx.gens.current.has(name));
 }
 
 function isInstance(ctx, name) {
-  return !!(ctx._gen && ctx._gen.instances.has(name));
+  return !!(ctx && ctx.gens && ctx.gens.instances.has(name));
 }
 
 // Base (current) name of a family symbol, or null.
 function baseOf(ctx, name) {
-  const g = ctx._gen;
+  const g = ctx && ctx.gens;
   if (!g) return null;
   if (g.current.has(name)) return name;
   const b = g.instances.get(name);
@@ -266,8 +257,9 @@ function mapValueFormulas(root, fmap, ctx) {
         }
         if (rpChanged) {
           const frozenRp = Object.freeze(nrp);
-          if (ctx && ctx._refinementEpoch && ctx._refinementEpoch.has(v.refinedProps)) {
-            ctx._refinementEpoch.set(frozenRp, ctx._refinementEpoch.get(v.refinedProps));
+          const epMap = ctx && ctx.gens && ctx.gens.refinementEpoch;
+          if (epMap && epMap.has(v.refinedProps)) {
+            epMap.set(frozenRp, epMap.get(v.refinedProps));
           }
           patch.refinedProps = frozenRp;
           changed = true;
@@ -442,7 +434,7 @@ function toBasesForPath(ctx) {
 
 // Job start: instantiate stored per-invocation symbols in `state`.
 function enterJob(ctx, state) {
-  const g = ctx._gen;
+  const g = ctx.gens;
   if (!g || g.cells.size === 0 || g.current.size === 0 || !state || !state.heap) return state;
   let heap = state.heap;
   for (const id of g.cells) {
@@ -512,33 +504,32 @@ function leaveJobResult(ctx, entryState, result) {
 
 // --- Jobs and source mutation ----------------------------------------------
 //
-// `ctx._jobKey`          key of the callback job being walked (null at the
-//                         module top level)
-// `ctx._jobInvalidated`  source labels the current job has (possibly)
-//                         mutated so far: `location.hash = …`,
-//                         `history.pushState`, `localStorage.setItem`, an
-//                         opaque call for the labels the TypeDB lists
-// `ctx._fnStack`         functions currently being walked
-// `ctx._jobSensitiveFns` functions whose walk read a mutable source or
-//                         invalidated one: their call summaries are valid
-//                         for the job they were computed in only
+// `ctx.gens.jobKey`          key of the callback job being walked (null at the
+//                            module top level)
+// `ctx.gens.jobInvalidated`  source labels the current job has (possibly)
+//                            mutated so far: `location.hash = …`,
+//                            `history.pushState`, `localStorage.setItem`, an
+//                            opaque call for the labels the TypeDB lists
+// `ctx._fnStack`             functions currently being walked
+// `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source or
+//                            invalidated one: their call summaries are valid
+//                            for the job they were computed in only
 
 // Called by the worklist when a job starts.
 function beginJob(ctx, jobKey) {
-  ctx._jobKey = jobKey;
-  ctx._jobInvalidated = new Set();
-  if (ctx._jobSensitiveFns) {
-    for (const fn of ctx._jobSensitiveFns) {
-      if (fn._summaryCache && fn._summaryCache.size > 0) fn._summaryCache.clear();
-    }
+  const g = ctx.gens;
+  g.jobKey = jobKey;
+  g.jobInvalidated = new Set();
+  for (const fn of g.jobSensitiveFns) {
+    if (fn._summaryCache && fn._summaryCache.size > 0) fn._summaryCache.clear();
   }
 }
 
 function markStackJobSensitive(ctx) {
   const stack = ctx._fnStack;
   if (!stack || stack.length === 0) return;
-  if (!ctx._jobSensitiveFns) ctx._jobSensitiveFns = new Set();
-  for (let i = 0; i < stack.length; i++) ctx._jobSensitiveFns.add(stack[i]);
+  const sens = ctx.gens.jobSensitiveFns;
+  for (let i = 0; i < stack.length; i++) sens.add(stack[i]);
 }
 
 // A read of a mutable (page-scoped) source happened.
@@ -550,9 +541,10 @@ function noteSourceRead(ctx) {
 // current job: later reads are no longer the value earlier reads saw.
 function invalidateSource(ctx, label) {
   if (!label) return;
-  if (!ctx._jobInvalidated) ctx._jobInvalidated = new Set();
-  if (!ctx._jobInvalidated.has(label)) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
-  ctx._jobInvalidated.add(label);
+  const g = ctx.gens;
+  if (!g.jobInvalidated) g.jobInvalidated = new Set();
+  if (!g.jobInvalidated.has(label)) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
+  g.jobInvalidated.add(label);
   markStackJobSensitive(ctx);
 }
 
@@ -584,34 +576,34 @@ function invalidateSource(ctx, label) {
 //                    may have been written — refinements made before the
 //                    event are dead (`refinementLive`).
 function aliasGroupKey(ctx, name) {
-  return (ctx._aliasGroupOf && ctx._aliasGroupOf.get(name)) || name;
+  return ctx.gens.aliasGroupOf.get(name) || name;
 }
 
 // A field symbol `name` was allocated for `parentName.prop`.
 function noteFieldSymbol(ctx, parentName, prop, name) {
-  if (!ctx._aliasGroupOf) { ctx._aliasGroupOf = new Map(); ctx._aliasGroups = new Map(); }
+  const g = ctx.gens;
   const parentGroup = aliasGroupKey(ctx, parentName);
   const key = parentGroup + '::' + prop;
-  ctx._aliasGroupOf.set(name, key);
-  let members = ctx._aliasGroups.get(key);
-  if (!members) { members = new Set(); ctx._aliasGroups.set(key, members); }
+  g.aliasGroupOf.set(name, key);
+  let members = g.aliasGroups.get(key);
+  if (!members) { members = new Set(); g.aliasGroups.set(key, members); }
   members.add(name);
   // A new version of a field whose own group, parent group, or parent symbol
   // is already marked mutated is marked mutated too.
   const parentMutated = !!(
-    (ctx._mutatedGroups && (ctx._mutatedGroups.has(key) || ctx._mutatedGroups.has(parentGroup))) ||
-    (ctx._mutatedSyms && ctx._mutatedSyms.has(parentName))
+    g.mutatedGroups.has(key) ||
+    g.mutatedGroups.has(parentGroup) ||
+    g.mutatedSyms.has(parentName)
   );
   if (parentMutated) {
-    if (!ctx._mutatedGroups) ctx._mutatedGroups = new Set();
-    ctx._mutatedGroups.add(key);
-    if (!ctx._mutatedSyms) ctx._mutatedSyms = new Set();
-    ctx._mutatedSyms.add(name);
+    g.mutatedGroups.add(key);
+    g.mutatedSyms.add(name);
   }
 }
 
 function markOpaqueMutated(ctx, value) {
   if (!value) return false;
+  const g = ctx.gens;
   let any = false;
   let touchesRefinement = false;
   const variants = D.disjunctVariants(value);
@@ -619,33 +611,31 @@ function markOpaqueMutated(ctx, value) {
     const v = variants[i];
     if (!v || (v.kind !== D.V.OPAQUE && v.kind !== D.V.TOP)) continue;
     if (v.refinedProps) touchesRefinement = true;
-    if (v.kind === D.V.TOP && ctx._hasRefinements) touchesRefinement = true;
+    if (v.kind === D.V.TOP && g.hasRefinements) touchesRefinement = true;
     if (!v.formula || !v.formula.sorts) {
-      if (ctx._refinedUnnamed) touchesRefinement = true;
+      if (g.refinedUnnamed) touchesRefinement = true;
       continue;
     }
-    if (!ctx._mutatedSyms) ctx._mutatedSyms = new Set();
-    if (!ctx._mutatedGroups) ctx._mutatedGroups = new Set();
     for (const s in v.formula.sorts) {
       const group = aliasGroupKey(ctx, s);
       const descPrefix = group + '::';
-      ctx._mutatedGroups.add(group);
-      if (ctx._refinedGroups) {
-        if (ctx._refinedGroups.has(group)) {
+      g.mutatedGroups.add(group);
+      if (g.refinedGroups.size > 0) {
+        if (g.refinedGroups.has(group)) {
           touchesRefinement = true;
         } else {
-          for (const rg of ctx._refinedGroups) {
+          for (const rg of g.refinedGroups) {
             if (rg.startsWith(descPrefix)) { touchesRefinement = true; break; }
           }
         }
       }
-      if (!ctx._mutatedSyms.has(s)) { ctx._mutatedSyms.add(s); any = true; }
-      if (ctx._aliasGroups) {
-        for (const [gk, members] of ctx._aliasGroups) {
+      if (!g.mutatedSyms.has(s)) { g.mutatedSyms.add(s); any = true; }
+      if (g.aliasGroups.size > 0) {
+        for (const [gk, members] of g.aliasGroups) {
           if (gk !== group && !gk.startsWith(descPrefix)) continue;
-          ctx._mutatedGroups.add(gk);
+          g.mutatedGroups.add(gk);
           for (const m of members) {
-            if (!ctx._mutatedSyms.has(m)) { ctx._mutatedSyms.add(m); any = true; }
+            if (!g.mutatedSyms.has(m)) { g.mutatedSyms.add(m); any = true; }
           }
         }
       }
@@ -662,14 +652,13 @@ function markOpaqueMutated(ctx, value) {
 // object value `recv`.
 function noteRefinement(ctx, recv, map) {
   if (!ctx) return;
-  if (!ctx._refinementEpoch) ctx._refinementEpoch = new WeakMap();
-  ctx._refinementEpoch.set(map, ctx._mutCount || 0);
-  ctx._hasRefinements = true;
+  const g = ctx.gens;
+  g.refinementEpoch.set(map, ctx._mutCount || 0);
+  g.hasRefinements = true;
   if (recv && recv.formula && recv.formula.sorts) {
-    if (!ctx._refinedGroups) ctx._refinedGroups = new Set();
-    for (const s in recv.formula.sorts) ctx._refinedGroups.add(aliasGroupKey(ctx, s));
+    for (const s in recv.formula.sorts) g.refinedGroups.add(aliasGroupKey(ctx, s));
   } else {
-    ctx._refinedUnnamed = true;
+    g.refinedUnnamed = true;
   }
 }
 
@@ -678,12 +667,13 @@ function noteRefinement(ctx, recv, map) {
 // (register, callee parameter, heap cell).
 function refinementLive(ctx, map) {
   if (!map) return false;
-  if (!ctx || !ctx._refinementEpoch || !ctx._refinementEpoch.has(map)) return true;
-  return ctx._refinementEpoch.get(map) === (ctx._mutCount || 0);
+  const ep = ctx && ctx.gens && ctx.gens.refinementEpoch;
+  if (!ep || !ep.has(map)) return true;
+  return ep.get(map) === (ctx._mutCount || 0);
 }
 
 function isMutatedSym(ctx, name) {
-  return !!(ctx._mutatedSyms && ctx._mutatedSyms.has(name));
+  return !!(ctx && ctx.gens && ctx.gens.mutatedSyms.has(name));
 }
 
 module.exports = {

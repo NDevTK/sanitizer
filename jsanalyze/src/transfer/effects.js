@@ -451,7 +451,7 @@ function snapshotEpochs(ctx) {
   const opaqueNonEnumMutated = !!ctx._opaqueNonEnumMutated;
   const opaqueArraySparseMutated = !!ctx._opaqueArraySparseMutated;
   const opaqueJsonTreeMutated = !!ctx._opaqueJsonTreeMutated;
-  const jiRef = ctx._jobInvalidated || null;
+  const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
   const tmRef = ctx._tamperedMethodNames || null;
   const tmSize = tmRef ? tmRef.size : 0;

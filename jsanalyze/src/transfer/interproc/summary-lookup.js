@@ -751,7 +751,7 @@ function lookupCallSummary(args) {
     if (parentRootHeapUsedFns && calleeResult && calleeResult.rootHeapUsedFns) {
       for (const fid of calleeResult.rootHeapUsedFns) parentRootHeapUsedFns.add(fid);
     }
-    if (calleeResult && calleeResult.mutatedRefinements && ctx._hasRefinements) {
+    if (calleeResult && calleeResult.mutatedRefinements && ctx.gens.hasRefinements) {
       ctx._mutCount = (ctx._mutCount || 0) + 1;
     }
     if (parentBranchTestSyms && calleeResult) {

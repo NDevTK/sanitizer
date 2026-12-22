@@ -776,8 +776,8 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   ctx._fnActStack.push(actId);
   const prof = (ctx && ctx.profiler) || null;
   if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
-  const savedJobKey = ctx._jobKey || null;
-  const savedInvalidated = ctx._jobInvalidated || null;
+  const savedJobKey = ctx.gens.jobKey;
+  const savedInvalidated = ctx.gens.jobInvalidated;
   if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
   let walkRes = null;
   try {
@@ -796,8 +796,8 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
     ctx._fnStack.pop();
     ctx._fnActStack.pop();
     if (depth === 0) {
-      ctx._jobKey = savedJobKey;
-      ctx._jobInvalidated = savedInvalidated;
+      ctx.gens.jobKey = savedJobKey;
+      ctx.gens.jobInvalidated = savedInvalidated;
     }
     ctx._walkDepth = depth;
     ctx._currentFnId = _savedFnId;
@@ -4112,7 +4112,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               }
               return true;
             })();
-            if (!isAnalyzedOrPureReadCall && ctx._hasRefinements) {
+            if (!isAnalyzedOrPureReadCall && ctx.gens.hasRefinements) {
               if (!pureReadArgsOnly && instr.args) {
                 for (let argi = 0; argi < instr.args.length; argi++) {
                   const av = D.getReg(curState, instr.args[argi]);
@@ -4221,7 +4221,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               }
             }
             if (postMutated) {
-              if (ctx._hasRefinements) out = stripRefinedProps(out);
+              if (ctx.gens.hasRefinements) out = stripRefinedProps(out);
               if ((ctx._mutSeq || 0) !== mutSeqBefore) {
                 out = D.withMutationEpoch(out, instr._id);
               }

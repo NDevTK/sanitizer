@@ -6304,20 +6304,11 @@ const SMT = require('./smt.js');
 const INSTANCE_MARK = '@prev:';
 
 function gen(ctx) {
-  if (!ctx._gen) {
-    ctx._gen = {
-      current: new Set(),        // base names of per-invocation symbols
-      instances: new Map(),      // instance name -> base name
-      cells: new Set(),          // heap cell ids some callback job wrote
-      clean: new WeakSet(),      // cell objects known to hold no family symbol
-      renamed: new WeakMap(),    // instantiated cell object -> original cell object
-    };
-  }
-  return ctx._gen;
+  return ctx.gens;
 }
 
 function markCurrent(ctx, name) {
-  const g = gen(ctx);
+  const g = ctx.gens;
   if (!g.current.has(name)) {
     g.current.add(name);
     g.clean = new WeakSet();
@@ -6325,16 +6316,16 @@ function markCurrent(ctx, name) {
 }
 
 function isCurrent(ctx, name) {
-  return !!(ctx._gen && ctx._gen.current.has(name));
+  return !!(ctx && ctx.gens && ctx.gens.current.has(name));
 }
 
 function isInstance(ctx, name) {
-  return !!(ctx._gen && ctx._gen.instances.has(name));
+  return !!(ctx && ctx.gens && ctx.gens.instances.has(name));
 }
 
 // Base (current) name of a family symbol, or null.
 function baseOf(ctx, name) {
-  const g = ctx._gen;
+  const g = ctx && ctx.gens;
   if (!g) return null;
   if (g.current.has(name)) return name;
   const b = g.instances.get(name);
@@ -6517,8 +6508,9 @@ function mapValueFormulas(root, fmap, ctx) {
         }
         if (rpChanged) {
           const frozenRp = Object.freeze(nrp);
-          if (ctx && ctx._refinementEpoch && ctx._refinementEpoch.has(v.refinedProps)) {
-            ctx._refinementEpoch.set(frozenRp, ctx._refinementEpoch.get(v.refinedProps));
+          const epMap = ctx && ctx.gens && ctx.gens.refinementEpoch;
+          if (epMap && epMap.has(v.refinedProps)) {
+            epMap.set(frozenRp, epMap.get(v.refinedProps));
           }
           patch.refinedProps = frozenRp;
           changed = true;
@@ -6693,7 +6685,7 @@ function toBasesForPath(ctx) {
 
 // Job start: instantiate stored per-invocation symbols in `state`.
 function enterJob(ctx, state) {
-  const g = ctx._gen;
+  const g = ctx.gens;
   if (!g || g.cells.size === 0 || g.current.size === 0 || !state || !state.heap) return state;
   let heap = state.heap;
   for (const id of g.cells) {
@@ -6763,33 +6755,32 @@ function leaveJobResult(ctx, entryState, result) {
 
 // --- Jobs and source mutation ----------------------------------------------
 //
-// `ctx._jobKey`          key of the callback job being walked (null at the
-//                         module top level)
-// `ctx._jobInvalidated`  source labels the current job has (possibly)
-//                         mutated so far: `location.hash = …`,
-//                         `history.pushState`, `localStorage.setItem`, an
-//                         opaque call for the labels the TypeDB lists
-// `ctx._fnStack`         functions currently being walked
-// `ctx._jobSensitiveFns` functions whose walk read a mutable source or
-//                         invalidated one: their call summaries are valid
-//                         for the job they were computed in only
+// `ctx.gens.jobKey`          key of the callback job being walked (null at the
+//                            module top level)
+// `ctx.gens.jobInvalidated`  source labels the current job has (possibly)
+//                            mutated so far: `location.hash = …`,
+//                            `history.pushState`, `localStorage.setItem`, an
+//                            opaque call for the labels the TypeDB lists
+// `ctx._fnStack`             functions currently being walked
+// `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source or
+//                            invalidated one: their call summaries are valid
+//                            for the job they were computed in only
 
 // Called by the worklist when a job starts.
 function beginJob(ctx, jobKey) {
-  ctx._jobKey = jobKey;
-  ctx._jobInvalidated = new Set();
-  if (ctx._jobSensitiveFns) {
-    for (const fn of ctx._jobSensitiveFns) {
-      if (fn._summaryCache && fn._summaryCache.size > 0) fn._summaryCache.clear();
-    }
+  const g = ctx.gens;
+  g.jobKey = jobKey;
+  g.jobInvalidated = new Set();
+  for (const fn of g.jobSensitiveFns) {
+    if (fn._summaryCache && fn._summaryCache.size > 0) fn._summaryCache.clear();
   }
 }
 
 function markStackJobSensitive(ctx) {
   const stack = ctx._fnStack;
   if (!stack || stack.length === 0) return;
-  if (!ctx._jobSensitiveFns) ctx._jobSensitiveFns = new Set();
-  for (let i = 0; i < stack.length; i++) ctx._jobSensitiveFns.add(stack[i]);
+  const sens = ctx.gens.jobSensitiveFns;
+  for (let i = 0; i < stack.length; i++) sens.add(stack[i]);
 }
 
 // A read of a mutable (page-scoped) source happened.
@@ -6801,9 +6792,10 @@ function noteSourceRead(ctx) {
 // current job: later reads are no longer the value earlier reads saw.
 function invalidateSource(ctx, label) {
   if (!label) return;
-  if (!ctx._jobInvalidated) ctx._jobInvalidated = new Set();
-  if (!ctx._jobInvalidated.has(label)) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
-  ctx._jobInvalidated.add(label);
+  const g = ctx.gens;
+  if (!g.jobInvalidated) g.jobInvalidated = new Set();
+  if (!g.jobInvalidated.has(label)) ctx._mutSeq = (ctx._mutSeq || 0) + 1;
+  g.jobInvalidated.add(label);
   markStackJobSensitive(ctx);
 }
 
@@ -6835,34 +6827,34 @@ function invalidateSource(ctx, label) {
 //                    may have been written — refinements made before the
 //                    event are dead (`refinementLive`).
 function aliasGroupKey(ctx, name) {
-  return (ctx._aliasGroupOf && ctx._aliasGroupOf.get(name)) || name;
+  return ctx.gens.aliasGroupOf.get(name) || name;
 }
 
 // A field symbol `name` was allocated for `parentName.prop`.
 function noteFieldSymbol(ctx, parentName, prop, name) {
-  if (!ctx._aliasGroupOf) { ctx._aliasGroupOf = new Map(); ctx._aliasGroups = new Map(); }
+  const g = ctx.gens;
   const parentGroup = aliasGroupKey(ctx, parentName);
   const key = parentGroup + '::' + prop;
-  ctx._aliasGroupOf.set(name, key);
-  let members = ctx._aliasGroups.get(key);
-  if (!members) { members = new Set(); ctx._aliasGroups.set(key, members); }
+  g.aliasGroupOf.set(name, key);
+  let members = g.aliasGroups.get(key);
+  if (!members) { members = new Set(); g.aliasGroups.set(key, members); }
   members.add(name);
   // A new version of a field whose own group, parent group, or parent symbol
   // is already marked mutated is marked mutated too.
   const parentMutated = !!(
-    (ctx._mutatedGroups && (ctx._mutatedGroups.has(key) || ctx._mutatedGroups.has(parentGroup))) ||
-    (ctx._mutatedSyms && ctx._mutatedSyms.has(parentName))
+    g.mutatedGroups.has(key) ||
+    g.mutatedGroups.has(parentGroup) ||
+    g.mutatedSyms.has(parentName)
   );
   if (parentMutated) {
-    if (!ctx._mutatedGroups) ctx._mutatedGroups = new Set();
-    ctx._mutatedGroups.add(key);
-    if (!ctx._mutatedSyms) ctx._mutatedSyms = new Set();
-    ctx._mutatedSyms.add(name);
+    g.mutatedGroups.add(key);
+    g.mutatedSyms.add(name);
   }
 }
 
 function markOpaqueMutated(ctx, value) {
   if (!value) return false;
+  const g = ctx.gens;
   let any = false;
   let touchesRefinement = false;
   const variants = D.disjunctVariants(value);
@@ -6870,33 +6862,31 @@ function markOpaqueMutated(ctx, value) {
     const v = variants[i];
     if (!v || (v.kind !== D.V.OPAQUE && v.kind !== D.V.TOP)) continue;
     if (v.refinedProps) touchesRefinement = true;
-    if (v.kind === D.V.TOP && ctx._hasRefinements) touchesRefinement = true;
+    if (v.kind === D.V.TOP && g.hasRefinements) touchesRefinement = true;
     if (!v.formula || !v.formula.sorts) {
-      if (ctx._refinedUnnamed) touchesRefinement = true;
+      if (g.refinedUnnamed) touchesRefinement = true;
       continue;
     }
-    if (!ctx._mutatedSyms) ctx._mutatedSyms = new Set();
-    if (!ctx._mutatedGroups) ctx._mutatedGroups = new Set();
     for (const s in v.formula.sorts) {
       const group = aliasGroupKey(ctx, s);
       const descPrefix = group + '::';
-      ctx._mutatedGroups.add(group);
-      if (ctx._refinedGroups) {
-        if (ctx._refinedGroups.has(group)) {
+      g.mutatedGroups.add(group);
+      if (g.refinedGroups.size > 0) {
+        if (g.refinedGroups.has(group)) {
           touchesRefinement = true;
         } else {
-          for (const rg of ctx._refinedGroups) {
+          for (const rg of g.refinedGroups) {
             if (rg.startsWith(descPrefix)) { touchesRefinement = true; break; }
           }
         }
       }
-      if (!ctx._mutatedSyms.has(s)) { ctx._mutatedSyms.add(s); any = true; }
-      if (ctx._aliasGroups) {
-        for (const [gk, members] of ctx._aliasGroups) {
+      if (!g.mutatedSyms.has(s)) { g.mutatedSyms.add(s); any = true; }
+      if (g.aliasGroups.size > 0) {
+        for (const [gk, members] of g.aliasGroups) {
           if (gk !== group && !gk.startsWith(descPrefix)) continue;
-          ctx._mutatedGroups.add(gk);
+          g.mutatedGroups.add(gk);
           for (const m of members) {
-            if (!ctx._mutatedSyms.has(m)) { ctx._mutatedSyms.add(m); any = true; }
+            if (!g.mutatedSyms.has(m)) { g.mutatedSyms.add(m); any = true; }
           }
         }
       }
@@ -6913,14 +6903,13 @@ function markOpaqueMutated(ctx, value) {
 // object value `recv`.
 function noteRefinement(ctx, recv, map) {
   if (!ctx) return;
-  if (!ctx._refinementEpoch) ctx._refinementEpoch = new WeakMap();
-  ctx._refinementEpoch.set(map, ctx._mutCount || 0);
-  ctx._hasRefinements = true;
+  const g = ctx.gens;
+  g.refinementEpoch.set(map, ctx._mutCount || 0);
+  g.hasRefinements = true;
   if (recv && recv.formula && recv.formula.sorts) {
-    if (!ctx._refinedGroups) ctx._refinedGroups = new Set();
-    for (const s in recv.formula.sorts) ctx._refinedGroups.add(aliasGroupKey(ctx, s));
+    for (const s in recv.formula.sorts) g.refinedGroups.add(aliasGroupKey(ctx, s));
   } else {
-    ctx._refinedUnnamed = true;
+    g.refinedUnnamed = true;
   }
 }
 
@@ -6929,12 +6918,13 @@ function noteRefinement(ctx, recv, map) {
 // (register, callee parameter, heap cell).
 function refinementLive(ctx, map) {
   if (!map) return false;
-  if (!ctx || !ctx._refinementEpoch || !ctx._refinementEpoch.has(map)) return true;
-  return ctx._refinementEpoch.get(map) === (ctx._mutCount || 0);
+  const ep = ctx && ctx.gens && ctx.gens.refinementEpoch;
+  if (!ep || !ep.has(map)) return true;
+  return ep.get(map) === (ctx._mutCount || 0);
 }
 
 function isMutatedSym(ctx, name) {
-  return !!(ctx._mutatedSyms && ctx._mutatedSyms.has(name));
+  return !!(ctx && ctx.gens && ctx.gens.mutatedSyms.has(name));
 }
 
 module.exports = {
@@ -27940,8 +27930,8 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   ctx._fnActStack.push(actId);
   const prof = (ctx && ctx.profiler) || null;
   if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
-  const savedJobKey = ctx._jobKey || null;
-  const savedInvalidated = ctx._jobInvalidated || null;
+  const savedJobKey = ctx.gens.jobKey;
+  const savedInvalidated = ctx.gens.jobInvalidated;
   if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
   let walkRes = null;
   try {
@@ -27960,8 +27950,8 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
     ctx._fnStack.pop();
     ctx._fnActStack.pop();
     if (depth === 0) {
-      ctx._jobKey = savedJobKey;
-      ctx._jobInvalidated = savedInvalidated;
+      ctx.gens.jobKey = savedJobKey;
+      ctx.gens.jobInvalidated = savedInvalidated;
     }
     ctx._walkDepth = depth;
     ctx._currentFnId = _savedFnId;
@@ -31276,7 +31266,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               }
               return true;
             })();
-            if (!isAnalyzedOrPureReadCall && ctx._hasRefinements) {
+            if (!isAnalyzedOrPureReadCall && ctx.gens.hasRefinements) {
               if (!pureReadArgsOnly && instr.args) {
                 for (let argi = 0; argi < instr.args.length; argi++) {
                   const av = D.getReg(curState, instr.args[argi]);
@@ -31385,7 +31375,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               }
             }
             if (postMutated) {
-              if (ctx._hasRefinements) out = stripRefinedProps(out);
+              if (ctx.gens.hasRefinements) out = stripRefinedProps(out);
               if ((ctx._mutSeq || 0) !== mutSeqBefore) {
                 out = D.withMutationEpoch(out, instr._id);
               }
@@ -64389,10 +64379,43 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     domMutations: [],
   });
 
+  // Sealed per-run collector dedup indices (replaces 6 flat ctx._* fields).
+  const dedup = Object.seal({
+    emittedFlowsByKey: new Map(),
+    unconstrainedFlows: new WeakSet(),
+    taintEscapesByKey: new Map(),
+    callsByKey: new Map(),
+    domMutationsByKey: new Map(),
+    stringLiteralKeys: new Set(),
+  });
+
+  // Sealed job-generation, alias-group & refinement tracking owned by
+  // `src/generations.js` (replaces 12 flat ctx._* fields).
+  const gens = Object.seal({
+    current: new Set(),        // base names of per-invocation symbols
+    instances: new Map(),      // instance name -> base name
+    cells: new Set(),          // heap cell ids some callback job wrote
+    clean: new WeakSet(),      // cell objects known to hold no family symbol
+    renamed: new WeakMap(),    // instantiated cell object -> original cell object
+    jobKey: null,
+    jobInvalidated: null,
+    jobSensitiveFns: new Set(),
+    aliasGroups: new Map(),
+    aliasGroupOf: new Map(),
+    mutatedGroups: new Set(),
+    mutatedSyms: new Set(),
+    refinedGroups: new Set(),
+    refinedUnnamed: false,
+    hasRefinements: false,
+    refinementEpoch: new WeakMap(),
+  });
+
   return {
-    // Structured read-only group handles
+    // Structured read-only / sealed group handles
     config,
     outputs,
+    dedup,
+    gens,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -64441,7 +64464,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _userInvokeSeq: 0,
     _promiseEpoch: 0,
     _tamperEpoch: 0,
-    _refinementEpoch: 0,
     _walkDepth: 0,
     _inRecPass1: 0,
     _activeArgsCount: new Map(),
@@ -64481,7 +64503,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _preservedOpaqueDynKey: null,
     _idxProtoDedup: null,
 
-    // 6. Whole-program runtime tables, registries & dedup indices
+    // 6. Whole-program runtime tables, registries & caches
     _invokedFns: new Set(),
     _registeredCallbacks: [],
     _registeredCallbackKeys: new Set(),
@@ -64546,12 +64568,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _deliveryByLabel: Object.create(null),
     _deliveryByAssumptionId: Object.create(null),
     _originSymsByEvent: Object.create(null),
-    _emittedFlowsByKey: new Map(),
-    _unconstrainedFlows: new WeakSet(),
-    _taintEscapesByKey: new Map(),
-    _callsByKey: new Map(),
-    _domMutationsByKey: new Map(),
-    _stringLiteralKeys: new Set(),
     _calledParamAssumptions: new Set(),
     _calledParamAssumptionIds: Object.create(null),
     _fnMayBe: Object.create(null),
@@ -64574,21 +64590,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _domTypeCache: new Map(),
     _domNodeTypeCache: new Map(),
     _paramIdSet: new Set(),
-    _jobKey: null,
-    _jobInvalidated: null,
 
-    // 7. Job-generation & opaque-mutation tracking (owned by src/generations.js)
-    _gen: null,
-    _aliasGroups: null,
-    _aliasGroupOf: null,
-    _jobSensitiveFns: null,
-    _mutatedGroups: null,
-    _mutatedSyms: null,
-    _refinedGroups: null,
-    _refinedUnnamed: false,
-    _hasRefinements: false,
-
-    // 8. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
+    // 7. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
     _lastAbortYieldAt: Date.now(),
   };
 }
@@ -66787,22 +66790,22 @@ function createAnalysisContext(module, options, env) {
 async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   const savedFlows = ctx.taintFlows;
   const savedCalls = ctx.calls;
-  const savedCallsByKey = ctx._callsByKey;
+  const savedCallsByKey = ctx.dedup.callsByKey;
   const savedDomMut = ctx.domMutations;
-  const savedDomMutByKey = ctx._domMutationsByKey;
+  const savedDomMutByKey = ctx.dedup.domMutationsByKey;
   const savedAssumptions = ctx.assumptions;
   const savedCbs = ctx._registeredCallbacks;
   const savedStrLits = ctx.stringLiterals;
-  const savedStrLitKeys = ctx._stringLiteralKeys;
+  const savedStrLitKeys = ctx.dedup.stringLiteralKeys;
   const uncalledCalls = [];
   try {
     ctx.taintFlows = [];
     ctx.domMutations = [];
-    ctx._domMutationsByKey = new Map();
+    ctx.dedup.domMutationsByKey = new Map();
     ctx.assumptions = new AssumptionTracker();
     ctx._registeredCallbacks = [];
     ctx.stringLiterals = [];
-    ctx._stringLiteralKeys = new Set();
+    ctx.dedup.stringLiteralKeys = new Set();
     for (const ufn of module.functions) {
       if (!ufn || ufn === module.top || !ufn.cfg) continue;
       if (ufn.cfg._lastReachability && ufn.cfg._lastReachability.get(ufn.cfg.entry) === 'reachable') {
@@ -66828,7 +66831,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
         }
       }
       ctx.calls = [];
-      ctx._callsByKey = new Map();
+      ctx.dedup.callsByKey = new Map();
       try {
         await analyseFunction(module, ufn, uInit, ctx);
       } finally {
@@ -66841,13 +66844,13 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   } finally {
     ctx.taintFlows = savedFlows;
     ctx.calls = savedCalls;
-    ctx._callsByKey = savedCallsByKey;
+    ctx.dedup.callsByKey = savedCallsByKey;
     ctx.domMutations = savedDomMut;
-    ctx._domMutationsByKey = savedDomMutByKey;
+    ctx.dedup.domMutationsByKey = savedDomMutByKey;
     ctx.assumptions = savedAssumptions;
     ctx._registeredCallbacks = savedCbs;
     ctx.stringLiterals = savedStrLits;
-    ctx._stringLiteralKeys = savedStrLitKeys;
+    ctx.dedup.stringLiteralKeys = savedStrLitKeys;
   }
   for (const uc of uncalledCalls) {
     ctx.calls.push(uc);
@@ -73949,8 +73952,8 @@ function createConstruct(deps) {
     let lastCachedReturn = null;
     let anyThrownVal = null;
     const valHasRefinedPropsCtor = (root, entryMutCount) => {
-      if (!root || !ctx._hasRefinements || !ctx._refinementEpoch) return false;
-      const epMap = ctx._refinementEpoch;
+      if (!root || !ctx.gens.hasRefinements) return false;
+      const epMap = ctx.gens.refinementEpoch;
       const wantEp = entryMutCount != null ? entryMutCount : (ctx._mutCount || 0);
       if (root.refinedProps && epMap.get(root.refinedProps) === wantEp) return true;
       if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
@@ -74059,7 +74062,7 @@ function createConstruct(deps) {
       const ctorCacheAllowed = !fn.isGenerator &&
         (ctx.accept == null || ctx.accept.has(REASONS.SUMMARY_REUSED));
       let inputsHaveRefProps = false;
-      if (ctx._hasRefinements) {
+      if (ctx.gens.hasRefinements) {
         if (valHasRefinedPropsCtor(thisRef) || valHasRefinedPropsCtor(effectiveNewTarget)) {
           inputsHaveRefProps = true;
         }
@@ -74185,7 +74188,7 @@ function createConstruct(deps) {
         else profilerRecordSummaryMiss(ctx.profiler, fn, ctorMissReason);
       }
       if (ctorCacheHit) {
-        if (ctorCacheHit.mutatedRefinements && ctx._hasRefinements) {
+        if (ctorCacheHit.mutatedRefinements && ctx.gens.hasRefinements) {
           ctx._mutCount = (ctx._mutCount || 0) + 1;
         }
         if (parentReadLog !== undefined && ctorCacheHit.readSnap) {
@@ -74380,7 +74383,7 @@ function createConstruct(deps) {
             let ssi = 0;
             for (const sk of ctorSlotReadLog) {
               const sv = readLiveSlotFrame(mergedLiveSlots, sk);
-              if (!inputsHaveRefProps && ctx._hasRefinements && sv && valHasRefinedPropsCtor(sv, preEp.mutCount)) {
+              if (!inputsHaveRefProps && ctx.gens.hasRefinements && sv && valHasRefinedPropsCtor(sv, preEp.mutCount)) {
                 readCellHasRefProps = true;
               }
               slotReadSnap[ssi++] = sk;
@@ -74422,7 +74425,7 @@ function createConstruct(deps) {
           let si = 0;
           for (const rk of fpKeys) {
             const rc = D.overlayGetRaw(rawPreCtorHeap, rk);
-            if (!inputsHaveRefProps && ctx._hasRefinements && rc && rc.fields) {
+            if (!inputsHaveRefProps && ctx.gens.hasRefinements && rc && rc.fields) {
               for (const fk in rc.fields) {
                 if (valHasRefinedPropsCtor(rc.fields[fk], preEp.mutCount)) { readCellHasRefProps = true; break; }
               }
@@ -75577,7 +75580,7 @@ function snapshotEpochs(ctx) {
   const opaqueNonEnumMutated = !!ctx._opaqueNonEnumMutated;
   const opaqueArraySparseMutated = !!ctx._opaqueArraySparseMutated;
   const opaqueJsonTreeMutated = !!ctx._opaqueJsonTreeMutated;
-  const jiRef = ctx._jobInvalidated || null;
+  const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
   const tmRef = ctx._tamperedMethodNames || null;
   const tmSize = tmRef ? tmRef.size : 0;
@@ -79876,10 +79879,11 @@ function createInterproc(deps) {
     // `_mutCount`, bump `_mutCount` on replay so caller `refinedProps` stay sound.
     const valHasRefinedProps = (root, entryMutCount) => valueHasLiveEpochRefinedProps(ctx, root, entryMutCount);
     const liveRefPropsFp = (root) => {
-      if (!root || !ctx._hasRefinements) return '';
+      if (!root || !ctx.gens.hasRefinements) return '';
       const parts = [];
       const st = [root];
       const seen = new Set();
+      const epMap = ctx.gens.refinementEpoch;
       while (st.length > 0) {
         const v = st.pop();
         if (!v || seen.has(v)) continue;
@@ -79887,7 +79891,7 @@ function createInterproc(deps) {
         if (v.refinedProps && GEN.refinementLive(ctx, v.refinedProps)) {
           const ks = Object.keys(v.refinedProps).sort();
           if (ks.length > 0) {
-            const pfx = (ctx._refinementEpoch && ctx._refinementEpoch.has(v.refinedProps)) ? '*' : '!';
+            const pfx = epMap.has(v.refinedProps) ? '*' : '!';
             let s = pfx + '{';
             for (let ki = 0; ki < ks.length; ki++) {
               if (ki > 0) s += ',';
@@ -79907,7 +79911,7 @@ function createInterproc(deps) {
     let rpThisPart = '';
     let rpArgParts = null;
     let rpCapParts = null;
-    if (ctx._hasRefinements) {
+    if (ctx.gens.hasRefinements) {
       const rpParts = [];
       const tRp = noThisSafe ? '' : liveRefPropsFp(thisValue);
       if (tRp) { rpThisPart = 't:' + tRp; rpParts.push(rpThisPart); }
@@ -86021,8 +86025,8 @@ function createSinks(deps) {
       // module top level vs a later callback, two callbacks — are
       // independent (src/generations.js).
       key = label + ':' + disc;
-      if (ctx._jobKey) key += '@job:' + ctx._jobKey;
-      if (ctx._jobInvalidated && ctx._jobInvalidated.has(label)) {
+      if (ctx.gens.jobKey) key += '@job:' + ctx.gens.jobKey;
+      if (ctx.gens.jobInvalidated && ctx.gens.jobInvalidated.has(label)) {
         key += '@site:' + (loc ? (loc.file || '') + ':' + loc.pos : '?');
       }
       GEN.noteSourceRead(ctx);
@@ -86037,8 +86041,8 @@ function createSinks(deps) {
       location: loc,
     }, meta || {});
     delete symMeta.receiverIds;
-    if (eventKey === null && ctx._jobKey) {
-      symMeta.jobKey = ctx._jobKey;
+    if (eventKey === null && ctx.gens.jobKey) {
+      symMeta.jobKey = ctx.gens.jobKey;
       GEN.markCurrent(ctx, name);
     }
     if (eventKey !== null) {
@@ -86629,7 +86633,6 @@ function createSinks(deps) {
     // refuted guard and later unconditionally), disjoin the new
     // pathFormula into the existing flow so an earlier restricted
     // call can never lock out a later reachable flow.
-    if (!ctx._emittedFlowsByKey) ctx._emittedFlowsByKey = new Map();
     const labelsList = [];
     for (const l of value.labels) labelsList.push(l);
     labelsList.sort();
@@ -86675,8 +86678,8 @@ function createSinks(deps) {
     };
     const valVia = D.collectTaintedVia(value);
 
-    const unconstrained = ctx._unconstrainedFlows || (ctx._unconstrainedFlows = new WeakSet());
-    const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
+    const unconstrained = ctx.dedup.unconstrainedFlows;
+    const existingFlow = ctx.dedup.emittedFlowsByKey.get(sinkKey);
     if (existingFlow) {
       ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
       let flowChanged = false;
@@ -86796,7 +86799,7 @@ function createSinks(deps) {
       via: cleanFlowVia(valVia),
     };
     if (!valueFormula) unconstrained.add(flow);
-    ctx._emittedFlowsByKey.set(sinkKey, flow);
+    ctx.dedup.emittedFlowsByKey.set(sinkKey, flow);
     ctx.taintFlows.push(flow);
     ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
     ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
@@ -87562,7 +87565,6 @@ function createSinks(deps) {
     // Incremental deduplication by `(file:pos | typeName | methodOrCalleeName)`
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
-    if (!ctx._callsByKey) ctx._callsByKey = new Map();
     let xhrExtraKey = '';
     if (resolvedMeta && resolvedMeta.effect &&
         resolvedMeta.effect.transport === 'XMLHttpRequest' &&
@@ -87581,7 +87583,7 @@ function createSinks(deps) {
       ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
       ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
     }
-    const prev = ctx._callsByKey.get(ck);
+    const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
       for (let ai = 0; ai < maxLen; ai++) {
@@ -87678,7 +87680,7 @@ function createSinks(deps) {
       reachability: 'reachable',    // if we're in transfer, the instr is reachable
       pathFormula: ctx.currentPath || null,
     };
-    ctx._callsByKey.set(ck, rec);
+    ctx.dedup.callsByKey.set(ck, rec);
     ctx.calls.push(rec);
   }
 
@@ -87719,12 +87721,11 @@ function createSinks(deps) {
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
     ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
     ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
-    if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
       ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
       : '';
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|m|' + domType + '|' + instr.methodName + arg0Key;
-    const prev = ctx._domMutationsByKey.get(dk);
+    const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
       if (thisValue && prev.target !== thisValue && !D.leq(thisValue, prev.target, ctx.typeDB)) {
         prev.target = D.join(prev.target, thisValue, ctx.typeDB);
@@ -87753,7 +87754,7 @@ function createSinks(deps) {
       site: loc,
       pathFormula: ctx.currentPath || null,
     };
-    ctx._domMutationsByKey.set(dk, rec);
+    ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);
   }
 
@@ -87778,9 +87779,8 @@ function createSinks(deps) {
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
     ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
     ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
-    if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
-    const prev = ctx._domMutationsByKey.get(dk);
+    const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
       if (obj && prev.target !== obj && !D.leq(obj, prev.target, ctx.typeDB)) {
         prev.target = D.join(prev.target, obj, ctx.typeDB);
@@ -87806,7 +87806,7 @@ function createSinks(deps) {
       site: loc,
       pathFormula: ctx.currentPath || null,
     };
-    ctx._domMutationsByKey.set(dk, rec);
+    ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);
   }
 
@@ -87853,15 +87853,14 @@ function createSinks(deps) {
           ? thisValue.typeName + '.' + instr.methodName
           : instr.methodName)
       : (instr.calleeName || '<anonymous>');
-    if (!ctx._stringLiteralKeys) ctx._stringLiteralKeys = new Set();
     const locPrefix = loc ? (loc.file + ':' + loc.pos) : '?';
     for (let i = 0; i < argValues.length; i++) {
       const a = argValues[i];
       if (!a || a.kind !== D.V.CONCRETE || typeof a.value !== 'string') continue;
       const context = base + '/' + i;
       const sk = locPrefix + '|' + context + '|' + a.value;
-      if (ctx._stringLiteralKeys.has(sk)) continue;
-      ctx._stringLiteralKeys.add(sk);
+      if (ctx.dedup.stringLiteralKeys.has(sk)) continue;
+      ctx.dedup.stringLiteralKeys.add(sk);
       ctx.stringLiterals.push({
         value: a.value,
         context,
@@ -87878,10 +87877,9 @@ function createSinks(deps) {
     if (!val || val.kind !== D.V.CONCRETE || typeof val.value !== 'string') return;
     const typeName = obj && obj.typeName ? obj.typeName : '<anonymous>';
     const context = typeName + '.' + propName;
-    if (!ctx._stringLiteralKeys) ctx._stringLiteralKeys = new Set();
     const sk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|' + context + '|' + val.value;
-    if (ctx._stringLiteralKeys.has(sk)) return;
-    ctx._stringLiteralKeys.add(sk);
+    if (ctx.dedup.stringLiteralKeys.has(sk)) return;
+    ctx.dedup.stringLiteralKeys.add(sk);
     ctx.stringLiterals.push({
       value: val.value,
       context,
@@ -88067,8 +88065,7 @@ function createTypedbCalls(deps) {
     if (!proto) return;
     const key = (loc && loc.file ? loc.file : '') + ':' + (loc && loc.pos != null ? loc.pos : -1) +
       '|' + spec.role + '|' + (spec.argIndex != null ? spec.argIndex : '');
-    if (!ctx._taintEscapesByKey) ctx._taintEscapesByKey = new Map();
-    const prev = ctx._taintEscapesByKey.get(key);
+    const prev = ctx.dedup.taintEscapesByKey.get(key);
     if (prev) {
       const seen = new Set(prev.source.map(s => s.label + '|' + (s.delivery || '') + '|' + (s.queryParam || '')));
       for (const s of proto.source) {
@@ -88096,7 +88093,7 @@ function createTypedbCalls(deps) {
       assumptionIds: ids,
       pathFormula: proto.pathFormula,
     };
-    ctx._taintEscapesByKey.set(key, rec);
+    ctx.dedup.taintEscapesByKey.set(key, rec);
     ctx.taintEscapes.push(rec);
   }
 
@@ -108015,7 +108012,7 @@ function createAlphaCanonBuilders(args) {
       if (!v || seenV.has(v)) continue;
       seenV.add(v);
       if (v.formula) scanFormulaSorts(v.formula, false);
-      if (v.refinedProps && ctx._hasRefinements && GEN.refinementLive(ctx, v.refinedProps)) {
+      if (v.refinedProps && ctx.gens.hasRefinements && GEN.refinementLive(ctx, v.refinedProps)) {
         for (const rk in v.refinedProps) markValSymsConflicted(v.refinedProps[rk]);
       }
       if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
@@ -113929,7 +113926,7 @@ function handleRecursionCutoff(args) {
     argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
     collectReachableHeapTaint, markMayThrow,
   } = args;
-  if (ctx._hasRefinements) {
+  if (ctx.gens.hasRefinements) {
     let hasRp = !!(thisValue && thisValue.refinedProps);
     if (!hasRp && effArgsForCall) {
       for (let ai = 0; ai < effArgsForCall.length; ai++) {
@@ -115832,17 +115829,17 @@ function snapshotCtxForRecPass(ctx) {
   }
   return {
     taintFlowsLen: ctx.taintFlows ? ctx.taintFlows.length : 0,
-    emittedFlowKeys: ctx._emittedFlowsByKey ? new Set(ctx._emittedFlowsByKey.keys()) : null,
+    emittedFlowKeys: new Set(ctx.dedup.emittedFlowsByKey.keys()),
     flowEmitCount: ctx._flowEmitCount || 0,
     flowChangedCount: ctx._flowChangedCount || 0,
     taintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
-    taintEscapeKeys: ctx._taintEscapesByKey ? new Set(ctx._taintEscapesByKey.keys()) : null,
+    taintEscapeKeys: new Set(ctx.dedup.taintEscapesByKey.keys()),
     innerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
     walkedHtmlLen: ctx.walkedHtmlSites ? ctx.walkedHtmlSites.length : 0,
     callsLen: ctx.calls ? ctx.calls.length : 0,
-    callKeys: ctx._callsByKey ? new Set(ctx._callsByKey.keys()) : null,
+    callKeys: new Set(ctx.dedup.callsByKey.keys()),
     domMutLen: ctx.domMutations ? ctx.domMutations.length : 0,
-    domMutKeys: ctx._domMutationsByKey ? new Set(ctx._domMutationsByKey.keys()) : null,
+    domMutKeys: new Set(ctx.dedup.domMutationsByKey.keys()),
     regCbsLen: ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0,
     regCbKeys: ctx._registeredCallbackKeys ? new Set(ctx._registeredCallbackKeys) : null,
     regCbBySiteKeys: ctx._registeredCallbackBySite ? new Set(ctx._registeredCallbackBySite.keys()) : null,
@@ -115867,32 +115864,32 @@ function snapshotCtxForRecPass(ctx) {
 function rollbackCtxForRecPass(ctx, snap) {
   if (!snap) return;
   if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
-  if (ctx._emittedFlowsByKey && snap.emittedFlowKeys) {
-    for (const k of Array.from(ctx._emittedFlowsByKey.keys())) {
-      if (!snap.emittedFlowKeys.has(k)) ctx._emittedFlowsByKey.delete(k);
+  if (snap.emittedFlowKeys) {
+    for (const k of Array.from(ctx.dedup.emittedFlowsByKey.keys())) {
+      if (!snap.emittedFlowKeys.has(k)) ctx.dedup.emittedFlowsByKey.delete(k);
     }
   }
   ctx._flowEmitCount = snap.flowEmitCount;
   ctx._flowChangedCount = snap.flowChangedCount;
   ctx._recRollbackEpoch = (ctx._recRollbackEpoch || 0) + 1;
   if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
-  if (ctx._taintEscapesByKey && snap.taintEscapeKeys) {
-    for (const k of Array.from(ctx._taintEscapesByKey.keys())) {
-      if (!snap.taintEscapeKeys.has(k)) ctx._taintEscapesByKey.delete(k);
+  if (snap.taintEscapeKeys) {
+    for (const k of Array.from(ctx.dedup.taintEscapesByKey.keys())) {
+      if (!snap.taintEscapeKeys.has(k)) ctx.dedup.taintEscapesByKey.delete(k);
     }
   }
   if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
   if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
   if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
-  if (ctx._callsByKey && snap.callKeys) {
-    for (const k of Array.from(ctx._callsByKey.keys())) {
-      if (!snap.callKeys.has(k)) ctx._callsByKey.delete(k);
+  if (snap.callKeys) {
+    for (const k of Array.from(ctx.dedup.callsByKey.keys())) {
+      if (!snap.callKeys.has(k)) ctx.dedup.callsByKey.delete(k);
     }
   }
   if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
-  if (ctx._domMutationsByKey && snap.domMutKeys) {
-    for (const k of Array.from(ctx._domMutationsByKey.keys())) {
-      if (!snap.domMutKeys.has(k)) ctx._domMutationsByKey.delete(k);
+  if (snap.domMutKeys) {
+    for (const k of Array.from(ctx.dedup.domMutationsByKey.keys())) {
+      if (!snap.domMutKeys.has(k)) ctx.dedup.domMutationsByKey.delete(k);
     }
   }
   if (ctx._registeredCallbacks && ctx._registeredCallbacks.length > snap.regCbsLen) ctx._registeredCallbacks.length = snap.regCbsLen;
@@ -115999,9 +115996,9 @@ function valueHasRefinedProps(root) {
 // (`epoch < entryMutCount`) stay dead forever because `ctx._mutCount` is
 // strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {
-  if (!ctx || !ctx._hasRefinements || !ctx._refinementEpoch || !root || typeof root !== 'object') return false;
+  if (!ctx || !ctx.gens || !ctx.gens.hasRefinements || !root || typeof root !== 'object') return false;
   if (!valueHasRefinedProps(root)) return false;
-  const epMap = ctx._refinementEpoch;
+  const epMap = ctx.gens.refinementEpoch;
   if (root.refinedProps && epMap.get(root.refinedProps) === entryMutCount) return true;
   if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
   const st = [root];
@@ -118396,7 +118393,7 @@ function lookupCallSummary(args) {
     if (parentRootHeapUsedFns && calleeResult && calleeResult.rootHeapUsedFns) {
       for (const fid of calleeResult.rootHeapUsedFns) parentRootHeapUsedFns.add(fid);
     }
-    if (calleeResult && calleeResult.mutatedRefinements && ctx._hasRefinements) {
+    if (calleeResult && calleeResult.mutatedRefinements && ctx.gens.hasRefinements) {
       ctx._mutCount = (ctx._mutCount || 0) + 1;
     }
     if (parentBranchTestSyms && calleeResult) {
@@ -118822,7 +118819,7 @@ function storeCallSummary(args) {
       let ssi = 0;
       for (const sk of calleeSlotReadLog) {
         const sv = readLiveSlotFrame(mergedLiveSlots, sk);
-        if (!readCellHasRefinedProps && ctx._hasRefinements && sv && valHasRefinedProps(sv, preEp.mutCount)) {
+        if (!readCellHasRefinedProps && ctx.gens.hasRefinements && sv && valHasRefinedProps(sv, preEp.mutCount)) {
           readCellHasRefinedProps = true;
         }
         slotReadSnap[ssi++] = sk;
@@ -118952,7 +118949,7 @@ function storeCallSummary(args) {
           }
         }
         if (useFieldGranular) {
-          if (!readCellHasRefinedProps && ctx._hasRefinements && rc && rc.fields) {
+          if (!readCellHasRefinedProps && ctx.gens.hasRefinements && rc && rc.fields) {
             for (let fi = 0; fi < fieldNames.length; fi++) {
               const fk = fieldNames[fi];
               if (Object.prototype.hasOwnProperty.call(rc.fields, fk) && valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
@@ -118987,7 +118984,7 @@ function storeCallSummary(args) {
             }
           }
         } else {
-          if (!readCellHasRefinedProps && ctx._hasRefinements && rc) {
+          if (!readCellHasRefinedProps && ctx.gens.hasRefinements && rc) {
             if (rc.fields) {
               for (const fk in rc.fields) {
                 if (valHasRefinedProps(rc.fields[fk], preEp.mutCount)) { readCellHasRefinedProps = true; break; }

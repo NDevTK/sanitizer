@@ -181,8 +181,8 @@ function createSinks(deps) {
       // module top level vs a later callback, two callbacks — are
       // independent (src/generations.js).
       key = label + ':' + disc;
-      if (ctx._jobKey) key += '@job:' + ctx._jobKey;
-      if (ctx._jobInvalidated && ctx._jobInvalidated.has(label)) {
+      if (ctx.gens.jobKey) key += '@job:' + ctx.gens.jobKey;
+      if (ctx.gens.jobInvalidated && ctx.gens.jobInvalidated.has(label)) {
         key += '@site:' + (loc ? (loc.file || '') + ':' + loc.pos : '?');
       }
       GEN.noteSourceRead(ctx);
@@ -197,8 +197,8 @@ function createSinks(deps) {
       location: loc,
     }, meta || {});
     delete symMeta.receiverIds;
-    if (eventKey === null && ctx._jobKey) {
-      symMeta.jobKey = ctx._jobKey;
+    if (eventKey === null && ctx.gens.jobKey) {
+      symMeta.jobKey = ctx.gens.jobKey;
       GEN.markCurrent(ctx, name);
     }
     if (eventKey !== null) {
@@ -789,7 +789,6 @@ function createSinks(deps) {
     // refuted guard and later unconditionally), disjoin the new
     // pathFormula into the existing flow so an earlier restricted
     // call can never lock out a later reachable flow.
-    if (!ctx._emittedFlowsByKey) ctx._emittedFlowsByKey = new Map();
     const labelsList = [];
     for (const l of value.labels) labelsList.push(l);
     labelsList.sort();
@@ -835,8 +834,8 @@ function createSinks(deps) {
     };
     const valVia = D.collectTaintedVia(value);
 
-    const unconstrained = ctx._unconstrainedFlows || (ctx._unconstrainedFlows = new WeakSet());
-    const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);
+    const unconstrained = ctx.dedup.unconstrainedFlows;
+    const existingFlow = ctx.dedup.emittedFlowsByKey.get(sinkKey);
     if (existingFlow) {
       ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
       let flowChanged = false;
@@ -956,7 +955,7 @@ function createSinks(deps) {
       via: cleanFlowVia(valVia),
     };
     if (!valueFormula) unconstrained.add(flow);
-    ctx._emittedFlowsByKey.set(sinkKey, flow);
+    ctx.dedup.emittedFlowsByKey.set(sinkKey, flow);
     ctx.taintFlows.push(flow);
     ctx._flowEmitCount = (ctx._flowEmitCount || 0) + 1;
     ctx._flowChangedCount = (ctx._flowChangedCount || 0) + 1;
@@ -1722,7 +1721,6 @@ function createSinks(deps) {
     // Incremental deduplication by `(file:pos | typeName | methodOrCalleeName)`
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
-    if (!ctx._callsByKey) ctx._callsByKey = new Map();
     let xhrExtraKey = '';
     if (resolvedMeta && resolvedMeta.effect &&
         resolvedMeta.effect.transport === 'XMLHttpRequest' &&
@@ -1741,7 +1739,7 @@ function createSinks(deps) {
       ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
       ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
     }
-    const prev = ctx._callsByKey.get(ck);
+    const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
       for (let ai = 0; ai < maxLen; ai++) {
@@ -1838,7 +1836,7 @@ function createSinks(deps) {
       reachability: 'reachable',    // if we're in transfer, the instr is reachable
       pathFormula: ctx.currentPath || null,
     };
-    ctx._callsByKey.set(ck, rec);
+    ctx.dedup.callsByKey.set(ck, rec);
     ctx.calls.push(rec);
   }
 
@@ -1879,12 +1877,11 @@ function createSinks(deps) {
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
     ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
     ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
-    if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
       ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
       : '';
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|m|' + domType + '|' + instr.methodName + arg0Key;
-    const prev = ctx._domMutationsByKey.get(dk);
+    const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
       if (thisValue && prev.target !== thisValue && !D.leq(thisValue, prev.target, ctx.typeDB)) {
         prev.target = D.join(prev.target, thisValue, ctx.typeDB);
@@ -1913,7 +1910,7 @@ function createSinks(deps) {
       site: loc,
       pathFormula: ctx.currentPath || null,
     };
-    ctx._domMutationsByKey.set(dk, rec);
+    ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);
   }
 
@@ -1938,9 +1935,8 @@ function createSinks(deps) {
     ctx._pathObsSeq = (ctx._pathObsSeq || 0) + 1;
     ctx._pathPrunedSeq = (ctx._pathPrunedSeq || 0) + 1;
     ctx._sinkObsSeq = (ctx._sinkObsSeq || 0) + 1;
-    if (!ctx._domMutationsByKey) ctx._domMutationsByKey = new Map();
     const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|p|' + domType + '|' + propName;
-    const prev = ctx._domMutationsByKey.get(dk);
+    const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
       if (obj && prev.target !== obj && !D.leq(obj, prev.target, ctx.typeDB)) {
         prev.target = D.join(prev.target, obj, ctx.typeDB);
@@ -1966,7 +1962,7 @@ function createSinks(deps) {
       site: loc,
       pathFormula: ctx.currentPath || null,
     };
-    ctx._domMutationsByKey.set(dk, rec);
+    ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);
   }
 
@@ -2013,15 +2009,14 @@ function createSinks(deps) {
           ? thisValue.typeName + '.' + instr.methodName
           : instr.methodName)
       : (instr.calleeName || '<anonymous>');
-    if (!ctx._stringLiteralKeys) ctx._stringLiteralKeys = new Set();
     const locPrefix = loc ? (loc.file + ':' + loc.pos) : '?';
     for (let i = 0; i < argValues.length; i++) {
       const a = argValues[i];
       if (!a || a.kind !== D.V.CONCRETE || typeof a.value !== 'string') continue;
       const context = base + '/' + i;
       const sk = locPrefix + '|' + context + '|' + a.value;
-      if (ctx._stringLiteralKeys.has(sk)) continue;
-      ctx._stringLiteralKeys.add(sk);
+      if (ctx.dedup.stringLiteralKeys.has(sk)) continue;
+      ctx.dedup.stringLiteralKeys.add(sk);
       ctx.stringLiterals.push({
         value: a.value,
         context,
@@ -2038,10 +2033,9 @@ function createSinks(deps) {
     if (!val || val.kind !== D.V.CONCRETE || typeof val.value !== 'string') return;
     const typeName = obj && obj.typeName ? obj.typeName : '<anonymous>';
     const context = typeName + '.' + propName;
-    if (!ctx._stringLiteralKeys) ctx._stringLiteralKeys = new Set();
     const sk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|' + context + '|' + val.value;
-    if (ctx._stringLiteralKeys.has(sk)) return;
-    ctx._stringLiteralKeys.add(sk);
+    if (ctx.dedup.stringLiteralKeys.has(sk)) return;
+    ctx.dedup.stringLiteralKeys.add(sk);
     ctx.stringLiterals.push({
       value: val.value,
       context,

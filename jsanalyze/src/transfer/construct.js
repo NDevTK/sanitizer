@@ -2681,8 +2681,8 @@ function createConstruct(deps) {
     let lastCachedReturn = null;
     let anyThrownVal = null;
     const valHasRefinedPropsCtor = (root, entryMutCount) => {
-      if (!root || !ctx._hasRefinements || !ctx._refinementEpoch) return false;
-      const epMap = ctx._refinementEpoch;
+      if (!root || !ctx.gens.hasRefinements) return false;
+      const epMap = ctx.gens.refinementEpoch;
       const wantEp = entryMutCount != null ? entryMutCount : (ctx._mutCount || 0);
       if (root.refinedProps && epMap.get(root.refinedProps) === wantEp) return true;
       if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
@@ -2791,7 +2791,7 @@ function createConstruct(deps) {
       const ctorCacheAllowed = !fn.isGenerator &&
         (ctx.accept == null || ctx.accept.has(REASONS.SUMMARY_REUSED));
       let inputsHaveRefProps = false;
-      if (ctx._hasRefinements) {
+      if (ctx.gens.hasRefinements) {
         if (valHasRefinedPropsCtor(thisRef) || valHasRefinedPropsCtor(effectiveNewTarget)) {
           inputsHaveRefProps = true;
         }
@@ -2917,7 +2917,7 @@ function createConstruct(deps) {
         else profilerRecordSummaryMiss(ctx.profiler, fn, ctorMissReason);
       }
       if (ctorCacheHit) {
-        if (ctorCacheHit.mutatedRefinements && ctx._hasRefinements) {
+        if (ctorCacheHit.mutatedRefinements && ctx.gens.hasRefinements) {
           ctx._mutCount = (ctx._mutCount || 0) + 1;
         }
         if (parentReadLog !== undefined && ctorCacheHit.readSnap) {
@@ -3112,7 +3112,7 @@ function createConstruct(deps) {
             let ssi = 0;
             for (const sk of ctorSlotReadLog) {
               const sv = readLiveSlotFrame(mergedLiveSlots, sk);
-              if (!inputsHaveRefProps && ctx._hasRefinements && sv && valHasRefinedPropsCtor(sv, preEp.mutCount)) {
+              if (!inputsHaveRefProps && ctx.gens.hasRefinements && sv && valHasRefinedPropsCtor(sv, preEp.mutCount)) {
                 readCellHasRefProps = true;
               }
               slotReadSnap[ssi++] = sk;
@@ -3154,7 +3154,7 @@ function createConstruct(deps) {
           let si = 0;
           for (const rk of fpKeys) {
             const rc = D.overlayGetRaw(rawPreCtorHeap, rk);
-            if (!inputsHaveRefProps && ctx._hasRefinements && rc && rc.fields) {
+            if (!inputsHaveRefProps && ctx.gens.hasRefinements && rc && rc.fields) {
               for (const fk in rc.fields) {
                 if (valHasRefinedPropsCtor(rc.fields[fk], preEp.mutCount)) { readCellHasRefProps = true; break; }
               }

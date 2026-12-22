@@ -438,7 +438,7 @@ function createAlphaCanonBuilders(args) {
       if (!v || seenV.has(v)) continue;
       seenV.add(v);
       if (v.formula) scanFormulaSorts(v.formula, false);
-      if (v.refinedProps && ctx._hasRefinements && GEN.refinementLive(ctx, v.refinedProps)) {
+      if (v.refinedProps && ctx.gens.hasRefinements && GEN.refinementLive(ctx, v.refinedProps)) {
         for (const rk in v.refinedProps) markValSymsConflicted(v.refinedProps[rk]);
       }
       if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {

@@ -324,7 +324,7 @@ function storeCallSummary(args) {
       let ssi = 0;
       for (const sk of calleeSlotReadLog) {
         const sv = readLiveSlotFrame(mergedLiveSlots, sk);
-        if (!readCellHasRefinedProps && ctx._hasRefinements && sv && valHasRefinedProps(sv, preEp.mutCount)) {
+        if (!readCellHasRefinedProps && ctx.gens.hasRefinements && sv && valHasRefinedProps(sv, preEp.mutCount)) {
           readCellHasRefinedProps = true;
         }
         slotReadSnap[ssi++] = sk;
@@ -454,7 +454,7 @@ function storeCallSummary(args) {
           }
         }
         if (useFieldGranular) {
-          if (!readCellHasRefinedProps && ctx._hasRefinements && rc && rc.fields) {
+          if (!readCellHasRefinedProps && ctx.gens.hasRefinements && rc && rc.fields) {
             for (let fi = 0; fi < fieldNames.length; fi++) {
               const fk = fieldNames[fi];
               if (Object.prototype.hasOwnProperty.call(rc.fields, fk) && valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
@@ -489,7 +489,7 @@ function storeCallSummary(args) {
             }
           }
         } else {
-          if (!readCellHasRefinedProps && ctx._hasRefinements && rc) {
+          if (!readCellHasRefinedProps && ctx.gens.hasRefinements && rc) {
             if (rc.fields) {
               for (const fk in rc.fields) {
                 if (valHasRefinedProps(rc.fields[fk], preEp.mutCount)) { readCellHasRefinedProps = true; break; }

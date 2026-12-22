@@ -285,22 +285,22 @@ function createAnalysisContext(module, options, env) {
 async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   const savedFlows = ctx.taintFlows;
   const savedCalls = ctx.calls;
-  const savedCallsByKey = ctx._callsByKey;
+  const savedCallsByKey = ctx.dedup.callsByKey;
   const savedDomMut = ctx.domMutations;
-  const savedDomMutByKey = ctx._domMutationsByKey;
+  const savedDomMutByKey = ctx.dedup.domMutationsByKey;
   const savedAssumptions = ctx.assumptions;
   const savedCbs = ctx._registeredCallbacks;
   const savedStrLits = ctx.stringLiterals;
-  const savedStrLitKeys = ctx._stringLiteralKeys;
+  const savedStrLitKeys = ctx.dedup.stringLiteralKeys;
   const uncalledCalls = [];
   try {
     ctx.taintFlows = [];
     ctx.domMutations = [];
-    ctx._domMutationsByKey = new Map();
+    ctx.dedup.domMutationsByKey = new Map();
     ctx.assumptions = new AssumptionTracker();
     ctx._registeredCallbacks = [];
     ctx.stringLiterals = [];
-    ctx._stringLiteralKeys = new Set();
+    ctx.dedup.stringLiteralKeys = new Set();
     for (const ufn of module.functions) {
       if (!ufn || ufn === module.top || !ufn.cfg) continue;
       if (ufn.cfg._lastReachability && ufn.cfg._lastReachability.get(ufn.cfg.entry) === 'reachable') {
@@ -326,7 +326,7 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
         }
       }
       ctx.calls = [];
-      ctx._callsByKey = new Map();
+      ctx.dedup.callsByKey = new Map();
       try {
         await analyseFunction(module, ufn, uInit, ctx);
       } finally {
@@ -339,13 +339,13 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   } finally {
     ctx.taintFlows = savedFlows;
     ctx.calls = savedCalls;
-    ctx._callsByKey = savedCallsByKey;
+    ctx.dedup.callsByKey = savedCallsByKey;
     ctx.domMutations = savedDomMut;
-    ctx._domMutationsByKey = savedDomMutByKey;
+    ctx.dedup.domMutationsByKey = savedDomMutByKey;
     ctx.assumptions = savedAssumptions;
     ctx._registeredCallbacks = savedCbs;
     ctx.stringLiterals = savedStrLits;
-    ctx._stringLiteralKeys = savedStrLitKeys;
+    ctx.dedup.stringLiteralKeys = savedStrLitKeys;
   }
   for (const uc of uncalledCalls) {
     ctx.calls.push(uc);

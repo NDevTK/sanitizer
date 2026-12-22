@@ -25,7 +25,7 @@ function handleRecursionCutoff(args) {
     argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
     collectReachableHeapTaint, markMayThrow,
   } = args;
-  if (ctx._hasRefinements) {
+  if (ctx.gens.hasRefinements) {
     let hasRp = !!(thisValue && thisValue.refinedProps);
     if (!hasRp && effArgsForCall) {
       for (let ai = 0; ai < effArgsForCall.length; ai++) {

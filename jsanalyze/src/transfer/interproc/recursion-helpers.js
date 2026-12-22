@@ -830,17 +830,17 @@ function snapshotCtxForRecPass(ctx) {
   }
   return {
     taintFlowsLen: ctx.taintFlows ? ctx.taintFlows.length : 0,
-    emittedFlowKeys: ctx._emittedFlowsByKey ? new Set(ctx._emittedFlowsByKey.keys()) : null,
+    emittedFlowKeys: new Set(ctx.dedup.emittedFlowsByKey.keys()),
     flowEmitCount: ctx._flowEmitCount || 0,
     flowChangedCount: ctx._flowChangedCount || 0,
     taintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
-    taintEscapeKeys: ctx._taintEscapesByKey ? new Set(ctx._taintEscapesByKey.keys()) : null,
+    taintEscapeKeys: new Set(ctx.dedup.taintEscapesByKey.keys()),
     innerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
     walkedHtmlLen: ctx.walkedHtmlSites ? ctx.walkedHtmlSites.length : 0,
     callsLen: ctx.calls ? ctx.calls.length : 0,
-    callKeys: ctx._callsByKey ? new Set(ctx._callsByKey.keys()) : null,
+    callKeys: new Set(ctx.dedup.callsByKey.keys()),
     domMutLen: ctx.domMutations ? ctx.domMutations.length : 0,
-    domMutKeys: ctx._domMutationsByKey ? new Set(ctx._domMutationsByKey.keys()) : null,
+    domMutKeys: new Set(ctx.dedup.domMutationsByKey.keys()),
     regCbsLen: ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0,
     regCbKeys: ctx._registeredCallbackKeys ? new Set(ctx._registeredCallbackKeys) : null,
     regCbBySiteKeys: ctx._registeredCallbackBySite ? new Set(ctx._registeredCallbackBySite.keys()) : null,
@@ -865,32 +865,32 @@ function snapshotCtxForRecPass(ctx) {
 function rollbackCtxForRecPass(ctx, snap) {
   if (!snap) return;
   if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
-  if (ctx._emittedFlowsByKey && snap.emittedFlowKeys) {
-    for (const k of Array.from(ctx._emittedFlowsByKey.keys())) {
-      if (!snap.emittedFlowKeys.has(k)) ctx._emittedFlowsByKey.delete(k);
+  if (snap.emittedFlowKeys) {
+    for (const k of Array.from(ctx.dedup.emittedFlowsByKey.keys())) {
+      if (!snap.emittedFlowKeys.has(k)) ctx.dedup.emittedFlowsByKey.delete(k);
     }
   }
   ctx._flowEmitCount = snap.flowEmitCount;
   ctx._flowChangedCount = snap.flowChangedCount;
   ctx._recRollbackEpoch = (ctx._recRollbackEpoch || 0) + 1;
   if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
-  if (ctx._taintEscapesByKey && snap.taintEscapeKeys) {
-    for (const k of Array.from(ctx._taintEscapesByKey.keys())) {
-      if (!snap.taintEscapeKeys.has(k)) ctx._taintEscapesByKey.delete(k);
+  if (snap.taintEscapeKeys) {
+    for (const k of Array.from(ctx.dedup.taintEscapesByKey.keys())) {
+      if (!snap.taintEscapeKeys.has(k)) ctx.dedup.taintEscapesByKey.delete(k);
     }
   }
   if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
   if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
   if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
-  if (ctx._callsByKey && snap.callKeys) {
-    for (const k of Array.from(ctx._callsByKey.keys())) {
-      if (!snap.callKeys.has(k)) ctx._callsByKey.delete(k);
+  if (snap.callKeys) {
+    for (const k of Array.from(ctx.dedup.callsByKey.keys())) {
+      if (!snap.callKeys.has(k)) ctx.dedup.callsByKey.delete(k);
     }
   }
   if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
-  if (ctx._domMutationsByKey && snap.domMutKeys) {
-    for (const k of Array.from(ctx._domMutationsByKey.keys())) {
-      if (!snap.domMutKeys.has(k)) ctx._domMutationsByKey.delete(k);
+  if (snap.domMutKeys) {
+    for (const k of Array.from(ctx.dedup.domMutationsByKey.keys())) {
+      if (!snap.domMutKeys.has(k)) ctx.dedup.domMutationsByKey.delete(k);
     }
   }
   if (ctx._registeredCallbacks && ctx._registeredCallbacks.length > snap.regCbsLen) ctx._registeredCallbacks.length = snap.regCbsLen;
@@ -997,9 +997,9 @@ function valueHasRefinedProps(root) {
 // (`epoch < entryMutCount`) stay dead forever because `ctx._mutCount` is
 // strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {
-  if (!ctx || !ctx._hasRefinements || !ctx._refinementEpoch || !root || typeof root !== 'object') return false;
+  if (!ctx || !ctx.gens || !ctx.gens.hasRefinements || !root || typeof root !== 'object') return false;
   if (!valueHasRefinedProps(root)) return false;
-  const epMap = ctx._refinementEpoch;
+  const epMap = ctx.gens.refinementEpoch;
   if (root.refinedProps && epMap.get(root.refinedProps) === entryMutCount) return true;
   if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
   const st = [root];
