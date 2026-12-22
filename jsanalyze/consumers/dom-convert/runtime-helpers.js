@@ -132,19 +132,45 @@ function normalizeUrlSchemeCandidate(val) {
     .replace(/^[\x00-\x20]+/, '');
 }
 
-// Single canonical URL blocklist & raster-image data: allowlist shared by
-// both static conversion checks (`isDangerousStaticUrl`) and every injected
-// runtime helper (`__safeUrl`, `__jsaHtml`).
-const DANGEROUS_SCHEME_PATTERN_SRC = '^(?:javascript|vbscript):';
+// Single canonical URL scheme allowlist shared by static conversion checks
+// (`isDangerousStaticUrl`) and injected runtime helpers (`__safeUrl`, `__jsaHtml`).
+// Only explicitly permitted safe schemes (https:, http:, mailto:, tel:), raster
+// image data: URLs (png/jpeg/jpg/gif/webp/avif — never svg+xml/html/js), and
+// scheme-less relative URLs (no colon or C0 control before '/', '?', or '#')
+// are allowed. Every other scheme (javascript:, vbscript:, blob:, file:,
+// filesystem:, data:text/html, data:image/svg+xml, custom schemes, etc.) is
+// rejected by default.
+const ALLOWED_URL_SCHEME_PATTERN_SRC = '^(?:https?|mailto|tel):';
+const ALLOWED_MEDIA_URL_SCHEME_PATTERN_SRC = '^https?:';
 const SAFE_DATA_IMAGE_PATTERN_SRC = '^data:\\s*image\\/(?:png|jpeg|jpg|gif|webp|avif)(?:\\s*;[^,]*)?,';
-const DANGEROUS_SCHEME_RE = new RegExp(DANGEROUS_SCHEME_PATTERN_SRC, 'i');
+const RELATIVE_URL_PATTERN_SRC = '^[^:\\x00-\\x1f/?#]*(?:[/?#]|$)';
+const ALLOWED_URL_SCHEME_RE = new RegExp(ALLOWED_URL_SCHEME_PATTERN_SRC, 'i');
 const SAFE_DATA_IMAGE_RE = new RegExp(SAFE_DATA_IMAGE_PATTERN_SRC, 'i');
+const RELATIVE_URL_RE = new RegExp(RELATIVE_URL_PATTERN_SRC);
+
+// Strict HTML-namespace tag and attribute allowlist for the runtime fragment
+// sanitizer (`__jsaHtml`). Blocks active/embedding/form/stylesheet/foreign
+// tags (script, style, iframe, object, embed, form, input, link, base, meta,
+// svg, math, template, ...) and blocks DOM-clobbering (`id`, `name`),
+// CSS-injection (`style`), and handler (`on*`) attributes.
+const JSA_HTML_ALLOWED_TAGS =
+  'a abbr address article aside audio b bdi bdo blockquote br caption cite code col colgroup ' +
+  'data dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hgroup ' +
+  'hr i img ins kbd li main mark nav ol p picture pre q rp rt ruby s samp search section small ' +
+  'source span strong sub summary sup table tbody td tfoot th thead time tr track u ul var video wbr';
+const JSA_HTML_GLOBAL_ATTRS =
+  'class title lang dir role hidden tabindex translate spellcheck draggable';
+
+function isAllowedStaticUrl(val) {
+  const norm = normalizeUrlSchemeCandidate(val);
+  if (ALLOWED_URL_SCHEME_RE.test(norm)) return true;
+  if (SAFE_DATA_IMAGE_RE.test(norm)) return true;
+  if (RELATIVE_URL_RE.test(norm)) return true;
+  return false;
+}
 
 function isDangerousStaticUrl(val) {
-  const norm = normalizeUrlSchemeCandidate(val);
-  if (DANGEROUS_SCHEME_RE.test(norm)) return true;
-  if (/^data:/i.test(norm)) return !SAFE_DATA_IMAGE_RE.test(norm);
-  return false;
+  return !isAllowedStaticUrl(val);
 }
 
 // Attribute-aware static URL safety check: handles multi-URL attributes
@@ -214,30 +240,47 @@ const RUNTIME_HELPERS = {
       'console.warn("[dom-convert] blocked untrusted cross-origin active URL: "+s.slice(0,64));' +
       'return undefined}',
   },
-  // TRUSTED dynamic URL written into a URL attribute of generated markup:
-  // treated like a static attribute value, blocking script schemes and all
-  // non-raster-image data: URLs (e.g. data:text/html, data:image/svg+xml,
-  // data:application/xhtml+xml, data:text/javascript, bare data:,).
+  // Dynamic URL written into a URL attribute of generated markup: strict
+  // scheme allowlist permitting only https:, http:, mailto:, tel:, raster
+  // image data: URLs (png/jpeg/jpg/gif/webp/avif), and scheme-less relative
+  // URLs. Rejects javascript:, vbscript:, blob:, non-raster data:, file:,
+  // and any unknown scheme.
   url: {
     base: '__safeUrl',
     code: 'function %NAME%(url){var s=String(url),n=s.replace(/[\\t\\n\\r]+/g,"").replace(/^[\\x00-\\x20]+/,"");' +
-      'if(!/' + DANGEROUS_SCHEME_PATTERN_SRC + '/i.test(n)&&(!/^data:/i.test(n)||/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(n)))return s;' +
+      'if(/' + ALLOWED_URL_SCHEME_PATTERN_SRC + '/i.test(n)||/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(n)||/' + RELATIVE_URL_PATTERN_SRC + '/.test(n))return s;' +
       'if(typeof console!=="undefined"&&console.warn)' +
-      'console.warn("[dom-convert] blocked script-scheme URL: "+s.slice(0,64));' +
+      'console.warn("[dom-convert] blocked disallowed URL scheme: "+s.slice(0,64));' +
       'return undefined}',
   },
-  // Parse trusted markup in an inert document in the context of `c` (so
-  // subresources do not fetch before sanitization), sanitize using prototype
-  // getters/methods (immune to HTMLFormElement DOM clobbering), strip
-  // <script>, <style>, <base>, <meta http-equiv="refresh">, unsafe SVG
-  // animations, on* / srcdoc, and unsafe URL schemes, then adopt back into `d`.
+  // Parse dynamic markup in an inert document in the context of `c` (so
+  // subresources do not fetch before sanitization), sanitize with a strict
+  // HTML-namespace tag, attribute, and URL-scheme allowlist using prototype
+  // getters/methods (immune to HTMLFormElement DOM clobbering and never
+  // re-serializing), then adopt back into `d`.
   html: {
     base: '__jsaHtml',
     code: 'function %NAME%(c,h){' +
       'function gp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&o.get)return o.get;p=Object.getPrototypeOf(p)}}' +
       'function mp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&typeof o.value==="function")return o.value;p=Object.getPrototypeOf(p)}}' +
-      'function badU(u){var vn=String(u).replace(/[\\t\\n\\r]+/g,"").replace(/^[\\x00-\\x20]+/,"");' +
-      'return /' + DANGEROUS_SCHEME_PATTERN_SRC + '/i.test(vn)||(/^data:/i.test(vn)&&!/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(vn))}' +
+      'function mk(s){var m=Object.create(null),a=s.split(" "),i;for(i=0;i<a.length;i++)m[a[i]]=1;return m}' +
+      'var TAGS=mk("' + JSA_HTML_ALLOWED_TAGS + '"),' +
+      'GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
+      'TATTR={a:mk("href target rel download hreflang type"),' +
+      'img:mk("src srcset sizes alt width height loading decoding crossorigin referrerpolicy"),' +
+      'source:mk("src srcset sizes type media width height"),' +
+      'video:mk("src poster controls loop muted preload width height playsinline crossorigin"),' +
+      'audio:mk("src controls loop muted preload crossorigin"),' +
+      'track:mk("src kind srclang label default"),' +
+      'td:mk("colspan rowspan headers scope abbr"),th:mk("colspan rowspan headers scope abbr"),' +
+      'col:mk("span"),colgroup:mk("span"),ol:mk("start reversed type"),li:mk("value"),' +
+      'blockquote:mk("cite"),q:mk("cite"),del:mk("cite datetime"),ins:mk("cite datetime"),' +
+      'time:mk("datetime"),data:mk("value"),details:mk("open")};' +
+      'function okU(u,mode){var vn=String(u).replace(/[\\t\\n\\r]+/g,"").replace(/^[\\x00-\\x20]+/,"");' +
+      'if(/' + RELATIVE_URL_PATTERN_SRC + '/.test(vn))return true;' +
+      'if(mode==="href")return /' + ALLOWED_URL_SCHEME_PATTERN_SRC + '/i.test(vn);' +
+      'if(mode==="media")return /' + ALLOWED_MEDIA_URL_SCHEME_PATTERN_SRC + '/i.test(vn)||/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(vn);' +
+      'return /' + ALLOWED_MEDIA_URL_SCHEME_PATTERN_SRC + '/i.test(vn)}' +
       'var Np=typeof Node==="function"?Node.prototype:null,' +
       'gOd=gp(Np,"ownerDocument"),gNt=gp(Np,"nodeType"),gPn=gp(Np,"parentNode"),' +
       'gLc=gp(Np,"lastChild"),gPs=gp(Np,"previousSibling"),mRc=mp(Np,"replaceChild"),' +
@@ -246,13 +289,11 @@ const RUNTIME_HELPERS = {
       'if(!doc||!doc.createRange)doc=d;' +
       'var pr=doc.createElement("div"),Ep=pr&&Object.getPrototypeOf?Object.getPrototypeOf(pr):null,' +
       'gLn=gp(Ep,"localName"),gNs=gp(Ep,"namespaceURI"),gAt=gp(Ep,"attributes"),' +
-      'mGa=mp(Ep,"getAttribute"),mRa=mp(Ep,"removeAttributeNode"),' +
-      'tp=doc.createElement("template"),gCo=tp&&Object.getPrototypeOf?gp(Object.getPrototypeOf(tp),"content"):null;' +
+      'mRa=mp(Ep,"removeAttributeNode");' +
       'gNt=gNt||gp(Ep,"nodeType");gPn=gPn||gp(Ep,"parentNode");gLc=gLc||gp(Ep,"lastChild");' +
       'gPs=gPs||gp(Ep,"previousSibling");mRc=mRc||mp(Ep,"replaceChild");' +
       'function nt(x){return gNt?gNt.call(x):x.nodeType}' +
       'function pn(x){return gPn?gPn.call(x):x.parentNode}' +
-      'function ga(x,k){return mGa?mGa.call(x,k):x.getAttribute(k)}' +
       'function ra(x,a){return mRa?mRa.call(x,a):x.removeAttributeNode(a)}' +
       'function rc(p,nw,ol){return mRc?mRc.call(p,nw,ol):p.replaceChild(nw,ol)}' +
       'if(c&&nt(c)!==1)c=pn(c);' +
@@ -260,24 +301,23 @@ const RUNTIME_HELPERS = {
       'else{var cn=gLn?gLn.call(c):c.localName,cns=gNs?gNs.call(c):c.namespaceURI;' +
       'ctx=(cns&&doc.createElementNS)?doc.createElementNS(cns,cn):doc.createElement(cn||"div")}' +
       'h=h===null?"":String(h);var r=doc.createRange();r.selectNodeContents(ctx);' +
-      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,k,kl,v,at,al,ai,am,co,st,sg,p2,cm,ps,j;' +
+      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,ns,k,v,at,al,ai,am,ta,p2,cm,ps,j,cu;' +
       'while(q.length){n=q.pop();' +
       'if(nt(n)===1){tn=String(gLn?gLn.call(n):n.localName).toLowerCase();' +
-      'if(tn==="script"||tn==="style"||tn==="base"||' +
-      '(tn==="meta"&&/^\\s*refresh\\s*$/i.test(ga(n,"http-equiv")||""))||' +
-      '((tn==="animate"||tn==="set"||tn==="animatetransform")&&/^\\s*(?:xlink:)?href\\s*$/i.test(ga(n,"attributeName")||ga(n,"attributename")||""))){' +
-      'p2=pn(n);cm=doc.createComment(tn==="script"?"[inert script removed]":(tn==="style"?"[blocked: inline style removed]":(tn==="base"?"[blocked: unsafe base]":(tn==="meta"?"[blocked: unsafe meta]":"[blocked: unsafe animation]"))));' +
+      'ns=gNs?gNs.call(n):n.namespaceURI;' +
+      'if((ns&&ns!=="http://www.w3.org/1999/xhtml")||!TAGS[tn]){' +
+      'p2=pn(n);cm=doc.createComment(tn==="script"?"[inert script removed]":"[blocked: disallowed element removed]");' +
       'if(p2)rc(p2,cm,n);continue}' +
-      'at=gAt?gAt.call(n):n.attributes;am=at&&Object.getPrototypeOf?Object.getPrototypeOf(at):null;' +
+      'ta=TATTR[tn]||null;at=gAt?gAt.call(n):n.attributes;am=at&&Object.getPrototypeOf?Object.getPrototypeOf(at):null;' +
       'al=gp(am,"length");ai=mp(am,"item");' +
       'for(i=(al?al.call(at):at.length)-1;i>=0;i--){a=ai?ai.call(at,i):at[i];' +
-      'k=a.name.toLowerCase();kl=k.indexOf(":")>=0?k.slice(k.indexOf(":")+1):k;v=a.value;' +
-      'if(k.slice(0,2)==="on"||k==="srcdoc")ra(n,a);' +
-      'else if(kl==="href"||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"){if(badU(v))ra(n,a)}' +
-      'else if(k==="ping"){ps=v.split(/[\\t\\n\\f\\r ]+/);for(j=0;j<ps.length;j++)if(ps[j]&&badU(ps[j])){ra(n,a);break}}' +
-      'else if(k==="srcset"){ps=v.split(",");for(j=0;j<ps.length;j++){var cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&badU(cu)){ra(n,a);break}}}' +
-      'else if(k==="style"){ra(n,a);sg=Object.getPrototypeOf?gp(Object.getPrototypeOf(n),"style"):null;st=sg?sg.call(n):n.style;if(st)st.cssText=v}}' +
-      'if(tn==="template"){co=null;try{co=gCo?gCo.call(n):n.content}catch(e){}if(co&&nt(co)===11)q.push(co)}}' +
+      'k=String(a.name).toLowerCase();v=a.value;' +
+      'if(!GATTR[k]&&!(ta&&ta[k])&&!/^(?:aria-[a-z0-9-]+|data-[a-z0-9_-]+)$/.test(k)){ra(n,a);continue}' +
+      'if(k==="href"){if(!okU(v,"href"))ra(n,a)}' +
+      'else if(k==="src"||k==="poster"){if(!okU(v,"media"))ra(n,a)}' +
+      'else if(k==="cite"){if(!okU(v,"cite"))ra(n,a)}' +
+      'else if(k==="srcset"){ps=String(v).split(",");for(j=0;j<ps.length;j++){cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&!okU(cu,"media")){ra(n,a);break}}}' +
+      'else if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim())){ra(n,a)}}}' +
       'for(x=gLc?gLc.call(n):n.lastChild;x;x=gPs?gPs.call(x):x.previousSibling)q.push(x)}' +
       'if(doc!==d){if(d.adoptNode)d.adoptNode(f);else if(d.importNode)f=d.importNode(f,true)}' +
       'return f}',

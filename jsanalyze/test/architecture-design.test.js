@@ -398,10 +398,15 @@ const tests = [
         ['javascript:alert(1)', true],
         ['  java\tscript:alert(1)', true],
         ['vbscript:msgbox(1)', true],
+        ['blob:https://example.com/uuid', true],
+        ['file:///etc/passwd', true],
+        ['custom-scheme:payload', true],
         ['data:text/html,<script>alert(1)</script>', true],
         ['data:image/svg+xml,<svg onload=alert(1)>', true],
         ['data:image/png;base64,iVBORw0KGgo=', false],
         ['https://example.com/page', false],
+        ['mailto:user@example.com', false],
+        ['/relative/path?x=1', false],
       ];
       const origWarn = console.warn;
       console.warn = () => {};
