@@ -57,6 +57,8 @@ module.exports = {
   withAssumptionIds: value.withAssumptionIds,
   withVia: value.withVia,
   collectVia: value.collectVia,
+  collectTaintedVia: value.collectTaintedVia,
+  attachViaIfFlowCarrier: value.attachViaIfFlowCarrier,
   withProtoPath: value.withProtoPath,
   mergeVia: product.mergeVia,
   mergeProtoPath: product.mergeProtoPath,

@@ -68,58 +68,112 @@ function createBuiltins(deps) {
 
   const applyBuiltinGlobalCall = _core.applyBuiltinGlobalCall;
 
-  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state) {
-    if (!ctx || !ctx._protoWrites || !res || res.threw || !res.value) return res;
-    const outLabels = res.value.labels;
-    if (!outLabels || outLabels.size === 0) return res;
-    const outVia = [];
-    const seen = new Set();
-    const collectFromVal = (v) => {
+  function collectReachableLabelsForVia(val, heap, outSet) {
+    if (!val || val.kind === D.V.BOTTOM) return;
+    const queue = [];
+    const visited = new Set();
+    const enqueueVal = (v) => {
       if (!v || v.kind === D.V.BOTTOM) return;
-      const vVia = D.collectVia(v);
-      if (vVia && vVia.length > 0 && v.labels && v.labels.size > 0) {
-        let overlap = false;
-        for (const l of v.labels) { if (outLabels.has(l)) { overlap = true; break; } }
-        if (overlap) {
-          for (let i = 0; i < vVia.length; i++) {
-            const st = vVia[i];
-            const k = D.viaStepKey(st);
-            if (!seen.has(k)) { seen.add(k); outVia.push(st); }
-          }
+      if (v.labels && v.labels.size > 0) {
+        for (const l of v.labels) outSet.add(l);
+      }
+      if (!heap) return;
+      const vars = D.disjunctVariants(v);
+      for (let i = 0; i < vars.length; i++) {
+        const vv = vars[i];
+        if (vv && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId) && visited.size < 32) {
+          visited.add(vv.objId);
+          queue.push(vv.objId);
         }
       }
-      if (state && state.heap) {
-        const vars = D.disjunctVariants(v);
-        for (let vi = 0; vi < vars.length; vi++) {
-          const vv = vars[vi];
-          if (!vv || vv.kind !== D.V.OBJECT || !vv.objId) continue;
-          const cell = D.overlayGet(state.heap, vv.objId);
-          if (!cell) continue;
-          if (cell.fields) {
-            for (const fk in cell.fields) {
-              const fv = cell.fields[fk];
-              if (fv && fv.labels && fv.labels.size > 0) {
-                const fvVia = D.collectVia(fv);
-                if (fvVia && fvVia.length > 0) {
-                  for (let i = 0; i < fvVia.length; i++) {
-                    const k = D.viaStepKey(fvVia[i]);
-                    if (!seen.has(k)) { seen.add(k); outVia.push(fvVia[i]); }
-                  }
-                }
-              }
-            }
+    };
+    enqueueVal(val);
+    let qi = 0;
+    while (qi < queue.length) {
+      const cell = D.overlayGet(heap, queue[qi++]);
+      if (!cell) continue;
+      if (cell.fields) {
+        for (const fk in cell.fields) enqueueVal(cell.fields[fk]);
+      }
+      const anyE = D.cellMeta(cell, 'any');
+      if (anyE) enqueueVal(anyE);
+      const cw = D.cellMeta(cell, 'computedWrite');
+      if (cw) enqueueVal(cw);
+      const os = D.cellMeta(cell, 'opaqueSource');
+      if (os) enqueueVal(os);
+    }
+  }
+
+  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state) {
+    if (!ctx || !ctx._protoWrites || !res || res.threw || !res.value) return res;
+    const directOutLabels = (res.value.labels && res.value.labels.size > 0) ? res.value.labels : null;
+    const outHeap = (res.state && res.state.heap) || (state && state.heap) || null;
+    let targetLabels = directOutLabels;
+    if (!targetLabels) {
+      const resVars = D.disjunctVariants(res.value);
+      let hasObjOut = false;
+      for (let i = 0; i < resVars.length; i++) {
+        if (resVars[i] && resVars[i].kind === D.V.OBJECT && resVars[i].objId) { hasObjOut = true; break; }
+      }
+      if (!hasObjOut || !outHeap) return res;
+      const reachLabels = new Set();
+      collectReachableLabelsForVia(res.value, outHeap, reachLabels);
+      if (reachLabels.size === 0) return res;
+      targetLabels = reachLabels;
+    }
+    const outVia = [];
+    const seen = new Set();
+    const pushSteps = (steps) => {
+      if (!steps || steps.length === 0) return;
+      for (let i = 0; i < steps.length; i++) {
+        const st = steps[i];
+        const k = D.viaStepKey(st);
+        if (!seen.has(k)) { seen.add(k); outVia.push(st); }
+      }
+    };
+    const labelsOverlap = (lbls) => {
+      if (!lbls || lbls.size === 0) return false;
+      for (const l of lbls) { if (targetLabels.has(l)) return true; }
+      return false;
+    };
+    const collectFromVal = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return;
+      const vars = D.disjunctVariants(v);
+      const heap = state && state.heap;
+      const queue = [];
+      const visited = new Set();
+      const visitVal = (val, ancVia) => {
+        if (!val || val.kind === D.V.BOTTOM) return;
+        const vvs = D.disjunctVariants(val);
+        for (let vi = 0; vi < vvs.length; vi++) {
+          const vv = vvs[vi];
+          if (!vv || vv.kind === D.V.BOTTOM) continue;
+          const ownVia = (vv._via && vv._via.length > 0) ? vv._via : null;
+          const effVia = ownVia ? (ancVia ? D.mergeVia(ancVia, ownVia) : ownVia) : ancVia;
+          if (effVia && labelsOverlap(vv.labels)) {
+            pushSteps(effVia);
           }
-          const anyE = D.cellMeta(cell, 'any');
-          if (anyE && anyE.labels && anyE.labels.size > 0) {
-            const aeVia = D.collectVia(anyE);
-            if (aeVia && aeVia.length > 0) {
-              for (let i = 0; i < aeVia.length; i++) {
-                const k = D.viaStepKey(aeVia[i]);
-                if (!seen.has(k)) { seen.add(k); outVia.push(aeVia[i]); }
-              }
-            }
+          if (heap && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId) && visited.size < 32) {
+            visited.add(vv.objId);
+            queue.push({ objId: vv.objId, via: effVia });
           }
         }
+      };
+      for (let vi = 0; vi < vars.length; vi++) visitVal(vars[vi], null);
+      let qi = 0;
+      while (qi < queue.length) {
+        const item = queue[qi++];
+        const cell = D.overlayGet(heap, item.objId);
+        if (!cell) continue;
+        if (cell.fields) {
+          for (const fk in cell.fields) visitVal(cell.fields[fk], item.via);
+        }
+        const anyE = D.cellMeta(cell, 'any');
+        if (anyE) visitVal(anyE, item.via);
+        const cw = D.cellMeta(cell, 'computedWrite');
+        if (cw) visitVal(cw, item.via);
+        const os = D.cellMeta(cell, 'opaqueSource');
+        if (os) visitVal(os, item.via);
       }
     };
     collectFromVal(thisValue);
@@ -127,7 +181,7 @@ function createBuiltins(deps) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) collectFromVal(effectiveArgs[ai]);
     }
     if (outVia.length === 0) return res;
-    const nextVal = D.withVia(res.value, outVia);
+    const nextVal = D.attachViaIfFlowCarrier(res.value, outVia);
     if (nextVal === res.value) return res;
     return Object.assign({}, res, { value: nextVal });
   }

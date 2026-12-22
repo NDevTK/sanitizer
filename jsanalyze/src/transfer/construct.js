@@ -3630,10 +3630,19 @@ function createConstruct(deps) {
       let throwsCount = 0;
       let anyMayThrow = false;
       for (let vi = 0; vi < variants.length; vi++) {
-        const res = await expandSingleVariant(variants[vi], i + '_' + vi);
+        const vv = variants[vi];
+        const res = await expandSingleVariant(vv, i + '_' + vi);
         if (res.kind === 'throw') {
           throwsCount++;
         } else {
+          if (vv && vv._via && vv._via.length > 0) {
+            if (res.kind === 'exact' && Array.isArray(res.items)) {
+              res.items = res.items.map(it => D.attachViaIfFlowCarrier(it, vv._via));
+            } else if (res.kind === 'widened') {
+              if (Array.isArray(res.prefix)) res.prefix = res.prefix.map(it => D.attachViaIfFlowCarrier(it, vv._via));
+              if (res.tail) res.tail = D.attachViaIfFlowCarrier(res.tail, vv._via);
+            }
+          }
           if (res.mayThrow) anyMayThrow = true;
           okRes.push(res);
         }

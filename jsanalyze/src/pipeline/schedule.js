@@ -454,6 +454,62 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
     }
     const callbacks = ctx._registeredCallbacks || [];
     if (callbacks.length > 0 && persistedState && !(ctx.budget && ctx.budget.exceeded)) {
+      // Prune dead module.top temporaries once before entering the callback loop
+      // so individual non-allocating callbacks do not repeat a full-heap GC scan.
+      const initPruned = pruneUnreachableHeapCells(
+        D.overlayWithoutReadLog(persistedState.heap), persistedState.regs, callbacks, promiseBoxRoots(ctx)
+      );
+      if (initPruned !== persistedState.heap) {
+        persistedState = D.withHeap(persistedState, initPruned);
+      }
+      // Reverse dependency index: heap cellKey -> Set<CallbackRegistration>
+      // that read that cell during its last walk. Callbacks with `_fullScan`
+      // or `promiseBox` stay in `globalWatchers` so they wake on every pass.
+      const cellWatchers = new Map();
+      const globalWatchers = new Set();
+      const walkedOnce = new Set();
+      let dirtyForPass = null; // null => walk all callbacks (pass 1 or global epoch/path change)
+      const detachWatchers = (cb) => {
+        if (cb._watchedCells) {
+          for (let wi = 0; wi < cb._watchedCells.length; wi++) {
+            const set = cellWatchers.get(cb._watchedCells[wi]);
+            if (set) {
+              set.delete(cb);
+              if (set.size === 0) cellWatchers.delete(cb._watchedCells[wi]);
+            }
+          }
+          cb._watchedCells = null;
+        }
+        globalWatchers.delete(cb);
+      };
+      const registerWatchers = (cb, snap) => {
+        detachWatchers(cb);
+        if (!snap) {
+          globalWatchers.add(cb);
+          return;
+        }
+        const watched = new Array(snap.length >> 1);
+        for (let si = 0, wi = 0; si < snap.length; si += 2, wi++) {
+          const ck = snap[si];
+          watched[wi] = ck;
+          let set = cellWatchers.get(ck);
+          if (!set) { set = new Set(); cellWatchers.set(ck, set); }
+          set.add(cb);
+        }
+        cb._watchedCells = watched;
+      };
+      const wakeForHeapDelta = (targetSet, prevHeap, nextHeap) => {
+        if (!targetSet || prevHeap === nextHeap) return;
+        const delta = D.overlaysDelta(prevHeap, nextHeap);
+        if (!delta || !delta.keys || delta.keys.size === 0) return;
+        for (const ck of delta.keys) {
+          const ws = cellWatchers.get(ck);
+          if (ws) {
+            for (const wcb of ws) targetSet.add(wcb);
+          }
+        }
+      };
+
       let iter = 0;
       let fixpointWidened = false;
       while (true) {
@@ -467,15 +523,36 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         // that settled one changed what other reactions will read,
         // so another pass is needed even if the heap did not move.
         const promiseEpochAtStart = ctx._promiseEpoch || 0;
-        for (const cb of callbacks) {
+        const mutCountAtStart = ctx._mutCount || 0;
+        const tamperEpochAtStart = ctx._tamperEpoch || 0;
+        const bpTouchedAtStart = !!ctx._builtinProtoTouched;
+        const pathAtStart = persistedState.path;
+        let nextDirty = new Set();
+        let nextAllDirty = false;
+        const passList = [];
+        if (dirtyForPass === null) {
+          for (let ci = 0; ci < callbacks.length; ci++) passList.push(callbacks[ci]);
+        } else {
+          for (let ci = 0; ci < callbacks.length; ci++) {
+            const c = callbacks[ci];
+            if (!walkedOnce.has(c) || c._dirty || globalWatchers.has(c) || dirtyForPass.has(c)) {
+              passList.push(c);
+            }
+          }
+        }
+        const passSet = new Set(passList);
+        for (let pi = 0; pi < passList.length; pi++) {
+          const cb = passList[pi];
           checkAborted(ctx.signal);
           if (ctx.budget && checkBudget(ctx.budget, cb && cb.fn, null, false)) break;
           if (cb.opaqueFallback && cb.fn &&
               (!cb.fn.params || cb.fn.params.length === 0) &&
               ctx._syncInvokedZeroArgFns && ctx._syncInvokedZeroArgFns.has(cb.fn.id)) {
+            walkedOnce.add(cb);
             continue;
           }
           if (cb.onlyIfUncalled && cb.fn && ctx._invokedFns && ctx._invokedFns.has(cb.fn.id)) {
+            walkedOnce.add(cb);
             continue;
           }
           // Skip re-walking a callback whose read heap footprint, side-channel
@@ -507,12 +584,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           const preCbHeap = D.overlayWithoutReadLog(persistedState.heap);
           const cbWalkState = D.withHeap(persistedState, D.overlayWithReadLog(preCbHeap, cbReadLog));
           cb._dirty = false;
+          walkedOnce.add(cb);
           const cbResult = await walkCallbackGuarded(ctx, cb, cbWalkState, walkRegisteredCallback);
-          if (!cbResult) continue;
+          if (!cbResult) { registerWatchers(cb, null); continue; }
           // A handler that ends in an uncaught throw still leaves
           // behind whatever it wrote before throwing.
           const cbEnd = jobEndState(cbResult, typeDB);
-          if (!cbEnd) continue;
+          if (!cbEnd) { registerWatchers(cb, null); continue; }
           const cleanCbHeap = D.overlayWithoutReadLog(cbEnd.heap);
           if (!cbReadLog._fullScan && !cb.promiseBox &&
               (ctx._promiseEpoch || 0) === curPromiseEp &&
@@ -531,16 +609,31 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             cb._lastTamperEpoch = curTamperEp;
             cb._lastBpTouched = curBpTouched;
             cb._lastPath = persistedState.path;
+            registerWatchers(cb, snap);
           } else {
             cb._lastReadSnap = null;
+            registerWatchers(cb, null);
           }
           // Only gather live shared heap effects into persistedState —
           // a callback's local SSA registers and unreachable temporary
           // heap allocations are private to its own frame and must not
-          // pollute `persistedState`.
-          const prunedHeap = pruneUnreachableHeapCells(
-            cleanCbHeap, persistedState.regs, callbacks, promiseBoxRoots(ctx)
-          );
+          // pollute `persistedState`. Skip full mark-and-sweep GC when
+          // the callback created zero new heap cell keys.
+          let prunedHeap = cleanCbHeap;
+          if (cleanCbHeap !== preCbHeap) {
+            let hasNewCell = false;
+            const cbDelta = D.overlaysDelta(preCbHeap, cleanCbHeap);
+            if (cbDelta && cbDelta.keys) {
+              for (const dk of cbDelta.keys) {
+                if (!D.overlayGetRaw(preCbHeap, dk)) { hasNewCell = true; break; }
+              }
+            }
+            if (hasNewCell) {
+              prunedHeap = pruneUnreachableHeapCells(
+                cleanCbHeap, persistedState.regs, callbacks, promiseBoxRoots(ctx)
+              );
+            }
+          }
           const cbHeapState = Object.freeze({
             regs: persistedState.regs,
             heap: prunedHeap,
@@ -559,20 +652,48 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             ? D.gatherWidenStates(persistedState, cbHeapState, typeDB)
             : D.gatherStates(persistedState, cbHeapState, typeDB);
           if (!D.stateLeq(merged, persistedState, typeDB)) {
+            if (!nextAllDirty) {
+              if (merged.path !== persistedState.path) nextAllDirty = true;
+              else wakeForHeapDelta(nextDirty, persistedState.heap, merged.heap);
+            }
             persistedState = merged;
             iterChanged = true;
             if (applyWiden) fixpointWidened = true;
           }
+          // Pick up any callbacks newly registered during this walk (same-pass
+          // parity with iterating the live `callbacks` array).
+          for (let ni = 0; ni < callbacks.length; ni++) {
+            const nc = callbacks[ni];
+            if (!walkedOnce.has(nc) && !passSet.has(nc)) {
+              passSet.add(nc);
+              passList.push(nc);
+            }
+          }
         }
-        if ((ctx._promiseEpoch || 0) !== promiseEpochAtStart) iterChanged = true;
+        if ((ctx._promiseEpoch || 0) !== promiseEpochAtStart) {
+          iterChanged = true;
+          nextAllDirty = true;
+        }
+        if ((ctx._mutCount || 0) !== mutCountAtStart ||
+            (ctx._tamperEpoch || 0) !== tamperEpochAtStart ||
+            !!ctx._builtinProtoTouched !== bpTouchedAtStart ||
+            persistedState.path !== pathAtStart) {
+          nextAllDirty = true;
+        }
         // A callback may publish further entry points on the global object.
         const nCallbacks = callbacks.length;
         const withEntries = await registerEntryPoints(ctx, persistedState, globalEntryPoints(persistedState, module));
         if (withEntries !== persistedState) {
-          persistedState = D.joinStates(persistedState, withEntries, typeDB);
+          const joinedEntries = D.joinStates(persistedState, withEntries, typeDB);
+          if (!nextAllDirty) {
+            if (joinedEntries.path !== persistedState.path) nextAllDirty = true;
+            else wakeForHeapDelta(nextDirty, persistedState.heap, joinedEntries.heap);
+          }
+          persistedState = joinedEntries;
           iterChanged = true;
         }
         if (callbacks.length !== nCallbacks) iterChanged = true;
+        dirtyForPass = nextAllDirty ? null : nextDirty;
         if (!iterChanged) break;
       }
       ctx._callbackFixpointWidening = false;

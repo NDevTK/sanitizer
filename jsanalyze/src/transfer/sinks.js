@@ -833,7 +833,7 @@ function createSinks(deps) {
       if (concreteTargets.size === 0) return raw.slice();
       return raw.filter(s => !(s && s.kind === 'prototype-pollution' && !s.property && concreteTargets.has(s.target)));
     };
-    const valVia = D.collectVia(value);
+    const valVia = D.collectTaintedVia(value);
 
     const unconstrained = ctx._unconstrainedFlows || (ctx._unconstrainedFlows = new WeakSet());
     const existingFlow = ctx._emittedFlowsByKey.get(sinkKey);

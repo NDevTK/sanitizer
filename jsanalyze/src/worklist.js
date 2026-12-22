@@ -2528,30 +2528,56 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     blockPerIterSlots = fn._blockPerIterSlots;
   }
 
-  // Priority queue of (blockId, variantIdx) pairs to process,
-  // keyed primarily by blockOrder (so forward blocks run before
-  // back-edge re-enqueues). We use a plain array + sorted
-  // insertion because CFG sizes are small.
+  // Binary min-heap priority queue of (blockId, variantIdx) pairs keyed by
+  // Bourdoncle WTO `blockOrder` with deterministic FIFO tie-breaking (`seq`)
+  // within the same block — O(log N) enqueue and dequeue even on large CFGs.
   const pending = [];
   const queuedKeys = new Set();    // dedup: "blockId:variantIdx"
+  let enqueueSeq = 0;
 
   function makeKey(blockId, variantIdx) {
     return blockId + ':' + variantIdx;
+  }
+
+  function heapLess(a, b) {
+    return a.order !== b.order ? a.order < b.order : a.seq < b.seq;
   }
 
   function enqueueVariant(blockId, variantIdx) {
     const key = makeKey(blockId, variantIdx);
     if (queuedKeys.has(key)) return;
     queuedKeys.add(key);
-    const order = blockOrder.get(blockId) || 0;
-    let lo = 0, hi = pending.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      const midOrder = blockOrder.get(pending[mid].blockId) || 0;
-      if (midOrder <= order) lo = mid + 1;
-      else hi = mid;
+    const item = { blockId, variantIdx, order: blockOrder.get(blockId) || 0, seq: ++enqueueSeq };
+    let i = pending.length;
+    pending.push(item);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (!heapLess(item, pending[parent])) break;
+      pending[i] = pending[parent];
+      i = parent;
     }
-    pending.splice(lo, 0, { blockId, variantIdx });
+    pending[i] = item;
+  }
+
+  function dequeueVariant() {
+    const top = pending[0];
+    const last = pending.pop();
+    if (pending.length > 0) {
+      let i = 0;
+      const len = pending.length;
+      while (true) {
+        const left = (i << 1) + 1;
+        const right = left + 1;
+        let smallest = i;
+        if (left < len && heapLess(pending[left], last)) smallest = left;
+        if (right < len && heapLess(pending[right], smallest === i ? last : pending[left])) smallest = right;
+        if (smallest === i) break;
+        pending[i] = pending[smallest];
+        i = smallest;
+      }
+      pending[i] = last;
+    }
+    return top;
   }
 
   // Add a state to a block's variant list, re-enqueue if it's
@@ -3564,7 +3590,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       checkAborted(ctx.signal);
       if (abortYieldDue(ctx)) await yieldForAbort(ctx);
     }
-    const { blockId, variantIdx } = pending.shift();
+    const { blockId, variantIdx } = dequeueVariant();
     queuedKeys.delete(makeKey(blockId, variantIdx));
     if (budget && checkBudget(budget, fn, blockId, true)) break;
     if (prof) profilerRecordStep(prof, fn, blockId);

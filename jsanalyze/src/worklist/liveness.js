@@ -997,114 +997,133 @@ function computeControlRelevant(fn, defs) {
 // incoming edges. Once phis are resolved and the state enters
 // the block body, `fromBlock` is immaterial — we still use it
 
-// Bourdoncle / Tarjan SCC-first reverse postorder:
-// Every strongly connected component (loop) is scheduled strictly BEFORE
-// any block reachable only after exiting that loop, and within each SCC
-// blocks follow reverse-succs RPO (so loop headers come first and nested
-// loop bodies come before nested loop exits). This guarantees every loop
-// converges to its widened fixpoint before its exit block executes even
-// once — allowing subsumption at loop exits to collapse stale pre-widening
-// variants in place instead of re-running the rest of the function per
-// iteration. Strictly iterative (zero recursion).
+// True iterative Bourdoncle Weak Topological Ordering (WTO):
+// Recursively decomposes every strongly connected component `comp` by
+// emitting its entry head `header` (smallest Tarjan discovery index in
+// `comp`), then decomposing `comp \ {header}` into its own topologically
+// ordered sub-SCCs. Every loop (outer AND arbitrarily nested inner loops)
+// is scheduled contiguously and strictly BEFORE any block reachable only
+// after exiting that loop, and every back-edge `(u -> head)` satisfies
+// `order(head) <= order(u)` while acyclic forward edges satisfy
+// `order(u) < order(v)`. Strictly iterative (zero recursion).
 function computeReversePostorder(cfg) {
-  // 1. Iterative Tarjan SCC from cfg.entry (visiting succs in reverse so
-  //    false/exit edges finish before true/body edges).
-  let nextIndex = 0;
-  const index = new Map();
-  const lowlink = new Map();
-  const onStack = new Set();
-  const tarjanStack = [];
-  const sccsRev = []; // Tarjan emits SCCs in reverse topological order
-
-  const dfs = [{ blockId: cfg.entry, childIndex: -1, succs: null }];
-  while (dfs.length > 0) {
-    const frame = dfs[dfs.length - 1];
-    const bid = frame.blockId;
-    if (frame.childIndex === -1) {
-      index.set(bid, nextIndex);
-      lowlink.set(bid, nextIndex);
-      nextIndex++;
-      tarjanStack.push(bid);
-      onStack.add(bid);
-      const blk = cfg.blocks.get(bid);
-      frame.succs = (blk && blk.succs) ? blk.succs : [];
-      frame.childIndex = frame.succs.length;
-    }
-    if (frame.childIndex > 0) {
-      const next = frame.succs[--frame.childIndex];
-      if (!index.has(next)) {
-        dfs.push({ blockId: next, childIndex: -1, succs: null });
-      } else if (onStack.has(next)) {
-        const nl = index.get(next);
-        if (nl < lowlink.get(bid)) lowlink.set(bid, nl);
-      }
-      continue;
-    }
-    // Finished all children of `bid`.
-    dfs.pop();
-    if (dfs.length > 0) {
-      const parentId = dfs[dfs.length - 1].blockId;
-      const cl = lowlink.get(bid);
-      if (cl < lowlink.get(parentId)) lowlink.set(parentId, cl);
-    }
-    if (lowlink.get(bid) === index.get(bid)) {
-      const comp = [];
-      while (true) {
-        const w = tarjanStack.pop();
-        onStack.delete(w);
-        comp.push(w);
-        if (w === bid) break;
-      }
-      sccsRev.push(comp);
-    }
-  }
-
-  // 2. Process SCCs in topological order (reverse of sccsRev). For any
-  //    multi-block SCC (a loop), order its internal blocks via reverse-
-  //    succs RPO starting from its entry header (the block with smallest
-  //    Tarjan discovery index, i.e. the loop header first entered from
-  //    outside the SCC).
   const order = new Map();
   let nextOrd = 0;
-  for (let si = sccsRev.length - 1; si >= 0; si--) {
-    const comp = sccsRev[si];
-    if (comp.length === 1) {
-      order.set(comp[0], nextOrd++);
+
+  // Iterative Tarjan SCC over `allowed` (or all reachable blocks when `allowed === null`),
+  // seeded from `roots` in forward order so direct successors of an enclosing
+  // WTO header always establish discovery indices before any fallback roots.
+  const tarjanSccs = (allowed, roots) => {
+    let nextIndex = 0;
+    const index = new Map();
+    const lowlink = new Map();
+    const onStack = new Set();
+    const tarjanStack = [];
+    const sccsRev = [];
+
+    for (let ri = 0; ri < roots.length; ri++) {
+      const startBid = roots[ri];
+      if (index.has(startBid)) continue;
+      if (allowed && !allowed.has(startBid)) continue;
+      const dfs = [{ blockId: startBid, childIndex: -1, succs: null }];
+      while (dfs.length > 0) {
+        const frame = dfs[dfs.length - 1];
+        const bid = frame.blockId;
+        if (frame.childIndex === -1) {
+          index.set(bid, nextIndex);
+          lowlink.set(bid, nextIndex);
+          nextIndex++;
+          tarjanStack.push(bid);
+          onStack.add(bid);
+          const blk = cfg.blocks.get(bid);
+          frame.succs = (blk && blk.succs) ? blk.succs : [];
+          frame.childIndex = frame.succs.length;
+        }
+        if (frame.childIndex > 0) {
+          const next = frame.succs[--frame.childIndex];
+          if (allowed && !allowed.has(next)) continue;
+          if (!index.has(next)) {
+            dfs.push({ blockId: next, childIndex: -1, succs: null });
+          } else if (onStack.has(next)) {
+            const nl = index.get(next);
+            if (nl < lowlink.get(bid)) lowlink.set(bid, nl);
+          }
+          continue;
+        }
+        // Finished all children of `bid`.
+        dfs.pop();
+        if (dfs.length > 0) {
+          const parentId = dfs[dfs.length - 1].blockId;
+          const cl = lowlink.get(bid);
+          if (cl < lowlink.get(parentId)) lowlink.set(parentId, cl);
+        }
+        if (lowlink.get(bid) === index.get(bid)) {
+          const comp = [];
+          while (true) {
+            const w = tarjanStack.pop();
+            onStack.delete(w);
+            comp.push(w);
+            if (w === bid) break;
+          }
+          sccsRev.push(comp);
+        }
+      }
+    }
+    return { sccsRev, index };
+  };
+
+  // Explicit LIFO work stack for iterative Bourdoncle WTO decomposition:
+  // entries are either `{ emit: blockId }` or `{ allowed: Set|null, roots: BlockId[] }`.
+  const work = [{ allowed: null, roots: [cfg.entry] }];
+  while (work.length > 0) {
+    const task = work.pop();
+    if (task.emit !== undefined) {
+      if (!order.has(task.emit)) order.set(task.emit, nextOrd++);
       continue;
     }
-    const compSet = new Set(comp);
-    let header = comp[0];
-    let minIdx = index.get(header);
-    for (let i = 1; i < comp.length; i++) {
-      const idx = index.get(comp[i]);
-      if (idx < minIdx) { minIdx = idx; header = comp[i]; }
-    }
-    const post = [];
-    const vis = new Set([header]);
-    const st = [{ blockId: header, succs: null, ci: -1 }];
-    while (st.length > 0) {
-      const f = st[st.length - 1];
-      if (f.ci === -1) {
-        const blk = cfg.blocks.get(f.blockId);
-        f.succs = (blk && blk.succs) ? blk.succs : [];
-        f.ci = f.succs.length;
-      }
-      if (f.ci > 0) {
-        const nxt = f.succs[--f.ci];
-        if (compSet.has(nxt) && !vis.has(nxt)) {
-          vis.add(nxt);
-          st.push({ blockId: nxt, succs: null, ci: -1 });
-        }
+    const { sccsRev, index } = tarjanSccs(task.allowed, task.roots);
+    // `sccsRev` is in reverse topological order: push index 0..len-1 onto LIFO
+    // `work` so the topological-first SCC (`len - 1`) pops first.
+    for (let si = 0; si < sccsRev.length; si++) {
+      const comp = sccsRev[si];
+      if (comp.length === 1) {
+        work.push({ emit: comp[0] });
         continue;
       }
-      post.push(f.blockId);
-      st.pop();
-    }
-    for (let i = post.length - 1; i >= 0; i--) {
-      order.set(post[i], nextOrd++);
-    }
-    for (let i = 0; i < comp.length; i++) {
-      if (!order.has(comp[i])) order.set(comp[i], nextOrd++);
+      // Component head: smallest Tarjan discovery index inside `comp`
+      // (the loop header first entered from outside the SCC).
+      let header = comp[0];
+      let minIdx = index.get(header);
+      for (let i = 1; i < comp.length; i++) {
+        const idx = index.get(comp[i]);
+        if (idx < minIdx) { minIdx = idx; header = comp[i]; }
+      }
+      const subAllowed = new Set(comp);
+      subAllowed.delete(header);
+      const subRoots = [];
+      const seenRoot = new Set();
+      const hdrBlk = cfg.blocks.get(header);
+      if (hdrBlk && Array.isArray(hdrBlk.succs)) {
+        for (let i = 0; i < hdrBlk.succs.length; i++) {
+          const s = hdrBlk.succs[i];
+          if (subAllowed.has(s) && !seenRoot.has(s)) {
+            seenRoot.add(s);
+            subRoots.push(s);
+          }
+        }
+      }
+      if (seenRoot.size < subAllowed.size) {
+        const rem = [];
+        for (const nid of subAllowed) {
+          if (!seenRoot.has(nid)) rem.push(nid);
+        }
+        rem.sort((a, b) => index.get(a) - index.get(b));
+        for (let i = 0; i < rem.length; i++) subRoots.push(rem[i]);
+      }
+      // LIFO order: push sub-decomposition first, then `header` on top so
+      // `header` is emitted strictly before every node in `comp \ {header}`.
+      work.push({ allowed: subAllowed, roots: subRoots });
+      work.push({ emit: header });
     }
   }
 

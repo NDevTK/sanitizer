@@ -8,24 +8,30 @@ commit, not silently drift.
 
 ## Scope
 
-The library must eventually support two real consumers as
-primary validation targets:
+The library powers four first-class consumers built strictly on top of
+the public `src/index.js` facade (`analyze`, `query`, `parse`, `html`):
 
-1. **DOM conversion** — rewrite `innerHTML` / `outerHTML` /
-   `document.write` assignments into safe `createElement` /
-   `appendChild` trees. Preserves loops, branches, and
-   function boundaries.
-2. **Taint report + PoC synthesis** — group taint flows for a
-   human reader, and for each surviving flow invoke Z3 with the
-   accumulated path condition + a sink-specific exploitability
-   constraint to produce a concrete attacker input that triggers
-   the sink. Sink-specific exploit shapes live in the consumer,
-   not the engine (see D11.1).
+1. **DOM conversion (`dom-convert.js`)** — rewrite `innerHTML` /
+   `outerHTML` / `document.write` assignments into safe
+   `createElement` / `appendChild` trees while preserving loops,
+   branches, and function boundaries.
+2. **Taint report + PoC synthesis (`taint-report.js`)** — group taint
+   flows for a human reader, and for each surviving flow invoke Z3
+   with the accumulated path condition + a sink-specific
+   exploitability constraint to produce a concrete attacker input
+   that triggers the sink. Sink-specific exploit shapes live in the
+   consumer, not the engine (see D11.1).
+3. **Network endpoint tracing (`fetch-trace.js`)** — extract resolved
+   HTTP requests (`fetch`, `XMLHttpRequest`, `sendBeacon`, WebSocket,
+   EventSource, etc.) from semantic effect records.
+4. **CSP policy derivation (`csp-derive.js`)** — derive minimal
+   Content-Security-Policy directives from semantic effects, DOM
+   mutations, `innerHTML` assignments, and static HTML/CSS resources.
 
-The library is integrated into `analyzer/index.html` (Monaco
-editor + sidebar + findings panel). The legacy engine that
-previously lived at `htmldom/jsanalyze.js` has been deleted
-and the `analyzer/` UI is now the only entry point.
+The library is integrated into `analyzer/index.html` (Monaco editor +
+sidebar + findings panel, shipping 318 curated presets). The old
+`htmldom/jsanalyze.js` prototype has been removed and `jsanalyze/` +
+`analyzer/` are the sole implementation and UI entry point.
 
 ## Architectural decisions (fixed before implementation)
 
@@ -159,26 +165,29 @@ no parallel `options.precision` knob: a single
 `options.accept` set is the source of truth for every
 precision / performance / soundness trade-off.
 
-### D7. Interprocedural analysis uses k-CFA context sensitivity via summary cache
+### D7. Interprocedural analysis uses context-sensitive field-granular summaries and Tarski fixpoint recursion
 
-Function calls are walked with the callee's CFG and bound
-arguments. The result is cached by
-`(body range, argument fingerprint, this fingerprint)` so
-the same call site with the same abstract input replays the
-summary without re-walking. Recursion is guarded by exact
-`(body, args)` duplicate detection — a call with the same
-body AND same arg fingerprint already on the call stack
-returns opaque; different args proceed.
+Function calls are walked with the callee's CFG and bound arguments.
+Results are cached by normalized `(callee, argument fingerprint, this
+fingerprint, capture fingerprint)` guarded by explicit transitive
+`EffectSummary` epochs, caller-rebindable `dynIdx` entries, and
+field-granular heap read/write footprints (`fieldReadSnap` +
+`writtenFieldPatch`) so untouched caller fields are never clobbered
+and repeated calls replay without re-walking. Recursion and mutual
+recursion are solved by least-fixpoint iteration (`recFixpoint` with
+widened argument/heap summaries, allocation-site/intrinsic/scalar
+cutoff guards, and joint product-lattice SCC coordination for mutual
+recursion; see D94–D97) rather than returning opaque on re-entry.
 
-Closures capture their outer environment explicitly at
-creation time: the `Func` instruction lists every outer
-register the body references, and `instantiateFunction`
-binds them into a fresh frame when called.
+Closures capture their outer environment explicitly at creation time:
+the `Func` instruction lists every outer register/slot the body
+references (with boxed-slot cells for mutated captures), and
+`invokeUserFunction` binds live values into each activation frame.
 
-**Rationale.** Context sensitivity without the blowup of
-full path sensitivity. Summary cache makes repeated calls
-free. Explicit closure capture avoids global scope chain
-walking.
+**Rationale.** Context sensitivity without full-program path
+explosion; field-granular footprints maximize summary reuse while
+staying sound under aliasing; least-fixpoint recursion preserves
+dataflow through real recursive library traversals and parsers.
 
 ### D8. Taint labels are a separate concept from abstract values
 
@@ -213,37 +222,37 @@ without re-walking. The path condition is captured at the
 exact moment the flow is seen, which is when the information
 is available.
 
-### D10. The HTML literal parser is a library-local module, not a dependency
+### D10. The HTML parser is a library-local WHATWG HTML5 implementation, not a dependency
 
-For DOM conversion, the engine needs to parse HTML literals
-(string arguments to `innerHTML = ...`). A dedicated HTML
-tokenizer + tree builder lives under `src/html/`,
-handles the subset needed: open/close tags, attributes,
-text, comments, CDATA, void elements, script/style raw
-content. It does NOT handle the full HTML5 parsing algorithm
-(form elements, foster-parenting, table edge cases) —
-consumers that need full HTML5 get it by running the input
-through a real parser externally and feeding us the result.
+For DOM conversion, HTML resource inventory, and HTML-context
+exploitability checks, a dedicated iterative HTML5 tokenizer, entity
+decoder, serializer, and WHATWG tree construction state machine live
+under `src/html/` (`entities.js`, `tokenizer.js`, `tree-builder.js`,
+`serialize.js`). It implements the WHATWG tokenization states, named
+and numeric character references, stack of open elements, active
+formatting elements, adoption agency, foster parenting, table
+insertion modes, void/rawtext/RCDATA/script elements, and foreign
+SVG/MathML integration points (verified by `test/html-conformance.test.js`).
 
-**Rationale.** HTML parsing is the hot path for DOM
-conversion. A hand-rolled parser avoids pulling in a
-200kb dependency like parse5. Full HTML5 compliance is out
-of scope — the DOM conversion is a rewrite, not a renderer.
+**Rationale.** HTML parsing is on the hot path for both DOM
+conversion and HTML-context taint checks. Keeping a self-contained,
+zero-dependency, strictly iterative WHATWG implementation avoids
+bundling external dependencies (like parse5) into `browser-bundle.js`
+and guarantees deterministic, catch-free behaviour.
 
 ### D11. Consumers live under `jsanalyze/consumers/`
 
-Each consumer is a standalone file that imports `jsanalyze`
-via its public API (`analyze`, `query`). Consumers don't
-reach into the engine internals. The directory contains:
+Each consumer is a standalone module that imports `jsanalyze` via its
+public API (`analyze`, `query`, `parse`, `html`). Consumers never
+reach into engine internals. The directory contains four first-class
+consumers:
 
-- `dom-convert.js` — innerHTML → createElement rewriter
+- `dom-convert.js` — `innerHTML` / `outerHTML` / `document.write` →
+  safe DOM API rewriter
 - `taint-report.js` — human-readable findings + SMT-based PoC
   witness synthesis for every surviving flow
 - `fetch-trace.js` — HTTP endpoint discovery
 - `csp-derive.js` — CSP policy derivation
-
-The first two are primary; the last two are ports of the
-legacy consumers, added after the first two were working.
 
 **Rationale.** Separation of concerns: the engine is generic,
 consumers are domain-specific. A new consumer is a new file,
@@ -335,7 +344,7 @@ refactoring machinery (like `consumers/html-templates.js`) and
 exploit shaping (like `consumers/poc-oracle.js`) belong in
 `consumers/`.
 
-### D12. Browser integration preserves the legacy UI
+### D12. Browser integration uses plain `<script>` tags and a self-contained bundle
 
 The target is `analyzer/index.html`. After `analyzer/coi-register.js`
 registers `coi-serviceworker.js` (for cross-origin isolation /
@@ -433,9 +442,10 @@ the heap at that program point. No magic cap.
 
 ### D15. Assumption catalog is closed
 
-The 18 reason codes defined in `src/assumptions.js` are the
+The 19 reason codes defined in `src/assumptions.js` are the
 complete public set (10 theoretical-floor + 3 environmental +
-2 engineering-gap + 3 performance-shortcut). Adding a new code
+2 engineering-gap + 4 performance/budget controls, including
+`budget-exceeded`). Adding a new code
 is a minor schema bump; removing or repurposing one is a major
 bump. If a new situation arises that doesn't fit any existing
 code, the correct response is to add a new code to the catalog
@@ -2015,20 +2025,41 @@ Driven by a real page (jQuery 4.1 + `$.ajax` click handler): every change below 
 - **13 new curated live CDN demos (`analyzer/presets/{insecure,external}.js`, `analyzer/index.html`).**
   Added 3 verified CVE-2020-8203 known-insecure demos (`cve-lodash-setwith-432-proto-pollution` `3.52s, flows=1, pp=1`; `cve-lodash-es-41715-update-proto-pollution` `6.67s, flows=1, pp=1`; `cve-lodash-es-41715-updatewith-proto-pollution` `2.47s, flows=1, pp=1`) paired with 10 patched/safe controls each carrying a direct positive control (`lodash-es-41721-set-safe-esm` `0.66s`, `lodash-es-41721-setwith-safe-esm` `0.63s`, `lodash-es-41721-update-safe-esm` `1.48s`, `lodash-es-41721-updatewith-safe-esm` `1.25s`, `jsonpointer-500-safe-esm` `0.38s`, `nestie-102-safe-esm` `0.51s`, `property-expr-205-safe-esm` `0.11s`, `safe-flat-202-safe-esm` `0.10s`, `json8-merge-patch-103-safe-esm` `0.34s`, `qs-6102-allowprototypes-safe-esm` `3.75s` — all `0` PP FPs, `1` direct positive-control flow, `partial=false, opq=0, errs=0`, Z3 PoC synthesised), bringing the analyzer to 308 curated presets in `#demoPreset` (119 known insecure + 175 external CDN + 14 built-in), all verified in real same-realm Node and across all four consumers (`taint-report`, `csp-derive`, `fetch-trace`, `dom-convert`).
 
+### D97. Nested-object/array PP `via` propagation, built-in `dynIdx` & §10.1.8 dynamic getters, demand-driven `splitOutputs` coalescing, order-independent `collapseBucketToOpaque`, iterative Bourdoncle WTO + min-heap worklist, cell-dependency callback wakeup, joint mutual-recursion SCC fixpoint, & 10 live CDN demos
+
+- **Nested-object & nested-array prototype-pollution `via` propagation (`src/domain.js`, `src/domain/value.js`, `src/transfer/{props,eval-ops,sinks,operators,alloc,construct,builtins}.js`).**
+  Added `collectTaintedVia` and `attachViaIfFlowCarrier` so `_via` provenance survives nested object/array writes onto built-in prototypes (`recordProtoPollutionWrite` admitting `hasDirectLabels || hasObjRef`) and flows through `applyGetProp`, `applyGetIndex`, `propLookupForVariant` `opaqueSource` reads (enabling `{ ...(({}).theme || {}) }.banner`), `coerceObjectToPrimitive` (preserving `val._via` and nested `elemVia`), `enumerableOwnEntries` + array spread `[...arr]` + `expandSpreadArgs`, and bounded-BFS `propagateBuiltinVia` (`visited < 32` with label-overlap gating) — while switching `sinks.js` and `operators.js` to `collectTaintedVia` so untainted fields or clean `V.OBJECT` variants in mixed `Disjunct`s never fabricate prototype-pollution `via`.
+- **Pure `dynIdx` coverage for built-in heap cells & ECMA-262 §10.1.8 dynamic-key getter invocation (`src/domain/state.js`, `src/transfer/props.js`).**
+  Extended `dynIdxKeyAndMeta` to cover pure reads on `TypedArray`, `ArrayBuffer`, `DataView`, `Date`, `RegExp`, `Map`, `Set`, `Error`, and `Arguments`, tracking backing `ArrayBuffer` and default built-in prototypes plus unmaterialized `builtin:*` prototypes along custom prototype chains. Updated `indexLookupForVariant` to invoke matching own `cell.getters[gk]` and unshadowed inherited `pc.getters[pk]` via `invokeAccessor` with weak state join, saving/restoring `ctx._instrThrew` so a throwing sibling getter preserves pre-throw heap mutations and marks `mayThrow` without killing non-throwing sibling keys, while bypassing `objDedup` on getter-bearing prototypes.
+- **Demand-driven `splitOutputs` coalescing, `disjunct()` constrained-`Opaque` subsumption, & order-independent `collapseBucketToOpaque` (`src/transfer/interproc.js`, `src/domain/value.js`).**
+  Added `getDestEqTestedLiterals` + `coalesceSplitsForCaller` across all three `splitOutputs` return sites to preserve caller-tested literals and heap-mutating branches while coalescing untested pure primitive splits. Added `isSubsumableByPureOpaque` in `disjunct()` to subsume constrained same-type/label/`sanitizedFor` `Opaque` primitives under unconstrained pure `Opaque`. Replaced order-dependent pairwise folding in `widenPrimitiveBucket` with `collapseBucketToOpaque`, verifying candidate key-exclusion tokens (`!__proto__`, `!prototype`, `!constructor`, `!str:*`, `!sub:*`) across every original bucket member via `valueExcludesKey` so concrete siblings preceding a guarded `Opaque` never wipe shared exclusions (unlocking `dot-prop@7.2.0` at `0.35s, pp=0, flows=1`).
+- **True iterative Bourdoncle WTO + $O(\log N)$ binary min-heap CFG worklist, cell-dependency callback wakeup + delta-gated GC, & joint product-lattice Tarski fixpoint for mutual recursion (`src/worklist/liveness.js`, `src/worklist.js`, `src/pipeline/schedule.js`, `src/transfer/interproc.js`).**
+  Upgraded `computeReversePostorder` from single-level Tarjan SCC to true iterative Bourdoncle Weak Topological Ordering (explicit LIFO decomposition of `comp \ {header}` into nested sub-SCCs with forward root iteration) and replaced $O(N)$ `pending.splice`/`pending.shift` in `_analyseFunctionBody` with an $O(\log N)$ binary min-heap keyed by `(wtoOrder, enqueueSeq)`. Added pre-loop dead-temporary pruning, delta-gated `pruneUnreachableHeapCells` (skipping GC when a callback allocates no new heap cell keys), and a reverse `cellWatchers: Map<cellKey, Set<cb>>` + `globalWatchers` index in `runUnitFixpoint` so callback passes 2+ wake only handlers reading mutated cells. Added dynamic mutual-recursion SCC delegation (`resolveEffectiveHeadRf`, `getOrCreateSccObs`, `findEnclosingSccHead`, `delegateSccMember`, `findMutualRecHeadForCutoff`) plus `passCache` SCC summary validation and `intrinsicAtFixpoint` opaque-closure / common-`!str:*` refinement, eliminating nested fixpoint explosions on mutually recursive call graphs and unlocking live `nested-property@4.0.0` end-to-end.
+- **10 new curated live CDN demos (`analyzer/presets/{insecure,external}.js`, `analyzer/index.html`).**
+  Added 6 verified known-insecure demos — including two real-world incomplete-patch bypasses on live latest `nested-property@4.0.0` (`cve-nested-property-400-fn-proto-pollution` `Function.prototype` `7.39s, flows=1, pp=1`; `cve-nested-property-400-arr-proto-pollution` `Array.prototype` `6.64s, flows=1, pp=1`), `cve-rfc6902-402-proto-pollution` (`1.01s, flows=1, pp=1`), `cve-lodash-es-41715-set-proto-pollution` (CVE-2020-8203 `5.28s, flows=1, pp=1`), `cve-dset-200-nested-obj-spread-pp` (`0.61s, flows=1, pp=1`), and `cve-dset-200-nested-arr-join-pp` (`0.44s, flows=1, pp=1`) — paired with 4 safe controls each carrying a direct positive control (`nested-property-400-safe-esm` `5.86s`, `rfc6902-511-safe-esm` `0.24s`, `dot-prop-720-safe-esm` `0.35s`, `dot-prop-immutable-210-safe-esm` `0.47s` — all `0` PP FPs, `1` direct positive-control flow, `partial=false, opq=0, errs=0`, Z3 PoC synthesised), bringing the analyzer to 318 curated presets in `#demoPreset` (125 known insecure + 179 external CDN + 14 built-in), all verified in real same-realm Node and across all four consumers (`taint-report`, `csp-derive`, `fetch-trace`, `dom-convert`).
+
 ## What's explicitly out of scope
 
-- Full ES2024+ coverage at feature parity with the legacy
-  engine — the new engine gets the subset needed for the two
-  consumers plus whatever real npm code exercises. Gaps are
-  tracked as `unimplemented` assumptions.
-- Formal verification of the soundness theorem — the theorem
-  is stated in `docs/ABSTRACT-DOMAIN.md` as a design target,
-  not as a proven property. Every `unimplemented` /
-  `soundness` assumption is a visible gap against it.
-- Cross-analysis caching (reusing a trace across edits) — the
-  library is a pure function from input to Trace. Incremental
-  analysis is a future optimization, not a core feature.
-- Security-critical deployment hardening (sandboxing, DoS
-  mitigation, memory limits) — the library is designed for
-  analysis of known input, not adversarial stress testing.
-  A deployment consumer would add these.
+- Non-ECMAScript host runtimes and unmodeled platform APIs — the
+  engine targets broad, spec-faithful ECMAScript (ES2024+) semantics
+  plus standard browser/WHATWG DOM & Web APIs declared in
+  `default-typedb.js` (and custom runtimes via `TDB.extendTypeDB`).
+  Host-specific APIs outside the configured TypeDB (for example
+  Node.js native addons or proprietary browser extensions) and any
+  remaining edge-case ECMAScript/Annex B corners are never silently
+  faked; they surface explicitly as `unimplemented` or `opaque-call`
+  assumptions.
+- Machine-checked formal verification of the soundness theorem — the
+  theorem is stated in `docs/ABSTRACT-DOMAIN.md` as a design target
+  backed by adversarial soundness tests, not a Coq/Lean proof. Every
+  remaining `unimplemented` / `soundness` assumption is a visible gap
+  against it.
+- Cross-process persistent incremental caching (reusing a serialized
+  trace across edits) — the library is a pure function from input to
+  Trace. Persistent incremental analysis is a future optimization,
+  not a core feature.
+- Untrusted-input OS-level DoS sandboxing — `options.budget`
+  (`timeoutMs`, `worklistSteps`) and `AbortSignal` bound analysis
+  time and report `budget-exceeded` cleanly, while process/memory
+  isolation against hostile inputs remains the caller's deployment
+  responsibility.

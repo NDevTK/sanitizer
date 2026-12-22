@@ -181,17 +181,44 @@ function createAlloc(deps) {
   // (or unwraps transparent targets).
   //
   // Returns `{ state, entries: [{ key, value, isSymbol? }], opaqueSources: [{ value, omit }], computedWrite }`.
+  function attachViaToOwnEntriesResult(objVal, res) {
+    const objVia = (objVal && objVal._via && objVal._via.length > 0) ? objVal._via : null;
+    if (!objVia) return res;
+    if (Array.isArray(res.entries) && res.entries.length > 0) {
+      for (let i = 0; i < res.entries.length; i++) {
+        const ent = res.entries[i];
+        if (ent && ent.value) {
+          const nv = D.attachViaIfFlowCarrier(ent.value, objVia);
+          if (nv !== ent.value) res.entries[i] = Object.assign({}, ent, { value: nv });
+        }
+      }
+    }
+    if (Array.isArray(res.opaqueSources) && res.opaqueSources.length > 0) {
+      for (let i = 0; i < res.opaqueSources.length; i++) {
+        const os = res.opaqueSources[i];
+        if (os && os.value) {
+          const nv = D.attachViaIfFlowCarrier(os.value, objVia);
+          if (nv !== os.value) res.opaqueSources[i] = Object.assign({}, os, { value: nv });
+        }
+      }
+    }
+    if (res.computedWrite) {
+      res.computedWrite = D.attachViaIfFlowCarrier(res.computedWrite, objVia);
+    }
+    return res;
+  }
+
   async function enumerableOwnEntries(ctx, state, objVal, cell, loc, opts) {
     if (!cell) return { state, entries: [], opaqueSources: [], computedWrite: null };
     if (cell.kind !== 'Proxy') {
       const res = await readPlainCellOwnEntries(ctx, state, objVal, cell, loc, opts);
       const op = D.cellMeta(cell, 'opaqueSource');
-      return {
+      return attachViaToOwnEntriesResult(objVal, {
         state: res.state,
         entries: res.entries,
         opaqueSources: op ? [{ value: op, omit: D.cellMeta(cell, 'restOmit') }] : [],
         computedWrite: D.cellMeta(cell, 'computedWrite') || null,
-      };
+      });
     }
 
     const includeNonEnum = !!(opts && opts.includeNonEnumerable);
@@ -243,7 +270,7 @@ function createAlloc(deps) {
       const entries = keyOrder.map(it => it.isSymbol
         ? { key: it.key, isSymbol: true, value: valByKey.get(it.mapK) }
         : { key: it.key, value: valByKey.get(it.mapK) });
-      return { state, entries, opaqueSources, computedWrite };
+      return attachViaToOwnEntriesResult(objVal, { state, entries, opaqueSources, computedWrite });
     }
 
     // Collect candidate own keys from `ownKeys` traps and unwrapped targets.
@@ -375,7 +402,7 @@ function createAlloc(deps) {
         ? { key: k, isSymbol: true, value: readVal || D.concrete(undefined, undefined, loc) }
         : { key: k, value: readVal || D.concrete(undefined, undefined, loc) });
     }
-    return { state, entries, opaqueSources, computedWrite };
+    return attachViaToOwnEntriesResult(objVal, { state, entries, opaqueSources, computedWrite });
   }
 
   async function applyObjectSpreadIntoFields(ctx, state, fields, meta, srcVal, metaOut, loc, symbolsOut) {
@@ -846,6 +873,9 @@ function createAlloc(deps) {
         }
         const srcVal = unwrapPromiseValue(D.getReg(state, spreadByPos.get(pos)));
         const srcVariants = D.disjunctVariants(srcVal);
+        const spStart = outIdx;
+        const singleVia = (srcVariants.length === 1 && srcVariants[0] && srcVariants[0]._via && srcVariants[0]._via.length > 0)
+          ? srcVariants[0]._via : null;
         const webSingle = srcVariants.length === 1 ? collectWebPairEntries(ctx, state, srcVariants[0], loc) : null;
         if (webSingle) {
           for (let k = 0; k < webSingle.entries.length; k++) {
@@ -935,7 +965,8 @@ function createAlloc(deps) {
               }
               const srcAny = D.cellMeta(srcCell, 'any');
               if (srcAny) {
-                meta.any = meta.any ? D.join(meta.any, srcAny) : srcAny;
+                const taggedAny = singleVia ? D.attachViaIfFlowCarrier(srcAny, singleVia) : srcAny;
+                meta.any = meta.any ? D.join(meta.any, taggedAny) : taggedAny;
                 hasMeta = true;
               }
             }
@@ -949,6 +980,12 @@ function createAlloc(deps) {
           let joinedElem = null;
           let mvIdx = 0;
           for (const sv of srcVariants) {
+            const svVia = (sv && sv._via && sv._via.length > 0) ? sv._via : null;
+            const addMv = (el) => {
+              if (!el) return;
+              const tagged = svVia ? D.attachViaIfFlowCarrier(el, svVia) : el;
+              joinedElem = joinedElem ? D.join(joinedElem, tagged) : tagged;
+            };
             const wv = collectWebPairEntries(ctx, state, sv, loc);
             if (wv) {
               let jk = null;
@@ -965,14 +1002,14 @@ function createAlloc(deps) {
               if (jv) {
                 const pair = allocArrayFromValues(ctx, state, instr, 'wsm' + (mvIdx++), [jk || jv, jv], 2, loc);
                 state = pair.state;
-                joinedElem = joinedElem ? D.join(joinedElem, pair.ref) : pair.ref;
+                addMv(pair.ref);
               }
             } else if (sv.kind === D.V.OBJECT) {
               const srcCell = D.overlayGet(state.heap, sv.objId);
               if (srcCell && (srcCell.kind === 'Set' || srcCell.kind === 'Generator' || srcCell.kind === 'Iterator')) {
                 state = raiseGeneratorThrow(state, srcCell);
                 const se = collectSetElements(srcCell);
-                if (se.joined) joinedElem = joinedElem ? D.join(joinedElem, se.joined) : se.joined;
+                if (se.joined) addMv(se.joined);
               } else if (srcCell && srcCell.kind === 'Map') {
                 const me = collectMapEntries(srcCell, loc);
                 if (me.joinedVals) {
@@ -981,7 +1018,7 @@ function createAlloc(deps) {
                     [me.joinedKeys || D.opaque([], null, loc), me.joinedVals], 2, loc
                   );
                   state = pair.state;
-                  joinedElem = joinedElem ? D.join(joinedElem, pair.ref) : pair.ref;
+                  addMv(pair.ref);
                 }
               } else if (srcCell) {
                 const customIt = (srcCell.kind === 'Proxy' ||
@@ -991,28 +1028,28 @@ function createAlloc(deps) {
                 if (customIt) {
                   state = customIt.state;
                   for (let ck = 0; ck < customIt.items.length; ck++) {
-                    joinedElem = joinedElem ? D.join(joinedElem, customIt.items[ck]) : customIt.items[ck];
+                    addMv(customIt.items[ck]);
                   }
                 } else {
                   if (srcCell.fields) {
                     for (const k in srcCell.fields) {
                       if (k === 'length') continue;
                       const e = srcCell.fields[k];
-                      if (e) joinedElem = joinedElem ? D.join(joinedElem, e) : e;
+                      if (e) addMv(e);
                     }
                   }
                   const anyE = D.cellMeta(srcCell, 'any');
-                  if (anyE) joinedElem = joinedElem ? D.join(joinedElem, anyE) : anyE;
+                  if (anyE) addMv(anyE);
                 }
               }
             } else if (sv.kind === D.V.OPAQUE || sv.kind === D.V.TOP) {
               const elemType = iteratedElementTypeForValue(ctx, sv);
               const e = D.opaque(sv.assumptionIds || [], elemType, loc, sv.labels);
-              joinedElem = joinedElem ? D.join(joinedElem, e) : e;
+              addMv(e);
             } else if (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') {
               for (const chStr of Array.from(sv.value)) {
                 const ch = D.concrete(chStr, 'string', loc, sv.labels);
-                joinedElem = joinedElem ? D.join(joinedElem, ch) : ch;
+                addMv(ch);
               }
             }
           }
@@ -1021,6 +1058,14 @@ function createAlloc(deps) {
             outIdx++;
             meta.any = meta.any ? D.join(meta.any, joinedElem) : joinedElem;
             hasMeta = true;
+          }
+        }
+        if (singleVia) {
+          for (let ri = spStart; ri < outIdx; ri++) {
+            const rk = String(ri);
+            if (hasOwn(rebuilt, rk) && rebuilt[rk]) {
+              rebuilt[rk] = D.attachViaIfFlowCarrier(rebuilt[rk], singleVia);
+            }
           }
         }
       }

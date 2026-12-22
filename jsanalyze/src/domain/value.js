@@ -264,6 +264,58 @@ function collectVia(value) {
   return acc;
 }
 
+// Collect `_via` only from variants that actually carry taint labels so
+// untainted object/primitive variants inside a mixed Disjunct never attribute
+// prototype-pollution provenance to an unrelated tainted flow.
+function collectTaintedVia(value) {
+  if (!value || value.kind === V.BOTTOM) return null;
+  if (value.kind !== V.DISJUNCT) {
+    return (value.labels && value.labels.size > 0 && value._via && value._via.length > 0)
+      ? value._via : null;
+  }
+  let acc = null;
+  if (Array.isArray(value.variants)) {
+    for (let i = 0; i < value.variants.length; i++) {
+      const v = value.variants[i];
+      if (v && v.labels && v.labels.size > 0 && v._via && v._via.length > 0) {
+        acc = mergeVia(acc, v._via);
+      }
+    }
+  }
+  return acc;
+}
+
+// Attach `_via` only to tainted values and object/closure carriers so clean
+// primitives extracted alongside tainted/object values never leak `_via`.
+function attachViaIfFlowCarrier(res, viaSteps) {
+  if (!res || res.kind === V.BOTTOM || !Array.isArray(viaSteps) || viaSteps.length === 0) return res;
+  if (res.kind !== V.DISJUNCT) {
+    if ((res.labels && res.labels.size > 0) || res.kind === V.OBJECT ||
+        res.kind === V.CLOSURE || res.boundCall) {
+      return withViaSingle(res, viaSteps);
+    }
+    return res;
+  }
+  if (!Array.isArray(res.variants) || res.variants.length === 0) return res;
+  let changed = false;
+  let anyCarrier = false;
+  const mapped = new Array(res.variants.length);
+  for (let i = 0; i < res.variants.length; i++) {
+    const vv = res.variants[i];
+    if (vv && ((vv.labels && vv.labels.size > 0) || vv.kind === V.OBJECT ||
+        vv.kind === V.CLOSURE || vv.boundCall)) {
+      anyCarrier = true;
+      const nv = withViaSingle(vv, viaSteps);
+      if (nv !== vv) changed = true;
+      mapped[i] = nv;
+    } else {
+      mapped[i] = vv;
+    }
+  }
+  if (!anyCarrier || !changed) return res;
+  return disjunct(mapped, res.provenance);
+}
+
 function withProtoPathSingle(v, paths) {
   if (!v || v.kind === V.BOTTOM || !paths) return v;
   const arr = Array.isArray(paths) ? paths : [paths];
@@ -1667,9 +1719,17 @@ function disjunct(variants, provenance, db, _memo) {
       }
       return false;
     };
+    const isSubsumableByPureOpaque = (v) => !!(
+      v && !v.ownKeyOf && !v.forInOf && !v.inBoundsOf && !v.inBoundsNextOf &&
+      !v._protoPath && !v._keySourceSym && !v.singletonKeyId &&
+      !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
+      !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
+      !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
+    );
     const dropped = new Array(unique.length).fill(false);
     const purePrimIdx = [];
     const pureOpaqueIdx = hasPureOpaque ? [] : null;
+    const constrainedOpaqueIdx = hasPureOpaque ? [] : null;
     const plainStrIdx = (hasPatStr && hasPlainStr) ? [] : null;
     const patStrIdx = (hasPatStr && hasPlainStr) ? [] : null;
     for (let i = 0; i < unique.length; i++) {
@@ -1678,13 +1738,19 @@ function disjunct(variants, provenance, db, _memo) {
       if ((uk === V.CONCRETE || uk === V.ONE_OF || uk === V.INTERVAL) && isPureSubsumable(u)) {
         purePrimIdx.push(i);
       } else if (uk === V.OPAQUE && !u.entityId && !u.domCell && !u.globalName &&
-                 !u.boundCall && !u.innerType && isPureSubsumable(u)) {
-        if (plainStrIdx && u.typeName === 'String') {
-          if (u.strPattern) patStrIdx.push(i);
-          else plainStrIdx.push(i);
-        }
-        if (pureOpaqueIdx && !u.strPattern && !u.typeNames) {
-          pureOpaqueIdx.push(i);
+                 !u.boundCall && !u.innerType) {
+        if (isPureSubsumable(u)) {
+          if (plainStrIdx && u.typeName === 'String') {
+            if (u.strPattern) patStrIdx.push(i);
+            else plainStrIdx.push(i);
+          }
+          if (pureOpaqueIdx && !u.strPattern && !u.typeNames) {
+            pureOpaqueIdx.push(i);
+          }
+        } else if (constrainedOpaqueIdx && !u.typeNames && isSubsumableByPureOpaque(u) &&
+                   (u.typeName === 'String' || u.typeName === 'Number' ||
+                    u.typeName === 'Boolean' || u.typeName === 'BigInt')) {
+          constrainedOpaqueIdx.push(i);
         }
       }
     }
@@ -1698,6 +1764,27 @@ function disjunct(variants, provenance, db, _memo) {
           if (sameLabelsAndSan(unique[j], v) &&
               SEMANTIC_FACETS.jsonDecoded.leq(v, unique[j]) &&
               SEMANTIC_FACETS.jsonOrProto.leq(v, unique[j])) {
+            unique[j] = absorbMeta(unique[j], v);
+            dropped[i] = true;
+            anyChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (pureOpaqueIdx && pureOpaqueIdx.length > 0 && constrainedOpaqueIdx && constrainedOpaqueIdx.length > 0) {
+      for (let ci = 0; ci < constrainedOpaqueIdx.length; ci++) {
+        const i = constrainedOpaqueIdx[ci];
+        if (dropped[i]) continue;
+        const v = unique[i];
+        for (let oi = 0; oi < pureOpaqueIdx.length; oi++) {
+          const j = pureOpaqueIdx[oi];
+          if (dropped[j]) continue;
+          const u = unique[j];
+          if (u.typeName && u.typeName !== v.typeName) continue;
+          if (sameLabelsAndSan(u, v) &&
+              SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
+              SEMANTIC_FACETS.jsonOrProto.leq(v, u)) {
             unique[j] = absorbMeta(unique[j], v);
             dropped[i] = true;
             anyChanged = true;
@@ -2854,6 +2941,56 @@ function attachWidenKeyAndVia(val, a, b) {
   return Object.freeze(Object.assign({}, val, ex));
 }
 
+function collapseBucketToOpaque(list, opqTypeName, db) {
+  let acc = list[0];
+  for (let i = 1; i < list.length; i++) {
+    const cur = list[i];
+    const mLabels = unionLabels(acc, cur);
+    const mIds = unionAssumptionIds(acc, cur);
+    const mSan = mergeSanitizedFor(acc, cur, db);
+    let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
+    nextAcc = attachWidenKeyAndVia(nextAcc, acc, cur);
+    acc = nextAcc;
+  }
+  if (list.length >= 2) {
+    // Pairwise collapse turns concrete siblings (e.g. `""`, `"a"`) into an
+    // unconstrained `Opaque(String)` before encountering a guarded `Opaque`
+    // (`!__proto__`, `!str:*`, `!sub:*`), losing exclusions that hold on EVERY
+    // original element of `list`. Restore any key-exclusion token present on at
+    // least one element when every element of `list` provably excludes it.
+    let candToks = null;
+    for (let i = 0; i < list.length; i++) {
+      const vs = list[i] && list[i].sanitizedFor;
+      if (!vs || vs.size === 0) continue;
+      for (const tok of vs) {
+        if (KEY_EXCL_SET.has(tok) || tok.startsWith('!str:') || tok.startsWith('!sub:')) {
+          if (!acc.sanitizedFor || !acc.sanitizedFor.has(tok)) {
+            if (!candToks) candToks = new Set();
+            candToks.add(tok);
+          }
+        }
+      }
+    }
+    if (candToks) {
+      let extra = null;
+      for (const tok of candToks) {
+        let allOk = true;
+        for (let i = 0; i < list.length; i++) {
+          if (!valueExcludesKey(list[i], tok)) { allOk = false; break; }
+        }
+        if (allOk) {
+          if (!extra) extra = new Set(acc.sanitizedFor || EMPTY_LABELS);
+          extra.add(tok);
+        }
+      }
+      if (extra) {
+        acc = attachMeta(acc, null, freezeSet(extra));
+      }
+    }
+  }
+  return acc;
+}
+
 function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
   if (aList.length === 0 && bList.length === 0) return;
   if (aList.length > 0 && bList.length > 0) {
@@ -2863,17 +3000,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
       if (all[i].kind === V.OPAQUE) { hasOpaque = true; break; }
     }
     if (hasOpaque) {
-      let acc = all[0];
-      for (let i = 1; i < all.length; i++) {
-        const cur = all[i];
-        const mLabels = unionLabels(acc, cur);
-        const mIds = unionAssumptionIds(acc, cur);
-        const mSan = mergeSanitizedFor(acc, cur, db);
-        let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
-        nextAcc = attachWidenKeyAndVia(nextAcc, acc, cur);
-        acc = nextAcc;
-      }
-      out.push(acc);
+      out.push(collapseBucketToOpaque(all, opqTypeName, db));
       return;
     }
     let aAcc = aList[0];
@@ -2886,16 +3013,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
         out.push(mergedIds ? attachMeta(aAcc, mergedIds, null) : aAcc);
         return;
       }
-      let acc = all[0];
-      for (let i = 1; i < all.length; i++) {
-        const cur = all[i];
-        const mLabels = unionLabels(acc, cur);
-        const mIds = unionAssumptionIds(acc, cur);
-        const mSan = mergeSanitizedFor(acc, cur, db);
-        let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
-        nextAcc = attachWidenKeyAndVia(nextAcc, acc, cur);
-        acc = nextAcc;
-      }
+      let acc = collapseBucketToOpaque(all, opqTypeName, db);
       if (opqTypeName === 'String') {
         acc = attachStrPatternToOpaque(acc, commonStringPatternOfValues(all));
       }
@@ -2910,17 +3028,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
       if (only[i].kind === V.OPAQUE) { hasOpaque = true; break; }
     }
     if (hasOpaque) {
-      let acc = only[0];
-      for (let i = 1; i < only.length; i++) {
-        const cur = only[i];
-        const mLabels = unionLabels(acc, cur);
-        const mIds = unionAssumptionIds(acc, cur);
-        const mSan = mergeSanitizedFor(acc, cur, db);
-        let nextAcc = attachMeta(opaque(mIds || [], opqTypeName, mergeProvenance(acc, cur), mLabels), null, mSan);
-        nextAcc = attachWidenKeyAndVia(nextAcc, acc, cur);
-        acc = nextAcc;
-      }
-      out.push(acc);
+      out.push(collapseBucketToOpaque(only, opqTypeName, db));
       return;
     }
     let acc = only[0];
@@ -4544,7 +4652,7 @@ module.exports = {
   disjunct, disjunctMap, disjunctVariants, variantKey,
   join, joinMany, widen, leq, equals, truthiness,
   withLabels, withSanitizedFor, withFormula, withAssumptionIds, withTypeNames,
-  withVia, collectVia, withProtoPath,
+  withVia, collectVia, collectTaintedVia, attachViaIfFlowCarrier, withProtoPath,
   refineEq, refineNeq, refineNumericRange, refineByType, refineNotByType,
   refineInstanceof, refineNotInstanceof,
   inferTypeName, canonKey, valueFingerprint, commonStringPatternOfValues,

@@ -454,8 +454,9 @@ declaring:
 - Source and sink annotations.
 
 This turns the opaque call into a precise transfer function.
-All native browser APIs can be (and in the legacy engine, are)
-modeled this way.
+Standard browser and Web APIs are modeled this way in
+`src/default-typedb.js` (and custom runtimes can add entries via
+`TDB.extendTypeDB`).
 
 ### `external-module`
 

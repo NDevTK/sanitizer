@@ -11956,6 +11956,287 @@ const tests = [
         'rebindable exitDynIdx summary & recursive scalar index walk must converge cleanly and preserve taint');
     },
   },
+  {
+    name: 'design 83: Wave D97 nested PP via, built-in dynIdx + dynamic getters, demand split coalescing, order-independent key-excl widen, Bourdoncle WTO, cell-dep callbacks, & joint mutual-recursion SCC fixpoint',
+    async fn() {
+      const Liveness = require('../src/worklist/liveness.js');
+
+      // 1. Pillar 1: Nested-object & nested-array prototype pollution `via` propagation + adversarial non-leakage
+      const rNestedObjSpread = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const k = p.get('k') || 'theme';
+        const v = JSON.parse(p.get('v') || '{}');
+        const dst = {};
+        dst[k] = v;
+        if (k === '__proto__') Object.prototype.theme = v;
+        const theme = { ...(({}).theme || {}) };
+        document.body.innerHTML = theme.banner || '';
+      `, { z3: false });
+      assert(rNestedObjSpread.taintFlows.length >= 1 &&
+        rNestedObjSpread.taintFlows.some(f => (f.via || []).some(v => v.kind === 'prototype-pollution' && v.target === 'Object.prototype')),
+        'nested object spread { ...(({}).theme || {}) }.banner must preserve prototype-pollution via');
+
+      const rNestedArrGadgets = await api.analyze(`
+        const p = new URLSearchParams(location.search);
+        const arr = JSON.parse(p.get('arr') || '[]');
+        Object.prototype.items = arr;
+        const a = ({}).items || [];
+        document.getElementById('s1').innerHTML = [...a].join('');
+        document.getElementById('s2').innerHTML = '' + a;
+        document.getElementById('s3').innerHTML = a.slice()[0] || '';
+        document.getElementById('s4').innerHTML = JSON.stringify(({}).items || {});
+        document.getElementById('s5').innerHTML = Object.values(({}).items || {})[0] || '';
+      `, { z3: false });
+      const ppSinks = rNestedArrGadgets.taintFlows.filter(
+        f => (f.via || []).some(v => v.kind === 'prototype-pollution' && v.target === 'Object.prototype')
+      );
+      assert(ppSinks.length >= 5,
+        'all 5 nested-array/object PP gadgets ([...a].join, ""+a, a.slice()[0], JSON.stringify, Object.values) must preserve prototype-pollution via, got ' + ppSinks.length);
+
+      // Adversarial 1: Untainted field on polluted nested object + direct taint MUST NOT leak prototype-pollution via
+      const rNoViaLeak = await api.analyze(`
+        Object.prototype.cfg = { safe: 'ok', bad: location.hash };
+        const cleanField = ({}).cfg.safe;
+        document.body.innerHTML = cleanField + location.search;
+      `, { z3: false });
+      assert(rNoViaLeak.taintFlows.length >= 1,
+        'direct location.search must still report a flow');
+      assert(rNoViaLeak.taintFlows.every(f => !(f.via || []).some(v => v.kind === 'prototype-pollution')),
+        'untainted field on polluted object combined with direct taint must not fabricate prototype-pollution via');
+
+      // 2. Pillar 2: Pure dynIdx on built-in heap cells + backing ArrayBuffer invalidation + ECMA-262 §10.1.8 dynamic getters
+      const rBuiltinDynIdx = await api.analyze(`
+        const ab = new ArrayBuffer(4);
+        const u8 = new Uint8Array(ab);
+        const dv = new DataView(ab);
+        const k = Math.random() > 0.5 ? 0 : 1;
+        const first = u8[k];
+        dv.setUint8(0, Number(location.hash.slice(1)));
+        const second = u8[k];
+        if (first === 0) document.body.innerHTML = String(second);
+      `, { z3: false });
+      assert(!rBuiltinDynIdx.partial && rBuiltinDynIdx.taintFlows.length >= 1,
+        'backing ArrayBuffer mutation via DataView must reflect into subsequent TypedArray dynamic index reads');
+
+      const rDynOwnGetter = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = { get secret() { return location.hash; }, ok: 'safe' };
+        document.body.innerHTML = o[k] || '';
+      `, { z3: false });
+      assert(rDynOwnGetter.taintFlows.length >= 1,
+        'dynamic index read o[k] must invoke own getter');
+
+      const rDynProtoGetter = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const proto = { get secret() { return location.hash; } };
+        const o = Object.create(proto);
+        o.ok = 'safe';
+        document.body.innerHTML = o[k] || '';
+      `, { z3: false });
+      assert(rDynProtoGetter.taintFlows.length >= 1,
+        'dynamic index read o[k] must invoke inherited prototype getter');
+
+      const rDynShadowedGetter = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const proto = { get secret() { return location.hash; } };
+        const o = Object.create(proto);
+        o.secret = 'safe';
+        document.body.innerHTML = o[k] || '';
+      `, { z3: false });
+      assertEqual(rDynShadowedGetter.taintFlows.length, 0,
+        'own property shadowing inherited getter must not invoke shadowed getter on dynamic index read');
+
+      const rDynThrowGetterAdv = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = {
+          get boom() { throw new Error('boom'); },
+          ok: location.hash,
+        };
+        document.body.innerHTML = o[k] || '';
+      `, { z3: false });
+      assert(rDynThrowGetterAdv.taintFlows.length >= 1,
+        'throwing sibling getter during dynamic index read must not kill non-throwing sibling property flow');
+
+      // 3. Pillar 3: Demand-driven splitOutputs coalescing (preserving tested literals and heap-mutating splits)
+      const rSplitCoalesce = await api.analyze(`
+        function classify(v) {
+          if (v === null) return 'null';
+          if (Array.isArray(v)) return 'array';
+          if (v instanceof Date) return 'date';
+          if (v instanceof RegExp) return 'regexp';
+          return typeof v;
+        }
+        const x = Math.random() > 0.5 ? { v: location.hash } : (Math.random() > 0.5 ? new Date() : 42);
+        const tag = classify(x);
+        if (tag === 'object') {
+          document.getElementById('a').innerHTML = x.v || '';
+        }
+        if (tag === 'number') {
+          document.getElementById('b').innerHTML = typeof x === 'number' ? String(x) : location.hash;
+        }
+      `, { z3: false });
+      assert(!rSplitCoalesce.partial && rSplitCoalesce.taintFlows.length === 1,
+        'demand-driven split coalescing must preserve tested literal splits without losing object taint or leaking number branch');
+
+      const rSplitMutAdv = await api.analyze(`
+        let box = { v: '' };
+        function tagAndMut(flag) {
+          if (flag === 1) { box.v = location.hash; return 'alpha'; }
+          if (flag === 2) return 'beta';
+          return 'gamma';
+        }
+        const t = tagAndMut(Math.random() > 0.5 ? 1 : (Math.random() > 0.5 ? 2 : 3));
+        if (t !== 'other') {
+          document.body.innerHTML = box.v;
+        }
+      `, { z3: false });
+      assert(rSplitMutAdv.taintFlows.length >= 1,
+        'heap-mutating split output must never be coalesced away even when its return literal is untested');
+
+      // 4. Pillar 4: disjunct() constrained-Opaque subsumption & collapseBucketToOpaque order-independent key exclusions
+      const pureStr = D.opaque([], 'String');
+      const guardedStr = D.withSanitizedFor(D.opaque([], 'String'), new Set(['!__proto__', '!prototype', '!constructor']));
+      const constrainedStr = Object.freeze(Object.assign({}, pureStr, { strPattern: { kind: 'prefix', value: 'x' } }));
+      const subsumed = D.disjunct([pureStr, constrainedStr]);
+      assertEqual(subsumed.kind, D.V.OPAQUE,
+        'pure Opaque(String) must subsume same-label constrained strPattern Opaque(String) in disjunct()');
+      const taintedConstrained = D.withLabels(constrainedStr, new Set(['url']));
+      const notSubsumed = D.disjunct([pureStr, taintedConstrained]);
+      assertEqual(notSubsumed.kind, D.V.DISJUNCT,
+        'pure untainted Opaque(String) must NOT subsume tainted Opaque(String) in disjunct()');
+
+      // Order-independent collapseBucketToOpaque: concrete siblings ("", "a") before guarded Opaque retain exclusions
+      const mixedDisj = D.disjunct([D.concrete('', 'string'), D.concrete('a', 'string'), guardedStr]);
+      const widenedKeep = D.widen(D.concrete('', 'string'), mixedDisj);
+      assert(widenedKeep.sanitizedFor && widenedKeep.sanitizedFor.has('!__proto__') &&
+        widenedKeep.sanitizedFor.has('!prototype') && widenedKeep.sanitizedFor.has('!constructor'),
+        'collapseBucketToOpaque must retain shared key exclusions when concrete siblings precede guarded Opaque');
+
+      // Adversarial: including concrete "__proto__" MUST drop !__proto__ while keeping !prototype & !constructor
+      const badDisj = D.disjunct([D.concrete('__proto__', 'string'), D.concrete('a', 'string'), guardedStr]);
+      const widenedDrop = D.widen(D.concrete('', 'string'), badDisj);
+      assert(!widenedDrop.sanitizedFor || !widenedDrop.sanitizedFor.has('!__proto__'),
+        'collapseBucketToOpaque must drop !__proto__ when concrete "__proto__" is present in the bucket');
+      assert(widenedDrop.sanitizedFor && widenedDrop.sanitizedFor.has('!prototype') &&
+        widenedDrop.sanitizedFor.has('!constructor'),
+        'collapseBucketToOpaque must still retain !prototype and !constructor when only "__proto__" violates');
+
+      // End-to-end Set.has blocklist + parts.push loop (dot-prop@7.2.0 pattern)
+      const rSetPartsSafe = await api.analyze(`
+        const disallowed = new Set(['__proto__', 'prototype', 'constructor']);
+        function parsePath(path) {
+          const parts = [];
+          let cur = '';
+          for (let i = 0; i < path.length; i++) {
+            const ch = path[i];
+            if (ch === '.') {
+              if (disallowed.has(cur)) return [];
+              parts.push(cur);
+              cur = '';
+            } else {
+              cur += ch;
+            }
+          }
+          if (disallowed.has(cur)) return [];
+          parts.push(cur);
+          return parts;
+        }
+        const qs = new URLSearchParams(location.search);
+        const segs = parsePath(qs.get('p') || 'banner');
+        const out = {};
+        let cur = out;
+        for (let i = 0; i < segs.length; i++) {
+          const k = segs[i];
+          if (i === segs.length - 1) cur[k] = qs.get('v') || '';
+          else { if (!cur[k]) cur[k] = {}; cur = cur[k]; }
+        }
+        document.getElementById('pp').innerHTML = ({}).banner || 'clean';
+        document.getElementById('direct').innerHTML = out.banner || '';
+      `, { z3: false });
+      assert(!rSetPartsSafe.partial && rSetPartsSafe.taintFlows.length === 1 &&
+        rSetPartsSafe.taintFlows.every(f => !(f.via || []).some(v => v.kind === 'prototype-pollution')),
+        'Set.has blocklist + parts.push loop must report 0 PP flows and 1 direct flow');
+
+      // 5. Pillar 5: True iterative Bourdoncle WTO ordering on nested loops
+      const { OP } = require('../src/ir.js');
+      const wtoMod = buildModule(`
+        function nested(n, m) {
+          let acc = 0;
+          for (let i = 0; i < n; i++) {
+            for (let j = 0; j < m; j++) {
+              acc += j;
+            }
+            acc += 100;
+          }
+          return acc;
+        }
+      `, 'wto-test.js');
+      const nestedFn = wtoMod.functions.find(f => f.name === 'nested');
+      assert(nestedFn && nestedFn.cfg, 'nested function must lower to a CFG');
+      const wtoPos = Liveness.computeReversePostorder(nestedFn.cfg);
+      assert(wtoPos instanceof Map && wtoPos.size >= 4, 'Bourdoncle WTO must return a Map of reachable block indices');
+      const seenIdx = new Set(wtoPos.values());
+      assertEqual(seenIdx.size, wtoPos.size, 'Bourdoncle WTO must assign unique indices to every reachable block');
+      // Locate the block computing `acc += 100` (outer loop continuation after inner loop)
+      // and the block computing `acc += j` (inner loop body).
+      let innerBodyId = null;
+      let afterInnerId = null;
+      for (const [bid, blk] of nestedFn.cfg.blocks) {
+        for (const ins of (blk.instructions || [])) {
+          if (ins.op === OP.CONST && ins.value === 100) afterInnerId = bid;
+        }
+      }
+      for (const [bid, blk] of nestedFn.cfg.blocks) {
+        if (bid === afterInnerId) continue;
+        for (const ins of (blk.instructions || [])) {
+          if (ins.op === OP.BIN_OP && ins.operator === '+' && wtoPos.has(bid)) {
+            if (wtoPos.get(bid) < wtoPos.get(afterInnerId)) innerBodyId = bid;
+          }
+        }
+      }
+      assert(afterInnerId && innerBodyId && wtoPos.get(innerBodyId) < wtoPos.get(afterInnerId),
+        'Bourdoncle WTO must order inner-loop body strictly before outer-loop post-inner continuation');
+
+      // 6. Pillar 6: Cell-dependency callback wakeup across 40 unrelated handlers + producer/consumer
+      const cbLines = [
+        'const shared = { msg: "init" };',
+        'const sinks = [];',
+      ];
+      for (let i = 0; i < 40; i++) {
+        cbLines.push(`const local${i} = { c: 0 };`);
+        cbLines.push(`document.getElementById('b${i}').addEventListener('click', () => { local${i}.c++; });`);
+      }
+      cbLines.push(`document.getElementById('consumer').addEventListener('click', () => { document.getElementById('out').innerHTML = shared.msg; });`);
+      cbLines.push(`document.getElementById('producer').addEventListener('click', () => { shared.msg = location.hash; });`);
+      const rCellWakeup = await api.analyze(cbLines.join('\n'), { z3: false });
+      assert(!rCellWakeup.partial && rCellWakeup.taintFlows.length >= 1,
+        'cell-dependency callback wakeup must propagate shared-state taint from late producer to early consumer across 40 unrelated handlers');
+
+      // 7. Pillar 7: Joint product-lattice Tarski fixpoint for 3-way mutual recursion
+      const rMutualRec = await api.analyze(`
+        function stepA(node, depth) {
+          if (!node || depth <= 0) return '';
+          return stepB(node.next, depth - 1) || (node.val || '');
+        }
+        function stepB(node, depth) {
+          if (!node || depth <= 0) return '';
+          return stepC(node.next, depth - 1) || (node.val || '');
+        }
+        function stepC(node, depth) {
+          if (!node || depth <= 0) return '';
+          return stepA(node.next, depth - 1) || (node.val || '');
+        }
+        const tree = JSON.parse(new URLSearchParams(location.search).get('tree') || '{}');
+        const depth = Number(new URLSearchParams(location.search).get('d') || '5');
+        document.body.innerHTML = stepA(tree, depth);
+      `, { z3: false, profile: true });
+      assert(!rMutualRec.partial && rMutualRec.taintFlows.length >= 1,
+        '3-way mutually recursive cycle stepA -> stepB -> stepC -> stepA must converge and detect taint');
+      const recFps = (rMutualRec.stats && rMutualRec.stats.worklist && rMutualRec.stats.worklist.recFixpoints) || [];
+      assertEqual(recFps.length, 1,
+        '3-way mutually recursive SCC must converge under a single joint outermost fixpoint head (0 nested fixpoints), got ' + recFps.length);
+    },
+  },
 ];
 
 module.exports = { tests };

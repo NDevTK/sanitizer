@@ -619,7 +619,13 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     if (!cell) { uncoveredCount++; continue; }
     const isObj = cell.kind === 'Object' || cell.kind === 'object';
     const isArr = cell.kind === 'Array' || cell.kind === 'array';
-    if (!isObj && !isArr) { uncoveredCount++; continue; }
+    const isPureReadBuiltin = !forWrite && (
+      cell.kind === 'TypedArray' || cell.kind === 'ArrayBuffer' ||
+      cell.kind === 'DataView' || cell.kind === 'Date' ||
+      cell.kind === 'RegExp' || cell.kind === 'Map' ||
+      cell.kind === 'Set' || cell.kind === 'Error' || cell.kind === 'Arguments'
+    );
+    if (!isObj && !isArr && !isPureReadBuiltin) { uncoveredCount++; continue; }
     if (cellHasAccessors(cell)) { uncoveredCount++; continue; }
     if (forWrite && !defineOwnOnly && (cell.frozen || cell.sealed || cell.nonExtensible || cell.nonWritable ||
         (cell.nonWritableFields && cell.nonWritableFields.size > 0) ||
@@ -629,7 +635,34 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     }
     let badProto = false;
     const cellExtraProtos = [];
-    if (forWrite && !defineOwnOnly) {
+    if (isPureReadBuiltin) {
+      // Backing ArrayBuffer mutations (via this or another TypedArray/DataView view)
+      // affect indexed reads on TypedArray/DataView, so track the backing buffer cell.
+      if ((cell.kind === 'TypedArray' || cell.kind === 'DataView') &&
+          cell.fields && cell.fields.buffer && cell.fields.buffer.kind === V.OBJECT &&
+          cell.fields.buffer.objId) {
+        cellExtraProtos.push(cell.fields.buffer.objId);
+      }
+      // Track the implicit default built-in prototype when no explicit proto overrides it.
+      if (!cell.nullProto && cellProtos(cell).length === 0 && cell.kind !== 'Arguments') {
+        const defBuiltinP = cell.kind === 'TypedArray'
+          ? ('builtin:' + (cell.typeName || 'Uint8Array') + '.prototype')
+          : ('builtin:' + cell.kind + '.prototype');
+        const defPIds = cell.kind === 'TypedArray'
+          ? [defBuiltinP, 'builtin:TypedArray.prototype']
+          : [defBuiltinP];
+        for (let dpi = 0; dpi < defPIds.length; dpi++) {
+          const dpid = defPIds[dpi];
+          const dpc = overlayGet(state.heap, dpid);
+          if (dpc && (dpc.kind === 'Proxy' || cellHasAccessors(dpc) || dpc.protoUnknown)) {
+            badProto = true;
+            break;
+          }
+          cellExtraProtos.push(dpid);
+        }
+      }
+    }
+    if (!badProto && forWrite && !defineOwnOnly) {
       // ECMA-262 §10.1.9.1 (OrdinarySetWithOwnDescriptor) + §25.5.1: writing
       // `o[k] = v` creates/updates own data property `o[k] = v` across custom
       // prototypes as long as no prototype in the [[Prototype]] chain is a
@@ -686,7 +719,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       if (!badProto && sawJsonUnknownWrite) {
         cellExtraProtos.push('dom:__untracked_writes__');
       }
-    } else {
+    } else if (!badProto) {
       // ECMA-262 §10.1.8: OrdinaryGet is pure/referentially transparent across
       // custom prototypes as long as no object on the [[Prototype]] chain is a
       // Proxy, defines accessors, or has an opaque non-JSON prototype that may
@@ -715,7 +748,20 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         for (let qi = 0; qi < pQueue.length; qi++) {
           const pid = pQueue[qi];
           const pc = overlayGet(state.heap, pid);
-          if (!pc || pc.kind === 'Proxy' || cellHasAccessors(pc) || !checkProtoUnknown(pc)) {
+          if (!pc) {
+            if (typeof pid === 'string' && pid.startsWith('builtin:')) {
+              cellExtraProtos.push(pid);
+              if (pid !== 'builtin:TypedArray.prototype' && pid.endsWith('Array.prototype') &&
+                  !seenProtos.has('builtin:TypedArray.prototype')) {
+                seenProtos.add('builtin:TypedArray.prototype');
+                pQueue.push('builtin:TypedArray.prototype');
+              }
+              continue;
+            }
+            badProto = true;
+            break;
+          }
+          if (pc.kind === 'Proxy' || cellHasAccessors(pc) || !checkProtoUnknown(pc)) {
             badProto = true;
             break;
           }

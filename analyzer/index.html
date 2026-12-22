@@ -28,7 +28,7 @@
 <div class="toolbar">
   <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
   <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
-  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 308 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
+  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 318 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
   <select id="demoPreset" class="mode-select" title="Load a curated security analysis example">
     <option value="default" selected>Demo: Full Page</option>
     <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
@@ -220,6 +220,10 @@
       <option value="safe-flat-202-safe-esm">External: safe-flat 2.0.2 ESM Patched unflatten() (Safe CVE-2021-25927 Fix vs Direct Flow)</option>
       <option value="json8-merge-patch-103-safe-esm">External: json8-merge-patch 1.0.3 ESM Patched apply() (Safe CVE-2020-8268 Fix vs Direct Flow)</option>
       <option value="qs-6102-allowprototypes-safe-esm">External: qs 6.10.2 ESM allowPrototypes:true (Zero Object.prototype Pollution vs Direct Flow)</option>
+      <option value="nested-property-400-safe-esm">External: nested-property 4.0.0 ESM Object.prototype Guard (Zero Object.prototype PP vs Direct Flow)</option>
+      <option value="rfc6902-511-safe-esm">External: rfc6902 5.1.1 ESM Patched applyPatch() (Safe JSON Patch vs Direct Flow)</option>
+      <option value="dot-prop-720-safe-esm">External: dot-prop 7.2.0 ESM Patched setProperty() (Safe CVE-2020-8116 Fix vs Direct Flow)</option>
+      <option value="dot-prop-immutable-210-safe-esm">External: dot-prop-immutable 2.1.0 ESM Immutable set() (Prototype-Safe Update vs Direct Flow)</option>
     </optgroup>
     <optgroup label="Known Insecure Libraries &amp; Unsafe Usage (Live CDN)">
       <option value="cve-dot-prop-proto-pollution">Insecure: dot-prop 4.2.0 Prototype Pollution -&gt; DOM XSS (CVE-2020-8116)</option>
@@ -341,6 +345,12 @@
       <option value="cve-lodash-setwith-432-proto-pollution">Insecure: lodash.setwith 4.3.2 constructor.prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
       <option value="cve-lodash-es-41715-update-proto-pollution">Insecure: lodash-es 4.17.15 update() constructor.prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
       <option value="cve-lodash-es-41715-updatewith-proto-pollution">Insecure: lodash-es 4.17.15 updateWith() constructor.prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
+      <option value="cve-nested-property-400-fn-proto-pollution">Insecure: nested-property 4.0.0 set() Function.prototype Incomplete-Patch Bypass -&gt; DOM XSS (CWE-1321)</option>
+      <option value="cve-nested-property-400-arr-proto-pollution">Insecure: nested-property 4.0.0 set() Array.prototype Incomplete-Patch Bypass -&gt; DOM XSS (CWE-1321)</option>
+      <option value="cve-rfc6902-402-proto-pollution">Insecure: rfc6902 4.0.2 applyPatch() JSON Patch Prototype Pollution -&gt; DOM XSS (CWE-1321)</option>
+      <option value="cve-lodash-es-41715-set-proto-pollution">Insecure: lodash-es 4.17.15 set() constructor.prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
+      <option value="cve-dset-200-nested-obj-spread-pp">Insecure: dset 2.0.0 Nested-Object Prototype Pollution -&gt; Object Spread Gadget DOM XSS (CVE-2020-28277)</option>
+      <option value="cve-dset-200-nested-arr-join-pp">Insecure: dset 2.0.0 Nested-Array Prototype Pollution -&gt; Array Spread+Join Gadget DOM XSS (CVE-2020-28277)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

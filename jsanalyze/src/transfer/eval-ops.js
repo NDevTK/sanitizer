@@ -1695,11 +1695,21 @@ function createEvalOps(deps) {
     if (!ctx._inToPrimitive) ctx._inToPrimitive = new Set();
     const guardKey = val.objId + ':' + hint;
     if (ctx._inToPrimitive.has(guardKey)) return { state, value: val };
+    const objVia = (val._via && val._via.length > 0) ? val._via : null;
+    const wrapObjVia = (st, v, extraVia) => {
+      let via = objVia;
+      if (extraVia && extraVia.length > 0) via = via ? D.mergeVia(via, extraVia) : extraVia;
+      if (via && via.length > 0 && v && v.kind !== D.V.BOTTOM &&
+          ((v.labels && v.labels.size > 0) || v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.boundCall)) {
+        return { state: st, value: D.withVia(v, via) };
+      }
+      return { state: st, value: v };
+    };
     ctx._inToPrimitive.add(guardKey);
     try {
       const custom = await resolveCustomToPrimitive(ctx, state, instr, val, hint, loc);
       state = custom.state;
-      if (custom.handled) return { state, value: custom.value };
+      if (custom.handled) return wrapObjVia(state, custom.value);
       // Unwrap transparent Proxy target for built-in default coercions below.
       let effVal = val;
       let effCell = cell;
@@ -1714,15 +1724,15 @@ function createEvalOps(deps) {
       //    and live objects with well-known string coercion
       const boxedPrim = D.cellMeta(effCell, 'primitiveValue');
       if (boxedPrim && boxedPrim.kind !== D.V.BOTTOM) {
-        return { state, value: boxedPrim };
+        return wrapObjVia(state, boxedPrim);
       }
       if (hint !== 'number') {
         if (effCell.kind === 'URLSearchParams' || effVal.typeName === 'URLSearchParams') {
           const ser = serializeUrlSearchParamsValue(state, effVal, loc);
-          if (ser) return { state, value: ser };
+          if (ser) return wrapObjVia(state, ser);
         }
         if ((effCell.kind === 'URL' || effVal.typeName === 'URL') && effCell.fields && effCell.fields.href) {
-          return { state, value: effCell.fields.href };
+          return wrapObjVia(state, effCell.fields.href);
         }
         if (effVal.typeName && ERROR_CTORS.has(effVal.typeName) && effCell.fields) {
           const nm = effCell.fields.name && effCell.fields.name.kind === D.V.CONCRETE
@@ -1730,10 +1740,10 @@ function createEvalOps(deps) {
           const mv = effCell.fields.message;
           if (mv && mv.kind === D.V.CONCRETE && typeof mv.value === 'string') {
             const s = mv.value ? (nm + ': ' + mv.value) : nm;
-            return { state, value: D.withFormula(D.concrete(s, 'string', loc, mv.labels), SMT.mkConst(s)) };
+            return wrapObjVia(state, D.withFormula(D.concrete(s, 'string', loc, mv.labels), SMT.mkConst(s)), mv._via);
           }
           if (mv && mv.kind === D.V.OPAQUE) {
-            return { state, value: D.opaque(mv.assumptionIds || [], 'String', loc, mv.labels) };
+            return wrapObjVia(state, D.opaque(mv.assumptionIds || [], 'String', loc, mv.labels), mv._via);
           }
         }
       }
@@ -1746,6 +1756,7 @@ function createEvalOps(deps) {
           let allConc = true;
           const parts = [];
           let labels = effVal.labels || D.EMPTY_LABELS;
+          let elemVia = effVal._via || null;
           const idSet = new Set(effVal.assumptionIds || []);
           let firstCoerced = null;
           for (let i = 0; i < info.exactLen; i++) {
@@ -1770,6 +1781,7 @@ function createEvalOps(deps) {
             }
             if (i === 0) firstCoerced = ev;
             if (ev && ev.labels && ev.labels.size > 0) labels = mergeLabelSets(labels, ev.labels);
+            if (ev && ev._via && ev._via.length > 0) elemVia = D.mergeVia(elemVia, ev._via);
             if (ev && ev.assumptionIds) for (const id of ev.assumptionIds) idSet.add(id);
             if (ev && ev.kind === D.V.CONCRETE) {
               parts.push(ev.value == null ? '' : String(ev.value));
@@ -1782,12 +1794,12 @@ function createEvalOps(deps) {
             const joinedStr = parts.join(',');
             let out = D.withFormula(D.concrete(joinedStr, 'string', loc, labels), SMT.mkConst(joinedStr));
             if (ids.length > 0) out = D.withAssumptionIds(out, ids);
-            return { state, value: out };
+            return wrapObjVia(state, out, elemVia);
           }
           if (info.exactLen === 1 && firstCoerced && isStringLikeValue(firstCoerced)) {
-            return { state, value: firstCoerced };
+            return wrapObjVia(state, firstCoerced, elemVia);
           }
-          return { state, value: D.opaque(ids, 'String', loc, labels) };
+          return wrapObjVia(state, D.opaque(ids, 'String', loc, labels), elemVia);
         }
         // Widened or dynamic-length Array: iteratively traverse all reachable
         // array elements with a visited object-id set so cyclic widened-array
@@ -1795,10 +1807,12 @@ function createEvalOps(deps) {
         // instead of O(V!) while preserving every nested taint label, assumption
         // id, getter, and custom Symbol.toPrimitive/toString/valueOf side effect.
         let labels = effVal.labels || D.EMPTY_LABELS;
+        let elemVia = effVal._via || null;
         const idSet = new Set(effVal.assumptionIds || []);
         const absorbMeta = (ev) => {
           if (!ev) return;
           if (ev.labels && ev.labels.size > 0) labels = mergeLabelSets(labels, ev.labels);
+          if (ev._via && ev._via.length > 0) elemVia = D.mergeVia(elemVia, ev._via);
           if (ev.assumptionIds) {
             for (let k = 0; k < ev.assumptionIds.length; k++) idSet.add(ev.assumptionIds[k]);
           }
@@ -1867,7 +1881,7 @@ function createEvalOps(deps) {
           }
         }
         const ids = idSet.size > 0 ? Array.from(idSet) : [];
-        return { state, value: D.opaque(ids, 'String', loc, labels) };
+        return wrapObjVia(state, D.opaque(ids, 'String', loc, labels), elemVia);
       }
       return { state, value: val };
     } finally {

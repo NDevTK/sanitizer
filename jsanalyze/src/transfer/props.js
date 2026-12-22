@@ -1327,15 +1327,24 @@ function createProps(deps) {
                 const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
                 newState = r.state;
                 const v = r.value || D.concrete(undefined, undefined, loc);
-                if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+                if (v && v.kind !== D.V.BOTTOM) {
+                  const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                  joined = joined ? D.join(joined, rv) : rv;
+                }
               }
               if (tGetters.mayMiss) {
                 const v = propLookupForVariant(ctx, newState, tv, instr, loc);
-                if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+                if (v && v.kind !== D.V.BOTTOM) {
+                  const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                  joined = joined ? D.join(joined, rv) : rv;
+                }
               }
             } else {
               const v = propLookupForVariant(ctx, newState, tv, instr, loc);
-              if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+              if (v && v.kind !== D.V.BOTTOM) {
+                const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                joined = joined ? D.join(joined, rv) : rv;
+              }
             }
           }
           continue;
@@ -1347,19 +1356,22 @@ function createProps(deps) {
             newState = r.state;
             const v = r.value || D.concrete(undefined, undefined, loc);
             if (v && v.kind !== D.V.BOTTOM) {
-              joined = joined ? D.join(joined, v) : v;
+              const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+              joined = joined ? D.join(joined, rv) : rv;
             }
           }
           if (getters.mayMiss) {
             const v = propLookupForVariant(ctx, newState, variant, instr, loc);
             if (v && v.kind !== D.V.BOTTOM) {
-              joined = joined ? D.join(joined, v) : v;
+              const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+              joined = joined ? D.join(joined, rv) : rv;
             }
           }
         } else {
           const v = propLookupForVariant(ctx, newState, variant, instr, loc);
           if (v && v.kind !== D.V.BOTTOM) {
-            joined = joined ? D.join(joined, v) : v;
+            const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+            joined = joined ? D.join(joined, rv) : rv;
           }
         }
       }
@@ -1368,14 +1380,19 @@ function createProps(deps) {
     if (obj && obj.kind === D.V.DISJUNCT && variants.length !== rawVariants.length) {
       const vals = [];
       for (let i = 0; i < variants.length; i++) {
-        const v = propLookupForVariant(ctx, state, variants[i], instr, loc);
-        if (v && v.kind !== D.V.BOTTOM) vals.push(v);
+        const vv = variants[i];
+        const v = propLookupForVariant(ctx, state, vv, instr, loc);
+        if (v && v.kind !== D.V.BOTTOM) {
+          vals.push((vv && vv._via && vv._via.length > 0) ? attachViaIfFlowCarrier(v, vv._via) : v);
+        }
       }
       const joined = vals.length === 0 ? D.bottom() : (vals.length === 1 ? vals[0] : D.joinMany(vals, ctx ? ctx.typeDB : null));
       return D.setReg(state, instr.dest, joined);
     }
-    const result = D.disjunctMap(obj, (variant) =>
-      propLookupForVariant(ctx, state, variant, instr, loc));
+    const result = D.disjunctMap(obj, (variant) => {
+      const v = propLookupForVariant(ctx, state, variant, instr, loc);
+      return (variant && variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+    });
     return D.setReg(state, instr.dest, result);
   }
 
@@ -2027,7 +2044,10 @@ function createProps(deps) {
                 const ownOs = D.cellMeta(cell, 'opaqueSource');
                 if (ownOs && typeof instr.propName === 'string' && instr.propName.length > 0) {
                   const osVal = propLookupForVariant(ctx, state, ownOs, instr, loc);
-                  if (osVal && osVal.kind !== D.V.BOTTOM) combined = D.join(combined, osVal, ctx.typeDB);
+                  if (osVal && osVal.kind !== D.V.BOTTOM) {
+                    const tos = (ownOs._via && ownOs._via.length > 0) ? attachViaIfFlowCarrier(osVal, ownOs._via) : osVal;
+                    combined = D.join(combined, tos, ctx.typeDB);
+                  }
                 }
               }
               return combined;
@@ -2067,7 +2087,10 @@ function createProps(deps) {
               const ownOs = D.cellMeta(cell, 'opaqueSource');
               if (ownOs && typeof instr.propName === 'string' && instr.propName.length > 0) {
                 const osVal = propLookupForVariant(ctx, state, ownOs, instr, loc);
-                if (osVal && osVal.kind !== D.V.BOTTOM) combined = D.join(combined, osVal, db);
+                if (osVal && osVal.kind !== D.V.BOTTOM) {
+                  const tos = (ownOs._via && ownOs._via.length > 0) ? attachViaIfFlowCarrier(osVal, ownOs._via) : osVal;
+                  combined = D.join(combined, tos, db);
+                }
               }
             }
             return combined;
@@ -2155,7 +2178,10 @@ function createProps(deps) {
               }
             }
             const v = propLookupForVariant(ctx, state, curSrc, instr, loc);
-            if (v && v.kind !== D.V.BOTTOM) opJoined = opJoined ? D.join(opJoined, v) : v;
+            if (v && v.kind !== D.V.BOTTOM) {
+              const tv = (curSrc._via && curSrc._via.length > 0) ? attachViaIfFlowCarrier(v, curSrc._via) : v;
+              opJoined = opJoined ? D.join(opJoined, tv) : tv;
+            }
           }
           return opJoined || D.opaque(obj.assumptionIds || [], null, loc, obj.labels);
         }
@@ -4132,12 +4158,29 @@ function createProps(deps) {
     return Array.from(byKey.values());
   }
 
-  // Record provenance whenever a tainted write mutates a built-in prototype
-  // cell (`builtin:Object.prototype`, `builtin:Array.prototype`, …).
-  // Zero overhead when built-in prototypes are untouched.
+  function valueHasObjectRef(v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.boundCall) return true;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) {
+        const vv = v.variants[i];
+        if (vv && (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.boundCall)) return true;
+      }
+    }
+    return false;
+  }
+
+  const attachViaIfFlowCarrier = D.attachViaIfFlowCarrier;
+
+  // Record provenance whenever a tainted value or object/array container write
+  // mutates a built-in prototype cell (`builtin:Object.prototype`,
+  // `builtin:Array.prototype`, …). Zero overhead when built-in prototypes are
+  // untouched.
   function recordProtoPollutionWrite(ctx, targetObjId, targetVariant, propName, keyVal, val, loc) {
     if (!ctx || typeof targetObjId !== 'string' || !targetObjId.startsWith('builtin:')) return;
-    if (!val || !val.labels || val.labels.size === 0) return;
+    const hasDirectLabels = !!(val && val.labels && val.labels.size > 0);
+    const hasObjRef = !!(val && valueHasObjectRef(val));
+    if (!hasDirectLabels && !hasObjRef) return;
     if (!ctx._protoWrites) ctx._protoWrites = new Map();
     let list = ctx._protoWrites.get(targetObjId);
     if (!list) {
@@ -4148,7 +4191,7 @@ function createProps(deps) {
     const writeProp = (typeof propName === 'string' && propName.length > 0) ? propName : null;
     const writeKeySymbol = writeProp === null ? extractWriteKeySymbol(ctx, keyVal) : null;
     const keyPaths = inferProtoKeyPaths(targetObjId, targetVariant);
-    const valLabels = Array.from(val.labels);
+    const valLabels = hasDirectLabels ? Array.from(val.labels) : [];
     const locKey = loc ? (loc.file + ':' + loc.pos) : '';
     for (let ki = 0; ki < keyPaths.length; ki++) {
       const kpInfo = keyPaths[ki];
@@ -4162,6 +4205,10 @@ function createProps(deps) {
         const prevSize = existing.valLabels.size;
         for (let li = 0; li < valLabels.length; li++) existing.valLabels.add(valLabels[li]);
         let mutated = existing.valLabels.size !== prevSize;
+        if (hasObjRef && !existing.hasObjWrite) {
+          existing.hasObjWrite = true;
+          mutated = true;
+        }
         if (!kpInfo.keyCoercedNonString && existing.keyCoercedNonString) {
           existing.keyCoercedNonString = false;
           mutated = true;
@@ -4177,26 +4224,33 @@ function createProps(deps) {
           writeKeySymbol,
           writeLoc: loc || null,
           valLabels: new Set(valLabels),
+          hasObjWrite: hasObjRef,
         });
         list._ver = (list._ver || 0) + 1;
       }
     }
   }
 
-  // Tag a tainted value inherited from a polluted built-in prototype cell with
-  // structured `prototype-pollution` `ViaStep` records.
+  // Tag a tainted value or object/array reference inherited from a polluted
+  // built-in prototype cell with structured `prototype-pollution` `ViaStep`
+  // records so both direct and nested (`({}).nested.html`, `({}).arr`) reads
+  // carry prototype-pollution provenance.
   function tagProtoPollutionRead(ctx, val, protoObjId, propName, loc) {
-    if (!ctx || !ctx._protoWrites || !val || !val.labels || val.labels.size === 0) return val;
+    if (!ctx || !ctx._protoWrites || !val || val.kind === D.V.BOTTOM) return val;
+    const hasDirectLabels = !!(val.labels && val.labels.size > 0);
+    const hasObjRef = valueHasObjectRef(val);
+    if (!hasDirectLabels && !hasObjRef) return val;
     if (typeof protoObjId !== 'string' || !protoObjId.startsWith('builtin:')) return val;
     const writes = ctx._protoWrites.get(protoObjId);
     if (!writes || writes.length === 0) return val;
     const readProp = (typeof propName === 'string' && propName.length > 0) ? propName : null;
-    const labelSig = val.labels.size === 1
-      ? val.labels.values().next().value
-      : Array.from(val.labels).sort().join('\x01');
+    const labelSig = !hasDirectLabels ? ''
+      : (val.labels.size === 1
+        ? val.labels.values().next().value
+        : Array.from(val.labels).sort().join('\x01'));
     const locKey = loc ? ((loc.file || '') + ':' + (loc.pos != null ? loc.pos : '')) : '';
     const ver = writes._ver || 0;
-    const cacheKey = protoObjId + '\0' + (readProp || '') + '\0' + locKey + '\0' + ver + '\0' + labelSig;
+    const cacheKey = protoObjId + '\0' + (readProp || '') + '\0' + locKey + '\0' + ver + '\0' + labelSig + '\0' + (hasObjRef ? '1' : '0');
     let cache = ctx._protoReadCache;
     if (!cache) {
       cache = new Map();
@@ -4210,11 +4264,13 @@ function createProps(deps) {
       for (let i = 0; i < writes.length; i++) {
         const w = writes[i];
         if (w.writeProp !== null && readProp !== null && w.writeProp !== readProp) continue;
-        let labelMatch = false;
-        for (const l of val.labels) {
-          if (w.valLabels.has(l)) { labelMatch = true; break; }
+        let matched = !!(hasObjRef && w.hasObjWrite);
+        if (!matched && hasDirectLabels) {
+          for (const l of val.labels) {
+            if (w.valLabels.has(l)) { matched = true; break; }
+          }
         }
-        if (!labelMatch) continue;
+        if (!matched) continue;
         const step = {
           kind: 'prototype-pollution',
           target: w.target,
@@ -4235,7 +4291,7 @@ function createProps(deps) {
     if (!entry.steps) return val;
     const cachedVal = entry.valMap.get(val);
     if (cachedVal !== undefined) return cachedVal;
-    const tagged = D.withVia(val, entry.steps);
+    const tagged = attachViaIfFlowCarrier(val, entry.steps);
     entry.valMap.set(val, tagged);
     return tagged;
   }
@@ -4970,14 +5026,16 @@ function createProps(deps) {
             directBuf: [], directSeen: new Set() }
         : null;
       ctx._idxProtoDedup = dedup;
+      let bufRecvVia = null;
       try {
         for (const variant of iterVariants) {
+          const vVia = (variant && variant._via && variant._via.length > 0) ? variant._via : null;
           const covId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds) ? dynCovId(variant) : null;
           if (covId && dynEntry.coveredObjIds.indexOf(covId) !== -1) {
-            if (!usedDynCovered) {
+            if (!usedDynCovered || vVia) {
               usedDynCovered = true;
               if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
-                collected.push(dynEntry.val);
+                collected.push(vVia ? attachViaIfFlowCarrier(dynEntry.val, vVia) : dynEntry.val);
               }
             }
             continue;
@@ -4988,17 +5046,23 @@ function createProps(deps) {
             dedup.seen.clear();
             dedup.objSeen.clear();
           }
+          const impBefore = dedup ? dedup.impreciseBuf.length : 0;
+          const dirBefore = dedup ? dedup.directBuf.length : 0;
           newState = await indexLookupForVariant(ctx, newState, variant, instr, loc, key);
+          if (vVia && dedup && (dedup.impreciseBuf.length > impBefore || dedup.directBuf.length > dirBefore)) {
+            bufRecvVia = D.mergeVia(bufRecvVia, vVia);
+          }
           const v = D.getReg(newState, instr.dest);
           if (v && v.kind !== D.V.BOTTOM) {
-            collected.push(v);
+            collected.push(vVia ? attachViaIfFlowCarrier(v, vVia) : v);
           }
         }
       } finally {
         ctx._idxProtoDedup = prevDedup;
       }
       if (dedup && dedup.impreciseBuf.length > 0) {
-        const joinedImp = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
+        let joinedImp = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
+        if (bufRecvVia) joinedImp = attachViaIfFlowCarrier(joinedImp, bufRecvVia);
         const a = ctx.assumptions.raise(
           REASONS.UNIMPLEMENTED,
           'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
@@ -5007,7 +5071,10 @@ function createProps(deps) {
         collected.push(D.withAssumptionIds(joinedImp, [a.id]));
       }
       if (dedup && dedup.directBuf.length > 0) {
-        for (let di = 0; di < dedup.directBuf.length; di++) collected.push(dedup.directBuf[di]);
+        for (let di = 0; di < dedup.directBuf.length; di++) {
+          const dv = dedup.directBuf[di];
+          collected.push(bufRecvVia ? attachViaIfFlowCarrier(dv, bufRecvVia) : dv);
+        }
       }
       let disjOut = D.setReg(newState, instr.dest, collected.length > 0 ? D.joinMany(collected, ctx.typeDB) : D.bottom());
       const splitDisj = await maybeSplitSpecialProtoKeyRead(disjOut);
@@ -5023,6 +5090,7 @@ function createProps(deps) {
       }
       return recordPureDynRead(disjOut);
     }
+    const singleObjVia = (obj && obj._via && obj._via.length > 0) ? obj._via : null;
     const singleCovId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds)
       ? ((obj && obj.kind === D.V.OBJECT && obj.objId) ? obj.objId
         : (obj && obj.kind === D.V.OPAQUE && obj.typeName && hasOwn(D.DYN_IDX_STD_CTORS, obj.typeName) ? ('ctor:' + obj.typeName)
@@ -5033,13 +5101,19 @@ function createProps(deps) {
                 : (isJsonOrProtoOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_OR_PROTO_COV_ID : null))))))
       : null;
     if (singleCovId && dynEntry.coveredObjIds.indexOf(singleCovId) !== -1) {
-      let hitSt = D.setReg(state, instr.dest, dynEntry.val);
+      const hitVal = singleObjVia ? attachViaIfFlowCarrier(dynEntry.val, singleObjVia) : dynEntry.val;
+      let hitSt = D.setReg(state, instr.dest, hitVal);
       if (dynKeyHit && !dynEntry.partial && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
         hitSt = D.addDynIdxSameValReg(hitSt, dynKeyHit, instr.dest);
       }
       return hitSt;
     }
     let singleOut = await indexLookupForVariant(ctx, state, obj, instr, loc, key);
+    if (singleObjVia) {
+      const sv = D.getReg(singleOut, instr.dest);
+      const taggedSv = attachViaIfFlowCarrier(sv, singleObjVia);
+      if (taggedSv !== sv) singleOut = D.setReg(singleOut, instr.dest, taggedSv);
+    }
     const splitSingle = await maybeSplitSpecialProtoKeyRead(singleOut);
     if (splitSingle) return splitSingle;
     if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(singleOut) &&
@@ -5864,6 +5938,47 @@ function createProps(deps) {
           if (!fv) continue;
           collected.push(fv);
         }
+        if (cell.getters) {
+          for (const gk in cell.getters) {
+            if (isArrayCell && gk === 'length') continue;
+            if (readKeyPat && !strPatternMatches(readKeyPat, gk)) continue;
+            if (!numericKeyCouldMatchProp(key, gk)) continue;
+            const gVal = cell.getters[gk];
+            const gVars = gVal ? D.disjunctVariants(gVal) : [];
+            let invokedAny = false;
+            let hasNonClosure = false;
+            for (let gi = 0; gi < gVars.length; gi++) {
+              const gv = gVars[gi];
+              if (!gv || gv.kind === D.V.BOTTOM) continue;
+              if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
+                invokedAny = true;
+                const savedGetterThrew = ctx._instrThrew;
+                ctx._instrThrew = false;
+                const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
+                const gDefThrow = !!(ctx._instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
+                ctx._instrThrew = savedGetterThrew;
+                if (gr.state && gr.state !== state) {
+                  if (gDefThrow) {
+                    const pt = gr.state.throws && gr.state.throws.pending;
+                    let nonDef = D.setMayThrow(D.clearThrows(gr.state), true);
+                    if (pt && pt.kind !== D.V.BOTTOM) nonDef = D.addPendingThrown(nonDef, pt, ctx.typeDB);
+                    state = D.joinStates(state, nonDef, ctx.typeDB);
+                  } else {
+                    state = D.joinStates(state, gr.state, ctx.typeDB);
+                  }
+                }
+                if (gr.value && gr.value.kind !== D.V.BOTTOM) {
+                  collected.push(gr.value);
+                }
+              } else if (!(gv.kind === D.V.CONCRETE && gv.value === undefined)) {
+                hasNonClosure = true;
+              }
+            }
+            if (!invokedAny || hasNonClosure) {
+              collected.push(D.opaque([], null, loc));
+            }
+          }
+        }
         // ECMA-262 §B.2.2.1 (`Object.prototype.__proto__`) and §20.1.3.1
         // (`Object.prototype.constructor`): reading `obj[key]` on a plain object
         // inheriting from `Object.prototype` with an unguarded attacker-controlled
@@ -6004,8 +6119,9 @@ function createProps(deps) {
               if (!pc) continue;
               const isBuiltinPid = typeof pid === 'string' && pid.startsWith('builtin:');
               if (pc.protoUnknown) noteProtoUnknownCell(pc);
-              const dk = objDedup ? ((keyIsForInOfObj ? 'E:' : 'A:') + pid) : null;
-              if (objDedup && objDedup.has(dk)) {
+              const hasPcGetters = !!(pc.getters && Object.keys(pc.getters).length > 0);
+              const dk = (objDedup && !hasPcGetters) ? ((keyIsForInOfObj ? 'E:' : 'A:') + pid) : null;
+              if (objDedup && dk && objDedup.has(dk)) {
                 if (objDedup.get(dk)) protoDedupHit = true;
                 const nextProtos = D.cellProtos(pc);
                 for (let npi = 0; npi < nextProtos.length; npi++) enqueueProto(nextProtos[npi]);
@@ -6028,13 +6144,51 @@ function createProps(deps) {
                   }
                 }
               }
-              if (pc.getters) {
+              if (hasPcGetters) {
                 for (const pk in pc.getters) {
                   if (keyIsForInOfObj && pc.nonEnum && pc.nonEnum.has(pk)) continue;
                   if (readKeyPat && !strPatternMatches(readKeyPat, pk)) continue;
                   if (!numericKeyCouldMatchProp(key, pk)) continue;
                   if (!cwKeyCouldMatchProp(key, pk)) continue;
-                  collected.push(D.opaque([], null, loc));
+                  if (cell.fields && hasOwn(cell.fields, pk) &&
+                      !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(pk))) {
+                    continue;
+                  }
+                  const gVal = pc.getters[pk];
+                  const gVars = gVal ? D.disjunctVariants(gVal) : [];
+                  let invokedAny = false;
+                  let hasNonClosure = false;
+                  for (let gi = 0; gi < gVars.length; gi++) {
+                    const gv = gVars[gi];
+                    if (!gv || gv.kind === D.V.BOTTOM) continue;
+                    if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
+                      invokedAny = true;
+                      const savedGetterThrew = ctx._instrThrew;
+                      ctx._instrThrew = false;
+                      const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
+                      const gDefThrow = !!(ctx._instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
+                      ctx._instrThrew = savedGetterThrew;
+                      if (gr.state && gr.state !== state) {
+                        if (gDefThrow) {
+                          const pt = gr.state.throws && gr.state.throws.pending;
+                          let nonDef = D.setMayThrow(D.clearThrows(gr.state), true);
+                          if (pt && pt.kind !== D.V.BOTTOM) nonDef = D.addPendingThrown(nonDef, pt, ctx.typeDB);
+                          state = D.joinStates(state, nonDef, ctx.typeDB);
+                        } else {
+                          state = D.joinStates(state, gr.state, ctx.typeDB);
+                        }
+                      }
+                      if (gr.value && gr.value.kind !== D.V.BOTTOM) {
+                        const retV = isBuiltinPid ? tagProtoPollutionRead(ctx, gr.value, pid, pk, loc) : gr.value;
+                        collected.push(retV);
+                      }
+                    } else if (!(gv.kind === D.V.CONCRETE && gv.value === undefined)) {
+                      hasNonClosure = true;
+                    }
+                  }
+                  if (!invokedAny || hasNonClosure) {
+                    collected.push(D.opaque([], null, loc));
+                  }
                 }
               }
               const pOpaqueSrc = D.cellMeta(pc, 'opaqueSource');
@@ -6049,7 +6203,7 @@ function createProps(deps) {
               if (pCw && pCw.kind !== D.V.BOTTOM) {
                 collected.push(isBuiltinPid ? tagProtoPollutionRead(ctx, pCw, pid, null, loc) : pCw);
               }
-              if (objDedup) objDedup.set(dk, collected.length > beforeLen);
+              if (objDedup && dk) objDedup.set(dk, collected.length > beforeLen);
               const nextProtos = D.cellProtos(pc);
               for (let npi = 0; npi < nextProtos.length; npi++) enqueueProto(nextProtos[npi]);
               if (!pc.nullProto && nextProtos.length === 0 && pid !== 'builtin:Object.prototype') {
