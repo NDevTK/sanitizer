@@ -787,6 +787,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // they share global scope in document order just as in a browser.
   const extracted = Object.create(null);
   const inlineOrigin = Object.create(null);
+  const inlineModuleFiles = new Set();
   const htmlScriptGroups = Object.create(null);
   const importMapImports = Object.create(null);
   const importMapScopes = Object.create(null);
@@ -1060,7 +1061,9 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
           idx++;
           extracted[synth] = aligned;
           inlineOrigin[synth] = filename;
-          if (doc.host || !isModuleScriptAttrs(t.attrs)) {
+          const isMod = isModuleScriptAttrs(t.attrs);
+          if (isMod) inlineModuleFiles.add(synth);
+          if (doc.host || !isMod) {
             group.push(synth);
           }
         }
@@ -1225,6 +1228,55 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     }
   }
   const walkUnits = buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap);
+
+  // Build normalized analyzed JS unit descriptors once on `trace.units` so
+  // core queries (`query.deadCode`) and consumers never re-tokenize HTML or
+  // re-merge local + fetched external sources.
+  const fetchedExternalMeta = new Map();
+  if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
+    for (const sc of trace.htmlResources.scripts) {
+      if (sc && sc.status === 'fetched' && sc.resolvedPath) {
+        fetchedExternalMeta.set(sc.resolvedPath, { isModule: !!sc.isModule });
+      }
+    }
+  }
+  const seenUnitIds = new Set();
+  const sourceUnits = [];
+  const explicitModule = !!(options && options.sourceType === 'module');
+  for (let ui = 0; ui < walkUnits.length; ui++) {
+    const wu = walkUnits[ui];
+    const keys = Array.isArray(wu.order) && wu.order.length > 0 ? wu.order : [wu.name];
+    for (let ki = 0; ki < keys.length; ki++) {
+      const id = keys[ki];
+      if (!id || seenUnitIds.has(id)) continue;
+      const src = workingFiles[id];
+      if (typeof src !== 'string') continue;
+      seenUnitIds.add(id);
+      const origin = inlineOrigin[id] || null;
+      const isInline = origin !== null;
+      const isHandler = isInline && /\.inline\.handler\.\d+\.js$/.test(id);
+      const extMeta = fetchedExternalMeta.get(id) || null;
+      const isExternal = extMeta !== null || /^https?:\/\//i.test(id);
+      const isModule = !!(
+        explicitModule ||
+        wu.isEsModuleGroup ||
+        inlineModuleFiles.has(id) ||
+        (extMeta && extMeta.isModule) ||
+        /\.mjs$/i.test(id)
+      );
+      sourceUnits.push(Object.freeze({
+        id,
+        file: origin || id,
+        source: src,
+        isModule,
+        isInline,
+        isHandler,
+        isExternal,
+      }));
+    }
+  }
+  trace.units = Object.freeze(sourceUnits);
+
   return {
     workingFiles,
     inlineOrigin,

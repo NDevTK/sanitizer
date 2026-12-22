@@ -451,6 +451,9 @@
         <button class="dock-tab" data-tab="network">
           Network <span class="tab-count" id="countNetwork">0</span>
         </button>
+        <button class="dock-tab" data-tab="deadcode">
+          Dead Code <span class="tab-count" id="countDeadCode">0</span>
+        </button>
         <button class="dock-tab" data-tab="rejected">
           Rejected <span class="tab-count" id="countRejected">0</span>
         </button>
@@ -469,6 +472,11 @@
         <div class="dock-panel" data-panel="network" id="panelNetwork">
           <div class="empty-hint" style="padding: 0.8rem 0.9rem; color: #555; font-style: italic;">
             fetch / XHR / WebSocket / Beacon / EventSource calls
+          </div>
+        </div>
+        <div class="dock-panel" data-panel="deadcode" id="panelDeadCode">
+          <div class="empty-hint" style="padding: 0.8rem 0.9rem; color: #555; font-style: italic;">
+            Unreachable functions, dead branches, and unused bindings
           </div>
         </div>
         <div class="dock-panel" data-panel="rejected" id="panelRejected">

@@ -196,6 +196,7 @@ function createInitialTrace(files, activeSolver) {
   const trace = {
     schemaVersion: '2',
     files,
+    units: [],
     calls: [],
     taintFlows: [],
     refutedFlows: [],

@@ -63,7 +63,8 @@
 
 'use strict';
 
-const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const { query, smt: SMT } = require('../src/index.js');
+const { assertPlainOptions, resolveTrace } = require('./shared.js');
 const V = query.value;
 
 // Read the TypeDB-resolved semantic effect attached to `CallInfo.resolved`
@@ -81,31 +82,16 @@ function matchFetchApi(callInfo) {
   };
 }
 
-async function trace(input, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('fetch-trace.trace: options must be a plain object');
+async function trace(inputOrTrace, options) {
+  const t = await resolveTrace(inputOrTrace, options, 'fetch-trace.trace');
+  return fromTrace(t, options);
+}
+
+function fromTrace(t, options) {
+  assertPlainOptions('fetch-trace.fromTrace', options);
+  if (!t || typeof t !== 'object') {
+    throw new TypeError('fetch-trace.fromTrace: trace must be a Trace returned by analyze()');
   }
-  options = options || {};
-  const t = options.trace || await analyze(input, {
-    typeDB: options.typeDB || TDB,
-    accept: options.accept,
-    watchers: options.watchers,
-    smtTimeoutMs: options.smtTimeoutMs,
-    z3: options.z3,
-    solver: options.solver,
-    signal: options.signal,
-    sourceType: options.sourceType,
-    inputType: options.inputType,
-    project: options.project,
-    contextUrl: options.contextUrl,
-    fetchExternal: options.fetchExternal,
-    loadExternal: options.loadExternal,
-    logger: options.logger,
-    onCall: options.onCall,
-    onFlow: options.onFlow,
-    budget: options.budget,
-    profile: options.profile,
-  });
 
   // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
   // sequentially per `open()` epoch on each owning XHR instance (`thisArg.objId`)
@@ -852,4 +838,5 @@ function extractBodyString(bodyValue) {
 
 module.exports = Object.freeze({
   trace,
+  fromTrace,
 });

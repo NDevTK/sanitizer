@@ -6,7 +6,7 @@
 //   analyze, createAnalyzer, createZ3Solver, extendTypeDB, createTypeDB,
 //   parse, ast, query, smt, z3, html, external, defaultTypeDB,
 //   resetCache, AssumptionTracker, REASONS, DEFAULT_ACCEPT,
-//   consumers: { domConvert, cspDerive, fetchTrace, taintReport, htmlTemplates, pocOracle },
+//   security: { audit, taintReport, cspDerive, domConvert, fetchTrace, htmlTemplates, pocOracle },
 // }.
 //
 // Environment contract:
@@ -1886,6 +1886,588 @@ module.exports = Object.freeze({
   // Exceeding this folds all remaining queued values conservatively (keeping
   // every label) and raises an `unimplemented` assumption naming the bound.
   PROMISE_UNWRAP_STEP_LIMIT: 32,
+});
+
+  };
+
+  __modules["src/dead-code.js"] = function (module, exports, require, __id) {
+// dead-code.js — Assumption-aware semantic & lexical dead-code query over Trace.
+//
+// Core module exposed on `api.query.deadCode(trace, options?)`. Reads the
+// engine's pre-normalized `trace.units` (single files, multi-file projects,
+// line-aligned HTML inline <script> / srcdoc units, and fetched external
+// scripts) together with `trace.reachability`, `trace.assumptions`, and
+// `ast-scope.js` — zero HTML re-tokenization, zero external-fetching
+// duplication, strictly iterative, zero catch clauses (uses `tryParse`).
+
+'use strict';
+
+const { tryParse } = require('./parse.js');
+const AST = require('./ast-scope.js');
+const { REASONS } = require('./assumptions.js');
+
+// Assumptions that can cause concrete runtime execution to reach code the
+// analyzer marked unreachable (missed callees, dynamic code, unloaded external
+// modules, unmodeled syntax, stopped budgets, or unresolved SMT branches).
+const DEAD_CODE_BLOCKING_REASONS = Object.freeze([
+  REASONS.OPAQUE_CALL,
+  REASONS.CODE_FROM_DATA,
+  REASONS.EXTERNAL_MODULE,
+  REASONS.UNIMPLEMENTED,
+  REASONS.BUDGET_EXCEEDED,
+  REASONS.UNSOLVABLE_MATH,
+  REASONS.HEAP_ESCAPE,
+]);
+const BLOCKING_REASON_SET = new Set(DEAD_CODE_BLOCKING_REASONS);
+
+function cmpPos(lineA, colA, lineB, colB) {
+  if (lineA !== lineB) return lineA - lineB;
+  return colA - colB;
+}
+
+function lowerBoundPoint(points, lo, hi, line, col) {
+  let l = lo;
+  let r = hi;
+  while (l < r) {
+    const mid = (l + r) >>> 1;
+    if (cmpPos(points[mid].line, points[mid].col, line, col) < 0) l = mid + 1;
+    else r = mid;
+  }
+  return l;
+}
+
+function upperBoundPoint(points, lo, hi, line, col) {
+  let l = lo;
+  let r = hi;
+  while (l < r) {
+    const mid = (l + r) >>> 1;
+    if (cmpPos(points[mid].line, points[mid].col, line, col) <= 0) l = mid + 1;
+    else r = mid;
+  }
+  return l;
+}
+
+function locContainsNode(outer, inner) {
+  if (!outer || !inner || !outer.loc || !inner.loc) return false;
+  return cmpPos(outer.loc.start.line, outer.loc.start.column, inner.loc.start.line, inner.loc.start.column) <= 0 &&
+    cmpPos(inner.loc.end.line, inner.loc.end.column, outer.loc.end.line, outer.loc.end.column) <= 0;
+}
+
+function nodeLocation(file, node) {
+  const s = (node && node.loc && node.loc.start) || { line: 0, column: 0 };
+  const e = (node && node.loc && node.loc.end) || s;
+  return Object.freeze({
+    file,
+    line: s.line,
+    col: s.column,
+    endLine: e.line,
+    endCol: e.column,
+    pos: (node && typeof node.start === 'number') ? node.start : -1,
+    endPos: (node && typeof node.end === 'number') ? node.end : -1,
+  });
+}
+
+function snippetForNode(source, node) {
+  if (typeof source !== 'string' || !node) return '';
+  let raw = '';
+  if (typeof node.start === 'number' && typeof node.end === 'number' && node.start >= 0 && node.end >= node.start) {
+    raw = source.slice(node.start, Math.min(node.end, node.start + 140));
+  } else if (node.loc && node.loc.start) {
+    const lines = source.split('\n');
+    raw = lines[node.loc.start.line - 1] || '';
+  }
+  const firstLine = raw.split(/\r?\n/)[0].trim();
+  return firstLine.length > 100 ? firstLine.slice(0, 97) + '...' : firstLine;
+}
+
+function inferFunctionName(fnNode, parent) {
+  if (fnNode && fnNode.id && fnNode.id.name) return fnNode.id.name;
+  if (!parent) return null;
+  if (parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
+    return parent.id.name;
+  }
+  if (parent.type === 'MethodDefinition' || parent.type === 'Property' || parent.type === 'PropertyDefinition') {
+    if (parent.key && !parent.computed && parent.key.type === 'Identifier') return parent.key.name;
+    if (parent.key && parent.key.type === 'Literal') return String(parent.key.value);
+  }
+  if (parent.type === 'AssignmentExpression' && parent.right === fnNode && parent.left) {
+    if (parent.left.type === 'Identifier') return parent.left.name;
+    if (parent.left.type === 'MemberExpression') {
+      const m = AST.memberName(parent.left);
+      if (m) return m;
+    }
+  }
+  return null;
+}
+
+// Group `trace.reachability` by file, coalescing duplicate entries at the same
+// `(line, col)` so any `'reachable'` observation wins over `'unreachable'`.
+function indexTraceReachability(trace) {
+  const byFile = new Map();
+  if (!trace || !(trace.reachability instanceof Map)) return byFile;
+  for (const [loc, status] of trace.reachability) {
+    if (!loc || !loc.file || typeof loc.line !== 'number') continue;
+    let fileMap = byFile.get(loc.file);
+    if (!fileMap) {
+      fileMap = new Map();
+      byFile.set(loc.file, fileMap);
+    }
+    const col = typeof loc.col === 'number' ? loc.col : 0;
+    const key = loc.line + ':' + col;
+    const prev = fileMap.get(key);
+    const isReach = status === 'reachable';
+    if (!prev) {
+      fileMap.set(key, { line: loc.line, col, reachable: isReach });
+    } else if (isReach && !prev.reachable) {
+      prev.reachable = true;
+    }
+  }
+  return byFile;
+}
+
+function computeSoundness(trace) {
+  const all = (trace && Array.isArray(trace.assumptions)) ? trace.assumptions : [];
+  const blocking = [];
+  const counts = Object.create(null);
+  for (let i = 0; i < all.length; i++) {
+    const a = all[i];
+    if (!a || !a.reason) continue;
+    if (BLOCKING_REASON_SET.has(a.reason)) {
+      blocking.push(a);
+      counts[a.reason] = (counts[a.reason] || 0) + 1;
+    }
+  }
+  const partial = !!(trace && trace.partial);
+  const provablyComplete = !partial && blocking.length === 0;
+  return Object.freeze({
+    provablyComplete,
+    partial,
+    blockingAssumptions: Object.freeze(blocking),
+    blockingReasonCounts: Object.freeze(counts),
+    blockingIds: Object.freeze(blocking.map(a => a.id).filter(id => id != null)),
+  });
+}
+
+// Read normalized JS units directly from `trace.units` (populated once by
+// `pipeline/prepare.js`). Falls back to `trace.files` for minimal synthetic
+// traces created without `prepareAnalysis`.
+function resolveUnitsFromTrace(trace, opts) {
+  if (trace && Array.isArray(trace.units) && trace.units.length > 0) {
+    const out = [];
+    for (let i = 0; i < trace.units.length; i++) {
+      const u = trace.units[i];
+      if (!u || typeof u.source !== 'string') continue;
+      if (u.isHandler && !opts.includeHandlers) continue;
+      if (u.isExternal && !opts.includeExternal) continue;
+      out.push(u);
+    }
+    return out;
+  }
+  // Fallback for unit-less synthetic traces: use plain JS files on trace.files.
+  const out = [];
+  if (trace && trace.files && typeof trace.files === 'object') {
+    const names = Object.keys(trace.files).sort();
+    for (let i = 0; i < names.length; i++) {
+      const file = names[i];
+      const src = trace.files[file];
+      if (typeof src !== 'string' || /\.html?$/i.test(file)) continue;
+      const isExternal = /^https?:\/\//i.test(file);
+      if (isExternal && !opts.includeExternal) continue;
+      out.push({
+        id: file,
+        file,
+        source: src,
+        isModule: /\.mjs$/i.test(file),
+        isInline: false,
+        isHandler: false,
+        isExternal,
+      });
+    }
+  }
+  return out;
+}
+
+function analyzeUnit(unit, fileReachPoints, soundness, opts) {
+  const findings = [];
+  if (!unit.source || unit.source.trim().length === 0) return findings;
+  const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
+  const tree = tryParse(unit.source, unit.file, parseOpts);
+  if (!tree) return findings;
+  const scopeInfo = AST.analyzeScopes(tree);
+
+  const reachConfidence = soundness.provablyComplete ? 'provably-dead' : 'assumed-dead';
+  const reachBlockingIds = soundness.provablyComplete ? Object.freeze([]) : soundness.blockingIds;
+  const isExternal = !!unit.isExternal;
+
+  const nodeCounts = new Map();
+  const addCount = (node, isReach) => {
+    let c = nodeCounts.get(node);
+    if (!c) { c = { reach: 0, unreach: 0 }; nodeCounts.set(node, c); }
+    if (isReach) c.reach++;
+    else c.unreach++;
+  };
+
+  // Iterative interval-sliced DFS claiming each reachability point by its
+  // exact innermost AST node in O(N log P + P * depth) time.
+  const points = fileReachPoints ? Array.from(fileReachPoints.values()) : [];
+  if (points.length > 0 && tree.loc && tree.loc.start && tree.loc.end) {
+    points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
+    const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
+    const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
+    if (rootLo < rootHi) {
+      const claimed = new Uint8Array(points.length);
+      const dfs = [{ node: tree, lo: rootLo, hi: rootHi, phase: 0 }];
+      while (dfs.length > 0) {
+        const fr = dfs.pop();
+        const node = fr.node;
+        if (fr.phase === 1) {
+          if (node !== tree) {
+            for (let pi = fr.lo; pi < fr.hi; pi++) {
+              if (claimed[pi]) continue;
+              claimed[pi] = 1;
+              const isReach = points[pi].reachable;
+              for (let cur = node; cur; ) {
+                addCount(cur, isReach);
+                const link = scopeInfo.link(cur);
+                if (!link || !link.parent) break;
+                if (AST.isFunctionNode(link.parent) && link.key === 'body') break;
+                cur = link.parent;
+              }
+            }
+          }
+          continue;
+        }
+        dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
+        const keys = Object.keys(node);
+        for (let ki = keys.length - 1; ki >= 0; ki--) {
+          const k = keys[ki];
+          if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
+          const child = node[k];
+          if (!child || typeof child !== 'object') continue;
+          if (Array.isArray(child)) {
+            for (let ci = child.length - 1; ci >= 0; ci--) {
+              const cn = child[ci];
+              if (!AST.isAstNode(cn) || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+              const cLo = lowerBoundPoint(points, fr.lo, fr.hi, cn.loc.start.line, cn.loc.start.column);
+              const cHi = upperBoundPoint(points, cLo, fr.hi, cn.loc.end.line, cn.loc.end.column);
+              if (cLo < cHi) dfs.push({ node: cn, lo: cLo, hi: cHi, phase: 0 });
+            }
+          } else if (AST.isAstNode(child) && child.loc && child.loc.start && child.loc.end) {
+            const cLo = lowerBoundPoint(points, fr.lo, fr.hi, child.loc.start.line, child.loc.start.column);
+            const cHi = upperBoundPoint(points, cLo, fr.hi, child.loc.end.line, child.loc.end.column);
+            if (cLo < cHi) dfs.push({ node: child, lo: cLo, hi: cHi, phase: 0 });
+          }
+        }
+      }
+    }
+  }
+
+  const getCounts = (n) => nodeCounts.get(n) || { reach: 0, unreach: 0 };
+  const isDeadNode = (n) => {
+    const c = getCounts(n);
+    return c.unreach > 0 && c.reach === 0;
+  };
+
+  const coveredNodes = [];
+  const deadFnBindings = new Set();
+  const isInsideCovered = (node) => {
+    for (let i = 0; i < coveredNodes.length; i++) {
+      if (locContainsNode(coveredNodes[i], node)) return true;
+    }
+    return false;
+  };
+
+  const pushFinding = (kind, name, detail, confidence, blockingAssumptionIds, locNode, snipNode) => {
+    findings.push(Object.freeze({
+      kind,
+      name,
+      detail,
+      confidence,
+      blockingAssumptionIds,
+      isExternal,
+      location: nodeLocation(unit.file, locNode),
+      snippet: snippetForNode(unit.source, snipNode || locNode),
+    }));
+  };
+
+  // Pass 1: Top-down iterative walk for maximal unreachable functions, branches, and statements.
+  const stack = [{ node: tree, parent: null }];
+  while (stack.length > 0) {
+    const fr = stack.pop();
+    const node = fr.node;
+    const parent = fr.parent;
+    if (!AST.isAstNode(node)) continue;
+
+    if (AST.isFunctionNode(node) && node.body) {
+      if (opts.includeUnreachableFunctions && isDeadNode(node.body)) {
+        const fnName = inferFunctionName(node, parent);
+        if (node.id) {
+          const b = scopeInfo.resolve(node.id);
+          if (b) deadFnBindings.add(b);
+        } else if (parent && parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
+          const b = scopeInfo.resolve(parent.id);
+          if (b) deadFnBindings.add(b);
+        }
+        pushFinding(
+          'unreachable-function',
+          fnName,
+          fnName ? 'function `' + fnName + '` is never called' : 'anonymous function is never called',
+          reachConfidence,
+          reachBlockingIds,
+          node
+        );
+        coveredNodes.push(node);
+        continue;
+      }
+      stack.push({ node: node.body, parent: node });
+      continue;
+    }
+
+    if (opts.includeUnreachableBranches) {
+      if (node.type === 'IfStatement') {
+        const consDead = node.consequent && isDeadNode(node.consequent);
+        const altDead = node.alternate && isDeadNode(node.alternate);
+        if (node.alternate) {
+          if (altDead) {
+            pushFinding('unreachable-branch', null, 'else branch of `if` is never reached', reachConfidence, reachBlockingIds, node.alternate);
+            coveredNodes.push(node.alternate);
+          } else {
+            stack.push({ node: node.alternate, parent: node });
+          }
+        }
+        if (node.consequent) {
+          if (consDead) {
+            pushFinding('unreachable-branch', null, 'consequent branch of `if` is never reached', reachConfidence, reachBlockingIds, node.consequent);
+            coveredNodes.push(node.consequent);
+          } else {
+            stack.push({ node: node.consequent, parent: node });
+          }
+        }
+        if (node.test) stack.push({ node: node.test, parent: node });
+        continue;
+      }
+
+      if (node.type === 'SwitchCase') {
+        const cons = node.consequent || [];
+        let caseReach = 0;
+        let caseUnreach = 0;
+        for (let ci = 0; ci < cons.length; ci++) {
+          const c = getCounts(cons[ci]);
+          caseReach += c.reach;
+          caseUnreach += c.unreach;
+        }
+        if (cons.length > 0 && caseUnreach > 0 && caseReach === 0) {
+          pushFinding(
+            'unreachable-branch',
+            null,
+            node.test ? '`switch` case branch is never reached' : '`switch` default branch is never reached',
+            reachConfidence,
+            reachBlockingIds,
+            node
+          );
+          coveredNodes.push(node);
+          continue;
+        }
+      }
+
+      if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
+        pushFinding('unreachable-branch', null, '`catch` handler is never reached', reachConfidence, reachBlockingIds, node);
+        coveredNodes.push(node);
+        continue;
+      }
+
+      if ((node.type === 'WhileStatement' || node.type === 'ForStatement' ||
+           node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
+          node.body && isDeadNode(node.body)) {
+        pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
+        coveredNodes.push(node.body);
+        if (node.init) stack.push({ node: node.init, parent: node });
+        if (node.test) stack.push({ node: node.test, parent: node });
+        if (node.right) stack.push({ node: node.right, parent: node });
+        continue;
+      }
+    }
+
+    if (opts.includeUnreachableBranches &&
+        (node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase')) {
+      const list = node.type === 'SwitchCase' ? (node.consequent || []) : (node.body || []);
+      for (let i = list.length - 1; i >= 0; i--) {
+        const stmt = list[i];
+        if (!AST.isAstNode(stmt)) continue;
+        if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
+          pushFinding('unreachable-statement', null, 'statement is never reached', reachConfidence, reachBlockingIds, stmt);
+          coveredNodes.push(stmt);
+          continue;
+        }
+        stack.push({ node: stmt, parent: node });
+      }
+      continue;
+    }
+
+    const keys = Object.keys(node);
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const k = keys[ki];
+      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
+      const child = node[k];
+      if (!child || typeof child !== 'object') continue;
+      if (Array.isArray(child)) {
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          if (AST.isAstNode(child[ci])) stack.push({ node: child[ci], parent: node });
+        }
+      } else if (AST.isAstNode(child)) {
+        stack.push({ node: child, parent: node });
+      }
+    }
+  }
+
+  // Pass 2: Unused lexical bindings & dead destructured parameter keys.
+  if (opts.includeUnusedBindings) {
+    const dynamicScopeRisk = !!(scopeInfo.hasDirectEval || scopeInfo.hasWith);
+    const unused = AST.findUnusedBindings(scopeInfo, {
+      includeParams: false,
+      includeDestructuredParams: true,
+    });
+    const exportedNames = new Set();
+    for (let i = 0; i < (tree.body || []).length; i++) {
+      const st = tree.body[i];
+      if (st.type === 'ExportNamedDeclaration') {
+        if (st.declaration) {
+          if (st.declaration.id && st.declaration.id.name) exportedNames.add(st.declaration.id.name);
+          if (Array.isArray(st.declaration.declarations)) {
+            for (const d of st.declaration.declarations) {
+              for (const id of AST.collectPatternIdentifiers(d.id, [])) exportedNames.add(id.name);
+            }
+          }
+        }
+        if (Array.isArray(st.specifiers)) {
+          for (const sp of st.specifiers) {
+            if (sp.local && sp.local.name) exportedNames.add(sp.local.name);
+          }
+        }
+      } else if (st.type === 'ExportDefaultDeclaration' && st.declaration && st.declaration.id && st.declaration.id.name) {
+        exportedNames.add(st.declaration.id.name);
+      }
+    }
+
+    for (let i = 0; i < unused.length; i++) {
+      const u = unused[i];
+      if (opts.ignoreUnderscore && u.name.startsWith('_')) continue;
+      if (u.kind === 'fn-name') continue;
+      let bindingObj = null;
+      for (let bi = 0; bi < scopeInfo.bindings.length; bi++) {
+        const cand = scopeInfo.bindings[bi];
+        if (cand.name === u.name && cand.idNode &&
+            cand.idNode.start === u.start && cand.idNode.end === u.end) {
+          bindingObj = cand;
+          break;
+        }
+      }
+      if (!bindingObj) continue;
+      if (deadFnBindings.has(bindingObj)) continue;
+      const isTopLevel = bindingObj.scope === scopeInfo.rootScope;
+      if (isTopLevel) {
+        if (exportedNames.has(u.name)) continue;
+        if (!opts.includeTopLevelUnused && !unit.isModule) continue;
+      }
+      if (bindingObj.idNode && isInsideCovered(bindingObj.idNode)) continue;
+
+      const label = u.isDestructuredParam
+        ? 'unused destructured parameter `' + u.name + '`'
+        : 'unused `' + u.kind + '` binding `' + u.name + '`';
+      const detail = dynamicScopeRisk
+        ? label + ' (enclosing script uses direct eval/with)'
+        : label;
+
+      pushFinding(
+        'unused-binding',
+        u.name,
+        detail,
+        dynamicScopeRisk ? 'assumed-dead' : 'provably-dead',
+        Object.freeze([]),
+        bindingObj.idNode,
+        bindingObj.declarator || bindingObj.fnNode || bindingObj.idNode
+      );
+    }
+  }
+
+  return findings;
+}
+
+function normalizeOptions(options) {
+  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+    throw new TypeError('query.deadCode: options must be a plain object');
+  }
+  const o = options || {};
+  return {
+    includeUnusedBindings: o.includeUnusedBindings !== false,
+    includeTopLevelUnused: !!o.includeTopLevelUnused,
+    includeUnreachableFunctions: o.includeUnreachableFunctions !== false,
+    includeUnreachableBranches: o.includeUnreachableBranches !== false,
+    includeExternal: o.includeExternal !== false,
+    includeHandlers: !!o.includeHandlers,
+    ignoreUnderscore: o.ignoreUnderscore !== false,
+  };
+}
+
+function deadCode(trace, options) {
+  if (!trace || typeof trace !== 'object') {
+    throw new TypeError('query.deadCode: trace must be a Trace returned by analyze()');
+  }
+  const opts = normalizeOptions(options);
+  const soundness = computeSoundness(trace);
+  const byFile = indexTraceReachability(trace);
+  const units = resolveUnitsFromTrace(trace, opts);
+
+  const findings = [];
+  for (let i = 0; i < units.length; i++) {
+    const unit = units[i];
+    const unitFindings = analyzeUnit(unit, byFile.get(unit.file), soundness, opts);
+    for (let j = 0; j < unitFindings.length; j++) findings.push(unitFindings[j]);
+  }
+
+  findings.sort((a, b) => {
+    if (a.location.file !== b.location.file) return a.location.file < b.location.file ? -1 : 1;
+    if (a.location.line !== b.location.line) return a.location.line - b.location.line;
+    if (a.location.col !== b.location.col) return a.location.col - b.location.col;
+    return a.kind < b.kind ? -1 : (a.kind > b.kind ? 1 : 0);
+  });
+
+  const unreachableFunctions = findings.filter(f => f.kind === 'unreachable-function');
+  const unreachableStatements = findings.filter(f => f.kind === 'unreachable-branch' || f.kind === 'unreachable-statement');
+  const unusedBindings = findings.filter(f => f.kind === 'unused-binding');
+
+  let provablyDead = 0;
+  let assumedDead = 0;
+  for (let i = 0; i < findings.length; i++) {
+    if (findings[i].confidence === 'provably-dead') provablyDead++;
+    else assumedDead++;
+  }
+
+  return Object.freeze({
+    findings: Object.freeze(findings),
+    unreachableFunctions: Object.freeze(unreachableFunctions),
+    unreachableStatements: Object.freeze(unreachableStatements),
+    unusedBindings: Object.freeze(unusedBindings),
+    soundness: Object.freeze({
+      provablyComplete: soundness.provablyComplete,
+      partial: soundness.partial,
+      blockingAssumptions: soundness.blockingAssumptions,
+      blockingReasonCounts: soundness.blockingReasonCounts,
+    }),
+    summary: Object.freeze({
+      total: findings.length,
+      unreachableFunctions: unreachableFunctions.length,
+      unreachableStatements: unreachableStatements.length,
+      unusedBindings: unusedBindings.length,
+      provablyDead,
+      assumedDead,
+    }),
+  });
+}
+
+module.exports = Object.freeze({
+  deadCode,
+  DEAD_CODE_BLOCKING_REASONS,
 });
 
   };
@@ -7272,6 +7854,7 @@ function createInitialTrace(files, activeSolver) {
   const trace = {
     schemaVersion: '2',
     files,
+    units: [],
     calls: [],
     taintFlows: [],
     refutedFlows: [],
@@ -14487,10 +15070,13 @@ function serializeTrace(trace) {
   return rootHolder.out;
 }
 
+const { deadCode, DEAD_CODE_BLOCKING_REASONS } = require('./dead-code.js');
+
 module.exports = Object.freeze({
   calls, effects, taintFlows, taintEscapes, innerHtmlAssignments, domMutations, stringLiterals,
   valueSetOf, callGraph, assumptions, reachability, pathTo,
   asConcrete, enumerate, typeName, serializeTrace,
+  deadCode, DEAD_CODE_BLOCKING_REASONS,
   value: valueView,
 });
 
@@ -65400,6 +65986,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // they share global scope in document order just as in a browser.
   const extracted = Object.create(null);
   const inlineOrigin = Object.create(null);
+  const inlineModuleFiles = new Set();
   const htmlScriptGroups = Object.create(null);
   const importMapImports = Object.create(null);
   const importMapScopes = Object.create(null);
@@ -65673,7 +66260,9 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
           idx++;
           extracted[synth] = aligned;
           inlineOrigin[synth] = filename;
-          if (doc.host || !isModuleScriptAttrs(t.attrs)) {
+          const isMod = isModuleScriptAttrs(t.attrs);
+          if (isMod) inlineModuleFiles.add(synth);
+          if (doc.host || !isMod) {
             group.push(synth);
           }
         }
@@ -65838,6 +66427,55 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     }
   }
   const walkUnits = buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap);
+
+  // Build normalized analyzed JS unit descriptors once on `trace.units` so
+  // core queries (`query.deadCode`) and consumers never re-tokenize HTML or
+  // re-merge local + fetched external sources.
+  const fetchedExternalMeta = new Map();
+  if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
+    for (const sc of trace.htmlResources.scripts) {
+      if (sc && sc.status === 'fetched' && sc.resolvedPath) {
+        fetchedExternalMeta.set(sc.resolvedPath, { isModule: !!sc.isModule });
+      }
+    }
+  }
+  const seenUnitIds = new Set();
+  const sourceUnits = [];
+  const explicitModule = !!(options && options.sourceType === 'module');
+  for (let ui = 0; ui < walkUnits.length; ui++) {
+    const wu = walkUnits[ui];
+    const keys = Array.isArray(wu.order) && wu.order.length > 0 ? wu.order : [wu.name];
+    for (let ki = 0; ki < keys.length; ki++) {
+      const id = keys[ki];
+      if (!id || seenUnitIds.has(id)) continue;
+      const src = workingFiles[id];
+      if (typeof src !== 'string') continue;
+      seenUnitIds.add(id);
+      const origin = inlineOrigin[id] || null;
+      const isInline = origin !== null;
+      const isHandler = isInline && /\.inline\.handler\.\d+\.js$/.test(id);
+      const extMeta = fetchedExternalMeta.get(id) || null;
+      const isExternal = extMeta !== null || /^https?:\/\//i.test(id);
+      const isModule = !!(
+        explicitModule ||
+        wu.isEsModuleGroup ||
+        inlineModuleFiles.has(id) ||
+        (extMeta && extMeta.isModule) ||
+        /\.mjs$/i.test(id)
+      );
+      sourceUnits.push(Object.freeze({
+        id,
+        file: origin || id,
+        source: src,
+        isModule,
+        isInline,
+        isHandler,
+        isExternal,
+      }));
+    }
+  }
+  trace.units = Object.freeze(sourceUnits);
+
   return {
     workingFiles,
     inlineOrigin,
@@ -137872,6 +138510,139 @@ module.exports = {
 
   };
 
+  __modules["consumers/audit.js"] = function (module, exports, require, __id) {
+// audit.js — unified single-pass security audit over one shared Trace.
+//
+// Runs `analyze(input, options)` ONCE (or reuses an already-computed Trace)
+// and projects every requested security consumer from that shared Trace with
+// per-pass fault isolation so a failure in one pass never hides the others
+// and always sets `partial: true` with an error warning.
+
+'use strict';
+
+const { query } = require('../src/index.js');
+const { assertPlainOptions, isTrace, resolveTrace, checkAborted } = require('./shared.js');
+const taintReport = require('./taint-report.js');
+const cspDerive = require('./csp-derive.js');
+const fetchTrace = require('./fetch-trace.js');
+const domConvert = require('./dom-convert.js');
+
+function recordError(warnings, label, err) {
+  warnings.push({
+    severity: 'error',
+    message: label + ' failed: ' + (err && err.message ? err.message : String(err)),
+  });
+}
+
+async function audit(inputOrTrace, options) {
+  assertPlainOptions('security.audit', options);
+  options = options || {};
+  checkAborted(options.signal);
+
+  const baseTrace = await resolveTrace(inputOrTrace, options, 'security.audit');
+  checkAborted(options.signal);
+
+  const self = (this && typeof this === 'object') ? this : null;
+  const trMod = (self && self.taintReport) || taintReport;
+  const cspMod = (self && self.cspDerive) || cspDerive;
+  const ftMod = (self && self.fetchTrace) || fetchTrace;
+  const dcMod = (self && self.domConvert) || domConvert;
+
+  const warnings = Array.isArray(baseTrace.warnings) ? baseTrace.warnings.slice() : [];
+  let partial = !!baseTrace.partial;
+  let enrichedTrace = baseTrace;
+
+  let deadCode = null;
+  if (options.deadCode !== false) {
+    try {
+      const dcOpts = (options.deadCode && typeof options.deadCode === 'object')
+        ? options.deadCode
+        : undefined;
+      deadCode = query.deadCode(baseTrace, dcOpts);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      partial = true;
+      recordError(warnings, 'deadCode', err);
+    }
+  }
+
+  let taint = null;
+  if (options.taint !== false) {
+    try {
+      const trOpts = Object.assign({}, options, { deadCode: false, includeTrace: true });
+      taint = await trMod.analyze(baseTrace, trOpts);
+      if (taint && taint.trace) enrichedTrace = taint.trace;
+      if (taint && deadCode !== null) {
+        taint.deadCode = deadCode;
+        if (taint.counts) taint.counts.deadCode = deadCode.summary.total;
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      partial = true;
+      recordError(warnings, 'taintReport', err);
+    }
+  }
+
+  let csp = null;
+  if (options.csp !== false) {
+    try {
+      csp = await cspMod.fromTrace(enrichedTrace, options);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      partial = true;
+      recordError(warnings, 'cspDerive', err);
+    }
+  }
+
+  let fetches = [];
+  if (options.fetches !== false) {
+    try {
+      fetches = await ftMod.fromTrace(enrichedTrace, options);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      partial = true;
+      recordError(warnings, 'fetchTrace', err);
+    }
+  }
+
+  let converted = null;
+  if (options.convert === true) {
+    try {
+      checkAborted(options.signal);
+      const convOpts = Object.assign({}, options, { trace: enrichedTrace });
+      const convTarget = (isTrace(inputOrTrace) || typeof inputOrTrace === 'string')
+        ? enrichedTrace
+        : inputOrTrace;
+      converted = await dcMod.convertProjectDetailed(convTarget, convOpts);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      partial = true;
+      recordError(warnings, 'convertProject', err);
+    }
+  }
+
+  return {
+    schemaVersion: '2',
+    trace: enrichedTrace,
+    taint,
+    deadCode,
+    csp,
+    fetches,
+    converted,
+    assumptions: enrichedTrace.assumptions || [],
+    rejectedAssumptions: enrichedTrace.rejectedAssumptions || [],
+    externalScripts: (enrichedTrace.htmlResources && enrichedTrace.htmlResources.scripts) || [],
+    partial,
+    warnings,
+  };
+}
+
+module.exports = Object.freeze({
+  audit,
+});
+
+  };
+
   __modules["consumers/csp-derive.js"] = function (module, exports, require, __id) {
 // csp-derive.js — Content-Security-Policy derivation consumer
 // (Wave 12 / Phase E, D11)
@@ -137932,7 +138703,8 @@ module.exports = {
 
 'use strict';
 
-const { analyze, query, defaultTypeDB: TDB, smt: SMT, html: HTML } = require('../src/index.js');
+const { query, smt: SMT, html: HTML } = require('../src/index.js');
+const { assertPlainOptions, resolveTrace } = require('./shared.js');
 const V = query.value;
 
 const TRUSTED_TYPE_POLICY_RE = /^[A-Za-z0-9\-#=_/@.%]+$/;
@@ -138215,31 +138987,17 @@ function normalizeOriginOpts(baseOrOpts) {
   };
 }
 
-async function derive(input, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('csp-derive.derive: options must be a plain object');
+async function derive(inputOrTrace, options) {
+  const trace = await resolveTrace(inputOrTrace, options, 'csp-derive.derive');
+  return fromTrace(trace, options);
+}
+
+function fromTrace(trace, options) {
+  assertPlainOptions('csp-derive.fromTrace', options);
+  if (!trace || typeof trace !== 'object') {
+    throw new TypeError('csp-derive.fromTrace: trace must be a Trace returned by analyze()');
   }
   options = options || {};
-  const trace = options.trace || await analyze(input, {
-    typeDB: options.typeDB || TDB,
-    accept: options.accept,
-    watchers: options.watchers,
-    smtTimeoutMs: options.smtTimeoutMs,
-    z3: options.z3,
-    solver: options.solver,
-    signal: options.signal,
-    sourceType: options.sourceType,
-    inputType: options.inputType,
-    project: options.project,
-    contextUrl: options.contextUrl,
-    fetchExternal: options.fetchExternal,
-    loadExternal: options.loadExternal,
-    logger: options.logger,
-    onCall: options.onCall,
-    onFlow: options.onFlow,
-    budget: options.budget,
-    profile: options.profile,
-  });
 
   const contextUrl = typeof options.contextUrl === 'string' ? options.contextUrl : null;
   const baseHref = resolveDocumentBaseHref(trace, contextUrl);
@@ -139137,751 +139895,9 @@ function format(policy) {
 
 module.exports = Object.freeze({
   derive,
+  fromTrace,
   format,
   originOf,
-});
-
-  };
-
-  __modules["consumers/dead-code.js"] = function (module, exports, require, __id) {
-// dead-code.js — Assumption-aware semantic & lexical dead-code analyzer.
-//
-// Combines the engine's whole-program `trace.reachability` (SMT-refuted
-// branches, type-narrowing contradictions, constant folding, and uninvoked
-// functions) with `api.ast` lexical scope analysis (`findUnusedBindings`,
-// `hasDirectEval`, `hasWith`) to report:
-//
-//   * `unreachable-function`  — functions/methods whose body is never reached
-//   * `unreachable-branch`    — dead `if` branches, `switch` cases, `catch`
-//                               clauses, and loop bodies inside reachable code
-//   * `unreachable-statement` — dead statements inside reachable blocks (e.g.
-//                               after `return`/`throw` or proved-false guards)
-//   * `unused-binding`        — unreferenced local bindings and unused
-//                               destructured parameter keys (`{ used, dead }`)
-//
-// Every finding carries an explicit soundness verdict (`provably-dead` vs
-// `assumed-dead`) backed by `trace.assumptions`:
-//   - Value-uncertainty assumptions (`attacker-input`, `network`,
-//     `ui-interaction`, `environmental`, `runtime-time`, etc.) do NOT weaken
-//     reachability proofs because the engine explores all feasible values.
-//   - Soundness / missed-path assumptions (`opaque-call`, `code-from-data`,
-//     `external-module`, `unimplemented`, `budget-exceeded`,
-//     `unsolvable-math`, `heap-escape`) or `trace.partial === true` downgrade
-//     reachability findings to `assumed-dead` with exact `blockingAssumptionIds`.
-//   - Local lexical `unused-binding` findings remain `provably-dead` unless
-//     the script uses direct `eval` or `with`.
-//
-// Public API (exposed via `api.analysis.deadCode` / `jsanalyze/analysis`):
-//   const report = await deadCode.analyze(input, options?);
-//   const report = deadCode.analyzeTrace(trace, input, options?);
-//
-// Strictly iterative; imports only the public core API (`../src/index.js`).
-
-'use strict';
-
-const { analyze: runAnalyze, ast, html, defaultTypeDB: TDB, REASONS } = require('../src/index.js');
-
-// Assumptions that can cause a concrete execution to reach code the analyzer
-// marked unreachable (missed call targets, unmodeled syntax, dynamic code,
-// stopped budgets, or unresolved SMT branches).
-const REACHABILITY_BLOCKING_REASONS = Object.freeze([
-  REASONS.OPAQUE_CALL,
-  REASONS.CODE_FROM_DATA,
-  REASONS.EXTERNAL_MODULE,
-  REASONS.UNIMPLEMENTED,
-  REASONS.BUDGET_EXCEEDED,
-  REASONS.UNSOLVABLE_MATH,
-  REASONS.HEAP_ESCAPE,
-]);
-const BLOCKING_REASON_SET = new Set(REACHABILITY_BLOCKING_REASONS);
-
-const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
-const HTML_FILE_RE = /\.html?$/i;
-
-const JS_SCRIPT_MIME_RE = /^(?:text\/javascript|application\/javascript|application\/ecmascript|text\/ecmascript|module|text\/jscript|text\/livescript|text\/x-javascript|application\/x-javascript|text\/javascript1\.[0-5])$/i;
-
-function isExecutableScriptAttrs(attrs) {
-  if (!Array.isArray(attrs)) return true;
-  for (let i = 0; i < attrs.length; i++) {
-    const a = attrs[i];
-    if (!a || !a.name) continue;
-    const n = a.name.toLowerCase();
-    if (n === 'type') {
-      const val = String(a.value || '').trim().split(';')[0].trim();
-      if (val && !JS_SCRIPT_MIME_RE.test(val)) return false;
-    }
-  }
-  return true;
-}
-
-function isModuleScriptAttrs(attrs) {
-  if (!Array.isArray(attrs)) return false;
-  for (let i = 0; i < attrs.length; i++) {
-    const a = attrs[i];
-    if (a && a.name && a.name.toLowerCase() === 'type') {
-      return String(a.value || '').trim().toLowerCase() === 'module';
-    }
-  }
-  return false;
-}
-
-function countNewlines(src, from, to) {
-  let n = 0;
-  for (let i = from; i < to; i++) {
-    if (src.charCodeAt(i) === 10) n++;
-  }
-  return n;
-}
-
-// Extract inline <script> bodies from an HTML document, padded with leading
-// newlines so line/column coordinates match `trace.reachability` 1-to-1.
-function extractInlineHtmlScripts(htmlSource, filename) {
-  const out = [];
-  const toks = html.tokenize(htmlSource);
-  for (let i = 0; i < toks.length; i++) {
-    const t = toks[i];
-    if (t.type !== 'start' || t.ignored || t.inert) continue;
-    if (t.tagName !== 'script' || t.ns === 'mathml') continue;
-    const attrs = t.attrs || [];
-    const hasSrc = attrs.some(a => a && a.name && (a.name === 'src' || (t.ns === 'svg' && (a.name === 'href' || a.name === 'xlink:href'))));
-    if (hasSrc || !isExecutableScriptAttrs(attrs)) continue;
-    // Collect raw text until matching </script>
-    let body = '';
-    let bodyStart = -1;
-    for (let j = i + 1; j < toks.length; j++) {
-      const nt = toks[j];
-      if (nt.type === 'end' && nt.tagName === 'script') { i = j; break; }
-      if (nt.type === 'text') {
-        if (bodyStart < 0 && typeof nt.start === 'number') bodyStart = nt.start;
-        body += nt.value || '';
-      }
-    }
-    if (bodyStart >= 0 && body.trim().length > 0) {
-      const padLines = countNewlines(htmlSource, 0, bodyStart);
-      out.push({
-        file: filename,
-        source: '\n'.repeat(padLines) + body,
-        isModule: isModuleScriptAttrs(attrs),
-      });
-    }
-  }
-  return out;
-}
-
-// Normalize `input` (string or `{ [file]: source }` project map) into a list
-// of JS parse units `{ file, source, isModule }` matching how `analyze()` names
-// files in `trace.reachability`.
-function collectScriptUnits(input, options) {
-  const units = [];
-  const forcedType = options && options.inputType;
-  const forcedSourceType = options && options.sourceType;
-
-  if (typeof input === 'string') {
-    const isHtml = forcedType === 'html' || (forcedType !== 'js' && html.sniffHtml(input));
-    if (isHtml) {
-      const scripts = extractInlineHtmlScripts(input, '<input>.html');
-      for (let i = 0; i < scripts.length; i++) units.push(scripts[i]);
-    } else {
-      units.push({
-        file: '<input>.js',
-        source: input,
-        isModule: forcedSourceType === 'module',
-      });
-    }
-    return units;
-  }
-
-  if (input && typeof input === 'object' && !Array.isArray(input)) {
-    const names = Object.keys(input).sort();
-    for (let i = 0; i < names.length; i++) {
-      const file = names[i];
-      const src = input[file];
-      if (typeof src !== 'string' || NON_JS_ASSET_RE.test(file)) continue;
-      if (HTML_FILE_RE.test(file)) {
-        const scripts = extractInlineHtmlScripts(src, file);
-        for (let si = 0; si < scripts.length; si++) units.push(scripts[si]);
-      } else {
-        units.push({
-          file,
-          source: src,
-          isModule: forcedSourceType === 'module' || /\.mjs$/i.test(file),
-        });
-      }
-    }
-  }
-  return units;
-}
-
-function cmpPos(lineA, colA, lineB, colB) {
-  if (lineA !== lineB) return lineA - lineB;
-  return colA - colB;
-}
-
-function locContainsPoint(node, line, col) {
-  if (!node || !node.loc || !node.loc.start || !node.loc.end) return false;
-  const s = node.loc.start;
-  const e = node.loc.end;
-  return cmpPos(s.line, s.column, line, col) <= 0 && cmpPos(line, col, e.line, e.column) <= 0;
-}
-
-function locContainsNode(outer, inner) {
-  if (!outer || !inner || !outer.loc || !inner.loc) return false;
-  return cmpPos(outer.loc.start.line, outer.loc.start.column, inner.loc.start.line, inner.loc.start.column) <= 0 &&
-    cmpPos(inner.loc.end.line, inner.loc.end.column, outer.loc.end.line, outer.loc.end.column) <= 0;
-}
-
-function nodeLocation(file, node) {
-  const s = (node && node.loc && node.loc.start) || { line: 0, column: 0 };
-  const e = (node && node.loc && node.loc.end) || s;
-  return Object.freeze({
-    file,
-    line: s.line,
-    col: s.column,
-    endLine: e.line,
-    endCol: e.column,
-    pos: (node && typeof node.start === 'number') ? node.start : -1,
-    endPos: (node && typeof node.end === 'number') ? node.end : -1,
-  });
-}
-
-function snippetForNode(source, node) {
-  if (typeof source !== 'string' || !node) return '';
-  let raw = '';
-  if (typeof node.start === 'number' && typeof node.end === 'number' && node.start >= 0 && node.end >= node.start) {
-    raw = source.slice(node.start, Math.min(node.end, node.start + 140));
-  } else if (node.loc && node.loc.start) {
-    const lines = source.split('\n');
-    raw = lines[node.loc.start.line - 1] || '';
-  }
-  const firstLine = raw.split(/\r?\n/)[0].trim();
-  return firstLine.length > 100 ? firstLine.slice(0, 97) + '...' : firstLine;
-}
-
-function inferFunctionName(fnNode, parent) {
-  if (fnNode && fnNode.id && fnNode.id.name) return fnNode.id.name;
-  if (!parent) return null;
-  if (parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
-    return parent.id.name;
-  }
-  if (parent.type === 'MethodDefinition' || parent.type === 'Property' || parent.type === 'PropertyDefinition') {
-    if (parent.key && !parent.computed && parent.key.type === 'Identifier') return parent.key.name;
-    if (parent.key && parent.key.type === 'Literal') return String(parent.key.value);
-  }
-  if (parent.type === 'AssignmentExpression' && parent.right === fnNode && parent.left) {
-    if (parent.left.type === 'Identifier') return parent.left.name;
-    if (parent.left.type === 'MemberExpression') {
-      const m = ast.memberName(parent.left);
-      if (m) return m;
-    }
-  }
-  return null;
-}
-
-// Group `trace.reachability` by file, coalescing duplicate entries at the same
-// `(line, col)` so any `'reachable'` observation wins over `'unreachable'`.
-function indexTraceReachability(trace) {
-  const byFile = new Map(); // file -> Map<"line:col", { line, col, reachable }>
-  if (!trace || !(trace.reachability instanceof Map)) return byFile;
-  for (const [loc, status] of trace.reachability) {
-    if (!loc || !loc.file || typeof loc.line !== 'number') continue;
-    let fileMap = byFile.get(loc.file);
-    if (!fileMap) {
-      fileMap = new Map();
-      byFile.set(loc.file, fileMap);
-    }
-    const col = typeof loc.col === 'number' ? loc.col : 0;
-    const key = loc.line + ':' + col;
-    const prev = fileMap.get(key);
-    const isReach = status === 'reachable';
-    if (!prev) {
-      fileMap.set(key, { line: loc.line, col, reachable: isReach });
-    } else if (isReach && !prev.reachable) {
-      prev.reachable = true;
-    }
-  }
-  return byFile;
-}
-
-// Inspect `trace.assumptions` and classify reachability soundness.
-function computeSoundness(trace) {
-  const all = (trace && Array.isArray(trace.assumptions)) ? trace.assumptions : [];
-  const blocking = [];
-  const counts = Object.create(null);
-  for (let i = 0; i < all.length; i++) {
-    const a = all[i];
-    if (!a || !a.reason) continue;
-    if (BLOCKING_REASON_SET.has(a.reason)) {
-      blocking.push(a);
-      counts[a.reason] = (counts[a.reason] || 0) + 1;
-    }
-  }
-  const partial = !!(trace && trace.partial);
-  const provablyComplete = !partial && blocking.length === 0;
-  return Object.freeze({
-    provablyComplete,
-    partial,
-    blockingAssumptions: Object.freeze(blocking),
-    blockingReasonCounts: Object.freeze(counts),
-    blockingIds: Object.freeze(blocking.map(a => a.id).filter(id => id != null)),
-  });
-}
-
-// Compute per-AST-node reachability counts strictly within each function scope
-// (a nested function's body counts stay isolated inside that nested function
-// rather than polluting the enclosing function's counts).
-function analyzeScriptUnit(unit, fileReachPoints, soundness, opts) {
-  const findings = [];
-  const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
-  let tree = null;
-  // Parse without catch: check if source is non-empty; `ast.parse` throws only
-  // on invalid syntax (already parsed during `analyze()`, so valid JS units
-  // parse cleanly; skip empty units up front).
-  if (!unit.source || unit.source.trim().length === 0) return findings;
-  tree = ast.parse(unit.source, unit.file, parseOpts);
-  const scopeInfo = ast.analyzeScopes(tree);
-
-  const reachConfidence = soundness.provablyComplete ? 'provably-dead' : 'assumed-dead';
-  const reachBlockingIds = soundness.provablyComplete ? Object.freeze([]) : soundness.blockingIds;
-
-  // Map each AST node to { reach: number, unreach: number } for its own
-  // function-scope execution (stopping propagation across nested function bodies).
-  const nodeCounts = new Map();
-  const addCount = (node, isReach) => {
-    let c = nodeCounts.get(node);
-    if (!c) { c = { reach: 0, unreach: 0 }; nodeCounts.set(node, c); }
-    if (isReach) c.reach++;
-    else c.unreach++;
-  };
-
-  // Collect all AST nodes with valid source locations for point matching,
-  // partitioned by owning function body so nested functions stay cleanly scoped.
-  const allNodes = [];
-  ast.traverse(tree, (node, parent, key) => {
-    if (node.loc && node.loc.start && node.loc.end) {
-      allNodes.push({ node, parent, key });
-    }
-  });
-
-  // For each reachability point in this file, find the innermost AST node
-  // enclosing `(line, col)` and accumulate counts up to the enclosing function's
-  // body (NOT across a nested function boundary into the outer function!).
-  const points = fileReachPoints ? Array.from(fileReachPoints.values()) : [];
-  // Filter points falling inside this unit's Program span (important when an
-  // HTML file contains multiple inline <script> blocks).
-  for (let pi = 0; pi < points.length; pi++) {
-    const pt = points[pi];
-    if (!locContainsPoint(tree, pt.line, pt.col)) continue;
-    let best = null;
-    let bestSpanLines = Infinity;
-    let bestSpanCols = Infinity;
-    for (let ni = 0; ni < allNodes.length; ni++) {
-      const cand = allNodes[ni].node;
-      if (cand === tree) continue;
-      if (!locContainsPoint(cand, pt.line, pt.col)) continue;
-      const dLine = cand.loc.end.line - cand.loc.start.line;
-      const dCol = dLine === 0 ? (cand.loc.end.column - cand.loc.start.column) : Infinity;
-      if (dLine < bestSpanLines || (dLine === bestSpanLines && dCol <= bestSpanCols)) {
-        best = cand;
-        bestSpanLines = dLine;
-        bestSpanCols = dCol;
-      }
-    }
-    if (!best) continue;
-    // Propagate from `best` up to the root of its owning function body (stopping
-    // once we hit a function node's `body` so nested function body instructions
-    // only belong to that nested function, never to the enclosing function).
-    for (let cur = best; cur; ) {
-      addCount(cur, pt.reachable);
-      const link = scopeInfo.link(cur);
-      if (!link || !link.parent) break;
-      if (ast.isFunctionNode(link.parent) && link.key === 'body') {
-        break;
-      }
-      cur = link.parent;
-    }
-  }
-
-  const getCounts = (n) => nodeCounts.get(n) || { reach: 0, unreach: 0 };
-  const isDeadNode = (n) => {
-    const c = getCounts(n);
-    return c.unreach > 0 && c.reach === 0;
-  };
-
-  // Track AST nodes whose entire subtree is already covered by a reported
-  // unreachable-function / unreachable-branch / unreachable-statement finding
-  // so we never double-report inner statements or inner unused locals.
-  const coveredNodes = [];
-  const deadFnBindings = new Set();
-
-  const isInsideCovered = (node) => {
-    for (let i = 0; i < coveredNodes.length; i++) {
-      if (locContainsNode(coveredNodes[i], node)) return true;
-    }
-    return false;
-  };
-
-  // Pass 1: Walk AST top-down (iterative) to find maximal dead functions,
-  // maximal dead branches, and maximal dead statements.
-  const stack = [{ node: tree, parent: null, key: null }];
-  while (stack.length > 0) {
-    const fr = stack.pop();
-    const node = fr.node;
-    const parent = fr.parent;
-    if (!ast.isAstNode(node)) continue;
-
-    // 1a. Unreachable function / method body.
-    if (ast.isFunctionNode(node) && node.body) {
-      if (opts.includeUnreachableFunctions && isDeadNode(node.body)) {
-        const fnName = inferFunctionName(node, parent);
-        // Record the function's own declaration binding so Pass 2 doesn't
-        // double-report it as an `unused-binding`.
-        if (node.id) {
-          const b = scopeInfo.resolve(node.id);
-          if (b) deadFnBindings.add(b);
-        } else if (parent && parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
-          const b = scopeInfo.resolve(parent.id);
-          if (b) deadFnBindings.add(b);
-        }
-        findings.push(Object.freeze({
-          kind: 'unreachable-function',
-          name: fnName,
-          detail: fnName
-            ? 'function `' + fnName + '` is never called'
-            : 'anonymous function is never called',
-          confidence: reachConfidence,
-          blockingAssumptionIds: reachBlockingIds,
-          location: nodeLocation(unit.file, node),
-          snippet: snippetForNode(unit.source, node),
-        }));
-        coveredNodes.push(node);
-        continue; // Do not descend into dead function body
-      }
-      // Reachable (or empty) function: descend into its body.
-      stack.push({ node: node.body, parent: node, key: 'body' });
-      continue;
-    }
-
-    // 1b. Dead branches on IfStatement / SwitchCase / CatchClause / loops.
-    if (opts.includeUnreachableBranches) {
-      if (node.type === 'IfStatement') {
-        const consDead = node.consequent && isDeadNode(node.consequent);
-        const altDead = node.alternate && isDeadNode(node.alternate);
-        // Push children in reverse order (alternate first, consequent second)
-        if (node.alternate) {
-          if (altDead) {
-            findings.push(Object.freeze({
-              kind: 'unreachable-branch',
-              name: null,
-              detail: 'else branch of `if` is never reached',
-              confidence: reachConfidence,
-              blockingAssumptionIds: reachBlockingIds,
-              location: nodeLocation(unit.file, node.alternate),
-              snippet: snippetForNode(unit.source, node.alternate),
-            }));
-            coveredNodes.push(node.alternate);
-          } else {
-            stack.push({ node: node.alternate, parent: node, key: 'alternate' });
-          }
-        }
-        if (node.consequent) {
-          if (consDead) {
-            findings.push(Object.freeze({
-              kind: 'unreachable-branch',
-              name: null,
-              detail: 'consequent branch of `if` is never reached',
-              confidence: reachConfidence,
-              blockingAssumptionIds: reachBlockingIds,
-              location: nodeLocation(unit.file, node.consequent),
-              snippet: snippetForNode(unit.source, node.consequent),
-            }));
-            coveredNodes.push(node.consequent);
-          } else {
-            stack.push({ node: node.consequent, parent: node, key: 'consequent' });
-          }
-        }
-        if (node.test) stack.push({ node: node.test, parent: node, key: 'test' });
-        continue;
-      }
-
-      if (node.type === 'SwitchCase') {
-        const cons = node.consequent || [];
-        let caseReach = 0;
-        let caseUnreach = 0;
-        for (let ci = 0; ci < cons.length; ci++) {
-          const c = getCounts(cons[ci]);
-          caseReach += c.reach;
-          caseUnreach += c.unreach;
-        }
-        if (cons.length > 0 && caseUnreach > 0 && caseReach === 0) {
-          findings.push(Object.freeze({
-            kind: 'unreachable-branch',
-            name: null,
-            detail: node.test ? '`switch` case branch is never reached' : '`switch` default branch is never reached',
-            confidence: reachConfidence,
-            blockingAssumptionIds: reachBlockingIds,
-            location: nodeLocation(unit.file, node),
-            snippet: snippetForNode(unit.source, node),
-          }));
-          coveredNodes.push(node);
-          continue;
-        }
-      }
-
-      if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
-        findings.push(Object.freeze({
-          kind: 'unreachable-branch',
-          name: null,
-          detail: '`catch` handler is never reached',
-          confidence: reachConfidence,
-          blockingAssumptionIds: reachBlockingIds,
-          location: nodeLocation(unit.file, node),
-          snippet: snippetForNode(unit.source, node),
-        }));
-        coveredNodes.push(node);
-        continue;
-      }
-
-      if ((node.type === 'WhileStatement' || node.type === 'ForStatement' ||
-           node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
-          node.body && isDeadNode(node.body)) {
-        findings.push(Object.freeze({
-          kind: 'unreachable-branch',
-          name: null,
-          detail: 'loop body is never executed',
-          confidence: reachConfidence,
-          blockingAssumptionIds: reachBlockingIds,
-          location: nodeLocation(unit.file, node.body),
-          snippet: snippetForNode(unit.source, node.body),
-        }));
-        coveredNodes.push(node.body);
-        // Still inspect loop header expressions (e.g. init/test/right) for nested functions.
-        if (node.init) stack.push({ node: node.init, parent: node, key: 'init' });
-        if (node.test) stack.push({ node: node.test, parent: node, key: 'test' });
-        if (node.right) stack.push({ node: node.right, parent: node, key: 'right' });
-        continue;
-      }
-    }
-
-    // 1c. Unreachable statements inside a reachable Program / BlockStatement / SwitchCase.
-    if (opts.includeUnreachableBranches &&
-        (node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase')) {
-      const list = node.type === 'SwitchCase' ? (node.consequent || []) : (node.body || []);
-      for (let i = list.length - 1; i >= 0; i--) {
-        const stmt = list[i];
-        if (!ast.isAstNode(stmt)) continue;
-        // Skip FunctionDeclaration here so 1a handles it as `unreachable-function`.
-        if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
-          findings.push(Object.freeze({
-            kind: 'unreachable-statement',
-            name: null,
-            detail: 'statement is never reached',
-            confidence: reachConfidence,
-            blockingAssumptionIds: reachBlockingIds,
-            location: nodeLocation(unit.file, stmt),
-            snippet: snippetForNode(unit.source, stmt),
-          }));
-          coveredNodes.push(stmt);
-          continue;
-        }
-        stack.push({ node: stmt, parent: node, key: node.type === 'SwitchCase' ? 'consequent' : 'body' });
-      }
-      continue;
-    }
-
-    // Generic child traversal (reverse order so DFS visits left-to-right).
-    const keys = Object.keys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const k = keys[ki];
-      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-      const child = node[k];
-      if (!child || typeof child !== 'object') continue;
-      if (Array.isArray(child)) {
-        for (let ci = child.length - 1; ci >= 0; ci--) {
-          if (ast.isAstNode(child[ci])) stack.push({ node: child[ci], parent: node, key: k });
-        }
-      } else if (ast.isAstNode(child)) {
-        stack.push({ node: child, parent: node, key: k });
-      }
-    }
-  }
-
-  // Pass 2: Unused lexical bindings & dead destructured parameter keys.
-  if (opts.includeUnusedBindings) {
-    const dynamicScopeRisk = !!(scopeInfo.hasDirectEval || scopeInfo.hasWith);
-    const unused = ast.findUnusedBindings(scopeInfo, {
-      includeParams: false,
-      includeDestructuredParams: true,
-    });
-    // Build a set of exported top-level names (for ES modules) so `export const x = 1;`
-    // or `export function f() {}` isn't misclassified as unused.
-    const exportedNames = new Set();
-    for (let i = 0; i < (tree.body || []).length; i++) {
-      const st = tree.body[i];
-      if (st.type === 'ExportNamedDeclaration') {
-        if (st.declaration) {
-          if (st.declaration.id && st.declaration.id.name) exportedNames.add(st.declaration.id.name);
-          if (Array.isArray(st.declaration.declarations)) {
-            for (const d of st.declaration.declarations) {
-              for (const id of ast.collectPatternIdentifiers(d.id, [])) exportedNames.add(id.name);
-            }
-          }
-        }
-        if (Array.isArray(st.specifiers)) {
-          for (const sp of st.specifiers) {
-            if (sp.local && sp.local.name) exportedNames.add(sp.local.name);
-          }
-        }
-      } else if (st.type === 'ExportDefaultDeclaration' && st.declaration && st.declaration.id && st.declaration.id.name) {
-        exportedNames.add(st.declaration.id.name);
-      }
-    }
-
-    for (let i = 0; i < unused.length; i++) {
-      const u = unused[i];
-      if (opts.ignoreUnderscore && u.name.startsWith('_')) continue;
-      if (u.kind === 'fn-name') continue; // Named function expression self-label (`const f = function myName() {}`)
-      // Locate the underlying binding object to check scope & deadFnBindings.
-      let bindingObj = null;
-      for (let bi = 0; bi < scopeInfo.bindings.length; bi++) {
-        const cand = scopeInfo.bindings[bi];
-        if (cand.name === u.name && cand.idNode &&
-            cand.idNode.start === u.start && cand.idNode.end === u.end) {
-          bindingObj = cand;
-          break;
-        }
-      }
-      if (!bindingObj) continue;
-      if (deadFnBindings.has(bindingObj)) continue;
-      const isTopLevel = bindingObj.scope === scopeInfo.rootScope;
-      if (isTopLevel) {
-        if (exportedNames.has(u.name)) continue;
-        if (!opts.includeTopLevelUnused && !unit.isModule) continue;
-      }
-      if (bindingObj.idNode && isInsideCovered(bindingObj.idNode)) continue;
-
-      const label = u.isDestructuredParam
-        ? 'unused destructured parameter `' + u.name + '`'
-        : 'unused `' + u.kind + '` binding `' + u.name + '`';
-      const detail = dynamicScopeRisk
-        ? label + ' (enclosing script uses direct eval/with)'
-        : label;
-
-      findings.push(Object.freeze({
-        kind: 'unused-binding',
-        name: u.name,
-        detail,
-        confidence: dynamicScopeRisk ? 'assumed-dead' : 'provably-dead',
-        blockingAssumptionIds: Object.freeze([]),
-        location: nodeLocation(unit.file, bindingObj.idNode),
-        snippet: snippetForNode(unit.source, bindingObj.declarator || bindingObj.fnNode || bindingObj.idNode),
-      }));
-    }
-  }
-
-  return findings;
-}
-
-function normalizeOptions(options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('dead-code: options must be a plain object');
-  }
-  const o = options || {};
-  return {
-    includeUnusedBindings: o.includeUnusedBindings !== false,
-    includeTopLevelUnused: !!o.includeTopLevelUnused,
-    includeUnreachableFunctions: o.includeUnreachableFunctions !== false,
-    includeUnreachableBranches: o.includeUnreachableBranches !== false,
-    ignoreUnderscore: o.ignoreUnderscore !== false,
-  };
-}
-
-function analyzeTrace(trace, input, options) {
-  if (!trace || typeof trace !== 'object') {
-    throw new TypeError('dead-code.analyzeTrace: trace must be a Trace returned by analyze()');
-  }
-  const opts = normalizeOptions(options);
-  const soundness = computeSoundness(trace);
-  const byFile = indexTraceReachability(trace);
-  const units = collectScriptUnits(input, options);
-
-  const findings = [];
-  for (let i = 0; i < units.length; i++) {
-    const unit = units[i];
-    const unitFindings = analyzeScriptUnit(unit, byFile.get(unit.file), soundness, opts);
-    for (let j = 0; j < unitFindings.length; j++) findings.push(unitFindings[j]);
-  }
-
-  findings.sort((a, b) => {
-    if (a.location.file !== b.location.file) return a.location.file < b.location.file ? -1 : 1;
-    if (a.location.line !== b.location.line) return a.location.line - b.location.line;
-    if (a.location.col !== b.location.col) return a.location.col - b.location.col;
-    return a.kind < b.kind ? -1 : (a.kind > b.kind ? 1 : 0);
-  });
-
-  const unreachableFunctions = findings.filter(f => f.kind === 'unreachable-function');
-  const unreachableStatements = findings.filter(f => f.kind === 'unreachable-branch' || f.kind === 'unreachable-statement');
-  const unusedBindings = findings.filter(f => f.kind === 'unused-binding');
-
-  let provablyDead = 0;
-  let assumedDead = 0;
-  for (let i = 0; i < findings.length; i++) {
-    if (findings[i].confidence === 'provably-dead') provablyDead++;
-    else assumedDead++;
-  }
-
-  return Object.freeze({
-    findings: Object.freeze(findings),
-    unreachableFunctions: Object.freeze(unreachableFunctions),
-    unreachableStatements: Object.freeze(unreachableStatements),
-    unusedBindings: Object.freeze(unusedBindings),
-    soundness: Object.freeze({
-      provablyComplete: soundness.provablyComplete,
-      partial: soundness.partial,
-      blockingAssumptions: soundness.blockingAssumptions,
-      blockingReasonCounts: soundness.blockingReasonCounts,
-    }),
-    summary: Object.freeze({
-      total: findings.length,
-      unreachableFunctions: unreachableFunctions.length,
-      unreachableStatements: unreachableStatements.length,
-      unusedBindings: unusedBindings.length,
-      provablyDead,
-      assumedDead,
-    }),
-    trace,
-  });
-}
-
-async function analyze(input, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('dead-code.analyze: options must be a plain object');
-  }
-  const o = options || {};
-  const trace = o.trace || await runAnalyze(input, {
-    typeDB: o.typeDB || TDB,
-    accept: o.accept,
-    watchers: o.watchers,
-    smtTimeoutMs: o.smtTimeoutMs,
-    z3: o.z3,
-    solver: o.solver,
-    signal: o.signal,
-    sourceType: o.sourceType,
-    inputType: o.inputType,
-    project: o.project,
-    contextUrl: o.contextUrl,
-    fetchExternal: o.fetchExternal,
-    loadExternal: o.loadExternal,
-    logger: o.logger,
-    budget: o.budget,
-    profile: o.profile,
-  });
-  return analyzeTrace(trace, input, o);
-}
-
-module.exports = Object.freeze({
-  analyze,
-  analyzeTrace,
-  REACHABILITY_BLOCKING_REASONS,
 });
 
   };
@@ -140021,7 +140037,8 @@ module.exports = Object.freeze({
 
 'use strict';
 
-const { analyze, html, external, parse, ast: AST, defaultTypeDB: DEFAULT_TDB } = require('../src/index.js');
+const { analyze, html, external, parse, ast: AST } = require('../src/index.js');
+const { assertPlainOptions, isTrace, extractAnalyzeOptions, checkAborted } = require('./shared.js');
 const HtmlTemplates = require('./html-templates.js');
 const EditTree = require('./dom-convert/edit-tree.js');
 const {
@@ -140181,11 +140198,30 @@ async function convertProject(files, options) {
 }
 
 
-async function convertProjectDetailed(files, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('dom-convert.convertProject: options must be a plain object');
-  }
+async function convertProjectDetailed(filesOrTrace, options) {
+  assertPlainOptions('dom-convert.convertProject', options);
   options = options || {};
+  let files = filesOrTrace;
+  if (isTrace(filesOrTrace)) {
+    const traceArg = filesOrTrace;
+    const externalKeys = new Set();
+    if (traceArg.htmlResources && Array.isArray(traceArg.htmlResources.scripts)) {
+      for (const entry of traceArg.htmlResources.scripts) {
+        if (entry && entry.status === 'fetched' && entry.resolvedPath) {
+          externalKeys.add(entry.resolvedPath);
+        }
+      }
+    }
+    const localFiles = Object.create(null);
+    if (traceArg.files && typeof traceArg.files === 'object') {
+      for (const k of Object.keys(traceArg.files)) {
+        if (externalKeys.has(k) || /^https?:\/\//i.test(k)) continue;
+        localFiles[k] = traceArg.files[k];
+      }
+    }
+    files = localFiles;
+    if (!options.trace) options = Object.assign({}, options, { trace: traceArg });
+  }
   const output = {};
   const diagnostics = [];
   const report = (d) => {
@@ -140438,8 +140474,6 @@ async function convertProjectDetailed(files, options) {
   }
 
   // --- Stage 2: JS-side conversion with project-level scope ------------
-  const TDB = options.typeDB || DEFAULT_TDB;
-
   const projects = [];
   const seenInProject = new Set();
   function addWithVendoredDeps(filePath, projFiles, projOrder) {
@@ -140514,16 +140548,7 @@ async function convertProjectDetailed(files, options) {
   // earlier page's rewrite with unmodified original source.
   const currentJs = Object.assign(Object.create(null), pendingJs);
 
-  const checkSignal = () => {
-    if (options.signal && options.signal.aborted) {
-      const reason = options.signal.reason;
-      if (reason instanceof Error && reason.name === 'AbortError') throw reason;
-      const err = new Error(reason != null ? ('The operation was aborted: ' + String(reason)) : 'The operation was aborted');
-      err.name = 'AbortError';
-      err.code = 'ABORT_ERR';
-      throw err;
-    }
-  };
+  const checkSignal = () => checkAborted(options.signal);
   checkSignal();
 
   function remapTraceForConvertedProject(srcTrace, projectExtracted, vendorUrlToLocal, projectFiles) {
@@ -140771,32 +140796,15 @@ async function convertProjectDetailed(files, options) {
       const liveFiles = Object.create(null);
       for (const p of project.order) liveFiles[p] = currentJs[p];
 
-      const analyzeOpts = {
-        typeDB: options.typeDB || TDB,
+      const analyzeOpts = Object.assign(extractAnalyzeOptions(options), {
         project: project.order,
         includeUncalledFunctions: true,
-      };
+      });
       if (project.page && files[project.page]) {
         analyzeOpts.htmlSchemaSources = [files[project.page]];
       } else if (htmlPaths.length > 0) {
         analyzeOpts.htmlSchemaSources = htmlPaths.map(hp => files[hp]);
       }
-      if (options.accept !== undefined) analyzeOpts.accept = options.accept;
-      if (options.watchers !== undefined) analyzeOpts.watchers = options.watchers;
-      if (options.smtTimeoutMs !== undefined) analyzeOpts.smtTimeoutMs = options.smtTimeoutMs;
-      if (options.z3 !== undefined) analyzeOpts.z3 = options.z3;
-      if (options.solver !== undefined) analyzeOpts.solver = options.solver;
-      if (options.signal !== undefined) analyzeOpts.signal = options.signal;
-      if (options.sourceType !== undefined) analyzeOpts.sourceType = options.sourceType;
-      if (options.inputType !== undefined) analyzeOpts.inputType = options.inputType;
-      if (options.contextUrl !== undefined) analyzeOpts.contextUrl = options.contextUrl;
-      if (options.fetchExternal !== undefined) analyzeOpts.fetchExternal = options.fetchExternal;
-      if (options.loadExternal !== undefined) analyzeOpts.loadExternal = options.loadExternal;
-      if (options.logger !== undefined) analyzeOpts.logger = options.logger;
-      if (options.onCall !== undefined) analyzeOpts.onCall = options.onCall;
-      if (options.onFlow !== undefined) analyzeOpts.onFlow = options.onFlow;
-      if (options.budget !== undefined) analyzeOpts.budget = options.budget;
-      if (options.profile !== undefined) analyzeOpts.profile = options.profile;
 
       trace = await analyze(liveFiles, analyzeOpts);
     }
@@ -140906,7 +140914,8 @@ module.exports = Object.freeze({
 
 'use strict';
 
-const { analyze, query, defaultTypeDB: TDB, smt: SMT } = require('../src/index.js');
+const { query, smt: SMT } = require('../src/index.js');
+const { assertPlainOptions, resolveTrace } = require('./shared.js');
 const V = query.value;
 
 // Read the TypeDB-resolved semantic effect attached to `CallInfo.resolved`
@@ -140924,31 +140933,16 @@ function matchFetchApi(callInfo) {
   };
 }
 
-async function trace(input, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('fetch-trace.trace: options must be a plain object');
+async function trace(inputOrTrace, options) {
+  const t = await resolveTrace(inputOrTrace, options, 'fetch-trace.trace');
+  return fromTrace(t, options);
+}
+
+function fromTrace(t, options) {
+  assertPlainOptions('fetch-trace.fromTrace', options);
+  if (!t || typeof t !== 'object') {
+    throw new TypeError('fetch-trace.fromTrace: trace must be a Trace returned by analyze()');
   }
-  options = options || {};
-  const t = options.trace || await analyze(input, {
-    typeDB: options.typeDB || TDB,
-    accept: options.accept,
-    watchers: options.watchers,
-    smtTimeoutMs: options.smtTimeoutMs,
-    z3: options.z3,
-    solver: options.solver,
-    signal: options.signal,
-    sourceType: options.sourceType,
-    inputType: options.inputType,
-    project: options.project,
-    contextUrl: options.contextUrl,
-    fetchExternal: options.fetchExternal,
-    loadExternal: options.loadExternal,
-    logger: options.logger,
-    onCall: options.onCall,
-    onFlow: options.onFlow,
-    budget: options.budget,
-    profile: options.profile,
-  });
 
   // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
   // sequentially per `open()` epoch on each owning XHR instance (`thisArg.objId`)
@@ -141695,6 +141689,7 @@ function extractBodyString(bodyValue) {
 
 module.exports = Object.freeze({
   trace,
+  fromTrace,
 });
 
   };
@@ -143646,6 +143641,91 @@ module.exports = Object.freeze({
 
   };
 
+  __modules["consumers/shared.js"] = function (module, exports, require, __id) {
+// shared.js — shared trace-resolution, option-forwarding, and abort helpers
+// for security consumers. Imports ONLY the public core API (`../src/index.js`).
+
+'use strict';
+
+const { analyze, defaultTypeDB: TDB } = require('../src/index.js');
+
+const ANALYZE_OPTION_KEYS = Object.freeze([
+  'accept',
+  'watchers',
+  'smtTimeoutMs',
+  'z3',
+  'solver',
+  'signal',
+  'sourceType',
+  'inputType',
+  'project',
+  'contextUrl',
+  'fetchExternal',
+  'loadExternal',
+  'logger',
+  'onCall',
+  'onFlow',
+  'budget',
+  'profile',
+]);
+
+function assertPlainOptions(caller, options) {
+  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+    throw new TypeError(caller + ': options must be a plain object');
+  }
+}
+
+function isTrace(value) {
+  return !!(
+    value &&
+    typeof value === 'object' &&
+    value.schemaVersion === '2' &&
+    value.reachability instanceof Map &&
+    Array.isArray(value.assumptions)
+  );
+}
+
+function extractAnalyzeOptions(options) {
+  const opts = options || {};
+  const out = { typeDB: opts.typeDB || TDB };
+  for (let i = 0; i < ANALYZE_OPTION_KEYS.length; i++) {
+    const k = ANALYZE_OPTION_KEYS[i];
+    if (opts[k] !== undefined) out[k] = opts[k];
+  }
+  return out;
+}
+
+async function resolveTrace(inputOrTrace, options, caller) {
+  assertPlainOptions(caller, options);
+  if (isTrace(inputOrTrace)) return inputOrTrace;
+  if (options && options.trace) return options.trace;
+  return await analyze(inputOrTrace, extractAnalyzeOptions(options));
+}
+
+function checkAborted(signal) {
+  if (!signal || !signal.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') throw reason;
+  const msg = (reason instanceof Error && reason.message)
+    ? reason.message
+    : (typeof reason === 'string' && reason.length > 0 ? reason : 'Analysis aborted');
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  if (reason !== undefined) err.cause = reason;
+  throw err;
+}
+
+module.exports = Object.freeze({
+  assertPlainOptions,
+  isTrace,
+  extractAnalyzeOptions,
+  resolveTrace,
+  checkAborted,
+});
+
+  };
+
   __modules["consumers/taint-report.js"] = function (module, exports, require, __id) {
 // taint-report.js — human-friendly taint-flow presentation and
 // PoC reproducer synthesis.
@@ -143684,7 +143764,8 @@ module.exports = Object.freeze({
 
 'use strict';
 
-const { analyze, query, defaultTypeDB: TDB, smt: SMT, z3: Z3 } = require('../src/index.js');
+const { query, defaultTypeDB: TDB, smt: SMT, z3: Z3 } = require('../src/index.js');
+const { assertPlainOptions, resolveTrace, checkAborted } = require('./shared.js');
 const PocOracle = require('./poc-oracle.js');
 
 // Trigger predicates: map TypeDB trigger-name → SMT helper.
@@ -143956,7 +144037,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     : Z3;
   const basePath = flow.pathFormula || null;
   if (basePath) {
-    _checkAborted(signal);
+    checkAborted(signal);
     const baseReGuards = SMT.addRegexCaptureGuards(basePath, symbolTable);
     if (baseReGuards && typeof activeSolver.getModelWithStatus === 'function') {
       const pathCheck = SMT.mkAnd(basePath, baseReGuards);
@@ -144032,7 +144113,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         : PocOracle.jsCodePocExecutes(c, { allowReturn: isFunctionSink }))
     : null;
   for (const attempt of orderedAttempts) {
-    _checkAborted(signal);
+    checkAborted(signal);
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
       notes.push(attempt.name + ': unknown trigger `' + attempt.trigger + '`');
@@ -144084,7 +144165,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       continue;
     }
     const solveWithPreferredBrowserInv = (candFormula) => {
-      _checkAborted(signal);
+      checkAborted(signal);
       return typeof activeSolver.solveWithBrowserInvariants === 'function'
         ? activeSolver.solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs, signal)
         : activeSolver.getModelWithStatus(candFormula, timeoutMs, signal ? { signal } : undefined);
@@ -144333,7 +144414,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       }
     }
     if (witness !== null) {
-      _checkAborted(signal);
+      checkAborted(signal);
       const preResolvedWitness = witness;
       const resolved = typeof activeSolver.solveWitness === 'function'
         ? await activeSolver.solveWitness(solveFormula, {
@@ -145170,14 +145251,8 @@ function emitCommentLines(body, text) {
   }
 }
 
-function assertPlainOptions(fnName, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('taint-report.' + fnName + ': options must be a plain object');
-  }
-}
-
 function buildReproducer(flow, pocRecord, db, options) {
-  assertPlainOptions('buildReproducer', options);
+  assertPlainOptions('taint-report.buildReproducer', options);
   if (!pocRecord || pocRecord.payload == null) return null;
   options = options || {};
   const emitters = Object.assign(Object.create(null), DEFAULT_DELIVERY_EMITTERS,
@@ -145360,24 +145435,11 @@ function describeFlow(flow) {
 
 // --- Public API -----------------------------------------------------------
 
-function _checkAborted(signal) {
-  if (!signal || !signal.aborted) return;
-  const reason = signal.reason;
-  const msg = (reason instanceof Error && reason.message)
-    ? reason.message
-    : (typeof reason === 'string' && reason.length > 0 ? reason : 'Analysis aborted');
-  const err = new Error(msg);
-  err.name = 'AbortError';
-  err.code = 'ABORT_ERR';
-  if (reason !== undefined) err.cause = reason;
-  throw err;
-}
-
 async function synthesisePocs(trace, options) {
-  assertPlainOptions('synthesisePocs', options);
+  assertPlainOptions('taint-report.synthesisePocs', options);
   options = options || {};
   const signal = options.signal || null;
-  _checkAborted(signal);
+  checkAborted(signal);
   const db = options.typeDB || TDB;
   if (!trace || !trace.taintFlows || trace.taintFlows.length === 0) {
     return trace;
@@ -145386,7 +145448,7 @@ async function synthesisePocs(trace, options) {
   const symbolTable = trace.symbolTable || {};
   const enrichedFlows = [];
   for (const flow of trace.taintFlows) {
-    _checkAborted(signal);
+    checkAborted(signal);
     let poc;
     try {
       const rec = await synthesisePocForFlow(flow, db, options, schema, symbolTable);
@@ -145414,31 +145476,12 @@ async function synthesisePocs(trace, options) {
   }));
 }
 
-async function analyzeReport(input, options) {
-  assertPlainOptions('analyze', options);
+async function analyzeReport(inputOrTrace, options) {
+  assertPlainOptions('taint-report.analyze', options);
   options = options || {};
-  const signal = options.signal || null;
-  _checkAborted(signal);
-  const trace = options.trace || await analyze(input, {
-    typeDB: options.typeDB || TDB,
-    accept: options.accept,
-    watchers: options.watchers,
-    smtTimeoutMs: options.smtTimeoutMs,
-    z3: options.z3,
-    solver: options.solver,
-    signal,
-    sourceType: options.sourceType,
-    inputType: options.inputType,
-    project: options.project,
-    contextUrl: options.contextUrl,
-    fetchExternal: options.fetchExternal,
-    loadExternal: options.loadExternal,
-    logger: options.logger,
-    onCall: options.onCall,
-    onFlow: options.onFlow,
-    budget: options.budget,
-    profile: options.profile,
-  });
+  checkAborted(options.signal);
+  const trace = await resolveTrace(inputOrTrace, options, 'taint-report.analyze');
+  checkAborted(options.signal);
 
   const enrichedTrace = await synthesisePocs(trace, options);
 
@@ -145487,6 +145530,14 @@ async function analyzeReport(input, options) {
     assumptionId: e.assumptionId,
   }));
 
+  let deadCode = null;
+  if (options.deadCode !== false) {
+    const dcOpts = (options.deadCode && typeof options.deadCode === 'object')
+      ? options.deadCode
+      : undefined;
+    deadCode = query.deadCode(enrichedTrace, dcOpts);
+  }
+
   const counts = {
     total:    flows.length,
     critical: (bySeverity.critical || []).length,
@@ -145495,6 +145546,7 @@ async function analyzeReport(input, options) {
     low:      (bySeverity.low || []).length,
     refuted:  refuted.length,
     escapes:  escapes.length,
+    deadCode: deadCode ? deadCode.summary.total : 0,
   };
 
   return {
@@ -145502,6 +145554,7 @@ async function analyzeReport(input, options) {
     flows,
     refuted,
     escapes,
+    deadCode,
     grouped: { bySource, bySink, bySeverity, byFile },
     counts,
     partial:  enrichedTrace.partial,
@@ -145511,7 +145564,7 @@ async function analyzeReport(input, options) {
 }
 
 function render(report, opts) {
-  assertPlainOptions('render', opts);
+  assertPlainOptions('taint-report.render', opts);
   opts = opts || {};
   const lines = [];
   const c = report.counts;
@@ -145521,7 +145574,8 @@ function render(report, opts) {
     (c.medium   ? '  ' + c.medium   + ' medium'   : '') +
     (c.low      ? '  ' + c.low      + ' low'      : '') +
     (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : '') +
-    (c.escapes  ? '  [' + c.escapes + ' taint escape(s) into unanalysed code]' : ''));
+    (c.escapes  ? '  [' + c.escapes + ' taint escape(s) into unanalysed code]' : '') +
+    (c.deadCode ? '  [' + c.deadCode + ' dead-code finding(s)]' : ''));
   if (report.partial) lines.push('  partial trace — analysis incomplete');
   if (report.warnings && report.warnings.length) {
     for (const w of report.warnings) {
@@ -156464,20 +156518,23 @@ module.exports = {
   };
 
   // --- Entry point: build the public API on __require('src/index.js')
-  //     and assemble the consumer namespace so hosts can do
-  //     `Jsanalyze.consumers.domConvert.convertProject(files)`.
+  //     and assemble the security namespace so hosts can call
+  //     `Jsanalyze.security.audit(files, opts)`,
+  //     `Jsanalyze.security.domConvert.convertProject(files)`, and
+  //     `Jsanalyze.query.deadCode(trace)`.
   var api = __require('src/index.js');
-  var consumers = Object.freeze({
-    domConvert:    __require('consumers/dom-convert.js'),
-    cspDerive:     __require('consumers/csp-derive.js'),
-    fetchTrace:    __require('consumers/fetch-trace.js'),
+  var security = Object.freeze({
+    audit:         __require('consumers/audit.js').audit,
     taintReport:   __require('consumers/taint-report.js'),
+    cspDerive:     __require('consumers/csp-derive.js'),
+    domConvert:    __require('consumers/dom-convert.js'),
+    fetchTrace:    __require('consumers/fetch-trace.js'),
     htmlTemplates: __require('consumers/html-templates.js'),
     pocOracle:     __require('consumers/poc-oracle.js'),
   });
   var out = {};
   for (var k in api) out[k] = api[k];
-  out.consumers = consumers;
+  out.security = security;
   global.Jsanalyze = Object.freeze(out);
 })(typeof globalThis !== 'undefined' ? globalThis :
    typeof window !== 'undefined' ? window :

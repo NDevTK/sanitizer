@@ -553,9 +553,12 @@ function serializeTrace(trace) {
   return rootHolder.out;
 }
 
+const { deadCode, DEAD_CODE_BLOCKING_REASONS } = require('./dead-code.js');
+
 module.exports = Object.freeze({
   calls, effects, taintFlows, taintEscapes, innerHtmlAssignments, domMutations, stringLiterals,
   valueSetOf, callGraph, assumptions, reachability, pathTo,
   asConcrete, enumerate, typeName, serializeTrace,
+  deadCode, DEAD_CODE_BLOCKING_REASONS,
   value: valueView,
 });

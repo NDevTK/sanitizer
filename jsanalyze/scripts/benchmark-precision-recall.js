@@ -23,10 +23,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const api = require('../src/index.js');
-const cspDerive = require('../consumers/csp-derive.js');
-const domConvert = require('../consumers/dom-convert.js');
-const taintReport = require('../consumers/taint-report.js');
+const api = require('../index.js');
+const { cspDerive, domConvert, taintReport } = api.security;
 
 const { REASONS } = api;
 

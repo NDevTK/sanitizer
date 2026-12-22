@@ -357,20 +357,20 @@ in three plain `<script>` tags:
 <script src="jsanalyze-bridge.js"></script>
 ```
 
-1. `analyzer/jsanalyze-z3-browser.js` registers the lazy
-   `globalThis.__htmldomZ3Init` hook that loads vendored
-   `jsanalyze/vendor/z3-solver/z3-built.js` (with a `blob:`
+1. `analyzer/jsanalyze-z3-browser.js` exposes `JsanalyzeZ3Browser.init`
+   (registered with `Jsanalyze.z3.setZ3Init(...)` by `jsanalyze-bridge.js`)
+   to load vendored `jsanalyze/vendor/z3-solver/z3-built.js` (with a `blob:`
    pthread worker shim under COEP) and `browser.esm.js`.
 2. `jsanalyze/browser-bundle.js` is built by
    `jsanalyze/scripts/build-bundle.js` from `src/**` and
-   `consumers/*.js` into a single self-contained IIFE exposing
-   `globalThis.Jsanalyze` (with `Jsanalyze.consumers` attached
+   `consumers/**` into a single self-contained IIFE exposing
+   `globalThis.Jsanalyze` (with `Jsanalyze.security` attached
    for the browser UI). CommonJS `require()` calls are wired
    into a minimal module table at bundle time.
 3. `analyzer/jsanalyze-bridge.js` adapts `globalThis.Jsanalyze`
-   to the Monaco UI, exposing `globalThis.HtmldomConvert`,
-   `globalThis.__runAllConsumers`, `globalThis.__buildAcceptSet`,
-   and `globalThis.__assumptionCatalog`.
+   to the Monaco UI via `Jsanalyze.security.audit()`, exposing
+   `globalThis.HtmldomConvert`, `globalThis.__runAllConsumers`,
+   `globalThis.__buildAcceptSet`, and `globalThis.__assumptionCatalog`.
 
 **Rationale.** Plain `<script>` tags keep the static analyzer
 page deployable without a runtime module bundler or build step

@@ -126,6 +126,21 @@ const tests = [
       const { sandbox } = createBrowserSandbox();
       assert(sandbox.Jsanalyze && typeof sandbox.Jsanalyze.analyze === 'function',
         'Jsanalyze.analyze exposed');
+      assert(sandbox.Jsanalyze.query && typeof sandbox.Jsanalyze.query.deadCode === 'function',
+        'Jsanalyze.query.deadCode exposed in core');
+      assert(sandbox.Jsanalyze.security &&
+        typeof sandbox.Jsanalyze.security.audit === 'function' &&
+        typeof sandbox.Jsanalyze.security.taintReport.analyze === 'function' &&
+        typeof sandbox.Jsanalyze.security.cspDerive.derive === 'function' &&
+        typeof sandbox.Jsanalyze.security.cspDerive.fromTrace === 'function' &&
+        typeof sandbox.Jsanalyze.security.domConvert.convertProject === 'function' &&
+        typeof sandbox.Jsanalyze.security.fetchTrace.trace === 'function' &&
+        typeof sandbox.Jsanalyze.security.fetchTrace.fromTrace === 'function' &&
+        typeof sandbox.Jsanalyze.security.htmlTemplates.extractTemplate === 'function' &&
+        typeof sandbox.Jsanalyze.security.pocOracle.payloadCanOccur === 'function',
+        'Jsanalyze.security namespace exposes audit and all security consumers');
+      assertEqual(sandbox.Jsanalyze.consumers, undefined, 'legacy Jsanalyze.consumers namespace removed');
+      assertEqual(sandbox.Jsanalyze.analysis, undefined, 'unified under Jsanalyze.security');
       assert(sandbox.HtmldomConvert && typeof sandbox.HtmldomConvert.convertProject === 'function',
         'HtmldomConvert exposed');
       assertEqual(typeof sandbox.__runAllConsumers, 'function', '__runAllConsumers exposed');
@@ -299,17 +314,17 @@ const tests = [
     async fn() {
       const { sandbox } = createBrowserSandbox({
         wrapJsanalyze: (orig) => Object.assign({}, orig, {
-          consumers: Object.assign({}, orig.consumers, {
-            cspDerive: Object.assign({}, orig.consumers.cspDerive, {
-              derive: async () => { throw new Error('csp exploded'); },
+          security: Object.assign({}, orig.security, {
+            cspDerive: Object.assign({}, orig.security.cspDerive, {
+              fromTrace: () => { throw new Error('csp exploded'); },
             }),
-            fetchTrace: Object.assign({}, orig.consumers.fetchTrace, {
-              trace: async () => { throw new Error('fetch exploded'); },
+            fetchTrace: Object.assign({}, orig.security.fetchTrace, {
+              fromTrace: () => { throw new Error('fetch exploded'); },
             }),
           }),
         }),
       });
-      const res = await sandbox.__runAllConsumers({ 'a.js': 'eval(location.hash);' });
+      const res = await sandbox.__runAllConsumers({ 'a.js': 'eval(location.hash);\nfunction neverCalled() { return 1; }' });
       assertEqual(res.partial, true, 'consumer failure must set partial: true');
       const msgs = (res.warnings || []).map(w => w.message).join(' | ');
       assert(msgs.includes('cspDerive failed: csp exploded'),
@@ -317,6 +332,9 @@ const tests = [
       assert(msgs.includes('fetchTrace failed: fetch exploded'),
         'warnings must include fetchTrace error, got: ' + msgs);
       assert('critical' in res.taint.summary, 'taint.summary must include critical counter');
+      assert(res.deadCode && res.deadCode.unreachableFunctions.length === 1 &&
+        res.deadCode.unreachableFunctions[0].name === 'neverCalled',
+        '__runAllConsumers must include deadCode report from shared trace');
     },
   },
 

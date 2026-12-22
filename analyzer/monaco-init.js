@@ -673,6 +673,7 @@
     var taintResults = null;
     var cspResults = null;
     var fetchResults = null;
+    var deadCodeResults = null;
     var rejectedAssumptions = [];
     var allAssumptions = [];
     // Set when the engine could not complete the walk (parse
@@ -1099,6 +1100,7 @@
           taintResults        = all.taint  || { findings: [], summary: { total: 0 } };
           cspResults          = all.csp    || null;
           fetchResults        = all.fetches || [];
+          deadCodeResults     = all.deadCode || null;
           rejectedAssumptions = all.rejectedAssumptions || [];
           allAssumptions      = all.allAssumptions || [];
           externalScriptsList = all.externalScripts || [];
@@ -1106,6 +1108,7 @@
           analysisWarnings    = all.warnings || [];
         } else {
           outputFiles = Object.create(null);
+          deadCodeResults = null;
           externalScriptsList = [];
         }
         var elapsedMs = Math.max(0, Math.round(
@@ -1150,6 +1153,7 @@
         renderTaint();
         renderCsp();
         renderFetch();
+        renderDeadCode();
         renderRejected();
         updateTabCounts();
         updateEditorDecorations();
@@ -1205,11 +1209,14 @@
         return k !== 'warnings' && !/^report-/.test(k) && Array.isArray(cspResults[k]) && cspResults[k].length;
       }).length : 0;
       var n = fetchResults ? fetchResults.length : 0;
+      var d = (deadCodeResults && Array.isArray(deadCodeResults.findings)) ? deadCodeResults.findings.length : 0;
       var r = rejectedAssumptions ? rejectedAssumptions.length : 0;
       document.getElementById('countTaint').textContent = t;
       document.getElementById('countTaint').classList.toggle('high', t > 0);
       document.getElementById('countCsp').textContent = c;
       document.getElementById('countNetwork').textContent = n;
+      var dcEl = document.getElementById('countDeadCode');
+      if (dcEl) dcEl.textContent = d;
       document.getElementById('countRejected').textContent = r;
       document.getElementById('countRejected').classList.toggle('high', r > 0);
     }
@@ -1283,6 +1290,11 @@
         csp: cspResults,
         cspHeader: cspResults ? formatCspHeader(cspResults) : '',
         fetches: fetchResults || [],
+        deadCode: deadCodeResults ? {
+          summary: deadCodeResults.summary,
+          soundness: deadCodeResults.soundness,
+          findings: deadCodeResults.findings,
+        } : null,
         assumptions: allAssumptions || [],
         rejectedAssumptions: rejectedAssumptions || [],
       };
@@ -2003,10 +2015,10 @@
     // --- CSP panel ------------------------------------------------------
     function formatCspHeader(policy) {
       if (globalThis.Jsanalyze &&
-          globalThis.Jsanalyze.consumers &&
-          globalThis.Jsanalyze.consumers.cspDerive &&
-          typeof globalThis.Jsanalyze.consumers.cspDerive.format === 'function') {
-        return globalThis.Jsanalyze.consumers.cspDerive.format(policy);
+          globalThis.Jsanalyze.security &&
+          globalThis.Jsanalyze.security.cspDerive &&
+          typeof globalThis.Jsanalyze.security.cspDerive.format === 'function') {
+        return globalThis.Jsanalyze.security.cspDerive.format(policy);
       }
       var dirs = ['default-src','script-src','style-src','img-src','connect-src','frame-src','worker-src','font-src','media-src','object-src','manifest-src','base-uri','form-action','frame-ancestors','trusted-types','require-trusted-types-for'];
       var seenDirs = Object.create(null);
@@ -2110,6 +2122,19 @@
         el.appendChild(val);
         container.appendChild(el);
       });
+      if (Array.isArray(cspResults.warnings) && cspResults.warnings.length) {
+        for (var wi = 0; wi < cspResults.warnings.length; wi++) {
+          var cw = cspResults.warnings[wi];
+          var wRow = document.createElement('div');
+          wRow.className = 'row';
+          var wText = document.createElement('div');
+          wText.className = 'csp-warn';
+          wText.textContent = '! ' + (cw && cw.message ? cw.message : String(cw));
+          wRow.appendChild(wText);
+          container.appendChild(wRow);
+          hasAny = true;
+        }
+      }
       if (cspResults['report-unsafe-inline']) {
         var w = document.createElement('div');
         w.className = 'row';
@@ -2318,6 +2343,80 @@
 
         container.appendChild(el);
       });
+    }
+
+    // --- Dead code panel ------------------------------------------------
+    function renderDeadCode() {
+      var container = document.getElementById('panelDeadCode');
+      if (!container) return;
+      if (!deadCodeResults || !Array.isArray(deadCodeResults.findings) || !deadCodeResults.findings.length) {
+        setEmptyPanelMessage(container, 'No unreachable functions, dead branches, or unused bindings found');
+        return;
+      }
+      container.replaceChildren();
+      var summary = deadCodeResults.summary || {};
+      var sound = deadCodeResults.soundness || {};
+      var bar = document.createElement('div');
+      bar.className = 'panel-toolbar';
+      var sumLabel = document.createElement('span');
+      sumLabel.className = 'row-sub';
+      sumLabel.style.marginTop = '0';
+      sumLabel.textContent = (summary.total || deadCodeResults.findings.length) + ' item(s): ' +
+        (summary.provablyDead || 0) + ' provably dead, ' +
+        (summary.assumedDead || 0) + ' assumed dead' +
+        (sound.provablyComplete ? '' : ' (soundness assumptions present)');
+      bar.appendChild(sumLabel);
+      container.appendChild(bar);
+
+      for (var i = 0; i < deadCodeResults.findings.length; i++) {
+        var f = deadCodeResults.findings[i];
+        var el = document.createElement('div');
+        el.className = 'row';
+        var head = document.createElement('div');
+        head.className = 'row-head';
+        var kindEl = document.createElement('span');
+        kindEl.className = 'rejected-reason';
+        kindEl.textContent = f.kind;
+        head.appendChild(kindEl);
+        var confEl = document.createElement('span');
+        confEl.className = 'severity ' + (f.confidence === 'provably-dead' ? 'medium' : 'low');
+        confEl.textContent = f.confidence;
+        head.appendChild(confEl);
+        if (f.isExternal) {
+          var extEl = document.createElement('span');
+          extEl.className = 'severity low';
+          extEl.textContent = 'external';
+          head.appendChild(extEl);
+        }
+        if (f.location && f.location.file) {
+          var locEl = document.createElement('span');
+          locEl.className = 'row-loc';
+          locEl.textContent = f.location.file + (f.location.line ? ':' + f.location.line : '');
+          head.appendChild(locEl);
+        }
+        el.appendChild(head);
+        if (f.detail) {
+          var dEl = document.createElement('div');
+          dEl.className = 'row-sub';
+          dEl.textContent = f.detail;
+          el.appendChild(dEl);
+        }
+        if (f.snippet) {
+          var sEl = document.createElement('div');
+          sEl.className = 'fetch-meta';
+          sEl.textContent = f.snippet;
+          el.appendChild(sEl);
+        }
+        (function (item) {
+          el.addEventListener('click', function () {
+            if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
+              selectFile(item.location.file, 'input');
+              if (item.location.line) editor.revealLineInCenter(item.location.line);
+            }
+          });
+        })(f);
+        container.appendChild(el);
+      }
     }
 
     // --- Rejected assumptions panel -------------------------------------

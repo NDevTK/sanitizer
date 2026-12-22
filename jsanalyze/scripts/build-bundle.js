@@ -85,7 +85,7 @@ const header = `// jsanalyze browser bundle${coreOnly ? ' (core engine only)' : 
 // Exposes \`globalThis.Jsanalyze\` = {
 //   analyze, createAnalyzer, createZ3Solver, extendTypeDB, createTypeDB,
 //   parse, ast, query, smt, z3, html, external, defaultTypeDB,
-//   resetCache, AssumptionTracker, REASONS, DEFAULT_ACCEPT,${coreOnly ? '' : '\n//   consumers: { domConvert, cspDerive, fetchTrace, taintReport, htmlTemplates, pocOracle },'}
+//   resetCache, AssumptionTracker, REASONS, DEFAULT_ACCEPT,${coreOnly ? '' : '\n//   security: { audit, taintReport, cspDerive, domConvert, fetchTrace, htmlTemplates, pocOracle },'}
 // }.
 //
 // Environment contract:
@@ -148,20 +148,23 @@ const footer = coreOnly ? `
    typeof self !== 'undefined' ? self : this);
 ` : `
   // --- Entry point: build the public API on __require('src/index.js')
-  //     and assemble the consumer namespace so hosts can do
-  //     \`Jsanalyze.consumers.domConvert.convertProject(files)\`.
+  //     and assemble the security namespace so hosts can call
+  //     \`Jsanalyze.security.audit(files, opts)\`,
+  //     \`Jsanalyze.security.domConvert.convertProject(files)\`, and
+  //     \`Jsanalyze.query.deadCode(trace)\`.
   var api = __require('src/index.js');
-  var consumers = Object.freeze({
-    domConvert:    __require('consumers/dom-convert.js'),
-    cspDerive:     __require('consumers/csp-derive.js'),
-    fetchTrace:    __require('consumers/fetch-trace.js'),
+  var security = Object.freeze({
+    audit:         __require('consumers/audit.js').audit,
     taintReport:   __require('consumers/taint-report.js'),
+    cspDerive:     __require('consumers/csp-derive.js'),
+    domConvert:    __require('consumers/dom-convert.js'),
+    fetchTrace:    __require('consumers/fetch-trace.js'),
     htmlTemplates: __require('consumers/html-templates.js'),
     pocOracle:     __require('consumers/poc-oracle.js'),
   });
   var out = {};
   for (var k in api) out[k] = api[k];
-  out.consumers = consumers;
+  out.security = security;
   global.Jsanalyze = Object.freeze(out);
 })(typeof globalThis !== 'undefined' ? globalThis :
    typeof window !== 'undefined' ? window :

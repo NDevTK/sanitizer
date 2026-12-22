@@ -57,7 +57,8 @@
 
 'use strict';
 
-const { analyze, query, defaultTypeDB: TDB, smt: SMT, html: HTML } = require('../src/index.js');
+const { query, smt: SMT, html: HTML } = require('../src/index.js');
+const { assertPlainOptions, resolveTrace } = require('./shared.js');
 const V = query.value;
 
 const TRUSTED_TYPE_POLICY_RE = /^[A-Za-z0-9\-#=_/@.%]+$/;
@@ -340,31 +341,17 @@ function normalizeOriginOpts(baseOrOpts) {
   };
 }
 
-async function derive(input, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('csp-derive.derive: options must be a plain object');
+async function derive(inputOrTrace, options) {
+  const trace = await resolveTrace(inputOrTrace, options, 'csp-derive.derive');
+  return fromTrace(trace, options);
+}
+
+function fromTrace(trace, options) {
+  assertPlainOptions('csp-derive.fromTrace', options);
+  if (!trace || typeof trace !== 'object') {
+    throw new TypeError('csp-derive.fromTrace: trace must be a Trace returned by analyze()');
   }
   options = options || {};
-  const trace = options.trace || await analyze(input, {
-    typeDB: options.typeDB || TDB,
-    accept: options.accept,
-    watchers: options.watchers,
-    smtTimeoutMs: options.smtTimeoutMs,
-    z3: options.z3,
-    solver: options.solver,
-    signal: options.signal,
-    sourceType: options.sourceType,
-    inputType: options.inputType,
-    project: options.project,
-    contextUrl: options.contextUrl,
-    fetchExternal: options.fetchExternal,
-    loadExternal: options.loadExternal,
-    logger: options.logger,
-    onCall: options.onCall,
-    onFlow: options.onFlow,
-    budget: options.budget,
-    profile: options.profile,
-  });
 
   const contextUrl = typeof options.contextUrl === 'string' ? options.contextUrl : null;
   const baseHref = resolveDocumentBaseHref(trace, contextUrl);
@@ -1262,6 +1249,7 @@ function format(policy) {
 
 module.exports = Object.freeze({
   derive,
+  fromTrace,
   format,
   originOf,
 });

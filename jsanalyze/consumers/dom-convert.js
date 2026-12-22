@@ -132,7 +132,8 @@
 
 'use strict';
 
-const { analyze, html, external, parse, ast: AST, defaultTypeDB: DEFAULT_TDB } = require('../src/index.js');
+const { analyze, html, external, parse, ast: AST } = require('../src/index.js');
+const { assertPlainOptions, isTrace, extractAnalyzeOptions, checkAborted } = require('./shared.js');
 const HtmlTemplates = require('./html-templates.js');
 const EditTree = require('./dom-convert/edit-tree.js');
 const {
@@ -292,11 +293,30 @@ async function convertProject(files, options) {
 }
 
 
-async function convertProjectDetailed(files, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('dom-convert.convertProject: options must be a plain object');
-  }
+async function convertProjectDetailed(filesOrTrace, options) {
+  assertPlainOptions('dom-convert.convertProject', options);
   options = options || {};
+  let files = filesOrTrace;
+  if (isTrace(filesOrTrace)) {
+    const traceArg = filesOrTrace;
+    const externalKeys = new Set();
+    if (traceArg.htmlResources && Array.isArray(traceArg.htmlResources.scripts)) {
+      for (const entry of traceArg.htmlResources.scripts) {
+        if (entry && entry.status === 'fetched' && entry.resolvedPath) {
+          externalKeys.add(entry.resolvedPath);
+        }
+      }
+    }
+    const localFiles = Object.create(null);
+    if (traceArg.files && typeof traceArg.files === 'object') {
+      for (const k of Object.keys(traceArg.files)) {
+        if (externalKeys.has(k) || /^https?:\/\//i.test(k)) continue;
+        localFiles[k] = traceArg.files[k];
+      }
+    }
+    files = localFiles;
+    if (!options.trace) options = Object.assign({}, options, { trace: traceArg });
+  }
   const output = {};
   const diagnostics = [];
   const report = (d) => {
@@ -549,8 +569,6 @@ async function convertProjectDetailed(files, options) {
   }
 
   // --- Stage 2: JS-side conversion with project-level scope ------------
-  const TDB = options.typeDB || DEFAULT_TDB;
-
   const projects = [];
   const seenInProject = new Set();
   function addWithVendoredDeps(filePath, projFiles, projOrder) {
@@ -625,16 +643,7 @@ async function convertProjectDetailed(files, options) {
   // earlier page's rewrite with unmodified original source.
   const currentJs = Object.assign(Object.create(null), pendingJs);
 
-  const checkSignal = () => {
-    if (options.signal && options.signal.aborted) {
-      const reason = options.signal.reason;
-      if (reason instanceof Error && reason.name === 'AbortError') throw reason;
-      const err = new Error(reason != null ? ('The operation was aborted: ' + String(reason)) : 'The operation was aborted');
-      err.name = 'AbortError';
-      err.code = 'ABORT_ERR';
-      throw err;
-    }
-  };
+  const checkSignal = () => checkAborted(options.signal);
   checkSignal();
 
   function remapTraceForConvertedProject(srcTrace, projectExtracted, vendorUrlToLocal, projectFiles) {
@@ -882,32 +891,15 @@ async function convertProjectDetailed(files, options) {
       const liveFiles = Object.create(null);
       for (const p of project.order) liveFiles[p] = currentJs[p];
 
-      const analyzeOpts = {
-        typeDB: options.typeDB || TDB,
+      const analyzeOpts = Object.assign(extractAnalyzeOptions(options), {
         project: project.order,
         includeUncalledFunctions: true,
-      };
+      });
       if (project.page && files[project.page]) {
         analyzeOpts.htmlSchemaSources = [files[project.page]];
       } else if (htmlPaths.length > 0) {
         analyzeOpts.htmlSchemaSources = htmlPaths.map(hp => files[hp]);
       }
-      if (options.accept !== undefined) analyzeOpts.accept = options.accept;
-      if (options.watchers !== undefined) analyzeOpts.watchers = options.watchers;
-      if (options.smtTimeoutMs !== undefined) analyzeOpts.smtTimeoutMs = options.smtTimeoutMs;
-      if (options.z3 !== undefined) analyzeOpts.z3 = options.z3;
-      if (options.solver !== undefined) analyzeOpts.solver = options.solver;
-      if (options.signal !== undefined) analyzeOpts.signal = options.signal;
-      if (options.sourceType !== undefined) analyzeOpts.sourceType = options.sourceType;
-      if (options.inputType !== undefined) analyzeOpts.inputType = options.inputType;
-      if (options.contextUrl !== undefined) analyzeOpts.contextUrl = options.contextUrl;
-      if (options.fetchExternal !== undefined) analyzeOpts.fetchExternal = options.fetchExternal;
-      if (options.loadExternal !== undefined) analyzeOpts.loadExternal = options.loadExternal;
-      if (options.logger !== undefined) analyzeOpts.logger = options.logger;
-      if (options.onCall !== undefined) analyzeOpts.onCall = options.onCall;
-      if (options.onFlow !== undefined) analyzeOpts.onFlow = options.onFlow;
-      if (options.budget !== undefined) analyzeOpts.budget = options.budget;
-      if (options.profile !== undefined) analyzeOpts.profile = options.profile;
 
       trace = await analyze(liveFiles, analyzeOpts);
     }

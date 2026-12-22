@@ -5,6 +5,13 @@ consumers depend on. Internal types, IR nodes, worklist state,
 and solver details are NOT public — consumers may only reference
 types defined here.
 
+## Package Entry Points & Namespaces
+
+- `require('jsanalyze')` (`jsanalyze/index.js`) — full public API: core engine exports plus the frozen `security` namespace.
+- `require('jsanalyze/core')` (`jsanalyze/src/index.js`) — core engine only (`analyze`, `createAnalyzer`, `createZ3Solver`, `extendTypeDB`, `createTypeDB`, `parse`, `ast`, `query` including `query.deadCode`, `smt`, `z3`, `html`, `external`, `defaultTypeDB`, `resetCache`, `AssumptionTracker`, `REASONS`, `DEFAULT_ACCEPT`), with zero consumer modules loaded.
+- `require('jsanalyze/security')` (`api.security`) — `{ audit, taintReport, cspDerive, domConvert, fetchTrace, htmlTemplates, pocOracle }` (individual consumers also available at `jsanalyze/security/{taint-report,csp-derive,dom-convert,fetch-trace,html-templates,poc-oracle}`).
+- Browser bundle (`jsanalyze/browser-bundle.js`) — sets `globalThis.Jsanalyze` with the exact same core exports plus `Jsanalyze.security` (build with `--core-only` to omit consumers).
+
 ## Entry point
 
 ### `analyze(input, options?) → Promise<Trace>`
@@ -279,6 +286,19 @@ field is a stable contract.
 type Trace = {
   schemaVersion: '2';
   files: { [filename: string]: string };
+
+  // Pre-normalized analyzed JS units produced once by pipeline/prepare.js
+  // (local JS files, line-aligned HTML inline <script>/srcdoc/handler units,
+  // and fetched external scripts). Consumed directly by `query.deadCode()`.
+  units: ReadonlyArray<{
+    id: string;
+    file: string;
+    source: string;
+    isModule: boolean;
+    isInline: boolean;
+    isHandler: boolean;
+    isExternal: boolean;
+  }>;
 
   // Every call site observed during the walk. Arguments are
   // resolved to their abstract `Value`.
@@ -1105,6 +1125,60 @@ to be observably equivalent to the original. `unconverted` is the list of
 sites a caller still has to review: nothing recognised is skipped
 silently. For a project with nothing to convert `files` is `{}` and
 `diagnostics` is `[]`.
+
+## Core Query: Dead Code Analysis (`api.query.deadCode`)
+
+Assumption-aware dead-code analysis lives directly in shared core (`src/dead-code.js`, re-exported on `api.query`), reading `trace.units` (pre-normalized local files, HTML inline `<script>`/srcdoc blocks, and fetched external scripts), `trace.reachability` (instruction + terminator reachability), `api.ast.findUnusedBindings`, and `trace.assumptions`:
+
+```ts
+query.deadCode(trace, options?) → DeadCodeReport
+query.DEAD_CODE_BLOCKING_REASONS: readonly AssumptionReason[]
+
+type DeadCodeOptions = {
+  includeUnusedBindings?: boolean;        // default true
+  includeTopLevelUnused?: boolean;        // default false (true for ES modules)
+  includeUnreachableFunctions?: boolean;  // default true
+  includeUnreachableBranches?: boolean;   // default true
+  includeExternal?: boolean;              // default true (set false to omit external URL findings while preserving cross-file reachability)
+  includeHandlers?: boolean;              // default false (inline HTML on* handler wrappers)
+  ignoreUnderscore?: boolean;             // default true
+};
+
+type DeadCodeFinding = {
+  kind: 'unreachable-function' | 'unreachable-branch' | 'unreachable-statement' | 'unused-binding';
+  name: string | null;
+  detail: string;
+  confidence: 'provably-dead' | 'assumed-dead';
+  blockingAssumptionIds: number[];        // soundness/missed-path assumption IDs when assumed-dead
+  isExternal: boolean;                    // true for findings inside fetched external scripts
+  location: { file, line, col, endLine, endCol, pos, endPos };
+  snippet: string;
+};
+
+type DeadCodeReport = {
+  findings: DeadCodeFinding[];
+  unreachableFunctions: DeadCodeFinding[];
+  unreachableStatements: DeadCodeFinding[];
+  unusedBindings: DeadCodeFinding[];
+  soundness: {
+    provablyComplete: boolean;            // true iff !trace.partial && blockingAssumptions.length === 0
+    partial: boolean;
+    blockingAssumptions: Assumption[];    // opaque-call, code-from-data, external-module, unimplemented, budget-exceeded, unsolvable-math, heap-escape
+    blockingReasonCounts: Record<string, number>;
+  };
+  summary: { total, unreachableFunctions, unreachableStatements, unusedBindings, provablyDead, assumedDead };
+};
+```
+
+## Security Namespace (`api.security` / `jsanalyze/security`)
+
+All security consumers import only the public core API (`jsanalyze/core`) and accept either raw input (`string | FileMap`) or an already-computed `Trace` directly:
+
+- `security.audit(inputOrTrace, options?) → Promise<AuditReport>` — runs `analyze()` once (or reuses a `Trace`) and projects `taint`, `deadCode`, `csp`, `fetches`, and optionally `converted` (`{ convert: true }`) with per-pass fault isolation (`partial`, `warnings`). Opt out of individual passes with `{ taint: false, deadCode: false, csp: false, fetches: false }`.
+- `security.taintReport.analyze(inputOrTrace, options?)` — taint report + Z3 PoC synthesis + `report.deadCode` (from `query.deadCode`; disable via `{ deadCode: false }`).
+- `security.cspDerive.derive(inputOrTrace, options?)` (async) / `security.cspDerive.fromTrace(trace, options?)` (sync) — minimal Content-Security-Policy with taint-derived warnings.
+- `security.fetchTrace.trace(inputOrTrace, options?)` (async) / `security.fetchTrace.fromTrace(trace, options?)` (sync) — network request endpoint discovery.
+- `security.domConvert.convertProject(filesOrTrace, options?)` / `convertProjectDetailed(filesOrTrace, options?)` — safe DOM / CSP source-to-source rewriter (allowlist runtime fragment helper).
 
 ## Stability
 

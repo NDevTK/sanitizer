@@ -107,10 +107,12 @@ const tests = [
       const tmpIsoAnalyzer = api.createAnalyzer({ z3: false, isolatedSolver: true });
       checkPublicSurface(tmpIsoAnalyzer, 'createAnalyzer({isolatedSolver:true})');
       tmpIsoAnalyzer.release();
-      checkPublicSurface(taintReport, 'consumers.taintReport');
-      checkPublicSurface(fetchTrace, 'consumers.fetchTrace');
-      checkPublicSurface(csp, 'consumers.cspDerive');
-      checkPublicSurface(domConvert, 'consumers.domConvert');
+      checkPublicSurface(taintReport, 'security.taintReport');
+      checkPublicSurface(fetchTrace, 'security.fetchTrace');
+      checkPublicSurface(csp, 'security.cspDerive');
+      checkPublicSurface(domConvert, 'security.domConvert');
+      const rootEntry = require('..');
+      checkPublicSurface(rootEntry.security, 'root.security');
       assertEqual(leaked.length, 0, 'public surfaces must not leak underscore-prefixed internals: ' + leaked.join(', '));
     },
   },
@@ -120,6 +122,25 @@ const tests = [
       const rootPkg = require('..');
       assertEqual(rootPkg.analyze, api.analyze, 'require("./jsanalyze") must re-export src/index.js');
       assertEqual(typeof rootPkg.query.effects, 'function', 'query.effects() must be exported');
+      assert(Object.isFrozen(rootPkg), 'root package entry must be frozen');
+      assert(rootPkg.security && Object.isFrozen(rootPkg.security), 'rootPkg.security must be frozen');
+      assertEqual(rootPkg.consumers, undefined, 'legacy rootPkg.consumers must not be exported');
+      assertEqual(rootPkg.analysis, undefined, 'consumers unified under rootPkg.security');
+      assertEqual(api.security, undefined, 'core src/index.js must remain consumer-free (no api.security)');
+      assertEqual(typeof api.query.deadCode, 'function', 'api.query.deadCode must be exported');
+      assert(Array.isArray(api.query.DEAD_CODE_BLOCKING_REASONS) && Object.isFrozen(api.query.DEAD_CODE_BLOCKING_REASONS),
+        'api.query.DEAD_CODE_BLOCKING_REASONS must be a frozen array');
+      assertEqual(typeof rootPkg.security.audit, 'function', 'rootPkg.security.audit must be exported');
+      assertEqual(typeof rootPkg.security.taintReport.analyze, 'function');
+      assertEqual(rootPkg.security.taintReport.analyzeDeadCode, undefined, 'dead-code lives in core query.deadCode');
+      assertEqual(rootPkg.security.taintReport.deadCodeFromTrace, undefined, 'dead-code lives in core query.deadCode');
+      assertEqual(typeof rootPkg.security.cspDerive.derive, 'function');
+      assertEqual(typeof rootPkg.security.cspDerive.fromTrace, 'function');
+      assertEqual(typeof rootPkg.security.domConvert.convertProject, 'function');
+      assertEqual(typeof rootPkg.security.fetchTrace.trace, 'function');
+      assertEqual(typeof rootPkg.security.fetchTrace.fromTrace, 'function');
+      assertEqual(typeof rootPkg.security.htmlTemplates.extractTemplate, 'function');
+      assertEqual(typeof rootPkg.security.pocOracle.payloadCanOccur, 'function');
 
       const pkgRoot = path.join(__dirname, '..');
       const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
@@ -131,9 +152,11 @@ const tests = [
         assert(fs.existsSync(path.join(pkgRoot, target)),
           'missing exported module file: ' + target);
       }
-      for (const sub of ['dom-convert', 'csp-derive', 'fetch-trace', 'taint-report', 'html-templates', 'poc-oracle']) {
-        assertEqual(pkgJson.exports['./consumers/' + sub], './consumers/' + sub + '.js',
-          'package.json must export ./consumers/' + sub);
+      assertEqual(pkgJson.exports['./core'], './src/index.js', 'package.json must export ./core');
+      assertEqual(pkgJson.exports['./security'], './security.js', 'package.json must export ./security');
+      for (const sub of ['taint-report', 'csp-derive', 'dom-convert', 'fetch-trace', 'html-templates', 'poc-oracle']) {
+        assertEqual(pkgJson.exports['./security/' + sub], './consumers/' + sub + '.js',
+          'package.json must export ./security/' + sub);
       }
 
       // Enforce zero unenforced TypeScript declarations or config files outside vendor/.
@@ -602,9 +625,12 @@ const tests = [
       const duplicateExportAliases = [];
       const consumersDomConvertDir = path.join(pkgRoot, 'consumers', 'dom-convert') + path.sep;
       const consumersHtmlTemplatesDir = path.join(pkgRoot, 'consumers', 'html-templates') + path.sep;
+      const consumersSharedFile = path.join(pkgRoot, 'consumers', 'shared.js');
       for (const sf of graphFiles) {
         const isInternalSrc = sf.startsWith(srcRoot + path.sep);
-        const isConsumerSub = sf.startsWith(consumersDomConvertDir) || sf.startsWith(consumersHtmlTemplatesDir);
+        const isConsumerSub = sf.startsWith(consumersDomConvertDir) ||
+          sf.startsWith(consumersHtmlTemplatesDir) ||
+          sf === consumersSharedFile;
         const rel = path.relative(pkgRoot, sf);
         const mod = require(sf);
         if (!mod || typeof mod !== 'object') continue;

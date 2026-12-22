@@ -35,7 +35,8 @@
 
 'use strict';
 
-const { analyze, query, defaultTypeDB: TDB, smt: SMT, z3: Z3 } = require('../src/index.js');
+const { query, defaultTypeDB: TDB, smt: SMT, z3: Z3 } = require('../src/index.js');
+const { assertPlainOptions, resolveTrace, checkAborted } = require('./shared.js');
 const PocOracle = require('./poc-oracle.js');
 
 // Trigger predicates: map TypeDB trigger-name → SMT helper.
@@ -307,7 +308,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
     : Z3;
   const basePath = flow.pathFormula || null;
   if (basePath) {
-    _checkAborted(signal);
+    checkAborted(signal);
     const baseReGuards = SMT.addRegexCaptureGuards(basePath, symbolTable);
     if (baseReGuards && typeof activeSolver.getModelWithStatus === 'function') {
       const pathCheck = SMT.mkAnd(basePath, baseReGuards);
@@ -383,7 +384,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
         : PocOracle.jsCodePocExecutes(c, { allowReturn: isFunctionSink }))
     : null;
   for (const attempt of orderedAttempts) {
-    _checkAborted(signal);
+    checkAborted(signal);
     const trig = TRIGGERS[attempt.trigger];
     if (!trig) {
       notes.push(attempt.name + ': unknown trigger `' + attempt.trigger + '`');
@@ -435,7 +436,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       continue;
     }
     const solveWithPreferredBrowserInv = (candFormula) => {
-      _checkAborted(signal);
+      checkAborted(signal);
       return typeof activeSolver.solveWithBrowserInvariants === 'function'
         ? activeSolver.solveWithBrowserInvariants(candFormula, symbolTable, timeoutMs, signal)
         : activeSolver.getModelWithStatus(candFormula, timeoutMs, signal ? { signal } : undefined);
@@ -684,7 +685,7 @@ async function synthesisePocForFlow(flow, db, options, sourceSchema, symbolTable
       }
     }
     if (witness !== null) {
-      _checkAborted(signal);
+      checkAborted(signal);
       const preResolvedWitness = witness;
       const resolved = typeof activeSolver.solveWitness === 'function'
         ? await activeSolver.solveWitness(solveFormula, {
@@ -1521,14 +1522,8 @@ function emitCommentLines(body, text) {
   }
 }
 
-function assertPlainOptions(fnName, options) {
-  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
-    throw new TypeError('taint-report.' + fnName + ': options must be a plain object');
-  }
-}
-
 function buildReproducer(flow, pocRecord, db, options) {
-  assertPlainOptions('buildReproducer', options);
+  assertPlainOptions('taint-report.buildReproducer', options);
   if (!pocRecord || pocRecord.payload == null) return null;
   options = options || {};
   const emitters = Object.assign(Object.create(null), DEFAULT_DELIVERY_EMITTERS,
@@ -1711,24 +1706,11 @@ function describeFlow(flow) {
 
 // --- Public API -----------------------------------------------------------
 
-function _checkAborted(signal) {
-  if (!signal || !signal.aborted) return;
-  const reason = signal.reason;
-  const msg = (reason instanceof Error && reason.message)
-    ? reason.message
-    : (typeof reason === 'string' && reason.length > 0 ? reason : 'Analysis aborted');
-  const err = new Error(msg);
-  err.name = 'AbortError';
-  err.code = 'ABORT_ERR';
-  if (reason !== undefined) err.cause = reason;
-  throw err;
-}
-
 async function synthesisePocs(trace, options) {
-  assertPlainOptions('synthesisePocs', options);
+  assertPlainOptions('taint-report.synthesisePocs', options);
   options = options || {};
   const signal = options.signal || null;
-  _checkAborted(signal);
+  checkAborted(signal);
   const db = options.typeDB || TDB;
   if (!trace || !trace.taintFlows || trace.taintFlows.length === 0) {
     return trace;
@@ -1737,7 +1719,7 @@ async function synthesisePocs(trace, options) {
   const symbolTable = trace.symbolTable || {};
   const enrichedFlows = [];
   for (const flow of trace.taintFlows) {
-    _checkAborted(signal);
+    checkAborted(signal);
     let poc;
     try {
       const rec = await synthesisePocForFlow(flow, db, options, schema, symbolTable);
@@ -1765,31 +1747,12 @@ async function synthesisePocs(trace, options) {
   }));
 }
 
-async function analyzeReport(input, options) {
-  assertPlainOptions('analyze', options);
+async function analyzeReport(inputOrTrace, options) {
+  assertPlainOptions('taint-report.analyze', options);
   options = options || {};
-  const signal = options.signal || null;
-  _checkAborted(signal);
-  const trace = options.trace || await analyze(input, {
-    typeDB: options.typeDB || TDB,
-    accept: options.accept,
-    watchers: options.watchers,
-    smtTimeoutMs: options.smtTimeoutMs,
-    z3: options.z3,
-    solver: options.solver,
-    signal,
-    sourceType: options.sourceType,
-    inputType: options.inputType,
-    project: options.project,
-    contextUrl: options.contextUrl,
-    fetchExternal: options.fetchExternal,
-    loadExternal: options.loadExternal,
-    logger: options.logger,
-    onCall: options.onCall,
-    onFlow: options.onFlow,
-    budget: options.budget,
-    profile: options.profile,
-  });
+  checkAborted(options.signal);
+  const trace = await resolveTrace(inputOrTrace, options, 'taint-report.analyze');
+  checkAborted(options.signal);
 
   const enrichedTrace = await synthesisePocs(trace, options);
 
@@ -1838,6 +1801,14 @@ async function analyzeReport(input, options) {
     assumptionId: e.assumptionId,
   }));
 
+  let deadCode = null;
+  if (options.deadCode !== false) {
+    const dcOpts = (options.deadCode && typeof options.deadCode === 'object')
+      ? options.deadCode
+      : undefined;
+    deadCode = query.deadCode(enrichedTrace, dcOpts);
+  }
+
   const counts = {
     total:    flows.length,
     critical: (bySeverity.critical || []).length,
@@ -1846,6 +1817,7 @@ async function analyzeReport(input, options) {
     low:      (bySeverity.low || []).length,
     refuted:  refuted.length,
     escapes:  escapes.length,
+    deadCode: deadCode ? deadCode.summary.total : 0,
   };
 
   return {
@@ -1853,6 +1825,7 @@ async function analyzeReport(input, options) {
     flows,
     refuted,
     escapes,
+    deadCode,
     grouped: { bySource, bySink, bySeverity, byFile },
     counts,
     partial:  enrichedTrace.partial,
@@ -1862,7 +1835,7 @@ async function analyzeReport(input, options) {
 }
 
 function render(report, opts) {
-  assertPlainOptions('render', opts);
+  assertPlainOptions('taint-report.render', opts);
   opts = opts || {};
   const lines = [];
   const c = report.counts;
@@ -1872,7 +1845,8 @@ function render(report, opts) {
     (c.medium   ? '  ' + c.medium   + ' medium'   : '') +
     (c.low      ? '  ' + c.low      + ' low'      : '') +
     (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : '') +
-    (c.escapes  ? '  [' + c.escapes + ' taint escape(s) into unanalysed code]' : ''));
+    (c.escapes  ? '  [' + c.escapes + ' taint escape(s) into unanalysed code]' : '') +
+    (c.deadCode ? '  [' + c.deadCode + ' dead-code finding(s)]' : ''));
   if (report.partial) lines.push('  partial trace — analysis incomplete');
   if (report.warnings && report.warnings.length) {
     for (const w of report.warnings) {
