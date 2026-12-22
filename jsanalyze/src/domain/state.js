@@ -2647,6 +2647,7 @@ function joinStatesCore(a, b, combine, opts) {
   const db = (opts && (opts.typeDB || opts.db)) || null;
 
   const liveRegs = opts && opts.liveRegs ? opts.liveRegs : null;
+  const thresholdsByReg = (isWidening && opts && opts.thresholdsByReg) ? opts.thresholdsByReg : null;
   let newRegs = overlayFreeze(a.regs);
   if (a.regs !== b.regs) {
     let newRegsOwn = null;
@@ -2660,7 +2661,8 @@ function joinStatesCore(a, b, combine, opts) {
             const va = rawA || bottom();
             const vb = rawB || bottom();
             if (va === vb) return true;
-            const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+            const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+            const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
             if (joined !== va) {
               if (!newRegsOwn) newRegsOwn = new Map();
               newRegsOwn.set(name, joined);
@@ -2672,7 +2674,8 @@ function joinStatesCore(a, b, combine, opts) {
             const va = trieGet(ta, name) || bottom();
             const vb = trieGet(tb, name) || bottom();
             if (va === vb) continue;
-            const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+            const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+            const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
             if (joined !== va) {
               if (!newRegsOwn) newRegsOwn = new Map();
               newRegsOwn.set(name, joined);
@@ -2685,7 +2688,8 @@ function joinStatesCore(a, b, combine, opts) {
       for (const name of regsDelta.keys) {
         const va = overlayGet(a.regs, name) || bottom();
         const vb = overlayGet(b.regs, name) || bottom();
-        const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+        const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+        const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
         if (joined !== va) {
           if (!newRegsOwn) newRegsOwn = new Map();
           newRegsOwn.set(name, joined);

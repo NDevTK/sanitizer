@@ -74,9 +74,11 @@ module.exports = Object.freeze({
   DEFAULT_ANALYSIS_TIMEOUT_MS: 30000,
 
   // Maximum number of simultaneous non-exact path-partitioned variants kept
-  // per CFG block bucket in `worklist.js#insertVariant` before coalescing via
-  // `D.widenStates`. Prevents 2^N blowup on independent sequential branches;
-  // hitting it widens soundly and raises a `loop-widening` assumption naming it.
+  // per CFG block bucket in `worklist.js#insertVariant` before coalescing
+  // into the closest neighbor (`D.joinStates` on acyclic merge blocks to
+  // preserve tight bounds/OneOf sets; `D.widenStates` inside cycles).
+  // Prevents 2^N blowup on independent sequential branches and raises a
+  // `loop-widening` assumption naming the bound.
   MAX_BLOCK_VARIANTS: 16,
 
   // Finite-height lattice bound for the `jsonDepth` product-domain facet

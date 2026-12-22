@@ -1026,9 +1026,11 @@ module.exports = Object.freeze({
   DEFAULT_ANALYSIS_TIMEOUT_MS: 30000,
 
   // Maximum number of simultaneous non-exact path-partitioned variants kept
-  // per CFG block bucket in `worklist.js#insertVariant` before coalescing via
-  // `D.widenStates`. Prevents 2^N blowup on independent sequential branches;
-  // hitting it widens soundly and raises a `loop-widening` assumption naming it.
+  // per CFG block bucket in `worklist.js#insertVariant` before coalescing
+  // into the closest neighbor (`D.joinStates` on acyclic merge blocks to
+  // preserve tight bounds/OneOf sets; `D.widenStates` inside cycles).
+  // Prevents 2^N blowup on independent sequential branches and raises a
+  // `loop-widening` assumption naming the bound.
   MAX_BLOCK_VARIANTS: 16,
 
   // Finite-height lattice bound for the `jsonDepth` product-domain facet
@@ -25832,7 +25834,7 @@ function readShrinkMeasure(state, cand, trackRead) {
   return null;
 }
 
-function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand, ownLoopPhiRegs, entryHeap, ctrlLengthRegs, diagOut) {
+function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs, keepDeadRegs, exactForInIdxReg, noMergeRegs, typeDB, ctrlRegs, ctrlProps, singleUseReadRegs, latchJoin, exactShrinkSpec, outerShrinkCand, ownLoopPhiRegs, entryHeap, ctrlLengthRegs, diagOut, extraOpts) {
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
@@ -25859,6 +25861,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     }
     return true;
   };
+  const thresholdsByReg = (extraOpts && extraOpts.thresholdsByReg) || null;
   // Pure back-edge latch join (`continue`-merge block whose outgoing paths
   // all feed directly into a non-exact widening loop back-edge): collapse all
   // intra-iteration `continue` arrivals via widening into one variant before
@@ -25866,7 +25869,9 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   // re-walks and preventing N-way `joinPaths` disjunction blowups.
   if (latchJoin) {
     const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
-    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
+    const widenOpts = (liveRegs || typeDB || thresholdsByReg)
+      ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
+      : undefined;
     for (let i = 0; i < list.length; i++) {
       const existing = list[i];
       if (!existing) continue;
@@ -25980,7 +25985,9 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   // cartesian-product cap. See D14.
   if (wideningJoin) {
     const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
-    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
+    const widenOpts = (liveRegs || typeDB || thresholdsByReg)
+      ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
+      : undefined;
     for (let i = 0; i < list.length; i++) {
       const existing = list[i];
       if (!existing) continue;
@@ -26234,53 +26241,81 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
   // Cap non-exact path-partitioned variants per bucket at
   // `BOUNDS.MAX_BLOCK_VARIANTS` to prevent exponential 2^N blowups on
   // independent sequential branches (e.g. parser/tokenizer dispatchers).
-  // When the current bucket is full, soundly widen `newState` into an
-  // existing live variant in the same bucket (preserving exact concrete
-  // `noMergeRegs` tuples) and signal `variantCapped: true` so the caller
-  // raises an explicit `loop-widening` assumption naming the bound.
+  // When the current bucket is full, pick the closest live variant in the
+  // same bucket and coalesce into it:
+  //   - on acyclic merge blocks (`!inLoopBlock`), use `D.joinStates` / `D.joinPaths`
+  //     to preserve tight numeric bounds and exact `OneOf` sets (no cycle can
+  //     produce infinite ascending chains);
+  //   - inside loops/cycles (`inLoopBlock`), use `D.widenStates` / `D.widenPaths`
+  //     so cyclic convergence stays finite-height.
   const bucketScan = useNmIndex
     ? (nmKey !== null ? list._nmBuckets.get(nmKey) : list._nmWild)
     : null;
   const bucketLen = bucketScan ? bucketScan.length : (useNmIndex ? 0 : list.length);
   let bucketLiveCount = 0;
-  let capTargetIdx = -1;
-  let capTargetScore = -1;
   for (let bi = 0; bi < bucketLen; bi++) {
     const idx = bucketScan ? bucketScan[bi] : bi;
-    const ex = list[idx];
-    if (!ex) continue;
-    bucketLiveCount++;
-    const score = (ex._fromBlock === newState._fromBlock ? 2 : 0) + 1;
-    if (score >= capTargetScore) {
-      capTargetScore = score;
-      capTargetIdx = idx;
-    }
+    if (list[idx]) bucketLiveCount++;
   }
-  if (bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS && capTargetIdx >= 0) {
-    const existing = list[capTargetIdx];
-    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
-    const widened = D.widenStates(existing, newState, widenOpts);
-    const mergedPath = D.widenPaths(existing.path, newState.path);
-    const pcChanged = existing.path !== mergedPath &&
-      !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-    const deadMerge = keepDeadRegs
-      ? D.mergeDeadRegs({ regs: widened.regs }, newState, liveRegs, keepDeadRegs)
-      : { regs: widened.regs, changed: false };
-    const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
-    const fromCleared = existing._fromBlock != null && nextFrom === null;
-    const nextState = D.deriveState(widened, {
-      regs: deadMerge.regs,
-      path: mergedPath,
-      _fromBlock: nextFrom,
-    });
-    const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
-    const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
-    list[capTargetIdx] = nextState;
-    return {
-      added: !subsumed || pcChanged || fromCleared || deadPropagate,
-      variantIdx: capTargetIdx,
-      variantCapped: true,
-    };
+  if (bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS) {
+    let capTargetIdx = -1;
+    let capTargetScore = -1;
+    for (let bi = 0; bi < bucketLen; bi++) {
+      const idx = bucketScan ? bucketScan[bi] : bi;
+      const ex = list[idx];
+      if (!ex) continue;
+      let score = (ex._fromBlock === newState._fromBlock ? 100 : 0) + 1;
+      if (liveRegs) {
+        for (const rName of liveRegs) {
+          const va = D.getReg(ex, rName);
+          const vb = D.getReg(newState, rName);
+          if (va === vb) score += 4;
+          else if (va && vb && va.kind === vb.kind) {
+            score += (va.kind === D.V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 1;
+          }
+        }
+      }
+      if (score >= capTargetScore) {
+        capTargetScore = score;
+        capTargetIdx = idx;
+      }
+    }
+    if (capTargetIdx >= 0) {
+      const existing = list[capTargetIdx];
+      const inLoopBlock = !!(extraOpts && extraOpts.inLoopBlock);
+      let coalesced;
+      let mergedPath;
+      if (inLoopBlock) {
+        const widenOpts = (liveRegs || typeDB || thresholdsByReg)
+          ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
+          : undefined;
+        coalesced = D.widenStates(existing, newState, widenOpts);
+        mergedPath = D.widenPaths(existing.path, newState.path);
+      } else {
+        coalesced = D.joinStates(existing, newState, typeDB, liveRegs);
+        mergedPath = D.joinPaths(existing.path, newState.path);
+      }
+      const pcChanged = existing.path !== mergedPath &&
+        !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+      const deadMerge = keepDeadRegs
+        ? D.mergeDeadRegs({ regs: coalesced.regs }, newState, liveRegs, keepDeadRegs)
+        : { regs: coalesced.regs, changed: false };
+      const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+      const fromCleared = existing._fromBlock != null && nextFrom === null;
+      const nextState = D.deriveState(coalesced, {
+        regs: deadMerge.regs,
+        path: mergedPath,
+        _fromBlock: nextFrom,
+      });
+      const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
+      const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
+      list[capTargetIdx] = nextState;
+      return {
+        added: !subsumed || pcChanged || fromCleared || deadPropagate,
+        variantIdx: capTargetIdx,
+        variantCapped: true,
+      };
+    }
   }
   const newIdx = list.length;
   list.push(newState);
@@ -27588,6 +27623,163 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
+  // Per-loop-header widening thresholds (landmarks) extracted purely from
+  // the loop's own exit-branch comparisons against static numeric constants
+  // or loop-invariant bound registers. Guarantees finite-height termination
+  // (fixed finite sorted set per loop header) while proving exact loop-exit
+  // bounds on bounded ascending/descending/break loops in O(1) iterations.
+  const CMP_OPS = new Set(['<', '<=', '>', '>=', '===', '!==', '==', '!=']);
+  const FLIP_CMP = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '===': '===', '!==': '!==', '==': '==', '!=': '!=' };
+  const addOpLandmarks = (set, op, c) => {
+    if (typeof c !== 'number' || !Number.isFinite(c)) return;
+    if (op === '<' || op === '>=') {
+      set.add(c - 1);
+      set.add(c);
+    } else if (op === '<=' || op === '>') {
+      set.add(c);
+      set.add(c + 1);
+    } else {
+      set.add(c - 1);
+      set.add(c);
+      set.add(c + 1);
+    }
+    set.add(0);
+  };
+  const loopThresholds = new Map(); // hdrBid -> { staticSorted: Map<reg, number[]>, dynBounds: Map<reg, Array<{boundReg, op}>>|null }
+  for (const [hdrBid, bPreds] of backPreds) {
+    const loopBlocks = collectNaturalLoopBlocks(hdrBid);
+    if (!loopBlocks) continue;
+    const hdrBlk = cfg.blocks.get(hdrBid);
+    if (!hdrBlk) continue;
+    const definedInLoop = new Set();
+    for (const lb of loopBlocks) {
+      const b = cfg.blocks.get(lb);
+      if (!b) continue;
+      for (let ii = 0; ii < b.instructions.length; ii++) {
+        const d = b.instructions[ii].dest;
+        if (d != null) definedInLoop.add(d);
+      }
+    }
+    const regToPhi = new Map();
+    for (let pi = 0; pi < hdrBlk.instructions.length; pi++) {
+      const ins = hdrBlk.instructions[pi];
+      if (ins.op !== OP.PHI) break;
+      if (ins.dest == null) continue;
+      regToPhi.set(ins.dest, ins.dest);
+      if (Array.isArray(ins.incoming)) {
+        for (let ii = 0; ii < ins.incoming.length; ii++) {
+          const inc = ins.incoming[ii];
+          if (inc && bPreds.has(inc.pred) && inc.value != null) {
+            if (!regToPhi.has(inc.value)) regToPhi.set(inc.value, ins.dest);
+          }
+        }
+      }
+    }
+    if (regToPhi.size === 0) continue;
+    const resolveToPhi = (reg) => {
+      if (regToPhi.has(reg)) return regToPhi.get(reg);
+      const d = defs.get(reg);
+      if (!d) return null;
+      if (d.op === OP.UN_OP && d.operator === '+' && regToPhi.has(d.operand)) {
+        return regToPhi.get(d.operand);
+      }
+      if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+        let matched = null;
+        for (let ii = 0; ii < d.incoming.length; ii++) {
+          const v = d.incoming[ii] && d.incoming[ii].value;
+          const vd = v != null ? defs.get(v) : null;
+          const base = (vd && vd.op === OP.UN_OP && vd.operator === '+') ? vd.operand : v;
+          const phi = regToPhi.get(base);
+          if (!phi) return null;
+          if (matched === null) matched = phi;
+          else if (matched !== phi) return null;
+        }
+        return matched;
+      }
+      return null;
+    };
+    const staticSets = new Map();
+    const dynMap = new Map();
+    const recordCmp = (phiReg, boundReg, op) => {
+      const bDef = defs.get(boundReg);
+      if (bDef && bDef.op === OP.CONST && typeof bDef.value === 'number' && Number.isFinite(bDef.value)) {
+        let s = staticSets.get(phiReg);
+        if (!s) { s = new Set(); staticSets.set(phiReg, s); }
+        addOpLandmarks(s, op, bDef.value);
+      } else if (!definedInLoop.has(boundReg)) {
+        let arr = dynMap.get(phiReg);
+        if (!arr) { arr = []; dynMap.set(phiReg, arr); }
+        arr.push({ boundReg, op });
+      }
+    };
+    for (const lb of loopBlocks) {
+      const b = cfg.blocks.get(lb);
+      const term = b && b.terminator;
+      if (!term || term.op !== OP.BRANCH || term.cond == null) continue;
+      if (loopBlocks.has(term.trueTarget) === loopBlocks.has(term.falseTarget)) continue;
+      let condReg = term.cond;
+      let condDef = defs.get(condReg);
+      for (let hops = 0; hops < 2 && condDef && condDef.op === OP.UN_OP && condDef.operator === '!'; hops++) {
+        condReg = condDef.operand;
+        condDef = defs.get(condReg);
+      }
+      if (!condDef || condDef.op !== OP.BIN_OP || !CMP_OPS.has(condDef.operator)) continue;
+      const op = condDef.operator;
+      const lPhi = resolveToPhi(condDef.left);
+      if (lPhi) {
+        recordCmp(lPhi, condDef.right, op);
+      } else {
+        const rPhi = resolveToPhi(condDef.right);
+        if (rPhi) recordCmp(rPhi, condDef.left, FLIP_CMP[op] || op);
+      }
+    }
+    if (staticSets.size > 0 || dynMap.size > 0) {
+      const staticSorted = new Map();
+      for (const [phiReg, set] of staticSets) {
+        staticSorted.set(phiReg, Object.freeze(Array.from(set).sort((x, y) => x - y)));
+      }
+      // Also attach each header PHI's thresholds to its back-edge incoming
+      // registers so `latchJoin` blocks feeding `hdrBid` apply the same landmarks.
+      for (const [aliasReg, phiReg] of regToPhi) {
+        if (aliasReg === phiReg) continue;
+        if (staticSorted.has(phiReg) && !staticSorted.has(aliasReg)) {
+          staticSorted.set(aliasReg, staticSorted.get(phiReg));
+        }
+        if (dynMap.has(phiReg) && !dynMap.has(aliasReg)) {
+          dynMap.set(aliasReg, dynMap.get(phiReg));
+        }
+      }
+      loopThresholds.set(hdrBid, {
+        staticSorted,
+        dynBounds: dynMap.size > 0 ? dynMap : null,
+      });
+    }
+  }
+  const resolveLoopThresholds = (hdrBid, state) => {
+    const spec = loopThresholds.get(hdrBid);
+    if (!spec) return null;
+    if (!spec.dynBounds) return spec.staticSorted;
+    const out = new Map(spec.staticSorted);
+    for (const [phiReg, list] of spec.dynBounds) {
+      const base = spec.staticSorted.get(phiReg);
+      const set = base ? new Set(base) : new Set();
+      let added = false;
+      for (let i = 0; i < list.length; i++) {
+        const { boundReg, op } = list[i];
+        const bv = D.getReg(state, boundReg);
+        if (!bv) continue;
+        if (bv.kind === D.V.CONCRETE && typeof bv.value === 'number' && Number.isFinite(bv.value)) {
+          addOpLandmarks(set, op, bv.value);
+          added = true;
+        } else if (bv.kind === D.V.INTERVAL) {
+          if (Number.isFinite(bv.lo)) { addOpLandmarks(set, op, bv.lo); added = true; }
+          if (Number.isFinite(bv.hi)) { addOpLandmarks(set, op, bv.hi); added = true; }
+        }
+      }
+      if (added) out.set(phiReg, Array.from(set).sort((x, y) => x - y));
+    }
+    return out.size > 0 ? out : null;
+  };
   const universalArrGuardLoops = new Map(); // hdrBid -> { idxReg, lenReg, arrReg, exitBid }
   const universalGuardLoopOfBlock = new Map(); // blockId -> hdrBid[]
   for (const [bid, meta] of exactArrLoops) {
@@ -28121,6 +28313,7 @@ function getFnCfgAnalysis(fn, cfg) {
     pureBackEdgeLatches,
     singleUseReadRegs,
     allLoopBlocks,
+    resolveLoopThresholds,
   };
   _fnCfgAnalysisCache.set(fn, cached);
   return cached;
@@ -28209,6 +28402,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     pureBackEdgeLatches,
     singleUseReadRegs,
     allLoopBlocks,
+    resolveLoopThresholds,
   } = getFnCfgAnalysis(fn, cfg);
   defs._ctx = ctx;
   const isTopFn = !!(module && fn === module.top);
@@ -29252,6 +29446,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
     const profNow = (ctx && ctx.profiler) || null;
     const mergeDiag = profNow ? { reason: null, key: null } : null;
+    const inLoopBlock = allLoopBlocks.has(blockId);
+    let thresholdsByReg = null;
+    if (isWideningJoin) {
+      thresholdsByReg = resolveLoopThresholds(blockId, stamped);
+    } else if (latchJoin && latchHdrBid != null) {
+      thresholdsByReg = resolveLoopThresholds(latchHdrBid, stamped);
+    }
     const { added, variantIdx, variantCapped } = insertVariant(
       blockVariants, blockId, stamped,
       isWideningJoin,
@@ -29269,7 +29470,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ownLoopPhiRegs,
       initialState.heap,
       ctrlLengthRegs,
-      mergeDiag
+      mergeDiag,
+      { inLoopBlock, thresholdsByReg }
     );
 
     if (variantCapped && ctx.assumptions) {
@@ -40730,6 +40932,7 @@ function joinStatesCore(a, b, combine, opts) {
   const db = (opts && (opts.typeDB || opts.db)) || null;
 
   const liveRegs = opts && opts.liveRegs ? opts.liveRegs : null;
+  const thresholdsByReg = (isWidening && opts && opts.thresholdsByReg) ? opts.thresholdsByReg : null;
   let newRegs = overlayFreeze(a.regs);
   if (a.regs !== b.regs) {
     let newRegsOwn = null;
@@ -40743,7 +40946,8 @@ function joinStatesCore(a, b, combine, opts) {
             const va = rawA || bottom();
             const vb = rawB || bottom();
             if (va === vb) return true;
-            const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+            const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+            const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
             if (joined !== va) {
               if (!newRegsOwn) newRegsOwn = new Map();
               newRegsOwn.set(name, joined);
@@ -40755,7 +40959,8 @@ function joinStatesCore(a, b, combine, opts) {
             const va = trieGet(ta, name) || bottom();
             const vb = trieGet(tb, name) || bottom();
             if (va === vb) continue;
-            const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+            const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+            const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
             if (joined !== va) {
               if (!newRegsOwn) newRegsOwn = new Map();
               newRegsOwn.set(name, joined);
@@ -40768,7 +40973,8 @@ function joinStatesCore(a, b, combine, opts) {
       for (const name of regsDelta.keys) {
         const va = overlayGet(a.regs, name) || bottom();
         const vb = overlayGet(b.regs, name) || bottom();
-        const joined = isWidening ? widen(va, vb, db) : combine(va, vb, db);
+        const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+        const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
         if (joined !== va) {
           if (!newRegsOwn) newRegsOwn = new Map();
           newRegsOwn.set(name, joined);
@@ -45833,7 +46039,7 @@ function collapseBucketToOpaque(list, opqTypeName, db) {
   return acc;
 }
 
-function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
+function widenPrimitiveBucket(aList, bList, opqTypeName, db, out, thresholds) {
   if (aList.length === 0 && bList.length === 0) return;
   if (aList.length > 0 && bList.length > 0) {
     const all = aList.concat(bList);
@@ -45862,7 +46068,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
       out.push(acc);
       return;
     }
-    out.push(widen(aAcc, bAcc, db));
+    out.push(widen(aAcc, bAcc, db, null, thresholds));
   } else {
     const only = aList.length > 0 ? aList : bList;
     let hasOpaque = false;
@@ -45879,7 +46085,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
   }
 }
 
-function widen(a, b, db, _memo) {
+function widen(a, b, db, _memo, thresholds) {
   if (a === b) return a;
   if (!a || a.kind === V.BOTTOM) return b;
   if (!b || b.kind === V.BOTTOM) return a;
@@ -45895,8 +46101,11 @@ function widen(a, b, db, _memo) {
 
   // Disjunct widening
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
-    const cachedW = _widenCacheGet(db, a, b);
-    if (cachedW !== undefined) return cachedW;
+    const hasThresholds = !!(thresholds && thresholds.length > 0);
+    if (!hasThresholds) {
+      const cachedW = _widenCacheGet(db, a, b);
+      if (cachedW !== undefined) return cachedW;
+    }
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
@@ -45916,11 +46125,13 @@ function widen(a, b, db, _memo) {
       }
       if (!hasUnabsorbedPrim) {
         const stableRes = mergedIds ? attachMeta(a, mergedIds, null) : a;
-        return _widenCacheSet(db, a, b, _pairSet(memo, a, b, stableRes));
+        const r = _pairSet(memo, a, b, stableRes);
+        return hasThresholds ? r : _widenCacheSet(db, a, b, r);
       }
     }
     if (a.kind !== V.DISJUNCT && isStringPatternOpaque(a) && a.strPattern && leq(b, a, db, memo, true)) {
-      return _widenCacheSet(db, a, b, _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a));
+      const r = _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a);
+      return hasThresholds ? r : _widenCacheSet(db, a, b, r);
     }
     const widenRec = (x, y) => widen(x, y, db, memo);
     const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
@@ -45938,7 +46149,7 @@ function widen(a, b, db, _memo) {
     };
     bucket(aVars, aNums, aBigs, aStrs, aBools);
     bucket(bVars, bNums, bBigs, bStrs, bBools);
-    widenPrimitiveBucket(aNums, bNums, 'Number', db, other);
+    widenPrimitiveBucket(aNums, bNums, 'Number', db, other, thresholds);
     widenPrimitiveBucket(aBigs, bBigs, 'BigInt', db, other);
     widenPrimitiveBucket(aStrs, bStrs, 'String', db, other);
     widenPrimitiveBucket(aBools, bBools, 'Boolean', db, other);
@@ -46212,7 +46423,8 @@ function widen(a, b, db, _memo) {
       }
     }
     const resDisj = attachMeta(disjunct(otherFinal, mergeProvenance(a, b), db, memo), mergedIds, null);
-    return _widenCacheSet(db, a, b, _pairSet(memo, a, b, resDisj));
+    const memoRes = _pairSet(memo, a, b, resDisj);
+    return hasThresholds ? memoRes : _widenCacheSet(db, a, b, memoRes);
   }
 
   // Same-functionId Closure widening
@@ -46309,10 +46521,31 @@ function widen(a, b, db, _memo) {
     const prov = mergeProvenance(a, b);
     const bothInt = aRange.isInt && bRange.isInt;
     if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) return join(a, b);
-    const widenedLo = bRange.lo < aRange.lo ? Number.NEGATIVE_INFINITY : aRange.lo;
-    const widenedHi = bRange.hi > aRange.hi ? Number.POSITIVE_INFINITY : aRange.hi;
+    let widenedLo = aRange.lo;
+    if (bRange.lo < aRange.lo) {
+      widenedLo = Number.NEGATIVE_INFINITY;
+      if (thresholds && thresholds.length > 0) {
+        for (let ti = thresholds.length - 1; ti >= 0; ti--) {
+          const t = thresholds[ti];
+          if (t <= bRange.lo) { widenedLo = t; break; }
+        }
+      }
+    }
+    let widenedHi = aRange.hi;
+    if (bRange.hi > aRange.hi) {
+      widenedHi = Number.POSITIVE_INFINITY;
+      if (thresholds && thresholds.length > 0) {
+        for (let ti = 0; ti < thresholds.length; ti++) {
+          const t = thresholds[ti];
+          if (t >= bRange.hi) { widenedHi = t; break; }
+        }
+      }
+    }
     if (widenedLo === aRange.lo && widenedHi === aRange.hi) return join(a, b);
-    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, bothInt), mergedIds, mergeSanitizedFor(a, b, db));
+    const outInt = bothInt &&
+      (!Number.isFinite(widenedLo) || Number.isInteger(widenedLo)) &&
+      (!Number.isFinite(widenedHi) || Number.isInteger(widenedHi));
+    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, outInt), mergedIds, mergeSanitizedFor(a, b, db));
   }
   if (isNumSide(a) && isNumSide(b)) {
     // One side is Concrete(NaN) and the other is finite number / Interval -> Opaque('Number').

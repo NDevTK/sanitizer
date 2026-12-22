@@ -383,6 +383,75 @@ const tests = [
         'hitting PROMISE_UNWRAP_STEP_LIMIT must preserve remaining taint labels conservatively');
     },
   },
+  {
+    name: 'widening: per-loop threshold widening proves exact loop-exit bounds in O(1) steps and stays sound on non-unit steps',
+    fn: async () => {
+      // Ascending 100k loop: converges without unrolling and proves i === 100000 on exit.
+      const tAscDead = await analyze(
+        'let i = 0; while (i < 100000) { i++; } if (i > 100000) document.body.innerHTML = location.hash;',
+        { z3: false }
+      );
+      assertEqual(tAscDead.partial, false, 'ascending 100k loop must converge');
+      assertEqual(tAscDead.taintFlows.length, 0, 'threshold widening must prove i <= 100000 after while (i < 100000) i++');
+
+      const tAscLive = await analyze(
+        'let i = 0; while (i < 100000) { i++; } if (i === 100000) document.body.innerHTML = location.hash;',
+        { z3: false }
+      );
+      assertEqual(tAscLive.taintFlows.length, 1, 'i === 100000 exit branch must remain reachable');
+
+      // Descending loop: proves i === 0 on exit.
+      const tDescDead = await analyze(
+        'let i = 50; while (i > 0) { i--; } if (i < 0) document.body.innerHTML = location.hash;',
+        { z3: false }
+      );
+      assertEqual(tDescDead.taintFlows.length, 0, 'threshold widening must prove i >= 0 after while (i > 0) i--');
+
+      // Break loop: proves i === 25 on break exit.
+      const tBreakDead = await analyze(
+        'let i = 0; while (true) { i++; if (i === 25) break; } if (i !== 25) document.body.innerHTML = location.hash;',
+        { z3: false }
+      );
+      assertEqual(tBreakDead.taintFlows.length, 0, 'threshold widening must prove i === 25 on break exit');
+
+      // Dynamic loop-invariant bound parameter: proves k === 1000 on exit.
+      const tDynDead = await analyze(
+        'function f(n) { let i = 0; while (i < n) i++; return i; } const k = f(1000); if (k > 1000) document.body.innerHTML = location.hash;',
+        { z3: false }
+      );
+      assertEqual(tDynDead.taintFlows.length, 0, 'dynamic loop-invariant threshold must prove k <= 1000');
+
+      // Soundness check: non-unit step (i += 3) overshoots 10 to 12; i > 10 MUST remain reachable.
+      const tStepSound = await analyze(
+        'let i = 0; while (i < 10) { i += 3; } if (i > 10) document.body.innerHTML = location.hash;',
+        { z3: false }
+      );
+      assertEqual(tStepSound.partial, false, 'non-unit step loop must converge');
+      assertEqual(tStepSound.taintFlows.length, 1, 'threshold widening must stay sound when i += 3 overshoots 10 to 12');
+    },
+  },
+  {
+    name: 'widening: acyclic MAX_BLOCK_VARIANTS coalescing uses joinStates to keep tight bounds instead of jumping to ±Infinity',
+    fn: async () => {
+      const code = [
+        'const s = location.search;',
+        'let a = 0, b = 0, c = 0, d = 0, e = 0;',
+        'if (s.includes("1")) a = 1;',
+        'if (s.includes("2")) b = 2;',
+        'if (s.includes("3")) c = 4;',
+        'if (s.includes("4")) d = 8;',
+        'if (s.includes("5")) e = 16;',
+        'const x = a + b + c + d + e;',
+        'if (x > 100) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      const t = await analyze(code, { z3: false });
+      assertEqual(t.partial, false, '32-path acyclic diamond must finish cleanly');
+      assert(t.assumptions.some(a => a.details && /MAX_BLOCK_VARIANTS/.test(a.details)),
+        '32-path diamond must trigger MAX_BLOCK_VARIANTS coalescing');
+      assertEqual(t.taintFlows.length, 0,
+        'acyclic join-first coalescing must keep x bounded in [0, 31] so x > 100 is dead');
+    },
+  },
 ];
 
 module.exports = { tests };

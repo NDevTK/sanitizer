@@ -2991,7 +2991,7 @@ function collapseBucketToOpaque(list, opqTypeName, db) {
   return acc;
 }
 
-function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
+function widenPrimitiveBucket(aList, bList, opqTypeName, db, out, thresholds) {
   if (aList.length === 0 && bList.length === 0) return;
   if (aList.length > 0 && bList.length > 0) {
     const all = aList.concat(bList);
@@ -3020,7 +3020,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
       out.push(acc);
       return;
     }
-    out.push(widen(aAcc, bAcc, db));
+    out.push(widen(aAcc, bAcc, db, null, thresholds));
   } else {
     const only = aList.length > 0 ? aList : bList;
     let hasOpaque = false;
@@ -3037,7 +3037,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out) {
   }
 }
 
-function widen(a, b, db, _memo) {
+function widen(a, b, db, _memo, thresholds) {
   if (a === b) return a;
   if (!a || a.kind === V.BOTTOM) return b;
   if (!b || b.kind === V.BOTTOM) return a;
@@ -3053,8 +3053,11 @@ function widen(a, b, db, _memo) {
 
   // Disjunct widening
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
-    const cachedW = _widenCacheGet(db, a, b);
-    if (cachedW !== undefined) return cachedW;
+    const hasThresholds = !!(thresholds && thresholds.length > 0);
+    if (!hasThresholds) {
+      const cachedW = _widenCacheGet(db, a, b);
+      if (cachedW !== undefined) return cachedW;
+    }
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
@@ -3074,11 +3077,13 @@ function widen(a, b, db, _memo) {
       }
       if (!hasUnabsorbedPrim) {
         const stableRes = mergedIds ? attachMeta(a, mergedIds, null) : a;
-        return _widenCacheSet(db, a, b, _pairSet(memo, a, b, stableRes));
+        const r = _pairSet(memo, a, b, stableRes);
+        return hasThresholds ? r : _widenCacheSet(db, a, b, r);
       }
     }
     if (a.kind !== V.DISJUNCT && isStringPatternOpaque(a) && a.strPattern && leq(b, a, db, memo, true)) {
-      return _widenCacheSet(db, a, b, _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a));
+      const r = _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a);
+      return hasThresholds ? r : _widenCacheSet(db, a, b, r);
     }
     const widenRec = (x, y) => widen(x, y, db, memo);
     const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
@@ -3096,7 +3101,7 @@ function widen(a, b, db, _memo) {
     };
     bucket(aVars, aNums, aBigs, aStrs, aBools);
     bucket(bVars, bNums, bBigs, bStrs, bBools);
-    widenPrimitiveBucket(aNums, bNums, 'Number', db, other);
+    widenPrimitiveBucket(aNums, bNums, 'Number', db, other, thresholds);
     widenPrimitiveBucket(aBigs, bBigs, 'BigInt', db, other);
     widenPrimitiveBucket(aStrs, bStrs, 'String', db, other);
     widenPrimitiveBucket(aBools, bBools, 'Boolean', db, other);
@@ -3370,7 +3375,8 @@ function widen(a, b, db, _memo) {
       }
     }
     const resDisj = attachMeta(disjunct(otherFinal, mergeProvenance(a, b), db, memo), mergedIds, null);
-    return _widenCacheSet(db, a, b, _pairSet(memo, a, b, resDisj));
+    const memoRes = _pairSet(memo, a, b, resDisj);
+    return hasThresholds ? memoRes : _widenCacheSet(db, a, b, memoRes);
   }
 
   // Same-functionId Closure widening
@@ -3467,10 +3473,31 @@ function widen(a, b, db, _memo) {
     const prov = mergeProvenance(a, b);
     const bothInt = aRange.isInt && bRange.isInt;
     if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) return join(a, b);
-    const widenedLo = bRange.lo < aRange.lo ? Number.NEGATIVE_INFINITY : aRange.lo;
-    const widenedHi = bRange.hi > aRange.hi ? Number.POSITIVE_INFINITY : aRange.hi;
+    let widenedLo = aRange.lo;
+    if (bRange.lo < aRange.lo) {
+      widenedLo = Number.NEGATIVE_INFINITY;
+      if (thresholds && thresholds.length > 0) {
+        for (let ti = thresholds.length - 1; ti >= 0; ti--) {
+          const t = thresholds[ti];
+          if (t <= bRange.lo) { widenedLo = t; break; }
+        }
+      }
+    }
+    let widenedHi = aRange.hi;
+    if (bRange.hi > aRange.hi) {
+      widenedHi = Number.POSITIVE_INFINITY;
+      if (thresholds && thresholds.length > 0) {
+        for (let ti = 0; ti < thresholds.length; ti++) {
+          const t = thresholds[ti];
+          if (t >= bRange.hi) { widenedHi = t; break; }
+        }
+      }
+    }
     if (widenedLo === aRange.lo && widenedHi === aRange.hi) return join(a, b);
-    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, bothInt), mergedIds, mergeSanitizedFor(a, b, db));
+    const outInt = bothInt &&
+      (!Number.isFinite(widenedLo) || Number.isInteger(widenedLo)) &&
+      (!Number.isFinite(widenedHi) || Number.isInteger(widenedHi));
+    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, outInt), mergedIds, mergeSanitizedFor(a, b, db));
   }
   if (isNumSide(a) && isNumSide(b)) {
     // One side is Concrete(NaN) and the other is finite number / Interval -> Opaque('Number').
