@@ -944,22 +944,97 @@ const CONSUMER_CASES = [
 // 4. Optional cached real-world corpus scale checks (--corpus)
 // ---------------------------------------------------------------------------
 
+function buildCorpusHtml(bodyHtml, libFile, appJs) {
+  return '<!doctype html><html><body>' + bodyHtml +
+    '<script src="' + libFile + '"></script>' +
+    '<script>' + appJs + '</script>' +
+    '</body></html>';
+}
+
 const CORPUS_CASES = [
-  {
-    id: 'corpus-jquery-3.7.1-html-sink',
-    bundle: 'jquery.min.js',
-    snippet: '\n$("#out").html(location.hash.slice(1));\n',
-    expectedMinFlows: 1,
-    allowPartial: true,
-    budget: { timeoutMs: 30000 },
-  },
   {
     id: 'corpus-lodash-4.17.21-escape-tn',
     bundle: 'lodash.min.js',
-    snippet: '\nvar bio = new URLSearchParams(location.search).get("bio") || "";\ndocument.getElementById("out").innerHTML = _.escape(bio);\n',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = _.escape(location.hash.slice(1));',
     expectedMaxFlows: 0,
+    allowPartial: false,
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const appCall = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'escape');
+      if (!appCall) return 'app script on index.html did not invoke _.escape (vacuous)';
+      const ih = trace.innerHtmlAssignments.find(a => a.location && a.location.file === 'index.html');
+      if (!ih) return 'app innerHTML assignment on index.html not reached (vacuous)';
+      const hasUrlTaint = ih.value && ih.value.labels && ih.value.labels.has('url');
+      if (!hasUrlTaint) return 'innerHTML value lost url taint label before sanitization check (vacuous)';
+      return null;
+    },
+  },
+  {
+    id: 'corpus-lodash-4.17.21-trim-tp',
+    bundle: 'lodash.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = _.trim(location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html');
+      return hit ? null : 'expected innerHTML taint flow on index.html';
+    },
+  },
+  {
+    id: 'corpus-jquery-3.7.1-text-tn',
+    bundle: 'jquery.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: '$("#out").text(location.hash.slice(1));',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const appTextCall = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'text');
+      if (!appTextCall) return 'app script on index.html did not invoke .text() (vacuous)';
+      const mut = trace.domMutations.some(m =>
+        m.kind === 'textContent' && m.target && m.target.domCell === 'dom:getElementById(out)' &&
+        m.site && m.site.file === 'jquery.min.js'
+      );
+      return mut ? null : 'jQuery .text() did not reach textContent DOM mutation on #out (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-jquery-3.7.1-attr-href-tp',
+    bundle: 'jquery.min.js',
+    bodyHtml: '<a id="link"></a>',
+    appJs: '$("#link").attr("href", location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'url' && f.sink.prop === 'setAttribute(href)' &&
+        f.sink.location && f.sink.location.file === 'jquery.min.js'
+      );
+      return hit ? null : 'expected setAttribute(href) url flow inside jquery.min.js';
+    },
+  },
+  {
+    id: 'corpus-jquery-3.7.1-html-tp',
+    bundle: 'jquery.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: '$("#out").html(location.hash.slice(1));',
+    expectedMinFlows: 1,
+    // Top-level $("#out").html(...) completes and traces both innerHTML and
+    // DOMEval script-execution sinks; post-top-level delegated event callback
+    // fixpoint remains bounded by timeoutMs.
     allowPartial: true,
-    budget: { timeoutMs: 30000 },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'jquery.min.js'
+      );
+      return hit ? null : 'expected innerHTML html flow inside jquery.min.js';
+    },
   },
 ];
 
@@ -1064,9 +1139,13 @@ async function main() {
         if (!wantJson) console.log('SKIP ' + c.id + ' (not cached in jsanalyze/.corpus/)');
         continue;
       }
-      const code = fs.readFileSync(p, 'utf8') + c.snippet;
+      const libSrc = fs.readFileSync(p, 'utf8');
+      const files = {
+        'index.html': buildCorpusHtml(c.bodyHtml, c.bundle, c.appJs),
+        [c.bundle]: libSrc,
+      };
       const t0 = Date.now();
-      const trace = await api.analyze(code, { z3: false, budget: c.budget });
+      const trace = await api.analyze(files, { budget: c.budget });
       const ms = Date.now() - t0;
       const rss = process.memoryUsage().rss;
       if (rss > peakRssBytes) peakRssBytes = rss;
@@ -1079,6 +1158,10 @@ async function main() {
       }
       if (!c.allowPartial && trace.partial) {
         err = (err ? err + '; ' : '') + 'unexpected partial=true';
+      }
+      if (!err && typeof c.verify === 'function') {
+        const vErr = c.verify(trace);
+        if (vErr) err = vErr;
       }
       if (err) corpusFailures++;
       corpusResults.push({
