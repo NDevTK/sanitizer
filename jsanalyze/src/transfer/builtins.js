@@ -21,6 +21,9 @@ const { createObjectProtoMeta } = require('./builtins/object-proto.js');
 const { createObjectReflectProto } = require('./builtins/object-reflect.js');
 const { createCollectionBuiltins } = require('./builtins/collections.js');
 const { createWebBuiltins } = require('./builtins/web.js');
+const { createStringRegexpHelpers } = require('./builtins/string-regexp-helpers.js');
+const { createStringReplaceBuiltins } = require('./builtins/string-replace.js');
+const { createStringMatchBuiltins } = require('./builtins/string-match.js');
 const { createStringRegexpBuiltins } = require('./builtins/string-regexp.js');
 const { getFunctionById } = require('./primitives.js');
 const { refineClosureCellIfRead } = require('../worklist/refine.js');
@@ -52,7 +55,10 @@ function createBuiltins(deps) {
   const _objProto = createObjectProtoMeta(baseDeps, _objDesc);
   const _objReflect = createObjectReflectProto(baseDeps, _objDesc, _objProto);
   const _collections = createCollectionBuiltins(baseDeps);
-  const _stringRegexp = createStringRegexpBuiltins(baseDeps);
+  const _stringRegexpHelpers = createStringRegexpHelpers(baseDeps);
+  const _stringReplace = createStringReplaceBuiltins(baseDeps, _stringRegexpHelpers);
+  const _stringMatch = createStringMatchBuiltins(baseDeps, _stringRegexpHelpers);
+  const _stringRegexp = createStringRegexpBuiltins(baseDeps, _stringRegexpHelpers, _stringReplace, _stringMatch);
 
   async function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (tv.kind !== D.V.OBJECT || !tv.objId) return null;

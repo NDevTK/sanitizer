@@ -1,0 +1,994 @@
+// transfer/builtins/string-replace.js — String.prototype.replace & replaceAll
+// builtin transfer handlers (string, RegExp, and callback replacers with sound
+// sanitizer fact propagation). Strictly iterative, catch-free.
+
+'use strict';
+
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const TF = require('../../taint-facts.js');
+const RX = require('../../regex.js');
+const { effectSummaryOf, snapshotEpochs, epochsChanged } = require('../effects.js');
+const { getFunctionById } = require('../primitives.js');
+const { checkBudget } = require('../../pipeline/context.js');
+
+function createStringReplaceBuiltins(deps, helpers) {
+  const {
+    mergeLabelSets,
+    unwrapPromiseValue,
+    collectReachableHeapTaint,
+    coerceObjectToPrimitive,
+    formulaForValue,
+    writeHeapCell,
+    invokeCalleeValue,
+    siteObjId,
+    markMayThrow,
+    isCallableValue,
+  } = deps;
+  const {
+    isSymbolValue,
+    optionalCaptureGroupIndices,
+    preserveExactExclusionsOnReplace,
+    coerceStringArgForNoOp,
+    nativeRegexFor,
+    regexValueOf,
+    collectRegExpHeapCells,
+    updateRegExpCellLastIndex,
+    singleCharSetOf,
+  } = helpers;
+
+  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    // --- 9b. String.prototype.replace / replaceAll ---
+    //
+    // Sanitizer facts of the result are derived by `TF.replaceFacts` from
+    // what the pattern provably removes (every occurrence of a set of
+    // single characters) and what the replacement text re-introduces. A
+    // replace that puts `<` back (`.replace(/&lt;/g, '<')`) loses the
+    // "no `<`" fact; anything this code cannot classify falls through to
+    // the generic call path, which drops all facts.
+    if ((m === 'replace' || m === 'replaceAll') &&
+        (tv.typeName === 'String' ||
+         (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') ||
+         (tv.kind === D.V.ONE_OF && tv.typeName === 'string' && Array.isArray(tv.values) && tv.values.length > 0))) {
+      const patArg = unwrapPromiseValue(effectiveArgs[0]);
+      const replArg = unwrapPromiseValue(effectiveArgs[1]);
+      const heapReEntries = patArg ? collectRegExpHeapCells(state, patArg) : null;
+      const hasHeapRePat = !!heapReEntries;
+      if (hasHeapRePat) {
+        state = updateRegExpCellLastIndex(ctx, state, patArg, m, weak, loc);
+      }
+      const patReValue = regexValueOf(patArg);
+      const patParsed = patReValue ? RX.parseValue(patReValue) : null;
+      const reInfo = patParsed && patParsed.source
+        ? { pattern: patParsed.source.pattern, flags: patParsed.source.flags }
+        : null;
+      if (m === 'replaceAll') {
+        if (reInfo && reInfo.flags.indexOf('g') === -1) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (heapReEntries) {
+          const allNonGlobal = heapReEntries.every(e =>
+            e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+            e.cell.fields.global.value === false
+          );
+          if (allNonGlobal) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          const anyNonGlobal = heapReEntries.some(e =>
+            !(e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+              e.cell.fields.global.value === true)
+          );
+          if (anyNonGlobal) state = markMayThrow(state);
+        }
+      }
+      const reOk = !!(patParsed && patParsed.ok);
+      const patIsString = !!(patArg && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string');
+      const patReTampered = !!(patReValue && ctx.tamper.receivers && ctx.tamper.receivers.has(patReValue));
+      const tvFacts = TF.factsOfValue(tv);
+      const tvTainted = !!(tv.labels && tv.labels.size > 0);
+      // Concrete receiver + concrete string/RegExp pattern:
+      //   1. If pattern does NOT match `tv.value`, run `ToString(replArg)` when
+      //      non-callable (ECMA-262 evaluates it before matching) and return `tv`
+      //      unchanged even when `replArg` is Opaque (e.g. `"https://a/b".replace(/^\/\//, proto + "//")`).
+      //   2. If pattern matches and `replArg` is also a concrete string, fold directly.
+      const replIsCallable = !!(replArg && replArg.kind !== D.V.BOTTOM && isCallableValue(ctx, replArg));
+      if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' && patArg) {
+        if (patIsString) {
+          if (tv.value.indexOf(patArg.value) === -1) {
+            if (!replIsCallable && replArg) {
+              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+              state = rc.state;
+              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+            }
+            return { state, value: tv };
+          }
+          if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
+            const folded = m === 'replaceAll'
+              ? tv.value.replaceAll(patArg.value, replArg.value)
+              : tv.value.replace(patArg.value, replArg.value);
+            const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+            return { state, value: D.concrete(folded, 'string', loc, outLbls) };
+          }
+          if (replIsCallable) {
+            const matches = [];
+            const needle = patArg.value;
+            const src = tv.value;
+            if (needle.length === 0) {
+              if (m === 'replaceAll') {
+                for (let p = 0; p <= src.length; p++) matches.push({ text: '', index: p });
+              } else {
+                matches.push({ text: '', index: 0 });
+              }
+            } else {
+              let pos = 0;
+              while (pos <= src.length) {
+                const idx = src.indexOf(needle, pos);
+                if (idx === -1) break;
+                matches.push({ text: needle, index: idx });
+                if (m !== 'replaceAll') break;
+                pos = idx + needle.length;
+              }
+            }
+            let curState = state;
+            let outStr = '';
+            let lastEnd = 0;
+            let exact = true;
+            let outLbls = tv.labels;
+            let anyMayThrow = false;
+            const undefVal = D.concrete(undefined, undefined, loc);
+            for (let mi = 0; mi < matches.length; mi++) {
+              const mt = matches[mi];
+              const cbArgs = [
+                D.concrete(mt.text, 'string', loc, tv.labels),
+                D.concrete(mt.index, 'number', loc),
+                tv,
+              ];
+              const savedCbThrew = ctx.step.instrThrew;
+              ctx.step.instrThrew = false;
+              const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
+              const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+              ctx.step.instrThrew = savedCbThrew;
+              curState = r.state;
+              if (cbThrew) {
+                return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
+              }
+              if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
+              const rv = r.value;
+              if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') {
+                return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
+              if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
+                outStr += src.slice(lastEnd, mt.index) + String(rv.value);
+                lastEnd = mt.index + mt.text.length;
+              } else {
+                exact = false;
+              }
+            }
+            if (anyMayThrow) curState = markMayThrow(curState);
+            if (exact) {
+              outStr += src.slice(lastEnd);
+              return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
+            }
+            return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
+          }
+        } else if (patReValue && !patReTampered) {
+          const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
+          if (reObj && !(reObj.sticky && !reObj.global)) {
+            const matched = reObj.test(tv.value);
+            reObj.lastIndex = 0;
+            if (!matched) {
+              if (!replIsCallable && replArg) {
+                const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+                state = rc.state;
+                if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+              }
+              return { state, value: tv };
+            }
+            if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+                (m === 'replace' || reInfo.flags.indexOf('g') !== -1)) {
+              const folded = tv.value.replace(reObj, replArg.value);
+              reObj.lastIndex = 0;
+              const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+              return { state, value: D.concrete(folded, 'string', loc, outLbls) };
+            }
+            if (replIsCallable && (m === 'replace' || reObj.global)) {
+              const src = tv.value;
+              const matches = [];
+              reObj.lastIndex = 0;
+              if (reObj.global) {
+                const unicodeMode = !!(reObj.unicode || reObj.unicodeSets);
+                let mt;
+                while ((mt = reObj.exec(src)) !== null) {
+                  matches.push(mt);
+                  if (mt[0].length === 0) {
+                    const cp = unicodeMode ? src.codePointAt(reObj.lastIndex) : undefined;
+                    reObj.lastIndex += (cp !== undefined && cp > 0xffff) ? 2 : 1;
+                    if (reObj.lastIndex > src.length) break;
+                  }
+                }
+              } else {
+                const mt = reObj.exec(src);
+                if (mt) matches.push(mt);
+              }
+              reObj.lastIndex = 0;
+              let curState = state;
+              let outStr = '';
+              let lastEnd = 0;
+              let exact = true;
+              let outLbls = tv.labels;
+              let anyMayThrow = false;
+              const undefVal = D.concrete(undefined, undefined, loc);
+              for (let mi = 0; mi < matches.length; mi++) {
+                const mt = matches[mi];
+                const cbArgs = [D.concrete(mt[0], 'string', loc, tv.labels)];
+                for (let gi = 1; gi < mt.length; gi++) {
+                  cbArgs.push(mt[gi] === undefined ? undefVal : D.concrete(mt[gi], 'string', loc, tv.labels));
+                }
+                cbArgs.push(D.concrete(mt.index, 'number', loc), tv);
+                if (mt.groups) {
+                  const gId = siteObjId(ctx, curState, instr, 'rcbg');
+                  const gFields = Object.create(null);
+                  for (const [gn, gv] of Object.entries(mt.groups)) {
+                    gFields[gn] = gv === undefined ? undefVal : D.concrete(gv, 'string', loc, tv.labels);
+                  }
+                  curState = writeHeapCell(curState, gId, Object.freeze({
+                    kind: 'object',
+                    fields: Object.freeze(gFields),
+                    proto: null,
+                    typeName: null,
+                    origin: null,
+                  }));
+                  cbArgs.push(D.objectRef(gId, null, loc));
+                }
+                const savedCbThrew = ctx.step.instrThrew;
+                ctx.step.instrThrew = false;
+                const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
+                const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+                ctx.step.instrThrew = savedCbThrew;
+                curState = r.state;
+                if (cbThrew) {
+                  return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
+                }
+                if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
+                const rv = r.value;
+                if (rv && ((rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') ||
+                    (rv.kind === D.V.OPAQUE && rv.typeName === 'Symbol'))) {
+                  return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
+                if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
+                  outStr += src.slice(lastEnd, mt.index) + String(rv.value);
+                  lastEnd = mt.index + mt[0].length;
+                } else {
+                  exact = false;
+                }
+              }
+              if (anyMayThrow) curState = markMayThrow(curState);
+              if (exact) {
+                outStr += src.slice(lastEnd);
+                return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
+              }
+              return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
+            }
+          }
+        }
+      }
+
+      if (tv.kind === D.V.ONE_OF && tv.typeName === 'string' && Array.isArray(tv.values) &&
+          tv.values.length > 0 && tv.values.every(s => typeof s === 'string') && patArg && !replIsCallable) {
+        const outChain = [];
+        if (tv.assumptionIds) for (const id of tv.assumptionIds) if (outChain.indexOf(id) < 0) outChain.push(id);
+        if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) if (outChain.indexOf(id) < 0) outChain.push(id);
+        if (patIsString) {
+          if (tv.values.every(s => s.indexOf(patArg.value) === -1)) {
+            if (replArg) {
+              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+              state = rc.state;
+              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+            }
+            return { state, value: tv };
+          }
+          if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
+            const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+            const foldedVals = tv.values.map(s => {
+              const folded = m === 'replaceAll'
+                ? s.replaceAll(patArg.value, replArg.value)
+                : s.replace(patArg.value, replArg.value);
+              let cv = D.concrete(folded, 'string', loc, outLbls);
+              if (outChain.length > 0) cv = D.withAssumptionIds(cv, outChain);
+              return cv;
+            });
+            return { state, value: D.joinMany(foldedVals, ctx.typeDB) };
+          }
+        } else if (patReValue && !patReTampered && (m === 'replace' || (reInfo && reInfo.flags.indexOf('g') !== -1))) {
+          let allChecked = true;
+          let anyMatched = false;
+          const reObjs = [];
+          for (let i = 0; i < tv.values.length; i++) {
+            const reObj = nativeRegexFor(ctx, patReValue, tv.values[i], loc);
+            if (!reObj || (reObj.sticky && !reObj.global)) { allChecked = false; break; }
+            const matched = reObj.test(tv.values[i]);
+            reObj.lastIndex = 0;
+            if (matched) anyMatched = true;
+            reObjs.push(reObj);
+          }
+          if (allChecked) {
+            if (!anyMatched) {
+              if (replArg) {
+                const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+                state = rc.state;
+                if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+              }
+              return { state, value: tv };
+            }
+            if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
+              const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+              const foldedVals = tv.values.map((s, idx) => {
+                const folded = s.replace(reObjs[idx], replArg.value);
+                reObjs[idx].lastIndex = 0;
+                let cv = D.concrete(folded, 'string', loc, outLbls);
+                if (outChain.length > 0) cv = D.withAssumptionIds(cv, outChain);
+                return cv;
+              });
+              return { state, value: D.joinMany(foldedVals, ctx.typeDB) };
+            }
+          }
+        }
+      }
+
+      // The exact literal text a regex matches when it is a plain
+      // character sequence (no alternation, classes or quantifiers).
+      const literalOfRegex = () => {
+        if (!reOk) return null;
+        let node = patParsed.ast;
+        while (node.type === 'group' && !node.capture) node = node.body;
+        const items = node.type === 'seq' ? node.items : [node];
+        let out = '';
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].type !== 'char') return null;
+          out += String.fromCodePoint(items[i].cp);
+        }
+        return out.length > 0 ? out : null;
+      };
+
+      let tvStaticPrefix = (tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix)
+        ? tv.strPattern.prefix
+        : ((tv.formula && typeof tv.formula.expr === 'string') ? SMT.extractStaticPrefix(tv.formula.expr) : '');
+      if (!tvStaticPrefix && tv.kind === D.V.ONE_OF && tv.typeName === 'string' &&
+          Array.isArray(tv.values) && tv.values.length > 0 && tv.values.every(s => typeof s === 'string')) {
+        let pre = tv.values[0];
+        for (let i = 1; i < tv.values.length && pre.length > 0; i++) {
+          const s = tv.values[i];
+          let k = 0;
+          const lim = Math.min(pre.length, s.length);
+          while (k < lim && pre.charCodeAt(k) === s.charCodeAt(k)) k++;
+          pre = pre.slice(0, k);
+        }
+        tvStaticPrefix = pre;
+      }
+      const regexLiteral = literalOfRegex();
+      // Sound no-op short-circuit for anchored-prefix regexes on strings with a
+      // known static prefix (e.g. `("https://api.example.com/" + q).replace(/^\/\//, proto + "//")`):
+      // if the prefix already disagrees with `^LIT`, the pattern can never match.
+      // Respect `/iu`/`/iv` Unicode case folding (e.g. `\u017f` 'ſ' -> 's', `\u212a` 'K' -> 'k').
+      if (tvStaticPrefix && reOk && !patParsed.flags.m) {
+        const alts = RX.topAlternatives(patParsed.ast, patParsed.flags);
+        if (alts.length === 1 && alts[0].start && !alts[0].end) {
+          const ci = patParsed.flags.i;
+          const unicodeFold = ci && (patParsed.flags.u || patParsed.flags.v);
+          const lang = RX.enumerateLanguage(alts[0].body, unicodeFold ? RX.REGEX_FINITE_LANGUAGE_LIMIT : 1, unicodeFold ? patParsed.flags : undefined);
+          let provablyDisagrees = false;
+          if (unicodeFold) {
+            if (lang && lang.length > 0 && lang.every(lit => tvStaticPrefix.length >= lit.length && !tvStaticPrefix.startsWith(lit))) {
+              provablyDisagrees = true;
+            }
+          } else {
+            const anchoredLit = lang && lang.length === 1 ? lang[0] : null;
+            if (anchoredLit && tvStaticPrefix.length >= anchoredLit.length) {
+              const head = tvStaticPrefix.slice(0, anchoredLit.length);
+              const asciiSafe = !ci || (/^[\x00-\x7f]*$/.test(head) && /^[\x00-\x7f]*$/.test(anchoredLit));
+              if (asciiSafe) {
+                const hCmp = ci ? head.toLowerCase() : head;
+                const lCmp = ci ? anchoredLit.toLowerCase() : anchoredLit;
+                if (hCmp !== lCmp) provablyDisagrees = true;
+              }
+            }
+          }
+          if (provablyDisagrees) {
+            if (!replIsCallable && replArg) {
+              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
+              state = rc.state;
+              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
+            }
+            return { state, value: tv };
+          }
+        }
+      }
+      // "Every occurrence is replaced": `replaceAll(string)` or a global,
+      // NON-sticky regex. With `y` matching stops at the first position
+      // where the pattern fails, so the remainder is left untouched.
+      const isGlobalReplace = (m === 'replaceAll' && patIsString) ||
+        (reOk && patParsed.flags.g && !patParsed.flags.y);
+      const caseSensitive = !reOk || !patParsed.flags.i;
+      const replIsCleanString = !!(replArg && replArg.kind === D.V.CONCRETE &&
+        typeof replArg.value === 'string' &&
+        (!replArg.labels || replArg.labels.size === 0));
+      const preservedExactSan = (replIsCleanString && !patReTampered && tv.kind !== D.V.CONCRETE)
+        ? preserveExactExclusionsOnReplace(tv.sanitizedFor, patIsString, reOk, patParsed, replArg.value)
+        : null;
+
+      if (isGlobalReplace && replArg && replArg.kind !== D.V.BOTTOM) {
+        const literalNeedle = (m === 'replaceAll' && patIsString) ? patArg.value : regexLiteral;
+        const replNoDollar = replIsCleanString && replArg.value.indexOf('$') === -1;
+
+        // Branch A: global single literal (`s.replace(/</g, "&lt;")` or `s.replaceAll("<", "&lt;")`).
+        if (literalNeedle !== null && literalNeedle.length > 0 &&
+            (caseSensitive || literalNeedle.toLowerCase() === literalNeedle.toUpperCase()) &&
+            replNoDollar) {
+          const replStr = replArg.value;
+          const labels = tv.labels || D.EMPTY_LABELS;
+          const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+          let outVal = null;
+          if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+            outVal = D.concrete(tv.value.split(literalNeedle).join(replStr), 'string', loc, labels);
+            if (chainIds.length > 0) outVal = D.withAssumptionIds(outVal, chainIds);
+          } else {
+            outVal = D.opaque(chainIds, 'String', loc, labels);
+            if (tv.strPattern && (tv.strPattern.prefix || tv.strPattern.suffix)) {
+              const pre = tv.strPattern.prefix || '';
+              const suf = tv.strPattern.suffix || '';
+              let nextPre = '';
+              let nextSuf = '';
+              if (literalNeedle.length === 1) {
+                nextPre = pre ? pre.split(literalNeedle).join(replStr) : '';
+                nextSuf = suf ? suf.split(literalNeedle).join(replStr) : '';
+              } else {
+                // Multi-char needle: trim any trailing chars of `pre` that form a
+                // non-empty proper prefix of `literalNeedle` (could straddle into tail).
+                let safePreLen = pre.length;
+                for (let k = Math.min(pre.length, literalNeedle.length - 1); k >= 1; k--) {
+                  if (pre.endsWith(literalNeedle.slice(0, k))) {
+                    safePreLen = pre.length - k;
+                    break;
+                  }
+                }
+                if (safePreLen > 0) nextPre = pre.slice(0, safePreLen).split(literalNeedle).join(replStr);
+                let safeSufStart = 0;
+                for (let k = Math.min(suf.length, literalNeedle.length - 1); k >= 1; k--) {
+                  if (suf.startsWith(literalNeedle.slice(literalNeedle.length - k))) {
+                    safeSufStart = k;
+                    break;
+                  }
+                }
+                if (safeSufStart < suf.length) nextSuf = suf.slice(safeSufStart).split(literalNeedle).join(replStr);
+              }
+              if (nextPre || nextSuf) {
+                outVal = Object.freeze(Object.assign({}, outVal, {
+                  strPattern: Object.freeze({ prefix: nextPre, suffix: nextSuf }),
+                }));
+              }
+            }
+            const recvF = formulaForValue(ctx, tv, loc);
+            if (recvF && recvF.expr && recvF.stringResult) {
+              const repF = SMT.mkReplaceAll(recvF, SMT.mkConst(literalNeedle), SMT.mkConst(replStr));
+              if (repF && !repF.incompatible) outVal = D.withFormula(outVal, repF);
+            }
+          }
+          let outFacts = labels.size > 0
+            ? TF.replaceFacts(tvFacts, literalNeedle.length === 1 ? literalNeedle : null, [replStr], true)
+            : null;
+          if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+          if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
+          return { state, value: outVal };
+        }
+
+        // Branch B: global single-character class (`s.replace(/[<>&"']/g, c => map[c])`,
+        // `s.replace(/[\r\n]/g, '')`). A callback replacement is invoked once per
+        // class character with the arguments the runtime passes — the matched
+        // character, an UNKNOWN offset and the subject — so a callback whose
+        // result depends on the offset is not mistaken for an escaper.
+        // (`singleCharSetOf` already closes the class under the `i` flag.)
+        const classInfo = (reOk && literalNeedle === null) ? singleCharSetOf(patParsed) : null;
+        const classStr = classInfo ? classInfo.chars : null;
+        const classIsEscaperLike = classStr !== null &&
+          TF.CHAR_TOKENS.some(c => classStr.indexOf(c) !== -1);
+        if (classStr !== null && classStr.length > 0 &&
+            (replNoDollar || (replArg.kind === D.V.CLOSURE && classIsEscaperLike))) {
+          const replByChar = new Map();          // char -> string[] of possible replacements
+          let allKnown = true;
+          let postCbState = state;
+          if (replNoDollar) {
+            for (const ch of classStr) replByChar.set(ch, [replArg.value]);
+          } else {
+            const replFn = replArg.functionId
+              ? getFunctionById(ctx.module, replArg.functionId)
+              : null;
+            const replEff = replFn ? effectSummaryOf(ctx, replFn) : null;
+            if (replEff && (replEff.writesGlobalHeap || replEff.writesClosureSlots)) {
+              // Statically known to mutate globals or captured closure slots:
+              // fast-reject without pretending it is a pure per-char escaper.
+              allKnown = false;
+            } else {
+              const baseRegs = D.overlayFlatten(state.regs);
+              const baseHeap = D.overlayFlatten(state.heap);
+              const callbackMutated = (afterState, preEp) => {
+                if (epochsChanged(preEp, snapshotEpochs(ctx))) return true;
+                if (state.regs !== afterState.regs) {
+                  for (const [k, bv] of baseRegs) {
+                    if (D.overlayGet(afterState.regs, k) !== bv) return true;
+                  }
+                }
+                if (state.heap !== afterState.heap) {
+                  for (const [k, bc] of baseHeap) {
+                    if (D.overlayGet(afterState.heap, k) !== bc) return true;
+                  }
+                  const aHeap = D.overlayFlatten(afterState.heap);
+                  for (const [k] of aHeap) {
+                    if (!baseHeap.has(k) && (k.startsWith('dom:') || k.startsWith('env:'))) return true;
+                  }
+                }
+                return false;
+              };
+              let curState = state;
+              for (const ch of classStr) {
+                const preEp = snapshotEpochs(ctx);
+                const chVal = D.concrete(ch, 'string', loc);
+                const cbArgs = [chVal];
+                for (let gi = 0; gi < classInfo.captureCount; gi++) cbArgs.push(chVal);
+                cbArgs.push(D.interval(0, Infinity, loc, undefined, true), tv);
+                if (classInfo.namedGroups.length > 0) {
+                  const gId = siteObjId(ctx, curState, instr, 'rg:' + ch.codePointAt(0));
+                  const gFields = Object.create(null);
+                  for (let ni = 0; ni < classInfo.namedGroups.length; ni++) {
+                    gFields[classInfo.namedGroups[ni]] = chVal;
+                  }
+                  curState = writeHeapCell(curState, gId, Object.freeze({
+                    kind: 'object',
+                    fields: Object.freeze(gFields),
+                    proto: null,
+                    typeName: null,
+                    origin: null,
+                  }));
+                  cbArgs.push(D.objectRef(gId, null, loc));
+                }
+                const r = await invokeCalleeValue(
+                  ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+                  cbArgs, loc
+                );
+                curState = r.state;
+                if (callbackMutated(curState, preEp)) {
+                  // Stateful callback (e.g. counter/flag toggling after the
+                  // first match): cannot be certified as a pure per-character
+                  // escaper; fall through to the conservative callback path.
+                  allKnown = false;
+                  break;
+                }
+                const rv = r.value;
+                const variants = (rv && rv.kind !== D.V.BOTTOM && !(rv.labels && rv.labels.size > 0))
+                  ? D.disjunctVariants(rv) : [];
+                const texts = [];
+                for (const v of variants) {
+                  if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') texts.push(v.value);
+                  else if (v && v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.every(x => typeof x === 'string')) {
+                    for (const x of v.values) texts.push(x);
+                  } else { texts.length = 0; break; }
+                }
+                if (variants.length === 0 || texts.length === 0) {
+                  allKnown = false;
+                  break;
+                }
+                replByChar.set(ch, texts);
+              }
+              postCbState = curState;
+            }
+          }
+          if (allKnown) {
+            state = postCbState;
+            const labels = tv.labels || D.EMPTY_LABELS;
+            const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+            let single = true;
+            const allRepls = [];
+            for (const texts of replByChar.values()) {
+              if (texts.length !== 1 || !texts.every(t => t === texts[0])) single = false;
+              for (const t of texts) if (allRepls.indexOf(t) === -1) allRepls.push(t);
+            }
+            const mapSingleCharClass = (s) => {
+              let res = '';
+              if (patParsed.flags.u || patParsed.flags.v) {
+                for (const ch of s) res += replByChar.has(ch) ? replByChar.get(ch)[0] : ch;
+              } else {
+                for (let ci = 0; ci < s.length; ci++) {
+                  const ch = s[ci];
+                  res += replByChar.has(ch) ? replByChar.get(ch)[0] : ch;
+                }
+              }
+              return res;
+            };
+            let outVal = null;
+            if (single && tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
+              outVal = D.concrete(mapSingleCharClass(tv.value), 'string', loc, labels);
+              if (chainIds.length > 0) outVal = D.withAssumptionIds(outVal, chainIds);
+            } else if (single && tv.kind === D.V.ONE_OF && tv.typeName === 'string' &&
+                Array.isArray(tv.values) && tv.values.length > 0 && tv.values.every(s => typeof s === 'string')) {
+              const mappedVals = tv.values.map(s => {
+                let cv = D.concrete(mapSingleCharClass(s), 'string', loc, labels);
+                if (chainIds.length > 0) cv = D.withAssumptionIds(cv, chainIds);
+                return cv;
+              });
+              outVal = D.joinMany(mappedVals, ctx.typeDB);
+            } else {
+              outVal = D.opaque(chainIds, 'String', loc, labels);
+              if (single && tv.strPattern && (tv.strPattern.prefix || tv.strPattern.suffix)) {
+                const nextPre = tv.strPattern.prefix ? mapSingleCharClass(tv.strPattern.prefix) : '';
+                const nextSuf = tv.strPattern.suffix ? mapSingleCharClass(tv.strPattern.suffix) : '';
+                if (nextPre || nextSuf) {
+                  outVal = Object.freeze(Object.assign({}, outVal, {
+                    strPattern: Object.freeze({ prefix: nextPre, suffix: nextSuf }),
+                  }));
+                }
+              }
+              // Attach an exact sequential `str.replace_all` chain when all class
+              // chars have one concrete replacement forming a DAG (e.g. `&` before
+              // `< > " '` so entity ampersands are never double-escaped).
+              if (single) {
+                const recvF = formulaForValue(ctx, tv, loc);
+                if (recvF && recvF.expr && recvF.stringResult) {
+                  const chars = Array.from(classStr);
+                  const inDeg = new Map();
+                  const adj = new Map();
+                  for (const c of chars) { inDeg.set(c, 0); adj.set(c, []); }
+                  for (const b of chars) {
+                    const rb = replByChar.get(b)[0];
+                    for (const a of chars) {
+                      if (a !== b && rb.indexOf(a) !== -1) {
+                        adj.get(a).push(b);
+                        inDeg.set(b, inDeg.get(b) + 1);
+                      }
+                    }
+                  }
+                  const queue = [];
+                  for (const c of chars) if (inDeg.get(c) === 0) queue.push(c);
+                  const topo = [];
+                  for (let qi = 0; qi < queue.length; qi++) {
+                    const u = queue[qi];
+                    topo.push(u);
+                    for (const v of adj.get(u)) {
+                      const nd = inDeg.get(v) - 1;
+                      inDeg.set(v, nd);
+                      if (nd === 0) queue.push(v);
+                    }
+                  }
+                  if (topo.length === chars.length) {
+                    let curF = recvF;
+                    for (const ch of topo) {
+                      const nextF = SMT.mkReplaceAll(curF, SMT.mkConst(ch), SMT.mkConst(replByChar.get(ch)[0]));
+                      if (!nextF || nextF.incompatible) { curF = null; break; }
+                      curF = nextF;
+                    }
+                    if (curF) outVal = D.withFormula(outVal, curF);
+                  }
+                }
+              }
+            }
+            let outFacts = labels.size > 0
+              ? TF.replaceFacts(tvFacts, classStr, allRepls, true)
+              : null;
+            if (preservedExactSan && replNoDollar) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+            if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
+            return { state, value: outVal };
+          }
+        }
+      }
+
+      // A clean replacement string with `$` patterns (`$&`, `$1`, `$\``, …):
+      // what gets inserted is the template's literal text plus pieces of the
+      // SUBJECT itself, so the subject's content facts survive as far as the
+      // template's own characters allow; nothing is known to be removed.
+      if (replIsCleanString && replArg.value.indexOf('$') !== -1 && (tvTainted || preservedExactSan) &&
+          tv.kind !== D.V.CONCRETE && (patIsString || reOk)) {
+        let outFacts = tvTainted ? TF.replaceFacts(tvFacts, null, [replArg.value], false) : null;
+        if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+        const outVal = D.withSanitizedFor(
+          D.opaque(tv.assumptionIds ? tv.assumptionIds.slice() : [], 'String', loc, tv.labels),
+          outFacts
+        );
+        return { state, value: outVal };
+      }
+
+      // Fallback when replacement argument is a callback function (`str.replace(pat, fn)` /
+      // `str.replaceAll(pat, fn)`): invoke `fn` synchronously with the exact ECMA-262
+      // argument list `(match, p1, ..., pN, offset, string[, groups])` so sinks,
+      // outer-variable mutations, positional captures, and named `groups` objects
+      // all propagate cleanly.
+      if (replArg && replArg.kind !== D.V.BOTTOM && isCallableValue(ctx, replArg)) {
+        const subMatchFacts = tvTainted ? TF.propagate('substring', tvFacts) : null;
+        const patMatchFacts = (reOk && patParsed && patParsed.ast && tvTainted)
+          ? TF.factsFromRegexNode(patParsed.ast, patParsed.flags)
+          : null;
+        const matchArg = D.withSanitizedFor(
+          D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
+          TF.unionFacts(patMatchFacts, subMatchFacts)
+        );
+        const capBaseArg = D.withSanitizedFor(
+          D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
+          subMatchFacts
+        );
+        const offsetArg = D.interval(0, Infinity, loc, undefined, true);
+        const undefArg = D.concrete(undefined, undefined, loc);
+        let cbArgs;
+        if (reOk && patParsed && patParsed.ast) {
+          const grpNodes = RX.captureGroups(patParsed.ast);
+          const optGroups = optionalCaptureGroupIndices(patParsed.ast);
+          const capCount = patParsed.groupCount || 0;
+          cbArgs = [matchArg];
+          const namedFields = Object.create(null);
+          let hasNamed = false;
+          for (let gi = 1; gi <= capCount; gi++) {
+            const gNode = grpNodes[gi];
+            let capVal = capBaseArg;
+            if (gNode && gNode.body && tvTainted) {
+              const gFacts = TF.unionFacts(
+                TF.factsFromRegexNode(gNode.body, patParsed.flags) || null,
+                TF.propagate('substring', tvFacts)
+              );
+              if (gFacts) {
+                capVal = D.withSanitizedFor(
+                  D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels),
+                  gFacts
+                );
+              }
+            }
+            if (optGroups.has(gi)) capVal = D.join(capVal, undefArg);
+            cbArgs.push(capVal);
+            if (gNode && gNode.name) {
+              namedFields[gNode.name] = capVal;
+              hasNamed = true;
+            }
+          }
+          cbArgs.push(offsetArg, tv);
+          if (hasNamed) {
+            const grpId = siteObjId(ctx, state, instr, 'rcg');
+            state = writeHeapCell(state, grpId, Object.freeze({
+              kind: 'Object',
+              fields: Object.freeze(namedFields),
+              proto: null,
+              typeName: null,
+              origin: loc,
+            }));
+            cbArgs.push(D.objectRef(grpId, null, loc));
+          }
+        } else if (patIsString) {
+          cbArgs = [matchArg, offsetArg, tv];
+        } else {
+          // Unknown/dynamic RegExp may have 0 or more capture groups (and named groups).
+          const p1 = D.join(D.join(matchArg, offsetArg), undefArg);
+          const p2 = D.join(D.join(matchArg, offsetArg), D.join(tv, undefArg));
+          const p3 = D.join(D.join(offsetArg, tv), D.opaque([], 'Object', loc));
+          cbArgs = [matchArg, p1, p2, p3];
+        }
+        const mayRepeat = isGlobalReplace || hasHeapRePat || (!patIsString && !reOk);
+        let curState = state;
+        let rvAcc = null;
+        if (mayRepeat) {
+          let iter = 0;
+          while (true) {
+            if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+              if (!rvAcc) rvAcc = D.top(loc);
+              break;
+            }
+            const r = await invokeCalleeValue(
+              ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+              cbArgs, loc
+            );
+            const nextRv = rvAcc
+              ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
+              : r.value;
+            const nextState = iter === 0
+              ? D.joinStates(curState, r.state, ctx.typeDB)
+              : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+            const rvConv = rvAcc !== null && D.leq(nextRv, rvAcc, ctx.typeDB);
+            const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+            rvAcc = nextRv;
+            curState = nextState;
+            if (rvConv && stConv) break;
+            iter++;
+          }
+        } else {
+          const r = await invokeCalleeValue(
+            ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+            cbArgs, loc
+          );
+          // ECMA-262 §22.2.5.8: a non-global `str.replace(pat, fn)` on a
+          // non-concrete subject may match 0 times (leaving `curState`
+          // untouched) or 1 time (`r.state`), so join both paths soundly.
+          curState = D.joinStates(curState, r.state, ctx.typeDB);
+          rvAcc = r.value;
+        }
+        state = curState;
+        let rv = rvAcc;
+        if (rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.DISJUNCT)) {
+          const cr = await coerceObjectToPrimitive(ctx, state, instr, rv, 'string', loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+          }
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) rv = cr.value;
+        } else if (isSymbolValue(rv)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        let outLabels = tv.labels || D.EMPTY_LABELS;
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        const reachedRv = collectReachableHeapTaint(state, rv ? [rv, rvAcc] : (rvAcc ? [rvAcc] : []));
+        if (reachedRv.labels && reachedRv.labels.size > 0) outLabels = mergeLabelSets(outLabels, reachedRv.labels);
+        for (const id of reachedRv.chainIds) if (outChain.indexOf(id) < 0) outChain.push(id);
+        let outVal = D.opaque(outChain, 'String', loc, outLabels);
+        if (outLabels.size > 0 && tvTainted && rv) {
+          let removedChars = null;
+          if (isGlobalReplace && reOk && patParsed && patParsed.ast) {
+            const atomCs = RX.globalRemovedCharSet(patParsed.ast, patParsed.flags);
+            if (atomCs !== null) {
+              let chars = '';
+              for (let ci = 0; ci < TF.CHAR_TOKENS.length; ci++) {
+                const ch = TF.CHAR_TOKENS[ci];
+                if (RX.csHas(atomCs, ch.charCodeAt(0))) chars += ch;
+              }
+              if (chars.length > 0) removedChars = chars;
+            }
+          }
+          const cbFacts = TF.replaceCallbackFacts(ctx.typeDB, tvFacts, rv, removedChars, isGlobalReplace);
+          if (cbFacts) outVal = D.withSanitizedFor(outVal, cbFacts);
+        }
+        return { state, value: outVal };
+      }
+
+      // Exact prefix/suffix preservation when replacing in a concrete string
+      // with a concrete non-global RegExp and an Opaque replacement carrying
+      // `strPattern` (per ECMA-262 GetSubstitution: segments without `$` in
+      // `prefix`/`suffix` are emitted verbatim around the match span).
+      if (tv && tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
+          reOk && !patParsed.flags.g && !patParsed.flags.y && !patReTampered &&
+          replArg && replArg.kind === D.V.OPAQUE && replArg.strPattern &&
+          !replIsCallable) {
+        const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
+        if (reObj) {
+          const match = reObj.exec(tv.value);
+          reObj.lastIndex = 0;
+          if (!match) return { state, value: tv };
+          const before = tv.value.slice(0, match.index);
+          const after = tv.value.slice(match.index + match[0].length);
+          const rp = replArg.strPattern.prefix || '';
+          const rs = replArg.strPattern.suffix || '';
+          const pre = rp.indexOf('$') === -1 ? (before + rp) : before;
+          const hasNamedGroups = RX.captureGroups(patParsed.ast).some(g => g && g.name);
+          // Guard against dynamic middle ending in `$` (`$`+`&`/`0-9`/`<`) OR
+          // ending in `$<` combining with `foo>` in `rs` when named groups exist.
+          const rsSafe = rs.indexOf('$') === -1 &&
+            (rs.length === 0 || !/^[&`'$<0-9]/.test(rs)) &&
+            !(hasNamedGroups && rs.indexOf('>') !== -1);
+          const suf = rsSafe ? (rs + after) : after;
+          const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+          const outChain = (tv.assumptionIds || []).concat(replArg.assumptionIds || []);
+          let outVal = Object.freeze(Object.assign({},
+            D.opaque(outChain, 'String', loc, outLbls),
+            (pre || suf) ? { strPattern: Object.freeze({ prefix: pre, suffix: suf }) } : {}
+          ));
+          // The result is `before + replacement + after` ONLY when `replArg`
+          // is provably free of `$` substitution sequences (`$&`, `` $` ``,
+          // `$'`, `$1`), which can splice template markup out of context.
+          const replFacts = TF.factsOfValue(replArg);
+          const replDollarFree = !!(replFacts && replFacts.has(TF.T_NUM));
+          if (replDollarFree && outLbls.size > 0 && !(tv.labels && tv.labels.size > 0)) {
+            outVal = D.withSanitizedFor(outVal, TF.concatAllFacts(ctx.typeDB, [
+              D.concrete(before, 'string', loc), replArg, D.concrete(after, 'string', loc),
+            ], null));
+          }
+          return { state, value: outVal };
+        }
+      }
+
+      // Compute guaranteed removed characters for global non-sticky regex
+      // replacements with a clean `$`-free string replacement (e.g.
+      // `s.replace(/[<>&"']|[\x80-\uFFFF]/g, '')` or `s.replace(/<+/g, '')`).
+      let globalCleanRemoved = null;
+      if (isGlobalReplace && replIsCleanString && replArg.value.indexOf('$') === -1 &&
+          reOk && patParsed && patParsed.ast && !patReTampered && tvTainted && tv.kind !== D.V.CONCRETE) {
+        const atomCs = RX.globalRemovedCharSet(patParsed.ast, patParsed.flags);
+        if (atomCs !== null) {
+          let chars = '';
+          for (let ci = 0; ci < TF.CHAR_TOKENS.length; ci++) {
+            const ch = TF.CHAR_TOKENS[ci];
+            if (RX.csHas(atomCs, ch.charCodeAt(0))) chars += ch;
+          }
+          if (chars.length > 0) globalCleanRemoved = chars;
+        }
+      }
+
+      // Sound prefix preservation for regex/string replace when the pattern's
+      // mandatory leading literal character cannot appear anywhere inside
+      // `tvStaticPrefix` (e.g. stripping `#.*$` from `"https://api.example.com/..." + q`):
+      // any match must begin at or after `tvStaticPrefix.length`, so the static
+      // prefix is invariant. Uses `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case
+      // folding (`\u017f` 'ſ', `\u212a` 'K') is exact.
+      if (tvStaticPrefix && reOk && !replIsCallable) {
+        let firstSet = null;
+        if (patParsed.ast.type !== 'alt') {
+          const items = patParsed.ast.type === 'seq' ? patParsed.ast.items : [patParsed.ast];
+          if (items.length > 0 && items[0].type === 'char') {
+            firstSet = RX.atomSet(items[0], patParsed.flags);
+          }
+        }
+        if (firstSet !== null) {
+          let prefixCanMatch = false;
+          if (patParsed.flags.u || patParsed.flags.v) {
+            for (const ch of tvStaticPrefix) {
+              if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+            }
+          } else {
+            for (let pi = 0; pi < tvStaticPrefix.length; pi++) {
+              if (RX.csHas(firstSet, tvStaticPrefix.charCodeAt(pi))) { prefixCanMatch = true; break; }
+            }
+          }
+          if (!prefixCanMatch) {
+            const outLbls = mergeLabelSets(tv.labels, replArg && replArg.labels);
+            const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+            if (replArg && replArg.assumptionIds) {
+              for (const id of replArg.assumptionIds) outChain.push(id);
+            }
+            let outVal = Object.freeze(Object.assign({},
+              D.opaque(outChain, 'String', loc, outLbls),
+              { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) }
+            ));
+            let outFacts = (outLbls.size > 0 && replIsCleanString)
+              ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
+              : null;
+            if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+            if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
+            return { state, value: outVal };
+          }
+        }
+      }
+      if (tv && tv.freshExpando && !replIsCallable && reOk && patParsed && patParsed.ast &&
+          replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+          !(replArg.labels && replArg.labels.size > 0)) {
+        const atomCs = RX.atomSet(patParsed.ast, patParsed.flags);
+        if (atomCs !== null) {
+          let matchesDigit = false;
+          for (let cp = 48; cp <= 57; cp++) {
+            if (RX.csHas(atomCs, cp)) { matchesDigit = true; break; }
+          }
+          if (!matchesDigit) {
+            const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+            if (replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+            const base = D.opaque(outChain, 'String', loc, tv.labels);
+            return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
+          }
+        }
+      }
+      if (preservedExactSan || globalCleanRemoved) {
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        let outFacts = globalCleanRemoved
+          ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], true)
+          : null;
+        if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+        return {
+          state,
+          value: D.withSanitizedFor(D.opaque(outChain, 'String', loc, tv.labels || D.EMPTY_LABELS), outFacts),
+        };
+      }
+      if (hasHeapRePat) {
+        let outLabels = tv.labels || D.EMPTY_LABELS;
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (replArg && replArg.labels && replArg.labels.size > 0) outLabels = mergeLabelSets(outLabels, replArg.labels);
+        if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        return { state, value: D.opaque(outChain, 'String', loc, outLabels) };
+      }
+    }
+    return null;
+  }
+
+  return { handle };
+}
+
+module.exports = { createStringReplaceBuiltins };
