@@ -157,6 +157,84 @@ const tests = [
       assert(unimpl.length >= 1, 'expected recursive-call unimplemented assumption');
     },
   },
+  {
+    name: 'interproc GC: callee-local dynIdx does not retain dead temporaries across recursive calls',
+    fn: async () => {
+      const t = await analyze(`
+        function check(r) {
+          return !r || (typeof r !== "object" && typeof r !== "function") ||
+            (Array.isArray(r) || Object.prototype.toString.call(r) === "[object Object]" ? false : true);
+        }
+        function extend() {
+          var r = [].slice.call(arguments);
+          var deep = false;
+          if (typeof r[0] === "boolean") deep = r.shift();
+          var target = r[0];
+          if (check(target)) throw new Error("target must be object");
+          for (var s = r.slice(1), i = 0; i < s.length; i++) {
+            var src = s[i];
+            if (src && typeof src === "object") {
+              for (var k in src) {
+                if (Object.prototype.hasOwnProperty.call(src, k)) {
+                  if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+                  var v = src[k];
+                  if (deep && v && (Array.isArray(v) || Object.prototype.toString.call(v) === "[object Object]")) {
+                    var fallback = Array.isArray(v) ? [] : {};
+                    target[k] = extend(true, Object.prototype.hasOwnProperty.call(target, k) && !check(target[k]) ? target[k] : fallback, v);
+                  } else {
+                    target[k] = v;
+                  }
+                }
+              }
+            }
+          }
+          return target;
+        }
+        var parsed = JSON.parse(location.hash.slice(1));
+        var out = extend(true, {}, parsed);
+        document.getElementById("pp").innerHTML = ({}).polluted;
+        document.getElementById("direct").innerHTML = out.banner;
+      `, { typeDB: TDB, budget: { timeoutMs: 5000 } });
+      assertEqual(t.partial, false, 'guarded recursive extend must finish cleanly within budget');
+      assertEqual(t.taintFlows.length, 1, 'direct out.banner flows while ({}).polluted has 0 PP FPs');
+    },
+  },
+  {
+    name: 'interproc paramAddedSan: multi-type OPAQUE containing String does not suppress __proto__ key',
+    fn: async () => {
+      const t = await analyze(`
+        function id(x) { return x; }
+        var obj = JSON.parse(location.hash.slice(1));
+        var k = obj.key;
+        if (k && Object.prototype.toString.call(k) !== "[object Object]" && !Array.isArray(k)) {
+          id(k);
+          var dst = {};
+          var target = dst[k];
+          if (target) target.polluted = obj.val;
+        }
+        document.getElementById("out").innerHTML = ({}).polluted;
+      `, { typeDB: TDB });
+      assert(t.taintFlows.length >= 1,
+        'String inside multi-type JSON value passed to identity helper must remain un-sanitized for __proto__');
+    },
+  },
+  {
+    name: 'interproc recursion: non-empty single-object-to-array normalization [obj] still descends',
+    fn: async () => {
+      const t = await analyze(`
+        function emit(x) {
+          if (Array.isArray(x)) {
+            document.body.innerHTML = x[0].html;
+            return;
+          }
+          emit([x]);
+        }
+        emit({ html: location.hash });
+      `, { typeDB: TDB });
+      assertEqual(t.taintFlows.length, 1,
+        'wrapping a non-array Object in a 1-element Array [x] must still recurse into the Array branch');
+    },
+  },
 ];
 
 module.exports = { tests };

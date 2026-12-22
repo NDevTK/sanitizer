@@ -5045,10 +5045,16 @@ function createInterproc(deps) {
         const vv = vars[vi];
         if (!vv) continue;
         if (vv.kind === D.V.OBJECT ||
-            (vv.kind === D.V.OPAQUE && (!vv.typeName || vv.typeName === 'Object' || vv.typeName === 'Array'))) {
+            (vv.kind === D.V.OPAQUE && (
+              !vv.typeName || vv.typeName === 'Object' || vv.typeName === 'Array' ||
+              (vv.typeNames && (vv.typeNames.has('Object') || vv.typeNames.has('Array')))
+            ))) {
           hasObjectOrUntyped = true;
         }
-        if (vv.kind !== D.V.TOP && !(vv.kind === D.V.OPAQUE && (!vv.typeName || vv.typeName === 'String'))) continue;
+        const coversStr = vv.kind === D.V.TOP || (vv.kind === D.V.OPAQUE && (
+          !vv.typeName || vv.typeName === 'String' || (vv.typeNames && vv.typeNames.has('String'))
+        ));
+        if (!coversStr) continue;
         if (vv.sanitizedFor && vv.sanitizedFor.size > 0) {
           let sanCovered = !!(commonSan && commonSan.size >= vv.sanitizedFor.size);
           if (sanCovered) {
@@ -5245,10 +5251,24 @@ function createInterproc(deps) {
         if (u.kind === D.V.ONE_OF) return (u.typeName === 'string' || u.typeName === 'number') ? 1 : 0;
         if (u.kind === D.V.OBJECT && u.objId) {
           const c = D.overlayGetRaw(state.heap, u.objId);
-          if (c && c.kind === 'Array') return 2;
+          if (c && c.kind === 'Array') {
+            const lv = c.fields && c.fields.length;
+            if (lv && lv.kind === D.V.CONCRETE && lv.value === 0 &&
+                !D.cellMeta(c, 'any') && !D.cellMeta(c, 'computedWrite') && !D.cellMeta(c, 'widened')) {
+              return 0;
+            }
+            return 2;
+          }
           return 3;
         }
         if (u.kind === D.V.OPAQUE) {
+          if (u.typeNames && u.typeNames.size > 1) {
+            let allPrim = true;
+            for (const tn of u.typeNames) {
+              if (tn !== 'String' && tn !== 'Number') { allPrim = false; break; }
+            }
+            return allPrim ? 1 : 0;
+          }
           if (u.typeName === 'String' || u.typeName === 'Number') return 1;
           if (u.typeName === 'Array') return 2;
         }
@@ -8541,6 +8561,32 @@ function createInterproc(deps) {
       // promises, or async/generator suspension, `calleeEnvCellId` is
       // unreachable on return — freeing local temporaries and unlocking split
       // and site-free summary caching.
+      // Only dynIdx entries that `rebindDynIdx` / `cachedExitDynIdx` can carry
+      // across the callee exit boundary (c:, p:, callee `this` rp:, or callee
+      // param regs, excluding intraprocedural opaque-JSON entries) can keep
+      // callee-local closures or fresh heap cells observable to the caller.
+      const calleeExitThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
+      let calleeExitParamDynKeys = null;
+      if (Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+        calleeExitParamDynKeys = new Set();
+        for (let pi = 0; pi < calleeFn.params.length; pi++) {
+          if (calleeFn.params[pi] != null) calleeExitParamDynKeys.add('r:' + calleeFn.params[pi]);
+        }
+      }
+      const isExportableExitDynPart = (part) => (
+        part.startsWith('c:') || part.startsWith('p:') ||
+        (calleeExitThisPrefix !== null && part.startsWith(calleeExitThisPrefix)) ||
+        !!(calleeExitParamDynKeys && calleeExitParamDynKeys.has(part))
+      );
+      const isExportableExitDynEntry = (dk, de) => {
+        if (!de || (!de.specialOnly && (!de.val || de.val.kind === D.V.BOTTOM))) return false;
+        const sep = dk.indexOf('\0');
+        if (sep === -1) return false;
+        if (!isExportableExitDynPart(dk.slice(0, sep)) || !isExportableExitDynPart(dk.slice(sep + 1))) return false;
+        if (de.coveredObjIds && (de.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
+            de.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) return false;
+        return true;
+      };
       if (freshEnvSnapshot &&
           cbsAfter === cbsBefore &&
           !calleeFn.isGenerator && !calleeFn.isAsync &&
@@ -8634,7 +8680,8 @@ function createInterproc(deps) {
         if (!envEscapes && calleeResult.exitState && calleeResult.exitState.dynIdx) {
           for (const dk in calleeResult.exitState.dynIdx) {
             const de = calleeResult.exitState.dynIdx[dk];
-            if (de && de.val) scanForEnvEscape(de.val, rawExitHeap);
+            if (!isExportableExitDynEntry(dk, de)) continue;
+            if (de.val) scanForEnvEscape(de.val, rawExitHeap);
             if (envEscapes) break;
           }
         }
@@ -8837,7 +8884,7 @@ function createInterproc(deps) {
             if (!dm) return;
             for (const dk in dm) {
               const de = dm[dk];
-              if (!de) continue;
+              if (!isExportableExitDynEntry(dk, de)) continue;
               scanLiveVal(de.val);
               scanLiveVal(de.obj);
               scanLiveVal(de.key);
@@ -9707,13 +9754,30 @@ function createInterproc(deps) {
           // ECMA-262 §7.1.12.1 / §7.1.17: non-string primitives never stringify
           // to magic prototype keys, and concrete strings exclude any magic key
           // they do not equal.
-          if (vv.kind === D.V.INTERVAL ||
-              (vv.kind === D.V.OPAQUE && (vv.typeName === 'Number' || vv.typeName === 'Boolean' || vv.typeName === 'BigInt'))) {
+          const opaqueAllNonStrPrim = (v) => {
+            if (v.kind !== D.V.OPAQUE) return false;
+            const isPrim = (tn) => tn === 'Number' || tn === 'Boolean' || tn === 'BigInt';
+            if (v.typeNames && v.typeNames.size > 0) {
+              for (const tn of v.typeNames) if (!isPrim(tn)) return false;
+              return true;
+            }
+            return isPrim(v.typeName);
+          };
+          const opaqueDefNonStr = (v) => {
+            if (v.kind !== D.V.OPAQUE) return false;
+            if (v.typeNames && v.typeNames.size > 0) {
+              for (const tn of v.typeNames) {
+                if (!tn || tn === 'String' || tn === 'string') return false;
+              }
+              return true;
+            }
+            return !!(v.typeName && v.typeName !== 'String' && v.typeName !== 'string');
+          };
+          if (vv.kind === D.V.INTERVAL || opaqueAllNonStrPrim(vv)) {
             out.add('!__proto__'); out.add('!prototype'); out.add('!constructor');
             out.add('!str:__proto__'); out.add('!str:prototype'); out.add('!str:constructor');
           } else if (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD ||
-              vv.kind === D.V.KEY_LIST ||
-              (vv.kind === D.V.OPAQUE && vv.typeName && vv.typeName !== 'String' && vv.typeName !== 'string')) {
+              vv.kind === D.V.KEY_LIST || opaqueDefNonStr(vv)) {
             out.add('!str:__proto__'); out.add('!str:prototype'); out.add('!str:constructor');
           } else if (vv.kind === D.V.CONCRETE) {
             if (typeof vv.value === 'string') {
@@ -9769,7 +9833,7 @@ function createInterproc(deps) {
           if (pi === calleeFn.restParamIndex) continue;
           const origArg = effectiveArgs[pi];
           if (!origArg || !(origArg.labels && origArg.labels.size > 0)) continue;
-          const origSan = origArg.sanitizedFor;
+          const origEffSan = extractEffectiveSan(origArg);
           const allowToStr = isPureToStringValue(origArg, rawPreCallHeap);
           const candidateRegs = [{ reg: calleeFn.params[pi], keyExclOnly: false }];
           const phiAliases = collectParamPhiAliases(calleeFn.params[pi], allowToStr);
@@ -9808,7 +9872,7 @@ function createInterproc(deps) {
             if (!okAll || !common || common.size === 0) continue;
             for (const f of common) {
               if (keyExclOnly && !KEY_EXCLUSION_FACTS.has(f)) continue;
-              if (!origSan || !origSan.has(f)) {
+              if (!origEffSan || !origEffSan.has(f)) {
                 if (!addedSet) addedSet = new Set();
                 addedSet.add(f);
               }

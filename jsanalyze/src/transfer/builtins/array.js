@@ -3560,7 +3560,7 @@ function createArrayBuiltins(deps) {
               v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) {
             return D.concrete(false, 'boolean', loc);
           }
-          if (v.kind === D.V.OPAQUE && v.typeName === 'Array') {
+          if (v.kind === D.V.OPAQUE && v.typeName === 'Array' && !(v.typeNames && v.typeNames.size > 1)) {
             return D.concrete(true, 'boolean', loc);
           }
           if (v.kind === D.V.OPAQUE && v.notArray) {

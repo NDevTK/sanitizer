@@ -254,6 +254,36 @@ const tests = [
       assertEqual(t.partial, false);
     },
   },
+  {
+    name: 'toString !== "[object Object]" excludes plain JSON Object while keeping String reachable after Array.isArray',
+    fn: async () => {
+      // Positive soundness: String must survive `toString !== "[object Object]"` AND `!Array.isArray(v)`.
+      const tPos = await analyze(`
+        var src = JSON.parse(location.hash.slice(1));
+        var v = src.v;
+        if (v && (Object.prototype.toString.call(v) === "[object Object]" || Array.isArray(v))) {
+          // container branch
+        } else if (v !== undefined) {
+          document.body.innerHTML = v;
+        }
+      `, { typeDB: TDB });
+      assertEqual(tPos.taintFlows.length, 1,
+        'String from JSON.parse must remain reachable in else branch after toString !== "[object Object]" and !Array.isArray');
+
+      // Precision: plain Object is excluded when BOTH !Array.isArray(v) and toString !== "[object Object]".
+      const tNeg = await analyze(`
+        var src = JSON.parse(location.hash.slice(1));
+        var v = src.v;
+        if (v && (Array.isArray(v) || Object.prototype.toString.call(v) === "[object Object]")) {
+          // container branch
+        } else if (v && typeof v === "object") {
+          document.body.innerHTML = v.x;
+        }
+      `, { typeDB: TDB });
+      assertEqual(tNeg.taintFlows.length, 0,
+        'non-null JSON value failing both Array.isArray and toString === "[object Object]" cannot have typeof === "object"');
+    },
+  },
 ];
 
 module.exports = { tests };

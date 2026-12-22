@@ -5986,36 +5986,93 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         // the default tag, an Array always yields "[object Array]", and among
         // JSON (+ proto) values only a non-Array plain Object yields "[object Object]".
         if (vv.kind === D.V.OPAQUE && !vv.domCell && opaqueTagClean &&
-            (vv.jsonDecoded || vv.jsonOrProto) && !(vv.typeNames && vv.typeNames.size > 1)) {
-          if (wantEq && lit === '[object Object]' && arrTagClean) {
-            if (vv.typeName === 'Object' && !vv.notArray) {
-              return Object.freeze(Object.assign({}, vv, { notArray: true }));
-            }
-            if (!vv.typeName) {
-              if (primTagsClean(!!vv.jsonOrProto)) {
-                const copy = Object.assign({}, vv, { typeName: 'Object', notArray: true });
-                if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
-                if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
-                if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
-                return Object.freeze(copy);
-              }
-              if (!vv.notArray) {
+            (vv.jsonDecoded || vv.jsonOrProto)) {
+          const mkTypedJson = (tn, tns) => {
+            const copy = Object.assign({}, vv, { typeName: tn });
+            if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+            if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+            if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+            if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
+            const base = Object.freeze(copy);
+            return (tns && tns.length > 1) ? D.withTypeNames(base, tns) : base;
+          };
+          const mkNullJson = () => {
+            let nv = D.concrete(null, 'null', vv.provenance, vv.labels);
+            if (vv.assumptionIds && vv.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, vv.assumptionIds);
+            if (vv.sanitizedFor && vv.sanitizedFor.size > 0) nv = D.withSanitizedFor(nv, vv.sanitizedFor);
+            if (vv._via && vv._via.length > 0) nv = D.withVia(nv, vv._via);
+            return nv;
+          };
+          if (!(vv.typeNames && vv.typeNames.size > 1)) {
+            if (wantEq && lit === '[object Object]' && arrTagClean) {
+              if (vv.typeName === 'Object' && !vv.notArray) {
                 return Object.freeze(Object.assign({}, vv, { notArray: true }));
               }
+              if (!vv.typeName) {
+                if (primTagsClean(!!vv.jsonOrProto)) {
+                  const copy = Object.assign({}, vv, { typeName: 'Object', notArray: true });
+                  if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+                  if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+                  if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
+                  return Object.freeze(copy);
+                }
+                if (!vv.notArray) {
+                  return Object.freeze(Object.assign({}, vv, { notArray: true }));
+                }
+              }
+            } else if (wantEq && lit === '[object Array]' && arrTagClean && primTagsClean(!!vv.jsonOrProto)) {
+              if (vv.notArray) return D.bottom();
+              if (!vv.typeName || vv.typeName === 'Object') {
+                return mkTypedJson('Array', null);
+              }
+            } else if (!wantEq && lit === '[object Array]' && arrTagClean) {
+              if ((!vv.typeName || vv.typeName === 'Object') && !vv.notArray) {
+                return Object.freeze(Object.assign({}, vv, { notArray: true }));
+              }
+            } else if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
+                       !(ctx && ctx._opaqueMetaMutated)) {
+              // ECMA-262 §25.5.1 + §20.1.3.6: a reviver-free JSON.parse plain Object
+              // has [[Prototype]] = Object.prototype and no Symbol.toStringTag, so
+              // Object.prototype.toString.call(v) !== "[object Object]" excludes plain
+              // Object, leaving only Array / String / Number / Boolean / null.
+              if (vv.typeName === 'Object') {
+                return vv.notArray ? D.bottom() : mkTypedJson('Array', null);
+              }
+              if (!vv.typeName) {
+                if (vv.objectOrNull) {
+                  const parts = [];
+                  if (!vv.notArray) parts.push(mkTypedJson('Array', null));
+                  if (!vv.notNull) parts.push(mkNullJson());
+                  return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
+                }
+                const parts = [];
+                if (!vv.notArray) parts.push(mkTypedJson('Array', null));
+                parts.push(mkTypedJson('String', ['String', 'Number', 'Boolean']));
+                if (!vv.notNull) parts.push(mkNullJson());
+                return parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance);
+              }
             }
-          } else if (wantEq && lit === '[object Array]' && arrTagClean && primTagsClean(!!vv.jsonOrProto)) {
-            if (vv.notArray) return D.bottom();
-            if (!vv.typeName || vv.typeName === 'Object') {
-              const copy = Object.assign({}, vv, { typeName: 'Array' });
-              if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
-              if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
-              if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
-              if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
-              return Object.freeze(copy);
+          } else {
+            if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
+                !(ctx && ctx._opaqueMetaMutated) && vv.typeNames.has('Object')) {
+              const prims = [];
+              let hasArr = !vv.notArray;
+              for (const tn of vv.typeNames) {
+                if (tn === 'Object') continue;
+                if (tn === 'Array') { hasArr = true; continue; }
+                prims.push(tn);
+              }
+              const parts = [];
+              if (hasArr) parts.push(mkTypedJson('Array', null));
+              if (prims.length > 0) parts.push(mkTypedJson(prims[0], prims));
+              return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
             }
-          } else if (!wantEq && lit === '[object Array]' && arrTagClean) {
-            if ((!vv.typeName || vv.typeName === 'Object') && !vv.notArray) {
-              return Object.freeze(Object.assign({}, vv, { notArray: true }));
+            if (!wantEq && lit === '[object Array]' && arrTagClean && vv.typeNames.has('Array')) {
+              const kept = [];
+              for (const tn of vv.typeNames) if (tn !== 'Array') kept.push(tn);
+              if (kept.length === 0) return D.bottom();
+              const res = mkTypedJson(kept[0], kept);
+              return kept.indexOf('Object') !== -1 ? Object.freeze(Object.assign({}, res, { notArray: true })) : res;
             }
           }
         }
