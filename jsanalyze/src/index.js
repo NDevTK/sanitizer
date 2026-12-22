@@ -767,6 +767,7 @@ const publicHtml = Object.freeze({
   NAMED_ENTITIES: HTML_ENTITIES.NAMED_ENTITIES,
 });
 const publicExternal = Object.freeze(Object.assign({}, EXTERNAL));
+const publicAst = Object.freeze(Object.assign({ parse: parseModule }, AST));
 
 module.exports = Object.freeze({
   analyze,
@@ -775,7 +776,7 @@ module.exports = Object.freeze({
   extendTypeDB,
   createTypeDB,
   parse: parseModule,
-  ast: AST,
+  ast: publicAst,
   query,
   smt: publicSmt,
   z3: publicZ3,

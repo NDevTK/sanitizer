@@ -428,6 +428,40 @@ function ensureScopeInfo(scopeInfoOrAst) {
 }
 
 function makeRangeMatcher(range) {
+  if (Array.isArray(range) && range.length > 0) {
+    let minStart = Infinity;
+    let maxEnd = -Infinity;
+    let allPos = true;
+    let minLine = Infinity;
+    let maxLine = -Infinity;
+    let allLoc = true;
+    for (let i = 0; i < range.length; i++) {
+      const item = range[i];
+      if (!isAstNode(item)) {
+        throw new TypeError('jsanalyze.ast: range array elements must be AST nodes');
+      }
+      if (typeof item.start === 'number' && typeof item.end === 'number') {
+        if (item.start < minStart) minStart = item.start;
+        if (item.end > maxEnd) maxEnd = item.end;
+      } else {
+        allPos = false;
+      }
+      if (item.loc && item.loc.start && item.loc.end) {
+        if (item.loc.start.line < minLine) minLine = item.loc.start.line;
+        if (item.loc.end.line > maxLine) maxLine = item.loc.end.line;
+      } else {
+        allLoc = false;
+      }
+    }
+    if (allPos && minStart <= maxEnd) {
+      return (n) => !!n && typeof n.start === 'number' && typeof n.end === 'number' &&
+        n.start >= minStart && n.end <= maxEnd;
+    }
+    if (allLoc && minLine <= maxLine) {
+      return (n) => !!(n && n.loc && n.loc.start && n.loc.end &&
+        n.loc.start.line >= minLine && n.loc.end.line <= maxLine);
+    }
+  }
   if (isAstNode(range)) {
     if (typeof range.start === 'number' && typeof range.end === 'number') {
       const s = range.start;
@@ -449,6 +483,12 @@ function makeRangeMatcher(range) {
       return (n) => !!n && typeof n.start === 'number' && typeof n.end === 'number' &&
         n.start >= s && n.end <= e;
     }
+    if (typeof range.start === 'number' && typeof range.end === 'number') {
+      const s = range.start;
+      const e = range.end;
+      return (n) => !!n && typeof n.start === 'number' && typeof n.end === 'number' &&
+        n.start >= s && n.end <= e;
+    }
     if (typeof range.startLine === 'number' && typeof range.endLine === 'number') {
       const sl = range.startLine;
       const el = range.endLine;
@@ -456,15 +496,182 @@ function makeRangeMatcher(range) {
         n.loc.start.line >= sl && n.loc.end.line <= el);
     }
   }
-  throw new TypeError('jsanalyze.ast: range must be an AST node, { startLine, endLine }, or { startPos, endPos }');
+  throw new TypeError('jsanalyze.ast: range must be an AST node, non-empty AST node array, { startLine, endLine }, { startPos, endPos }, or { start, end }');
 }
 
 function nodeLine(n) {
   return (n && n.loc && n.loc.start && typeof n.loc.start.line === 'number') ? n.loc.start.line : 0;
 }
 
+function nodeEndLine(n) {
+  return (n && n.loc && n.loc.end && typeof n.loc.end.line === 'number') ? n.loc.end.line : nodeLine(n);
+}
+
+// Conservative, strictly iterative definite-exit check for a statement list
+// (returns true iff control can never fall through past the end of `stmts`
+// without hitting `return` or `throw`).
+function hasTargetedBreak(rootNode, targetLabel) {
+  const stack = [{ node: rootNode, loopOrSwitchDepth: 0 }];
+  while (stack.length > 0) {
+    const fr = stack.pop();
+    const n = fr.node;
+    if (!isAstNode(n)) continue;
+    const t = n.type;
+    if (isFunctionNode(n) || t === 'ClassDeclaration' || t === 'ClassExpression' || t === 'StaticBlock') continue;
+    if (t === 'BreakStatement') {
+      const lbl = n.label ? n.label.name : null;
+      if (targetLabel === null) {
+        if (lbl === null && fr.loopOrSwitchDepth === 0) return true;
+      } else if (lbl === targetLabel) {
+        return true;
+      }
+      continue;
+    }
+    const nextDepth = (t === 'ForStatement' || t === 'ForInStatement' || t === 'ForOfStatement' ||
+      t === 'WhileStatement' || t === 'DoWhileStatement' || t === 'SwitchStatement')
+      ? fr.loopOrSwitchDepth + 1 : fr.loopOrSwitchDepth;
+    const keys = Object.keys(n);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (AST_SKIP_KEYS.has(k)) continue;
+      const child = n[k];
+      if (!child || typeof child !== 'object') continue;
+      if (Array.isArray(child)) {
+        for (let ci = 0; ci < child.length; ci++) {
+          if (isAstNode(child[ci])) stack.push({ node: child[ci], loopOrSwitchDepth: nextDepth });
+        }
+      } else if (isAstNode(child)) {
+        stack.push({ node: child, loopOrSwitchDepth: nextDepth });
+      }
+    }
+  }
+  return false;
+}
+
+function statementsAlwaysExit(stmts) {
+  if (!Array.isArray(stmts) || stmts.length === 0) return false;
+  const memo = new Map();
+  // Post-order evaluation stack for statement nodes.
+  const stack = [];
+  for (let i = stmts.length - 1; i >= 0; i--) {
+    if (isAstNode(stmts[i])) stack.push({ node: stmts[i], expanded: false });
+  }
+  while (stack.length > 0) {
+    const fr = stack.pop();
+    const n = fr.node;
+    if (!n || memo.has(n)) continue;
+    const t = n.type;
+    if (t === 'ReturnStatement' || t === 'ThrowStatement') {
+      memo.set(n, true);
+      continue;
+    }
+    if (t === 'BlockStatement') {
+      if (!fr.expanded) {
+        stack.push({ node: n, expanded: true });
+        for (let i = (n.body || []).length - 1; i >= 0; i--) {
+          stack.push({ node: n.body[i], expanded: false });
+        }
+      } else {
+        let exits = false;
+        for (let i = 0; i < (n.body || []).length; i++) {
+          if (memo.get(n.body[i])) { exits = true; break; }
+        }
+        memo.set(n, exits);
+      }
+      continue;
+    }
+    if (t === 'IfStatement') {
+      if (!n.alternate) {
+        memo.set(n, false);
+        continue;
+      }
+      if (!fr.expanded) {
+        stack.push({ node: n, expanded: true });
+        stack.push({ node: n.alternate, expanded: false });
+        stack.push({ node: n.consequent, expanded: false });
+      } else {
+        memo.set(n, !!(memo.get(n.consequent) && memo.get(n.alternate)));
+      }
+      continue;
+    }
+    if (t === 'TryStatement') {
+      if (!fr.expanded) {
+        stack.push({ node: n, expanded: true });
+        if (n.finalizer) stack.push({ node: n.finalizer, expanded: false });
+        if (n.handler && n.handler.body) stack.push({ node: n.handler.body, expanded: false });
+        if (n.block) stack.push({ node: n.block, expanded: false });
+      } else {
+        const finExits = !!(n.finalizer && memo.get(n.finalizer));
+        const tryExits = !!(n.block && memo.get(n.block));
+        const catchExits = !n.handler || !!(n.handler.body && memo.get(n.handler.body));
+        memo.set(n, finExits || (tryExits && catchExits));
+      }
+      continue;
+    }
+    if (t === 'LabeledStatement') {
+      const lbl = n.label ? n.label.name : null;
+      if (lbl && hasTargetedBreak(n.body, lbl)) {
+        memo.set(n, false);
+        continue;
+      }
+      if (!fr.expanded) {
+        stack.push({ node: n, expanded: true });
+        stack.push({ node: n.body, expanded: false });
+      } else {
+        memo.set(n, !!memo.get(n.body));
+      }
+      continue;
+    }
+    if (t === 'SwitchStatement') {
+      const cases = n.cases || [];
+      let hasDefault = false;
+      for (let i = 0; i < cases.length; i++) {
+        if (cases[i].test === null) { hasDefault = true; break; }
+      }
+      if (!hasDefault) {
+        memo.set(n, false);
+        continue;
+      }
+      if (!fr.expanded) {
+        stack.push({ node: n, expanded: true });
+        for (let ci = cases.length - 1; ci >= 0; ci--) {
+          const cons = cases[ci].consequent || [];
+          for (let si = cons.length - 1; si >= 0; si--) {
+            stack.push({ node: cons[si], expanded: false });
+          }
+        }
+      } else {
+        // Every case must exit (directly or by falling through into a later exiting case)
+        // and no case may break out of this switch.
+        let allExit = cases.length > 0;
+        let nextCaseExits = false;
+        for (let ci = cases.length - 1; ci >= 0; ci--) {
+          const cons = cases[ci].consequent || [];
+          let thisExits = false;
+          let breaksSwitch = false;
+          for (let si = 0; si < cons.length; si++) {
+            if (hasTargetedBreak(cons[si], null)) { breaksSwitch = true; break; }
+            if (memo.get(cons[si])) { thisExits = true; break; }
+          }
+          const resolved = !breaksSwitch && (thisExits || nextCaseExits);
+          if (!resolved) { allExit = false; break; }
+          nextCaseExits = resolved;
+        }
+        memo.set(n, allExit);
+      }
+      continue;
+    }
+    memo.set(n, false);
+  }
+  for (let i = 0; i < stmts.length; i++) {
+    if (memo.get(stmts[i])) return true;
+  }
+  return false;
+}
+
 // analyzeRegion(scopeInfoOrAst, range) — lexical extraction-boundary summary for
-// a source span (`{ startLine, endLine }`, `{ startPos, endPos }`, or an AST node).
+// a source span (`{ startLine, endLine }`, `{ startPos, endPos }`, `{ start, end }`,
+// an AST node, or a non-empty array of AST nodes).
 // Reports exact outer bindings read/written inside `range`, bindings declared
 // inside `range` that escape to outer code, internal/unused declarations,
 // unresolved globals, and control-flow constructs crossing the region boundary.
@@ -558,6 +765,7 @@ function analyzeRegion(scopeInfoOrAst, range) {
     hasAwait: false,
     hasYield: false,
     hasReturn: false,
+    alwaysExits: false,
     hasThis: false,
     hasArguments: false,
     hasSuper: false,
@@ -577,8 +785,12 @@ function analyzeRegion(scopeInfoOrAst, range) {
     }
     return false;
   };
+  const topRegionStmts = [];
   traverse(info.ast, (node, parent, key) => {
     if (!inRange(node)) return;
+    if (parent && !inRange(parent)) {
+      topRegionStmts.push(node);
+    }
     const t = node.type;
     if (t === 'ReturnStatement' && !isOwnedByNestedFn(node, false)) cf.hasReturn = true;
     else if ((t === 'AwaitExpression' || (t === 'ForOfStatement' && node.await)) && !isOwnedByNestedFn(node, false)) cf.hasAwait = true;
@@ -592,6 +804,15 @@ function analyzeRegion(scopeInfoOrAst, range) {
       cf.hasArguments = true;
     }
   });
+  let exitStmts = topRegionStmts;
+  if (rangeIsFnNode && range.body) {
+    exitStmts = range.body.type === 'BlockStatement' ? (range.body.body || []) : [];
+  } else if (isAstNode(range) && (range.type === 'BlockStatement' || range.type === 'Program')) {
+    exitStmts = range.body || [];
+  } else if (Array.isArray(range)) {
+    exitStmts = range;
+  }
+  cf.alwaysExits = statementsAlwaysExit(exitStmts);
 
   const byName = (a, b) => (a.name < b.name ? -1 : (a.name > b.name ? 1 : a.declLine - b.declLine));
   freeReads.sort(byName);
@@ -629,19 +850,234 @@ function freeVariables(scopeInfoOrAst, targetNode) {
   });
 }
 
+// declarationGraph(scopeInfoOrAst, opts?) — intra-scope declaration dependency
+// graph + reverse-topological strongly connected components (leaves first) via
+// strictly iterative Tarjan SCC. Defaults to top-level program declarations;
+// pass `{ scopeNode }` (any function or block AST node) to inspect declarations
+// inside a single function/block.
+function declarationGraph(scopeInfoOrAst, opts) {
+  const info = ensureScopeInfo(scopeInfoOrAst);
+  const scopeNode = (opts && isAstNode(opts.scopeNode)) ? opts.scopeNode : info.ast;
+  const targetScope = info.scopeAt(scopeNode) || info.rootScope;
+  const includeParams = !!(opts && opts.includeParams);
+
+  // Locate each declaration's owning AST node inside `scopeNode`.
+  const bodyContainer = (isFunctionNode(scopeNode) && scopeNode.body && scopeNode.body.type === 'BlockStatement')
+    ? scopeNode.body : scopeNode;
+
+  const declMap = new Map(); // name -> { binding, declNode, name, kind, line, endLine, start, end }
+  for (const [name, b] of targetScope.vars) {
+    if (b.kind === 'param' && !includeParams) continue;
+    if (b.kind === 'fn-name') continue;
+    let declNode = b.fnNode || b.declarator || b.idNode;
+    if (b.kind === 'function' && b.fnNode) {
+      declNode = b.fnNode;
+    } else if (b.idNode) {
+      // Walk up to the direct child statement/declarator inside bodyContainer.
+      let cur = b.idNode;
+      for (let p = info.parentOf(cur); p && p !== bodyContainer && p !== scopeNode; p = info.parentOf(p)) {
+        cur = p;
+        if (cur.type === 'VariableDeclarator' || cur.type === 'FunctionDeclaration' || cur.type === 'ClassDeclaration') {
+          break;
+        }
+      }
+      declNode = cur;
+    }
+    const start = (declNode && typeof declNode.start === 'number') ? declNode.start : -1;
+    const end = (declNode && typeof declNode.end === 'number') ? declNode.end : -1;
+    declMap.set(name, {
+      binding: b,
+      declNode,
+      name,
+      kind: b.kind,
+      line: nodeLine(declNode || b.idNode),
+      endLine: nodeEndLine(declNode || b.idNode),
+      start,
+      end,
+      depsSet: new Set(),
+      selfEdge: false,
+    });
+  }
+
+  // Build intra-scope edges: if a reference to declaration B lies inside A's declNode, A -> B.
+  const declList = Array.from(declMap.values());
+  // Sort declarations by source span start for deterministic output ordering.
+  declList.sort((a, b) => (a.start !== b.start ? a.start - b.start : a.line - b.line));
+  const declByNode = new Map();
+  for (let i = 0; i < declList.length; i++) {
+    const d = declList[i];
+    if (!d.declNode) continue;
+    let bucket = declByNode.get(d.declNode);
+    if (!bucket) { bucket = []; declByNode.set(d.declNode, bucket); }
+    bucket.push(d);
+  }
+
+  for (let i = 0; i < declList.length; i++) {
+    const target = declList[i];
+    const refs = target.binding.refs;
+    for (let ri = 0; ri < refs.length; ri++) {
+      const refNode = refs[ri].node;
+      if (!refNode) continue;
+      // Walk parent pointers from refNode to find which declNode owns this reference.
+      let owners = null;
+      for (let p = refNode; p && p !== bodyContainer && p !== scopeNode; p = info.parentOf(p)) {
+        const hit = declByNode.get(p);
+        if (hit) { owners = hit; break; }
+      }
+      if (!owners) continue;
+      for (let oi = 0; oi < owners.length; oi++) {
+        const owner = owners[oi];
+        if (owner.name === target.name) {
+          owner.selfEdge = true;
+        } else {
+          owner.depsSet.add(target.name);
+        }
+      }
+    }
+  }
+
+  // Strictly iterative Tarjan SCC (emits leaves first — reverse topological order).
+  const names = declList.map(d => d.name).sort();
+  const edges = new Map();
+  for (let i = 0; i < names.length; i++) {
+    const d = declMap.get(names[i]);
+    edges.set(names[i], Object.freeze(Array.from(d.depsSet).sort()));
+  }
+
+  let nextIdx = 0;
+  const indexMap = new Map();
+  const lowMap = new Map();
+  const onStack = new Set();
+  const tarjanStack = [];
+  const rawSccs = [];
+
+  for (let ni = 0; ni < names.length; ni++) {
+    const startName = names[ni];
+    if (indexMap.has(startName)) continue;
+    const callStack = [{ node: startName, edgeIdx: 0 }];
+    indexMap.set(startName, nextIdx);
+    lowMap.set(startName, nextIdx);
+    nextIdx++;
+    tarjanStack.push(startName);
+    onStack.add(startName);
+
+    while (callStack.length > 0) {
+      const top = callStack[callStack.length - 1];
+      const v = top.node;
+      const neighbors = edges.get(v) || [];
+      if (top.edgeIdx < neighbors.length) {
+        const w = neighbors[top.edgeIdx++];
+        if (!indexMap.has(w)) {
+          indexMap.set(w, nextIdx);
+          lowMap.set(w, nextIdx);
+          nextIdx++;
+          tarjanStack.push(w);
+          onStack.add(w);
+          callStack.push({ node: w, edgeIdx: 0 });
+        } else if (onStack.has(w)) {
+          const lv = lowMap.get(v);
+          const iw = indexMap.get(w);
+          if (iw < lv) lowMap.set(v, iw);
+        }
+      } else {
+        if (lowMap.get(v) === indexMap.get(v)) {
+          const members = [];
+          for (;;) {
+            const w = tarjanStack.pop();
+            onStack.delete(w);
+            members.push(w);
+            if (w === v) break;
+          }
+          members.sort();
+          rawSccs.push(members);
+        }
+        callStack.pop();
+        if (callStack.length > 0) {
+          const parent = callStack[callStack.length - 1].node;
+          const lp = lowMap.get(parent);
+          const lv = lowMap.get(v);
+          if (lv < lp) lowMap.set(parent, lv);
+        }
+      }
+    }
+  }
+
+  const sccIndexOf = new Map();
+  for (let si = 0; si < rawSccs.length; si++) {
+    for (let mi = 0; mi < rawSccs[si].length; mi++) {
+      sccIndexOf.set(rawSccs[si][mi], si);
+    }
+  }
+
+  const sccs = rawSccs.map((members, index) => {
+    const depIdxSet = new Set();
+    let isCycle = members.length > 1;
+    for (let mi = 0; mi < members.length; mi++) {
+      const d = declMap.get(members[mi]);
+      if (d.selfEdge) isCycle = true;
+      for (const dep of d.depsSet) {
+        const di = sccIndexOf.get(dep);
+        if (di !== undefined && di !== index) depIdxSet.add(di);
+      }
+    }
+    return Object.freeze({
+      index,
+      members: Object.freeze(members),
+      isCycle,
+      deps: Object.freeze(Array.from(depIdxSet).sort((a, b) => a - b)),
+    });
+  });
+
+  const declarations = declList.map(d => Object.freeze({
+    name: d.name,
+    kind: d.kind,
+    line: d.line,
+    endLine: d.endLine,
+    start: d.start,
+    end: d.end,
+    deps: edges.get(d.name),
+    sccIndex: sccIndexOf.get(d.name),
+  }));
+
+  return Object.freeze({
+    declarations: Object.freeze(declarations),
+    edges,
+    sccs: Object.freeze(sccs),
+  });
+}
+
+function isBindingDestructuredParam(info, b) {
+  if (b.kind !== 'param' || !b.idNode) return false;
+  for (let p = info.parentOf(b.idNode); p && p !== b.paramOf; p = info.parentOf(p)) {
+    if (p.type === 'ObjectPattern' || p.type === 'ArrayPattern') return true;
+  }
+  return false;
+}
+
 // findUnusedBindings(scopeInfoOrAst, opts?) — lexical bindings with zero
 // references. Optional `opts.range` restricts to bindings declared in a span,
-// and `opts.kinds` filters by binding kind (`'const'`, `'let'`, `'param'`, …).
+// `opts.kinds` filters by binding kind (`'const'`, `'let'`, `'param'`, …),
+// `opts.includeParams` (default true) includes/excludes positional params, and
+// `opts.includeDestructuredParams` (default `includeParams`) controls
+// destructured parameter properties (`function f({ used, unused })`).
 function findUnusedBindings(scopeInfoOrAst, opts) {
   const info = ensureScopeInfo(scopeInfoOrAst);
   const inRange = (opts && opts.range) ? makeRangeMatcher(opts.range) : null;
   const kindFilter = (opts && Array.isArray(opts.kinds)) ? new Set(opts.kinds) : null;
+  const includeParams = (opts && opts.includeParams !== undefined) ? !!opts.includeParams : true;
+  const includeDestructuredParams = (opts && opts.includeDestructuredParams !== undefined)
+    ? !!opts.includeDestructuredParams : includeParams;
   const out = [];
   for (let i = 0; i < info.bindings.length; i++) {
     const b = info.bindings[i];
     if (b.refs.length > 0) continue;
     if (inRange && !inRange(b.idNode)) continue;
     if (kindFilter && !kindFilter.has(b.kind)) continue;
+    const isDestructuredParam = isBindingDestructuredParam(info, b);
+    if (b.kind === 'param') {
+      if (isDestructuredParam && !includeDestructuredParams) continue;
+      if (!isDestructuredParam && !includeParams) continue;
+    }
     out.push(Object.freeze({
       name: b.name,
       kind: b.kind,
@@ -650,6 +1086,7 @@ function findUnusedBindings(scopeInfoOrAst, opts) {
       start: (b.idNode && typeof b.idNode.start === 'number') ? b.idNode.start : -1,
       end: (b.idNode && typeof b.idNode.end === 'number') ? b.idNode.end : -1,
       isParam: b.kind === 'param',
+      isDestructuredParam,
       scopeType: b.scope ? b.scope.type : 'function',
     }));
   }
@@ -657,9 +1094,20 @@ function findUnusedBindings(scopeInfoOrAst, opts) {
   return Object.freeze(out);
 }
 
+function staticPatternPropName(propNode) {
+  if (!propNode || propNode.type !== 'Property' || !propNode.key) return null;
+  if (!propNode.computed && propNode.key.type === 'Identifier') return propNode.key.name;
+  if (propNode.key.type === 'Literal') {
+    const v = propNode.key.value;
+    if (typeof v === 'string' || typeof v === 'number') return String(v);
+  }
+  return null;
+}
+
 // findPropertyAccesses(scopeInfoOrAst, targetName, opts?) — scope-aware audit
-// of every static property read, write, delete, direct call, and method call
-// (`target.prop` / `target['prop']`) on bindings named `targetName`.
+// of every static property read, write, delete, direct call, method call, and
+// destructuring read (`target.prop`, `target['prop']`, `const { prop } = target`)
+// on bindings named `targetName`.
 function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
   if (typeof targetName !== 'string' || targetName.length === 0) {
     throw new TypeError('jsanalyze.ast.findPropertyAccesses: targetName must be a non-empty string');
@@ -679,14 +1127,48 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
     return e;
   };
 
+  const matchesTargetId = (idNode) => {
+    if (!idNode || idNode.type !== 'Identifier' || idNode.name !== targetName) return false;
+    const binding = info.resolve(idNode);
+    if (binding === undefined) return false;
+    if (binding === null && !includeUnresolved) return false;
+    return true;
+  };
+
+  const recordObjectPatternReads = (patternNode) => {
+    if (!patternNode || (patternNode.type !== 'ObjectPattern' && patternNode.type !== 'ObjectExpression')) return;
+    const props = patternNode.properties || [];
+    for (let i = 0; i < props.length; i++) {
+      const propNode = props[i];
+      const prop = staticPatternPropName(propNode);
+      if (prop === null) continue;
+      if (prefix && !prop.startsWith(prefix)) continue;
+      const e = getEntry(prop);
+      e.reads++;
+      e.sites.push(Object.freeze({
+        kind: 'destructure-read',
+        line: nodeLine(propNode),
+        start: typeof propNode.start === 'number' ? propNode.start : -1,
+        end: typeof propNode.end === 'number' ? propNode.end : -1,
+      }));
+    }
+  };
+
   traverse(info.ast, (node, parent, key) => {
-    if (node.type !== 'MemberExpression') return;
     if (inRange && !inRange(node)) return;
-    const obj = node.object;
-    if (!obj || obj.type !== 'Identifier' || obj.name !== targetName) return;
-    const binding = info.resolve(obj);
-    if (binding === undefined) return;
-    if (binding === null && !includeUnresolved) return;
+    if (node.type === 'VariableDeclarator' && node.id && node.id.type === 'ObjectPattern' &&
+        matchesTargetId(node.init)) {
+      recordObjectPatternReads(node.id);
+      return;
+    }
+    if (node.type === 'AssignmentExpression' && node.operator === '=' &&
+        node.left && (node.left.type === 'ObjectPattern' || node.left.type === 'ObjectExpression') &&
+        matchesTargetId(node.right)) {
+      recordObjectPatternReads(node.left);
+      return;
+    }
+    if (node.type !== 'MemberExpression') return;
+    if (!matchesTargetId(node.object)) return;
     const prop = memberName(node);
     if (prop === null) return;
     if (prefix && !prop.startsWith(prefix)) return;
@@ -782,6 +1264,7 @@ module.exports = Object.freeze({
   memberName,
   analyzeRegion,
   freeVariables,
+  declarationGraph,
   findUnusedBindings,
   findPropertyAccesses,
 });

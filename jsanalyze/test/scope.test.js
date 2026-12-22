@@ -248,6 +248,93 @@ const tests = [
       assertEqual(res.properties.get('_map').methodCalls.join(','), 'get,set');
       assertEqual(res.properties.get('_hook').calls, 1);
       assertEqual(res.properties.get('_temp').deletes, 1);
+
+      // ObjectPattern destructuring reads (`const { _a, _b: localB } = ctx; ({ _c } = ctx);`).
+      const destCode = [
+        'function readCtx(ctx) {',
+        '  const { _a, _b: localB, pub } = ctx;',
+        '  let x;',
+        '  ({ _c: x } = ctx);',
+        '  return _a + localB + pub + x;',
+        '}',
+      ].join('\n');
+      const dRes = api.ast.findPropertyAccesses(api.ast.parse(destCode, 'd.js'), 'ctx', { prefix: '_' });
+      assertEqual(dRes.summary.map(s => s.prop).join(','), '_a,_b,_c',
+        'destructuring reads must be captured and filtered by prefix');
+      assertEqual(dRes.properties.get('_a').sites[0].kind, 'destructure-read');
+      assertEqual(dRes.properties.get('_b').reads, 1);
+      assertEqual(dRes.properties.get('_c').reads, 1);
+    },
+  },
+  {
+    name: 'api.ast: parse alias, {start,end}/node-array ranges, controlFlow.alwaysExits, declarationGraph SCCs, and destructured params',
+    fn: () => {
+      const { ast } = require('../src/index.js');
+      assertEqual(typeof ast.parse, 'function', 'api.ast.parse must be exposed');
+
+      // 1. ESTree { start, end }, AST node array ranges, and controlFlow.alwaysExits.
+      const exitSrc = [
+        'function check(x) {',           // 1
+        '  const y = x + 1;',            // 2
+        '  if (y > 0) return y;',        // 3 (may fall through)
+        '  if (y < 0) { throw y; }',     // 4
+        '  else { return 0; }',          // 5 (always exits)
+        '}',                             // 6
+      ].join('\n');
+      const exitAst = ast.parse(exitSrc, 'exit.js');
+      const body = exitAst.body[0].body.body;
+      const mayFall = ast.analyzeRegion(exitAst, [body[0], body[1]]);
+      assertEqual(mayFall.controlFlow.hasReturn, true);
+      assertEqual(mayFall.controlFlow.alwaysExits, false, 'if without else may fall through');
+      const mustExit = ast.analyzeRegion(exitAst, { start: body[2].start, end: body[2].end });
+      assertEqual(mustExit.controlFlow.hasReturn, true);
+      assertEqual(mustExit.controlFlow.alwaysExits, true, 'if/else with throw + return always exits');
+      const wholeFn = ast.analyzeRegion(exitAst, exitAst.body[0]);
+      assertEqual(wholeFn.controlFlow.alwaysExits, true, 'function body ending in exhaustive if/else always exits');
+
+      // 2. declarationGraph with mutual recursion SCCs + reverse-topological ordering.
+      const graphSrc = [
+        'const LEAF = 1;',
+        'function helper() { return LEAF; }',
+        'function ping(n) { return n > 0 ? pong(n - 1) : helper(); }',
+        'function pong(n) { return n > 0 ? ping(n - 1) : LEAF; }',
+        'function entry() { return ping(5); }',
+      ].join('\n');
+      const gAst = ast.parse(graphSrc, 'graph.js');
+      const g = ast.declarationGraph(gAst);
+      assertEqual(g.declarations.map(d => d.name).join(','), 'LEAF,helper,ping,pong,entry');
+      assertEqual(g.edges.get('helper').join(','), 'LEAF');
+      assertEqual(g.edges.get('ping').join(','), 'helper,pong');
+      assertEqual(g.edges.get('pong').join(','), 'LEAF,ping');
+      const cycleSccs = g.sccs.filter(s => s.isCycle);
+      assertEqual(cycleSccs.length, 1, 'must find exactly one mutual-recursion SCC');
+      assertEqual(cycleSccs[0].members.join(','), 'ping,pong');
+      // Reverse topological order: every SCC dependency has a strictly smaller SCC index.
+      for (const s of g.sccs) {
+        for (const depIdx of s.deps) {
+          assertEqual(depIdx < s.index, true, 'SCC deps must be in reverse topological order (leaves first)');
+        }
+      }
+      // Scoped declarationGraph inside a function body.
+      const innerGraphSrc = 'function outer(p) { const a = p; function b() { return a; } return b(); }';
+      const igAst = ast.parse(innerGraphSrc, 'ig.js');
+      const ig = ast.declarationGraph(igAst, { scopeNode: igAst.body[0] });
+      assertEqual(ig.declarations.map(d => d.name).join(','), 'a,b');
+      assertEqual(ig.edges.get('b').join(','), 'a');
+
+      // 3. findUnusedBindings distinguishes positional vs destructured params.
+      const paramSrc = 'function factory(posUnused, { usedOpt, deadOpt }) { const deadLocal = 1; return usedOpt; } factory(1, { usedOpt: 2 });';
+      const pAst = ast.parse(paramSrc, 'params.js');
+      const allUnused = ast.findUnusedBindings(pAst);
+      assertEqual(allUnused.map(u => u.name).join(','), 'deadLocal,deadOpt,posUnused');
+      const destructuredOnly = ast.findUnusedBindings(pAst, { includeParams: false, includeDestructuredParams: true });
+      assertEqual(destructuredOnly.map(u => u.name).join(','), 'deadLocal,deadOpt',
+        'includeParams:false + includeDestructuredParams:true must skip posUnused while catching deadOpt and deadLocal');
+      assertEqual(destructuredOnly.find(u => u.name === 'deadOpt').isDestructuredParam, true);
+      assertEqual(destructuredOnly.find(u => u.name === 'deadLocal').isDestructuredParam, false);
+      const noParamsAtAll = ast.findUnusedBindings(pAst, { includeParams: false });
+      assertEqual(noParamsAtAll.map(u => u.name).join(','), 'deadLocal',
+        'includeParams:false must skip both positional and destructured params');
     },
   },
 ];
