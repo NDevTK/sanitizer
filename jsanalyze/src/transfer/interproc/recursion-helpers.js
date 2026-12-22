@@ -361,6 +361,14 @@ function delegateSccMember(headRf, childRf, memberKey, typeDB) {
   if (childRf.cutoffUsedRet) target.cutoffUsedRet = true;
   if (childRf.cutoffUsedArgObj) target.cutoffUsedArgObj = true;
   if (childRf.unseenArgKindHit) target.unseenArgKindHit = true;
+  if (childRf.unseenArgKinds && childRf.unseenArgKinds.size > 0) {
+    if (!target.unseenArgKinds) target.unseenArgKinds = new Set();
+    for (const k of childRf.unseenArgKinds) target.unseenArgKinds.add(k);
+  }
+  if (childRf.fallbackArgKinds && childRf.fallbackArgKinds.size > 0) {
+    if (!target.fallbackArgKinds) target.fallbackArgKinds = new Set();
+    for (const k of childRf.fallbackArgKinds) target.fallbackArgKinds.add(k);
+  }
   target.cutoffCount++;
   return target;
 }

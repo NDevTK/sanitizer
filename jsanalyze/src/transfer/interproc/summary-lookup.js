@@ -677,6 +677,12 @@ function lookupCallSummary(args) {
                   if (h.flags.usedRet) liveRf.cutoffUsedRet = true;
                   if (h.flags.usedArgObj) liveRf.cutoffUsedArgObj = true;
                   if (h.flags.unseenKind) liveRf.unseenArgKindHit = true;
+                  if (Array.isArray(h.flags.unseenArgKinds) && h.flags.unseenArgKinds.length > 0) {
+                    if (!liveRf.unseenArgKinds) liveRf.unseenArgKinds = new Set();
+                    for (let ui = 0; ui < h.flags.unseenArgKinds.length; ui++) {
+                      liveRf.unseenArgKinds.add(h.flags.unseenArgKinds[ui]);
+                    }
+                  }
                   if (h.flags.sccMemberAdded) liveRf.sccMemberAddedThisPass = true;
                 }
               }

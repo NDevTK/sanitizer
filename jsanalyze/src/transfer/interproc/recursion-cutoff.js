@@ -236,20 +236,26 @@ function handleRecursionCutoff(args) {
   const rootRecFrame = existingRecRoot;
   let rf = null;
   let cutoffSummary = null;
+  let cutoffMemberKey = '';
   if (enclosingSccHead) {
     rf = resolveEffectiveHeadRf(enclosingSccHead);
+    cutoffMemberKey = recMemberKey || '';
     cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(recMemberKey) || null) : null;
   } else if (rootRecFrame && rootRecFrame.recFixpoint) {
     const mutualHead = findMutualRecHeadForCutoff(state.callStack, rootRecFrame);
     if (mutualHead && mutualHead !== rootRecFrame.recFixpoint) {
       const rootMKey = rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '');
       rf = delegateSccMember(mutualHead, rootRecFrame.recFixpoint, rootMKey, ctx.typeDB);
+      cutoffMemberKey = rootMKey;
       cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(rootMKey) || null) : null;
     } else {
       rf = resolveEffectiveHeadRf(rootRecFrame.recFixpoint);
-      cutoffSummary = (rf && rf !== rootRecFrame.recFixpoint)
-        ? ((rf.sccSummaries && rf.sccSummaries.get(rootRecFrame.recFixpoint.delegatedMemberKey)) || null)
-        : (rf ? rf.summary : null);
+      if (rf && rf !== rootRecFrame.recFixpoint) {
+        cutoffMemberKey = rootRecFrame.recFixpoint.delegatedMemberKey || '';
+        cutoffSummary = (rf.sccSummaries && rf.sccSummaries.get(cutoffMemberKey)) || null;
+      } else {
+        cutoffSummary = rf ? rf.summary : null;
+      }
     }
   }
   if (rf) {
@@ -455,8 +461,11 @@ function handleRecursionCutoff(args) {
           matSm = { syms: matSyms, anySymbol: matAnySym };
         }
         if (!seenKinds || !seenKinds.has(normKind)) {
-          if (rf.pass < maxRecPasses - 1) {
+          const kindKey = cutoffMemberKey + '|' + pi + ':' + normKind;
+          if (rf.pass < maxRecPasses - 1 && !(rf.fallbackArgKinds && rf.fallbackArgKinds.has(kindKey))) {
             rf.unseenArgKindHit = true;
+            if (!rf.unseenArgKinds) rf.unseenArgKinds = new Set();
+            rf.unseenArgKinds.add(kindKey);
           } else {
             applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);
           }

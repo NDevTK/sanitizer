@@ -209,6 +209,36 @@ function exactObjectToStringTag(state, v, ctx) {
     if (v.objId === 'builtin:Boolean.prototype') {
       return (cell && hasCustomToStringTag(cell)) ? null : '[object Boolean]';
     }
+    if (v.objId === 'builtin:BigInt.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object BigInt]';
+    }
+    if (v.objId === 'builtin:Symbol.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Symbol]';
+    }
+    if (v.objId === 'builtin:Map.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Map]';
+    }
+    if (v.objId === 'builtin:Set.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Set]';
+    }
+    if (v.objId === 'builtin:WeakMap.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object WeakMap]';
+    }
+    if (v.objId === 'builtin:WeakSet.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object WeakSet]';
+    }
+    if (v.objId === 'builtin:Promise.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Promise]';
+    }
+    if (v.objId === 'builtin:DataView.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object DataView]';
+    }
+    if (v.objId === 'builtin:ArrayBuffer.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object ArrayBuffer]';
+    }
+    if (v.objId === 'builtin:SharedArrayBuffer.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object SharedArrayBuffer]';
+    }
     if (!cell || cell.kind === 'Proxy' || D.cellMeta(cell, 'opaqueSource')) return null;
     if (hasCustomToStringTag(cell)) return null;
     if (cell.protoUnknown || cell.protos) return null;

@@ -43589,9 +43589,12 @@ function callStackContains(state, frame, outFlags) {
   if (frame.argIntrinsicIds && frame.argIntrinsicIds.size > 0) {
     const CTOR_SUF = 'type:GlobalObjectCtor';
     for (const id of frame.argIntrinsicIds) {
-      if (ancestorIntrinsicIds && id.endsWith(CTOR_SUF)) {
+      if (id.endsWith(CTOR_SUF)) {
         const protoPeer = id.slice(0, id.length - CTOR_SUF.length) + 'builtin:Object.prototype';
-        if (ancestorIntrinsicIds.has(protoPeer)) continue;
+        if ((ancestorIntrinsicIds && ancestorIntrinsicIds.has(protoPeer)) ||
+            (id === CTOR_SUF && ancestorObjSites && ancestorObjSites.has('builtin:Object.prototype'))) {
+          continue;
+        }
       }
       if (!ancestorIntrinsicIds || !ancestorIntrinsicIds.has(id)) {
         hasFreshIntrinsic = true;
@@ -109696,6 +109699,16 @@ function createBuiltinDispatch(deps, hooks) {
       if (target.objId === 'builtin:Number.prototype') return 'Number';
       if (target.objId === 'builtin:String.prototype') return 'String';
       if (target.objId === 'builtin:Boolean.prototype') return 'Boolean';
+      if (target.objId === 'builtin:BigInt.prototype') return 'BigInt';
+      if (target.objId === 'builtin:Symbol.prototype') return 'Symbol';
+      if (target.objId === 'builtin:Map.prototype') return 'Map';
+      if (target.objId === 'builtin:Set.prototype') return 'Set';
+      if (target.objId === 'builtin:WeakMap.prototype') return 'WeakMap';
+      if (target.objId === 'builtin:WeakSet.prototype') return 'WeakSet';
+      if (target.objId === 'builtin:Promise.prototype') return 'Promise';
+      if (target.objId === 'builtin:DataView.prototype') return 'DataView';
+      if (target.objId === 'builtin:ArrayBuffer.prototype') return 'ArrayBuffer';
+      if (target.objId === 'builtin:SharedArrayBuffer.prototype') return 'SharedArrayBuffer';
       const c = D.overlayGet(state.heap, target.objId);
       if (!c) return 'Object';
       if (c.kind === 'Proxy') {
@@ -112807,6 +112820,7 @@ async function runCalleeWalkAndFixpoint(args) {
       ownRecFixpoint.sccMemberAddedThisPass = false;
       ownRecFixpoint.obsCount = 0;
       ownRecFixpoint.unseenArgKindHit = false;
+      ownRecFixpoint.unseenArgKinds = null;
       ownRecFixpoint.passCache = new Map();
       ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
       if (calleeReadLog) {
@@ -112890,6 +112904,28 @@ async function runCalleeWalkAndFixpoint(args) {
           }
           ownRecFixpoint.sccSummaries = nextSccSums;
         }
+        // Any accumulator kind hit at a cutoff that was STILL not observed by
+        // any non-cutoff call during this pass cannot become observed on
+        // identical retries; promote it to `fallbackArgKinds` so the very next
+        // pass applies the sound conservative `recTaint` write and converges.
+        if (ownRecFixpoint.unseenArgKindHit && ownRecFixpoint.unseenArgKinds && ownRecFixpoint.unseenArgKinds.size > 0) {
+          for (const kindKey of ownRecFixpoint.unseenArgKinds) {
+            const bar = kindKey.lastIndexOf('|');
+            const mKey = bar >= 0 ? kindKey.slice(0, bar) : '';
+            const rest = bar >= 0 ? kindKey.slice(bar + 1) : kindKey;
+            const sep = rest.indexOf(':');
+            const pi = Number(rest.slice(0, sep));
+            const nk = rest.slice(sep + 1);
+            const sumObj = mKey
+              ? (ownRecFixpoint.sccSummaries && ownRecFixpoint.sccSummaries.get(mKey))
+              : ownRecFixpoint.summary;
+            const sk = sumObj && sumObj.seenArgKinds && sumObj.seenArgKinds.get(pi);
+            if (!sk || !sk.has(nk)) {
+              if (!ownRecFixpoint.fallbackArgKinds) ownRecFixpoint.fallbackArgKinds = new Set();
+              ownRecFixpoint.fallbackArgKinds.add(kindKey);
+            }
+          }
+        }
         ownRecFixpoint.pass = anyUnsafe ? maxRecPasses : (ownRecFixpoint.pass + 1);
       } else {
         ownRecFixpoint.pass = maxRecPasses;
@@ -112930,6 +112966,8 @@ async function runCalleeWalkAndFixpoint(args) {
             usedRet: sn.rf.cutoffUsedRet,
             usedArgObj: sn.rf.cutoffUsedArgObj,
             unseenKind: sn.rf.unseenArgKindHit,
+            unseenArgKinds: (sn.rf.unseenArgKinds && sn.rf.unseenArgKinds.size > 0)
+              ? Array.from(sn.rf.unseenArgKinds) : null,
             sccMemberAdded: !!sn.rf.sccMemberAddedThisPass,
           } : null,
         });
@@ -115743,20 +115781,26 @@ function handleRecursionCutoff(args) {
   const rootRecFrame = existingRecRoot;
   let rf = null;
   let cutoffSummary = null;
+  let cutoffMemberKey = '';
   if (enclosingSccHead) {
     rf = resolveEffectiveHeadRf(enclosingSccHead);
+    cutoffMemberKey = recMemberKey || '';
     cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(recMemberKey) || null) : null;
   } else if (rootRecFrame && rootRecFrame.recFixpoint) {
     const mutualHead = findMutualRecHeadForCutoff(state.callStack, rootRecFrame);
     if (mutualHead && mutualHead !== rootRecFrame.recFixpoint) {
       const rootMKey = rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '');
       rf = delegateSccMember(mutualHead, rootRecFrame.recFixpoint, rootMKey, ctx.typeDB);
+      cutoffMemberKey = rootMKey;
       cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(rootMKey) || null) : null;
     } else {
       rf = resolveEffectiveHeadRf(rootRecFrame.recFixpoint);
-      cutoffSummary = (rf && rf !== rootRecFrame.recFixpoint)
-        ? ((rf.sccSummaries && rf.sccSummaries.get(rootRecFrame.recFixpoint.delegatedMemberKey)) || null)
-        : (rf ? rf.summary : null);
+      if (rf && rf !== rootRecFrame.recFixpoint) {
+        cutoffMemberKey = rootRecFrame.recFixpoint.delegatedMemberKey || '';
+        cutoffSummary = (rf.sccSummaries && rf.sccSummaries.get(cutoffMemberKey)) || null;
+      } else {
+        cutoffSummary = rf ? rf.summary : null;
+      }
     }
   }
   if (rf) {
@@ -115962,8 +116006,11 @@ function handleRecursionCutoff(args) {
           matSm = { syms: matSyms, anySymbol: matAnySym };
         }
         if (!seenKinds || !seenKinds.has(normKind)) {
-          if (rf.pass < maxRecPasses - 1) {
+          const kindKey = cutoffMemberKey + '|' + pi + ':' + normKind;
+          if (rf.pass < maxRecPasses - 1 && !(rf.fallbackArgKinds && rf.fallbackArgKinds.has(kindKey))) {
             rf.unseenArgKindHit = true;
+            if (!rf.unseenArgKinds) rf.unseenArgKinds = new Set();
+            rf.unseenArgKinds.add(kindKey);
           } else {
             applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);
           }
@@ -116365,6 +116412,20 @@ function buildRecursionFrame(args) {
     }
     return false;
   };
+  const PRIM_WRAPPER_PROTOS = new Set([
+    'builtin:Boolean.prototype',
+    'builtin:Number.prototype',
+    'builtin:String.prototype',
+    'builtin:BigInt.prototype',
+    'builtin:Symbol.prototype',
+  ]);
+  const isUntypedOpaque = (u) => !!(u && (u.kind === D.V.TOP || (u.kind === D.V.OPAQUE && !u.typeName)));
+  const isSynthesizedProtoInDisj = (objId, hasOpaquePrim, hasUntypedOpq) => {
+    if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
+    if (hasOpaquePrim && PRIM_WRAPPER_PROTOS.has(objId)) return true;
+    if (hasUntypedOpq && objId === 'builtin:Function.prototype') return true;
+    return false;
+  };
   const collectArgIdentity = (v, slotIdx) => {
     if (!v) return;
     collectFnIdsFromValue(v, argFnIds, false);
@@ -116381,9 +116442,13 @@ function buildRecursionFrame(args) {
       }
     } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
       let hasOpaquePrim = false;
+      let hasUntypedOpq = false;
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
-        if (vv && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) hasOpaquePrim = true;
+        if (vv && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) {
+          hasOpaquePrim = true;
+          if (isUntypedOpaque(vv)) hasUntypedOpq = true;
+        }
       }
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
@@ -116392,7 +116457,10 @@ function buildRecursionFrame(args) {
           const bs = baseObjSite(vv.objId);
           if (bs) {
             argObjSites.add(bs);
-            if (!isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) nonEmptyArgObjSites.add(bs);
+            if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq) &&
+                !isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) {
+              nonEmptyArgObjSites.add(bs);
+            }
           }
         } else if (!hasOpaquePrim && vv && vv.kind === D.V.CONCRETE && vv.value !== undefined && vv.value !== null) {
           if (!scalarCoveredBySameFnAncestor(slotIdx, vv)) {
@@ -116405,12 +116473,14 @@ function buildRecursionFrame(args) {
   const argIntrinsicIds = new Set();
   const seenIntrinsicVals = new Map();
   const seenIntrinsicCells = new Set();
-  const collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix) => {
+  const collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj) => {
     if (!v) return;
     const pfx = prefix || '';
     if (v.kind === D.V.OBJECT && typeof v.objId === 'string') {
       if (v.objId.startsWith('builtin:')) {
-        if (!intrinsicAtFixpoint(v.objId)) argIntrinsicIds.add(pfx + v.objId);
+        if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj) && !intrinsicAtFixpoint(v.objId)) {
+          argIntrinsicIds.add(pfx + v.objId);
+        }
         return;
       }
       if (state && state.heap) {
@@ -116423,12 +116493,13 @@ function buildRecursionFrame(args) {
           const ck = pfx + '\0' + v.objId;
           if (!seenIntrinsicCells.has(ck)) {
             seenIntrinsicCells.add(ck);
-            collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx);
+            collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj);
           }
         }
       }
     } else if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') {
-      if (!(intrinsicAtFixpoint('builtin:Object.prototype') && intrinsicAtFixpoint('dom:global:Object'))) {
+      const objProtoDone = intrinsicAtFixpoint('builtin:Object.prototype');
+      if (!(objProtoDone && (inObjProtoDisj || intrinsicAtFixpoint('dom:global:Object')))) {
         argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
       }
     } else if (closureDepth > 0 && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
@@ -116447,7 +116518,7 @@ function buildRecursionFrame(args) {
         }
         if (cv) {
           const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
-          collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok);
+          collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false);
         }
       }
     } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
@@ -116455,8 +116526,21 @@ function buildRecursionFrame(args) {
       if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(pfx, seenSet); }
       if (seenSet.has(v)) return;
       seenSet.add(v);
+      let hasOpq = !!inOpaqueDisj;
+      let hasUnt = !!inUntypedDisj;
+      let hasObjProto = !!inObjProtoDisj;
       for (let vi = 0; vi < v.variants.length; vi++) {
-        collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx);
+        const vv = v.variants[vi];
+        if (!vv) continue;
+        if (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE) {
+          hasOpq = true;
+          if (isUntypedOpaque(vv)) hasUnt = true;
+        } else if (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Object.prototype') {
+          hasObjProto = true;
+        }
+      }
+      for (let vi = 0; vi < v.variants.length; vi++) {
+        collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto);
       }
     }
   };
@@ -116503,9 +116587,10 @@ function buildRecursionFrame(args) {
       if (u.kind === D.V.OBJECT && u.objId) {
         const c = D.overlayGetRaw(state.heap, u.objId);
         if (c && c.kind === 'Array') {
+          if (D.cellMeta(c, 'widened')) return 0;
           const lv = c.fields && c.fields.length;
           if (lv && lv.kind === D.V.CONCRETE && lv.value === 0 &&
-              !D.cellMeta(c, 'any') && !D.cellMeta(c, 'computedWrite') && !D.cellMeta(c, 'widened')) {
+              !D.cellMeta(c, 'any') && !D.cellMeta(c, 'computedWrite')) {
             return 0;
           }
           return 2;
@@ -116521,7 +116606,7 @@ function buildRecursionFrame(args) {
           return allPrim ? 1 : 0;
         }
         if (u.typeName === 'String' || u.typeName === 'Number') return 1;
-        if (u.typeName === 'Array') return 2;
+        if (u.typeName === 'Array' && !u.jsonDecoded && !u.jsonOrProto) return 2;
       }
       return 0;
     };
@@ -116586,6 +116671,8 @@ function buildRecursionFrame(args) {
       cutoffUsedRet: false,
       cutoffUsedArgObj: false,
       unseenArgKindHit: false,
+      unseenArgKinds: null,
+      fallbackArgKinds: null,
       summary: null,
       obs: createRecPassObs(),
       passCache: new Map(),
@@ -116968,6 +117055,14 @@ function delegateSccMember(headRf, childRf, memberKey, typeDB) {
   if (childRf.cutoffUsedRet) target.cutoffUsedRet = true;
   if (childRf.cutoffUsedArgObj) target.cutoffUsedArgObj = true;
   if (childRf.unseenArgKindHit) target.unseenArgKindHit = true;
+  if (childRf.unseenArgKinds && childRf.unseenArgKinds.size > 0) {
+    if (!target.unseenArgKinds) target.unseenArgKinds = new Set();
+    for (const k of childRf.unseenArgKinds) target.unseenArgKinds.add(k);
+  }
+  if (childRf.fallbackArgKinds && childRf.fallbackArgKinds.size > 0) {
+    if (!target.fallbackArgKinds) target.fallbackArgKinds = new Set();
+    for (const k of childRf.fallbackArgKinds) target.fallbackArgKinds.add(k);
+  }
   target.cutoffCount++;
   return target;
 }
@@ -119935,6 +120030,12 @@ function lookupCallSummary(args) {
                   if (h.flags.usedRet) liveRf.cutoffUsedRet = true;
                   if (h.flags.usedArgObj) liveRf.cutoffUsedArgObj = true;
                   if (h.flags.unseenKind) liveRf.unseenArgKindHit = true;
+                  if (Array.isArray(h.flags.unseenArgKinds) && h.flags.unseenArgKinds.length > 0) {
+                    if (!liveRf.unseenArgKinds) liveRf.unseenArgKinds = new Set();
+                    for (let ui = 0; ui < h.flags.unseenArgKinds.length; ui++) {
+                      liveRf.unseenArgKinds.add(h.flags.unseenArgKinds[ui]);
+                    }
+                  }
                   if (h.flags.sccMemberAdded) liveRf.sccMemberAddedThisPass = true;
                 }
               }
@@ -141991,6 +142092,36 @@ function exactObjectToStringTag(state, v, ctx) {
     }
     if (v.objId === 'builtin:Boolean.prototype') {
       return (cell && hasCustomToStringTag(cell)) ? null : '[object Boolean]';
+    }
+    if (v.objId === 'builtin:BigInt.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object BigInt]';
+    }
+    if (v.objId === 'builtin:Symbol.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Symbol]';
+    }
+    if (v.objId === 'builtin:Map.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Map]';
+    }
+    if (v.objId === 'builtin:Set.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Set]';
+    }
+    if (v.objId === 'builtin:WeakMap.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object WeakMap]';
+    }
+    if (v.objId === 'builtin:WeakSet.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object WeakSet]';
+    }
+    if (v.objId === 'builtin:Promise.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object Promise]';
+    }
+    if (v.objId === 'builtin:DataView.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object DataView]';
+    }
+    if (v.objId === 'builtin:ArrayBuffer.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object ArrayBuffer]';
+    }
+    if (v.objId === 'builtin:SharedArrayBuffer.prototype') {
+      return (cell && hasCustomToStringTag(cell)) ? null : '[object SharedArrayBuffer]';
     }
     if (!cell || cell.kind === 'Proxy' || D.cellMeta(cell, 'opaqueSource')) return null;
     if (hasCustomToStringTag(cell)) return null;

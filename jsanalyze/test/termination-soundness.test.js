@@ -767,8 +767,147 @@ const tests = [
         'an uncorrelated dynamic write to Lib[dynK] must drop cwCopiedFrom and soundly report the flow');
     },
   },
+  {
+    name: 'ecmascript: Object.prototype.toString on intrinsic prototypes reports ECMA-262 @@toStringTag and respects overrides',
+    fn: async () => {
+      const t = await analyze([
+        'var toStr = Object.prototype.toString;',
+        'if (toStr.call(BigInt.prototype) === "[object Object]") { document.body.innerHTML = location.hash; }',
+        'if (toStr.call(Symbol.prototype) === "[object Object]") { document.body.innerHTML = location.hash; }',
+        'if (toStr.call(Map.prototype) === "[object Object]") { document.body.innerHTML = location.hash; }',
+        'if (toStr.call(Set.prototype) === "[object Object]") { document.body.innerHTML = location.hash; }',
+        'if (toStr.call(Promise.prototype) === "[object Object]") { document.body.innerHTML = location.hash; }',
+        'if (toStr.call(ArrayBuffer.prototype) === "[object Object]") { document.body.innerHTML = location.hash; }',
+        'if (toStr.call(DataView.prototype) === "[object Object]") { document.body.innerHTML = location.hash; }',
+      ].join('\n'), { z3: false });
+      assertEqual(t.partial, false);
+      assertEqual(t.taintFlows.length, 0,
+        'intrinsic prototypes with @@toStringTag must not match "[object Object]"');
+
+      const tMatch = await analyze([
+        'var toStr = Object.prototype.toString;',
+        'if (toStr.call(BigInt.prototype) === "[object BigInt]" && toStr.call(Map.prototype) === "[object Map]") {',
+        '  document.body.innerHTML = location.hash;',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(tMatch.partial, false);
+      assertEqual(tMatch.taintFlows.length, 1,
+        'intrinsic prototypes must match their ECMA-262 @@toStringTag strings');
+
+      const tOverride = await analyze([
+        'Map.prototype[Symbol.toStringTag] = "CustomMap";',
+        'if (Object.prototype.toString.call(Map.prototype) === "[object CustomMap]") {',
+        '  document.body.innerHTML = location.hash;',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(tOverride.partial, false);
+      assertEqual(tOverride.taintFlows.length, 1,
+        'custom Symbol.toStringTag override on an intrinsic prototype must still take precedence');
+    },
+  },
+  {
+    name: 'recursion-fixpoint: deep merge with isPlainObject/JSON.parse converges cleanly across vuln, patched, and explicit constructor paths',
+    fn: async () => {
+      const makeExtend = (guardProto) => [
+        'var toStr = Object.prototype.toString;',
+        'var hasOwn = Object.prototype.hasOwnProperty;',
+        'var fnToStr = hasOwn.toString;',
+        'var objFnStr = fnToStr.call(Object);',
+        'function isPlainObject(obj) {',
+        '  if (!obj || toStr.call(obj) !== "[object Object]") return false;',
+        '  var proto = Object.getPrototypeOf(obj);',
+        '  if (!proto) return true;',
+        '  var Ctor = hasOwn.call(proto, "constructor") && proto.constructor;',
+        '  return typeof Ctor === "function" && fnToStr.call(Ctor) === objFnStr;',
+        '}',
+        'function extend(deep, target, src) {',
+        '  if (!src) return target;',
+        '  for (var name in src) {',
+        guardProto ? '    if (name === "__proto__") continue;' : '',
+        '    var copy = src[name];',
+        '    if (target === copy) continue;',
+        '    var copyIsArr = Array.isArray(copy);',
+        '    if (deep && copy && (isPlainObject(copy) || copyIsArr)) {',
+        '      var prev = target[name];',
+        '      var clone = copyIsArr ? (Array.isArray(prev) ? prev : []) : (isPlainObject(prev) ? prev : {});',
+        '      target[name] = extend(deep, clone, copy);',
+        '    } else if (copy !== undefined) {',
+        '      target[name] = copy;',
+        '    }',
+        '  }',
+        '  return target;',
+        '}',
+      ].join('\n');
+
+      // Vulnerable: JSON.parse(tainted) pollutes Object.prototype via __proto__
+      const tVuln = await analyze(
+        makeExtend(false) +
+        '\nextend(true, {}, JSON.parse(location.hash.slice(1)));' +
+        '\nvar cfg = {}; document.body.innerHTML = cfg.html || "";',
+        { z3: false }
+      );
+      assertEqual(tVuln.partial, false, 'vulnerable recursive extend must converge without hitting budget');
+      assert(tVuln.taintFlows.length >= 1, 'vulnerable recursive extend must report prototype pollution to innerHTML');
+
+      // Patched: __proto__ guarded; cfg.html must not be tainted
+      const tSafe = await analyze(
+        makeExtend(true) +
+        '\nextend(true, {}, JSON.parse(location.hash.slice(1)));' +
+        '\nvar cfg = {}; document.body.innerHTML = cfg.html || "";',
+        { z3: false }
+      );
+      assertEqual(tSafe.partial, false, 'patched recursive extend must converge cleanly');
+      assertEqual(tSafe.taintFlows.length, 0, 'patched recursive extend with __proto__ guard must suppress flow');
+
+      // Soundness: breaking the Object.prototype <-> GlobalObjectCtor cycle in opaque disjuncts
+      // must NOT prevent explicit constructor.prototype pollution when target.constructor is traversed.
+      const tCtor = await analyze(
+        'function merge(dst, src) {' +
+        '  for (var k in src) {' +
+        '    var v = src[k];' +
+        '    if (v && typeof v === "object") {' +
+        '      if (!dst[k]) dst[k] = {};' +
+        '      merge(dst[k], v);' +
+        '    } else { dst[k] = v; }' +
+        '  }' +
+        '  return dst;' +
+        '}' +
+        'merge({}, { constructor: { prototype: { html: location.hash } } });' +
+        'var cfg = {}; document.body.innerHTML = cfg.html || "";',
+        { z3: false }
+      );
+      assertEqual(tCtor.partial, false, 'constructor.prototype merge must converge cleanly');
+      assert(tCtor.taintFlows.length >= 1, 'explicit constructor.prototype pollution must still be detected');
+
+      // Convergence: unseenArgKind fallback promotion must converge before burning all passes
+      // when a recursive branch allocates an array accumulator unseen at the top-level call.
+      const tFallback = await analyze([
+        'function walk(dst, src) {',
+        '  for (var k in src) {',
+        '    var v = src[k];',
+        '    if (Array.isArray(v)) {',
+        '      dst[k] = walk([], v);',
+        '    } else if (v && typeof v === "object") {',
+        '      dst[k] = walk({}, v);',
+        '    } else {',
+        '      dst[k] = v;',
+        '    }',
+        '  }',
+        '  return dst;',
+        '}',
+        'var out = walk({}, JSON.parse(location.hash.slice(1)));',
+        'document.body.innerHTML = out.x;',
+      ].join('\n'), { z3: false, traceRecFixpoints: true });
+      assertEqual(tFallback.partial, false, 'unseenArgKind fallback promotion must converge cleanly');
+      assert(tFallback.taintFlows.length >= 1, 'unseenArgKind fallback must preserve taint flow');
+      const rfs = tFallback.recFixpoints || [];
+      assert(rfs.length === 0 || rfs[rfs.length - 1].converged,
+        'recursive walk fixpoint must report converged=true (not exhaust maxRecPasses)');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 
 

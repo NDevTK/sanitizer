@@ -60,6 +60,16 @@ function createBuiltinDispatch(deps, hooks) {
       if (target.objId === 'builtin:Number.prototype') return 'Number';
       if (target.objId === 'builtin:String.prototype') return 'String';
       if (target.objId === 'builtin:Boolean.prototype') return 'Boolean';
+      if (target.objId === 'builtin:BigInt.prototype') return 'BigInt';
+      if (target.objId === 'builtin:Symbol.prototype') return 'Symbol';
+      if (target.objId === 'builtin:Map.prototype') return 'Map';
+      if (target.objId === 'builtin:Set.prototype') return 'Set';
+      if (target.objId === 'builtin:WeakMap.prototype') return 'WeakMap';
+      if (target.objId === 'builtin:WeakSet.prototype') return 'WeakSet';
+      if (target.objId === 'builtin:Promise.prototype') return 'Promise';
+      if (target.objId === 'builtin:DataView.prototype') return 'DataView';
+      if (target.objId === 'builtin:ArrayBuffer.prototype') return 'ArrayBuffer';
+      if (target.objId === 'builtin:SharedArrayBuffer.prototype') return 'SharedArrayBuffer';
       const c = D.overlayGet(state.heap, target.objId);
       if (!c) return 'Object';
       if (c.kind === 'Proxy') {

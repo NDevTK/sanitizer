@@ -289,9 +289,12 @@ function callStackContains(state, frame, outFlags) {
   if (frame.argIntrinsicIds && frame.argIntrinsicIds.size > 0) {
     const CTOR_SUF = 'type:GlobalObjectCtor';
     for (const id of frame.argIntrinsicIds) {
-      if (ancestorIntrinsicIds && id.endsWith(CTOR_SUF)) {
+      if (id.endsWith(CTOR_SUF)) {
         const protoPeer = id.slice(0, id.length - CTOR_SUF.length) + 'builtin:Object.prototype';
-        if (ancestorIntrinsicIds.has(protoPeer)) continue;
+        if ((ancestorIntrinsicIds && ancestorIntrinsicIds.has(protoPeer)) ||
+            (id === CTOR_SUF && ancestorObjSites && ancestorObjSites.has('builtin:Object.prototype'))) {
+          continue;
+        }
       }
       if (!ancestorIntrinsicIds || !ancestorIntrinsicIds.has(id)) {
         hasFreshIntrinsic = true;

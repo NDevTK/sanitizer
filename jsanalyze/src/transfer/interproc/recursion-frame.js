@@ -367,6 +367,20 @@ function buildRecursionFrame(args) {
     }
     return false;
   };
+  const PRIM_WRAPPER_PROTOS = new Set([
+    'builtin:Boolean.prototype',
+    'builtin:Number.prototype',
+    'builtin:String.prototype',
+    'builtin:BigInt.prototype',
+    'builtin:Symbol.prototype',
+  ]);
+  const isUntypedOpaque = (u) => !!(u && (u.kind === D.V.TOP || (u.kind === D.V.OPAQUE && !u.typeName)));
+  const isSynthesizedProtoInDisj = (objId, hasOpaquePrim, hasUntypedOpq) => {
+    if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
+    if (hasOpaquePrim && PRIM_WRAPPER_PROTOS.has(objId)) return true;
+    if (hasUntypedOpq && objId === 'builtin:Function.prototype') return true;
+    return false;
+  };
   const collectArgIdentity = (v, slotIdx) => {
     if (!v) return;
     collectFnIdsFromValue(v, argFnIds, false);
@@ -383,9 +397,13 @@ function buildRecursionFrame(args) {
       }
     } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
       let hasOpaquePrim = false;
+      let hasUntypedOpq = false;
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
-        if (vv && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) hasOpaquePrim = true;
+        if (vv && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) {
+          hasOpaquePrim = true;
+          if (isUntypedOpaque(vv)) hasUntypedOpq = true;
+        }
       }
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
@@ -394,7 +412,10 @@ function buildRecursionFrame(args) {
           const bs = baseObjSite(vv.objId);
           if (bs) {
             argObjSites.add(bs);
-            if (!isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) nonEmptyArgObjSites.add(bs);
+            if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq) &&
+                !isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) {
+              nonEmptyArgObjSites.add(bs);
+            }
           }
         } else if (!hasOpaquePrim && vv && vv.kind === D.V.CONCRETE && vv.value !== undefined && vv.value !== null) {
           if (!scalarCoveredBySameFnAncestor(slotIdx, vv)) {
@@ -407,12 +428,14 @@ function buildRecursionFrame(args) {
   const argIntrinsicIds = new Set();
   const seenIntrinsicVals = new Map();
   const seenIntrinsicCells = new Set();
-  const collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix) => {
+  const collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj) => {
     if (!v) return;
     const pfx = prefix || '';
     if (v.kind === D.V.OBJECT && typeof v.objId === 'string') {
       if (v.objId.startsWith('builtin:')) {
-        if (!intrinsicAtFixpoint(v.objId)) argIntrinsicIds.add(pfx + v.objId);
+        if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj) && !intrinsicAtFixpoint(v.objId)) {
+          argIntrinsicIds.add(pfx + v.objId);
+        }
         return;
       }
       if (state && state.heap) {
@@ -425,12 +448,13 @@ function buildRecursionFrame(args) {
           const ck = pfx + '\0' + v.objId;
           if (!seenIntrinsicCells.has(ck)) {
             seenIntrinsicCells.add(ck);
-            collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx);
+            collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj);
           }
         }
       }
     } else if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') {
-      if (!(intrinsicAtFixpoint('builtin:Object.prototype') && intrinsicAtFixpoint('dom:global:Object'))) {
+      const objProtoDone = intrinsicAtFixpoint('builtin:Object.prototype');
+      if (!(objProtoDone && (inObjProtoDisj || intrinsicAtFixpoint('dom:global:Object')))) {
         argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
       }
     } else if (closureDepth > 0 && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
@@ -449,7 +473,7 @@ function buildRecursionFrame(args) {
         }
         if (cv) {
           const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
-          collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok);
+          collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false);
         }
       }
     } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
@@ -457,8 +481,21 @@ function buildRecursionFrame(args) {
       if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(pfx, seenSet); }
       if (seenSet.has(v)) return;
       seenSet.add(v);
+      let hasOpq = !!inOpaqueDisj;
+      let hasUnt = !!inUntypedDisj;
+      let hasObjProto = !!inObjProtoDisj;
       for (let vi = 0; vi < v.variants.length; vi++) {
-        collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx);
+        const vv = v.variants[vi];
+        if (!vv) continue;
+        if (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE) {
+          hasOpq = true;
+          if (isUntypedOpaque(vv)) hasUnt = true;
+        } else if (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Object.prototype') {
+          hasObjProto = true;
+        }
+      }
+      for (let vi = 0; vi < v.variants.length; vi++) {
+        collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto);
       }
     }
   };
@@ -505,9 +542,10 @@ function buildRecursionFrame(args) {
       if (u.kind === D.V.OBJECT && u.objId) {
         const c = D.overlayGetRaw(state.heap, u.objId);
         if (c && c.kind === 'Array') {
+          if (D.cellMeta(c, 'widened')) return 0;
           const lv = c.fields && c.fields.length;
           if (lv && lv.kind === D.V.CONCRETE && lv.value === 0 &&
-              !D.cellMeta(c, 'any') && !D.cellMeta(c, 'computedWrite') && !D.cellMeta(c, 'widened')) {
+              !D.cellMeta(c, 'any') && !D.cellMeta(c, 'computedWrite')) {
             return 0;
           }
           return 2;
@@ -523,7 +561,7 @@ function buildRecursionFrame(args) {
           return allPrim ? 1 : 0;
         }
         if (u.typeName === 'String' || u.typeName === 'Number') return 1;
-        if (u.typeName === 'Array') return 2;
+        if (u.typeName === 'Array' && !u.jsonDecoded && !u.jsonOrProto) return 2;
       }
       return 0;
     };
@@ -588,6 +626,8 @@ function buildRecursionFrame(args) {
       cutoffUsedRet: false,
       cutoffUsedArgObj: false,
       unseenArgKindHit: false,
+      unseenArgKinds: null,
+      fallbackArgKinds: null,
       summary: null,
       obs: createRecPassObs(),
       passCache: new Map(),

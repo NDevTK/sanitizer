@@ -430,6 +430,7 @@ async function runCalleeWalkAndFixpoint(args) {
       ownRecFixpoint.sccMemberAddedThisPass = false;
       ownRecFixpoint.obsCount = 0;
       ownRecFixpoint.unseenArgKindHit = false;
+      ownRecFixpoint.unseenArgKinds = null;
       ownRecFixpoint.passCache = new Map();
       ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
       if (calleeReadLog) {
@@ -513,6 +514,28 @@ async function runCalleeWalkAndFixpoint(args) {
           }
           ownRecFixpoint.sccSummaries = nextSccSums;
         }
+        // Any accumulator kind hit at a cutoff that was STILL not observed by
+        // any non-cutoff call during this pass cannot become observed on
+        // identical retries; promote it to `fallbackArgKinds` so the very next
+        // pass applies the sound conservative `recTaint` write and converges.
+        if (ownRecFixpoint.unseenArgKindHit && ownRecFixpoint.unseenArgKinds && ownRecFixpoint.unseenArgKinds.size > 0) {
+          for (const kindKey of ownRecFixpoint.unseenArgKinds) {
+            const bar = kindKey.lastIndexOf('|');
+            const mKey = bar >= 0 ? kindKey.slice(0, bar) : '';
+            const rest = bar >= 0 ? kindKey.slice(bar + 1) : kindKey;
+            const sep = rest.indexOf(':');
+            const pi = Number(rest.slice(0, sep));
+            const nk = rest.slice(sep + 1);
+            const sumObj = mKey
+              ? (ownRecFixpoint.sccSummaries && ownRecFixpoint.sccSummaries.get(mKey))
+              : ownRecFixpoint.summary;
+            const sk = sumObj && sumObj.seenArgKinds && sumObj.seenArgKinds.get(pi);
+            if (!sk || !sk.has(nk)) {
+              if (!ownRecFixpoint.fallbackArgKinds) ownRecFixpoint.fallbackArgKinds = new Set();
+              ownRecFixpoint.fallbackArgKinds.add(kindKey);
+            }
+          }
+        }
         ownRecFixpoint.pass = anyUnsafe ? maxRecPasses : (ownRecFixpoint.pass + 1);
       } else {
         ownRecFixpoint.pass = maxRecPasses;
@@ -553,6 +576,8 @@ async function runCalleeWalkAndFixpoint(args) {
             usedRet: sn.rf.cutoffUsedRet,
             usedArgObj: sn.rf.cutoffUsedArgObj,
             unseenKind: sn.rf.unseenArgKindHit,
+            unseenArgKinds: (sn.rf.unseenArgKinds && sn.rf.unseenArgKinds.size > 0)
+              ? Array.from(sn.rf.unseenArgKinds) : null,
             sccMemberAdded: !!sn.rf.sccMemberAddedThisPass,
           } : null,
         });
