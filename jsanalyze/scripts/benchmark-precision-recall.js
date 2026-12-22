@@ -1119,6 +1119,60 @@ const CORPUS_CASES = [
       return hit ? null : 'expected innerHTML html flow on index.html from user-controlled moment format string';
     },
   },
+  {
+    id: 'corpus-vue-3-text-tn',
+    bundle: 'vue.prod.min.js',
+    bodyHtml: '<div id="app"></div>',
+    appJs: 'Vue.render(Vue.h("div", location.hash.slice(1)), document.getElementById("app"));',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const appRender = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'render');
+      if (!appRender) return 'app script on index.html did not invoke Vue.render() (vacuous)';
+      const textMut = trace.domMutations.some(m =>
+        m.kind === 'textContent' && m.site && m.site.file === 'vue.prod.min.js'
+      );
+      if (!textMut) return 'Vue.render() did not reach textContent DOM mutation inside vue.prod.min.js (vacuous)';
+      const mountMut = trace.domMutations.some(m =>
+        m.kind === 'insertBefore' && m.target && m.target.domCell === 'dom:getElementById(app)' &&
+        m.site && m.site.file === 'vue.prod.min.js'
+      );
+      return mountMut ? null : 'Vue.render() did not mount node onto #app via insertBefore (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-vue-3-href-tp',
+    bundle: 'vue.prod.min.js',
+    bodyHtml: '<div id="app"></div>',
+    appJs: 'Vue.render(Vue.h("a", { href: location.hash.slice(1) }, "go"), document.getElementById("app"));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'url' && f.sink.prop === 'href' &&
+        f.sink.location && f.sink.location.file === 'vue.prod.min.js'
+      );
+      return hit ? null : 'expected href url flow inside vue.prod.min.js';
+    },
+  },
+  {
+    id: 'corpus-vue-3-innerHTML-tp',
+    bundle: 'vue.prod.min.js',
+    bodyHtml: '<div id="app"></div>',
+    appJs: 'Vue.render(Vue.h("div", { innerHTML: location.hash.slice(1) }), document.getElementById("app"));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'vue.prod.min.js'
+      );
+      return hit ? null : 'expected innerHTML html flow inside vue.prod.min.js';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
