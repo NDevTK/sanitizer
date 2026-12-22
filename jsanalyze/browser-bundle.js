@@ -934,6 +934,357 @@ function memberName(node) {
   return null;
 }
 
+function ensureScopeInfo(scopeInfoOrAst) {
+  if (scopeInfoOrAst && typeof scopeInfoOrAst === 'object' &&
+      Array.isArray(scopeInfoOrAst.bindings) && typeof scopeInfoOrAst.resolve === 'function') {
+    return scopeInfoOrAst;
+  }
+  if (isAstNode(scopeInfoOrAst)) return analyzeScopes(scopeInfoOrAst);
+  throw new TypeError('jsanalyze.ast: expected an AST node or analyzeScopes() result');
+}
+
+function makeRangeMatcher(range) {
+  if (isAstNode(range)) {
+    if (typeof range.start === 'number' && typeof range.end === 'number') {
+      const s = range.start;
+      const e = range.end;
+      return (n) => !!n && typeof n.start === 'number' && typeof n.end === 'number' &&
+        n.start >= s && n.end <= e;
+    }
+    if (range.loc && range.loc.start && range.loc.end) {
+      const sl = range.loc.start.line;
+      const el = range.loc.end.line;
+      return (n) => !!(n && n.loc && n.loc.start && n.loc.end &&
+        n.loc.start.line >= sl && n.loc.end.line <= el);
+    }
+  }
+  if (range && typeof range === 'object') {
+    if (typeof range.startPos === 'number' && typeof range.endPos === 'number') {
+      const s = range.startPos;
+      const e = range.endPos;
+      return (n) => !!n && typeof n.start === 'number' && typeof n.end === 'number' &&
+        n.start >= s && n.end <= e;
+    }
+    if (typeof range.startLine === 'number' && typeof range.endLine === 'number') {
+      const sl = range.startLine;
+      const el = range.endLine;
+      return (n) => !!(n && n.loc && n.loc.start && n.loc.end &&
+        n.loc.start.line >= sl && n.loc.end.line <= el);
+    }
+  }
+  throw new TypeError('jsanalyze.ast: range must be an AST node, { startLine, endLine }, or { startPos, endPos }');
+}
+
+function nodeLine(n) {
+  return (n && n.loc && n.loc.start && typeof n.loc.start.line === 'number') ? n.loc.start.line : 0;
+}
+
+// analyzeRegion(scopeInfoOrAst, range) — lexical extraction-boundary summary for
+// a source span (`{ startLine, endLine }`, `{ startPos, endPos }`, or an AST node).
+// Reports exact outer bindings read/written inside `range`, bindings declared
+// inside `range` that escape to outer code, internal/unused declarations,
+// unresolved globals, and control-flow constructs crossing the region boundary.
+function analyzeRegion(scopeInfoOrAst, range) {
+  const info = ensureScopeInfo(scopeInfoOrAst);
+  const inRange = makeRangeMatcher(range);
+  const rangeIsFnNode = isAstNode(range) && isFunctionNode(range);
+
+  const freeReads = [];
+  const freeWrites = [];
+  const escapingDecls = [];
+  const internalDecls = [];
+  const unusedDecls = [];
+
+  for (let i = 0; i < info.bindings.length; i++) {
+    const b = info.bindings[i];
+    const declInside = inRange(b.idNode);
+    let innerReads = 0;
+    let innerWrites = 0;
+    let outerReads = 0;
+    let outerWrites = 0;
+    for (let ri = 0; ri < b.refs.length; ri++) {
+      const ref = b.refs[ri];
+      const refInside = inRange(ref.node);
+      if (refInside) {
+        if (ref.read) innerReads++;
+        if (ref.write) innerWrites++;
+      } else {
+        if (ref.read) outerReads++;
+        if (ref.write) outerWrites++;
+      }
+    }
+    const declLine = nodeLine(b.idNode);
+    if (!declInside) {
+      if (innerReads > 0) {
+        freeReads.push(Object.freeze({
+          name: b.name,
+          kind: b.kind,
+          declLine,
+          readCount: innerReads,
+          writeCount: innerWrites,
+          outerWrites,
+        }));
+      }
+      if (innerWrites > 0) {
+        freeWrites.push(Object.freeze({
+          name: b.name,
+          kind: b.kind,
+          declLine,
+          readCount: innerReads,
+          writeCount: innerWrites,
+          outerWrites,
+        }));
+      }
+    } else if (outerReads > 0 || outerWrites > 0) {
+      escapingDecls.push(Object.freeze({
+        name: b.name,
+        kind: b.kind,
+        declLine,
+        outerReads,
+        outerWrites,
+        innerReads,
+        innerWrites,
+      }));
+    } else if (innerReads > 0 || innerWrites > 0) {
+      internalDecls.push(Object.freeze({
+        name: b.name,
+        kind: b.kind,
+        declLine,
+      }));
+    } else {
+      unusedDecls.push(Object.freeze({
+        name: b.name,
+        kind: b.kind,
+        declLine,
+      }));
+    }
+  }
+
+  const unresolvedSet = new Set();
+  for (const [name, refs] of info.unresolved) {
+    for (let i = 0; i < refs.length; i++) {
+      if (inRange(refs[i].node)) {
+        unresolvedSet.add(name);
+        break;
+      }
+    }
+  }
+
+  const cf = {
+    hasAwait: false,
+    hasYield: false,
+    hasReturn: false,
+    hasThis: false,
+    hasArguments: false,
+    hasSuper: false,
+    hasNewTarget: false,
+  };
+  // Determine which control-flow constructs inside `range` cross out of `range`
+  // (ignoring constructs owned by nested functions declared wholly inside `range`).
+  const isOwnedByNestedFn = (node, allowArrowCrossing) => {
+    for (let p = info.parentOf(node); p; p = info.parentOf(p)) {
+      if (rangeIsFnNode && p === range) return false;
+      if (p.type === 'FunctionDeclaration' || p.type === 'FunctionExpression' || p.type === 'StaticBlock') {
+        return inRange(p);
+      }
+      if (p.type === 'ArrowFunctionExpression') {
+        if (!allowArrowCrossing) return inRange(p);
+      }
+    }
+    return false;
+  };
+  traverse(info.ast, (node, parent, key) => {
+    if (!inRange(node)) return;
+    const t = node.type;
+    if (t === 'ReturnStatement' && !isOwnedByNestedFn(node, false)) cf.hasReturn = true;
+    else if ((t === 'AwaitExpression' || (t === 'ForOfStatement' && node.await)) && !isOwnedByNestedFn(node, false)) cf.hasAwait = true;
+    else if (t === 'YieldExpression' && !isOwnedByNestedFn(node, false)) cf.hasYield = true;
+    else if (t === 'ThisExpression' && !isOwnedByNestedFn(node, true)) cf.hasThis = true;
+    else if (t === 'Super' && !isOwnedByNestedFn(node, true)) cf.hasSuper = true;
+    else if (t === 'MetaProperty' && !isOwnedByNestedFn(node, true)) cf.hasNewTarget = true;
+    else if (t === 'Identifier' && node.name === 'arguments' &&
+        !(parent && parent.type === 'MemberExpression' && key === 'property' && !parent.computed) &&
+        info.resolve(node) === null && !isOwnedByNestedFn(node, true)) {
+      cf.hasArguments = true;
+    }
+  });
+
+  const byName = (a, b) => (a.name < b.name ? -1 : (a.name > b.name ? 1 : a.declLine - b.declLine));
+  freeReads.sort(byName);
+  freeWrites.sort(byName);
+  escapingDecls.sort(byName);
+  internalDecls.sort(byName);
+  unusedDecls.sort(byName);
+
+  return Object.freeze({
+    freeReads: Object.freeze(freeReads),
+    freeWrites: Object.freeze(freeWrites),
+    escapingDecls: Object.freeze(escapingDecls),
+    internalDecls: Object.freeze(internalDecls),
+    unusedDecls: Object.freeze(unusedDecls),
+    unresolvedGlobals: Object.freeze(Array.from(unresolvedSet).sort()),
+    controlFlow: Object.freeze(cf),
+  });
+}
+
+// freeVariables(scopeInfoOrAst, targetNode) — exact lexical free variables of
+// any function, block, or expression AST node.
+function freeVariables(scopeInfoOrAst, targetNode) {
+  if (!isAstNode(targetNode)) {
+    throw new TypeError('jsanalyze.ast.freeVariables: targetNode must be an AST node');
+  }
+  const region = analyzeRegion(scopeInfoOrAst, targetNode);
+  return Object.freeze({
+    reads: Object.freeze(region.freeReads.map(b => b.name)),
+    writes: Object.freeze(region.freeWrites.map(b => b.name)),
+    unresolved: region.unresolvedGlobals,
+    details: Object.freeze({
+      reads: region.freeReads,
+      writes: region.freeWrites,
+    }),
+  });
+}
+
+// findUnusedBindings(scopeInfoOrAst, opts?) — lexical bindings with zero
+// references. Optional `opts.range` restricts to bindings declared in a span,
+// and `opts.kinds` filters by binding kind (`'const'`, `'let'`, `'param'`, …).
+function findUnusedBindings(scopeInfoOrAst, opts) {
+  const info = ensureScopeInfo(scopeInfoOrAst);
+  const inRange = (opts && opts.range) ? makeRangeMatcher(opts.range) : null;
+  const kindFilter = (opts && Array.isArray(opts.kinds)) ? new Set(opts.kinds) : null;
+  const out = [];
+  for (let i = 0; i < info.bindings.length; i++) {
+    const b = info.bindings[i];
+    if (b.refs.length > 0) continue;
+    if (inRange && !inRange(b.idNode)) continue;
+    if (kindFilter && !kindFilter.has(b.kind)) continue;
+    out.push(Object.freeze({
+      name: b.name,
+      kind: b.kind,
+      line: nodeLine(b.idNode),
+      col: (b.idNode && b.idNode.loc && b.idNode.loc.start) ? b.idNode.loc.start.column : 0,
+      start: (b.idNode && typeof b.idNode.start === 'number') ? b.idNode.start : -1,
+      end: (b.idNode && typeof b.idNode.end === 'number') ? b.idNode.end : -1,
+      isParam: b.kind === 'param',
+      scopeType: b.scope ? b.scope.type : 'function',
+    }));
+  }
+  out.sort((a, b) => (a.line !== b.line ? a.line - b.line : (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0))));
+  return Object.freeze(out);
+}
+
+// findPropertyAccesses(scopeInfoOrAst, targetName, opts?) — scope-aware audit
+// of every static property read, write, delete, direct call, and method call
+// (`target.prop` / `target['prop']`) on bindings named `targetName`.
+function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
+  if (typeof targetName !== 'string' || targetName.length === 0) {
+    throw new TypeError('jsanalyze.ast.findPropertyAccesses: targetName must be a non-empty string');
+  }
+  const info = ensureScopeInfo(scopeInfoOrAst);
+  const inRange = (opts && opts.range) ? makeRangeMatcher(opts.range) : null;
+  const prefix = (opts && typeof opts.prefix === 'string') ? opts.prefix : null;
+  const includeUnresolved = !!(opts && opts.includeUnresolved);
+  const byProp = new Map();
+
+  const getEntry = (prop) => {
+    let e = byProp.get(prop);
+    if (!e) {
+      e = { prop, reads: 0, writes: 0, deletes: 0, calls: 0, methodCalls: new Set(), sites: [] };
+      byProp.set(prop, e);
+    }
+    return e;
+  };
+
+  traverse(info.ast, (node, parent, key) => {
+    if (node.type !== 'MemberExpression') return;
+    if (inRange && !inRange(node)) return;
+    const obj = node.object;
+    if (!obj || obj.type !== 'Identifier' || obj.name !== targetName) return;
+    const binding = info.resolve(obj);
+    if (binding === undefined) return;
+    if (binding === null && !includeUnresolved) return;
+    const prop = memberName(node);
+    if (prop === null) return;
+    if (prefix && !prop.startsWith(prefix)) return;
+
+    const e = getEntry(prop);
+    let accessKind = 'read';
+    if (parent && parent.type === 'AssignmentExpression' && key === 'left') {
+      e.writes++;
+      if (parent.operator !== '=') {
+        e.reads++;
+        accessKind = 'read-write';
+      } else {
+        accessKind = 'write';
+      }
+    } else if (parent && parent.type === 'UpdateExpression' && key === 'argument') {
+      e.reads++;
+      e.writes++;
+      accessKind = 'read-write';
+    } else if (parent && (parent.type === 'ForInStatement' || parent.type === 'ForOfStatement') && key === 'left') {
+      e.writes++;
+      accessKind = 'write';
+    } else if (parent && parent.type === 'UnaryExpression' && parent.operator === 'delete' && key === 'argument') {
+      e.deletes++;
+      accessKind = 'delete';
+    } else if (parent && parent.type === 'CallExpression' && key === 'callee') {
+      e.reads++;
+      e.calls++;
+      accessKind = 'call';
+    } else {
+      e.reads++;
+      // Detect method calls on the property value (e.g. `obj.map.set(...)`).
+      if (parent && parent.type === 'MemberExpression' && key === 'object') {
+        const mName = memberName(parent);
+        const gp = info.link(parent);
+        if (mName && gp && gp.parent && gp.parent.type === 'CallExpression' && gp.key === 'callee') {
+          e.methodCalls.add(mName);
+          accessKind = 'method-call:' + mName;
+        }
+      }
+    }
+    e.sites.push(Object.freeze({
+      kind: accessKind,
+      line: nodeLine(node),
+      start: typeof node.start === 'number' ? node.start : -1,
+      end: typeof node.end === 'number' ? node.end : -1,
+    }));
+  });
+
+  const summary = [];
+  const properties = new Map();
+  const sortedKeys = Array.from(byProp.keys()).sort();
+  for (let i = 0; i < sortedKeys.length; i++) {
+    const k = sortedKeys[i];
+    const e = byProp.get(k);
+    const frozenMethods = Object.freeze(Array.from(e.methodCalls).sort());
+    const frozenEntry = Object.freeze({
+      prop: e.prop,
+      reads: e.reads,
+      writes: e.writes,
+      deletes: e.deletes,
+      calls: e.calls,
+      methodCalls: frozenMethods,
+      sites: Object.freeze(e.sites),
+    });
+    properties.set(k, frozenEntry);
+    summary.push(Object.freeze({
+      prop: e.prop,
+      reads: e.reads,
+      writes: e.writes,
+      deletes: e.deletes,
+      calls: e.calls,
+      methodCalls: frozenMethods,
+    }));
+  }
+
+  return Object.freeze({
+    targetName,
+    properties,
+    summary: Object.freeze(summary),
+  });
+}
+
 module.exports = Object.freeze({
   isAstNode,
   traverse,
@@ -945,6 +1296,10 @@ module.exports = Object.freeze({
   usesFunctionContext,
   isPureExpr,
   memberName,
+  analyzeRegion,
+  freeVariables,
+  findUnusedBindings,
+  findPropertyAccesses,
 });
 
   };

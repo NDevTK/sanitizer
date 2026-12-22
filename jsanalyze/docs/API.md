@@ -53,7 +53,13 @@ Creates a frozen, isolated Z3 WASM solver instance with its own `Context`, FIFO 
 
 ### `ast` (`src/ast-scope.js`)
 
-Canonical iterative ESTree utilities over `parse()` ASTs: `traverse`, `analyzeScopes`, `isSingleAssignment`, `isFunctionNode`, `usesFunctionContext`, `isPureExpr`, `collectPatternIdentifiers`, `hasUseStrictDirective`, `isAstNode`, and `memberName`. Shared by consumers (`html-templates`) and external tools.
+Canonical iterative ESTree utilities over `parse()` ASTs: `traverse`, `analyzeScopes`, `isSingleAssignment`, `isFunctionNode`, `usesFunctionContext`, `isPureExpr`, `collectPatternIdentifiers`, `hasUseStrictDirective`, `isAstNode`, `memberName`, plus scope-accurate refactoring and auditing helpers:
+- `analyzeRegion(scopeInfoOrAst, range)` — given an AST node, `{ startLine, endLine }`, or `{ startPos, endPos }`, returns exact lexical `{ freeReads, freeWrites, escapingDecls, internalDecls, unusedDecls, unresolvedGlobals, controlFlow }` (ignoring shadowed names, comments, and control-flow inside nested functions).
+- `freeVariables(scopeInfoOrAst, targetNode)` — exact lexical `{ reads, writes, unresolved, details }` for any function, block, or expression AST node.
+- `findUnusedBindings(scopeInfoOrAst, opts?)` — scope-accurate unused lexical bindings (filterable by `{ range, kinds }`).
+- `findPropertyAccesses(scopeInfoOrAst, targetName, opts?)` — scope-aware read/write/delete/call/method-call inventory of `target.prop` / `target['prop']` accesses across an AST (filterable by `{ range, prefix, includeUnresolved }`).
+
+Shared by engine passes, built-in consumers (`html-templates`), and external refactoring/codemod tools.
 
 ### `AnalyzeOptions`
 

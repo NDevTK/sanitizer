@@ -370,8 +370,9 @@ const tests = [
         if (!sf.startsWith(srcRoot + path.sep) || sf === irEntryFile || sf.startsWith(irDirPrefix) || sf === ctxSchemaFile) continue;
         const s = fs.readFileSync(sf, 'utf8');
         const rel = path.relative(pkgRoot, sf);
-        for (const m of s.matchAll(/\bctx\.(_[A-Za-z0-9_]+)\b/g)) {
-          const field = m[1];
+        const accesses = api.ast.findPropertyAccesses(api.parse(s, rel), 'ctx', { prefix: '_' });
+        for (const entry of accesses.summary) {
+          const field = entry.prop;
           usedCtxFields.add(field);
           assert(declaredCtxFields.has(field),
             'src/pipeline/context.js must declare AnalysisContext field `' + field + '` used by ' + rel);

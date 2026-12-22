@@ -155,6 +155,101 @@ const tests = [
       assertEqual(t.partial, false);
     },
   },
+
+  // --- api.ast scope-accurate refactoring utilities ---
+  {
+    name: 'api.ast: analyzeRegion & freeVariables distinguish outer reads, outer writes, escaping decls, shadowed names, and control flow',
+    fn: () => {
+      const api = require('../src/index.js');
+      const code = [
+        'function outer(cfg, ctx) {',           // line 1
+        '  let counter = 0;',                    // line 2
+        '  const base = 10;',                    // line 3
+        '  const deadOuter = 99;',               // line 4
+        '  // --- extractable region start ---', // line 5
+        '  function helper(base) {',             // line 6 (shadows outer `base`!)
+        '    return base + 1;',                  // line 7 (nested return: must NOT mark region hasReturn)
+        '  }',                                   // line 8
+        '  const localOnly = base + cfg.x;',     // line 9 (reads outer `base`, `cfg`)
+        '  counter += localOnly;',               // line 10 (reads & writes outer `counter`)
+        '  const exportedVal = helper(counter);',// line 11 (escapes region)
+        '  // --- extractable region end ---',   // line 12
+        '  return exportedVal + counter;',       // line 13
+        '}',                                     // line 14
+      ].join('\n');
+      const ast = api.parse(code, 'sample.js');
+      const scopes = api.ast.analyzeScopes(ast);
+      const reg = api.ast.analyzeRegion(scopes, { startLine: 6, endLine: 11 });
+
+      assertEqual(reg.freeReads.map(b => b.name).join(','), 'base,cfg,counter',
+        'freeReads must include base, cfg, counter and ignore shadowed param inside helper');
+      assertEqual(reg.freeWrites.map(b => b.name).join(','), 'counter',
+        'freeWrites must detect reassigned outer let counter');
+      assertEqual(reg.escapingDecls.map(b => b.name).join(','), 'exportedVal',
+        'escapingDecls must list only bindings referenced outside the region');
+      assertEqual(reg.internalDecls.map(b => b.name).join(','), 'base,helper,localOnly',
+        'internalDecls must include private helper, its shadowed param, and localOnly');
+      assertEqual(reg.controlFlow.hasReturn, false,
+        'return inside nested function declared within region must not flag hasReturn');
+      assertEqual(reg.controlFlow.hasAwait, false);
+
+      // Region containing an outer-function early return & await must flag controlFlow.
+      const asyncCode = [
+        'async function run(p) {', // 1
+        '  const v = await p;',    // 2
+        '  if (!v) return null;',  // 3
+        '  return v;',             // 4
+        '}',                       // 5
+      ].join('\n');
+      const asyncReg = api.ast.analyzeRegion(api.parse(asyncCode, 'a.js'), { startLine: 2, endLine: 3 });
+      assertEqual(asyncReg.controlFlow.hasAwait, true, 'await belonging to outer async fn must flag hasAwait');
+      assertEqual(asyncReg.controlFlow.hasReturn, true, 'return belonging to outer fn must flag hasReturn');
+
+      // freeVariables on a function AST node.
+      const fnNode = ast.body[0].body.body[3]; // function helper(base) { return base + 1; }
+      const fv = api.ast.freeVariables(scopes, fnNode);
+      assertEqual(fv.reads.length, 0, 'pure helper(base) must have 0 free variable reads');
+      assertEqual(fv.writes.length, 0, 'pure helper(base) must have 0 free variable writes');
+
+      // findUnusedBindings catches deadOuter, unused param `ctx`, and uncalled `outer`.
+      const unused = api.ast.findUnusedBindings(scopes);
+      assertEqual(unused.map(u => u.name).join(','), 'ctx,outer,deadOuter',
+        'findUnusedBindings must catch unused param ctx, uncalled outer, and deadOuter');
+      const unusedConsts = api.ast.findUnusedBindings(scopes, { kinds: ['const'] });
+      assertEqual(unusedConsts.map(u => u.name).join(','), 'deadOuter');
+      const unusedInBody = api.ast.findUnusedBindings(scopes, { range: { startLine: 2, endLine: 13 } });
+      assertEqual(unusedInBody.map(u => u.name).join(','), 'deadOuter');
+    },
+  },
+  {
+    name: 'api.ast: findPropertyAccesses classifies reads, writes, compound updates, deletes, direct calls, and method calls',
+    fn: () => {
+      const api = require('../src/index.js');
+      const code = [
+        'function step(ctx) {',
+        '  ctx._epoch++;',
+        '  ctx._flag = true;',
+        '  const x = ctx._flag;',
+        '  ctx._map.set("k", x);',
+        '  ctx._map.get("k");',
+        '  ctx._hook(x);',
+        '  delete ctx._temp;',
+        '  ctx.publicField = 1;',
+        '  return x;',
+        '}',
+      ].join('\n');
+      const res = api.ast.findPropertyAccesses(api.parse(code, 'ctx.js'), 'ctx', { prefix: '_' });
+      assertEqual(res.summary.map(s => s.prop).join(','), '_epoch,_flag,_hook,_map,_temp',
+        'prefix filter must exclude publicField and sort properties');
+      assertEqual(res.properties.get('_epoch').reads, 1);
+      assertEqual(res.properties.get('_epoch').writes, 1);
+      assertEqual(res.properties.get('_flag').writes, 1);
+      assertEqual(res.properties.get('_flag').reads, 1);
+      assertEqual(res.properties.get('_map').methodCalls.join(','), 'get,set');
+      assertEqual(res.properties.get('_hook').calls, 1);
+      assertEqual(res.properties.get('_temp').deletes, 1);
+    },
+  },
 ];
 
 module.exports = { tests };
