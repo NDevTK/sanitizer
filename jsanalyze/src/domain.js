@@ -1,13 +1,16 @@
 // domain.js — abstract domain facade
 //
 // Assembles the acyclic abstract-domain stack under `./domain/`:
-//   * `./domain/hamt.js`        — persistent 32-way bitmap-indexed HAMT overlays
-//   * `./domain/product.js`     — declarative Reduced Product Domain & covariant type sets
-//   * `./domain/value.js`       — Value lattice, constructors, refinement, join/widen/leq
-//   * `./domain/heap.js`        — heap cell lattice operations & DOM cell helpers
-//   * `./domain/dyn-idx.js`     — dynamic computed-index (`state.dynIdx`) tracking & lattice ops
-//   * `./domain/state.js`       — abstract State construction & state-level lattice ops
-//   * `./domain/state-merge.js` — precision-preserving variant merging & live-state subsumption
+//   * `./domain/hamt.js`         — persistent 32-way bitmap-indexed HAMT overlays
+//   * `./domain/product.js`      — declarative Reduced Product Domain & covariant type sets
+//   * `./domain/value-core.js`   — Value constructors, metadata, fingerprinting, truthiness
+//   * `./domain/value-order.js`  — Value partial order (`leq`) & equivalence (`equals`)
+//   * `./domain/value.js`        — Value lattice combinators (`disjunct`, `join`, `widen`)
+//   * `./domain/value-refine.js` — Value-level branch & type refinement
+//   * `./domain/heap.js`         — heap cell lattice operations & DOM cell helpers
+//   * `./domain/dyn-idx.js`      — dynamic computed-index (`state.dynIdx`) tracking & lattice ops
+//   * `./domain/state.js`        — abstract State construction & state-level lattice ops
+//   * `./domain/state-merge.js`  — precision-preserving variant merging & live-state subsumption
 //
 // Everything in this stack is pure data + pure functions. Every lattice
 // operation is monotone: `join(a, b) ⊒ a` and `join(a, b) ⊒ b`.
@@ -18,7 +21,10 @@
 const { canonicalTypeName } = require('./typedb.js');
 const hamt = require('./domain/hamt.js');
 const product = require('./domain/product.js');
+const valueCore = require('./domain/value-core.js');
+const valueOrder = require('./domain/value-order.js');
 const value = require('./domain/value.js');
+const valueRefine = require('./domain/value-refine.js');
 const heapMod = require('./domain/heap.js');
 const dynIdxMod = require('./domain/dyn-idx.js');
 const stateMod = require('./domain/state.js');
@@ -26,29 +32,29 @@ const stateMergeMod = require('./domain/state-merge.js');
 
 module.exports = {
   V: product.V,
-  bottom: value.bottom,
-  top: value.top,
-  concrete: value.concrete,
-  oneOf: value.oneOf,
-  interval: value.interval,
-  strPattern: value.strPattern,
-  objectRef: value.objectRef,
-  closure: value.closure,
-  boundMethod: value.boundMethod,
-  keyList: value.keyList,
-  opaque: value.opaque,
+  bottom: valueCore.bottom,
+  top: valueCore.top,
+  concrete: valueCore.concrete,
+  oneOf: valueCore.oneOf,
+  interval: valueCore.interval,
+  strPattern: valueCore.strPattern,
+  objectRef: valueCore.objectRef,
+  closure: valueCore.closure,
+  boundMethod: valueCore.boundMethod,
+  keyList: valueCore.keyList,
+  opaque: valueCore.opaque,
   canonicalTypeName,
   disjunct: value.disjunct,
   disjunctMap: value.disjunctMap,
-  disjunctVariants: value.disjunctVariants,
-  variantKey: value.variantKey,
+  disjunctVariants: valueCore.disjunctVariants,
+  variantKey: valueCore.variantKey,
   join: value.join,
   joinMany: value.joinMany,
   widen: value.widen,
-  leq: value.leq,
-  equals: value.equals,
+  leq: valueOrder.leq,
+  equals: valueOrder.equals,
   commonStringPatternOfValues: value.commonStringPatternOfValues,
-  truthiness: value.truthiness,
+  truthiness: valueCore.truthiness,
   withLabels: value.withLabels,
   unionLabels: product.unionLabels,
   freezeLabels: product.freezeLabels,
@@ -60,8 +66,8 @@ module.exports = {
   withFormula: value.withFormula,
   withAssumptionIds: value.withAssumptionIds,
   withVia: value.withVia,
-  collectVia: value.collectVia,
-  collectTaintedVia: value.collectTaintedVia,
+  collectVia: valueCore.collectVia,
+  collectTaintedVia: valueCore.collectTaintedVia,
   attachViaIfFlowCarrier: value.attachViaIfFlowCarrier,
   withProtoPath: value.withProtoPath,
   mergeVia: product.mergeVia,
@@ -75,19 +81,19 @@ module.exports = {
   mkJsonDepth: product.mkJsonDepth,
   EMPTY_TYPE_NAMES: product.EMPTY_TYPE_NAMES,
   allTypeNames: product.allTypeNames,
-  withTypeNames: value.withTypeNames,
+  withTypeNames: valueCore.withTypeNames,
   mergeTypeNames: product.mergeTypeNames,
   mergeProductFacets: product.mergeProductFacets,
   productFacetsLeq: product.productFacetsLeq,
   attachProductFacets: product.attachProductFacets,
   // Branch & type refinement
-  refineEq: value.refineEq,
-  refineNeq: value.refineNeq,
-  refineNumericRange: value.refineNumericRange,
-  refineByType: value.refineByType,
-  refineNotByType: value.refineNotByType,
-  refineInstanceof: value.refineInstanceof,
-  refineNotInstanceof: value.refineNotInstanceof,
+  refineEq: valueRefine.refineEq,
+  refineNeq: valueRefine.refineNeq,
+  refineNumericRange: valueRefine.refineNumericRange,
+  refineByType: valueRefine.refineByType,
+  refineNotByType: valueRefine.refineNotByType,
+  refineInstanceof: valueRefine.refineInstanceof,
+  refineNotInstanceof: valueRefine.refineNotInstanceof,
   typeChainIncludes: product.typeChainIncludes,
   // State & heap operations
   EMPTY_THROWS: stateMod.EMPTY_THROWS,
@@ -193,8 +199,8 @@ module.exports = {
   overlayFreeze: hamt.overlayFreeze,
   overlayChild: hamt.overlayChild,
   overlaysDelta: hamt.overlaysDelta,
-  inferTypeName: value.inferTypeName,
-  canonKey: value.canonKey,
-  valueFingerprint: value.valueFingerprint,
+  inferTypeName: valueCore.inferTypeName,
+  canonKey: valueCore.canonKey,
+  valueFingerprint: valueCore.valueFingerprint,
   coercePropertyKeyForMeta: value.coercePropertyKeyForMeta,
 };

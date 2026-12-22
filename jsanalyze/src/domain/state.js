@@ -23,12 +23,9 @@ const {
 const { V } = require('./product.js');
 const { cellMeta, joinObject, objectCellLeq } = require('./heap.js');
 const SMT = require('../smt.js');
-const {
-  bottom,
-  join,
-  widen,
-  leq,
-} = require('./value.js');
+const { bottom } = require('./value-core.js');
+const { leq } = require('./value-order.js');
+const { join, widen } = require('./value.js');
 const {
   dropOpaqueDynIdxMap,
   invalidateDynIdxForHeap,

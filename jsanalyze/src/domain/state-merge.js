@@ -35,13 +35,9 @@ const {
   valueMapEquivalentForMerge,
 } = require('./heap.js');
 const SMT = require('../smt.js');
-const {
-  bottom,
-  join,
-  leq,
-  disjunctVariants,
-  truthiness,
-} = require('./value.js');
+const { bottom, disjunctVariants, truthiness } = require('./value-core.js');
+const { leq } = require('./value-order.js');
+const { join } = require('./value.js');
 const { joinDynIdx, dynIdxLeq, sameDynIdxKeys } = require('./dyn-idx.js');
 const {
   EMPTY_THROWS,

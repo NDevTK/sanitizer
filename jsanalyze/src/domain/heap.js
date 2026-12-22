@@ -12,14 +12,10 @@ const {
   bottom,
   concrete,
   interval,
-  join,
-  widen,
-  leq,
-  equals,
-  withFormula,
-  disjunct,
   valueFingerprint,
-} = require('./value.js');
+} = require('./value-core.js');
+const { leq, equals } = require('./value-order.js');
+const { join, widen, disjunct, withFormula } = require('./value.js');
 
 // --- Canonical heap key helpers -------------------------------------------
 

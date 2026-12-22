@@ -13,11 +13,10 @@ const {
   concrete,
   opaque,
   interval,
-  join,
-  joinMany,
-  leq,
   disjunctVariants,
-} = require('./value.js');
+} = require('./value-core.js');
+const { leq } = require('./value-order.js');
+const { join, joinMany } = require('./value.js');
 
 // `dynIdx` coverage id standing for every JSON-decoded opaque Object/Array
 // receiver (see `dynIdxKeyAndMeta` / `dropOpaqueDynIdx`).
