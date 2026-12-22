@@ -722,18 +722,22 @@ function storeCallSummary(args) {
         }
       }
       let jsonEscDelta = null;
-      if (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0) {
+      if (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > (sideEffBefore.jsonEscSize || 0)) {
+        const prevSz = sideEffBefore.jsonEscSize || 0;
+        let idx = 0;
         for (const oid of ctx.opaque.jsonEscapedObjIds) {
-          if (!sideEffBefore.jsonEscIds || !sideEffBefore.jsonEscIds.has(oid)) {
+          if (idx++ >= prevSz) {
             if (!jsonEscDelta) jsonEscDelta = [];
             jsonEscDelta.push(oid);
           }
         }
       }
       let jsonProtoEscDelta = null;
-      if (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.size > 0) {
+      if (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.size > (sideEffBefore.jsonProtoEscSize || 0)) {
+        const prevSz = sideEffBefore.jsonProtoEscSize || 0;
+        let idx = 0;
         for (const oid of ctx.opaque.jsonOrProtoEscapedObjIds) {
-          if (!sideEffBefore.jsonProtoEscIds || !sideEffBefore.jsonProtoEscIds.has(oid)) {
+          if (idx++ >= prevSz) {
             if (!jsonProtoEscDelta) jsonProtoEscDelta = [];
             jsonProtoEscDelta.push(oid);
           }

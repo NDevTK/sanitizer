@@ -92,14 +92,7 @@ const {
 //
 // `ctx` carries the module, assumption tracker, and heap-
 // allocation counter.
-async function applyInstruction(ctx, state, instr) {
-  // The instruction being applied, for calls it makes implicitly
-  // (accessors, coercions, iterator steps): see implicitCallInstr.
-  const outerInstr = ctx.step.currentInstr;
-  ctx.step.currentInstr = instr;
-  const prevHeap = state && state.heap;
-  const prevVer = prevHeap ? (prevHeap._ver || 0) : 0;
-  const out = await applyInstructionByOp(ctx, state, instr);
+function finishApplyInstruction(ctx, prevHeap, prevVer, instr, outerInstr, out) {
   ctx.step.currentInstr = outerInstr;
   if (out && out.heap &&
       (out.heap !== prevHeap || (out.heap._ver || 0) !== prevVer) &&
@@ -110,27 +103,57 @@ async function applyInstruction(ctx, state, instr) {
   return out;
 }
 
-async function applyInstructionByOp(ctx, state, instr) {
+async function finishApplyInstructionAsync(ctx, prevHeap, prevVer, instr, outerInstr, promise) {
+  let out;
+  try {
+    out = await promise;
+  } finally {
+    ctx.step.currentInstr = outerInstr;
+  }
+  if (out && out.heap &&
+      (out.heap !== prevHeap || (out.heap._ver || 0) !== prevVer) &&
+      ((ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0) ||
+       (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.size > 0))) {
+    verifyJsonEscapedHeapCells(ctx, out, instrLoc(ctx, instr));
+  }
+  return out;
+}
+
+function applyInstruction(ctx, state, instr) {
+  // The instruction being applied, for calls it makes implicitly
+  // (accessors, coercions, iterator steps): see implicitCallInstr.
+  const outerInstr = ctx.step.currentInstr;
+  ctx.step.currentInstr = instr;
+  const prevHeap = state && state.heap;
+  const prevVer = prevHeap ? (prevHeap._ver || 0) : 0;
+  const out = applyInstructionByOp(ctx, state, instr);
+  if (out && typeof out.then === 'function') {
+    return finishApplyInstructionAsync(ctx, prevHeap, prevVer, instr, outerInstr, out);
+  }
+  return finishApplyInstruction(ctx, prevHeap, prevVer, instr, outerInstr, out);
+}
+
+function applyInstructionByOp(ctx, state, instr) {
   switch (instr.op) {
     case OP.CONST: return applyConst(ctx, state, instr);
-    case OP.BIN_OP: return await applyBinOp(ctx, state, instr);
-    case OP.UN_OP: return await applyUnOp(ctx, state, instr);
+    case OP.BIN_OP: return applyBinOp(ctx, state, instr);
+    case OP.UN_OP: return applyUnOp(ctx, state, instr);
     case OP.GET_GLOBAL: return applyGetGlobal(ctx, state, instr);
-    case OP.GET_PROP: return await applyGetProp(ctx, state, instr);
-    case OP.GET_INDEX: return await applyGetIndex(ctx, state, instr);
+    case OP.GET_PROP: return applyGetProp(ctx, state, instr);
+    case OP.GET_INDEX: return applyGetIndex(ctx, state, instr);
     case OP.GET_THIS: return applyGetThis(ctx, state, instr);
     case OP.GET_ARGS: return applyGetArgs(ctx, state, instr);
-    case OP.SET_PROP: return await applySetProp(ctx, state, instr);
-    case OP.SET_INDEX: return await applySetIndex(ctx, state, instr);
-    case OP.SET_GLOBAL: return await applySetGlobal(ctx, state, instr);
-    case OP.DELETE_PROP: return await applyDeleteProp(ctx, state, instr);
-    case OP.DELETE_INDEX: return await applyDeleteIndex(ctx, state, instr);
-    case OP.ALLOC: return await applyAlloc(ctx, state, instr);
+    case OP.SET_PROP: return applySetProp(ctx, state, instr);
+    case OP.SET_INDEX: return applySetIndex(ctx, state, instr);
+    case OP.SET_GLOBAL: return applySetGlobal(ctx, state, instr);
+    case OP.DELETE_PROP: return applyDeleteProp(ctx, state, instr);
+    case OP.DELETE_INDEX: return applyDeleteIndex(ctx, state, instr);
+    case OP.ALLOC: return applyAlloc(ctx, state, instr);
     case OP.FUNC: return applyFunc(ctx, state, instr);
-    case OP.CALL: return await applyCall(ctx, state, instr);
-    case OP.NEW: return await applyNew(ctx, state, instr);
-    case OP.CAST: return await applyCast(ctx, state, instr);
-    case OP.YIELD: return await applyYield(ctx, state, instr);
+    case OP.CALL: return applyCall(ctx, state, instr);
+    case OP.NEW: return applyNew(ctx, state, instr);
+    case OP.CAST: return applyCast(ctx, state, instr);
+    case OP.YIELD: return applyYield(ctx, state, instr);
     case OP.PHI: return state;  // phi is resolved at block-entry join time
     case OP.OPAQUE: return applyOpaqueInstr(ctx, state, instr);
     default:

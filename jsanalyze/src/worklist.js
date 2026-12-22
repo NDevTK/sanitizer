@@ -1429,7 +1429,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           const userInvokeBefore = ctx.epochs.userInvoke || 0;
           const prevHeap = curState.heap;
           ctx.step.preservedOpaqueDynKey = null;
-          curState = await applyInstruction(ctx, curState, instr);
+          let stepRes = applyInstruction(ctx, curState, instr);
+          curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
           const preservedOpaqueDynKey = ((ctx.epochs.userInvoke || 0) === userInvokeBefore)
             ? ctx.step.preservedOpaqueDynKey
             : null;
@@ -1496,7 +1497,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                 const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
                 let routedToCheck = false;
                 if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  sp = await applyInstruction(ctx, sp, lastInstr);
+                  const tr = applyInstruction(ctx, sp, lastInstr);
+                  sp = (tr && typeof tr.then === 'function') ? await tr : tr;
                   routedToCheck = true;
                 }
                 nextActive.push({
@@ -1517,7 +1519,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                 const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
                 let routedToCheck = false;
                 if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  sp = await applyInstruction(ctx, sp, lastInstr);
+                  const tr = applyInstruction(ctx, sp, lastInstr);
+                  sp = (tr && typeof tr.then === 'function') ? await tr : tr;
                   routedToCheck = true;
                 }
                 const fsp = D.freezeState(sp);
@@ -1574,7 +1577,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             curState = finalizeStep(curState);
             entry.instrThrew = true;
             if (hasTrailingThrowCheck && ii < instrs.length - 1) {
-              curState = await applyInstruction(ctx, curState, lastInstr);
+              const tr = applyInstruction(ctx, curState, lastInstr);
+              curState = (tr && typeof tr.then === 'function') ? await tr : tr;
               entry.threwRoutedToCheck = true;
             }
             entry.state = curState;

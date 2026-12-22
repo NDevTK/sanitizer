@@ -86,8 +86,8 @@ async function runCalleeWalkAndFixpoint(args) {
       opaqueJsonProp: !!ctx.opaque.jsonPropMutated,
       opaqueJsonTree: !!ctx.opaque.jsonTreeMutated,
       opaqueJsonOrProto: !!ctx.opaque.jsonOrProtoMutated,
-      jsonEscIds: ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0 ? new Set(ctx.opaque.jsonEscapedObjIds) : null,
-      jsonProtoEscIds: ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.size > 0 ? new Set(ctx.opaque.jsonOrProtoEscapedObjIds) : null,
+      jsonEscSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
+      jsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
       pwLens,
     };
   };
