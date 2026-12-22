@@ -58,7 +58,7 @@ function lookupCallSummary(args) {
         for (let si = 0; si < e.stackAllocChecks.length; si += 2) {
           const bid = e.stackAllocChecks[si];
           const wantMask = e.stackAllocChecks[si + 1];
-          const curMask = stackAllocMask(cs, bid);
+          const curMask = stackAllocMask(cs, bid, rawPreCallHeap);
           if (curMask !== wantMask) {
             if (trackMiss) {
               lastGuardReason = 'stackAllocDiff';

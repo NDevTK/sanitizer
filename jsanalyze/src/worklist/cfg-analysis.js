@@ -554,10 +554,18 @@ function getFnCfgAnalysis(fn, cfg) {
   const shrinkLoopOfBlock = new Map();
   const shrinkLoopSize = new Map();
   const allLoopBlocks = new Set();
+  const loopBlocksOfHeader = new Map();
+  const enclosingLoopHeaders = new Map();
   for (const [bid] of backPreds) {
     const loopBlocks = collectNaturalLoopBlocks(bid);
     if (!loopBlocks) continue;
-    for (const lb of loopBlocks) allLoopBlocks.add(lb);
+    loopBlocksOfHeader.set(bid, loopBlocks);
+    for (const lb of loopBlocks) {
+      allLoopBlocks.add(lb);
+      let hdrs = enclosingLoopHeaders.get(lb);
+      if (!hdrs) { hdrs = []; enclosingLoopHeaders.set(lb, hdrs); }
+      hdrs.push(bid);
+    }
     const blk = cfg.blocks.get(bid);
     if (!blk || blk._exactForInIdx || exactArrLoops.has(bid)) continue;
     const sz = loopBlocks.size;
@@ -1259,6 +1267,8 @@ function getFnCfgAnalysis(fn, cfg) {
     pureBackEdgeLatches,
     singleUseReadRegs,
     allLoopBlocks,
+    loopBlocksOfHeader,
+    enclosingLoopHeaders,
     resolveLoopThresholds,
   };
   _fnCfgAnalysisCache.set(fn, cached);

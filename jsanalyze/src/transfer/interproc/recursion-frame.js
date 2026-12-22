@@ -592,6 +592,156 @@ function buildRecursionFrame(args) {
     return 0;
   };
   const argPrimArrRoles = effArgsForCall ? effArgsForCall.map((v, ai) => isArgDeadForRec(ai) ? 0 : primOrArrRole(v)) : null;
+  // Well-founded concrete receiver-state progress across recursive method calls
+  // (e.g. `lexer.lex()` mutating `this._input` or `this.conditionStack` before
+  // tail-recursing `this.lex()` with zero arguments):
+  //   1. Strict decrease below the minimum across all same-fn ancestor frames
+  //      of a concrete string field length or non-negative integer field (well-founded in N);
+  //   2. A concrete scalar or array-top field on `this` taking a value unseen in
+  //      any same-fn ancestor that is an own key of a frozen finite table on `this`
+  //      in `activeRootHeap` (finite by Pigeonhole Principle);
+  //   3. Single-step concrete scalar/array-top change on the first recursive
+  //      re-entry (`!activeRecursiveSameFn`, exact OO dual of `capScalarMap`).
+  let hasFreshThisProgress = false;
+  let thisProgressKey = null;
+  const thisEntryHeap = (calleeUsesThis && thisValue && thisValue.kind === D.V.OBJECT &&
+      thisValue.objId && !hasOpaqueArg && state && state.heap)
+    ? D.overlayFreeze(D.overlayWithoutReadLog(state.heap))
+    : null;
+  if (isRecursive && thisEntryHeap) {
+    const thisOid = thisValue.objId;
+    const extractConcreteThisState = (h) => {
+      const c = D.overlayGetRaw(h, thisOid);
+      if (!c || c.kind === 'Proxy' || !c.fields ||
+          D.cellMeta(c, 'widened') || D.cellMeta(c, 'computedWrite') ||
+          D.cellMeta(c, 'any') || D.cellMeta(c, 'opaqueSource')) {
+        return null;
+      }
+      const scalars = new Map();
+      const arrTops = new Map();
+      for (const fk in c.fields) {
+        const fv = c.fields[fk];
+        if (!fv) continue;
+        if (fv.kind === D.V.CONCRETE &&
+            (typeof fv.value === 'string' || typeof fv.value === 'number' || typeof fv.value === 'boolean')) {
+          scalars.set(fk, fv.value);
+        } else if (fv.kind === D.V.OBJECT && fv.objId) {
+          const ac = D.overlayGetRaw(h, fv.objId);
+          if (ac && ac.kind === 'Array' && ac.fields &&
+              !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'computedWrite') && !D.cellMeta(ac, 'any')) {
+            const lv = ac.fields.length;
+            if (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+                Number.isInteger(lv.value) && lv.value >= 1) {
+              const tv = ac.fields[String(lv.value - 1)];
+              if (tv && tv.kind === D.V.CONCRETE &&
+                  (typeof tv.value === 'string' || typeof tv.value === 'number')) {
+                arrTops.set(fk, tv.value);
+              }
+            }
+          }
+        }
+      }
+      return { scalars, arrTops };
+    };
+    const ancSnaps = [];
+    for (let si = 0; si < state.callStack.length; si++) {
+      const sf = state.callStack[si];
+      if (!sf || sf.funcId !== calleeFn.id) continue;
+      if (!sf.thisVal || sf.thisVal.kind !== D.V.OBJECT || sf.thisVal.objId !== thisOid || !sf.thisEntryHeap) continue;
+      const snap = extractConcreteThisState(sf.thisEntryHeap);
+      if (snap) ancSnaps.push(snap);
+    }
+    const curSnap = ancSnaps.length > 0 ? extractConcreteThisState(thisEntryHeap) : null;
+    if (curSnap) {
+      // Rule 1: strict decrease below minimum ancestor string length or non-neg integer.
+      for (const [fk, cv] of curSnap.scalars) {
+        if (typeof cv === 'string') {
+          let minLen = Infinity;
+          for (let ai = 0; ai < ancSnaps.length; ai++) {
+            const av = ancSnaps[ai].scalars.get(fk);
+            if (typeof av === 'string' && av.length < minLen) minLen = av.length;
+          }
+          if (minLen < Infinity && cv.length < minLen) {
+            hasFreshThisProgress = true;
+            thisProgressKey = 'str:' + fk + ':' + cv.length;
+            break;
+          }
+        } else if (typeof cv === 'number' && Number.isInteger(cv) && cv >= 0) {
+          let minVal = Infinity;
+          for (let ai = 0; ai < ancSnaps.length; ai++) {
+            const av = ancSnaps[ai].scalars.get(fk);
+            if (typeof av === 'number' && Number.isInteger(av) && av >= 0 && av < minVal) minVal = av;
+          }
+          if (minVal < Infinity && cv < minVal) {
+            hasFreshThisProgress = true;
+            thisProgressKey = 'num:' + fk + ':' + cv;
+            break;
+          }
+        }
+      }
+      // Rule 2: fresh key of a frozen finite table on `this` in `activeRootHeap`.
+      if (!hasFreshThisProgress && activeRootHeap) {
+        const rootCell = D.overlayGetRaw(activeRootHeap, thisOid);
+        let finiteTableKeySet = null;
+        if (rootCell && rootCell.fields) {
+          for (const tfk in rootCell.fields) {
+            const tfv = rootCell.fields[tfk];
+            if (!tfv || tfv.kind !== D.V.OBJECT || !tfv.objId) continue;
+            const tc = D.overlayGetRaw(activeRootHeap, tfv.objId);
+            if (!tc || (tc.kind !== 'Object' && tc.kind !== 'object') || !tc.fields ||
+                D.cellMeta(tc, 'widened') || D.cellMeta(tc, 'computedWrite') ||
+                D.cellMeta(tc, 'any') || D.cellMeta(tc, 'opaqueSource')) continue;
+            for (const tk in tc.fields) {
+              if (!finiteTableKeySet) finiteTableKeySet = new Set();
+              finiteTableKeySet.add(tk);
+            }
+          }
+        }
+        if (finiteTableKeySet && finiteTableKeySet.size > 0) {
+          const checkMap = (mapKey, curMap, pickAnc) => {
+            for (const [fk, cv] of curMap) {
+              if (typeof cv !== 'string' && typeof cv !== 'number') continue;
+              const ks = String(cv);
+              if (!finiteTableKeySet.has(ks)) continue;
+              let seenInAnc = false;
+              for (let ai = 0; ai < ancSnaps.length; ai++) {
+                if (Object.is(pickAnc(ancSnaps[ai]).get(fk), cv)) { seenInAnc = true; break; }
+              }
+              if (!seenInAnc) {
+                if (parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+                hasFreshThisProgress = true;
+                thisProgressKey = mapKey + ':' + fk + ':' + ks;
+                return true;
+              }
+            }
+            return false;
+          };
+          checkMap('atbl', curSnap.arrTops, s => s.arrTops) ||
+            checkMap('stbl', curSnap.scalars, s => s.scalars);
+        }
+      }
+      // Rule 3: first recursive re-entry single-step concrete scalar/array-top change.
+      if (!hasFreshThisProgress && !activeRecursiveSameFn) {
+        const prevSnap = ancSnaps[ancSnaps.length - 1];
+        for (const [fk, cv] of curSnap.arrTops) {
+          if (prevSnap.arrTops.has(fk) && !Object.is(prevSnap.arrTops.get(fk), cv)) {
+            hasFreshThisProgress = true;
+            thisProgressKey = 'a1:' + fk + ':' + String(cv);
+            break;
+          }
+        }
+        if (!hasFreshThisProgress) {
+          for (const [fk, cv] of curSnap.scalars) {
+            if (prevSnap.scalars.has(fk) && !Object.is(prevSnap.scalars.get(fk), cv)) {
+              hasFreshThisProgress = true;
+              thisProgressKey = 's1:' + fk + ':' + typeof cv + ':' + String(cv);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
   const argFnKey = argFnIds.size > 0 ? Array.from(argFnIds).sort().join(',') : '';
   const recMemberKey = calleeFn.id + '|' + argFnKey;
   const existingRecRoot = findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey);
@@ -623,6 +773,9 @@ function buildRecursionFrame(args) {
     capFnIds,
     capScalarMap,
     hasFreshCapScalar,
+    hasFreshThisProgress,
+    thisProgressKey,
+    thisEntryHeap,
     argVals: effArgsForCall ? effArgsForCall.slice() : [],
     thisVal: thisValue || null,
     capVals,

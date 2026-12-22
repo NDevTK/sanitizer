@@ -664,10 +664,33 @@ function siteContextSuffix(state, includeRoot) {
       if (til !== -1 && (end === -1 || til < end)) end = til;
       ownerTag = end === -1 ? tid.slice(tIdx + 3) : tid.slice(tIdx + 3, end);
     } else {
-      const m = /^O:n:(i\d+|u\d+)(@c\d+)?/.exec(tid);
-      if (m) ownerTag = m[1] + (m[2] ? '_' + m[2].slice(1) : '');
+      const m = /^O:n:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?/.exec(tid);
+      if (m) ownerTag = m[1] + (m[2] || '') + (m[3] ? '_' + m[3].slice(1) : '');
     }
     if (ownerTag) cs += '@t:' + ownerTag;
+  }
+  // Exact concrete recursion-depth sensitivity: when a function recurses
+  // with strictly concrete arguments (`!hasOpaqueArg`) outside any active
+  // recursion fixpoint (`pass === 1 && !cutoffHit`), distinct active depths
+  // allocate disjoint local arrays/instances so recursive tree builders
+  // never alias parent and child cells. Opaque or fixpoint recursions omit
+  // `@d` so all depths share a finite cell and converge in few passes.
+  if (!inCallback && top && top.funcId && !top.hasOpaqueArg && state.callStack.length >= 2) {
+    let sameFnDepth = 0;
+    let blocked = !!(top.recFixpoint && (top.recFixpoint.pass > 1 || top.recFixpoint.cutoffHit));
+    if (!blocked) {
+      for (let i = state.callStack.length - 2; i >= 0; i--) {
+        const f = state.callStack[i];
+        if (f && f.funcId === top.funcId) {
+          if (f.hasOpaqueArg || (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit))) {
+            blocked = true;
+            break;
+          }
+          sameFnDepth++;
+        }
+      }
+    }
+    if (sameFnDepth > 0 && !blocked) cs += '@d' + sameFnDepth;
   }
   return cs;
 }
@@ -708,10 +731,70 @@ function frameHasObjId(frame, id) {
   return false;
 }
 
-function stackHasObjId(callStack, id) {
+function callStackAllowsDeepPeerSlots(callStack) {
+  if (!Array.isArray(callStack) || callStack.length === 0) return false;
+  for (let i = callStack.length - 1; i >= 0; i--) {
+    const fr = callStack[i];
+    if (!fr) continue;
+    if (fr.hasOpaqueArg && fr.isRecursive) return false;
+    if (fr.recFixpoint && (fr.recFixpoint.pass > 1 || fr.recFixpoint.cutoffHit)) return false;
+  }
+  return true;
+}
+
+function stackHasObjId(callStack, id, heap) {
   if (!Array.isArray(callStack) || callStack.length === 0) return false;
   for (let i = callStack.length - 1; i >= 0; i--) {
     if (frameHasObjId(callStack[i], id)) return true;
+  }
+  if (heap && callStackAllowsDeepPeerSlots(callStack) && D.overlayGetRaw(heap, id) !== undefined) {
+    const queue = [];
+    const seen = new Set();
+    const pushVal = (v) => {
+      if (!v || typeof v !== 'object') return false;
+      if (v.kind === D.V.OBJECT && v.objId) {
+        if (v.objId === id) return true;
+        if (!seen.has(v.objId)) {
+          seen.add(v.objId);
+          queue.push(v.objId);
+        }
+        return false;
+      }
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          if (pushVal(v.variants[vi])) return true;
+        }
+      }
+      return false;
+    };
+    for (let i = callStack.length - 1; i >= 0; i--) {
+      const fr = callStack[i];
+      if (!fr) continue;
+      if (fr.thisVal && pushVal(fr.thisVal)) return true;
+      if (fr.argObjIds && fr.argObjIds.size > 0) {
+        for (const aid of fr.argObjIds) {
+          if (!aid || seen.has(aid)) continue;
+          seen.add(aid);
+          queue.push(aid);
+        }
+      }
+    }
+    let head = 0;
+    let levelEnd = queue.length;
+    let depth = 0;
+    while (head < queue.length && depth < 2) {
+      const cid = queue[head++];
+      const cell = D.overlayGetRaw(heap, cid);
+      if (cell && cell.fields) {
+        for (const fk in cell.fields) {
+          if (pushVal(cell.fields[fk])) return true;
+        }
+      }
+      if (head === levelEnd) {
+        depth++;
+        levelEnd = queue.length;
+      }
+    }
   }
   return false;
 }
@@ -775,14 +858,14 @@ function siteObjId(ctx, state, instr, tag) {
   const effTag = tag || 'a';
   const includeRoot = (effTag !== 'fn' && effTag !== 'args');
   let keySuffix = '';
-  if (effTag === 'a' || effTag === 'spl' || effTag === 'rm') {
+  if (effTag === 'a' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
     let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
     if (fk === null && state && state.callStack && state.callStack.length > 0) {
       const top = state.callStack[state.callStack.length - 1];
       if (top && typeof top.forInKey === 'string') fk = top.forInKey;
     }
     if (fk !== null) {
-      keySuffix = '#k:' + fk;
+      keySuffix = '#k:' + fk.replace(/[@~\r\n]/g, '_');
     } else if (state && state.callStack && state.callStack.length > 0) {
       const top = state.callStack[state.callStack.length - 1];
       if (top && typeof top.finiteTableKey === 'string') keySuffix = '#t:' + top.finiteTableKey;
@@ -795,26 +878,45 @@ function siteObjId(ctx, state, instr, tag) {
   // inside `this`'s backing storage. When 1-CFA reuse collides `id` with a live
   // stack or receiver-owned object, pick a bounded peer slot (`~1`..`~3`) so
   // concurrent allocations stay disjoint while keeping the abstract heap finite.
+  const isFreshCopyTag = effTag === 'rm' || effTag === 'spl' || effTag === 'as' ||
+    effTag.startsWith('as_') || effTag === 'ac' || effTag === 'am' || effTag === 'af' ||
+    effTag === 'tr' || effTag === 'aw' || effTag === 'ts' || effTag === 'tsp' || effTag === 'sp';
+  let wantBirthHeap = isFreshCopyTag || id.indexOf('@t:') !== -1;
   if (effTag !== 'fn' && effTag !== 'args' && effTag !== 'cc' &&
-      effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn' &&
-      state && state.callStack && state.callStack.length > 0) {
-    const top = state.callStack[state.callStack.length - 1];
-    const checkRecv = !!(top && !top.isRecursive && effTag === 'a' && id.indexOf('@t:') !== -1 && top.usesThis && top.thisVal);
+      effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn') {
+    const hasStack = !!(state && state.callStack && state.callStack.length > 0);
+    const top = hasStack ? state.callStack[state.callStack.length - 1] : null;
+    const checkRecv = !!(
+      (isFreshCopyTag && (!top || !top.isRecursive)) ||
+      (top && !top.isRecursive && top.usesThis && top.thisVal && effTag === 'a')
+    );
+    if (checkRecv) wantBirthHeap = true;
     const baseId = id;
-    if (checkRecv && (frameHasObjId(top, id) || receiverReachableHasObjId(state, top.thisVal, id))) {
+    const excludeReg = (instr && instr.dest) ? instr.dest : null;
+    const isSlotLive = (cand) => (top && frameHasObjId(top, cand)) ||
+      (top && top.usesThis && top.thisVal && receiverReachableHasObjId(state, top.thisVal, cand)) ||
+      (isFreshCopyTag && stateRegsMentionObjId(state, cand, excludeReg));
+    if (checkRecv && isSlotLive(id)) {
       let picked = id + '~3';
       for (let slot = 1; slot <= 3; slot++) {
         const cand = id + '~' + slot;
-        if (!frameHasObjId(top, cand) && !receiverReachableHasObjId(state, top.thisVal, cand)) {
+        if (!isSlotLive(cand)) {
           picked = cand;
           break;
         }
       }
       id = picked;
-    } else {
-      if (stackHasObjId(state.callStack, baseId)) {
-        const alt = baseId + '~1';
-        if (!stackHasObjId(state.callStack, alt)) id = alt;
+    } else if (hasStack) {
+      const rawHeap = state.heap ? D.overlayWithoutReadLog(state.heap) : null;
+      const maxSlots = callStackAllowsDeepPeerSlots(state.callStack) ? 3 : 1;
+      if (stackHasObjId(state.callStack, baseId, rawHeap)) {
+        for (let slot = 1; slot <= maxSlots; slot++) {
+          const alt = baseId + '~' + slot;
+          if (!stackHasObjId(state.callStack, alt, rawHeap)) {
+            id = alt;
+            break;
+          }
+        }
       }
       if (ctx) {
         if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
@@ -823,7 +925,8 @@ function siteObjId(ctx, state, instr, tag) {
     }
   }
   if (ctx && ctx.alloc && state && state.heap &&
-      id.indexOf('@t:') !== -1 && !ctx.alloc.birthHeap.has(id)) {
+      wantBirthHeap &&
+      !ctx.alloc.birthHeap.has(id)) {
     const rawH = D.overlayWithoutReadLog(state.heap);
     if (!D.overlayGetRaw(rawH, id)) {
       ctx.alloc.birthHeap.set(id, D.overlayFreeze(rawH));
@@ -1263,6 +1366,7 @@ module.exports = {
   getCapturedSlotKeySet,
   siteContextSuffix,
   currentEnvCellId,
+  callStackAllowsDeepPeerSlots,
   stackHasObjId,
   siteObjId,
   nextObjId,

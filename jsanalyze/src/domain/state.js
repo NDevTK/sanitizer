@@ -304,7 +304,8 @@ function callStackContains(state, frame, outFlags) {
     }
   }
   const hasFreshCapScalar = !!frame.hasFreshCapScalar;
-  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar) return true;
+  const hasFreshThisProgress = !!frame.hasFreshThisProgress;
+  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshThisProgress) return true;
   let hasScalarToArrayNorm = false;
   if (seenSameFn && !seenRecursiveSameFn && ancestorPrimSlots && Array.isArray(frame.argPrimArrRoles)) {
     for (let ri = 0; ri < frame.argPrimArrRoles.length; ri++) {
@@ -315,7 +316,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar) return true;
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar && !hasFreshThisProgress) return true;
   let hasFreshCapFn = false;
   let freshCapFnId = null;
   if (frame.capFnIds && frame.capFnIds.size > 0) {
@@ -327,7 +328,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar) return true;
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar && !hasFreshThisProgress) return true;
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (ancestorHasOpaqueArg && (!frame.argObjIds || frame.argObjIds.size === 0)) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
@@ -411,19 +412,21 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar) return true;
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar && !hasFreshThisProgress) return true;
       if (outFlags && outFlags.recordReason) {
         outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
           : hasFreshScalar ? ('freshScalar:' + freshScalarVal)
           : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
           : hasFreshArgFn ? ('freshArgFn:' + freshArgFnId)
           : hasScalarToArrayNorm ? 'scalarToArrayNorm'
+          : hasFreshThisProgress ? 'freshThisProgress'
           : 'freshCapScalar';
       }
     }
   } else if (seenSameFn && outFlags && outFlags.recordReason) {
     outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
       : hasFreshCapScalar ? 'freshCapScalar'
+      : hasFreshThisProgress ? 'freshThisProgress'
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'
       : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
       : 'distinctConcreteArgs';

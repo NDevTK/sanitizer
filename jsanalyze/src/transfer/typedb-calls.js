@@ -441,7 +441,7 @@ function createTypedbCalls(deps) {
     return true;
   }
 
-  function tryCompileDynamicFunction(ctx, callee, args, loc) {
+  function tryCompileDynamicFunction(ctx, state, callee, args, loc) {
     if (!ctx || !ctx.module) return null;
     const kind = dynamicFunctionKindOf(ctx, callee);
     if (!kind || !canCompileDynamicFunctionArgs(args)) return null;
@@ -459,7 +459,8 @@ function createTypedbCalls(deps) {
     }
     if (!entry) return null;
     if (entry.syntaxError) return { syntaxError: true, value: null };
-    return { syntaxError: false, value: D.closure(entry.fn.id, [], loc) };
+    const fnCell = siteObjId(ctx, state, { _id: entry.fn.id }, 'fn');
+    return { syntaxError: false, value: D.closure(entry.fn.id, [], loc, undefined, fnCell) };
   }
 
   function noteCodeFromData(ctx, callee, args, loc) {

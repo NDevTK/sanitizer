@@ -234,7 +234,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
 // through all 5 layers in order, stopping at the first layer that can decide.
-async function handleBranchTerminator(module, cfg, blockId, inState, state, term, defs, ctx, enqueue) {
+async function handleBranchTerminator(module, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
   const varPath = state.path;
   const cond = D.getReg(state, term.cond);
   // Layer 2 (constant fold): concrete truthiness decides
@@ -377,6 +377,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
   }
+  if (!trueDead && !falseDead && onBranchSplit) onBranchSplit();
   if (!trueDead) {
     enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
   }
@@ -468,8 +469,25 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     pureBackEdgeLatches,
     singleUseReadRegs,
     allLoopBlocks,
+    loopBlocksOfHeader,
+    enclosingLoopHeaders,
     resolveLoopThresholds,
   } = getFnCfgAnalysis(fn, cfg);
+  const concreteLoopStates = new Map(); // hdrBid -> { entryPath, steps, disabled }
+  const variantConcreteStep = new Map(); // blockId -> Array<string | null>
+  let currentConcreteStep = null;
+  const disableConcreteLoopsForBlock = (bid) => {
+    const hdrs = enclosingLoopHeaders.get(bid);
+    if (!hdrs) return;
+    for (let hi = 0; hi < hdrs.length; hi++) {
+      const h = hdrs[hi];
+      const cls = concreteLoopStates.get(h);
+      if (cls) cls.disabled = true;
+      if (currentConcreteStep && currentConcreteStep.startsWith(h + ':')) {
+        currentConcreteStep = null;
+      }
+    }
+  };
   defs._ctx = ctx;
   const isTopFn = !!(module && fn === module.top);
   let keepDeadRegs = false;
@@ -903,6 +921,70 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }
       }
     }
+    // Bounded deterministic concrete loop stepping: when a general loop
+    // (e.g. `for (;;)` LR parser / VM / state-machine loop without an explicit
+    // `i < len` induction counter) executes with a single forward entry, zero
+    // branch splits, and unchanged path condition, step concretely up to
+    // BOUNDS.MAX_EXACT_LOOP_ITERATIONS before falling back to widening.
+    let exactConcreteStep = null;
+    let stepTag = currentConcreteStep;
+    if (stepTag) {
+      const sep = stepTag.indexOf(':');
+      const tagHdr = sep >= 0 ? stepTag.slice(0, sep) : stepTag;
+      const tagBody = loopBlocksOfHeader.get(tagHdr);
+      const tagCls = concreteLoopStates.get(tagHdr);
+      if (!tagBody || !tagBody.has(blockId) || !tagCls || tagCls.disabled) {
+        stepTag = null;
+      }
+    }
+    if (!isBackEdge && backPreds.has(blockId) && target &&
+        !target._exactForInIdx && !exactArrLoops.has(blockId)) {
+      const prevCls = concreteLoopStates.get(blockId);
+      if (!prevCls) {
+        let highBound = false;
+        const thMap = resolveLoopThresholds(blockId, baked);
+        if (thMap) {
+          for (const arr of thMap.values()) {
+            for (let ti = 0; ti < arr.length; ti++) {
+              if (Number.isFinite(arr[ti]) && arr[ti] > MAX_EXACT_ITERS) {
+                highBound = true;
+                break;
+              }
+            }
+            if (highBound) break;
+          }
+        }
+        concreteLoopStates.set(blockId, {
+          entryPath: baked.path,
+          steps: 0,
+          disabled: highBound,
+        });
+        if (!highBound && !stepTag) {
+          stepTag = blockId + ':0';
+        }
+      } else {
+        prevCls.disabled = true;
+        if (stepTag && stepTag.startsWith(blockId + ':')) stepTag = null;
+      }
+    } else if (isBackEdge && !isExactFiniteForInStep && !exactLoopExceededBound &&
+        concreteLoopStates.has(blockId)) {
+      const cls = concreteLoopStates.get(blockId);
+      if (cls && !cls.disabled && baked.path === cls.entryPath) {
+        if (cls.steps < MAX_EXACT_ITERS) {
+          cls.steps++;
+          isExactFiniteForInStep = true;
+          exactConcreteStep = blockId + ':' + cls.steps;
+          stepTag = exactConcreteStep;
+        } else {
+          cls.disabled = true;
+          exactLoopExceededBound = true;
+          stepTag = null;
+        }
+      } else if (cls) {
+        cls.disabled = true;
+        if (stepTag && stepTag.startsWith(blockId + ':')) stepTag = null;
+      }
+    }
     const widenAllowed = !isExactFiniteForInStep &&
       (ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING));
     if (isBackEdge && widenAllowed && ctx.assumptions) {
@@ -1003,6 +1085,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
         }
       }
+      if (!hdrIsExactNow && concreteLoopStates.has(hdrBid)) {
+        const hcls = concreteLoopStates.get(hdrBid);
+        if (hcls && !hcls.disabled && baked.path === hcls.entryPath) hdrIsExactNow = true;
+      }
       if (!hdrIsExactNow) {
         latchJoin = true;
         latchHdrBid = hdrBid;
@@ -1069,6 +1155,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     } else if (latchJoin && latchHdrBid != null) {
       thresholdsByReg = resolveLoopThresholds(latchHdrBid, stamped);
     }
+    const bodyConcreteStep = (!exactConcreteStep && !isWideningJoin && !exactLoopIdxReg && !exactShrinkSpec)
+      ? stepTag
+      : null;
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
       wideningJoin: isWideningJoin,
       liveRegs: liveAfterPhis.get(blockId),
@@ -1088,6 +1177,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       diagOut: mergeDiag,
       inLoopBlock,
       thresholdsByReg,
+      exactConcreteStep,
+      bodyConcreteStep,
     });
 
     if (variantCapped && ctx.assumptions) {
@@ -1136,7 +1227,17 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       profilerRecordBlock(profNow, fn, blockId, liveCount, !!(isWideningJoin || latchJoin), mergeDiag, maxDisjW, maxDisjReg, maxDisjVal);
     }
 
-    if (added) enqueueVariant(blockId, variantIdx);
+    if (added) {
+      if (stepTag) {
+        let sList = variantConcreteStep.get(blockId);
+        if (!sList) { sList = []; variantConcreteStep.set(blockId, sList); }
+        sList[variantIdx] = stepTag;
+      } else {
+        const sList = variantConcreteStep.get(blockId);
+        if (sList && variantIdx < sList.length) sList[variantIdx] = null;
+      }
+      enqueueVariant(blockId, variantIdx);
+    }
   }
 
   // Uncaught definite throws that stopped a block mid-execution
@@ -1181,6 +1282,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const inState = variants[variantIdx];
     if (!inState) continue;
     currentInFromBlock = inState._fromBlock || null;
+    const stepList = variantConcreteStep.get(blockId);
+    currentConcreteStep = (stepList && variantIdx < stepList.length) ? (stepList[variantIdx] || null) : null;
 
     // Phis were resolved eagerly at enqueue time (bakePhis).
     // For variants arriving via the initial-state entry where
@@ -1227,7 +1330,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           const ac = D.overlayGet(state.heap, av.objId);
           const el = ac && ac.fields ? ac.fields[String(iv.value)] : null;
           if (el && el.kind === D.V.CONCRETE && typeof el.value === 'string') {
-            activeForInKey = el.value;
+            let dup = false;
+            for (let pj = 0; pj < iv.value; pj++) {
+              const pel = ac.fields[String(pj)];
+              if (pel && pel.kind === D.V.CONCRETE && pel.value === el.value) { dup = true; break; }
+            }
+            activeForInKey = dup ? (el.value + ':' + iv.value) : el.value;
+          } else if (iv.value < BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+            activeForInKey = 'ai:' + iv.value;
           }
         }
       }
@@ -1260,6 +1370,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           activeForInKey = 'sl:' + shrinkHdr + ':' + pickedLen;
         }
       }
+    }
+    if (activeForInKey === null && currentConcreteStep) {
+      activeForInKey = 'cs:' + currentConcreteStep;
     }
     ctx.frame.path = currentPath;
     ctx.frame.blockId = blockId;
@@ -1648,6 +1761,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const term = block.terminator;
     if (!term) continue;
 
+    if (liveOut.length >= 2) disableConcreteLoopsForBlock(blockId);
     for (let li = 0; li < liveOut.length; li++) {
       const outState = liveOut[li];
       switch (term.op) {
@@ -1656,7 +1770,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           break;
         }
         case OP.BRANCH: {
-          await handleBranchTerminator(module, cfg, blockId, inState, outState, term, defs, ctx, enqueue);
+          await handleBranchTerminator(
+            module, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
+            () => disableConcreteLoopsForBlock(blockId)
+          );
           break;
         }
         case OP.RETURN: {
@@ -1666,6 +1783,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           break;
         }
         case OP.SWITCH: {
+          if ((term.cases ? term.cases.length : 0) + (term.default ? 1 : 0) >= 2) {
+            disableConcreteLoopsForBlock(blockId);
+          }
           for (const c of term.cases) enqueue(c.target, outState, blockId);
           if (term.default) enqueue(term.default, outState, blockId);
           break;

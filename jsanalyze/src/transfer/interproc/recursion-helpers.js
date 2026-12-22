@@ -9,13 +9,17 @@
 const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
 const { effectSummaryOf } = require('../effects.js');
-const { getFunctionById, stackHasObjId } = require('../primitives.js');
+const { getFunctionById, stackHasObjId, callStackAllowsDeepPeerSlots } = require('../primitives.js');
 const { buildDefs, computeBlockLiveIn } = require('../../worklist/liveness.js');
 
-function stackAllocMask(cs, bid) {
+function stackAllocMask(cs, bid, heap) {
   if (!cs || cs.length === 0) return 0;
-  if (stackHasObjId(cs, bid + '~1')) return 2;
-  return stackHasObjId(cs, bid) ? 1 : 0;
+  if (!stackHasObjId(cs, bid, heap)) return 0;
+  const maxSlots = callStackAllowsDeepPeerSlots(cs) ? 3 : 1;
+  for (let slot = 1; slot <= maxSlots; slot++) {
+    if (!stackHasObjId(cs, bid + '~' + slot, heap)) return slot;
+  }
+  return maxSlots + 1;
 }
 
 // Demand-driven exit-split coalescing: when `destReg` in `callerFn` is ONLY
@@ -442,6 +446,7 @@ function recFrameBaseSig(sf) {
     sortedSetSig(sf.argScalars) + '|' +
     sortedSetSig(sf.capFnIds) + '|' +
     capScalarMapSig(sf.capScalarMap) + '|' +
+    (sf.thisProgressKey || '') + '|' +
     (sf.rootHeap ? '1' : '0') + '|' +
     (sf.recFixpoint ? '1' : '0');
   _recFrameBaseSigCache.set(sf, sig);

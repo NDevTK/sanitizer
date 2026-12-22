@@ -1328,7 +1328,7 @@ const {
   canonicalDomCell,
 } = _reg.register('cells', createCells(_reg.scopedView('cells', [
   'hasOwn', 'dbType', 'siteObjId', 'markEscapedObjIds',
-  'stateRegsMentionObjId', 'domCellRead',
+  'stateRegsMentionObjId', 'isObjIdDeadGarbage', 'domCellRead',
 ])));
 
 const {
@@ -1578,7 +1578,7 @@ const {
   'markDefiniteThrow', 'resolveProxyChain', 'recordCallTaintEscapes',
   'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData',
-  'tryCompileDynamicFunction', 'materializeCustomIterable',
+  'tryCompileDynamicFunction', 'coerceObjectToPrimitive', 'materializeCustomIterable',
   'applyOpaqueCallArgEffects', 'constructEsBuiltin', 'constructWebBuiltin',
   'isDefinitelyNonIterablePrim',
 ])));

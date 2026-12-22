@@ -82,6 +82,7 @@ function createCells(deps) {
     siteObjId,
     markEscapedObjIds,
     stateRegsMentionObjId,
+    isObjIdDeadGarbage,
     domCellRead,
   } = deps;
 
@@ -302,10 +303,19 @@ function createCells(deps) {
       }
     }
     const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
-    const canStrong = !existing ||
+    let canStrong = !existing ||
       (!inRecReentry &&
        !ctx.alloc.escapedObjIds.has(objId) &&
        !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId, excludeReg)));
+    const isDeadGcTag = !!(tag && (tag === 'rm' || tag === 'spl' || tag === 'as' ||
+      tag.startsWith('as_') || tag === 'ac' || tag === 'am' || tag === 'af' ||
+      tag === 'tr' || tag === 'aw' || tag === 'ts' || tag === 'tsp' || tag === 'sp'));
+    if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
+        (isDeadGcTag || objId.indexOf('@t:') !== -1) &&
+        isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
+      canStrong = true;
+      if (ctx.frame && ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds.add(objId);
+    }
     const nextState = canStrong
       ? replaceHeapCell(state, objId, cell, false)
       : writeHeapCell(state, objId, cell);

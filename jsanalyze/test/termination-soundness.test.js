@@ -1294,6 +1294,141 @@ const tests = [
       assertEqual(D.leq(opqStr, wAnyStr), true, 'Opaque(String) <= widen(untyped, Opaque(String))');
     },
   },
+  {
+    name: 'termination & precision: stateful OO receiver recursion progress and bounded deterministic concrete loops',
+    fn: async () => {
+      // 1. Stateful OO method recursion shrinking `this._input` and cycling finite table keys.
+      const tLex = await analyze([
+        'var lexer = {',
+        '  _input: "{{html}}",',
+        '  modes: { INIT: 1, MU: 2 },',
+        '  mode: "INIT",',
+        '  tokens: [],',
+        '  cur: { start: 0, end: 0 },',
+        '  lex: function() {',
+        '    if (!this._input) return "EOF";',
+        '    if (this.mode === "INIT" && this._input.slice(0, 2) === "{{") {',
+        '      this.cur = { start: this.cur.end, end: this.cur.end + 2 };',
+        '      this._input = this._input.slice(2);',
+        '      this.mode = "MU";',
+        '      this.tokens.push("OPEN:" + this.cur.start + "-" + this.cur.end);',
+        '      return this.lex();',
+        '    }',
+        '    if (this.mode === "MU" && this._input.slice(0, 4) === "html") {',
+        '      this.cur = { start: this.cur.end, end: this.cur.end + 4 };',
+        '      this._input = this._input.slice(4);',
+        '      this.tokens.push("ID:" + this.cur.start + "-" + this.cur.end);',
+        '      return this.lex();',
+        '    }',
+        '    this.cur = { start: this.cur.end, end: this.cur.end + 2 };',
+        '    this._input = this._input.slice(2);',
+        '    this.tokens.push("CLOSE:" + this.cur.start + "-" + this.cur.end);',
+        '    return "DONE";',
+        '  }',
+        '};',
+        'lexer.lex();',
+        'document.body.innerHTML = lexer.tokens.join("|");',
+      ].join('\n'), { z3: false });
+      assertEqual(tLex.partial, false, 'stateful OO receiver recursion must converge');
+      assertEqual(tLex.innerHtmlAssignments[0].value.kind, 'concrete');
+      assertEqual(tLex.innerHtmlAssignments[0].value.value, 'OPEN:0-2|ID:2-6|CLOSE:6-8');
+
+      // 2. Non-decreasing stateful OO recursion must still terminate cleanly via fixpoint.
+      const tNonDec = await analyze([
+        'var runner = {',
+        '  n: 0,',
+        '  go: function() {',
+        '    this.n = this.n + 1;',
+        '    if (this.n < 1000) return this.go();',
+        '    return location.hash;',
+        '  }',
+        '};',
+        'document.body.innerHTML = runner.go();',
+      ].join('\n'), { z3: false });
+      assertEqual(tNonDec.partial, false, 'unbounded stateful OO recursion must converge cleanly');
+      assert(tNonDec.taintFlows.length >= 1, 'unbounded stateful OO recursion must preserve taint flow');
+
+      // 3. Deterministic `for (;;)` state-machine loop with stack slice reductions stays exact <= 64 steps.
+      const tSm = await analyze([
+        'var stack = [0];',
+        'var step = 0;',
+        'var out = "";',
+        'for (;;) {',
+        '  if (step === 0) { stack.push("a"); step = 1; }',
+        '  else if (step === 1) { stack.push("b"); step = 2; }',
+        '  else if (step === 2) { out += stack[stack.length - 1]; stack = stack.slice(0, -1); step = 3; }',
+        '  else if (step === 3) { out += stack[stack.length - 1]; stack = stack.slice(0, -1); break; }',
+        '}',
+        'document.body.innerHTML = out + ":" + stack.length;',
+      ].join('\n'), { z3: false });
+      assertEqual(tSm.partial, false);
+      assertEqual(tSm.innerHtmlAssignments[0].value.kind, 'concrete');
+      assertEqual(tSm.innerHtmlAssignments[0].value.value, 'ba:1');
+
+      // 4. Deterministic `for (;;)` loop exceeding MAX_EXACT_LOOP_ITERATIONS widens cleanly and records assumption.
+      const tLong = await analyze([
+        'var k = 0;',
+        'var s = location.hash;',
+        'for (;;) {',
+        '  k = k + 1;',
+        '  if (k > 80) break;',
+        '}',
+        'document.body.innerHTML = s;',
+      ].join('\n'), { z3: false });
+      assertEqual(tLong.partial, false, 'long deterministic for(;;) loop must widen and terminate');
+      assert(tLong.taintFlows.length >= 1);
+      assert(tLong.assumptions.some(a => a.reason === REASONS.LOOP_WIDENING),
+        'exceeding MAX_EXACT_LOOP_ITERATIONS on deterministic for(;;) loop must raise loop-widening assumption');
+    },
+  },
+  {
+    name: 'ecmascript: recursive tree builder isolation, duplicate array keys, and CreateDynamicFunction ToString + fnCell',
+    fn: async () => {
+      // 1. Recursive nested-array builder + duplicate strings + memoized cache + Function.apply(this, [objWithToString]) + own prop on dynamic fn.
+      const tDyn = await analyze([
+        'function Node(parts) { this.src = ""; if (parts) this.add(parts); }',
+        'Node.prototype = {',
+        '  add: function(x) { if (Array.isArray(x)) x = x.join(""); this.src += x; },',
+        '  toString: function() { return this.src; }',
+        '};',
+        'function flatten(a, cg) {',
+        '  if (Array.isArray(a)) {',
+        '    for (var r = [], i = 0; i < a.length; i++) r.push(cg.wrap(a[i]));',
+        '    return r;',
+        '  }',
+        '  return a;',
+        '}',
+        'function CodeGen() { this.aliases = {}; }',
+        'CodeGen.prototype = {',
+        '  wrap: function(a) { return a instanceof Node ? a : new Node(flatten(a, this)); },',
+        '  alias: function(s) {',
+        '    return this.aliases[s] || (this.aliases[s] = this.wrap(s));',
+        '  }',
+        '};',
+        'var cg = new CodeGen();',
+        'var a1 = cg.alias("Object.prototype.hasOwnProperty.call");',
+        'var a2 = cg.alias("ctx");',
+        'var a3 = cg.alias("html");',
+        'var body = cg.wrap([',
+        '  "return ", ["(", "(", a1, "(", a2, ",", JSON.stringify(a3.toString()), ")", ")", ")"],',
+        '  " ? ctx.html : \\"\\";"',
+        ']);',
+        'var fn = Function.apply(null, ["ctx", body]);',
+        'fn.decorator = undefined;',
+        'var bad = fn.decorator ? fn.decorator(location.hash) : fn(Object.create({ html: location.hash }));',
+        'var own = fn({ html: location.hash });',
+        'document.body.innerHTML = bad;',
+        'document.body.innerHTML = own;',
+      ].join('\n'), { z3: false });
+      assertEqual(tDyn.partial, false, 'dynamic Function.apply with SourceNode-like tree must converge cleanly');
+      assertEqual(tDyn.innerHtmlAssignments.length, 2, 'both innerHTML sinks must be reached');
+      assertEqual(tDyn.innerHtmlAssignments[0].value.kind, 'concrete',
+        'inherited-property access gated by dynamically compiled hasOwnProperty check must yield concrete ""');
+      assertEqual(tDyn.innerHtmlAssignments[0].value.value, '');
+      assertEqual(tDyn.taintFlows.length, 1,
+        'only the own-property call to the dynamically compiled function must flow to innerHTML');
+    },
+  },
 ];
 
 module.exports = { tests };

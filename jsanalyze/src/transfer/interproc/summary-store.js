@@ -815,7 +815,7 @@ function storeCallSummary(args) {
             const checks = [];
             for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
               const bid = calleeStackAllocObjIds[si];
-              checks.push(bid, stackAllocMask(state.callStack, bid));
+              checks.push(bid, stackAllocMask(state.callStack, bid, rawPreCallHeap));
             }
             return checks;
           })()

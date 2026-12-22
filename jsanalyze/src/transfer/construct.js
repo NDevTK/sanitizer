@@ -40,7 +40,7 @@ function createConstruct(deps) {
     isGeneratorCell, collectSetElements, collectMapEntries, collectWebPairEntries, inspectArrayCell,
     allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
     recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell, writeHeapCell,
-    initHeapCell, noteCodeFromData, tryCompileDynamicFunction, materializeCustomIterable, applyOpaqueCallArgEffects,
+    initHeapCell, noteCodeFromData, tryCompileDynamicFunction, coerceObjectToPrimitive, materializeCustomIterable, applyOpaqueCallArgEffects,
     constructEsBuiltin, constructWebBuiltin, isDefinitelyNonIterablePrim,
   } = deps;
 
@@ -144,10 +144,30 @@ function createConstruct(deps) {
     // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
     maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
 
-    // ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`): compile concrete
-    // `new Function(...)` / `new AsyncFunction(...)` / `new GeneratorFunction(...)`
-    // / `new AsyncGeneratorFunction(...)` directly into IR closures.
-    const dynFnRes = tryCompileDynamicFunction(ctx, ctorValue, effectiveArgs, loc);
+    // ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`): coerce arguments via
+    // ToString (including ToPrimitive('string') on object arguments) and compile
+    // concrete `new Function(...)` / `new AsyncFunction(...)` /
+    // `new GeneratorFunction(...)` / `new AsyncGeneratorFunction(...)` into IR closures.
+    let dynFnArgs = effectiveArgs;
+    if ((ctorBuiltin === 'Function' || ctorBuiltin === 'AsyncFunction' ||
+         ctorBuiltin === 'GeneratorFunction' || ctorBuiltin === 'AsyncGeneratorFunction') &&
+        coerceObjectToPrimitive && Array.isArray(effectiveArgs) && effectiveArgs.length > 0 &&
+        effectiveArgs.some(a => a && D.disjunctVariants(unwrapPromiseValue(a)).some(v => v && v.kind === D.V.OBJECT && v.objId))) {
+      dynFnArgs = effectiveArgs.slice();
+      for (let ai = 0; ai < dynFnArgs.length; ai++) {
+        const av = unwrapPromiseValue(dynFnArgs[ai]);
+        if (av && D.disjunctVariants(av).some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+          const cr = await coerceObjectToPrimitive(ctx, state, instr, av, 'string', loc);
+          state = cr.state;
+          if (cr.threw || D.isDefiniteThrow(state)) {
+            state = markDefiniteThrow(ctx, state, cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc);
+            return { state, value: D.bottom() };
+          }
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) dynFnArgs[ai] = cr.value;
+        }
+      }
+    }
+    const dynFnRes = tryCompileDynamicFunction(ctx, state, ctorValue, dynFnArgs, loc);
     if (dynFnRes) {
       if (dynFnRes.syntaxError) {
         state = markDefiniteThrow(ctx, state, D.opaque([], 'SyntaxError', loc), loc);

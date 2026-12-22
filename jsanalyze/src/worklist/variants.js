@@ -65,6 +65,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     diagOut = null,
     inLoopBlock = false,
     thresholdsByReg = null,
+    exactConcreteStep = null,
+    bodyConcreteStep = null,
   } = opts || {};
   let list = blockVariants.get(blockId);
   if (!list) {
@@ -225,6 +227,46 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
     list.push(newState);
     return { added: true, variantIdx: list.length - 1 };
+  }
+  // Bounded deterministic concrete loop stepping (at most
+  // BOUNDS.MAX_EXACT_LOOP_ITERATIONS distinct concrete steps on a
+  // zero-branch-split loop). Re-arrivals identical to any prior step
+  // (periodic concrete loops) reach fixpoint immediately without widening.
+  if (exactConcreteStep) {
+    for (let i = 0; i < list.length; i++) {
+      const existing = list[i];
+      if (!existing) continue;
+      if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true)) {
+        return { added: false, variantIdx: i };
+      }
+    }
+    list.push(newState);
+    return { added: true, variantIdx: list.length - 1 };
+  }
+  // Loop-body arrival inside a bounded deterministic concrete loop step:
+  // partition by `bodyConcreteStep` in O(1) so each exact concrete iteration
+  // stays isolated from earlier completed iterations without hitting
+  // MAX_BLOCK_VARIANTS (bounded by MAX_EXACT_LOOP_ITERATIONS at the header).
+  if (bodyConcreteStep && !wideningJoin && !exactForInIdxReg) {
+    if (!list._concreteStepBuckets) list._concreteStepBuckets = new Map();
+    let b = list._concreteStepBuckets.get(bodyConcreteStep);
+    if (b) {
+      for (let bi = 0; bi < b.length; bi++) {
+        const i = b[bi];
+        const existing = list[i];
+        if (!existing) continue;
+        if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true)) {
+          return { added: false, variantIdx: i };
+        }
+      }
+    } else {
+      b = [];
+      list._concreteStepBuckets.set(bodyConcreteStep, b);
+    }
+    const newIdx = list.length;
+    list.push(newState);
+    b.push(newIdx);
+    return { added: true, variantIdx: newIdx };
   }
   // Back-edge widening: fold into any variant with the same
   // _fromBlock (and matching enclosing outer exact-loop bucket, when nested

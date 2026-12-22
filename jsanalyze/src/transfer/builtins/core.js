@@ -1237,7 +1237,23 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
 
     if (effectiveName === 'Function' || effectiveName === 'AsyncFunction' ||
         effectiveName === 'GeneratorFunction' || effectiveName === 'AsyncGeneratorFunction') {
-      const dynRes = tryCompileDynamicFunction(ctx, callee, effectiveArgs, loc);
+      let dynArgs = effectiveArgs;
+      if (coerceObjectToPrimitive && Array.isArray(effectiveArgs) && effectiveArgs.length > 0 &&
+          effectiveArgs.some(a => a && D.disjunctVariants(unwrapPromiseValue(a)).some(v => v && v.kind === D.V.OBJECT && v.objId))) {
+        dynArgs = effectiveArgs.slice();
+        for (let ai = 0; ai < dynArgs.length; ai++) {
+          const av = unwrapPromiseValue(dynArgs[ai]);
+          if (av && D.disjunctVariants(av).some(v => v && v.kind === D.V.OBJECT && v.objId)) {
+            const cr = await coerceObjectToPrimitive(ctx, state, instr, av, 'string', loc);
+            state = cr.state;
+            if (cr.threw || D.isDefiniteThrow(state)) {
+              return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue || D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+            }
+            if (cr.value && cr.value.kind !== D.V.BOTTOM) dynArgs[ai] = cr.value;
+          }
+        }
+      }
+      const dynRes = tryCompileDynamicFunction(ctx, state, callee, dynArgs, loc);
       if (dynRes) {
         if (dynRes.syntaxError) {
           return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
