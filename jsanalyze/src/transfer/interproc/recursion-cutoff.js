@@ -1,0 +1,485 @@
+// transfer/interproc/recursion-cutoff.js — handles recursive call-stack
+// cutoffs inside invokeUserFunction: conservative argument-label taint,
+// return-spec shape inference, SCC delegation, and Tarski pass-2+ summary
+// replay.
+//
+// Strictly iterative, zero silent catches, strictly acyclic dependencies.
+
+'use strict';
+
+const { OP } = require('../../ir.js');
+const D = require('../../domain.js');
+const { REASONS } = require('../../assumptions.js');
+const { effectSummaryOf } = require('../effects.js');
+const {
+  canParamBeMutatedAtCall,
+  delegateSccMember,
+  findMutualRecHeadForCutoff,
+  materializeRecSummaryVal,
+  resolveEffectiveHeadRf,
+} = require('./recursion-helpers.js');
+
+function handleRecursionCutoff(args) {
+  let {
+    ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
+    argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
+    collectReachableHeapTaint, markMayThrow,
+  } = args;
+  if (ctx._hasRefinements) {
+    let hasRp = !!(thisValue && thisValue.refinedProps);
+    if (!hasRp && effArgsForCall) {
+      for (let ai = 0; ai < effArgsForCall.length; ai++) {
+        if (effArgsForCall[ai] && effArgsForCall[ai].refinedProps) { hasRp = true; break; }
+      }
+    }
+    if (hasRp) ctx._mutCount = (ctx._mutCount || 0) + 1;
+  }
+  const a = ctx.assumptions.raise(
+    REASONS.UNIMPLEMENTED,
+    'recursive call to `' + (calleeFn.name || calleeFn.id) +
+      '` with the same argument fingerprint already on the call stack — return value conservatively inherits all argument labels',
+    loc
+  );
+  const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
+  const recChain = [a.id, ...reached.chainIds];
+  const recTaint = D.opaque(recChain, null, loc, reached.labels);
+  let retSpec = calleeFn._returnSpec;
+  if (retSpec === undefined) {
+    retSpec = null;
+    if (!calleeFn.isAsync && !calleeFn.isGenerator &&
+        calleeFn.cfg && calleeFn.cfg.blocks &&
+        Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+      const exitBid = calleeFn.cfg.exit;
+      const defsByReg = new Map();
+      const defCounts = new Map();
+      const restReg = (typeof calleeFn.restParamIndex === 'number' && calleeFn.restParamIndex >= 0)
+        ? calleeFn.params[calleeFn.restParamIndex] : null;
+      let restMutated = false;
+      const restMutOrEscapeBlocks = new Set();
+      const restReadSites = [];
+      for (const [bid, block] of calleeFn.cfg.blocks) {
+        for (let ii = 0; ii < block.instructions.length; ii++) {
+          const ins = block.instructions[ii];
+          if (ins.dest != null) {
+            defsByReg.set(ins.dest, { ins, bid, idx: ii });
+            defCounts.set(ins.dest, (defCounts.get(ins.dest) || 0) + 1);
+            if (restReg && ins.dest === restReg) restMutated = true;
+          }
+          if (restReg) {
+            if ((ins.op === OP.SET_PROP || ins.op === OP.SET_INDEX ||
+                 ins.op === OP.DELETE_PROP || ins.op === OP.DELETE_INDEX) &&
+                ins.object === restReg) {
+              restMutated = true;
+            } else if (ins.op === OP.CALL || ins.op === OP.NEW || ins.op === OP.CONSTRUCT ||
+                       ins.op === OP.SET_GLOBAL || ins.op === OP.STORE_CELL) {
+              const args = ins.args;
+              if (ins.callee === restReg || ins.thisArg === restReg || ins.value === restReg ||
+                  (Array.isArray(args) && args.indexOf(restReg) !== -1)) {
+                restMutOrEscapeBlocks.add(bid);
+                restReadSites.push({ bid, idx: ii, isEscape: true });
+              }
+            }
+          }
+        }
+      }
+      const evalConstPrim = (startReg) => {
+        const unOps = [];
+        const seenR = new Set();
+        let cur = startReg;
+        let base = null;
+        let foundBase = false;
+        while (cur != null && !seenR.has(cur)) {
+          seenR.add(cur);
+          if ((defCounts.get(cur) || 0) !== 1) return { ok: false };
+          const d = defsByReg.get(cur);
+          if (!d) return { ok: false };
+          const ins = d.ins;
+          if (ins.op === OP.CONST) {
+            const v = ins.value;
+            if (v === null || (typeof v !== 'object' && typeof v !== 'function')) {
+              base = v;
+              foundBase = true;
+              break;
+            }
+            return { ok: false };
+          }
+          if (ins.op === OP.COPY && ins.src != null) { cur = ins.src; continue; }
+          if (ins.op === OP.UN_OP && ins.operand != null &&
+              (ins.operator === '!' || ins.operator === 'void' ||
+               ins.operator === '-' || ins.operator === '+' || ins.operator === '~')) {
+            unOps.push(ins.operator);
+            cur = ins.operand;
+            continue;
+          }
+          return { ok: false };
+        }
+        if (!foundBase) return { ok: false };
+        let outV = base;
+        for (let ui = unOps.length - 1; ui >= 0; ui--) {
+          const op = unOps[ui];
+          if (op === '!') outV = !outV;
+          else if (op === 'void') outV = undefined;
+          else if (op === '-') outV = -outV;
+          else if (op === '+') outV = +outV;
+          else if (op === '~') outV = ~outV;
+        }
+        return { ok: true, value: outV };
+      };
+      const restCleanBefore = (targetBid, targetIdx) => {
+        if (!restReg || restMutated) return false;
+        if (restMutOrEscapeBlocks.size === 0) return true;
+        for (let ri = 0; ri < restReadSites.length; ri++) {
+          const rs = restReadSites[ri];
+          if (rs.bid === targetBid && rs.idx < targetIdx) return false;
+        }
+        // BFS backwards from predecessors of targetBid to verify no escape
+        // block can reach targetBid before targetIdx.
+        const predsOf = new Map();
+        for (const [bid, blk] of calleeFn.cfg.blocks) {
+          const t = blk.terminator;
+          if (!t) continue;
+          const addE = (to) => {
+            if (to == null) return;
+            let arr = predsOf.get(to);
+            if (!arr) { arr = []; predsOf.set(to, arr); }
+            arr.push(bid);
+          };
+          if (t.op === OP.JUMP) addE(t.target);
+          else if (t.op === OP.BRANCH) { addE(t.trueTarget); addE(t.falseTarget); }
+          else if (t.op === OP.SWITCH) {
+            for (let ci = 0; ci < (t.cases || []).length; ci++) addE(t.cases[ci].target);
+            addE(t.defaultTarget);
+          }
+        }
+        const seen = new Set([targetBid]);
+        const queue = (predsOf.get(targetBid) || []).slice();
+        for (let qi = 0; qi < queue.length; qi++) {
+          const pb = queue[qi];
+          if (seen.has(pb)) continue;
+          seen.add(pb);
+          if (restMutOrEscapeBlocks.has(pb)) return false;
+          const pps = predsOf.get(pb);
+          if (pps) {
+            for (let pi = 0; pi < pps.length; pi++) queue.push(pps[pi]);
+          }
+        }
+        return true;
+      };
+      const items = [];
+      const seenKeys = new Set();
+      let hasReturn = false;
+      let ok = true;
+      for (const [bid, block] of calleeFn.cfg.blocks) {
+        if (bid === exitBid) continue;
+        const term = block.terminator;
+        if (!term) continue;
+        if (term.op === OP.RETURN) {
+          hasReturn = true;
+          if (term.value == null) {
+            const k = 'c:undefined:undefined';
+            if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'const', value: undefined }); }
+            continue;
+          }
+          let cur = term.value;
+          const seenCopy = new Set();
+          while (cur != null && !seenCopy.has(cur)) {
+            seenCopy.add(cur);
+            const d = defsByReg.get(cur);
+            if (d && (defCounts.get(cur) || 0) === 1 && d.ins.op === OP.COPY && d.ins.src != null) {
+              cur = d.ins.src;
+              continue;
+            }
+            break;
+          }
+          const pIdx = calleeFn.params.indexOf(cur);
+          if (pIdx >= 0 && pIdx !== calleeFn.restParamIndex && (defCounts.get(cur) || 0) === 0) {
+            const k = 'p:' + pIdx;
+            if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'param', index: pIdx }); }
+            continue;
+          }
+          const cp = evalConstPrim(cur);
+          if (cp.ok) {
+            const k = 'c:' + typeof cp.value + ':' + String(cp.value);
+            if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'const', value: cp.value }); }
+            continue;
+          }
+          const d = defsByReg.get(cur);
+          if (restReg && d && (defCounts.get(cur) || 0) === 1 &&
+              d.ins.op === OP.GET_INDEX && d.ins.object === restReg) {
+            const kc = evalConstPrim(d.ins.key);
+            if (kc.ok && typeof kc.value === 'number' && Number.isInteger(kc.value) && kc.value >= 0 &&
+                restCleanBefore(d.bid, d.idx)) {
+              const fullIdx = calleeFn.restParamIndex + kc.value;
+              const k = 'p:' + fullIdx;
+              if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'param', index: fullIdx }); }
+              continue;
+            }
+          }
+          ok = false;
+          break;
+        } else if ((term.op === OP.JUMP && term.target === exitBid) ||
+                   (term.op === OP.BRANCH && (term.trueTarget === exitBid || term.falseTarget === exitBid))) {
+          hasReturn = true;
+          const k = 'c:undefined:undefined';
+          if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'const', value: undefined }); }
+        }
+      }
+      if (ok && hasReturn && items.length > 0 &&
+          (items.some(it => it.kind === 'param') ||
+           items.every(it => it.kind === 'const' && it.value === undefined))) {
+        retSpec = items;
+      }
+    }
+    calleeFn._returnSpec = retSpec;
+  }
+  const rootRecFrame = existingRecRoot;
+  let rf = null;
+  let cutoffSummary = null;
+  if (enclosingSccHead) {
+    rf = resolveEffectiveHeadRf(enclosingSccHead);
+    cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(recMemberKey) || null) : null;
+  } else if (rootRecFrame && rootRecFrame.recFixpoint) {
+    const mutualHead = findMutualRecHeadForCutoff(state.callStack, rootRecFrame);
+    if (mutualHead && mutualHead !== rootRecFrame.recFixpoint) {
+      const rootMKey = rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '');
+      rf = delegateSccMember(mutualHead, rootRecFrame.recFixpoint, rootMKey, ctx.typeDB);
+      cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(rootMKey) || null) : null;
+    } else {
+      rf = resolveEffectiveHeadRf(rootRecFrame.recFixpoint);
+      cutoffSummary = (rf && rf !== rootRecFrame.recFixpoint)
+        ? ((rf.sccSummaries && rf.sccSummaries.get(rootRecFrame.recFixpoint.delegatedMemberKey)) || null)
+        : (rf ? rf.summary : null);
+    }
+  }
+  if (rf) {
+    rf.cutoffHit = true;
+    rf.cutoffCount++;
+  }
+  const cutoffNeedsUnderApprox = !!(rf && (rf.pass === 1 || (rf.pass < 6 && !cutoffSummary)));
+  const hasRetSpec = !!(retSpec && retSpec.length > 0);
+  let recRet = recTaint;
+  if (hasRetSpec) {
+    const retParts = [];
+    for (let ri = 0; ri < retSpec.length; ri++) {
+      const it = retSpec[ri];
+      if (it.kind === 'param') {
+        const av = (effArgsForCall && it.index < effArgsForCall.length)
+          ? effArgsForCall[it.index]
+          : D.concrete(undefined, undefined, loc);
+        if (av && av.kind !== D.V.BOTTOM) retParts.push(av);
+      } else {
+        retParts.push(D.concrete(it.value, it.value === null ? 'null' : typeof it.value, loc));
+      }
+    }
+    if (retParts.length > 0) recRet = D.joinMany(retParts, ctx.typeDB);
+  } else if (cutoffNeedsUnderApprox) {
+    rf.cutoffUsedRet = true;
+    recRet = D.bottom();
+  } else if (rf && rf.pass >= 2 && rf.pass < 6 && cutoffSummary) {
+    if (cutoffSummary.ret && cutoffSummary.ret.kind !== D.V.BOTTOM) {
+      const mat = materializeRecSummaryVal(state, cutoffSummary.ret, cutoffSummary.cells, recChain, reached.labels);
+      state = mat.state;
+      recRet = mat.value;
+    } else if (!cutoffSummary.hadNormalReturn) {
+      recRet = D.bottom();
+    }
+  }
+  // Soundly over-approximate mutations to freshly allocated empty Array/Object
+  // output accumulators passed into a truncated recursive call (e.g.
+  // recursive-descent parsers `blockTokens(src, [])` pushing into `outArr`,
+  // or deep-clone/extend helpers `extend({}, src)`).
+  const recEff = effectSummaryOf(ctx, calleeFn);
+  if (recEff && recEff.mutatesHeap && argObjIds.size > 0) {
+    const applyEmptyAccWrite = (oid, writeVal, writeKeyVal, protoMut, symMut) => {
+      if (typeof oid === 'string' && oid.startsWith('builtin:')) return false;
+      const c = D.overlayGet(state.heap, oid);
+      if (!c || c.frozen) return false;
+      const applyProtoDelta = (cellIn) => {
+        if (!protoMut) return cellIn;
+        const pSet = new Set(D.cellProtos(cellIn));
+        if (pSet.size === 0 && !cellIn.nullProto) {
+          pSet.add(cellIn.kind === 'Array' ? 'builtin:Array.prototype' : 'builtin:Object.prototype');
+        }
+        for (const pid of protoMut.protoIds) pSet.add(pid);
+        const nextObj = Object.assign({}, cellIn);
+        const nextUnknown = !!(cellIn.protoUnknown || protoMut.protoUnknown);
+        D.applyProtoSet(nextObj, pSet, nextUnknown);
+        const unbounded = !!(
+          (cellIn.protoUnknown && !D.cellMeta(cellIn, 'protoOpaque')) ||
+          protoMut.protoUnbounded ||
+          (protoMut.protoUnknown && !(protoMut.protoOpaque && protoMut.protoOpaque.kind !== D.V.BOTTOM))
+        );
+        if (unbounded && nextObj.meta && Object.prototype.hasOwnProperty.call(nextObj.meta, 'protoOpaque')) {
+          const nm = Object.assign(Object.create(null), nextObj.meta);
+          delete nm.protoOpaque;
+          if (Object.keys(nm).length > 0) nextObj.meta = Object.freeze(nm);
+          else delete nextObj.meta;
+        }
+        let resC = Object.freeze(nextObj);
+        if (!unbounded && protoMut.protoOpaque && protoMut.protoOpaque.kind !== D.V.BOTTOM) {
+          const prevPO = D.cellMeta(resC, 'protoOpaque');
+          const nextPO = prevPO ? D.join(prevPO, protoMut.protoOpaque, ctx.typeDB) : protoMut.protoOpaque;
+          resC = D.cellWithMeta(resC, 'protoOpaque', nextPO);
+        }
+        return resC;
+      };
+      const applySymDelta = (cellIn) => {
+        if (!symMut) return cellIn;
+        let resC = cellIn;
+        if (symMut.syms && symMut.syms.size > 0) {
+          for (const [sk, sv] of symMut.syms) {
+            if (!sv || sv.kind === D.V.BOTTOM) continue;
+            const prevSv = resC.symbols && Object.prototype.hasOwnProperty.call(resC.symbols, sk)
+              ? resC.symbols[sk] : undefined;
+            const nextSv = prevSv ? D.join(prevSv, sv, ctx.typeDB) : sv;
+            resC = D.cellWithMap(resC, 'symbols', sk, nextSv);
+          }
+        }
+        if (symMut.anySymbol && symMut.anySymbol.kind !== D.V.BOTTOM) {
+          const prevAs = D.cellMeta(resC, 'anySymbol');
+          resC = D.cellWithMeta(resC, 'anySymbol', prevAs ? D.join(prevAs, symMut.anySymbol, ctx.typeDB) : symMut.anySymbol);
+        }
+        return resC;
+      };
+      if (c.kind === 'Array') {
+        const lv = c.fields && c.fields.length;
+        if (!(lv && lv.kind === D.V.CONCRETE && lv.value === 0)) return false;
+        if (!writeVal && !protoMut && !symMut) return true;
+        let nc = c;
+        if (writeVal) {
+          const prevAny = D.cellMeta(nc, 'any');
+          const nextAny = prevAny ? D.join(prevAny, writeVal, ctx.typeDB) : writeVal;
+          nc = D.cellWithMeta(nc, 'any', nextAny);
+          nc = D.cellWithMeta(nc, 'widened', D.concrete(true, 'boolean', loc));
+          nc = D.cellWithMap(nc, 'fields', 'length', D.interval(0, Infinity, loc, undefined, true));
+          const keyMayBeNonIdx = !writeKeyVal || !D.disjunctVariants(writeKeyVal).every(kv => {
+            if (!kv || kv.kind === D.V.BOTTOM) return true;
+            if (kv.kind === D.V.INTERVAL) return true;
+            if (kv.kind === D.V.CONCRETE) return typeof kv.value === 'number' || (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
+            if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) return kv.values.every(x => typeof x === 'number' || (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
+            if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+            return false;
+          });
+          if (keyMayBeNonIdx) {
+            const prevCw = D.cellMeta(nc, 'computedWrite');
+            nc = D.cellWithMeta(nc, 'computedWrite', prevCw ? D.join(prevCw, writeVal, ctx.typeDB) : writeVal);
+            const keyMeta = D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB);
+            const prevCwKey = D.cellMeta(nc, 'computedWriteKey');
+            nc = D.cellWithMeta(nc, 'computedWriteKey', prevCw ? (prevCwKey ? D.join(prevCwKey, keyMeta, ctx.typeDB) : D.opaque([], 'String', loc)) : keyMeta);
+          }
+        }
+        nc = applySymDelta(applyProtoDelta(nc));
+        state = D.withHeap(state, D.overlaySet(state.heap, oid, nc));
+        return true;
+      }
+      if ((c.kind === 'Object' || c.kind === 'object') &&
+          c.fields && Object.keys(c.fields).length === 0 &&
+          !D.cellMeta(c, 'computedWrite')) {
+        if (!writeVal && !protoMut && !symMut) return true;
+        let nc = c;
+        if (writeVal) {
+          nc = D.cellWithMeta(nc, 'computedWrite', writeVal);
+          if (writeKeyVal && writeKeyVal.kind !== D.V.BOTTOM) {
+            nc = D.cellWithMeta(nc, 'computedWriteKey', D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB));
+          }
+        }
+        nc = applySymDelta(applyProtoDelta(nc));
+        state = D.withHeap(state, D.overlaySet(state.heap, oid, nc));
+        return true;
+      }
+      return false;
+    };
+    const forEachMutableArgOid = (cb) => {
+      const seenMutable = new Set();
+      const visit = (pi, argVal) => {
+        if (!argVal || argVal.kind === D.V.BOTTOM) return;
+        if (pi >= 0 && !canParamBeMutatedAtCall(ctx, state, calleeFn, calleeVariant, pi, effArgsForCall)) return;
+        const variants = D.disjunctVariants(argVal);
+        for (let vi = 0; vi < variants.length; vi++) {
+          const vv = variants[vi];
+          if (!vv || vv.kind !== D.V.OBJECT || !vv.objId || seenMutable.has(vv.objId)) continue;
+          const oid = vv.objId;
+          if (typeof oid === 'string' && oid.startsWith('builtin:')) continue;
+          seenMutable.add(oid);
+          if (cb(pi, oid) === false) return;
+        }
+      };
+      if (thisValue) visit(-1, thisValue);
+      if (effArgsForCall) {
+        for (let ai = 0; ai < effArgsForCall.length; ai++) visit(ai, effArgsForCall[ai]);
+      }
+    };
+    if (cutoffNeedsUnderApprox) {
+      forEachMutableArgOid((pi, oid) => {
+        if (applyEmptyAccWrite(oid, null, null, null, null)) { rf.cutoffUsedArgObj = true; return false; }
+      });
+    } else if (rf && rf.pass >= 2 && rf.pass < 6 && cutoffSummary) {
+      forEachMutableArgOid((pi, oid) => {
+        const c = D.overlayGet(state.heap, oid);
+        if (!c || c.frozen) return;
+        const isEmptyArr = c.kind === 'Array' && c.fields && c.fields.length &&
+          c.fields.length.kind === D.V.CONCRETE && c.fields.length.value === 0;
+        const isEmptyObj = (c.kind === 'Object' || c.kind === 'object') &&
+          c.fields && Object.keys(c.fields).length === 0 &&
+          !D.cellMeta(c, 'computedWrite');
+        if (!isEmptyArr && !isEmptyObj) return;
+        const seenKinds = cutoffSummary.seenArgKinds && cutoffSummary.seenArgKinds.get(pi);
+        const normKind = c.kind === 'object' ? 'Object' : c.kind;
+        const pm = cutoffSummary.argProtoMutated ? cutoffSummary.argProtoMutated.get(pi) : null;
+        let matPm = pm;
+        if (pm && !pm.protoUnbounded && pm.protoOpaque && pm.protoOpaque.kind !== D.V.BOTTOM) {
+          const matPO = materializeRecSummaryVal(state, pm.protoOpaque, cutoffSummary.cells, recChain, reached.labels);
+          state = matPO.state;
+          matPm = { protoIds: pm.protoIds, protoUnknown: pm.protoUnknown, protoUnbounded: false, protoOpaque: matPO.value };
+        }
+        const sm = cutoffSummary.argSymMutated ? cutoffSummary.argSymMutated.get(pi) : null;
+        let matSm = null;
+        if (sm && ((sm.syms && sm.syms.size > 0) || (sm.anySymbol && sm.anySymbol.kind !== D.V.BOTTOM))) {
+          const matSyms = new Map();
+          if (sm.syms) {
+            for (const [sk, sv] of sm.syms) {
+              if (!sv || sv.kind === D.V.BOTTOM) continue;
+              const ms = materializeRecSummaryVal(state, sv, cutoffSummary.cells, recChain, reached.labels);
+              state = ms.state;
+              matSyms.set(sk, ms.value);
+            }
+          }
+          let matAnySym = null;
+          if (sm.anySymbol && sm.anySymbol.kind !== D.V.BOTTOM) {
+            const ma = materializeRecSummaryVal(state, sm.anySymbol, cutoffSummary.cells, recChain, reached.labels);
+            state = ma.state;
+            matAnySym = ma.value;
+          }
+          matSm = { syms: matSyms, anySymbol: matAnySym };
+        }
+        if (!seenKinds || !seenKinds.has(normKind)) {
+          if (rf.pass < 5) {
+            rf.unseenArgKindHit = true;
+          } else {
+            applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);
+          }
+        } else if ((cutoffSummary.argWrites && cutoffSummary.argWrites.has(pi)) || matPm || matSm) {
+          let matVal = null;
+          let wk = null;
+          if (cutoffSummary.argWrites && cutoffSummary.argWrites.has(pi)) {
+            const matW = materializeRecSummaryVal(state, cutoffSummary.argWrites.get(pi), cutoffSummary.cells, recChain, reached.labels);
+            state = matW.state;
+            matVal = matW.value;
+            wk = cutoffSummary.argWriteKeys ? cutoffSummary.argWriteKeys.get(pi) : null;
+          }
+          applyEmptyAccWrite(oid, matVal, wk || null, matPm, matSm);
+        }
+      });
+    } else {
+      forEachMutableArgOid((pi, oid) => {
+        applyEmptyAccWrite(oid, recTaint, null, null, null);
+      });
+    }
+  }
+  state = markMayThrow(state);
+  return { state, value: recRet };
+}
+
+module.exports = Object.freeze({
+  handleRecursionCutoff,
+});
