@@ -536,6 +536,7 @@ function createGetIndex(deps, hooks) {
         if (!ov || ov.kind === D.V.BOTTOM) continue;
         if (ov.kind === D.V.CONCRETE && (ov.value === null || ov.value === undefined)) continue;
         if (ov.kind === D.V.OBJECT && ov.objId) continue;
+        if (ov.kind === D.V.CLOSURE && ov.fnCell) continue;
         if (ov.kind === D.V.BOUND_METHOD) continue;
         if (ov.kind === D.V.OPAQUE && ov.typeName && !ov.typeNames &&
             hasOwn(D.DYN_IDX_STD_CTORS, ov.typeName)) continue;
@@ -604,6 +605,7 @@ function createGetIndex(deps, hooks) {
       const dynCovId = (v) => {
         if (!v) return null;
         if (v.kind === D.V.OBJECT && v.objId) return v.objId;
+        if (v.kind === D.V.CLOSURE && v.fnCell) return v.fnCell;
         if (v.kind === D.V.OPAQUE && v.typeName && hasOwn(D.DYN_IDX_STD_CTORS, v.typeName)) {
           return 'ctor:' + v.typeName;
         }
@@ -703,12 +705,13 @@ function createGetIndex(deps, hooks) {
     const singleObjVia = (obj && obj._via && obj._via.length > 0) ? obj._via : null;
     const singleCovId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds)
       ? ((obj && obj.kind === D.V.OBJECT && obj.objId) ? obj.objId
-        : (obj && obj.kind === D.V.OPAQUE && obj.typeName && hasOwn(D.DYN_IDX_STD_CTORS, obj.typeName) ? ('ctor:' + obj.typeName)
-          : (obj && obj.kind === D.V.BOUND_METHOD ? ('bm:' + boundMethodCellKey(obj))
-            : ((obj && obj.kind === D.V.OPAQUE && obj.jsonOrProto && obj.typeName === 'Function' &&
-                !obj.domCell && !(obj.typeNames && obj.typeNames.size > 1) && !(ctx && ctx.opaque.metaMutated)) ? 'fn:jp'
-              : (isJsonOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_COV_ID
-                : (isJsonOrProtoOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_OR_PROTO_COV_ID : null))))))
+        : ((obj && obj.kind === D.V.CLOSURE && obj.fnCell) ? obj.fnCell
+          : (obj && obj.kind === D.V.OPAQUE && obj.typeName && hasOwn(D.DYN_IDX_STD_CTORS, obj.typeName) ? ('ctor:' + obj.typeName)
+            : (obj && obj.kind === D.V.BOUND_METHOD ? ('bm:' + boundMethodCellKey(obj))
+              : ((obj && obj.kind === D.V.OPAQUE && obj.jsonOrProto && obj.typeName === 'Function' &&
+                  !obj.domCell && !(obj.typeNames && obj.typeNames.size > 1) && !(ctx && ctx.opaque.metaMutated)) ? 'fn:jp'
+                : (isJsonOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_COV_ID
+                  : (isJsonOrProtoOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_OR_PROTO_COV_ID : null)))))))
       : null;
     if (singleCovId && dynEntry.coveredObjIds.indexOf(singleCovId) !== -1) {
       const hitVal = singleObjVia ? attachViaIfFlowCarrier(dynEntry.val, singleObjVia) : dynEntry.val;

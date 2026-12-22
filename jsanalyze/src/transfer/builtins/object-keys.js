@@ -695,7 +695,7 @@ function createObjectKeysEntries(deps, descHelpers) {
                 unwrapPromiseValue(D.getReg(state, instr.args[0])) === arg) {
               const allNonProxyPlain = (isEnumKeyListOp || (emptyPrimCount === 0 && stringPrimCount === 0)) &&
                 resolvedCells.every((c) => c &&
-                (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array' || c.kind === 'array') &&
+                (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array' || c.kind === 'array' || c.kind === 'Function') &&
                 !D.cellMeta(c, 'hasDeletedProp'));
               if (allNonProxyPlain) {
                 sameRefTok = resolveOwnKeyRefToken(ctx, state, instr.args[0], true);
@@ -707,9 +707,10 @@ function createObjectKeysEntries(deps, descHelpers) {
               for (let ci = 0; ci < resolvedCells.length; ci++) {
                 const c = resolvedCells[ci];
                 const rv = resolvedVals[ci];
-                const cid = (rv && rv.kind === D.V.OBJECT && rv.objId) ? rv.objId : null;
+                const cid = (rv && rv.kind === D.V.OBJECT && rv.objId) ? rv.objId
+                  : ((rv && rv.kind === D.V.CLOSURE && rv.fnCell) ? rv.fnCell : null);
                 if (!cid || !c || (c.kind !== 'Object' && c.kind !== 'object' &&
-                    c.kind !== 'Array' && c.kind !== 'array') ||
+                    c.kind !== 'Array' && c.kind !== 'array' && c.kind !== 'Function') ||
                     c.isSummary || D.cellMeta(c, 'hasDeletedProp')) {
                   allPlainNonSummary = false;
                   break;
@@ -1027,7 +1028,12 @@ function createObjectKeysEntries(deps, descHelpers) {
                   if (!c && typeof vv.objId === 'string' && vv.objId.startsWith('builtin:') && vv.objId.endsWith('.prototype')) {
                     return true;
                   }
-                  return !!(c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array' || c.kind === 'array') &&
+                  return !!(c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array' || c.kind === 'array' || c.kind === 'Function') &&
+                    !D.cellMeta(c, 'hasDeletedProp'));
+                }
+                if (vv.kind === D.V.CLOSURE && vv.fnCell) {
+                  const c = D.overlayGet(state.heap, vv.fnCell);
+                  return !!(c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Function') &&
                     !D.cellMeta(c, 'hasDeletedProp'));
                 }
                 return !!(vv.kind === D.V.OPAQUE && vv.jsonDecoded && !(ctx && ctx.opaque.metaMutated));

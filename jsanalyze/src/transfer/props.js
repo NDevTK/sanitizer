@@ -1313,7 +1313,7 @@ function createProps(deps) {
   } = getIndex;
 
   setProp = createSetProp(deps, {
-    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef
+    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef, resolveOwnKeyRefToken
   });
   const {
     applySetGlobal, applySetIndex, applySetProp, cellHasCustomProtoForMeta, coerceForStringSink, coerceSinkArgs, globalVarAliasGap, keyDisjointFromPattern, nextJsonDepthForRead, noteOpaquePropWrite, protoCellStaysInJsonClosure, readOpaqueWriteSummary, recordDynamicOpaqueWrite, valueStaysInJsonClosure, verifyJsonEscapedHeapCells, writePropCore

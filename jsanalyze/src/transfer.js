@@ -360,18 +360,26 @@ function applyGetGlobal(ctx, state, instr) {
     if (winProp) return D.setReg(state, instr.dest, winProp);
   }
   // In a complete browser HTML document (no unloaded external scripts and no
-  // DOM element with matching id/name), Node.js/CommonJS (`module`, `exports`)
-  // and AMD (`define`) globals are not defined by the platform unless a script
-  // in the page explicitly assigned them on `window` (checked above). Returning
-  // `undefined` avoids walking dead CommonJS/AMD UMD branches in browser bundles.
+  // DOM element with matching id/name), Node.js/CommonJS (`module`, `exports`,
+  // `global`) and AMD (`define`) globals are not defined by the Web platform
+  // unless a script in the page explicitly assigned them on `window` (checked
+  // above). Returning `undefined` avoids walking dead Node/CommonJS/AMD UMD
+  // branches in browser bundles, with an explicit environmental assumption.
   const domIdx = ctx.htmlDomIndex;
   if (!(ctx.module && ctx.module._cjsModules) &&
+      db && dbType(db, 'Window') && !dbType(db, 'NodeGlobal') &&
       domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
-      (instr.name === 'module' || instr.name === 'exports' || instr.name === 'define') &&
+      (instr.name === 'module' || instr.name === 'exports' || instr.name === 'define' || instr.name === 'global') &&
       !(domIdx.byId && domIdx.byId.has(instr.name)) &&
       !(domIdx.byName && domIdx.byName.has(instr.name))) {
     state = markMayThrow(state);
-    return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    const envA = ctx.assumptions.raise(
+      REASONS.ENVIRONMENTAL,
+      'browser HTML document assumes non-Web UMD global `' + instr.name + '` is absent',
+      loc,
+      { affects: instr.name }
+    );
+    return D.setReg(state, instr.dest, D.concrete(undefined, [envA.id], loc));
   }
   // Truly unknown identifier (or standard JS builtin under a minimal custom TypeDB).
   // Reading an undeclared global may throw ReferenceError at runtime.

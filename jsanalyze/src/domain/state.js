@@ -611,13 +611,16 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         continue;
       }
     }
-    if (ov.kind !== V.OBJECT || !ov.objId || String(ov.objId).startsWith('builtin:')) {
+    const isClosureFnCell = !!(ov.kind === V.CLOSURE && ov.fnCell && !String(ov.fnCell).startsWith('builtin:'));
+    const ovCellId = isClosureFnCell ? ov.fnCell : (ov.kind === V.OBJECT ? ov.objId : null);
+    if (!ovCellId || String(ovCellId).startsWith('builtin:')) {
       uncoveredCount++;
       continue;
     }
-    const cell = overlayGet(state.heap, ov.objId);
+    const cell = overlayGet(state.heap, ovCellId);
     if (!cell) { uncoveredCount++; continue; }
-    const isObj = cell.kind === 'Object' || cell.kind === 'object';
+    const isObj = cell.kind === 'Object' || cell.kind === 'object' ||
+      (isClosureFnCell && cell.kind === 'Function');
     const isArr = cell.kind === 'Array' || cell.kind === 'array';
     const isPureReadBuiltin = !forWrite && (
       cell.kind === 'TypedArray' || cell.kind === 'ArrayBuffer' ||
@@ -635,6 +638,17 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     }
     let badProto = false;
     const cellExtraProtos = [];
+    if (isClosureFnCell) {
+      const fnProtoCell = overlayGet(state.heap, 'builtin:Function.prototype');
+      if (cellHasAccessors(fnProtoCell) ||
+          (forWrite && !defineOwnOnly && cellHasNonWritable(fnProtoCell)) ||
+          (fnProtoCell && (fnProtoCell.protoUnknown ||
+            cellProtos(fnProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype')))) {
+        badProto = true;
+      } else {
+        cellExtraProtos.push('builtin:Function.prototype');
+      }
+    }
     if (isPureReadBuiltin) {
       // Backing ArrayBuffer mutations (via this or another TypedArray/DataView view)
       // affect indexed reads on TypedArray/DataView, so track the backing buffer cell.
@@ -688,7 +702,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         return true;
       };
       if (!checkWriteProtoUnknown(cell)) { uncoveredCount++; continue; }
-      const seenProtos = new Set([ov.objId]);
+      const seenProtos = new Set([ovCellId]);
       const pQueue = [];
       const initProtos = cellProtos(cell);
       for (let pi = 0; pi < initProtos.length; pi++) {
@@ -725,7 +739,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // Proxy, defines accessors, or has an opaque non-JSON prototype that may
       // hold accessors; every prototype cell is added to `objIds` so any
       // subsequent mutation to the chain invalidates the `dynIdx` entry.
-      const seenProtos = new Set([ov.objId]);
+      const seenProtos = new Set([ovCellId]);
       const pQueue = [];
       let sawAccessorFreeUnknown = false;
       const checkProtoUnknown = (c) => {
@@ -782,7 +796,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     }
     if (badProto) { uncoveredCount++; continue; }
     if (isArr) hasArray = true;
-    if (coveredObjIds.indexOf(ov.objId) === -1) coveredObjIds.push(ov.objId);
+    if (coveredObjIds.indexOf(ovCellId) === -1) coveredObjIds.push(ovCellId);
     for (let ei = 0; ei < cellExtraProtos.length; ei++) {
       if (extraProtoObjIds.indexOf(cellExtraProtos[ei]) === -1) extraProtoObjIds.push(cellExtraProtos[ei]);
     }
@@ -4706,6 +4720,40 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
   return true;
 }
 
+function scoreVariantSimilarity(a, b, liveRegs) {
+  if (!liveRegs || liveRegs.size === 0) return 0;
+  if (a.regs === b.regs) return liveRegs.size * 4;
+  const ta = overlayToTrie(a.regs);
+  const tb = overlayToTrie(b.regs);
+  if (ta === tb) return liveRegs.size * 4;
+  if (liveRegs.size > 12) {
+    let score = liveRegs.size * 4;
+    trieForEachDiff(ta, tb, (rName, rawA, rawB) => {
+      if (!liveRegs.has(rName)) return true;
+      const va = rawA || bottom();
+      const vb = rawB || bottom();
+      if (va === vb) return true;
+      if (va && vb && va.kind === vb.kind) {
+        score -= (va.kind === V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 3;
+      } else {
+        score -= 4;
+      }
+      return true;
+    });
+    return score;
+  }
+  let score = 0;
+  for (const rName of liveRegs) {
+    const va = trieGet(ta, rName) || bottom();
+    const vb = trieGet(tb, rName) || bottom();
+    if (va === vb) score += 4;
+    else if (va && vb && va.kind === vb.kind) {
+      score += (va.kind === V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 1;
+    }
+  }
+  return score;
+}
+
 module.exports = {
   EMPTY_THROWS,
   createState,
@@ -4756,4 +4804,5 @@ module.exports = {
   valueCallabilityTag,
   mergeDeadRegs,
   liveStateSubsumes,
+  scoreVariantSimilarity,
 };

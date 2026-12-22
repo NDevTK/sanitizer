@@ -96,4 +96,11 @@ module.exports = Object.freeze({
   // Exceeding this folds all remaining queued values conservatively (keeping
   // every label) and raises an `unimplemented` assumption naming the bound.
   PROMISE_UNWRAP_STEP_LIMIT: 32,
+
+  // Maximum concrete iteration count unrolled exactly by `for-in`, bounded
+  // array/string `for`, and shrinking-string loops in `src/worklist.js`.
+  // Loops above this bound (e.g. iterating over a 300-property namespace
+  // object or a long concrete string) widen conservatively on the back edge
+  // and raise a `loop-widening` assumption naming the bound.
+  MAX_EXACT_LOOP_ITERATIONS: 64,
 });

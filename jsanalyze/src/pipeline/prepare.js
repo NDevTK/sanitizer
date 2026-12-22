@@ -1695,7 +1695,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const frozenJsonFiles = hasJsonFiles ? Object.freeze(jsonFiles) : null;
   if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
     for (const sc of trace.htmlResources.scripts) {
-      if (sc && sc.status && sc.status !== 'fetched') {
+      if (sc && sc.status && sc.status !== 'fetched' && sc.status !== 'local') {
         htmlDomIndex.hasUnloadedExternalScripts = true;
         break;
       }

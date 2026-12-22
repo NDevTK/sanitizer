@@ -621,24 +621,23 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     const idx = bucketScan ? bucketScan[bi] : bi;
     if (list[idx]) bucketLiveCount++;
   }
-  if (bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS) {
+  let capTriggered = bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS;
+  if (!capTriggered && useNmIndex && bucketLiveCount >= 2) {
+    let totalLiveCount = 0;
+    for (let li = 0; li < list.length; li++) {
+      if (list[li]) totalLiveCount++;
+    }
+    if (totalLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS) capTriggered = true;
+  }
+  if (capTriggered) {
     let capTargetIdx = -1;
     let capTargetScore = -1;
     for (let bi = 0; bi < bucketLen; bi++) {
       const idx = bucketScan ? bucketScan[bi] : bi;
       const ex = list[idx];
       if (!ex) continue;
-      let score = (ex._fromBlock === newState._fromBlock ? 100 : 0) + 1;
-      if (liveRegs) {
-        for (const rName of liveRegs) {
-          const va = D.getReg(ex, rName);
-          const vb = D.getReg(newState, rName);
-          if (va === vb) score += 4;
-          else if (va && vb && va.kind === vb.kind) {
-            score += (va.kind === D.V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 1;
-          }
-        }
-      }
+      const score = (ex._fromBlock === newState._fromBlock ? 100 : 0) + 1 +
+        D.scoreVariantSimilarity(ex, newState, liveRegs);
       if (score >= capTargetScore) {
         capTargetScore = score;
         capTargetIdx = idx;
@@ -3462,6 +3461,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     // values. Termination is structurally guaranteed by `idx <= len`.
     let isExactFiniteForInStep = false;
     let exactLoopIdxReg = null;
+    let exactLoopExceededBound = false;
+    const MAX_EXACT_ITERS = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
     if (!isBackEdge) {
       if (target && target._exactForInIdx && target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
         recordExactArrEntryLen(blockId, D.getReg(baked, target._exactForInIdx.keysReg), baked.heap);
@@ -3492,11 +3493,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           lenV.lo >= 0 && lenV.hi >= lenV.lo) {
         maxLen = lenV.hi;
       }
+      if (maxLen > MAX_EXACT_ITERS) exactLoopExceededBound = true;
       const hasArrayKeyList = !!(keysV && D.disjunctVariants(keysV).some(kv => kv && kv.kind === D.V.KEY_LIST && kv.isArrayKeys));
       let exactOk = !hasArrayKeyList &&
         idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
         Number.isInteger(idxV.value) && idxV.value >= 0 &&
-        maxLen >= 0 && idxV.value <= maxLen;
+        maxLen >= 0 && maxLen <= MAX_EXACT_ITERS && idxV.value <= maxLen;
       if (exactOk && target._exactForInIdx.isForOf) {
         exactOk = false;
         if (keysV && keysV.kind === D.V.OBJECT && keysV.objId &&
@@ -3542,9 +3544,10 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           lenV.lo >= 0 && lenV.hi >= lenV.lo) {
         maxLen = lenV.hi;
       }
+      if (maxLen > MAX_EXACT_ITERS) exactLoopExceededBound = true;
       if (idxV && idxV.kind === D.V.CONCRETE && typeof idxV.value === 'number' &&
           Number.isInteger(idxV.value) && idxV.value >= minIdx &&
-          maxLen >= 0 && idxV.value <= maxLen && arrV) {
+          maxLen >= 0 && maxLen <= MAX_EXACT_ITERS && idxV.value <= maxLen && arrV) {
         if (arrV.kind === D.V.CONCRETE && typeof arrV.value === 'string' &&
             arrV.value.length >= maxLen &&
             checkExactArrInitBound(blockId, '__str__', maxLen)) {
@@ -3633,16 +3636,24 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       const sls = shrinkLoopStates.get(blockId);
       if (sls.locked) {
         if (!sls.locked.dead) {
-          const curLen = readShrinkMeasure(baked, sls.locked);
-          if (curLen !== null && curLen >= 0 && curLen < sls.locked.initLen) {
-            isExactFiniteForInStep = true;
-            exactShrinkSpec = { cand: sls.locked, len: curLen };
+          if (sls.locked.initLen > MAX_EXACT_ITERS) {
+            exactLoopExceededBound = true;
+          } else {
+            const curLen = readShrinkMeasure(baked, sls.locked);
+            if (curLen !== null && curLen >= 0 && curLen < sls.locked.initLen) {
+              isExactFiniteForInStep = true;
+              exactShrinkSpec = { cand: sls.locked, len: curLen };
+            }
           }
         }
       } else {
         for (let ci = 0; ci < sls.cands.length; ci++) {
           const c = sls.cands[ci];
           if (c.dead) continue;
+          if (c.initLen > MAX_EXACT_ITERS) {
+            exactLoopExceededBound = true;
+            continue;
+          }
           const curLen = readShrinkMeasure(baked, c);
           if (curLen !== null && curLen >= 0 && curLen < c.initLen) {
             sls.locked = c;
@@ -3661,7 +3672,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         module.sourceMap.get(cfg.blocks.get(blockId).instructions[0]._id);
       const widenA = ctx.assumptions.raise(
         REASONS.LOOP_WIDENING,
-        'loop header at block ' + blockId + ' widened back-edge variants into one (widening is finite but may over-approximate per-iteration state)',
+        'loop header at block ' + blockId + ' widened back-edge variants into one' +
+          (exactLoopExceededBound ? ' (exceeded MAX_EXACT_LOOP_ITERATIONS=' + MAX_EXACT_ITERS + ')' : '') +
+          ' (widening is finite but may over-approximate per-iteration state)',
         headerLoc || { file: module.name || '<input>', line: 0, col: 0, pos: 0 }
       );
       // Attach the widening assumption id to the incoming
@@ -3678,11 +3691,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
     }
     const isBoundedLoopLen = (lv) => !!(lv && (
-      (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0) ||
+      (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= MAX_EXACT_ITERS) ||
       (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
-        lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0)) ||
+        lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= MAX_EXACT_ITERS)) ||
       (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
-        lv.lo >= 0 && lv.hi >= lv.lo)
+        lv.lo >= 0 && lv.hi >= lv.lo && lv.hi <= MAX_EXACT_ITERS)
     ));
     const extraNoMerge = loopNoMergeRegs.get(blockId);
     let blockNoMerge = noMergeRegs;
@@ -3738,14 +3751,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       } else if (shrinkLoopStates.has(hdrBid)) {
         const sls = shrinkLoopStates.get(hdrBid);
         if (sls.locked) {
-          if (!sls.locked.dead) {
+          if (!sls.locked.dead && sls.locked.initLen <= MAX_EXACT_ITERS) {
             const cl = readShrinkMeasure(baked, sls.locked);
             if (cl !== null && cl >= 0 && cl < sls.locked.initLen) hdrIsExactNow = true;
           }
         } else {
           for (let ci = 0; ci < sls.cands.length; ci++) {
             const c = sls.cands[ci];
-            if (c.dead) continue;
+            if (c.dead || c.initLen > MAX_EXACT_ITERS) continue;
             const cl = readShrinkMeasure(baked, c);
             if (cl !== null && cl >= 0 && cl < c.initLen) { hdrIsExactNow = true; break; }
           }
@@ -3869,7 +3882,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       let maxDisjW = 0;
       let maxDisjReg = null;
       let maxDisjVal = null;
-      const liveSetP = liveAfterPhis.get(blockId);
+      const liveSetP = added ? liveAfterPhis.get(blockId) : null;
       const stCheck = (vList && variantIdx >= 0 && vList[variantIdx]) ? vList[variantIdx] : stamped;
       if (liveSetP && stCheck && stCheck.regs) {
         for (const rName of liveSetP) {
@@ -4016,6 +4029,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     ctx.step.stateAssumptionIds = state.assumptionIds || [];
     ctx._activeForInKey = activeForInKey;
 
+    const curBlkList = blockVariants.get(blockId);
+    let curBlkLive = 0;
+    if (curBlkList) {
+      for (let vi = 0; vi < curBlkList.length; vi++) if (curBlkList[vi]) curBlkLive++;
+    }
+    const maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
     let activeStates = [{ state, instrThrew: false, threwRoutedToCheck: false }];
     const prevCallSplitStates = ctx.step.callSplitStates;
     ctx.step.callSplitStates = null;
@@ -4230,20 +4249,86 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           };
           if (splits && splits.length >= 2) {
             ctx.step.instrThrew = false;
-            if (!nextActive) nextActive = activeStates.slice(0, ai);
-            for (let si = 0; si < splits.length; si++) {
-              let sp = finalizeStep(splits[si]);
-              const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
-              let routedToCheck = false;
-              if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                sp = await applyInstruction(ctx, sp, lastInstr);
-                routedToCheck = true;
+            const curLiveCount = (nextActive ? nextActive.length : ai) + (activeStates.length - ai - 1);
+            if (curLiveCount + splits.length <= maxIntraBlockSplits) {
+              if (!nextActive) nextActive = activeStates.slice(0, ai);
+              for (let si = 0; si < splits.length; si++) {
+                let sp = finalizeStep(splits[si]);
+                const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
+                let routedToCheck = false;
+                if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
+                  sp = await applyInstruction(ctx, sp, lastInstr);
+                  routedToCheck = true;
+                }
+                nextActive.push({
+                  state: D.unfreezeState(sp),
+                  instrThrew: splitThrew,
+                  threwRoutedToCheck: routedToCheck,
+                });
               }
-              nextActive.push({
-                state: D.unfreezeState(sp),
-                instrThrew: splitThrew,
-                threwRoutedToCheck: routedToCheck,
-              });
+            } else {
+              // Sequential splitting calls inside one basic block would otherwise
+              // multiply `activeStates` as 2^K. Fold excess splits per throw-class
+              // right at the call site and record the MAX_BLOCK_VARIANTS widening
+              // assumption on the folded state(s).
+              const classes = [null, null, null]; // 0: normal, 1: threwRouted, 2: threwUncaught
+              const counts = [0, 0, 0];
+              for (let si = 0; si < splits.length; si++) {
+                let sp = finalizeStep(splits[si]);
+                const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
+                let routedToCheck = false;
+                if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
+                  sp = await applyInstruction(ctx, sp, lastInstr);
+                  routedToCheck = true;
+                }
+                const fsp = D.freezeState(sp);
+                const cls = !splitThrew ? 0 : (routedToCheck ? 1 : 2);
+                counts[cls]++;
+                if (!classes[cls]) {
+                  classes[cls] = fsp;
+                } else {
+                  classes[cls] = ctx.step.inLoopBlock
+                    ? D.widenStates(classes[cls], fsp, { typeDB })
+                    : D.joinStates(classes[cls], fsp, typeDB);
+                }
+              }
+              let foldAId = null;
+              if ((counts[0] > 1 || counts[1] > 1 || counts[2] > 1) && ctx.assumptions) {
+                const foldLoc = (instr && module.sourceMap.get(instr._id)) ||
+                  { file: module.name || '<input>', line: 0, col: 0, pos: 0 };
+                const foldA = ctx.assumptions.raise(
+                  REASONS.LOOP_WIDENING,
+                  'block ' + blockId + ' reached MAX_BLOCK_VARIANTS (' + BOUNDS.MAX_BLOCK_VARIANTS +
+                    '); sequential call splits coalesced conservatively in place',
+                  foldLoc
+                );
+                foldAId = foldA.id;
+              }
+              const foldedEntries = [];
+              for (let cls = 0; cls < 3; cls++) {
+                let st = classes[cls];
+                if (!st) continue;
+                if (counts[cls] > 1 && foldAId && (!st.assumptionIds || st.assumptionIds.indexOf(foldAId) < 0)) {
+                  st = D.deriveState(st, {
+                    assumptionIds: Object.freeze((st.assumptionIds || []).concat([foldAId])),
+                  });
+                }
+                foldedEntries.push({
+                  state: D.unfreezeState(st),
+                  instrThrew: cls !== 0,
+                  threwRoutedToCheck: cls === 1,
+                });
+              }
+              if (foldedEntries.length === 1 && !nextActive) {
+                entry.state = foldedEntries[0].state;
+                entry.instrThrew = foldedEntries[0].instrThrew;
+                entry.threwRoutedToCheck = foldedEntries[0].threwRoutedToCheck;
+              } else {
+                if (!nextActive) nextActive = activeStates.slice(0, ai);
+                for (let fi = 0; fi < foldedEntries.length; fi++) {
+                  nextActive.push(foldedEntries[fi]);
+                }
+              }
             }
           } else if (ctx.step.instrThrew) {
             ctx.step.instrThrew = false;

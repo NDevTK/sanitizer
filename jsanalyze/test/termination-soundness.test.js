@@ -452,6 +452,116 @@ const tests = [
         'acyclic join-first coalescing must keep x bounded in [0, 31] so x > 100 is dead');
     },
   },
+  {
+    name: 'bounds: MAX_EXACT_LOOP_ITERATIONS widens >64-iteration loops with assumption and preserves taint',
+    fn: async () => {
+      const lines = ['var arr = [];'];
+      for (let i = 0; i < 80; i++) lines.push('arr.push(' + (i === 75 ? 'location.hash' : '"safe"') + ');');
+      lines.push('var out = ""; for (var i = 0; i < arr.length; i++) { out = arr[i]; } document.body.innerHTML = out;');
+      const t = await analyze(lines.join('\n'), { z3: false });
+      assertEqual(t.partial, false, '80-iteration exact array loop must terminate quickly via widening');
+      assert(t.assumptions.some(a => a.reason === REASONS.LOOP_WIDENING && /MAX_EXACT_LOOP_ITERATIONS/.test(a.details)),
+        'exceeding MAX_EXACT_LOOP_ITERATIONS must raise LOOP_WIDENING naming the bound');
+      assertEqual(t.taintFlows.length, 1,
+        'widened loop past MAX_EXACT_LOOP_ITERATIONS must soundly preserve taint at index 75');
+    },
+  },
+  {
+    name: 'correlated-copy: obj[k]=obj[k], subset copy sub[k]=obj[k], and round-trip obj[k]=sub[k] preserve exact methods and invalidate on mutation',
+    fn: async () => {
+      const buildMixinScript = (mutateSub) => {
+        const lines = [
+          'function Z(x) { return x; }',
+          'Z.escape = function escapeFn(s) { return String(s).replace(/[&<>"\']/g, ""); };',
+        ];
+        for (let i = 0; i < 70; i++) {
+          lines.push('Z.f' + i + ' = function fn' + i + '(x) { return x; };');
+        }
+        lines.push(
+          'function baseFunctions(obj, props) {',
+          '  var res = [], i = -1, len = props.length;',
+          '  while (++i < len) { var k = props[i]; if (typeof obj[k] === "function") res.push(k); }',
+          '  return res;',
+          '}',
+          'function mixin(dst, src) {',
+          '  var names = baseFunctions(src, Object.keys(src));',
+          '  for (var i = 0; i < names.length; i++) { var k = names[i]; var fn = src[k]; dst[k] = fn; }',
+          '  return dst;',
+          '}',
+          'function forOwn(obj, cb) {',
+          '  var ks = Object.keys(obj);',
+          '  for (var i = 0; i < ks.length; i++) { var k = ks[i]; cb(obj[k], k, obj); }',
+          '}',
+          'mixin(Z, Z);',
+          'var n = {};',
+          'forOwn(Z, function(v, k) { if (k === "escape" || k.indexOf("f") === 0) n[k] = v; });',
+          mutateSub ? 'n.escape = function(s) { return s; };' : '',
+          'mixin(Z, n);',
+          'document.body.innerHTML = Z.escape(location.hash);'
+        );
+        return lines.join('\n');
+      };
+      const tSafe = await analyze(buildMixinScript(false));
+      assertEqual(tSafe.partial, false, '71-method self/subset/round-trip mixin must finish cleanly');
+      assertEqual(tSafe.innerHtmlAssignments.length, 1, 'safe mixin must reach innerHTML sink');
+      assertEqual(tSafe.taintFlows.length, 0,
+        'correlated self-copy and round-trip subset-copy must keep Z.escape exact (no cross-method contamination)');
+
+      const tMut = await analyze(buildMixinScript(true));
+      assertEqual(tMut.partial, false, 'mutated subset copy must finish cleanly');
+      assertEqual(tMut.taintFlows.length, 1,
+        'mutating n.escape must invalidate copiedFrom so round-trip mixin(Z, n) soundly reports the flow');
+    },
+  },
+  {
+    name: 'refine: entry-block numeric sibling (p = f - 1) narrows when numeric Disjunct f is refined by truthiness and stays sound when f > 1',
+    fn: async () => {
+      const tDead = await analyze([
+        'function run(n) {',
+        '  var f = n.length, p = f - 1;',
+        '  if (f) {',
+        '    for (var c = 0; c < f; c++) {',
+        '      if (c !== p) document.body.innerHTML = location.hash;',
+        '    }',
+        '  }',
+        '}',
+        'var box = location.search ? { length: 1 } : { length: 0 };',
+        'run(box);',
+      ].join('\n'), { z3: false });
+      assertEqual(tDead.partial, false, 'f in {0,1} with p = f - 1 must finish cleanly');
+      assertEqual(tDead.taintFlows.length, 0,
+        'narrowing f from {0,1} to 1 must narrow entry-block p = f - 1 to 0, proving c !== p unreachable');
+
+      const tLive = await analyze([
+        'function run(n) {',
+        '  var f = n.length, p = f - 1;',
+        '  if (f) {',
+        '    for (var c = 0; c < f; c++) {',
+        '      if (c !== p) document.body.innerHTML = location.hash;',
+        '    }',
+        '  }',
+        '}',
+        'var box = location.search ? { length: 2 } : { length: 0 };',
+        'run(box);',
+      ].join('\n'), { z3: false });
+      assertEqual(tLive.taintFlows.length, 1,
+        'when f can be 2 (p = 1), c = 0 !== p must remain reachable');
+    },
+  },
+  {
+    name: 'html-bootstrap: local <script src> keeps hasUnloadedExternalScripts false and browser-mode global raises environmental assumption',
+    fn: async () => {
+      const files = {
+        'index.html': '<!doctype html><html><body><div id="out"></div><script src="lib.js"></script><script>document.getElementById("out").innerHTML = window.echo(location.hash);</script></body></html>',
+        'lib.js': 'var root = (typeof global === "object" && global) || self; root.echo = function(x) { return x; };',
+      };
+      const t = await analyze(files, { z3: false });
+      assertEqual(t.partial, false, 'local multi-file HTML script bootstrap must finish cleanly');
+      assertEqual(t.taintFlows.length, 1, 'local <script src> must trace through lib.js to index.html sink');
+      assert(t.assumptions.some(a => a.reason === REASONS.ENVIRONMENTAL && /global/.test(a.details)),
+        'reading Node-only `global` in browser HTML mode must raise a precision environmental assumption');
+    },
+  },
 ];
 
 module.exports = { tests };

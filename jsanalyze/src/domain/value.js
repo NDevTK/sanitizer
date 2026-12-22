@@ -3517,28 +3517,45 @@ function widen(a, b, db, _memo, thresholds) {
     if (subsumed) {
       if (mergedLabels === (a.labels || EMPTY_LABELS) &&
           sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
-          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0)) &&
+          !a.ownKeyOf && !a.forInOf && !a.inBoundsOf && !a.inBoundsNextOf &&
+          !a._via && !a._protoPath && !a._keySourceSym && !b._via && !b._protoPath && !b._keySourceSym) {
         return a;
       }
-      return attachMeta(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+      return attachWidenKeyAndVia(
+        attachMeta(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan),
+        a, b
+      );
     }
     if (a.typeName === 'string') {
-      return attachStrPatternToOpaque(
-        attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
-        commonStringPatternOfValues([a, b])
+      return attachWidenKeyAndVia(
+        attachStrPatternToOpaque(
+          attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+          commonStringPatternOfValues([a, b])
+        ),
+        a, b
       );
     }
     if (a.typeName === 'boolean') {
-      return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+      return attachWidenKeyAndVia(
+        attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+        a, b
+      );
     }
-    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+    return attachWidenKeyAndVia(
+      attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan),
+      a, b
+    );
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
     const mergedSan = mergeSanitizedFor(a, b, db);
     const aKey = canonKey(a.value);
     const allInA = b.values.every(v => canonKey(v) === aKey);
     if (allInA) {
-      return attachMeta(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan);
+      return attachWidenKeyAndVia(
+        attachMeta(concrete(a.value, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan),
+        a, b
+      );
     }
     // Match `widen(Concrete(x), Concrete(y)) === OneOf([x, y])`: a 2-element
     // union `Concrete(x) ∇ OneOf([x, y])` has height 2 and stays `OneOf([x, y])`
@@ -3549,15 +3566,24 @@ function widen(a, b, db, _memo, thresholds) {
       return join(a, b, db);
     }
     if (a.typeName === 'string') {
-      return attachStrPatternToOpaque(
-        attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
-        commonStringPatternOfValues([a, b])
+      return attachWidenKeyAndVia(
+        attachStrPatternToOpaque(
+          attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+          commonStringPatternOfValues([a, b])
+        ),
+        a, b
       );
     }
     if (a.typeName === 'boolean') {
-      return attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan);
+      return attachWidenKeyAndVia(
+        attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan),
+        a, b
+      );
     }
-    return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan);
+    return attachWidenKeyAndVia(
+      attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan),
+      a, b
+    );
   }
 
   // Promise resolution/rejection widening via declarative product merge

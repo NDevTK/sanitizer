@@ -31,7 +31,7 @@ function createSetProp(deps, hooks) {
     RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, emitTaintFlow, extractStringCandidates, formulaForValue, getFunctionById, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, markDefiniteThrow, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitDynamicDomWriteSink, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
-    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef
+    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef, resolveOwnKeyRefToken
   } = hooks;
 
   async function coerceForStringSink(ctx, state, val, loc) {
@@ -2105,6 +2105,26 @@ function createSetProp(deps, hooks) {
         return state;
       }
     }
+    const findCorrelatedCopySource = (st) => {
+      if (!st || !st.dynIdx || !instr || instr.key == null || instr.value == null) return null;
+      const kRefCopy = resolveDynRef(ctx, st, instr.key);
+      if (!kRefCopy || !kRefCopy.key) return null;
+      const kSuffix = '\0' + kRefCopy.key;
+      for (const dk in st.dynIdx) {
+        if (!dk.endsWith(kSuffix)) continue;
+        const de = st.dynIdx[dk];
+        if (!de || de.partial || de.specialOnly) continue;
+        if (!Array.isArray(de.sameValRegs) || de.sameValRegs.indexOf(instr.value) === -1) continue;
+        if (!Array.isArray(de.coveredObjIds) || de.coveredObjIds.length !== 1) continue;
+        const cid = de.coveredObjIds[0];
+        if (typeof cid === 'string' && !cid.startsWith('prim:') && !cid.startsWith('ctor:') &&
+            !cid.startsWith('bm:') && cid !== 'fn:jp' &&
+            cid !== D.OPAQUE_JSON_COV_ID && cid !== D.OPAQUE_JSON_OR_PROTO_COV_ID) {
+          return cid;
+        }
+      }
+      return null;
+    };
     const exactKStr = exactStrKey(key);
     if (exactKStr !== null) {
       return await writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
@@ -2132,30 +2152,100 @@ function createSetProp(deps, hooks) {
               }
             }
             if (!hasSetter) {
-              const oldFields = (cell && cell.fields) || Object.create(null);
-              const nf = Object.create(null);
-              let lastPrev = undefined;
-              let lastJoined = undefined;
-              for (let ki = 0; ki < key.values.length; ki++) {
-                const ks = String(key.values[ki]);
-                const prev = hasOwn(nf, ks) ? nf[ks] : oldFields[ks];
-                if (prev === undefined || prev === val) {
-                  nf[ks] = val;
-                } else if (prev === lastPrev) {
-                  nf[ks] = lastJoined;
-                } else {
-                  lastPrev = prev;
-                  lastJoined = D.join(prev, val);
-                  nf[ks] = lastJoined;
-                }
-              }
               const baseCell = cell || Object.freeze({
                 kind: 'object',
                 fields: Object.freeze(Object.create(null)),
                 typeName: null,
                 origin: null,
               });
-              return replaceHeapCell(state, cellId, D.cellPatchMaps(baseCell, { fields: nf }), false);
+              const oldFields = baseCell.fields || Object.create(null);
+              const isOrdinaryTarget = !baseCell.getters && !baseCell.setters &&
+                !D.cellMeta(baseCell, 'hasAccessor') && !baseCell.sealed;
+              const corrSrcId = isOrdinaryTarget ? findCorrelatedCopySource(state) : null;
+              const corrSrcCell = corrSrcId ? D.overlayGet(state.heap, corrSrcId) : null;
+              const corrSrcValid = !!(corrSrcId && corrSrcCell && corrSrcCell.fields &&
+                corrSrcCell.kind !== 'Proxy' && !corrSrcCell.getters &&
+                !D.cellMeta(corrSrcCell, 'hasAccessor'));
+              const corrSrcPlain = !!(corrSrcValid && !corrSrcCell.protoUnknown &&
+                D.cellProtos(corrSrcCell).length === 0 &&
+                !D.cellMeta(corrSrcCell, 'computedWrite') &&
+                !D.cellMeta(corrSrcCell, 'any') &&
+                !D.cellMeta(corrSrcCell, 'opaqueSource'));
+              const isRoundTripCopy = !!(corrSrcValid && cell && corrSrcId !== cellId &&
+                corrSrcCell.copiedFrom && !corrSrcCell.copiedFromBroken &&
+                corrSrcCell.copiedFrom.srcId === cellId &&
+                corrSrcCell.copiedFrom.fields === baseCell.fields &&
+                !corrSrcCell.protoUnknown && D.cellProtos(corrSrcCell).length === 0);
+              const keyProvenOwnOfSrc = !!(corrSrcValid && key.ownKeyOf && key.ownKeyOf.has(corrSrcId));
+              const valMayBeUndef = !!(isRoundTripCopy && !keyProvenOwnOfSrc &&
+                D.disjunctVariants(val).some(vv => !vv || vv.kind === D.V.TOP ||
+                  (vv.kind === D.V.CONCRETE && vv.value === undefined) ||
+                  (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.indexOf(undefined) !== -1) ||
+                  (vv.kind === D.V.OPAQUE && (!vv.typeName || vv.typeName === 'Undefined'))));
+              const canSetCopiedFrom = !!(corrSrcValid && corrSrcId !== cellId && !isRoundTripCopy &&
+                !baseCell.copiedFromBroken && (baseCell.kind === 'Object' || baseCell.kind === 'object') &&
+                ((baseCell.copiedFrom && baseCell.copiedFrom.srcId === corrSrcId &&
+                  baseCell.copiedFrom.fields === corrSrcCell.fields) ||
+                 (!baseCell.copiedFrom && D.isCellSubsetOfFields(baseCell, corrSrcCell.fields))));
+              const wasSubsetPlain = !!(canSetCopiedFrom && !baseCell.copiedFrom && D.isCellSubsetOfFields(baseCell, corrSrcCell.fields));
+              const nf = Object.create(null);
+              let anyChanged = false;
+              let lastPrev = undefined;
+              let lastWriteV = undefined;
+              let lastJoined = undefined;
+              for (let ki = 0; ki < key.values.length; ki++) {
+                const ks = String(key.values[ki]);
+                let writeV = val;
+                if (corrSrcValid) {
+                  if (isRoundTripCopy && hasOwn(oldFields, ks) &&
+                      !(baseCell.maybeAbsentFields && baseCell.maybeAbsentFields.has(ks))) {
+                    if (!valMayBeUndef) {
+                      writeV = oldFields[ks];
+                    } else if (D.OBJECT_PROTO_KEYS.indexOf(ks) === -1) {
+                      writeV = D.join(oldFields[ks], D.concrete(undefined, undefined, loc));
+                    }
+                  } else if (hasOwn(corrSrcCell.fields, ks)) {
+                    const defOwnOnSrc = !(corrSrcCell.maybeAbsentFields && corrSrcCell.maybeAbsentFields.has(ks)) ||
+                      keyProvenOwnOfSrc;
+                    if (defOwnOnSrc) {
+                      writeV = corrSrcCell.fields[ks];
+                    } else if (corrSrcPlain && D.OBJECT_PROTO_KEYS.indexOf(ks) === -1) {
+                      writeV = D.join(corrSrcCell.fields[ks], D.concrete(undefined, undefined, loc));
+                    }
+                  }
+                }
+                const prev = hasOwn(nf, ks) ? nf[ks] : oldFields[ks];
+                if (prev === undefined) {
+                  nf[ks] = writeV;
+                  anyChanged = true;
+                } else if (prev === writeV) {
+                  // No-op for this key.
+                } else if (prev === lastPrev && writeV === lastWriteV) {
+                  if (lastJoined !== prev) {
+                    nf[ks] = lastJoined;
+                    anyChanged = true;
+                  }
+                } else {
+                  lastPrev = prev;
+                  lastWriteV = writeV;
+                  lastJoined = D.join(prev, writeV);
+                  if (lastJoined !== prev) {
+                    nf[ks] = lastJoined;
+                    anyChanged = true;
+                  }
+                }
+              }
+              const alreadySameCopyMeta = !!(canSetCopiedFrom && baseCell.copiedFrom &&
+                baseCell.copiedFrom.srcId === corrSrcId &&
+                baseCell.copiedFrom.fields === corrSrcCell.fields);
+              if (!anyChanged && (!canSetCopiedFrom || alreadySameCopyMeta) && cell) {
+                return state;
+              }
+              const extraProps = canSetCopiedFrom
+                ? { copiedFrom: Object.freeze({ srcId: corrSrcId, fields: corrSrcCell.fields }), copiedFromBroken: false }
+                : null;
+              const patched = D.cellPatchMaps(baseCell, anyChanged ? { fields: nf } : null, extraProps);
+              return replaceHeapCell(state, cellId, patched, !!(wasSubsetPlain && key.values.length > 1));
             }
           }
         }
@@ -2391,87 +2481,120 @@ function createSetProp(deps, hooks) {
           }
         }
       } else {
-        const writeKeyPat = strPatternOfKey(key);
-        const taElemVal = isTypedArr ? coerceTypedArrayWriteVal(cell, val, loc) : null;
-        let nf = null;
-        let lastPrev = undefined;
-        let lastWriteV = undefined;
-        let lastJoined = undefined;
-        for (const k in cell.fields) {
-          if (isArr && k === 'length') continue;
-          if (writeKeyPat && !strPatternMatches(writeKeyPat, k)) continue;
-          if (!cwKeyCouldMatchProp(key, k)) continue;
-          if (!defineOwnOnly && isIntrinsicGetterOnlyProp(cell, k)) { cur = markMayThrow(cur); continue; }
-          if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
-          const fWriteVal = (isTypedArr && /^\d+$/.test(k)) ? taElemVal : val;
-          const prev = cell.fields[k];
-          let nextV;
-          if (prev === fWriteVal) nextV = prev;
-          else if (prev === lastPrev && fWriteVal === lastWriteV) nextV = lastJoined;
-          else {
-            lastPrev = prev;
-            lastWriteV = fWriteVal;
-            lastJoined = D.join(prev, fWriteVal);
-            nextV = lastJoined;
+        const isOrdinaryCopyTarget = !isArr && !isTypedArr && cell &&
+          (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Function') &&
+          !cell.getters && !cell.setters && !D.cellMeta(cell, 'hasAccessor') &&
+          !cell.nonExtensible && !cell.frozen && !cell.sealed &&
+          !(cell.nonWritable && cell.nonWritable.size > 0);
+        const corrSrcId = isOrdinaryCopyTarget ? findCorrelatedCopySource(cur) : null;
+        const corrSrcCell = corrSrcId ? D.overlayGet(cur.heap, corrSrcId) : null;
+        const isDirectSelfCopy = !!(corrSrcId && corrSrcId === targetId && corrSrcCell === cell);
+        const copiedFromSnap = (corrSrcId && corrSrcId !== targetId && corrSrcCell &&
+          corrSrcCell.kind !== 'Proxy' && !corrSrcCell.getters && !D.cellMeta(corrSrcCell, 'hasAccessor') &&
+          !corrSrcCell.protoUnknown && D.cellProtos(corrSrcCell).length === 0 &&
+          corrSrcCell.copiedFrom && !corrSrcCell.copiedFromBroken &&
+          corrSrcCell.copiedFrom.fields) ? corrSrcCell.copiedFrom : null;
+        const isRoundTripCopy = !!(copiedFromSnap && copiedFromSnap.srcId === targetId &&
+          copiedFromSnap.fields === cell.fields);
+        const subsetCopyMeta = (() => {
+          if (!isOrdinaryCopyTarget || !corrSrcId || corrSrcId === targetId || !corrSrcCell ||
+              !corrSrcCell.fields || corrSrcCell.kind === 'Proxy' || corrSrcCell.getters ||
+              D.cellMeta(corrSrcCell, 'hasAccessor') || isRoundTripCopy || cell.copiedFromBroken) {
+            return null;
           }
-          if (nextV !== prev) {
-            if (!nf) nf = Object.create(null);
-            nf[k] = nextV;
+          if (cell.kind !== 'Object' && cell.kind !== 'object') return null;
+          const samePrevCopy = !!(cell.copiedFrom &&
+            cell.copiedFrom.srcId === corrSrcId &&
+            cell.copiedFrom.fields === corrSrcCell.fields);
+          if (samePrevCopy) return cell.copiedFrom;
+          if (cell.copiedFrom || !D.isCellSubsetOfFields(cell, corrSrcCell.fields)) return null;
+          return Object.freeze({ srcId: corrSrcId, fields: corrSrcCell.fields });
+        })();
+        const targetRefTok = (isDirectSelfCopy && resolveOwnKeyRefToken && instr && instr.object != null)
+          ? resolveOwnKeyRefToken(ctx, cur, instr.object, false) : null;
+        const keyProvenOwnOfTarget = !!(isDirectSelfCopy && key &&
+          D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && (
+            kv.ownKeyOf.has(targetId) || (targetRefTok && kv.ownKeyOf.has(targetRefTok))
+          )));
+        const keyProvenOwnOfSrc = !!(copiedFromSnap && key &&
+          D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(corrSrcId)));
+        const valMayBeUndef = !!(copiedFromSnap && !keyProvenOwnOfSrc &&
+          D.disjunctVariants(val).some(vv => !vv || vv.kind === D.V.TOP ||
+            (vv.kind === D.V.CONCRETE && vv.value === undefined) ||
+            (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.indexOf(undefined) !== -1) ||
+            (vv.kind === D.V.OPAQUE && (!vv.typeName || vv.typeName === 'Undefined'))));
+        const preserveExistingFields = isDirectSelfCopy || (isRoundTripCopy && !valMayBeUndef) ||
+          !!(subsetCopyMeta && (!cell.fields || Object.keys(cell.fields).every(
+            fk => hasOwn(corrSrcCell.fields, fk) && cell.fields[fk] === corrSrcCell.fields[fk] &&
+              !(corrSrcCell.maybeAbsentFields && corrSrcCell.maybeAbsentFields.has(fk))
+          )));
+        const skipComputedWrite = (isDirectSelfCopy && keyProvenOwnOfTarget) ||
+          (isRoundTripCopy && !valMayBeUndef && keyProvenOwnOfSrc);
+        if (skipComputedWrite) {
+          // ECMA-262 §10.1.8 / §10.1.9: on an ordinary object with no
+          // accessors/non-writable fields, `obj[k] = obj[k]` (or `obj[k] = sub[k]`
+          // where every own property of `sub` equals `obj`'s current snapshot)
+          // for a proven own key `k` cannot alter any existing property or add
+          // a new own property.
+          if (!defineOwnOnly) {
+            cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
           }
-          wroteAny = true;
-        }
-        if (nf) {
-          cell = D.cellPatchMaps(cell, { fields: nf });
-          cur = replaceHeapCell(cur, targetId, cell, false);
-        }
-        if (cell.nonExtensible) {
-          cur = markMayThrow(cur);
-        } else if (isArr) {
-          if (!wroteAny) cur = writeHeapField(cur, targetId, '0', val);
-          const prevAny = D.cellMeta(cell, 'any');
-          cur = writeHeapMeta(cur, targetId, 'any', prevAny ? D.join(prevAny, val) : val);
-          const keyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
-            if (!kv || kv.kind === D.V.BOTTOM) return true;
-            if (kv.kind === D.V.INTERVAL) return true;
-            if (kv.kind === D.V.CONCRETE) {
-              return typeof kv.value === 'number' ||
-                (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
-            }
-            if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
-              return kv.values.every(x => typeof x === 'number' ||
-                (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
-            }
-            if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
-            return false;
-          });
-          if (keyMayBeNonIdx) {
-            const curArrCell = D.overlayGet(cur.heap, targetId) || cell;
-            const prevCw = D.cellMeta(curArrCell, 'computedWrite');
-            const keyMetaVal = getKeyMetaVal();
-            const prevCwKey = D.cellMeta(curArrCell, 'computedWriteKey');
-            const nextCwKey = prevCw
-              ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
-              : keyMetaVal;
-            let cwCell = D.cellWithMeta(curArrCell, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
-            cwCell = D.cellWithMeta(cwCell, 'computedWriteKey', nextCwKey);
-            cur = replaceHeapCell(cur, targetId, cwCell, false);
-          }
-          if (!keyProvenInBounds) {
-            cur = writeHeapMeta(cur, targetId, 'hasHoles', D.concrete(true, 'boolean', loc));
-          }
-          const curLen = cell.fields.length;
-          const minLen = (curLen && curLen.kind === D.V.CONCRETE && typeof curLen.value === 'number' && curLen.value >= 0)
-            ? curLen.value
-            : ((curLen && curLen.kind === D.V.INTERVAL && Number.isFinite(curLen.lo) && curLen.lo >= 0) ? curLen.lo : 0);
-          cur = writeHeapField(cur, targetId, 'length', D.interval(minLen, Infinity, loc, undefined, true));
-          if (!defineOwnOnly && keyMayBeNonIdx) cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc);
         } else {
-          let taKeyMayBeNonIdx = true;
-          if (isTypedArr) {
-            const prevTaAny = D.cellMeta(cell, 'any');
-            cur = writeHeapMeta(cur, targetId, 'any', prevTaAny ? D.join(prevTaAny, taElemVal) : taElemVal);
-            cur = propagateTypedArrayBufAny(cur, cell, targetId, taElemVal);
-            taKeyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
+          const effWriteVal = (isRoundTripCopy && valMayBeUndef) ? D.concrete(undefined, undefined, loc) : val;
+          if (!preserveExistingFields) {
+            const writeKeyPat = strPatternOfKey(key);
+            const taElemVal = isTypedArr ? coerceTypedArrayWriteVal(cell, effWriteVal, loc) : null;
+            let nf = null;
+            let lastPrev = undefined;
+            let lastWriteV = undefined;
+            let lastJoined = undefined;
+            for (const k in cell.fields) {
+              if (isArr && k === 'length') continue;
+              if (writeKeyPat && !strPatternMatches(writeKeyPat, k)) continue;
+              if (!cwKeyCouldMatchProp(key, k)) continue;
+              if (!defineOwnOnly && isIntrinsicGetterOnlyProp(cell, k)) { cur = markMayThrow(cur); continue; }
+              if (cell.nonWritable && cell.nonWritable.has(k)) { cur = markMayThrow(cur); continue; }
+              let kWriteVal;
+              if (copiedFromSnap && hasOwn(copiedFromSnap.fields, k)) {
+                const snapV = copiedFromSnap.fields[k];
+                if (!valMayBeUndef) {
+                  kWriteVal = snapV;
+                } else if (D.OBJECT_PROTO_KEYS.indexOf(k) === -1) {
+                  kWriteVal = D.join(snapV, D.concrete(undefined, undefined, loc));
+                } else {
+                  kWriteVal = val;
+                }
+              } else {
+                kWriteVal = (isTypedArr && /^\d+$/.test(k)) ? taElemVal : effWriteVal;
+              }
+              const prev = cell.fields[k];
+              let nextV;
+              if (prev === kWriteVal) nextV = prev;
+              else if (prev === lastPrev && kWriteVal === lastWriteV) nextV = lastJoined;
+              else {
+                lastPrev = prev;
+                lastWriteV = kWriteVal;
+                lastJoined = D.join(prev, kWriteVal);
+                nextV = lastJoined;
+              }
+              if (nextV !== prev) {
+                if (!nf) nf = Object.create(null);
+                nf[k] = nextV;
+              }
+              wroteAny = true;
+            }
+            if (nf) {
+              cell = D.cellPatchMaps(cell, { fields: nf });
+              cur = replaceHeapCell(cur, targetId, cell, false);
+            }
+          }
+          if (cell.nonExtensible) {
+            cur = markMayThrow(cur);
+          } else if (isArr) {
+            if (!wroteAny) cur = writeHeapField(cur, targetId, '0', val);
+            const prevAny = D.cellMeta(cell, 'any');
+            cur = writeHeapMeta(cur, targetId, 'any', prevAny ? D.join(prevAny, val) : val);
+            const keyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
               if (!kv || kv.kind === D.V.BOTTOM) return true;
               if (kv.kind === D.V.INTERVAL) return true;
               if (kv.kind === D.V.CONCRETE) {
@@ -2485,36 +2608,83 @@ function createSetProp(deps, hooks) {
               if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
               return false;
             });
-          }
-          if (!isTypedArr || taKeyMayBeNonIdx) {
-            const curObjCell = D.overlayGet(cur.heap, targetId) || cell;
-            const prevCw = D.cellMeta(curObjCell, 'computedWrite');
-            const keyMetaVal = getKeyMetaVal();
-            const prevCwKey = D.cellMeta(curObjCell, 'computedWriteKey');
-            const nextCwKey = prevCw
-              ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
-              : keyMetaVal;
-            let cwCell = D.cellWithMeta(curObjCell, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
-            cwCell = D.cellWithMeta(cwCell, 'computedWriteKey', nextCwKey);
-            cur = replaceHeapCell(cur, targetId, cwCell, false);
-            const prevOmit = D.cellMeta(cell, 'restOmit');
-            if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {
-              const parts = prevOmit.value.split('\0').filter(Boolean);
-              const kept = parts.filter(ok => !cwKeyCouldMatchProp(keyMetaVal, ok));
-              if (kept.length !== parts.length) {
-                const curCellO = D.overlayGet(cur.heap, targetId);
-                if (curCellO) {
-                  const patchedO = kept.length > 0
-                    ? D.cellWithMeta(curCellO, 'restOmit', D.concrete('\0' + kept.join('\0') + '\0', 'string', loc))
-                    : D.cellDeleteMeta(curCellO, 'restOmit');
-                  cur = replaceHeapCell(cur, targetId, patchedO, false);
+            if (keyMayBeNonIdx) {
+              const curArrCell = D.overlayGet(cur.heap, targetId) || cell;
+              const prevCw = D.cellMeta(curArrCell, 'computedWrite');
+              const keyMetaVal = getKeyMetaVal();
+              const prevCwKey = D.cellMeta(curArrCell, 'computedWriteKey');
+              const nextCwKey = prevCw
+                ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
+                : keyMetaVal;
+              let cwCell = D.cellWithMeta(curArrCell, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
+              cwCell = D.cellWithMeta(cwCell, 'computedWriteKey', nextCwKey);
+              cur = replaceHeapCell(cur, targetId, cwCell, false);
+            }
+            if (!keyProvenInBounds) {
+              cur = writeHeapMeta(cur, targetId, 'hasHoles', D.concrete(true, 'boolean', loc));
+            }
+            const curLen = cell.fields.length;
+            const minLen = (curLen && curLen.kind === D.V.CONCRETE && typeof curLen.value === 'number' && curLen.value >= 0)
+              ? curLen.value
+              : ((curLen && curLen.kind === D.V.INTERVAL && Number.isFinite(curLen.lo) && curLen.lo >= 0) ? curLen.lo : 0);
+            cur = writeHeapField(cur, targetId, 'length', D.interval(minLen, Infinity, loc, undefined, true));
+            if (!defineOwnOnly && keyMayBeNonIdx) cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc);
+          } else {
+            let taKeyMayBeNonIdx = true;
+            if (isTypedArr) {
+              const taElemVal = coerceTypedArrayWriteVal(cell, effWriteVal, loc);
+              const prevTaAny = D.cellMeta(cell, 'any');
+              cur = writeHeapMeta(cur, targetId, 'any', prevTaAny ? D.join(prevTaAny, taElemVal) : taElemVal);
+              cur = propagateTypedArrayBufAny(cur, cell, targetId, taElemVal);
+              taKeyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
+                if (!kv || kv.kind === D.V.BOTTOM) return true;
+                if (kv.kind === D.V.INTERVAL) return true;
+                if (kv.kind === D.V.CONCRETE) {
+                  return typeof kv.value === 'number' ||
+                    (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
+                }
+                if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+                  return kv.values.every(x => typeof x === 'number' ||
+                    (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
+                }
+                if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+                return false;
+              });
+            }
+            if (!isTypedArr || taKeyMayBeNonIdx) {
+              const curObjCell = D.overlayGet(cur.heap, targetId) || cell;
+              const prevCw = D.cellMeta(curObjCell, 'computedWrite');
+              const keyMetaVal = getKeyMetaVal();
+              const prevCwKey = D.cellMeta(curObjCell, 'computedWriteKey');
+              const nextCwKey = prevCw
+                ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
+                : keyMetaVal;
+              const cwWriteVal = preserveExistingFields ? val : effWriteVal;
+              let cwCell = D.cellWithMeta(curObjCell, 'computedWrite', prevCw ? D.join(prevCw, cwWriteVal) : cwWriteVal);
+              cwCell = D.cellWithMeta(cwCell, 'computedWriteKey', nextCwKey);
+              if (subsetCopyMeta) {
+                cwCell = D.cellPatchMaps(cwCell, null, { copiedFrom: subsetCopyMeta, copiedFromBroken: false });
+              }
+              cur = replaceHeapCell(cur, targetId, cwCell, false);
+              const prevOmit = D.cellMeta(cell, 'restOmit');
+              if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {
+                const parts = prevOmit.value.split('\0').filter(Boolean);
+                const kept = parts.filter(ok => !cwKeyCouldMatchProp(keyMetaVal, ok));
+                if (kept.length !== parts.length) {
+                  const curCellO = D.overlayGet(cur.heap, targetId);
+                  if (curCellO) {
+                    const patchedO = kept.length > 0
+                      ? D.cellWithMeta(curCellO, 'restOmit', D.concrete('\0' + kept.join('\0') + '\0', 'string', loc))
+                      : D.cellDeleteMeta(curCellO, 'restOmit');
+                    cur = replaceHeapCell(cur, targetId, patchedO, false);
+                  }
                 }
               }
-            }
-            if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
-              cur = writeHeapMeta(cur, targetId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
-            } else if (!defineOwnOnly) {
-              cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
+              if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
+                cur = writeHeapMeta(cur, targetId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
+              } else if (!defineOwnOnly) {
+                cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
+              }
             }
           }
         }

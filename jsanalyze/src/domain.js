@@ -150,6 +150,7 @@ module.exports = {
   cellProtoIds: heapMod.cellProtoIds,
   applyProtoSet: heapMod.applyProtoSet,
   cellProtosEqual: heapMod.cellProtosEqual,
+  isCellSubsetOfFields: heapMod.isCellSubsetOfFields,
   isDomCellKey: heapMod.isDomCellKey,
   forEachCellValue: heapMod.forEachCellValue,
   mapCellValues: heapMod.mapCellValues,
@@ -161,6 +162,7 @@ module.exports = {
   valueCallabilityTag: stateMod.valueCallabilityTag,
   mergeDeadRegs: stateMod.mergeDeadRegs,
   liveStateSubsumes: stateMod.liveStateSubsumes,
+  scoreVariantSimilarity: stateMod.scoreVariantSimilarity,
   unfreezeState: stateMod.unfreezeState,
   freezeState: stateMod.freezeState,
   // Persistent 32-way HAMT overlay operations

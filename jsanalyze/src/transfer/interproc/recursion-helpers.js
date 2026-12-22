@@ -2187,14 +2187,33 @@ function remapSingleValKeyOwners(v, tokenMap, stripPrefix, hitOut, shrinkEpochOp
   return Object.freeze(copy);
 }
 
+// Pure referentially-transparent memoization for frozen values/cells known to
+// carry zero `ownKeyOf` / `forInOf` / `inBoundsOf` tags. Because cells and
+// Disjuncts are `Object.freeze()`d and never mutated in place, absence of all
+// three tags is an immutable property independent of `tokenMap`/`stripPrefix`.
+const _noKeyOwnerDisjuncts = new WeakSet();
+const _noKeyOwnerCells = new WeakSet();
+
+function singleValHasKeyOwners(v) {
+  return !!(v && v.kind !== D.V.BOTTOM &&
+    ((v.ownKeyOf && v.ownKeyOf.size > 0) ||
+     (v.forInOf && v.forInOf.size > 0) ||
+     (v.inBoundsOf && v.inBoundsOf.size > 0)));
+}
+
 function remapValKeyOwners(v, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) {
   if (!v || v.kind === D.V.BOTTOM) return v;
   if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    if (_noKeyOwnerDisjuncts.has(v)) return v;
     let changed = false;
+    let sawOwner = false;
     let next = null;
     for (let i = 0; i < v.variants.length; i++) {
-      const nv = remapSingleValKeyOwners(v.variants[i], tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
-      if (nv !== v.variants[i]) {
+      const vi = v.variants[i];
+      if (!singleValHasKeyOwners(vi)) continue;
+      sawOwner = true;
+      const nv = remapSingleValKeyOwners(vi, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
+      if (nv !== vi) {
         if (!changed) {
           changed = true;
           next = v.variants.slice();
@@ -2202,17 +2221,34 @@ function remapValKeyOwners(v, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) {
         next[i] = nv;
       }
     }
+    if (!sawOwner && Object.isFrozen(v)) _noKeyOwnerDisjuncts.add(v);
     return changed ? D.disjunct(next, v.loc) : v;
   }
   return remapSingleValKeyOwners(v, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
 }
 
+function valHasAnyKeyOwner(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    if (_noKeyOwnerDisjuncts.has(v)) return false;
+    for (let i = 0; i < v.variants.length; i++) {
+      if (singleValHasKeyOwners(v.variants[i])) return true;
+    }
+    if (Object.isFrozen(v)) _noKeyOwnerDisjuncts.add(v);
+    return false;
+  }
+  return singleValHasKeyOwners(v);
+}
+
 function remapCellKeyOwners(cell, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) {
-  if (!cell) return cell;
+  if (!cell || _noKeyOwnerCells.has(cell)) return cell;
   let newFields = null;
+  let sawOwner = false;
   if (cell.fields) {
     for (const k in cell.fields) {
       const fv = cell.fields[k];
+      if (!valHasAnyKeyOwner(fv)) continue;
+      sawOwner = true;
       const nv = remapValKeyOwners(fv, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
       if (nv !== fv) {
         if (!newFields) newFields = Object.assign(Object.create(null), cell.fields);
@@ -2225,6 +2261,8 @@ function remapCellKeyOwners(cell, tokenMap, stripPrefix, hitOut, shrinkEpochOpt)
     for (const mk of ['any', 'computedWrite']) {
       if (!Object.prototype.hasOwnProperty.call(cell.meta, mk)) continue;
       const mv = cell.meta[mk];
+      if (!valHasAnyKeyOwner(mv)) continue;
+      sawOwner = true;
       const nv = remapValKeyOwners(mv, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
       if (nv !== mv) {
         if (!newMeta) newMeta = Object.assign(Object.create(null), cell.meta);
@@ -2232,6 +2270,7 @@ function remapCellKeyOwners(cell, tokenMap, stripPrefix, hitOut, shrinkEpochOpt)
       }
     }
   }
+  if (!sawOwner && Object.isFrozen(cell)) _noKeyOwnerCells.add(cell);
   if (!newFields && !newMeta) return cell;
   const copy = Object.assign({}, cell);
   if (newFields) copy.fields = Object.freeze(newFields);

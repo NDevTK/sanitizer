@@ -166,6 +166,16 @@ function cellWithMap(cell, mapName, key, value) {
   const out = Object.assign({}, cell);
   out[mapName] = frozenNext;
   if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
+  const preservesCopiedFromField = !!(mapName === 'fields' && out.copiedFrom && out.copiedFrom.fields &&
+    Object.prototype.hasOwnProperty.call(out.copiedFrom.fields, key) &&
+    out.copiedFrom.fields[key] === value);
+  if (out.copiedFrom && !preservesCopiedFromField &&
+      (mapName === 'fields' || mapName === 'getters' || mapName === 'setters' ||
+       mapName === 'symbols' || mapName === 'symbolGetters' || mapName === 'symbolSetters' ||
+       (mapName === 'meta' && (key === 'computedWrite' || key === 'any' || key === 'opaqueSource')))) {
+    delete out.copiedFrom;
+    out.copiedFromBroken = true;
+  }
   if (out.absentOwn) {
     if (mapName === 'fields' || mapName === 'getters' || mapName === 'setters') {
       if (out.absentOwn.has(key)) {
@@ -246,6 +256,20 @@ function cellDeleteMeta(cell) {
   return cellDeleteMap.apply(null, args);
 }
 
+function isCellSubsetOfFields(c, srcFields) {
+  if (!c || c.copiedFromBroken || c.isDomCell || !srcFields) return false;
+  if (c.kind !== 'Object' && c.kind !== 'object') return false;
+  if (c.getters || c.setters || c.symbols || c.symbolGetters || c.symbolSetters) return false;
+  if (c.meta && (c.meta.computedWrite || c.meta.any || c.meta.opaqueSource)) return false;
+  if (c.fields) {
+    for (const k in c.fields) {
+      if (!Object.prototype.hasOwnProperty.call(srcFields, k)) return false;
+      if (c.fields[k] !== srcFields[k]) return false;
+    }
+  }
+  return true;
+}
+
 // Immutably clone a heap cell applying updates to one or more Value-map
 // compartments (`{ fields?, meta?, getters?, setters?, symbols?, privates?,
 // protoFields?, protoGetters?, protoSetters?, protoSymbols?, entries? }`).
@@ -255,6 +279,24 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
   const out = Object.assign({}, cell, extraCellProps || null);
   if (mapUpdates && Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') && out.denseBounded) {
     delete out.denseBounded;
+  }
+  if (mapUpdates && out.copiedFrom && !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'copiedFrom'))) {
+    const mu = mapUpdates.meta;
+    const breaksCopy = !!(
+      Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') ||
+      Object.prototype.hasOwnProperty.call(mapUpdates, 'getters') ||
+      Object.prototype.hasOwnProperty.call(mapUpdates, 'setters') ||
+      Object.prototype.hasOwnProperty.call(mapUpdates, 'symbols') ||
+      Object.prototype.hasOwnProperty.call(mapUpdates, 'symbolGetters') ||
+      Object.prototype.hasOwnProperty.call(mapUpdates, 'symbolSetters') ||
+      (mu && ((Object.prototype.hasOwnProperty.call(mu, 'computedWrite') && mu.computedWrite !== undefined) ||
+              (Object.prototype.hasOwnProperty.call(mu, 'any') && mu.any !== undefined) ||
+              (Object.prototype.hasOwnProperty.call(mu, 'opaqueSource') && mu.opaqueSource !== undefined)))
+    );
+    if (breaksCopy) {
+      delete out.copiedFrom;
+      out.copiedFromBroken = true;
+    }
   }
   if (mapUpdates) {
     for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
@@ -347,7 +389,13 @@ function mapCellValues(cell, fn) {
     }
   }
   if (!patch) return cell;
-  return Object.freeze(Object.assign({}, cell, patch));
+  const out = Object.assign({}, cell, patch);
+  if (out.copiedFrom && (patch.fields || patch.getters || patch.setters ||
+      patch.symbols || patch.symbolGetters || patch.symbolSetters || patch.meta)) {
+    delete out.copiedFrom;
+    out.copiedFromBroken = true;
+  }
+  return Object.freeze(out);
 }
 
 // --- DOM cell helpers -----------------------------------------------------
@@ -399,6 +447,10 @@ function cloneHeapCell(cell, fieldUpdates) {
   const out = Object.assign({}, cell, {
     fields: Object.freeze(nf),
   });
+  if (updKeys && updKeys.length > 0 && out.copiedFrom) {
+    delete out.copiedFrom;
+    out.copiedFromBroken = true;
+  }
   if (updKeys && out.maybeAbsentFields) {
     const cleaned = removeKeysFromSet(out.maybeAbsentFields, updKeys);
     if (cleaned) out.maybeAbsentFields = cleaned;
@@ -921,11 +973,25 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   if (a.frozen && b.frozen) cell.frozen = true;
   if (a.sealed && b.sealed) cell.sealed = true;
   if (a.nonExtensible && b.nonExtensible) cell.nonExtensible = true;
+  if (a.copiedFromBroken || b.copiedFromBroken) {
+    cell.copiedFromBroken = true;
+  } else if (a.copiedFrom && b.copiedFrom &&
+      a.copiedFrom.srcId === b.copiedFrom.srcId && a.copiedFrom.fields === b.copiedFrom.fields) {
+    cell.copiedFrom = a.copiedFrom;
+  } else if (a.copiedFrom && !b.copiedFrom && isCellSubsetOfFields(b, a.copiedFrom.fields)) {
+    cell.copiedFrom = a.copiedFrom;
+  } else if (b.copiedFrom && !a.copiedFrom && isCellSubsetOfFields(a, b.copiedFrom.fields)) {
+    cell.copiedFrom = b.copiedFrom;
+  } else if (a.copiedFrom || b.copiedFrom) {
+    cell.copiedFromBroken = true;
+  }
   if (sameAsA &&
       !!cell.isSummary === !!a.isSummary &&
       !!cell.frozen === !!a.frozen &&
       !!cell.sealed === !!a.sealed &&
-      !!cell.nonExtensible === !!a.nonExtensible) {
+      !!cell.nonExtensible === !!a.nonExtensible &&
+      !!cell.copiedFromBroken === !!a.copiedFromBroken &&
+      cell.copiedFrom === a.copiedFrom) {
     return a;
   }
   return Object.freeze(cell);
@@ -956,6 +1022,12 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
   if (!ca) return true;
   if (!cb) return false;
   if (ca.isSummary && !cb.isSummary) return false;
+  if (ca.copiedFromBroken && !cb.copiedFromBroken) return false;
+  if (cb.copiedFrom &&
+      !(ca.copiedFrom && ca.copiedFrom.srcId === cb.copiedFrom.srcId && ca.copiedFrom.fields === cb.copiedFrom.fields) &&
+      !isCellSubsetOfFields(ca, cb.copiedFrom.fields)) {
+    return false;
+  }
   if (cb.builtinBase && ca.builtinBase !== cb.builtinBase) return false;
   if (ca.protoUnknown && !cb.protoUnknown) return false;
   if (ca.protoUnknown && ca.protoMayHaveAccessors !== false && cb.protoMayHaveAccessors === false) return false;
@@ -1228,7 +1300,9 @@ function cellFlagsTag(c) {
     (c.nonExtensible ? 16 : 0) |
     (c.protoUnknown ? 32 : 0) |
     (c.nullProto ? 64 : 0) |
-    ((c.protoUnknown && c.protoMayHaveAccessors === false) ? 128 : 0);
+    ((c.protoUnknown && c.protoMayHaveAccessors === false) ? 128 : 0) |
+    (c.copiedFromBroken ? 256 : 0) |
+    (c.copiedFrom ? 512 : 0);
 }
 
 function cellCacheFingerprint(c) {
@@ -1252,6 +1326,7 @@ function cellCacheFingerprint(c) {
     c.typeName || '',
     classChainCacheTag(c.classChain),
     cellFlagsTag(c),
+    c.copiedFrom ? c.copiedFrom.srcId : '',
     protoTag,
     setCacheTag(c.maybeAbsentFields),
     setCacheTag(c.maybeAbsentEntries),
@@ -1279,6 +1354,12 @@ function cellsEquivalentForCache(ca, cb) {
     return false;
   }
   if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;
+  if ((ca.copiedFrom || cb.copiedFrom) &&
+      !(ca.copiedFrom && cb.copiedFrom &&
+        ca.copiedFrom.srcId === cb.copiedFrom.srcId &&
+        ca.copiedFrom.fields === cb.copiedFrom.fields)) {
+    return false;
+  }
   if (!cellProtosEqual(ca, cb)) return false;
   if (!setsEqualForCache(ca.maybeAbsentFields, cb.maybeAbsentFields)) return false;
   if (!setsEqualForCache(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) return false;
@@ -1338,6 +1419,7 @@ function cellStructCacheFingerprint(c) {
     c.builtinBase || '',
     classChainCacheTag(c.classChain),
     cellFlagsTag(c),
+    c.copiedFrom ? c.copiedFrom.srcId : '',
     protoTag,
     setCacheTag(c.maybeAbsentEntries),
     setCacheTag(c.nonEnumSymbols),
@@ -1363,6 +1445,12 @@ function cellStructEquivForFieldCache(ca, cb) {
     return false;
   }
   if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;
+  if ((ca.copiedFrom || cb.copiedFrom) &&
+      !(ca.copiedFrom && cb.copiedFrom &&
+        ca.copiedFrom.srcId === cb.copiedFrom.srcId &&
+        ca.copiedFrom.fields === cb.copiedFrom.fields)) {
+    return false;
+  }
   if (!cellProtosEqual(ca, cb)) return false;
   if (!setsEqualForCache(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) return false;
   if (!setsEqualForCache(ca.nonEnumSymbols, cb.nonEnumSymbols)) return false;
@@ -1529,7 +1617,13 @@ function applyCellFieldDeltaPatch(curCell, delta) {
   }
   if (!nextFields && !nextMa && !nextAo) return curCell;
   const out = Object.assign({}, curCell);
-  if (nextFields) out.fields = Object.freeze(nextFields);
+  if (nextFields) {
+    out.fields = Object.freeze(nextFields);
+    if (out.copiedFrom) {
+      delete out.copiedFrom;
+      out.copiedFromBroken = true;
+    }
+  }
   if (nextMa) {
     if (nextMa.size > 0) out.maybeAbsentFields = freezeSet(nextMa);
     else delete out.maybeAbsentFields;
@@ -1577,7 +1671,13 @@ function applyThrownFieldDeltaPatch(curCell, delta, typeDB) {
   }
   if (!nextFields && !nextMa) return { cell: curCell, weakened: false };
   const out = Object.assign({}, curCell);
-  if (nextFields) out.fields = Object.freeze(nextFields);
+  if (nextFields) {
+    out.fields = Object.freeze(nextFields);
+    if (out.copiedFrom) {
+      delete out.copiedFrom;
+      out.copiedFromBroken = true;
+    }
+  }
   if (nextMa && nextMa.size > 0) out.maybeAbsentFields = freezeSet(nextMa);
   return { cell: Object.freeze(out), weakened: true };
 }
@@ -1596,6 +1696,7 @@ module.exports = {
   cellProtoIds,
   applyProtoSet,
   cellProtosEqual,
+  isCellSubsetOfFields,
   forEachCellValue,
   mapCellValues,
   isDomCellKey,

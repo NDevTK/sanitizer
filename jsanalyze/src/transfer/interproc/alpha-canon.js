@@ -27,8 +27,7 @@ function rebindDynIdx(srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisOb
   for (const dk in srcDynIdx) {
     const sep = dk.indexOf('\0');
     if (sep === -1) continue;
-    const ro = rebindPart(dk.slice(0, sep));
-    if (!ro) continue;
+    let ro = rebindPart(dk.slice(0, sep));
     const rk = rebindPart(dk.slice(sep + 1));
     if (!rk) continue;
     const e = srcDynIdx[dk];
@@ -39,9 +38,6 @@ function rebindDynIdx(srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisOb
     // function summary caching on entry.
     if (e.coveredObjIds && (e.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
         e.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) continue;
-    const regs = [];
-    if (ro.trackReg != null) regs.push(ro.trackReg);
-    if (rk.trackReg != null && regs.indexOf(rk.trackReg) === -1) regs.push(rk.trackReg);
     let reboundSameVal = null;
     const pushReboundSame = (reg) => {
       if (reg == null || !partMap) return;
@@ -57,6 +53,20 @@ function rebindDynIdx(srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisOb
         for (let si = 0; si < e.sameValRegs.length; si++) pushReboundSame(e.sameValRegs[si]);
       }
     }
+    if (!ro) {
+      if (!e.partial && !e.specialOnly && reboundSameVal && reboundSameVal.length > 0 &&
+          Array.isArray(e.coveredObjIds) && e.coveredObjIds.length === 1) {
+        const cid = e.coveredObjIds[0];
+        if (typeof cid === 'string' && !cid.startsWith('prim:') && !cid.startsWith('ctor:') &&
+            !cid.startsWith('bm:') && cid !== 'fn:jp') {
+          ro = { part: 'cell:' + cid, trackReg: null };
+        }
+      }
+      if (!ro) continue;
+    }
+    const regs = [];
+    if (ro.trackReg != null) regs.push(ro.trackReg);
+    if (rk.trackReg != null && regs.indexOf(rk.trackReg) === -1) regs.push(rk.trackReg);
     if (e.specialOnly && (!reboundSameVal || reboundSameVal.length === 0)) continue;
     const reboundEntry = {
       val: e.specialOnly ? null : e.val,

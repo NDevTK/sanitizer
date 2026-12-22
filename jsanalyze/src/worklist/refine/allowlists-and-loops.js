@@ -382,6 +382,23 @@ function extractStrictNumRange(v) {
     }
     return lo <= hi ? { lo, hi, isInt: allInt } : null;
   }
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    let allInt = true;
+    let count = 0;
+    for (let i = 0; i < v.variants.length; i++) {
+      const sub = v.variants[i];
+      if (!sub || sub.kind === D.V.BOTTOM) continue;
+      const r = extractStrictNumRange(sub);
+      if (!r) return null;
+      if (!r.isInt) allInt = false;
+      if (r.lo < lo) lo = r.lo;
+      if (r.hi > hi) hi = r.hi;
+      count++;
+    }
+    return (count > 0 && lo <= hi) ? { lo, hi, isInt: allInt } : null;
+  }
   return null;
 }
 
@@ -733,39 +750,55 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
 
   // 1. Propagate tighter numeric interval onto pre-branch `curReg ± k` siblings
   //    in `curBlockId` (e.g. `while (i--)` where `new_i = old_i - 1` was
-  //    computed right before branching on `old_i`).
+  //    computed right before branching on `old_i`), and in a 0-predecessor
+  //    function entry block when `curReg` itself is defined there before the
+  //    sibling (e.g. `var f = n.length, p = f - 1; ...; if (f) ...`).
   const decUnitSiblings = [];
+  const propagateBlockSiblings = (blk, startIdx, recordDecUnit) => {
+    if (!blk || !blk.instructions) return;
+    for (let i = startIdx; i < blk.instructions.length; i++) {
+      const ins = blk.instructions[i];
+      if (!ins || ins.op !== OP.BIN_OP || (ins.operator !== '-' && ins.operator !== '+')) continue;
+      if (ins.left !== curReg || ins.dest == null) continue;
+      const rv = D.getReg(state, ins.right);
+      if (!rv || rv.kind !== D.V.CONCRETE || typeof rv.value !== 'number' || !Number.isFinite(rv.value)) continue;
+      const curDestVal = D.getReg(state, ins.dest);
+      if (!curDestVal || curDestVal.kind === D.V.BOTTOM) continue;
+      const k = rv.value;
+      if (recordDecUnit && ins.operator === '-' && k === 1) decUnitSiblings.push(ins.dest);
+      const nLo = ins.operator === '-' ? (newRange.lo - k) : (newRange.lo + k);
+      const nHi = ins.operator === '-' ? (newRange.hi - k) : (newRange.hi + k);
+      if (Number.isNaN(nLo) || Number.isNaN(nHi) || nLo > nHi) continue;
+      const nInt = newRange.isInt && Number.isInteger(k);
+      let cand = (nLo === nHi && Number.isFinite(nLo))
+        ? D.concrete(nLo, 'number', curDestVal.provenance, curDestVal.labels)
+        : D.interval(nLo, nHi, curDestVal.provenance, curDestVal.labels, nInt);
+      if (curDestVal.assumptionIds && curDestVal.assumptionIds.length > 0) {
+        cand = D.withAssumptionIds(cand, curDestVal.assumptionIds);
+      }
+      if (curDestVal.sanitizedFor && curDestVal.sanitizedFor.size > 0 && cand.labels && cand.labels.size > 0) {
+        cand = D.withSanitizedFor(cand, curDestVal.sanitizedFor);
+      }
+      if (D.leq(cand, curDestVal, db) && !D.leq(curDestVal, cand, db)) {
+        state = D.refineReg(state, ins.dest, cand);
+        state = refineClosureCellIfRead(state, defs, ins.dest, cand);
+      }
+    }
+  };
   if (blocks && curBlockId != null) {
     const blk = blocks.get(curBlockId);
-    if (blk && blk.instructions) {
-      for (let i = 0; i < blk.instructions.length; i++) {
-        const ins = blk.instructions[i];
-        if (!ins || ins.op !== OP.BIN_OP || (ins.operator !== '-' && ins.operator !== '+')) continue;
-        if (ins.left !== curReg || ins.dest == null) continue;
-        const rv = D.getReg(state, ins.right);
-        if (!rv || rv.kind !== D.V.CONCRETE || typeof rv.value !== 'number' || !Number.isFinite(rv.value)) continue;
-        const curDestVal = D.getReg(state, ins.dest);
-        if (!curDestVal || curDestVal.kind === D.V.BOTTOM) continue;
-        const k = rv.value;
-        if (ins.operator === '-' && k === 1) decUnitSiblings.push(ins.dest);
-        const nLo = ins.operator === '-' ? (newRange.lo - k) : (newRange.lo + k);
-        const nHi = ins.operator === '-' ? (newRange.hi - k) : (newRange.hi + k);
-        if (Number.isNaN(nLo) || Number.isNaN(nHi) || nLo > nHi) continue;
-        const nInt = newRange.isInt && Number.isInteger(k);
-        let cand = (nLo === nHi && Number.isFinite(nLo))
-          ? D.concrete(nLo, 'number', curDestVal.provenance, curDestVal.labels)
-          : D.interval(nLo, nHi, curDestVal.provenance, curDestVal.labels, nInt);
-        if (curDestVal.assumptionIds && curDestVal.assumptionIds.length > 0) {
-          cand = D.withAssumptionIds(cand, curDestVal.assumptionIds);
-        }
-        if (curDestVal.sanitizedFor && curDestVal.sanitizedFor.size > 0 && cand.labels && cand.labels.size > 0) {
-          cand = D.withSanitizedFor(cand, curDestVal.sanitizedFor);
-        }
-        if (D.leq(cand, curDestVal, db) && !D.leq(curDestVal, cand, db)) {
-          state = D.refineReg(state, ins.dest, cand);
-          state = refineClosureCellIfRead(state, defs, ins.dest, cand);
+    propagateBlockSiblings(blk, 0, true);
+    const entryBlk = blocks instanceof Map && blocks.size > 0 ? blocks.values().next().value : null;
+    if (entryBlk && entryBlk !== blk && !(Array.isArray(entryBlk.preds) && entryBlk.preds.length > 0) &&
+        Array.isArray(entryBlk.instructions)) {
+      let defIdx = -1;
+      for (let ii = 0; ii < entryBlk.instructions.length; ii++) {
+        if (entryBlk.instructions[ii] && entryBlk.instructions[ii].dest === curReg) {
+          defIdx = ii;
+          break;
         }
       }
+      if (defIdx >= 0) propagateBlockSiblings(entryBlk, defIdx + 1, false);
     }
   }
 

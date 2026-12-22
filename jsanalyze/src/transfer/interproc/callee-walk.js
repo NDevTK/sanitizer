@@ -716,7 +716,7 @@ async function runCalleeWalkAndFixpoint(args) {
       (ctx.epochs.promise || 0) === preEp.promiseEpoch &&
       !D.overlayGetRaw(rawPreCallHeap, calleeEnvCellId)) {
     const envSeenVals = new Set();
-    const envSeenCells = new Set();
+    const envSeenCellObjs = new Set();
     let envEscapes = false;
     const scanForEnvEscape = (rootVal, heapForScan) => {
       if (envEscapes || !rootVal) return;
@@ -761,14 +761,27 @@ async function runCalleeWalkAndFixpoint(args) {
           if (v.rejectionValue) st.push(v.rejectionValue);
         }
         const oid = (v.kind === D.V.OBJECT && v.objId) ? v.objId : (v.fnCell || v.domCell || (v._promiseBox && v._promiseBox.objId) || null);
-        if (oid && oid !== calleeEnvCellId && heapForScan && !envSeenCells.has(oid)) {
-          envSeenCells.add(oid);
+        if (oid && oid !== calleeEnvCellId && heapForScan) {
           const c = D.overlayGetRaw(heapForScan, oid);
-          if (c) {
-            for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
-              const m = c[D.CELL_VALUE_MAPS[mi]];
-              if (!m) continue;
-              for (const fk in m) st.push(m[fk]);
+          if (c && !envSeenCellObjs.has(c)) {
+            // Any cell identical to its frozen `rawPreCallHeap` snapshot cannot
+            // hold `calleeEnvCellId` (absent from `rawPreCallHeap`), and every
+            // mutated pre-call cell is scanned by `scanHeapDeltaForEnv`.
+            const preC = D.overlayGetRaw(rawPreCallHeap, oid);
+            if (c !== preC) {
+              envSeenCellObjs.add(c);
+              for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+                const mName = D.CELL_VALUE_MAPS[mi];
+                const m = c[mName];
+                if (!m) continue;
+                const prevM = preC && preC[mName];
+                if (m === prevM) continue;
+                for (const fk in m) {
+                  const fv = m[fk];
+                  if (prevM && prevM[fk] === fv) continue;
+                  st.push(fv);
+                }
+              }
             }
           }
         }
@@ -780,19 +793,25 @@ async function runCalleeWalkAndFixpoint(args) {
       for (const dk of dKeys) {
         if (dk === calleeEnvCellId) continue;
         const c = D.overlayGetRaw(h, dk);
-        if (!c) continue;
+        if (!c || envSeenCellObjs.has(c)) continue;
+        const preC = D.overlayGetRaw(rawPreCallHeap, dk);
+        if (c === preC) continue;
         // Only cells that existed pre-call or are global/dom/builtin/env can
         // escape directly without being referenced from return/thrown values.
         const directlyEscapes = dk.startsWith('builtin:') || dk.startsWith('dom:') || dk.startsWith('env:') ||
-          D.overlayGetRaw(rawPreCallHeap, dk) !== undefined;
+          preC !== undefined;
         if (!directlyEscapes) continue;
-        if (envSeenCells.has(dk)) continue;
-        envSeenCells.add(dk);
+        envSeenCellObjs.add(c);
         for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
-          const m = c[D.CELL_VALUE_MAPS[mi]];
+          const mName = D.CELL_VALUE_MAPS[mi];
+          const m = c[mName];
           if (!m) continue;
+          const prevM = preC && preC[mName];
+          if (m === prevM) continue;
           for (const fk in m) {
-            scanForEnvEscape(m[fk], h);
+            const fv = m[fk];
+            if (prevM && prevM[fk] === fv) continue;
+            scanForEnvEscape(fv, h);
             if (envEscapes) return;
           }
         }
@@ -1223,12 +1242,14 @@ async function runCalleeWalkAndFixpoint(args) {
       }
     }
   }
+  // Safe even when `ctx.walk.inRecPass1 > 0`: every `exactFlowOnly` summary is
+  // stamped with `ctx.epochs.recRollback`, which `rollbackCtxForRecPass`
+  // increments whenever any pass rolls back `ctx.taintFlows` / `taintEscapes`.
   const exactNoOpFlowReplay = !!(
     flowsAfter !== flowsBefore &&
     flowsChangedAfter === flowsChangedBefore &&
     taintEscapesAfter === taintEscapesBefore &&
-    innerHtmlAfter === innerHtmlBefore &&
-    !ctx.walk.inRecPass1
+    innerHtmlAfter === innerHtmlBefore
   );
   storeCallSummary({
     isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
