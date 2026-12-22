@@ -1,0 +1,995 @@
+#!/usr/bin/env node
+// benchmark-precision-recall.js — labelled precision/recall/audit benchmark
+// for jsanalyze and its security consumers.
+//
+//   node jsanalyze/scripts/benchmark-precision-recall.js [--json] [--verbose] [--corpus]
+//
+// Measures:
+//   - TP / FP / FN / TN, Precision, Recall, F1 on vulnerable/patched pairs
+//     across OWASP DOM-XSS, language/interproc, prototype pollution, and
+//     async/event/storage flows.
+//   - Per-value opaque-call assumption linkage (Review §2.1): ensures sink
+//     values affected by unknown calls (return values, mutated object args,
+//     and callbacks of opaque callees) carry `opaque-call` assumption IDs,
+//     while untouched sibling objects do not.
+//   - Security consumer contracts (Review §2.2 & §2.3): `dom-convert`
+//     allowlist runtime sanitization and `csp-derive` taint warnings.
+//   - Runtime (total & per-category) and peak RSS.
+//
+// Exits non-zero if any regression occurs (FP > 0, FN > 0, partial > 0 on
+// core cases, or any audit/consumer check fails).
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const api = require('../src/index.js');
+const cspDerive = require('../consumers/csp-derive.js');
+const domConvert = require('../consumers/dom-convert.js');
+const taintReport = require('../consumers/taint-report.js');
+
+const { REASONS } = api;
+
+// ---------------------------------------------------------------------------
+// 1. Labelled TP / TN vulnerability pairs
+// ---------------------------------------------------------------------------
+
+const FLOW_CASES = [
+  // --- OWASP DOM-XSS Core Sinks & Sources ---
+  {
+    id: 'dom-xss-hash-innerhtml',
+    category: 'dom-xss',
+    expectedVuln: true,
+    code: `
+      document.getElementById('out').innerHTML = location.hash.slice(1);
+    `,
+  },
+  {
+    id: 'dom-xss-hash-textcontent',
+    category: 'dom-xss',
+    expectedVuln: false,
+    code: `
+      document.getElementById('out').textContent = location.hash.slice(1);
+    `,
+  },
+  {
+    id: 'dom-xss-search-eval',
+    category: 'dom-xss',
+    expectedVuln: true,
+    code: `
+      const code = new URLSearchParams(location.search).get('code') || '';
+      eval(code);
+    `,
+  },
+  {
+    id: 'dom-xss-search-parseint',
+    category: 'dom-xss',
+    expectedVuln: false,
+    code: `
+      const n = parseInt(new URLSearchParams(location.search).get('id'), 10);
+      document.getElementById('out').innerHTML = '<span>' + n + '</span>';
+    `,
+  },
+  {
+    id: 'dom-xss-dead-branch',
+    category: 'dom-xss',
+    expectedVuln: false,
+    code: `
+      if (false) {
+        document.getElementById('out').innerHTML = location.hash;
+      }
+    `,
+  },
+  {
+    id: 'dom-xss-overwritten',
+    category: 'dom-xss',
+    expectedVuln: false,
+    code: `
+      let x = location.hash;
+      x = '<b>safe</b>';
+      document.getElementById('out').innerHTML = x;
+    `,
+  },
+  {
+    id: 'dom-xss-href-javascript',
+    category: 'dom-xss',
+    expectedVuln: true,
+    code: `
+      const a = document.createElement('a');
+      a.href = new URLSearchParams(location.search).get('next') || '';
+      document.body.appendChild(a);
+    `,
+  },
+  {
+    id: 'dom-xss-href-html-schema-id',
+    category: 'dom-xss',
+    expectedVuln: true,
+    options: { inputType: 'html' },
+    code: `
+      <!doctype html>
+      <a id="link">go</a>
+      <script>
+        document.getElementById('link').href = new URLSearchParams(location.search).get('next') || '';
+      </script>
+    `,
+  },
+  {
+    id: 'dom-xss-href-https-prefix',
+    category: 'dom-xss',
+    expectedVuln: false,
+    code: `
+      const q = new URLSearchParams(location.search).get('q') || '';
+      const a = document.createElement('a');
+      a.href = 'https://example.com/search?q=' + encodeURIComponent(q);
+      document.body.appendChild(a);
+    `,
+  },
+  {
+    id: 'dom-xss-href-url-allowlist',
+    category: 'dom-xss',
+    expectedVuln: false,
+    code: `
+      const raw = new URLSearchParams(location.search).get('next') || '';
+      const u = new URL(raw, location.origin);
+      if (u.protocol === 'https:') {
+        const a = document.createElement('a');
+        a.href = u.href;
+        document.body.appendChild(a);
+      }
+    `,
+  },
+  {
+    id: 'dom-xss-href-url-denylist-bypass',
+    category: 'dom-xss',
+    expectedVuln: true,
+    code: `
+      const raw = new URLSearchParams(location.search).get('next') || '';
+      const u = new URL(raw, location.origin);
+      if (u.protocol !== 'http:') {
+        const a = document.createElement('a');
+        a.href = u.href;
+        document.body.appendChild(a);
+      }
+    `,
+  },
+  {
+    id: 'dom-xss-script-src',
+    category: 'dom-xss',
+    expectedVuln: true,
+    code: `
+      const s = document.createElement('script');
+      s.src = new URLSearchParams(location.search).get('plugin') || '';
+      document.body.appendChild(s);
+    `,
+  },
+  {
+    id: 'dom-xss-iframe-srcdoc',
+    category: 'dom-xss',
+    expectedVuln: true,
+    code: `
+      const f = document.createElement('iframe');
+      f.srcdoc = '<p>' + (new URLSearchParams(location.search).get('msg') || '') + '</p>';
+      document.body.appendChild(f);
+    `,
+  },
+
+  // --- Language / Interprocedural / Data-Structure Precision ---
+  {
+    id: 'lang-object-dynamic-key-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      const q = new URLSearchParams(location.search).get('v') || '';
+      const k = 'bio';
+      const box = {};
+      box[k] = q;
+      document.getElementById('out').innerHTML = box.bio;
+    `,
+  },
+  {
+    id: 'lang-object-sibling-field-tn',
+    category: 'language',
+    expectedVuln: false,
+    code: `
+      const q = new URLSearchParams(location.search).get('v') || '';
+      const box = { bad: q, good: 'hello' };
+      document.getElementById('out').innerHTML = box.good;
+    `,
+  },
+  {
+    id: 'lang-map-tainted-roundtrip-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      const q = new URLSearchParams(location.search).get('v') || '';
+      const m = new Map();
+      m.set('bio', q);
+      document.getElementById('out').innerHTML = m.get('bio') || '';
+    `,
+  },
+  {
+    id: 'lang-map-literal-roundtrip-tn',
+    category: 'language',
+    expectedVuln: false,
+    code: `
+      const q = new URLSearchParams(location.search).get('v') || '';
+      const m = new Map();
+      m.set('bio', q);
+      m.set('theme', 'dark');
+      document.getElementById('out').innerHTML = m.get('theme') || '';
+    `,
+  },
+  {
+    id: 'lang-array-map-join-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      const q = new URLSearchParams(location.search).get('item') || '';
+      const html = ['static', q].map(x => '<li>' + x + '</li>').join('');
+      document.getElementById('out').innerHTML = html;
+    `,
+  },
+  {
+    id: 'lang-loop-accum-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      const items = [new URLSearchParams(location.search).get('a') || '', 'ok'];
+      let out = '';
+      for (let i = 0; i < items.length; i++) {
+        out += '<span>' + items[i] + '</span>';
+      }
+      document.getElementById('out').innerHTML = out;
+    `,
+  },
+  {
+    id: 'lang-class-closure-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      class Renderer {
+        constructor(el) { this.el = el; }
+        render(fn) { this.el.innerHTML = fn(); }
+      }
+      const bio = new URLSearchParams(location.search).get('bio') || '';
+      const r = new Renderer(document.getElementById('out'));
+      r.render(() => '<div>' + bio + '</div>');
+    `,
+  },
+  {
+    id: 'lang-recursion-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      function flatten(node) {
+        if (typeof node === 'string') return node;
+        return flatten(node.child);
+      }
+      const bio = new URLSearchParams(location.search).get('bio') || '';
+      document.getElementById('out').innerHTML = flatten({ child: { child: bio } });
+    `,
+  },
+  {
+    id: 'lang-regex-html-escape-tn',
+    category: 'language',
+    expectedVuln: false,
+    code: `
+      const bio = new URLSearchParams(location.search).get('bio') || '';
+      const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+      const esc = bio.replace(/[&<>"']/g, c => map[c]);
+      document.getElementById('out').innerHTML = '<p>' + esc + '</p>';
+    `,
+  },
+  {
+    id: 'lang-regex-escape-attr-breakout-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      const bio = new URLSearchParams(location.search).get('bio') || '';
+      const esc = bio.replace(/[<>]/g, '');
+      document.getElementById('out').innerHTML = '<img src="x" alt="' + esc + '">';
+    `,
+  },
+  {
+    id: 'lang-regex-alnum-guard-tn',
+    category: 'language',
+    expectedVuln: false,
+    code: `
+      const slug = new URLSearchParams(location.search).get('slug') || '';
+      if (/^[a-z0-9_-]+$/i.test(slug)) {
+        document.getElementById('out').innerHTML = '<span>' + slug + '</span>';
+      }
+    `,
+  },
+  {
+    id: 'lang-regex-stateful-global-tp',
+    category: 'language',
+    expectedVuln: true,
+    code: `
+      const bio = new URLSearchParams(location.search).get('bio') || '';
+      const re = /[&<>"']/g;
+      if (!re.test(bio)) {
+        document.getElementById('out').innerHTML = bio;
+      }
+    `,
+  },
+
+  // --- Prototype Pollution Vulnerable / Patched CVE-Style Pairs ---
+  {
+    id: 'pp-deep-extend-vuln',
+    category: 'proto-pollution',
+    expectedVuln: true,
+    options: { z3: false },
+    code: `
+      function extend(target, src) {
+        for (const k in src) {
+          const v = src[k];
+          if (v && typeof v === 'object') {
+            if (!target[k] || typeof target[k] !== 'object') target[k] = {};
+            extend(target[k], v);
+          } else {
+            target[k] = v;
+          }
+        }
+        return target;
+      }
+      const raw = new URLSearchParams(location.search).get('p') || '{}';
+      extend({}, JSON.parse(raw));
+      document.getElementById('out').innerHTML = ({}).polluted || '';
+    `,
+  },
+  {
+    id: 'pp-deep-extend-patched',
+    category: 'proto-pollution',
+    expectedVuln: false,
+    options: { z3: false },
+    code: `
+      function extend(target, src) {
+        for (const k in src) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          const v = src[k];
+          if (v && typeof v === 'object') {
+            if (!target[k] || typeof target[k] !== 'object') target[k] = {};
+            extend(target[k], v);
+          } else {
+            target[k] = v;
+          }
+        }
+        return target;
+      }
+      const raw = new URLSearchParams(location.search).get('p') || '{}';
+      extend({}, JSON.parse(raw));
+      document.getElementById('out').innerHTML = ({}).polluted || '';
+    `,
+  },
+  {
+    id: 'pp-set-path-vuln',
+    category: 'proto-pollution',
+    expectedVuln: true,
+    options: { z3: false },
+    code: `
+      function setPath(obj, path, val) {
+        if (typeof path === 'string') return setPath(obj, path.split('.'), val);
+        const head = path[0];
+        if (path.length === 1) { obj[head] = val; return; }
+        if (obj[head] === undefined) obj[head] = {};
+        return setPath(obj[head], path.slice(1), val);
+      }
+      const p = new URLSearchParams(location.search);
+      setPath({}, p.get('path') || 'a.b', p.get('val') || '');
+      document.getElementById('out').innerHTML = ({}).polluted || '';
+    `,
+  },
+  {
+    id: 'pp-set-path-patched',
+    category: 'proto-pollution',
+    expectedVuln: false,
+    options: { z3: false },
+    code: `
+      function setPath(obj, path, val) {
+        if (typeof path === 'string') return setPath(obj, path.split('.'), val);
+        const head = path[0];
+        if (head === '__proto__' || head === 'constructor' || head === 'prototype') return;
+        if (path.length === 1) { obj[head] = val; return; }
+        if (!Object.prototype.hasOwnProperty.call(obj, head) || typeof obj[head] !== 'object') {
+          obj[head] = {};
+        }
+        return setPath(obj[head], path.slice(1), val);
+      }
+      const p = new URLSearchParams(location.search);
+      setPath({}, p.get('path') || 'a.b', p.get('val') || '');
+      document.getElementById('out').innerHTML = ({}).polluted || '';
+    `,
+  },
+  {
+    id: 'pp-reflect-proto-guard-patched',
+    category: 'proto-pollution',
+    expectedVuln: false,
+    options: { z3: false },
+    code: `
+      const p = new URLSearchParams(location.search);
+      const k1 = p.get('k1') || 'a';
+      const k2 = p.get('k2') || 'b';
+      const val = p.get('val') || '';
+      const root = {};
+      const step = root[k1];
+      if (step && typeof step === 'object') {
+        if (step === Reflect.getPrototypeOf({})) throw new Error('blocked');
+        step[k2] = val;
+      }
+      document.getElementById('out').innerHTML = ({}).polluted || '';
+    `,
+  },
+  {
+    id: 'pp-minified-isplainobject-vuln',
+    category: 'proto-pollution',
+    expectedVuln: true,
+    options: { z3: false },
+    code: `
+      var o = Object.prototype.toString;
+      var r = Object.getPrototypeOf;
+      var v = Object.prototype.hasOwnProperty;
+      var a = v.toString;
+      var l = a.call(Object);
+      var k = {
+        isPlainObject: function (e) {
+          var t, n;
+          return !(!e || "[object Object]" !== o.call(e)) &&
+            (!(t = r(e)) || "function" == typeof (n = v.call(t, "constructor") && t.constructor) && a.call(n) === l);
+        }
+      };
+      function ext() {
+        var e, t, n, rv, i, ob, dst = arguments[0] || {}, s = 1, u = arguments.length, deep = false;
+        "boolean" == typeof dst && (deep = dst, dst = arguments[s] || {}, s++);
+        "object" == typeof dst || "function" == typeof dst || (dst = {});
+        for (; s < u; s++) {
+          if (null != (e = arguments[s])) {
+            for (t in e) {
+              rv = e[t];
+              if (dst !== rv) {
+                if (deep && rv && (k.isPlainObject(rv) || (i = Array.isArray(rv)))) {
+                  n = dst[t];
+                  ob = i && !Array.isArray(n) ? [] : i || k.isPlainObject(n) ? n : {};
+                  i = false;
+                  dst[t] = ext(deep, ob, rv);
+                } else if (void 0 !== rv) {
+                  dst[t] = rv;
+                }
+              }
+            }
+          }
+        }
+        return dst;
+      }
+      var raw = new URLSearchParams(location.search).get("p") || "{}";
+      ext(true, {}, JSON.parse(raw));
+      document.getElementById("out").innerHTML = ({}).polluted || "";
+    `,
+  },
+  {
+    id: 'pp-minified-isplainobject-patched',
+    category: 'proto-pollution',
+    expectedVuln: false,
+    options: { z3: false },
+    code: `
+      var o = Object.prototype.toString;
+      var r = Object.getPrototypeOf;
+      var v = Object.prototype.hasOwnProperty;
+      var a = v.toString;
+      var l = a.call(Object);
+      var k = {
+        isPlainObject: function (e) {
+          var t, n;
+          return !(!e || "[object Object]" !== o.call(e)) &&
+            (!(t = r(e)) || "function" == typeof (n = v.call(t, "constructor") && t.constructor) && a.call(n) === l);
+        }
+      };
+      function ext() {
+        var e, t, n, rv, i, ob, dst = arguments[0] || {}, s = 1, u = arguments.length, deep = false;
+        "boolean" == typeof dst && (deep = dst, dst = arguments[s] || {}, s++);
+        "object" == typeof dst || "function" == typeof dst || (dst = {});
+        for (; s < u; s++) {
+          if (null != (e = arguments[s])) {
+            for (t in e) {
+              rv = e[t];
+              if ("__proto__" !== t && dst !== rv) {
+                if (deep && rv && (k.isPlainObject(rv) || (i = Array.isArray(rv)))) {
+                  n = dst[t];
+                  ob = i && !Array.isArray(n) ? [] : i || k.isPlainObject(n) ? n : {};
+                  i = false;
+                  dst[t] = ext(deep, ob, rv);
+                } else if (void 0 !== rv) {
+                  dst[t] = rv;
+                }
+              }
+            }
+          }
+        }
+        return dst;
+      }
+      var raw = new URLSearchParams(location.search).get("p") || "{}";
+      ext(true, {}, JSON.parse(raw));
+      document.getElementById("out").innerHTML = ({}).polluted || "";
+    `,
+  },
+  {
+    id: 'pp-null-proto-dict-patched',
+    category: 'proto-pollution',
+    expectedVuln: false,
+    options: { z3: false },
+    code: `
+      const p = new URLSearchParams(location.search);
+      const k1 = p.get('k1') || 'a';
+      const k2 = p.get('k2') || 'b';
+      const val = p.get('val') || '';
+      const dict = Object.create(null);
+      if (!dict[k1]) dict[k1] = Object.create(null);
+      dict[k1][k2] = val;
+      document.getElementById('out').innerHTML = ({}).polluted || '';
+    `,
+  },
+
+  // --- Async / Messaging / DOM Event / Storage Flows ---
+  {
+    id: 'async-promise-then-tp',
+    category: 'async-events',
+    expectedVuln: true,
+    code: `
+      const q = new URLSearchParams(location.search).get('msg') || '';
+      Promise.resolve(q).then(v => {
+        document.getElementById('out').innerHTML = v;
+      });
+    `,
+  },
+  {
+    id: 'async-await-textcontent-tn',
+    category: 'async-events',
+    expectedVuln: false,
+    code: `
+      async function run() {
+        const q = new URLSearchParams(location.search).get('msg') || '';
+        const v = await Promise.resolve(q);
+        document.getElementById('out').textContent = v;
+      }
+      run();
+    `,
+  },
+  {
+    id: 'async-postmessage-no-origin-tp',
+    category: 'async-events',
+    expectedVuln: true,
+    code: `
+      window.addEventListener('message', function (e) {
+        document.getElementById('out').innerHTML = e.data;
+      });
+    `,
+  },
+  {
+    id: 'async-postmessage-origin-check-tn',
+    category: 'async-events',
+    expectedVuln: false,
+    code: `
+      window.addEventListener('message', function (e) {
+        if (e.origin === location.origin) {
+          document.getElementById('out').innerHTML = e.data;
+        }
+      });
+    `,
+  },
+  {
+    id: 'async-storage-read-tp',
+    category: 'async-events',
+    expectedVuln: true,
+    code: `
+      document.getElementById('out').innerHTML = localStorage.getItem('note') || '';
+    `,
+  },
+  {
+    id: 'async-click-handler-tp',
+    category: 'async-events',
+    expectedVuln: true,
+    code: `
+      document.getElementById('btn').addEventListener('click', function () {
+        document.getElementById('out').innerHTML = location.hash.slice(1);
+      });
+    `,
+  },
+  {
+    id: 'async-fetch-response-tp',
+    category: 'async-events',
+    expectedVuln: true,
+    code: `
+      const id = new URLSearchParams(location.search).get('id') || '';
+      fetch('/api/item?id=' + encodeURIComponent(id))
+        .then(r => r.text())
+        .then(html => { document.getElementById('out').innerHTML = html; });
+    `,
+  },
+  {
+    id: 'async-fetch-textcontent-tn',
+    category: 'async-events',
+    expectedVuln: false,
+    code: `
+      const id = new URLSearchParams(location.search).get('id') || '';
+      fetch('/api/item?id=' + encodeURIComponent(id))
+        .then(r => r.text())
+        .then(text => { document.getElementById('out').textContent = text; });
+    `,
+  },
+];
+
+// ---------------------------------------------------------------------------
+// 2. Per-value opaque-call assumption linkage checks (Review §2.1)
+// ---------------------------------------------------------------------------
+
+const AUDIT_CASES = [
+  {
+    id: 'audit-opaque-return',
+    code: `
+      var o = unknownFn(location.hash);
+      document.body.innerHTML = o.x;
+    `,
+    check(trace) {
+      const opqIds = new Set(trace.assumptions.filter(a => a.reason === REASONS.OPAQUE_CALL).map(a => a.id));
+      const site = trace.innerHtmlAssignments[0];
+      if (!site || !site.value) return 'missing innerHtmlAssignments[0]';
+      const hasOpq = (site.value.assumptionIds || []).some(id => opqIds.has(id));
+      if (!hasOpq) return 'sink value missing opaque-call assumptionId';
+      if (trace.taintFlows.length < 1) return 'expected >= 1 taintFlow for returned opaque value';
+      return null;
+    },
+  },
+  {
+    id: 'audit-opaque-mutated-arg',
+    code: `
+      var o = {};
+      unknownFn(o, location.hash);
+      document.body.innerHTML = o.x;
+    `,
+    check(trace) {
+      const opqIds = new Set(trace.assumptions.filter(a => a.reason === REASONS.OPAQUE_CALL).map(a => a.id));
+      const site = trace.innerHtmlAssignments[0];
+      if (!site || !site.value) return 'missing innerHtmlAssignments[0]';
+      const hasOpq = (site.value.assumptionIds || []).some(id => opqIds.has(id));
+      if (!hasOpq) return 'mutated arg field o.x missing opaque-call assumptionId';
+      return null;
+    },
+  },
+  {
+    id: 'audit-opaque-callback',
+    code: `
+      lib.on('message', function (e) {
+        document.body.innerHTML = e.data;
+      });
+    `,
+    check(trace) {
+      const opqIds = new Set(trace.assumptions.filter(a => a.reason === REASONS.OPAQUE_CALL).map(a => a.id));
+      const site = trace.innerHtmlAssignments[0];
+      if (!site || !site.value) return 'missing innerHtmlAssignments[0]';
+      const hasOpq = (site.value.assumptionIds || []).some(id => opqIds.has(id));
+      if (!hasOpq) return 'opaque-callee callback param e.data missing opaque-call assumptionId';
+      return null;
+    },
+  },
+  {
+    id: 'audit-opaque-clean-sibling',
+    code: `
+      var a = {};
+      var b = { x: 'safe' };
+      unknownFn(a, location.hash);
+      document.body.innerHTML = b.x;
+    `,
+    check(trace) {
+      const opqIds = new Set(trace.assumptions.filter(a => a.reason === REASONS.OPAQUE_CALL).map(a => a.id));
+      const site = trace.innerHtmlAssignments[0];
+      if (!site || !site.value) return 'missing innerHtmlAssignments[0]';
+      if (trace.taintFlows.length !== 0) return 'expected 0 taintFlows for untouched sibling b.x';
+      const hasOpq = (site.value.assumptionIds || []).some(id => opqIds.has(id));
+      if (hasOpq) return 'untouched sibling b.x spuriously received opaque-call assumptionId';
+      return null;
+    },
+  },
+];
+
+// ---------------------------------------------------------------------------
+// 3. Consumer security contract checks (Review §2.2 & §2.3)
+// ---------------------------------------------------------------------------
+
+const CONSUMER_CASES = [
+  {
+    id: 'consumer-csp-taint-warning',
+    async run() {
+      const res = await cspDerive.derive(`
+        const s = document.createElement('script');
+        s.src = new URLSearchParams(location.search).get('src') || '';
+        document.body.appendChild(s);
+      `);
+      const warn = Array.isArray(res.warnings) &&
+        res.warnings.find(w => w && w.code === 'tainted-csp-directive' && w.directive === 'script-src');
+      if (!warn) {
+        return 'expected csp-derive tainted-csp-directive warning for attacker-controlled script.src';
+      }
+      return null;
+    },
+  },
+  {
+    id: 'consumer-dom-convert-allowlist-urls',
+    async run() {
+      const dangerous = ['javascript:alert(1)', 'blob:https://example.com/1', 'data:text/html,<b>x</b>', 'vbscript:msgbox(1)'];
+      for (const u of dangerous) {
+        if (!domConvert.isDangerousStaticUrl(u)) return 'expected isDangerousStaticUrl to reject ' + u;
+      }
+      const safe = ['https://example.com/a', '/relative/path', '#section', 'mailto:user@example.com'];
+      for (const u of safe) {
+        if (domConvert.isDangerousStaticUrl(u)) return 'expected isDangerousStaticUrl to allow ' + u;
+      }
+      const htmlHelper = domConvert.RUNTIME_HELPERS && domConvert.RUNTIME_HELPERS.html;
+      if (!htmlHelper || typeof htmlHelper.code !== 'string' || !htmlHelper.code.includes('var TAGS=mk(')) {
+        return 'missing allowlist TAGS in RUNTIME_HELPERS.html.code';
+      }
+      const urlHelper = domConvert.RUNTIME_HELPERS && domConvert.RUNTIME_HELPERS.url;
+      if (!urlHelper || typeof urlHelper.code !== 'string') {
+        return 'missing RUNTIME_HELPERS.url.code';
+      }
+      const vm = require('vm');
+      const safeUrlFn = vm.runInNewContext('(' + urlHelper.code.replace(/%NAME%/g, '__safeUrl') + ')');
+      for (const u of dangerous) {
+        if (safeUrlFn(u) !== undefined) return 'expected __safeUrl(' + u + ') === undefined';
+      }
+      if (safeUrlFn('https://example.com/a') !== 'https://example.com/a') {
+        return 'expected __safeUrl to preserve https URL';
+      }
+      const navHelper = domConvert.RUNTIME_HELPERS && domConvert.RUNTIME_HELPERS.nav;
+      if (!navHelper || typeof navHelper.code !== 'string') {
+        return 'missing RUNTIME_HELPERS.nav.code';
+      }
+      const safeNavFn = vm.runInNewContext(
+        '(' + navHelper.code.replace(/%NAME%/g, '__safeNav').replace(/%EXTRA%/g, '') + ')',
+        { URL, location: { href: 'https://example.com/' } }
+      );
+      for (const u of dangerous) {
+        if (safeNavFn(u) !== undefined) return 'expected __safeNav(' + u + ') === undefined';
+      }
+      if (safeNavFn('https://example.com/a') !== 'https://example.com/a') {
+        return 'expected __safeNav to preserve https URL';
+      }
+      const out = await domConvert.convertJsFile(`
+        var o = {};
+        unknownFn(o, location.hash);
+        document.getElementById('out').innerHTML = o.html;
+      `);
+      if (!out || (!out.includes('__jsaHtml') && !out.includes('textContent'))) {
+        return 'expected domConvert.convertJsFile to rewrite dynamic innerHTML safely';
+      }
+      return null;
+    },
+  },
+  {
+    id: 'consumer-taint-report-summary',
+    async run() {
+      const rep = await taintReport.analyze(`
+        document.getElementById('out').innerHTML = location.hash.slice(1);
+      `);
+      if (!rep || !Array.isArray(rep.flows) || rep.flows.length !== 1) {
+        return 'expected taintReport.analyze to emit 1 flow';
+      }
+      return null;
+    },
+  },
+];
+
+// ---------------------------------------------------------------------------
+// 4. Optional cached real-world corpus scale checks (--corpus)
+// ---------------------------------------------------------------------------
+
+const CORPUS_CASES = [
+  {
+    id: 'corpus-jquery-3.7.1-html-sink',
+    bundle: 'jquery.min.js',
+    snippet: '\n$("#out").html(location.hash.slice(1));\n',
+    expectedMinFlows: 1,
+    allowPartial: true,
+    budget: { timeoutMs: 30000 },
+  },
+  {
+    id: 'corpus-lodash-4.17.21-escape-tn',
+    bundle: 'lodash.min.js',
+    snippet: '\nvar bio = new URLSearchParams(location.search).get("bio") || "";\ndocument.getElementById("out").innerHTML = _.escape(bio);\n',
+    expectedMaxFlows: 0,
+    allowPartial: true,
+    budget: { timeoutMs: 30000 },
+  },
+];
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+function fmtPct(n) {
+  return (n * 100).toFixed(1) + '%';
+}
+
+async function main() {
+  const args = new Set(process.argv.slice(2));
+  const wantJson = args.has('--json');
+  const verbose = args.has('--verbose');
+  const wantCorpus = args.has('--corpus');
+
+  const tStart = Date.now();
+  let tp = 0, fp = 0, fn = 0, tn = 0, partialCount = 0;
+  let peakRssBytes = process.memoryUsage().rss;
+  const flowResults = [];
+  const byCategory = Object.create(null);
+
+  for (const c of FLOW_CASES) {
+    const t0 = Date.now();
+    const trace = await api.analyze(c.code, c.options || {});
+    const ms = Date.now() - t0;
+    const rss = process.memoryUsage().rss;
+    if (rss > peakRssBytes) peakRssBytes = rss;
+    const detected = trace.taintFlows.length > 0;
+    const outcome = c.expectedVuln
+      ? (detected ? 'TP' : 'FN')
+      : (detected ? 'FP' : 'TN');
+    if (outcome === 'TP') tp++;
+    else if (outcome === 'FP') fp++;
+    else if (outcome === 'FN') fn++;
+    else tn++;
+    if (trace.partial) partialCount++;
+
+    if (!byCategory[c.category]) {
+      byCategory[c.category] = { tp: 0, fp: 0, fn: 0, tn: 0, ms: 0 };
+    }
+    byCategory[c.category][outcome.toLowerCase()]++;
+    byCategory[c.category].ms += ms;
+
+    const entry = {
+      id: c.id,
+      category: c.category,
+      expectedVuln: c.expectedVuln,
+      detected,
+      flows: trace.taintFlows.length,
+      partial: !!trace.partial,
+      outcome,
+      ms,
+    };
+    flowResults.push(entry);
+    if (!wantJson && (verbose || outcome === 'FP' || outcome === 'FN' || trace.partial)) {
+      console.log(
+        outcome.padEnd(4) + c.id.padEnd(40) +
+        ('flows=' + trace.taintFlows.length).padEnd(10) +
+        (trace.partial ? 'PARTIAL ' : '        ') +
+        ms + ' ms'
+      );
+    }
+  }
+
+  const auditResults = [];
+  let auditFailures = 0;
+  for (const c of AUDIT_CASES) {
+    const t0 = Date.now();
+    const trace = await api.analyze(c.code, { z3: false });
+    const ms = Date.now() - t0;
+    const err = c.check(trace);
+    if (err) auditFailures++;
+    auditResults.push({ id: c.id, ok: !err, error: err, ms });
+    if (!wantJson && (verbose || err)) {
+      console.log((err ? 'FAIL' : 'OK  ') + ' ' + c.id.padEnd(40) + ms + ' ms' + (err ? ' — ' + err : ''));
+    }
+  }
+
+  const consumerResults = [];
+  let consumerFailures = 0;
+  for (const c of CONSUMER_CASES) {
+    const t0 = Date.now();
+    const err = await c.run();
+    const ms = Date.now() - t0;
+    if (err) consumerFailures++;
+    consumerResults.push({ id: c.id, ok: !err, error: err, ms });
+    if (!wantJson && (verbose || err)) {
+      console.log((err ? 'FAIL' : 'OK  ') + ' ' + c.id.padEnd(40) + ms + ' ms' + (err ? ' — ' + err : ''));
+    }
+  }
+
+  const corpusResults = [];
+  let corpusFailures = 0;
+  if (wantCorpus) {
+    const cacheDir = path.join(__dirname, '..', '.corpus');
+    for (const c of CORPUS_CASES) {
+      const p = path.join(cacheDir, c.bundle);
+      if (!fs.existsSync(p)) {
+        corpusResults.push({ id: c.id, skipped: true, reason: 'bundle not cached' });
+        if (!wantJson) console.log('SKIP ' + c.id + ' (not cached in jsanalyze/.corpus/)');
+        continue;
+      }
+      const code = fs.readFileSync(p, 'utf8') + c.snippet;
+      const t0 = Date.now();
+      const trace = await api.analyze(code, { z3: false, budget: c.budget });
+      const ms = Date.now() - t0;
+      const rss = process.memoryUsage().rss;
+      if (rss > peakRssBytes) peakRssBytes = rss;
+      let err = null;
+      if (c.expectedMinFlows != null && trace.taintFlows.length < c.expectedMinFlows) {
+        err = 'expected >= ' + c.expectedMinFlows + ' flows, got ' + trace.taintFlows.length;
+      }
+      if (c.expectedMaxFlows != null && trace.taintFlows.length > c.expectedMaxFlows) {
+        err = 'expected <= ' + c.expectedMaxFlows + ' flows, got ' + trace.taintFlows.length;
+      }
+      if (!c.allowPartial && trace.partial) {
+        err = (err ? err + '; ' : '') + 'unexpected partial=true';
+      }
+      if (err) corpusFailures++;
+      corpusResults.push({
+        id: c.id,
+        ok: !err,
+        error: err,
+        flows: trace.taintFlows.length,
+        partial: !!trace.partial,
+        ms,
+      });
+      if (!wantJson) {
+        console.log(
+          (err ? 'FAIL' : 'OK  ') + ' ' + c.id.padEnd(40) +
+          ('flows=' + trace.taintFlows.length).padEnd(10) +
+          (trace.partial ? 'PARTIAL ' : 'FULL    ') +
+          ms + ' ms' + (err ? ' — ' + err : '')
+        );
+      }
+    }
+  }
+
+  const totalMs = Date.now() - tStart;
+  const precision = (tp + fp) > 0 ? tp / (tp + fp) : 1;
+  const recall = (tp + fn) > 0 ? tp / (tp + fn) : 1;
+  const f1 = (precision + recall) > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+  const peakRssMb = Math.round(peakRssBytes / (1024 * 1024));
+
+  const summary = {
+    totalCases: FLOW_CASES.length,
+    tp, fp, fn, tn,
+    precision,
+    recall,
+    f1,
+    partialCount,
+    auditPassed: AUDIT_CASES.length - auditFailures,
+    auditTotal: AUDIT_CASES.length,
+    consumerPassed: CONSUMER_CASES.length - consumerFailures,
+    consumerTotal: CONSUMER_CASES.length,
+    totalMs,
+    peakRssMb,
+    byCategory,
+  };
+
+  if (wantJson) {
+    console.log(JSON.stringify({ summary, flowResults, auditResults, consumerResults, corpusResults }, null, 2));
+  } else {
+    console.log('\nPrecision/Recall Benchmark Summary');
+    console.log('----------------------------------');
+    console.log(
+      'Flows:     TP=' + tp + '  FP=' + fp + '  FN=' + fn + '  TN=' + tn +
+      '  (Precision=' + fmtPct(precision) + ', Recall=' + fmtPct(recall) + ', F1=' + fmtPct(f1) + ')'
+    );
+    console.log('Partial:   ' + partialCount + '/' + FLOW_CASES.length);
+    console.log('Audit:     ' + summary.auditPassed + '/' + summary.auditTotal + ' opaque-call linkage checks passed');
+    console.log('Consumers: ' + summary.consumerPassed + '/' + summary.consumerTotal + ' security contract checks passed');
+    console.log('Runtime:   ' + totalMs + ' ms  |  Peak RSS: ' + peakRssMb + ' MB');
+    console.log('By category:');
+    for (const cat of Object.keys(byCategory)) {
+      const s = byCategory[cat];
+      console.log(
+        '  ' + cat.padEnd(18) +
+        'TP=' + String(s.tp).padEnd(4) +
+        'FP=' + String(s.fp).padEnd(4) +
+        'FN=' + String(s.fn).padEnd(4) +
+        'TN=' + String(s.tn).padEnd(4) +
+        s.ms + ' ms'
+      );
+    }
+  }
+
+  const ok = fp === 0 && fn === 0 && partialCount === 0 &&
+    auditFailures === 0 && consumerFailures === 0 && corpusFailures === 0;
+  process.exit(ok ? 0 : 1);
+}
+
+main();

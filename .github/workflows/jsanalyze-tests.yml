@@ -22,6 +22,8 @@ jobs:
       # jsanalyze and its tests have no npm dependencies; nothing to install.
       - name: Run jsanalyze test harness
         run: node jsanalyze/test/run.js
+      - name: Run labelled precision/recall & audit benchmark
+        run: node jsanalyze/scripts/benchmark-precision-recall.js
       - name: Parse real-world bundles
         run: node jsanalyze/scripts/check-corpus.js
       - name: Rebuild browser bundle (sanity check)
