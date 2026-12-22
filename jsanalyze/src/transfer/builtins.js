@@ -10,7 +10,11 @@ const TDB = require('../typedb.js');
 const BOUNDS = require('../bounds.js');
 const { REASONS } = require('../assumptions.js');
 const { createCoreBuiltins } = require('./builtins/core.js');
-const { createArrayBuiltins } = require('./builtins/array.js');
+const { createArrayHelpers } = require('./builtins/array-helpers.js');
+const { createArrayBinaryBuiltins } = require('./builtins/array-binary.js');
+const { createArrayMethods } = require('./builtins/array-methods.js');
+const { createArrayIterBuiltins } = require('./builtins/array-iter.js');
+const { createArrayStatics } = require('./builtins/array-statics.js');
 const { createObjectDescriptors } = require('./builtins/object-descriptors.js');
 const { createObjectKeysEntries } = require('./builtins/object-keys.js');
 const { createObjectProtoMeta } = require('./builtins/object-proto.js');
@@ -27,8 +31,8 @@ function decodeUriSafe(raw, isComponent) { return SMT.decodePercentUtf8(raw, !is
 
 function createBuiltins(deps) {
   const {
-    resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
-    propLookupForVariant, isDefinitelyNotCallable,
+    hasOwn, resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
+    propLookupForVariant, isDefinitelyNotCallable, isArrayCell, inspectArrayCell,
   } = deps;
   const baseDeps = Object.assign(Object.create(deps), {
     decodeBase64Strict,
@@ -38,13 +42,53 @@ function createBuiltins(deps) {
 
   const _web = createWebBuiltins(baseDeps);
   const _core = createCoreBuiltins(baseDeps);
-  const _array = createArrayBuiltins(baseDeps);
+  const _arrayHelpers = createArrayHelpers(baseDeps);
+  const _arrayBinary = createArrayBinaryBuiltins(baseDeps, _arrayHelpers);
+  const _arrayMethods = createArrayMethods(baseDeps, _arrayHelpers);
+  const _arrayIter = createArrayIterBuiltins(baseDeps, _arrayHelpers);
+  const _arrayStatics = createArrayStatics(baseDeps, _arrayHelpers);
   const _objDesc = createObjectDescriptors(baseDeps);
   const _objKeys = createObjectKeysEntries(baseDeps, _objDesc);
   const _objProto = createObjectProtoMeta(baseDeps, _objDesc);
   const _objReflect = createObjectReflectProto(baseDeps, _objDesc, _objProto);
   const _collections = createCollectionBuiltins(baseDeps);
   const _stringRegexp = createStringRegexpBuiltins(baseDeps);
+
+  async function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
+    const binRes = await _arrayBinary.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+    if (binRes !== null) return binRes;
+    const cell = D.overlayGet(state.heap, tv.objId);
+    if (cell && cell.kind === 'Proxy') {
+      const proxyRes = await _arrayHelpers.handleProxyArray(
+        ctx, state, instr, tv, effectiveArgs, loc, weak, m, handleArrayInstances
+      );
+      if (proxyRes !== null) return proxyRes;
+    }
+    const arrCell = (tv.objId === 'builtin:Array.prototype' && (!cell || (cell.kind !== 'Array' && cell.kind !== 'Proxy')))
+      ? Object.freeze(Object.assign(
+          cell ? Object.assign({}, cell) : { origin: null },
+          {
+            kind: 'Array',
+            typeName: 'Array',
+            fields: (cell && cell.fields && hasOwn(cell.fields, 'length'))
+              ? cell.fields
+              : Object.freeze(Object.assign(Object.create(null), cell && cell.fields, {
+                  length: D.concrete(0, 'number', loc),
+                })),
+          }
+        ))
+      : cell;
+    if (!isArrayCell(tv, arrCell)) return null;
+    if (tv.objId === 'builtin:Array.prototype' && ctx && _arrayHelpers.PROXY_ARRAY_MUTATE_METHODS.has(m)) {
+      ctx.tamper.builtinProtoTouched = true;
+    }
+    const info = inspectArrayCell(arrCell);
+    const mutWeak = weak || !!arrCell.isSummary;
+    const r1 = await _arrayMethods.handle(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
+    if (r1 !== null) return r1;
+    return await _arrayIter.handleArray(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
+  }
 
   async function handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
@@ -59,7 +103,7 @@ function createBuiltins(deps) {
 
   const handlers = [
     _core.handleFunctionAndPromise,
-    _array.handleInstances,
+    handleArrayInstances,
     handleObjectReflectAndProto,
     _collections.handleDefaultIterators,
     _collections.handleGroupBy,
@@ -67,11 +111,11 @@ function createBuiltins(deps) {
     _collections.handleInstances,
     _web.handleInstances,
     _core.handleStatics,
-    _array.handleStatics,
+    _arrayStatics.handle,
     _web.handleStatics,
     _core.handlePrimitives,
     _stringRegexp.handle,
-    _array.handleOpaqueIter,
+    _arrayIter.handleOpaque,
   ];
 
   async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, weak) {
@@ -277,7 +321,7 @@ function createBuiltins(deps) {
     };
     let loopVariants = variants;
     ctx._instrThrew = false;
-    const coalesced = await _array.coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, instr.methodName);
+    const coalesced = await _arrayIter.coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, instr.methodName);
     const hasCoalesced = !!coalesced;
     if (coalesced) {
       anyHandled = true;
