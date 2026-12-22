@@ -420,12 +420,15 @@ Variant merging at a block obeys three rules:
    spawning a fresh variant per iteration count. Forward-edge
    variants stay distinct.
 
-3. **Bounded path-partition coalescing (`MAX_BLOCK_VARIANTS`)**:
-   when a non-exact block bucket reaches `MAX_BLOCK_VARIANTS`
-   simultaneous variants (preventing $2^N$ explosion across
-   independent sequential branches), the incoming variant is
-   coalesced into its closest neighbor (`joinStates` on acyclic
-   merge blocks to preserve tight intervals/OneOf sets;
+3. **Bounded exact unrolling & path-partition coalescing (`MAX_EXACT_LOOP_ITERATIONS`, `MAX_BLOCK_VARIANTS`)**:
+   structurally finite exact loops (`for..in`, exact array/string
+   loops, shrinking-string loops) unroll up to
+   `MAX_EXACT_LOOP_ITERATIONS` before switching to widening (raising
+   `loop-widening`), and when a non-exact block bucket reaches
+   `MAX_BLOCK_VARIANTS` simultaneous variants (preventing $2^N$
+   explosion across independent sequential branches), the incoming
+   variant is coalesced into its closest neighbor (`joinStates` on
+   acyclic merge blocks to preserve tight intervals/OneOf sets;
    `widenStates` inside cycles) and raises an explicit
    `loop-widening` assumption naming `MAX_BLOCK_VARIANTS`.
 
@@ -441,6 +444,7 @@ Iteration order & termination: CFG blocks are ordered by iterative
 **Bourdoncle Weak Topological Ordering (WTO)** and popped from an
 $O(\log N)$ binary min-heap so inner loops stabilize before outer
 exits. Per-block variant counts are bounded by `MAX_BLOCK_VARIANTS`,
+exact loop unrolling is bounded by `MAX_EXACT_LOOP_ITERATIONS`,
 loop back-edges widen to finite height, promise/callback fixpoints
 widen across outer passes, and `DEFAULT_ANALYSIS_TIMEOUT_MS`
 (configurable or disableable via `options.budget`) provides an

@@ -41,10 +41,11 @@ src/ir.js + src/ir/              Typed SSA IR + CFG (`ops`, `scope`, `control-fl
   │                               `classes-modules`, `expr`)
   ▼
 src/worklist.js + src/worklist/  Iterative B4 multi-variant fixpoint (`liveness`,
-  │  → worklist/refine/*          6-file strictly acyclic refinement DAG)
+  │  ├── cfg-analysis, variants, exit-summary, loop-exit-narrow
+  │  └── worklist/refine/*        6-file strictly acyclic refinement DAG
   │  → src/transfer.js            Capability-scoped `TransferRegistry` (audited SCCs):
   │    ├── transfer/primitives.js Bottom-layer TypeDB, Promise, throw & escape helpers
-  │    ├── transfer/frame-env.js  Explicit per-frame dynamic state (push/pop)
+  │    ├── transfer/frame-env.js  Explicit per-frame dynamic state on sealed `ctx.frame` (push/pop)
   │    ├── transfer/effects.js    Transitive EffectSummary + epoch snapshots
   │    ├── transfer/operators.js  Pure JS/abstract/SMT operators
   │    ├── transfer/eval-ops.js   Key enumeration, ToPrimitive, instanceof, BinOp/UnOp
@@ -59,9 +60,9 @@ src/worklist.js + src/worklist/  Iterative B4 multi-variant fixpoint (`liveness`
   │    ├── transfer/construct-es.js ECMAScript built-in constructors (TypedArray/Map/Set/Promise/Proxy/Error)
   │    ├── transfer/construct-web.js Web-API built-in constructors (Blob/URL/Request/Response/Headers/FormData)
   │    └── transfer/builtins.js   Dispatcher over flat per-domain handlers:
-  │        └── builtins/{core,array-*,object-*,collections,web,string-regexp}.js
-  │  → src/domain.js + src/domain/ Acyclic stack: `hamt` → `product` → `value` →
-  │                                `heap` → `state` (zero dependency cycles)
+  │        └── builtins/{core,array-*,object-*,collections,web,string-*}.js
+  │  → src/domain.js + src/domain/ Acyclic stack: `hamt` → `product` → `value-{core,order,*,refine}` →
+  │                                `heap` → `dyn-idx` → `state` → `state-merge` (zero cycles)
   │  → src/default-typedb.js + src/node-typedb.js
   │                                Deep-frozen browser & opt-in Node.js TypeDBs + `extendTypeDB` / `createTypeDB`
   │  → src/smt.js + src/smt-guards.js + src/z3.js
@@ -375,19 +376,24 @@ jsanalyze/
 │   │   ├── positional-facts.js Pure positional HTML/URL summary merge & lattice order
 │   │   ├── hamt.js            Persistent 32-way bitmap-indexed HAMT overlays (`O(log_32 N)`)
 │   │   ├── product.js         Declarative 29-facet `SEMANTIC_FACETS` + covariant `typeNames`
-│   │   ├── value.js           Value lattice, constructors, refiners, join/widen/leq
+│   │   ├── value-core.js      Value constructors, metadata, fingerprinting & truthiness
+│   │   ├── value-order.js     Value partial order (`leq`) & equivalence (`equals`)
+│   │   ├── value.js           Value lattice combinators (`disjunct`, `join`, `widen`)
+│   │   ├── value-refine.js    Value-level branch & type refinement
 │   │   ├── heap.js            Field-sensitive heap cells with disjoint compartments & denotation
-│   │   └── state.js           `State` lattice, path algebra, `dynIdx` & `liveStateSubsumes`
+│   │   ├── dyn-idx.js         Dynamic computed-index (`state.dynIdx`) stability & lattice ops
+│   │   ├── state.js           `State` construction, mutators, path algebra & state join/widen/leq
+│   │   └── state-merge.js     Precision-preserving variant merging, `liveStateSubsumes` & similarity
 │   ├── pipeline/
 │   │   ├── prepare.js         Input normalization, HTML extraction, external & ES import plan, `trace.units`
-│   │   ├── context.js         Canonical `AnalysisContext` schema & factory
+│   │   ├── context.js         Sealed `AnalysisContext` factory (frozen `config`/`outputs`, 13 sealed subsystems)
 │   │   ├── schedule.js        Whole-program callback fixpoint & heap GC
 │   │   └── finalize.js        Complete `ValueView.projectValue` projection & Z3 post-pass
 │   ├── transfer.js            Core IR instruction dispatcher & scoped `TransferRegistry`
 │   ├── transfer/
 │   │   ├── primitives.js      Bottom-layer TypeDB, Promise, throw & escape helpers
 │   │   ├── cells.js           Lower-layer heap cell writers, collection predicates & DOM pool
-│   │   ├── frame-env.js       Explicit per-frame dynamic state push/pop (`withFrameEnv`)
+│   │   ├── frame-env.js       Explicit per-frame dynamic state push/pop over sealed `ctx.frame`
 │   │   ├── effects.js         Transitive per-function `EffectSummary` & `snapshotEpochs`
 │   │   ├── eval-ops.js        Key enumeration, ToPrimitive, instanceof, BinOp/UnOp
 │   │   ├── typedb-calls.js    TypeDB call returns, writes & taint escapes
@@ -410,13 +416,18 @@ jsanalyze/
 │   │       │                  Object.*, Reflect.*, Proxy.revocable, Object.prototype.*
 │   │       ├── collections.js Map, WeakMap, Set, WeakSet, Generator
 │   │       ├── web.js         URL, URLSearchParams, Headers, FormData, DOMParser, Channels
-│   │       └── string-regexp.js String.prototype, String.raw, RegExp.prototype
+│   │       └── string-{regexp-helpers,replace,match,regexp}.js
+│   │                          String.prototype, String.raw & RegExp.prototype handlers
 │   ├── value-view.js          Exhaustive public `ValueView` (`query.value`) & `projectValue`
 │   ├── worklist.js            Iterative B4 multi-variant Bourdoncle-WTO fixpoint driver
 │   ├── worklist/
 │   │   ├── liveness.js        SSA defs, backwards liveness, control-relevance, Bourdoncle WTO & phi baking
+│   │   ├── cfg-analysis.js    Static per-function CFG analysis, exact-array loops, guards & thresholds
+│   │   ├── variants.js        Per-block variant insertion, coalescing, widening & state tagging
+│   │   ├── exit-summary.js    Exit-variant collection, boolean predicate splits & `fnMayBe`
+│   │   ├── loop-exit-narrow.js Post-loop narrowing for array-validation & char-scanner loops
 │   │   └── refine.js          Branch condition refinement facade over `worklist/refine/*` (6-file DAG)
-│   ├── bounds.js              Single canonical home of all 13 named analysis/solver bounds
+│   ├── bounds.js              Single canonical home of all 14 named analysis/solver bounds
 │   ├── external.js            Shared browser fetch + Node `node_modules`/`package.json#imports` external loader
 │   ├── json-safe.js           Catch-free iterative RFC 8259 JSON parser
 │   ├── typedb.js              TypeDB schema, lookup & immutable `extendTypeDB`/`createTypeDB`
@@ -459,13 +470,13 @@ jsanalyze/
 │   └── z3-solver/             Vendored Z3 5.5.0 WASM + self-contained browser.esm.js
 ├── scripts/
 │   ├── build-bundle.js        Bundles src/ (+ consumers/, or `--core-only`) into browser IIFE
-│   ├── benchmark-precision-recall.js Labelled DOM-XSS / security benchmark gate
+│   ├── benchmark-precision-recall.js Labelled DOM-XSS / security benchmark gate (`--corpus` for real libraries)
 │   └── check-corpus.js        Real-world JS corpus parser validation
 ├── browser-bundle.js          Self-contained browser IIFE (`globalThis.Jsanalyze`)
 ├── test/
 │   ├── run.js                 Zero-dependency test runner (1,500+ tests)
 │   ├── no-caps.test.js        Enforces catch-free, cap-free engine invariants
-│   ├── architecture-boundary.test.js  Enforces D11.1 boundary, acyclic graph, exports & modularity
+│   ├── architecture-boundary.test.js  Enforces D11.1 boundary, acyclic graph, sealed `ctx`, exports & modularity
 │   ├── architecture-design.test.js    Verifies HAMT, ValueView, EffectSummary, SmtSolver, TypeDB, EditTree, immutability
 │   └── *.test.js              Unit, integration, precision & browser-bridge E2E tests
 └── docs/
@@ -501,8 +512,9 @@ No external JS parser script is required.
 # Run the full test suite (no npm install required)
 node jsanalyze/test/run.js
 
-# Run the precision/recall security benchmark gate
+# Run the precision/recall security benchmark gate (+ real-library HTML bootstrap corpus)
 node jsanalyze/scripts/benchmark-precision-recall.js
+node jsanalyze/scripts/benchmark-precision-recall.js --corpus
 
 # Rebuild the browser bundle after editing src/ or consumers/
 node jsanalyze/scripts/build-bundle.js

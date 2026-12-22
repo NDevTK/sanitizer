@@ -666,12 +666,13 @@ engine walks exhaustively instead.
 
 **When raised.** A loop header's back-edge variants were
 pointwise-joined into a single widened variant instead of
-kept as distinct per-iteration variants, or a non-exact CFG
-block bucket exceeded `MAX_BLOCK_VARIANTS` and coalesced
-variants. This keeps loop and multi-branch analysis finite
-(a 1000-iter counter loop or $N$ independent branches would
-otherwise explode); with widening/coalescing it converges in
-milliseconds.
+kept as distinct per-iteration variants, a structurally finite
+exact loop exceeded `MAX_EXACT_LOOP_ITERATIONS` and switched to
+widening, or a non-exact CFG block bucket exceeded
+`MAX_BLOCK_VARIANTS` and coalesced variants. This keeps loop and
+multi-branch analysis finite (a 1000-iter counter loop or $N$
+independent branches would otherwise explode); with
+widening/coalescing it converges in milliseconds.
 
 **Severity.** `precision`. The widened variant is an
 OVER-approximation of every iteration's actual state, so
