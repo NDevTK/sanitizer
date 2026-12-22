@@ -268,7 +268,11 @@ function createSetProp(deps, hooks) {
           if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
             const chain = resolveProxyChain(newState, variant, 'set');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+              if (variants.length === 1) {
+                return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+              }
+              newState = markMayThrow(newState);
+              continue;
             }
             if (chain.revoked) newState = markMayThrow(newState);
             const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
@@ -479,7 +483,11 @@ function createSetProp(deps, hooks) {
         if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
           const chain = resolveProxyChain(newState, variant, 'set');
           if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+            if (variants.length === 1) {
+              return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+            }
+            newState = markMayThrow(newState);
+            continue;
           }
           if (chain.revoked) newState = markMayThrow(newState);
           const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
@@ -493,7 +501,11 @@ function createSetProp(deps, hooks) {
           if (propName === '__proto__' && chain.traps.length === 0) {
             const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
             if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
-              return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+              if (variants.length === 1) {
+                return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+              }
+              newState = markMayThrow(newState);
+              continue;
             }
             if (protoChain.revoked) newState = markMayThrow(newState);
             const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);

@@ -32,6 +32,7 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       const pMeta = Object.create(null);
       pMeta.proxyTarget = pTarget;
       pMeta.proxyHandler = pHandler;
+      pMeta.revoked = D.concrete(false, 'boolean', loc);
       state = writeHeapCell(state, proxyId, Object.freeze({
         kind: 'Proxy',
         fields: Object.freeze(Object.create(null)),
@@ -100,7 +101,10 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               }
               return propLookupForVariant(ctx, state, tgtObj, lookupInstr, loc);
             };
-            for (const tgt of D.disjunctVariants(target)) {
+            const tVars = D.disjunctVariants(target);
+            let anyRevokedDefThrow = false;
+            let anyVariantSucceeded = false;
+            for (const tgt of tVars) {
               if (isDefPrimitive(tgt)) continue;
               const effRcv = hasReceiver ? receiverVal : tgt;
               if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
@@ -108,8 +112,14 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
                 if (tc && tc.kind === 'Proxy') {
                   const chain = resolveProxyChain(state, tgt, 'get');
                   if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                    return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    if (tVars.length === 1) {
+                      return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    }
+                    anyRevokedDefThrow = true;
+                    state = markMayThrow(state);
+                    continue;
                   }
+                  anyVariantSucceeded = true;
                   if (chain.revoked) state = markMayThrow(state);
                   for (const tr of chain.traps) {
                     const trapRcv = hasReceiver ? receiverVal : tr.proxy;
@@ -126,8 +136,12 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
                   continue;
                 }
               }
+              anyVariantSucceeded = true;
               const v = await readOne(tgt, effRcv);
               joined = joined ? D.join(joined, v, ctx.typeDB) : v;
+            }
+            if (!anyVariantSucceeded && anyRevokedDefThrow) {
+              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
           }
           return { state, value: joined || D.concrete(undefined, undefined, loc) };
@@ -391,7 +405,11 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
           if (tc.kind === 'Proxy') {
             const chain = resolveProxyChain(state, target, 'setPrototypeOf');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              if (!isMultiTarget) {
+                return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              state = markMayThrow(state);
+              continue;
             }
             if (chain.revoked) state = markMayThrow(state);
             for (const tr of chain.traps) {
@@ -467,7 +485,11 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
           if (tc.kind === 'Proxy') {
             const chain = resolveProxyChain(state, tgt, 'preventExtensions');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              if (!multiTop) {
+                return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+              }
+              state = markMayThrow(state);
+              continue;
             }
             if (chain.revoked) state = markMayThrow(state);
             for (const tr of chain.traps) {

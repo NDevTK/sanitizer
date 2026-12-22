@@ -1731,7 +1731,12 @@ function createInterproc(deps) {
     const effArgs = bound.args;
     const fwdCallOpts = (callOpts && effArgs.length === args.length) ? callOpts : null;
     if (effCallee && effCallee._proxyRevokeTarget) {
-      state = writeHeapMeta(state, effCallee._proxyRevokeTarget, 'revoked', D.concrete(true, 'boolean', loc));
+      const rPid = effCallee._proxyRevokeTarget;
+      const rCell = D.overlayGet(state.heap, rPid);
+      const nextRev = (rCell && rCell.isSummary)
+        ? D.join(D.cellMeta(rCell, 'revoked') || D.concrete(false, 'boolean', loc), D.concrete(true, 'boolean', loc))
+        : D.concrete(true, 'boolean', loc);
+      state = writeHeapMeta(state, rPid, 'revoked', nextRev);
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
     if (effCallee && effCallee.kind === D.V.OBJECT && effCallee.objId) {

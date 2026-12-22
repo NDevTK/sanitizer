@@ -136,7 +136,10 @@ function createDeleteProp(deps) {
     if (cell && cell.kind === 'Proxy') {
       const chain = resolveProxyChain(state, objVal, 'deleteProperty');
       if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-        return { state: markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+        if (!weak) {
+          return { state: markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+        }
+        return { state: markMayThrow(state), result: D.bottom() };
       }
       if (chain.revoked) state = markMayThrow(state);
       const multi = weak || (chain.traps.length + chain.targets.length > 1);
@@ -278,8 +281,12 @@ function createDeleteProp(deps) {
           if (vc && vc.kind === 'Proxy') {
             const chain = resolveProxyChain(nextState, v, 'deleteProperty');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
-              return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+              if (variants.length === 1) {
+                const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
+                return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+              }
+              nextState = markMayThrow(nextState);
+              continue;
             }
             if (chain.revoked) nextState = markMayThrow(nextState);
             for (const tr of chain.traps) {

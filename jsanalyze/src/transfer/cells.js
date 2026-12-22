@@ -838,18 +838,84 @@ function createCells(deps) {
     return at < 0 ? cell : cell.slice(0, at) + 'getElementById(' + m[1] + ')';
   }
 
-  function isRevokedProxy(cell) {
+  function proxyRevokedKind(cell) {
     const rev = D.cellMeta(cell, 'revoked');
-    return !!(rev && rev.kind === D.V.CONCRETE && rev.value === true);
+    if (!rev || rev.kind === D.V.BOTTOM) return 'no';
+    if (rev.kind === D.V.CONCRETE) return rev.value === true ? 'definite' : 'no';
+    if (rev.kind === D.V.ONE_OF && Array.isArray(rev.values)) {
+      const hasTrue = rev.values.includes(true);
+      const hasFalse = rev.values.includes(false);
+      if (hasTrue && !hasFalse) return 'definite';
+      if (hasTrue) return 'may';
+      return 'no';
+    }
+    return 'may';
   }
 
-  function getProxyTrap(state, handlerVal, trapName) {
-    if (!handlerVal || handlerVal.kind !== D.V.OBJECT || !handlerVal.objId) return null;
-    const hc = D.overlayGet(state.heap, handlerVal.objId);
-    if (!hc || !hc.fields) return null;
-    const trap = hc.fields[trapName];
-    return (trap && trap.kind !== D.V.BOTTOM &&
-      !(trap.kind === D.V.CONCRETE && trap.value == null)) ? trap : null;
+  function isRevokedProxy(cell) {
+    return proxyRevokedKind(cell) === 'definite';
+  }
+
+  function getProxyTrapInfo(state, handlerVal, trapName) {
+    if (!handlerVal || handlerVal.kind !== D.V.OBJECT || !handlerVal.objId) {
+      return { trap: null, mayFallThrough: true };
+    }
+    const visited = new Set();
+    const queue = [handlerVal.objId];
+    let trapAcc = null;
+    let mayFallThrough = false;
+    while (queue.length > 0) {
+      const hid = queue.shift();
+      if (!hid || visited.has(hid)) continue;
+      visited.add(hid);
+      const hc = D.overlayGet(state.heap, hid);
+      if (!hc) {
+        if (hid !== 'builtin:Object.prototype') mayFallThrough = true;
+        continue;
+      }
+      if (hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, trapName)) {
+        const raw = hc.fields[trapName];
+        const maybeAbs = !!(hc.maybeAbsentFields && hc.maybeAbsentFields.has(trapName));
+        if (maybeAbs) mayFallThrough = true;
+        if (raw && raw.kind !== D.V.BOTTOM) {
+          for (const tv of D.disjunctVariants(raw)) {
+            if (!tv || tv.kind === D.V.BOTTOM) continue;
+            if (tv.kind === D.V.CONCRETE && tv.value == null) {
+              mayFallThrough = true;
+            } else if (tv.kind === D.V.TOP || (tv.kind === D.V.OPAQUE && !tv.typeName)) {
+              mayFallThrough = true;
+              trapAcc = trapAcc ? D.join(trapAcc, tv) : tv;
+            } else {
+              trapAcc = trapAcc ? D.join(trapAcc, tv) : tv;
+            }
+          }
+        } else {
+          mayFallThrough = true;
+        }
+        continue;
+      }
+      const cw = D.cellMeta(hc, 'computedWrite');
+      if (cw && cw.kind !== D.V.BOTTOM) {
+        mayFallThrough = true;
+        for (const tv of D.disjunctVariants(cw)) {
+          if (tv && (tv.kind === D.V.CLOSURE || tv.kind === D.V.BOUND_METHOD || tv.boundCall)) {
+            trapAcc = trapAcc ? D.join(trapAcc, tv) : tv;
+          }
+        }
+      }
+      const protos = D.cellProtos(hc);
+      if (protos.length > 0) {
+        for (let pi = 0; pi < protos.length; pi++) {
+          if (protos[pi] === null) mayFallThrough = true;
+          else if (protos[pi] === 'builtin:Object.prototype') mayFallThrough = true;
+          else if (!visited.has(protos[pi])) queue.push(protos[pi]);
+        }
+        if (hc.protoUnknown) mayFallThrough = true;
+      } else {
+        mayFallThrough = true;
+      }
+    }
+    return { trap: trapAcc, mayFallThrough };
   }
 
   // Strictly iterative, cycle-safe Proxy chain resolver.
@@ -870,20 +936,33 @@ function createCells(deps) {
         const cell = D.overlayGet(state.heap, cur.objId);
         if (cell && cell.kind === 'Proxy') {
           hadProxy = true;
-          if (isRevokedProxy(cell)) {
+          const rk = proxyRevokedKind(cell);
+          if (rk === 'definite') {
             revoked = true;
             continue;
           }
+          if (rk === 'may') revoked = true;
           if (seenProxies.has(cur.objId)) continue;
           seenProxies.add(cur.objId);
           const pTarget = D.cellMeta(cell, 'proxyTarget');
           const pHandler = D.cellMeta(cell, 'proxyHandler');
-          const trap = trapName ? getProxyTrap(state, pHandler, trapName) : null;
-          if (trap) {
-            traps.push({ trap, handler: pHandler, target: pTarget, proxy: cur });
-            continue;
+          let mayFallThrough = !trapName || !pHandler;
+          if (trapName && pHandler) {
+            const hVars = D.disjunctVariants(pHandler);
+            if (hVars.length === 0) {
+              mayFallThrough = true;
+            } else {
+              for (let hi = 0; hi < hVars.length; hi++) {
+                const hv = hVars[hi];
+                const info = getProxyTrapInfo(state, hv, trapName);
+                if (info.trap) {
+                  traps.push({ trap: info.trap, handler: hv, target: pTarget, proxy: cur });
+                }
+                if (info.mayFallThrough) mayFallThrough = true;
+              }
+            }
           }
-          if (pTarget) {
+          if (mayFallThrough && pTarget) {
             const pVars = D.disjunctVariants(pTarget);
             for (let i = pVars.length - 1; i >= 0; i--) {
               stack.push(pVars[i]);
@@ -1071,7 +1150,6 @@ function createCells(deps) {
     isCallableValue,
     isClosedShapeCell,
     isRevokedProxy,
-    getProxyTrap,
     resolveProxyChain,
     domAttrOfProp,
     domPropOfAttr,

@@ -1053,6 +1053,165 @@ const tests = [
         'standard built-in `in` checks must fold to definite true');
     },
   },
+  {
+    name: 'ecmascript: disjunct & prototype-inherited Proxy handlers dispatch traps without leaking raw target',
+    fn: async () => {
+      // Disjunct Proxy handler: both handlers define `get` returning safe text; target has tainted prop.
+      const tDisj = await analyze([
+        'var target = { secret: location.hash };',
+        'var h1 = { get: function() { return "safe1"; } };',
+        'var h2 = { get: function() { return "safe2"; } };',
+        'var p = new Proxy(target, location.search ? h1 : h2);',
+        'document.body.innerHTML = p.secret;',
+      ].join('\n'), { z3: false });
+      assertEqual(tDisj.partial, false);
+      assertEqual(tDisj.taintFlows.length, 0,
+        'disjunct Proxy handlers that both define `get` must not fall through to raw target');
+
+      // Disjunct Proxy handler where one handler omits `get` still falls through to target soundly.
+      const tFall = await analyze([
+        'var target = { secret: location.hash };',
+        'var h1 = { get: function() { return "safe1"; } };',
+        'var h2 = {};',
+        'var p = new Proxy(target, location.search ? h1 : h2);',
+        'document.body.innerHTML = p.secret;',
+      ].join('\n'), { z3: false });
+      assertEqual(tFall.partial, false);
+      assert(tFall.taintFlows.length >= 1,
+        'disjunct Proxy handler where one branch omits `get` must still fall through to target');
+
+      // Prototype-inherited Proxy trap must be dispatched.
+      const tProto = await analyze([
+        'var baseH = { get: function(t, k) { return location.hash; } };',
+        'var h = Object.create(baseH);',
+        'var p = new Proxy({ x: "safe" }, h);',
+        'document.body.innerHTML = p.x;',
+      ].join('\n'), { z3: false });
+      assertEqual(tProto.partial, false);
+      assert(tProto.taintFlows.length >= 1,
+        'Proxy handler inheriting `get` trap from its prototype must invoke the trap');
+    },
+  },
+  {
+    name: 'ecmascript: maybe-revoked and disjunct-revoked Proxy preserves live sibling variants',
+    fn: async () => {
+      // Disjunct containing one revoked Proxy and one live object must not definite-throw.
+      const tDisj = await analyze([
+        'var r = Proxy.revocable({ x: "a" }, {});',
+        'r.revoke();',
+        'var live = { x: location.hash };',
+        'var v = location.search ? r.proxy : live;',
+        'document.body.innerHTML = v.x;',
+      ].join('\n'), { z3: false });
+      assertEqual(tDisj.partial, false);
+      assert(tDisj.taintFlows.length >= 1,
+        'disjunct receiver with a revoked Proxy and a live object must preserve the live variant');
+
+      // Branch-conditionally revoked Proxy must remain live on the unrevoked path.
+      const tBranch = await analyze([
+        'var r = Proxy.revocable({ x: location.hash }, {});',
+        'if (location.search === "revoke") { r.revoke(); }',
+        'document.body.innerHTML = r.proxy.x;',
+      ].join('\n'), { z3: false });
+      assertEqual(tBranch.partial, false);
+      assert(tBranch.taintFlows.length >= 1,
+        'conditionally revoked Proxy must remain live along the non-revoking path');
+    },
+  },
+  {
+    name: 'ecmascript: Proxy strict equality distinctness and getPrototypeOf trap in instanceof',
+    fn: async () => {
+      // ECMA-262 §7.2.15: Proxy is never strictly equal to its target or another object.
+      const tEq = await analyze([
+        'var target = { safe: true };',
+        'var p = new Proxy(target, {});',
+        'var v = location.search ? p : target;',
+        'if (v === target && v === p) { document.body.innerHTML = location.hash; }',
+      ].join('\n'), { z3: false });
+      assertEqual(tEq.partial, false);
+      assertEqual(tEq.taintFlows.length, 0,
+        'Proxy strict equality narrowing must recognize Proxy !== target');
+
+      // ECMA-262 §7.3.20 / §10.5.1: instanceof invokes Proxy getPrototypeOf trap.
+      const tIo = await analyze([
+        'var p = new Proxy({ a: 1 }, { getPrototypeOf: function() { return Object.prototype; } });',
+        'if (p instanceof Promise) document.body.innerHTML = location.hash;',
+        'if (p instanceof Map) document.body.innerHTML = location.hash;',
+        'if (!(p instanceof Object)) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tIo.partial, false);
+      assertEqual(tIo.taintFlows.length, 0,
+        'Proxy with getPrototypeOf returning Object.prototype must be instanceof Object and not Promise/Map');
+    },
+  },
+  {
+    name: 'ecmascript: dynamic Object.getOwnPropertyDescriptor on Object.prototype, empty objects, and TypedArrays',
+    fn: async () => {
+      // Guarded key (!__proto__, !constructor) on Object.prototype has no accessor getter/setter.
+      const tGuarded = await analyze([
+        'var k = "" + location.hash;',
+        'if (k !== "__proto__" && k !== "constructor") {',
+        '  var d = Object.getOwnPropertyDescriptor(Object.prototype, k);',
+        '  if (d && (d.get || d.set)) document.body.innerHTML = location.hash;',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(tGuarded.partial, false);
+      assertEqual(tGuarded.taintFlows.length, 0,
+        'guarded dynamic gOPD on Object.prototype must not expose __proto__ accessor');
+
+      // Unguarded dynamic key on Object.prototype still exposes __proto__ accessor.
+      const tUnguarded = await analyze([
+        'var k = location.hash;',
+        'var d = Object.getOwnPropertyDescriptor(Object.prototype, k);',
+        'if (d && d.get) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tUnguarded.partial, false);
+      assert(tUnguarded.taintFlows.length >= 1,
+        'unguarded dynamic gOPD on Object.prototype must still surface __proto__ getter');
+
+      // Empty plain object and symbol key on untampered Object.prototype return undefined.
+      const tEmpty = await analyze([
+        'var d1 = Object.getOwnPropertyDescriptor({}, location.hash);',
+        'var d2 = Object.getOwnPropertyDescriptor(Object.prototype, Symbol.for("missing"));',
+        'if (d1 || d2) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tEmpty.partial, false);
+      assertEqual(tEmpty.taintFlows.length, 0,
+        'dynamic gOPD on empty object or missing Symbol on Object.prototype must return undefined');
+    },
+  },
+  {
+    name: 'ecmascript: primitive Opaque symbol reads resolve via built-in prototype chain and hasOwn wrapper refines jsonDecoded keys',
+    fn: async () => {
+      // ECMA-262 §7.3.2: primitive String has no own symbol properties.
+      const tSym = await analyze([
+        'var sym = Symbol.for("custom-tag");',
+        'var s = location.search;',
+        'if (s[sym]) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tSym.partial, false);
+      assertEqual(tSym.taintFlows.length, 0,
+        'reading an absent Symbol property on an Opaque String must evaluate to undefined');
+
+      // User hasOwnProperty wrapper with Map fallback narrows pure-ToPropertyKey jsonDecoded keys on plain objects.
+      const tHasOwn = await analyze([
+        'function hasKey(o, k) {',
+        '  return (o instanceof Map) ? o.has(k) : Object.prototype.hasOwnProperty.call(o, k);',
+        '}',
+        'var box = { safe: { v: 1 } };',
+        'var k = JSON.parse(location.hash.slice(1));',
+        'if (hasKey(box, k)) {',
+        '  var dst = { safe: {} };',
+        '  dst[k] = { polluted: location.search };',
+        '  var p = Object.getPrototypeOf(dst);',
+        '  if (p && p !== Object.prototype) document.body.innerHTML = p.polluted;',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(tHasOwn.partial, false);
+      assertEqual(tHasOwn.taintFlows.length, 0,
+        'hasOwn wrapper returning true on plain object without __proto__ must exclude __proto__ on jsonDecoded keys');
+    },
+  },
 ];
 
 module.exports = { tests };

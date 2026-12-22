@@ -206,6 +206,8 @@ function createGetProp(deps, hooks) {
     if (hasSpecial) {
       let joined = null;
       let newState = state;
+      let anyRevokedDefThrow = false;
+      let anyVariantSucceeded = false;
       for (const variant of variants) {
         const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
           ? D.overlayGet(newState.heap, variant.objId)
@@ -213,9 +215,15 @@ function createGetProp(deps, hooks) {
         if (propNs !== 'private' && vc && vc.kind === 'Proxy') {
           const chain = resolveProxyChain(newState, variant, 'get');
           if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-            return D.setReg(newState, instr.dest, D.bottom());
+            if (variants.length === 1) {
+              newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+              return D.setReg(newState, instr.dest, D.bottom());
+            }
+            anyRevokedDefThrow = true;
+            newState = markMayThrow(newState);
+            continue;
           }
+          anyVariantSucceeded = true;
           if (chain.revoked) newState = markMayThrow(newState);
           for (const tr of chain.traps) {
             const trapKey = propNs === 'symbol'
@@ -259,6 +267,7 @@ function createGetProp(deps, hooks) {
           }
           continue;
         }
+        anyVariantSucceeded = true;
         const getters = accessorClosures(newState, variant, 'get', instr.propName, propNs);
         if (getters.length > 0) {
           for (const getter of getters) {
@@ -284,6 +293,10 @@ function createGetProp(deps, hooks) {
             joined = joined ? D.join(joined, rv) : rv;
           }
         }
+      }
+      if (!anyVariantSucceeded && anyRevokedDefThrow) {
+        newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+        return D.setReg(newState, instr.dest, D.bottom());
       }
       return D.setReg(newState, instr.dest, joined || D.bottom());
     }
@@ -691,6 +704,19 @@ function createGetProp(deps, hooks) {
               }
               return D.concrete(undefined, undefined, loc);
             }
+          }
+          const isSinglePrimOpaque = !(obj.typeNames && obj.typeNames.size > 1) && (
+            obj.typeName === 'String' || obj.typeName === 'Number' ||
+            obj.typeName === 'Boolean' || obj.typeName === 'BigInt' || obj.typeName === 'Symbol'
+          );
+          if (isSinglePrimOpaque && instr.propName !== 'any' && !builtinProtoHasUnknownSymbol(state, obj.typeName)) {
+            if (obj.typeName === 'Symbol') {
+              if (instr.propName === 'toPrimitive') return D.opaque(obj.assumptionIds || [], 'Function', loc);
+              if (instr.propName === 'toStringTag') return D.concrete('Symbol', 'string', loc);
+            } else if (obj.typeName === 'BigInt' && instr.propName === 'toStringTag') {
+              return D.concrete('BigInt', 'string', loc);
+            }
+            return D.concrete(undefined, undefined, loc);
           }
         }
         const isJsonOrProtoSym = !!(obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated));

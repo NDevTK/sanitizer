@@ -706,21 +706,18 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           if (!same) kept.push(vv);
         } else if (strict) {
           if (isObj) {
-            const cell = (vv.kind === D.V.OBJECT && vv.objId && state.heap)
-              ? D.overlayGetStruct(state.heap, vv.objId) : null;
             const disjoint = vv.kind === D.V.CONCRETE || vv.kind === D.V.ONE_OF ||
               vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN ||
               vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD ||
-              (vv.kind === D.V.OBJECT && vv.objId && vv.objId !== singVal.objId && !(cell && cell.kind === 'Proxy')) ||
+              (vv.kind === D.V.OBJECT && vv.objId && vv.objId !== singVal.objId &&
+                !D.isDomCellKey(vv.objId) && !D.isDomCellKey(singVal.objId)) ||
               (vv.kind === D.V.OPAQUE && (vv.jsonDecoded || (vv.typeName && vv.typeName !== 'Object')));
             if (!disjoint) kept.push(vv);
           } else if (isFn) {
-            const cell = (vv.kind === D.V.OBJECT && vv.objId && state.heap)
-              ? D.overlayGetStruct(state.heap, vv.objId) : null;
             const disjoint = vv.kind === D.V.CONCRETE || vv.kind === D.V.ONE_OF ||
               vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN ||
               vv.kind === D.V.BOUND_METHOD ||
-              (vv.kind === D.V.OBJECT && !(cell && cell.kind === 'Proxy')) ||
+              vv.kind === D.V.OBJECT ||
               (vv.kind === D.V.CLOSURE && vv.fnCell && vv.fnCell !== singVal.fnCell) ||
               (vv.kind === D.V.OPAQUE && (vv.jsonDecoded || (vv.typeName && vv.typeName !== 'Function')));
             if (!disjoint) kept.push(vv);

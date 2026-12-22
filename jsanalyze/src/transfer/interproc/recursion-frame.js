@@ -70,8 +70,10 @@ function buildRecursionFrame(args) {
     const m = /^O:[^:]+:(i\d+|u\d+)/.exec(objId);
     return m ? m[1] : null;
   };
+  const calleeUsesThis = !!(effectSummaryOf(ctx, calleeFn).usesThis ||
+    calleeFn.thisReg != null || calleeFn.hasDirectEval || calleeFn.hasExplicitSuper);
   let objCtx = null;
-  if (thisValue && thisValue.kind === D.V.OBJECT && thisValue.objId) {
+  if (calleeUsesThis && thisValue && thisValue.kind === D.V.OBJECT && thisValue.objId) {
     objCtx = baseObjSite(thisValue.objId);
   }
   if (!objCtx && effArgsForCall && effArgsForCall.length > 0) {
@@ -499,7 +501,7 @@ function buildRecursionFrame(args) {
       }
     }
   };
-  if (thisValue) {
+  if (calleeUsesThis && thisValue) {
     collectArgIdentity(thisValue, -1);
     collectIntrinsicIds(thisValue, false, 1, '');
   }

@@ -1181,14 +1181,16 @@ function createEvalOps(deps) {
     return out;
   }
 
-  function evalProtoInstanceof(ctx, state, objVal, ctorVal, loc) {
-    if (!state || !state.heap || !objVal || !ctorVal) return null;
+  async function evalProtoInstanceof(ctx, state, objVal, ctorVal, loc, instr) {
+    if (!state || !state.heap || !objVal || !ctorVal) return { state, value: null };
     const db = ctx ? ctx.typeDB : null;
     const ctorVars = D.disjunctVariants(unwrapPromiseValue(ctorVal));
     const objVars = D.disjunctVariants(unwrapPromiseValue(objVal));
-    if (ctorVars.length === 0 || objVars.length === 0) return null;
-    // Expand any Proxy object variants via `resolveProxyChain(..., 'getPrototypeOf')`.
+    if (ctorVars.length === 0 || objVars.length === 0) return { state, value: null };
+    // Expand any Proxy object variants via `resolveProxyChain(..., 'getPrototypeOf')`,
+    // invoking live `getPrototypeOf` traps per ECMA-262 §7.3.20 / §10.5.1.
     const expandedObjs = [];
+    let anyRevokedDefThrow = false;
     for (let oi = 0; oi < objVars.length; oi++) {
       const ov = objVars[oi];
       if (!ov || ov.kind === D.V.BOTTOM) continue;
@@ -1196,17 +1198,55 @@ function createEvalOps(deps) {
         const c = D.overlayGetStruct(state.heap, ov.objId);
         if (c && c.kind === 'Proxy') {
           const chain = resolveProxyChain(state, ov, 'getPrototypeOf');
-          if (chain.revoked || chain.traps.length > 0 || chain.targets.length === 0) return null;
-          for (let ti = 0; ti < chain.targets.length; ti++) expandedObjs.push(chain.targets[ti]);
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            if (objVars.length === 1) {
+              state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+              return { state, value: D.bottom(), threw: true };
+            }
+            anyRevokedDefThrow = true;
+            state = markMayThrow(state);
+            continue;
+          }
+          if (chain.revoked) state = markMayThrow(state);
+          for (let ti = 0; ti < chain.traps.length; ti++) {
+            const tr = chain.traps[ti];
+            const r = await invokeCalleeValue(
+              ctx, state, instr || { _id: 'proxy_io_gpo' }, tr.trap, tr.handler, [tr.target], loc
+            );
+            state = r.state;
+            if (D.isDefiniteThrow(state)) {
+              if (objVars.length === 1 && chain.traps.length === 1 && chain.targets.length === 0) {
+                return { state, value: D.bottom(), threw: true };
+              }
+              continue;
+            }
+            const pVars = D.disjunctVariants(r.value);
+            if (pVars.length === 0) {
+              expandedObjs.push({ ov: D.opaque([], null, loc), isDirectProto: true });
+            } else {
+              for (let pi = 0; pi < pVars.length; pi++) {
+                const pv = pVars[pi];
+                if (!pv || pv.kind === D.V.BOTTOM) continue;
+                expandedObjs.push({ ov: pv, isDirectProto: true });
+              }
+            }
+          }
+          for (let ti = 0; ti < chain.targets.length; ti++) {
+            expandedObjs.push({ ov: chain.targets[ti], isDirectProto: false });
+          }
           continue;
         }
       }
-      expandedObjs.push(ov);
+      expandedObjs.push({ ov, isDirectProto: false });
+    }
+    if (expandedObjs.length === 0 && anyRevokedDefThrow) {
+      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return { state, value: D.bottom(), threw: true };
     }
     const isPrimOpaque = (tn) => (
       tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol'
     );
-    const evalPair = (ov, cv) => {
+    const evalPair = (ov, cv, isDirectProto) => {
       let targetProto = null;
       let targetClass = null;
       let targetProtoExtra = null;
@@ -1341,18 +1381,18 @@ function createEvalOps(deps) {
       if ((ov.kind === D.V.OBJECT && ov.objId) || (ov.kind === D.V.CLOSURE && ov.fnCell)) {
         const cellId = ov.kind === D.V.CLOSURE ? ov.fnCell : ov.objId;
         const cell = D.overlayGetStruct(state.heap, cellId);
-        if (!cell) return null;
+        if (!cell && !isDirectProto) return null;
         let matched = false;
         let anyUnknown = false;
-        if (targetClass && Array.isArray(cell.classChain) && cell.classChain.includes(targetClass)) {
+        if (!isDirectProto && cell && targetClass && Array.isArray(cell.classChain) && cell.classChain.includes(targetClass)) {
           matched = true;
         }
         const reachedBuiltins = [];
-        let endsAtNull = !!cell.nullProto;
+        let endsAtNull = isDirectProto ? true : !!(cell && cell.nullProto);
         if (!matched) {
           const seen = new Set();
-          const startIds = D.cellProtoIds(cell);
-          let multiProto = startIds.length > 1 || (startIds.length > 0 && cell.nullProto);
+          const startIds = isDirectProto ? [cellId] : D.cellProtoIds(cell);
+          let multiProto = isDirectProto ? false : (startIds.length > 1 || (startIds.length > 0 && cell.nullProto));
           const work = startIds.slice();
           const targetMatchesFnProto = !!(
             targetBuiltin === 'Object' || targetBuiltin === 'Function' ||
@@ -1447,7 +1487,7 @@ function createEvalOps(deps) {
               return;
             }
           };
-          if (cell.protoUnknown) {
+          if (!isDirectProto && cell && cell.protoUnknown) {
             const fullRoot = D.overlayGet(state.heap, cellId);
             checkProtoOpaque(fullRoot || cell);
           }
@@ -1489,7 +1529,7 @@ function createEvalOps(deps) {
               for (let ni = 0; ni < nextIds.length; ni++) {
                 if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
               }
-            } else if (!pc.nullProto) {
+            } else if (!pc.nullProto && cur !== 'builtin:Object.prototype') {
               const pp = classProtoParentId(state, cur);
               if (pp === null) endsAtNull = true;
               else if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
@@ -1500,6 +1540,8 @@ function createEvalOps(deps) {
                   const impPid = builtinProtoId(impBt);
                   if (impPid && !seen.has(impPid)) work.push(impPid);
                 }
+              } else if (isDirectProto && !cur.startsWith('builtin:')) {
+                if (!seen.has('builtin:Object.prototype')) work.push('builtin:Object.prototype');
               }
             }
           }
@@ -1512,7 +1554,7 @@ function createEvalOps(deps) {
               break;
             }
           }
-          if (!matched && !endsAtNull) {
+          if (!matched && !endsAtNull && cell) {
             const effType = ov.kind === D.V.CLOSURE
               ? 'Function'
               : ((cell.kind === 'array' || cell.kind === 'Array')
@@ -1530,16 +1572,16 @@ function createEvalOps(deps) {
     };
     let acc = null;
     for (let oi = 0; oi < expandedObjs.length; oi++) {
-      const ov = expandedObjs[oi];
+      const entry = expandedObjs[oi];
       for (let ci = 0; ci < ctorVars.length; ci++) {
         const cv = ctorVars[ci];
         if (!cv || cv.kind === D.V.BOTTOM) continue;
-        const r = evalPair(ov, cv);
-        if (!r) return null;
+        const r = evalPair(entry.ov, cv, entry.isDirectProto);
+        if (!r) return { state, value: null };
         acc = acc ? D.join(acc, r) : r;
       }
     }
-    return acc;
+    return { state, value: acc };
   }
 
   // ECMA-262 §7.1.1 ToPrimitive(input, preferredType):
@@ -2363,12 +2405,16 @@ function createEvalOps(deps) {
       }
       if (hasCustomHook) {
         if (allCustomHook && hookResult) return D.setReg(state, instr.dest, hookResult);
-        const ioRes = evalProtoInstanceof(ctx, state, left, right, loc);
-        const combined = (ioRes && hookResult) ? D.join(hookResult, ioRes, ctx.typeDB) : (hookResult || ioRes);
+        const io = await evalProtoInstanceof(ctx, state, left, right, loc, instr);
+        state = io.state;
+        if (io.threw && !hookResult) return D.setReg(state, instr.dest, D.bottom());
+        const combined = (io.value && hookResult) ? D.join(hookResult, io.value, ctx.typeDB) : (hookResult || io.value);
         if (combined) return D.setReg(state, instr.dest, combined);
       }
-      const ioRes = evalProtoInstanceof(ctx, state, left, right, loc);
-      if (ioRes) return D.setReg(state, instr.dest, ioRes);
+      const io = await evalProtoInstanceof(ctx, state, left, right, loc, instr);
+      state = io.state;
+      if (io.threw) return D.setReg(state, instr.dest, D.bottom());
+      if (io.value) return D.setReg(state, instr.dest, io.value);
     }
     // ECMA-262 implicit ToPrimitive coercions on Object operands:
     if (op === '+') {

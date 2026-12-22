@@ -962,6 +962,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     filterMeta: null,
     joinedSplitMeta: null,
     ownKeyCellUids: null,
+    hasOwnWrapperSpecs: null,
   });
 
   // Sealed whole-program walk, call-stack, generator & summary-tracking tables

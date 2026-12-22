@@ -531,7 +531,12 @@ async function applyCall(ctx, state, instr) {
   }
 
   if (callee && callee._proxyRevokeTarget) {
-    state = writeHeapMeta(state, callee._proxyRevokeTarget, 'revoked', D.concrete(true, 'boolean', loc));
+    const rPid = callee._proxyRevokeTarget;
+    const rCell = D.overlayGet(state.heap, rPid);
+    const nextRev = (rCell && rCell.isSummary)
+      ? D.join(D.cellMeta(rCell, 'revoked') || D.concrete(false, 'boolean', loc), D.concrete(true, 'boolean', loc))
+      : D.concrete(true, 'boolean', loc);
+    state = writeHeapMeta(state, rPid, 'revoked', nextRev);
     return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
   }
   noteCodeFromData(ctx, callee, effectiveArgs, loc);

@@ -583,9 +583,7 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
     ? D.overlayGetStruct(state.heap, v.objId) : null;
   if (av.kind === D.V.OBJECT && bv.kind === D.V.OBJECT && av.objId && bv.objId && av.objId !== bv.objId &&
       !D.isDomCellKey(av.objId) && !D.isDomCellKey(bv.objId)) {
-    const ca = cellOf(av);
-    const cb = cellOf(bv);
-    if (!(ca && ca.kind === 'Proxy') && !(cb && cb.kind === 'Proxy')) return true;
+    return true;
   }
   const isDefCallable = (v) => !!(
     v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD ||
