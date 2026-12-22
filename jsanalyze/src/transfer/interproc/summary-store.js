@@ -701,7 +701,7 @@ function storeCallSummary(args) {
     const siteFreeEntry = !exactNoOpFlowReplay && !cachedExitDynIdx && effHeapClean && !returnsObjRef && !splitHasHeapOrSiteRef;
     let ctxSideEffects = null;
     if (sideEffBefore) {
-      const bpFlipped = !sideEffBefore.bpTouched && !!ctx._builtinProtoTouched;
+      const bpFlipped = !sideEffBefore.bpTouched && !!ctx.tamper.builtinProtoTouched;
       const omFlipped = !sideEffBefore.opaqueMeta && !!ctx.opaque.metaMutated;
       const oneFlipped = !sideEffBefore.opaqueNonEnum && !!ctx.opaque.nonEnumMutated;
       const otsFlipped = !sideEffBefore.opaqueToStringTag && !!ctx.opaque.toStringTagMutated;
@@ -711,8 +711,8 @@ function storeCallSummary(args) {
       const ojtFlipped = !sideEffBefore.opaqueJsonTree && !!ctx.opaque.jsonTreeMutated;
       const ojopFlipped = !sideEffBefore.opaqueJsonOrProto && !!ctx.opaque.jsonOrProtoMutated;
       let pwDelta = null;
-      if (ctx._protoWrites && ctx._protoWrites.size > 0) {
-        for (const [pk, arr] of ctx._protoWrites) {
+      if (ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
+        for (const [pk, arr] of ctx.tamper.protoWrites) {
           if (!arr || arr.length === 0) continue;
           const prevLen = sideEffBefore.pwLens ? (sideEffBefore.pwLens.get(pk) || 0) : 0;
           if (arr.length > prevLen) {
@@ -1340,7 +1340,7 @@ function storeCallSummary(args) {
           const mArgsFp = buildMaskedArgsFp(maskStr);
           const mEp = buildMaskedEpochKey(maskStr);
           let maskedPureOk = effHeapClean && !cachedExitDynIdx && !extraArgsTag && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef &&
-            !eff.readsGlobalHeap && !ctx._builtinProtoTouched &&
+            !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
             (noThisSafe || !valueHasHeapHandle(thisValue));
           if (maskedPureOk) {
             for (let pi = 0; pi < nParams; pi++) {

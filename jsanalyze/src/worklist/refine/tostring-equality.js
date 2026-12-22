@@ -208,7 +208,7 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
         return null;
       }
       if (callDef.methodName || callDef.callee == null || !ctx || !ctx.module) return null;
-      if (ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('call')) return null;
+      if (ctx.tamper.methodNames && ctx.tamper.methodNames.has('call')) return null;
       const fpCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
       if (fpCell && ((fpCell.fields && Object.prototype.hasOwnProperty.call(fpCell.fields, 'call')) ||
           (fpCell.getters && Object.prototype.hasOwnProperty.call(fpCell.getters, 'call')) ||
@@ -333,7 +333,7 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
                 (D.cellMeta(goCell, 'computedWrite') &&
                   !D.keyValueExcludesProp(D.cellMeta(goCell, 'computedWriteKey'), 'prototype', '!prototype')) ||
                 D.cellMeta(goCell, 'any')));
-              if (!opBad && !goBad && !(ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('toString'))) {
+              if (!opBad && !goBad && !(ctx.tamper.methodNames && ctx.tamper.methodNames.has('toString'))) {
                 resolvedToString = true;
               }
             }

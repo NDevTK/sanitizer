@@ -72,12 +72,12 @@ async function runCalleeWalkAndFixpoint(args) {
   const recPassSnap = ownRecFixpoint ? snapshotCtxForRecPass(ctx) : null;
   const snapshotCtxSideEffects = () => {
     let pwLens = null;
-    if (ctx._protoWrites && ctx._protoWrites.size > 0) {
+    if (ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
       pwLens = new Map();
-      for (const [k, arr] of ctx._protoWrites) pwLens.set(k, arr ? arr.length : 0);
+      for (const [k, arr] of ctx.tamper.protoWrites) pwLens.set(k, arr ? arr.length : 0);
     }
     return {
-      bpTouched: !!ctx._builtinProtoTouched,
+      bpTouched: !!ctx.tamper.builtinProtoTouched,
       opaqueMeta: !!ctx.opaque.metaMutated,
       opaqueNonEnum: !!ctx.opaque.nonEnumMutated,
       opaqueToStringTag: !!ctx.opaque.toStringTagMutated,

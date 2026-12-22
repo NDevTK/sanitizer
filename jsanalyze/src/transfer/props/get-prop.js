@@ -1455,7 +1455,7 @@ function createGetProp(deps, hooks) {
       // and symbolic reasoning flow through the DOM unbroken.
       const tracked = domCellRead(state, obj.domCell, instr.propName);
       if (tracked) return tracked;
-      if (!obj.domCell && ctx && ctx._builtinProtoTouched && db && obj.typeName) {
+      if (!obj.domCell && ctx && ctx.tamper.builtinProtoTouched && db && obj.typeName) {
         const tdG = dbType(db, obj.typeName);
         if (tdG && typeof tdG.builtinName === 'string') {
           const gTracked = domCellRead(state, 'dom:global:' + tdG.builtinName, instr.propName);

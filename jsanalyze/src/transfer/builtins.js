@@ -120,7 +120,7 @@ function createBuiltins(deps) {
   }
 
   function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state, loc) {
-    if (!ctx || !ctx._protoWrites || !res || res.threw || !res.value) return res;
+    if (!ctx || !ctx.tamper.protoWrites || !res || res.threw || !res.value) return res;
     const directOutLabels = (res.value.labels && res.value.labels.size > 0) ? res.value.labels : null;
     const outHeap = (res.state && res.state.heap) || (state && state.heap) || null;
     let targetLabels = directOutLabels;

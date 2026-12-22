@@ -1048,11 +1048,11 @@ function createProps(deps) {
     const hasDirectLabels = !!(val && val.labels && val.labels.size > 0);
     const hasObjRef = !!(val && valueHasObjectRef(val));
     if (!hasDirectLabels && !hasObjRef) return;
-    if (!ctx._protoWrites) ctx._protoWrites = new Map();
-    let list = ctx._protoWrites.get(targetObjId);
+    if (!ctx.tamper.protoWrites) ctx.tamper.protoWrites = new Map();
+    let list = ctx.tamper.protoWrites.get(targetObjId);
     if (!list) {
       list = [];
-      ctx._protoWrites.set(targetObjId, list);
+      ctx.tamper.protoWrites.set(targetObjId, list);
     }
     const targetName = targetObjId.slice('builtin:'.length);
     const writeProp = (typeof propName === 'string' && propName.length > 0) ? propName : null;
@@ -1103,12 +1103,12 @@ function createProps(deps) {
   // records so both direct and nested (`({}).nested.html`, `({}).arr`) reads
   // carry prototype-pollution provenance.
   function tagProtoPollutionRead(ctx, val, protoObjId, propName, loc) {
-    if (!ctx || !ctx._protoWrites || !val || val.kind === D.V.BOTTOM) return val;
+    if (!ctx || !ctx.tamper.protoWrites || !val || val.kind === D.V.BOTTOM) return val;
     const hasDirectLabels = !!(val.labels && val.labels.size > 0);
     const hasObjRef = valueHasObjectRef(val);
     if (!hasDirectLabels && !hasObjRef) return val;
     if (typeof protoObjId !== 'string' || !protoObjId.startsWith('builtin:')) return val;
-    const writes = ctx._protoWrites.get(protoObjId);
+    const writes = ctx.tamper.protoWrites.get(protoObjId);
     if (!writes || writes.length === 0) return val;
     const readProp = (typeof propName === 'string' && propName.length > 0) ? propName : null;
     const labelSig = !hasDirectLabels ? ''
@@ -1118,10 +1118,10 @@ function createProps(deps) {
     const locKey = loc ? ((loc.file || '') + ':' + (loc.pos != null ? loc.pos : '')) : '';
     const ver = writes._ver || 0;
     const cacheKey = protoObjId + '\0' + (readProp || '') + '\0' + locKey + '\0' + ver + '\0' + labelSig + '\0' + (hasObjRef ? '1' : '0');
-    let cache = ctx._protoReadCache;
+    let cache = ctx.tamper.protoReadCache;
     if (!cache) {
       cache = new Map();
-      ctx._protoReadCache = cache;
+      ctx.tamper.protoReadCache = cache;
     } else if (cache.size > 8192) {
       cache.clear();
     }
@@ -1165,10 +1165,10 @@ function createProps(deps) {
 
   // A property that analysed code defined on a built-in prototype the
   // receiver inherits from. Returns the stored Value or undefined.
-  // Gated on `ctx._builtinProtoTouched`, which is set the first time
+  // Gated on `ctx.tamper.builtinProtoTouched`, which is set the first time
   // the program evaluates any `X.prototype` of a built-in.
   function lookupUserBuiltinProto(ctx, state, typeName, propName, mapName, loc) {
-    if (!ctx || !ctx._builtinProtoTouched || !typeName || !state || !state.heap) return undefined;
+    if (!ctx || !ctx.tamper.builtinProtoTouched || !typeName || !state || !state.heap) return undefined;
     const targetMap = mapName || 'fields';
     const chain = builtinProtoChain(ctx.typeDB, typeName);
     const db = ctx.typeDB;

@@ -166,7 +166,7 @@ function createDeleteProp(deps) {
       return { state, result: accRes || D.opaque([], 'Boolean', loc) };
     }
     if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
-      if (ctx) ctx._builtinProtoTouched = true;
+      if (ctx) ctx.tamper.builtinProtoTouched = true;
       const baseCell = cell || Object.freeze({
         kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
       });
@@ -293,7 +293,7 @@ function createDeleteProp(deps) {
           } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
           } else if (!isSymKey && typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
-            if (ctx) ctx._builtinProtoTouched = true;
+            if (ctx) ctx.tamper.builtinProtoTouched = true;
             const baseVc = vc || Object.freeze({
               kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
             });

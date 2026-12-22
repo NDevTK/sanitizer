@@ -527,8 +527,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         // so another pass is needed even if the heap did not move.
         const promiseEpochAtStart = ctx._promiseEpoch || 0;
         const mutCountAtStart = ctx._mutCount || 0;
-        const tamperEpochAtStart = ctx._tamperEpoch || 0;
-        const bpTouchedAtStart = !!ctx._builtinProtoTouched;
+        const tamperEpochAtStart = ctx.tamper.epoch || 0;
+        const bpTouchedAtStart = !!ctx.tamper.builtinProtoTouched;
         const pathAtStart = persistedState.path;
         let nextDirty = new Set();
         let nextAllDirty = false;
@@ -563,8 +563,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           // walking it again is guaranteed to produce the exact same state.
           const curPromiseEp = ctx._promiseEpoch || 0;
           const curMutCount = ctx._mutCount || 0;
-          const curTamperEp = ctx._tamperEpoch || 0;
-          const curBpTouched = !!ctx._builtinProtoTouched;
+          const curTamperEp = ctx.tamper.epoch || 0;
+          const curBpTouched = !!ctx.tamper.builtinProtoTouched;
           if (iter > 1 && !cb._dirty && cb._lastReadSnap && !cb.promiseBox &&
               cb._lastPromiseEpoch === curPromiseEp &&
               cb._lastMutCount === curMutCount &&
@@ -598,8 +598,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (!cbReadLog._fullScan && !cb.promiseBox &&
               (ctx._promiseEpoch || 0) === curPromiseEp &&
               (ctx._mutCount || 0) === curMutCount &&
-              (ctx._tamperEpoch || 0) === curTamperEp &&
-              !!ctx._builtinProtoTouched === curBpTouched) {
+              (ctx.tamper.epoch || 0) === curTamperEp &&
+              !!ctx.tamper.builtinProtoTouched === curBpTouched) {
             const snap = new Array(cbReadLog.size * 2);
             let si = 0;
             for (const rk of cbReadLog) {
@@ -678,8 +678,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           nextAllDirty = true;
         }
         if ((ctx._mutCount || 0) !== mutCountAtStart ||
-            (ctx._tamperEpoch || 0) !== tamperEpochAtStart ||
-            !!ctx._builtinProtoTouched !== bpTouchedAtStart ||
+            (ctx.tamper.epoch || 0) !== tamperEpochAtStart ||
+            !!ctx.tamper.builtinProtoTouched !== bpTouchedAtStart ||
             persistedState.path !== pathAtStart) {
           nextAllDirty = true;
         }

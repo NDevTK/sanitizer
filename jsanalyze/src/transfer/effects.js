@@ -370,7 +370,7 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
 // keep those live outer lexical slots visible in `ctx._liveSlots` and
 // `effLiveSlotsKey` without copying unrelated slots.
 function noteAccessorClosures(ctx, val) {
-  if (!ctx || ctx._accessorSlotKeysWildcard || !val) return;
+  if (!ctx || ctx.tamper.accessorSlotKeysWildcard || !val) return;
   const stack = [val];
   const seen = new Set();
   while (stack.length > 0) {
@@ -389,21 +389,21 @@ function noteAccessorClosures(ctx, val) {
       const fn = ctx.module ? getFunctionById(ctx.module, v.functionId) : null;
       const eff = fn ? effectSummaryOf(ctx, fn) : null;
       if (!eff || eff.usedSlotKeys === null) {
-        ctx._accessorSlotKeysWildcard = true;
+        ctx.tamper.accessorSlotKeysWildcard = true;
         return;
       }
-      if (!ctx._accessorSlotKeys) ctx._accessorSlotKeys = new Set();
-      for (const sk of eff.usedSlotKeys) ctx._accessorSlotKeys.add(sk);
+      if (!ctx.tamper.accessorSlotKeys) ctx.tamper.accessorSlotKeys = new Set();
+      for (const sk of eff.usedSlotKeys) ctx.tamper.accessorSlotKeys.add(sk);
       if (Array.isArray(v.captures)) {
         for (let i = 0; i < v.captures.length; i++) {
           const c = v.captures[i];
-          if (c && c.slotKey) ctx._accessorSlotKeys.add(c.slotKey);
+          if (c && c.slotKey) ctx.tamper.accessorSlotKeys.add(c.slotKey);
         }
       }
       continue;
     }
     if (v.kind === D.V.OPAQUE || v.kind === D.V.TOP) {
-      ctx._accessorSlotKeysWildcard = true;
+      ctx.tamper.accessorSlotKeysWildcard = true;
       return;
     }
   }
@@ -443,17 +443,17 @@ function snapshotEpochs(ctx) {
   if (!ctx) return _EMPTY_EPOCH_SNAP;
   const mutSeq = ctx._mutSeq || 0;
   const mutCount = ctx._mutCount || 0;
-  const tamperEpoch = ctx._tamperEpoch || 0;
+  const tamperEpoch = (ctx.tamper && ctx.tamper.epoch) || 0;
   const hasPromiseBoxes = !!(ctx.events && ctx.events.promiseResolveBoxes.size > 0);
   const promiseEpoch = hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0;
   const flowEmitCount = ctx._flowEmitCount || 0;
-  const builtinProtoTouched = !!ctx._builtinProtoTouched;
-  const opaqueNonEnumMutated = !!ctx.opaque.nonEnumMutated;
-  const opaqueArraySparseMutated = !!ctx.opaque.arraySparseMutated;
-  const opaqueJsonTreeMutated = !!ctx.opaque.jsonTreeMutated;
+  const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
+  const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
+  const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);
+  const opaqueJsonTreeMutated = !!(ctx.opaque && ctx.opaque.jsonTreeMutated);
   const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
-  const tmRef = ctx._tamperedMethodNames || null;
+  const tmRef = (ctx.tamper && ctx.tamper.methodNames) || null;
   const tmSize = tmRef ? tmRef.size : 0;
   let rec = _epochSnapCache.get(ctx);
   if (rec &&

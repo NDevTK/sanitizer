@@ -201,7 +201,7 @@ function createSetProp(deps, hooks) {
           ? variant.objId
           : ((variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) ? variant.fnCell : null);
         if (!objId) continue;
-        if (typeof objId === 'string' && objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+        if (typeof objId === 'string' && objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
         const cell = D.overlayGet(newState.heap, objId);
         const oldVal = D.cellMapGet(cell, targetMap, propName);
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
@@ -297,7 +297,7 @@ function createSetProp(deps, hooks) {
             }
           }
           if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:') && ctx) {
-            ctx._builtinProtoTouched = true;
+            ctx.tamper.builtinProtoTouched = true;
           }
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
@@ -308,7 +308,7 @@ function createSetProp(deps, hooks) {
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
           newState = writeHeapMap(newState, variant.fnCell, 'symbols', propName, writeVal);
         } else if (variant && variant.kind === D.V.BOUND_METHOD) {
-          if (ctx) ctx._builtinProtoTouched = true;
+          if (ctx) ctx.tamper.builtinProtoTouched = true;
           const bKey = boundMethodCellKey(variant);
           const cell = D.overlayGet(newState.heap, bKey);
           if (propName === 'any') {
@@ -322,7 +322,7 @@ function createSetProp(deps, hooks) {
         } else if (variant && variant.kind === D.V.OPAQUE && ctx) {
           let globalBuiltinCell = null;
           if (variant.typeName && variant.typeName.startsWith('Global')) {
-            ctx._builtinProtoTouched = true;
+            ctx.tamper.builtinProtoTouched = true;
             const tdG = dbType(ctx.typeDB, variant.typeName);
             if (tdG && typeof tdG.builtinName === 'string') {
               globalBuiltinCell = 'dom:global:' + tdG.builtinName;
@@ -657,7 +657,7 @@ function createSetProp(deps, hooks) {
             if (protoBaseCell && useWeak) newState = replaceHeapCell(newState, variant.objId, protoBaseCell, false);
           }
           if (protoBaseCell && (protoSet.size > 0 || protoUnknown)) {
-            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
             const nextObj = Object.assign({}, protoBaseCell);
             D.applyProtoSet(nextObj, protoSet, protoUnknown, protoMayHaveAccessors);
             if (protoUnknown && !protoUnbounded && protoOpaque && protoOpaque.kind !== D.V.BOTTOM) {
@@ -676,7 +676,7 @@ function createSetProp(deps, hooks) {
         }
         // Honour Object.freeze / writable:false / Object.preventExtensions on own writes.
         if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
         }
         if (cell) {
           const isExistingOwn = !!(cell.fields && hasOwn(cell.fields, propName));
@@ -1099,7 +1099,7 @@ function createSetProp(deps, hooks) {
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, variant.fnCell, propName, writeVal);
       } else if (variant && variant.kind === D.V.BOUND_METHOD) {
-        if (ctx) ctx._builtinProtoTouched = true;
+        if (ctx) ctx.tamper.builtinProtoTouched = true;
         const bKey = boundMethodCellKey(variant);
         const cell = D.overlayGet(newState.heap, bKey);
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
@@ -1117,7 +1117,7 @@ function createSetProp(deps, hooks) {
         }
         let globalBuiltinCell = null;
         if (ctx && variant.typeName && variant.typeName.startsWith('Global')) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
           const tdG = dbType(ctx.typeDB, variant.typeName);
           if (tdG && typeof tdG.builtinName === 'string') {
             globalBuiltinCell = 'dom:global:' + tdG.builtinName;
@@ -1817,10 +1817,10 @@ function createSetProp(deps, hooks) {
     if (!variant || (variant.kind !== D.V.OPAQUE && variant.kind !== D.V.BOUND_METHOD) || !val || val.kind === D.V.BOTTOM) return state;
     if (variant.kind === D.V.BOUND_METHOD) {
       if (ctx) {
-        if (!ctx._builtinProtoTouched && ctx.profiler) {
+        if (!ctx.tamper.builtinProtoTouched && ctx.profiler) {
           profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, variant, key, 'bound-method-write');
         }
-        ctx._builtinProtoTouched = true;
+        ctx.tamper.builtinProtoTouched = true;
       }
       const bKey = boundMethodCellKey(variant);
       let cur = state;
@@ -1838,10 +1838,10 @@ function createSetProp(deps, hooks) {
     }
     let globalBuiltinCell = null;
     if (ctx && variant.typeName && variant.typeName.startsWith('Global')) {
-      if (!ctx._builtinProtoTouched && ctx.profiler) {
+      if (!ctx.tamper.builtinProtoTouched && ctx.profiler) {
         profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, variant, key, 'global-ctor-write');
       }
-      ctx._builtinProtoTouched = true;
+      ctx.tamper.builtinProtoTouched = true;
       const tdG = dbType(ctx.typeDB, variant.typeName);
       if (tdG && typeof tdG.builtinName === 'string') {
         globalBuiltinCell = 'dom:global:' + tdG.builtinName;
@@ -2299,7 +2299,7 @@ function createSetProp(deps, hooks) {
         });
         cur = writeHeapCell(cur, targetId, cell);
       } else if (typeof targetId === 'string' && targetId.startsWith('builtin:')) {
-        ctx._builtinProtoTouched = true;
+        ctx.tamper.builtinProtoTouched = true;
         if (!cell) {
           cell = Object.freeze({
             kind: 'Object',

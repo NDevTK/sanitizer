@@ -61,9 +61,9 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
   if (objVars.length === 0) return state;
   let protoInheritedOk = true;
   let ctorInheritedOk = true;
-  if (ctx && ctx._tamperedMethodNames) {
-    if (ctx._tamperedMethodNames.has('__proto__')) protoInheritedOk = false;
-    if (ctx._tamperedMethodNames.has('constructor')) ctorInheritedOk = false;
+  if (ctx && ctx.tamper.methodNames) {
+    if (ctx.tamper.methodNames.has('__proto__')) protoInheritedOk = false;
+    if (ctx.tamper.methodNames.has('constructor')) ctorInheritedOk = false;
   }
   const valueMayBeUndefined = (v) => {
     if (!v || v.kind === D.V.BOTTOM) return false;
@@ -219,7 +219,7 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
       else sawFnProtoInherited = true;
       if (!ctorInheritedOk || gcOverrides('constructor', '!constructor') || untrackedFnOverrides('constructor', '!constructor')) excludeCtor = false;
       else sawFnCtorInherited = true;
-      if ((ctx && ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('prototype')) ||
+      if ((ctx && ctx.tamper.methodNames && ctx.tamper.methodNames.has('prototype')) ||
           gcOverrides('prototype', '!prototype') || untrackedFnOverrides('prototype', '!prototype')) {
         excludePrototype = false;
       }
@@ -385,7 +385,7 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
       return true;
     };
     const objVarsAllHaveBuiltinMethod = (m, requireFnProto) => {
-      if (ctx && ctx._tamperedMethodNames && ctx._tamperedMethodNames.has(m)) return false;
+      if (ctx && ctx.tamper.methodNames && ctx.tamper.methodNames.has(m)) return false;
       if (!protoCellIntactFor('builtin:Object.prototype', m)) return false;
       if (requireFnProto && !protoCellIntactFor('builtin:Function.prototype', m)) return false;
       for (let oi = 0; oi < objVars.length; oi++) {
@@ -687,9 +687,9 @@ function refineKeyByExcludedSpecialRead(state, defs, objReg, keyReg, refinedVal,
   if (objVars.length === 0 || refVars.length === 0) return state;
   let excludeProto = !alreadyNoProto;
   let excludeCtor = !alreadyNoCtor;
-  if (ctx && ctx._tamperedMethodNames) {
-    if (ctx._tamperedMethodNames.has('__proto__')) excludeProto = false;
-    if (ctx._tamperedMethodNames.has('constructor')) excludeCtor = false;
+  if (ctx && ctx.tamper.methodNames) {
+    if (ctx.tamper.methodNames.has('__proto__')) excludeProto = false;
+    if (ctx.tamper.methodNames.has('constructor')) excludeCtor = false;
   }
   if (!excludeProto && !excludeCtor) return state;
   const cwExcludesFact = (c, fact) => {
@@ -1575,14 +1575,14 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
 // them); a guard call through a tampered method proves nothing.
 function builtinMethodTampered(ctx, state, callDef) {
   if (!ctx || !callDef || typeof callDef.methodName !== 'string') return false;
-  if (ctx._tamperedMethodNames && ctx._tamperedMethodNames.has(callDef.methodName)) return true;
-  if (ctx._tamperedReceivers) {
+  if (ctx.tamper.methodNames && ctx.tamper.methodNames.has(callDef.methodName)) return true;
+  if (ctx.tamper.receivers) {
     const regs = [callDef.thisArg];
     if (callDef.args && callDef.args.length > 0) regs.push(callDef.args[0]);
     for (let i = 0; i < regs.length; i++) {
       const v = regs[i] != null ? D.getReg(state, regs[i]) : null;
       if (v && v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object' &&
-          ctx._tamperedReceivers.has(v.value)) {
+          ctx.tamper.receivers.has(v.value)) {
         return true;
       }
     }
@@ -1611,15 +1611,15 @@ function noteMethodTamper(ctx, state, defs, instr) {
       if (instr.propName === 'lastIndex' && v.value instanceof RegExp) {
         const parsed = RX.parseValue(v.value);
         if (!parsed || !parsed.ok || RX.isStateful(parsed.flags)) {
-          if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
-          ctx._mutatedLastIndexRegexes.add(v.value);
+          if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
+          ctx.tamper.mutatedLastIndexRegexes.add(v.value);
         }
         continue;
       }
-      if (!ctx._tamperedReceivers) ctx._tamperedReceivers = new Set();
-      if (!ctx._tamperedReceivers.has(v.value)) {
-        ctx._tamperedReceivers.add(v.value);
-        ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+      if (!ctx.tamper.receivers) ctx.tamper.receivers = new Set();
+      if (!ctx.tamper.receivers.has(v.value)) {
+        ctx.tamper.receivers.add(v.value);
+        ctx.tamper.epoch = (ctx.tamper.epoch || 0) + 1;
       }
       continue;
     }
@@ -1628,10 +1628,10 @@ function noteMethodTamper(ctx, state, defs, instr) {
       (v.kind === D.V.OPAQUE && (isProtoGet || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))) ||
       (v.kind === D.V.TOP && isProtoGet);
     if (isBuiltinObj || isOpaqueBuiltinOrProto) {
-      if (!ctx._tamperedMethodNames) ctx._tamperedMethodNames = new Set();
-      if (!ctx._tamperedMethodNames.has(instr.propName)) {
-        ctx._tamperedMethodNames.add(instr.propName);
-        ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+      if (!ctx.tamper.methodNames) ctx.tamper.methodNames = new Set();
+      if (!ctx.tamper.methodNames.has(instr.propName)) {
+        ctx.tamper.methodNames.add(instr.propName);
+        ctx.tamper.epoch = (ctx.tamper.epoch || 0) + 1;
       }
     }
   }

@@ -851,7 +851,7 @@ function createTypedbCalls(deps) {
     if (trackedDomAcc && hasUntrackedDom) {
       result = D.join(trackedDomAcc, result, db);
     }
-    if (ctx && ctx._protoWrites && result && result.labels && result.labels.size > 0) {
+    if (ctx && ctx.tamper.protoWrites && result && result.labels && result.labels.size > 0) {
       let viaAcc = null;
       const collectViaFrom = (v) => {
         if (!v || v.kind === D.V.BOTTOM) return;

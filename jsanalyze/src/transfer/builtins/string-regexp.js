@@ -1428,7 +1428,7 @@ function createStringRegexpBuiltins(deps) {
       }
       const reOk = !!(patParsed && patParsed.ok);
       const patIsString = !!(patArg && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string');
-      const patReTampered = !!(patReValue && ctx._tamperedReceivers && ctx._tamperedReceivers.has(patReValue));
+      const patReTampered = !!(patReValue && ctx.tamper.receivers && ctx.tamper.receivers.has(patReValue));
       const tvFacts = TF.factsOfValue(tv);
       const tvTainted = !!(tv.labels && tv.labels.size > 0);
       // Concrete receiver + concrete string/RegExp pattern:
@@ -2336,13 +2336,13 @@ function createStringRegexpBuiltins(deps) {
       const parsed = RX.parseValue(tv.value);
       const strArg = unwrapPromiseValue(effectiveArgs[0]);
       if (parsed && parsed.ok && RX.isStateful(parsed.flags)) {
-        if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
-        ctx._mutatedLastIndexRegexes.add(tv.value);
+        if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
+        ctx.tamper.mutatedLastIndexRegexes.add(tv.value);
       }
       // The program replaced `test` (on this regex or on the prototype;
       // recorded by the worklist): the builtin's meaning does not apply.
-      if ((ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('test')) ||
-          (ctx._tamperedReceivers && ctx._tamperedReceivers.has(tv.value))) {
+      if ((ctx.tamper.methodNames && ctx.tamper.methodNames.has('test')) ||
+          (ctx.tamper.receivers && ctx.tamper.receivers.has(tv.value))) {
         return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
       }
       // Stateless regex over Concrete, OneOf, Opaque(strPattern), or Disjunct of them (ReDoS-gated).
@@ -2571,7 +2571,7 @@ function createStringRegexpBuiltins(deps) {
       const reInfo = searchArg ? regexInfoOf(searchArg) : null;
       if (reInfo) {
         searchReVal = reInfo.value;
-        searchReTampered = !!(ctx._tamperedReceivers && ctx._tamperedReceivers.has(reInfo.value));
+        searchReTampered = !!(ctx.tamper.receivers && ctx.tamper.receivers.has(reInfo.value));
       } else if (!searchArg || (searchArg.kind === D.V.CONCRETE && searchArg.value === undefined)) {
         // ECMA-262 §22.1.3.20 + §22.2.3.2.1: search(undefined) uses /(?:)/ which always matches at index 0.
         let zero = D.withFormula(D.concrete(0, 'number', loc, mergedLabels), SMT.mkConst(0));
@@ -2666,12 +2666,12 @@ function createStringRegexpBuiltins(deps) {
         return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
       }
       if (m === 'exec' && tvReInfo !== null && (reFlags.indexOf('g') !== -1 || reFlags.indexOf('y') !== -1)) {
-        if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
-        ctx._mutatedLastIndexRegexes.add(tv.value);
+        if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
+        ctx.tamper.mutatedLastIndexRegexes.add(tv.value);
       }
-      const reTampered = !!(reInfo && ctx._tamperedReceivers && ctx._tamperedReceivers.has(reInfo.value));
+      const reTampered = !!(reInfo && ctx.tamper.receivers && ctx.tamper.receivers.has(reInfo.value));
       const reLastIndexMutated = reTampered ||
-        !!(reInfo && ctx._mutatedLastIndexRegexes && ctx._mutatedLastIndexRegexes.has(reInfo.value));
+        !!(reInfo && ctx.tamper.mutatedLastIndexRegexes && ctx.tamper.mutatedLastIndexRegexes.has(reInfo.value));
       // Host RegExp for concrete folding (ReDoS-gated); null when the
       // subject is not concrete or the pattern may not be run natively.
       const reNative = (reInfo && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string')

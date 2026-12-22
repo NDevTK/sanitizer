@@ -918,6 +918,19 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     jsonOrProtoEscapedLastCell: new Map(),
   });
 
+  // Sealed prototype-pollution, accessor & method-tampering state (replaces 9 flat ctx._* fields).
+  const tamper = Object.seal({
+    epoch: 0,
+    methodNames: new Set(),
+    receivers: new Set(),
+    mutatedLastIndexRegexes: new Set(),
+    accessorSlotKeys: new Set(),
+    accessorSlotKeysWildcard: false,
+    builtinProtoTouched: false,
+    protoWrites: null,
+    protoReadCache: null,
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -929,6 +942,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     symbols,
     alloc,
     opaque,
+    tamper,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -976,7 +990,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     // ran analysed code that may have written to opaque objects.
     _userInvokeSeq: 0,
     _promiseEpoch: 0,
-    _tamperEpoch: 0,
     _walkDepth: 0,
     _inRecPass1: 0,
     _activeArgsCount: new Map(),
@@ -1025,14 +1038,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _ownKeyCellUids: null,
     _ownKeyCellUidSeq: 0,
     _recFrameIdSeq: 0,
-    _accessorSlotKeys: new Set(),
-    _accessorSlotKeysWildcard: false,
-    _builtinProtoTouched: false,
-    _protoWrites: null,
-    _protoReadCache: null,
-    _tamperedMethodNames: new Set(),
-    _tamperedReceivers: new Set(),
-    _mutatedLastIndexRegexes: new Set(),
     _entryDynIdxKeys: null,
     _entryDynIdxHit: false,
     _sameValRegPairs: null,

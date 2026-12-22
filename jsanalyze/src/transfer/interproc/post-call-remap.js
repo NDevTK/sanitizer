@@ -26,7 +26,7 @@ function replayAndRemapCalleeResult(args) {
   if (cacheHit && calleeResult) {
     const se = calleeResult.ctxSideEffects;
     if (se) {
-      if (se.bpTouched) ctx._builtinProtoTouched = true;
+      if (se.bpTouched) ctx.tamper.builtinProtoTouched = true;
       if (se.opaqueMeta) ctx.opaque.metaMutated = true;
       if (se.opaqueNonEnum) ctx.opaque.nonEnumMutated = true;
       if (se.opaqueToStringTag) ctx.opaque.toStringTagMutated = true;
@@ -50,12 +50,12 @@ function replayAndRemapCalleeResult(args) {
         }
       }
       if (se.pwDelta && se.pwDelta.length > 0) {
-        if (!ctx._protoWrites) ctx._protoWrites = new Map();
+        if (!ctx.tamper.protoWrites) ctx.tamper.protoWrites = new Map();
         let anyAdded = false;
         for (let pi = 0; pi < se.pwDelta.length; pi++) {
           const [pk, entries] = se.pwDelta[pi];
-          let list = ctx._protoWrites.get(pk);
-          if (!list) { list = []; list._ver = 0; ctx._protoWrites.set(pk, list); }
+          let list = ctx.tamper.protoWrites.get(pk);
+          if (!list) { list = []; list._ver = 0; ctx.tamper.protoWrites.set(pk, list); }
           for (let ei = 0; ei < entries.length; ei++) {
             const ent = entries[ei];
             if (list.indexOf(ent) === -1) {
@@ -65,13 +65,13 @@ function replayAndRemapCalleeResult(args) {
             }
           }
         }
-        if (anyAdded && ctx._protoReadCache) ctx._protoReadCache.clear();
+        if (anyAdded && ctx.tamper.protoReadCache) ctx.tamper.protoReadCache.clear();
       }
     }
     if (calleeResult.writtenHeapKeys) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
         const wk = calleeResult.writtenHeapKeys[wi];
-        if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+        if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
         if (ctx.alloc.singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
           ctx.alloc.singletonObjIds.delete(wk);
           ctx.alloc.multiAllocObjIds.add(wk);

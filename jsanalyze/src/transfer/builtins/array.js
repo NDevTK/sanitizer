@@ -1121,7 +1121,7 @@ function createArrayBuiltins(deps) {
       if (isArrayCell(tv, arrCell)) {
         const cell = arrCell;
         if (tv.objId === 'builtin:Array.prototype' && ctx && PROXY_ARRAY_MUTATE_METHODS.has(m)) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
         }
         const info = inspectArrayCell(cell);
         const mutWeak = weak || !!cell.isSummary;
@@ -3920,7 +3920,7 @@ function createArrayBuiltins(deps) {
         // jsonOrProto closure (no Proxy / Symbol.isConcatSpreadable getters),
         // concat has no side effects and yields a plain Array preserving labels
         // and JSON / jsonOrProto closure.
-        if (!(ctx && (ctx._builtinProtoTouched || ctx.opaque.metaMutated)) &&
+        if (!(ctx && (ctx.tamper.builtinProtoTouched || ctx.opaque.metaMutated)) &&
             effectiveArgs.every(av => valueStaysInJsonClosure(state, av, true))) {
           let labels = tv.labels || D.EMPTY_LABELS;
           let ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
@@ -3959,7 +3959,7 @@ function createArrayBuiltins(deps) {
     if ((m === 'forEach' || m === 'map' || m === 'flatMap' || m === 'filter' ||
          m === 'find' || m === 'findLast' || m === 'findIndex' || m === 'findLastIndex' ||
          m === 'some' || m === 'every' || m === 'reduce' || m === 'reduceRight') &&
-        !(ctx && ctx._builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
+        !(ctx && ctx.tamper.builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
       if ((tv.kind === D.V.CONCRETE && (tv.value === null || typeof tv.value !== 'object')) ||
           tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN ||
           (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
@@ -3986,7 +3986,7 @@ function createArrayBuiltins(deps) {
           (tv.typeName === 'String' || tv.typeName === 'Number' || tv.typeName === 'Boolean' ||
            tv.typeName === 'BigInt' || tv.typeName === 'Symbol' || tv.typeName === 'Function' ||
            (ctx.typeDB && dbType(ctx.typeDB, tv.typeName)))) {
-        if (!(ctx && ctx._builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
+        if (!(ctx && ctx.tamper.builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
         return null;

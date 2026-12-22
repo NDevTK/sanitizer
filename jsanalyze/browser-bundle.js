@@ -31432,7 +31432,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   function narrowValidatedArrayOnExit(hdrBid, guardMeta, state) {
-    if (ctx._builtinProtoTouched || loopHadOpaqueCall.has(hdrBid)) return state;
+    if (ctx.tamper.builtinProtoTouched || loopHadOpaqueCall.has(hdrBid)) return state;
     const arrV = D.getReg(state, guardMeta.arrReg);
     if (!arrV || arrV.kind === D.V.BOTTOM || !state.heap) return state;
     const arrVars = D.disjunctVariants(arrV);
@@ -65814,6 +65814,19 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     jsonOrProtoEscapedLastCell: new Map(),
   });
 
+  // Sealed prototype-pollution, accessor & method-tampering state (replaces 9 flat ctx._* fields).
+  const tamper = Object.seal({
+    epoch: 0,
+    methodNames: new Set(),
+    receivers: new Set(),
+    mutatedLastIndexRegexes: new Set(),
+    accessorSlotKeys: new Set(),
+    accessorSlotKeysWildcard: false,
+    builtinProtoTouched: false,
+    protoWrites: null,
+    protoReadCache: null,
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -65825,6 +65838,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     symbols,
     alloc,
     opaque,
+    tamper,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -65872,7 +65886,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     // ran analysed code that may have written to opaque objects.
     _userInvokeSeq: 0,
     _promiseEpoch: 0,
-    _tamperEpoch: 0,
     _walkDepth: 0,
     _inRecPass1: 0,
     _activeArgsCount: new Map(),
@@ -65921,14 +65934,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _ownKeyCellUids: null,
     _ownKeyCellUidSeq: 0,
     _recFrameIdSeq: 0,
-    _accessorSlotKeys: new Set(),
-    _accessorSlotKeysWildcard: false,
-    _builtinProtoTouched: false,
-    _protoWrites: null,
-    _protoReadCache: null,
-    _tamperedMethodNames: new Set(),
-    _tamperedReceivers: new Set(),
-    _mutatedLastIndexRegexes: new Set(),
     _entryDynIdxKeys: null,
     _entryDynIdxHit: false,
     _sameValRegPairs: null,
@@ -68769,8 +68774,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         // so another pass is needed even if the heap did not move.
         const promiseEpochAtStart = ctx._promiseEpoch || 0;
         const mutCountAtStart = ctx._mutCount || 0;
-        const tamperEpochAtStart = ctx._tamperEpoch || 0;
-        const bpTouchedAtStart = !!ctx._builtinProtoTouched;
+        const tamperEpochAtStart = ctx.tamper.epoch || 0;
+        const bpTouchedAtStart = !!ctx.tamper.builtinProtoTouched;
         const pathAtStart = persistedState.path;
         let nextDirty = new Set();
         let nextAllDirty = false;
@@ -68805,8 +68810,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           // walking it again is guaranteed to produce the exact same state.
           const curPromiseEp = ctx._promiseEpoch || 0;
           const curMutCount = ctx._mutCount || 0;
-          const curTamperEp = ctx._tamperEpoch || 0;
-          const curBpTouched = !!ctx._builtinProtoTouched;
+          const curTamperEp = ctx.tamper.epoch || 0;
+          const curBpTouched = !!ctx.tamper.builtinProtoTouched;
           if (iter > 1 && !cb._dirty && cb._lastReadSnap && !cb.promiseBox &&
               cb._lastPromiseEpoch === curPromiseEp &&
               cb._lastMutCount === curMutCount &&
@@ -68840,8 +68845,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (!cbReadLog._fullScan && !cb.promiseBox &&
               (ctx._promiseEpoch || 0) === curPromiseEp &&
               (ctx._mutCount || 0) === curMutCount &&
-              (ctx._tamperEpoch || 0) === curTamperEp &&
-              !!ctx._builtinProtoTouched === curBpTouched) {
+              (ctx.tamper.epoch || 0) === curTamperEp &&
+              !!ctx.tamper.builtinProtoTouched === curBpTouched) {
             const snap = new Array(cbReadLog.size * 2);
             let si = 0;
             for (const rk of cbReadLog) {
@@ -68920,8 +68925,8 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           nextAllDirty = true;
         }
         if ((ctx._mutCount || 0) !== mutCountAtStart ||
-            (ctx._tamperEpoch || 0) !== tamperEpochAtStart ||
-            !!ctx._builtinProtoTouched !== bpTouchedAtStart ||
+            (ctx.tamper.epoch || 0) !== tamperEpochAtStart ||
+            !!ctx.tamper.builtinProtoTouched !== bpTouchedAtStart ||
             persistedState.path !== pathAtStart) {
           nextAllDirty = true;
         }
@@ -70394,7 +70399,7 @@ function createBuiltins(deps) {
   }
 
   function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state, loc) {
-    if (!ctx || !ctx._protoWrites || !res || res.threw || !res.value) return res;
+    if (!ctx || !ctx.tamper.protoWrites || !res || res.threw || !res.value) return res;
     const directOutLabels = (res.value.labels && res.value.labels.size > 0) ? res.value.labels : null;
     const outHeap = (res.state && res.state.heap) || (state && state.heap) || null;
     let targetLabels = directOutLabels;
@@ -74912,7 +74917,7 @@ function createConstruct(deps) {
         origin: loc,
       });
       state = writeHeapCell(state, proxyId, pCell);
-      if (ctx) ctx._accessorSlotKeysWildcard = true;
+      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
       let pRef = D.objectRef(proxyId, pType, loc);
       if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
         pRef = D.withLabels(pRef, pTarget.labels);
@@ -77236,7 +77241,7 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
 // keep those live outer lexical slots visible in `ctx._liveSlots` and
 // `effLiveSlotsKey` without copying unrelated slots.
 function noteAccessorClosures(ctx, val) {
-  if (!ctx || ctx._accessorSlotKeysWildcard || !val) return;
+  if (!ctx || ctx.tamper.accessorSlotKeysWildcard || !val) return;
   const stack = [val];
   const seen = new Set();
   while (stack.length > 0) {
@@ -77255,21 +77260,21 @@ function noteAccessorClosures(ctx, val) {
       const fn = ctx.module ? getFunctionById(ctx.module, v.functionId) : null;
       const eff = fn ? effectSummaryOf(ctx, fn) : null;
       if (!eff || eff.usedSlotKeys === null) {
-        ctx._accessorSlotKeysWildcard = true;
+        ctx.tamper.accessorSlotKeysWildcard = true;
         return;
       }
-      if (!ctx._accessorSlotKeys) ctx._accessorSlotKeys = new Set();
-      for (const sk of eff.usedSlotKeys) ctx._accessorSlotKeys.add(sk);
+      if (!ctx.tamper.accessorSlotKeys) ctx.tamper.accessorSlotKeys = new Set();
+      for (const sk of eff.usedSlotKeys) ctx.tamper.accessorSlotKeys.add(sk);
       if (Array.isArray(v.captures)) {
         for (let i = 0; i < v.captures.length; i++) {
           const c = v.captures[i];
-          if (c && c.slotKey) ctx._accessorSlotKeys.add(c.slotKey);
+          if (c && c.slotKey) ctx.tamper.accessorSlotKeys.add(c.slotKey);
         }
       }
       continue;
     }
     if (v.kind === D.V.OPAQUE || v.kind === D.V.TOP) {
-      ctx._accessorSlotKeysWildcard = true;
+      ctx.tamper.accessorSlotKeysWildcard = true;
       return;
     }
   }
@@ -77309,17 +77314,17 @@ function snapshotEpochs(ctx) {
   if (!ctx) return _EMPTY_EPOCH_SNAP;
   const mutSeq = ctx._mutSeq || 0;
   const mutCount = ctx._mutCount || 0;
-  const tamperEpoch = ctx._tamperEpoch || 0;
+  const tamperEpoch = (ctx.tamper && ctx.tamper.epoch) || 0;
   const hasPromiseBoxes = !!(ctx.events && ctx.events.promiseResolveBoxes.size > 0);
   const promiseEpoch = hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0;
   const flowEmitCount = ctx._flowEmitCount || 0;
-  const builtinProtoTouched = !!ctx._builtinProtoTouched;
-  const opaqueNonEnumMutated = !!ctx.opaque.nonEnumMutated;
-  const opaqueArraySparseMutated = !!ctx.opaque.arraySparseMutated;
-  const opaqueJsonTreeMutated = !!ctx.opaque.jsonTreeMutated;
+  const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
+  const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
+  const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);
+  const opaqueJsonTreeMutated = !!(ctx.opaque && ctx.opaque.jsonTreeMutated);
   const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
-  const tmRef = ctx._tamperedMethodNames || null;
+  const tmRef = (ctx.tamper && ctx.tamper.methodNames) || null;
   const tmSize = tmRef ? tmRef.size : 0;
   let rec = _epochSnapCache.get(ctx);
   if (rec &&
@@ -81170,11 +81175,11 @@ function createInterproc(deps) {
     const eff = effectSummaryOf(ctx, calleeFn);
     let slotFilterKeys = eff.usedSlotKeys;
     if (eff.accessesProps && slotFilterKeys !== null) {
-      if (ctx._accessorSlotKeysWildcard) {
+      if (ctx.tamper.accessorSlotKeysWildcard) {
         slotFilterKeys = null;
-      } else if (ctx._accessorSlotKeys && ctx._accessorSlotKeys.size > 0) {
+      } else if (ctx.tamper.accessorSlotKeys && ctx.tamper.accessorSlotKeys.size > 0) {
         const combined = new Set(slotFilterKeys);
-        for (const sk of ctx._accessorSlotKeys) combined.add(sk);
+        for (const sk of ctx.tamper.accessorSlotKeys) combined.add(sk);
         slotFilterKeys = combined;
       }
     }
@@ -81234,7 +81239,7 @@ function createInterproc(deps) {
       }
       return false;
     };
-    let heapIndependentInputs = !eff.readsGlobalHeap && !ctx._builtinProtoTouched &&
+    let heapIndependentInputs = !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
       (!eff.usesThis || !valueHasHeapHandle(thisValue));
     if (heapIndependentInputs && calleeFn.params) {
       for (let i = 0; i < calleeFn.params.length; i++) {
@@ -86739,11 +86744,11 @@ function createProps(deps) {
     const hasDirectLabels = !!(val && val.labels && val.labels.size > 0);
     const hasObjRef = !!(val && valueHasObjectRef(val));
     if (!hasDirectLabels && !hasObjRef) return;
-    if (!ctx._protoWrites) ctx._protoWrites = new Map();
-    let list = ctx._protoWrites.get(targetObjId);
+    if (!ctx.tamper.protoWrites) ctx.tamper.protoWrites = new Map();
+    let list = ctx.tamper.protoWrites.get(targetObjId);
     if (!list) {
       list = [];
-      ctx._protoWrites.set(targetObjId, list);
+      ctx.tamper.protoWrites.set(targetObjId, list);
     }
     const targetName = targetObjId.slice('builtin:'.length);
     const writeProp = (typeof propName === 'string' && propName.length > 0) ? propName : null;
@@ -86794,12 +86799,12 @@ function createProps(deps) {
   // records so both direct and nested (`({}).nested.html`, `({}).arr`) reads
   // carry prototype-pollution provenance.
   function tagProtoPollutionRead(ctx, val, protoObjId, propName, loc) {
-    if (!ctx || !ctx._protoWrites || !val || val.kind === D.V.BOTTOM) return val;
+    if (!ctx || !ctx.tamper.protoWrites || !val || val.kind === D.V.BOTTOM) return val;
     const hasDirectLabels = !!(val.labels && val.labels.size > 0);
     const hasObjRef = valueHasObjectRef(val);
     if (!hasDirectLabels && !hasObjRef) return val;
     if (typeof protoObjId !== 'string' || !protoObjId.startsWith('builtin:')) return val;
-    const writes = ctx._protoWrites.get(protoObjId);
+    const writes = ctx.tamper.protoWrites.get(protoObjId);
     if (!writes || writes.length === 0) return val;
     const readProp = (typeof propName === 'string' && propName.length > 0) ? propName : null;
     const labelSig = !hasDirectLabels ? ''
@@ -86809,10 +86814,10 @@ function createProps(deps) {
     const locKey = loc ? ((loc.file || '') + ':' + (loc.pos != null ? loc.pos : '')) : '';
     const ver = writes._ver || 0;
     const cacheKey = protoObjId + '\0' + (readProp || '') + '\0' + locKey + '\0' + ver + '\0' + labelSig + '\0' + (hasObjRef ? '1' : '0');
-    let cache = ctx._protoReadCache;
+    let cache = ctx.tamper.protoReadCache;
     if (!cache) {
       cache = new Map();
-      ctx._protoReadCache = cache;
+      ctx.tamper.protoReadCache = cache;
     } else if (cache.size > 8192) {
       cache.clear();
     }
@@ -86856,10 +86861,10 @@ function createProps(deps) {
 
   // A property that analysed code defined on a built-in prototype the
   // receiver inherits from. Returns the stored Value or undefined.
-  // Gated on `ctx._builtinProtoTouched`, which is set the first time
+  // Gated on `ctx.tamper.builtinProtoTouched`, which is set the first time
   // the program evaluates any `X.prototype` of a built-in.
   function lookupUserBuiltinProto(ctx, state, typeName, propName, mapName, loc) {
-    if (!ctx || !ctx._builtinProtoTouched || !typeName || !state || !state.heap) return undefined;
+    if (!ctx || !ctx.tamper.builtinProtoTouched || !typeName || !state || !state.heap) return undefined;
     const targetMap = mapName || 'fields';
     const chain = builtinProtoChain(ctx.typeDB, typeName);
     const db = ctx.typeDB;
@@ -90551,7 +90556,7 @@ function createTypedbCalls(deps) {
     if (trackedDomAcc && hasUntrackedDom) {
       result = D.join(trackedDomAcc, result, db);
     }
-    if (ctx && ctx._protoWrites && result && result.labels && result.labels.size > 0) {
+    if (ctx && ctx.tamper.protoWrites && result && result.labels && result.labels.size > 0) {
       let viaAcc = null;
       const collectViaFrom = (v) => {
         if (!v || v.kind === D.V.BOTTOM) return;
@@ -91814,7 +91819,7 @@ function createArrayBuiltins(deps) {
       if (isArrayCell(tv, arrCell)) {
         const cell = arrCell;
         if (tv.objId === 'builtin:Array.prototype' && ctx && PROXY_ARRAY_MUTATE_METHODS.has(m)) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
         }
         const info = inspectArrayCell(cell);
         const mutWeak = weak || !!cell.isSummary;
@@ -94613,7 +94618,7 @@ function createArrayBuiltins(deps) {
         // jsonOrProto closure (no Proxy / Symbol.isConcatSpreadable getters),
         // concat has no side effects and yields a plain Array preserving labels
         // and JSON / jsonOrProto closure.
-        if (!(ctx && (ctx._builtinProtoTouched || ctx.opaque.metaMutated)) &&
+        if (!(ctx && (ctx.tamper.builtinProtoTouched || ctx.opaque.metaMutated)) &&
             effectiveArgs.every(av => valueStaysInJsonClosure(state, av, true))) {
           let labels = tv.labels || D.EMPTY_LABELS;
           let ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
@@ -94652,7 +94657,7 @@ function createArrayBuiltins(deps) {
     if ((m === 'forEach' || m === 'map' || m === 'flatMap' || m === 'filter' ||
          m === 'find' || m === 'findLast' || m === 'findIndex' || m === 'findLastIndex' ||
          m === 'some' || m === 'every' || m === 'reduce' || m === 'reduceRight') &&
-        !(ctx && ctx._builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
+        !(ctx && ctx.tamper.builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
       if ((tv.kind === D.V.CONCRETE && (tv.value === null || typeof tv.value !== 'object')) ||
           tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN ||
           (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
@@ -94679,7 +94684,7 @@ function createArrayBuiltins(deps) {
           (tv.typeName === 'String' || tv.typeName === 'Number' || tv.typeName === 'Boolean' ||
            tv.typeName === 'BigInt' || tv.typeName === 'Symbol' || tv.typeName === 'Function' ||
            (ctx.typeDB && dbType(ctx.typeDB, tv.typeName)))) {
-        if (!(ctx && ctx._builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
+        if (!(ctx && ctx.tamper.builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
         return null;
@@ -99931,7 +99936,7 @@ function createObjectBuiltins(deps) {
       typeName: null,
       origin: loc,
     });
-    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
     if (tc0.kind === 'Proxy') {
       const chain = resolveProxyChain(state, tgt, 'defineProperty');
       if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
@@ -100552,7 +100557,7 @@ function createObjectBuiltins(deps) {
           if (!hasExisting) continue;
         }
         if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, keyVal, defVal, loc);
         }
         const prevCw = D.cellMeta(tc, 'computedWrite');
@@ -100718,7 +100723,7 @@ function createObjectBuiltins(deps) {
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
                         if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-                          ctx._builtinProtoTouched = true;
+                          ctx.tamper.builtinProtoTouched = true;
                           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, null, scOpaque, loc);
                         }
                         const tc = D.overlayGet(state.heap, tgt.objId);
@@ -100746,7 +100751,7 @@ function createObjectBuiltins(deps) {
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
                         if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-                          ctx._builtinProtoTouched = true;
+                          ctx.tamper.builtinProtoTouched = true;
                           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, D.cellMeta(sc, 'computedWriteKey'), srcCw, loc);
                         }
                         const tc = D.overlayGet(state.heap, tgt.objId);
@@ -100787,7 +100792,7 @@ function createObjectBuiltins(deps) {
                 for (const tgt of targetVariants) {
                   if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
                     if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-                      ctx._builtinProtoTouched = true;
+                      ctx.tamper.builtinProtoTouched = true;
                       recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, null, sv, loc);
                     }
                     const tc = D.overlayGet(state.heap, tgt.objId);
@@ -102351,7 +102356,7 @@ function createObjectBuiltins(deps) {
               // (may) update joins with its spec-default [[Prototype]].
               tc = materializeProtoTargetCell(ctx, state, tgtObjId, loc);
               if (isMultiTarget) state = replaceHeapCell(state, tgtObjId, tc, false);
-              if (tgtObjId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+              if (tgtObjId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
             }
             if (tc && tc.kind === 'Proxy') {
               const chain = resolveProxyChain(state, target, 'setPrototypeOf');
@@ -103599,7 +103604,7 @@ function createObjectBuiltins(deps) {
         typeName: pTarget.typeName || null,
         origin: loc,
       }));
-      if (ctx) ctx._accessorSlotKeysWildcard = true;
+      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
       let proxyRef = D.objectRef(proxyId, pTarget.typeName || null, loc);
       if (pTarget.labels && pTarget.labels.size > 0) proxyRef = D.withLabels(proxyRef, pTarget.labels);
       if (pTarget.assumptionIds && pTarget.assumptionIds.length > 0) proxyRef = D.withAssumptionIds(proxyRef, pTarget.assumptionIds);
@@ -103723,7 +103728,7 @@ function createObjectBuiltins(deps) {
               }
               state = recordDynamicOpaqueWrite(ctx, state, tgt, keyVal, val, loc, isSingleDomTarget);
             } else if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
-              if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+              if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
               const tc = D.overlayGet(state.heap, tgt.objId);
               if (tc && !tc.frozen) {
                 const prevCw = D.cellMeta(tc, 'computedWrite');
@@ -103945,7 +103950,7 @@ function createObjectBuiltins(deps) {
               (tgtObjId.startsWith('builtin:') || tgtObjId.endsWith(':proto'))) {
             tc = materializeProtoTargetCell(ctx, state, tgtObjId, loc);
             if (isMultiTarget) state = replaceHeapCell(state, tgtObjId, tc, false);
-            if (tgtObjId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+            if (tgtObjId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
           }
           if (!tc) { noteOk(null); continue; }
           if (tc.kind === 'Proxy') {
@@ -104511,7 +104516,7 @@ function createObjectBuiltins(deps) {
             ctx.opaque.jsonOrProtoMutated = true;
           }
           if (!t || t.kind !== D.V.OBJECT || !t.objId) continue;
-          if (typeof t.objId === 'string' && t.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+          if (typeof t.objId === 'string' && t.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
           const cell0 = D.overlayGet(state.heap, t.objId);
           if (!cell0) continue;
           if (cell0.frozen || cell0.nonExtensible) {
@@ -106024,7 +106029,7 @@ function createStringRegexpBuiltins(deps) {
       }
       const reOk = !!(patParsed && patParsed.ok);
       const patIsString = !!(patArg && patArg.kind === D.V.CONCRETE && typeof patArg.value === 'string');
-      const patReTampered = !!(patReValue && ctx._tamperedReceivers && ctx._tamperedReceivers.has(patReValue));
+      const patReTampered = !!(patReValue && ctx.tamper.receivers && ctx.tamper.receivers.has(patReValue));
       const tvFacts = TF.factsOfValue(tv);
       const tvTainted = !!(tv.labels && tv.labels.size > 0);
       // Concrete receiver + concrete string/RegExp pattern:
@@ -106932,13 +106937,13 @@ function createStringRegexpBuiltins(deps) {
       const parsed = RX.parseValue(tv.value);
       const strArg = unwrapPromiseValue(effectiveArgs[0]);
       if (parsed && parsed.ok && RX.isStateful(parsed.flags)) {
-        if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
-        ctx._mutatedLastIndexRegexes.add(tv.value);
+        if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
+        ctx.tamper.mutatedLastIndexRegexes.add(tv.value);
       }
       // The program replaced `test` (on this regex or on the prototype;
       // recorded by the worklist): the builtin's meaning does not apply.
-      if ((ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('test')) ||
-          (ctx._tamperedReceivers && ctx._tamperedReceivers.has(tv.value))) {
+      if ((ctx.tamper.methodNames && ctx.tamper.methodNames.has('test')) ||
+          (ctx.tamper.receivers && ctx.tamper.receivers.has(tv.value))) {
         return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
       }
       // Stateless regex over Concrete, OneOf, Opaque(strPattern), or Disjunct of them (ReDoS-gated).
@@ -107167,7 +107172,7 @@ function createStringRegexpBuiltins(deps) {
       const reInfo = searchArg ? regexInfoOf(searchArg) : null;
       if (reInfo) {
         searchReVal = reInfo.value;
-        searchReTampered = !!(ctx._tamperedReceivers && ctx._tamperedReceivers.has(reInfo.value));
+        searchReTampered = !!(ctx.tamper.receivers && ctx.tamper.receivers.has(reInfo.value));
       } else if (!searchArg || (searchArg.kind === D.V.CONCRETE && searchArg.value === undefined)) {
         // ECMA-262 §22.1.3.20 + §22.2.3.2.1: search(undefined) uses /(?:)/ which always matches at index 0.
         let zero = D.withFormula(D.concrete(0, 'number', loc, mergedLabels), SMT.mkConst(0));
@@ -107262,12 +107267,12 @@ function createStringRegexpBuiltins(deps) {
         return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
       }
       if (m === 'exec' && tvReInfo !== null && (reFlags.indexOf('g') !== -1 || reFlags.indexOf('y') !== -1)) {
-        if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
-        ctx._mutatedLastIndexRegexes.add(tv.value);
+        if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
+        ctx.tamper.mutatedLastIndexRegexes.add(tv.value);
       }
-      const reTampered = !!(reInfo && ctx._tamperedReceivers && ctx._tamperedReceivers.has(reInfo.value));
+      const reTampered = !!(reInfo && ctx.tamper.receivers && ctx.tamper.receivers.has(reInfo.value));
       const reLastIndexMutated = reTampered ||
-        !!(reInfo && ctx._mutatedLastIndexRegexes && ctx._mutatedLastIndexRegexes.has(reInfo.value));
+        !!(reInfo && ctx.tamper.mutatedLastIndexRegexes && ctx.tamper.mutatedLastIndexRegexes.has(reInfo.value));
       // Host RegExp for concrete folding (ReDoS-gated); null when the
       // subject is not concrete or the pattern may not be run natively.
       const reNative = (reInfo && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string')
@@ -112776,12 +112781,12 @@ async function runCalleeWalkAndFixpoint(args) {
   const recPassSnap = ownRecFixpoint ? snapshotCtxForRecPass(ctx) : null;
   const snapshotCtxSideEffects = () => {
     let pwLens = null;
-    if (ctx._protoWrites && ctx._protoWrites.size > 0) {
+    if (ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
       pwLens = new Map();
-      for (const [k, arr] of ctx._protoWrites) pwLens.set(k, arr ? arr.length : 0);
+      for (const [k, arr] of ctx.tamper.protoWrites) pwLens.set(k, arr ? arr.length : 0);
     }
     return {
-      bpTouched: !!ctx._builtinProtoTouched,
+      bpTouched: !!ctx.tamper.builtinProtoTouched,
       opaqueMeta: !!ctx.opaque.metaMutated,
       opaqueNonEnum: !!ctx.opaque.nonEnumMutated,
       opaqueToStringTag: !!ctx.opaque.toStringTagMutated,
@@ -114847,7 +114852,7 @@ function replayAndRemapCalleeResult(args) {
   if (cacheHit && calleeResult) {
     const se = calleeResult.ctxSideEffects;
     if (se) {
-      if (se.bpTouched) ctx._builtinProtoTouched = true;
+      if (se.bpTouched) ctx.tamper.builtinProtoTouched = true;
       if (se.opaqueMeta) ctx.opaque.metaMutated = true;
       if (se.opaqueNonEnum) ctx.opaque.nonEnumMutated = true;
       if (se.opaqueToStringTag) ctx.opaque.toStringTagMutated = true;
@@ -114871,12 +114876,12 @@ function replayAndRemapCalleeResult(args) {
         }
       }
       if (se.pwDelta && se.pwDelta.length > 0) {
-        if (!ctx._protoWrites) ctx._protoWrites = new Map();
+        if (!ctx.tamper.protoWrites) ctx.tamper.protoWrites = new Map();
         let anyAdded = false;
         for (let pi = 0; pi < se.pwDelta.length; pi++) {
           const [pk, entries] = se.pwDelta[pi];
-          let list = ctx._protoWrites.get(pk);
-          if (!list) { list = []; list._ver = 0; ctx._protoWrites.set(pk, list); }
+          let list = ctx.tamper.protoWrites.get(pk);
+          if (!list) { list = []; list._ver = 0; ctx.tamper.protoWrites.set(pk, list); }
           for (let ei = 0; ei < entries.length; ei++) {
             const ent = entries[ei];
             if (list.indexOf(ent) === -1) {
@@ -114886,13 +114891,13 @@ function replayAndRemapCalleeResult(args) {
             }
           }
         }
-        if (anyAdded && ctx._protoReadCache) ctx._protoReadCache.clear();
+        if (anyAdded && ctx.tamper.protoReadCache) ctx.tamper.protoReadCache.clear();
       }
     }
     if (calleeResult.writtenHeapKeys) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
         const wk = calleeResult.writtenHeapKeys[wi];
-        if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+        if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
         if (ctx.alloc.singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
           ctx.alloc.singletonObjIds.delete(wk);
           ctx.alloc.multiAllocObjIds.add(wk);
@@ -117725,9 +117730,9 @@ function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns) {
 }
 
 function snapshotCtxForRecPass(ctx) {
-  const protoLens = ctx._protoWrites ? new Map() : null;
-  if (ctx._protoWrites) {
-    for (const [k, arr] of ctx._protoWrites) protoLens.set(k, arr ? arr.length : 0);
+  const protoLens = ctx.tamper.protoWrites ? new Map() : null;
+  if (ctx.tamper.protoWrites) {
+    for (const [k, arr] of ctx.tamper.protoWrites) protoLens.set(k, arr ? arr.length : 0);
   }
   return {
     taintFlowsLen: ctx.taintFlows ? ctx.taintFlows.length : 0,
@@ -117747,7 +117752,7 @@ function snapshotCtxForRecPass(ctx) {
     regCbBySiteKeys: new Set(ctx.events.registeredCallbackBySite.keys()),
     regCbByBaseSiteKeys: new Set(ctx.events.registeredCallbackByBaseSite.keys()),
     protoLens,
-    builtinProtoTouched: !!ctx._builtinProtoTouched,
+    builtinProtoTouched: !!ctx.tamper.builtinProtoTouched,
     opaqueMetaMutated: !!ctx.opaque.metaMutated,
     opaqueNonEnumMutated: !!ctx.opaque.nonEnumMutated,
     opaqueToStringTagMutated: !!ctx.opaque.toStringTagMutated,
@@ -117810,13 +117815,13 @@ function rollbackCtxForRecPass(ctx, snap) {
       if (!snap.regCbByBaseSiteKeys.has(k)) ctx.events.registeredCallbackByBaseSite.delete(k);
     }
   }
-  if (ctx._protoWrites) {
+  if (ctx.tamper.protoWrites) {
     if (!snap.protoLens) {
-      ctx._protoWrites.clear();
+      ctx.tamper.protoWrites.clear();
     } else {
-      for (const [k, arr] of Array.from(ctx._protoWrites.entries())) {
+      for (const [k, arr] of Array.from(ctx.tamper.protoWrites.entries())) {
         if (!snap.protoLens.has(k)) {
-          ctx._protoWrites.delete(k);
+          ctx.tamper.protoWrites.delete(k);
         } else {
           const prevLen = snap.protoLens.get(k);
           if (arr && arr.length > prevLen) {
@@ -117827,8 +117832,8 @@ function rollbackCtxForRecPass(ctx, snap) {
       }
     }
   }
-  if (ctx._protoReadCache) ctx._protoReadCache.clear();
-  if (!snap.builtinProtoTouched) ctx._builtinProtoTouched = false;
+  if (ctx.tamper.protoReadCache) ctx.tamper.protoReadCache.clear();
+  if (!snap.builtinProtoTouched) ctx.tamper.builtinProtoTouched = false;
   if (!snap.opaqueMetaMutated) ctx.opaque.metaMutated = false;
   if (!snap.opaqueNonEnumMutated) ctx.opaque.nonEnumMutated = false;
   if (!snap.opaqueToStringTagMutated) ctx.opaque.toStringTagMutated = false;
@@ -121098,7 +121103,7 @@ function storeCallSummary(args) {
     const siteFreeEntry = !exactNoOpFlowReplay && !cachedExitDynIdx && effHeapClean && !returnsObjRef && !splitHasHeapOrSiteRef;
     let ctxSideEffects = null;
     if (sideEffBefore) {
-      const bpFlipped = !sideEffBefore.bpTouched && !!ctx._builtinProtoTouched;
+      const bpFlipped = !sideEffBefore.bpTouched && !!ctx.tamper.builtinProtoTouched;
       const omFlipped = !sideEffBefore.opaqueMeta && !!ctx.opaque.metaMutated;
       const oneFlipped = !sideEffBefore.opaqueNonEnum && !!ctx.opaque.nonEnumMutated;
       const otsFlipped = !sideEffBefore.opaqueToStringTag && !!ctx.opaque.toStringTagMutated;
@@ -121108,8 +121113,8 @@ function storeCallSummary(args) {
       const ojtFlipped = !sideEffBefore.opaqueJsonTree && !!ctx.opaque.jsonTreeMutated;
       const ojopFlipped = !sideEffBefore.opaqueJsonOrProto && !!ctx.opaque.jsonOrProtoMutated;
       let pwDelta = null;
-      if (ctx._protoWrites && ctx._protoWrites.size > 0) {
-        for (const [pk, arr] of ctx._protoWrites) {
+      if (ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
+        for (const [pk, arr] of ctx.tamper.protoWrites) {
           if (!arr || arr.length === 0) continue;
           const prevLen = sideEffBefore.pwLens ? (sideEffBefore.pwLens.get(pk) || 0) : 0;
           if (arr.length > prevLen) {
@@ -121737,7 +121742,7 @@ function storeCallSummary(args) {
           const mArgsFp = buildMaskedArgsFp(maskStr);
           const mEp = buildMaskedEpochKey(maskStr);
           let maskedPureOk = effHeapClean && !cachedExitDynIdx && !extraArgsTag && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef &&
-            !eff.readsGlobalHeap && !ctx._builtinProtoTouched &&
+            !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
             (noThisSafe || !valueHasHeapHandle(thisValue));
           if (maskedPureOk) {
             for (let pi = 0; pi < nParams; pi++) {
@@ -121968,7 +121973,7 @@ function createDeleteProp(deps) {
       return { state, result: accRes || D.opaque([], 'Boolean', loc) };
     }
     if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
-      if (ctx) ctx._builtinProtoTouched = true;
+      if (ctx) ctx.tamper.builtinProtoTouched = true;
       const baseCell = cell || Object.freeze({
         kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
       });
@@ -122095,7 +122100,7 @@ function createDeleteProp(deps) {
           } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
           } else if (!isSymKey && typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
-            if (ctx) ctx._builtinProtoTouched = true;
+            if (ctx) ctx.tamper.builtinProtoTouched = true;
             const baseVc = vc || Object.freeze({
               kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
             });
@@ -126763,7 +126768,7 @@ function createGetProp(deps, hooks) {
       // and symbolic reasoning flow through the DOM unbroken.
       const tracked = domCellRead(state, obj.domCell, instr.propName);
       if (tracked) return tracked;
-      if (!obj.domCell && ctx && ctx._builtinProtoTouched && db && obj.typeName) {
+      if (!obj.domCell && ctx && ctx.tamper.builtinProtoTouched && db && obj.typeName) {
         const tdG = dbType(db, obj.typeName);
         if (tdG && typeof tdG.builtinName === 'string') {
           const gTracked = domCellRead(state, 'dom:global:' + tdG.builtinName, instr.propName);
@@ -128352,7 +128357,7 @@ function createSetProp(deps, hooks) {
           ? variant.objId
           : ((variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) ? variant.fnCell : null);
         if (!objId) continue;
-        if (typeof objId === 'string' && objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+        if (typeof objId === 'string' && objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
         const cell = D.overlayGet(newState.heap, objId);
         const oldVal = D.cellMapGet(cell, targetMap, propName);
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
@@ -128448,7 +128453,7 @@ function createSetProp(deps, hooks) {
             }
           }
           if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:') && ctx) {
-            ctx._builtinProtoTouched = true;
+            ctx.tamper.builtinProtoTouched = true;
           }
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
@@ -128459,7 +128464,7 @@ function createSetProp(deps, hooks) {
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
           newState = writeHeapMap(newState, variant.fnCell, 'symbols', propName, writeVal);
         } else if (variant && variant.kind === D.V.BOUND_METHOD) {
-          if (ctx) ctx._builtinProtoTouched = true;
+          if (ctx) ctx.tamper.builtinProtoTouched = true;
           const bKey = boundMethodCellKey(variant);
           const cell = D.overlayGet(newState.heap, bKey);
           if (propName === 'any') {
@@ -128473,7 +128478,7 @@ function createSetProp(deps, hooks) {
         } else if (variant && variant.kind === D.V.OPAQUE && ctx) {
           let globalBuiltinCell = null;
           if (variant.typeName && variant.typeName.startsWith('Global')) {
-            ctx._builtinProtoTouched = true;
+            ctx.tamper.builtinProtoTouched = true;
             const tdG = dbType(ctx.typeDB, variant.typeName);
             if (tdG && typeof tdG.builtinName === 'string') {
               globalBuiltinCell = 'dom:global:' + tdG.builtinName;
@@ -128808,7 +128813,7 @@ function createSetProp(deps, hooks) {
             if (protoBaseCell && useWeak) newState = replaceHeapCell(newState, variant.objId, protoBaseCell, false);
           }
           if (protoBaseCell && (protoSet.size > 0 || protoUnknown)) {
-            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
             const nextObj = Object.assign({}, protoBaseCell);
             D.applyProtoSet(nextObj, protoSet, protoUnknown, protoMayHaveAccessors);
             if (protoUnknown && !protoUnbounded && protoOpaque && protoOpaque.kind !== D.V.BOTTOM) {
@@ -128827,7 +128832,7 @@ function createSetProp(deps, hooks) {
         }
         // Honour Object.freeze / writable:false / Object.preventExtensions on own writes.
         if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
         }
         if (cell) {
           const isExistingOwn = !!(cell.fields && hasOwn(cell.fields, propName));
@@ -129250,7 +129255,7 @@ function createSetProp(deps, hooks) {
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, variant.fnCell, propName, writeVal);
       } else if (variant && variant.kind === D.V.BOUND_METHOD) {
-        if (ctx) ctx._builtinProtoTouched = true;
+        if (ctx) ctx.tamper.builtinProtoTouched = true;
         const bKey = boundMethodCellKey(variant);
         const cell = D.overlayGet(newState.heap, bKey);
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
@@ -129268,7 +129273,7 @@ function createSetProp(deps, hooks) {
         }
         let globalBuiltinCell = null;
         if (ctx && variant.typeName && variant.typeName.startsWith('Global')) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
           const tdG = dbType(ctx.typeDB, variant.typeName);
           if (tdG && typeof tdG.builtinName === 'string') {
             globalBuiltinCell = 'dom:global:' + tdG.builtinName;
@@ -129968,10 +129973,10 @@ function createSetProp(deps, hooks) {
     if (!variant || (variant.kind !== D.V.OPAQUE && variant.kind !== D.V.BOUND_METHOD) || !val || val.kind === D.V.BOTTOM) return state;
     if (variant.kind === D.V.BOUND_METHOD) {
       if (ctx) {
-        if (!ctx._builtinProtoTouched && ctx.profiler) {
+        if (!ctx.tamper.builtinProtoTouched && ctx.profiler) {
           profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, variant, key, 'bound-method-write');
         }
-        ctx._builtinProtoTouched = true;
+        ctx.tamper.builtinProtoTouched = true;
       }
       const bKey = boundMethodCellKey(variant);
       let cur = state;
@@ -129989,10 +129994,10 @@ function createSetProp(deps, hooks) {
     }
     let globalBuiltinCell = null;
     if (ctx && variant.typeName && variant.typeName.startsWith('Global')) {
-      if (!ctx._builtinProtoTouched && ctx.profiler) {
+      if (!ctx.tamper.builtinProtoTouched && ctx.profiler) {
         profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, variant, key, 'global-ctor-write');
       }
-      ctx._builtinProtoTouched = true;
+      ctx.tamper.builtinProtoTouched = true;
       const tdG = dbType(ctx.typeDB, variant.typeName);
       if (tdG && typeof tdG.builtinName === 'string') {
         globalBuiltinCell = 'dom:global:' + tdG.builtinName;
@@ -130450,7 +130455,7 @@ function createSetProp(deps, hooks) {
         });
         cur = writeHeapCell(cur, targetId, cell);
       } else if (typeof targetId === 'string' && targetId.startsWith('builtin:')) {
-        ctx._builtinProtoTouched = true;
+        ctx.tamper.builtinProtoTouched = true;
         if (!cell) {
           cell = Object.freeze({
             kind: 'Object',
@@ -136960,9 +136965,9 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
   if (objVars.length === 0) return state;
   let protoInheritedOk = true;
   let ctorInheritedOk = true;
-  if (ctx && ctx._tamperedMethodNames) {
-    if (ctx._tamperedMethodNames.has('__proto__')) protoInheritedOk = false;
-    if (ctx._tamperedMethodNames.has('constructor')) ctorInheritedOk = false;
+  if (ctx && ctx.tamper.methodNames) {
+    if (ctx.tamper.methodNames.has('__proto__')) protoInheritedOk = false;
+    if (ctx.tamper.methodNames.has('constructor')) ctorInheritedOk = false;
   }
   const valueMayBeUndefined = (v) => {
     if (!v || v.kind === D.V.BOTTOM) return false;
@@ -137118,7 +137123,7 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
       else sawFnProtoInherited = true;
       if (!ctorInheritedOk || gcOverrides('constructor', '!constructor') || untrackedFnOverrides('constructor', '!constructor')) excludeCtor = false;
       else sawFnCtorInherited = true;
-      if ((ctx && ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('prototype')) ||
+      if ((ctx && ctx.tamper.methodNames && ctx.tamper.methodNames.has('prototype')) ||
           gcOverrides('prototype', '!prototype') || untrackedFnOverrides('prototype', '!prototype')) {
         excludePrototype = false;
       }
@@ -137284,7 +137289,7 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
       return true;
     };
     const objVarsAllHaveBuiltinMethod = (m, requireFnProto) => {
-      if (ctx && ctx._tamperedMethodNames && ctx._tamperedMethodNames.has(m)) return false;
+      if (ctx && ctx.tamper.methodNames && ctx.tamper.methodNames.has(m)) return false;
       if (!protoCellIntactFor('builtin:Object.prototype', m)) return false;
       if (requireFnProto && !protoCellIntactFor('builtin:Function.prototype', m)) return false;
       for (let oi = 0; oi < objVars.length; oi++) {
@@ -137586,9 +137591,9 @@ function refineKeyByExcludedSpecialRead(state, defs, objReg, keyReg, refinedVal,
   if (objVars.length === 0 || refVars.length === 0) return state;
   let excludeProto = !alreadyNoProto;
   let excludeCtor = !alreadyNoCtor;
-  if (ctx && ctx._tamperedMethodNames) {
-    if (ctx._tamperedMethodNames.has('__proto__')) excludeProto = false;
-    if (ctx._tamperedMethodNames.has('constructor')) excludeCtor = false;
+  if (ctx && ctx.tamper.methodNames) {
+    if (ctx.tamper.methodNames.has('__proto__')) excludeProto = false;
+    if (ctx.tamper.methodNames.has('constructor')) excludeCtor = false;
   }
   if (!excludeProto && !excludeCtor) return state;
   const cwExcludesFact = (c, fact) => {
@@ -138474,14 +138479,14 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
 // them); a guard call through a tampered method proves nothing.
 function builtinMethodTampered(ctx, state, callDef) {
   if (!ctx || !callDef || typeof callDef.methodName !== 'string') return false;
-  if (ctx._tamperedMethodNames && ctx._tamperedMethodNames.has(callDef.methodName)) return true;
-  if (ctx._tamperedReceivers) {
+  if (ctx.tamper.methodNames && ctx.tamper.methodNames.has(callDef.methodName)) return true;
+  if (ctx.tamper.receivers) {
     const regs = [callDef.thisArg];
     if (callDef.args && callDef.args.length > 0) regs.push(callDef.args[0]);
     for (let i = 0; i < regs.length; i++) {
       const v = regs[i] != null ? D.getReg(state, regs[i]) : null;
       if (v && v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object' &&
-          ctx._tamperedReceivers.has(v.value)) {
+          ctx.tamper.receivers.has(v.value)) {
         return true;
       }
     }
@@ -138510,15 +138515,15 @@ function noteMethodTamper(ctx, state, defs, instr) {
       if (instr.propName === 'lastIndex' && v.value instanceof RegExp) {
         const parsed = RX.parseValue(v.value);
         if (!parsed || !parsed.ok || RX.isStateful(parsed.flags)) {
-          if (!ctx._mutatedLastIndexRegexes) ctx._mutatedLastIndexRegexes = new Set();
-          ctx._mutatedLastIndexRegexes.add(v.value);
+          if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
+          ctx.tamper.mutatedLastIndexRegexes.add(v.value);
         }
         continue;
       }
-      if (!ctx._tamperedReceivers) ctx._tamperedReceivers = new Set();
-      if (!ctx._tamperedReceivers.has(v.value)) {
-        ctx._tamperedReceivers.add(v.value);
-        ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+      if (!ctx.tamper.receivers) ctx.tamper.receivers = new Set();
+      if (!ctx.tamper.receivers.has(v.value)) {
+        ctx.tamper.receivers.add(v.value);
+        ctx.tamper.epoch = (ctx.tamper.epoch || 0) + 1;
       }
       continue;
     }
@@ -138527,10 +138532,10 @@ function noteMethodTamper(ctx, state, defs, instr) {
       (v.kind === D.V.OPAQUE && (isProtoGet || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))) ||
       (v.kind === D.V.TOP && isProtoGet);
     if (isBuiltinObj || isOpaqueBuiltinOrProto) {
-      if (!ctx._tamperedMethodNames) ctx._tamperedMethodNames = new Set();
-      if (!ctx._tamperedMethodNames.has(instr.propName)) {
-        ctx._tamperedMethodNames.add(instr.propName);
-        ctx._tamperEpoch = (ctx._tamperEpoch || 0) + 1;
+      if (!ctx.tamper.methodNames) ctx.tamper.methodNames = new Set();
+      if (!ctx.tamper.methodNames.has(instr.propName)) {
+        ctx.tamper.methodNames.add(instr.propName);
+        ctx.tamper.epoch = (ctx.tamper.epoch || 0) + 1;
       }
     }
   }
@@ -140040,7 +140045,7 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
         return null;
       }
       if (callDef.methodName || callDef.callee == null || !ctx || !ctx.module) return null;
-      if (ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('call')) return null;
+      if (ctx.tamper.methodNames && ctx.tamper.methodNames.has('call')) return null;
       const fpCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
       if (fpCell && ((fpCell.fields && Object.prototype.hasOwnProperty.call(fpCell.fields, 'call')) ||
           (fpCell.getters && Object.prototype.hasOwnProperty.call(fpCell.getters, 'call')) ||
@@ -140165,7 +140170,7 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
                 (D.cellMeta(goCell, 'computedWrite') &&
                   !D.keyValueExcludesProp(D.cellMeta(goCell, 'computedWriteKey'), 'prototype', '!prototype')) ||
                 D.cellMeta(goCell, 'any')));
-              if (!opBad && !goBad && !(ctx._tamperedMethodNames && ctx._tamperedMethodNames.has('toString'))) {
+              if (!opBad && !goBad && !(ctx.tamper.methodNames && ctx.tamper.methodNames.has('toString'))) {
                 resolvedToString = true;
               }
             }

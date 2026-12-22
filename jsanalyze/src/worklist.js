@@ -2958,7 +2958,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   function narrowValidatedArrayOnExit(hdrBid, guardMeta, state) {
-    if (ctx._builtinProtoTouched || loopHadOpaqueCall.has(hdrBid)) return state;
+    if (ctx.tamper.builtinProtoTouched || loopHadOpaqueCall.has(hdrBid)) return state;
     const arrV = D.getReg(state, guardMeta.arrReg);
     if (!arrV || arrV.kind === D.V.BOTTOM || !state.heap) return state;
     const arrVars = D.disjunctVariants(arrV);

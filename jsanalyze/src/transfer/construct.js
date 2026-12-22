@@ -1903,7 +1903,7 @@ function createConstruct(deps) {
         origin: loc,
       });
       state = writeHeapCell(state, proxyId, pCell);
-      if (ctx) ctx._accessorSlotKeysWildcard = true;
+      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
       let pRef = D.objectRef(proxyId, pType, loc);
       if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
         pRef = D.withLabels(pRef, pTarget.labels);

@@ -666,11 +666,11 @@ function createInterproc(deps) {
     const eff = effectSummaryOf(ctx, calleeFn);
     let slotFilterKeys = eff.usedSlotKeys;
     if (eff.accessesProps && slotFilterKeys !== null) {
-      if (ctx._accessorSlotKeysWildcard) {
+      if (ctx.tamper.accessorSlotKeysWildcard) {
         slotFilterKeys = null;
-      } else if (ctx._accessorSlotKeys && ctx._accessorSlotKeys.size > 0) {
+      } else if (ctx.tamper.accessorSlotKeys && ctx.tamper.accessorSlotKeys.size > 0) {
         const combined = new Set(slotFilterKeys);
-        for (const sk of ctx._accessorSlotKeys) combined.add(sk);
+        for (const sk of ctx.tamper.accessorSlotKeys) combined.add(sk);
         slotFilterKeys = combined;
       }
     }
@@ -730,7 +730,7 @@ function createInterproc(deps) {
       }
       return false;
     };
-    let heapIndependentInputs = !eff.readsGlobalHeap && !ctx._builtinProtoTouched &&
+    let heapIndependentInputs = !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
       (!eff.usesThis || !valueHasHeapHandle(thisValue));
     if (heapIndependentInputs && calleeFn.params) {
       for (let i = 0; i < calleeFn.params.length; i++) {

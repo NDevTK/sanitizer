@@ -381,7 +381,7 @@ function createObjectBuiltins(deps) {
       typeName: null,
       origin: loc,
     });
-    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+    if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
     if (tc0.kind === 'Proxy') {
       const chain = resolveProxyChain(state, tgt, 'defineProperty');
       if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
@@ -1002,7 +1002,7 @@ function createObjectBuiltins(deps) {
           if (!hasExisting) continue;
         }
         if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-          ctx._builtinProtoTouched = true;
+          ctx.tamper.builtinProtoTouched = true;
           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, keyVal, defVal, loc);
         }
         const prevCw = D.cellMeta(tc, 'computedWrite');
@@ -1168,7 +1168,7 @@ function createObjectBuiltins(deps) {
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
                         if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-                          ctx._builtinProtoTouched = true;
+                          ctx.tamper.builtinProtoTouched = true;
                           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, null, scOpaque, loc);
                         }
                         const tc = D.overlayGet(state.heap, tgt.objId);
@@ -1196,7 +1196,7 @@ function createObjectBuiltins(deps) {
                     for (const tgt of targetVariants) {
                       if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
                         if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-                          ctx._builtinProtoTouched = true;
+                          ctx.tamper.builtinProtoTouched = true;
                           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, D.cellMeta(sc, 'computedWriteKey'), srcCw, loc);
                         }
                         const tc = D.overlayGet(state.heap, tgt.objId);
@@ -1237,7 +1237,7 @@ function createObjectBuiltins(deps) {
                 for (const tgt of targetVariants) {
                   if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
                     if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) {
-                      ctx._builtinProtoTouched = true;
+                      ctx.tamper.builtinProtoTouched = true;
                       recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, null, sv, loc);
                     }
                     const tc = D.overlayGet(state.heap, tgt.objId);
@@ -2801,7 +2801,7 @@ function createObjectBuiltins(deps) {
               // (may) update joins with its spec-default [[Prototype]].
               tc = materializeProtoTargetCell(ctx, state, tgtObjId, loc);
               if (isMultiTarget) state = replaceHeapCell(state, tgtObjId, tc, false);
-              if (tgtObjId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+              if (tgtObjId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
             }
             if (tc && tc.kind === 'Proxy') {
               const chain = resolveProxyChain(state, target, 'setPrototypeOf');
@@ -4049,7 +4049,7 @@ function createObjectBuiltins(deps) {
         typeName: pTarget.typeName || null,
         origin: loc,
       }));
-      if (ctx) ctx._accessorSlotKeysWildcard = true;
+      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
       let proxyRef = D.objectRef(proxyId, pTarget.typeName || null, loc);
       if (pTarget.labels && pTarget.labels.size > 0) proxyRef = D.withLabels(proxyRef, pTarget.labels);
       if (pTarget.assumptionIds && pTarget.assumptionIds.length > 0) proxyRef = D.withAssumptionIds(proxyRef, pTarget.assumptionIds);
@@ -4173,7 +4173,7 @@ function createObjectBuiltins(deps) {
               }
               state = recordDynamicOpaqueWrite(ctx, state, tgt, keyVal, val, loc, isSingleDomTarget);
             } else if (tgt && tgt.kind === D.V.OBJECT && tgt.objId) {
-              if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+              if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
               const tc = D.overlayGet(state.heap, tgt.objId);
               if (tc && !tc.frozen) {
                 const prevCw = D.cellMeta(tc, 'computedWrite');
@@ -4395,7 +4395,7 @@ function createObjectBuiltins(deps) {
               (tgtObjId.startsWith('builtin:') || tgtObjId.endsWith(':proto'))) {
             tc = materializeProtoTargetCell(ctx, state, tgtObjId, loc);
             if (isMultiTarget) state = replaceHeapCell(state, tgtObjId, tc, false);
-            if (tgtObjId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+            if (tgtObjId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
           }
           if (!tc) { noteOk(null); continue; }
           if (tc.kind === 'Proxy') {
@@ -4961,7 +4961,7 @@ function createObjectBuiltins(deps) {
             ctx.opaque.jsonOrProtoMutated = true;
           }
           if (!t || t.kind !== D.V.OBJECT || !t.objId) continue;
-          if (typeof t.objId === 'string' && t.objId.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+          if (typeof t.objId === 'string' && t.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
           const cell0 = D.overlayGet(state.heap, t.objId);
           if (!cell0) continue;
           if (cell0.frozen || cell0.nonExtensible) {

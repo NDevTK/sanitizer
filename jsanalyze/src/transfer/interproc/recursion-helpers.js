@@ -823,9 +823,9 @@ function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns) {
 }
 
 function snapshotCtxForRecPass(ctx) {
-  const protoLens = ctx._protoWrites ? new Map() : null;
-  if (ctx._protoWrites) {
-    for (const [k, arr] of ctx._protoWrites) protoLens.set(k, arr ? arr.length : 0);
+  const protoLens = ctx.tamper.protoWrites ? new Map() : null;
+  if (ctx.tamper.protoWrites) {
+    for (const [k, arr] of ctx.tamper.protoWrites) protoLens.set(k, arr ? arr.length : 0);
   }
   return {
     taintFlowsLen: ctx.taintFlows ? ctx.taintFlows.length : 0,
@@ -845,7 +845,7 @@ function snapshotCtxForRecPass(ctx) {
     regCbBySiteKeys: new Set(ctx.events.registeredCallbackBySite.keys()),
     regCbByBaseSiteKeys: new Set(ctx.events.registeredCallbackByBaseSite.keys()),
     protoLens,
-    builtinProtoTouched: !!ctx._builtinProtoTouched,
+    builtinProtoTouched: !!ctx.tamper.builtinProtoTouched,
     opaqueMetaMutated: !!ctx.opaque.metaMutated,
     opaqueNonEnumMutated: !!ctx.opaque.nonEnumMutated,
     opaqueToStringTagMutated: !!ctx.opaque.toStringTagMutated,
@@ -908,13 +908,13 @@ function rollbackCtxForRecPass(ctx, snap) {
       if (!snap.regCbByBaseSiteKeys.has(k)) ctx.events.registeredCallbackByBaseSite.delete(k);
     }
   }
-  if (ctx._protoWrites) {
+  if (ctx.tamper.protoWrites) {
     if (!snap.protoLens) {
-      ctx._protoWrites.clear();
+      ctx.tamper.protoWrites.clear();
     } else {
-      for (const [k, arr] of Array.from(ctx._protoWrites.entries())) {
+      for (const [k, arr] of Array.from(ctx.tamper.protoWrites.entries())) {
         if (!snap.protoLens.has(k)) {
-          ctx._protoWrites.delete(k);
+          ctx.tamper.protoWrites.delete(k);
         } else {
           const prevLen = snap.protoLens.get(k);
           if (arr && arr.length > prevLen) {
@@ -925,8 +925,8 @@ function rollbackCtxForRecPass(ctx, snap) {
       }
     }
   }
-  if (ctx._protoReadCache) ctx._protoReadCache.clear();
-  if (!snap.builtinProtoTouched) ctx._builtinProtoTouched = false;
+  if (ctx.tamper.protoReadCache) ctx.tamper.protoReadCache.clear();
+  if (!snap.builtinProtoTouched) ctx.tamper.builtinProtoTouched = false;
   if (!snap.opaqueMetaMutated) ctx.opaque.metaMutated = false;
   if (!snap.opaqueNonEnumMutated) ctx.opaque.nonEnumMutated = false;
   if (!snap.opaqueToStringTagMutated) ctx.opaque.toStringTagMutated = false;
