@@ -85,7 +85,13 @@ const exprLowering = _irReg.register('expr', createExpr(_irReg.scopedView('expr'
   'resolvePropTarget', 'resolveSuperClassReg', 'resolveSuperTarget',
   'withOwnerFnAst',
 ])));
-const { registry: hooks, moduleGraph: irModuleGraph } = _irReg.finalize();
+const {
+  registry: hooks,
+  moduleGraph: irModuleGraph,
+  cycles: irModuleCycles,
+} = _irReg.finalize({
+  expectedCycles: [['classes-modules', 'control-flow', 'expr', 'scope']],
+});
 
 const { lowerExpression } = exprLowering;
 
@@ -563,6 +569,7 @@ module.exports = Object.freeze({
   addEdge,
   validateModule,
   irModuleGraph,
+  irModuleCycles,
   // Exposed for tests
   lowerExpression,
   lowerStatement,

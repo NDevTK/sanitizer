@@ -1,8 +1,9 @@
 // transfer.js — transfer functions per IR instruction kind
 //
-// A transfer function takes an incoming State and an IR instruction
-// and returns the outgoing State. Transfer functions are pure — no
-// side effects beyond raising Assumptions via the supplied tracker.
+// Each transfer function maps `(ctx, state, instr)` to an immutable outgoing
+// `State` while recording per-run trace observations, assumptions, callback/
+// promise registrations, summary caches, and mutation epochs on the supplied
+// per-analysis `AnalysisContext` (`ctx`).
 //
 // Every instruction kind in OP has exactly one transfer function here.
 // Unknown kinds throw — the IR builder is responsible for never
@@ -1512,7 +1513,13 @@ const {
   'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
 ])));
 
-const { registry: transferRegistry, moduleGraph: transferModuleGraph } = _reg.finalize();
+const {
+  registry: transferRegistry,
+  moduleGraph: transferModuleGraph,
+  cycles: transferModuleCycles,
+} = _reg.finalize({
+  expectedCycles: [['alloc', 'builtins', 'construct', 'eval-ops', 'interproc', 'props']],
+});
 
 function flushPerIterationSlots(state, fnId, pairs, typeDB) {
   if (!state || !pairs || pairs.length === 0) return state;
@@ -1555,4 +1562,5 @@ module.exports = Object.freeze({
   epochsChanged,
   transferRegistry,
   transferModuleGraph,
+  transferModuleCycles,
 });

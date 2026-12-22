@@ -8227,7 +8227,13 @@ const exprLowering = _irReg.register('expr', createExpr(_irReg.scopedView('expr'
   'resolvePropTarget', 'resolveSuperClassReg', 'resolveSuperTarget',
   'withOwnerFnAst',
 ])));
-const { registry: hooks, moduleGraph: irModuleGraph } = _irReg.finalize();
+const {
+  registry: hooks,
+  moduleGraph: irModuleGraph,
+  cycles: irModuleCycles,
+} = _irReg.finalize({
+  expectedCycles: [['classes-modules', 'control-flow', 'expr', 'scope']],
+});
 
 const { lowerExpression } = exprLowering;
 
@@ -8705,6 +8711,7 @@ module.exports = Object.freeze({
   addEdge,
   validateModule,
   irModuleGraph,
+  irModuleCycles,
   // Exposed for tests
   lowerExpression,
   lowerStatement,
@@ -16741,6 +16748,74 @@ module.exports = {
 
 'use strict';
 
+// Compute every strongly connected component that contains a cycle
+// (size > 1 or self-loop) over `moduleGraph`. Strictly iterative Tarjan SCC.
+function computeModuleCycles(moduleGraph) {
+  const nodes = Object.keys(moduleGraph).sort();
+  let nextIdx = 0;
+  const index = new Map();
+  const lowlink = new Map();
+  const onStack = new Set();
+  const tarjanStack = [];
+  const cycles = [];
+
+  for (let ni = 0; ni < nodes.length; ni++) {
+    const start = nodes[ni];
+    if (index.has(start)) continue;
+    const dfs = [{ u: start, edgeIdx: -1 }];
+    while (dfs.length > 0) {
+      const top = dfs[dfs.length - 1];
+      const u = top.u;
+      if (top.edgeIdx === -1) {
+        index.set(u, nextIdx);
+        lowlink.set(u, nextIdx);
+        nextIdx++;
+        tarjanStack.push(u);
+        onStack.add(u);
+        top.edgeIdx = 0;
+      }
+      const nbrs = moduleGraph[u] || [];
+      if (top.edgeIdx < nbrs.length) {
+        const v = nbrs[top.edgeIdx++];
+        if (!index.has(v)) {
+          dfs.push({ u: v, edgeIdx: -1 });
+        } else if (onStack.has(v)) {
+          const vi = index.get(v);
+          if (vi < lowlink.get(u)) lowlink.set(u, vi);
+        }
+        continue;
+      }
+      dfs.pop();
+      if (dfs.length > 0) {
+        const p = dfs[dfs.length - 1].u;
+        const ul = lowlink.get(u);
+        if (ul < lowlink.get(p)) lowlink.set(p, ul);
+      }
+      if (lowlink.get(u) === index.get(u)) {
+        const comp = [];
+        while (true) {
+          const w = tarjanStack.pop();
+          onStack.delete(w);
+          comp.push(w);
+          if (w === u) break;
+        }
+        if (comp.length > 1 || (moduleGraph[comp[0]] && moduleGraph[comp[0]].includes(comp[0]))) {
+          cycles.push(Object.freeze(comp.sort()));
+        }
+      }
+    }
+  }
+  cycles.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+  return Object.freeze(cycles);
+}
+
+function normalizeCycleList(list) {
+  return list
+    .map(c => c.slice().sort().join(','))
+    .sort()
+    .join(' | ');
+}
+
 function createScopedRegistry(registryName) {
   const label = registryName || 'ScopedRegistry';
   const table = Object.create(null);
@@ -16808,7 +16883,7 @@ function createScopedRegistry(registryName) {
       }
       return entries;
     },
-    finalize() {
+    finalize(options) {
       for (const k of pendingRefs) {
         if (typeof table[k] !== 'function') {
           throw new Error(label + ': unresolved forward reference `' + k + '`');
@@ -16835,9 +16910,28 @@ function createScopedRegistry(registryName) {
         }
         moduleGraph[consumer] = Object.freeze(Array.from(targetMods).sort());
       }
+      const frozenGraph = Object.freeze(moduleGraph);
+      const cycles = computeModuleCycles(frozenGraph);
+      if (options && options.allowCycles === false && cycles.length > 0) {
+        throw new Error(
+          label + ': unexpected dependency cycle(s): ' +
+          cycles.map(c => '[' + c.join(' <-> ') + ']').join(', ')
+        );
+      }
+      if (options && Array.isArray(options.expectedCycles)) {
+        const got = normalizeCycleList(cycles);
+        const exp = normalizeCycleList(options.expectedCycles);
+        if (got !== exp) {
+          throw new Error(
+            label + ': runtime SCC cycles drifted from audited expectation (expected: ' +
+            (exp || 'none') + ', got: ' + (got || 'none') + ')'
+          );
+        }
+      }
       return {
         registry: Object.freeze(table),
-        moduleGraph: Object.freeze(moduleGraph),
+        moduleGraph: frozenGraph,
+        cycles,
       };
     },
   };
@@ -16845,6 +16939,7 @@ function createScopedRegistry(registryName) {
 
 module.exports = Object.freeze({
   createScopedRegistry,
+  computeModuleCycles,
 });
 
   };
@@ -21953,9 +22048,10 @@ module.exports = {
   __modules["src/transfer.js"] = function (module, exports, require, __id) {
 // transfer.js — transfer functions per IR instruction kind
 //
-// A transfer function takes an incoming State and an IR instruction
-// and returns the outgoing State. Transfer functions are pure — no
-// side effects beyond raising Assumptions via the supplied tracker.
+// Each transfer function maps `(ctx, state, instr)` to an immutable outgoing
+// `State` while recording per-run trace observations, assumptions, callback/
+// promise registrations, summary caches, and mutation epochs on the supplied
+// per-analysis `AnalysisContext` (`ctx`).
 //
 // Every instruction kind in OP has exactly one transfer function here.
 // Unknown kinds throw — the IR builder is responsible for never
@@ -23465,7 +23561,13 @@ const {
   'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
 ])));
 
-const { registry: transferRegistry, moduleGraph: transferModuleGraph } = _reg.finalize();
+const {
+  registry: transferRegistry,
+  moduleGraph: transferModuleGraph,
+  cycles: transferModuleCycles,
+} = _reg.finalize({
+  expectedCycles: [['alloc', 'builtins', 'construct', 'eval-ops', 'interproc', 'props']],
+});
 
 function flushPerIterationSlots(state, fnId, pairs, typeDB) {
   if (!state || !pairs || pairs.length === 0) return state;
@@ -23508,6 +23610,7 @@ module.exports = Object.freeze({
   epochsChanged,
   transferRegistry,
   transferModuleGraph,
+  transferModuleCycles,
 });
 
   };

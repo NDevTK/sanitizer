@@ -657,6 +657,37 @@ const tests = [
       assert(!T.transferModuleGraph.cast.includes('builtins'),
         'cast must not depend on builtins');
 
+      // Audited runtime SCCs (Review §3): registry.js#finalize() computes Tarjan SCCs
+      // and rejects undocumented cycles at boot.
+      assert(Array.isArray(T.transferModuleCycles) && Object.isFrozen(T.transferModuleCycles),
+        'transferModuleCycles must be a frozen array');
+      assertEqual(T.transferModuleCycles.length, 1, 'TransferRegistry must have exactly 1 audited evaluation SCC');
+      assertEqual(T.transferModuleCycles[0].join(','), 'alloc,builtins,construct,eval-ops,interproc,props',
+        'TransferRegistry lower layers (primitives, selectors, sinks, cells, typedb-calls, cast) must stay outside the evaluation SCC');
+      const IRMod = require('../src/ir.js');
+      assert(Array.isArray(IRMod.irModuleCycles) && Object.isFrozen(IRMod.irModuleCycles),
+        'irModuleCycles must be a frozen array');
+      assertEqual(IRMod.irModuleCycles.length, 1, 'IrRegistry must have exactly 1 audited AST-lowering SCC');
+      assertEqual(IRMod.irModuleCycles[0].join(','), 'classes-modules,control-flow,expr,scope',
+        'IrRegistry audited lowering SCC must match classes-modules/control-flow/expr/scope');
+      const { createScopedRegistry, computeModuleCycles } = require('../src/registry.js');
+      assertEqual(computeModuleCycles({ a: ['b'], b: ['c'], c: [] }).length, 0,
+        'computeModuleCycles must report 0 cycles on an acyclic DAG');
+      const cycReg = createScopedRegistry('TestCyclic');
+      const vA = cycReg.scopedView('a', ['fb']);
+      const vB = cycReg.scopedView('b', ['fa']);
+      cycReg.register('a', { fa: () => vB.fb() });
+      cycReg.register('b', { fb: () => vA.fa() });
+      let threwStrict = false;
+      try { cycReg.finalize({ allowCycles: false }); } catch (e) { threwStrict = /unexpected dependency cycle/.test(e.message); }
+      assert(threwStrict, 'finalize({ allowCycles: false }) must reject cyclic registries loudly');
+      let threwDrift = false;
+      try { cycReg.finalize({ expectedCycles: [] }); } catch (e) { threwDrift = /drifted from audited expectation/.test(e.message); }
+      assert(threwDrift, 'finalize({ expectedCycles }) must fail loudly when cycles drift');
+      const okCyc = cycReg.finalize({ expectedCycles: [['a', 'b']] });
+      assertEqual(okCyc.cycles.length, 1);
+      assertEqual(okCyc.cycles[0].join(','), 'a,b');
+
       // Consumer hygiene: zero duplicated api.smt aliases on poc-oracle and zero legacy catch shims in html-plan.
       const pocOracle = require('../consumers/poc-oracle.js');
       assertEqual(pocOracle.parseSmtTree, undefined, 'poc-oracle must not re-export api.smt.parseSmtExpr as parseSmtTree');

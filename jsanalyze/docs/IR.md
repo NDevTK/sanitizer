@@ -27,13 +27,16 @@ definition.
 
 ## Module structure
 
-The IR builder is organized as an acyclic submodule DAG under `src/ir/`:
-- `src/ir/ops.js` — `OP` / `TERM` enums, `IMPLICIT_ERR_SENTINEL`, `Builder`, and CFG/SSA primitives
+The IR builder's static `require()` graph is acyclic (0 module-loading cycles),
+while its four lowering submodules under `src/ir/` form one audited mutually
+recursive runtime callback SCC wired through `IrRegistry` (`src/registry.js`),
+because JavaScript statements, expressions, classes, and scopes nest recursively:
+- `src/ir/ops.js` — `OP` / `TERM` enums, `IMPLICIT_ERR_SENTINEL`, `Builder`, and CFG/SSA primitives (acyclic leaf)
 - `src/ir/scope.js` — lexical scopes, hoisting, closure captures, and SSA phi insertion
 - `src/ir/control-flow.js` — statement, loop, try/catch/finally, switch, and generator/async lowering
 - `src/ir/classes-modules.js` — ES classes, private fields, destructuring, and ES module import/export linking
 - `src/ir/expr.js` — iterative expression, call, template, and operator lowering
-- `src/ir.js` — public facade (`buildModule`, `buildProjectModule`, `OP`, `TERM`, `IMPLICIT_ERR_SENTINEL`)
+- `src/ir.js` — public facade (`buildModule`, `buildProjectModule`, `OP`, `TERM`, `IMPLICIT_ERR_SENTINEL`, `irModuleGraph`, `irModuleCycles`)
 
 ```
 Module = {

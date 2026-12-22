@@ -908,21 +908,31 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
   structural `EditTree` `compose` callbacks so nested DOM rewrites compose
   strictly bottom-up.
 
-### D27. Acyclic engine graph, capability-scoped TransferRegistry, immutable TypeDB & complete Trace projection
+### D27. Acyclic static `require()` graph, audited runtime SCCs in `ScopedRegistry`, immutable TypeDB & complete Trace projection
 
-- **Strictly acyclic module graph (0 cycles across `src/` + `consumers/`).**
+- **Strictly acyclic static `require()` graph (0 CommonJS cycles across `src/` + `consumers/`) + audited runtime callback SCCs.**
   `src/domain/value.js` owns the Value lattice directly below `heap.js` and
   `state.js` (eliminating `bindLattice` and circular `domain.js` back-edges);
   `src/worklist.js` splits into `worklist/{liveness,refine}.js` with canonical
   heap-key helpers in `domain/heap.js`, and injects `_analyseFunction` onto
-  `ctx` so `src/transfer.js` never requires `src/worklist.js`.
+  `ctx` so `src/transfer.js` never requires `src/worklist.js`. At runtime,
+  `src/registry.js#finalize()` runs iterative Tarjan SCC detection and enforces
+  exact `expectedCycles`: the lower transfer layers (`primitives`, `selectors`,
+  `sinks`, `cells`, `typedb-calls`) and `cast` remain strictly acyclic, while
+  the mutually recursive JavaScript evaluation core
+  (`alloc <-> builtins <-> construct <-> eval-ops <-> interproc <-> props`)
+  and the 4-module AST lowering core
+  (`classes-modules <-> control-flow <-> expr <-> scope`) are explicitly
+  audited runtime callback SCCs exported as `transferModuleCycles` and
+  `irModuleCycles`.
 - **Canonical context schema & capability-scoped `TransferRegistry`.**
   `src/pipeline/context.js` explicitly initializes every `AnalysisContext` slot
   with frozen `config` and `outputs` views; pure `attributeTaintSources`
   replaces the `Object.create(ctx)` shim in `recordTaintEscape`; `alloc.js`
   and `cast.js` are split out of `transfer.js`; and every transfer submodule
   receives a `scopedView(name, declaredDeps)` Proxy that enforces declared
-  dependencies and publishes a frozen `transferModuleGraph`.
+  dependencies and publishes frozen `transferModuleGraph` and
+  `transferModuleCycles`.
 - **Zero remaining engine singletons & immutable `defaultTypeDB`.**
   `src/inline-code.js` accepts per-call `{ enabled, stats }` options instead of
   mutating a global session; `default-typedb.js` installs ES built-ins and
