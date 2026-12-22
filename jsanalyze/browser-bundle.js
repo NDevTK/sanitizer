@@ -103931,7 +103931,13 @@ function createStringMatchBuiltins(deps, helpers) {
         return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
       }
       // Stateless regex over Concrete, OneOf, Opaque(strPattern), or Disjunct of them (ReDoS-gated).
-      if (strArg && parsed && parsed.ok && !RX.isStateful(parsed.flags)) {
+      // Per ECMA-262 §22.2.7.2.1 (RegExpBuiltinExec), a global non-sticky (/g, !y) regex whose
+      // match fails from lastIndex=0 cannot match from any lastIndex >= 0 (modulo mid-surrogate
+      // lastIndex under /u or /v), so definite non-matches fold soundly to `false` regardless of
+      // prior `lastIndex`.
+      if (strArg && parsed && parsed.ok && !parsed.flags.y) {
+        const isGlobalOnly = !!parsed.flags.g;
+        const hasUnicodeFlag = !!(parsed.flags.u || parsed.flags.v);
         const variants = D.disjunctVariants(strArg);
         if (variants.length > 0) {
           const outBools = [];
@@ -103940,10 +103946,14 @@ function createStringMatchBuiltins(deps, helpers) {
             const v = variants[vi];
             if (!v || v.kind === D.V.BOTTOM) continue;
             if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+              if (isGlobalOnly && hasUnicodeFlag && /[\uD800-\uDFFF]/.test(v.value)) {
+                allDecided = false; break;
+              }
               const reObj = nativeRegexFor(ctx, tv.value, v.value, loc);
               if (!reObj) { allDecided = false; break; }
               const res = reObj.test(v.value);
               reObj.lastIndex = 0;
+              if (isGlobalOnly && res) { allDecided = false; break; }
               let bv = D.concrete(res, 'boolean', loc, v.labels);
               if (v.assumptionIds && v.assumptionIds.length > 0) bv = D.withAssumptionIds(bv, v.assumptionIds);
               outBools.push(bv);
@@ -103952,16 +103962,20 @@ function createStringMatchBuiltins(deps, helpers) {
               for (let oi = 0; oi < v.values.length; oi++) {
                 const sv = v.values[oi];
                 if (typeof sv !== 'string') { allDecided = false; break; }
+                if (isGlobalOnly && hasUnicodeFlag && /[\uD800-\uDFFF]/.test(sv)) {
+                  allDecided = false; break;
+                }
                 const reObj = nativeRegexFor(ctx, tv.value, sv, loc);
                 if (!reObj) { allDecided = false; break; }
                 const res = reObj.test(sv);
                 reObj.lastIndex = 0;
+                if (isGlobalOnly && res) { allDecided = false; break; }
                 let bv = D.concrete(res, 'boolean', loc, v.labels);
                 if (v.assumptionIds && v.assumptionIds.length > 0) bv = D.withAssumptionIds(bv, v.assumptionIds);
                 outBools.push(bv);
               }
               if (!allDecided) break;
-            } else if (v.kind === D.V.OPAQUE && v.strPattern &&
+            } else if (!isGlobalOnly && v.kind === D.V.OPAQUE && v.strPattern &&
                 typeof v.strPattern.prefix === 'string' && v.strPattern.prefix.length > 0 &&
                 !parsed.flags.m) {
               if (RX.prefixTestRefuted(parsed, v.strPattern.prefix)) {
@@ -104390,6 +104404,20 @@ function createStringMatchBuiltins(deps, helpers) {
         const arr = allocArrayFromValues(ctx, state, instr, 'rm', elems, elems.length, loc);
         state = attachMatchMetadata(ctx, arr.state, instr, 'rm', arr.ref, resMatch, strVal, loc);
         return { state, value: arr.ref };
+      }
+      if (!isMatchAll && m === 'exec' && reNative && !reTampered &&
+          reNative.global && !reNative.sticky &&
+          !((reNative.unicode || reNative.unicodeSets) && /[\uD800-\uDFFF]/.test(strVal.value))) {
+        reNative.lastIndex = 0;
+        const probeMatch = reNative.exec(strVal.value);
+        reNative.lastIndex = 0;
+        if (probeMatch === null) {
+          let nv = D.concrete(null, 'null', loc, strVal.labels);
+          if (strVal.assumptionIds && strVal.assumptionIds.length > 0) {
+            nv = D.withAssumptionIds(nv, strVal.assumptionIds);
+          }
+          return { state, value: nv };
+        }
       }
       // (b1) Finite `OneOf` string folding (ReDoS-gated; skip stateful/tampered).
       if (!isMatchAll && reInfo && !reTampered &&
@@ -141103,7 +141131,7 @@ function noteMethodTamper(ctx, state, defs, instr) {
     const v = variants[vi];
     if (!v || v.kind === D.V.BOTTOM) continue;
     if (v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object') {
-      if (instr.propName === 'lastIndex' && v.value instanceof RegExp) {
+      if (instr.propName === 'lastIndex' && RX.regexSourceOf(v.value)) {
         const parsed = RX.parseValue(v.value);
         if (!parsed || !parsed.ok || RX.isStateful(parsed.flags)) {
           if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();

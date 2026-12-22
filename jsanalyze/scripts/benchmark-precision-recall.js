@@ -1088,6 +1088,37 @@ const CORPUS_CASES = [
       return hit ? null : 'expected innerHTML html flow inside d3.min.js';
     },
   },
+  {
+    id: 'corpus-moment-2-format-parsed-tn',
+    bundle: 'moment.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = moment(location.hash.slice(1), "YYYY-MM-DD").format("YYYY-MM-DD");',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hasFormat = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'format');
+      if (!hasFormat) return 'app script on index.html did not invoke .format() (vacuous)';
+      const hasSink = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hasSink ? null : 'innerHTML sink on index.html was not reached (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-moment-2-user-format-tp',
+    bundle: 'moment.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = moment("2026-01-01").format(location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML html flow on index.html from user-controlled moment format string';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

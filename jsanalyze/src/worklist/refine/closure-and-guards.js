@@ -1608,7 +1608,7 @@ function noteMethodTamper(ctx, state, defs, instr) {
     const v = variants[vi];
     if (!v || v.kind === D.V.BOTTOM) continue;
     if (v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object') {
-      if (instr.propName === 'lastIndex' && v.value instanceof RegExp) {
+      if (instr.propName === 'lastIndex' && RX.regexSourceOf(v.value)) {
         const parsed = RX.parseValue(v.value);
         if (!parsed || !parsed.ok || RX.isStateful(parsed.flags)) {
           if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();

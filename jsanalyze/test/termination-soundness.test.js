@@ -670,6 +670,52 @@ const tests = [
         'standalone JS analysis without HTML document must still walk published window.Lib entry points');
     },
   },
+  {
+    name: 'regexp-global: re.lastIndex = 0 does not taint-tamper literals and /g non-matches fold to false/null while matches, /y, and /u surrogates remain sound',
+    fn: async () => {
+      // Precision: writing `re.lastIndex = 0` on a /g literal must NOT mark `re`
+      // as method-tampered; a /g regex that cannot match anywhere in the subject
+      // folds to definite `false` (test) and `null` (exec) per ECMA-262 §22.2.7.2.1.
+      const tPrec = await analyze([
+        'var re = /(LTS|LT|L{1,4})/g;',
+        're.lastIndex = 0;',
+        'if (re.test("YYYY-MM-DD")) { document.body.innerHTML = location.hash; }',
+        're.lastIndex = 0;',
+        'if (re.exec("YYYY-MM-DD")) { document.body.innerHTML = location.hash; }',
+      ].join('\n'), { z3: false });
+      assertEqual(tPrec.partial, false);
+      assertEqual(tPrec.taintFlows.length, 0,
+        'non-matching /g regex after re.lastIndex = 0 must fold to false/null so dead branches are pruned');
+
+      // Soundness 1: when a /g regex DOES match the subject, an earlier advance of
+      // `lastIndex` can make a subsequent `.test()` return false — both branches remain reachable.
+      const tMatch = await analyze([
+        'var re = /foo/g;',
+        're.test("foo");',
+        'if (!re.test("foo")) { document.body.innerHTML = location.hash; }',
+      ].join('\n'), { z3: false });
+      assert(tMatch.taintFlows.length >= 1,
+        'second .test() on a matching /g regex may return false when lastIndex advanced past the match');
+
+      // Soundness 2: sticky (/y) regexes remain sound even when matching at index > 0.
+      const tSticky = await analyze([
+        'var re = /b/y;',
+        're.lastIndex = 1;',
+        'if (re.test("ab")) { document.body.innerHTML = location.hash; }',
+      ].join('\n'), { z3: false });
+      assert(tSticky.taintFlows.length >= 1,
+        'sticky /y regex at lastIndex=1 matches "ab" and must not be folded to false');
+
+      // Soundness 3: genuine method tampering (`re.test = fn`) still disables folding.
+      const tTamper = await analyze([
+        'var re = /never/g;',
+        're.test = function() { return true; };',
+        'if (re.test("abc")) { document.body.innerHTML = location.hash; }',
+      ].join('\n'), { z3: false });
+      assert(tTamper.taintFlows.length >= 1,
+        'overriding re.test on a RegExp literal must still mark the receiver tampered');
+    },
+  },
 ];
 
 module.exports = { tests };
