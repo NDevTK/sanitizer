@@ -10,9 +10,17 @@
 //   kind: "var" | "let" | "const" | "function" | "class" | "param" | "catch" |
 //         "import" | "fn-name"
 //
-// Strictly iterative; zero catch clauses; zero external dependencies.
+// Strictly iterative; zero catch clauses; reuses canonical parser and
+// multi-file unit preparation from `parse.js` / `pipeline/prepare.js`.
 
 "use strict";
+
+const { tryParse } = require('./parse.js');
+const {
+  prepareSyncUnits,
+  scanModuleSpecifiers,
+  resolveModulePath,
+} = require('./pipeline/prepare.js');
 
 const AST_SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range', 'parent']);
 
@@ -58,6 +66,7 @@ function isFunctionNode(n) {
 }
 
 function collectPatternIdentifiers(pattern, out) {
+  out = out || [];
   const stack = [pattern];
   while (stack.length > 0) {
     const p = stack.pop();
@@ -424,7 +433,37 @@ function ensureScopeInfo(scopeInfoOrAst) {
     return scopeInfoOrAst;
   }
   if (isAstNode(scopeInfoOrAst)) return analyzeScopes(scopeInfoOrAst);
-  throw new TypeError('jsanalyze.ast: expected an AST node or analyzeScopes() result');
+  throw new TypeError('jsanalyze.ast: expected an AST node, analyzeScopes() result, Trace, or project input');
+}
+
+function isMultiUnitInput(input) {
+  if (typeof input === 'string') return true;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  if (isAstNode(input)) return false;
+  if (Array.isArray(input.bindings) && typeof input.resolve === 'function') return false;
+  return true;
+}
+
+function parseUnitsForAst(input, opts) {
+  const units = prepareSyncUnits(input, opts);
+  const parsed = [];
+  const parseErrors = [];
+  const includeHandlers = !!(opts && opts.includeHandlers);
+  const includeExternal = opts && opts.includeExternal === false ? false : true;
+  for (let i = 0; i < units.length; i++) {
+    const unit = units[i];
+    if (!unit || typeof unit.source !== 'string') continue;
+    if (unit.isHandler && !includeHandlers) continue;
+    if (unit.isExternal && !includeExternal) continue;
+    const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
+    const ast = tryParse(unit.source, unit.id, parseOpts);
+    if (!ast) {
+      parseErrors.push(Object.freeze({ unitId: unit.id, file: unit.file }));
+      continue;
+    }
+    parsed.push({ unit, ast });
+  }
+  return { units, parsed, parseErrors: Object.freeze(parseErrors) };
 }
 
 function makeRangeMatcher(range) {
@@ -850,12 +889,27 @@ function freeVariables(scopeInfoOrAst, targetNode) {
   });
 }
 
-// declarationGraph(scopeInfoOrAst, opts?) — intra-scope declaration dependency
-// graph + reverse-topological strongly connected components (leaves first) via
-// strictly iterative Tarjan SCC. Defaults to top-level program declarations;
-// pass `{ scopeNode }` (any function or block AST node) to inspect declarations
-// inside a single function/block.
+// declarationGraph(scopeInfoOrAstOrProject, opts?) — intra-scope declaration
+// dependency graph + reverse-topological strongly connected components (leaves
+// first) via strictly iterative Tarjan SCC. Accepts a single AST / scopeInfo,
+// a `Trace` (reusing `trace.units`), or a multi-file project input (parsed via
+// the canonical `prepareSyncUnits` + `parseModule` pipeline).
 function declarationGraph(scopeInfoOrAst, opts) {
+  if (isMultiUnitInput(scopeInfoOrAst)) {
+    const { parsed, parseErrors } = parseUnitsForAst(scopeInfoOrAst, opts);
+    const byFile = Object.create(null);
+    const files = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const { unit, ast } = parsed[i];
+      files.push(unit.id);
+      byFile[unit.id] = declarationGraph(ast, opts);
+    }
+    return Object.freeze({
+      files: Object.freeze(files),
+      byFile: Object.freeze(byFile),
+      parseErrors,
+    });
+  }
   const info = ensureScopeInfo(scopeInfoOrAst);
   const scopeNode = (opts && isAstNode(opts.scopeNode)) ? opts.scopeNode : info.ast;
   const targetScope = info.scopeAt(scopeNode) || info.rootScope;
@@ -1054,13 +1108,34 @@ function isBindingDestructuredParam(info, b) {
   return false;
 }
 
-// findUnusedBindings(scopeInfoOrAst, opts?) — lexical bindings with zero
-// references. Optional `opts.range` restricts to bindings declared in a span,
-// `opts.kinds` filters by binding kind (`'const'`, `'let'`, `'param'`, …),
-// `opts.includeParams` (default true) includes/excludes positional params, and
-// `opts.includeDestructuredParams` (default `includeParams`) controls
-// destructured parameter properties (`function f({ used, unused })`).
+// findUnusedBindings(scopeInfoOrAstOrProject, opts?) — lexical bindings with
+// zero references. Accepts a single AST / scopeInfo, a `Trace` (reusing
+// `trace.units`), or a multi-file project input (parsed via `prepareSyncUnits`).
 function findUnusedBindings(scopeInfoOrAst, opts) {
+  if (isMultiUnitInput(scopeInfoOrAst)) {
+    const { parsed, parseErrors } = parseUnitsForAst(scopeInfoOrAst, opts);
+    const byFile = Object.create(null);
+    const files = [];
+    const unused = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const { unit, ast } = parsed[i];
+      const list = findUnusedBindings(ast, opts);
+      files.push(unit.id);
+      byFile[unit.id] = list;
+      for (let j = 0; j < list.length; j++) {
+        unused.push(Object.freeze(Object.assign({}, list[j], {
+          file: unit.file,
+          unitId: unit.id,
+        })));
+      }
+    }
+    return Object.freeze({
+      files: Object.freeze(files),
+      byFile: Object.freeze(byFile),
+      unused: Object.freeze(unused),
+      parseErrors,
+    });
+  }
   const info = ensureScopeInfo(scopeInfoOrAst);
   const inRange = (opts && opts.range) ? makeRangeMatcher(opts.range) : null;
   const kindFilter = (opts && Array.isArray(opts.kinds)) ? new Set(opts.kinds) : null;
@@ -1104,19 +1179,293 @@ function staticPatternPropName(propNode) {
   return null;
 }
 
-// findPropertyAccesses(scopeInfoOrAst, targetName, opts?) — scope-aware audit
-// of every static property read, write, delete, direct call, method call, and
-// destructuring read (`target.prop`, `target['prop']`, `const { prop } = target`)
-// on bindings named `targetName`.
+// Compute the sound lexical alias closure of `targetName` inside `info`:
+//   1. `const alias = target` / `let alias; alias = target` where every write
+//      to `alias` is an identifier resolving to `target` or an existing alias.
+//   2. Local helper calls `fn(target)` where `fn` has a single local definition,
+//      never escapes (every reference to `fn` is a direct call), and every call
+//      passes `target`/alias in parameter slot `i` (with no non-alias writes to
+//      that parameter).
+function computeTargetAliasBindings(info, targetName, includeUnresolved) {
+  const targetBindings = new Set();
+  const declBindingById = new Map();
+  for (let i = 0; i < info.bindings.length; i++) {
+    const b = info.bindings[i];
+    if (b.idNode) declBindingById.set(b.idNode, b);
+    if (b.name === targetName) targetBindings.add(b);
+  }
+
+  const resolveDecl = (idNode) => {
+    if (!idNode || idNode.type !== 'Identifier') return null;
+    return declBindingById.get(idNode) || info.lookupFrom(idNode, idNode.name) || null;
+  };
+
+  const isTargetRef = (idNode) => {
+    if (!idNode || idNode.type !== 'Identifier') return false;
+    const b = info.resolve(idNode);
+    if (b === undefined) return false;
+    if (b === null) return includeUnresolved && idNode.name === targetName;
+    return targetBindings.has(b);
+  };
+
+  const bindingWrites = new Map();
+  const addWrite = (b, entry) => {
+    if (!b) return;
+    let list = bindingWrites.get(b);
+    if (!list) {
+      list = [];
+      bindingWrites.set(b, list);
+    }
+    list.push(entry);
+  };
+
+  const fnDefsByBinding = new Map();
+  const addFnDef = (b, fnNode) => {
+    if (!b || !fnNode) return;
+    let list = fnDefsByBinding.get(b);
+    if (!list) {
+      list = [];
+      fnDefsByBinding.set(b, list);
+    }
+    list.push(fnNode);
+  };
+
+  const callsByCalleeBinding = new Map();
+
+  traverse(info.ast, (node) => {
+    if (node.type === 'FunctionDeclaration' && node.id) {
+      const b = resolveDecl(node.id);
+      if (b) addFnDef(b, node);
+      return;
+    }
+    if (node.type === 'VariableDeclarator' && node.id) {
+      if (node.id.type === 'Identifier') {
+        const b = resolveDecl(node.id);
+        if (b && node.init) {
+          if (node.init.type === 'Identifier') {
+            addWrite(b, { kind: 'id', idNode: node.init });
+          } else {
+            addWrite(b, { kind: 'other' });
+            if (isFunctionNode(node.init) && isSingleAssignment(b)) {
+              addFnDef(b, node.init);
+            }
+          }
+        }
+      } else {
+        const ids = collectPatternIdentifiers(node.id, []);
+        for (let i = 0; i < ids.length; i++) {
+          const b = resolveDecl(ids[i]);
+          if (b) addWrite(b, { kind: 'other' });
+        }
+      }
+      return;
+    }
+    if (node.type === 'AssignmentExpression' && node.left) {
+      if (node.left.type === 'Identifier') {
+        const b = info.resolve(node.left);
+        if (b) {
+          if (node.operator === '=' && node.right && node.right.type === 'Identifier') {
+            addWrite(b, { kind: 'id', idNode: node.right });
+          } else {
+            addWrite(b, { kind: 'other' });
+          }
+        }
+      } else if (node.left.type !== 'MemberExpression') {
+        const ids = collectPatternIdentifiers(node.left, []);
+        for (let i = 0; i < ids.length; i++) {
+          const b = info.resolve(ids[i]);
+          if (b) addWrite(b, { kind: 'other' });
+        }
+      }
+      return;
+    }
+    if (node.type === 'UpdateExpression' && node.argument && node.argument.type === 'Identifier') {
+      const b = info.resolve(node.argument);
+      if (b) addWrite(b, { kind: 'other' });
+      return;
+    }
+    if ((node.type === 'ForInStatement' || node.type === 'ForOfStatement') && node.left) {
+      if (node.left.type === 'Identifier') {
+        const b = info.resolve(node.left);
+        if (b) addWrite(b, { kind: 'other' });
+      }
+      return;
+    }
+    if (node.type === 'CallExpression' && node.callee && node.callee.type === 'Identifier') {
+      const cb = info.resolve(node.callee);
+      if (cb) {
+        let list = callsByCalleeBinding.get(cb);
+        if (!list) {
+          list = [];
+          callsByCalleeBinding.set(cb, list);
+        }
+        list.push(node);
+      }
+    }
+  });
+
+  const allWritesAreAliases = (b) => {
+    const writes = bindingWrites.get(b);
+    if (!writes || writes.length === 0) return false;
+    for (let i = 0; i < writes.length; i++) {
+      if (writes[i].kind !== 'id' || !isTargetRef(writes[i].idNode)) return false;
+    }
+    return true;
+  };
+
+  const hasNonAliasWrite = (b) => {
+    const writes = bindingWrites.get(b);
+    if (!writes) return false;
+    for (let i = 0; i < writes.length; i++) {
+      if (writes[i].kind !== 'id' || !isTargetRef(writes[i].idNode)) return true;
+    }
+    return false;
+  };
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [b] of bindingWrites) {
+      if (targetBindings.has(b)) continue;
+      if (b.kind === 'param' || b.kind === 'catch' || b.kind === 'import' || b.kind === 'function' || b.kind === 'class') {
+        continue;
+      }
+      if (allWritesAreAliases(b)) {
+        targetBindings.add(b);
+        changed = true;
+      }
+    }
+    for (const [fnBinding, fnNodes] of fnDefsByBinding) {
+      if (fnNodes.length !== 1) continue;
+      const calls = callsByCalleeBinding.get(fnBinding);
+      if (!calls || calls.length === 0) continue;
+      if (fnBinding.refs.length !== calls.length) continue;
+      const fnNode = fnNodes[0];
+      const params = fnNode.params || [];
+      for (let pi = 0; pi < params.length; pi++) {
+        const p = params[pi];
+        if (!p || p.type === 'RestElement') break;
+        const pId = p.type === 'Identifier'
+          ? p
+          : (p.type === 'AssignmentPattern' && p.left && p.left.type === 'Identifier' ? p.left : null);
+        if (!pId) continue;
+        const pb = resolveDecl(pId);
+        if (!pb || targetBindings.has(pb)) continue;
+        if (hasNonAliasWrite(pb)) continue;
+        let allCallsMatch = true;
+        for (let ci = 0; ci < calls.length; ci++) {
+          const args = calls[ci].arguments || [];
+          if (pi >= args.length || !args[pi] || args[pi].type !== 'Identifier' || !isTargetRef(args[pi])) {
+            allCallsMatch = false;
+            break;
+          }
+        }
+        if (allCallsMatch) {
+          targetBindings.add(pb);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return targetBindings;
+}
+
+// findPropertyAccesses(scopeInfoOrAstOrProject, targetName, opts?) — scope-aware
+// audit of every static property read, write, delete, direct call, method call,
+// and destructuring read (`target.prop`, `target['prop']`, `const { prop } = target`)
+// on bindings named `targetName` (and their sound lexical aliases unless
+// `opts.followAliases === false`). Accepts a single AST / scopeInfo, a `Trace`
+// (reusing `trace.units`), or a multi-file project input (`{ [file]: source }`).
 function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
   if (typeof targetName !== 'string' || targetName.length === 0) {
     throw new TypeError('jsanalyze.ast.findPropertyAccesses: targetName must be a non-empty string');
   }
+  if (isMultiUnitInput(scopeInfoOrAst)) {
+    const { parsed, parseErrors } = parseUnitsForAst(scopeInfoOrAst, opts);
+    const byFile = Object.create(null);
+    const files = [];
+    const mergedByProp = new Map();
+    const allAliases = new Set();
+
+    const getMerged = (prop) => {
+      let e = mergedByProp.get(prop);
+      if (!e) {
+        e = { prop, reads: 0, writes: 0, deletes: 0, calls: 0, methodCalls: new Set(), sites: [] };
+        mergedByProp.set(prop, e);
+      }
+      return e;
+    };
+
+    for (let i = 0; i < parsed.length; i++) {
+      const { unit, ast } = parsed[i];
+      const res = findPropertyAccesses(ast, targetName, opts);
+      files.push(unit.id);
+      byFile[unit.id] = res;
+      for (let ai = 0; ai < res.aliases.length; ai++) allAliases.add(res.aliases[ai]);
+      for (const [prop, entry] of res.properties) {
+        const m = getMerged(prop);
+        m.reads += entry.reads;
+        m.writes += entry.writes;
+        m.deletes += entry.deletes;
+        m.calls += entry.calls;
+        for (let mi = 0; mi < entry.methodCalls.length; mi++) m.methodCalls.add(entry.methodCalls[mi]);
+        for (let si = 0; si < entry.sites.length; si++) {
+          m.sites.push(Object.freeze(Object.assign({}, entry.sites[si], {
+            file: unit.file,
+            unitId: unit.id,
+          })));
+        }
+      }
+    }
+
+    const summary = [];
+    const properties = new Map();
+    const sortedKeys = Array.from(mergedByProp.keys()).sort();
+    for (let i = 0; i < sortedKeys.length; i++) {
+      const k = sortedKeys[i];
+      const e = mergedByProp.get(k);
+      const frozenMethods = Object.freeze(Array.from(e.methodCalls).sort());
+      properties.set(k, Object.freeze({
+        prop: e.prop,
+        reads: e.reads,
+        writes: e.writes,
+        deletes: e.deletes,
+        calls: e.calls,
+        methodCalls: frozenMethods,
+        sites: Object.freeze(e.sites),
+      }));
+      summary.push(Object.freeze({
+        prop: e.prop,
+        reads: e.reads,
+        writes: e.writes,
+        deletes: e.deletes,
+        calls: e.calls,
+        methodCalls: frozenMethods,
+      }));
+    }
+
+    return Object.freeze({
+      targetName,
+      files: Object.freeze(files),
+      aliases: Object.freeze(Array.from(allAliases).sort()),
+      byFile: Object.freeze(byFile),
+      properties,
+      summary: Object.freeze(summary),
+      parseErrors,
+    });
+  }
+
   const info = ensureScopeInfo(scopeInfoOrAst);
   const inRange = (opts && opts.range) ? makeRangeMatcher(opts.range) : null;
   const prefix = (opts && typeof opts.prefix === 'string') ? opts.prefix : null;
   const includeUnresolved = !!(opts && opts.includeUnresolved);
+  const followAliases = !(opts && opts.followAliases === false);
   const byProp = new Map();
+  const aliasBindings = followAliases
+    ? computeTargetAliasBindings(info, targetName, includeUnresolved)
+    : null;
+  const usedAliases = new Set();
 
   const getEntry = (prop) => {
     let e = byProp.get(prop);
@@ -1128,15 +1477,23 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
   };
 
   const matchesTargetId = (idNode) => {
-    if (!idNode || idNode.type !== 'Identifier' || idNode.name !== targetName) return false;
+    if (!idNode || idNode.type !== 'Identifier') return false;
     const binding = info.resolve(idNode);
     if (binding === undefined) return false;
-    if (binding === null && !includeUnresolved) return false;
-    return true;
+    if (binding === null) {
+      return includeUnresolved && idNode.name === targetName;
+    }
+    if (aliasBindings) {
+      if (!aliasBindings.has(binding)) return false;
+      if (idNode.name !== targetName) usedAliases.add(idNode.name);
+      return true;
+    }
+    return idNode.name === targetName;
   };
 
-  const recordObjectPatternReads = (patternNode) => {
+  const recordObjectPatternReads = (patternNode, targetIdNode) => {
     if (!patternNode || (patternNode.type !== 'ObjectPattern' && patternNode.type !== 'ObjectExpression')) return;
+    const aliasName = (targetIdNode && targetIdNode.name !== targetName) ? targetIdNode.name : null;
     const props = patternNode.properties || [];
     for (let i = 0; i < props.length; i++) {
       const propNode = props[i];
@@ -1145,12 +1502,14 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
       if (prefix && !prop.startsWith(prefix)) continue;
       const e = getEntry(prop);
       e.reads++;
-      e.sites.push(Object.freeze({
+      const site = {
         kind: 'destructure-read',
         line: nodeLine(propNode),
         start: typeof propNode.start === 'number' ? propNode.start : -1,
         end: typeof propNode.end === 'number' ? propNode.end : -1,
-      }));
+      };
+      if (aliasName) site.alias = aliasName;
+      e.sites.push(Object.freeze(site));
     }
   };
 
@@ -1158,13 +1517,13 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
     if (inRange && !inRange(node)) return;
     if (node.type === 'VariableDeclarator' && node.id && node.id.type === 'ObjectPattern' &&
         matchesTargetId(node.init)) {
-      recordObjectPatternReads(node.id);
+      recordObjectPatternReads(node.id, node.init);
       return;
     }
     if (node.type === 'AssignmentExpression' && node.operator === '=' &&
         node.left && (node.left.type === 'ObjectPattern' || node.left.type === 'ObjectExpression') &&
         matchesTargetId(node.right)) {
-      recordObjectPatternReads(node.left);
+      recordObjectPatternReads(node.left, node.right);
       return;
     }
     if (node.type !== 'MemberExpression') return;
@@ -1209,12 +1568,14 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
         }
       }
     }
-    e.sites.push(Object.freeze({
+    const site = {
       kind: accessKind,
       line: nodeLine(node),
       start: typeof node.start === 'number' ? node.start : -1,
       end: typeof node.end === 'number' ? node.end : -1,
-    }));
+    };
+    if (node.object.name !== targetName) site.alias = node.object.name;
+    e.sites.push(Object.freeze(site));
   });
 
   const summary = [];
@@ -1246,6 +1607,7 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
 
   return Object.freeze({
     targetName,
+    aliases: Object.freeze(Array.from(usedAliases).sort()),
     properties,
     summary: Object.freeze(summary),
   });
@@ -1267,4 +1629,7 @@ module.exports = Object.freeze({
   declarationGraph,
   findUnusedBindings,
   findPropertyAccesses,
+  prepareUnits: prepareSyncUnits,
+  scanModuleSpecifiers,
+  resolveModulePath,
 });

@@ -337,6 +337,102 @@ const tests = [
         'includeParams:false must skip both positional and destructured params');
     },
   },
+  {
+    name: 'api.ast: sound lexical alias tracking in findPropertyAccesses',
+    fn() {
+      const api = require('../src/index.js');
+      const code = [
+        'function run(ctx, other) {',
+        '  const rctx = ctx;',
+        '  rctx._viaConst = 1;',
+        '  let late;',
+        '  late = rctx;',
+        '  const v = late._viaLet;',
+        '  function helper(c) { c._viaParam = v; }',
+        '  helper(ctx);',
+        '  let mixed = ctx;',
+        '  mixed = other;',
+        '  mixed._notCtx = 2;',
+        '  function shared(o) { o._shared = 3; }',
+        '  shared(ctx);',
+        '  shared(other);',
+        '  return ctx._direct;',
+        '}',
+      ].join('\n');
+      const res = api.ast.findPropertyAccesses(api.parse(code, 'alias.js'), 'ctx', { prefix: '_' });
+      assertEqual(res.summary.map(s => s.prop).join(','), '_direct,_viaConst,_viaLet,_viaParam',
+        'must follow sound const/let/local-helper aliases and reject reassigned/mixed bindings');
+      assertEqual(res.aliases.join(','), 'c,late,rctx');
+      assertEqual(res.properties.get('_viaConst').sites[0].alias, 'rctx');
+      assertEqual(res.properties.get('_viaParam').sites[0].alias, 'c');
+      assertEqual(res.properties.get('_direct').sites[0].alias, undefined);
+      const noAlias = api.ast.findPropertyAccesses(api.parse(code, 'alias.js'), 'ctx', {
+        prefix: '_',
+        followAliases: false,
+      });
+      assertEqual(noAlias.summary.map(s => s.prop).join(','), '_direct');
+      assertEqual(noAlias.aliases.length, 0);
+    },
+  },
+  {
+    name: 'api.ast: multi-file project, HTML inline scripts, Trace reuse, and canonical scanModuleSpecifiers',
+    async fn() {
+      const api = require('../src/index.js');
+      const project = {
+        'a.js': 'function f(ctx) { const a = ctx; a._x = 1; const deadA = 0; }\n',
+        'b.js': 'function g(ctx) { return ctx._x + ctx._y; }\n',
+        'index.html': '<!doctype html>\n<script>\nfunction h(ctx) { ctx._fromHtml = 1; const deadHtml = 2; }\n</script>\n',
+      };
+      // 1. Direct multi-file project input (including HTML inline script extraction via prepareSyncUnits).
+      const acc = api.ast.findPropertyAccesses(project, 'ctx', { prefix: '_' });
+      assertEqual(acc.summary.map(s => s.prop).join(','), '_fromHtml,_x,_y');
+      assertEqual(acc.properties.get('_x').writes, 1);
+      assertEqual(acc.properties.get('_x').reads, 1);
+      assertEqual(acc.aliases.join(','), 'a');
+      const htmlSite = acc.properties.get('_fromHtml').sites[0];
+      assertEqual(htmlSite.file, 'index.html');
+      assertEqual(htmlSite.line, 3, 'HTML inline script line numbers must stay aligned to index.html');
+
+      // 2. Multi-file findUnusedBindings & declarationGraph.
+      const unused = api.ast.findUnusedBindings(project, { includeParams: false });
+      assert(unused.unused.some(u => u.name === 'deadA' && u.file === 'a.js'), 'must find deadA in a.js');
+      assert(unused.unused.some(u => u.name === 'deadHtml' && u.file === 'index.html' && u.line === 3),
+        'must find deadHtml in index.html at aligned line 3');
+      const graphs = api.ast.declarationGraph(project);
+      assertEqual(graphs.files.length, 3);
+      assert(graphs.byFile['a.js'].declarations.some(d => d.name === 'f'));
+
+      // 3. Reusing an analyzed Trace (including fetched external scripts via trace.units).
+      const trace = await api.analyze({
+        'index.html': '<script src="https://cdn.example/lib.js"></script><script>function m(ctx){ctx._local=1;}</script>',
+      }, {
+        z3: false,
+        loadExternal: async (url) => ({ source: 'function ext(ctx) { ctx._fromExternal = 2; }' }),
+      });
+      const fromTrace = api.ast.findPropertyAccesses(trace, 'ctx', { prefix: '_' });
+      assertEqual(fromTrace.summary.map(s => s.prop).join(','), '_fromExternal,_local',
+        'passing a Trace to ast.findPropertyAccesses must include fetched external units from trace.units');
+
+      // 4. Canonical module specifier scanner (ESM + dynamic import + optional CJS require, ignoring member calls).
+      const modSrc = [
+        'import a from "./a.js";',
+        'export { b } from "./b.js";',
+        'const dyn = import("./dyn.js");',
+        'obj.import("./not-an-import.js");',
+        'const c = require("./cjs.js");',
+        'obj.require("./not-a-require.js");',
+        'function require() {}',
+      ].join('\n');
+      const esmSpecs = api.ast.scanModuleSpecifiers(modSrc, 'entry.js');
+      assertEqual(esmSpecs.map(s => s.spec).join(','), './a.js,./b.js,./dyn.js',
+        'ESM scan must capture import/export/dynamic import and ignore obj.import() and require()');
+      const allSpecs = api.ast.scanModuleSpecifiers(modSrc, 'entry.js', { includeRequire: true });
+      assertEqual(allSpecs.map(s => s.spec).join(','), './a.js,./b.js,./dyn.js,./cjs.js',
+        'includeRequire must capture bare require() while ignoring obj.require() and function require()');
+      assertEqual(allSpecs[3].kind, 'cjs-require');
+      assertEqual(allSpecs[3].quote, '"');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -35,7 +35,13 @@ const AST = require('./ast-scope.js');
 const EXTERNAL = require('./external.js');
 const BOUNDS = require('./bounds.js');
 
-const { normalizeInputFiles, prepareAnalysis } = require('./pipeline/prepare.js');
+const {
+  normalizeInputFiles,
+  prepareAnalysis,
+  isExecutableScriptAttrs,
+  isModuleScriptAttrs,
+  JS_SCRIPT_MIME_TYPES,
+} = require('./pipeline/prepare.js');
 const { checkAborted, createBudgetState, checkBudget, createProfiler } = require('./pipeline/context.js');
 const { computeUnitRootFiles, createAnalysisContext, runUnitFixpoint } = require('./pipeline/schedule.js');
 const { mergeUnitIntoTrace, finalizeTrace } = require('./pipeline/finalize.js');
@@ -759,6 +765,9 @@ const publicHtml = Object.freeze({
   javascriptUrlBody: HTML_SERIALIZE.javascriptUrlBody,
   parseSrcsetUrls: HTML_SERIALIZE.parseSrcsetUrls,
   sniffHtml: HTML_SERIALIZE.sniffHtml,
+  isExecutableScriptAttrs,
+  isModuleScriptAttrs,
+  JS_SCRIPT_MIME_TYPES: freezeSet(JS_SCRIPT_MIME_TYPES, true),
   VOID_ELEMENTS: freezeSet(HTML_ENTITIES.VOID_ELEMENTS, true),
   RAW_TEXT_ELEMENTS: freezeSet(HTML_ENTITIES.RAW_TEXT_ELEMENTS, true),
   RAWTEXT_ELEMENTS: freezeSet(HTML_ENTITIES.RAWTEXT_ELEMENTS, true),

@@ -388,18 +388,19 @@ const tests = [
       const irDirPrefix = path.join(srcRoot, 'ir') + path.sep;
       const irEntryFile = path.join(srcRoot, 'ir.js');
       const ctxSchemaFile = path.join(srcRoot, 'pipeline', 'context.js');
-      const usedCtxFields = new Set();
+      const ctxFiles = Object.create(null);
       for (const sf of graphFiles) {
         if (!sf.startsWith(srcRoot + path.sep) || sf === irEntryFile || sf.startsWith(irDirPrefix) || sf === ctxSchemaFile) continue;
-        const s = fs.readFileSync(sf, 'utf8');
-        const rel = path.relative(pkgRoot, sf);
-        const accesses = api.ast.findPropertyAccesses(api.parse(s, rel), 'ctx', { prefix: '_' });
-        for (const entry of accesses.summary) {
-          const field = entry.prop;
-          usedCtxFields.add(field);
-          assert(declaredCtxFields.has(field),
-            'src/pipeline/context.js must declare AnalysisContext field `' + field + '` used by ' + rel);
-        }
+        ctxFiles[path.relative(pkgRoot, sf)] = fs.readFileSync(sf, 'utf8');
+      }
+      const ctxAccesses = api.ast.findPropertyAccesses(ctxFiles, 'ctx', { prefix: '_' });
+      const usedCtxFields = new Set();
+      for (const [field, entry] of ctxAccesses.properties) {
+        usedCtxFields.add(field);
+        const firstSite = entry.sites[0];
+        assert(declaredCtxFields.has(field),
+          'src/pipeline/context.js must declare AnalysisContext field `' + field + '` used by ' +
+            (firstSite ? firstSite.file : '<unknown>'));
       }
       const unusedCtxFields = [...declaredCtxFields].filter(f => !usedCtxFields.has(f));
       assertEqual(unusedCtxFields.length, 0,
@@ -413,19 +414,21 @@ const tests = [
       assert(irCtxMatch, 'src/ir/ops.js must define createIrContext');
       const irCtxSchema = irCtxMatch[0];
       const declaredIrCtxFields = new Set(Array.from(irCtxSchema.matchAll(/^\s*(_[A-Za-z0-9_]+)\s*:/gm), m => m[1]));
-      const usedIrCtxFields = new Set();
+      const irFilesMap = Object.create(null);
       const irFiles = [irEntryFile]
         .concat(fs.readdirSync(path.join(srcRoot, 'ir')).filter(x => x.endsWith('.js')).map(x => path.join(srcRoot, 'ir', x)));
       for (const irFile of irFiles) {
         if (irFile === irOpsFile) continue;
-        const irSrc = fs.readFileSync(irFile, 'utf8');
-        const rel = path.relative(pkgRoot, irFile);
-        for (const m of irSrc.matchAll(/\bctx\.(_[A-Za-z0-9_]+)\b/g)) {
-          const field = m[1];
-          usedIrCtxFields.add(field);
-          assert(declaredIrCtxFields.has(field),
-            'src/ir/ops.js#createIrContext must declare IrBuilderContext field `' + field + '` used by ' + rel);
-        }
+        irFilesMap[path.relative(pkgRoot, irFile)] = fs.readFileSync(irFile, 'utf8');
+      }
+      const irAccesses = api.ast.findPropertyAccesses(irFilesMap, 'ctx', { prefix: '_' });
+      const usedIrCtxFields = new Set();
+      for (const [field, entry] of irAccesses.properties) {
+        usedIrCtxFields.add(field);
+        const firstSite = entry.sites[0];
+        assert(declaredIrCtxFields.has(field),
+          'src/ir/ops.js#createIrContext must declare IrBuilderContext field `' + field + '` used by ' +
+            (firstSite ? firstSite.file : '<unknown>'));
       }
       const unusedIrCtxFields = [...declaredIrCtxFields].filter(f => !usedIrCtxFields.has(f));
       assertEqual(unusedIrCtxFields.length, 0,

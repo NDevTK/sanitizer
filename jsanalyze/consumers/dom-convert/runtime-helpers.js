@@ -33,27 +33,6 @@ const URL_ATTRS = new Set([
   'srcset', 'poster', 'ping', 'background',
 ]);
 
-const JS_SCRIPT_TYPES = new Set([
-  '',
-  'module',
-  'text/javascript',
-  'application/javascript',
-  'application/ecmascript',
-  'text/ecmascript',
-  'application/x-javascript',
-  'application/x-ecmascript',
-  'text/javascript1.0',
-  'text/javascript1.1',
-  'text/javascript1.2',
-  'text/javascript1.3',
-  'text/javascript1.4',
-  'text/javascript1.5',
-  'text/jscript',
-  'text/livescript',
-  'text/x-javascript',
-  'text/x-ecmascript',
-]);
-
 function normalizeAttrName(raw) {
   const lower = String(raw || '').toLowerCase();
   const colon = lower.indexOf(':');
@@ -95,14 +74,6 @@ function isActiveCodeUrlSink(targetType, elementTag, propName) {
 function isEventAttr(name) {
   const n = String(name || '').toLowerCase();
   return n.length > 2 && n.slice(0, 2) === 'on';
-}
-
-function isJsScriptTag(attrs) {
-  if (!Array.isArray(attrs)) return true;
-  const typeAttr = attrs.find(a => a.name === 'type');
-  if (!typeAttr) return true;
-  const mime = String(typeAttr.value || '').split(';')[0].trim().toLowerCase();
-  return JS_SCRIPT_TYPES.has(mime);
 }
 
 // Escape a JS single-quoted string literal cleanly so untrusted HTML ids,
@@ -434,7 +405,6 @@ module.exports = {
   isUrlAttr,
   isActiveCodeUrlSink,
   isEventAttr,
-  isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,

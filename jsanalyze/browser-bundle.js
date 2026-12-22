@@ -526,9 +526,17 @@ module.exports = Object.freeze({
 //   kind: "var" | "let" | "const" | "function" | "class" | "param" | "catch" |
 //         "import" | "fn-name"
 //
-// Strictly iterative; zero catch clauses; zero external dependencies.
+// Strictly iterative; zero catch clauses; reuses canonical parser and
+// multi-file unit preparation from `parse.js` / `pipeline/prepare.js`.
 
 "use strict";
+
+const { tryParse } = require('./parse.js');
+const {
+  prepareSyncUnits,
+  scanModuleSpecifiers,
+  resolveModulePath,
+} = require('./pipeline/prepare.js');
 
 const AST_SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range', 'parent']);
 
@@ -574,6 +582,7 @@ function isFunctionNode(n) {
 }
 
 function collectPatternIdentifiers(pattern, out) {
+  out = out || [];
   const stack = [pattern];
   while (stack.length > 0) {
     const p = stack.pop();
@@ -940,7 +949,37 @@ function ensureScopeInfo(scopeInfoOrAst) {
     return scopeInfoOrAst;
   }
   if (isAstNode(scopeInfoOrAst)) return analyzeScopes(scopeInfoOrAst);
-  throw new TypeError('jsanalyze.ast: expected an AST node or analyzeScopes() result');
+  throw new TypeError('jsanalyze.ast: expected an AST node, analyzeScopes() result, Trace, or project input');
+}
+
+function isMultiUnitInput(input) {
+  if (typeof input === 'string') return true;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  if (isAstNode(input)) return false;
+  if (Array.isArray(input.bindings) && typeof input.resolve === 'function') return false;
+  return true;
+}
+
+function parseUnitsForAst(input, opts) {
+  const units = prepareSyncUnits(input, opts);
+  const parsed = [];
+  const parseErrors = [];
+  const includeHandlers = !!(opts && opts.includeHandlers);
+  const includeExternal = opts && opts.includeExternal === false ? false : true;
+  for (let i = 0; i < units.length; i++) {
+    const unit = units[i];
+    if (!unit || typeof unit.source !== 'string') continue;
+    if (unit.isHandler && !includeHandlers) continue;
+    if (unit.isExternal && !includeExternal) continue;
+    const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
+    const ast = tryParse(unit.source, unit.id, parseOpts);
+    if (!ast) {
+      parseErrors.push(Object.freeze({ unitId: unit.id, file: unit.file }));
+      continue;
+    }
+    parsed.push({ unit, ast });
+  }
+  return { units, parsed, parseErrors: Object.freeze(parseErrors) };
 }
 
 function makeRangeMatcher(range) {
@@ -1366,12 +1405,27 @@ function freeVariables(scopeInfoOrAst, targetNode) {
   });
 }
 
-// declarationGraph(scopeInfoOrAst, opts?) — intra-scope declaration dependency
-// graph + reverse-topological strongly connected components (leaves first) via
-// strictly iterative Tarjan SCC. Defaults to top-level program declarations;
-// pass `{ scopeNode }` (any function or block AST node) to inspect declarations
-// inside a single function/block.
+// declarationGraph(scopeInfoOrAstOrProject, opts?) — intra-scope declaration
+// dependency graph + reverse-topological strongly connected components (leaves
+// first) via strictly iterative Tarjan SCC. Accepts a single AST / scopeInfo,
+// a `Trace` (reusing `trace.units`), or a multi-file project input (parsed via
+// the canonical `prepareSyncUnits` + `parseModule` pipeline).
 function declarationGraph(scopeInfoOrAst, opts) {
+  if (isMultiUnitInput(scopeInfoOrAst)) {
+    const { parsed, parseErrors } = parseUnitsForAst(scopeInfoOrAst, opts);
+    const byFile = Object.create(null);
+    const files = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const { unit, ast } = parsed[i];
+      files.push(unit.id);
+      byFile[unit.id] = declarationGraph(ast, opts);
+    }
+    return Object.freeze({
+      files: Object.freeze(files),
+      byFile: Object.freeze(byFile),
+      parseErrors,
+    });
+  }
   const info = ensureScopeInfo(scopeInfoOrAst);
   const scopeNode = (opts && isAstNode(opts.scopeNode)) ? opts.scopeNode : info.ast;
   const targetScope = info.scopeAt(scopeNode) || info.rootScope;
@@ -1570,13 +1624,34 @@ function isBindingDestructuredParam(info, b) {
   return false;
 }
 
-// findUnusedBindings(scopeInfoOrAst, opts?) — lexical bindings with zero
-// references. Optional `opts.range` restricts to bindings declared in a span,
-// `opts.kinds` filters by binding kind (`'const'`, `'let'`, `'param'`, …),
-// `opts.includeParams` (default true) includes/excludes positional params, and
-// `opts.includeDestructuredParams` (default `includeParams`) controls
-// destructured parameter properties (`function f({ used, unused })`).
+// findUnusedBindings(scopeInfoOrAstOrProject, opts?) — lexical bindings with
+// zero references. Accepts a single AST / scopeInfo, a `Trace` (reusing
+// `trace.units`), or a multi-file project input (parsed via `prepareSyncUnits`).
 function findUnusedBindings(scopeInfoOrAst, opts) {
+  if (isMultiUnitInput(scopeInfoOrAst)) {
+    const { parsed, parseErrors } = parseUnitsForAst(scopeInfoOrAst, opts);
+    const byFile = Object.create(null);
+    const files = [];
+    const unused = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const { unit, ast } = parsed[i];
+      const list = findUnusedBindings(ast, opts);
+      files.push(unit.id);
+      byFile[unit.id] = list;
+      for (let j = 0; j < list.length; j++) {
+        unused.push(Object.freeze(Object.assign({}, list[j], {
+          file: unit.file,
+          unitId: unit.id,
+        })));
+      }
+    }
+    return Object.freeze({
+      files: Object.freeze(files),
+      byFile: Object.freeze(byFile),
+      unused: Object.freeze(unused),
+      parseErrors,
+    });
+  }
   const info = ensureScopeInfo(scopeInfoOrAst);
   const inRange = (opts && opts.range) ? makeRangeMatcher(opts.range) : null;
   const kindFilter = (opts && Array.isArray(opts.kinds)) ? new Set(opts.kinds) : null;
@@ -1620,19 +1695,293 @@ function staticPatternPropName(propNode) {
   return null;
 }
 
-// findPropertyAccesses(scopeInfoOrAst, targetName, opts?) — scope-aware audit
-// of every static property read, write, delete, direct call, method call, and
-// destructuring read (`target.prop`, `target['prop']`, `const { prop } = target`)
-// on bindings named `targetName`.
+// Compute the sound lexical alias closure of `targetName` inside `info`:
+//   1. `const alias = target` / `let alias; alias = target` where every write
+//      to `alias` is an identifier resolving to `target` or an existing alias.
+//   2. Local helper calls `fn(target)` where `fn` has a single local definition,
+//      never escapes (every reference to `fn` is a direct call), and every call
+//      passes `target`/alias in parameter slot `i` (with no non-alias writes to
+//      that parameter).
+function computeTargetAliasBindings(info, targetName, includeUnresolved) {
+  const targetBindings = new Set();
+  const declBindingById = new Map();
+  for (let i = 0; i < info.bindings.length; i++) {
+    const b = info.bindings[i];
+    if (b.idNode) declBindingById.set(b.idNode, b);
+    if (b.name === targetName) targetBindings.add(b);
+  }
+
+  const resolveDecl = (idNode) => {
+    if (!idNode || idNode.type !== 'Identifier') return null;
+    return declBindingById.get(idNode) || info.lookupFrom(idNode, idNode.name) || null;
+  };
+
+  const isTargetRef = (idNode) => {
+    if (!idNode || idNode.type !== 'Identifier') return false;
+    const b = info.resolve(idNode);
+    if (b === undefined) return false;
+    if (b === null) return includeUnresolved && idNode.name === targetName;
+    return targetBindings.has(b);
+  };
+
+  const bindingWrites = new Map();
+  const addWrite = (b, entry) => {
+    if (!b) return;
+    let list = bindingWrites.get(b);
+    if (!list) {
+      list = [];
+      bindingWrites.set(b, list);
+    }
+    list.push(entry);
+  };
+
+  const fnDefsByBinding = new Map();
+  const addFnDef = (b, fnNode) => {
+    if (!b || !fnNode) return;
+    let list = fnDefsByBinding.get(b);
+    if (!list) {
+      list = [];
+      fnDefsByBinding.set(b, list);
+    }
+    list.push(fnNode);
+  };
+
+  const callsByCalleeBinding = new Map();
+
+  traverse(info.ast, (node) => {
+    if (node.type === 'FunctionDeclaration' && node.id) {
+      const b = resolveDecl(node.id);
+      if (b) addFnDef(b, node);
+      return;
+    }
+    if (node.type === 'VariableDeclarator' && node.id) {
+      if (node.id.type === 'Identifier') {
+        const b = resolveDecl(node.id);
+        if (b && node.init) {
+          if (node.init.type === 'Identifier') {
+            addWrite(b, { kind: 'id', idNode: node.init });
+          } else {
+            addWrite(b, { kind: 'other' });
+            if (isFunctionNode(node.init) && isSingleAssignment(b)) {
+              addFnDef(b, node.init);
+            }
+          }
+        }
+      } else {
+        const ids = collectPatternIdentifiers(node.id, []);
+        for (let i = 0; i < ids.length; i++) {
+          const b = resolveDecl(ids[i]);
+          if (b) addWrite(b, { kind: 'other' });
+        }
+      }
+      return;
+    }
+    if (node.type === 'AssignmentExpression' && node.left) {
+      if (node.left.type === 'Identifier') {
+        const b = info.resolve(node.left);
+        if (b) {
+          if (node.operator === '=' && node.right && node.right.type === 'Identifier') {
+            addWrite(b, { kind: 'id', idNode: node.right });
+          } else {
+            addWrite(b, { kind: 'other' });
+          }
+        }
+      } else if (node.left.type !== 'MemberExpression') {
+        const ids = collectPatternIdentifiers(node.left, []);
+        for (let i = 0; i < ids.length; i++) {
+          const b = info.resolve(ids[i]);
+          if (b) addWrite(b, { kind: 'other' });
+        }
+      }
+      return;
+    }
+    if (node.type === 'UpdateExpression' && node.argument && node.argument.type === 'Identifier') {
+      const b = info.resolve(node.argument);
+      if (b) addWrite(b, { kind: 'other' });
+      return;
+    }
+    if ((node.type === 'ForInStatement' || node.type === 'ForOfStatement') && node.left) {
+      if (node.left.type === 'Identifier') {
+        const b = info.resolve(node.left);
+        if (b) addWrite(b, { kind: 'other' });
+      }
+      return;
+    }
+    if (node.type === 'CallExpression' && node.callee && node.callee.type === 'Identifier') {
+      const cb = info.resolve(node.callee);
+      if (cb) {
+        let list = callsByCalleeBinding.get(cb);
+        if (!list) {
+          list = [];
+          callsByCalleeBinding.set(cb, list);
+        }
+        list.push(node);
+      }
+    }
+  });
+
+  const allWritesAreAliases = (b) => {
+    const writes = bindingWrites.get(b);
+    if (!writes || writes.length === 0) return false;
+    for (let i = 0; i < writes.length; i++) {
+      if (writes[i].kind !== 'id' || !isTargetRef(writes[i].idNode)) return false;
+    }
+    return true;
+  };
+
+  const hasNonAliasWrite = (b) => {
+    const writes = bindingWrites.get(b);
+    if (!writes) return false;
+    for (let i = 0; i < writes.length; i++) {
+      if (writes[i].kind !== 'id' || !isTargetRef(writes[i].idNode)) return true;
+    }
+    return false;
+  };
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [b] of bindingWrites) {
+      if (targetBindings.has(b)) continue;
+      if (b.kind === 'param' || b.kind === 'catch' || b.kind === 'import' || b.kind === 'function' || b.kind === 'class') {
+        continue;
+      }
+      if (allWritesAreAliases(b)) {
+        targetBindings.add(b);
+        changed = true;
+      }
+    }
+    for (const [fnBinding, fnNodes] of fnDefsByBinding) {
+      if (fnNodes.length !== 1) continue;
+      const calls = callsByCalleeBinding.get(fnBinding);
+      if (!calls || calls.length === 0) continue;
+      if (fnBinding.refs.length !== calls.length) continue;
+      const fnNode = fnNodes[0];
+      const params = fnNode.params || [];
+      for (let pi = 0; pi < params.length; pi++) {
+        const p = params[pi];
+        if (!p || p.type === 'RestElement') break;
+        const pId = p.type === 'Identifier'
+          ? p
+          : (p.type === 'AssignmentPattern' && p.left && p.left.type === 'Identifier' ? p.left : null);
+        if (!pId) continue;
+        const pb = resolveDecl(pId);
+        if (!pb || targetBindings.has(pb)) continue;
+        if (hasNonAliasWrite(pb)) continue;
+        let allCallsMatch = true;
+        for (let ci = 0; ci < calls.length; ci++) {
+          const args = calls[ci].arguments || [];
+          if (pi >= args.length || !args[pi] || args[pi].type !== 'Identifier' || !isTargetRef(args[pi])) {
+            allCallsMatch = false;
+            break;
+          }
+        }
+        if (allCallsMatch) {
+          targetBindings.add(pb);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return targetBindings;
+}
+
+// findPropertyAccesses(scopeInfoOrAstOrProject, targetName, opts?) — scope-aware
+// audit of every static property read, write, delete, direct call, method call,
+// and destructuring read (`target.prop`, `target['prop']`, `const { prop } = target`)
+// on bindings named `targetName` (and their sound lexical aliases unless
+// `opts.followAliases === false`). Accepts a single AST / scopeInfo, a `Trace`
+// (reusing `trace.units`), or a multi-file project input (`{ [file]: source }`).
 function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
   if (typeof targetName !== 'string' || targetName.length === 0) {
     throw new TypeError('jsanalyze.ast.findPropertyAccesses: targetName must be a non-empty string');
   }
+  if (isMultiUnitInput(scopeInfoOrAst)) {
+    const { parsed, parseErrors } = parseUnitsForAst(scopeInfoOrAst, opts);
+    const byFile = Object.create(null);
+    const files = [];
+    const mergedByProp = new Map();
+    const allAliases = new Set();
+
+    const getMerged = (prop) => {
+      let e = mergedByProp.get(prop);
+      if (!e) {
+        e = { prop, reads: 0, writes: 0, deletes: 0, calls: 0, methodCalls: new Set(), sites: [] };
+        mergedByProp.set(prop, e);
+      }
+      return e;
+    };
+
+    for (let i = 0; i < parsed.length; i++) {
+      const { unit, ast } = parsed[i];
+      const res = findPropertyAccesses(ast, targetName, opts);
+      files.push(unit.id);
+      byFile[unit.id] = res;
+      for (let ai = 0; ai < res.aliases.length; ai++) allAliases.add(res.aliases[ai]);
+      for (const [prop, entry] of res.properties) {
+        const m = getMerged(prop);
+        m.reads += entry.reads;
+        m.writes += entry.writes;
+        m.deletes += entry.deletes;
+        m.calls += entry.calls;
+        for (let mi = 0; mi < entry.methodCalls.length; mi++) m.methodCalls.add(entry.methodCalls[mi]);
+        for (let si = 0; si < entry.sites.length; si++) {
+          m.sites.push(Object.freeze(Object.assign({}, entry.sites[si], {
+            file: unit.file,
+            unitId: unit.id,
+          })));
+        }
+      }
+    }
+
+    const summary = [];
+    const properties = new Map();
+    const sortedKeys = Array.from(mergedByProp.keys()).sort();
+    for (let i = 0; i < sortedKeys.length; i++) {
+      const k = sortedKeys[i];
+      const e = mergedByProp.get(k);
+      const frozenMethods = Object.freeze(Array.from(e.methodCalls).sort());
+      properties.set(k, Object.freeze({
+        prop: e.prop,
+        reads: e.reads,
+        writes: e.writes,
+        deletes: e.deletes,
+        calls: e.calls,
+        methodCalls: frozenMethods,
+        sites: Object.freeze(e.sites),
+      }));
+      summary.push(Object.freeze({
+        prop: e.prop,
+        reads: e.reads,
+        writes: e.writes,
+        deletes: e.deletes,
+        calls: e.calls,
+        methodCalls: frozenMethods,
+      }));
+    }
+
+    return Object.freeze({
+      targetName,
+      files: Object.freeze(files),
+      aliases: Object.freeze(Array.from(allAliases).sort()),
+      byFile: Object.freeze(byFile),
+      properties,
+      summary: Object.freeze(summary),
+      parseErrors,
+    });
+  }
+
   const info = ensureScopeInfo(scopeInfoOrAst);
   const inRange = (opts && opts.range) ? makeRangeMatcher(opts.range) : null;
   const prefix = (opts && typeof opts.prefix === 'string') ? opts.prefix : null;
   const includeUnresolved = !!(opts && opts.includeUnresolved);
+  const followAliases = !(opts && opts.followAliases === false);
   const byProp = new Map();
+  const aliasBindings = followAliases
+    ? computeTargetAliasBindings(info, targetName, includeUnresolved)
+    : null;
+  const usedAliases = new Set();
 
   const getEntry = (prop) => {
     let e = byProp.get(prop);
@@ -1644,15 +1993,23 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
   };
 
   const matchesTargetId = (idNode) => {
-    if (!idNode || idNode.type !== 'Identifier' || idNode.name !== targetName) return false;
+    if (!idNode || idNode.type !== 'Identifier') return false;
     const binding = info.resolve(idNode);
     if (binding === undefined) return false;
-    if (binding === null && !includeUnresolved) return false;
-    return true;
+    if (binding === null) {
+      return includeUnresolved && idNode.name === targetName;
+    }
+    if (aliasBindings) {
+      if (!aliasBindings.has(binding)) return false;
+      if (idNode.name !== targetName) usedAliases.add(idNode.name);
+      return true;
+    }
+    return idNode.name === targetName;
   };
 
-  const recordObjectPatternReads = (patternNode) => {
+  const recordObjectPatternReads = (patternNode, targetIdNode) => {
     if (!patternNode || (patternNode.type !== 'ObjectPattern' && patternNode.type !== 'ObjectExpression')) return;
+    const aliasName = (targetIdNode && targetIdNode.name !== targetName) ? targetIdNode.name : null;
     const props = patternNode.properties || [];
     for (let i = 0; i < props.length; i++) {
       const propNode = props[i];
@@ -1661,12 +2018,14 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
       if (prefix && !prop.startsWith(prefix)) continue;
       const e = getEntry(prop);
       e.reads++;
-      e.sites.push(Object.freeze({
+      const site = {
         kind: 'destructure-read',
         line: nodeLine(propNode),
         start: typeof propNode.start === 'number' ? propNode.start : -1,
         end: typeof propNode.end === 'number' ? propNode.end : -1,
-      }));
+      };
+      if (aliasName) site.alias = aliasName;
+      e.sites.push(Object.freeze(site));
     }
   };
 
@@ -1674,13 +2033,13 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
     if (inRange && !inRange(node)) return;
     if (node.type === 'VariableDeclarator' && node.id && node.id.type === 'ObjectPattern' &&
         matchesTargetId(node.init)) {
-      recordObjectPatternReads(node.id);
+      recordObjectPatternReads(node.id, node.init);
       return;
     }
     if (node.type === 'AssignmentExpression' && node.operator === '=' &&
         node.left && (node.left.type === 'ObjectPattern' || node.left.type === 'ObjectExpression') &&
         matchesTargetId(node.right)) {
-      recordObjectPatternReads(node.left);
+      recordObjectPatternReads(node.left, node.right);
       return;
     }
     if (node.type !== 'MemberExpression') return;
@@ -1725,12 +2084,14 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
         }
       }
     }
-    e.sites.push(Object.freeze({
+    const site = {
       kind: accessKind,
       line: nodeLine(node),
       start: typeof node.start === 'number' ? node.start : -1,
       end: typeof node.end === 'number' ? node.end : -1,
-    }));
+    };
+    if (node.object.name !== targetName) site.alias = node.object.name;
+    e.sites.push(Object.freeze(site));
   });
 
   const summary = [];
@@ -1762,6 +2123,7 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
 
   return Object.freeze({
     targetName,
+    aliases: Object.freeze(Array.from(usedAliases).sort()),
     properties,
     summary: Object.freeze(summary),
   });
@@ -1783,6 +2145,9 @@ module.exports = Object.freeze({
   declarationGraph,
   findUnusedBindings,
   findPropertyAccesses,
+  prepareUnits: prepareSyncUnits,
+  scanModuleSpecifiers,
+  resolveModulePath,
 });
 
   };
@@ -7683,7 +8048,13 @@ const AST = require('./ast-scope.js');
 const EXTERNAL = require('./external.js');
 const BOUNDS = require('./bounds.js');
 
-const { normalizeInputFiles, prepareAnalysis } = require('./pipeline/prepare.js');
+const {
+  normalizeInputFiles,
+  prepareAnalysis,
+  isExecutableScriptAttrs,
+  isModuleScriptAttrs,
+  JS_SCRIPT_MIME_TYPES,
+} = require('./pipeline/prepare.js');
 const { checkAborted, createBudgetState, checkBudget, createProfiler } = require('./pipeline/context.js');
 const { computeUnitRootFiles, createAnalysisContext, runUnitFixpoint } = require('./pipeline/schedule.js');
 const { mergeUnitIntoTrace, finalizeTrace } = require('./pipeline/finalize.js');
@@ -8407,6 +8778,9 @@ const publicHtml = Object.freeze({
   javascriptUrlBody: HTML_SERIALIZE.javascriptUrlBody,
   parseSrcsetUrls: HTML_SERIALIZE.parseSrcsetUrls,
   sniffHtml: HTML_SERIALIZE.sniffHtml,
+  isExecutableScriptAttrs,
+  isModuleScriptAttrs,
+  JS_SCRIPT_MIME_TYPES: freezeSet(JS_SCRIPT_MIME_TYPES, true),
   VOID_ELEMENTS: freezeSet(HTML_ENTITIES.VOID_ELEMENTS, true),
   RAW_TEXT_ELEMENTS: freezeSet(HTML_ENTITIES.RAW_TEXT_ELEMENTS, true),
   RAWTEXT_ELEMENTS: freezeSet(HTML_ENTITIES.RAWTEXT_ELEMENTS, true),
@@ -65496,29 +65870,36 @@ function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
 // are tokenised exactly as the grammar reads them. The stream never throws:
 // for a file that does not parse it ends where the parser stopped (the parse
 // error itself is reported when the file is built).
-function scanStaticModuleSpecifiers(src, fn) {
+function scanStaticModuleSpecifiers(src, fn, opts) {
   const specs = [];
-  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) return specs;
+  const includeRequire = !!(opts && opts.includeRequire);
+  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0 &&
+      (!includeRequire || src.indexOf('require') < 0))) {
+    return specs;
+  }
+  const quoteAt = (pos) => (typeof pos === 'number' && src[pos] === "'" ? "'" : '"');
   const lex = createTokenStream(src, fn);
   let depth = 0;
+  let prevLabel = null;
   let tok = lex.getToken();
   while (tok && tok.type.label !== 'eof') {
     const lbl = tok.type.label;
     if (lbl === '{' || lbl === '${') {
       depth++;
+      prevLabel = lbl;
       tok = lex.getToken();
       continue;
     }
     if (lbl === '}') {
       if (depth > 0) depth--;
+      prevLabel = lbl;
       tok = lex.getToken();
       continue;
     }
-    if (lbl === 'import') {
+    if (includeRequire && lbl === 'name' && tok.value === 'require' &&
+        prevLabel !== '.' && prevLabel !== '?.' && prevLabel !== 'function') {
       const startPos = tok.start;
-      let t = lex.getToken();
-      // Dynamic `import("literal")` (at any nesting depth): record with
-      // `isDynamic: true` so local project modules stay in the same ES group.
+      const t = lex.getToken();
       if (t && t.type.label === '(') {
         const argTok = lex.getToken();
         if (argTok && argTok.type.label === 'string' && typeof argTok.value === 'string') {
@@ -65530,22 +65911,74 @@ function scanStaticModuleSpecifiers(src, fn) {
               endPos: afterArg.end,
               specStart: argTok.start,
               specEnd: argTok.end,
-              isDynamic: true,
+              quote: quoteAt(argTok.start),
+              isDynamic: false,
+              isRequire: true,
+              kind: 'cjs-require',
             });
           }
+          prevLabel = afterArg ? afterArg.type.label : null;
           tok = afterArg;
           continue;
         }
+        prevLabel = '(';
         tok = argTok;
         continue;
       }
-      if (depth > 0 || (t && t.type.label === '.')) {
+      prevLabel = lbl;
+      tok = t;
+      continue;
+    }
+    if (lbl === 'import') {
+      const wasMember = prevLabel === '.' || prevLabel === '?.';
+      const startPos = tok.start;
+      let t = lex.getToken();
+      // Dynamic `import("literal")` (at any nesting depth, not `obj.import(...)`):
+      // record with `isDynamic: true` so local project modules stay in the same ES group.
+      if (!wasMember && t && t.type.label === '(') {
+        const argTok = lex.getToken();
+        if (argTok && argTok.type.label === 'string' && typeof argTok.value === 'string') {
+          const afterArg = lex.getToken();
+          if (afterArg && (afterArg.type.label === ')' || afterArg.type.label === ',')) {
+            specs.push({
+              spec: argTok.value,
+              pos: startPos,
+              endPos: afterArg.end,
+              specStart: argTok.start,
+              specEnd: argTok.end,
+              quote: quoteAt(argTok.start),
+              isDynamic: true,
+              isRequire: false,
+              kind: 'es-dynamic-import',
+            });
+          }
+          prevLabel = afterArg ? afterArg.type.label : null;
+          tok = afterArg;
+          continue;
+        }
+        prevLabel = '(';
+        tok = argTok;
+        continue;
+      }
+      if (wasMember || depth > 0 || (t && t.type.label === '.')) {
+        prevLabel = lbl;
         tok = t;
         continue;
       }
       // Bare side-effect import: `import "spec"`.
       if (t && t.type.label === 'string' && typeof t.value === 'string') {
-        specs.push({ spec: t.value, pos: startPos, endPos: t.end, specStart: t.start, specEnd: t.end });
+        specs.push({
+          spec: t.value,
+          pos: startPos,
+          endPos: t.end,
+          specStart: t.start,
+          specEnd: t.end,
+          quote: quoteAt(t.start),
+          isDynamic: false,
+          isRequire: false,
+          kind: 'es-import',
+        });
+        prevLabel = 'string';
         tok = lex.getToken();
         continue;
       }
@@ -65561,8 +65994,19 @@ function scanStaticModuleSpecifiers(src, fn) {
           if (tl === 'name' && t.value === 'from') {
             const sTok = lex.getToken();
             if (sTok && sTok.type.label === 'string' && typeof sTok.value === 'string') {
-              specs.push({ spec: sTok.value, pos: startPos, endPos: sTok.end, specStart: sTok.start, specEnd: sTok.end });
+              specs.push({
+                spec: sTok.value,
+                pos: startPos,
+                endPos: sTok.end,
+                specStart: sTok.start,
+                specEnd: sTok.end,
+                quote: quoteAt(sTok.start),
+                isDynamic: false,
+                isRequire: false,
+                kind: 'es-import',
+              });
             }
+            prevLabel = sTok ? sTok.type.label : 'name';
             t = lex.getToken();
             break;
           }
@@ -65575,10 +66019,11 @@ function scanStaticModuleSpecifiers(src, fn) {
         }
         t = lex.getToken();
       }
+      prevLabel = t ? t.type.label : null;
       tok = t;
       continue;
     }
-    if (depth === 0 && lbl === 'export') {
+    if (depth === 0 && lbl === 'export' && prevLabel !== '.' && prevLabel !== '?.') {
       const startPos = tok.start;
       let t = lex.getToken();
       let clauseBrace = 0;
@@ -65593,8 +66038,19 @@ function scanStaticModuleSpecifiers(src, fn) {
           if (tl === 'name' && t.value === 'from') {
             const sTok = lex.getToken();
             if (sTok && sTok.type.label === 'string' && typeof sTok.value === 'string') {
-              specs.push({ spec: sTok.value, pos: startPos, endPos: sTok.end, specStart: sTok.start, specEnd: sTok.end });
+              specs.push({
+                spec: sTok.value,
+                pos: startPos,
+                endPos: sTok.end,
+                specStart: sTok.start,
+                specEnd: sTok.end,
+                quote: quoteAt(sTok.start),
+                isDynamic: false,
+                isRequire: false,
+                kind: 'es-export',
+              });
             }
+            prevLabel = sTok ? sTok.type.label : 'name';
             t = lex.getToken();
             break;
           }
@@ -65607,9 +66063,11 @@ function scanStaticModuleSpecifiers(src, fn) {
         }
         t = lex.getToken();
       }
+      prevLabel = t ? t.type.label : null;
       tok = t;
       continue;
     }
+    prevLabel = lbl;
     tok = lex.getToken();
   }
   return specs;
@@ -65982,11 +66440,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
   return walkUnits;
 }
 
-async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler) {
-  const externalLoader = createExternalLoader(options, externalCache, profiler);
-  const moduleScanQueue = [];
-  const scannedModuleFiles = new Set();
-
+function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
   // Extract inline <script> content from HTML files so the
   // walker sees the JS. Skip non-JS data/template scripts
   // (e.g. type="text/template", "application/ld+json", "importmap").
@@ -65996,6 +66450,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const inlineOrigin = Object.create(null);
   const inlineModuleFiles = new Set();
   const htmlScriptGroups = Object.create(null);
+  const pendingExternalScripts = [];
   const importMapImports = Object.create(null);
   const importMapScopes = Object.create(null);
   let hasImportMap = false;
@@ -66056,15 +66511,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     }
   };
 
-  const htmlDomIndex = {
-    byId: new Map(),
-    byClass: new Map(),
-    byName: new Map(),
-    isHtmlDocument: false,
-    hasUnloadedExternalScripts: false,
-  };
-
-  if (Array.isArray(options.htmlSchemaSources)) {
+  if (htmlDomIndex && options && Array.isArray(options.htmlSchemaSources)) {
     for (const hs of options.htmlSchemaSources) {
       if (typeof hs === 'string' && hs.length > 0) {
         htmlDomIndex.isHtmlDocument = true;
@@ -66076,11 +66523,13 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
       if (/\.css$/i.test(filename) && typeof files[filename] === 'string') {
-        trace.htmlResources.cssTexts.push({
-          css: files[filename],
-          site: { file: filename, pos: 0, endPos: files[filename].length, line: 1, col: 0 },
-          source: 'css-file',
-        });
+        if (htmlResources) {
+          htmlResources.cssTexts.push({
+            css: files[filename],
+            site: { file: filename, pos: 0, endPos: files[filename].length, line: 1, col: 0 },
+            source: 'css-file',
+          });
+        }
         continue;
       }
       if (NON_JS_ASSET_RE.test(filename)) continue;
@@ -66088,10 +66537,10 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       continue;
     }
     const htmlSource = files[filename];
-    htmlDomIndex.isHtmlDocument = true;
+    if (htmlDomIndex) htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
-    indexHtmlDomTokens(toks, htmlDomIndex);
-    collectHtmlResources(filename, toks, trace.htmlResources);
+    if (htmlDomIndex) indexHtmlDomTokens(toks, htmlDomIndex);
+    if (htmlResources) collectHtmlResources(filename, toks, htmlResources);
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
@@ -66148,78 +66597,44 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
               ? resolveLocalScriptPath(target.file, srcAttr.value, files)
               : null;
             if (resolved) {
-              trace.htmlResources.scripts.push({
-                url: srcAttr.value,
-                resolvedUrl: null,
-                resolvedPath: resolved,
-                fromFile: filename,
-                kind: 'html-script',
-                isModule: isMod,
-                integrity: integAttr ? String(integAttr.value || '') : null,
-                crossorigin: corsAttr ? String(corsAttr.value || '') : null,
-                async: !!asyncAttr,
-                defer: !!deferAttr,
-                status: 'local',
-                error: null,
-                site: scriptSite,
-              });
+              if (htmlResources) {
+                htmlResources.scripts.push({
+                  url: srcAttr.value,
+                  resolvedUrl: null,
+                  resolvedPath: resolved,
+                  fromFile: filename,
+                  kind: 'html-script',
+                  isModule: isMod,
+                  integrity: integAttr ? String(integAttr.value || '') : null,
+                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+                  async: !!asyncAttr,
+                  defer: !!deferAttr,
+                  status: 'local',
+                  error: null,
+                  site: scriptSite,
+                });
+              }
               if (!isMod && !group.includes(resolved)) {
                 group.push(resolved);
               }
             } else {
-              const outcome = await externalLoader.resolveAndLoad(target.url, {
-                fromFile: filename,
-                kind: 'html-script',
-                isModule: isMod,
+              const scriptRecordIdx = htmlResources ? htmlResources.scripts.length : -1;
+              if (htmlResources) htmlResources.scripts.push(null);
+              const pendingIdx = pendingExternalScripts.length;
+              pendingExternalScripts.push({
+                filename,
+                targetUrl: target.url,
+                srcValue: srcAttr.value,
+                isMod,
                 integrity: integAttr ? String(integAttr.value || '') : null,
                 crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+                async: !!asyncAttr,
+                defer: !!deferAttr,
+                scriptSite,
+                scriptRecordIdx,
               });
-              if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
-                const fetchedKey = outcome.resolvedUrl || srcAttr.value;
-                extracted[fetchedKey] = outcome.source;
-                if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
-                trace.htmlResources.scripts.push({
-                  url: srcAttr.value,
-                  resolvedUrl: outcome.resolvedUrl,
-                  resolvedPath: fetchedKey,
-                  fromFile: filename,
-                  kind: 'html-script',
-                  isModule: isMod,
-                  integrity: integAttr ? String(integAttr.value || '') : null,
-                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
-                  async: !!asyncAttr,
-                  defer: !!deferAttr,
-                  status: 'fetched',
-                  error: null,
-                  site: scriptSite,
-                });
-                if (!isMod) {
-                  if (!group.includes(fetchedKey)) group.push(fetchedKey);
-                } else {
-                  moduleScanQueue.push(fetchedKey);
-                }
-              } else {
-                trace.htmlResources.scripts.push({
-                  url: srcAttr.value,
-                  resolvedUrl: outcome.resolvedUrl,
-                  resolvedPath: null,
-                  fromFile: filename,
-                  kind: 'html-script',
-                  isModule: isMod,
-                  integrity: integAttr ? String(integAttr.value || '') : null,
-                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
-                  async: !!asyncAttr,
-                  defer: !!deferAttr,
-                  status: outcome.status,
-                  error: outcome.error || null,
-                  site: scriptSite,
-                });
-                assumptions.raise(
-                  REASONS.EXTERNAL_MODULE,
-                  'external script `' + srcAttr.value + '` was not analyzed' +
-                    (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
-                  scriptSite
-                );
+              if (!isMod) {
+                group.push({ pendingExtIdx: pendingIdx });
               }
             }
           }
@@ -66333,7 +66748,6 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   for (const k of Object.keys(files)) {
     if (/\.html?$/i.test(k)) delete extracted[k];
   }
-  const workingFiles = extracted;
   let importMap = null;
   if (hasImportMap) {
     Object.freeze(importMapImports);
@@ -66341,6 +66755,181 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     Object.freeze(importMapScopes);
     importMap = Object.freeze({ imports: importMapImports, scopes: importMapScopes });
   }
+
+  return {
+    workingFiles: extracted,
+    inlineOrigin,
+    inlineModuleFiles,
+    htmlScriptGroups,
+    importMap,
+    pendingExternalScripts,
+  };
+}
+
+function finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx) {
+  for (const htmlFile of Object.keys(htmlScriptGroups)) {
+    const raw = htmlScriptGroups[htmlFile];
+    const clean = [];
+    for (let i = 0; i < raw.length; i++) {
+      const entry = raw[i];
+      let resolved = null;
+      if (typeof entry === 'string') {
+        resolved = entry;
+      } else if (entry && typeof entry === 'object' && typeof entry.pendingExtIdx === 'number') {
+        resolved = resolvedByPendingIdx ? (resolvedByPendingIdx.get(entry.pendingExtIdx) || null) : null;
+      }
+      if (resolved && !clean.includes(resolved)) clean.push(resolved);
+    }
+    if (clean.length > 0) htmlScriptGroups[htmlFile] = clean;
+    else delete htmlScriptGroups[htmlFile];
+  }
+}
+
+function buildSourceUnits(walkUnits, workingFiles, inlineOrigin, inlineModuleFiles, fetchedExternalMeta, options) {
+  const seenUnitIds = new Set();
+  const sourceUnits = [];
+  const explicitModule = !!(options && options.sourceType === 'module');
+  for (let ui = 0; ui < walkUnits.length; ui++) {
+    const wu = walkUnits[ui];
+    const keys = Array.isArray(wu.order) && wu.order.length > 0 ? wu.order : [wu.name];
+    for (let ki = 0; ki < keys.length; ki++) {
+      const id = keys[ki];
+      if (!id || seenUnitIds.has(id)) continue;
+      const src = workingFiles[id];
+      if (typeof src !== 'string') continue;
+      seenUnitIds.add(id);
+      const origin = inlineOrigin[id] || null;
+      const isInline = origin !== null;
+      const isHandler = isInline && /\.inline\.handler\.\d+\.js$/.test(id);
+      const extMeta = fetchedExternalMeta ? (fetchedExternalMeta.get(id) || null) : null;
+      const isExternal = extMeta !== null || /^https?:\/\//i.test(id);
+      const isModule = !!(
+        explicitModule ||
+        wu.isEsModuleGroup ||
+        inlineModuleFiles.has(id) ||
+        (extMeta && extMeta.isModule) ||
+        /\.mjs$/i.test(id)
+      );
+      sourceUnits.push(Object.freeze({
+        id,
+        file: origin || id,
+        source: src,
+        isModule,
+        isInline,
+        isHandler,
+        isExternal,
+      }));
+    }
+  }
+  return Object.freeze(sourceUnits);
+}
+
+// Synchronous single-source-of-truth unit extractor shared by `ast.*` multi-file
+// queries and any caller that needs the exact same HTML script extraction,
+// non-JS filtering, and ES-module grouping as `analyze()` without running the
+// abstract interpreter or network fetches. When given an existing `Trace`,
+// returns `trace.units` directly (including already-fetched external scripts).
+function prepareSyncUnits(inputOrTrace, options) {
+  if (inputOrTrace && typeof inputOrTrace === 'object' &&
+      inputOrTrace.schemaVersion === '2' && Array.isArray(inputOrTrace.units)) {
+    return inputOrTrace.units;
+  }
+  const opts = options || {};
+  const files = normalizeInputFiles(inputOrTrace, opts);
+  const local = extractLocalSources(files, opts, null, null);
+  finalizeHtmlScriptGroups(local.htmlScriptGroups, null);
+  const walkUnits = buildWalkUnits(local.workingFiles, local.htmlScriptGroups, opts, local.importMap);
+  return buildSourceUnits(
+    walkUnits, local.workingFiles, local.inlineOrigin, local.inlineModuleFiles, null, opts
+  );
+}
+
+async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler) {
+  const externalLoader = createExternalLoader(options, externalCache, profiler);
+  const moduleScanQueue = [];
+  const scannedModuleFiles = new Set();
+
+  const htmlDomIndex = {
+    byId: new Map(),
+    byClass: new Map(),
+    byName: new Map(),
+    isHtmlDocument: false,
+    hasUnloadedExternalScripts: false,
+  };
+
+  const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex);
+  const {
+    workingFiles,
+    inlineOrigin,
+    inlineModuleFiles,
+    htmlScriptGroups,
+    importMap,
+    pendingExternalScripts,
+  } = local;
+
+  const resolvedByPendingIdx = new Map();
+  for (let pi = 0; pi < pendingExternalScripts.length; pi++) {
+    const p = pendingExternalScripts[pi];
+    const outcome = await externalLoader.resolveAndLoad(p.targetUrl, {
+      fromFile: p.filename,
+      kind: 'html-script',
+      isModule: p.isMod,
+      integrity: p.integrity,
+      crossorigin: p.crossorigin,
+    });
+    if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
+      const fetchedKey = outcome.resolvedUrl || p.srcValue;
+      workingFiles[fetchedKey] = outcome.source;
+      if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+      if (p.scriptRecordIdx >= 0) {
+        trace.htmlResources.scripts[p.scriptRecordIdx] = {
+          url: p.srcValue,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: fetchedKey,
+          fromFile: p.filename,
+          kind: 'html-script',
+          isModule: p.isMod,
+          integrity: p.integrity,
+          crossorigin: p.crossorigin,
+          async: p.async,
+          defer: p.defer,
+          status: 'fetched',
+          error: null,
+          site: p.scriptSite,
+        };
+      }
+      if (!p.isMod) {
+        resolvedByPendingIdx.set(pi, fetchedKey);
+      } else {
+        moduleScanQueue.push(fetchedKey);
+      }
+    } else {
+      if (p.scriptRecordIdx >= 0) {
+        trace.htmlResources.scripts[p.scriptRecordIdx] = {
+          url: p.srcValue,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: null,
+          fromFile: p.filename,
+          kind: 'html-script',
+          isModule: p.isMod,
+          integrity: p.integrity,
+          crossorigin: p.crossorigin,
+          async: p.async,
+          defer: p.defer,
+          status: outcome.status,
+          error: outcome.error || null,
+          site: p.scriptSite,
+        };
+      }
+      assumptions.raise(
+        REASONS.EXTERNAL_MODULE,
+        'external script `' + p.srcValue + '` was not analyzed' +
+          (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
+        p.scriptSite
+      );
+    }
+  }
+  finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx);
 
   // Resolve static ES `import` / `export ... from` specifiers that are not in
   // `workingFiles`. When `fetchExternal` or `loadExternal` is enabled, newly
@@ -66437,8 +67026,8 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const walkUnits = buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap);
 
   // Build normalized analyzed JS unit descriptors once on `trace.units` so
-  // core queries (`query.deadCode`) and consumers never re-tokenize HTML or
-  // re-merge local + fetched external sources.
+  // core queries (`query.deadCode`, `ast.*`) and consumers never re-tokenize
+  // HTML or re-merge local + fetched external sources.
   const fetchedExternalMeta = new Map();
   if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
     for (const sc of trace.htmlResources.scripts) {
@@ -66447,42 +67036,9 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       }
     }
   }
-  const seenUnitIds = new Set();
-  const sourceUnits = [];
-  const explicitModule = !!(options && options.sourceType === 'module');
-  for (let ui = 0; ui < walkUnits.length; ui++) {
-    const wu = walkUnits[ui];
-    const keys = Array.isArray(wu.order) && wu.order.length > 0 ? wu.order : [wu.name];
-    for (let ki = 0; ki < keys.length; ki++) {
-      const id = keys[ki];
-      if (!id || seenUnitIds.has(id)) continue;
-      const src = workingFiles[id];
-      if (typeof src !== 'string') continue;
-      seenUnitIds.add(id);
-      const origin = inlineOrigin[id] || null;
-      const isInline = origin !== null;
-      const isHandler = isInline && /\.inline\.handler\.\d+\.js$/.test(id);
-      const extMeta = fetchedExternalMeta.get(id) || null;
-      const isExternal = extMeta !== null || /^https?:\/\//i.test(id);
-      const isModule = !!(
-        explicitModule ||
-        wu.isEsModuleGroup ||
-        inlineModuleFiles.has(id) ||
-        (extMeta && extMeta.isModule) ||
-        /\.mjs$/i.test(id)
-      );
-      sourceUnits.push(Object.freeze({
-        id,
-        file: origin || id,
-        source: src,
-        isModule,
-        isInline,
-        isHandler,
-        isExternal,
-      }));
-    }
-  }
-  trace.units = Object.freeze(sourceUnits);
+  trace.units = buildSourceUnits(
+    walkUnits, workingFiles, inlineOrigin, inlineModuleFiles, fetchedExternalMeta, options
+  );
 
   return {
     workingFiles,
@@ -66501,7 +67057,13 @@ module.exports = {
   remapLocationField,
   collectHtmlResources,
   extractStaticModuleDeps,
+  scanModuleSpecifiers: scanStaticModuleSpecifiers,
+  resolveModulePath: resolveRelativeModulePath,
+  isExecutableScriptAttrs,
+  isModuleScriptAttrs,
+  JS_SCRIPT_MIME_TYPES,
   normalizeInputFiles,
+  prepareSyncUnits,
   prepareAnalysis,
 };
 
@@ -140031,12 +140593,11 @@ module.exports = Object.freeze({
 
 'use strict';
 
-const { analyze, html, external, parse, ast: AST } = require('../src/index.js');
+const { analyze, html, external, ast: AST } = require('../src/index.js');
 const { assertPlainOptions, isTrace, extractAnalyzeOptions, checkAborted } = require('./shared.js');
 const HtmlTemplates = require('./html-templates.js');
 const EditTree = require('./dom-convert/edit-tree.js');
 const {
-  isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
   SAFE_DATA_IMAGE_RE,
@@ -140056,48 +140617,6 @@ const {
 } = require('./dom-convert/security-rewrites.js');
 
 // --- External script vendoring helpers (opt-in only) ---------------------
-
-// Extract ES module import/export specifier literals from the parsed AST so
-// strings, template literals, and comments containing `import "..."` are
-// never mistakenly rewritten.
-function extractModuleImportSpecifiers(src, filePath) {
-  let ast;
-  try {
-    ast = parse(src, filePath || '<module>.mjs');
-  } catch (_) {
-    return [];
-  }
-  const out = [];
-  const pushLit = (lit) => {
-    if (!lit || lit.type !== 'Literal' || typeof lit.value !== 'string') return;
-    if (lit.start == null || lit.end == null || lit.end <= lit.start) return;
-    const quoteChar = src[lit.start] === "'" ? "'" : '"';
-    out.push({ spec: lit.value, start: lit.start, end: lit.end, quote: quoteChar });
-  };
-  AST.traverse(ast, (node) => {
-    if (node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' ||
-        node.type === 'ExportAllDeclaration') {
-      if (node.source) pushLit(node.source);
-      return;
-    }
-    if (node.type === 'ImportExpression') {
-      if (node.source) pushLit(node.source);
-      return;
-    }
-    if (node.type === 'CallExpression' && node.callee &&
-        ((node.callee.type === 'Identifier' && node.callee.name === 'import') || node.callee.type === 'Import') &&
-        Array.isArray(node.arguments) && node.arguments.length >= 1) {
-      pushLit(node.arguments[0]);
-    }
-  });
-  return out;
-}
-
-function isModuleScriptTag(attrs) {
-  const typeAttr = (attrs || []).find(a => a.name === 'type');
-  if (!typeAttr || typeAttr.value == null) return false;
-  return String(typeAttr.value).split(';')[0].trim().toLowerCase() === 'module';
-}
 
 function shortStableHash(str) {
   let h = 2166136261;
@@ -140332,14 +140851,14 @@ async function convertProjectDetailed(filesOrTrace, options) {
     for (const tok of orderedTokens) {
       if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
       if (tok.inert || tok.ignored) continue;
-      if (!isJsScriptTag(tok.attrs)) continue;
+      if (!html.isExecutableScriptAttrs(tok.attrs)) continue;
       const srcAttr = tok.ns === 'svg'
         ? (tok.attrs || []).find(a => a.name === 'href' || a.name === 'xlink:href' || a.name === 'src')
         : (tok.attrs || []).find(a => a.name === 'src');
       if (!srcAttr) continue;
       const resolved = resolveRelativePath(pageDir, srcAttr.value);
       if (resolved) {
-        noteScriptKind(resolved, isModuleScriptTag(tok.attrs) ? 'module'
+        noteScriptKind(resolved, html.isModuleScriptAttrs(tok.attrs) ? 'module'
           : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
             : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
       }
@@ -140348,7 +140867,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
         continue;
       }
       if (externalEnabled) {
-        const isMod = isModuleScriptTag(tok.attrs);
+        const isMod = html.isModuleScriptAttrs(tok.attrs);
         const outcome = await loadExternalForConvert(srcAttr.value, page, 'html-script', isMod);
         if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
           const remoteKey = outcome.resolvedUrl || srcAttr.value;
@@ -140400,7 +140919,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
       const fromRef = vendorUrlByPath[curPath] || curPath;
       const curDir = dirOf(curPath);
       const specEdits = [];
-      for (const imp of extractModuleImportSpecifiers(src, curPath)) {
+      for (const imp of AST.scanModuleSpecifiers(src, curPath)) {
         const spec = imp.spec;
         if (!spec) continue;
         // Skip already-present local relative imports when `curPath` is local.
@@ -140427,8 +140946,8 @@ async function convertProjectDetailed(filesOrTrace, options) {
           }
           const relSpec = relativePathBetween(curDir, depVendorPath, true);
           specEdits.push({
-            start: imp.start,
-            end: imp.end,
+            start: imp.specStart,
+            end: imp.specEnd,
             replacement: imp.quote === "'" ? jsSingleQuote(relSpec) : JSON.stringify(relSpec),
           });
         }
@@ -145965,7 +146484,6 @@ const {
   lineStartsOf,
   isUrlAttr,
   isEventAttr,
-  isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,
@@ -146220,7 +146738,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         ? tok.attrs.some(a => a.name === 'href' || a.name === 'xlink:href')
         : tok.attrs.some(a => a.name === 'src');
       if (hasExtRef) continue;
-      if (!isJsScriptTag(tok.attrs)) continue;
+      if (!html.isExecutableScriptAttrs(tok.attrs)) continue;
       const closeIdx = findRawClose(ti, 'script');
       if (closeIdx < 0) continue;
       let bodyRaw = '';
@@ -146781,7 +147299,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     let at = -1;
     for (let ti = from + 1; from >= 0 && ti < tokens.length; ti++) {
       const t = tokens[ti];
-      if (t.type === 'start' && t.tagName === 'script' && !t.inert && !t.ns && isJsScriptTag(t.attrs)) {
+      if (t.type === 'start' && t.tagName === 'script' && !t.inert && !t.ns && html.isExecutableScriptAttrs(t.attrs)) {
         at = ti;
         break;
       }
@@ -150827,27 +151345,6 @@ const URL_ATTRS = new Set([
   'srcset', 'poster', 'ping', 'background',
 ]);
 
-const JS_SCRIPT_TYPES = new Set([
-  '',
-  'module',
-  'text/javascript',
-  'application/javascript',
-  'application/ecmascript',
-  'text/ecmascript',
-  'application/x-javascript',
-  'application/x-ecmascript',
-  'text/javascript1.0',
-  'text/javascript1.1',
-  'text/javascript1.2',
-  'text/javascript1.3',
-  'text/javascript1.4',
-  'text/javascript1.5',
-  'text/jscript',
-  'text/livescript',
-  'text/x-javascript',
-  'text/x-ecmascript',
-]);
-
 function normalizeAttrName(raw) {
   const lower = String(raw || '').toLowerCase();
   const colon = lower.indexOf(':');
@@ -150889,14 +151386,6 @@ function isActiveCodeUrlSink(targetType, elementTag, propName) {
 function isEventAttr(name) {
   const n = String(name || '').toLowerCase();
   return n.length > 2 && n.slice(0, 2) === 'on';
-}
-
-function isJsScriptTag(attrs) {
-  if (!Array.isArray(attrs)) return true;
-  const typeAttr = attrs.find(a => a.name === 'type');
-  if (!typeAttr) return true;
-  const mime = String(typeAttr.value || '').split(';')[0].trim().toLowerCase();
-  return JS_SCRIPT_TYPES.has(mime);
 }
 
 // Escape a JS single-quoted string literal cleanly so untrusted HTML ids,
@@ -151228,7 +151717,6 @@ module.exports = {
   isUrlAttr,
   isActiveCodeUrlSink,
   isEventAttr,
-  isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,

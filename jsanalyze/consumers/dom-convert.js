@@ -132,12 +132,11 @@
 
 'use strict';
 
-const { analyze, html, external, parse, ast: AST } = require('../src/index.js');
+const { analyze, html, external, ast: AST } = require('../src/index.js');
 const { assertPlainOptions, isTrace, extractAnalyzeOptions, checkAborted } = require('./shared.js');
 const HtmlTemplates = require('./html-templates.js');
 const EditTree = require('./dom-convert/edit-tree.js');
 const {
-  isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
   SAFE_DATA_IMAGE_RE,
@@ -157,48 +156,6 @@ const {
 } = require('./dom-convert/security-rewrites.js');
 
 // --- External script vendoring helpers (opt-in only) ---------------------
-
-// Extract ES module import/export specifier literals from the parsed AST so
-// strings, template literals, and comments containing `import "..."` are
-// never mistakenly rewritten.
-function extractModuleImportSpecifiers(src, filePath) {
-  let ast;
-  try {
-    ast = parse(src, filePath || '<module>.mjs');
-  } catch (_) {
-    return [];
-  }
-  const out = [];
-  const pushLit = (lit) => {
-    if (!lit || lit.type !== 'Literal' || typeof lit.value !== 'string') return;
-    if (lit.start == null || lit.end == null || lit.end <= lit.start) return;
-    const quoteChar = src[lit.start] === "'" ? "'" : '"';
-    out.push({ spec: lit.value, start: lit.start, end: lit.end, quote: quoteChar });
-  };
-  AST.traverse(ast, (node) => {
-    if (node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' ||
-        node.type === 'ExportAllDeclaration') {
-      if (node.source) pushLit(node.source);
-      return;
-    }
-    if (node.type === 'ImportExpression') {
-      if (node.source) pushLit(node.source);
-      return;
-    }
-    if (node.type === 'CallExpression' && node.callee &&
-        ((node.callee.type === 'Identifier' && node.callee.name === 'import') || node.callee.type === 'Import') &&
-        Array.isArray(node.arguments) && node.arguments.length >= 1) {
-      pushLit(node.arguments[0]);
-    }
-  });
-  return out;
-}
-
-function isModuleScriptTag(attrs) {
-  const typeAttr = (attrs || []).find(a => a.name === 'type');
-  if (!typeAttr || typeAttr.value == null) return false;
-  return String(typeAttr.value).split(';')[0].trim().toLowerCase() === 'module';
-}
 
 function shortStableHash(str) {
   let h = 2166136261;
@@ -433,14 +390,14 @@ async function convertProjectDetailed(filesOrTrace, options) {
     for (const tok of orderedTokens) {
       if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
       if (tok.inert || tok.ignored) continue;
-      if (!isJsScriptTag(tok.attrs)) continue;
+      if (!html.isExecutableScriptAttrs(tok.attrs)) continue;
       const srcAttr = tok.ns === 'svg'
         ? (tok.attrs || []).find(a => a.name === 'href' || a.name === 'xlink:href' || a.name === 'src')
         : (tok.attrs || []).find(a => a.name === 'src');
       if (!srcAttr) continue;
       const resolved = resolveRelativePath(pageDir, srcAttr.value);
       if (resolved) {
-        noteScriptKind(resolved, isModuleScriptTag(tok.attrs) ? 'module'
+        noteScriptKind(resolved, html.isModuleScriptAttrs(tok.attrs) ? 'module'
           : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
             : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
       }
@@ -449,7 +406,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
         continue;
       }
       if (externalEnabled) {
-        const isMod = isModuleScriptTag(tok.attrs);
+        const isMod = html.isModuleScriptAttrs(tok.attrs);
         const outcome = await loadExternalForConvert(srcAttr.value, page, 'html-script', isMod);
         if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
           const remoteKey = outcome.resolvedUrl || srcAttr.value;
@@ -501,7 +458,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
       const fromRef = vendorUrlByPath[curPath] || curPath;
       const curDir = dirOf(curPath);
       const specEdits = [];
-      for (const imp of extractModuleImportSpecifiers(src, curPath)) {
+      for (const imp of AST.scanModuleSpecifiers(src, curPath)) {
         const spec = imp.spec;
         if (!spec) continue;
         // Skip already-present local relative imports when `curPath` is local.
@@ -528,8 +485,8 @@ async function convertProjectDetailed(filesOrTrace, options) {
           }
           const relSpec = relativePathBetween(curDir, depVendorPath, true);
           specEdits.push({
-            start: imp.start,
-            end: imp.end,
+            start: imp.specStart,
+            end: imp.specEnd,
             replacement: imp.quote === "'" ? jsSingleQuote(relSpec) : JSON.stringify(relSpec),
           });
         }

@@ -289,29 +289,36 @@ function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
 // are tokenised exactly as the grammar reads them. The stream never throws:
 // for a file that does not parse it ends where the parser stopped (the parse
 // error itself is reported when the file is built).
-function scanStaticModuleSpecifiers(src, fn) {
+function scanStaticModuleSpecifiers(src, fn, opts) {
   const specs = [];
-  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) return specs;
+  const includeRequire = !!(opts && opts.includeRequire);
+  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0 &&
+      (!includeRequire || src.indexOf('require') < 0))) {
+    return specs;
+  }
+  const quoteAt = (pos) => (typeof pos === 'number' && src[pos] === "'" ? "'" : '"');
   const lex = createTokenStream(src, fn);
   let depth = 0;
+  let prevLabel = null;
   let tok = lex.getToken();
   while (tok && tok.type.label !== 'eof') {
     const lbl = tok.type.label;
     if (lbl === '{' || lbl === '${') {
       depth++;
+      prevLabel = lbl;
       tok = lex.getToken();
       continue;
     }
     if (lbl === '}') {
       if (depth > 0) depth--;
+      prevLabel = lbl;
       tok = lex.getToken();
       continue;
     }
-    if (lbl === 'import') {
+    if (includeRequire && lbl === 'name' && tok.value === 'require' &&
+        prevLabel !== '.' && prevLabel !== '?.' && prevLabel !== 'function') {
       const startPos = tok.start;
-      let t = lex.getToken();
-      // Dynamic `import("literal")` (at any nesting depth): record with
-      // `isDynamic: true` so local project modules stay in the same ES group.
+      const t = lex.getToken();
       if (t && t.type.label === '(') {
         const argTok = lex.getToken();
         if (argTok && argTok.type.label === 'string' && typeof argTok.value === 'string') {
@@ -323,22 +330,74 @@ function scanStaticModuleSpecifiers(src, fn) {
               endPos: afterArg.end,
               specStart: argTok.start,
               specEnd: argTok.end,
-              isDynamic: true,
+              quote: quoteAt(argTok.start),
+              isDynamic: false,
+              isRequire: true,
+              kind: 'cjs-require',
             });
           }
+          prevLabel = afterArg ? afterArg.type.label : null;
           tok = afterArg;
           continue;
         }
+        prevLabel = '(';
         tok = argTok;
         continue;
       }
-      if (depth > 0 || (t && t.type.label === '.')) {
+      prevLabel = lbl;
+      tok = t;
+      continue;
+    }
+    if (lbl === 'import') {
+      const wasMember = prevLabel === '.' || prevLabel === '?.';
+      const startPos = tok.start;
+      let t = lex.getToken();
+      // Dynamic `import("literal")` (at any nesting depth, not `obj.import(...)`):
+      // record with `isDynamic: true` so local project modules stay in the same ES group.
+      if (!wasMember && t && t.type.label === '(') {
+        const argTok = lex.getToken();
+        if (argTok && argTok.type.label === 'string' && typeof argTok.value === 'string') {
+          const afterArg = lex.getToken();
+          if (afterArg && (afterArg.type.label === ')' || afterArg.type.label === ',')) {
+            specs.push({
+              spec: argTok.value,
+              pos: startPos,
+              endPos: afterArg.end,
+              specStart: argTok.start,
+              specEnd: argTok.end,
+              quote: quoteAt(argTok.start),
+              isDynamic: true,
+              isRequire: false,
+              kind: 'es-dynamic-import',
+            });
+          }
+          prevLabel = afterArg ? afterArg.type.label : null;
+          tok = afterArg;
+          continue;
+        }
+        prevLabel = '(';
+        tok = argTok;
+        continue;
+      }
+      if (wasMember || depth > 0 || (t && t.type.label === '.')) {
+        prevLabel = lbl;
         tok = t;
         continue;
       }
       // Bare side-effect import: `import "spec"`.
       if (t && t.type.label === 'string' && typeof t.value === 'string') {
-        specs.push({ spec: t.value, pos: startPos, endPos: t.end, specStart: t.start, specEnd: t.end });
+        specs.push({
+          spec: t.value,
+          pos: startPos,
+          endPos: t.end,
+          specStart: t.start,
+          specEnd: t.end,
+          quote: quoteAt(t.start),
+          isDynamic: false,
+          isRequire: false,
+          kind: 'es-import',
+        });
+        prevLabel = 'string';
         tok = lex.getToken();
         continue;
       }
@@ -354,8 +413,19 @@ function scanStaticModuleSpecifiers(src, fn) {
           if (tl === 'name' && t.value === 'from') {
             const sTok = lex.getToken();
             if (sTok && sTok.type.label === 'string' && typeof sTok.value === 'string') {
-              specs.push({ spec: sTok.value, pos: startPos, endPos: sTok.end, specStart: sTok.start, specEnd: sTok.end });
+              specs.push({
+                spec: sTok.value,
+                pos: startPos,
+                endPos: sTok.end,
+                specStart: sTok.start,
+                specEnd: sTok.end,
+                quote: quoteAt(sTok.start),
+                isDynamic: false,
+                isRequire: false,
+                kind: 'es-import',
+              });
             }
+            prevLabel = sTok ? sTok.type.label : 'name';
             t = lex.getToken();
             break;
           }
@@ -368,10 +438,11 @@ function scanStaticModuleSpecifiers(src, fn) {
         }
         t = lex.getToken();
       }
+      prevLabel = t ? t.type.label : null;
       tok = t;
       continue;
     }
-    if (depth === 0 && lbl === 'export') {
+    if (depth === 0 && lbl === 'export' && prevLabel !== '.' && prevLabel !== '?.') {
       const startPos = tok.start;
       let t = lex.getToken();
       let clauseBrace = 0;
@@ -386,8 +457,19 @@ function scanStaticModuleSpecifiers(src, fn) {
           if (tl === 'name' && t.value === 'from') {
             const sTok = lex.getToken();
             if (sTok && sTok.type.label === 'string' && typeof sTok.value === 'string') {
-              specs.push({ spec: sTok.value, pos: startPos, endPos: sTok.end, specStart: sTok.start, specEnd: sTok.end });
+              specs.push({
+                spec: sTok.value,
+                pos: startPos,
+                endPos: sTok.end,
+                specStart: sTok.start,
+                specEnd: sTok.end,
+                quote: quoteAt(sTok.start),
+                isDynamic: false,
+                isRequire: false,
+                kind: 'es-export',
+              });
             }
+            prevLabel = sTok ? sTok.type.label : 'name';
             t = lex.getToken();
             break;
           }
@@ -400,9 +482,11 @@ function scanStaticModuleSpecifiers(src, fn) {
         }
         t = lex.getToken();
       }
+      prevLabel = t ? t.type.label : null;
       tok = t;
       continue;
     }
+    prevLabel = lbl;
     tok = lex.getToken();
   }
   return specs;
@@ -775,11 +859,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
   return walkUnits;
 }
 
-async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler) {
-  const externalLoader = createExternalLoader(options, externalCache, profiler);
-  const moduleScanQueue = [];
-  const scannedModuleFiles = new Set();
-
+function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
   // Extract inline <script> content from HTML files so the
   // walker sees the JS. Skip non-JS data/template scripts
   // (e.g. type="text/template", "application/ld+json", "importmap").
@@ -789,6 +869,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const inlineOrigin = Object.create(null);
   const inlineModuleFiles = new Set();
   const htmlScriptGroups = Object.create(null);
+  const pendingExternalScripts = [];
   const importMapImports = Object.create(null);
   const importMapScopes = Object.create(null);
   let hasImportMap = false;
@@ -849,15 +930,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     }
   };
 
-  const htmlDomIndex = {
-    byId: new Map(),
-    byClass: new Map(),
-    byName: new Map(),
-    isHtmlDocument: false,
-    hasUnloadedExternalScripts: false,
-  };
-
-  if (Array.isArray(options.htmlSchemaSources)) {
+  if (htmlDomIndex && options && Array.isArray(options.htmlSchemaSources)) {
     for (const hs of options.htmlSchemaSources) {
       if (typeof hs === 'string' && hs.length > 0) {
         htmlDomIndex.isHtmlDocument = true;
@@ -869,11 +942,13 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   for (const filename of Object.keys(files)) {
     if (!/\.html?$/i.test(filename)) {
       if (/\.css$/i.test(filename) && typeof files[filename] === 'string') {
-        trace.htmlResources.cssTexts.push({
-          css: files[filename],
-          site: { file: filename, pos: 0, endPos: files[filename].length, line: 1, col: 0 },
-          source: 'css-file',
-        });
+        if (htmlResources) {
+          htmlResources.cssTexts.push({
+            css: files[filename],
+            site: { file: filename, pos: 0, endPos: files[filename].length, line: 1, col: 0 },
+            source: 'css-file',
+          });
+        }
         continue;
       }
       if (NON_JS_ASSET_RE.test(filename)) continue;
@@ -881,10 +956,10 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       continue;
     }
     const htmlSource = files[filename];
-    htmlDomIndex.isHtmlDocument = true;
+    if (htmlDomIndex) htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
-    indexHtmlDomTokens(toks, htmlDomIndex);
-    collectHtmlResources(filename, toks, trace.htmlResources);
+    if (htmlDomIndex) indexHtmlDomTokens(toks, htmlDomIndex);
+    if (htmlResources) collectHtmlResources(filename, toks, htmlResources);
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
@@ -941,78 +1016,44 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
               ? resolveLocalScriptPath(target.file, srcAttr.value, files)
               : null;
             if (resolved) {
-              trace.htmlResources.scripts.push({
-                url: srcAttr.value,
-                resolvedUrl: null,
-                resolvedPath: resolved,
-                fromFile: filename,
-                kind: 'html-script',
-                isModule: isMod,
-                integrity: integAttr ? String(integAttr.value || '') : null,
-                crossorigin: corsAttr ? String(corsAttr.value || '') : null,
-                async: !!asyncAttr,
-                defer: !!deferAttr,
-                status: 'local',
-                error: null,
-                site: scriptSite,
-              });
+              if (htmlResources) {
+                htmlResources.scripts.push({
+                  url: srcAttr.value,
+                  resolvedUrl: null,
+                  resolvedPath: resolved,
+                  fromFile: filename,
+                  kind: 'html-script',
+                  isModule: isMod,
+                  integrity: integAttr ? String(integAttr.value || '') : null,
+                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+                  async: !!asyncAttr,
+                  defer: !!deferAttr,
+                  status: 'local',
+                  error: null,
+                  site: scriptSite,
+                });
+              }
               if (!isMod && !group.includes(resolved)) {
                 group.push(resolved);
               }
             } else {
-              const outcome = await externalLoader.resolveAndLoad(target.url, {
-                fromFile: filename,
-                kind: 'html-script',
-                isModule: isMod,
+              const scriptRecordIdx = htmlResources ? htmlResources.scripts.length : -1;
+              if (htmlResources) htmlResources.scripts.push(null);
+              const pendingIdx = pendingExternalScripts.length;
+              pendingExternalScripts.push({
+                filename,
+                targetUrl: target.url,
+                srcValue: srcAttr.value,
+                isMod,
                 integrity: integAttr ? String(integAttr.value || '') : null,
                 crossorigin: corsAttr ? String(corsAttr.value || '') : null,
+                async: !!asyncAttr,
+                defer: !!deferAttr,
+                scriptSite,
+                scriptRecordIdx,
               });
-              if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
-                const fetchedKey = outcome.resolvedUrl || srcAttr.value;
-                extracted[fetchedKey] = outcome.source;
-                if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
-                trace.htmlResources.scripts.push({
-                  url: srcAttr.value,
-                  resolvedUrl: outcome.resolvedUrl,
-                  resolvedPath: fetchedKey,
-                  fromFile: filename,
-                  kind: 'html-script',
-                  isModule: isMod,
-                  integrity: integAttr ? String(integAttr.value || '') : null,
-                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
-                  async: !!asyncAttr,
-                  defer: !!deferAttr,
-                  status: 'fetched',
-                  error: null,
-                  site: scriptSite,
-                });
-                if (!isMod) {
-                  if (!group.includes(fetchedKey)) group.push(fetchedKey);
-                } else {
-                  moduleScanQueue.push(fetchedKey);
-                }
-              } else {
-                trace.htmlResources.scripts.push({
-                  url: srcAttr.value,
-                  resolvedUrl: outcome.resolvedUrl,
-                  resolvedPath: null,
-                  fromFile: filename,
-                  kind: 'html-script',
-                  isModule: isMod,
-                  integrity: integAttr ? String(integAttr.value || '') : null,
-                  crossorigin: corsAttr ? String(corsAttr.value || '') : null,
-                  async: !!asyncAttr,
-                  defer: !!deferAttr,
-                  status: outcome.status,
-                  error: outcome.error || null,
-                  site: scriptSite,
-                });
-                assumptions.raise(
-                  REASONS.EXTERNAL_MODULE,
-                  'external script `' + srcAttr.value + '` was not analyzed' +
-                    (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
-                  scriptSite
-                );
+              if (!isMod) {
+                group.push({ pendingExtIdx: pendingIdx });
               }
             }
           }
@@ -1126,7 +1167,6 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   for (const k of Object.keys(files)) {
     if (/\.html?$/i.test(k)) delete extracted[k];
   }
-  const workingFiles = extracted;
   let importMap = null;
   if (hasImportMap) {
     Object.freeze(importMapImports);
@@ -1134,6 +1174,181 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     Object.freeze(importMapScopes);
     importMap = Object.freeze({ imports: importMapImports, scopes: importMapScopes });
   }
+
+  return {
+    workingFiles: extracted,
+    inlineOrigin,
+    inlineModuleFiles,
+    htmlScriptGroups,
+    importMap,
+    pendingExternalScripts,
+  };
+}
+
+function finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx) {
+  for (const htmlFile of Object.keys(htmlScriptGroups)) {
+    const raw = htmlScriptGroups[htmlFile];
+    const clean = [];
+    for (let i = 0; i < raw.length; i++) {
+      const entry = raw[i];
+      let resolved = null;
+      if (typeof entry === 'string') {
+        resolved = entry;
+      } else if (entry && typeof entry === 'object' && typeof entry.pendingExtIdx === 'number') {
+        resolved = resolvedByPendingIdx ? (resolvedByPendingIdx.get(entry.pendingExtIdx) || null) : null;
+      }
+      if (resolved && !clean.includes(resolved)) clean.push(resolved);
+    }
+    if (clean.length > 0) htmlScriptGroups[htmlFile] = clean;
+    else delete htmlScriptGroups[htmlFile];
+  }
+}
+
+function buildSourceUnits(walkUnits, workingFiles, inlineOrigin, inlineModuleFiles, fetchedExternalMeta, options) {
+  const seenUnitIds = new Set();
+  const sourceUnits = [];
+  const explicitModule = !!(options && options.sourceType === 'module');
+  for (let ui = 0; ui < walkUnits.length; ui++) {
+    const wu = walkUnits[ui];
+    const keys = Array.isArray(wu.order) && wu.order.length > 0 ? wu.order : [wu.name];
+    for (let ki = 0; ki < keys.length; ki++) {
+      const id = keys[ki];
+      if (!id || seenUnitIds.has(id)) continue;
+      const src = workingFiles[id];
+      if (typeof src !== 'string') continue;
+      seenUnitIds.add(id);
+      const origin = inlineOrigin[id] || null;
+      const isInline = origin !== null;
+      const isHandler = isInline && /\.inline\.handler\.\d+\.js$/.test(id);
+      const extMeta = fetchedExternalMeta ? (fetchedExternalMeta.get(id) || null) : null;
+      const isExternal = extMeta !== null || /^https?:\/\//i.test(id);
+      const isModule = !!(
+        explicitModule ||
+        wu.isEsModuleGroup ||
+        inlineModuleFiles.has(id) ||
+        (extMeta && extMeta.isModule) ||
+        /\.mjs$/i.test(id)
+      );
+      sourceUnits.push(Object.freeze({
+        id,
+        file: origin || id,
+        source: src,
+        isModule,
+        isInline,
+        isHandler,
+        isExternal,
+      }));
+    }
+  }
+  return Object.freeze(sourceUnits);
+}
+
+// Synchronous single-source-of-truth unit extractor shared by `ast.*` multi-file
+// queries and any caller that needs the exact same HTML script extraction,
+// non-JS filtering, and ES-module grouping as `analyze()` without running the
+// abstract interpreter or network fetches. When given an existing `Trace`,
+// returns `trace.units` directly (including already-fetched external scripts).
+function prepareSyncUnits(inputOrTrace, options) {
+  if (inputOrTrace && typeof inputOrTrace === 'object' &&
+      inputOrTrace.schemaVersion === '2' && Array.isArray(inputOrTrace.units)) {
+    return inputOrTrace.units;
+  }
+  const opts = options || {};
+  const files = normalizeInputFiles(inputOrTrace, opts);
+  const local = extractLocalSources(files, opts, null, null);
+  finalizeHtmlScriptGroups(local.htmlScriptGroups, null);
+  const walkUnits = buildWalkUnits(local.workingFiles, local.htmlScriptGroups, opts, local.importMap);
+  return buildSourceUnits(
+    walkUnits, local.workingFiles, local.inlineOrigin, local.inlineModuleFiles, null, opts
+  );
+}
+
+async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler) {
+  const externalLoader = createExternalLoader(options, externalCache, profiler);
+  const moduleScanQueue = [];
+  const scannedModuleFiles = new Set();
+
+  const htmlDomIndex = {
+    byId: new Map(),
+    byClass: new Map(),
+    byName: new Map(),
+    isHtmlDocument: false,
+    hasUnloadedExternalScripts: false,
+  };
+
+  const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex);
+  const {
+    workingFiles,
+    inlineOrigin,
+    inlineModuleFiles,
+    htmlScriptGroups,
+    importMap,
+    pendingExternalScripts,
+  } = local;
+
+  const resolvedByPendingIdx = new Map();
+  for (let pi = 0; pi < pendingExternalScripts.length; pi++) {
+    const p = pendingExternalScripts[pi];
+    const outcome = await externalLoader.resolveAndLoad(p.targetUrl, {
+      fromFile: p.filename,
+      kind: 'html-script',
+      isModule: p.isMod,
+      integrity: p.integrity,
+      crossorigin: p.crossorigin,
+    });
+    if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
+      const fetchedKey = outcome.resolvedUrl || p.srcValue;
+      workingFiles[fetchedKey] = outcome.source;
+      if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+      if (p.scriptRecordIdx >= 0) {
+        trace.htmlResources.scripts[p.scriptRecordIdx] = {
+          url: p.srcValue,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: fetchedKey,
+          fromFile: p.filename,
+          kind: 'html-script',
+          isModule: p.isMod,
+          integrity: p.integrity,
+          crossorigin: p.crossorigin,
+          async: p.async,
+          defer: p.defer,
+          status: 'fetched',
+          error: null,
+          site: p.scriptSite,
+        };
+      }
+      if (!p.isMod) {
+        resolvedByPendingIdx.set(pi, fetchedKey);
+      } else {
+        moduleScanQueue.push(fetchedKey);
+      }
+    } else {
+      if (p.scriptRecordIdx >= 0) {
+        trace.htmlResources.scripts[p.scriptRecordIdx] = {
+          url: p.srcValue,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: null,
+          fromFile: p.filename,
+          kind: 'html-script',
+          isModule: p.isMod,
+          integrity: p.integrity,
+          crossorigin: p.crossorigin,
+          async: p.async,
+          defer: p.defer,
+          status: outcome.status,
+          error: outcome.error || null,
+          site: p.scriptSite,
+        };
+      }
+      assumptions.raise(
+        REASONS.EXTERNAL_MODULE,
+        'external script `' + p.srcValue + '` was not analyzed' +
+          (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
+        p.scriptSite
+      );
+    }
+  }
+  finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx);
 
   // Resolve static ES `import` / `export ... from` specifiers that are not in
   // `workingFiles`. When `fetchExternal` or `loadExternal` is enabled, newly
@@ -1230,8 +1445,8 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const walkUnits = buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap);
 
   // Build normalized analyzed JS unit descriptors once on `trace.units` so
-  // core queries (`query.deadCode`) and consumers never re-tokenize HTML or
-  // re-merge local + fetched external sources.
+  // core queries (`query.deadCode`, `ast.*`) and consumers never re-tokenize
+  // HTML or re-merge local + fetched external sources.
   const fetchedExternalMeta = new Map();
   if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
     for (const sc of trace.htmlResources.scripts) {
@@ -1240,42 +1455,9 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       }
     }
   }
-  const seenUnitIds = new Set();
-  const sourceUnits = [];
-  const explicitModule = !!(options && options.sourceType === 'module');
-  for (let ui = 0; ui < walkUnits.length; ui++) {
-    const wu = walkUnits[ui];
-    const keys = Array.isArray(wu.order) && wu.order.length > 0 ? wu.order : [wu.name];
-    for (let ki = 0; ki < keys.length; ki++) {
-      const id = keys[ki];
-      if (!id || seenUnitIds.has(id)) continue;
-      const src = workingFiles[id];
-      if (typeof src !== 'string') continue;
-      seenUnitIds.add(id);
-      const origin = inlineOrigin[id] || null;
-      const isInline = origin !== null;
-      const isHandler = isInline && /\.inline\.handler\.\d+\.js$/.test(id);
-      const extMeta = fetchedExternalMeta.get(id) || null;
-      const isExternal = extMeta !== null || /^https?:\/\//i.test(id);
-      const isModule = !!(
-        explicitModule ||
-        wu.isEsModuleGroup ||
-        inlineModuleFiles.has(id) ||
-        (extMeta && extMeta.isModule) ||
-        /\.mjs$/i.test(id)
-      );
-      sourceUnits.push(Object.freeze({
-        id,
-        file: origin || id,
-        source: src,
-        isModule,
-        isInline,
-        isHandler,
-        isExternal,
-      }));
-    }
-  }
-  trace.units = Object.freeze(sourceUnits);
+  trace.units = buildSourceUnits(
+    walkUnits, workingFiles, inlineOrigin, inlineModuleFiles, fetchedExternalMeta, options
+  );
 
   return {
     workingFiles,
@@ -1294,6 +1476,12 @@ module.exports = {
   remapLocationField,
   collectHtmlResources,
   extractStaticModuleDeps,
+  scanModuleSpecifiers: scanStaticModuleSpecifiers,
+  resolveModulePath: resolveRelativeModulePath,
+  isExecutableScriptAttrs,
+  isModuleScriptAttrs,
+  JS_SCRIPT_MIME_TYPES,
   normalizeInputFiles,
+  prepareSyncUnits,
   prepareAnalysis,
 };

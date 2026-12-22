@@ -13,7 +13,6 @@ const {
   lineStartsOf,
   isUrlAttr,
   isEventAttr,
-  isJsScriptTag,
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,
@@ -268,7 +267,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
         ? tok.attrs.some(a => a.name === 'href' || a.name === 'xlink:href')
         : tok.attrs.some(a => a.name === 'src');
       if (hasExtRef) continue;
-      if (!isJsScriptTag(tok.attrs)) continue;
+      if (!html.isExecutableScriptAttrs(tok.attrs)) continue;
       const closeIdx = findRawClose(ti, 'script');
       if (closeIdx < 0) continue;
       let bodyRaw = '';
@@ -829,7 +828,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     let at = -1;
     for (let ti = from + 1; from >= 0 && ti < tokens.length; ti++) {
       const t = tokens[ti];
-      if (t.type === 'start' && t.tagName === 'script' && !t.inert && !t.ns && isJsScriptTag(t.attrs)) {
+      if (t.type === 'start' && t.tagName === 'script' && !t.inert && !t.ns && html.isExecutableScriptAttrs(t.attrs)) {
         at = ti;
         break;
       }
