@@ -6,11 +6,15 @@
 
 const D = require('../domain.js');
 const SMT = require('../smt.js');
+const TDB = require('../typedb.js');
 const BOUNDS = require('../bounds.js');
 const { REASONS } = require('../assumptions.js');
 const { createCoreBuiltins } = require('./builtins/core.js');
 const { createArrayBuiltins } = require('./builtins/array.js');
-const { createObjectBuiltins } = require('./builtins/object.js');
+const { createObjectDescriptors } = require('./builtins/object-descriptors.js');
+const { createObjectKeysEntries } = require('./builtins/object-keys.js');
+const { createObjectProtoMeta } = require('./builtins/object-proto.js');
+const { createObjectReflectProto } = require('./builtins/object-reflect.js');
 const { createCollectionBuiltins } = require('./builtins/collections.js');
 const { createWebBuiltins } = require('./builtins/web.js');
 const { createStringRegexpBuiltins } = require('./builtins/string-regexp.js');
@@ -35,14 +39,28 @@ function createBuiltins(deps) {
   const _web = createWebBuiltins(baseDeps);
   const _core = createCoreBuiltins(baseDeps);
   const _array = createArrayBuiltins(baseDeps);
-  const _object = createObjectBuiltins(baseDeps);
+  const _objDesc = createObjectDescriptors(baseDeps);
+  const _objKeys = createObjectKeysEntries(baseDeps, _objDesc);
+  const _objProto = createObjectProtoMeta(baseDeps, _objDesc);
+  const _objReflect = createObjectReflectProto(baseDeps, _objDesc, _objProto);
   const _collections = createCollectionBuiltins(baseDeps);
   const _stringRegexp = createStringRegexpBuiltins(baseDeps);
+
+  async function handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+    if (tvBuiltin === 'Object') {
+      const r1 = await _objKeys.handle(ctx, state, instr, effectiveArgs, loc, m);
+      if (r1 !== null) return r1;
+      const r2 = await _objProto.handle(ctx, state, instr, effectiveArgs, loc, weak, m);
+      if (r2 !== null) return r2;
+    }
+    return await _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+  }
 
   const handlers = [
     _core.handleFunctionAndPromise,
     _array.handleInstances,
-    _object.handle,
+    handleObjectReflectAndProto,
     _collections.handleDefaultIterators,
     _collections.handleGroupBy,
     _web.handleMessaging,

@@ -219,7 +219,7 @@ const tests = [
           'expected modular src/transfer/' + sub);
       }
       const builtinsDir = path.join(transferDir, 'builtins');
-      for (const sub of ['core.js', 'array.js', 'object.js', 'collections.js', 'web.js', 'string-regexp.js']) {
+      for (const sub of ['core.js', 'array.js', 'object-descriptors.js', 'object-keys.js', 'object-proto.js', 'object-reflect.js', 'collections.js', 'web.js', 'string-regexp.js']) {
         assert(fs.existsSync(path.join(builtinsDir, sub)),
           'expected modular src/transfer/builtins/' + sub);
       }

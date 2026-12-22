@@ -71123,11 +71123,15 @@ module.exports = { createAlloc };
 
 const D = require('../domain.js');
 const SMT = require('../smt.js');
+const TDB = require('../typedb.js');
 const BOUNDS = require('../bounds.js');
 const { REASONS } = require('../assumptions.js');
 const { createCoreBuiltins } = require('./builtins/core.js');
 const { createArrayBuiltins } = require('./builtins/array.js');
-const { createObjectBuiltins } = require('./builtins/object.js');
+const { createObjectDescriptors } = require('./builtins/object-descriptors.js');
+const { createObjectKeysEntries } = require('./builtins/object-keys.js');
+const { createObjectProtoMeta } = require('./builtins/object-proto.js');
+const { createObjectReflectProto } = require('./builtins/object-reflect.js');
 const { createCollectionBuiltins } = require('./builtins/collections.js');
 const { createWebBuiltins } = require('./builtins/web.js');
 const { createStringRegexpBuiltins } = require('./builtins/string-regexp.js');
@@ -71152,14 +71156,28 @@ function createBuiltins(deps) {
   const _web = createWebBuiltins(baseDeps);
   const _core = createCoreBuiltins(baseDeps);
   const _array = createArrayBuiltins(baseDeps);
-  const _object = createObjectBuiltins(baseDeps);
+  const _objDesc = createObjectDescriptors(baseDeps);
+  const _objKeys = createObjectKeysEntries(baseDeps, _objDesc);
+  const _objProto = createObjectProtoMeta(baseDeps, _objDesc);
+  const _objReflect = createObjectReflectProto(baseDeps, _objDesc, _objProto);
   const _collections = createCollectionBuiltins(baseDeps);
   const _stringRegexp = createStringRegexpBuiltins(baseDeps);
+
+  async function handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+    if (tvBuiltin === 'Object') {
+      const r1 = await _objKeys.handle(ctx, state, instr, effectiveArgs, loc, m);
+      if (r1 !== null) return r1;
+      const r2 = await _objProto.handle(ctx, state, instr, effectiveArgs, loc, weak, m);
+      if (r2 !== null) return r2;
+    }
+    return await _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+  }
 
   const handlers = [
     _core.handleFunctionAndPromise,
     _array.handleInstances,
-    _object.handle,
+    handleObjectReflectAndProto,
     _collections.handleDefaultIterators,
     _collections.handleGroupBy,
     _web.handleMessaging,
@@ -100392,38 +100410,25 @@ module.exports = { createCoreBuiltins };
 
   };
 
-  __modules["src/transfer/builtins/object.js"] = function (module, exports, require, __id) {
-// transfer/builtins/object.js — Object, Reflect, Proxy.revocable & hasOwnProperty builtins
-// Strictly iterative, catch-free builtin transfer handlers.
+  __modules["src/transfer/builtins/object-descriptors.js"] = function (module, exports, require, __id) {
+// transfer/builtins/object-descriptors.js — Property descriptor, integrity, and prototype-chain helpers
+// Strictly iterative, catch-free helper module shared by Object/Reflect/Object.prototype handlers.
 
 'use strict';
 
 const { REASONS } = require('../../assumptions.js');
 const D = require('../../domain.js');
-const GEN = require('../../generations.js');
 const SMT = require('../../smt.js');
-const TDB = require('../../typedb.js');
 const RX = require('../../regex.js');
-const { accessorClosures, builtinCtorDefaultParent, classProtoParentId, dbType, getFunctionById, intrinsicDefaultParentId, materializeProtoTargetCell, noteArrayLengthShrunk } = require('../primitives.js');
+const { accessorClosures, getFunctionById, intrinsicDefaultParentId, noteArrayLengthShrunk } = require('../primitives.js');
 const { noteAccessorClosures } = require('../effects.js');
 const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
-const { refineClosureCellIfRead } = require('../../worklist/refine.js');
-
-function createObjectBuiltins(deps) {
+function createObjectDescriptors(deps) {
   const {
-    hasOwn, mergeLabelSets, unwrapPromiseValue,
-    collectReachableHeapTaint, extractStringCandidates,
-    evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant,
-    writePropCore, recordDynamicOpaqueWrite, noteOpaquePropWrite, recordProtoPollutionWrite, replaceHeapCell, writeHeapCell,
-    mergeOpaqueSourceIntoFields, collectWebPairEntries, enumerableOwnEntries,
-    invokeCalleeValue, expandSpreadArgs, applyConstructValue, siteObjId,
-    materializeCustomIterable, resolveProxyChain, markMayThrow, markDefiniteThrow,
-    maybeEmitDynamicDomWriteSink,
-    isArrayCell, isMapCell, isSetCell, isGeneratorCell,
-    collectSetElements, collectMapEntries,
-    inspectArrayCell, allocArrayFromValues, isCallableValue,
-    resolveDynRef, resolveOwnKeyRefToken, coerceObjectToPrimitive,
-    builtinInstanceTypeOfCtor, builtinProtoId,
+    hasOwn, unwrapPromiseValue, collectReachableHeapTaint, writePropCore,
+    recordDynamicOpaqueWrite, noteOpaquePropWrite, recordProtoPollutionWrite, replaceHeapCell,
+    invokeCalleeValue, siteObjId, resolveProxyChain, markMayThrow,
+    markDefiniteThrow, maybeEmitDynamicDomWriteSink, resolveDynRef,
   } = deps;
 
   function isConcreteRegex(v) {
@@ -101503,11 +101508,57 @@ function createObjectBuiltins(deps) {
     return { state, value: ref };
   }
 
-  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
-    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
-    // --- 4. Object static methods ---
-    if (tvBuiltin === 'Object') {
-      switch (m) {
+  return {
+    isConcreteRegex,
+    closureBuiltinProtoId,
+    builtinProtoParent,
+    isDefNullish,
+    isDefPrimitive,
+    isDefInvalidProto,
+    classifyNullishThrow,
+    classifyNonObjectThrow,
+    classifyInvalidProtoThrow,
+    checkCellIntegrity,
+    readDescriptorProp,
+    noteDefinedOpaqueProp,
+    definePropertyOnTarget,
+    extractDescriptorDefinedValue,
+    defineDynamicPropOnTargets,
+    buildDescriptorObj,
+  };
+}
+
+module.exports = { createObjectDescriptors };
+
+  };
+
+  __modules["src/transfer/builtins/object-keys.js"] = function (module, exports, require, __id) {
+// transfer/builtins/object-keys.js — Object.assign, keys, values, entries, fromEntries, getOwnPropertyNames, getOwnPropertySymbols, groupBy
+// Strictly iterative, catch-free builtin transfer handlers.
+
+'use strict';
+
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const RX = require('../../regex.js');
+const { dbType } = require('../primitives.js');
+function createObjectKeysEntries(deps, descHelpers) {
+  const {
+    hasOwn, mergeLabelSets, unwrapPromiseValue, collectReachableHeapTaint,
+    extractStringCandidates, propLookupForVariant, writePropCore, recordDynamicOpaqueWrite,
+    recordProtoPollutionWrite, replaceHeapCell, writeHeapCell, mergeOpaqueSourceIntoFields,
+    collectWebPairEntries, enumerableOwnEntries, invokeCalleeValue, siteObjId,
+    materializeCustomIterable, resolveProxyChain, markMayThrow, maybeEmitDynamicDomWriteSink,
+    isArrayCell, isMapCell, isSetCell, isGeneratorCell,
+    collectSetElements, collectMapEntries, inspectArrayCell, allocArrayFromValues,
+    isCallableValue, resolveOwnKeyRefToken,
+  } = deps;
+  const {
+    isDefNullish, isDefPrimitive, classifyNullishThrow, classifyNonObjectThrow,
+  } = descHelpers;
+
+  async function handle(ctx, state, instr, effectiveArgs, loc, m) {
+    switch (m) {
         case 'assign': {
           const target = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const nullishTgt = classifyNullishThrow(target);
@@ -102756,6 +102807,391 @@ function createObjectBuiltins(deps) {
           if (objChainIds.length > 0) ref = D.withAssumptionIds(ref, objChainIds);
           return { state, value: ref, mayThrow: anyMayThrow };
         }
+        case 'getOwnPropertySymbols': {
+          const arg = effectiveArgs.length > 0
+            ? unwrapPromiseValue(effectiveArgs[0])
+            : D.concrete(undefined, undefined, loc);
+          const nullishKind = classifyNullishThrow(arg);
+          if (nullishKind === 'definite') {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          let anyMayThrow = false;
+          if (nullishKind === 'may') { anyMayThrow = true; state = markMayThrow(state); }
+          // ECMA-262 built-in own Symbol properties on the 6 closed standard
+          // prototypes and their constructors (none have @@toStringTag).
+          const BUILTIN_PROTO_OWN_SYMS = {
+            'builtin:Object.prototype': [],
+            'builtin:Number.prototype': [],
+            'builtin:Boolean.prototype': [],
+            'builtin:Function.prototype': ['hasInstance'],
+            'builtin:Array.prototype': ['iterator', 'unscopables'],
+            'builtin:String.prototype': ['iterator'],
+          };
+          const GLOBAL_CTOR_OWN_SYMS = {
+            GlobalObjectCtor: { cell: 'dom:global:Object', syms: [] },
+            GlobalArrayCtor: { cell: 'dom:global:Array', syms: ['species'] },
+            GlobalFunctionCtor: { cell: 'dom:global:Function', syms: [] },
+            GlobalStringCtor: { cell: 'dom:global:String', syms: [] },
+            GlobalNumber: { cell: 'dom:global:Number', syms: [] },
+            GlobalBoolean: { cell: 'dom:global:Boolean', syms: [] },
+          };
+          const variants = D.disjunctVariants(arg);
+          const seen = new Set();
+          const syms = [];
+          let unknownSyms = false;
+          let minSymCount = Infinity;
+          let maxSymCount = 0;
+          let validVariants = 0;
+          let firstNonEmptyKey = null;
+          let distinctNonEmpty = false;
+          const cwMayBeSym = (c) => {
+            const cw = D.cellMeta(c, 'computedWrite');
+            const cwk = D.cellMeta(c, 'computedWriteKey');
+            if (!cw || cw.kind === D.V.BOTTOM) return false;
+            const kvMayBeSym = (kv) => {
+              if (!kv || kv.kind === D.V.BOTTOM) return false;
+              if (kv.kind === D.V.TOP) return true;
+              if (kv.kind === D.V.OPAQUE) {
+                if (kv.typeName === 'Symbol') return true;
+                if (!kv.typeName) {
+                  if (kv.jsonDecoded) return false;
+                  if (kv.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated)) return false;
+                  return true;
+                }
+              }
+              return false;
+            };
+            return !cwk || D.disjunctVariants(cwk).some(kvMayBeSym);
+          };
+          const addSymName = (k, vSeen) => {
+            if (k === 'any') { unknownSyms = true; return false; }
+            vSeen.add(k);
+            if (!seen.has(k)) {
+              seen.add(k);
+              syms.push(Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: k })));
+            }
+            return true;
+          };
+          const collectCellSyms = (c, vSeen) => {
+            if (!c) return true;
+            if (c.kind === 'Proxy' || D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'anySymbol') || cwMayBeSym(c)) {
+              unknownSyms = true;
+              return false;
+            }
+            const maps = [c.symbols, c.symbolGetters, c.symbolSetters];
+            for (let mi = 0; mi < maps.length; mi++) {
+              const mp = maps[mi];
+              if (!mp) continue;
+              for (const k in mp) {
+                if (!addSymName(k, vSeen)) return false;
+              }
+            }
+            return true;
+          };
+          const noteVariantSet = (vSeen, vMin, vMax, isSubsets) => {
+            if (vMin < minSymCount) minSymCount = vMin;
+            if (vMax > maxSymCount) maxSymCount = vMax;
+            if (isSubsets && vSeen.size > 1) distinctNonEmpty = true;
+            if (vSeen.size > 0) {
+              const sig = Array.from(vSeen).join('\0');
+              if (firstNonEmptyKey === null) firstNonEmptyKey = sig;
+              else if (firstNonEmptyKey !== sig) distinctNonEmpty = true;
+            }
+          };
+          for (let vi = 0; vi < variants.length; vi++) {
+            const v = variants[vi];
+            if (!v || v.kind === D.V.BOTTOM) continue;
+            if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
+            validVariants++;
+            if (v.kind === D.V.OBJECT && v.objId) {
+              const c = D.overlayGet(state.heap, v.objId);
+              const bpOwn = hasOwn(BUILTIN_PROTO_OWN_SYMS, v.objId) ? BUILTIN_PROTO_OWN_SYMS[v.objId] : null;
+              if (bpOwn) {
+                const vSeen = new Set();
+                for (let bi = 0; bi < bpOwn.length; bi++) addSymName(bpOwn[bi], vSeen);
+                if (c && !collectCellSyms(c, vSeen)) break;
+                const hasDel = !!(c && D.cellMeta(c, 'hasDeletedProp'));
+                noteVariantSet(vSeen, hasDel ? 0 : vSeen.size, vSeen.size, hasDel);
+              } else {
+                if (!c || !collectCellSyms(c, new Set())) {
+                  if (!c) unknownSyms = true;
+                  break;
+                }
+                const vSeen = new Set();
+                collectCellSyms(c, vSeen);
+                noteVariantSet(vSeen, vSeen.size, vSeen.size, false);
+              }
+            } else if (v.kind === D.V.CLOSURE) {
+              const vSeen = new Set();
+              if (v.fnCell) {
+                const fc = D.overlayGet(state.heap, v.fnCell);
+                if (fc && !collectCellSyms(fc, vSeen)) break;
+              }
+              noteVariantSet(vSeen, vSeen.size, vSeen.size, false);
+            } else if (v.kind === D.V.BOUND_METHOD) {
+              const bKey = 'dom:bound:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
+              const bc = state.heap ? D.overlayGet(state.heap, bKey) : null;
+              const vSeen = new Set();
+              if (bc && !collectCellSyms(bc, vSeen)) break;
+              noteVariantSet(vSeen, vSeen.size, vSeen.size, false);
+            } else if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+                       v.kind === D.V.STR_PATTERN ||
+                       (v.kind === D.V.OPAQUE && (
+                         (v.jsonDecoded && !(ctx && ctx.opaque.metaMutated)) ||
+                         v.typeName === 'String' || v.typeName === 'Number' ||
+                         v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol'
+                       ))) {
+              // ECMA-262 §20.1.2.11 + §25.5.1: boxed primitives and unmutated
+              // JSON.parse values have no own Symbol-keyed properties.
+              if (0 < minSymCount) minSymCount = 0;
+            } else if (v.kind === D.V.OPAQUE && v.typeName && hasOwn(GLOBAL_CTOR_OWN_SYMS, v.typeName)) {
+              const gSpec = GLOBAL_CTOR_OWN_SYMS[v.typeName];
+              const gc = state.heap ? D.overlayGet(state.heap, gSpec.cell) : null;
+              const vSeen = new Set();
+              for (let bi = 0; bi < gSpec.syms.length; bi++) addSymName(gSpec.syms[bi], vSeen);
+              if (gc && !collectCellSyms(gc, vSeen)) break;
+              const hasDel = !!(gc && D.cellMeta(gc, 'hasDeletedProp'));
+              noteVariantSet(vSeen, hasDel ? 0 : vSeen.size, vSeen.size, hasDel);
+            } else if (v.kind === D.V.OPAQUE && v.jsonOrProto &&
+                       !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated))) {
+              // ECMA-262 closure of JSON values + standard built-in prototypes
+              // and their constructors/methods. Own symbols are drawn only from
+              // the candidate intrinsics (plain JSON objects/primitives have 0).
+              const vSeen = new Set();
+              const checkProtos = [];
+              const checkGlobals = [];
+              const tn = v.typeName;
+              if (tn === 'Function') {
+                checkProtos.push('builtin:Function.prototype');
+                checkGlobals.push('GlobalObjectCtor', 'GlobalArrayCtor', 'GlobalFunctionCtor', 'GlobalStringCtor', 'GlobalNumber', 'GlobalBoolean');
+              } else if (tn === 'Array') {
+                checkProtos.push('builtin:Array.prototype');
+              } else if (tn === 'Object') {
+                checkProtos.push('builtin:Object.prototype', 'builtin:String.prototype', 'builtin:Number.prototype', 'builtin:Boolean.prototype');
+                if (!v.notArray) checkProtos.push('builtin:Array.prototype');
+              } else {
+                checkProtos.push('builtin:Object.prototype', 'builtin:Function.prototype', 'builtin:String.prototype', 'builtin:Number.prototype', 'builtin:Boolean.prototype');
+                if (!v.notArray) checkProtos.push('builtin:Array.prototype');
+                checkGlobals.push('GlobalObjectCtor', 'GlobalArrayCtor', 'GlobalFunctionCtor', 'GlobalStringCtor', 'GlobalNumber', 'GlobalBoolean');
+              }
+              for (let pi = 0; pi < checkProtos.length; pi++) {
+                const pid = checkProtos[pi];
+                const bpOwn = BUILTIN_PROTO_OWN_SYMS[pid];
+                for (let bi = 0; bi < bpOwn.length; bi++) addSymName(bpOwn[bi], vSeen);
+                const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
+                if (pc && !collectCellSyms(pc, vSeen)) break;
+              }
+              if (unknownSyms) break;
+              for (let gi = 0; gi < checkGlobals.length; gi++) {
+                const gSpec = GLOBAL_CTOR_OWN_SYMS[checkGlobals[gi]];
+                for (let bi = 0; bi < gSpec.syms.length; bi++) addSymName(gSpec.syms[bi], vSeen);
+                const gc = state.heap ? D.overlayGet(state.heap, gSpec.cell) : null;
+                if (gc && !collectCellSyms(gc, vSeen)) break;
+              }
+              if (unknownSyms) break;
+              noteVariantSet(vSeen, 0, vSeen.size, true);
+            } else {
+              unknownSyms = true;
+              break;
+            }
+          }
+          if (!unknownSyms && validVariants > 0) {
+            if (syms.length === 0) {
+              const res = allocArrayFromValues(ctx, state, instr, 'osym', [], 0, loc);
+              return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
+            }
+            if (!distinctNonEmpty && minSymCount === maxSymCount && minSymCount === syms.length) {
+              const res = allocArrayFromValues(ctx, state, instr, 'osym', syms, syms.length, loc);
+              return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
+            }
+            const outElems = distinctNonEmpty
+              ? new Array(maxSymCount).fill(D.joinMany(syms, ctx.typeDB))
+              : syms;
+            const ma = new Set();
+            for (let si = minSymCount; si < outElems.length; si++) ma.add(String(si));
+            const res = allocArrayFromValues(ctx, state, instr, 'osym', outElems, null, loc, {
+              lengthVal: D.interval(minSymCount, maxSymCount, loc, undefined, true),
+              maybeAbsentFields: ma,
+              denseBounded: true,
+            });
+            return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
+          }
+          const res = allocArrayFromValues(ctx, state, instr, 'osym', [], null, loc, {
+            anyElem: D.opaque([], 'Symbol', loc),
+          });
+          return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
+        }
+        case 'groupBy': {
+          const itemsArg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+          const cb = effectiveArgs.length >= 2 ? effectiveArgs[1] : D.concrete(undefined, undefined, loc);
+          const isDefNonIterableGb = (v) => {
+            if (!v || v.kind === D.V.BOTTOM) return true;
+            if (v.kind === D.V.CONCRETE) return typeof v.value !== 'string';
+            if (v.kind === D.V.INTERVAL || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
+            if (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol')) return true;
+            return false;
+          };
+          const itemVars = itemsArg ? D.disjunctVariants(itemsArg) : [];
+          if (itemVars.length === 0 || itemVars.every(isDefNonIterableGb)) {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          const cbVars = cb ? D.disjunctVariants(cb) : [];
+          const cbCanBeCallable = cbVars.some(v => v && (isCallableValue(ctx, v) ||
+            (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Object' || v.typeName === 'any' || v.typeName === 'unknown' || v.typeName === 'Function')) ||
+            (v.kind === D.V.OBJECT && v.objId && (() => { const c = D.overlayGet(state.heap, v.objId); return !!(c && c.kind === 'Proxy'); })())));
+          if (!cbCanBeCallable) {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          const objId = siteObjId(ctx, state, instr, 'ogb');
+          const fields = Object.create(null);
+          let meta = null;
+          const groupBuckets = new Map();
+          const addBucket = (kStr, elem) => {
+            let arr = groupBuckets.get(kStr);
+            if (!arr) { arr = []; groupBuckets.set(kStr, arr); }
+            arr.push(elem);
+          };
+          let dynamicElems = null;
+          let iterExact = true;
+          const processOne = async (elem, idxVal) => {
+            if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
+              const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, idxVal], loc);
+              state = r.state;
+              const kc = extractStringCandidates(r.value);
+              if (kc.length === 1) addBucket(kc[0], elem);
+              else dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+            } else {
+              dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
+            }
+          };
+          if (itemsArg && itemsArg.kind === D.V.CONCRETE && typeof itemsArg.value === 'string') {
+            const chars = Array.from(itemsArg.value);
+            for (let i = 0; i < chars.length; i++) {
+              let ch = D.withFormula(D.concrete(chars[i], 'string', loc, itemsArg.labels), SMT.mkConst(chars[i]));
+              if (itemsArg.assumptionIds && itemsArg.assumptionIds.length > 0) ch = D.withAssumptionIds(ch, itemsArg.assumptionIds);
+              await processOne(ch, D.concrete(i, 'number', loc));
+            }
+          } else if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
+            const ic = D.overlayGet(state.heap, itemsArg.objId);
+            if (ic && isArrayCell(itemsArg, ic)) {
+              const info = inspectArrayCell(ic);
+              if (info.exactLen !== null) {
+                for (let i = 0; i < info.exactLen; i++) {
+                  const elem = hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc);
+                  await processOne(elem, D.concrete(i, 'number', loc));
+                }
+              } else {
+                iterExact = false;
+                if (info.joinedElems) {
+                  await processOne(info.joinedElems, D.interval(0, Infinity, loc, undefined, true));
+                }
+              }
+            } else if (ic) {
+              let iterItems = null;
+              let subExact = false;
+              if (isSetCell(itemsArg, ic) || isGeneratorCell(itemsArg, ic)) {
+                const se = collectSetElements(ic);
+                iterItems = se.items;
+                subExact = se.exact;
+              } else if (isMapCell(itemsArg, ic)) {
+                const me = collectMapEntries(ic, loc);
+                subExact = !me.hasDynamic;
+                iterItems = [];
+                for (let i = 0; i < me.entries.length; i++) {
+                  const pair = allocArrayFromValues(ctx, state, instr, 'ogbm' + i, [me.entries[i].key, me.entries[i].val], 2, loc);
+                  state = pair.state;
+                  iterItems.push(pair.ref);
+                }
+              } else {
+                const customIt = await materializeCustomIterable(ctx, state, instr, itemsArg, false, loc);
+                if (customIt) {
+                  state = customIt.state;
+                  iterItems = customIt.items;
+                  subExact = customIt.exact;
+                }
+              }
+              if (!subExact) iterExact = false;
+              if (iterItems) {
+                for (let i = 0; i < iterItems.length; i++) {
+                  const elem = iterItems[i];
+                  const idxVal = subExact ? D.concrete(i, 'number', loc) : D.interval(0, Infinity, loc, undefined, true);
+                  await processOne(elem, idxVal);
+                }
+              }
+            }
+          } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP || itemsArg.kind === D.V.DISJUNCT)) {
+            iterExact = false;
+            const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
+              ? propLookupForVariant(ctx, state, itemsArg, { propName: '0' }, loc)
+              : D.opaque(itemsArg.assumptionIds || [], null, loc, itemsArg.labels);
+            await processOne(elem, D.interval(0, Infinity, loc, undefined, true));
+          }
+          let bIdx = 0;
+          const bucketExact = iterExact && !dynamicElems;
+          for (const [kStr, elems] of groupBuckets.entries()) {
+            const finalElems = dynamicElems ? elems.concat([dynamicElems]) : elems;
+            const arr = allocArrayFromValues(ctx, state, instr, 'ogba' + (bIdx++), finalElems, bucketExact ? finalElems.length : null, loc);
+            state = arr.state;
+            fields[kStr] = arr.ref;
+          }
+          if (dynamicElems) {
+            const dArr = allocArrayFromValues(ctx, state, instr, 'ogbd', [dynamicElems], null, loc);
+            state = dArr.state;
+            meta = Object.create(null);
+            meta.any = dArr.ref;
+          }
+          const cellObj = {
+            kind: 'Object', fields: Object.freeze(fields), typeName: null, origin: loc,
+            proto: null, nullProto: true,
+          };
+          if (meta) cellObj.meta = Object.freeze(meta);
+          state = writeHeapCell(state, objId, Object.freeze(cellObj));
+          const reached = collectReachableHeapTaint(state, itemsArg ? [itemsArg] : []);
+          let ref = D.objectRef(objId, null, loc);
+          if (reached.labels.size > 0) ref = D.withLabels(ref, reached.labels);
+          if (reached.chainIds.length > 0) ref = D.withAssumptionIds(ref, reached.chainIds);
+          return { state, value: ref };
+        }
+      default:
+        return null;
+    }
+  }
+
+  return { handle };
+}
+
+module.exports = { createObjectKeysEntries };
+
+  };
+
+  __modules["src/transfer/builtins/object-proto.js"] = function (module, exports, require, __id) {
+// transfer/builtins/object-proto.js — Object.hasOwn, getPrototypeOf, setPrototypeOf, create, freeze/seal/preventExtensions, is*, is, getOwnPropertyDescriptor(s), defineProperty(ies)
+// Strictly iterative, catch-free builtin transfer handlers.
+
+'use strict';
+
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const TDB = require('../../typedb.js');
+const { builtinCtorDefaultParent, classProtoParentId, dbType, getFunctionById, materializeProtoTargetCell } = require('../primitives.js');
+const { refineClosureCellIfRead } = require('../../worklist/refine.js');
+function createObjectProtoMeta(deps, descHelpers) {
+  const {
+    hasOwn, mergeLabelSets, unwrapPromiseValue, collectReachableHeapTaint,
+    extractStringCandidates, evalObjectHasKey, replaceHeapCell, writeHeapCell,
+    enumerableOwnEntries, invokeCalleeValue, siteObjId, resolveProxyChain,
+    markMayThrow, isArrayCell, inspectArrayCell, coerceObjectToPrimitive,
+    builtinInstanceTypeOfCtor, builtinProtoId,
+  } = deps;
+  const {
+    isConcreteRegex, closureBuiltinProtoId, builtinProtoParent, isDefNullish,
+    isDefPrimitive, isDefInvalidProto, classifyNullishThrow, classifyNonObjectThrow,
+    classifyInvalidProtoThrow, checkCellIntegrity, definePropertyOnTarget, defineDynamicPropOnTargets,
+    buildDescriptorObj,
+  } = descHelpers;
+
+  async function handle(ctx, state, instr, effectiveArgs, loc, weak, m) {
+    switch (m) {
         case 'hasOwn': {
           const objArg = unwrapPromiseValue(effectiveArgs[0]);
           let keyArg = unwrapPromiseValue(effectiveArgs[1]);
@@ -103544,220 +103980,6 @@ function createObjectBuiltins(deps) {
           }
           return { state, value: D.opaque([], 'Boolean', loc) };
         }
-        case 'getOwnPropertySymbols': {
-          const arg = effectiveArgs.length > 0
-            ? unwrapPromiseValue(effectiveArgs[0])
-            : D.concrete(undefined, undefined, loc);
-          const nullishKind = classifyNullishThrow(arg);
-          if (nullishKind === 'definite') {
-            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-          }
-          let anyMayThrow = false;
-          if (nullishKind === 'may') { anyMayThrow = true; state = markMayThrow(state); }
-          // ECMA-262 built-in own Symbol properties on the 6 closed standard
-          // prototypes and their constructors (none have @@toStringTag).
-          const BUILTIN_PROTO_OWN_SYMS = {
-            'builtin:Object.prototype': [],
-            'builtin:Number.prototype': [],
-            'builtin:Boolean.prototype': [],
-            'builtin:Function.prototype': ['hasInstance'],
-            'builtin:Array.prototype': ['iterator', 'unscopables'],
-            'builtin:String.prototype': ['iterator'],
-          };
-          const GLOBAL_CTOR_OWN_SYMS = {
-            GlobalObjectCtor: { cell: 'dom:global:Object', syms: [] },
-            GlobalArrayCtor: { cell: 'dom:global:Array', syms: ['species'] },
-            GlobalFunctionCtor: { cell: 'dom:global:Function', syms: [] },
-            GlobalStringCtor: { cell: 'dom:global:String', syms: [] },
-            GlobalNumber: { cell: 'dom:global:Number', syms: [] },
-            GlobalBoolean: { cell: 'dom:global:Boolean', syms: [] },
-          };
-          const variants = D.disjunctVariants(arg);
-          const seen = new Set();
-          const syms = [];
-          let unknownSyms = false;
-          let minSymCount = Infinity;
-          let maxSymCount = 0;
-          let validVariants = 0;
-          let firstNonEmptyKey = null;
-          let distinctNonEmpty = false;
-          const cwMayBeSym = (c) => {
-            const cw = D.cellMeta(c, 'computedWrite');
-            const cwk = D.cellMeta(c, 'computedWriteKey');
-            if (!cw || cw.kind === D.V.BOTTOM) return false;
-            const kvMayBeSym = (kv) => {
-              if (!kv || kv.kind === D.V.BOTTOM) return false;
-              if (kv.kind === D.V.TOP) return true;
-              if (kv.kind === D.V.OPAQUE) {
-                if (kv.typeName === 'Symbol') return true;
-                if (!kv.typeName) {
-                  if (kv.jsonDecoded) return false;
-                  if (kv.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated)) return false;
-                  return true;
-                }
-              }
-              return false;
-            };
-            return !cwk || D.disjunctVariants(cwk).some(kvMayBeSym);
-          };
-          const addSymName = (k, vSeen) => {
-            if (k === 'any') { unknownSyms = true; return false; }
-            vSeen.add(k);
-            if (!seen.has(k)) {
-              seen.add(k);
-              syms.push(Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: k })));
-            }
-            return true;
-          };
-          const collectCellSyms = (c, vSeen) => {
-            if (!c) return true;
-            if (c.kind === 'Proxy' || D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'anySymbol') || cwMayBeSym(c)) {
-              unknownSyms = true;
-              return false;
-            }
-            const maps = [c.symbols, c.symbolGetters, c.symbolSetters];
-            for (let mi = 0; mi < maps.length; mi++) {
-              const mp = maps[mi];
-              if (!mp) continue;
-              for (const k in mp) {
-                if (!addSymName(k, vSeen)) return false;
-              }
-            }
-            return true;
-          };
-          const noteVariantSet = (vSeen, vMin, vMax, isSubsets) => {
-            if (vMin < minSymCount) minSymCount = vMin;
-            if (vMax > maxSymCount) maxSymCount = vMax;
-            if (isSubsets && vSeen.size > 1) distinctNonEmpty = true;
-            if (vSeen.size > 0) {
-              const sig = Array.from(vSeen).join('\0');
-              if (firstNonEmptyKey === null) firstNonEmptyKey = sig;
-              else if (firstNonEmptyKey !== sig) distinctNonEmpty = true;
-            }
-          };
-          for (let vi = 0; vi < variants.length; vi++) {
-            const v = variants[vi];
-            if (!v || v.kind === D.V.BOTTOM) continue;
-            if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
-            validVariants++;
-            if (v.kind === D.V.OBJECT && v.objId) {
-              const c = D.overlayGet(state.heap, v.objId);
-              const bpOwn = hasOwn(BUILTIN_PROTO_OWN_SYMS, v.objId) ? BUILTIN_PROTO_OWN_SYMS[v.objId] : null;
-              if (bpOwn) {
-                const vSeen = new Set();
-                for (let bi = 0; bi < bpOwn.length; bi++) addSymName(bpOwn[bi], vSeen);
-                if (c && !collectCellSyms(c, vSeen)) break;
-                const hasDel = !!(c && D.cellMeta(c, 'hasDeletedProp'));
-                noteVariantSet(vSeen, hasDel ? 0 : vSeen.size, vSeen.size, hasDel);
-              } else {
-                if (!c || !collectCellSyms(c, new Set())) {
-                  if (!c) unknownSyms = true;
-                  break;
-                }
-                const vSeen = new Set();
-                collectCellSyms(c, vSeen);
-                noteVariantSet(vSeen, vSeen.size, vSeen.size, false);
-              }
-            } else if (v.kind === D.V.CLOSURE) {
-              const vSeen = new Set();
-              if (v.fnCell) {
-                const fc = D.overlayGet(state.heap, v.fnCell);
-                if (fc && !collectCellSyms(fc, vSeen)) break;
-              }
-              noteVariantSet(vSeen, vSeen.size, vSeen.size, false);
-            } else if (v.kind === D.V.BOUND_METHOD) {
-              const bKey = 'dom:bound:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
-              const bc = state.heap ? D.overlayGet(state.heap, bKey) : null;
-              const vSeen = new Set();
-              if (bc && !collectCellSyms(bc, vSeen)) break;
-              noteVariantSet(vSeen, vSeen.size, vSeen.size, false);
-            } else if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
-                       v.kind === D.V.STR_PATTERN ||
-                       (v.kind === D.V.OPAQUE && (
-                         (v.jsonDecoded && !(ctx && ctx.opaque.metaMutated)) ||
-                         v.typeName === 'String' || v.typeName === 'Number' ||
-                         v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol'
-                       ))) {
-              // ECMA-262 §20.1.2.11 + §25.5.1: boxed primitives and unmutated
-              // JSON.parse values have no own Symbol-keyed properties.
-              if (0 < minSymCount) minSymCount = 0;
-            } else if (v.kind === D.V.OPAQUE && v.typeName && hasOwn(GLOBAL_CTOR_OWN_SYMS, v.typeName)) {
-              const gSpec = GLOBAL_CTOR_OWN_SYMS[v.typeName];
-              const gc = state.heap ? D.overlayGet(state.heap, gSpec.cell) : null;
-              const vSeen = new Set();
-              for (let bi = 0; bi < gSpec.syms.length; bi++) addSymName(gSpec.syms[bi], vSeen);
-              if (gc && !collectCellSyms(gc, vSeen)) break;
-              const hasDel = !!(gc && D.cellMeta(gc, 'hasDeletedProp'));
-              noteVariantSet(vSeen, hasDel ? 0 : vSeen.size, vSeen.size, hasDel);
-            } else if (v.kind === D.V.OPAQUE && v.jsonOrProto &&
-                       !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated))) {
-              // ECMA-262 closure of JSON values + standard built-in prototypes
-              // and their constructors/methods. Own symbols are drawn only from
-              // the candidate intrinsics (plain JSON objects/primitives have 0).
-              const vSeen = new Set();
-              const checkProtos = [];
-              const checkGlobals = [];
-              const tn = v.typeName;
-              if (tn === 'Function') {
-                checkProtos.push('builtin:Function.prototype');
-                checkGlobals.push('GlobalObjectCtor', 'GlobalArrayCtor', 'GlobalFunctionCtor', 'GlobalStringCtor', 'GlobalNumber', 'GlobalBoolean');
-              } else if (tn === 'Array') {
-                checkProtos.push('builtin:Array.prototype');
-              } else if (tn === 'Object') {
-                checkProtos.push('builtin:Object.prototype', 'builtin:String.prototype', 'builtin:Number.prototype', 'builtin:Boolean.prototype');
-                if (!v.notArray) checkProtos.push('builtin:Array.prototype');
-              } else {
-                checkProtos.push('builtin:Object.prototype', 'builtin:Function.prototype', 'builtin:String.prototype', 'builtin:Number.prototype', 'builtin:Boolean.prototype');
-                if (!v.notArray) checkProtos.push('builtin:Array.prototype');
-                checkGlobals.push('GlobalObjectCtor', 'GlobalArrayCtor', 'GlobalFunctionCtor', 'GlobalStringCtor', 'GlobalNumber', 'GlobalBoolean');
-              }
-              for (let pi = 0; pi < checkProtos.length; pi++) {
-                const pid = checkProtos[pi];
-                const bpOwn = BUILTIN_PROTO_OWN_SYMS[pid];
-                for (let bi = 0; bi < bpOwn.length; bi++) addSymName(bpOwn[bi], vSeen);
-                const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
-                if (pc && !collectCellSyms(pc, vSeen)) break;
-              }
-              if (unknownSyms) break;
-              for (let gi = 0; gi < checkGlobals.length; gi++) {
-                const gSpec = GLOBAL_CTOR_OWN_SYMS[checkGlobals[gi]];
-                for (let bi = 0; bi < gSpec.syms.length; bi++) addSymName(gSpec.syms[bi], vSeen);
-                const gc = state.heap ? D.overlayGet(state.heap, gSpec.cell) : null;
-                if (gc && !collectCellSyms(gc, vSeen)) break;
-              }
-              if (unknownSyms) break;
-              noteVariantSet(vSeen, 0, vSeen.size, true);
-            } else {
-              unknownSyms = true;
-              break;
-            }
-          }
-          if (!unknownSyms && validVariants > 0) {
-            if (syms.length === 0) {
-              const res = allocArrayFromValues(ctx, state, instr, 'osym', [], 0, loc);
-              return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
-            }
-            if (!distinctNonEmpty && minSymCount === maxSymCount && minSymCount === syms.length) {
-              const res = allocArrayFromValues(ctx, state, instr, 'osym', syms, syms.length, loc);
-              return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
-            }
-            const outElems = distinctNonEmpty
-              ? new Array(maxSymCount).fill(D.joinMany(syms, ctx.typeDB))
-              : syms;
-            const ma = new Set();
-            for (let si = minSymCount; si < outElems.length; si++) ma.add(String(si));
-            const res = allocArrayFromValues(ctx, state, instr, 'osym', outElems, null, loc, {
-              lengthVal: D.interval(minSymCount, maxSymCount, loc, undefined, true),
-              maybeAbsentFields: ma,
-              denseBounded: true,
-            });
-            return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
-          }
-          const res = allocArrayFromValues(ctx, state, instr, 'osym', [], null, loc, {
-            anyElem: D.opaque([], 'Symbol', loc),
-          });
-          return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
-        }
         case 'getOwnPropertyDescriptor': {
           const arg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const nullishKind = classifyNullishThrow(arg);
@@ -104294,142 +104516,46 @@ function createObjectBuiltins(deps) {
           const outTgt = targetVariants.length === 1 ? targetVariants[0] : (targetVariants.length > 1 ? D.disjunct(targetVariants, loc) : target);
           return { state, value: outTgt, mayThrow: anyMayThrow };
         }
-        case 'groupBy': {
-          const itemsArg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
-          const cb = effectiveArgs.length >= 2 ? effectiveArgs[1] : D.concrete(undefined, undefined, loc);
-          const isDefNonIterableGb = (v) => {
-            if (!v || v.kind === D.V.BOTTOM) return true;
-            if (v.kind === D.V.CONCRETE) return typeof v.value !== 'string';
-            if (v.kind === D.V.INTERVAL || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
-            if (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' || v.typeName === 'Symbol')) return true;
-            return false;
-          };
-          const itemVars = itemsArg ? D.disjunctVariants(itemsArg) : [];
-          if (itemVars.length === 0 || itemVars.every(isDefNonIterableGb)) {
-            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-          }
-          const cbVars = cb ? D.disjunctVariants(cb) : [];
-          const cbCanBeCallable = cbVars.some(v => v && (isCallableValue(ctx, v) ||
-            (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Object' || v.typeName === 'any' || v.typeName === 'unknown' || v.typeName === 'Function')) ||
-            (v.kind === D.V.OBJECT && v.objId && (() => { const c = D.overlayGet(state.heap, v.objId); return !!(c && c.kind === 'Proxy'); })())));
-          if (!cbCanBeCallable) {
-            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-          }
-          const objId = siteObjId(ctx, state, instr, 'ogb');
-          const fields = Object.create(null);
-          let meta = null;
-          const groupBuckets = new Map();
-          const addBucket = (kStr, elem) => {
-            let arr = groupBuckets.get(kStr);
-            if (!arr) { arr = []; groupBuckets.set(kStr, arr); }
-            arr.push(elem);
-          };
-          let dynamicElems = null;
-          let iterExact = true;
-          const processOne = async (elem, idxVal) => {
-            if (cb && cb.kind !== D.V.BOTTOM && isCallableValue(ctx, cb)) {
-              const r = await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), [elem, idxVal], loc);
-              state = r.state;
-              const kc = extractStringCandidates(r.value);
-              if (kc.length === 1) addBucket(kc[0], elem);
-              else dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
-            } else {
-              dynamicElems = dynamicElems ? D.join(dynamicElems, elem) : elem;
-            }
-          };
-          if (itemsArg && itemsArg.kind === D.V.CONCRETE && typeof itemsArg.value === 'string') {
-            const chars = Array.from(itemsArg.value);
-            for (let i = 0; i < chars.length; i++) {
-              let ch = D.withFormula(D.concrete(chars[i], 'string', loc, itemsArg.labels), SMT.mkConst(chars[i]));
-              if (itemsArg.assumptionIds && itemsArg.assumptionIds.length > 0) ch = D.withAssumptionIds(ch, itemsArg.assumptionIds);
-              await processOne(ch, D.concrete(i, 'number', loc));
-            }
-          } else if (itemsArg && itemsArg.kind === D.V.OBJECT && itemsArg.objId) {
-            const ic = D.overlayGet(state.heap, itemsArg.objId);
-            if (ic && isArrayCell(itemsArg, ic)) {
-              const info = inspectArrayCell(ic);
-              if (info.exactLen !== null) {
-                for (let i = 0; i < info.exactLen; i++) {
-                  const elem = hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc);
-                  await processOne(elem, D.concrete(i, 'number', loc));
-                }
-              } else {
-                iterExact = false;
-                if (info.joinedElems) {
-                  await processOne(info.joinedElems, D.interval(0, Infinity, loc, undefined, true));
-                }
-              }
-            } else if (ic) {
-              let iterItems = null;
-              let subExact = false;
-              if (isSetCell(itemsArg, ic) || isGeneratorCell(itemsArg, ic)) {
-                const se = collectSetElements(ic);
-                iterItems = se.items;
-                subExact = se.exact;
-              } else if (isMapCell(itemsArg, ic)) {
-                const me = collectMapEntries(ic, loc);
-                subExact = !me.hasDynamic;
-                iterItems = [];
-                for (let i = 0; i < me.entries.length; i++) {
-                  const pair = allocArrayFromValues(ctx, state, instr, 'ogbm' + i, [me.entries[i].key, me.entries[i].val], 2, loc);
-                  state = pair.state;
-                  iterItems.push(pair.ref);
-                }
-              } else {
-                const customIt = await materializeCustomIterable(ctx, state, instr, itemsArg, false, loc);
-                if (customIt) {
-                  state = customIt.state;
-                  iterItems = customIt.items;
-                  subExact = customIt.exact;
-                }
-              }
-              if (!subExact) iterExact = false;
-              if (iterItems) {
-                for (let i = 0; i < iterItems.length; i++) {
-                  const elem = iterItems[i];
-                  const idxVal = subExact ? D.concrete(i, 'number', loc) : D.interval(0, Infinity, loc, undefined, true);
-                  await processOne(elem, idxVal);
-                }
-              }
-            }
-          } else if (itemsArg && (itemsArg.kind === D.V.OPAQUE || itemsArg.kind === D.V.TOP || itemsArg.kind === D.V.DISJUNCT)) {
-            iterExact = false;
-            const elem = (itemsArg.formula && itemsArg.formula.symName && itemsArg.labels && itemsArg.labels.size > 0)
-              ? propLookupForVariant(ctx, state, itemsArg, { propName: '0' }, loc)
-              : D.opaque(itemsArg.assumptionIds || [], null, loc, itemsArg.labels);
-            await processOne(elem, D.interval(0, Infinity, loc, undefined, true));
-          }
-          let bIdx = 0;
-          const bucketExact = iterExact && !dynamicElems;
-          for (const [kStr, elems] of groupBuckets.entries()) {
-            const finalElems = dynamicElems ? elems.concat([dynamicElems]) : elems;
-            const arr = allocArrayFromValues(ctx, state, instr, 'ogba' + (bIdx++), finalElems, bucketExact ? finalElems.length : null, loc);
-            state = arr.state;
-            fields[kStr] = arr.ref;
-          }
-          if (dynamicElems) {
-            const dArr = allocArrayFromValues(ctx, state, instr, 'ogbd', [dynamicElems], null, loc);
-            state = dArr.state;
-            meta = Object.create(null);
-            meta.any = dArr.ref;
-          }
-          const cellObj = {
-            kind: 'Object', fields: Object.freeze(fields), typeName: null, origin: loc,
-            proto: null, nullProto: true,
-          };
-          if (meta) cellObj.meta = Object.freeze(meta);
-          state = writeHeapCell(state, objId, Object.freeze(cellObj));
-          const reached = collectReachableHeapTaint(state, itemsArg ? [itemsArg] : []);
-          let ref = D.objectRef(objId, null, loc);
-          if (reached.labels.size > 0) ref = D.withLabels(ref, reached.labels);
-          if (reached.chainIds.length > 0) ref = D.withAssumptionIds(ref, reached.chainIds);
-          return { state, value: ref };
-        }
-        default:
-          break;
-      }
+      default:
+        return null;
     }
+  }
 
+  return { handle };
+}
+
+module.exports = { createObjectProtoMeta };
+
+  };
+
+  __modules["src/transfer/builtins/object-reflect.js"] = function (module, exports, require, __id) {
+// transfer/builtins/object-reflect.js — Proxy.revocable, Reflect.*, and Object.prototype.* builtins
+// Strictly iterative, catch-free builtin transfer handlers.
+
+'use strict';
+
+const D = require('../../domain.js');
+const GEN = require('../../generations.js');
+const SMT = require('../../smt.js');
+const TDB = require('../../typedb.js');
+const { accessorClosures, materializeProtoTargetCell } = require('../primitives.js');
+const { noteAccessorClosures } = require('../effects.js');
+function createObjectReflectProto(deps, descHelpers, protoMeta) {
+  const {
+    hasOwn, unwrapPromiseValue, collectReachableHeapTaint, extractStringCandidates,
+    evalObjectHasKey, deletePropFromObjectCell, propLookupForVariant, writePropCore,
+    recordDynamicOpaqueWrite, replaceHeapCell, writeHeapCell, invokeCalleeValue,
+    expandSpreadArgs, applyConstructValue, siteObjId, resolveProxyChain,
+    markMayThrow, markDefiniteThrow, maybeEmitDynamicDomWriteSink, allocArrayFromValues,
+    isCallableValue, resolveDynRef, coerceObjectToPrimitive,
+  } = deps;
+  const {
+    isConcreteRegex, closureBuiltinProtoId, builtinProtoParent, isDefPrimitive,
+    isDefInvalidProto, classifyNonObjectThrow, classifyInvalidProtoThrow, definePropertyOnTarget,
+    defineDynamicPropOnTargets,
+  } = descHelpers;
+
+  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
     if (tvBuiltin === 'Proxy' && m === 'revocable') {
       const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
       const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
@@ -104715,10 +104841,10 @@ function createObjectBuiltins(deps) {
         return { state, value: D.opaque([], 'Boolean', loc) };
       }
       if (m === 'getOwnPropertyDescriptor') {
-        return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), effectiveArgs, loc, weak, 'getOwnPropertyDescriptor');
+        return await protoMeta.handle(ctx, state, instr, effectiveArgs, loc, weak, 'getOwnPropertyDescriptor');
       }
       if (m === 'getPrototypeOf') {
-        return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), effectiveArgs, loc, weak, 'getPrototypeOf');
+        return await protoMeta.handle(ctx, state, instr, effectiveArgs, loc, weak, 'getPrototypeOf');
       }
       if (m === 'setPrototypeOf') {
         const origTarget = unwrapPromiseValue(effectiveArgs[0]);
@@ -104845,7 +104971,7 @@ function createObjectBuiltins(deps) {
         return { state, value: D.opaque([], 'Boolean', loc) };
       }
       if (m === 'isExtensible') {
-        return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), effectiveArgs, loc, weak, 'isExtensible');
+        return await protoMeta.handle(ctx, state, instr, effectiveArgs, loc, weak, 'isExtensible');
       }
       if (m === 'preventExtensions') {
         const target = unwrapPromiseValue(effectiveArgs[0]);
@@ -105021,11 +105147,11 @@ function createObjectBuiltins(deps) {
 
     // --- 4b0. ECMA-262 §B.2.2.1 Object.prototype.__proto__ getter/setter ---
     if (m === '__getProto__') {
-      return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), [tv], loc, weak, 'getPrototypeOf');
+      return await protoMeta.handle(ctx, state, instr, [tv], loc, weak, 'getPrototypeOf');
     }
     if (m === '__setProto__') {
       const protoArg = effectiveArgs.length > 0 ? effectiveArgs[0] : D.concrete(undefined, undefined, loc);
-      return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), [tv, protoArg], loc, weak, 'setPrototypeOf');
+      return await protoMeta.handle(ctx, state, instr, [tv, protoArg], loc, weak, 'setPrototypeOf');
     }
 
     // Helper for correlating branch-confirmed `hasOwnProperty` / `Object.hasOwn`
@@ -105121,7 +105247,7 @@ function createObjectBuiltins(deps) {
       if (tv && tv.kind === D.V.OBJECT && tv.objId) {
         const pc = D.overlayGet(state.heap, tv.objId);
         if (pc && pc.kind === 'Proxy') {
-          return await handle(ctx, state, instr, D.opaque([], 'GlobalObjectCtor', loc), [tv, keyArg], loc, weak, 'hasOwn');
+          return await protoMeta.handle(ctx, state, instr, [tv, keyArg], loc, weak, 'hasOwn');
         }
       }
       const resVal = evalObjectHasKey(state, tv, keyArg, false, loc, ctx.typeDB, ctx);
@@ -105434,7 +105560,7 @@ function createObjectBuiltins(deps) {
   return { handle };
 }
 
-module.exports = { createObjectBuiltins };
+module.exports = { createObjectReflectProto };
 
   };
 
