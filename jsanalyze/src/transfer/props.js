@@ -874,14 +874,15 @@ function createProps(deps) {
   }
 
   function resolveSplitRootForSym(ctx, symName) {
-    if (!ctx || !ctx._symbolTable || !symName) return symName;
-    const meta = ctx._symbolTable[symName];
-    if (meta && meta.parent && ctx._symbolTable[meta.parent] && ctx._symbolTable[meta.parent].splitRoot) {
+    const symTable = ctx && ctx.symbols && ctx.symbols.table;
+    if (!symTable || !symName) return symName;
+    const meta = symTable[symName];
+    if (meta && meta.parent && symTable[meta.parent] && symTable[meta.parent].splitRoot) {
       return meta.parent;
     }
     if (meta && meta.splitRoot) return symName;
-    for (const k in ctx._symbolTable) {
-      const m = ctx._symbolTable[k];
+    for (const k in symTable) {
+      const m = symTable[k];
       if (m && m.splitRoot && m.splitSourceSorts && hasOwn(m.splitSourceSorts, symName)) {
         return k;
       }
@@ -891,6 +892,7 @@ function createProps(deps) {
 
   function extractWriteKeySymbol(ctx, keyVal) {
     if (!keyVal) return null;
+    const symTable = ctx && ctx.symbols && ctx.symbols.table;
     const rawSymFromFormula = (f) => {
       if (!f) return null;
       if (f.symName) return f.symName;
@@ -901,13 +903,13 @@ function createProps(deps) {
       return null;
     };
     const resolveKeySym = (symName) => {
-      if (!symName || !ctx || !ctx._symbolTable) return symName || null;
-      const meta = ctx._symbolTable[symName];
+      if (!symName || !symTable) return symName || null;
+      const meta = symTable[symName];
       // Preserve a non-zero split element (e.g. `pointer.split('/').slice(1)`
       // yields elements starting at splitIndex=1) so PoC synthesis knows a
       // leading separator is required; index 0 collapses to the split root.
-      if (meta && meta.parent && ctx._symbolTable[meta.parent] &&
-          ctx._symbolTable[meta.parent].splitRoot) {
+      if (meta && meta.parent && symTable[meta.parent] &&
+          symTable[meta.parent].splitRoot) {
         return (typeof meta.splitIndex === 'number' && meta.splitIndex > 0)
           ? symName
           : meta.parent;
@@ -929,9 +931,9 @@ function createProps(deps) {
       for (let i = 0; i < keyVal.variants.length; i++) {
         const v = keyVal.variants[i];
         const raw = rawSymFromFormula(D.valueFormula(v));
-        if (raw && ctx && ctx._symbolTable) {
-          const m = ctx._symbolTable[raw];
-          if (m && m.parent && ctx._symbolTable[m.parent] && ctx._symbolTable[m.parent].splitRoot) {
+        if (raw && symTable) {
+          const m = symTable[raw];
+          if (m && m.parent && symTable[m.parent] && symTable[m.parent].splitRoot) {
             if (commonSplitRoot === null) { commonSplitRoot = m.parent; allSplit = true; }
             else if (commonSplitRoot !== m.parent) { allSplit = false; commonSplitRoot = ''; }
             const idx = typeof m.splitIndex === 'number' ? m.splitIndex : 0;
@@ -960,12 +962,13 @@ function createProps(deps) {
     // Fallback for loop-widened split/key strings: trace assumptionIds back to
     // the originating source delivery & symbol table entry (e.g. `path.split('.')`).
     const ids = keyVal.assumptionIds;
-    if (ctx && ctx._deliveryByAssumptionId && ctx._symbolTable && ids && ids.length > 0) {
+    const deliveryById = ctx && ctx.symbols && ctx.symbols.deliveryByAssumptionId;
+    if (deliveryById && symTable && ids && ids.length > 0) {
       for (let i = ids.length - 1; i >= 0; i--) {
-        const deliv = ctx._deliveryByAssumptionId[ids[i]];
+        const deliv = deliveryById[ids[i]];
         if (!deliv) continue;
-        for (const symName in ctx._symbolTable) {
-          const m = ctx._symbolTable[symName];
+        for (const symName in symTable) {
+          const m = symTable[symName];
           if (!m || m.parent || m.splitRoot) continue;
           if (deliv.queryParam && m.queryParam === deliv.queryParam && m.delivery === deliv.delivery) {
             return resolveSplitRootForSym(ctx, symName);

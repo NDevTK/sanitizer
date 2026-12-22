@@ -2278,21 +2278,20 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           const rootJd = D.mkJsonDepth(0, 0);
           let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
           if (v && v.formula && v.labels && v.labels.size > 0) {
-            const argSymMeta = (v.formula.symName && ctx._symbolTable)
-              ? ctx._symbolTable[v.formula.symName]
+            const argSymMeta = v.formula.symName
+              ? ctx.symbols.table[v.formula.symName]
               : null;
-            const isVirtualChild = !!(argSymMeta && argSymMeta.parent && ctx._symbolTable &&
-              ctx._symbolTable[argSymMeta.parent] &&
-              (ctx._symbolTable[argSymMeta.parent].splitRoot ||
-               ctx._symbolTable[argSymMeta.parent].jsonRoot ||
-               ctx._symbolTable[argSymMeta.parent].regexRoot));
+            const isVirtualChild = !!(argSymMeta && argSymMeta.parent &&
+              ctx.symbols.table[argSymMeta.parent] &&
+              (ctx.symbols.table[argSymMeta.parent].splitRoot ||
+               ctx.symbols.table[argSymMeta.parent].jsonRoot ||
+               ctx.symbols.table[argSymMeta.parent].regexRoot));
             if (v.formula.symName && !isVirtualChild) {
               out = Object.freeze(Object.assign({}, D.withFormula(out, v.formula), { jsonDecoded: true, jsonDepth: rootJd }));
             } else if (v.formula.expr) {
               const jsonRootName = '__json_' + instr._id + (variantIdx > 0 ? '_' + variantIdx : '');
               const firstLabel = Array.from(v.labels)[0] || 'url';
-              if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
-              ctx._symbolTable[jsonRootName] = {
+              ctx.symbols.table[jsonRootName] = {
                 name: jsonRootName,
                 label: firstLabel,
                 delivery: null,

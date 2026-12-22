@@ -1269,8 +1269,7 @@ function createStringRegexpBuiltins(deps) {
           tv.labels && tv.labels.size > 0) {
         const splitRootName = '__split_' + instr._id;
         const firstLabel = Array.from(tv.labels)[0] || 'url';
-        if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
-        ctx._symbolTable[splitRootName] = {
+        ctx.symbols.table[splitRootName] = {
           name: splitRootName,
           label: firstLabel,
           delivery: null,
@@ -2977,8 +2976,7 @@ function createStringRegexpBuiltins(deps) {
         if (parsedRe && parsedRe.captureCount >= 1) {
           const reRootName = '__re_' + instr._id;
           const firstLabel = Array.from(strVal.labels)[0] || 'url';
-          if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
-          ctx._symbolTable[reRootName] = {
+          ctx.symbols.table[reRootName] = {
             name: reRootName,
             label: firstLabel,
             delivery: null,

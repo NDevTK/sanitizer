@@ -1762,9 +1762,9 @@ function createGetProp(deps, hooks) {
               (typeDesc && typeDesc.sourceScope != null ? typeDesc.sourceScope : 'page'));
             let inheritedCookieKey = null;
             if (desc.delivery === 'cookie' && obj.formula && obj.formula.symName &&
-                ctx._symbolTable && ctx._symbolTable[obj.formula.symName] &&
-                ctx._symbolTable[obj.formula.symName].cookieKey) {
-              inheritedCookieKey = ctx._symbolTable[obj.formula.symName].cookieKey;
+                ctx.symbols.table[obj.formula.symName] &&
+                ctx.symbols.table[obj.formula.symName].cookieKey) {
+              inheritedCookieKey = ctx.symbols.table[obj.formula.symName].cookieKey;
             }
             const propDisc = obj.typeName + '.' + instr.propName +
               (inheritedCookieKey ? ':' + inheritedCookieKey : '');

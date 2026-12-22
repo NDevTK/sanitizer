@@ -954,7 +954,7 @@ function storeCallSummary(args) {
     }
     const tryStoreAlpha = (ac, allowPure, allowFp) => {
       if (!ac || cachedExitDynIdx) return;
-      const symTable = (ctx && ctx._symbolTable) || null;
+      const symTable = (ctx && ctx.symbols && ctx.symbols.table) || null;
       const depCache = new Map();
       const symDepAlpha = (sn) => {
         if (ac.symSet.has(sn)) return true;

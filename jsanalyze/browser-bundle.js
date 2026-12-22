@@ -6714,7 +6714,7 @@ function instanceFor(ctx, base, loc) {
   const pending = [base];
   const order = [];
   const seen = new Set();
-  const table = ctx._symbolTable || null;
+  const table = (ctx.symbols && ctx.symbols.table) || null;
   while (pending.length > 0) {
     const b = pending.pop();
     if (seen.has(b)) continue;
@@ -6784,9 +6784,9 @@ function instanceFor(ctx, base, loc) {
       // Only attach instance children under an instance parent (never push
       // duplicate `@prev:` children onto a non-instance base parent).
       if (copy.parent && copy.parent !== meta.parent && meta.prop != null) {
-        if (!ctx._symChildren) ctx._symChildren = Object.create(null);
-        if (!ctx._symChildren[copy.parent]) ctx._symChildren[copy.parent] = [];
-        const list = ctx._symChildren[copy.parent];
+        const children = ctx.symbols.children;
+        if (!children[copy.parent]) children[copy.parent] = [];
+        const list = children[copy.parent];
         let dup = false;
         for (let ci = 0; ci < list.length; ci++) {
           if (list[ci].name === inst && list[ci].prop === meta.prop) { dup = true; break; }
@@ -65770,6 +65770,16 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     cache: new Map(),
   });
 
+  // Sealed symbolic-source & delivery metadata tables (replaces 6 flat ctx._* fields).
+  const symbols = Object.seal({
+    table: Object.create(null),
+    cache: new Map(),
+    children: Object.create(null),
+    deliveryByLabel: Object.create(null),
+    deliveryByAssumptionId: Object.create(null),
+    originSymsByEvent: Object.create(null),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -65778,6 +65788,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     gens,
     events,
     cjs,
+    symbols,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -65911,12 +65922,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _entryDynIdxKeys: null,
     _entryDynIdxHit: false,
     _sameValRegPairs: null,
-    _symbolTable: Object.create(null),
-    _symCache: new Map(),
-    _symChildren: Object.create(null),
-    _deliveryByLabel: Object.create(null),
-    _deliveryByAssumptionId: Object.create(null),
-    _originSymsByEvent: Object.create(null),
     _calledParamAssumptions: new Set(),
     _calledParamAssumptionIds: Object.create(null),
     _fnMayBe: Object.create(null),
@@ -66174,10 +66179,11 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     trace.taintEscapes.push(esc);
   }
 
-  if (ctx._symbolTable) {
-    for (const name in ctx._symbolTable) {
+  if (ctx.symbols && ctx.symbols.table) {
+    const symTable = ctx.symbols.table;
+    for (const name in symTable) {
       if (trace.symbolTable[name]) continue;
-      const entry = Object.assign({}, ctx._symbolTable[name]);
+      const entry = Object.assign({}, symTable[name]);
       entry.location = remapLocation(entry.location, inlineOrigin);
       if (entry.handlerContext) {
         entry.handlerContext = remapHandlerContext(entry.handlerContext, inlineOrigin);
@@ -66186,13 +66192,14 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     }
   }
 
-  if (ctx._symChildren) {
-    for (const parent in ctx._symChildren) {
+  if (ctx.symbols && ctx.symbols.children) {
+    const symChildren = ctx.symbols.children;
+    for (const parent in symChildren) {
       if (!trace.sourceSchema[parent]) {
         trace.sourceSchema[parent] = [];
       }
       const seen = new Set(trace.sourceSchema[parent].map(c => c.name));
-      for (const c of ctx._symChildren[parent]) {
+      for (const c of symChildren[parent]) {
         if (!seen.has(c.name)) {
           trace.sourceSchema[parent].push(c);
           seen.add(c.name);
@@ -71781,14 +71788,14 @@ function createCast(deps) {
       let keySourceSym = null;
       if (src && src.kind !== D.V.BOTTOM) {
         const unwrapSym = (symName) => {
-          if (!symName || !ctx || !ctx._symbolTable) return symName || null;
+          if (!symName || !ctx || !ctx.symbols) return symName || null;
           let cur = symName;
           const seen = new Set();
           while (cur && !seen.has(cur)) {
             seen.add(cur);
-            const m = ctx._symbolTable[cur];
+            const m = ctx.symbols.table[cur];
             if (m && m.parent && m.prop === '0' && !m.splitRoot &&
-                !(ctx._symbolTable[m.parent] && ctx._symbolTable[m.parent].splitRoot)) {
+                !(ctx.symbols.table[m.parent] && ctx.symbols.table[m.parent].splitRoot)) {
               cur = m.parent;
               continue;
             }
@@ -86558,14 +86565,15 @@ function createProps(deps) {
   }
 
   function resolveSplitRootForSym(ctx, symName) {
-    if (!ctx || !ctx._symbolTable || !symName) return symName;
-    const meta = ctx._symbolTable[symName];
-    if (meta && meta.parent && ctx._symbolTable[meta.parent] && ctx._symbolTable[meta.parent].splitRoot) {
+    const symTable = ctx && ctx.symbols && ctx.symbols.table;
+    if (!symTable || !symName) return symName;
+    const meta = symTable[symName];
+    if (meta && meta.parent && symTable[meta.parent] && symTable[meta.parent].splitRoot) {
       return meta.parent;
     }
     if (meta && meta.splitRoot) return symName;
-    for (const k in ctx._symbolTable) {
-      const m = ctx._symbolTable[k];
+    for (const k in symTable) {
+      const m = symTable[k];
       if (m && m.splitRoot && m.splitSourceSorts && hasOwn(m.splitSourceSorts, symName)) {
         return k;
       }
@@ -86575,6 +86583,7 @@ function createProps(deps) {
 
   function extractWriteKeySymbol(ctx, keyVal) {
     if (!keyVal) return null;
+    const symTable = ctx && ctx.symbols && ctx.symbols.table;
     const rawSymFromFormula = (f) => {
       if (!f) return null;
       if (f.symName) return f.symName;
@@ -86585,13 +86594,13 @@ function createProps(deps) {
       return null;
     };
     const resolveKeySym = (symName) => {
-      if (!symName || !ctx || !ctx._symbolTable) return symName || null;
-      const meta = ctx._symbolTable[symName];
+      if (!symName || !symTable) return symName || null;
+      const meta = symTable[symName];
       // Preserve a non-zero split element (e.g. `pointer.split('/').slice(1)`
       // yields elements starting at splitIndex=1) so PoC synthesis knows a
       // leading separator is required; index 0 collapses to the split root.
-      if (meta && meta.parent && ctx._symbolTable[meta.parent] &&
-          ctx._symbolTable[meta.parent].splitRoot) {
+      if (meta && meta.parent && symTable[meta.parent] &&
+          symTable[meta.parent].splitRoot) {
         return (typeof meta.splitIndex === 'number' && meta.splitIndex > 0)
           ? symName
           : meta.parent;
@@ -86613,9 +86622,9 @@ function createProps(deps) {
       for (let i = 0; i < keyVal.variants.length; i++) {
         const v = keyVal.variants[i];
         const raw = rawSymFromFormula(D.valueFormula(v));
-        if (raw && ctx && ctx._symbolTable) {
-          const m = ctx._symbolTable[raw];
-          if (m && m.parent && ctx._symbolTable[m.parent] && ctx._symbolTable[m.parent].splitRoot) {
+        if (raw && symTable) {
+          const m = symTable[raw];
+          if (m && m.parent && symTable[m.parent] && symTable[m.parent].splitRoot) {
             if (commonSplitRoot === null) { commonSplitRoot = m.parent; allSplit = true; }
             else if (commonSplitRoot !== m.parent) { allSplit = false; commonSplitRoot = ''; }
             const idx = typeof m.splitIndex === 'number' ? m.splitIndex : 0;
@@ -86644,12 +86653,13 @@ function createProps(deps) {
     // Fallback for loop-widened split/key strings: trace assumptionIds back to
     // the originating source delivery & symbol table entry (e.g. `path.split('.')`).
     const ids = keyVal.assumptionIds;
-    if (ctx && ctx._deliveryByAssumptionId && ctx._symbolTable && ids && ids.length > 0) {
+    const deliveryById = ctx && ctx.symbols && ctx.symbols.deliveryByAssumptionId;
+    if (deliveryById && symTable && ids && ids.length > 0) {
       for (let i = ids.length - 1; i >= 0; i--) {
-        const deliv = ctx._deliveryByAssumptionId[ids[i]];
+        const deliv = deliveryById[ids[i]];
         if (!deliv) continue;
-        for (const symName in ctx._symbolTable) {
-          const m = ctx._symbolTable[symName];
+        for (const symName in symTable) {
+          const m = symTable[symName];
           if (!m || m.parent || m.splitRoot) continue;
           if (deliv.queryParam && m.queryParam === deliv.queryParam && m.delivery === deliv.delivery) {
             return resolveSplitRootForSym(ctx, symName);
@@ -87587,7 +87597,7 @@ function createSinks(deps) {
   // inspects the formula can tell which source it represents.
   //
   // Uses ctx.nextSymId for global uniqueness across the analysis
-  // and ctx._symCache as a memoization map keyed by
+  // and ctx.symbols.cache as a memoization map keyed by
   // `loc.pos + ':' + discriminator + ':' + label`. The
   // discriminator distinguishes multiple source reads at the
   // same source position (e.g. the IR builder records both
@@ -87676,7 +87686,7 @@ function createSinks(deps) {
   //
   // Scope is carried by the TypeDB source descriptor's
   // `sourceScope` field and defaulted to `'page'` when absent.
-  // recordSymbol — note in `ctx._symbolTable` where an SMT symbol
+  // recordSymbol — note in `ctx.symbols.table` where an SMT symbol
   // came from: which taint source, which delivery mechanism, and
   // which handler was executing when it was minted.
   //
@@ -87691,9 +87701,8 @@ function createSinks(deps) {
   // facts.
   function recordSymbol(ctx, name, meta) {
     if (!ctx || !name) return;
-    if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
-    if (ctx._symbolTable[name]) return;
-    ctx._symbolTable[name] = Object.assign({
+    if (ctx.symbols.table[name]) return;
+    ctx.symbols.table[name] = Object.assign({
       name,
       fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
       handlerContext: ctx._currentHandlerContext || null,
@@ -87729,7 +87738,6 @@ function createSinks(deps) {
   }
 
   function allocSourceSym(ctx, label, loc, discriminator, sort, scope, meta) {
-    if (!ctx._symCache) ctx._symCache = new Map();
     const disc = discriminator || '';
     const s = sort || 'Int';
     let key;
@@ -87752,11 +87760,11 @@ function createSinks(deps) {
       }
       GEN.noteSourceRead(ctx);
     }
-    let entry = ctx._symCache.get(key);
+    let entry = ctx.symbols.cache.get(key);
     if (entry) return SMT.mkSym(entry.name, entry.sort);
     if (ctx.nextSymId == null) ctx.nextSymId = 1;
     const name = (disc || label) + '_' + (ctx.nextSymId++);
-    ctx._symCache.set(key, { name, sort: s });
+    ctx.symbols.cache.set(key, { name, sort: s });
     const symMeta = Object.assign({
       label, discriminator: disc || label, scope: scope || 'page',
       location: loc,
@@ -87773,9 +87781,8 @@ function createSinks(deps) {
       GEN.markCurrent(ctx, name);
       const oc = ctx.typeDB && ctx.typeDB.originChecks;
       if (oc && symMeta.delivery && symMeta.delivery === oc.originDelivery) {
-        if (!ctx._originSymsByEvent) ctx._originSymsByEvent = Object.create(null);
-        if (!ctx._originSymsByEvent[eventKey]) ctx._originSymsByEvent[eventKey] = [];
-        ctx._originSymsByEvent[eventKey].push(name);
+        if (!ctx.symbols.originSymsByEvent[eventKey]) ctx.symbols.originSymsByEvent[eventKey] = [];
+        ctx.symbols.originSymsByEvent[eventKey].push(name);
       }
     }
     recordSymbol(ctx, name, symMeta);
@@ -87798,7 +87805,6 @@ function createSinks(deps) {
   // MessageEvent.data.action distinct from
   // MessageEvent.data.payload across sites.
   function allocChildSym(ctx, fullName, parentName, prop, scope, meta) {
-    if (!ctx._symCache) ctx._symCache = new Map();
     // A field of a STORED per-invocation value (an instance symbol, see
     // src/generations.js) is the instance, at the same location, of the
     // corresponding field of the base symbol. Unwind iteratively.
@@ -87830,15 +87836,15 @@ function createSinks(deps) {
     const key = 'child:' + parentName + '::' + prop +
       (scope === 'call' ? ':call' : '') +
       (GEN.isMutatedSym(ctx, parentName) ? '@site:' + (ctx._curInstrId != null ? ctx._curInstrId : '?') : '');
-    let entry = ctx._symCache.get(key);
+    let entry = ctx.symbols.cache.get(key);
     if (entry) return wrapInstanceSym(SMT.mkSym(entry.name, entry.sort));
     if (ctx.nextSymId == null) ctx.nextSymId = 1;
     const name = fullName + '_' + (ctx.nextSymId++);
     const sort = 'String';
-    ctx._symCache.set(key, { name, sort });
+    ctx.symbols.cache.set(key, { name, sort });
     recordSymChild(ctx, parentName, name, prop);
     GEN.noteFieldSymbol(ctx, parentName, prop, name);
-    const parentMeta = (ctx._symbolTable && ctx._symbolTable[parentName]) || null;
+    const parentMeta = ctx.symbols.table[parentName] || null;
     // Fields of a per-invocation value are per-invocation; so are the
     // pieces a virtual decoder (split / regex / JSON) cuts out of one.
     let perInvocation = GEN.isCurrent(ctx, parentName);
@@ -87874,9 +87880,8 @@ function createSinks(deps) {
   // that lets a flat Z3 witness be regrouped into the nested
   // object the attacker must deliver.
   function recordSymChild(ctx, parentName, childName, prop) {
-    if (!ctx._symChildren) ctx._symChildren = Object.create(null);
-    if (!ctx._symChildren[parentName]) ctx._symChildren[parentName] = [];
-    const list = ctx._symChildren[parentName];
+    if (!ctx.symbols.children[parentName]) ctx.symbols.children[parentName] = [];
+    const list = ctx.symbols.children[parentName];
     // Dedup per (parent, prop) — two reads of the same field at
     // the same program point produce one child entry.
     for (const c of list) {
@@ -87889,11 +87894,10 @@ function createSinks(deps) {
   // allocated by allocSourceSym so child-sym allocation inherits
   // it. Scope is stored implicitly in the cache entry via the
   // key shape (see allocSourceSym). We scan the cache entries
-  // to find a match; `_symCache` is small so the O(n) cost is
+  // to find a match; `ctx.symbols.cache` is small so the O(n) cost is
   // fine per-read.
   function parentScopeFromSym(ctx, symName) {
-    if (!ctx._symCache) return 'page';
-    for (const [key, entry] of ctx._symCache) {
+    for (const [key, entry] of ctx.symbols.cache) {
       if (entry.name === symName) {
         // 'page' keys are `label:disc`; 'call' keys are
         // `label:disc@fn:<id>`.
@@ -87910,11 +87914,9 @@ function createSinks(deps) {
   // optional query parameter name, and optional `{ storageKey, cookieKey }`.
   function recordSourceDelivery(ctx, label, delivery, assumptionId, queryParam, extra) {
     if (!ctx || !label || !delivery) return;
-    if (!ctx._deliveryByLabel) ctx._deliveryByLabel = Object.create(null);
-    ctx._deliveryByLabel[label] = delivery;
+    ctx.symbols.deliveryByLabel[label] = delivery;
     if (assumptionId != null) {
-      if (!ctx._deliveryByAssumptionId) ctx._deliveryByAssumptionId = Object.create(null);
-      ctx._deliveryByAssumptionId[assumptionId] = {
+      ctx.symbols.deliveryByAssumptionId[assumptionId] = {
         label,
         delivery,
         queryParam: queryParam || null,
@@ -87930,8 +87932,8 @@ function createSinks(deps) {
   // declared delivery — the reproducer will fall back to a
   // placeholder comment.
   function sourceDeliveryForLabel(ctx, label) {
-    if (!ctx || !label || !ctx._deliveryByLabel) return null;
-    return ctx._deliveryByLabel[label] || null;
+    if (!ctx || !label || !ctx.symbols) return null;
+    return ctx.symbols.deliveryByLabel[label] || null;
   }
 
   const _tagByTypeMemo = new WeakMap();
@@ -88147,7 +88149,7 @@ function createSinks(deps) {
   // message data and the delivery code of the sender-origin property).
   function isFromTrustedOrigin(ctx, value) {
     const oc = ctx.typeDB && ctx.typeDB.originChecks;
-    if (!oc || !ctx.currentPath || !ctx._originSymsByEvent || !ctx._symbolTable) return false;
+    if (!oc || !ctx.currentPath) return false;
     const variants = D.disjunctVariants(value);
     let any = false;
     for (let i = 0; i < variants.length; i++) {
@@ -88160,7 +88162,7 @@ function createSinks(deps) {
       const events = messageEventsOf(ctx, f, oc);
       if (!events || events.size === 0) return false;
       for (const ev of events) {
-        const originSyms = ctx._originSymsByEvent[ev];
+        const originSyms = ctx.symbols.originSymsByEvent[ev];
         if (!originSyms || !pathEntailsTrustedOrigin(ctx, ctx.currentPath, originSyms)) return false;
       }
     }
@@ -88170,7 +88172,7 @@ function createSinks(deps) {
   // The events whose data the symbols of `formula` denote; null when a
   // symbol is not (current-invocation) message data.
   function messageEventsOf(ctx, formula, oc) {
-    const table = ctx._symbolTable;
+    const table = ctx.symbols.table;
     const events = new Set();
     const seen = new Set();
     const work = [];
@@ -88213,7 +88215,7 @@ function createSinks(deps) {
           /^[a-z][a-z0-9+.-]*:\/\/[^\/?#\s@\\]+$/i.test(n.lit);
       }
       if (n.sym !== undefined && n.piped) {
-        const meta = ctx._symbolTable[SMT._internals.unquoteName('|' + n.sym + '|')];
+        const meta = ctx.symbols.table[SMT._internals.unquoteName('|' + n.sym + '|')];
         const self = ctx.typeDB.originChecks.selfOrigin || [];
         if (!meta) return false;
         for (let i = 0; i < self.length; i++) {
@@ -88278,17 +88280,17 @@ function createSinks(deps) {
         deliveriesByLabel[lbl].push({ delivery: deliv, queryParam: qp, storageKey: sk, cookieKey: ck });
       }
     }
-    if (vf && vf.sorts && ctx._symbolTable) {
+    if (vf && vf.sorts) {
       for (const symName in vf.sorts) {
-        const meta = ctx._symbolTable[symName];
+        const meta = ctx.symbols.table[symName];
         if (meta && meta.label && meta.delivery) {
           addLabelDelivery(meta.label, meta.delivery, meta.queryParam || null, meta.storageKey || null, meta.cookieKey || null);
         }
       }
     }
-    if (value.assumptionIds && ctx._deliveryByAssumptionId) {
+    if (value.assumptionIds) {
       for (let i = 0; i < value.assumptionIds.length; i++) {
-        const rec = ctx._deliveryByAssumptionId[value.assumptionIds[i]];
+        const rec = ctx.symbols.deliveryByAssumptionId[value.assumptionIds[i]];
         if (rec && rec.label && rec.delivery) {
           addLabelDelivery(rec.label, rec.delivery, rec.queryParam || null, rec.storageKey || null, rec.cookieKey || null);
         }
@@ -92855,9 +92857,9 @@ function createArrayBuiltins(deps) {
               if (hasOwn(info.fields, String(sRaw))) {
                 const startEl = info.fields[String(sRaw)];
                 const startSym = startEl && startEl.formula && startEl.formula.symName;
-                const startMeta = startSym && ctx && ctx._symbolTable && ctx._symbolTable[startSym];
-                if (startMeta && startMeta.parent && ctx._symbolTable[startMeta.parent] &&
-                    ctx._symbolTable[startMeta.parent].splitRoot &&
+                const startMeta = startSym && ctx && ctx.symbols && ctx.symbols.table[startSym];
+                if (startMeta && startMeta.parent && ctx.symbols.table[startMeta.parent] &&
+                    ctx.symbols.table[startMeta.parent].splitRoot &&
                     typeof startMeta.splitIndex === 'number' && startMeta.splitIndex > 0) {
                   if (sliceElem.kind === D.V.DISJUNCT && Array.isArray(sliceElem.variants)) {
                     const tagged = sliceElem.variants.map((vv) =>
@@ -98844,21 +98846,20 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           const rootJd = D.mkJsonDepth(0, 0);
           let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
           if (v && v.formula && v.labels && v.labels.size > 0) {
-            const argSymMeta = (v.formula.symName && ctx._symbolTable)
-              ? ctx._symbolTable[v.formula.symName]
+            const argSymMeta = v.formula.symName
+              ? ctx.symbols.table[v.formula.symName]
               : null;
-            const isVirtualChild = !!(argSymMeta && argSymMeta.parent && ctx._symbolTable &&
-              ctx._symbolTable[argSymMeta.parent] &&
-              (ctx._symbolTable[argSymMeta.parent].splitRoot ||
-               ctx._symbolTable[argSymMeta.parent].jsonRoot ||
-               ctx._symbolTable[argSymMeta.parent].regexRoot));
+            const isVirtualChild = !!(argSymMeta && argSymMeta.parent &&
+              ctx.symbols.table[argSymMeta.parent] &&
+              (ctx.symbols.table[argSymMeta.parent].splitRoot ||
+               ctx.symbols.table[argSymMeta.parent].jsonRoot ||
+               ctx.symbols.table[argSymMeta.parent].regexRoot));
             if (v.formula.symName && !isVirtualChild) {
               out = Object.freeze(Object.assign({}, D.withFormula(out, v.formula), { jsonDecoded: true, jsonDepth: rootJd }));
             } else if (v.formula.expr) {
               const jsonRootName = '__json_' + instr._id + (variantIdx > 0 ? '_' + variantIdx : '');
               const firstLabel = Array.from(v.labels)[0] || 'url';
-              if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
-              ctx._symbolTable[jsonRootName] = {
+              ctx.symbols.table[jsonRootName] = {
                 name: jsonRootName,
                 label: firstLabel,
                 delivery: null,
@@ -101680,14 +101681,14 @@ function createObjectBuiltins(deps) {
               }
             }
             const unwrapKeySym = (symName) => {
-              if (!symName || !ctx || !ctx._symbolTable) return symName || null;
+              if (!symName || !ctx || !ctx.symbols) return symName || null;
               let cur = symName;
               const seen = new Set();
               while (cur && !seen.has(cur)) {
                 seen.add(cur);
-                const sm = ctx._symbolTable[cur];
+                const sm = ctx.symbols.table[cur];
                 if (sm && sm.parent && sm.prop === '0' && !sm.splitRoot &&
-                    !(ctx._symbolTable[sm.parent] && ctx._symbolTable[sm.parent].splitRoot)) {
+                    !(ctx.symbols.table[sm.parent] && ctx.symbols.table[sm.parent].splitRoot)) {
                   cur = sm.parent;
                   continue;
                 }
@@ -105864,8 +105865,7 @@ function createStringRegexpBuiltins(deps) {
           tv.labels && tv.labels.size > 0) {
         const splitRootName = '__split_' + instr._id;
         const firstLabel = Array.from(tv.labels)[0] || 'url';
-        if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
-        ctx._symbolTable[splitRootName] = {
+        ctx.symbols.table[splitRootName] = {
           name: splitRootName,
           label: firstLabel,
           delivery: null,
@@ -107572,8 +107572,7 @@ function createStringRegexpBuiltins(deps) {
         if (parsedRe && parsedRe.captureCount >= 1) {
           const reRootName = '__re_' + instr._id;
           const firstLabel = Array.from(strVal.labels)[0] || 'url';
-          if (!ctx._symbolTable) ctx._symbolTable = Object.create(null);
-          ctx._symbolTable[reRootName] = {
+          ctx.symbols.table[reRootName] = {
             name: reRootName,
             label: firstLabel,
             delivery: null,
@@ -107861,8 +107860,8 @@ function isSafeBaseUrlArg(ctx, baseArg) {
     if (baseArg.sanitizedFor && (baseArg.sanitizedFor.has('url') || baseArg.sanitizedFor.has('navigation'))) {
       return true;
     }
-    if (baseArg.formula && baseArg.formula.symName && ctx && ctx._symbolTable) {
-      const meta = ctx._symbolTable[baseArg.formula.symName];
+    if (baseArg.formula && baseArg.formula.symName && ctx && ctx.symbols) {
+      const meta = ctx.symbols.table[baseArg.formula.symName];
       if (meta && ((meta.typeName === 'Location' && (meta.prop === 'origin' || meta.prop === 'href')) ||
           (meta.typeName === 'Window' && meta.prop === 'origin'))) {
         return true;
@@ -109755,7 +109754,7 @@ function createAlphaCanonBuilders(args) {
     }
     for (const sn of conflictedSyms) unconstrainedSet.delete(sn);
     if (unconstrainedSet.size === 0) return null;
-    const symTable = (ctx && ctx._symbolTable) || null;
+    const symTable = (ctx && ctx.symbols && ctx.symbols.table) || null;
     const clsCache = new Map();
     const symRootClass = (sn) => {
       const hit = clsCache.get(sn);
@@ -121354,7 +121353,7 @@ function storeCallSummary(args) {
     }
     const tryStoreAlpha = (ac, allowPure, allowFp) => {
       if (!ac || cachedExitDynIdx) return;
-      const symTable = (ctx && ctx._symbolTable) || null;
+      const symTable = (ctx && ctx.symbols && ctx.symbols.table) || null;
       const depCache = new Map();
       const symDepAlpha = (sn) => {
         if (ac.symSet.has(sn)) return true;
@@ -127073,9 +127072,9 @@ function createGetProp(deps, hooks) {
               (typeDesc && typeDesc.sourceScope != null ? typeDesc.sourceScope : 'page'));
             let inheritedCookieKey = null;
             if (desc.delivery === 'cookie' && obj.formula && obj.formula.symName &&
-                ctx._symbolTable && ctx._symbolTable[obj.formula.symName] &&
-                ctx._symbolTable[obj.formula.symName].cookieKey) {
-              inheritedCookieKey = ctx._symbolTable[obj.formula.symName].cookieKey;
+                ctx.symbols.table[obj.formula.symName] &&
+                ctx.symbols.table[obj.formula.symName].cookieKey) {
+              inheritedCookieKey = ctx.symbols.table[obj.formula.symName].cookieKey;
             }
             const propDisc = obj.typeName + '.' + instr.propName +
               (inheritedCookieKey ? ':' + inheritedCookieKey : '');

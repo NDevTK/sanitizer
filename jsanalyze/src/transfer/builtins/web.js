@@ -27,8 +27,8 @@ function isSafeBaseUrlArg(ctx, baseArg) {
     if (baseArg.sanitizedFor && (baseArg.sanitizedFor.has('url') || baseArg.sanitizedFor.has('navigation'))) {
       return true;
     }
-    if (baseArg.formula && baseArg.formula.symName && ctx && ctx._symbolTable) {
-      const meta = ctx._symbolTable[baseArg.formula.symName];
+    if (baseArg.formula && baseArg.formula.symName && ctx && ctx.symbols) {
+      const meta = ctx.symbols.table[baseArg.formula.symName];
       if (meta && ((meta.typeName === 'Location' && (meta.prop === 'origin' || meta.prop === 'href')) ||
           (meta.typeName === 'Window' && meta.prop === 'origin'))) {
         return true;

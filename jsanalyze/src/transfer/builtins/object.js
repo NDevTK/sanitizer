@@ -2131,14 +2131,14 @@ function createObjectBuiltins(deps) {
               }
             }
             const unwrapKeySym = (symName) => {
-              if (!symName || !ctx || !ctx._symbolTable) return symName || null;
+              if (!symName || !ctx || !ctx.symbols) return symName || null;
               let cur = symName;
               const seen = new Set();
               while (cur && !seen.has(cur)) {
                 seen.add(cur);
-                const sm = ctx._symbolTable[cur];
+                const sm = ctx.symbols.table[cur];
                 if (sm && sm.parent && sm.prop === '0' && !sm.splitRoot &&
-                    !(ctx._symbolTable[sm.parent] && ctx._symbolTable[sm.parent].splitRoot)) {
+                    !(ctx.symbols.table[sm.parent] && ctx.symbols.table[sm.parent].splitRoot)) {
                   cur = sm.parent;
                   continue;
                 }

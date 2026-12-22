@@ -455,7 +455,7 @@ function createAlphaCanonBuilders(args) {
     }
     for (const sn of conflictedSyms) unconstrainedSet.delete(sn);
     if (unconstrainedSet.size === 0) return null;
-    const symTable = (ctx && ctx._symbolTable) || null;
+    const symTable = (ctx && ctx.symbols && ctx.symbols.table) || null;
     const clsCache = new Map();
     const symRootClass = (sn) => {
       const hit = clsCache.get(sn);

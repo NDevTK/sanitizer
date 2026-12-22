@@ -874,6 +874,16 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     cache: new Map(),
   });
 
+  // Sealed symbolic-source & delivery metadata tables (replaces 6 flat ctx._* fields).
+  const symbols = Object.seal({
+    table: Object.create(null),
+    cache: new Map(),
+    children: Object.create(null),
+    deliveryByLabel: Object.create(null),
+    deliveryByAssumptionId: Object.create(null),
+    originSymsByEvent: Object.create(null),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -882,6 +892,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     gens,
     events,
     cjs,
+    symbols,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -1015,12 +1026,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _entryDynIdxKeys: null,
     _entryDynIdxHit: false,
     _sameValRegPairs: null,
-    _symbolTable: Object.create(null),
-    _symCache: new Map(),
-    _symChildren: Object.create(null),
-    _deliveryByLabel: Object.create(null),
-    _deliveryByAssumptionId: Object.create(null),
-    _originSymsByEvent: Object.create(null),
     _calledParamAssumptions: new Set(),
     _calledParamAssumptionIds: Object.create(null),
     _fnMayBe: Object.create(null),

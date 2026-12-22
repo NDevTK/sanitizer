@@ -2164,9 +2164,9 @@ function createArrayBuiltins(deps) {
               if (hasOwn(info.fields, String(sRaw))) {
                 const startEl = info.fields[String(sRaw)];
                 const startSym = startEl && startEl.formula && startEl.formula.symName;
-                const startMeta = startSym && ctx && ctx._symbolTable && ctx._symbolTable[startSym];
-                if (startMeta && startMeta.parent && ctx._symbolTable[startMeta.parent] &&
-                    ctx._symbolTable[startMeta.parent].splitRoot &&
+                const startMeta = startSym && ctx && ctx.symbols && ctx.symbols.table[startSym];
+                if (startMeta && startMeta.parent && ctx.symbols.table[startMeta.parent] &&
+                    ctx.symbols.table[startMeta.parent].splitRoot &&
                     typeof startMeta.splitIndex === 'number' && startMeta.splitIndex > 0) {
                   if (sliceElem.kind === D.V.DISJUNCT && Array.isArray(sliceElem.variants)) {
                     const tagged = sliceElem.variants.map((vv) =>

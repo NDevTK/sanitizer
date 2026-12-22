@@ -200,10 +200,11 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     trace.taintEscapes.push(esc);
   }
 
-  if (ctx._symbolTable) {
-    for (const name in ctx._symbolTable) {
+  if (ctx.symbols && ctx.symbols.table) {
+    const symTable = ctx.symbols.table;
+    for (const name in symTable) {
       if (trace.symbolTable[name]) continue;
-      const entry = Object.assign({}, ctx._symbolTable[name]);
+      const entry = Object.assign({}, symTable[name]);
       entry.location = remapLocation(entry.location, inlineOrigin);
       if (entry.handlerContext) {
         entry.handlerContext = remapHandlerContext(entry.handlerContext, inlineOrigin);
@@ -212,13 +213,14 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     }
   }
 
-  if (ctx._symChildren) {
-    for (const parent in ctx._symChildren) {
+  if (ctx.symbols && ctx.symbols.children) {
+    const symChildren = ctx.symbols.children;
+    for (const parent in symChildren) {
       if (!trace.sourceSchema[parent]) {
         trace.sourceSchema[parent] = [];
       }
       const seen = new Set(trace.sourceSchema[parent].map(c => c.name));
-      for (const c of ctx._symChildren[parent]) {
+      for (const c of symChildren[parent]) {
         if (!seen.has(c.name)) {
           trace.sourceSchema[parent].push(c);
           seen.add(c.name);

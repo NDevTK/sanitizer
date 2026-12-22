@@ -1069,14 +1069,14 @@ function createCast(deps) {
       let keySourceSym = null;
       if (src && src.kind !== D.V.BOTTOM) {
         const unwrapSym = (symName) => {
-          if (!symName || !ctx || !ctx._symbolTable) return symName || null;
+          if (!symName || !ctx || !ctx.symbols) return symName || null;
           let cur = symName;
           const seen = new Set();
           while (cur && !seen.has(cur)) {
             seen.add(cur);
-            const m = ctx._symbolTable[cur];
+            const m = ctx.symbols.table[cur];
             if (m && m.parent && m.prop === '0' && !m.splitRoot &&
-                !(ctx._symbolTable[m.parent] && ctx._symbolTable[m.parent].splitRoot)) {
+                !(ctx.symbols.table[m.parent] && ctx.symbols.table[m.parent].splitRoot)) {
               cur = m.parent;
               continue;
             }

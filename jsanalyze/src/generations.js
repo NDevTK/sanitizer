@@ -98,7 +98,7 @@ function instanceFor(ctx, base, loc) {
   const pending = [base];
   const order = [];
   const seen = new Set();
-  const table = ctx._symbolTable || null;
+  const table = (ctx.symbols && ctx.symbols.table) || null;
   while (pending.length > 0) {
     const b = pending.pop();
     if (seen.has(b)) continue;
@@ -168,9 +168,9 @@ function instanceFor(ctx, base, loc) {
       // Only attach instance children under an instance parent (never push
       // duplicate `@prev:` children onto a non-instance base parent).
       if (copy.parent && copy.parent !== meta.parent && meta.prop != null) {
-        if (!ctx._symChildren) ctx._symChildren = Object.create(null);
-        if (!ctx._symChildren[copy.parent]) ctx._symChildren[copy.parent] = [];
-        const list = ctx._symChildren[copy.parent];
+        const children = ctx.symbols.children;
+        if (!children[copy.parent]) children[copy.parent] = [];
+        const list = children[copy.parent];
         let dup = false;
         for (let ci = 0; ci < list.length; ci++) {
           if (list[ci].name === inst && list[ci].prop === meta.prop) { dup = true; break; }
