@@ -17,6 +17,7 @@
 const { analyze } = require('../src/index.js');
 const { buildModule } = require('../src/ir.js');
 const { analyseFunction } = require('../src/worklist.js');
+const { createAnalysisContext } = require('../src/pipeline/context.js');
 const { AssumptionTracker } = require('../src/assumptions.js');
 const D = require('../src/domain.js');
 const TDB = require('../src/default-typedb.js');
@@ -87,12 +88,12 @@ const tests = [
         'function id(x) { return x + "x"; }' +
         'var a = id("a"); var b = id("a"); var c = id("a");',
         'test.js');
-      const ctx = {
-        module, assumptions: new AssumptionTracker(), typeDB: TDB,
-        nextObjId: 0, taintFlows: [], nextFlowId: 1,
-        accept: null,
-        innerHtmlAssignments: [], calls: [], stringLiterals: [], domMutations: [],
-      };
+      const ctx = createAnalysisContext(
+        module,
+        { typeDB: TDB },
+        { assumptions: new AssumptionTracker(), accept: null },
+        analyseFunction
+      );
       return analyseFunction(module, module.top, D.createState(), ctx).then(() => {
         const fn = module.functions.find(f => f.name === 'id');
         assertEqual(fn._summaryCache.size, 1,
@@ -107,12 +108,12 @@ const tests = [
         'function id(x) { return x + "x"; }' +
         'var a = id("a"); var b = id("a"); var c = id("a");',
         'test.js');
-      const ctx = {
-        module, assumptions: new AssumptionTracker(), typeDB: TDB,
-        nextObjId: 0, taintFlows: [], nextFlowId: 1,
-        accept: new Set(allExcept('summary-reused')),
-        innerHtmlAssignments: [], calls: [], stringLiterals: [], domMutations: [],
-      };
+      const ctx = createAnalysisContext(
+        module,
+        { typeDB: TDB },
+        { assumptions: new AssumptionTracker(), accept: new Set(allExcept('summary-reused')) },
+        analyseFunction
+      );
       return analyseFunction(module, module.top, D.createState(), ctx).then(() => {
         const fn = module.functions.find(f => f.name === 'id');
         // Cache is empty because the engine never consults

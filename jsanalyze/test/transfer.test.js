@@ -1,6 +1,7 @@
 'use strict';
 
 const { computeBinOp, evalJsBinOp, applyInstruction } = require('../src/transfer.js');
+const { createAnalysisContext } = require('../src/pipeline/context.js');
 const D = require('../src/domain.js');
 const { AssumptionTracker } = require('../src/assumptions.js');
 const { OP } = require('../src/ir.js');
@@ -11,13 +12,12 @@ function ctx() {
     sourceMap: new Map(),
     name: 'test',
   };
-  return {
+  return createAnalysisContext(
     module,
-    assumptions: new AssumptionTracker(),
-    typeDB: null,
-    nextObjId: 0,
-    onCall: null,
-  };
+    { typeDB: null },
+    { assumptions: new AssumptionTracker(), accept: null },
+    null
+  );
 }
 
 const tests = [

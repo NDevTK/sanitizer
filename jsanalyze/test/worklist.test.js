@@ -2,6 +2,7 @@
 
 const { buildModule } = require('../src/ir.js');
 const { analyseFunction } = require('../src/worklist.js');
+const { createAnalysisContext } = require('../src/pipeline/context.js');
 const { AssumptionTracker } = require('../src/assumptions.js');
 const D = require('../src/domain.js');
 const { overlayEntries } = require('../src/domain.js');
@@ -9,13 +10,12 @@ const { assert, assertEqual } = require('./run.js');
 
 async function analyse(source) {
   const module = buildModule(source, 'test.js');
-  const ctx = {
+  const ctx = createAnalysisContext(
     module,
-    assumptions: new AssumptionTracker(),
-    typeDB: null,
-    nextObjId: 0,
-    onCall: null,
-  };
+    { typeDB: null },
+    { assumptions: new AssumptionTracker(), accept: null },
+    analyseFunction
+  );
   const initial = D.createState();
   const result = await analyseFunction(module, module.top, initial, ctx);
   return { module, ctx, result };

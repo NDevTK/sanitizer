@@ -29,6 +29,7 @@ const TDB = require('../src/default-typedb.js');
 const D = require('../src/domain.js');
 const { buildModule } = require('../src/ir.js');
 const { analyseFunction } = require('../src/worklist.js');
+const { createAnalysisContext } = require('../src/pipeline/context.js');
 const { AssumptionTracker } = require('../src/assumptions.js');
 const { assert, assertEqual } = require('./run.js');
 
@@ -37,14 +38,12 @@ const { assert, assertEqual } = require('./run.js');
 // C3 summary cache).
 async function walk(src) {
   const module = buildModule(src, 'test.js');
-  const ctx = {
+  const ctx = createAnalysisContext(
     module,
-    assumptions: new AssumptionTracker(),
-    typeDB: TDB,
-    nextObjId: 0,
-    taintFlows: [],
-    nextFlowId: 1,
-  };
+    { typeDB: TDB },
+    { assumptions: new AssumptionTracker(), accept: null },
+    analyseFunction
+  );
   await analyseFunction(module, module.top, D.createState(), ctx);
   return { module, ctx };
 }

@@ -65688,7 +65688,7 @@ function finalizeProfilerStats(profiler, budget, trace) {
  */
 function createAnalysisContext(module, options, env, analyseFunction) {
   const watchers = (options && options.watchers) || null;
-  const typeDB = (options && options.typeDB) || DEFAULT_TYPEDB;
+  const typeDB = (options && options.typeDB !== undefined) ? options.typeDB : DEFAULT_TYPEDB;
   const taintEnabled = !options || options.taint !== false;
   const signal = (env && env.signal) || (options && options.signal) || null;
   const budget = (env && env.budget) || null;
