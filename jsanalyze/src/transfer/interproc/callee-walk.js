@@ -78,16 +78,16 @@ async function runCalleeWalkAndFixpoint(args) {
     }
     return {
       bpTouched: !!ctx._builtinProtoTouched,
-      opaqueMeta: !!ctx._opaqueMetaMutated,
-      opaqueNonEnum: !!ctx._opaqueNonEnumMutated,
-      opaqueToStringTag: !!ctx._opaqueToStringTagMutated,
-      opaqueArrayNonIdx: !!ctx._opaqueArrayNonIdxMutated,
-      opaqueArraySparse: !!ctx._opaqueArraySparseMutated,
-      opaqueJsonProp: !!ctx._opaqueJsonPropMutated,
-      opaqueJsonTree: !!ctx._opaqueJsonTreeMutated,
-      opaqueJsonOrProto: !!ctx._opaqueJsonOrProtoMutated,
-      jsonEscIds: ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.size > 0 ? new Set(ctx._jsonEscapedObjIds) : null,
-      jsonProtoEscIds: ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.size > 0 ? new Set(ctx._jsonOrProtoEscapedObjIds) : null,
+      opaqueMeta: !!ctx.opaque.metaMutated,
+      opaqueNonEnum: !!ctx.opaque.nonEnumMutated,
+      opaqueToStringTag: !!ctx.opaque.toStringTagMutated,
+      opaqueArrayNonIdx: !!ctx.opaque.arrayNonIdxMutated,
+      opaqueArraySparse: !!ctx.opaque.arraySparseMutated,
+      opaqueJsonProp: !!ctx.opaque.jsonPropMutated,
+      opaqueJsonTree: !!ctx.opaque.jsonTreeMutated,
+      opaqueJsonOrProto: !!ctx.opaque.jsonOrProtoMutated,
+      jsonEscIds: ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0 ? new Set(ctx.opaque.jsonEscapedObjIds) : null,
+      jsonProtoEscIds: ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.size > 0 ? new Set(ctx.opaque.jsonOrProtoEscapedObjIds) : null,
       pwLens,
     };
   };

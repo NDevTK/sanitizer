@@ -143,9 +143,9 @@ function createGetIndex(deps, hooks) {
           if (ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
             ctx._entryDynIdxHit = true;
           }
-          // `_opaqueMetaMutated` is flow-insensitive and may have been set
+          // `ctx.opaque.metaMutated` is flow-insensitive and may have been set
           // after the entry was made: JSON-opaque coverage no longer holds.
-          if (ctx._opaqueMetaMutated && dynEntry.coveredObjIds &&
+          if (ctx.opaque.metaMutated && dynEntry.coveredObjIds &&
               (dynEntry.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
                dynEntry.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) {
             dynEntry = null;
@@ -530,7 +530,7 @@ function createGetIndex(deps, hooks) {
       if (ovs.length === 0) return outState;
       const isFnJpPure = (v) => !!(v && v.kind === D.V.OPAQUE && v.jsonOrProto &&
         v.typeName === 'Function' && !v.domCell && !(v.typeNames && v.typeNames.size > 1) &&
-        !(ctx && ctx._opaqueMetaMutated));
+        !(ctx && ctx.opaque.metaMutated));
       for (let oi = 0; oi < ovs.length; oi++) {
         const ov = ovs[oi];
         if (!ov || ov.kind === D.V.BOTTOM) continue;
@@ -609,7 +609,7 @@ function createGetIndex(deps, hooks) {
         }
         if (v.kind === D.V.BOUND_METHOD) return 'bm:' + boundMethodCellKey(v);
         if (v.kind === D.V.OPAQUE && v.jsonOrProto && v.typeName === 'Function' &&
-            !v.domCell && !(v.typeNames && v.typeNames.size > 1) && !(ctx && ctx._opaqueMetaMutated)) {
+            !v.domCell && !(v.typeNames && v.typeNames.size > 1) && !(ctx && ctx.opaque.metaMutated)) {
           return 'fn:jp';
         }
         if (isJsonOpaqueCovered(ctx, v)) return D.OPAQUE_JSON_COV_ID;
@@ -706,7 +706,7 @@ function createGetIndex(deps, hooks) {
         : (obj && obj.kind === D.V.OPAQUE && obj.typeName && hasOwn(D.DYN_IDX_STD_CTORS, obj.typeName) ? ('ctor:' + obj.typeName)
           : (obj && obj.kind === D.V.BOUND_METHOD ? ('bm:' + boundMethodCellKey(obj))
             : ((obj && obj.kind === D.V.OPAQUE && obj.jsonOrProto && obj.typeName === 'Function' &&
-                !obj.domCell && !(obj.typeNames && obj.typeNames.size > 1) && !(ctx && ctx._opaqueMetaMutated)) ? 'fn:jp'
+                !obj.domCell && !(obj.typeNames && obj.typeNames.size > 1) && !(ctx && ctx.opaque.metaMutated)) ? 'fn:jp'
               : (isJsonOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_COV_ID
                 : (isJsonOrProtoOpaqueCovered(ctx, obj) ? D.OPAQUE_JSON_OR_PROTO_COV_ID : null))))))
       : null;
@@ -740,7 +740,7 @@ function createGetIndex(deps, hooks) {
     return !!(v && v.kind === D.V.OPAQUE && v.jsonDecoded && !v.domCell &&
       !(v.typeNames && v.typeNames.size > 1) &&
       (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array') &&
-      !(ctx && ctx._opaqueMetaMutated));
+      !(ctx && ctx.opaque.metaMutated));
   }
 
   // A `jsonOrProto` opaque receiver whose pure reads a `dynIdx` entry may cover
@@ -749,7 +749,7 @@ function createGetIndex(deps, hooks) {
     return !!(v && v.kind === D.V.OPAQUE && v.jsonOrProto && !v.jsonDecoded && !v.domCell &&
       !(v.typeNames && v.typeNames.size > 1) &&
       (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array' || v.typeName === 'Function') &&
-      !(ctx && ctx._opaqueMetaMutated));
+      !(ctx && ctx.opaque.metaMutated));
   }
 
   // Resolve a computed index read against a single (non-disjunct)
@@ -1127,7 +1127,7 @@ function createGetIndex(deps, hooks) {
             // intervening `delete` or opaque metadata mutation), only user-added
             // enumerable properties on the prototype (or its chain if not
             // `ownKeyOf`) can be read.
-            const bpIsEnumKey = !bpChainHasDeleted && !(ctx && ctx._opaqueMetaMutated) &&
+            const bpIsEnumKey = !bpChainHasDeleted && !(ctx && ctx.opaque.metaMutated) &&
               bpKeyVars.length > 0 &&
               bpKeyVars.every((kv) => !!(kv && kv.forInOf && (
                 kv.forInOf.has(obj.objId) || (bpRecvRefTok && kv.forInOf.has(bpRecvRefTok))
@@ -1195,7 +1195,7 @@ function createGetIndex(deps, hooks) {
                 (arrProtoCell.symbolGetters && hasOwn(arrProtoCell.symbolGetters, 'unscopables')) ||
                 D.cellMeta(arrProtoCell, 'anySymbol')
               ));
-              const unscopExtra = (!(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonOrProtoMutated)) && !arrUnscopOverridden)
+              const unscopExtra = (!(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)) && !arrUnscopOverridden)
                 ? { notArray: true, jsonOrProto: true }
                 : { notArray: true };
               out.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Object', loc), unscopExtra)));
@@ -1837,7 +1837,7 @@ function createGetIndex(deps, hooks) {
                 if (pc.proto !== undefined && pc.proto !== null && pc.proto !== 'builtin:Object.prototype') return false;
                 return true;
               };
-              if (!keyMayBeSym && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+              if (!keyMayBeSym && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
                   valueStaysInJsonClosure(state, protoOpaqueAcc, false) &&
                   isCleanBpForJsonProto('builtin:Object.prototype') &&
                   isCleanBpForJsonProto('builtin:Array.prototype')) {
@@ -1967,7 +1967,7 @@ function createGetIndex(deps, hooks) {
       // propLookupForVariant identically to dotted access.
       const forInKeyProvesOwnOnJson = (keyStr) => {
         if (!obj.jsonDecoded || obj.domCell ||
-            (ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated))) return false;
+            (ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) return false;
         if (obj.typeName && obj.typeName !== 'Object' && obj.typeName !== 'Array') return false;
         const candProtos = obj.typeName === 'Array'
           ? ['builtin:Array.prototype', 'builtin:Object.prototype']
@@ -2019,7 +2019,7 @@ function createGetIndex(deps, hooks) {
           isOwnKey = true;
         }
         if (!isOwnKey && obj.jsonDecoded && obj.typeName === 'Array' && !obj.domCell &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArraySparseMutated)) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated)) &&
             /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < 4294967295 &&
             instr && instr.object != null && key && key.kind !== D.V.BOTTOM) {
           const sTok = resolveSummaryArrRegToken(ctx, instr.object);
@@ -2039,7 +2039,7 @@ function createGetIndex(deps, hooks) {
         const oneOfOwnKey = !!(recvRefTokOneOf && key.ownKeyOf && key.ownKeyOf.has(recvRefTokOneOf));
         const oneOfForIn = !oneOfOwnKey && !!(recvRefTokOneOf && key.forInOf && key.forInOf.has(recvRefTokOneOf));
         const sTokOneOf = (obj.jsonDecoded && obj.typeName === 'Array' && !obj.domCell &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArraySparseMutated)) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated)) &&
             instr && instr.object != null)
           ? resolveSummaryArrRegToken(ctx, instr.object)
           : null;
@@ -2138,7 +2138,7 @@ function createGetIndex(deps, hooks) {
         let isOwnKey = !!(recvRefTok && key && key.kind !== D.V.BOTTOM &&
           D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(recvRefTok)));
         if (!isOwnKey && obj.typeName === 'Array' && !obj.domCell &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArraySparseMutated)) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated)) &&
             instr && instr.object != null && key && key.kind !== D.V.BOTTOM) {
           const sTok = resolveSummaryArrRegToken(ctx, instr.object);
           if (sTok && D.disjunctVariants(key).every(kv => kv && kv.inBoundsOf && inBoundsSetMatchesToken(ctx, kv.inBoundsOf, sTok))) {
@@ -2151,16 +2151,16 @@ function createGetIndex(deps, hooks) {
         return D.setReg(state, instr.dest, elem);
       }
       if (obj.elemTypes && obj.typeName === 'Array' && !elemType &&
-          !(ctx && ctx._opaqueMetaMutated) && key && key.kind !== D.V.BOTTOM &&
+          !(ctx && ctx.opaque.metaMutated) && key && key.kind !== D.V.BOTTOM &&
           (key.kind === D.V.INTERVAL || (key.kind === D.V.OPAQUE && key.typeName === 'Number'))) {
         const parts = obj.elemTypes.split('|');
         const nextJdE = nextJsonDepthForRead(ctx, state, obj, false);
         const outVars = [];
         for (let pi = 0; pi < parts.length; pi++) {
           let v = D.opaque(obj.assumptionIds, parts[pi], loc, obj.labels);
-          if (obj.jsonDecoded && !(ctx && ctx._opaqueJsonPropMutated)) {
+          if (obj.jsonDecoded && !(ctx && ctx.opaque.jsonPropMutated)) {
             v = Object.freeze(Object.assign({}, v, nextJdE !== null ? { jsonDecoded: true, jsonDepth: nextJdE } : { jsonDecoded: true }));
-          } else if ((obj.jsonDecoded || obj.jsonOrProto) && !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+          } else if ((obj.jsonDecoded || obj.jsonOrProto) && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
             v = Object.freeze(Object.assign({}, v, { jsonOrProto: true }));
           }
           outVars.push(v);
@@ -2181,7 +2181,7 @@ function createGetIndex(deps, hooks) {
         let keyIsStrictOwnJson = !!(recvRefTok && key && key.kind !== D.V.BOTTOM &&
           D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(recvRefTok)));
         if (!keyIsStrictOwnJson && obj.jsonDecoded && obj.typeName === 'Array' && !obj.domCell &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArraySparseMutated)) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated)) &&
             instr && instr.object != null && key && key.kind !== D.V.BOTTOM) {
           const sTokIdx = resolveSummaryArrRegToken(ctx, instr.object);
           if (sTokIdx && D.disjunctVariants(key).every(kv => kv && kv.inBoundsOf && inBoundsSetMatchesToken(ctx, kv.inBoundsOf, sTokIdx))) {
@@ -2216,29 +2216,29 @@ function createGetIndex(deps, hooks) {
             allCandProtosEmpty = false;
           }
         }
-        const keyIsForInRaw = !!(obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) && recvRefTok && key && key.kind !== D.V.BOTTOM &&
+        const keyIsForInRaw = !!(obj.jsonDecoded && !(ctx && ctx.opaque.metaMutated) && recvRefTok && key && key.kind !== D.V.BOTTOM &&
           D.disjunctVariants(key).every(kv => kv && kv.forInOf && kv.forInOf.has(recvRefTok)));
-        const keyIsNumRaw = !!(obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+        const keyIsNumRaw = !!(obj.jsonDecoded && !(ctx && ctx.opaque.metaMutated) &&
           key && key.kind !== D.V.BOTTOM && (
           key.kind === D.V.INTERVAL ||
           (key.kind === D.V.OPAQUE && key.typeName === 'Number')
         ));
         const keyIsForInJsonClean = keyIsForInRaw && allCandProtosEmpty;
         const keyIsNumJsonClean = keyIsNumRaw && allCandProtosEmpty;
-        const keyOwnOrNumShape = !!(obj.jsonDecoded && !(ctx && ctx._opaqueMetaMutated) &&
+        const keyOwnOrNumShape = !!(obj.jsonDecoded && !(ctx && ctx.opaque.metaMutated) &&
           key && key.kind !== D.V.BOTTOM && (
           keyIsStrictOwnJson ||
           keyIsForInJsonClean ||
           keyIsNumJsonClean
         ));
-        const keyIsOwnOrNum = keyOwnOrNumShape && !(ctx && ctx._opaqueJsonPropMutated);
+        const keyIsOwnOrNum = keyOwnOrNumShape && !(ctx && ctx.opaque.jsonPropMutated);
         if (keyIsOwnOrNum) {
           const nextJdK = nextJsonDepthForRead(ctx, state, obj, keyIsStrictOwnJson || keyIsForInJsonClean || keyIsNumJsonClean);
           fallbackVal = Object.freeze(Object.assign({}, fallbackVal, nextJdK !== null ? { jsonDecoded: true, jsonDepth: nextJdK } : { jsonDecoded: true }));
         } else if ((keyOwnOrNumShape || (keyIsForInRaw &&
             protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', true, false) &&
             protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', true, false))) &&
-            !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+            !(ctx && ctx.opaque.jsonOrProtoMutated)) {
           fallbackVal = Object.freeze(Object.assign({}, fallbackVal, { jsonOrProto: true }));
         } else {
           // ECMA-262 §25.5.1 + §10.1.8: for a clean JSON-decoded receiver with
@@ -2264,7 +2264,7 @@ function createGetIndex(deps, hooks) {
               if (kv.kind === D.V.ONE_OF) return Array.isArray(kv.values) && kv.values.every(x => typeof x !== 'symbol');
               if (kv.kind === D.V.INTERVAL || kv.kind === D.V.STR_PATTERN) return true;
               if (kv.kind === D.V.OPAQUE) {
-                if (kv.jsonDecoded || (kv.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) return true;
+                if (kv.jsonDecoded || (kv.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) return true;
                 if (kv.typeNames && kv.typeNames.size > 0) {
                   for (const tn of kv.typeNames) if (!isNonSymPrimTypeName(tn)) return false;
                   return true;
@@ -2273,7 +2273,7 @@ function createGetIndex(deps, hooks) {
               }
               return false;
             }));
-          if (obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+          if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
               (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array') &&
               keyNoSym && !obj.domCell) {
             const candTypes = candTypesJ;
@@ -2393,7 +2393,7 @@ function createGetIndex(deps, hooks) {
               return D.setReg(state, instr.dest, flushDirectIndexOut(ctx, key, outJ));
             }
           }
-          if (!(ctx && ctx._opaqueJsonOrProtoMutated) &&
+          if (!(ctx && ctx.opaque.jsonOrProtoMutated) &&
               (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array' || obj.typeName === 'Function') &&
               key && key.kind !== D.V.BOTTOM &&
               !D.disjunctVariants(key).some(kv => kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol') &&
@@ -2443,10 +2443,10 @@ function createGetIndex(deps, hooks) {
           const ctorHasDeleted = !!((gc && D.cellMeta(gc, 'hasDeletedProp')) ||
             (fpc && D.cellMeta(fpc, 'hasDeletedProp')) ||
             (opc && D.cellMeta(opc, 'hasDeletedProp')));
-          const ctorIsOwnKey = !ctorHasDeleted && !(ctx && ctx._opaqueMetaMutated) &&
+          const ctorIsOwnKey = !ctorHasDeleted && !(ctx && ctx.opaque.metaMutated) &&
             !!ctorRecvRefTok && ctorKeyVars.length > 0 &&
             ctorKeyVars.every((kv) => !!(kv && kv.ownKeyOf && kv.ownKeyOf.has(ctorRecvRefTok)));
-          const ctorIsEnumKey = !ctorHasDeleted && !(ctx && ctx._opaqueMetaMutated) &&
+          const ctorIsEnumKey = !ctorHasDeleted && !(ctx && ctx.opaque.metaMutated) &&
             !!ctorRecvRefTok && ctorKeyVars.length > 0 &&
             ctorKeyVars.every((kv) => !!(kv && kv.forInOf && kv.forInOf.has(ctorRecvRefTok)));
           const ctorCellHasDynOrFields = (c) => !!(c && (
@@ -2613,7 +2613,7 @@ function createGetIndex(deps, hooks) {
       // `Function.prototype`, `Object.prototype`, or `dom:__untracked_writes__['Function']`.
       if (obj.jsonOrProto && obj.typeName === 'Function' && !obj.domCell &&
           !(obj.typeNames && obj.typeNames.size > 1) &&
-          !(ctx && ctx._opaqueMetaMutated) && !elemType) {
+          !(ctx && ctx.opaque.metaMutated) && !elemType) {
         const fpc = state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
         const opc = state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
         const cellHasOpaqueAccessFn = (c) => !!(c && (

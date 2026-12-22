@@ -3888,9 +3888,9 @@ function createArrayBuiltins(deps) {
   async function handleOpaqueIter(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (ctx && tv && tv.kind === D.V.OPAQUE && PROXY_ARRAY_MUTATE_METHODS.has(m) &&
         (tv.jsonDecoded || !tv.typeName || tv.typeName === 'Array' || tv.typeName === 'Object')) {
-      ctx._opaqueJsonTreeMutated = true;
+      ctx.opaque.jsonTreeMutated = true;
       if (m === 'pop' || m === 'shift' || m === 'splice' || m === 'unshift' || m === 'push') {
-        ctx._opaqueArraySparseMutated = true;
+        ctx.opaque.arraySparseMutated = true;
       }
     }
     // ECMA-262 §23.1.3.26 `Array.prototype.slice` invoked generically via `.call()` on
@@ -3908,9 +3908,9 @@ function createArrayBuiltins(deps) {
           if (tv.labels && tv.labels.size > 0) {
             out = D.withSanitizedFor(out, TF.propagate('substring', TF.factsOfValue(tv)));
           }
-          if (tv.jsonDecoded && !(ctx && ctx._opaqueJsonPropMutated)) {
+          if (tv.jsonDecoded && !(ctx && ctx.opaque.jsonPropMutated)) {
             out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
-          } else if (tv.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+          } else if (tv.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
             out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
           }
           return { state, value: out };
@@ -3920,7 +3920,7 @@ function createArrayBuiltins(deps) {
         // jsonOrProto closure (no Proxy / Symbol.isConcatSpreadable getters),
         // concat has no side effects and yields a plain Array preserving labels
         // and JSON / jsonOrProto closure.
-        if (!(ctx && (ctx._builtinProtoTouched || ctx._opaqueMetaMutated)) &&
+        if (!(ctx && (ctx._builtinProtoTouched || ctx.opaque.metaMutated)) &&
             effectiveArgs.every(av => valueStaysInJsonClosure(state, av, true))) {
           let labels = tv.labels || D.EMPTY_LABELS;
           let ids = tv.assumptionIds ? tv.assumptionIds.slice() : [];
@@ -3937,10 +3937,10 @@ function createArrayBuiltins(deps) {
             }
           }
           let out = D.opaque(ids, 'Array', loc, labels);
-          if (tv.jsonDecoded && !(ctx && ctx._opaqueJsonPropMutated) &&
+          if (tv.jsonDecoded && !(ctx && ctx.opaque.jsonPropMutated) &&
               effectiveArgs.every(av => valueStaysInJsonClosure(state, av, false))) {
             out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
-          } else if ((tv.jsonDecoded || tv.jsonOrProto) && !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+          } else if ((tv.jsonDecoded || tv.jsonOrProto) && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
             out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
           }
           return { state, value: out };
@@ -3959,7 +3959,7 @@ function createArrayBuiltins(deps) {
     if ((m === 'forEach' || m === 'map' || m === 'flatMap' || m === 'filter' ||
          m === 'find' || m === 'findLast' || m === 'findIndex' || m === 'findLastIndex' ||
          m === 'some' || m === 'every' || m === 'reduce' || m === 'reduceRight') &&
-        !(ctx && ctx._builtinProtoTouched) && !(ctx && ctx._opaqueMetaMutated)) {
+        !(ctx && ctx._builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
       if ((tv.kind === D.V.CONCRETE && (tv.value === null || typeof tv.value !== 'object')) ||
           tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN ||
           (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
@@ -3986,7 +3986,7 @@ function createArrayBuiltins(deps) {
           (tv.typeName === 'String' || tv.typeName === 'Number' || tv.typeName === 'Boolean' ||
            tv.typeName === 'BigInt' || tv.typeName === 'Symbol' || tv.typeName === 'Function' ||
            (ctx.typeDB && dbType(ctx.typeDB, tv.typeName)))) {
-        if (!(ctx && ctx._builtinProtoTouched) && !(ctx && ctx._opaqueMetaMutated)) {
+        if (!(ctx && ctx._builtinProtoTouched) && !(ctx && ctx.opaque.metaMutated)) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
         return null;
@@ -4012,7 +4012,7 @@ function createArrayBuiltins(deps) {
           }
         }
         let idxVal = D.interval(0, Infinity, loc, undefined, true);
-        if (tv.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated)) &&
+        if (tv.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated)) &&
             resolveOwnKeyRefToken && instr && instr.thisArg != null) {
           const ownTok = resolveOwnKeyRefToken(ctx, state, instr.thisArg, false);
           if (ownTok) {
@@ -4105,7 +4105,7 @@ function createArrayBuiltins(deps) {
         const isFilterOrFind = m === 'filter' || m === 'find' || m === 'findLast';
         let predCanNarrow = (m === 'some' || m === 'every' || isFilterOrFind) &&
           tv.kind === D.V.OPAQUE && tv.typeName === 'Array' &&
-          !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated));
+          !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated));
         const wantPredTruth = m === 'every' || isFilterOrFind;
         const prevInLoopOArr = ctx._inLoopBlock;
         ctx._inLoopBlock = true;
@@ -4230,7 +4230,7 @@ function createArrayBuiltins(deps) {
         // refine the receiver's `elemTypes` on the truthy (`every`) / falsy (`some`) split.
         if ((m === 'every' || m === 'some') && predCanNarrow && predElemAcc &&
             (state.heap === preIterHeap || D.overlaysDelta(state.heap, preIterHeap).keys.size === 0) &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated)) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated)) &&
             instr && instr.thisArg != null && D.getReg(state, instr.thisArg) === tv) {
           const narrowed = extractNarrowedElemTypes(predElemAcc);
           if (narrowed && narrowed.length > 0) {

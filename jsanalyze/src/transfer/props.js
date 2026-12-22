@@ -635,7 +635,7 @@ function createProps(deps) {
       if (pc.symbolGetters && (hasOwn(pc.symbolGetters, 'toPrimitive') || hasOwn(pc.symbolGetters, 'any'))) return false;
       return true;
     };
-    const jsonClosureClean = !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonOrProtoMutated)) &&
+    const jsonClosureClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)) &&
       protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
       protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
       protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
@@ -697,7 +697,7 @@ function createProps(deps) {
 
   function protoOpaqueReadValue(ctx, state, po, loc, isSymKey) {
     const poVars = po ? D.disjunctVariants(po) : [];
-    if (!isSymKey && poVars.length > 0 && !(ctx && ctx._opaqueMetaMutated)) {
+    if (!isSymKey && poVars.length > 0 && !(ctx && ctx.opaque.metaMutated)) {
       const fpc = state && state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
       const opc = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
       const badAcc = (c) => !!(c && (
@@ -773,7 +773,7 @@ function createProps(deps) {
       }
     }
     const base = D.opaque((po && po.assumptionIds) || [], null, loc, po && po.labels);
-    if (!isSymKey && po && !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+    if (!isSymKey && po && !(ctx && ctx.opaque.jsonOrProtoMutated) &&
         valueStaysInJsonClosure(state, po, true) &&
         protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
         protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
@@ -1226,7 +1226,7 @@ function createProps(deps) {
             const isStdJsonOwner = owner === 'Object' || owner === 'Array' || owner === 'Function' ||
               owner === 'String' || owner === 'Number' || owner === 'Boolean';
             let sv = D.opaque([], null, loc);
-            if (isStdJsonOwner && targetMap === 'fields' && !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+            if (isStdJsonOwner && targetMap === 'fields' && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
               sv = Object.freeze(Object.assign({}, sv, { jsonOrProto: true }));
             }
             parts.push(sv);

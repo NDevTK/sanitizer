@@ -287,7 +287,7 @@ function refineObjectKeysArgNonEmpty(st, defs, arrReg, blocks, db, ctx) {
   if (srcReg == null) return st;
   const srcVal = D.getReg(st, srcReg);
   if (!srcVal || srcVal.kind === D.V.BOTTOM) return st;
-  const noOpaqueMut = !(ctx && ctx._opaqueMetaMutated);
+  const noOpaqueMut = !(ctx && ctx.opaque.metaMutated);
   const isZeroEnumPrim = (x) =>
     x === null || x === undefined || typeof x === 'number' || typeof x === 'boolean' ||
     typeof x === 'symbol' || typeof x === 'bigint' || x === '';
@@ -876,7 +876,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       const hasDenseArrayVar = singleDenseForBounds || (!!summaryTok && D.disjunctVariants(arrV).some((av) => {
         if (!av) return false;
         if (av.kind === D.V.OPAQUE && av.typeName === 'Array' && av.jsonDecoded && !av.domCell &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArraySparseMutated))) {
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated))) {
           return true;
         }
         if (av.kind !== D.V.OBJECT || !av.objId) return false;

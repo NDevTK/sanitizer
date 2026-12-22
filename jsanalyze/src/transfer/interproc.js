@@ -1892,7 +1892,7 @@ function createInterproc(deps) {
     }
     let retVal = D.opaque(chain, null, loc, reached.labels);
     if (effCallee && effCallee.kind === D.V.OPAQUE && effCallee.jsonOrProto &&
-        !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+        !(ctx && ctx.opaque.jsonOrProtoMutated) &&
         (!effThis || valueStaysInJsonClosure(state, effThis, true)) &&
         effArgs.every(av => valueStaysInJsonClosure(state, av, true)) &&
         protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&

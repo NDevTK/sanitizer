@@ -355,7 +355,7 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
         hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Boolean.prototype')) ||
         (includeFn && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Function.prototype')))
       ));
-      const opaqueTagClean = !(ctx && ctx._opaqueToStringTagMutated);
+      const opaqueTagClean = !(ctx && ctx.opaque.toStringTagMutated);
       const narrowToStringAtom = (vv) => {
         if (!vv || vv.kind === D.V.BOTTOM) return vv;
         const tag = exactObjectToStringTag(state, vv, ctx);
@@ -425,7 +425,7 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
                 continue;
               }
               if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
-                  !(ctx && ctx._opaqueMetaMutated)) {
+                  !(ctx && ctx.opaque.metaMutated)) {
                 if (!vv.notArray) keepArr = true;
                 anyChanged = true;
                 continue;
@@ -502,7 +502,7 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
               return Object.freeze(Object.assign({}, vv, { notArray: true }));
             }
           } else if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
-                     !(ctx && ctx._opaqueMetaMutated)) {
+                     !(ctx && ctx.opaque.metaMutated)) {
             // ECMA-262 §25.5.1 + §20.1.3.6: a reviver-free JSON.parse plain Object
             // has [[Prototype]] = Object.prototype and no Symbol.toStringTag, so
             // Object.prototype.toString.call(v) !== "[object Object]" excludes plain

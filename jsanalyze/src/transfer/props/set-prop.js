@@ -346,9 +346,9 @@ function createSetProp(deps, hooks) {
           const isNoopToStringTag = propName === 'toStringTag' &&
             (isSelfTagRestore || (val && val.kind === D.V.CONCRETE && val.value === undefined));
           if (mayBeJsonTarget && !isNoopToStringTag) {
-            ctx._opaqueMetaMutated = true;
+            ctx.opaque.metaMutated = true;
             if (propName === 'any' || propName === 'toStringTag') {
-              ctx._opaqueToStringTagMutated = true;
+              ctx.opaque.toStringTagMutated = true;
             }
           }
         }
@@ -1138,28 +1138,28 @@ function createSetProp(deps, hooks) {
           const protoCustomWrite = propName === '__proto__' && propKind !== 'symbol' &&
             valueCanIntroduceCustomProto(newState, val);
           if (protoCustomWrite || isSymWrite) {
-            if (!ctx._opaqueMetaMutated && ctx.profiler) {
+            if (!ctx.opaque.metaMutated && ctx.profiler) {
               profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, variant, propName, propKind === 'symbol' ? 'symbol-write' : 'proto-write');
             }
-            ctx._opaqueMetaMutated = true;
+            ctx.opaque.metaMutated = true;
           }
           if (isToStringTagSymWrite || protoCustomWrite) {
-            if (!ctx._opaqueToStringTagMutated && ctx.profiler) {
+            if (!ctx.opaque.toStringTagMutated && ctx.profiler) {
               profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, variant, propName, propKind === 'symbol' ? 'symbol-write' : 'proto-write');
             }
-            ctx._opaqueToStringTagMutated = true;
+            ctx.opaque.toStringTagMutated = true;
           }
           const isArrIdxProp = /^(?:0|[1-9]\d*)$/.test(propName) && Number(propName) < 4294967295;
           if (mayBeArrTarget && propKind !== 'symbol' &&
               (arrProtoChanged || (propName !== '__proto__' && !isArrIdxProp))) {
-            if (!ctx._opaqueArrayNonIdxMutated && ctx.profiler) {
+            if (!ctx.opaque.arrayNonIdxMutated && ctx.profiler) {
               profilerRecordPrecisionEvent(ctx.profiler, 'opaqueArrayNonIdxMutated', loc, variant, propName, 'set-prop');
             }
-            ctx._opaqueArrayNonIdxMutated = true;
+            ctx.opaque.arrayNonIdxMutated = true;
           }
           const mayBeSparseArrTarget = !variant.notArray && (!variant.typeName || variant.typeName === 'Object' || variant.typeName === 'Array');
           if (mayBeSparseArrTarget && propKind !== 'symbol' && (propName === 'length' || isArrIdxProp)) {
-            ctx._opaqueArraySparseMutated = true;
+            ctx.opaque.arraySparseMutated = true;
           }
           if (propKind !== 'symbol') {
             noteOpaquePropWrite(ctx, newState, val, loc, variant, propName);
@@ -1592,8 +1592,8 @@ function createSetProp(deps, hooks) {
 
   function registerJsonEscapedObjs(ctx, state, seen, pure) {
     if (!ctx || !seen || seen.size === 0) return;
-    const idSet = pure ? ctx._jsonEscapedObjIds : ctx._jsonOrProtoEscapedObjIds;
-    const lastMap = pure ? ctx._jsonEscapedLastCell : ctx._jsonOrProtoEscapedLastCell;
+    const idSet = pure ? ctx.opaque.jsonEscapedObjIds : ctx.opaque.jsonOrProtoEscapedObjIds;
+    const lastMap = pure ? ctx.opaque.jsonEscapedLastCell : ctx.opaque.jsonOrProtoEscapedLastCell;
     if (!idSet || !lastMap) return;
     for (const oid of seen) {
       if (typeof oid !== 'string' || oid.startsWith('builtin:')) continue;
@@ -1607,30 +1607,30 @@ function createSetProp(deps, hooks) {
 
   function verifyJsonEscapedHeapCells(ctx, state, loc) {
     if (!ctx || !state || !state.heap) return;
-    const pureSet = ctx._jsonEscapedObjIds;
-    const protoSet = ctx._jsonOrProtoEscapedObjIds;
-    const checkPure = !!(pureSet && pureSet.size > 0 && (!ctx._opaqueJsonPropMutated || !ctx._opaqueMetaMutated || !ctx._opaqueToStringTagMutated));
-    const checkProto = !!(protoSet && protoSet.size > 0 && (!ctx._opaqueJsonOrProtoMutated || !ctx._opaqueMetaMutated || !ctx._opaqueToStringTagMutated));
+    const pureSet = ctx.opaque.jsonEscapedObjIds;
+    const protoSet = ctx.opaque.jsonOrProtoEscapedObjIds;
+    const checkPure = !!(pureSet && pureSet.size > 0 && (!ctx.opaque.jsonPropMutated || !ctx.opaque.metaMutated || !ctx.opaque.toStringTagMutated));
+    const checkProto = !!(protoSet && protoSet.size > 0 && (!ctx.opaque.jsonOrProtoMutated || !ctx.opaque.metaMutated || !ctx.opaque.toStringTagMutated));
     if (!checkPure && !checkProto) return;
     if (checkPure) {
-      const lastMap = ctx._jsonEscapedLastCell;
+      const lastMap = ctx.opaque.jsonEscapedLastCell;
       for (const oid of Array.from(pureSet)) {
         const cur = D.overlayGet(state.heap, oid);
         if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
-        if (!ctx._opaqueMetaMutated && cellViolatesOpaqueMeta(state, cur)) {
-          ctx._opaqueMetaMutated = true;
+        if (!ctx.opaque.metaMutated && cellViolatesOpaqueMeta(state, cur)) {
+          ctx.opaque.metaMutated = true;
           if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, oid, null, 'json-escaped-cell');
         }
-        if (!ctx._opaqueToStringTagMutated && cellViolatesToStringTag(state, cur)) {
-          ctx._opaqueToStringTagMutated = true;
+        if (!ctx.opaque.toStringTagMutated && cellViolatesToStringTag(state, cur)) {
+          ctx.opaque.toStringTagMutated = true;
           if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, oid, null, 'json-escaped-cell');
         }
-        if (!ctx._opaqueJsonPropMutated) {
+        if (!ctx.opaque.jsonPropMutated) {
           const newlySeen = new Set();
           if (valueStaysInJsonClosure(state, D.objectRef(oid, null, null), false, newlySeen)) {
             registerJsonEscapedObjs(ctx, state, newlySeen, true);
           } else {
-            ctx._opaqueJsonPropMutated = true;
+            ctx.opaque.jsonPropMutated = true;
             if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropMutated', loc, oid, null, 'json-escaped-cell');
           }
         }
@@ -1638,24 +1638,24 @@ function createSetProp(deps, hooks) {
       }
     }
     if (checkProto) {
-      const lastMap = ctx._jsonOrProtoEscapedLastCell;
+      const lastMap = ctx.opaque.jsonOrProtoEscapedLastCell;
       for (const oid of Array.from(protoSet)) {
         const cur = D.overlayGet(state.heap, oid);
         if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
-        if (!ctx._opaqueMetaMutated && cellViolatesOpaqueMeta(state, cur)) {
-          ctx._opaqueMetaMutated = true;
+        if (!ctx.opaque.metaMutated && cellViolatesOpaqueMeta(state, cur)) {
+          ctx.opaque.metaMutated = true;
           if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, oid, null, 'json-or-proto-escaped-cell');
         }
-        if (!ctx._opaqueToStringTagMutated && cellViolatesToStringTag(state, cur)) {
-          ctx._opaqueToStringTagMutated = true;
+        if (!ctx.opaque.toStringTagMutated && cellViolatesToStringTag(state, cur)) {
+          ctx.opaque.toStringTagMutated = true;
           if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, oid, null, 'json-or-proto-escaped-cell');
         }
-        if (!ctx._opaqueJsonOrProtoMutated) {
+        if (!ctx.opaque.jsonOrProtoMutated) {
           const newlySeen = new Set();
           if (valueStaysInJsonClosure(state, D.objectRef(oid, null, null), true, newlySeen)) {
             registerJsonEscapedObjs(ctx, state, newlySeen, false);
           } else {
-            ctx._opaqueJsonOrProtoMutated = true;
+            ctx.opaque.jsonOrProtoMutated = true;
             if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, oid, null, 'json-or-proto-escaped-cell');
           }
         }
@@ -1767,7 +1767,7 @@ function createSetProp(deps, hooks) {
   function nextJsonDepthForRead(ctx, state, obj, isStrictOwn) {
     const jd = obj && obj.jsonDecoded ? obj.jsonDepth : null;
     if (!jd || typeof jd.lo !== 'number' || typeof jd.hi !== 'number') return null;
-    if (ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueJsonTreeMutated)) return null;
+    if (ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.jsonTreeMutated)) return null;
     const maxD = D.JSON_DEPTH_MAX;
     const nextLo = jd.lo >= maxD ? maxD : jd.lo + 1;
     const nextHi = (jd.hi === Infinity || jd.hi >= maxD - 1) ? Infinity : jd.hi + 1;
@@ -1785,25 +1785,25 @@ function createSetProp(deps, hooks) {
     const tgtMayBeJson = !(targetVal && targetVal.kind === D.V.OPAQUE &&
       targetVal.typeName === 'Function' && !targetVal.jsonDecoded &&
       !(targetVal.typeNames && targetVal.typeNames.size > 1));
-    if (tgtMayBeJson && !ctx._opaqueJsonTreeMutated && valCouldBeJsonObj(val)) {
-      ctx._opaqueJsonTreeMutated = true;
+    if (tgtMayBeJson && !ctx.opaque.jsonTreeMutated && valCouldBeJsonObj(val)) {
+      ctx.opaque.jsonTreeMutated = true;
     }
-    if (ctx._opaqueJsonPropMutated && ctx._opaqueJsonOrProtoMutated) return;
-    if (tgtMayBeJson && !ctx._opaqueJsonPropMutated) {
+    if (ctx.opaque.jsonPropMutated && ctx.opaque.jsonOrProtoMutated) return;
+    if (tgtMayBeJson && !ctx.opaque.jsonPropMutated) {
       const seenPure = new Set();
       if (valueStaysInJsonClosure(state, val, false, seenPure)) {
         registerJsonEscapedObjs(ctx, state, seenPure, true);
       } else {
-        ctx._opaqueJsonPropMutated = true;
+        ctx.opaque.jsonPropMutated = true;
         if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropMutated', loc, targetVal, keyVal, val);
       }
     }
-    if (!ctx._opaqueJsonOrProtoMutated) {
+    if (!ctx.opaque.jsonOrProtoMutated) {
       const seenProto = new Set();
       if (valueStaysInJsonClosure(state, val, true, seenProto)) {
         registerJsonEscapedObjs(ctx, state, seenProto, false);
       } else {
-        ctx._opaqueJsonOrProtoMutated = true;
+        ctx.opaque.jsonOrProtoMutated = true;
         if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, targetVal, keyVal, val);
       }
     }
@@ -1891,22 +1891,22 @@ function createSetProp(deps, hooks) {
       const protoCustomDynWrite = isProtoDynWrite && valueCanIntroduceCustomProto(state, val);
       const protoCustomTagDynWrite = isProtoDynWrite && valueCanIntroduceCustomProto(state, val, null, true);
       if (protoCustomDynWrite || isSymDynWrite) {
-        if (!ctx._opaqueMetaMutated && ctx.profiler) {
+        if (!ctx.opaque.metaMutated && ctx.profiler) {
           profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, variant, key, 'dyn-write');
         }
-        ctx._opaqueMetaMutated = true;
+        ctx.opaque.metaMutated = true;
       }
       if (isToStringTagDynWrite || protoCustomTagDynWrite) {
-        if (!ctx._opaqueToStringTagMutated && ctx.profiler) {
+        if (!ctx.opaque.toStringTagMutated && ctx.profiler) {
           profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, variant, key, 'dyn-write');
         }
-        ctx._opaqueToStringTagMutated = true;
+        ctx.opaque.toStringTagMutated = true;
       }
       if (mayBeArrTarget && (arrProtoChanged || !isCanonArrIdxKey(key))) {
-        if (!ctx._opaqueArrayNonIdxMutated && ctx.profiler) {
+        if (!ctx.opaque.arrayNonIdxMutated && ctx.profiler) {
           profilerRecordPrecisionEvent(ctx.profiler, 'opaqueArrayNonIdxMutated', loc, variant, key, 'dyn-write');
         }
-        ctx._opaqueArrayNonIdxMutated = true;
+        ctx.opaque.arrayNonIdxMutated = true;
       }
       const mayBeSparseArrTarget = !variant.notArray && (!variant.typeName || variant.typeName === 'Object' || variant.typeName === 'Array');
       if (mayBeSparseArrTarget) {
@@ -1932,7 +1932,7 @@ function createSetProp(deps, hooks) {
           if (kv.kind === D.V.OPAQUE && (kv.typeName === 'Boolean' || kv.typeName === 'Symbol')) return false;
           return true;
         });
-        if (keyCouldBeLenOrIdx) ctx._opaqueArraySparseMutated = true;
+        if (keyCouldBeLenOrIdx) ctx.opaque.arraySparseMutated = true;
       }
       noteOpaquePropWrite(ctx, state, val, loc, variant, key);
     }

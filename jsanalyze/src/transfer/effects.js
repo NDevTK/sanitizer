@@ -448,9 +448,9 @@ function snapshotEpochs(ctx) {
   const promiseEpoch = hasPromiseBoxes ? (ctx._promiseEpoch || 0) : 0;
   const flowEmitCount = ctx._flowEmitCount || 0;
   const builtinProtoTouched = !!ctx._builtinProtoTouched;
-  const opaqueNonEnumMutated = !!ctx._opaqueNonEnumMutated;
-  const opaqueArraySparseMutated = !!ctx._opaqueArraySparseMutated;
-  const opaqueJsonTreeMutated = !!ctx._opaqueJsonTreeMutated;
+  const opaqueNonEnumMutated = !!ctx.opaque.nonEnumMutated;
+  const opaqueArraySparseMutated = !!ctx.opaque.arraySparseMutated;
+  const opaqueJsonTreeMutated = !!ctx.opaque.jsonTreeMutated;
   const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
   const tmRef = ctx._tamperedMethodNames || null;

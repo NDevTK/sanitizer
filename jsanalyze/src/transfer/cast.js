@@ -951,7 +951,7 @@ function createCast(deps) {
               cellWork.push(vv.objId);
             }
           } else if (vv.kind === D.V.OPAQUE && vv.jsonDecoded && vv.typeName === 'Array' &&
-              !(ctx && ctx._opaqueArrayNonIdxMutated)) {
+              !(ctx && ctx.opaque.arrayNonIdxMutated)) {
             sawAnyObj = true;
             sawJsonArray = true;
           } else if (!(vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined))) {
@@ -1044,7 +1044,7 @@ function createCast(deps) {
               if (sv.typeName === 'String' || sv.typeName === 'Number' ||
                   sv.typeName === 'Boolean' || sv.typeName === 'Symbol' ||
                   sv.typeName === 'BigInt') return true;
-              return !!(sv.jsonDecoded && !(ctx && ctx._opaqueMetaMutated));
+              return !!(sv.jsonDecoded && !(ctx && ctx.opaque.metaMutated));
             }
             return false;
           });

@@ -314,7 +314,7 @@ function createCollectionBuiltins(deps) {
         const entries = (mCell && mCell.entries) || Object.create(null);
         const anyVal = D.cellMeta(mCell, 'any');
         const anyKeys = D.cellMeta(mCell, 'anyKeys');
-        const jsonTreeClean = !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueJsonTreeMutated));
+        const jsonTreeClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.jsonTreeMutated));
         const keySlotOf = (kv) => isWeakMap ? weakKeyForValue(kv) : mapKeyForValue(kv);
         const jsonDepthSlotOf = (kv) => {
           if (!jsonTreeClean || !kv || kv.kind !== D.V.OPAQUE || !kv.jsonDecoded || !kv.jsonDepth) return null;

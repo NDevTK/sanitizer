@@ -283,7 +283,7 @@ function createTypedbCalls(deps) {
       if (!tv) return false;
       if (tv.kind === D.V.CLOSURE || tv.kind === D.V.BOUND_METHOD) continue;
       if (tv.kind === D.V.KEY_LIST) continue;
-      if (tv.kind === D.V.OPAQUE && tv.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+      if (tv.kind === D.V.OPAQUE && tv.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
           callee && callee.kind === D.V.OPAQUE && callee.jsonDecoded && !callee.unknownMemberOf) {
         const jsonProtos = (tv.typeName && tv.typeName !== 'Object')
           ? [tv.typeName]
@@ -303,7 +303,7 @@ function createTypedbCalls(deps) {
           (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
            tv.values.every(x => x === null || typeof x !== 'object'))) {
         if (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) continue;
-        if (!knownMethod || (ctx && ctx._opaqueMetaMutated)) return false;
+        if (!knownMethod || (ctx && ctx.opaque.metaMutated)) return false;
         const pTypes = [];
         if (tv.kind === D.V.INTERVAL) pTypes.push('Number');
         else if (tv.kind === D.V.STR_PATTERN) pTypes.push('String');
@@ -331,7 +331,7 @@ function createTypedbCalls(deps) {
         if (!dirty) continue;
         return false;
       }
-      if (tv.kind === D.V.OPAQUE && tv.typeName && knownMethod && !(ctx && ctx._opaqueMetaMutated)) {
+      if (tv.kind === D.V.OPAQUE && tv.typeName && knownMethod && !(ctx && ctx.opaque.metaMutated)) {
         const bn = ctx.typeDB ? TDB.builtinNameOf(ctx.typeDB, tv) : null;
         const dbMeth = ctx.typeDB ? TDB.lookupMethod(ctx.typeDB, tv.typeName, m) : null;
         const isSealedType = !!bn || NON_CALLABLE_OPAQUE_TYPES.has(tv.typeName) || tv.typeName === 'Function';
@@ -361,7 +361,7 @@ function createTypedbCalls(deps) {
       if (cell.fields && hasOwn(cell.fields, m)) continue;
       if (isClosedShapeCell(ctx, state, tv, cell, m)) continue;
       if (knownMethod && (cell.kind === 'Object' || cell.kind === 'object') &&
-          !(ctx && ctx._opaqueMetaMutated) && !cellMaySupplyCallable(cell, m)) {
+          !(ctx && ctx.opaque.metaMutated) && !cellMaySupplyCallable(cell, m)) {
         const protoOk = !(ctx.typeDB && TDB.lookupMethod(ctx.typeDB, 'Object', m));
         if (protoOk) {
           const seen = new Set([tv.objId]);

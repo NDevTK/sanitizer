@@ -846,16 +846,16 @@ function snapshotCtxForRecPass(ctx) {
     regCbByBaseSiteKeys: new Set(ctx.events.registeredCallbackByBaseSite.keys()),
     protoLens,
     builtinProtoTouched: !!ctx._builtinProtoTouched,
-    opaqueMetaMutated: !!ctx._opaqueMetaMutated,
-    opaqueNonEnumMutated: !!ctx._opaqueNonEnumMutated,
-    opaqueToStringTagMutated: !!ctx._opaqueToStringTagMutated,
-    opaqueArrayNonIdxMutated: !!ctx._opaqueArrayNonIdxMutated,
-    opaqueArraySparseMutated: !!ctx._opaqueArraySparseMutated,
-    opaqueJsonPropMutated: !!ctx._opaqueJsonPropMutated,
-    opaqueJsonTreeMutated: !!ctx._opaqueJsonTreeMutated,
-    opaqueJsonOrProtoMutated: !!ctx._opaqueJsonOrProtoMutated,
-    jsonEscapedObjIds: ctx._jsonEscapedObjIds ? new Set(ctx._jsonEscapedObjIds) : null,
-    jsonOrProtoEscapedObjIds: ctx._jsonOrProtoEscapedObjIds ? new Set(ctx._jsonOrProtoEscapedObjIds) : null,
+    opaqueMetaMutated: !!ctx.opaque.metaMutated,
+    opaqueNonEnumMutated: !!ctx.opaque.nonEnumMutated,
+    opaqueToStringTagMutated: !!ctx.opaque.toStringTagMutated,
+    opaqueArrayNonIdxMutated: !!ctx.opaque.arrayNonIdxMutated,
+    opaqueArraySparseMutated: !!ctx.opaque.arraySparseMutated,
+    opaqueJsonPropMutated: !!ctx.opaque.jsonPropMutated,
+    opaqueJsonTreeMutated: !!ctx.opaque.jsonTreeMutated,
+    opaqueJsonOrProtoMutated: !!ctx.opaque.jsonOrProtoMutated,
+    jsonEscapedObjIds: ctx.opaque.jsonEscapedObjIds ? new Set(ctx.opaque.jsonEscapedObjIds) : null,
+    jsonOrProtoEscapedObjIds: ctx.opaque.jsonOrProtoEscapedObjIds ? new Set(ctx.opaque.jsonOrProtoEscapedObjIds) : null,
     opaqueCallMetaKeys: (ctx.profiler && ctx.profiler.opaqueCallMeta) ? new Set(ctx.profiler.opaqueCallMeta.keys()) : null,
     precisionEventKeys: (ctx.profiler && ctx.profiler.precisionEvents) ? new Set(ctx.profiler.precisionEvents.keys()) : null,
   };
@@ -927,26 +927,26 @@ function rollbackCtxForRecPass(ctx, snap) {
   }
   if (ctx._protoReadCache) ctx._protoReadCache.clear();
   if (!snap.builtinProtoTouched) ctx._builtinProtoTouched = false;
-  if (!snap.opaqueMetaMutated) ctx._opaqueMetaMutated = false;
-  if (!snap.opaqueNonEnumMutated) ctx._opaqueNonEnumMutated = false;
-  if (!snap.opaqueToStringTagMutated) ctx._opaqueToStringTagMutated = false;
-  if (!snap.opaqueArrayNonIdxMutated) ctx._opaqueArrayNonIdxMutated = false;
-  if (!snap.opaqueArraySparseMutated) ctx._opaqueArraySparseMutated = false;
-  if (!snap.opaqueJsonPropMutated) ctx._opaqueJsonPropMutated = false;
-  if (!snap.opaqueJsonTreeMutated) ctx._opaqueJsonTreeMutated = false;
-  if (!snap.opaqueJsonOrProtoMutated) ctx._opaqueJsonOrProtoMutated = false;
-  if (ctx._jsonEscapedObjIds && snap.jsonEscapedObjIds) {
-    for (const k of Array.from(ctx._jsonEscapedObjIds)) {
-      if (!snap.jsonEscapedObjIds.has(k)) ctx._jsonEscapedObjIds.delete(k);
+  if (!snap.opaqueMetaMutated) ctx.opaque.metaMutated = false;
+  if (!snap.opaqueNonEnumMutated) ctx.opaque.nonEnumMutated = false;
+  if (!snap.opaqueToStringTagMutated) ctx.opaque.toStringTagMutated = false;
+  if (!snap.opaqueArrayNonIdxMutated) ctx.opaque.arrayNonIdxMutated = false;
+  if (!snap.opaqueArraySparseMutated) ctx.opaque.arraySparseMutated = false;
+  if (!snap.opaqueJsonPropMutated) ctx.opaque.jsonPropMutated = false;
+  if (!snap.opaqueJsonTreeMutated) ctx.opaque.jsonTreeMutated = false;
+  if (!snap.opaqueJsonOrProtoMutated) ctx.opaque.jsonOrProtoMutated = false;
+  if (ctx.opaque.jsonEscapedObjIds && snap.jsonEscapedObjIds) {
+    for (const k of Array.from(ctx.opaque.jsonEscapedObjIds)) {
+      if (!snap.jsonEscapedObjIds.has(k)) ctx.opaque.jsonEscapedObjIds.delete(k);
     }
   }
-  if (ctx._jsonEscapedLastCell) ctx._jsonEscapedLastCell.clear();
-  if (ctx._jsonOrProtoEscapedObjIds && snap.jsonOrProtoEscapedObjIds) {
-    for (const k of Array.from(ctx._jsonOrProtoEscapedObjIds)) {
-      if (!snap.jsonOrProtoEscapedObjIds.has(k)) ctx._jsonOrProtoEscapedObjIds.delete(k);
+  if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.clear();
+  if (ctx.opaque.jsonOrProtoEscapedObjIds && snap.jsonOrProtoEscapedObjIds) {
+    for (const k of Array.from(ctx.opaque.jsonOrProtoEscapedObjIds)) {
+      if (!snap.jsonOrProtoEscapedObjIds.has(k)) ctx.opaque.jsonOrProtoEscapedObjIds.delete(k);
     }
   }
-  if (ctx._jsonOrProtoEscapedLastCell) ctx._jsonOrProtoEscapedLastCell.clear();
+  if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.clear();
   if (ctx.profiler && ctx.profiler.opaqueCallMeta && snap.opaqueCallMetaKeys) {
     for (const k of Array.from(ctx.profiler.opaqueCallMeta.keys())) {
       if (!snap.opaqueCallMetaKeys.has(k)) ctx.profiler.opaqueCallMeta.delete(k);

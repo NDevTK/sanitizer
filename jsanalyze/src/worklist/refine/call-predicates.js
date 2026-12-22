@@ -293,7 +293,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
         // `Object.hasOwn` returns `true` for a primitive key on a non-Proxy
         // receiver, `k` is proven to be an own property of `obj` (`ownKeyOf`).
         if (hasOwnObjVal && hasOwnObjVal.kind !== D.V.BOTTOM &&
-            !hasOwnIsDirectMethod && !(ctx && ctx._opaqueMetaMutated)) {
+            !hasOwnIsDirectMethod && !(ctx && ctx.opaque.metaMutated)) {
           const objVarsOwn = D.disjunctVariants(hasOwnObjVal);
           const noProxyObj = objVarsOwn.length > 0 && objVarsOwn.every((ov) => {
             if (!ov || ov.kind === D.V.BOTTOM) return true;
@@ -1152,7 +1152,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
             if (v.typeName === 'Function' || isGlobalCtorTypeName(v.typeName)) {
               return symOnBuiltinProto('builtin:Function.prototype', keySymName);
             }
-            if (v.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated))) {
+            if (v.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated))) {
               const pObj = symOnBuiltinProto('builtin:Object.prototype', keySymName);
               const pArr = symOnBuiltinProto('builtin:Array.prototype', keySymName);
               if (v.typeName === 'Array') return pArr;
@@ -1385,7 +1385,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
                 continue;
               }
               if (pv.jsonDecoded || pv.jsonOrProto) {
-                if (!(ctx && ctx._opaqueMetaMutated)) {
+                if (!(ctx && ctx.opaque.metaMutated)) {
                   const allowExt = !!pv.jsonOrProto && !pv.jsonDecoded;
                   if (allowExt ? isJsonProtoBuiltin(ctorName) : (ctorName === 'Object' || ctorName === 'Array')) {
                     anyUnknown = true;
@@ -1393,7 +1393,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
                   }
                   continue;
                 }
-                if (!(ctx && ctx._opaqueJsonOrProtoMutated) && !isJsonProtoBuiltin(ctorName)) {
+                if (!(ctx && ctx.opaque.jsonOrProtoMutated) && !isJsonProtoBuiltin(ctorName)) {
                   continue;
                 }
               }
@@ -1557,12 +1557,12 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
       if (ov.kind === D.V.OPAQUE) {
         if (ov.typeName && isPrimName(ov.typeName)) return 'false';
         if (ov.jsonDecoded || ov.jsonOrProto) {
-          if (!(ctx && ctx._opaqueMetaMutated)) {
+          if (!(ctx && ctx.opaque.metaMutated)) {
             const allowFn = !!ov.jsonOrProto && !ov.jsonDecoded;
             const isStd = (p) => p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype' ||
               (allowFn && p === 'builtin:Function.prototype');
             if (!isStd(targetProto) && (!targetProtoExtra || !isStd(targetProtoExtra))) return 'false';
-          } else if (!(ctx && ctx._opaqueJsonOrProtoMutated)) {
+          } else if (!(ctx && ctx.opaque.jsonOrProtoMutated)) {
             const isJsonBuiltinProtoId = (p) => p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype' ||
               p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
               p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype';
@@ -1649,7 +1649,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
                 continue;
               }
               if (pv.jsonDecoded || pv.jsonOrProto) {
-                if (!(ctx && ctx._opaqueMetaMutated)) {
+                if (!(ctx && ctx.opaque.metaMutated)) {
                   const allowExt = !!pv.jsonOrProto && !pv.jsonDecoded;
                   const okP = (p) => allowExt ? isJsonBuiltinProtoId(p) : (p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype');
                   if ((targetProto && okP(targetProto)) || (targetProtoExtra && okP(targetProtoExtra))) {
@@ -1658,7 +1658,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
                   }
                   continue;
                 }
-                if (!(ctx && ctx._opaqueJsonOrProtoMutated)) {
+                if (!(ctx && ctx.opaque.jsonOrProtoMutated)) {
                   if (typeof targetProto === 'string' && targetProto.startsWith('builtin:') &&
                       !isJsonBuiltinProtoId(targetProto) &&
                       (!targetProtoExtra || (typeof targetProtoExtra === 'string' && targetProtoExtra.startsWith('builtin:') && !isJsonBuiltinProtoId(targetProtoExtra)))) {

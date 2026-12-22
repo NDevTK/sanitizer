@@ -702,14 +702,14 @@ function storeCallSummary(args) {
     let ctxSideEffects = null;
     if (sideEffBefore) {
       const bpFlipped = !sideEffBefore.bpTouched && !!ctx._builtinProtoTouched;
-      const omFlipped = !sideEffBefore.opaqueMeta && !!ctx._opaqueMetaMutated;
-      const oneFlipped = !sideEffBefore.opaqueNonEnum && !!ctx._opaqueNonEnumMutated;
-      const otsFlipped = !sideEffBefore.opaqueToStringTag && !!ctx._opaqueToStringTagMutated;
-      const oanFlipped = !sideEffBefore.opaqueArrayNonIdx && !!ctx._opaqueArrayNonIdxMutated;
-      const oasFlipped = !sideEffBefore.opaqueArraySparse && !!ctx._opaqueArraySparseMutated;
-      const ojpFlipped = !sideEffBefore.opaqueJsonProp && !!ctx._opaqueJsonPropMutated;
-      const ojtFlipped = !sideEffBefore.opaqueJsonTree && !!ctx._opaqueJsonTreeMutated;
-      const ojopFlipped = !sideEffBefore.opaqueJsonOrProto && !!ctx._opaqueJsonOrProtoMutated;
+      const omFlipped = !sideEffBefore.opaqueMeta && !!ctx.opaque.metaMutated;
+      const oneFlipped = !sideEffBefore.opaqueNonEnum && !!ctx.opaque.nonEnumMutated;
+      const otsFlipped = !sideEffBefore.opaqueToStringTag && !!ctx.opaque.toStringTagMutated;
+      const oanFlipped = !sideEffBefore.opaqueArrayNonIdx && !!ctx.opaque.arrayNonIdxMutated;
+      const oasFlipped = !sideEffBefore.opaqueArraySparse && !!ctx.opaque.arraySparseMutated;
+      const ojpFlipped = !sideEffBefore.opaqueJsonProp && !!ctx.opaque.jsonPropMutated;
+      const ojtFlipped = !sideEffBefore.opaqueJsonTree && !!ctx.opaque.jsonTreeMutated;
+      const ojopFlipped = !sideEffBefore.opaqueJsonOrProto && !!ctx.opaque.jsonOrProtoMutated;
       let pwDelta = null;
       if (ctx._protoWrites && ctx._protoWrites.size > 0) {
         for (const [pk, arr] of ctx._protoWrites) {
@@ -722,8 +722,8 @@ function storeCallSummary(args) {
         }
       }
       let jsonEscDelta = null;
-      if (ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.size > 0) {
-        for (const oid of ctx._jsonEscapedObjIds) {
+      if (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0) {
+        for (const oid of ctx.opaque.jsonEscapedObjIds) {
           if (!sideEffBefore.jsonEscIds || !sideEffBefore.jsonEscIds.has(oid)) {
             if (!jsonEscDelta) jsonEscDelta = [];
             jsonEscDelta.push(oid);
@@ -731,8 +731,8 @@ function storeCallSummary(args) {
         }
       }
       let jsonProtoEscDelta = null;
-      if (ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.size > 0) {
-        for (const oid of ctx._jsonOrProtoEscapedObjIds) {
+      if (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.size > 0) {
+        for (const oid of ctx.opaque.jsonOrProtoEscapedObjIds) {
           if (!sideEffBefore.jsonProtoEscIds || !sideEffBefore.jsonProtoEscIds.has(oid)) {
             if (!jsonProtoEscDelta) jsonProtoEscDelta = [];
             jsonProtoEscDelta.push(oid);

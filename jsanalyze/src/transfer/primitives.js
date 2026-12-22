@@ -1034,8 +1034,8 @@ function cellMentionsObjId(cell, objId) {
 // reuses a dead slot instead of joining with unreachable garbage.
 function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
   if (!ctx || !state || !objId) return false;
-  if (ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.has(objId)) return false;
-  if (ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.has(objId)) return false;
+  if (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(objId)) return false;
+  if (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(objId)) return false;
   if (state.callStack && stackHasObjId(state.callStack, objId)) return false;
   if (state.regs) {
     for (const [reg, v] of D.overlayEntries(state.regs)) {

@@ -449,7 +449,7 @@ function createBuiltinDispatch(deps, hooks) {
         if (vr && vr.kind === D.V.OPAQUE && vr.typeNames && vr.typeNames.size > 0) {
           const objTagMut = protoHasToStringTag('builtin:Object.prototype');
           const objTagClean = !objTagMut && !protoHasToStringTag('builtin:Array.prototype');
-          const isJsonOrProto = !!(vr.jsonDecoded || vr.jsonOrProto) && !(ctx && ctx._opaqueToStringTagMutated);
+          const isJsonOrProto = !!(vr.jsonDecoded || vr.jsonOrProto) && !(ctx && ctx.opaque.toStringTagMutated);
           const tagSet = new Set();
           let ok = true;
           for (const tn of vr.typeNames) {
@@ -459,7 +459,7 @@ function createBuiltinDispatch(deps, hooks) {
               tagSet.add('[object Object]');
               if (!vr.notArray) tagSet.add('[object Array]');
             } else if (tn === 'Function' && objTagClean && !protoHasToStringTag('builtin:Function.prototype') &&
-                       !(ctx && ctx._opaqueToStringTagMutated)) {
+                       !(ctx && ctx.opaque.toStringTagMutated)) {
               tagSet.add('[object Function]');
             } else if (tn === 'String' && !objTagMut && !protoHasToStringTag('builtin:String.prototype')) {
               tagSet.add('[object String]');
@@ -488,7 +488,7 @@ function createBuiltinDispatch(deps, hooks) {
             continue;
           }
         }
-        if (vr && vr.kind === D.V.OPAQUE && (vr.jsonDecoded || vr.jsonOrProto) && !(ctx && ctx._opaqueToStringTagMutated)) {
+        if (vr && vr.kind === D.V.OPAQUE && (vr.jsonDecoded || vr.jsonOrProto) && !(ctx && ctx.opaque.toStringTagMutated)) {
           const objTagClean = !protoHasToStringTag('builtin:Object.prototype') &&
             !protoHasToStringTag('builtin:Array.prototype');
           if (vr.typeName === 'Array' && objTagClean) {

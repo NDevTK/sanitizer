@@ -148,7 +148,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         if (invariant && D.disjunctVariants(arrV).some((av) => {
           if (!av) return false;
           if (av.kind === D.V.OPAQUE && av.typeName === 'Array' && av.jsonDecoded && !av.domCell &&
-              !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArraySparseMutated))) {
+              !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated))) {
             return true;
           }
           if (av.kind !== D.V.OBJECT || !av.objId) return false;

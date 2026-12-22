@@ -612,7 +612,7 @@ function computeFreshExitSplits(args) {
         if (vv.kind === D.V.OPAQUE) {
           if (vv.typeName === 'String' || vv.typeName === 'Number' ||
               vv.typeName === 'Boolean' || vv.typeName === 'BigInt' ||
-              (vv.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)))) continue;
+              (vv.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)))) continue;
           return false;
         }
         if (vv.kind === D.V.OBJECT && vv.objId && heap) {

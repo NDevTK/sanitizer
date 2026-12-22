@@ -249,7 +249,7 @@ function exactObjectToStringTag(state, v, ctx) {
       return (state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Boolean.prototype')))
         ? null : '[object Boolean]';
     }
-    if (ctx && ctx._opaqueToStringTagMutated) return null;
+    if (ctx && ctx.opaque.toStringTagMutated) return null;
     if (v.typeName === 'Function' || isGlobalCtorTypeName(v.typeName) ||
         (ctx && ctx.typeDB && ctx.typeDB.types && ctx.typeDB.types[v.typeName] &&
          (ctx.typeDB.types[v.typeName].call || ctx.typeDB.types[v.typeName].construct))) {

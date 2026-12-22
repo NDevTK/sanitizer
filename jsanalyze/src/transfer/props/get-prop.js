@@ -143,7 +143,7 @@ function createGetProp(deps, hooks) {
       if (dynHit && dynHitKey && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dynHitKey)) {
         ctx._entryDynIdxHit = true;
       }
-      if (dynHit && ctx._opaqueMetaMutated && dynHit.coveredObjIds &&
+      if (dynHit && ctx.opaque.metaMutated && dynHit.coveredObjIds &&
           (dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
            dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) {
         dynHit = null;
@@ -598,7 +598,7 @@ function createGetProp(deps, hooks) {
             (arrProtoCell.symbolGetters && hasOwn(arrProtoCell.symbolGetters, 'unscopables')) ||
             D.cellMeta(arrProtoCell, 'anySymbol')
           ));
-          const unscopExtra = (!(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonOrProtoMutated)) && !arrUnscopOverridden)
+          const unscopExtra = (!(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)) && !arrUnscopOverridden)
             ? { notArray: true, jsonOrProto: true }
             : { notArray: true };
           const unscop = Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Object', loc), unscopExtra));
@@ -664,10 +664,10 @@ function createGetProp(deps, hooks) {
             }
           }
         }
-        const isJsonOrProtoSym = !!(obj.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated));
+        const isJsonOrProtoSym = !!(obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated));
         const symCleanForProp = instr.propName === 'toStringTag'
-          ? !(ctx && ctx._opaqueToStringTagMutated)
-          : !(ctx && ctx._opaqueMetaMutated);
+          ? !(ctx && ctx.opaque.toStringTagMutated)
+          : !(ctx && ctx.opaque.metaMutated);
         if ((obj.jsonDecoded || isJsonOrProtoSym) && symCleanForProp &&
             instr.propName !== 'any' &&
             (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array' ||
@@ -713,7 +713,7 @@ function createGetProp(deps, hooks) {
             if (instr.propName === 'iterator' && (jt === 'Array' || jt === 'String')) {
               results.push(D.boundMethod(jt, DEFAULT_ITERATOR_METHOD, loc, obj.labels, obj.assumptionIds));
             } else if (instr.propName === 'unscopables' && jt === 'Array') {
-              const unscopExtra = (!(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonOrProtoMutated)))
+              const unscopExtra = (!(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
                 ? { notArray: true, jsonOrProto: true }
                 : { notArray: true };
               results.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Object', loc), unscopExtra)));
@@ -1477,9 +1477,9 @@ function createGetProp(deps, hooks) {
         const outVars = [];
         for (let pi = 0; pi < parts.length; pi++) {
           let v = D.opaque(chainIds, parts[pi], loc, obj.labels);
-          if (obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated))) {
+          if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) {
             v = Object.freeze(Object.assign({}, v, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
-          } else if ((obj.jsonDecoded || obj.jsonOrProto) && !(ctx && ctx._opaqueJsonOrProtoMutated)) {
+          } else if ((obj.jsonDecoded || obj.jsonOrProto) && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
             v = Object.freeze(Object.assign({}, v, { jsonOrProto: true }));
           }
           if (sym && parts[pi] === 'String') v = D.withFormula(v, sym);
@@ -1492,7 +1492,7 @@ function createGetProp(deps, hooks) {
         const isArrNumProp = obj.typeName === 'Array' && /^\d+$/.test(instr.propName);
         const canPropagateJsonOrProto = () => !!(
           (obj.jsonDecoded || obj.jsonOrProto) &&
-          !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+          !(ctx && ctx.opaque.jsonOrProtoMutated) &&
           instr.propKind !== 'symbol' &&
           (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array' || obj.typeName === 'Function') &&
           protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
@@ -1515,7 +1515,7 @@ function createGetProp(deps, hooks) {
             if (etv) return etv;
           }
           let v = D.opaque(chainIds, null, loc, obj.labels);
-          if (obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+          if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
               (instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName))) {
             const nextJd = nextJsonDepthForRead(ctx, state, obj, !!instr.isOwnKey);
             v = Object.freeze(Object.assign({}, v, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
@@ -1543,7 +1543,7 @@ function createGetProp(deps, hooks) {
           return D.opaque(chainIds, obj.innerType, loc, obj.labels);
         }
         let out = D.opaque(chainIds, null, loc, obj.labels);
-        if (obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+        if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
             (instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName))) {
           const nextJd = nextJsonDepthForRead(ctx, state, obj, !!instr.isOwnKey);
           out = Object.freeze(Object.assign({}, out, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
@@ -1646,8 +1646,8 @@ function createGetProp(deps, hooks) {
         if (userDef !== undefined) {
           const isStrIdx = obj.typeName === 'String' && /^\d+$/.test(instr.propName);
           const isJsonArrNonIdx = !!(obj.typeName === 'Array' &&
-            (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) &&
-            !(ctx && ctx._opaqueArrayNonIdxMutated) && !/^\d+$/.test(instr.propName));
+            (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
+            !(ctx && ctx.opaque.arrayNonIdxMutated) && !/^\d+$/.test(instr.propName));
           const mayHaveUnknownOwn = !isJsonArrNonIdx && !!(
             isStrIdx ||
             obj.jsonDecoded ||
@@ -1936,8 +1936,8 @@ function createGetProp(deps, hooks) {
         // have no non-standard own `constructor`, and `Array.prototype.constructor`
         // shadows `Object.prototype.constructor`.
         if (instr.propName === 'constructor' && obj.typeName === 'Array' &&
-            (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueArrayNonIdxMutated))) {
+            (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated))) {
           const ac = state && state.heap ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
           const arrProtoUnknown = !!(ac && (D.cellMeta(ac, 'any') || D.cellMeta(ac, 'widened') ||
             D.cellMeta(ac, 'opaqueSource') || D.cellMeta(ac, 'hasAccessor') ||
@@ -2019,7 +2019,7 @@ function createGetProp(deps, hooks) {
         // `Function.prototype` / `Object.prototype` and `dom:__untracked_writes__['Function']`.
         if (obj.jsonOrProto && obj.typeName === 'Function' && !obj.domCell &&
             !(obj.typeNames && obj.typeNames.size > 1) &&
-            !(ctx && ctx._opaqueMetaMutated) &&
+            !(ctx && ctx.opaque.metaMutated) &&
             !builtinProtoHasOpaqueMeta(state, 'Function')) {
           const propKeyVal = D.concrete(instr.propName, 'string', loc);
           const untrackedW = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', 'Function', propKeyVal, null);
@@ -2078,7 +2078,7 @@ function createGetProp(deps, hooks) {
       // `e.flat`, `e.hasOwnProperty`), materialize the matching built-in
       // prototype methods alongside the non-callable own JSON property value
       // instead of dropping `jsonDecoded` and falling through to opaque-call.
-      if (db && obj.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+      if (db && obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
           !instr.isOwnKey && (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array') &&
           KNOWN_JSON_PROTO_PROPS.has(instr.propName) &&
           instr.propName !== 'length') {
@@ -2219,7 +2219,7 @@ function createGetProp(deps, hooks) {
         }
         if (!bailed) {
           const isJsonArrNonIdx = !!(obj.typeName === 'Array' &&
-            !(ctx && ctx._opaqueArrayNonIdxMutated) && !/^\d+$/.test(instr.propName));
+            !(ctx && ctx.opaque.arrayNonIdxMutated) && !/^\d+$/.test(instr.propName));
           if (isJsonArrNonIdx) {
             return protoMembers.length > 0
               ? D.joinMany(protoMembers, db)
@@ -2227,7 +2227,7 @@ function createGetProp(deps, hooks) {
           }
           let ownVal = opaqueOwnFallback();
           if (ownVal && ownVal.kind === D.V.OPAQUE && !ownVal.jsonDecoded &&
-              !(ctx && ctx._opaqueJsonPropMutated)) {
+              !(ctx && ctx.opaque.jsonPropMutated)) {
             const nextJd = nextJsonDepthForRead(ctx, state, obj, true);
             const copy = Object.assign({}, ownVal, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true });
             if (hasOwn(copy, 'jsonOrProto')) delete copy.jsonOrProto;
@@ -2237,7 +2237,7 @@ function createGetProp(deps, hooks) {
         }
       }
       if (obj.jsonDecoded && obj.typeName === 'Array' &&
-          !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueArrayNonIdxMutated)) &&
+          !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.arrayNonIdxMutated)) &&
           !/^\d+$/.test(instr.propName) && instr.propName !== 'length' &&
           !KNOWN_JSON_PROTO_PROPS.has(instr.propName) &&
           !hasOwn(Array.prototype, instr.propName) &&

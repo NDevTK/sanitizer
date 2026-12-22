@@ -374,7 +374,7 @@ function createEvalOps(deps) {
       if (v.kind === D.V.TOP) return true;
       if (v.kind === D.V.OPAQUE) {
         if (v.typeName === 'Symbol') return true;
-        if (!v.typeName && !v.jsonDecoded && !(v.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) return true;
+        if (!v.typeName && !v.jsonDecoded && !(v.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) return true;
       }
       if (v.kind === D.V.CONCRETE && typeof v.value === 'symbol') return true;
       if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.some(x => typeof x === 'symbol')) {
@@ -493,8 +493,8 @@ function createEvalOps(deps) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
         if (!isArrIdx &&
-            (obj0.jsonDecoded || (obj0.jsonOrProto && !(ctx && ctx._opaqueJsonOrProtoMutated))) &&
-            !(ctx && ctx._opaqueArrayNonIdxMutated)) {
+            (obj0.jsonDecoded || (obj0.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
+            !(ctx && ctx.opaque.arrayNonIdxMutated)) {
           return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
         }
       }
@@ -581,7 +581,7 @@ function createEvalOps(deps) {
       const objProtoHasSym = protoHasSym('builtin:Object.prototype');
       if (!objProtoHasSym) {
         if (obj0.kind === D.V.OPAQUE && (obj0.jsonDecoded || obj0.jsonOrProto) &&
-            !(ctx && ctx._opaqueToStringTagMutated)) {
+            !(ctx && ctx.opaque.toStringTagMutated)) {
           if (obj0.typeName === 'Object' && obj0.notArray &&
               symKey !== 'iterator' && symKey !== 'unscopables') {
             return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
@@ -1283,7 +1283,7 @@ function createEvalOps(deps) {
         // Fall through to the heap-cell prototype-chain walk below with `fc`.
       }
       if (ov.kind === D.V.OPAQUE && (ov.jsonDecoded || ov.jsonOrProto)) {
-        if (!(ctx && ctx._opaqueMetaMutated)) {
+        if (!(ctx && ctx.opaque.metaMutated)) {
           // ECMA-262 §25.5.1: `JSON.parse(text)` (without reviver) yields only
           // JSON primitives, plain Objects (`Object.prototype`), or Arrays
           // (`Array.prototype`); `jsonOrProto` additionally admits Functions
@@ -1302,7 +1302,7 @@ function createEvalOps(deps) {
                 (!allowFn || targetProtoExtra !== 'builtin:Function.prototype')))) {
             return D.concrete(false, 'boolean', loc);
           }
-        } else if (!(ctx && ctx._opaqueJsonOrProtoMutated)) {
+        } else if (!(ctx && ctx.opaque.jsonOrProtoMutated)) {
           const isJsonProtoBuiltin = (b) => b === 'Object' || b === 'Array' || b === 'Function' ||
             b === 'String' || b === 'Number' || b === 'Boolean';
           const isJsonBuiltinProtoId = (p) => p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype' ||
@@ -1418,7 +1418,7 @@ function createEvalOps(deps) {
                   }
                 }
                 if (pv.jsonDecoded || pv.jsonOrProto) {
-                  if (!(ctx && ctx._opaqueMetaMutated)) {
+                  if (!(ctx && ctx.opaque.metaMutated)) {
                     const allowExt = !!pv.jsonOrProto && !pv.jsonDecoded;
                     const okB = targetBuiltin
                       ? (allowExt ? isJsonProtoBuiltin(targetBuiltin) : (targetBuiltin === 'Object' || targetBuiltin === 'Array'))
@@ -1430,7 +1430,7 @@ function createEvalOps(deps) {
                     }
                     continue;
                   }
-                  if (!(ctx && ctx._opaqueJsonOrProtoMutated)) {
+                  if (!(ctx && ctx.opaque.jsonOrProtoMutated)) {
                     if (targetBuiltin && !isJsonProtoBuiltin(targetBuiltin)) continue;
                     if (!targetBuiltin && typeof targetProto === 'string' && targetProto.startsWith('builtin:') &&
                         !isJsonBuiltinProtoId(targetProto) &&
@@ -1578,7 +1578,7 @@ function createEvalOps(deps) {
         }
         if (vv.kind === D.V.CLOSURE || vv.boundCall) return true;
         if (vv.kind === D.V.OPAQUE) {
-          if (vv.jsonDecoded && !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated))) continue;
+          if (vv.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) continue;
           if (vv.typeName && NON_CALLABLE_OPAQUE_TYPES.has(vv.typeName) &&
               !(vv.typeNames && vv.typeNames.size > 1) && !vv.boundCall) {
             continue;

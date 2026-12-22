@@ -902,6 +902,22 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     nextHeapId: 1,
   });
 
+  // Sealed opaque-object & JSON-escape mutation flags (replaces 12 flat ctx._* fields).
+  const opaque = Object.seal({
+    metaMutated: false,
+    nonEnumMutated: false,
+    toStringTagMutated: false,
+    arrayNonIdxMutated: false,
+    arraySparseMutated: false,
+    jsonPropMutated: false,
+    jsonTreeMutated: false,
+    jsonOrProtoMutated: false,
+    jsonEscapedObjIds: new Set(),
+    jsonEscapedLastCell: new Map(),
+    jsonOrProtoEscapedObjIds: new Set(),
+    jsonOrProtoEscapedLastCell: new Map(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -912,6 +928,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     cjs,
     symbols,
     alloc,
+    opaque,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -1013,18 +1030,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _builtinProtoTouched: false,
     _protoWrites: null,
     _protoReadCache: null,
-    _opaqueMetaMutated: false,
-    _opaqueNonEnumMutated: false,
-    _opaqueToStringTagMutated: false,
-    _opaqueArrayNonIdxMutated: false,
-    _opaqueArraySparseMutated: false,
-    _opaqueJsonPropMutated: false,
-    _opaqueJsonTreeMutated: false,
-    _opaqueJsonOrProtoMutated: false,
-    _jsonEscapedObjIds: new Set(),
-    _jsonEscapedLastCell: new Map(),
-    _jsonOrProtoEscapedObjIds: new Set(),
-    _jsonOrProtoEscapedLastCell: new Map(),
     _tamperedMethodNames: new Set(),
     _tamperedReceivers: new Set(),
     _mutatedLastIndexRegexes: new Set(),

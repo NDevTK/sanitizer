@@ -195,7 +195,7 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
   };
   const isJsonProtoFn = (ov) => !!(ov && ov.kind === D.V.OPAQUE && ov.jsonOrProto &&
     ov.typeName === 'Function' && !ov.domCell && !(ov.typeNames && ov.typeNames.size > 1) &&
-    !(ctx && ctx._opaqueMetaMutated));
+    !(ctx && ctx.opaque.metaMutated));
   for (let oi = 0; oi < objVars.length && (excludeProto || excludeCtor || excludePrototype); oi++) {
     const ov = objVars[oi];
     if (!ov || ov.kind === D.V.BOTTOM) continue;
@@ -249,7 +249,7 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
     // value, `ov['__proto__']` and `ov['constructor']` can never be `undefined`
     // while the corresponding built-in prototypes are intact.
     if (strictUndefinedOnly && ov.kind === D.V.OPAQUE && ov.jsonDecoded && !ov.domCell &&
-        !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
         (!ov.typeName || ov.typeName === 'Object' || ov.typeName === 'Array' ||
           ov.typeName === 'String' || ov.typeName === 'Number' || ov.typeName === 'Boolean')) {
       allInheritFnProto = false;
@@ -422,7 +422,7 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
           return false;
         }
         if (strictUndefinedOnly && ov.kind === D.V.OPAQUE && ov.jsonDecoded && !ov.domCell &&
-            !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated)) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
             (!ov.typeName || ov.typeName === 'Object' || ov.typeName === 'Array' ||
               ov.typeName === 'String' || ov.typeName === 'Number' || ov.typeName === 'Boolean')) {
           if (ov.typeName === 'Array' || (!ov.notArray && (!ov.typeName || ov.typeName === 'Object' || ov.objectOrNull))) {
@@ -623,10 +623,10 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
       av.typeName !== bv.typeName) {
     return true;
   }
-  const jsonTreeClean = !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueJsonTreeMutated));
+  const jsonTreeClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.jsonTreeMutated));
   if (jsonTreeClean) {
     const isEscapedIntoJson = (oid) => !!(oid && ctx &&
-      ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.has(oid));
+      ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(oid));
     const isJsonDisjFromNonJsonObj = (v) => !!(
       (v.kind === D.V.OBJECT && !isEscapedIntoJson(v.objId)) ||
       v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD ||
@@ -743,7 +743,7 @@ function refineKeyByExcludedSpecialRead(state, defs, objReg, keyReg, refinedVal,
   const CTOR_FN = D.opaque([], 'GlobalFunctionCtor', null);
   const JSON_ANY = Object.freeze(Object.assign({}, D.opaque([], null, null), { jsonDecoded: true }));
   const NULL_VAL = D.concrete(null, 'object', null);
-  const jsonClean = !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueJsonTreeMutated));
+  const jsonClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.jsonTreeMutated));
   for (let oi = 0; oi < objVars.length && (excludeProto || excludeCtor); oi++) {
     const ov = objVars[oi];
     if (!ov || ov.kind === D.V.BOTTOM) continue;

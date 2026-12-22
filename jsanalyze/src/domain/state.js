@@ -334,8 +334,8 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     if (c.symbolFields && Object.prototype.hasOwnProperty.call(c.symbolFields, 'Symbol.toPrimitive')) return true;
     return false;
   };
-  const canUseJsonKey = !forWrite && !!(ctx && !ctx._opaqueMetaMutated &&
-    !ctx._opaqueJsonPropMutated && !ctx._opaqueArrayNonIdxMutated) &&
+  const canUseJsonKey = !forWrite && !!(ctx && !ctx.opaque.metaMutated &&
+    !ctx.opaque.jsonPropMutated && !ctx.opaque.arrayNonIdxMutated) &&
     !protoHasToPrimOverride(objProtoCell) && !protoHasToPrimOverride(arrProtoCell);
   const kvs = disjunctVariants(keyVal);
   if (kvs.length === 0) return null;
@@ -504,7 +504,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     // own writes land in `dom:__untracked_writes__` and prototype writes land on
     // `Function.prototype` / `Object.prototype` (all tracked in `objIds`).
     if (!forWrite && ov.kind === V.OPAQUE && ov.jsonOrProto && ov.typeName === 'Function' &&
-        !ov.domCell && !(ov.typeNames && ov.typeNames.size > 1) && !(ctx && ctx._opaqueMetaMutated)) {
+        !ov.domCell && !(ov.typeNames && ov.typeNames.size > 1) && !(ctx && ctx.opaque.metaMutated)) {
       const fnProtoCell = overlayGet(state.heap, 'builtin:Function.prototype');
       const fnProtoBad = cellHasAccessors(fnProtoCell) ||
         (fnProtoCell && (fnProtoCell.protoUnknown ||
@@ -548,7 +548,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     // non-writable properties, or non-standard [[Prototype]] (checked above;
     // both are in `objIds`), (b) no analysed code installed accessors /
     // non-extensibility / non-writable descriptors / custom prototypes on an
-    // opaque object (`_opaqueMetaMutated`), and (c) no subsequent opaque
+    // opaque object (`ctx.opaque.metaMutated`), and (c) no subsequent opaque
     // mutation occurred (`dropOpaqueDynIdx`). When `!ov.typeName && !ov.objectOrNull`,
     // `ov` may also be a JSON primitive (strict-mode throws; sloppy-mode no-op
     // preserving `prevDynVal`), handled identically to `prim:<Prim>`.
@@ -556,7 +556,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         !(ov.typeNames && ov.typeNames.size > 1) &&
         (!ov.typeName || ov.typeName === 'Object' || ov.typeName === 'Array' ||
          (!forWrite && ov.jsonOrProto && ov.typeName === 'Function')) &&
-        !(ctx && ctx._opaqueMetaMutated)) {
+        !(ctx && ctx.opaque.metaMutated)) {
       const mayBePrimJson = !ov.typeName && !ov.objectOrNull;
       let canCoverJson = !forWrite || !mayBePrimJson ||
         (prevDynVal && Array.isArray(prevCoveredObjIds) && prevCoveredObjIds.indexOf(OPAQUE_JSON_COV_ID) !== -1);
@@ -673,7 +673,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       let sawJsonUnknownWrite = false;
       const checkWriteProtoUnknown = (c) => {
         if (!c.protoUnknown) return true;
-        if (c.protoMayHaveAccessors !== false || (ctx && ctx._opaqueMetaMutated)) return false;
+        if (c.protoMayHaveAccessors !== false || (ctx && ctx.opaque.metaMutated)) return false;
         const po = cellMeta(c, 'protoOpaque');
         if (!po || po.kind === V.BOTTOM) return false;
         const pvs = disjunctVariants(po);
@@ -730,7 +730,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       let sawAccessorFreeUnknown = false;
       const checkProtoUnknown = (c) => {
         if (!c.protoUnknown) return true;
-        if (c.protoMayHaveAccessors !== false || (ctx && ctx._opaqueMetaMutated)) return false;
+        if (c.protoMayHaveAccessors !== false || (ctx && ctx.opaque.metaMutated)) return false;
         sawAccessorFreeUnknown = true;
         return true;
       };
@@ -930,10 +930,10 @@ function collectOwnObjectValues(state, objVal, db, ctx, keyVal) {
     if (ov.kind === V.OPAQUE && ov.jsonDecoded && !ov.domCell &&
         !(ov.typeNames && ov.typeNames.size > 1) &&
         (!ov.typeName || ov.typeName === 'Object' || ov.typeName === 'Array') &&
-        ctx && !ctx._opaqueMetaMutated &&
-        (!ctx._opaqueJsonPropMutated || !ctx._opaqueJsonOrProtoMutated)) {
+        ctx && !ctx.opaque.metaMutated &&
+        (!ctx.opaque.jsonPropMutated || !ctx.opaque.jsonOrProtoMutated)) {
       let jv = opaque(ov.assumptionIds || [], null, ov.provenance, ov.labels);
-      jv = Object.freeze(Object.assign({}, jv, !ctx._opaqueJsonPropMutated ? { jsonDecoded: true } : { jsonOrProto: true }));
+      jv = Object.freeze(Object.assign({}, jv, !ctx.opaque.jsonPropMutated ? { jsonDecoded: true } : { jsonOrProto: true }));
       collected.push(jv);
       continue;
     }

@@ -412,7 +412,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // disjoint JS types, distinct allocation sites, JSON-vs-JS-heap disjointness,
   // and disjoint `jsonDepth` intervals.
   if ((op === '===' || op === '!==' || op === '==' || op === '!=') && a && b &&
-      !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueJsonTreeMutated))) {
+      !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.jsonTreeMutated))) {
     const aVars = D.disjunctVariants(a);
     const bVars = D.disjunctVariants(b);
     if (aVars.length > 0 && bVars.length > 0 &&

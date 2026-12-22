@@ -227,10 +227,10 @@ function createDeleteProp(deps) {
         if (ctx && instr.propKind !== 'symbol' &&
             (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
-          ctx._opaqueJsonPropMutated = true;
+          ctx.opaque.jsonPropMutated = true;
           if ((v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) &&
               /^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) < 4294967295) {
-            ctx._opaqueArraySparseMutated = true;
+            ctx.opaque.arraySparseMutated = true;
           }
         }
         const resV = D.opaque([], 'Boolean', loc);
@@ -326,9 +326,9 @@ function createDeleteProp(deps) {
         } else if (ctx && !isSymKey && v &&
             (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
-          ctx._opaqueJsonPropMutated = true;
+          ctx.opaque.jsonPropMutated = true;
           if (v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) {
-            ctx._opaqueArraySparseMutated = true;
+            ctx.opaque.arraySparseMutated = true;
           }
         }
       }
@@ -365,10 +365,10 @@ function createDeleteProp(deps) {
         if (ctx && !isSymKey &&
             (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
-          ctx._opaqueJsonPropMutated = true;
+          ctx.opaque.jsonPropMutated = true;
           if ((v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) &&
               propNames.some(pn => /^(?:0|[1-9]\d*)$/.test(pn) && Number(pn) < 4294967295)) {
-            ctx._opaqueArraySparseMutated = true;
+            ctx.opaque.arraySparseMutated = true;
           }
         }
         const resV = D.opaque([], 'Boolean', loc);

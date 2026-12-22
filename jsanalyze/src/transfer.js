@@ -101,8 +101,8 @@ async function applyInstruction(ctx, state, instr) {
   ctx._currentInstr = outerInstr;
   if (out && out.heap &&
       (out.heap !== prevHeap || (out.heap._ver || 0) !== prevVer) &&
-      ((ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.size > 0) ||
-       (ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.size > 0))) {
+      ((ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0) ||
+       (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.size > 0))) {
     verifyJsonEscapedHeapCells(ctx, out, instrLoc(ctx, instr));
   }
   return out;
@@ -1101,7 +1101,7 @@ async function applyCall(ctx, state, instr) {
   state = markMayThrow(state);
   let opaqueRet = D.opaque(conservativeChain, null, loc, conservativeLabels);
   if (callee && callee.kind === D.V.OPAQUE && callee.jsonOrProto &&
-      !(ctx && ctx._opaqueJsonOrProtoMutated) &&
+      !(ctx && ctx.opaque.jsonOrProtoMutated) &&
       (!thisValue || valueStaysInJsonClosure(state, thisValue, true)) &&
       effectiveArgs.every(av => valueStaysInJsonClosure(state, av, true)) &&
       protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&

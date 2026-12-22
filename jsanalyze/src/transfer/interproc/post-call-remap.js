@@ -27,26 +27,26 @@ function replayAndRemapCalleeResult(args) {
     const se = calleeResult.ctxSideEffects;
     if (se) {
       if (se.bpTouched) ctx._builtinProtoTouched = true;
-      if (se.opaqueMeta) ctx._opaqueMetaMutated = true;
-      if (se.opaqueNonEnum) ctx._opaqueNonEnumMutated = true;
-      if (se.opaqueToStringTag) ctx._opaqueToStringTagMutated = true;
-      if (se.opaqueArrayNonIdx) ctx._opaqueArrayNonIdxMutated = true;
-      if (se.opaqueArraySparse) ctx._opaqueArraySparseMutated = true;
-      if (se.opaqueJsonProp) ctx._opaqueJsonPropMutated = true;
-      if (se.opaqueJsonTree) ctx._opaqueJsonTreeMutated = true;
-      if (se.opaqueJsonOrProto) ctx._opaqueJsonOrProtoMutated = true;
-      if (se.jsonEscDelta && se.jsonEscDelta.length > 0 && ctx._jsonEscapedObjIds) {
+      if (se.opaqueMeta) ctx.opaque.metaMutated = true;
+      if (se.opaqueNonEnum) ctx.opaque.nonEnumMutated = true;
+      if (se.opaqueToStringTag) ctx.opaque.toStringTagMutated = true;
+      if (se.opaqueArrayNonIdx) ctx.opaque.arrayNonIdxMutated = true;
+      if (se.opaqueArraySparse) ctx.opaque.arraySparseMutated = true;
+      if (se.opaqueJsonProp) ctx.opaque.jsonPropMutated = true;
+      if (se.opaqueJsonTree) ctx.opaque.jsonTreeMutated = true;
+      if (se.opaqueJsonOrProto) ctx.opaque.jsonOrProtoMutated = true;
+      if (se.jsonEscDelta && se.jsonEscDelta.length > 0 && ctx.opaque.jsonEscapedObjIds) {
         for (let ji = 0; ji < se.jsonEscDelta.length; ji++) {
           const oid = se.jsonEscDelta[ji];
-          ctx._jsonEscapedObjIds.add(oid);
-          if (ctx._jsonEscapedLastCell) ctx._jsonEscapedLastCell.delete(oid);
+          ctx.opaque.jsonEscapedObjIds.add(oid);
+          if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.delete(oid);
         }
       }
-      if (se.jsonProtoEscDelta && se.jsonProtoEscDelta.length > 0 && ctx._jsonOrProtoEscapedObjIds) {
+      if (se.jsonProtoEscDelta && se.jsonProtoEscDelta.length > 0 && ctx.opaque.jsonOrProtoEscapedObjIds) {
         for (let ji = 0; ji < se.jsonProtoEscDelta.length; ji++) {
           const oid = se.jsonProtoEscDelta[ji];
-          ctx._jsonOrProtoEscapedObjIds.add(oid);
-          if (ctx._jsonOrProtoEscapedLastCell) ctx._jsonOrProtoEscapedLastCell.delete(oid);
+          ctx.opaque.jsonOrProtoEscapedObjIds.add(oid);
+          if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.delete(oid);
         }
       }
       if (se.pwDelta && se.pwDelta.length > 0) {

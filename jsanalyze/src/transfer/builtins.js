@@ -358,7 +358,7 @@ function createBuiltins(deps) {
           let v2 = D.opaque(reached.chainIds, null, loc, reached.labels);
           if (tv && tv.kind === D.V.OPAQUE && tv.jsonDecoded && !tv.domCell &&
               instr.methodName === 'slice' &&
-              !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueArrayNonIdxMutated))) {
+              !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.arrayNonIdxMutated))) {
             const sliceTampered = (pid) => {
               const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
               if (!pc) return false;
