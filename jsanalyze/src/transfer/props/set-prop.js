@@ -540,7 +540,13 @@ function createSetProp(deps, hooks) {
           let hasCyclicProto = false;
           // ECMA-262 §10.1.2.1 step 8: OrdinarySetPrototypeOf rejects any `V`
           // whose prototype chain already contains `O` (including `V === O`).
-          const isDefiniteProtoCycle = (candId, targetOid) => {
+          // When `O` is a summary heap cell (`isSummary`), two distinct concrete
+          // objects allocated at the same site (e.g. loop iterations `obj = {};
+          // obj.__proto__ = prev; prev = obj;`) share `targetOid` without forming
+          // a runtime cycle — record `hasCyclicProto` (may throw) AND retain the
+          // prototype edge.
+          const targetIsSummary = !!(cell && cell.isSummary);
+          const isProtoCycleCandidate = (candId, targetOid) => {
             if (candId === targetOid) return true;
             let curId = candId;
             const seen = new Set();
@@ -579,8 +585,9 @@ function createSetProp(deps, hooks) {
               protoSet.add(null);
               mayBePrimOrNull = true;
             } else if (pv.kind === D.V.OBJECT && pv.objId) {
-              if (isDefiniteProtoCycle(pv.objId, variant.objId)) {
+              if (isProtoCycleCandidate(pv.objId, variant.objId)) {
                 hasCyclicProto = true;
+                if (targetIsSummary) protoSet.add(pv.objId);
               } else {
                 protoSet.add(pv.objId);
               }
@@ -788,8 +795,9 @@ function createSetProp(deps, hooks) {
           if (mayRangeErr || mayTypeErr) newState = markMayThrow(newState);
           effVal = validParts.length === 1 ? validParts[0] : D.joinMany(validParts, ctx ? ctx.typeDB : null);
         }
+        const cellWeak = useWeak || !!(cell && cell.isSummary);
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
-        const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, effVal) : effVal;
+        const writeVal = (cellWeak && oldVal !== undefined) ? D.join(oldVal, effVal) : effVal;
         if (defineOwnOnly && cell && ((cell.getters && hasOwn(cell.getters, propName)) ||
             (cell.setters && hasOwn(cell.setters, propName)))) {
           let cleaned = cell;
@@ -799,7 +807,7 @@ function createSetProp(deps, hooks) {
           if (cleaned.setters && hasOwn(cleaned.setters, propName)) {
             cleaned = D.cellDeleteMap(cleaned, 'setters', propName);
           }
-          newState = replaceHeapCell(newState, variant.objId, cleaned, useWeak);
+          newState = replaceHeapCell(newState, variant.objId, cleaned, cellWeak);
         }
         if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
           recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
@@ -850,7 +858,7 @@ function createSetProp(deps, hooks) {
                 if (!Number.isInteger(n) || n < 0 || String(n) !== k) continue;
                 if (exactN !== null && n < exactN) continue;
                 if (!nf) nf = Object.assign(Object.create(null), nextArrCell.fields);
-                if (exactN !== null && !useWeak) delete nf[k];
+                if (exactN !== null && !cellWeak) delete nf[k];
                 else nf[k] = D.join(nextArrCell.fields[k], D.concrete(undefined, undefined, loc));
               }
               if (nf) {
@@ -889,7 +897,7 @@ function createSetProp(deps, hooks) {
                 idx + 1 > oldLen.value) {
               const nextLen = D.concrete(idx + 1, 'number', loc);
               newState = writeHeapField(newState, variant.objId, 'length',
-                useWeak ? D.join(oldLen, nextLen) : nextLen);
+                cellWeak ? D.join(oldLen, nextLen) : nextLen);
             }
           }
         }
@@ -1997,8 +2005,12 @@ function createSetProp(deps, hooks) {
       if (pv.kind === D.V.CONCRETE && pv.value === null) {
         addedProtos.push(null);
       } else if (pv.kind === D.V.OBJECT && pv.objId) {
-        if (pv.objId === targetId) hasSelfCycle = true;
-        else addedProtos.push(pv.objId);
+        if (pv.objId === targetId) {
+          hasSelfCycle = true;
+          if (cell && cell.isSummary) addedProtos.push(pv.objId);
+        } else {
+          addedProtos.push(pv.objId);
+        }
       } else if (pv.kind === D.V.TOP || pv.kind === D.V.OPAQUE || pv.kind === D.V.CLOSURE || pv.kind === D.V.BOUND_METHOD) {
         if (pv.kind === D.V.OPAQUE && (pv.typeName || (pv.typeNames && pv.typeNames.size > 0)) &&
             [...D.allTypeNames(pv)].every(tn => PRIMITIVE_OPAQUE_TYPES.has(tn))) continue;

@@ -438,6 +438,7 @@ function recFrameBaseSig(sf) {
     (sf.widenedRec ? '1' : '0') + '|' +
     (sf.hasOpaqueArg ? '1' : '0') + '|' +
     (sf.callSiteId != null ? String(sf.callSiteId) : '') + '|' +
+    (sf.finiteTableKey || '') + '|' +
     (sf.concreteArgsKey || '') + '|' +
     (sf.recFp || sf.argsFp || '') + '|' +
     (sf.recParamsFp || '') + '|' +
@@ -791,6 +792,244 @@ function getRootFrameReachable(sf) {
   }
   _rootFrameReachableCache.set(sf, seen);
   return seen;
+}
+
+const _paramTableIndexCache = new WeakMap();
+
+// Pure IR inspection: identify parameters `pi` used as dynamic keys in
+// `GetIndex(tableExpr, param_pi)` where `tableExpr` is an acyclic pure read
+// DAG over captures, other parameters, `this`, constants, globals, `GetProp`,
+// and `GetIndex` (e.g. `e[i]`, `a[d]`, `e[i][1][r]`). Cached per IR function
+// in a WeakMap (zero mutation of IR objects).
+function getParamTableIndexSpecs(fn) {
+  if (!fn || !Array.isArray(fn.params) || fn.params.length === 0 || !fn.cfg || !fn.cfg.blocks) {
+    return null;
+  }
+  const cached = _paramTableIndexCache.get(fn);
+  if (cached !== undefined) return cached;
+  const paramRegToIdx = new Map();
+  const knownSourceRegs = new Set();
+  for (let pi = 0; pi < fn.params.length; pi++) {
+    const r = fn.params[pi];
+    if (r != null) {
+      paramRegToIdx.set(r, pi);
+      knownSourceRegs.add(r);
+    }
+  }
+  if (fn.thisReg != null) knownSourceRegs.add(fn.thisReg);
+  if (Array.isArray(fn.captures)) {
+    for (let ci = 0; ci < fn.captures.length; ci++) {
+      const cap = fn.captures[ci];
+      if (cap && cap.innerReg != null) knownSourceRegs.add(cap.innerReg);
+    }
+  }
+  const defOf = new Map();
+  const multiDef = new Set();
+  for (const block of fn.cfg.blocks.values()) {
+    const insns = block && block.instructions;
+    if (!insns) continue;
+    for (let ii = 0; ii < insns.length; ii++) {
+      const ins = insns[ii];
+      if (!ins || ins.dest == null) continue;
+      if (defOf.has(ins.dest)) {
+        multiDef.add(ins.dest);
+        defOf.delete(ins.dest);
+      } else if (!multiDef.has(ins.dest)) {
+        if (ins.op === OP.CONST ||
+            (ins.op === OP.GET_GLOBAL && typeof ins.name === 'string') ||
+            (ins.op === OP.GET_PROP && !ins.propKind && typeof ins.propName === 'string') ||
+            ins.op === OP.GET_INDEX) {
+          defOf.set(ins.dest, ins);
+        }
+      }
+    }
+  }
+  const isPureTableExpr = (rootReg, forbidParamIdx) => {
+    if (rootReg == null) return false;
+    const stack = [rootReg];
+    const visited = new Set();
+    while (stack.length > 0) {
+      const r = stack.pop();
+      if (visited.has(r)) continue;
+      visited.add(r);
+      if (knownSourceRegs.has(r)) {
+        if (paramRegToIdx.get(r) === forbidParamIdx) return false;
+        continue;
+      }
+      const d = defOf.get(r);
+      if (!d) return false;
+      if (d.op === OP.CONST || d.op === OP.GET_GLOBAL) continue;
+      if (d.op === OP.GET_PROP) {
+        stack.push(d.object);
+      } else if (d.op === OP.GET_INDEX) {
+        stack.push(d.object);
+        stack.push(d.key);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  let byParam = null;
+  for (const block of fn.cfg.blocks.values()) {
+    const insns = block && block.instructions;
+    if (!insns) continue;
+    for (let ii = 0; ii < insns.length; ii++) {
+      const ins = insns[ii];
+      if (!ins || ins.op !== OP.GET_INDEX) continue;
+      let pi = paramRegToIdx.get(ins.key);
+      if (pi === undefined) {
+        const kd = defOf.get(ins.key);
+        if (kd && kd.op === OP.GET_PROP && kd.propName === 'v') {
+          pi = paramRegToIdx.get(kd.object);
+        }
+      }
+      if (pi === undefined) continue;
+      if (!isPureTableExpr(ins.object, pi)) continue;
+      if (!byParam) byParam = new Array(fn.params.length).fill(null);
+      let list = byParam[pi];
+      if (!list) { list = []; byParam[pi] = list; }
+      if (list.indexOf(ins.object) < 0) list.push(ins.object);
+    }
+  }
+  const result = byParam ? { byParam, defOf, knownSourceRegs } : null;
+  _paramTableIndexCache.set(fn, result);
+  return result;
+}
+
+// Finite-table scalar dispatch (exact scalar dual of `preExistingTreeStep`):
+// when parameter `ai` receives a concrete key `ca` that is an own property of
+// a frozen, finite, non-widened table in the outermost activation's `rootHeap`
+// reached via a pure read DAG `tableExpr` in `GetIndex(tableExpr, param_ai)`,
+// skipping premature scalar widening keeps dispatch exact (e.g. Browserify/
+// Webpack module loaders, static AST/state tables) while strictly preserving
+// termination by the Pigeonhole Principle over the fixed finite key set of
+// frozen objects in `rootHeap`.
+function isFiniteTableDispatchKey(calleeFn, calleeInit, state, ai, ca, parentRootHeapUsedFns, allowRootCall) {
+  if (!ca || ca.kind !== D.V.CONCRETE) return false;
+  if (typeof ca.value !== 'number' && typeof ca.value !== 'string') return false;
+  const info = getParamTableIndexSpecs(calleeFn);
+  const tableRegs = info && info.byParam[ai];
+  if (!tableRegs || tableRegs.length === 0) return false;
+  let rootFrame = null;
+  if (state && state.callStack && state.callStack.length > 0) {
+    for (let si = 0; si < state.callStack.length; si++) {
+      const sf = state.callStack[si];
+      if (sf && sf.funcId === calleeFn.id && sf.rootHeap) {
+        rootFrame = sf;
+        break;
+      }
+    }
+  }
+  const rootHeap = (rootFrame && rootFrame.rootHeap)
+    ? rootFrame.rootHeap
+    : (allowRootCall && state ? state.heap : null);
+  if (!rootHeap) return false;
+  const keyStr = String(ca.value);
+  const { defOf, knownSourceRegs } = info;
+  let reachable = null;
+  const getReachable = () => {
+    if (!rootFrame) return null;
+    if (!reachable) reachable = getRootFrameReachable(rootFrame);
+    return reachable;
+  };
+  const isFiniteFrozenTableCell = (rc) => !!(rc &&
+    (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array') &&
+    !D.cellMeta(rc, 'widened') && !D.cellMeta(rc, 'computedWrite') &&
+    !D.cellMeta(rc, 'any') && !D.cellMeta(rc, 'opaqueSource'));
+
+  const readOwnInRoot = (objVal, propKey, allowClosureBox) => {
+    if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId) return null;
+    let rc = D.overlayGetRaw(rootHeap, objVal.objId);
+    if (!rc) return null;
+    if (rc.kind === 'ClosureCell') {
+      if (allowClosureBox && propKey === 'v') return (rc.fields && rc.fields.v) || null;
+      const inner = rc.fields && rc.fields.v;
+      if (!inner || inner.kind !== D.V.OBJECT || !inner.objId) return null;
+      rc = D.overlayGetRaw(rootHeap, inner.objId);
+    }
+    if (!isFiniteFrozenTableCell(rc)) return null;
+    if (rc.kind === 'Array' && propKey === 'length') return null;
+    return (rc.fields && Object.prototype.hasOwnProperty.call(rc.fields, propKey))
+      ? rc.fields[propKey] : null;
+  };
+
+  // Strictly iterative post-order evaluation of pure read DAG `rootReg` in `rootHeap`.
+  const evalPureReg = (rootReg) => {
+    const memo = new Map();
+    let usedGlobal = false;
+    const stack = [[rootReg, false]];
+    while (stack.length > 0) {
+      const top = stack.pop();
+      const r = top[0];
+      const ready = top[1];
+      if (memo.has(r)) continue;
+      if (knownSourceRegs.has(r)) {
+        memo.set(r, D.getReg(calleeInit, r) || null);
+        continue;
+      }
+      const d = defOf.get(r);
+      if (!d) { memo.set(r, null); continue; }
+      if (d.op === OP.CONST) {
+        memo.set(r, D.concrete(d.value, typeof d.value));
+        continue;
+      }
+      if (d.op === OP.GET_GLOBAL) {
+        usedGlobal = true;
+        const winCell = D.overlayGetRaw(rootHeap, 'dom:global:window');
+        const gv = (winCell && winCell.fields && Object.prototype.hasOwnProperty.call(winCell.fields, d.name))
+          ? winCell.fields[d.name] : null;
+        memo.set(r, gv);
+        continue;
+      }
+      if (d.op === OP.GET_PROP) {
+        if (!ready) {
+          stack.push([r, true]);
+          if (!memo.has(d.object)) stack.push([d.object, false]);
+          continue;
+        }
+        memo.set(r, readOwnInRoot(memo.get(d.object), d.propName, true));
+        continue;
+      }
+      if (d.op === OP.GET_INDEX) {
+        if (!ready) {
+          stack.push([r, true]);
+          if (!memo.has(d.object)) stack.push([d.object, false]);
+          if (!memo.has(d.key)) stack.push([d.key, false]);
+          continue;
+        }
+        const kv = memo.get(d.key);
+        if (!kv || kv.kind !== D.V.CONCRETE || (typeof kv.value !== 'number' && typeof kv.value !== 'string')) {
+          memo.set(r, null);
+          continue;
+        }
+        memo.set(r, readOwnInRoot(memo.get(d.object), String(kv.value), false));
+        continue;
+      }
+      memo.set(r, null);
+    }
+    return { val: memo.get(rootReg) || null, usedGlobal };
+  };
+
+  for (let ti = 0; ti < tableRegs.length; ti++) {
+    const res = evalPureReg(tableRegs[ti]);
+    let tv = res.val;
+    if (!tv || tv.kind !== D.V.OBJECT || !tv.objId) continue;
+    let rc = D.overlayGetRaw(rootHeap, tv.objId);
+    if (rc && rc.kind === 'ClosureCell') {
+      tv = rc.fields && rc.fields.v;
+      if (!tv || tv.kind !== D.V.OBJECT || !tv.objId) continue;
+      rc = D.overlayGetRaw(rootHeap, tv.objId);
+    }
+    if (!isFiniteFrozenTableCell(rc)) continue;
+    if (rootFrame && !res.usedGlobal && !getReachable().has(tv.objId)) continue;
+    if (rc.kind === 'Array' && keyStr === 'length') continue;
+    if (rc.fields && Object.prototype.hasOwnProperty.call(rc.fields, keyStr)) {
+      if (rootFrame && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+      return true;
+    }
+  }
+  return false;
 }
 
 function snapshotAncestorRecCutoffs(callStack) {
@@ -2621,6 +2860,7 @@ module.exports = Object.freeze({
   recFrameSig,
   computeStaticUsedParams,
   getRootFrameReachable,
+  isFiniteTableDispatchKey,
   snapshotAncestorRecCutoffs,
   buildAncFrameSigsMap,
   snapshotCtxForRecPass,

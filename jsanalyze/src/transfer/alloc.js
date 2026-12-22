@@ -7,7 +7,7 @@
 
 const D = require("../domain.js");
 const SMT = require("../smt.js");
-const { noteObjectAllocation } = require("./primitives.js");
+const { getFunctionById, noteObjectAllocation } = require("./primitives.js");
 const { noteAccessorClosures } = require("./effects.js");
 
 function createAlloc(deps) {
@@ -1152,10 +1152,27 @@ function createAlloc(deps) {
       }
     }
     const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
+    let allocLiveFilter = null;
+    if (existingCell && !inRecReentry && !ctx.alloc.escapedObjIds.has(objId) &&
+        ctx && ctx.module && ctx.step.currentFnId && ctx.frame && ctx.frame.blockId) {
+      const curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
+      if (curFn && !curFn.hasDirectEval && curFn._liveAfterPhis) {
+        const bLive = curFn._liveAfterPhis.get(ctx.frame.blockId);
+        const curBlk = curFn.cfg && curFn.cfg.blocks && curFn.cfg.blocks.get(ctx.frame.blockId);
+        if (bLive && curBlk && Array.isArray(curBlk.instructions)) {
+          allocLiveFilter = new Set(bLive);
+          for (let ii = 0; ii < curBlk.instructions.length; ii++) {
+            const bi = curBlk.instructions[ii];
+            if (bi === instr) break;
+            if (bi && bi.dest) allocLiveFilter.add(bi.dest);
+          }
+        }
+      }
+    }
     let canStrongOverwrite = !existingCell ||
       (!inRecReentry &&
        !ctx.alloc.escapedObjIds.has(objId) &&
-       !stateRegsMentionObjId(state, objId, excludeReg));
+       !stateRegsMentionObjId(state, objId, excludeReg, allocLiveFilter));
     if (!canStrongOverwrite && existingCell && !inRecReentry &&
         objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrongOverwrite = true;

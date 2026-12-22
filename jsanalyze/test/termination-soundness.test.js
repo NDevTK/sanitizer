@@ -905,6 +905,154 @@ const tests = [
         'recursive walk fixpoint must report converged=true (not exhaust maxRecPasses)');
     },
   },
+  {
+    name: 'finite-table-dispatch: recursive module loader (o(i) + e[i][1][r]) preserves exact per-module exports and terminates on cycles',
+    fn: async () => {
+      const makeLoader = (appCall) => `
+        (function(e, n, t) {
+          function o(i) {
+            if (!n[i]) {
+              var p = n[i] = { exports: {} };
+              e[i][0].call(p.exports, function(r) {
+                var id = e[i][1][r];
+                return o(id || r);
+              }, p, p.exports);
+            }
+            return n[i].exports;
+          }
+          return o(t[0]);
+        })({
+          1: [function(req, mod) {
+            var b = req('./b');
+            var c = req('./c');
+            mod.exports = { safe: b, sink: c };
+          }, { './b': 2, './c': 3 }],
+          2: [function(req, mod) {
+            var d = req('./d');
+            mod.exports = function(s) { return d(s); };
+          }, { './d': 4 }],
+          3: [function(req, mod) {
+            var e = req('./e');
+            mod.exports = function(s) { e(s); };
+          }, { './e': 5 }],
+          4: [function(req, mod) {
+            // Cyclic require back to module 1 must terminate cleanly via cache/cutoff
+            req('./root');
+            mod.exports = function(s) { return String(s).replace(/[&<>"']/g, ''); };
+          }, { './root': 1 }],
+          5: [function(req, mod) {
+            mod.exports = function(s) { document.body.innerHTML = s; };
+          }, {}]
+        }, {}, [1]);
+        ${appCall}
+      `;
+
+      const tSafe = await analyze(
+        'var App = ' + makeLoader('document.body.innerHTML = App.safe(location.hash);'),
+        { z3: false }
+      );
+      assertEqual(tSafe.partial, false, 'finite-table recursive module loader with cycle must converge cleanly');
+      assertEqual(tSafe.innerHtmlAssignments.length, 1, 'safe module export must reach innerHTML sink');
+      assertEqual(tSafe.taintFlows.length, 0,
+        'per-key finite-table dispatch + #t:<key> allocation isolation must keep module 2 exports disjoint from module 3');
+
+      const tSink = await analyze(
+        'var App = ' + makeLoader('App.sink(location.hash);'),
+        { z3: false }
+      );
+      assertEqual(tSink.partial, false, 'sink call through finite-table module loader must converge cleanly');
+      assert(tSink.taintFlows.length >= 1,
+        'finite-table module loader must resolve module 3 -> module 5 sink');
+    },
+  },
+  {
+    name: 'summary-cell soundness: weak updates on escaped summary objects and self-site __proto__ setter in loops',
+    fn: async () => {
+      // 1. Escaped summary cell must weak-update (iter 1 must not clobber iter 0's taint).
+      const tWeak = await analyze([
+        'var arr = [];',
+        'for (var i = 0; i < 2; i++) {',
+        '  var o = {};',
+        '  if (i === 0) o.val = location.hash;',
+        '  else o.val = "safe";',
+        '  arr.push(o);',
+        '}',
+        'document.body.innerHTML = arr[0].val;',
+      ].join('\n'), { z3: false });
+      assertEqual(tWeak.partial, false);
+      assert(tWeak.taintFlows.length >= 1,
+        'writing "safe" to a summary cell representing multiple loop-allocated objects must weak-update and preserve iter 0 taint');
+
+      // Non-escaping loop local still strong-updates cleanly.
+      const tStrong = await analyze([
+        'var out = "";',
+        'for (var i = 0; i < 2; i++) {',
+        '  var o = { val: location.hash };',
+        '  o.val = "safe";',
+        '  out = o.val;',
+        '}',
+        'document.body.innerHTML = out;',
+      ].join('\n'), { z3: false });
+      assertEqual(tStrong.partial, false);
+      assertEqual(tStrong.taintFlows.length, 0,
+        'non-escaping loop local object must remain non-summary and strong-update cleanly');
+
+      // 2. Self-site dynamic __proto__ setter on loop-allocated summary cells (qs parseObject pattern).
+      const mkLoopProto = (guard) => [
+        'var keys = location.search.slice(1).split("&");',
+        'var leaf = location.hash;',
+        'for (var i = keys.length - 1; i >= 0; --i) {',
+        '  var obj = {};',
+        '  var cleanRoot = keys[i];',
+        guard ? '  if (cleanRoot !== "__proto__") { obj[cleanRoot] = leaf; }' : '  obj[cleanRoot] = leaf;',
+        '  leaf = obj;',
+        '}',
+        'var proto = Object.getPrototypeOf(leaf);',
+        'if (proto && proto !== Object.prototype) {',
+        '  document.body.innerHTML = proto.html || "";',
+        '}',
+      ].join('\n');
+
+      const tProtoVuln = await analyze(mkLoopProto(false), { z3: false });
+      assertEqual(tProtoVuln.partial, false);
+      assert(tProtoVuln.taintFlows.length >= 1,
+        'loop-allocated summary cell dynamic __proto__ write must retain self-site prototype edge');
+
+      const tProtoSafe = await analyze(mkLoopProto(true), { z3: false });
+      assertEqual(tProtoSafe.partial, false);
+      assertEqual(tProtoSafe.taintFlows.length, 0,
+        'guarding cleanRoot !== "__proto__" must prevent prototype override on loop-allocated summary cell');
+
+      // Definite singleton self-cycle `x.__proto__ = x` is still rejected per ECMA-262 §10.1.2.1.
+      const tCycle = await analyze([
+        'var x = { html: location.hash };',
+        'try { x.__proto__ = x; } catch (e) {}',
+        'var p = Object.getPrototypeOf(x);',
+        'if (p && p !== Object.prototype) { document.body.innerHTML = p.html || ""; }',
+      ].join('\n'), { z3: false });
+      assertEqual(tCycle.partial, false);
+      assertEqual(tCycle.taintFlows.length, 0,
+        'singleton self-cycle x.__proto__ = x must still be rejected');
+    },
+  },
+  {
+    name: 'ecmascript: `in` operator folds built-in constructor .prototype, static methods, and prototype .constructor/__proto__',
+    fn: async () => {
+      const t = await analyze([
+        'if (!("prototype" in String)) document.body.innerHTML = location.hash;',
+        'if (!("prototype" in Object)) document.body.innerHTML = location.hash;',
+        'if (!("prototype" in Function)) document.body.innerHTML = location.hash;',
+        'if (!("prototype" in Array)) document.body.innerHTML = location.hash;',
+        'if (!("assign" in Object)) document.body.innerHTML = location.hash;',
+        'if (!("constructor" in String.prototype)) document.body.innerHTML = location.hash;',
+        'if (!("__proto__" in Object.prototype)) document.body.innerHTML = location.hash;',
+        'if (!("indexOf" in String.prototype)) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(t.partial, false);
+      assertEqual(t.taintFlows.length, 0,
+        'standard built-in `in` checks must fold to definite true');
+    },
+  },
 ];
 
 module.exports = { tests };

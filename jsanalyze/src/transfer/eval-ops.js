@@ -514,10 +514,10 @@ function createEvalOps(deps) {
         }
       }
     }
-    // ECMA-262 §20.1.3.2 / §20.1.2.13: standard own methods and `constructor`
-    // on built-in prototypes (`Object.prototype.hasOwnProperty.call(Object.prototype, "isPrototypeOf")`,
+    // ECMA-262 §13.10.1 / §20.1.3.2 / §20.1.2.13: standard own methods, `constructor`,
+    // and `__proto__` on built-in prototypes (`"constructor" in String.prototype`,
     // `Object.hasOwn(Array.prototype, "push")`), unless a property was deleted on that prototype.
-    if (!includeProto && db && db.types && obj0 && obj0.kind === D.V.OBJECT &&
+    if (db && db.types && obj0 && obj0.kind === D.V.OBJECT &&
         typeof obj0.objId === 'string' && obj0.objId.startsWith('builtin:') &&
         obj0.objId.endsWith('.prototype') &&
         kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
@@ -533,9 +533,12 @@ function createEvalOps(deps) {
         }
       }
     }
-    // ECMA-262 §20.1.2 / §20.2.2: own `prototype` (non-configurable on built-in
-    // constructors) and own static methods on built-in `Global*` constructors/namespaces.
-    if (!includeProto && db && db.types && obj0 && obj0.kind === D.V.OPAQUE &&
+    // ECMA-262 §13.10.1 / §20.1.2 / §20.2.2: own `prototype` (non-configurable on
+    // built-in constructors) and own static methods on built-in `Global*`
+    // constructors/namespaces (applies to both `in` and `hasOwnProperty`; negative
+    // `noPrototype` folding stays restricted to `!includeProto` so prototype-chain
+    // writes to `Object.prototype.prototype` remain sound).
+    if (db && db.types && obj0 && obj0.kind === D.V.OPAQUE &&
         typeof obj0.typeName === 'string' && obj0.typeName.startsWith('Global') &&
         kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
       const ks0 = kv0.value;
@@ -544,9 +547,9 @@ function createEvalOps(deps) {
       const gc = (bName && state && state.heap) ? D.overlayGet(state.heap, 'dom:global:' + bName) : null;
       if (ks0 === 'prototype') {
         if (tDesc && tDesc.noPrototype) {
-          if (!gc || (!D.cellMeta(gc, 'computedWrite') && !D.cellMeta(gc, 'any') && !D.cellMeta(gc, 'opaqueSource') &&
+          if (!includeProto && (!gc || (!D.cellMeta(gc, 'computedWrite') && !D.cellMeta(gc, 'any') && !D.cellMeta(gc, 'opaqueSource') &&
               !(gc.fields && Object.prototype.hasOwnProperty.call(gc.fields, 'prototype')) &&
-              !(gc.getters && Object.prototype.hasOwnProperty.call(gc.getters, 'prototype')))) {
+              !(gc.getters && Object.prototype.hasOwnProperty.call(gc.getters, 'prototype'))))) {
             return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
           }
         } else if (builtinInstanceTypeOfCtor(db, obj0)) {

@@ -15,7 +15,7 @@ const {
 const { effectSummaryOf } = require('../effects.js');
 
 function buildRecursionFrame(args) {
-  const { buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue } = args;
+  const { buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue } = args;
   const recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
   const recFp = recFpParts.full;
   const recParamsFp = recFpParts.noCaps;
@@ -599,6 +599,7 @@ function buildRecursionFrame(args) {
     widenedRec: prevRecFrame !== null,
     callSiteId: instr._id,
     forInKey: activeForInKey,
+    finiteTableKey: finiteTableKey || null,
     objCtx,
     hasOpaqueArg,
     concreteArgsKey: concParts.join(','),

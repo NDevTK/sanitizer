@@ -677,6 +677,7 @@ function currentEnvCellId(state, fnId) {
   if (state && state.callStack && state.callStack.length > 0) {
     const top = state.callStack[state.callStack.length - 1];
     if (top && typeof top.forInKey === 'string') keySuffix = '#k:' + top.forInKey;
+    else if (top && typeof top.finiteTableKey === 'string') keySuffix = '#t:' + top.finiteTableKey;
   }
   return 'env:' + fnId + keySuffix + siteContextSuffix(state, true);
 }
@@ -780,7 +781,12 @@ function siteObjId(ctx, state, instr, tag) {
       const top = state.callStack[state.callStack.length - 1];
       if (top && typeof top.forInKey === 'string') fk = top.forInKey;
     }
-    if (fk !== null) keySuffix = '#k:' + fk;
+    if (fk !== null) {
+      keySuffix = '#k:' + fk;
+    } else if (state && state.callStack && state.callStack.length > 0) {
+      const top = state.callStack[state.callStack.length - 1];
+      if (top && typeof top.finiteTableKey === 'string') keySuffix = '#t:' + top.finiteTableKey;
+    }
   }
   let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);
   // ECMA-262 §10.1.12 / §10.4.2.2: a freshly allocated JS object/array/instance
@@ -918,10 +924,11 @@ function markEscapedObjIds(ctx, val) {
   }
 }
 
-function stateRegsMentionObjId(state, objId, excludeReg) {
+function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
   if (!state || !state.regs) return false;
   for (const [reg, v] of D.overlayEntries(state.regs)) {
     if (excludeReg && reg === excludeReg) continue;
+    if (liveFilter && !liveFilter.has(reg)) continue;
     if (!v) continue;
     if (v.kind === D.V.OBJECT && v.objId === objId) return true;
     if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {

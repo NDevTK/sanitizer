@@ -18,6 +18,7 @@ const GEN = require('../generations.js');
 const { checkBudget, profilerRecordRecNonCutoff, profilerNeedsMissDetail, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 const {
   computeStaticUsedParams,
+  isFiniteTableDispatchKey,
   valueHasLiveEpochRefinedProps,
   valueFlowMetaSig,
   valHasKeyOwnerTokens,
@@ -473,8 +474,12 @@ function createInterproc(deps) {
         // recursive call-stack back-edges; never widen distinct `ObjectRef`s
         // together, or a higher-order helper (`forEach(childObj, cb)` nested
         // inside `forEach(parentObj, cb)`) would inherit `parentObj` and
-        // re-traverse the parent forever!
-        if (isScalarWideningCandidate(pa) && isScalarWideningCandidate(ca) && !D.equals(pa, ca)) {
+        // re-traverse the parent forever! Likewise, keep concrete own keys of
+        // a frozen finite dispatch table in `rootHeap` exact (Pigeonhole
+        // Principle guarantees finite termination without collapsing module
+        // loaders or static dispatch tables).
+        if (isScalarWideningCandidate(pa) && isScalarWideningCandidate(ca) && !D.equals(pa, ca) &&
+            !isFiniteTableDispatchKey(calleeFn, calleeInit, state, ai, ca, parentRootHeapUsedFns)) {
           widenedArgs.push(widenScalarPair(pa, ca));
           didWidenAny = true;
         } else {
@@ -487,6 +492,18 @@ function createInterproc(deps) {
         const normCountW = restIdxW >= 0 ? restIdxW : (calleeFn.params ? calleeFn.params.length : 0);
         for (let pi = 0; pi < normCountW && calleeFn.params && pi < calleeFn.params.length; pi++) {
           calleeInit = D.setReg(calleeInit, calleeFn.params[pi], widenedArgs[pi] || D.concrete(undefined, undefined, loc));
+        }
+      }
+    }
+    let finiteTableKey = null;
+    if (effArgsForCall && calleeFn.params && calleeFn.params.length > 0) {
+      const ftkLimit = Math.min(effArgsForCall.length, calleeFn.params.length);
+      for (let ai = 0; ai < ftkLimit; ai++) {
+        const av = effArgsForCall[ai];
+        if (av && av.kind === D.V.CONCRETE && (typeof av.value === 'number' || typeof av.value === 'string') &&
+            isFiniteTableDispatchKey(calleeFn, calleeInit, state, ai, av, parentRootHeapUsedFns, true)) {
+          finiteTableKey = String(av.value).replace(/[@#~:]/g, '_');
+          break;
         }
       }
     }
@@ -635,7 +652,7 @@ function createInterproc(deps) {
     }
 
     const { activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
-      buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
+      buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
     });
     const csFlags = (parentRootHeapUsedFns || (ctx && ctx.profiler))
       ? { usedRootHeap: false, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
