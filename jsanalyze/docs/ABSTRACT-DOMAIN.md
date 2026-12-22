@@ -8,11 +8,7 @@ fixpoint algorithm.
 ## No hidden caps
 
 The engine contains **zero hidden arbitrary numeric thresholds**.
-Things that a typical static analyzer hides behind a tunable
-constant — flattening after `d` overlay layers, capping OneOf
-cardinality at `n` elements, limiting the fixpoint to `m`
-iterations (`maxIterations`, `WIDEN_AT`) — are **not present here**
-(see `DESIGN-DECISIONS.md` §D14). Every approximation is either:
+Every approximation is either:
 
 1. a principled lattice operation (Concrete → OneOf → Top, with
    joins computing the exact least upper bound and back-edge
@@ -20,14 +16,19 @@ iterations (`maxIterations`, `WIDEN_AT`) — are **not present here**
 2. a visible `Assumption` record with a reason code, consumable
    via `query.assumptions(trace)`.
 
-A small set of **named bounds** genuinely needed to keep host time
-and memory finite (native backtracking regex step budget, finite
-regex language expansion, concrete string materialization length,
-leading symbolic `split` pieces, witness decoder nesting) live
-exclusively in `src/bounds.js` (see §D25). Hitting any named bound
-falls back to the conservative result and surfaces visibly via an
-`Assumption` naming the constant (or an `unknown` solver status for
-PoC witness synthesis, without ever dropping a flow).
+Every numeric bound genuinely required to keep host time and memory finite
+lives in one canonical module, `src/bounds.js` (13 named constants; see
+`DESIGN-DECISIONS.md` §D25): `NATIVE_REGEX_STEP_BUDGET`, `REGEX_VM_STEP_BUDGET`,
+`REGEX_FINITE_LANGUAGE_LIMIT`, `CONCRETE_STRING_FOLD_LIMIT`,
+`SPLIT_SYMBOLIC_PIECES`, `WITNESS_DECODER_NESTING_LIMIT`,
+`ONEOF_PRODUCT_LIMIT`, `OPAQUE_ARG_MUTATION_CELL_LIMIT`,
+`DEFAULT_ANALYSIS_TIMEOUT_MS` (30s default safety-net timeout; disable with
+`budget: null` or `budget: false`), `MAX_BLOCK_VARIANTS` (per-block variant
+coalescing preventing $2^N$ path blowup), `JSON_DEPTH_MAX`,
+`VIA_HEAP_TRAVERSAL_LIMIT`, and `PROMISE_UNWRAP_STEP_LIMIT`. Hitting any
+analysis-time bound falls back conservatively and surfaces visibly via an
+`Assumption` naming the constant (or `unknown` solver status for PoC witness
+synthesis, without ever dropping a flow).
 
 The only exceptions the engine catches are the **three**
 analysis-boundary catches in `src/index.js` — parse/IR build,
@@ -87,10 +88,11 @@ is concrete, and callers that reject `'loop-widening'` in
 ### Reduced-product semantic facets & covariant nominal types
 
 Implementation is modularized under `src/domain/`:
-- `src/domain/hamt.js` — persistent 32-way bitmap-indexed HAMT overlays (`O(log_32 N)` lookup/update/delete/diff/equality)
-- `src/domain/product.js` — declarative 25-facet `SEMANTIC_FACETS` registry (`labels`, `assumptionIds`, `provenance`, `sanitizedFor`, `formula`, `strPattern`, `typeNames`, etc.), uniform `mergeProductFacets` / `productFacetsLeq`, and covariant nominal type sets (`allTypeNames`, `withTypeNames`, `mergeTypeNames`)
-- `src/domain/heap.js` — field-sensitive heap cells and symbolic denotations
-- `src/domain/state.js` — `State` lattice, path algebra, variant merging, and `liveStateSubsumes`
+- `src/domain/hamt.js` — 32-way bitmap-indexed HAMT overlays (`O(log_32 N)` lookup/update/delete/diff/equality); persistent and frozen across branch/merge boundaries, with transient in-place mutation (`_mutable: true` + `_ver` counter) inside single-step basic-block transfers before `freezeState()` to avoid per-instruction allocation churn
+- `src/domain/product.js` — declarative `SEMANTIC_FACETS` registry (`labels`, `assumptionIds`, `provenance`, `sanitizedFor`, `formula`, `strPattern`, `typeNames`, `jsonDepth`, `_via`, etc.), uniform `mergeProductFacets` / `productFacetsLeq`, and covariant nominal type sets (`allTypeNames`, `withTypeNames`, `mergeTypeNames`)
+- `src/domain/value.js` — value lattice, constructors, refiners, join/widen/leq, and Merkle SHA-256 `valueFingerprint`
+- `src/domain/heap.js` — field-sensitive heap cells with disjoint compartments and multi-prototype sets
+- `src/domain/state.js` — `State` lattice (with first-class `throws`, `mutationEpoch`, and `dynIdx`), path algebra, variant merging, and `liveStateSubsumes`
 - `src/domain.js` — public domain facade and value lattice operators
 
 Every semantic facet on `Value` declares its own join/subsumption semantics in `SEMANTIC_FACETS` rather than scattering ad-hoc side-channel copying across lattice arms. Nominal TypeDB types accumulate covariantly in `typeNames` (queried via `allTypeNames(v)`), so joining or widening distinct subtypes (e.g. `HTMLAnchorElement` and `HTMLScriptElement`) retains both subtype sink obligations instead of silently erasing them to a supertype. All `join`, `widen`, `leq`, `joinStates`, and `gather*States` operations thread the active `typeDB` explicitly (with `taint-facts.js` caching attribute-sink indices in a `WeakMap` keyed by `typeDB`) so concurrent `createAnalyzer({ typeDB })` instances never share mutable global TypeDB state or mutate frozen caller TypeDBs.
@@ -147,21 +149,30 @@ at different source locations produce different `ObjId`s even if
 they syntactically construct the same shape — they are not
 aliased.
 
-### Escape tracking
+### Escape tracking & per-value opaque-call linkage
 
-When an ObjId flows into an opaque call, external module, or
-dynamic dispatch target, it is marked as **escaped**. All
-subsequent reads from an escaped object's fields yield `⊤` with
-a `heap-escape` assumption attached. Writes are still tracked but
-the analyser knows they may be invalidated by the opaque world.
+When an `ObjId` flows into an opaque call, external module, or dynamic dispatch
+target, it is marked as **escaped** (`ctx.alloc.escapedObjIds`). For calls to
+unresolved/opaque callees, the engine links the call's `opaque-call` assumption
+ID directly onto:
+- the returned abstract value,
+- reachable mutable heap cells of object-typed arguments (up to
+  `OPAQUE_ARG_MUTATION_CELL_LIMIT`, raising `heap-escape` if truncated), so
+  subsequent property reads on mutated argument objects carry the assumption ID
+  rather than projecting as exact constants, and
+- callbacks passed to opaque callees (e.g. `lib.on('message', fn)`), so
+  callback parameters carry `opaque-call` alongside any precision assumption.
 
 ## Abstract state
 
 ```
 State ::= {
-  regs: HAMT<Register, Value>,        -- SSA register values (32-way persistent HAMT)
-  heap: Heap,                         -- current heap snapshot (32-way persistent HAMT)
+  regs: HAMT<Register, Value>,        -- SSA register values (32-way HAMT; transient inside blocks, frozen at edges)
+  heap: Heap,                         -- current heap snapshot (32-way HAMT)
   path: Formula,                      -- accumulated path condition (SMT-LIB AST)
+  throws: ThrowState,                 -- first-class pending/definite/may exception state
+  mutationEpoch: number,              -- opaque-object refinement invalidation counter
+  dynIdx: Map<string, DynIdxEntry>,   -- dynamic-index / own-property refinement table
   effects: List<Effect>,              -- writes made on this path
   assumptions: Set<AssumptionId>,     -- assumptions accumulated on this path
   callStack: List<(FuncId, ArgsFingerprint)>,  -- for recursion detection
@@ -172,13 +183,18 @@ The state lattice joins component-wise:
 - `regs`: point-wise `⊔_Value` per register, missing registers default to `⊥`
 - `heap`: point-wise per ObjId, missing objects default to `⊥`
 - `path`: disjunction (`∨`) — both paths may be possible at a merge
+- `throws`: component-wise join (`pending`, `definite`, `may`)
 - `effects`: set union
 - `assumptions`: set union
 - `callStack`: must match exactly (different call contexts = different states)
 
 ## Transfer functions
 
-Each IR instruction has a transfer function `⟦instr⟧ : State → State`.
+Each IR instruction has a transfer function `⟦instr⟧ : State → State` executed
+with a per-run `AnalysisContext` (`src/pipeline/context.js`) whose whole-program
+bookkeeping is organized into frozen `config`/`outputs` views and sealed
+subsystems (`dedup`, `gens`, `events`, `cjs`, `symbols`, `alloc`, `opaque`,
+`tamper`, `epochs`, `caches`, `walk`) plus `FrameEnv` push/pop (`frame-env.js`).
 
 ### Const
 
@@ -258,31 +274,31 @@ section).
        Closure(fnId, env) → instantiate(fnId, env, args, thisArg, state)
        Concrete(typeRef)  → lookup TypeDB method descriptor
        OneOf({c1, c2, ...}) → ⊔ over each callee target
-       Opaque(ids)  → state[regs[dest] := Opaque(ids ∪ {opaque-call})]
+       Opaque(ids)  → link opaque-call onto return, mutated args & callbacks
        _            → state[regs[dest] := ⊤ with opaque-call assumption]
 
 instantiate(fnId, env, args, thisArg, state) =
-  -- Check the call stack for exact (fnId, argFingerprint) duplicate
-  -- (true recursion). If present, return Opaque(unsolvable-math).
-  -- Otherwise push the call frame and run the worklist on the
-  -- callee's CFG starting from a state with params bound to args.
+  -- Re-entry onto an active recursive frame (direct or mutual-recursion SCC)
+  -- delegates to the Tarski least-fixpoint solver (`recFixpoint` in
+  -- `src/transfer/interproc/`), widening argument/heap summaries across passes
+  -- until post-call heap and return values converge.
+  -- Non-recursive calls check the field-granular summary cache first, else
+  -- push a FrameEnv and run the worklist on the callee's CFG.
 ```
 
 ### Function summary caching
 
-Once a function has been walked with a specific abstract input
-state, its `(inputState, outputState, effects)` triple is stored
-as a **summary**. Subsequent calls with the same abstract input
-state replay the summary instead of re-walking.
-
-The summary key is the **minimal relevant slice** of the input
-state — only the registers and heap cells the body actually
-reads. This is computed as a side effect of the first walk.
-
-Summaries are never widened; a miss on the summary key means a
-fresh walk, which eventually adds a new summary entry. The
-summary table size is bounded by the product of distinct input
-states the body is called with across the program.
+Once a function has been walked with a specific abstract input state, its
+summary is stored with a **field-granular heap footprint**:
+- `fieldReadSnap` records only the specific `(objId, field)` / cell-structure
+  reads observed during the walk (tracked via `readLog` / `overlayGetField` /
+  `overlayGetStruct`), plus transitive `EffectSummary` epoch tags and
+  caller-rebindable `dynIdx` entries.
+- `writtenFieldPatch` / `thrownFieldPatch` replays only the fields actually
+  written or deleted by the callee, so untouched caller fields are never
+  clobbered and unrelated caller mutations do not invalidate the summary.
+- When `options.accept` excludes `'summary-reused'`, caching is bypassed and
+  every call walks fresh.
 
 ## Reachability cascade
 
@@ -366,14 +382,14 @@ and any sink on `y` inside the true branch sees only `y="a"`.
 
 ```
 function analyse(module, initialState):
+  wtoOrder = computeBourdoncleWTO(cfg)      -- iterative Bourdoncle WTO
   blockVariants = Map<BlockId, Variant[]>   -- per-block variant list
-  pending = PriorityQueue of (blockId, variantIdx)
-                              -- keyed by reverse-postorder
+  pending = MinHeap of (wtoOrder, enqueueSeq, blockId, variantIdx)
 
   enqueue(cfg.entry, initialState, fromBlock=null)
 
   while pending not empty:
-    (block, variantIdx) = pending.dequeue()
+    (block, variantIdx) = pending.popMin()
     variant = blockVariants[block][variantIdx]
     outState = transfer(block, variant)
     blockVariants[block][variantIdx].out = outState
@@ -386,24 +402,32 @@ function analyse(module, initialState):
   return blockVariants
 ```
 
-Variant merging at a block obeys two rules:
+Variant merging at a block obeys three rules:
 
-1. **Structural subsumption**: when a variant arrives with the
-   same `(regs, heap)` and same `fromBlock` as an existing
-   variant, merge the two — OR their paths, union their
+1. **Structural subsumption**: when a variant arrives with live
+   `(regs, heap)` subsumed by an existing variant for the same
+   `fromBlock`, merge the two — OR their paths, union their
    assumptionIds and effects. If neither grew, no re-processing
    is needed.
 
 2. **Loop-header widening**: when a variant arrives via a
-   back-edge (the fromBlock has a higher reverse-postorder
-   index than the target, indicating a loop header), merge it
-   with any existing back-edge variant for the same fromBlock
-   using `widenStates` (D14 interval widening when
+   back-edge (a WTO cycle edge), merge it with any existing
+   back-edge variant for the same `fromBlock` using `widenStates`
+   (D14 interval widening + per-loop threshold widening when
    `'loop-widening'` is accepted). This collapses per-iteration
    variants into a single widened variant so loops converge at
    the value lattice level without an iteration cap rather than
    spawning a fresh variant per iteration count. Forward-edge
    variants stay distinct.
+
+3. **Bounded path-partition coalescing (`MAX_BLOCK_VARIANTS`)**:
+   when a non-exact block bucket reaches `MAX_BLOCK_VARIANTS`
+   simultaneous variants (preventing $2^N$ explosion across
+   independent sequential branches), the incoming variant is
+   coalesced into its closest neighbor (`joinStates` on acyclic
+   merge blocks to preserve tight intervals/OneOf sets;
+   `widenStates` inside cycles) and raises an explicit
+   `loop-widening` assumption naming `MAX_BLOCK_VARIANTS`.
 
 Phi instructions are **eagerly resolved at enqueue time**: when
 a variant arrives at a target block, its `fromBlock` identifies
@@ -413,34 +437,30 @@ enqueueing. Each variant at the target then carries its own
 correlated phi outputs rather than pulling from a pooled
 predecessor out-state.
 
-Termination: the state lattice has finite ascending chains
-because each block's register set is fixed (finite SSA names)
-and each register's value is drawn from a lattice whose height
-is bounded by the number of distinct concrete values actually
-observed in the program. Variant counts per block are bounded
-by distinct `(regs, heap)` shapes reachable at that block,
-also finite. The worklist only enqueues a variant when the
-inserted variant is new or strictly grew; strict growth on a
-finite lattice terminates.
-
-Iteration order: reverse postorder, so forward edges process
-before back-edge re-enqueues. The exact order does not affect
-the final result (monotone lattice) but affects convergence
-speed.
+Iteration order & termination: CFG blocks are ordered by iterative
+**Bourdoncle Weak Topological Ordering (WTO)** and popped from an
+$O(\log N)$ binary min-heap so inner loops stabilize before outer
+exits. Per-block variant counts are bounded by `MAX_BLOCK_VARIANTS`,
+loop back-edges widen to finite height, promise/callback fixpoints
+widen across outer passes, and `DEFAULT_ANALYSIS_TIMEOUT_MS`
+(configurable or disableable via `options.budget`) provides an
+explicit wall-clock safety net surfacing `budget-exceeded` +
+`trace.partial = true`.
 
 ## Context sensitivity
 
 Each function call frame stores `(FunctionId, ArgsFingerprint)`
-on the call stack component of the state. The summary cache is
-keyed by this fingerprint, giving **k-CFA-style context sensitivity
-with k equal to the number of distinct concrete argument
-fingerprints the caller produces**.
+on the call stack (with Merkle SHA-256 `valueFingerprint`
+compression for deep closure DAGs). The summary cache is keyed by
+normalized input fingerprints plus field-granular heap read
+footprints (`fieldReadSnap`), giving context sensitivity proportional
+to the distinct abstract inputs observed at call sites.
 
-Recursive calls with the **same** fingerprint hit the stack and
-return `Opaque(unsolvable-math)`. Recursive calls with
-**different** fingerprints (progress toward a base case) proceed
-normally, bounded by the finite set of fingerprints reachable
-from the entry.
+Direct and mutually recursive calls are solved by **Tarski
+least-fixpoint iteration** (`recFixpoint` with joint product-lattice
+SCC coordination across mutually recursive functions, widening
+arguments and heap cells across passes until return values and heap
+effects stabilize).
 
 ## Soundness theorem (informal)
 

@@ -413,15 +413,21 @@ body the analyzer doesn't know:
   dependence).
 - What side effects the call has on arguments or shared heap.
 
-The engine conservatively joins all argument taints onto the
-return value. This is sound for scalar returns but does not
-cover mutations the function makes to object-typed arguments
-or to global/shared state.
+The engine conservatively joins all argument taints onto the return value and
+links the `opaque-call` assumption ID directly onto:
+1. the returned abstract value,
+2. reachable mutable heap cells of object-typed arguments (up to
+   `OPAQUE_ARG_MUTATION_CELL_LIMIT`, raising `heap-escape` if truncated), so
+   subsequent property reads on mutated argument objects carry the
+   `opaque-call` assumption ID instead of appearing exact, and
+3. callbacks passed to opaque callees (e.g. `lib.on('message', fn)`), so
+   parameters flowing from those callbacks carry `opaque-call` in addition to
+   any callback-parameter precision assumption.
 
-**Severity.** `soundness`. Arg-to-return flow is tracked;
-arg-to-heap side effects are not. A function `f(obj)` that
-mutates `obj.field` to a tainted value escapes detection until
-heap-escape / effect-summary analysis is added.
+**Severity.** `soundness`. Return values, reachable mutated argument cells,
+and opaque-callee callbacks all carry the assumption ID for per-value auditing,
+while mutations to unreachable global/shared state remain covered by the
+trace-level assumption.
 
 **Taint escapes.** When a value carrying taint labels is an
 argument (or the `this` object) of such a call, the analysis
@@ -454,16 +460,17 @@ declaring:
 - Source and sink annotations.
 
 This turns the opaque call into a precise transfer function.
-Standard browser and Web APIs are modeled this way in
-`src/default-typedb.js` (and custom runtimes can add entries via
-`TDB.extendTypeDB`).
+Standard browser/Web APIs are modeled in `src/default-typedb.js`, Node.js
+runtime & built-in modules in `src/node-typedb.js` (`platform: 'node'`), and
+custom runtimes can extend either via `extendTypeDB`.
 
 ### `external-module`
 
-**When raised.** An `import` references a module whose source
-is not in the analyzer's input set — a third-party dependency,
-a Node built-in, a CDN script, a dynamically loaded chunk
-whose URL wasn't bundled.
+**When raised.** An `import` or CommonJS `require()` references a module whose
+source is not available to the analyzer — an unbundled third-party dependency,
+a Node built-in in default browser mode (enable `platform: 'node'` to resolve
+built-ins via `nodeTypeDB.modules`), a `.node` native addon, or an external
+URL/package not loaded by `loadExternal` / `fetchExternal`.
 
 **Why it's not eliminable in isolation.** The analyzer cannot
 walk code it doesn't have. Every export from the module
@@ -475,8 +482,9 @@ external module is invisible. A helper that internally reads
 helper lives in an external module we didn't bundle.
 
 **How to narrow.** Bundle all relevant sources into the input
-(first-party modules, vendored dependencies). For modules
-whose source is genuinely unavailable (Node native addons,
+(first-party modules, vendored dependencies, or `node_modules/` packages via
+in-memory file maps, `loadExternal`, or opt-in `fetchExternal`). For modules
+whose source is genuinely unavailable (Node `.node` native addons,
 binary imports), add TypeDB type declarations describing the
 module's exports.
 
@@ -573,26 +581,21 @@ specific analysis pass (type narrowing, dispatch resolution,
 temporal ordering) is not yet wired up.
 
 Concrete current triggers:
-- Unsupported statement kinds: `for`, `while`, `do`, `switch`,
-  `try`, `throw`, `break`, `continue`, `with`, `class`,
-  `import`, `export`.
-- Unsupported expression kinds: destructuring patterns, spread,
-  template literals, optional chaining, nullish coalescing
-  assignment.
-- Computed member access (`obj[key]`) where the may-be lattice
-  could not narrow the key to a finite set. This case was
-  previously called `runtime-type` but is a specific instance
-  of "dispatch not resolved" — an engineering gap, not a
-  distinct theoretical class.
-- Async ordering / temporal analysis (previously called
-  `timing`). Treating the event loop as precise dispatch is a
-  feature the engine doesn't yet model; each unmodelled
-  interleaving raises this assumption.
+- Unmodeled exotic language/host corners (for example, exotic built-in hooks
+  or non-standard host APIs outside the configured TypeDB).
+- Promise/thenable unwrapping exceeding `PROMISE_UNWRAP_STEP_LIMIT` in
+  `src/bounds.js` (remaining queued values are folded conservatively with all
+  taint labels preserved).
+- Fault-isolation recovery at one of the engine's three explicit catch
+  boundaries in `src/index.js` (parse/IR build, module-top walk, or
+  per-callback fixpoint), which also sets `trace.partial = true` and records a
+  warning.
+- Unmodelled async interleavings where exact event-loop arrival order cannot be
+  determined statically.
 
 **Why it's not a hidden assumption.** Every `unimplemented`
 raise carries a `details` string naming the specific construct
-or pass (e.g. `"statement kind not yet implemented: for"`) and
-a `location` pointing at the source position. Consumers can
+or bound and a `location` pointing at the source position. Consumers can
 `query.assumptions(trace, { reason: ['unimplemented'] })` to
 enumerate every feature gap affecting their code.
 
@@ -663,10 +666,12 @@ engine walks exhaustively instead.
 
 **When raised.** A loop header's back-edge variants were
 pointwise-joined into a single widened variant instead of
-kept as distinct per-iteration variants. This keeps loop
-analysis finite (a 1000-iter counter loop would otherwise
-spawn 1000 variants and take ~100s); with widening it
-converges in milliseconds.
+kept as distinct per-iteration variants, or a non-exact CFG
+block bucket exceeded `MAX_BLOCK_VARIANTS` and coalesced
+variants. This keeps loop and multi-branch analysis finite
+(a 1000-iter counter loop or $N$ independent branches would
+otherwise explode); with widening/coalescing it converges in
+milliseconds.
 
 **Severity.** `precision`. The widened variant is an
 OVER-approximation of every iteration's actual state, so
@@ -677,8 +682,8 @@ over-report, never miss.
 Back-edge variants stay distinct, loops converge only at the
 value-lattice level, analysis time grows linearly in loop
 iteration count. The consumer is responsible for accepting
-the slowdown (and the risk that unbounded loops may not
-terminate).
+the slowdown (and the risk that unbounded loops may hit
+`options.budget` / `DEFAULT_ANALYSIS_TIMEOUT_MS`).
 
 **How to narrow.** Use smaller loop bounds in test fixtures;
 prefer recursive formulations the summary cache can handle;
@@ -686,11 +691,12 @@ or accept the widening and audit the raised sites.
 
 ### `summary-reused`
 
-**When raised.** A user-function call hit the D7 k-CFA
-summary cache and the engine replayed the cached exit state
-instead of walking the body fresh. The key is
-`(body, argsFingerprint, thisFingerprint)`; repeated calls
-with the same fingerprint share a summary.
+**When raised.** A user-function call hit the D7 field-granular
+k-CFA summary cache and the engine replayed the cached exit
+state instead of walking the body fresh. The key is
+`(body, argsFingerprint, thisFingerprint)` plus the callee's
+recorded `fieldReadSnap` footprint; repeated calls with
+matching inputs share a summary.
 
 **Severity.** `precision`. The cached exit state is ⊒ the
 per-caller exit state in the lattice order, so reusing it is
@@ -737,10 +743,13 @@ individual checks without disabling the whole SMT path.
 
 ### `budget-exceeded`
 
-**When raised.** The caller supplied an opt-in `options.budget`
-(`{ timeoutMs?, worklistSteps? }`) and the walk reached that
-limit before converging to fixpoint. Never raised when
-`options.budget` is omitted (D14: zero hidden engine caps).
+**When raised.** The analysis reached either the default
+wall-clock safety net `DEFAULT_ANALYSIS_TIMEOUT_MS` (30,000 ms
+in `src/bounds.js`, applied when `options.budget` is omitted)
+or a caller-supplied `options.budget`
+(`{ timeoutMs?, worklistSteps? }`) before converging to
+fixpoint. Never raised when the caller explicitly passes
+`budget: null` or `budget: false`.
 
 **Severity.** `soundness` (and sets `trace.partial = true`).
 Unexplored branches, loop iterations, or callbacks beyond the
@@ -750,7 +759,9 @@ exact function/block where the budget cut occurred, and
 and `trace.stats.hotspots` so the caller can diagnose where
 time was spent.
 
-**How to narrow.** Raise or remove `options.budget`, or inspect
+**How to narrow.** Raise `options.budget.timeoutMs` /
+`worklistSteps`, disable the budget explicitly with
+`budget: null` or `budget: false`, or inspect
 `trace.stats.hotspots` to understand why convergence took long.
 
 ---

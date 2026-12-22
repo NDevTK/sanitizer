@@ -8,25 +8,34 @@ commit, not silently drift.
 
 ## Scope
 
-The library powers four first-class consumers built strictly on top of
-the public `src/index.js` facade (`analyze`, `query`, `parse`, `html`):
+The core library (`src/index.js`, package entry `jsanalyze/core`) provides
+consumer-agnostic whole-program static analysis (`analyze`, `createAnalyzer`,
+`createZ3Solver`, `parse`, `ast`, `query` including `query.deadCode`, `html`,
+`smt`, `z3`, `external`, `defaultTypeDB`, and opt-in `nodeTypeDB` for
+`platform: 'node'`). Security consumers live under `consumers/`, import strictly
+the public core API, and are exposed under `api.security` (`jsanalyze/security`):
 
-1. **DOM conversion (`dom-convert.js`)** — rewrite `innerHTML` /
-   `outerHTML` / `document.write` assignments into safe
-   `createElement` / `appendChild` trees while preserving loops,
-   branches, and function boundaries.
-2. **Taint report + PoC synthesis (`taint-report.js`)** — group taint
-   flows for a human reader, and for each surviving flow invoke Z3
-   with the accumulated path condition + a sink-specific
-   exploitability constraint to produce a concrete attacker input
-   that triggers the sink. Sink-specific exploit shapes live in the
+1. **Single-pass audit (`audit.js` / `security.audit`)** — runs `analyze()`
+   once and projects taint, dead-code, CSP, network, and optional DOM-convert
+   outputs over the shared `Trace`.
+2. **DOM conversion (`dom-convert.js`)** — rewrite `innerHTML` /
+   `outerHTML` / `document.write` and unsafe URL/code sinks into safe
+   `createElement` / `appendChild` / allowlist runtime helpers while preserving
+   loops, branches, and function boundaries.
+3. **Taint report + PoC synthesis (`taint-report.js`)** — group taint
+   flows for a human reader, surface core `query.deadCode(trace)` findings, and
+   invoke Z3 via `trace.solveWitness()` with the accumulated path condition +
+   a sink-specific exploitability constraint to produce a concrete attacker
+   input that triggers the sink. Sink-specific exploit shapes live in the
    consumer, not the engine (see D11.1).
-3. **Network endpoint tracing (`fetch-trace.js`)** — extract resolved
+4. **Network endpoint tracing (`fetch-trace.js`)** — extract resolved
    HTTP requests (`fetch`, `XMLHttpRequest`, `sendBeacon`, WebSocket,
    EventSource, etc.) from semantic effect records.
-4. **CSP policy derivation (`csp-derive.js`)** — derive minimal
-   Content-Security-Policy directives from semantic effects, DOM
-   mutations, `innerHTML` assignments, and static HTML/CSS resources.
+5. **CSP policy derivation (`csp-derive.js`)** — derive minimal
+   Content-Security-Policy directives (plus `tainted-csp-directive` warnings
+   when attacker-controlled taint forces permissive sources) from semantic
+   effects, DOM mutations, `innerHTML` assignments, and static HTML/CSS
+   resources.
 
 The library is integrated into `analyzer/index.html` (Monaco editor +
 sidebar + findings panel, shipping 318 curated presets). The old
@@ -324,7 +333,7 @@ Specifically:
     + `consumers/dom-convert/{edit-tree,runtime-helpers,html-markup,
     js-emit,security-rewrites}.js` + `consumers/html-templates.js` run
     over the public `parse` + `html` + `query.value` + `Trace` APIs
-    with a single canonical URL blocklist (`runtime-helpers.js`) and
+    with strict allowlist runtime HTML/URL helpers (`runtime-helpers.js`) and
     bottom-up `EditTree` composition (`edit-tree.js`) to rewrite every
     syntactically-present DOM sink — including dead branches and
     uncalled functions (see D20). Keeping `html-templates.js` in
@@ -920,7 +929,7 @@ workloads and eliminate large monolithic files and manual DI boilerplate:
   exact `expectedCycles`: the lower transfer layers (`primitives`, `selectors`,
   `sinks`, `cells`, `typedb-calls`) and `cast` remain strictly acyclic, while
   the mutually recursive JavaScript evaluation core
-  (`alloc <-> builtins <-> construct <-> eval-ops <-> interproc <-> props`)
+  (`alloc <-> builtins <-> construct <-> construct-es <-> construct-web <-> eval-ops <-> interproc <-> props`)
   and the 4-module AST lowering core
   (`classes-modules <-> control-flow <-> expr <-> scope`) are explicitly
   audited runtime callback SCCs exported as `transferModuleCycles` and
@@ -2054,28 +2063,43 @@ Driven by a real page (jQuery 4.1 + `$.ajax` click handler): every change below 
 - **10 new curated live CDN demos (`analyzer/presets/{insecure,external}.js`, `analyzer/index.html`).**
   Added 6 verified known-insecure demos — including two real-world incomplete-patch bypasses on live latest `nested-property@4.0.0` (`cve-nested-property-400-fn-proto-pollution` `Function.prototype` `7.39s, flows=1, pp=1`; `cve-nested-property-400-arr-proto-pollution` `Array.prototype` `6.64s, flows=1, pp=1`), `cve-rfc6902-402-proto-pollution` (`1.01s, flows=1, pp=1`), `cve-lodash-es-41715-set-proto-pollution` (CVE-2020-8203 `5.28s, flows=1, pp=1`), `cve-dset-200-nested-obj-spread-pp` (`0.61s, flows=1, pp=1`), and `cve-dset-200-nested-arr-join-pp` (`0.44s, flows=1, pp=1`) — paired with 4 safe controls each carrying a direct positive control (`nested-property-400-safe-esm` `5.86s`, `rfc6902-511-safe-esm` `0.24s`, `dot-prop-720-safe-esm` `0.35s`, `dot-prop-immutable-210-safe-esm` `0.47s` — all `0` PP FPs, `1` direct positive-control flow, `partial=false, opq=0, errs=0`, Z3 PoC synthesised), bringing the analyzer to 318 curated presets in `#demoPreset` (125 known insecure + 179 external CDN + 14 built-in), all verified in real same-realm Node and across all four consumers (`taint-report`, `csp-derive`, `fetch-trace`, `dom-convert`).
 
+### D98. Design-review security hardening, unified `api.security` & `query.deadCode`, opt-in Node.js platform (`node_modules` / `#imports` / ESM-CJS / path & command facts), sealed `AnalysisContext`, flat engine decomposition, & labelled precision/recall benchmark gate
+
+- **Security consumer & per-value audit hardening (`consumers/dom-convert/runtime-helpers.js`, `consumers/csp-derive.js`, `src/transfer/cells.js`, `src/transfer/interproc/callbacks.js`).**
+  Converted `dom-convert`'s runtime fallback sanitizer (`__jsaHtml` and `__safeUrl`) from a blocklist to a strict allowlist (matching `__safeNav`), added `tainted-csp-directive` warnings to `csp-derive` whenever attacker-controlled taint drives permissive directives (`*`, `data:`, `blob:`, etc. in `script-src`/`object-src`/`base-uri`), and linked `opaque-call` assumption IDs directly onto mutated object arguments (up to `OPAQUE_ARG_MUTATION_CELL_LIMIT`) and callbacks passed to opaque callees so every affected sink value carries its assumption ID. Deduplicated consumer HTML/SVG tables through `api.html` and marked `browser-bundle.js` `linguist-generated -diff` in `.gitattributes`.
+- **Termination hardening, default safety-net budget, & centralized `src/bounds.js` (`src/bounds.js`, `src/worklist.js`, `src/pipeline/{context,schedule}.js`, `src/domain/product.js`).**
+  Unified all 13 engine/solver bounds in `src/bounds.js`, enabled `DEFAULT_ANALYSIS_TIMEOUT_MS` (30s) as a default safety-net budget (disableable via `budget: null | false`, surfacing `budget-exceeded` + `trace.partial = true`), bounded non-exact block variants with `MAX_BLOCK_VARIANTS` (using join-first coalescing on acyclic merges and widening inside cycles, raising `loop-widening`), added per-loop threshold widening and outer callback-fixpoint widening for promises/callbacks, eliminated the remaining process-global counters (`_rootHeapIdSeq`, `_nextHeapId`, `_nextClassChainId`), and isolated `createAnalyzer({ cacheModules: true })` caches by active `typeDB` and `platform`.
+- **Unified core API (`api.security`, `query.deadCode`, `trace.units`, multi-file `ast.*`) & opt-in Node.js platform (`src/dead-code.js`, `src/ast-scope.js`, `src/node-typedb.js`, `src/external.js`, `src/pipeline/prepare.js`, `src/ir/classes-modules.js`, `src/domain/positional-facts.js`, `src/taint-facts.js`, `security.js`, `consumers/audit.js`).**
+  Moved assumption-aware dead-code analysis into shared core (`query.deadCode(trace)` over `trace.units`), unified security consumers under `api.security` (`audit`, `taintReport`, `cspDerive`, `domConvert`, `fetchTrace`, `htmlTemplates`, `pocOracle`), and shared one canonical parser, HTML extractor (`ast.prepareUnits`), specifier scanner (`ast.scanModuleSpecifiers`), and path resolver (`ast.resolveModulePath`) across core, multi-file `ast.*` queries (`findPropertyAccesses`, `findUnusedBindings`, `declarationGraph`), and consumers. Added opt-in `platform: 'node'` with `nodeTypeDB`, authentic CommonJS `require()` / `module.exports` / `exports` / `.json` / circular requires / top-level `return`, `node_modules/` resolution (`package.json` `exports` / `imports` `#subpath` / `main` / `module`, scoped & nested `node_modules`), ESM-importing-CJS interop, static disk `fetchExternal` (`rootDir`-confined, `.node` native addon boundary) and `loadExternal`, plus principled `path-seg` -> `path` and `shell-safe` -> `command` taint facts.
+- **Sealed `AnalysisContext` subsystems & flat decomposition of monolithic transfer/worklist modules (`src/pipeline/context.js`, `src/transfer/{interproc,props,builtins,construct}*.js`, `src/worklist/refine/*`).**
+  Replaced 130+ flat `ctx._*` fields with frozen `config`/`outputs` views and 11 `Object.seal()`ed per-run subsystems (`dedup`, `gens`, `events`, `cjs`, `symbols`, `alloc`, `opaque`, `tamper`, `epochs`, `caches`, `walk`) alongside `FrameEnv` push/pop. Decomposed the largest monolithic modules without unnecessary facade layers: `transfer/interproc.js` (13.5k → focused submodules), `transfer/props.js` (10k → 5-file acyclic DAG), `worklist/refine.js` (3.8k → 6-file acyclic DAG), `transfer/builtins/object.js` (5k → 4 flat peer modules wired directly in `builtins.js`), `transfer/builtins/array.js` (4.4k → 5 flat peer modules wired directly in `builtins.js`), and `transfer/construct.js` (3.8k → flat `construct.js` + `construct-es.js` + `construct-web.js` registered directly in `TransferRegistry`).
+- **Labelled precision/recall benchmark gate & upgraded test runner (`scripts/benchmark-precision-recall.js`, `test/run.js`, `.github/workflows/`).**
+  Added a 53-case labelled TP/TN benchmark across `dom-xss`, `language`, `proto-pollution`, `async-events`, and `node` plus 4 opaque-call linkage audit checks and 3 consumer security contract checks (enforced at 100.0% precision / 100.0% recall / 0 partial in CI), and upgraded `test/run.js` with order-insensitive structural `deepEqual`, per-test timeouts (`--timeout`), `--name`, and `--slow`.
+
 ## What's explicitly out of scope
 
-- Non-ECMAScript host runtimes and unmodeled platform APIs — the
-  engine targets broad, spec-faithful ECMAScript (ES2024+) semantics
-  plus standard browser/WHATWG DOM & Web APIs declared in
-  `default-typedb.js` (and custom runtimes via `TDB.extendTypeDB`).
-  Host-specific APIs outside the configured TypeDB (for example
-  Node.js native addons or proprietary browser extensions) and any
-  remaining edge-case ECMAScript/Annex B corners are never silently
-  faked; they surface explicitly as `unimplemented` or `opaque-call`
-  assumptions.
+- Unmodeled host runtimes and native binary extensions — the engine
+  targets broad, spec-faithful ECMAScript (ES2024+) semantics plus
+  standard browser/WHATWG DOM & Web APIs (`default-typedb.js`), opt-in
+  Node.js runtime & built-in modules (`node-typedb.js`, tracing JS
+  libraries in `node_modules/` until native built-ins or `.node` addons),
+  and custom runtimes via `extendTypeDB` / `createTypeDB`. Native C++
+  `.node` addons, proprietary browser extensions, and any remaining
+  edge-case ECMAScript/Annex B corners are never silently faked; they
+  surface explicitly as `unimplemented`, `external-module`, or
+  `opaque-call` assumptions.
 - Machine-checked formal verification of the soundness theorem — the
   theorem is stated in `docs/ABSTRACT-DOMAIN.md` as a design target
-  backed by adversarial soundness tests, not a Coq/Lean proof. Every
-  remaining `unimplemented` / `soundness` assumption is a visible gap
-  against it.
+  backed by adversarial soundness tests and the labelled precision/recall
+  benchmark, not a Coq/Lean proof. Every remaining `unimplemented` /
+  `soundness` assumption is a visible gap against it.
 - Cross-process persistent incremental caching (reusing a serialized
   trace across edits) — the library is a pure function from input to
-  Trace. Persistent incremental analysis is a future optimization,
-  not a core feature.
-- Untrusted-input OS-level DoS sandboxing — `options.budget`
-  (`timeoutMs`, `worklistSteps`) and `AbortSignal` bound analysis
-  time and report `budget-exceeded` cleanly, while process/memory
-  isolation against hostile inputs remains the caller's deployment
-  responsibility.
+  Trace (with opt-in in-process IR/external caching via
+  `createAnalyzer({ cacheModules: true })`). Persistent cross-process
+  incremental analysis is a future optimization, not a core feature.
+- Untrusted-input OS-level DoS sandboxing — `DEFAULT_ANALYSIS_TIMEOUT_MS`,
+  caller `options.budget` (`timeoutMs`, `worklistSteps`), and `AbortSignal`
+  bound analysis time and report `budget-exceeded` cleanly, while OS
+  process/memory isolation against hostile inputs remains the caller's
+  deployment responsibility.

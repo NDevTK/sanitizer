@@ -86,10 +86,11 @@ type AnalyzeOptions = {
   // modules with per-file lexical isolation, module caching, circular require
   // support, `__filename`/`__dirname`, `this === exports`, and top-level
   // `return`, resolves `node_modules/` packages (`package.json` `exports` /
-  // `main` / `module`, scoped packages, nested `node_modules`) in-memory or
-  // via `loadExternal` / opt-in `fetchExternal`, and traces JavaScript
-  // libraries until native Node built-ins (`fs`, `node:child_process`,
-  // `http`, `vm`, ...) or `.node` native addons.
+  // `imports` `#subpath` / `main` / `module`, scoped packages, nested
+  // `node_modules`) plus ESM-importing-CJS interop in-memory or via
+  // `loadExternal` / opt-in `fetchExternal`, and traces JavaScript libraries
+  // until native Node built-ins (`fs`, `node:child_process`, `http`, `vm`,
+  // ...) or `.node` native addons.
   // Passing any value other than `'browser'` or `'node'` throws `TypeError`.
   platform?: 'browser' | 'node';
 
@@ -207,12 +208,13 @@ type AnalyzeOptions = {
   //         where `allowOrigins` may be `'same-origin'` or `string[]`.
   //   * Node mode (`platform: 'node'`):
   //       - `true` or `{ rootDir?, allowOutsideRoot?, maxBytes? }` → statically
-  //         resolve local files and `node_modules/` packages (`package.json`
-  //         `exports`, `main`, `module`, nested `node_modules`) from disk via
-  //         `fs.promises` (zero code execution), tracing JavaScript libraries
-  //         transitively until reaching a native Node built-in (`nodeTypeDB.modules`)
-  //         or `.node` native addon. Relative paths and symlinks are confined to
-  //         `rootDir` (default `process.cwd()`) unless `allowOutsideRoot: true`.
+  //         resolve local files, `package.json#imports` (`#subpath`), and
+  //         `node_modules/` packages (`package.json` `exports`, `main`,
+  //         `module`, nested `node_modules`) from disk via `fs.promises` (zero
+  //         code execution), tracing JavaScript libraries transitively until
+  //         reaching a native Node built-in (`nodeTypeDB.modules`) or `.node`
+  //         native addon. Relative paths and symlinks are confined to `rootDir`
+  //         (default `process.cwd()`) unless `allowOutsideRoot: true`.
   // Any unresolved, disallowed, native `.node`, or failed external module raises
   // a `REASONS.EXTERNAL_MODULE` soundness assumption and is recorded in
   // `trace.htmlResources.scripts`.
@@ -264,13 +266,15 @@ type AnalyzeOptions = {
     onAssumption?: (a: Assumption) => void;
   };
 
-  // Optional caller-configured analysis budget. When omitted, the engine runs
-  // to fixpoint with zero hidden caps (D14). When provided, exceeding
-  // `timeoutMs` (wall-clock milliseconds) or `worklistSteps` (executed worklist
-  // pops) stops the walk cleanly, sets `trace.partial = true`, raises a
-  // `soundness` assumption with reason `'budget-exceeded'`, and returns every
-  // observation gathered so far.
-  budget?: {
+  // Analysis execution budget. When omitted (`undefined`), the engine applies
+  // the default safety-net wall-clock timeout `DEFAULT_ANALYSIS_TIMEOUT_MS`
+  // (30,000 ms in `src/bounds.js`) so pathological inputs degrade cleanly
+  // instead of hanging indefinitely. Pass `budget: null` or `budget: false` to
+  // run without a budget, or `{ timeoutMs?, worklistSteps? }` to override.
+  // Exceeding the budget stops the walk cleanly, sets `trace.partial = true`,
+  // raises a `soundness` assumption with reason `'budget-exceeded'`, and
+  // returns every observation gathered so far.
+  budget?: null | false | {
     timeoutMs?: number;
     worklistSteps?: number;
   };

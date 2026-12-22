@@ -55,16 +55,19 @@ src/worklist.js + src/worklist/  Iterative B4 multi-variant fixpoint (`liveness`
   │    ├── transfer/cast.js       `await`, iteration, `forInKeys` & coercion casts
   │    ├── transfer/selectors.js  CSS selector TypeDB resolver, regex & MIME
   │    ├── transfer/sinks.js      Pure source attribution, TaintFlow & trace recorders
-  │    ├── transfer/construct.js  `new` & Web-API constructor models
-  │    └── transfer/builtins.js   Dispatcher over per-domain handlers:
-  │        └── builtins/{core,array,object,collections,web,string-regexp}.js
+  │    ├── transfer/construct.js  `new`, user class/closure ctors & spread expansion
+  │    ├── transfer/construct-es.js ECMAScript built-in constructors (TypedArray/Map/Set/Promise/Proxy/Error)
+  │    ├── transfer/construct-web.js Web-API built-in constructors (Blob/URL/Request/Response/Headers/FormData)
+  │    └── transfer/builtins.js   Dispatcher over flat per-domain handlers:
+  │        └── builtins/{core,array-*,object-*,collections,web,string-regexp}.js
   │  → src/domain.js + src/domain/ Acyclic stack: `hamt` → `product` → `value` →
   │                                `heap` → `state` (zero dependency cycles)
-  │  → src/default-typedb.js      Deep-frozen TypeDB + `extendTypeDB` / `createTypeDB`
+  │  → src/default-typedb.js + src/node-typedb.js
+  │                                Deep-frozen browser & opt-in Node.js TypeDBs + `extendTypeDB` / `createTypeDB`
   │  → src/smt.js + src/smt-guards.js + src/z3.js
-  │                               AST-first SMT formulas, pure axiom/symbol-graph
-  │                               builders (`api.smt`), and instance-scoped Z3 WASM
-  │                               (`createZ3Solver` / `createAnalyzer`)
+  │                                AST-first SMT formulas, pure axiom/symbol-graph
+  │                                builders (`api.smt`), and instance-scoped Z3 WASM
+  │                                (`createZ3Solver` / `createAnalyzer`)
   ▼
 Trace + query (`src/query.js`, `src/dead-code.js`, `src/value-view.js`)
   ├── units                       Pre-normalized analyzed JS units (files, inline scripts, externals)
@@ -395,22 +398,30 @@ jsanalyze/
 │   │   ├── operators.js       JS/abstract/SMT binary & string/array operators
 │   │   ├── selectors.js       CSS selector TypeDB resolver, regex & MIME
 │   │   ├── sinks.js           Pure source attribution, TaintFlow & trace recorders
-│   │   ├── construct.js       `new` & Web-API constructor models
+│   │   ├── construct.js       `new`, user class/closure constructors, summary cache & spread expansion
+│   │   ├── construct-es.js    ECMAScript built-in constructors (TypedArray, Map, Set, Promise, Proxy, Error)
+│   │   ├── construct-web.js   Web-API built-in constructors (Blob, URL, Request, Response, Headers, FormData)
 │   │   ├── builtins.js        Domain handler dispatcher for JS/Web builtins
 │   │   └── builtins/
-│   │       ├── core.js        Function, Promise, JSON, Math, Number, globals
-│   │       ├── array.js       Array, Blob, WeakRef, Error & opaque iteration
-│   │       ├── object.js      Object.*, Reflect.*, Proxy.revocable, hasOwn
+│   │       ├── core.js        Function, Promise, JSON, Math, Number, globals, CJS `require()`
+│   │       ├── array-{helpers,binary,methods,iter,statics}.js
+│   │       │                  Array, Blob, ArrayBuffer, TypedArray, DataView, WeakRef, Error & opaque iteration
+│   │       ├── object-{descriptors,keys,proto,reflect}.js
+│   │       │                  Object.*, Reflect.*, Proxy.revocable, Object.prototype.*
 │   │       ├── collections.js Map, WeakMap, Set, WeakSet, Generator
 │   │       ├── web.js         URL, URLSearchParams, Headers, FormData, DOMParser, Channels
 │   │       └── string-regexp.js String.prototype, String.raw, RegExp.prototype
 │   ├── value-view.js          Exhaustive public `ValueView` (`query.value`) & `projectValue`
-│   ├── worklist.js            Iterative B4 multi-variant fixpoint driver
+│   ├── worklist.js            Iterative B4 multi-variant Bourdoncle-WTO fixpoint driver
 │   ├── worklist/
-│   │   ├── liveness.js        SSA defs, backwards liveness, control-relevance, RPO & phi baking
+│   │   ├── liveness.js        SSA defs, backwards liveness, control-relevance, Bourdoncle WTO & phi baking
 │   │   └── refine.js          Branch condition refinement facade over `worklist/refine/*` (6-file DAG)
+│   ├── bounds.js              Single canonical home of all 13 named analysis/solver bounds
+│   ├── external.js            Shared browser fetch + Node `node_modules`/`package.json#imports` external loader
+│   ├── json-safe.js           Catch-free iterative RFC 8259 JSON parser
 │   ├── typedb.js              TypeDB schema, lookup & immutable `extendTypeDB`/`createTypeDB`
 │   ├── default-typedb.js      Deep-frozen browser/DOM TypeDB with semantic `effect` descriptors
+│   ├── node-typedb.js         Deep-frozen opt-in Node.js runtime & built-in modules TypeDB
 │   ├── smt.js                 AST-first SMT formulas, rewriters, evaluator & codecs
 │   ├── smt-guards.js          Pure SMT-LIB axiom, URL-op & symbol-graph builders (`api.smt`)
 │   ├── z3.js                  Instance-scoped Z3 5.5.0 WASM (`createZ3Solver`, `setZ3Init`) & solver bridge
