@@ -170,8 +170,8 @@ function createGetIndex(deps, hooks) {
           !Array.isArray(curObj.variants) || curObj.variants.length < 2) {
         return null;
       }
-      const curFn = (ctx && ctx.module && ctx._currentFnId != null)
-        ? getFunctionById(ctx.module, ctx._currentFnId)
+      const curFn = (ctx && ctx.module && ctx.step.currentFnId != null)
+        ? getFunctionById(ctx.module, ctx.step.currentFnId)
         : null;
       const multiSet = getMultiUseRegSet(curFn);
       if (!multiSet || !multiSet.has(instr.object)) return null;
@@ -356,7 +356,7 @@ function createGetIndex(deps, hooks) {
       return { state: D.refineReg(st, instr.object, nextObj), narrowed: true, infeasible: false };
     };
     const maybeSplitSpecialProtoKeyRead = async (outState) => {
-      if (noSplit || !ctx || ctx._callSplitStates != null ||
+      if (noSplit || !ctx || ctx.step.callSplitStates != null ||
           instr.superProp || !outState || outState.heap !== state.heap ||
           D.isDefiniteThrow(outState) || instr.dest == null ||
           instr.object == null || instr.key == null ||
@@ -369,7 +369,7 @@ function createGetIndex(deps, hooks) {
         const baseSt = (nr.narrowed && !nr.infeasible) ? nr.state : state;
         const recvSplits = await splitDisjunctSpecialReceiver(baseSt, key.value);
         if (recvSplits) {
-          ctx._callSplitStates = recvSplits;
+          ctx.step.callSplitStates = recvSplits;
           return recvSplits[0];
         }
         if (nr.narrowed && !nr.infeasible) {
@@ -377,8 +377,8 @@ function createGetIndex(deps, hooks) {
         }
         return null;
       }
-      const curFn = (ctx && ctx.module && ctx._currentFnId != null)
-        ? getFunctionById(ctx.module, ctx._currentFnId)
+      const curFn = (ctx && ctx.module && ctx.step.currentFnId != null)
+        ? getFunctionById(ctx.module, ctx.step.currentFnId)
         : null;
       const multiSet = getMultiUseRegSet(curFn);
       if (!multiSet || !multiSet.has(instr.key)) return null;
@@ -501,7 +501,7 @@ function createGetIndex(deps, hooks) {
         splits.push(otherState);
       }
       if (splits.length >= 2) {
-        ctx._callSplitStates = splits;
+        ctx.step.callSplitStates = splits;
         return splits[0];
       }
       if (splits.length === 1) return splits[0];
@@ -629,13 +629,13 @@ function createGetIndex(deps, hooks) {
         }
         return null;
       };
-      const prevDedup = ctx._idxProtoDedup;
+      const prevDedup = ctx.step.idxProtoDedup;
       const dedup = iterVariants.length > 1
         ? { heap: newState.heap, key, seen: new Set(), objSeen: new Map(),
             impreciseBuf: [], impreciseSeen: new Set(),
             directBuf: [], directSeen: new Set() }
         : null;
-      ctx._idxProtoDedup = dedup;
+      ctx.step.idxProtoDedup = dedup;
       let bufRecvVia = null;
       try {
         for (const variant of iterVariants) {
@@ -668,7 +668,7 @@ function createGetIndex(deps, hooks) {
           }
         }
       } finally {
-        ctx._idxProtoDedup = prevDedup;
+        ctx.step.idxProtoDedup = prevDedup;
       }
       if (dedup && dedup.impreciseBuf.length > 0) {
         let joinedImp = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
@@ -1267,9 +1267,9 @@ function createGetIndex(deps, hooks) {
                 numericKeyCouldMatchProp(key, 'name')) {
               out.push(D.concrete('', 'string', loc));
             }
-            const bpDedup = (!bpIsEnumKey && !bpIsOwnKey && ctx && ctx._idxProtoDedup &&
-              ctx._idxProtoDedup.heap === state.heap && ctx._idxProtoDedup.key === key)
-              ? ctx._idxProtoDedup : null;
+            const bpDedup = (!bpIsEnumKey && !bpIsOwnKey && ctx && ctx.step.idxProtoDedup &&
+              ctx.step.idxProtoDedup.heap === state.heap && ctx.step.idxProtoDedup.key === key)
+              ? ctx.step.idxProtoDedup : null;
             for (let bqi = 0; bqi < bpQueue.length; bqi++) {
               const pid = bpQueue[bqi];
               const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
@@ -1562,11 +1562,11 @@ function createGetIndex(deps, hooks) {
               if (!gv || gv.kind === D.V.BOTTOM) continue;
               if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
                 invokedAny = true;
-                const savedGetterThrew = ctx._instrThrew;
-                ctx._instrThrew = false;
+                const savedGetterThrew = ctx.step.instrThrew;
+                ctx.step.instrThrew = false;
                 const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
-                const gDefThrow = !!(ctx._instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
-                ctx._instrThrew = savedGetterThrew;
+                const gDefThrow = !!(ctx.step.instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
+                ctx.step.instrThrew = savedGetterThrew;
                 if (gr.state && gr.state !== state) {
                   if (gDefThrow) {
                     const pt = gr.state.throws && gr.state.throws.pending;
@@ -1721,8 +1721,8 @@ function createGetIndex(deps, hooks) {
               }
             };
             noteProtoUnknownCell(cell);
-            const objDedup = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.heap === state.heap &&
-              ctx._idxProtoDedup.key === key ? ctx._idxProtoDedup.objSeen : null;
+            const objDedup = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.heap === state.heap &&
+              ctx.step.idxProtoDedup.key === key ? ctx.step.idxProtoDedup.objSeen : null;
             for (let qi = 0; qi < pQueue.length; qi++) {
               const pid = pQueue[qi];
               const pc = D.overlayGet(state.heap, pid);
@@ -1773,11 +1773,11 @@ function createGetIndex(deps, hooks) {
                     if (!gv || gv.kind === D.V.BOTTOM) continue;
                     if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
                       invokedAny = true;
-                      const savedGetterThrew = ctx._instrThrew;
-                      ctx._instrThrew = false;
+                      const savedGetterThrew = ctx.step.instrThrew;
+                      ctx.step.instrThrew = false;
                       const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
-                      const gDefThrow = !!(ctx._instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
-                      ctx._instrThrew = savedGetterThrew;
+                      const gDefThrow = !!(ctx.step.instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
+                      ctx.step.instrThrew = savedGetterThrew;
                       if (gr.state && gr.state !== state) {
                         if (gDefThrow) {
                           const pt = gr.state.throws && gr.state.throws.pending;
@@ -1889,8 +1889,8 @@ function createGetIndex(deps, hooks) {
           if (isArrayCell || cell.kind === 'Object' || cell.kind === 'object') {
             collected.push(D.concrete(undefined, undefined, loc));
           }
-          const bulk = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.key === key &&
-            ctx._idxProtoDedup.impreciseBuf ? ctx._idxProtoDedup : null;
+          const bulk = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.key === key &&
+            ctx.step.idxProtoDedup.impreciseBuf ? ctx.step.idxProtoDedup : null;
           if (bulk) {
             for (let ci = 0; ci < collected.length; ci++) {
               const cv = collected[ci];
@@ -2581,8 +2581,8 @@ function createGetIndex(deps, hooks) {
           const ctorChain = ctorIsOwnKey
             ? { ids: [], unknown: false, unbounded: false, opaques: [] }
             : dynamicProtoChainIds(ctx, state, ctorGlobalProtoStart(gc, out, loc, ctx, state, keyCouldBeSym));
-          const cDedup = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.heap === state.heap &&
-            ctx._idxProtoDedup.key === key ? ctx._idxProtoDedup.seen : null;
+          const cDedup = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.heap === state.heap &&
+            ctx.step.idxProtoDedup.key === key ? ctx.step.idxProtoDedup.seen : null;
           for (let ci = 0; ci < ctorChain.ids.length; ci++) {
             const cid = ctorChain.ids[ci];
             if (cDedup) {

@@ -559,7 +559,7 @@ function createCallbackHelpers(deps, hooks) {
     if (c.slotKey) {
       const colonIdx = c.slotKey.indexOf(':');
       const declFnId = colonIdx > 0 ? c.slotKey.slice(0, colonIdx) : null;
-      const inDeclFn = !!(declFnId && ctx && ctx._currentFnId === declFnId);
+      const inDeclFn = !!(declFnId && ctx && ctx.step.currentFnId === declFnId);
       const declFn = (declFnId && ctx && ctx.module) ? getFunctionById(ctx.module, declFnId) : null;
       const isMutatedOrHoisted = !c.value || c.value.kind === D.V.BOTTOM ||
         (c.finalOuterReg != null && c.finalOuterReg !== c.outerReg) ||
@@ -691,8 +691,8 @@ function createCallbackHelpers(deps, hooks) {
   function buildMergedLiveSlots(ctx, state, instr, onlyKeys) {
     if (onlyKeys && onlyKeys.size === 0) return null;
     const prev = ctx._liveSlots || null;
-    const curFn = (ctx && ctx.module && ctx._currentFnId)
-      ? getFunctionById(ctx.module, ctx._currentFnId)
+    const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+      ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
     const finalSlots = (curFn && curFn._finalSlotRegs) || null;
     const liveBindings = (instr && instr.liveBindings) || null;
@@ -868,9 +868,9 @@ function createCallbackHelpers(deps, hooks) {
     const savedPath = ctx.currentPath;
     ctx.currentPath = null;
     let working = D.unfreezeState(D.freezeState(state));
-    const savedThrew = ctx._instrThrew;
+    const savedThrew = ctx.step.instrThrew;
     const res = await applyConstructValue(ctx, working, synthInstr, classRef, args, loc);
-    ctx._instrThrew = savedThrew;
+    ctx.step.instrThrew = savedThrew;
     ctx.currentPath = savedPath;
     const instance = res.value;
     working = clearThrowRegs(res.state);
@@ -948,7 +948,7 @@ function createCallbackHelpers(deps, hooks) {
     const resolvedCaptures = [];
     for (const c of closureCaptures) {
       if (!c || c.innerReg == null) continue;
-      const val = resolveCaptureValue(ctx, state, ctx._currentCallInstr || null, c);
+      const val = resolveCaptureValue(ctx, state, ctx.step.currentCallInstr || null, c);
       if (val) resolvedCaptures.push({ innerReg: c.innerReg, value: val });
     }
 

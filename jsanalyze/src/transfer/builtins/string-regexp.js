@@ -1488,11 +1488,11 @@ function createStringRegexpBuiltins(deps) {
                 D.concrete(mt.index, 'number', loc),
                 tv,
               ];
-              const savedCbThrew = ctx._instrThrew;
-              ctx._instrThrew = false;
+              const savedCbThrew = ctx.step.instrThrew;
+              ctx.step.instrThrew = false;
               const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
-              const cbThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
-              ctx._instrThrew = savedCbThrew;
+              const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+              ctx.step.instrThrew = savedCbThrew;
               curState = r.state;
               if (cbThrew) {
                 return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
@@ -1586,11 +1586,11 @@ function createStringRegexpBuiltins(deps) {
                   }));
                   cbArgs.push(D.objectRef(gId, null, loc));
                 }
-                const savedCbThrew = ctx._instrThrew;
-                ctx._instrThrew = false;
+                const savedCbThrew = ctx.step.instrThrew;
+                ctx.step.instrThrew = false;
                 const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
-                const cbThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
-                ctx._instrThrew = savedCbThrew;
+                const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+                ctx.step.instrThrew = savedCbThrew;
                 curState = r.state;
                 if (cbThrew) {
                   return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };

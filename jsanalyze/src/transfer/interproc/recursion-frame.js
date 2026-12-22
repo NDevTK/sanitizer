@@ -556,7 +556,7 @@ function buildRecursionFrame(args) {
     recFp,
     recParamsFp,
     isRecursive,
-    inLoop: !!(ctx && ctx._inLoopBlock) ||
+    inLoop: !!(ctx && ctx.step.inLoopBlock) ||
       (state.callStack.length > 0 && !!state.callStack[state.callStack.length - 1].inLoop),
     widenedRec: prevRecFrame !== null,
     callSiteId: instr._id,

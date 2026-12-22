@@ -848,6 +848,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     mutatedSyms: new Set(),
     refinedGroups: new Set(),
     refinedUnnamed: false,
+    refinedObj: false,
     hasRefinements: false,
     refinementEpoch: new WeakMap(),
   });
@@ -990,6 +991,26 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     paramIdSet: new Set(),
   });
 
+  // Sealed transient per-instruction / re-entrancy / cancellation step slots
+  // (replaces 15 flat ctx._* fields).
+  const step = Object.seal({
+    currentFnId: null,
+    currentInstr: null,
+    currentCallInstr: null,
+    curInstrId: null,
+    instrThrew: false,
+    callSplitStates: null,
+    stateAssumptionIds: null,
+    inCustomIter: false,
+    inToPrimitive: false,
+    currentGeneratorNextArg: null,
+    currentGeneratorThrowArg: null,
+    inLoopBlock: false,
+    preservedOpaqueDynKey: null,
+    idxProtoDedup: null,
+    lastAbortYieldAt: Date.now(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -1005,6 +1026,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     epochs,
     caches,
     walk,
+    step,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -1038,7 +1060,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
-    _refinedObj: false,
 
     // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
     _currentThisValue: null,
@@ -1057,29 +1078,12 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     currentPath: null,
     currentBlockId: null,
     _currentFromBlock: null,
-    _currentFnId: null,
     _activeForInKey: null,
-    _currentInstr: null,
-    _currentCallInstr: null,
-    _curInstrId: null,
-    _instrThrew: false,
-    _callSplitStates: null,
-    _stateAssumptionIds: null,
-    _inCustomIter: false,
-    _inToPrimitive: false,
-    _currentGeneratorNextArg: null,
-    _currentGeneratorThrowArg: null,
-    _inLoopBlock: false,
-    _preservedOpaqueDynKey: null,
-    _idxProtoDedup: null,
     _sameValRegPairs: null,
     _deadGcObjIds: null,
     _stackAllocObjIds: null,
     _frameShrunkArrLength: false,
     _lenReadShrinkEpoch: null,
-
-    // 6. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
-    _lastAbortYieldAt: Date.now(),
   };
 }
 

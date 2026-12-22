@@ -364,8 +364,8 @@ function createObjectProtoMeta(deps, descHelpers) {
             }
             if (ordered.length >= 2) {
               const baseState = D.freezeState(state);
-              const curFn = (ctx && ctx.module && ctx._currentFnId)
-                ? getFunctionById(ctx.module, ctx._currentFnId)
+              const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+                ? getFunctionById(ctx.module, ctx.step.currentFnId)
                 : null;
               const callerDefs = curFn && curFn._defs;
               const splitOutputs = [];

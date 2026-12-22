@@ -1177,8 +1177,8 @@ function createCollectionBuiltins(deps) {
             const nextJoined = meta.nextArg ? D.join(meta.nextArg, passedArg) : passedArg;
             if (!meta.nextArg || !D.leq(nextJoined, meta.nextArg, ctx.typeDB)) {
               meta.nextArg = nextJoined;
-              const savedNextArg = ctx._currentGeneratorNextArg;
-              ctx._currentGeneratorNextArg = nextJoined;
+              const savedNextArg = ctx.step.currentGeneratorNextArg;
+              ctx.step.currentGeneratorNextArg = nextJoined;
               try {
                 const reRes = await invokeUserFunction(
                   ctx, state, instr, meta.callee, meta.calleeFn, meta.thisValue, meta.args, meta.loc
@@ -1192,7 +1192,7 @@ function createCollectionBuiltins(deps) {
                   }
                 }
               } finally {
-                ctx._currentGeneratorNextArg = savedNextArg;
+                ctx.step.currentGeneratorNextArg = savedNextArg;
               }
             }
           }
@@ -1200,8 +1200,8 @@ function createCollectionBuiltins(deps) {
         if (m === 'throw') {
           const errArg = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
           if (meta) {
-            const savedThrowArg = ctx._currentGeneratorThrowArg;
-            ctx._currentGeneratorThrowArg = errArg;
+            const savedThrowArg = ctx.step.currentGeneratorThrowArg;
+            ctx.step.currentGeneratorThrowArg = errArg;
             try {
               const reRes = await invokeUserFunction(
                 ctx, state, instr, meta.callee, meta.calleeFn, meta.thisValue, meta.args, meta.loc
@@ -1215,7 +1215,7 @@ function createCollectionBuiltins(deps) {
                 }
               }
             } finally {
-              ctx._currentGeneratorThrowArg = savedThrowArg;
+              ctx.step.currentGeneratorThrowArg = savedThrowArg;
             }
           }
         }

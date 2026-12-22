@@ -1692,9 +1692,9 @@ function createEvalOps(deps) {
     if (val.kind !== D.V.OBJECT || !val.objId) return { state, value: val };
     const cell = D.overlayGet(state.heap, val.objId);
     if (!cell) return { state, value: val };
-    if (!ctx._inToPrimitive) ctx._inToPrimitive = new Set();
+    if (!ctx.step.inToPrimitive) ctx.step.inToPrimitive = new Set();
     const guardKey = val.objId + ':' + hint;
-    if (ctx._inToPrimitive.has(guardKey)) return { state, value: val };
+    if (ctx.step.inToPrimitive.has(guardKey)) return { state, value: val };
     const objVia = (val._via && val._via.length > 0) ? val._via : null;
     const wrapObjVia = (st, v, extraVia) => {
       let via = objVia;
@@ -1705,7 +1705,7 @@ function createEvalOps(deps) {
       }
       return { state: st, value: v };
     };
-    ctx._inToPrimitive.add(guardKey);
+    ctx.step.inToPrimitive.add(guardKey);
     try {
       const custom = await resolveCustomToPrimitive(ctx, state, instr, val, hint, loc);
       state = custom.state;
@@ -1852,18 +1852,18 @@ function createEvalOps(deps) {
               const ec = D.overlayGet(state.heap, ev.objId);
               if (!ec) continue;
               const subGuard = ev.objId + ':string';
-              if (ctx._inToPrimitive.has(subGuard)) continue;
+              if (ctx.step.inToPrimitive.has(subGuard)) continue;
               if (ec.kind !== 'Proxy' && isArrayCell(ev, ec)) {
                 const eInfo = inspectArrayCell(ec);
                 const eIsExact = eInfo.exactLen !== null &&
                   !D.cellMeta(ec, 'widened') && !D.cellMeta(ec, 'any');
                 if (!eIsExact && !D.cellMeta(ec, 'primitiveValue')) {
-                  ctx._inToPrimitive.add(subGuard);
+                  ctx.step.inToPrimitive.add(subGuard);
                   let subCustom;
                   try {
                     subCustom = await resolveCustomToPrimitive(ctx, state, instr, ev, 'string', loc);
                   } finally {
-                    ctx._inToPrimitive.delete(subGuard);
+                    ctx.step.inToPrimitive.delete(subGuard);
                   }
                   state = subCustom.state;
                   if (subCustom.handled) {
@@ -1885,7 +1885,7 @@ function createEvalOps(deps) {
       }
       return { state, value: val };
     } finally {
-      ctx._inToPrimitive.delete(guardKey);
+      ctx.step.inToPrimitive.delete(guardKey);
     }
   }
 
@@ -1933,10 +1933,10 @@ function createEvalOps(deps) {
   // `Proxy`-trapped or `Proxy`-wrapped iterables (zero magic caps).
   async function materializeCustomIterable(ctx, state, instr, srcVal, isAsyncIter, loc) {
     if (!srcVal || srcVal.kind !== D.V.OBJECT || !srcVal.objId) return null;
-    if (!ctx._inCustomIter) ctx._inCustomIter = new Set();
+    if (!ctx.step.inCustomIter) ctx.step.inCustomIter = new Set();
     const guardKey = srcVal.objId + ':' + (isAsyncIter ? 'a' : 's');
-    if (ctx._inCustomIter.has(guardKey)) return null;
-    ctx._inCustomIter.add(guardKey);
+    if (ctx.step.inCustomIter.has(guardKey)) return null;
+    ctx.step.inCustomIter.add(guardKey);
     try {
       const srcCell = D.overlayGet(state.heap, srcVal.objId);
       const isProxySrc = !!(srcCell && srcCell.kind === 'Proxy');
@@ -2245,7 +2245,7 @@ function createEvalOps(deps) {
       }
       return { state, items, exact, iterObj };
     } finally {
-      ctx._inCustomIter.delete(guardKey);
+      ctx.step.inCustomIter.delete(guardKey);
     }
   }
 

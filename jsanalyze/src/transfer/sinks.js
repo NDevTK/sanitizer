@@ -129,7 +129,7 @@ function createSinks(deps) {
     if (ctx.symbols.table[name]) return;
     ctx.symbols.table[name] = Object.assign({
       name,
-      fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
+      fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
       handlerContext: ctx._currentHandlerContext || null,
     }, meta || {});
   }
@@ -159,7 +159,7 @@ function createSinks(deps) {
         }
       }
     }
-    return ctx._currentFnId != null ? 'fn:' + ctx._currentFnId : null;
+    return ctx.step.currentFnId != null ? 'fn:' + ctx.step.currentFnId : null;
   }
 
   function allocSourceSym(ctx, label, loc, discriminator, sort, scope, meta) {
@@ -260,7 +260,7 @@ function createSinks(deps) {
     // version of the field (src/generations.js markOpaqueMutated).
     const key = 'child:' + parentName + '::' + prop +
       (scope === 'call' ? ':call' : '') +
-      (GEN.isMutatedSym(ctx, parentName) ? '@site:' + (ctx._curInstrId != null ? ctx._curInstrId : '?') : '');
+      (GEN.isMutatedSym(ctx, parentName) ? '@site:' + (ctx.step.curInstrId != null ? ctx.step.curInstrId : '?') : '');
     let entry = ctx.symbols.cache.get(key);
     if (entry) return wrapInstanceSym(SMT.mkSym(entry.name, entry.sort));
     if (ctx.nextSymId == null) ctx.nextSymId = 1;
@@ -748,8 +748,8 @@ function createSinks(deps) {
       }
     }
     const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
-    const blockIds = (ctx._stateAssumptionIds && ctx._stateAssumptionIds.length)
-      ? ctx._stateAssumptionIds
+    const blockIds = (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length)
+      ? ctx.step.stateAssumptionIds
       : [];
     const assumptionIds = valueIds.slice();
     if (blockIds.length > 0) {
@@ -882,7 +882,7 @@ function createSinks(deps) {
       const prevIdsLen = existingFlow.assumptionIds ? existingFlow.assumptionIds.length : 0;
       const idSet = new Set(existingFlow.assumptionIds || []);
       if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
-      if (ctx._stateAssumptionIds) for (const id of ctx._stateAssumptionIds) idSet.add(id);
+      if (ctx.step.stateAssumptionIds) for (const id of ctx.step.stateAssumptionIds) idSet.add(id);
       if (idSet.size !== prevIdsLen) {
         flowChanged = true;
         existingFlow.assumptionIds = Array.from(idSet);
@@ -942,7 +942,7 @@ function createSinks(deps) {
         elementTag: tagName,
         location: sinkLoc,
         exploit: effectiveExploit,
-        fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
+        fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
       },
       severity: sinkInfo.severity,
       pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability

@@ -136,8 +136,8 @@ function createProps(deps) {
 
   function resolveDynRef(ctx, state, reg) {
     if (reg == null) return null;
-    const curFn = (ctx && ctx.module && ctx._currentFnId != null)
-      ? getFunctionById(ctx.module, ctx._currentFnId)
+    const curFn = (ctx && ctx.module && ctx.step.currentFnId != null)
+      ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
     const defs = curFn && curFn._defs;
     return resolveDynRefWithDefs(state, defs, reg);
@@ -159,8 +159,8 @@ function createProps(deps) {
 
   function resolveOwnKeyRefToken(ctx, state, reg, allocate) {
     let curRegIn = reg;
-    if (curRegIn != null && ctx && ctx.module && ctx._currentFnId != null) {
-      const topFn = getFunctionById(ctx.module, ctx._currentFnId);
+    if (curRegIn != null && ctx && ctx.module && ctx.step.currentFnId != null) {
+      const topFn = getFunctionById(ctx.module, ctx.step.currentFnId);
       const topDefs = topFn && topFn._defs;
       if (topDefs) {
         const seenPeel = new Set();
@@ -205,11 +205,11 @@ function createProps(deps) {
       }
       return 'cell:' + ref.cellId + '#' + uid;
     }
-    if (ref.reg != null && ctx && ctx.module && ctx._currentFnId != null) {
+    if (ref.reg != null && ctx && ctx.module && ctx.step.currentFnId != null) {
       const fnStack = ctx.walk.fnStack;
       const actStack = ctx.walk.fnActStack;
       if (!fnStack || !actStack || fnStack.length === 0 || fnStack.length !== actStack.length) return null;
-      let curFn = getFunctionById(ctx.module, ctx._currentFnId);
+      let curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
       let curReg = ref.reg;
       const seen = new Set();
       while (curFn && curFn.captures && curFn.captures.length > 0 && !seen.has(curFn.id)) {
@@ -605,8 +605,8 @@ function createProps(deps) {
   }
 
   function flushDirectIndexOut(ctx, key, out) {
-    const bulk = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.key === key &&
-      ctx._idxProtoDedup.directBuf ? ctx._idxProtoDedup : null;
+    const bulk = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.key === key &&
+      ctx.step.idxProtoDedup.directBuf ? ctx.step.idxProtoDedup : null;
     if (bulk) {
       for (let i = 0; i < out.length; i++) {
         const v = out[i];
@@ -788,8 +788,8 @@ function createProps(deps) {
 
   function pushProtoChainIndexMatches(ctx, state, startIds, key, readPat, out, loc) {
     const ch = dynamicProtoChainIds(ctx, state, startIds);
-    const dedup = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.heap === state.heap &&
-      ctx._idxProtoDedup.key === key ? ctx._idxProtoDedup : null;
+    const dedup = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.heap === state.heap &&
+      ctx.step.idxProtoDedup.key === key ? ctx.step.idxProtoDedup : null;
     for (let pi = 0; pi < ch.ids.length; pi++) {
       const pid = ch.ids[pi];
       if (dedup) {

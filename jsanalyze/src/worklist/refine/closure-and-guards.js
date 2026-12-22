@@ -1518,7 +1518,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
       const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [prop]: val }));
       GEN.noteRefinement(rctx, v, nextMap);
-      rctx._refinedObj = true;
+      if (rctx.gens) rctx.gens.refinedObj = true;
       return Object.freeze(Object.assign({}, v, { refinedProps: nextMap }));
     }
     return v;

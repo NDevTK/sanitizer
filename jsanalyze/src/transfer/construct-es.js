@@ -1370,16 +1370,16 @@ function createConstructEs(deps) {
       const { resolveFn, rejectFn } = promiseResolverValues(box, loc);
       if (execFn && execFn.kind !== D.V.BOTTOM) {
         const prevThrows = D.getThrows(state);
-        const prevFlag = ctx._instrThrew;
+        const prevFlag = ctx.step.instrThrew;
         const callSt = D.clearThrows(state);
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const r = await invokeCalleeValue(
           ctx, callSt, instr, execFn,
           D.concrete(undefined, undefined, loc),
           [resolveFn, rejectFn], loc
         );
         const thrown = D.pendingThrown(r.state);
-        ctx._instrThrew = prevFlag;
+        ctx.step.instrThrew = prevFlag;
         state = D.withThrows(r.state, prevThrows);
         if (thrown && !box.value) {
           // An executor that throws rejects the promise.

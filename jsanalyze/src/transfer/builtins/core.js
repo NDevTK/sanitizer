@@ -910,13 +910,13 @@ function createCoreBuiltins(deps) {
               continue;
             }
             const prevThrows = D.getThrows(curState);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(curState);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const gr = await invokeCalleeValue(ctx, callSt, instr, gFn, val, [], loc);
             const gThrown = D.pendingThrown(gr.state);
-            const gDefThrow = ctx._instrThrew || D.isDefiniteThrow(gr.state);
-            ctx._instrThrew = prevFlag;
+            const gDefThrow = ctx.step.instrThrew || D.isDefiniteThrow(gr.state);
+            ctx.step.instrThrew = prevFlag;
             curState = D.withThrows(gr.state, prevThrows);
             if (gDefThrow) {
               const fatal = unwindToDisjOrThrow(gThrown || D.opaque([], 'Error', loc));
@@ -1883,15 +1883,15 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             isReactionCallable(v));
           if (hasFinCb) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const res = await invokeCalleeValue(
               ctx, callSt, instr, onFinally, D.concrete(undefined, undefined, loc), [], loc
             );
             const thrown = D.pendingThrown(res.state);
-            const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-            ctx._instrThrew = prevFlag;
+            const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+            ctx.step.instrThrew = prevFlag;
             let nextSt = D.withThrows(res.state, prevThrows);
             let finOut = null;
             if (!defThrew && res.value && res.value.kind !== D.V.BOTTOM) {
@@ -1940,16 +1940,16 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             isReactionCallable(v));
           if (hasUserCb) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const res = await invokeCalleeValue(
               ctx, callSt, instr, onFulfilled, D.concrete(undefined, undefined, loc),
               [resolvedParam], loc
             );
             const thrown = D.pendingThrown(res.state);
-            const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-            ctx._instrThrew = prevFlag;
+            const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+            ctx.step.instrThrew = prevFlag;
             const hasThrown = !!thrown;
             const passthroughRej = !hasRejectArg ? curRej : null;
             const combinedRej = (hasThrown && passthroughRej)
@@ -1973,16 +1973,16 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             isReactionCallable(v));
           if (hasRejCb) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const rjRes = await invokeCalleeValue(
               ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
               [rejectedParam], loc
             );
             const thrown = D.pendingThrown(rjRes.state);
-            const defThrew = ctx._instrThrew || D.isDefiniteThrow(rjRes.state);
-            ctx._instrThrew = prevFlag;
+            const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(rjRes.state);
+            ctx.step.instrThrew = prevFlag;
             const hasThrown = !!thrown;
             const wrappedRj = wrapPromiseValue(defThrew ? null : rjRes.value, loc, hasThrown ? thrown : null);
             outVal = outVal ? D.join(outVal, wrappedRj) : wrappedRj;
@@ -2013,16 +2013,16 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
         if (hasUserCb) {
           const prevThrows = D.getThrows(state);
-          const prevFlag = ctx._instrThrew;
+          const prevFlag = ctx.step.instrThrew;
           const callSt = D.clearThrows(state);
-          ctx._instrThrew = false;
+          ctx.step.instrThrew = false;
           const res = await invokeCalleeValue(
             ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
             [rejectedParam], loc
           );
           const thrown = D.pendingThrown(res.state);
-          const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-          ctx._instrThrew = prevFlag;
+          const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+          ctx.step.instrThrew = prevFlag;
           const hasThrown = !!thrown;
           const caughtVal = wrapPromiseValue(defThrew ? null : res.value, loc, hasThrown ? thrown : null);
           const nextSt = D.withThrows(res.state, prevThrows);
@@ -2573,15 +2573,15 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
         }
         const prevThrows = D.getThrows(state);
-        const prevFlag = ctx._instrThrew;
+        const prevFlag = ctx.step.instrThrew;
         const callState = D.clearThrows(state);
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const res = await invokeCalleeValue(
           ctx, callState, instr, fnArg, D.concrete(undefined, undefined, loc), fnArgs, loc
         );
         const thrown = D.pendingThrown(res.state);
-        const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-        ctx._instrThrew = prevFlag;
+        const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+        ctx.step.instrThrew = prevFlag;
         let nextState = D.withThrows(res.state, prevThrows);
         let combRej = thrown || null;
         if (anyNonCallable) {
@@ -2686,13 +2686,13 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             }
           } else if (c) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const customIt = await materializeCustomIterable(ctx, callSt, instr, iter, false, loc);
             const itThrown = customIt ? D.pendingThrown(customIt.state) : null;
-            const itDefThrew = ctx._instrThrew || !!(customIt && D.isDefiniteThrow(customIt.state));
-            ctx._instrThrew = prevFlag;
+            const itDefThrew = ctx.step.instrThrew || !!(customIt && D.isDefiniteThrow(customIt.state));
+            ctx.step.instrThrew = prevFlag;
             if (customIt) {
               state = D.withThrows(customIt.state, prevThrows);
               if (itDefThrew) {

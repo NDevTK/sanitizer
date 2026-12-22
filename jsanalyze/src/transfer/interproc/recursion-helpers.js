@@ -1773,7 +1773,7 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
         if (fr && fr.funcId) activeFnIds.add(fr.funcId);
       }
     }
-    if (ctx && ctx._currentFnId) activeFnIds.add(ctx._currentFnId);
+    if (ctx && ctx.step.currentFnId) activeFnIds.add(ctx.step.currentFnId);
     for (let ci = 0; ci < closureVal.captures.length; ci++) {
       const cap = closureVal.captures[ci];
       if (!cap || cap.boxed || !cap.innerReg) continue;

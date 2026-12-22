@@ -69,7 +69,7 @@ function createConstruct(deps) {
     if (ctorValue && ctorValue.kind === D.V.DISJUNCT && Array.isArray(ctorValue.variants) &&
         ctorValue.variants.length > 0) {
       state = D.freezeState(state);
-      const savedInstrThrew = ctx._instrThrew;
+      const savedInstrThrew = ctx.step.instrThrew;
       let outState = null;
       let outVal = null;
       let allThrew = true;
@@ -89,10 +89,10 @@ function createConstruct(deps) {
           outState = outState ? D.joinStates(outState, thSt, ctx.typeDB) : thSt;
           continue;
         }
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const nextNT = (newTargetVal && newTargetVal !== origCtorValue) ? newTargetVal : cv;
         const r2 = await applyConstructValue(ctx, state, instr, cv, effectiveArgs, loc, nextNT);
-        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r2.state));
+        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r2.state));
         if (vDefThrew) anyThrew = true;
         else allThrew = false;
         outState = outState ? D.joinStates(outState, r2.state, ctx.typeDB) : r2.state;
@@ -100,7 +100,7 @@ function createConstruct(deps) {
           outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
         }
       }
-      ctx._instrThrew = allThrew ? true : savedInstrThrew;
+      ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
       if (anyThrew && !allThrew && outState) {
         outState = D.setDefiniteThrow(outState, false);
         outState = D.setMayThrow(outState, true);

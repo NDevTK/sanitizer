@@ -1142,10 +1142,10 @@ function createAlloc(deps) {
     noteObjectAllocation(ctx, state, objId);
     const existingCell = D.overlayGet(state.heap, objId);
     let inRecReentry = false;
-    if (existingCell && ctx && ctx._currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+    if (existingCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx._currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
           seenCur++;
           if (seenCur > 1) { inRecReentry = true; break; }
         }
@@ -1226,7 +1226,7 @@ function createAlloc(deps) {
           const colonIdx = c.slotKey.indexOf(':');
           const declFnId = colonIdx > 0 ? c.slotKey.slice(0, colonIdx) : null;
           if (declFnId) {
-            if (declFnId === ctx._currentFnId) {
+            if (declFnId === ctx.step.currentFnId) {
               envCellId = currentEnvCellId(state, declFnId);
             } else if (ctx._envCells && ctx._envCells[declFnId]) {
               envCellId = ctx._envCells[declFnId];
@@ -1253,7 +1253,7 @@ function createAlloc(deps) {
       const topFrame = state.callStack && state.callStack.length > 0
         ? state.callStack[state.callStack.length - 1]
         : null;
-      const inAnyLoop = !!(ctx._inLoopBlock || (topFrame && topFrame.inLoop));
+      const inAnyLoop = !!(ctx.step.inLoopBlock || (topFrame && topFrame.inLoop));
       const curFrameId = topFrame ? topFrame._frameId : 0;
       if (inAnyLoop || ctx.alloc.multiAllocFnCells.has(fnCell)) {
         ctx.alloc.singletonFnCells.delete(fnCell);

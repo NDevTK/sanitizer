@@ -191,7 +191,7 @@ function createInterproc(deps) {
   }
 
   // Lexical-scope-safe fallback lookup for hoisted or free-reference
-  // user functions. Walks from `ctx._currentFnId` up its `parentId`
+  // user functions. Walks from `ctx.step.currentFnId` up its `parentId`
   // chain to `module.top`, preventing nested functions inside
   // unrelated scopes from hijacking globals or sibling calls.
   function resolveUserFunctionByName(ctx, name) {
@@ -200,7 +200,7 @@ function createInterproc(deps) {
     const topId = ctx.module.top ? ctx.module.top.id : null;
     const ancestors = [];
     const seen = new Set();
-    let curId = ctx._currentFnId != null ? ctx._currentFnId : topId;
+    let curId = ctx.step.currentFnId != null ? ctx.step.currentFnId : topId;
     while (curId != null && !seen.has(curId)) {
       seen.add(curId);
       ancestors.push(curId);
@@ -677,8 +677,8 @@ function createInterproc(deps) {
     const prevLiveSlots = ctx._liveSlots || null;
     const parentSlotReadLog = ctx._slotReadLog || null;
     const callerLiveBindings = (instr && instr.liveBindings) || null;
-    const callerFn = (ctx && ctx.module && ctx._currentFnId)
-      ? getFunctionById(ctx.module, ctx._currentFnId)
+    const callerFn = (ctx && ctx.module && ctx.step.currentFnId)
+      ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
     const callerFinalSlots = (callerFn && callerFn._finalSlotRegs) || null;
     let _capturedKeysCache;
@@ -1222,7 +1222,7 @@ function createInterproc(deps) {
       if (flowInputKeyCache !== null) return flowInputKeyCache;
       const parts = [
         ctx._currentHandlerContext || '',
-        (ctx._stateAssumptionIds && ctx._stateAssumptionIds.length > 0) ? ctx._stateAssumptionIds.join(',') : '',
+        (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length > 0) ? ctx.step.stateAssumptionIds.join(',') : '',
         thisValue ? valueFlowMetaSig(thisValue) : '',
       ];
       if (effectiveArgs) {
@@ -1675,7 +1675,7 @@ function createInterproc(deps) {
           return matched.length === 1 ? matched[0] : D.disjunct(matched, thisVal.provenance);
         });
       }
-      const savedInstrThrew = ctx._instrThrew;
+      const savedInstrThrew = ctx.step.instrThrew;
       let outState = null;
       let outVal = null;
       let allThrew = unwrapped.variants.length > 0;
@@ -1688,9 +1688,9 @@ function createInterproc(deps) {
         }
         const variant = unwrapped.variants[vi];
         const variantThis = pairedThisList ? pairedThisList[vi] : thisVal;
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const r = await invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
-        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
         if (vDefThrew) anyThrew = true;
         else allThrew = false;
         outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
@@ -1698,7 +1698,7 @@ function createInterproc(deps) {
           outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
         }
       }
-      ctx._instrThrew = allThrew ? true : savedInstrThrew;
+      ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
       if (anyThrew && !allThrew && outState) {
         outState = D.setDefiniteThrow(outState, false);
         outState = D.setMayThrow(outState, true);
@@ -1727,20 +1727,20 @@ function createInterproc(deps) {
         }
         if (chain.revoked) state = markMayThrow(state);
         state = D.freezeState(state);
-        const savedInstrThrew = ctx._instrThrew;
+        const savedInstrThrew = ctx.step.instrThrew;
         let outState = null;
         let outVal = null;
         const totalBranches = chain.traps.length + chain.targets.length;
         let allThrew = totalBranches > 0;
         let anyThrew = false;
         for (const tr of chain.traps) {
-          ctx._instrThrew = false;
+          ctx.step.instrThrew = false;
           const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
           const r = await invokeCalleeValue(
             ctx, argArr.state, instr, tr.trap, tr.handler,
             [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
           );
-          const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
           if (vDefThrew) anyThrew = true;
           else allThrew = false;
           outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
@@ -1749,9 +1749,9 @@ function createInterproc(deps) {
           }
         }
         for (const tgt of chain.targets) {
-          ctx._instrThrew = false;
+          ctx.step.instrThrew = false;
           const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
-          const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
           if (vDefThrew) anyThrew = true;
           else allThrew = false;
           outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
@@ -1759,7 +1759,7 @@ function createInterproc(deps) {
             outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
           }
         }
-        ctx._instrThrew = allThrew ? true : savedInstrThrew;
+        ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
         if (outState) {
           if (anyThrew && !allThrew) {
             outState = D.setDefiniteThrow(outState, false);

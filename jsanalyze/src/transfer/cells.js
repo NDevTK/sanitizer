@@ -291,10 +291,10 @@ function createCells(deps) {
     const cell = Object.freeze(cellObj);
     const existing = D.overlayGet(state.heap, objId);
     let inRecReentry = false;
-    if (existing && ctx && ctx._currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+    if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx._currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
           seenCur++;
           if (seenCur > 1) { inRecReentry = true; break; }
         }

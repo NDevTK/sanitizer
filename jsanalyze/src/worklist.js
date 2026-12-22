@@ -150,7 +150,7 @@ const ABORT_YIELD_INTERVAL_MS = 25;
  * @returns {boolean}
  */
 function abortYieldDue(ctx) {
-  return !!(ctx && ctx.signal) && Date.now() - ctx._lastAbortYieldAt >= ABORT_YIELD_INTERVAL_MS;
+  return !!(ctx && ctx.signal) && Date.now() - ctx.step.lastAbortYieldAt >= ABORT_YIELD_INTERVAL_MS;
 }
 
 /**
@@ -164,7 +164,7 @@ async function yieldForAbort(ctx) {
     if (typeof setImmediate === 'function') setImmediate(resolve);
     else setTimeout(resolve, 0);
   });
-  ctx._lastAbortYieldAt = Date.now();
+  ctx.step.lastAbortYieldAt = Date.now();
   checkAborted(ctx.signal);
 }
 // for subsumption just to err toward precision.
@@ -760,8 +760,8 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   // key 'call' scope on the containing handler. Save/restore
   // around the whole walk so recursive / interprocedural calls
   // restore the outer function's id on return.
-  const _savedFnId = ctx._currentFnId;
-  ctx._currentFnId = fn.id;
+  const _savedFnId = ctx.step.currentFnId;
+  ctx.step.currentFnId = fn.id;
   // A walk that starts while no other function is being walked is a JOB:
   // the module top level, or one invocation of a registered callback.
   // Callback jobs see the values earlier invocations stored as distinct
@@ -800,7 +800,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
       ctx.gens.jobInvalidated = savedInvalidated;
     }
     ctx.walk.walkDepth = depth;
-    ctx._currentFnId = _savedFnId;
+    ctx.step.currentFnId = _savedFnId;
   }
 }
 
@@ -3666,7 +3666,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       );
       // Attach the widening assumption id to the incoming
       // variant's state so every taint flow emitted from this
-      // loop body (via emitTaintFlow's ctx._stateAssumptionIds
+      // loop body (via emitTaintFlow's ctx.step.stateAssumptionIds
       // read) carries it in `flow.assumptionIds`. The finding
       // chips in the UI then show "loop-widening" next to
       // sinks whose value depends on the widened fixpoint.
@@ -3945,8 +3945,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const prevPath = ctx.currentPath;
     const prevBlockId = ctx.currentBlockId;
     const prevFromBlock = ctx._currentFromBlock;
-    const prevInLoopBlock = ctx._inLoopBlock;
-    const prevStateIds = ctx._stateAssumptionIds;
+    const prevInLoopBlock = ctx.step.inLoopBlock;
+    const prevStateIds = ctx.step.stateAssumptionIds;
     const prevForInKey = ctx._activeForInKey;
     let activeForInKey = null;
     const forInInfo = exactForInLoopOfBlock.get(blockId);
@@ -4012,13 +4012,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     ctx.currentPath = currentPath;
     ctx.currentBlockId = blockId;
     ctx._currentFromBlock = currentInFromBlock;
-    ctx._inLoopBlock = allLoopBlocks.has(blockId);
-    ctx._stateAssumptionIds = state.assumptionIds || [];
+    ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
+    ctx.step.stateAssumptionIds = state.assumptionIds || [];
     ctx._activeForInKey = activeForInKey;
 
     let activeStates = [{ state, instrThrew: false, threwRoutedToCheck: false }];
-    const prevCallSplitStates = ctx._callSplitStates;
-    ctx._callSplitStates = null;
+    const prevCallSplitStates = ctx.step.callSplitStates;
+    ctx.step.callSplitStates = null;
     try {
       activeStates[0].state = D.unfreezeState(activeStates[0].state);
       const instrs = block.instructions;
@@ -4039,11 +4039,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           let curState = entry.state;
           const wasDefiniteThrow = D.isDefiniteThrow(curState);
           ctx.currentPath = curState.path;
-          ctx._stateAssumptionIds = curState.assumptionIds || [];
+          ctx.step.stateAssumptionIds = curState.assumptionIds || [];
           if (isTopFn) ctx.walk.liveTopState = curState;
-          ctx._instrThrew = false;
-          ctx._callSplitStates = null;
-          ctx._curInstrId = instr._id;
+          ctx.step.instrThrew = false;
+          ctx.step.callSplitStates = null;
+          ctx.step.curInstrId = instr._id;
           const mutSeqBefore = ctx.epochs.mutSeq || 0;
           const mutCountBefore = ctx.epochs.mutCount || 0;
           let dropRefinements = false;
@@ -4170,15 +4170,15 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
           const userInvokeBefore = ctx.epochs.userInvoke || 0;
           const prevHeap = curState.heap;
-          ctx._preservedOpaqueDynKey = null;
+          ctx.step.preservedOpaqueDynKey = null;
           curState = await applyInstruction(ctx, curState, instr);
           const preservedOpaqueDynKey = ((ctx.epochs.userInvoke || 0) === userInvokeBefore)
-            ? ctx._preservedOpaqueDynKey
+            ? ctx.step.preservedOpaqueDynKey
             : null;
-          ctx._preservedOpaqueDynKey = null;
-          const splits = ctx._callSplitStates;
-          ctx._callSplitStates = null;
-          if (!dropRefinements && ctx._refinedObj &&
+          ctx.step.preservedOpaqueDynKey = null;
+          const splits = ctx.step.callSplitStates;
+          ctx.step.callSplitStates = null;
+          if (!dropRefinements && ctx.gens.refinedObj &&
               ((curState && curState.heap !== prevHeap) ||
                (splits && splits.some(s => s && s.heap !== prevHeap)))) {
             dropRefinements = true;
@@ -4229,7 +4229,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             return out;
           };
           if (splits && splits.length >= 2) {
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             if (!nextActive) nextActive = activeStates.slice(0, ai);
             for (let si = 0; si < splits.length; si++) {
               let sp = finalizeStep(splits[si]);
@@ -4245,8 +4245,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                 threwRoutedToCheck: routedToCheck,
               });
             }
-          } else if (ctx._instrThrew) {
-            ctx._instrThrew = false;
+          } else if (ctx.step.instrThrew) {
+            ctx.step.instrThrew = false;
             curState = finalizeStep(curState);
             entry.instrThrew = true;
             if (hasTrailingThrowCheck && ii < instrs.length - 1) {
@@ -4285,11 +4285,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx.currentPath = prevPath;
       ctx.currentBlockId = prevBlockId;
       ctx._currentFromBlock = prevFromBlock;
-      ctx._inLoopBlock = prevInLoopBlock;
-      ctx._stateAssumptionIds = prevStateIds;
+      ctx.step.inLoopBlock = prevInLoopBlock;
+      ctx.step.stateAssumptionIds = prevStateIds;
       ctx._activeForInKey = prevForInKey;
-      ctx._instrThrew = false;
-      ctx._callSplitStates = prevCallSplitStates;
+      ctx.step.instrThrew = false;
+      ctx.step.callSplitStates = prevCallSplitStates;
     }
 
     const liveOut = [];

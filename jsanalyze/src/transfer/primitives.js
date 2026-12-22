@@ -561,7 +561,7 @@ function accessorClosures(state, obj, kind, prop, namespace) {
 // instruction currently being applied, so it shares that
 // instruction's identity and its view of the live captured slots.
 function implicitCallInstr(ctx, tag) {
-  const cur = ctx._currentInstr || null;
+  const cur = ctx.step.currentInstr || null;
   return {
     _id: (cur && cur._id != null ? cur._id : 'x') + ':' + tag,
     calleeName: null,
@@ -842,7 +842,7 @@ function markDefiniteThrow(ctx, state, errVal, loc) {
   const ev = errVal || D.opaque([], 'Error', loc);
   state = D.addPendingThrown(state, ev);
   state = D.setDefiniteThrow(state, true);
-  ctx._instrThrew = true;
+  ctx.step.instrThrew = true;
   return state;
 }
 

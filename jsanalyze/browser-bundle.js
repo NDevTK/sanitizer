@@ -25562,12 +25562,12 @@ const {
 async function applyInstruction(ctx, state, instr) {
   // The instruction being applied, for calls it makes implicitly
   // (accessors, coercions, iterator steps): see implicitCallInstr.
-  const outerInstr = ctx._currentInstr;
-  ctx._currentInstr = instr;
+  const outerInstr = ctx.step.currentInstr;
+  ctx.step.currentInstr = instr;
   const prevHeap = state && state.heap;
   const prevVer = prevHeap ? (prevHeap._ver || 0) : 0;
   const out = await applyInstructionByOp(ctx, state, instr);
-  ctx._currentInstr = outerInstr;
+  ctx.step.currentInstr = outerInstr;
   if (out && out.heap &&
       (out.heap !== prevHeap || (out.heap._ver || 0) !== prevVer) &&
       ((ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0) ||
@@ -25666,11 +25666,11 @@ async function applyYield(ctx, state, instr) {
       bag.items.push(yielded);
     }
   }
-  if (ctx._currentGeneratorThrowArg && ctx._currentGeneratorThrowArg.kind !== D.V.BOTTOM) {
-    state = D.addPendingThrown(state, ctx._currentGeneratorThrowArg);
+  if (ctx.step.currentGeneratorThrowArg && ctx.step.currentGeneratorThrowArg.kind !== D.V.BOTTOM) {
+    state = D.addPendingThrown(state, ctx.step.currentGeneratorThrowArg);
   }
-  if (ctx._currentGeneratorNextArg && ctx._currentGeneratorNextArg.kind !== D.V.BOTTOM) {
-    return D.setReg(state, instr.dest, ctx._currentGeneratorNextArg);
+  if (ctx.step.currentGeneratorNextArg && ctx.step.currentGeneratorNextArg.kind !== D.V.BOTTOM) {
+    return D.setReg(state, instr.dest, ctx.step.currentGeneratorNextArg);
   }
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,
@@ -26079,12 +26079,12 @@ async function applyCall(ctx, state, instr) {
   // walk its body with a synthetic initial state. Sinks fired
   // inside land in ctx.taintFlows / ctx.calls / etc. just
   // like any other walked function.
-  const savedCallInstr = ctx._currentCallInstr;
-  ctx._currentCallInstr = instr;
+  const savedCallInstr = ctx.step.currentCallInstr;
+  ctx.step.currentCallInstr = instr;
   try {
     await walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
   } finally {
-    ctx._currentCallInstr = savedCallInstr;
+    ctx.step.currentCallInstr = savedCallInstr;
   }
 
   // --- Sink classification for the call site ---
@@ -26129,7 +26129,7 @@ async function applyCall(ctx, state, instr) {
     let nextSt = builtinRes.state;
     if (builtinRes.mayThrow) nextSt = markMayThrow(nextSt);
     if (builtinRes.splitOutputs && builtinRes.splitOutputs.length >= 2) {
-      ctx._callSplitStates = builtinRes.splitOutputs.map(o => {
+      ctx.step.callSplitStates = builtinRes.splitOutputs.map(o => {
         const armBase = D.freezeState(o.state);
         if (o.threw) {
           const ev = o.thrownValue || D.opaque([], 'TypeError', loc);
@@ -26160,8 +26160,8 @@ async function applyCall(ctx, state, instr) {
     if (instr.methodName && instr.thisArg != null && instr.callee != null &&
         thisValue && thisValue.kind === D.V.DISJUNCT &&
         Array.isArray(thisValue.variants) && thisValue.variants.length >= 2 &&
-        !(ctx && ctx._currentFnId == null)) {
-      const curFn = PRIM.getFunctionById(ctx.module, ctx._currentFnId);
+        !(ctx && ctx.step.currentFnId == null)) {
+      const curFn = PRIM.getFunctionById(ctx.module, ctx.step.currentFnId);
       const calleeDef = curFn && curFn._defs ? curFn._defs.get(instr.callee) : null;
       const curBlk = curFn && curFn.cfg && ctx.currentBlockId != null
         ? curFn.cfg.blocks.get(ctx.currentBlockId)
@@ -26272,15 +26272,15 @@ async function applyCall(ctx, state, instr) {
               throwState = baseState;
               thrownAcc = D.opaque([], 'TypeError', loc);
             }
-            const savedInstrThrew = ctx._instrThrew;
+            const savedInstrThrew = ctx.step.instrThrew;
             for (let bi = 0; bi < buckets.length; bi++) {
               const bk = buckets[bi];
               const bThis = bk.receivers.length === 1
                 ? bk.receivers[0]
                 : D.joinMany(bk.receivers, ctx.typeDB);
-              ctx._instrThrew = false;
+              ctx.step.instrThrew = false;
               const br = await invokeCalleeValue(ctx, baseState, instr, bk.callee, bThis, effectiveArgs, loc);
-              const bDefThrew = !!(br.threw || ctx._instrThrew || D.isDefiniteThrow(br.state));
+              const bDefThrew = !!(br.threw || ctx.step.instrThrew || D.isDefiniteThrow(br.state));
               if (bDefThrew) {
                 anyThrew = true;
                 throwState = throwState ? D.joinStates(throwState, br.state, ctx.typeDB) : br.state;
@@ -26295,7 +26295,7 @@ async function applyCall(ctx, state, instr) {
                 }
               }
             }
-            ctx._instrThrew = savedInstrThrew;
+            ctx.step.instrThrew = savedInstrThrew;
             if (anyThrew && allThrew) {
               const nextSt = markDefiniteThrow(
                 ctx, throwState || baseState, thrownAcc || D.opaque([], 'TypeError', loc), loc
@@ -26345,7 +26345,7 @@ async function applyCall(ctx, state, instr) {
       return out;
     };
     if (r.splitOutputs && r.splitOutputs.length >= 2) {
-      ctx._callSplitStates = r.splitOutputs.map(o => finishDisj(o.state, o.value));
+      ctx.step.callSplitStates = r.splitOutputs.map(o => finishDisj(o.state, o.value));
     }
     return finishDisj(r.state, r.value);
   }
@@ -26383,7 +26383,7 @@ async function applyCall(ctx, state, instr) {
       let nextSt = bmRes.state;
       if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
       if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
-        ctx._callSplitStates = bmRes.splitOutputs.map(o => {
+        ctx.step.callSplitStates = bmRes.splitOutputs.map(o => {
           let s = o.state;
           if (bmRes.mayThrow) s = markMayThrow(s);
           return D.setReg(s, instr.dest, o.value);
@@ -26421,7 +26421,7 @@ async function applyCall(ctx, state, instr) {
       return out;
     };
     if (r.splitOutputs && r.splitOutputs.length >= 2) {
-      ctx._callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
+      ctx.step.callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
     }
     return finishUser(r.state, r.value);
   }
@@ -29350,7 +29350,7 @@ const ABORT_YIELD_INTERVAL_MS = 25;
  * @returns {boolean}
  */
 function abortYieldDue(ctx) {
-  return !!(ctx && ctx.signal) && Date.now() - ctx._lastAbortYieldAt >= ABORT_YIELD_INTERVAL_MS;
+  return !!(ctx && ctx.signal) && Date.now() - ctx.step.lastAbortYieldAt >= ABORT_YIELD_INTERVAL_MS;
 }
 
 /**
@@ -29364,7 +29364,7 @@ async function yieldForAbort(ctx) {
     if (typeof setImmediate === 'function') setImmediate(resolve);
     else setTimeout(resolve, 0);
   });
-  ctx._lastAbortYieldAt = Date.now();
+  ctx.step.lastAbortYieldAt = Date.now();
   checkAborted(ctx.signal);
 }
 // for subsumption just to err toward precision.
@@ -29960,8 +29960,8 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   // key 'call' scope on the containing handler. Save/restore
   // around the whole walk so recursive / interprocedural calls
   // restore the outer function's id on return.
-  const _savedFnId = ctx._currentFnId;
-  ctx._currentFnId = fn.id;
+  const _savedFnId = ctx.step.currentFnId;
+  ctx.step.currentFnId = fn.id;
   // A walk that starts while no other function is being walked is a JOB:
   // the module top level, or one invocation of a registered callback.
   // Callback jobs see the values earlier invocations stored as distinct
@@ -30000,7 +30000,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
       ctx.gens.jobInvalidated = savedInvalidated;
     }
     ctx.walk.walkDepth = depth;
-    ctx._currentFnId = _savedFnId;
+    ctx.step.currentFnId = _savedFnId;
   }
 }
 
@@ -32866,7 +32866,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       );
       // Attach the widening assumption id to the incoming
       // variant's state so every taint flow emitted from this
-      // loop body (via emitTaintFlow's ctx._stateAssumptionIds
+      // loop body (via emitTaintFlow's ctx.step.stateAssumptionIds
       // read) carries it in `flow.assumptionIds`. The finding
       // chips in the UI then show "loop-widening" next to
       // sinks whose value depends on the widened fixpoint.
@@ -33145,8 +33145,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const prevPath = ctx.currentPath;
     const prevBlockId = ctx.currentBlockId;
     const prevFromBlock = ctx._currentFromBlock;
-    const prevInLoopBlock = ctx._inLoopBlock;
-    const prevStateIds = ctx._stateAssumptionIds;
+    const prevInLoopBlock = ctx.step.inLoopBlock;
+    const prevStateIds = ctx.step.stateAssumptionIds;
     const prevForInKey = ctx._activeForInKey;
     let activeForInKey = null;
     const forInInfo = exactForInLoopOfBlock.get(blockId);
@@ -33212,13 +33212,13 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     ctx.currentPath = currentPath;
     ctx.currentBlockId = blockId;
     ctx._currentFromBlock = currentInFromBlock;
-    ctx._inLoopBlock = allLoopBlocks.has(blockId);
-    ctx._stateAssumptionIds = state.assumptionIds || [];
+    ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
+    ctx.step.stateAssumptionIds = state.assumptionIds || [];
     ctx._activeForInKey = activeForInKey;
 
     let activeStates = [{ state, instrThrew: false, threwRoutedToCheck: false }];
-    const prevCallSplitStates = ctx._callSplitStates;
-    ctx._callSplitStates = null;
+    const prevCallSplitStates = ctx.step.callSplitStates;
+    ctx.step.callSplitStates = null;
     try {
       activeStates[0].state = D.unfreezeState(activeStates[0].state);
       const instrs = block.instructions;
@@ -33239,11 +33239,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           let curState = entry.state;
           const wasDefiniteThrow = D.isDefiniteThrow(curState);
           ctx.currentPath = curState.path;
-          ctx._stateAssumptionIds = curState.assumptionIds || [];
+          ctx.step.stateAssumptionIds = curState.assumptionIds || [];
           if (isTopFn) ctx.walk.liveTopState = curState;
-          ctx._instrThrew = false;
-          ctx._callSplitStates = null;
-          ctx._curInstrId = instr._id;
+          ctx.step.instrThrew = false;
+          ctx.step.callSplitStates = null;
+          ctx.step.curInstrId = instr._id;
           const mutSeqBefore = ctx.epochs.mutSeq || 0;
           const mutCountBefore = ctx.epochs.mutCount || 0;
           let dropRefinements = false;
@@ -33370,15 +33370,15 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
           const userInvokeBefore = ctx.epochs.userInvoke || 0;
           const prevHeap = curState.heap;
-          ctx._preservedOpaqueDynKey = null;
+          ctx.step.preservedOpaqueDynKey = null;
           curState = await applyInstruction(ctx, curState, instr);
           const preservedOpaqueDynKey = ((ctx.epochs.userInvoke || 0) === userInvokeBefore)
-            ? ctx._preservedOpaqueDynKey
+            ? ctx.step.preservedOpaqueDynKey
             : null;
-          ctx._preservedOpaqueDynKey = null;
-          const splits = ctx._callSplitStates;
-          ctx._callSplitStates = null;
-          if (!dropRefinements && ctx._refinedObj &&
+          ctx.step.preservedOpaqueDynKey = null;
+          const splits = ctx.step.callSplitStates;
+          ctx.step.callSplitStates = null;
+          if (!dropRefinements && ctx.gens.refinedObj &&
               ((curState && curState.heap !== prevHeap) ||
                (splits && splits.some(s => s && s.heap !== prevHeap)))) {
             dropRefinements = true;
@@ -33429,7 +33429,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             return out;
           };
           if (splits && splits.length >= 2) {
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             if (!nextActive) nextActive = activeStates.slice(0, ai);
             for (let si = 0; si < splits.length; si++) {
               let sp = finalizeStep(splits[si]);
@@ -33445,8 +33445,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                 threwRoutedToCheck: routedToCheck,
               });
             }
-          } else if (ctx._instrThrew) {
-            ctx._instrThrew = false;
+          } else if (ctx.step.instrThrew) {
+            ctx.step.instrThrew = false;
             curState = finalizeStep(curState);
             entry.instrThrew = true;
             if (hasTrailingThrowCheck && ii < instrs.length - 1) {
@@ -33485,11 +33485,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx.currentPath = prevPath;
       ctx.currentBlockId = prevBlockId;
       ctx._currentFromBlock = prevFromBlock;
-      ctx._inLoopBlock = prevInLoopBlock;
-      ctx._stateAssumptionIds = prevStateIds;
+      ctx.step.inLoopBlock = prevInLoopBlock;
+      ctx.step.stateAssumptionIds = prevStateIds;
       ctx._activeForInKey = prevForInKey;
-      ctx._instrThrew = false;
-      ctx._callSplitStates = prevCallSplitStates;
+      ctx.step.instrThrew = false;
+      ctx.step.callSplitStates = prevCallSplitStates;
     }
 
     const liveOut = [];
@@ -66580,6 +66580,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     mutatedSyms: new Set(),
     refinedGroups: new Set(),
     refinedUnnamed: false,
+    refinedObj: false,
     hasRefinements: false,
     refinementEpoch: new WeakMap(),
   });
@@ -66722,6 +66723,26 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     paramIdSet: new Set(),
   });
 
+  // Sealed transient per-instruction / re-entrancy / cancellation step slots
+  // (replaces 15 flat ctx._* fields).
+  const step = Object.seal({
+    currentFnId: null,
+    currentInstr: null,
+    currentCallInstr: null,
+    curInstrId: null,
+    instrThrew: false,
+    callSplitStates: null,
+    stateAssumptionIds: null,
+    inCustomIter: false,
+    inToPrimitive: false,
+    currentGeneratorNextArg: null,
+    currentGeneratorThrowArg: null,
+    inLoopBlock: false,
+    preservedOpaqueDynKey: null,
+    idxProtoDedup: null,
+    lastAbortYieldAt: Date.now(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -66737,6 +66758,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     epochs,
     caches,
     walk,
+    step,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -66770,7 +66792,6 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
-    _refinedObj: false,
 
     // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
     _currentThisValue: null,
@@ -66789,29 +66810,12 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     currentPath: null,
     currentBlockId: null,
     _currentFromBlock: null,
-    _currentFnId: null,
     _activeForInKey: null,
-    _currentInstr: null,
-    _currentCallInstr: null,
-    _curInstrId: null,
-    _instrThrew: false,
-    _callSplitStates: null,
-    _stateAssumptionIds: null,
-    _inCustomIter: false,
-    _inToPrimitive: false,
-    _currentGeneratorNextArg: null,
-    _currentGeneratorThrowArg: null,
-    _inLoopBlock: false,
-    _preservedOpaqueDynKey: null,
-    _idxProtoDedup: null,
     _sameValRegPairs: null,
     _deadGcObjIds: null,
     _stackAllocObjIds: null,
     _frameShrunkArrLength: false,
     _lenReadShrinkEpoch: null,
-
-    // 6. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
-    _lastAbortYieldAt: Date.now(),
   };
 }
 
@@ -71061,10 +71065,10 @@ function createAlloc(deps) {
     noteObjectAllocation(ctx, state, objId);
     const existingCell = D.overlayGet(state.heap, objId);
     let inRecReentry = false;
-    if (existingCell && ctx && ctx._currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+    if (existingCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx._currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
           seenCur++;
           if (seenCur > 1) { inRecReentry = true; break; }
         }
@@ -71145,7 +71149,7 @@ function createAlloc(deps) {
           const colonIdx = c.slotKey.indexOf(':');
           const declFnId = colonIdx > 0 ? c.slotKey.slice(0, colonIdx) : null;
           if (declFnId) {
-            if (declFnId === ctx._currentFnId) {
+            if (declFnId === ctx.step.currentFnId) {
               envCellId = currentEnvCellId(state, declFnId);
             } else if (ctx._envCells && ctx._envCells[declFnId]) {
               envCellId = ctx._envCells[declFnId];
@@ -71172,7 +71176,7 @@ function createAlloc(deps) {
       const topFrame = state.callStack && state.callStack.length > 0
         ? state.callStack[state.callStack.length - 1]
         : null;
-      const inAnyLoop = !!(ctx._inLoopBlock || (topFrame && topFrame.inLoop));
+      const inAnyLoop = !!(ctx.step.inLoopBlock || (topFrame && topFrame.inLoop));
       const curFrameId = topFrame ? topFrame._frameId : 0;
       if (inAnyLoop || ctx.alloc.multiAllocFnCells.has(fnCell)) {
         ctx.alloc.singletonFnCells.delete(fnCell);
@@ -71506,7 +71510,7 @@ function createBuiltins(deps) {
       return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
     }
     state = D.freezeState(state);
-    const savedInstrThrew = ctx._instrThrew;
+    const savedInstrThrew = ctx.step.instrThrew;
     let anyHandled = false;
     let outState = null;
     let throwOutState = null;
@@ -71529,13 +71533,13 @@ function createBuiltins(deps) {
       throwOutState = throwOutState ? D.joinStates(throwOutState, s, ctx.typeDB) : s;
     };
     let loopVariants = variants;
-    ctx._instrThrew = false;
+    ctx.step.instrThrew = false;
     const coalesced = await _arrayIter.coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, instr.methodName);
     const hasCoalesced = !!coalesced;
     if (coalesced) {
       anyHandled = true;
       const cr = coalesced.result;
-      const cDefThrew = !!(cr.threw || ctx._instrThrew || D.isDefiniteThrow(cr.state));
+      const cDefThrew = !!(cr.threw || ctx.step.instrThrew || D.isDefiniteThrow(cr.state));
       if (cDefThrew) {
         anyThrew = true;
         const cErr = cr.thrownValue || D.pendingThrown(cr.state) || D.opaque([], 'Error', loc);
@@ -71570,11 +71574,11 @@ function createBuiltins(deps) {
           continue;
         }
       }
-      ctx._instrThrew = false;
+      ctx.step.instrThrew = false;
       const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
       if (r) {
         anyHandled = true;
-        const vDefThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
+        const vDefThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
         if (vDefThrew) {
           anyThrew = true;
           throwingThis.push(tv);
@@ -71649,7 +71653,7 @@ function createBuiltins(deps) {
         }
       }
     }
-    ctx._instrThrew = savedInstrThrew;
+    ctx.step.instrThrew = savedInstrThrew;
     if (!anyHandled) return null;
     if (anyThrew && allThrew) {
       return { state: throwOutState || outState || state, threw: true, thrownValue: thrownAcc || D.opaque([], 'Error', loc) };
@@ -71683,8 +71687,8 @@ function createBuiltins(deps) {
       // alias both arms onto the same mutable state object.
       const okBase = D.freezeState(outState || state);
       const errBase = D.freezeState(throwOutState || state);
-      const curFn = (ctx && ctx.module && ctx._currentFnId)
-        ? getFunctionById(ctx.module, ctx._currentFnId)
+      const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+        ? getFunctionById(ctx.module, ctx.step.currentFnId)
         : null;
       const callerDefs = curFn && curFn._defs;
       let okSt = D.setDefiniteThrow(okBase, false);
@@ -73198,10 +73202,10 @@ function createCells(deps) {
     const cell = Object.freeze(cellObj);
     const existing = D.overlayGet(state.heap, objId);
     let inRecReentry = false;
-    if (existing && ctx && ctx._currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+    if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx._currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
           seenCur++;
           if (seenCur > 1) { inRecReentry = true; break; }
         }
@@ -75376,16 +75380,16 @@ function createConstructEs(deps) {
       const { resolveFn, rejectFn } = promiseResolverValues(box, loc);
       if (execFn && execFn.kind !== D.V.BOTTOM) {
         const prevThrows = D.getThrows(state);
-        const prevFlag = ctx._instrThrew;
+        const prevFlag = ctx.step.instrThrew;
         const callSt = D.clearThrows(state);
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const r = await invokeCalleeValue(
           ctx, callSt, instr, execFn,
           D.concrete(undefined, undefined, loc),
           [resolveFn, rejectFn], loc
         );
         const thrown = D.pendingThrown(r.state);
-        ctx._instrThrew = prevFlag;
+        ctx.step.instrThrew = prevFlag;
         state = D.withThrows(r.state, prevThrows);
         if (thrown && !box.value) {
           // An executor that throws rejects the promise.
@@ -76339,7 +76343,7 @@ function createConstruct(deps) {
     if (ctorValue && ctorValue.kind === D.V.DISJUNCT && Array.isArray(ctorValue.variants) &&
         ctorValue.variants.length > 0) {
       state = D.freezeState(state);
-      const savedInstrThrew = ctx._instrThrew;
+      const savedInstrThrew = ctx.step.instrThrew;
       let outState = null;
       let outVal = null;
       let allThrew = true;
@@ -76359,10 +76363,10 @@ function createConstruct(deps) {
           outState = outState ? D.joinStates(outState, thSt, ctx.typeDB) : thSt;
           continue;
         }
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const nextNT = (newTargetVal && newTargetVal !== origCtorValue) ? newTargetVal : cv;
         const r2 = await applyConstructValue(ctx, state, instr, cv, effectiveArgs, loc, nextNT);
-        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r2.state));
+        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r2.state));
         if (vDefThrew) anyThrew = true;
         else allThrew = false;
         outState = outState ? D.joinStates(outState, r2.state, ctx.typeDB) : r2.state;
@@ -76370,7 +76374,7 @@ function createConstruct(deps) {
           outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
         }
       }
-      ctx._instrThrew = allThrew ? true : savedInstrThrew;
+      ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
       if (anyThrew && !allThrew && outState) {
         outState = D.setDefiniteThrow(outState, false);
         outState = D.setMayThrow(outState, true);
@@ -80205,9 +80209,9 @@ function createEvalOps(deps) {
     if (val.kind !== D.V.OBJECT || !val.objId) return { state, value: val };
     const cell = D.overlayGet(state.heap, val.objId);
     if (!cell) return { state, value: val };
-    if (!ctx._inToPrimitive) ctx._inToPrimitive = new Set();
+    if (!ctx.step.inToPrimitive) ctx.step.inToPrimitive = new Set();
     const guardKey = val.objId + ':' + hint;
-    if (ctx._inToPrimitive.has(guardKey)) return { state, value: val };
+    if (ctx.step.inToPrimitive.has(guardKey)) return { state, value: val };
     const objVia = (val._via && val._via.length > 0) ? val._via : null;
     const wrapObjVia = (st, v, extraVia) => {
       let via = objVia;
@@ -80218,7 +80222,7 @@ function createEvalOps(deps) {
       }
       return { state: st, value: v };
     };
-    ctx._inToPrimitive.add(guardKey);
+    ctx.step.inToPrimitive.add(guardKey);
     try {
       const custom = await resolveCustomToPrimitive(ctx, state, instr, val, hint, loc);
       state = custom.state;
@@ -80365,18 +80369,18 @@ function createEvalOps(deps) {
               const ec = D.overlayGet(state.heap, ev.objId);
               if (!ec) continue;
               const subGuard = ev.objId + ':string';
-              if (ctx._inToPrimitive.has(subGuard)) continue;
+              if (ctx.step.inToPrimitive.has(subGuard)) continue;
               if (ec.kind !== 'Proxy' && isArrayCell(ev, ec)) {
                 const eInfo = inspectArrayCell(ec);
                 const eIsExact = eInfo.exactLen !== null &&
                   !D.cellMeta(ec, 'widened') && !D.cellMeta(ec, 'any');
                 if (!eIsExact && !D.cellMeta(ec, 'primitiveValue')) {
-                  ctx._inToPrimitive.add(subGuard);
+                  ctx.step.inToPrimitive.add(subGuard);
                   let subCustom;
                   try {
                     subCustom = await resolveCustomToPrimitive(ctx, state, instr, ev, 'string', loc);
                   } finally {
-                    ctx._inToPrimitive.delete(subGuard);
+                    ctx.step.inToPrimitive.delete(subGuard);
                   }
                   state = subCustom.state;
                   if (subCustom.handled) {
@@ -80398,7 +80402,7 @@ function createEvalOps(deps) {
       }
       return { state, value: val };
     } finally {
-      ctx._inToPrimitive.delete(guardKey);
+      ctx.step.inToPrimitive.delete(guardKey);
     }
   }
 
@@ -80446,10 +80450,10 @@ function createEvalOps(deps) {
   // `Proxy`-trapped or `Proxy`-wrapped iterables (zero magic caps).
   async function materializeCustomIterable(ctx, state, instr, srcVal, isAsyncIter, loc) {
     if (!srcVal || srcVal.kind !== D.V.OBJECT || !srcVal.objId) return null;
-    if (!ctx._inCustomIter) ctx._inCustomIter = new Set();
+    if (!ctx.step.inCustomIter) ctx.step.inCustomIter = new Set();
     const guardKey = srcVal.objId + ':' + (isAsyncIter ? 'a' : 's');
-    if (ctx._inCustomIter.has(guardKey)) return null;
-    ctx._inCustomIter.add(guardKey);
+    if (ctx.step.inCustomIter.has(guardKey)) return null;
+    ctx.step.inCustomIter.add(guardKey);
     try {
       const srcCell = D.overlayGet(state.heap, srcVal.objId);
       const isProxySrc = !!(srcCell && srcCell.kind === 'Proxy');
@@ -80758,7 +80762,7 @@ function createEvalOps(deps) {
       }
       return { state, items, exact, iterObj };
     } finally {
-      ctx._inCustomIter.delete(guardKey);
+      ctx.step.inCustomIter.delete(guardKey);
     }
   }
 
@@ -81756,7 +81760,7 @@ function createInterproc(deps) {
   }
 
   // Lexical-scope-safe fallback lookup for hoisted or free-reference
-  // user functions. Walks from `ctx._currentFnId` up its `parentId`
+  // user functions. Walks from `ctx.step.currentFnId` up its `parentId`
   // chain to `module.top`, preventing nested functions inside
   // unrelated scopes from hijacking globals or sibling calls.
   function resolveUserFunctionByName(ctx, name) {
@@ -81765,7 +81769,7 @@ function createInterproc(deps) {
     const topId = ctx.module.top ? ctx.module.top.id : null;
     const ancestors = [];
     const seen = new Set();
-    let curId = ctx._currentFnId != null ? ctx._currentFnId : topId;
+    let curId = ctx.step.currentFnId != null ? ctx.step.currentFnId : topId;
     while (curId != null && !seen.has(curId)) {
       seen.add(curId);
       ancestors.push(curId);
@@ -82242,8 +82246,8 @@ function createInterproc(deps) {
     const prevLiveSlots = ctx._liveSlots || null;
     const parentSlotReadLog = ctx._slotReadLog || null;
     const callerLiveBindings = (instr && instr.liveBindings) || null;
-    const callerFn = (ctx && ctx.module && ctx._currentFnId)
-      ? getFunctionById(ctx.module, ctx._currentFnId)
+    const callerFn = (ctx && ctx.module && ctx.step.currentFnId)
+      ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
     const callerFinalSlots = (callerFn && callerFn._finalSlotRegs) || null;
     let _capturedKeysCache;
@@ -82787,7 +82791,7 @@ function createInterproc(deps) {
       if (flowInputKeyCache !== null) return flowInputKeyCache;
       const parts = [
         ctx._currentHandlerContext || '',
-        (ctx._stateAssumptionIds && ctx._stateAssumptionIds.length > 0) ? ctx._stateAssumptionIds.join(',') : '',
+        (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length > 0) ? ctx.step.stateAssumptionIds.join(',') : '',
         thisValue ? valueFlowMetaSig(thisValue) : '',
       ];
       if (effectiveArgs) {
@@ -83240,7 +83244,7 @@ function createInterproc(deps) {
           return matched.length === 1 ? matched[0] : D.disjunct(matched, thisVal.provenance);
         });
       }
-      const savedInstrThrew = ctx._instrThrew;
+      const savedInstrThrew = ctx.step.instrThrew;
       let outState = null;
       let outVal = null;
       let allThrew = unwrapped.variants.length > 0;
@@ -83253,9 +83257,9 @@ function createInterproc(deps) {
         }
         const variant = unwrapped.variants[vi];
         const variantThis = pairedThisList ? pairedThisList[vi] : thisVal;
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const r = await invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
-        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
         if (vDefThrew) anyThrew = true;
         else allThrew = false;
         outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
@@ -83263,7 +83267,7 @@ function createInterproc(deps) {
           outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
         }
       }
-      ctx._instrThrew = allThrew ? true : savedInstrThrew;
+      ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
       if (anyThrew && !allThrew && outState) {
         outState = D.setDefiniteThrow(outState, false);
         outState = D.setMayThrow(outState, true);
@@ -83292,20 +83296,20 @@ function createInterproc(deps) {
         }
         if (chain.revoked) state = markMayThrow(state);
         state = D.freezeState(state);
-        const savedInstrThrew = ctx._instrThrew;
+        const savedInstrThrew = ctx.step.instrThrew;
         let outState = null;
         let outVal = null;
         const totalBranches = chain.traps.length + chain.targets.length;
         let allThrew = totalBranches > 0;
         let anyThrew = false;
         for (const tr of chain.traps) {
-          ctx._instrThrew = false;
+          ctx.step.instrThrew = false;
           const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
           const r = await invokeCalleeValue(
             ctx, argArr.state, instr, tr.trap, tr.handler,
             [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
           );
-          const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
           if (vDefThrew) anyThrew = true;
           else allThrew = false;
           outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
@@ -83314,9 +83318,9 @@ function createInterproc(deps) {
           }
         }
         for (const tgt of chain.targets) {
-          ctx._instrThrew = false;
+          ctx.step.instrThrew = false;
           const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
-          const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r.state));
+          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
           if (vDefThrew) anyThrew = true;
           else allThrew = false;
           outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
@@ -83324,7 +83328,7 @@ function createInterproc(deps) {
             outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
           }
         }
-        ctx._instrThrew = allThrew ? true : savedInstrThrew;
+        ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
         if (outState) {
           if (anyThrew && !allThrew) {
             outState = D.setDefiniteThrow(outState, false);
@@ -86077,7 +86081,7 @@ function accessorClosures(state, obj, kind, prop, namespace) {
 // instruction currently being applied, so it shares that
 // instruction's identity and its view of the live captured slots.
 function implicitCallInstr(ctx, tag) {
-  const cur = ctx._currentInstr || null;
+  const cur = ctx.step.currentInstr || null;
   return {
     _id: (cur && cur._id != null ? cur._id : 'x') + ':' + tag,
     calleeName: null,
@@ -86358,7 +86362,7 @@ function markDefiniteThrow(ctx, state, errVal, loc) {
   const ev = errVal || D.opaque([], 'Error', loc);
   state = D.addPendingThrown(state, ev);
   state = D.setDefiniteThrow(state, true);
-  ctx._instrThrew = true;
+  ctx.step.instrThrew = true;
   return state;
 }
 
@@ -86888,8 +86892,8 @@ function createProps(deps) {
 
   function resolveDynRef(ctx, state, reg) {
     if (reg == null) return null;
-    const curFn = (ctx && ctx.module && ctx._currentFnId != null)
-      ? getFunctionById(ctx.module, ctx._currentFnId)
+    const curFn = (ctx && ctx.module && ctx.step.currentFnId != null)
+      ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
     const defs = curFn && curFn._defs;
     return resolveDynRefWithDefs(state, defs, reg);
@@ -86911,8 +86915,8 @@ function createProps(deps) {
 
   function resolveOwnKeyRefToken(ctx, state, reg, allocate) {
     let curRegIn = reg;
-    if (curRegIn != null && ctx && ctx.module && ctx._currentFnId != null) {
-      const topFn = getFunctionById(ctx.module, ctx._currentFnId);
+    if (curRegIn != null && ctx && ctx.module && ctx.step.currentFnId != null) {
+      const topFn = getFunctionById(ctx.module, ctx.step.currentFnId);
       const topDefs = topFn && topFn._defs;
       if (topDefs) {
         const seenPeel = new Set();
@@ -86957,11 +86961,11 @@ function createProps(deps) {
       }
       return 'cell:' + ref.cellId + '#' + uid;
     }
-    if (ref.reg != null && ctx && ctx.module && ctx._currentFnId != null) {
+    if (ref.reg != null && ctx && ctx.module && ctx.step.currentFnId != null) {
       const fnStack = ctx.walk.fnStack;
       const actStack = ctx.walk.fnActStack;
       if (!fnStack || !actStack || fnStack.length === 0 || fnStack.length !== actStack.length) return null;
-      let curFn = getFunctionById(ctx.module, ctx._currentFnId);
+      let curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
       let curReg = ref.reg;
       const seen = new Set();
       while (curFn && curFn.captures && curFn.captures.length > 0 && !seen.has(curFn.id)) {
@@ -87357,8 +87361,8 @@ function createProps(deps) {
   }
 
   function flushDirectIndexOut(ctx, key, out) {
-    const bulk = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.key === key &&
-      ctx._idxProtoDedup.directBuf ? ctx._idxProtoDedup : null;
+    const bulk = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.key === key &&
+      ctx.step.idxProtoDedup.directBuf ? ctx.step.idxProtoDedup : null;
     if (bulk) {
       for (let i = 0; i < out.length; i++) {
         const v = out[i];
@@ -87540,8 +87544,8 @@ function createProps(deps) {
 
   function pushProtoChainIndexMatches(ctx, state, startIds, key, readPat, out, loc) {
     const ch = dynamicProtoChainIds(ctx, state, startIds);
-    const dedup = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.heap === state.heap &&
-      ctx._idxProtoDedup.key === key ? ctx._idxProtoDedup : null;
+    const dedup = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.heap === state.heap &&
+      ctx.step.idxProtoDedup.key === key ? ctx.step.idxProtoDedup : null;
     for (let pi = 0; pi < ch.ids.length; pi++) {
       const pid = ch.ids[pi];
       if (dedup) {
@@ -88765,7 +88769,7 @@ function createSinks(deps) {
     if (ctx.symbols.table[name]) return;
     ctx.symbols.table[name] = Object.assign({
       name,
-      fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
+      fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
       handlerContext: ctx._currentHandlerContext || null,
     }, meta || {});
   }
@@ -88795,7 +88799,7 @@ function createSinks(deps) {
         }
       }
     }
-    return ctx._currentFnId != null ? 'fn:' + ctx._currentFnId : null;
+    return ctx.step.currentFnId != null ? 'fn:' + ctx.step.currentFnId : null;
   }
 
   function allocSourceSym(ctx, label, loc, discriminator, sort, scope, meta) {
@@ -88896,7 +88900,7 @@ function createSinks(deps) {
     // version of the field (src/generations.js markOpaqueMutated).
     const key = 'child:' + parentName + '::' + prop +
       (scope === 'call' ? ':call' : '') +
-      (GEN.isMutatedSym(ctx, parentName) ? '@site:' + (ctx._curInstrId != null ? ctx._curInstrId : '?') : '');
+      (GEN.isMutatedSym(ctx, parentName) ? '@site:' + (ctx.step.curInstrId != null ? ctx.step.curInstrId : '?') : '');
     let entry = ctx.symbols.cache.get(key);
     if (entry) return wrapInstanceSym(SMT.mkSym(entry.name, entry.sort));
     if (ctx.nextSymId == null) ctx.nextSymId = 1;
@@ -89384,8 +89388,8 @@ function createSinks(deps) {
       }
     }
     const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
-    const blockIds = (ctx._stateAssumptionIds && ctx._stateAssumptionIds.length)
-      ? ctx._stateAssumptionIds
+    const blockIds = (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length)
+      ? ctx.step.stateAssumptionIds
       : [];
     const assumptionIds = valueIds.slice();
     if (blockIds.length > 0) {
@@ -89518,7 +89522,7 @@ function createSinks(deps) {
       const prevIdsLen = existingFlow.assumptionIds ? existingFlow.assumptionIds.length : 0;
       const idSet = new Set(existingFlow.assumptionIds || []);
       if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
-      if (ctx._stateAssumptionIds) for (const id of ctx._stateAssumptionIds) idSet.add(id);
+      if (ctx.step.stateAssumptionIds) for (const id of ctx.step.stateAssumptionIds) idSet.add(id);
       if (idSet.size !== prevIdsLen) {
         flowChanged = true;
         existingFlow.assumptionIds = Array.from(idSet);
@@ -89578,7 +89582,7 @@ function createSinks(deps) {
         elementTag: tagName,
         location: sinkLoc,
         exploit: effectiveExploit,
-        fnId: ctx._currentFnId != null ? ctx._currentFnId : null,
+        fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
       },
       severity: sinkInfo.severity,
       pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability
@@ -93162,8 +93166,8 @@ function createArrayIterBuiltins(deps, helpers) {
           const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
             ? { arrElemAlias: { arrVal: tv, elemArgIdx: 0, idxArgIdx: 1, arrArgIdx: 2 } }
             : null;
-          const prevInLoopArr = ctx._inLoopBlock;
-          ctx._inLoopBlock = true;
+          const prevInLoopArr = ctx.step.inLoopBlock;
+          ctx.step.inLoopBlock = true;
           try {
             while (true) {
               if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -93220,7 +93224,7 @@ function createArrayIterBuiltins(deps, helpers) {
               iter++;
             }
           } finally {
-            ctx._inLoopBlock = prevInLoopArr;
+            ctx.step.inLoopBlock = prevInLoopArr;
           }
           state = curState;
           if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
@@ -93427,8 +93431,8 @@ function createArrayIterBuiltins(deps, helpers) {
           const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
             ? { arrElemAlias: { arrVal: tv, elemArgIdx: 1, idxArgIdx: 2, arrArgIdx: 3 } }
             : null;
-          const prevInLoopRed = ctx._inLoopBlock;
-          ctx._inLoopBlock = true;
+          const prevInLoopRed = ctx.step.inLoopBlock;
+          ctx.step.inLoopBlock = true;
           try {
             while (true) {
               if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -93450,7 +93454,7 @@ function createArrayIterBuiltins(deps, helpers) {
               iter++;
             }
           } finally {
-            ctx._inLoopBlock = prevInLoopRed;
+            ctx.step.inLoopBlock = prevInLoopRed;
           }
           return { state: curState, value: curAcc };
         }
@@ -93803,8 +93807,8 @@ function createArrayIterBuiltins(deps, helpers) {
           let curState = state;
           let firstRetVal = null;
           let iter = 0;
-          const prevInLoopORed = ctx._inLoopBlock;
-          ctx._inLoopBlock = true;
+          const prevInLoopORed = ctx.step.inLoopBlock;
+          ctx.step.inLoopBlock = true;
           try {
             while (true) {
               if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -93827,7 +93831,7 @@ function createArrayIterBuiltins(deps, helpers) {
               iter++;
             }
           } finally {
-            ctx._inLoopBlock = prevInLoopORed;
+            ctx.step.inLoopBlock = prevInLoopORed;
           }
           if (!curAcc.formula && firstRetVal && firstRetVal.formula &&
               firstRetVal.labels && firstRetVal.labels.size > 0) {
@@ -93883,8 +93887,8 @@ function createArrayIterBuiltins(deps, helpers) {
           tv.kind === D.V.OPAQUE && tv.typeName === 'Array' &&
           !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated));
         const wantPredTruth = m === 'every' || isFilterOrFind;
-        const prevInLoopOArr = ctx._inLoopBlock;
-        ctx._inLoopBlock = true;
+        const prevInLoopOArr = ctx.step.inLoopBlock;
+        ctx.step.inLoopBlock = true;
         try {
           while (true) {
             if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -93923,7 +93927,7 @@ function createArrayIterBuiltins(deps, helpers) {
             iter++;
           }
         } finally {
-          ctx._inLoopBlock = prevInLoopOArr;
+          ctx.step.inLoopBlock = prevInLoopOArr;
         }
         if (firstIterState && firstIterState.heap) {
           const delta = D.overlaysDelta(firstIterState.heap, state.heap);
@@ -94114,8 +94118,8 @@ function createArrayIterBuiltins(deps, helpers) {
       let curAcc = hasInit ? effectiveArgs[1] : mergedElem;
       let curState = state;
       let iter = 0;
-      const prevInLoop = ctx._inLoopBlock;
-      ctx._inLoopBlock = true;
+      const prevInLoop = ctx.step.inLoopBlock;
+      ctx.step.inLoopBlock = true;
       try {
         while (true) {
           if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -94137,7 +94141,7 @@ function createArrayIterBuiltins(deps, helpers) {
           iter++;
         }
       } finally {
-        ctx._inLoopBlock = prevInLoop;
+        ctx.step.inLoopBlock = prevInLoop;
       }
       return { result: { state: curState, value: curAcc }, remaining };
     }
@@ -94145,8 +94149,8 @@ function createArrayIterBuiltins(deps, helpers) {
     let curState = state;
     let rvAcc = null;
     let iter = 0;
-    const prevInLoop = ctx._inLoopBlock;
-    ctx._inLoopBlock = true;
+    const prevInLoop = ctx.step.inLoopBlock;
+    ctx.step.inLoopBlock = true;
     try {
       while (true) {
         if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -94168,7 +94172,7 @@ function createArrayIterBuiltins(deps, helpers) {
         iter++;
       }
     } finally {
-      ctx._inLoopBlock = prevInLoop;
+      ctx.step.inLoopBlock = prevInLoop;
     }
     let outVal;
     let outState = curState;
@@ -96083,8 +96087,8 @@ function createArrayStatics(deps, helpers) {
           if (tBucket.length > 0 && fBucket.length > 0 &&
               (tBucket.length < vars.length || fBucket.length < vars.length)) {
             const argReg = instr.args[0];
-            const curFn = (ctx && ctx.module && ctx._currentFnId)
-              ? getFunctionById(ctx.module, ctx._currentFnId)
+            const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+              ? getFunctionById(ctx.module, ctx.step.currentFnId)
               : null;
             const wantSplit = !curFn || !curFn._ctrlOrRetRegs || curFn._ctrlOrRetRegs.has(instr.dest);
             if (wantSplit && D.getReg(state, argReg) === arg) {
@@ -96133,8 +96137,8 @@ function createArrayStatics(deps, helpers) {
           return failFrom(state, D.opaque([], 'TypeError', loc));
         }
         const prevThrows = isAsync ? D.getThrows(state) : null;
-        const prevFlag = isAsync ? ctx._instrThrew : false;
-        if (isAsync) { state = D.clearThrows(state); ctx._instrThrew = false; }
+        const prevFlag = isAsync ? ctx.step.instrThrew : false;
+        if (isAsync) { state = D.clearThrows(state); ctx.step.instrThrew = false; }
         let elems = [];
         let exact = true;
         const web = collectWebPairEntries(ctx, state, iter, loc);
@@ -96250,8 +96254,8 @@ function createArrayStatics(deps, helpers) {
             let curState = state;
             let rvAcc = null;
             let it = 0;
-            const prevInLoopAf = ctx._inLoopBlock;
-            ctx._inLoopBlock = true;
+            const prevInLoopAf = ctx.step.inLoopBlock;
+            ctx.step.inLoopBlock = true;
             try {
               while (true) {
                 if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -96274,7 +96278,7 @@ function createArrayStatics(deps, helpers) {
                 it++;
               }
             } finally {
-              ctx._inLoopBlock = prevInLoopAf;
+              ctx.step.inLoopBlock = prevInLoopAf;
             }
             state = curState;
             elems = rvAcc ? [rvAcc] : [];
@@ -96282,8 +96286,8 @@ function createArrayStatics(deps, helpers) {
         }
         if (isAsync) {
           const thrown = D.pendingThrown(state);
-          const defThrew = ctx._instrThrew || D.isDefiniteThrow(state);
-          ctx._instrThrew = prevFlag;
+          const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(state);
+          ctx.step.instrThrew = prevFlag;
           state = D.withThrows(state, prevThrows);
           if (defThrew && thrown) {
             return { state, value: wrapPromiseValue(null, loc, thrown) };
@@ -97492,8 +97496,8 @@ function createCollectionBuiltins(deps) {
             const nextJoined = meta.nextArg ? D.join(meta.nextArg, passedArg) : passedArg;
             if (!meta.nextArg || !D.leq(nextJoined, meta.nextArg, ctx.typeDB)) {
               meta.nextArg = nextJoined;
-              const savedNextArg = ctx._currentGeneratorNextArg;
-              ctx._currentGeneratorNextArg = nextJoined;
+              const savedNextArg = ctx.step.currentGeneratorNextArg;
+              ctx.step.currentGeneratorNextArg = nextJoined;
               try {
                 const reRes = await invokeUserFunction(
                   ctx, state, instr, meta.callee, meta.calleeFn, meta.thisValue, meta.args, meta.loc
@@ -97507,7 +97511,7 @@ function createCollectionBuiltins(deps) {
                   }
                 }
               } finally {
-                ctx._currentGeneratorNextArg = savedNextArg;
+                ctx.step.currentGeneratorNextArg = savedNextArg;
               }
             }
           }
@@ -97515,8 +97519,8 @@ function createCollectionBuiltins(deps) {
         if (m === 'throw') {
           const errArg = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
           if (meta) {
-            const savedThrowArg = ctx._currentGeneratorThrowArg;
-            ctx._currentGeneratorThrowArg = errArg;
+            const savedThrowArg = ctx.step.currentGeneratorThrowArg;
+            ctx.step.currentGeneratorThrowArg = errArg;
             try {
               const reRes = await invokeUserFunction(
                 ctx, state, instr, meta.callee, meta.calleeFn, meta.thisValue, meta.args, meta.loc
@@ -97530,7 +97534,7 @@ function createCollectionBuiltins(deps) {
                 }
               }
             } finally {
-              ctx._currentGeneratorThrowArg = savedThrowArg;
+              ctx.step.currentGeneratorThrowArg = savedThrowArg;
             }
           }
         }
@@ -98653,13 +98657,13 @@ function createCoreBuiltins(deps) {
               continue;
             }
             const prevThrows = D.getThrows(curState);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(curState);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const gr = await invokeCalleeValue(ctx, callSt, instr, gFn, val, [], loc);
             const gThrown = D.pendingThrown(gr.state);
-            const gDefThrow = ctx._instrThrew || D.isDefiniteThrow(gr.state);
-            ctx._instrThrew = prevFlag;
+            const gDefThrow = ctx.step.instrThrew || D.isDefiniteThrow(gr.state);
+            ctx.step.instrThrew = prevFlag;
             curState = D.withThrows(gr.state, prevThrows);
             if (gDefThrow) {
               const fatal = unwindToDisjOrThrow(gThrown || D.opaque([], 'Error', loc));
@@ -99626,15 +99630,15 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             isReactionCallable(v));
           if (hasFinCb) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const res = await invokeCalleeValue(
               ctx, callSt, instr, onFinally, D.concrete(undefined, undefined, loc), [], loc
             );
             const thrown = D.pendingThrown(res.state);
-            const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-            ctx._instrThrew = prevFlag;
+            const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+            ctx.step.instrThrew = prevFlag;
             let nextSt = D.withThrows(res.state, prevThrows);
             let finOut = null;
             if (!defThrew && res.value && res.value.kind !== D.V.BOTTOM) {
@@ -99683,16 +99687,16 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             isReactionCallable(v));
           if (hasUserCb) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const res = await invokeCalleeValue(
               ctx, callSt, instr, onFulfilled, D.concrete(undefined, undefined, loc),
               [resolvedParam], loc
             );
             const thrown = D.pendingThrown(res.state);
-            const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-            ctx._instrThrew = prevFlag;
+            const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+            ctx.step.instrThrew = prevFlag;
             const hasThrown = !!thrown;
             const passthroughRej = !hasRejectArg ? curRej : null;
             const combinedRej = (hasThrown && passthroughRej)
@@ -99716,16 +99720,16 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             isReactionCallable(v));
           if (hasRejCb) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const rjRes = await invokeCalleeValue(
               ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
               [rejectedParam], loc
             );
             const thrown = D.pendingThrown(rjRes.state);
-            const defThrew = ctx._instrThrew || D.isDefiniteThrow(rjRes.state);
-            ctx._instrThrew = prevFlag;
+            const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(rjRes.state);
+            ctx.step.instrThrew = prevFlag;
             const hasThrown = !!thrown;
             const wrappedRj = wrapPromiseValue(defThrew ? null : rjRes.value, loc, hasThrown ? thrown : null);
             outVal = outVal ? D.join(outVal, wrappedRj) : wrappedRj;
@@ -99756,16 +99760,16 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall));
         if (hasUserCb) {
           const prevThrows = D.getThrows(state);
-          const prevFlag = ctx._instrThrew;
+          const prevFlag = ctx.step.instrThrew;
           const callSt = D.clearThrows(state);
-          ctx._instrThrew = false;
+          ctx.step.instrThrew = false;
           const res = await invokeCalleeValue(
             ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
             [rejectedParam], loc
           );
           const thrown = D.pendingThrown(res.state);
-          const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-          ctx._instrThrew = prevFlag;
+          const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+          ctx.step.instrThrew = prevFlag;
           const hasThrown = !!thrown;
           const caughtVal = wrapPromiseValue(defThrew ? null : res.value, loc, hasThrown ? thrown : null);
           const nextSt = D.withThrows(res.state, prevThrows);
@@ -100316,15 +100320,15 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
         }
         const prevThrows = D.getThrows(state);
-        const prevFlag = ctx._instrThrew;
+        const prevFlag = ctx.step.instrThrew;
         const callState = D.clearThrows(state);
-        ctx._instrThrew = false;
+        ctx.step.instrThrew = false;
         const res = await invokeCalleeValue(
           ctx, callState, instr, fnArg, D.concrete(undefined, undefined, loc), fnArgs, loc
         );
         const thrown = D.pendingThrown(res.state);
-        const defThrew = ctx._instrThrew || D.isDefiniteThrow(res.state);
-        ctx._instrThrew = prevFlag;
+        const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+        ctx.step.instrThrew = prevFlag;
         let nextState = D.withThrows(res.state, prevThrows);
         let combRej = thrown || null;
         if (anyNonCallable) {
@@ -100429,13 +100433,13 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
             }
           } else if (c) {
             const prevThrows = D.getThrows(state);
-            const prevFlag = ctx._instrThrew;
+            const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
-            ctx._instrThrew = false;
+            ctx.step.instrThrew = false;
             const customIt = await materializeCustomIterable(ctx, callSt, instr, iter, false, loc);
             const itThrown = customIt ? D.pendingThrown(customIt.state) : null;
-            const itDefThrew = ctx._instrThrew || !!(customIt && D.isDefiniteThrow(customIt.state));
-            ctx._instrThrew = prevFlag;
+            const itDefThrew = ctx.step.instrThrew || !!(customIt && D.isDefiniteThrow(customIt.state));
+            ctx.step.instrThrew = prevFlag;
             if (customIt) {
               state = D.withThrows(customIt.state, prevThrows);
               if (itDefThrew) {
@@ -103845,8 +103849,8 @@ function createObjectProtoMeta(deps, descHelpers) {
             }
             if (ordered.length >= 2) {
               const baseState = D.freezeState(state);
-              const curFn = (ctx && ctx.module && ctx._currentFnId)
-                ? getFunctionById(ctx.module, ctx._currentFnId)
+              const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+                ? getFunctionById(ctx.module, ctx.step.currentFnId)
                 : null;
               const callerDefs = curFn && curFn._defs;
               const splitOutputs = [];
@@ -107369,11 +107373,11 @@ function createStringRegexpBuiltins(deps) {
                 D.concrete(mt.index, 'number', loc),
                 tv,
               ];
-              const savedCbThrew = ctx._instrThrew;
-              ctx._instrThrew = false;
+              const savedCbThrew = ctx.step.instrThrew;
+              ctx.step.instrThrew = false;
               const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
-              const cbThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
-              ctx._instrThrew = savedCbThrew;
+              const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+              ctx.step.instrThrew = savedCbThrew;
               curState = r.state;
               if (cbThrew) {
                 return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
@@ -107467,11 +107471,11 @@ function createStringRegexpBuiltins(deps) {
                   }));
                   cbArgs.push(D.objectRef(gId, null, loc));
                 }
-                const savedCbThrew = ctx._instrThrew;
-                ctx._instrThrew = false;
+                const savedCbThrew = ctx.step.instrThrew;
+                ctx.step.instrThrew = false;
                 const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
-                const cbThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
-                ctx._instrThrew = savedCbThrew;
+                const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+                ctx.step.instrThrew = savedCbThrew;
                 curState = r.state;
                 if (cbThrew) {
                   return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
@@ -111838,8 +111842,8 @@ function createBuiltinDispatch(deps, hooks) {
         }
         if (ordered.length >= 2) {
           const baseState = D.freezeState(state);
-          const curFn = (ctx && ctx.module && ctx._currentFnId)
-            ? getFunctionById(ctx.module, ctx._currentFnId)
+          const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+            ? getFunctionById(ctx.module, ctx.step.currentFnId)
             : null;
           const callerDefs = curFn && curFn._defs;
           const splitOutputs = [];
@@ -113123,7 +113127,7 @@ function createCallbackHelpers(deps, hooks) {
     if (c.slotKey) {
       const colonIdx = c.slotKey.indexOf(':');
       const declFnId = colonIdx > 0 ? c.slotKey.slice(0, colonIdx) : null;
-      const inDeclFn = !!(declFnId && ctx && ctx._currentFnId === declFnId);
+      const inDeclFn = !!(declFnId && ctx && ctx.step.currentFnId === declFnId);
       const declFn = (declFnId && ctx && ctx.module) ? getFunctionById(ctx.module, declFnId) : null;
       const isMutatedOrHoisted = !c.value || c.value.kind === D.V.BOTTOM ||
         (c.finalOuterReg != null && c.finalOuterReg !== c.outerReg) ||
@@ -113255,8 +113259,8 @@ function createCallbackHelpers(deps, hooks) {
   function buildMergedLiveSlots(ctx, state, instr, onlyKeys) {
     if (onlyKeys && onlyKeys.size === 0) return null;
     const prev = ctx._liveSlots || null;
-    const curFn = (ctx && ctx.module && ctx._currentFnId)
-      ? getFunctionById(ctx.module, ctx._currentFnId)
+    const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+      ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
     const finalSlots = (curFn && curFn._finalSlotRegs) || null;
     const liveBindings = (instr && instr.liveBindings) || null;
@@ -113432,9 +113436,9 @@ function createCallbackHelpers(deps, hooks) {
     const savedPath = ctx.currentPath;
     ctx.currentPath = null;
     let working = D.unfreezeState(D.freezeState(state));
-    const savedThrew = ctx._instrThrew;
+    const savedThrew = ctx.step.instrThrew;
     const res = await applyConstructValue(ctx, working, synthInstr, classRef, args, loc);
-    ctx._instrThrew = savedThrew;
+    ctx.step.instrThrew = savedThrew;
     ctx.currentPath = savedPath;
     const instance = res.value;
     working = clearThrowRegs(res.state);
@@ -113512,7 +113516,7 @@ function createCallbackHelpers(deps, hooks) {
     const resolvedCaptures = [];
     for (const c of closureCaptures) {
       if (!c || c.innerReg == null) continue;
-      const val = resolveCaptureValue(ctx, state, ctx._currentCallInstr || null, c);
+      const val = resolveCaptureValue(ctx, state, ctx.step.currentCallInstr || null, c);
       if (val) resolvedCaptures.push({ innerReg: c.innerReg, value: val });
     }
 
@@ -118147,7 +118151,7 @@ function buildRecursionFrame(args) {
     recFp,
     recParamsFp,
     isRecursive,
-    inLoop: !!(ctx && ctx._inLoopBlock) ||
+    inLoop: !!(ctx && ctx.step.inLoopBlock) ||
       (state.callStack.length > 0 && !!state.callStack[state.callStack.length - 1].inLoop),
     widenedRec: prevRecFrame !== null,
     callSiteId: instr._id,
@@ -119973,7 +119977,7 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
         if (fr && fr.funcId) activeFnIds.add(fr.funcId);
       }
     }
-    if (ctx && ctx._currentFnId) activeFnIds.add(ctx._currentFnId);
+    if (ctx && ctx.step.currentFnId) activeFnIds.add(ctx.step.currentFnId);
     for (let ci = 0; ci < closureVal.captures.length; ci++) {
       const cap = closureVal.captures[ci];
       if (!cap || cap.boxed || !cap.innerReg) continue;
@@ -123668,8 +123672,8 @@ function createGetIndex(deps, hooks) {
           !Array.isArray(curObj.variants) || curObj.variants.length < 2) {
         return null;
       }
-      const curFn = (ctx && ctx.module && ctx._currentFnId != null)
-        ? getFunctionById(ctx.module, ctx._currentFnId)
+      const curFn = (ctx && ctx.module && ctx.step.currentFnId != null)
+        ? getFunctionById(ctx.module, ctx.step.currentFnId)
         : null;
       const multiSet = getMultiUseRegSet(curFn);
       if (!multiSet || !multiSet.has(instr.object)) return null;
@@ -123854,7 +123858,7 @@ function createGetIndex(deps, hooks) {
       return { state: D.refineReg(st, instr.object, nextObj), narrowed: true, infeasible: false };
     };
     const maybeSplitSpecialProtoKeyRead = async (outState) => {
-      if (noSplit || !ctx || ctx._callSplitStates != null ||
+      if (noSplit || !ctx || ctx.step.callSplitStates != null ||
           instr.superProp || !outState || outState.heap !== state.heap ||
           D.isDefiniteThrow(outState) || instr.dest == null ||
           instr.object == null || instr.key == null ||
@@ -123867,7 +123871,7 @@ function createGetIndex(deps, hooks) {
         const baseSt = (nr.narrowed && !nr.infeasible) ? nr.state : state;
         const recvSplits = await splitDisjunctSpecialReceiver(baseSt, key.value);
         if (recvSplits) {
-          ctx._callSplitStates = recvSplits;
+          ctx.step.callSplitStates = recvSplits;
           return recvSplits[0];
         }
         if (nr.narrowed && !nr.infeasible) {
@@ -123875,8 +123879,8 @@ function createGetIndex(deps, hooks) {
         }
         return null;
       }
-      const curFn = (ctx && ctx.module && ctx._currentFnId != null)
-        ? getFunctionById(ctx.module, ctx._currentFnId)
+      const curFn = (ctx && ctx.module && ctx.step.currentFnId != null)
+        ? getFunctionById(ctx.module, ctx.step.currentFnId)
         : null;
       const multiSet = getMultiUseRegSet(curFn);
       if (!multiSet || !multiSet.has(instr.key)) return null;
@@ -123999,7 +124003,7 @@ function createGetIndex(deps, hooks) {
         splits.push(otherState);
       }
       if (splits.length >= 2) {
-        ctx._callSplitStates = splits;
+        ctx.step.callSplitStates = splits;
         return splits[0];
       }
       if (splits.length === 1) return splits[0];
@@ -124127,13 +124131,13 @@ function createGetIndex(deps, hooks) {
         }
         return null;
       };
-      const prevDedup = ctx._idxProtoDedup;
+      const prevDedup = ctx.step.idxProtoDedup;
       const dedup = iterVariants.length > 1
         ? { heap: newState.heap, key, seen: new Set(), objSeen: new Map(),
             impreciseBuf: [], impreciseSeen: new Set(),
             directBuf: [], directSeen: new Set() }
         : null;
-      ctx._idxProtoDedup = dedup;
+      ctx.step.idxProtoDedup = dedup;
       let bufRecvVia = null;
       try {
         for (const variant of iterVariants) {
@@ -124166,7 +124170,7 @@ function createGetIndex(deps, hooks) {
           }
         }
       } finally {
-        ctx._idxProtoDedup = prevDedup;
+        ctx.step.idxProtoDedup = prevDedup;
       }
       if (dedup && dedup.impreciseBuf.length > 0) {
         let joinedImp = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
@@ -124765,9 +124769,9 @@ function createGetIndex(deps, hooks) {
                 numericKeyCouldMatchProp(key, 'name')) {
               out.push(D.concrete('', 'string', loc));
             }
-            const bpDedup = (!bpIsEnumKey && !bpIsOwnKey && ctx && ctx._idxProtoDedup &&
-              ctx._idxProtoDedup.heap === state.heap && ctx._idxProtoDedup.key === key)
-              ? ctx._idxProtoDedup : null;
+            const bpDedup = (!bpIsEnumKey && !bpIsOwnKey && ctx && ctx.step.idxProtoDedup &&
+              ctx.step.idxProtoDedup.heap === state.heap && ctx.step.idxProtoDedup.key === key)
+              ? ctx.step.idxProtoDedup : null;
             for (let bqi = 0; bqi < bpQueue.length; bqi++) {
               const pid = bpQueue[bqi];
               const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
@@ -125060,11 +125064,11 @@ function createGetIndex(deps, hooks) {
               if (!gv || gv.kind === D.V.BOTTOM) continue;
               if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
                 invokedAny = true;
-                const savedGetterThrew = ctx._instrThrew;
-                ctx._instrThrew = false;
+                const savedGetterThrew = ctx.step.instrThrew;
+                ctx.step.instrThrew = false;
                 const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
-                const gDefThrow = !!(ctx._instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
-                ctx._instrThrew = savedGetterThrew;
+                const gDefThrow = !!(ctx.step.instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
+                ctx.step.instrThrew = savedGetterThrew;
                 if (gr.state && gr.state !== state) {
                   if (gDefThrow) {
                     const pt = gr.state.throws && gr.state.throws.pending;
@@ -125219,8 +125223,8 @@ function createGetIndex(deps, hooks) {
               }
             };
             noteProtoUnknownCell(cell);
-            const objDedup = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.heap === state.heap &&
-              ctx._idxProtoDedup.key === key ? ctx._idxProtoDedup.objSeen : null;
+            const objDedup = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.heap === state.heap &&
+              ctx.step.idxProtoDedup.key === key ? ctx.step.idxProtoDedup.objSeen : null;
             for (let qi = 0; qi < pQueue.length; qi++) {
               const pid = pQueue[qi];
               const pc = D.overlayGet(state.heap, pid);
@@ -125271,11 +125275,11 @@ function createGetIndex(deps, hooks) {
                     if (!gv || gv.kind === D.V.BOTTOM) continue;
                     if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
                       invokedAny = true;
-                      const savedGetterThrew = ctx._instrThrew;
-                      ctx._instrThrew = false;
+                      const savedGetterThrew = ctx.step.instrThrew;
+                      ctx.step.instrThrew = false;
                       const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
-                      const gDefThrow = !!(ctx._instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
-                      ctx._instrThrew = savedGetterThrew;
+                      const gDefThrow = !!(ctx.step.instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
+                      ctx.step.instrThrew = savedGetterThrew;
                       if (gr.state && gr.state !== state) {
                         if (gDefThrow) {
                           const pt = gr.state.throws && gr.state.throws.pending;
@@ -125387,8 +125391,8 @@ function createGetIndex(deps, hooks) {
           if (isArrayCell || cell.kind === 'Object' || cell.kind === 'object') {
             collected.push(D.concrete(undefined, undefined, loc));
           }
-          const bulk = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.key === key &&
-            ctx._idxProtoDedup.impreciseBuf ? ctx._idxProtoDedup : null;
+          const bulk = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.key === key &&
+            ctx.step.idxProtoDedup.impreciseBuf ? ctx.step.idxProtoDedup : null;
           if (bulk) {
             for (let ci = 0; ci < collected.length; ci++) {
               const cv = collected[ci];
@@ -126079,8 +126083,8 @@ function createGetIndex(deps, hooks) {
           const ctorChain = ctorIsOwnKey
             ? { ids: [], unknown: false, unbounded: false, opaques: [] }
             : dynamicProtoChainIds(ctx, state, ctorGlobalProtoStart(gc, out, loc, ctx, state, keyCouldBeSym));
-          const cDedup = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.heap === state.heap &&
-            ctx._idxProtoDedup.key === key ? ctx._idxProtoDedup.seen : null;
+          const cDedup = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.heap === state.heap &&
+            ctx.step.idxProtoDedup.key === key ? ctx.step.idxProtoDedup.seen : null;
           for (let ci = 0; ci < ctorChain.ids.length; ci++) {
             const cid = ctorChain.ids[ci];
             if (cDedup) {
@@ -126732,8 +126736,8 @@ function createGetProp(deps, hooks) {
           dynHit = state.dynIdx[directK];
         }
       }
-      if (!dynHit && ctx && ctx.module && ctx._currentFnId != null) {
-        const curFn = getFunctionById(ctx.module, ctx._currentFnId);
+      if (!dynHit && ctx && ctx.module && ctx.step.currentFnId != null) {
+        const curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
         const defs = curFn && curFn._defs;
         const objDef = defs ? defs.get(instr.object) : null;
         if (objDef && objDef.op === OP.GET_PROP && objDef.propKind == null &&
@@ -131621,13 +131625,13 @@ function createSetProp(deps, hooks) {
     if (key && key.kind === D.V.OPAQUE && key.typeName === 'Symbol') {
       let isSelfTagRestore = false;
       if (key.symbolName === 'toStringTag' && instr && instr.object != null && instr.value != null &&
-          ctx && ctx.module && ctx._currentFnId) {
+          ctx && ctx.module && ctx.step.currentFnId) {
         const protoHasTag = (pid) => {
           const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
           return !!(pc && ((pc.symbols && hasOwn(pc.symbols, 'toStringTag')) || D.cellMeta(pc, 'anySymbol')));
         };
         if (!protoHasTag('builtin:Object.prototype') && !protoHasTag('builtin:Array.prototype')) {
-          const curFn = getFunctionById(ctx.module, ctx._currentFnId);
+          const curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
           if (curFn && curFn.cfg && curFn.cfg.blocks) {
             const findDef = (reg) => {
               let curR = reg;
@@ -131987,7 +131991,7 @@ function createSetProp(deps, hooks) {
           regs: meta.regs,
           cells: meta.cells,
         });
-        if (ctx) ctx._preservedOpaqueDynKey = meta.dynKey;
+        if (ctx) ctx.step.preservedOpaqueDynKey = meta.dynKey;
       }
     }
     return cur;
@@ -139715,7 +139719,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
       const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [prop]: val }));
       GEN.noteRefinement(rctx, v, nextMap);
-      rctx._refinedObj = true;
+      if (rctx.gens) rctx.gens.refinedObj = true;
       return Object.freeze(Object.assign({}, v, { refinedProps: nextMap }));
     }
     return v;

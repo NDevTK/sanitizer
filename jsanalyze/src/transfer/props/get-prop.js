@@ -126,8 +126,8 @@ function createGetProp(deps, hooks) {
           dynHit = state.dynIdx[directK];
         }
       }
-      if (!dynHit && ctx && ctx.module && ctx._currentFnId != null) {
-        const curFn = getFunctionById(ctx.module, ctx._currentFnId);
+      if (!dynHit && ctx && ctx.module && ctx.step.currentFnId != null) {
+        const curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
         const defs = curFn && curFn._defs;
         const objDef = defs ? defs.get(instr.object) : null;
         if (objDef && objDef.op === OP.GET_PROP && objDef.propKind == null &&

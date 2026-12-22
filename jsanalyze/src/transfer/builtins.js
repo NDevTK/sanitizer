@@ -297,7 +297,7 @@ function createBuiltins(deps) {
       return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
     }
     state = D.freezeState(state);
-    const savedInstrThrew = ctx._instrThrew;
+    const savedInstrThrew = ctx.step.instrThrew;
     let anyHandled = false;
     let outState = null;
     let throwOutState = null;
@@ -320,13 +320,13 @@ function createBuiltins(deps) {
       throwOutState = throwOutState ? D.joinStates(throwOutState, s, ctx.typeDB) : s;
     };
     let loopVariants = variants;
-    ctx._instrThrew = false;
+    ctx.step.instrThrew = false;
     const coalesced = await _arrayIter.coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, instr.methodName);
     const hasCoalesced = !!coalesced;
     if (coalesced) {
       anyHandled = true;
       const cr = coalesced.result;
-      const cDefThrew = !!(cr.threw || ctx._instrThrew || D.isDefiniteThrow(cr.state));
+      const cDefThrew = !!(cr.threw || ctx.step.instrThrew || D.isDefiniteThrow(cr.state));
       if (cDefThrew) {
         anyThrew = true;
         const cErr = cr.thrownValue || D.pendingThrown(cr.state) || D.opaque([], 'Error', loc);
@@ -361,11 +361,11 @@ function createBuiltins(deps) {
           continue;
         }
       }
-      ctx._instrThrew = false;
+      ctx.step.instrThrew = false;
       const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
       if (r) {
         anyHandled = true;
-        const vDefThrew = !!(r.threw || ctx._instrThrew || D.isDefiniteThrow(r.state));
+        const vDefThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
         if (vDefThrew) {
           anyThrew = true;
           throwingThis.push(tv);
@@ -440,7 +440,7 @@ function createBuiltins(deps) {
         }
       }
     }
-    ctx._instrThrew = savedInstrThrew;
+    ctx.step.instrThrew = savedInstrThrew;
     if (!anyHandled) return null;
     if (anyThrew && allThrew) {
       return { state: throwOutState || outState || state, threw: true, thrownValue: thrownAcc || D.opaque([], 'Error', loc) };
@@ -474,8 +474,8 @@ function createBuiltins(deps) {
       // alias both arms onto the same mutable state object.
       const okBase = D.freezeState(outState || state);
       const errBase = D.freezeState(throwOutState || state);
-      const curFn = (ctx && ctx.module && ctx._currentFnId)
-        ? getFunctionById(ctx.module, ctx._currentFnId)
+      const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+        ? getFunctionById(ctx.module, ctx.step.currentFnId)
         : null;
       const callerDefs = curFn && curFn._defs;
       let okSt = D.setDefiniteThrow(okBase, false);

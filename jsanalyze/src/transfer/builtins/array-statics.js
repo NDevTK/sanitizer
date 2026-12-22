@@ -207,8 +207,8 @@ function createArrayStatics(deps, helpers) {
           if (tBucket.length > 0 && fBucket.length > 0 &&
               (tBucket.length < vars.length || fBucket.length < vars.length)) {
             const argReg = instr.args[0];
-            const curFn = (ctx && ctx.module && ctx._currentFnId)
-              ? getFunctionById(ctx.module, ctx._currentFnId)
+            const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+              ? getFunctionById(ctx.module, ctx.step.currentFnId)
               : null;
             const wantSplit = !curFn || !curFn._ctrlOrRetRegs || curFn._ctrlOrRetRegs.has(instr.dest);
             if (wantSplit && D.getReg(state, argReg) === arg) {
@@ -257,8 +257,8 @@ function createArrayStatics(deps, helpers) {
           return failFrom(state, D.opaque([], 'TypeError', loc));
         }
         const prevThrows = isAsync ? D.getThrows(state) : null;
-        const prevFlag = isAsync ? ctx._instrThrew : false;
-        if (isAsync) { state = D.clearThrows(state); ctx._instrThrew = false; }
+        const prevFlag = isAsync ? ctx.step.instrThrew : false;
+        if (isAsync) { state = D.clearThrows(state); ctx.step.instrThrew = false; }
         let elems = [];
         let exact = true;
         const web = collectWebPairEntries(ctx, state, iter, loc);
@@ -374,8 +374,8 @@ function createArrayStatics(deps, helpers) {
             let curState = state;
             let rvAcc = null;
             let it = 0;
-            const prevInLoopAf = ctx._inLoopBlock;
-            ctx._inLoopBlock = true;
+            const prevInLoopAf = ctx.step.inLoopBlock;
+            ctx.step.inLoopBlock = true;
             try {
               while (true) {
                 if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -398,7 +398,7 @@ function createArrayStatics(deps, helpers) {
                 it++;
               }
             } finally {
-              ctx._inLoopBlock = prevInLoopAf;
+              ctx.step.inLoopBlock = prevInLoopAf;
             }
             state = curState;
             elems = rvAcc ? [rvAcc] : [];
@@ -406,8 +406,8 @@ function createArrayStatics(deps, helpers) {
         }
         if (isAsync) {
           const thrown = D.pendingThrown(state);
-          const defThrew = ctx._instrThrew || D.isDefiniteThrow(state);
-          ctx._instrThrew = prevFlag;
+          const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(state);
+          ctx.step.instrThrew = prevFlag;
           state = D.withThrows(state, prevThrows);
           if (defThrew && thrown) {
             return { state, value: wrapPromiseValue(null, loc, thrown) };

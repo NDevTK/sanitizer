@@ -261,8 +261,8 @@ function createArrayIterBuiltins(deps, helpers) {
           const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
             ? { arrElemAlias: { arrVal: tv, elemArgIdx: 0, idxArgIdx: 1, arrArgIdx: 2 } }
             : null;
-          const prevInLoopArr = ctx._inLoopBlock;
-          ctx._inLoopBlock = true;
+          const prevInLoopArr = ctx.step.inLoopBlock;
+          ctx.step.inLoopBlock = true;
           try {
             while (true) {
               if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -319,7 +319,7 @@ function createArrayIterBuiltins(deps, helpers) {
               iter++;
             }
           } finally {
-            ctx._inLoopBlock = prevInLoopArr;
+            ctx.step.inLoopBlock = prevInLoopArr;
           }
           state = curState;
           if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
@@ -526,8 +526,8 @@ function createArrayIterBuiltins(deps, helpers) {
           const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
             ? { arrElemAlias: { arrVal: tv, elemArgIdx: 1, idxArgIdx: 2, arrArgIdx: 3 } }
             : null;
-          const prevInLoopRed = ctx._inLoopBlock;
-          ctx._inLoopBlock = true;
+          const prevInLoopRed = ctx.step.inLoopBlock;
+          ctx.step.inLoopBlock = true;
           try {
             while (true) {
               if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -549,7 +549,7 @@ function createArrayIterBuiltins(deps, helpers) {
               iter++;
             }
           } finally {
-            ctx._inLoopBlock = prevInLoopRed;
+            ctx.step.inLoopBlock = prevInLoopRed;
           }
           return { state: curState, value: curAcc };
         }
@@ -902,8 +902,8 @@ function createArrayIterBuiltins(deps, helpers) {
           let curState = state;
           let firstRetVal = null;
           let iter = 0;
-          const prevInLoopORed = ctx._inLoopBlock;
-          ctx._inLoopBlock = true;
+          const prevInLoopORed = ctx.step.inLoopBlock;
+          ctx.step.inLoopBlock = true;
           try {
             while (true) {
               if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -926,7 +926,7 @@ function createArrayIterBuiltins(deps, helpers) {
               iter++;
             }
           } finally {
-            ctx._inLoopBlock = prevInLoopORed;
+            ctx.step.inLoopBlock = prevInLoopORed;
           }
           if (!curAcc.formula && firstRetVal && firstRetVal.formula &&
               firstRetVal.labels && firstRetVal.labels.size > 0) {
@@ -982,8 +982,8 @@ function createArrayIterBuiltins(deps, helpers) {
           tv.kind === D.V.OPAQUE && tv.typeName === 'Array' &&
           !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated));
         const wantPredTruth = m === 'every' || isFilterOrFind;
-        const prevInLoopOArr = ctx._inLoopBlock;
-        ctx._inLoopBlock = true;
+        const prevInLoopOArr = ctx.step.inLoopBlock;
+        ctx.step.inLoopBlock = true;
         try {
           while (true) {
             if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -1022,7 +1022,7 @@ function createArrayIterBuiltins(deps, helpers) {
             iter++;
           }
         } finally {
-          ctx._inLoopBlock = prevInLoopOArr;
+          ctx.step.inLoopBlock = prevInLoopOArr;
         }
         if (firstIterState && firstIterState.heap) {
           const delta = D.overlaysDelta(firstIterState.heap, state.heap);
@@ -1213,8 +1213,8 @@ function createArrayIterBuiltins(deps, helpers) {
       let curAcc = hasInit ? effectiveArgs[1] : mergedElem;
       let curState = state;
       let iter = 0;
-      const prevInLoop = ctx._inLoopBlock;
-      ctx._inLoopBlock = true;
+      const prevInLoop = ctx.step.inLoopBlock;
+      ctx.step.inLoopBlock = true;
       try {
         while (true) {
           if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -1236,7 +1236,7 @@ function createArrayIterBuiltins(deps, helpers) {
           iter++;
         }
       } finally {
-        ctx._inLoopBlock = prevInLoop;
+        ctx.step.inLoopBlock = prevInLoop;
       }
       return { result: { state: curState, value: curAcc }, remaining };
     }
@@ -1244,8 +1244,8 @@ function createArrayIterBuiltins(deps, helpers) {
     let curState = state;
     let rvAcc = null;
     let iter = 0;
-    const prevInLoop = ctx._inLoopBlock;
-    ctx._inLoopBlock = true;
+    const prevInLoop = ctx.step.inLoopBlock;
+    ctx.step.inLoopBlock = true;
     try {
       while (true) {
         if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
@@ -1267,7 +1267,7 @@ function createArrayIterBuiltins(deps, helpers) {
         iter++;
       }
     } finally {
-      ctx._inLoopBlock = prevInLoop;
+      ctx.step.inLoopBlock = prevInLoop;
     }
     let outVal;
     let outState = curState;

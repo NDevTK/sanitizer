@@ -2172,13 +2172,13 @@ function createSetProp(deps, hooks) {
     if (key && key.kind === D.V.OPAQUE && key.typeName === 'Symbol') {
       let isSelfTagRestore = false;
       if (key.symbolName === 'toStringTag' && instr && instr.object != null && instr.value != null &&
-          ctx && ctx.module && ctx._currentFnId) {
+          ctx && ctx.module && ctx.step.currentFnId) {
         const protoHasTag = (pid) => {
           const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
           return !!(pc && ((pc.symbols && hasOwn(pc.symbols, 'toStringTag')) || D.cellMeta(pc, 'anySymbol')));
         };
         if (!protoHasTag('builtin:Object.prototype') && !protoHasTag('builtin:Array.prototype')) {
-          const curFn = getFunctionById(ctx.module, ctx._currentFnId);
+          const curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
           if (curFn && curFn.cfg && curFn.cfg.blocks) {
             const findDef = (reg) => {
               let curR = reg;
@@ -2538,7 +2538,7 @@ function createSetProp(deps, hooks) {
           regs: meta.regs,
           cells: meta.cells,
         });
-        if (ctx) ctx._preservedOpaqueDynKey = meta.dynKey;
+        if (ctx) ctx.step.preservedOpaqueDynKey = meta.dynKey;
       }
     }
     return cur;

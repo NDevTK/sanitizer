@@ -95,12 +95,12 @@ const {
 async function applyInstruction(ctx, state, instr) {
   // The instruction being applied, for calls it makes implicitly
   // (accessors, coercions, iterator steps): see implicitCallInstr.
-  const outerInstr = ctx._currentInstr;
-  ctx._currentInstr = instr;
+  const outerInstr = ctx.step.currentInstr;
+  ctx.step.currentInstr = instr;
   const prevHeap = state && state.heap;
   const prevVer = prevHeap ? (prevHeap._ver || 0) : 0;
   const out = await applyInstructionByOp(ctx, state, instr);
-  ctx._currentInstr = outerInstr;
+  ctx.step.currentInstr = outerInstr;
   if (out && out.heap &&
       (out.heap !== prevHeap || (out.heap._ver || 0) !== prevVer) &&
       ((ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.size > 0) ||
@@ -199,11 +199,11 @@ async function applyYield(ctx, state, instr) {
       bag.items.push(yielded);
     }
   }
-  if (ctx._currentGeneratorThrowArg && ctx._currentGeneratorThrowArg.kind !== D.V.BOTTOM) {
-    state = D.addPendingThrown(state, ctx._currentGeneratorThrowArg);
+  if (ctx.step.currentGeneratorThrowArg && ctx.step.currentGeneratorThrowArg.kind !== D.V.BOTTOM) {
+    state = D.addPendingThrown(state, ctx.step.currentGeneratorThrowArg);
   }
-  if (ctx._currentGeneratorNextArg && ctx._currentGeneratorNextArg.kind !== D.V.BOTTOM) {
-    return D.setReg(state, instr.dest, ctx._currentGeneratorNextArg);
+  if (ctx.step.currentGeneratorNextArg && ctx.step.currentGeneratorNextArg.kind !== D.V.BOTTOM) {
+    return D.setReg(state, instr.dest, ctx.step.currentGeneratorNextArg);
   }
   const a = ctx.assumptions.raise(
     REASONS.UNIMPLEMENTED,
@@ -612,12 +612,12 @@ async function applyCall(ctx, state, instr) {
   // walk its body with a synthetic initial state. Sinks fired
   // inside land in ctx.taintFlows / ctx.calls / etc. just
   // like any other walked function.
-  const savedCallInstr = ctx._currentCallInstr;
-  ctx._currentCallInstr = instr;
+  const savedCallInstr = ctx.step.currentCallInstr;
+  ctx.step.currentCallInstr = instr;
   try {
     await walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
   } finally {
-    ctx._currentCallInstr = savedCallInstr;
+    ctx.step.currentCallInstr = savedCallInstr;
   }
 
   // --- Sink classification for the call site ---
@@ -662,7 +662,7 @@ async function applyCall(ctx, state, instr) {
     let nextSt = builtinRes.state;
     if (builtinRes.mayThrow) nextSt = markMayThrow(nextSt);
     if (builtinRes.splitOutputs && builtinRes.splitOutputs.length >= 2) {
-      ctx._callSplitStates = builtinRes.splitOutputs.map(o => {
+      ctx.step.callSplitStates = builtinRes.splitOutputs.map(o => {
         const armBase = D.freezeState(o.state);
         if (o.threw) {
           const ev = o.thrownValue || D.opaque([], 'TypeError', loc);
@@ -693,8 +693,8 @@ async function applyCall(ctx, state, instr) {
     if (instr.methodName && instr.thisArg != null && instr.callee != null &&
         thisValue && thisValue.kind === D.V.DISJUNCT &&
         Array.isArray(thisValue.variants) && thisValue.variants.length >= 2 &&
-        !(ctx && ctx._currentFnId == null)) {
-      const curFn = PRIM.getFunctionById(ctx.module, ctx._currentFnId);
+        !(ctx && ctx.step.currentFnId == null)) {
+      const curFn = PRIM.getFunctionById(ctx.module, ctx.step.currentFnId);
       const calleeDef = curFn && curFn._defs ? curFn._defs.get(instr.callee) : null;
       const curBlk = curFn && curFn.cfg && ctx.currentBlockId != null
         ? curFn.cfg.blocks.get(ctx.currentBlockId)
@@ -805,15 +805,15 @@ async function applyCall(ctx, state, instr) {
               throwState = baseState;
               thrownAcc = D.opaque([], 'TypeError', loc);
             }
-            const savedInstrThrew = ctx._instrThrew;
+            const savedInstrThrew = ctx.step.instrThrew;
             for (let bi = 0; bi < buckets.length; bi++) {
               const bk = buckets[bi];
               const bThis = bk.receivers.length === 1
                 ? bk.receivers[0]
                 : D.joinMany(bk.receivers, ctx.typeDB);
-              ctx._instrThrew = false;
+              ctx.step.instrThrew = false;
               const br = await invokeCalleeValue(ctx, baseState, instr, bk.callee, bThis, effectiveArgs, loc);
-              const bDefThrew = !!(br.threw || ctx._instrThrew || D.isDefiniteThrow(br.state));
+              const bDefThrew = !!(br.threw || ctx.step.instrThrew || D.isDefiniteThrow(br.state));
               if (bDefThrew) {
                 anyThrew = true;
                 throwState = throwState ? D.joinStates(throwState, br.state, ctx.typeDB) : br.state;
@@ -828,7 +828,7 @@ async function applyCall(ctx, state, instr) {
                 }
               }
             }
-            ctx._instrThrew = savedInstrThrew;
+            ctx.step.instrThrew = savedInstrThrew;
             if (anyThrew && allThrew) {
               const nextSt = markDefiniteThrow(
                 ctx, throwState || baseState, thrownAcc || D.opaque([], 'TypeError', loc), loc
@@ -878,7 +878,7 @@ async function applyCall(ctx, state, instr) {
       return out;
     };
     if (r.splitOutputs && r.splitOutputs.length >= 2) {
-      ctx._callSplitStates = r.splitOutputs.map(o => finishDisj(o.state, o.value));
+      ctx.step.callSplitStates = r.splitOutputs.map(o => finishDisj(o.state, o.value));
     }
     return finishDisj(r.state, r.value);
   }
@@ -916,7 +916,7 @@ async function applyCall(ctx, state, instr) {
       let nextSt = bmRes.state;
       if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
       if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
-        ctx._callSplitStates = bmRes.splitOutputs.map(o => {
+        ctx.step.callSplitStates = bmRes.splitOutputs.map(o => {
           let s = o.state;
           if (bmRes.mayThrow) s = markMayThrow(s);
           return D.setReg(s, instr.dest, o.value);
@@ -954,7 +954,7 @@ async function applyCall(ctx, state, instr) {
       return out;
     };
     if (r.splitOutputs && r.splitOutputs.length >= 2) {
-      ctx._callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
+      ctx.step.callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
     }
     return finishUser(r.state, r.value);
   }
