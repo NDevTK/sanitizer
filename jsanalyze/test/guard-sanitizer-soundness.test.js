@@ -905,7 +905,9 @@ const tests = [
       // The files of this layer contain no other numeric caps of the
       // shapes that were removed.
       const SRC = path.join(__dirname, '..', 'src');
-      const files = ['worklist.js', 'regex.js', 'taint-facts.js', 'generations.js', 'smt.js', 'z3.js', 'typedb.js',
+      const files = ['worklist.js', 'worklist/variants.js', 'worklist/cfg-analysis.js',
+        'worklist/exit-summary.js', 'worklist/loop-exit-narrow.js',
+        'regex.js', 'taint-facts.js', 'generations.js', 'smt.js', 'z3.js', 'typedb.js',
         'transfer/operators.js', 'transfer/selectors.js', 'transfer/sinks.js', 'transfer/builtins/string-regexp.js'];
       for (const rel of files) {
         const src = fs.readFileSync(path.join(SRC, rel), 'utf8');

@@ -52,7 +52,8 @@ const tests = [
   {
     name: 'no maxIterations cap in worklist source',
     fn: () => {
-      const src = fs.readFileSync(path.join(SRC_DIR, 'worklist.js'), 'utf8');
+      const worklistFiles = listJsFiles(SRC_DIR).filter(f => f.rel === 'worklist.js' || f.rel.startsWith('worklist/'));
+      const src = worklistFiles.map(f => fs.readFileSync(f.full, 'utf8')).join('\n');
       assert(!/maxIterations/.test(src),
         'maxIterations found — worklist iteration cap reintroduced');
     },

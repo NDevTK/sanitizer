@@ -205,7 +205,7 @@ const tests = [
         assert(fs.existsSync(path.join(srcRoot, 'domain', sub)),
           'expected modular src/domain/' + sub);
       }
-      for (const sub of ['liveness.js', 'refine.js']) {
+      for (const sub of ['liveness.js', 'refine.js', 'variants.js', 'cfg-analysis.js', 'exit-summary.js', 'loop-exit-narrow.js']) {
         assert(fs.existsSync(path.join(srcRoot, 'worklist', sub)),
           'expected modular src/worklist/' + sub);
       }

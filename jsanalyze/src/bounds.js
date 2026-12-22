@@ -74,7 +74,7 @@ module.exports = Object.freeze({
   DEFAULT_ANALYSIS_TIMEOUT_MS: 30000,
 
   // Maximum number of simultaneous non-exact path-partitioned variants kept
-  // per CFG block bucket in `worklist.js#insertVariant` before coalescing
+  // per CFG block bucket in `worklist/variants.js#insertVariant` before coalescing
   // into the closest neighbor (`D.joinStates` on acyclic merge blocks to
   // preserve tight bounds/OneOf sets; `D.widenStates` inside cycles).
   // Prevents 2^N blowup on independent sequential branches and raises a
