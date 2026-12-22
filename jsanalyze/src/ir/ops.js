@@ -148,6 +148,7 @@ function createIrContext(module, filename, fn, scope, entry, opts) {
     _projectFileSet: o.projectFileSet || null,
     _importMap: o.importMap || null,
     _moduleResolveOpts: o.moduleResolveOpts || null,
+    _cjsModuleExportsReg: o.cjsModuleExportsReg || null,
     _preAllocatedModuleCells: null,
     _preAllocatedModuleDefaultCell: null,
     _preAllocatedModuleExportCells: null,

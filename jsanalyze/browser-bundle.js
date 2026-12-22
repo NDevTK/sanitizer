@@ -5992,7 +5992,7 @@ function resolvePackageExportsTarget(exportsField, subpathKey, condition) {
 
   const topKeys = Object.keys(exportsField);
   if (topKeys.length === 0) return null;
-  const isSubpathMap = topKeys.some(k => k.startsWith('.'));
+  const isSubpathMap = topKeys.some(k => k.startsWith('.') || k.startsWith('#'));
   if (!isSubpathMap) {
     return subpathKey === '.' ? unwrapTarget(exportsField) : null;
   }
@@ -6001,7 +6001,7 @@ function resolvePackageExportsTarget(exportsField, subpathKey, condition) {
     return unwrapTarget(exportsField[subpathKey]);
   }
 
-  // Wildcard subpath patterns (`"./*": "./dist/*.js"`), longest prefix match.
+  // Wildcard subpath patterns (`"./*": "./dist/*.js"`, `"#internal/*": "./src/*.js"`), longest prefix match.
   let bestKey = null;
   let bestStar = -1;
   let bestMatch = null;
@@ -6109,6 +6109,33 @@ function resolveNodePackageInMemory(fromFile, specifier, hasFile, readJson, opts
       const dirHit = resolveDirectoryEntryInMemory(targetBase, hasFile, readJson, opts);
       if (dirHit) return dirHit;
     }
+  }
+  return null;
+}
+
+// Resolve Node.js `package.json#imports` (`#subpath`) by walking upward from
+// `fromFile` to the nearest `package.json` (per PACKAGE_IMPORTS_RESOLVE).
+function resolvePackageImportsInMemory(fromFile, specifier, hasFile, readJson, opts) {
+  if (typeof specifier !== 'string' || !specifier.startsWith('#') || !readJson) return null;
+  const allowJson = !!(opts && opts.allowJson);
+  const cond = (opts && opts.condition) || 'require';
+  const norm = String(fromFile || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const dirParts = norm.split('/').slice(0, -1).filter(Boolean);
+  for (let i = dirParts.length; i >= 0; i--) {
+    const pkgDir = dirParts.slice(0, i).join('/');
+    const pkgJsonPath = pkgDir ? (pkgDir + '/package.json') : 'package.json';
+    const pkg = readJson(pkgJsonPath);
+    if (!pkg) continue;
+    // Nearest package.json wins per Node.js spec.
+    if (!pkg.imports || typeof pkg.imports !== 'object') return null;
+    const target = resolvePackageExportsTarget(pkg.imports, specifier, cond);
+    if (typeof target !== 'string' || !target.trim() || /\.node$/i.test(target.trim())) return null;
+    const trimmed = target.trim();
+    if (trimmed.startsWith('./') || trimmed.startsWith('../')) {
+      const targetBase = normalizePosixPath((pkgDir ? (pkgDir + '/') : '') + trimmed);
+      return resolveCandidateFromBase(targetBase, hasFile, allowJson);
+    }
+    return resolveNodePackageInMemory(pkgDir ? (pkgDir + '/package.json') : 'package.json', trimmed, hasFile, readJson, opts);
   }
   return null;
 }
@@ -6868,10 +6895,45 @@ function createExternalLoader(options, sharedCache, profiler) {
       }
 
       let found = null;
-      if (cleanSpec.startsWith('./') || cleanSpec.startsWith('../') || cleanSpec.startsWith('/')) {
-        const targetAbs = cleanSpec.startsWith('/')
-          ? (isPathWithinRoot(cleanSpec) ? pathMod.resolve(cleanSpec) : pathMod.resolve(nodeRootDir, cleanSpec.replace(/^\/+/, '')))
-          : pathMod.resolve(fromDir, cleanSpec);
+      let effectiveSpec = cleanSpec;
+      let effectiveFromDir = fromDir;
+      if (effectiveSpec.startsWith('#')) {
+        let curDir = fromDir;
+        let importTarget = null;
+        let pkgDirFound = null;
+        while (true) {
+          checkAborted(signal);
+          if (isPathWithinRoot(curDir)) {
+            const pkg = await readPackageJsonOnDisk(curDir);
+            if (pkg) {
+              pkgDirFound = curDir;
+              if (pkg.imports && typeof pkg.imports === 'object') {
+                importTarget = resolvePackageExportsTarget(pkg.imports, effectiveSpec, condition);
+              }
+              break;
+            }
+          }
+          if (!allowOutsideRoot && curDir === nodeRootDir) break;
+          const parent = pathMod.dirname(curDir);
+          if (parent === curDir) break;
+          curDir = parent;
+        }
+        if (typeof importTarget === 'string' && importTarget.trim()) {
+          effectiveSpec = importTarget.trim();
+          effectiveFromDir = pkgDirFound || fromDir;
+          if (/\.node$/i.test(effectiveSpec)) {
+            found = { absPath: pathMod.resolve(effectiveFromDir, effectiveSpec), stat: null, nativeAddon: true };
+          }
+        } else {
+          effectiveSpec = '';
+        }
+      }
+
+      if (!found && effectiveSpec &&
+          (effectiveSpec.startsWith('./') || effectiveSpec.startsWith('../') || effectiveSpec.startsWith('/'))) {
+        const targetAbs = effectiveSpec.startsWith('/')
+          ? (isPathWithinRoot(effectiveSpec) ? pathMod.resolve(effectiveSpec) : pathMod.resolve(nodeRootDir, effectiveSpec.replace(/^\/+/, '')))
+          : pathMod.resolve(effectiveFromDir, effectiveSpec);
         if (!isPathWithinRoot(targetAbs)) {
           return {
             status: 'external',
@@ -6881,10 +6943,10 @@ function createExternalLoader(options, sharedCache, profiler) {
           };
         }
         found = await resolveDiskFileOrDir(targetAbs, allowJson, condition);
-      } else {
-        const parsed = parseNodePackageSpecifier(cleanSpec);
+      } else if (!found && effectiveSpec) {
+        const parsed = parseNodePackageSpecifier(effectiveSpec);
         if (parsed) {
-          let curDir = fromDir;
+          let curDir = effectiveFromDir;
           while (true) {
             checkAborted(signal);
             if (pathMod.basename(curDir) !== 'node_modules') {
@@ -7103,6 +7165,7 @@ module.exports = Object.freeze({
   resolvePackageExportsTarget,
   resolveDirectoryEntryInMemory,
   resolveNodePackageInMemory,
+  resolvePackageImportsInMemory,
 });
 
   };
@@ -8795,6 +8858,8 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, j
         module = buildProjectModule(projectFiles, unit.order, filename, {
           isEsModuleGroup: !!unit.isEsModuleGroup || explicitSourceType === 'module',
           isCjsModuleGroup: !!unit.isCjsModuleGroup,
+          cjsFiles: unit.cjsFiles || null,
+          esmImportedCjs: unit.esmImportedCjs || null,
           entries: unit.entries || null,
           jsonFiles: (unit.isCjsModuleGroup || isNodePlatform) ? (jsonFiles || null) : null,
           nodeModules: isNodePlatform,
@@ -8924,6 +8989,9 @@ function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache
   const parts = [filename, platform, explicitSourceType, esFlag, cjsFlag, imKey, tdbTag];
   if (unit.entries && unit.entries.length > 0) {
     parts.push('E:' + unit.entries.join(','));
+  }
+  if (unit.cjsFiles && unit.cjsFiles.length > 0) {
+    parts.push('C:' + unit.cjsFiles.join(','));
   }
   if ((unit.isCjsModuleGroup || platform === 'node') && jsonFiles) {
     const jKeys = Object.keys(jsonFiles).sort();
@@ -10684,50 +10752,58 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   // top-level scope for classic scripts, or isolated per-module
   // frames with explicit import/export wiring for ES modules.
   const isCjsGroup = !!opts.isCjsModuleGroup;
+  const cjsFileSet = (!isCjsGroup && Array.isArray(opts.cjsFiles) && opts.cjsFiles.length > 0)
+    ? new Set(opts.cjsFiles)
+    : null;
+  const wrapCjsAst = (ast) => {
+    const zeroLoc = { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } };
+    const wrapperNode = {
+      type: 'FunctionExpression',
+      id: null,
+      params: ['exports', 'require', 'module', '__filename', '__dirname'].map(name => ({
+        type: 'Identifier',
+        name,
+        start: 0,
+        end: 0,
+        loc: zeroLoc,
+      })),
+      body: {
+        type: 'BlockStatement',
+        body: ast.body,
+        start: ast.start,
+        end: ast.end,
+        loc: ast.loc,
+      },
+      async: false,
+      generator: false,
+      start: ast.start,
+      end: ast.end,
+      loc: ast.loc,
+    };
+    const syntheticProg = {
+      type: 'Program',
+      body: [{ type: 'ExpressionStatement', expression: wrapperNode, start: ast.start, end: ast.end, loc: ast.loc }],
+      start: ast.start,
+      end: ast.end,
+      loc: ast.loc,
+    };
+    return { wrapperNode, syntheticProg };
+  };
   const parsedFiles = [];
   for (const fname of orderedNames) {
     const src = files[fname];
     if (src == null) continue;
-    const isEsMod = !isCjsGroup && (!!opts.isEsModuleGroup || isMjsFilename(fname));
+    const fileIsCjs = isCjsGroup || !!(cjsFileSet && cjsFileSet.has(fname));
+    const isEsMod = !fileIsCjs && (!!opts.isEsModuleGroup || isMjsFilename(fname));
     const ast = parseModule(src, fname, { sourceType: isEsMod ? 'module' : 'script' });
-    if (isCjsGroup) {
-      const zeroLoc = { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } };
-      const wrapperNode = {
-        type: 'FunctionExpression',
-        id: null,
-        params: ['exports', 'require', 'module', '__filename', '__dirname'].map(name => ({
-          type: 'Identifier',
-          name,
-          start: 0,
-          end: 0,
-          loc: zeroLoc,
-        })),
-        body: {
-          type: 'BlockStatement',
-          body: ast.body,
-          start: ast.start,
-          end: ast.end,
-          loc: ast.loc,
-        },
-        async: false,
-        generator: false,
-        start: ast.start,
-        end: ast.end,
-        loc: ast.loc,
-      };
-      const syntheticProg = {
-        type: 'Program',
-        body: [{ type: 'ExpressionStatement', expression: wrapperNode, start: ast.start, end: ast.end, loc: ast.loc }],
-        start: ast.start,
-        end: ast.end,
-        loc: ast.loc,
-      };
-      parsedFiles.push({ fname, ast, wrapperNode, syntheticProg });
+    if (fileIsCjs) {
+      const wrapped = wrapCjsAst(ast);
+      parsedFiles.push({ fname, ast, isCjs: true, wrapperNode: wrapped.wrapperNode, syntheticProg: wrapped.syntheticProg });
     } else {
-      parsedFiles.push({ fname, ast });
+      parsedFiles.push({ fname, ast, isCjs: false });
     }
   }
-  const analysisAsts = isCjsGroup ? parsedFiles.map(pf => pf.syntheticProg) : parsedFiles.map(pf => pf.ast);
+  const analysisAsts = parsedFiles.map(pf => (pf.isCjs ? pf.syntheticProg : pf.ast));
   // [engine-model E11] `eval("…")` / `setTimeout("…")` / `Function("…")` of a string literal is code.
   module._inlinedCodeSites = inlineLiteralCode(analysisAsts, {
     enabled: opts.inlineLiterals !== false,
@@ -10744,16 +10820,15 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   ctx._boxedByScope = scopeFacts.boxedByScope;
   ctx._argumentsInfo = scopeFacts.argumentsInfo;
 
-  ctx._work = [];
-  if (isCjsGroup) {
+  const lowerCjsFilesIntoModule = (cjsParsed) => {
     module._cjsModules = new Map();
     module._cjsModulesSet = new Set();
     module._cjsJsonFiles = opts.jsonFiles || null;
     module._nodeModules = !!opts.nodeModules;
     module._resolvedSpecifiers = opts.resolvedSpecifiers || null;
     const savedFilename = ctx.filename;
-    for (let fi = 0; fi < parsedFiles.length; fi++) {
-      const { fname, ast, wrapperNode } = parsedFiles[fi];
+    for (let fi = 0; fi < cjsParsed.length; fi++) {
+      const { fname, ast, wrapperNode } = cjsParsed[fi];
       ctx.filename = fname;
       const shell = createHoistedFunctionShell(ctx, wrapperNode, locFromNode(ast, fname));
       shell.fn.name = '<cjs:' + fname + '>';
@@ -10763,6 +10838,11 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       drainWork(ctx);
     }
     ctx.filename = savedFilename;
+  };
+
+  ctx._work = [];
+  if (isCjsGroup) {
+    lowerCjsFilesIntoModule(parsedFiles);
     const entries = (Array.isArray(opts.entries) && opts.entries.length > 0)
       ? opts.entries.filter(e => module._cjsModules.has(e))
       : (parsedFiles.length > 0 ? [parsedFiles[0].fname] : []);
@@ -10794,9 +10874,48 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       }
     }
   } else if (opts.isEsModuleGroup) {
-    preRegisterEsModules(ctx, parsedFiles);
-    for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
-      const { fname, ast } = parsedFiles[fi];
+    const esmParsed = cjsFileSet ? parsedFiles.filter(pf => !pf.isCjs) : parsedFiles;
+    if (cjsFileSet) {
+      const cjsParsed = parsedFiles.filter(pf => pf.isCjs);
+      lowerCjsFilesIntoModule(cjsParsed);
+      ctx._cjsModuleExportsReg = new Map();
+      const esmImportedSet = Array.isArray(opts.esmImportedCjs) && opts.esmImportedCjs.length > 0
+        ? new Set(opts.esmImportedCjs)
+        : null;
+      const toRequire = esmImportedSet
+        ? cjsParsed.filter(pf => esmImportedSet.has(pf.fname))
+        : cjsParsed;
+      if (toRequire.length > 0) {
+        const reqReg = newRegister(module);
+        emit(module, ctx.currentBlock, {
+          op: OP.GET_GLOBAL,
+          dest: reqReg,
+          name: 'require',
+        }, null);
+        for (let ci = 0; ci < toRequire.length; ci++) {
+          const cjsFile = toRequire[ci].fname;
+          const cjsLoc = { file: cjsFile, line: 1, col: 0, pos: 0, endPos: 0 };
+          const specReg = newRegister(module);
+          emit(module, ctx.currentBlock, {
+            op: OP.CONST,
+            dest: specReg,
+            value: cjsFile,
+          }, cjsLoc);
+          const resReg = newRegister(module);
+          emit(module, ctx.currentBlock, {
+            op: OP.CALL,
+            dest: resReg,
+            callee: reqReg,
+            args: [specReg],
+            calleeName: 'require',
+          }, cjsLoc);
+          ctx._cjsModuleExportsReg.set(cjsFile, resReg);
+        }
+      }
+    }
+    preRegisterEsModules(ctx, esmParsed);
+    for (let fi = esmParsed.length - 1; fi >= 0; fi--) {
+      const { fname, ast } = esmParsed[fi];
       ctx._work.push({ kind: 'module_exit', fname });
       for (let i = ast.body.length - 1; i >= 0; i--) {
         ctx._work.push({ kind: 'prog_after_stmt' });
@@ -55235,7 +55354,8 @@ const { locFromNode } = require('../parse.js');
 const { REASONS } = require('../assumptions.js');
 const { parseJsonSafe } = require('../json-safe.js');
 const {
-  isHttpUrl, resolveExternalUrl, resolveDirectoryEntryInMemory, resolveNodePackageInMemory,
+  isHttpUrl, resolveExternalUrl, resolveDirectoryEntryInMemory,
+  resolveNodePackageInMemory, resolvePackageImportsInMemory,
 } = require('../external.js');
 const {
   OP, BIND, isAccessorKind,
@@ -55557,8 +55677,14 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts
       }
     : null;
 
-  // Bare package specifiers (`"pkg"`, `"@scope/pkg/sub"`): resolve via Node
-  // `node_modules` walk + `package.json` `exports`/`main` when `opts.nodeModules` is enabled.
+  // Private `#subpath` package imports (`package.json#imports`) and bare package
+  // specifiers (`"pkg"`, `"@scope/pkg/sub"`): resolve via Node rules when enabled.
+  if (cleaned.startsWith('#')) {
+    if (opts && opts.nodeModules) {
+      return resolvePackageImportsInMemory(fromFile, cleaned, hasFile, readJson, opts);
+    }
+    return null;
+  }
   if (!cleaned.startsWith('./') && !cleaned.startsWith('../') && !cleaned.startsWith('/')) {
     if (opts && opts.nodeModules) {
       return resolveNodePackageInMemory(fromFile, cleaned, hasFile, readJson, opts);
@@ -56030,8 +56156,46 @@ function createClassesModules(hooks) {
   function lowerImportDeclaration(ctx, node, loc) {
     const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
     const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
-    const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+    const cjsExpReg = (targetFile && ctx._cjsModuleExportsReg) ? ctx._cjsModuleExportsReg.get(targetFile) : null;
     const specs = node.specifiers || [];
+    if (cjsExpReg != null) {
+      for (const s of specs) {
+        if (!s || !s.local || !s.local.name) continue;
+        if (s.type === 'ImportDefaultSpecifier') {
+          defineLexical(ctx.scope, s.local.name, cjsExpReg, BIND.CONST);
+        } else if (s.type === 'ImportNamespaceSpecifier') {
+          const nsReg = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.ALLOC,
+            dest: nsReg,
+            kind: 'Object',
+            fields: new Map([['default', cjsExpReg]]),
+            spreads: [cjsExpReg],
+            entries: [
+              { kind: 'spread', reg: cjsExpReg },
+              { kind: 'prop', key: 'default', valReg: cjsExpReg },
+            ],
+          }, loc);
+          defineLexical(ctx.scope, s.local.name, nsReg, BIND.CONST);
+        } else if (s.type === 'ImportSpecifier') {
+          const impName = exportNameOf(s.imported) || s.local.name;
+          if (impName === 'default') {
+            defineLexical(ctx.scope, s.local.name, cjsExpReg, BIND.CONST);
+          } else {
+            const propDest = newRegister(ctx.module);
+            emit(ctx.module, ctx.currentBlock, {
+              op: OP.GET_PROP,
+              dest: propDest,
+              object: cjsExpReg,
+              propName: impName,
+            }, loc);
+            defineLexical(ctx.scope, s.local.name, propDest, BIND.CONST);
+          }
+        }
+      }
+      return;
+    }
+    const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
     if (!depExports) {
       // External or unbundled module import: emit an explicit soundness
       // assumption so callers see the boundary, and bind each imported
@@ -56107,6 +56271,24 @@ function createClassesModules(hooks) {
     const specs = node.specifiers || [];
     if (node.source && typeof node.source.value === 'string') {
       const targetFile = resolveRelativeModulePath(ctx.filename, node.source.value, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
+      const cjsExpReg = (targetFile && ctx._cjsModuleExportsReg) ? ctx._cjsModuleExportsReg.get(targetFile) : null;
+      if (cjsExpReg != null) {
+        for (const s of specs) {
+          const localName = exportNameOf(s && s.local);
+          const expName = exportNameOf(s && s.exported);
+          if (localName == null || expName == null) continue;
+          if (localName === 'default') {
+            exportsMap[expName] = cjsExpReg;
+          } else {
+            const propDest = newRegister(ctx.module);
+            emit(ctx.module, ctx.currentBlock, {
+              op: OP.GET_PROP, dest: propDest, object: cjsExpReg, propName: localName,
+            }, loc);
+            exportsMap[expName] = propDest;
+          }
+        }
+        return;
+      }
       const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
       if (!depExports) {
         const dest = newRegister(ctx.module);
@@ -62455,6 +62637,7 @@ function createIrContext(module, filename, fn, scope, entry, opts) {
     _projectFileSet: o.projectFileSet || null,
     _importMap: o.importMap || null,
     _moduleResolveOpts: o.moduleResolveOpts || null,
+    _cjsModuleExportsReg: o.cjsModuleExportsReg || null,
     _preAllocatedModuleCells: null,
     _preAllocatedModuleDefaultCell: null,
     _preAllocatedModuleExportCells: null,
@@ -68090,11 +68273,42 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
     }
     const ordered = topoSortModuleDeps(comp, depMap);
     if (ordered.length > 1) {
-      for (const m of ordered) groupedSynths.add(m);
+      let finalOrder = ordered;
+      let cjsFiles = null;
+      let esmImportedCjs = null;
+      if (isNodePlatform) {
+        const directCjs = ordered.filter(m => !isEsModuleSource(m, workingFiles[m], options));
+        if (directCjs.length > 0) {
+          esmImportedCjs = directCjs.slice();
+          const allCjs = directCjs.slice();
+          const allCjsSet = new Set(allCjs);
+          const extraCjs = [];
+          const q = directCjs.slice();
+          while (q.length > 0) {
+            const cur = q.shift();
+            const cdeps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts);
+            for (let di = 0; di < cdeps.length; di++) {
+              const d = cdeps[di];
+              if (groupedSynths.has(d) || isEsModuleSource(d, workingFiles[d], options)) continue;
+              if (!allCjsSet.has(d)) {
+                allCjsSet.add(d);
+                allCjs.push(d);
+                if (!ordered.includes(d)) extraCjs.push(d);
+                q.push(d);
+              }
+            }
+          }
+          cjsFiles = allCjs;
+          if (extraCjs.length > 0) finalOrder = extraCjs.concat(ordered);
+        }
+      }
+      for (const m of finalOrder) groupedSynths.add(m);
       walkUnits.push({
         name: ordered[ordered.length - 1],
-        order: ordered,
+        order: finalOrder,
         isEsModuleGroup: true,
+        cjsFiles,
+        esmImportedCjs,
       });
     }
   }

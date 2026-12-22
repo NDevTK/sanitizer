@@ -942,11 +942,42 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
     }
     const ordered = topoSortModuleDeps(comp, depMap);
     if (ordered.length > 1) {
-      for (const m of ordered) groupedSynths.add(m);
+      let finalOrder = ordered;
+      let cjsFiles = null;
+      let esmImportedCjs = null;
+      if (isNodePlatform) {
+        const directCjs = ordered.filter(m => !isEsModuleSource(m, workingFiles[m], options));
+        if (directCjs.length > 0) {
+          esmImportedCjs = directCjs.slice();
+          const allCjs = directCjs.slice();
+          const allCjsSet = new Set(allCjs);
+          const extraCjs = [];
+          const q = directCjs.slice();
+          while (q.length > 0) {
+            const cur = q.shift();
+            const cdeps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts);
+            for (let di = 0; di < cdeps.length; di++) {
+              const d = cdeps[di];
+              if (groupedSynths.has(d) || isEsModuleSource(d, workingFiles[d], options)) continue;
+              if (!allCjsSet.has(d)) {
+                allCjsSet.add(d);
+                allCjs.push(d);
+                if (!ordered.includes(d)) extraCjs.push(d);
+                q.push(d);
+              }
+            }
+          }
+          cjsFiles = allCjs;
+          if (extraCjs.length > 0) finalOrder = extraCjs.concat(ordered);
+        }
+      }
+      for (const m of finalOrder) groupedSynths.add(m);
       walkUnits.push({
         name: ordered[ordered.length - 1],
-        order: ordered,
+        order: finalOrder,
         isEsModuleGroup: true,
+        cjsFiles,
+        esmImportedCjs,
       });
     }
   }

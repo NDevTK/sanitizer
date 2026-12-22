@@ -288,6 +288,8 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, j
         module = buildProjectModule(projectFiles, unit.order, filename, {
           isEsModuleGroup: !!unit.isEsModuleGroup || explicitSourceType === 'module',
           isCjsModuleGroup: !!unit.isCjsModuleGroup,
+          cjsFiles: unit.cjsFiles || null,
+          esmImportedCjs: unit.esmImportedCjs || null,
           entries: unit.entries || null,
           jsonFiles: (unit.isCjsModuleGroup || isNodePlatform) ? (jsonFiles || null) : null,
           nodeModules: isNodePlatform,
@@ -417,6 +419,9 @@ function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache
   const parts = [filename, platform, explicitSourceType, esFlag, cjsFlag, imKey, tdbTag];
   if (unit.entries && unit.entries.length > 0) {
     parts.push('E:' + unit.entries.join(','));
+  }
+  if (unit.cjsFiles && unit.cjsFiles.length > 0) {
+    parts.push('C:' + unit.cjsFiles.join(','));
   }
   if ((unit.isCjsModuleGroup || platform === 'node') && jsonFiles) {
     const jKeys = Object.keys(jsonFiles).sort();

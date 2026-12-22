@@ -435,6 +435,91 @@ const tests = [
       }
     },
   },
+  {
+    name: 'node platform: package.json#imports (#subpath) and ESM-importing-CJS interop trace through CJS libs until native call',
+    async fn() {
+      const fs = require('fs');
+      const os = require('os');
+      const path = require('path');
+      const hasLabel = (f, lbl) => Array.isArray(f.source) && f.source.some(s => s && s.label === lbl);
+
+      // 1. In-memory ESM entry importing CJS node_modules library (default + named)
+      //    and local .cjs helper (namespace), plus `#internal/*` & `#dep` package.json#imports.
+      const files = {
+        'package.json': JSON.stringify({
+          name: 'app',
+          imports: {
+            '#internal/*': { node: './src/internal/*.cjs', default: './src/fallback/*.js' },
+            '#shell': 'legacy-cjs',
+          },
+        }),
+        'src/entry.mjs': [
+          'import legacyDefault, { runCmd } from "#shell";',
+          'import * as readerNs from "#internal/reader";',
+          'runCmd(process.argv[2]);',
+          'legacyDefault.runCmd("echo safe");',
+          'readerNs.default.read(process.env.CFG_FILE);',
+          'readerNs.stat(process.env.OTHER_FILE);',
+        ].join('\n'),
+        'src/internal/reader.cjs': [
+          'const fs = require("node:fs");',
+          'exports.read = function(p) { return fs.readFileSync(p, "utf8"); };',
+          'exports.stat = function(p) { return fs.unlinkSync(p); };',
+        ].join('\n'),
+        'node_modules/legacy-cjs/package.json': JSON.stringify({
+          name: 'legacy-cjs',
+          main: './index.js',
+        }),
+        'node_modules/legacy-cjs/index.js': [
+          'const sub = require("./sub");',
+          'exports.runCmd = function(c) { return sub.exec(c); };',
+        ].join('\n'),
+        'node_modules/legacy-cjs/sub.js': [
+          'const cp = require("child_process");',
+          'exports.exec = function(cmd) { return cp.execSync(cmd); };',
+        ].join('\n'),
+      };
+      const trace = await api.analyze(files, { platform: 'node', z3: false });
+      assertEqual(trace.warnings.length, 0, 'unexpected warnings: ' + JSON.stringify(trace.warnings));
+      const flows = api.query.taintFlows(trace);
+      assert(flows.some(f => f.sink.kind === 'command' && hasLabel(f, 'argv')),
+        'ESM named import from CJS node_modules package must trace through sub.js into child_process.execSync');
+      const pathFlows = flows.filter(f => f.sink.kind === 'path' && hasLabel(f, 'env'));
+      assert(pathFlows.length >= 2,
+        'ESM namespace import of CJS (#internal/reader) must trace both ns.default.read and ns.stat into fs sinks');
+      assertEqual(api.query.assumptions(trace, { reason: api.REASONS.EXTERNAL_MODULE }).length, 0,
+        'all #imports and CJS interop modules must resolve without EXTERNAL_MODULE');
+
+      // 2. Disk fetchExternal resolves package.json#imports (#subpath) from nearest package.json.
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jsanalyze-node-imp-'));
+      try {
+        fs.mkdirSync(path.join(tmpDir, 'src', 'lib'), { recursive: true });
+        fs.writeFileSync(
+          path.join(tmpDir, 'package.json'),
+          JSON.stringify({
+            name: 'disk-app',
+            imports: { '#exec': './src/lib/exec.cjs' },
+          })
+        );
+        fs.writeFileSync(
+          path.join(tmpDir, 'src', 'lib', 'exec.cjs'),
+          'const cp = require("child_process");\nmodule.exports = (x) => cp.exec(x);\n'
+        );
+        const diskTrace = await api.analyze({
+          'src/main.js': 'const run = require("#exec"); run(process.argv[2]);',
+        }, {
+          platform: 'node',
+          z3: false,
+          fetchExternal: { rootDir: tmpDir },
+        });
+        assertEqual(diskTrace.warnings.length, 0, 'disk #imports warnings: ' + JSON.stringify(diskTrace.warnings));
+        assert(api.query.taintFlows(diskTrace).some(f => f.sink.kind === 'command' && hasLabel(f, 'argv')),
+          'disk fetchExternal must resolve #exec via nearest package.json#imports and trace to child_process.exec');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

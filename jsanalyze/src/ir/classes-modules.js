@@ -10,7 +10,8 @@ const { locFromNode } = require('../parse.js');
 const { REASONS } = require('../assumptions.js');
 const { parseJsonSafe } = require('../json-safe.js');
 const {
-  isHttpUrl, resolveExternalUrl, resolveDirectoryEntryInMemory, resolveNodePackageInMemory,
+  isHttpUrl, resolveExternalUrl, resolveDirectoryEntryInMemory,
+  resolveNodePackageInMemory, resolvePackageImportsInMemory,
 } = require('../external.js');
 const {
   OP, BIND, isAccessorKind,
@@ -332,8 +333,14 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts
       }
     : null;
 
-  // Bare package specifiers (`"pkg"`, `"@scope/pkg/sub"`): resolve via Node
-  // `node_modules` walk + `package.json` `exports`/`main` when `opts.nodeModules` is enabled.
+  // Private `#subpath` package imports (`package.json#imports`) and bare package
+  // specifiers (`"pkg"`, `"@scope/pkg/sub"`): resolve via Node rules when enabled.
+  if (cleaned.startsWith('#')) {
+    if (opts && opts.nodeModules) {
+      return resolvePackageImportsInMemory(fromFile, cleaned, hasFile, readJson, opts);
+    }
+    return null;
+  }
   if (!cleaned.startsWith('./') && !cleaned.startsWith('../') && !cleaned.startsWith('/')) {
     if (opts && opts.nodeModules) {
       return resolveNodePackageInMemory(fromFile, cleaned, hasFile, readJson, opts);
@@ -805,8 +812,46 @@ function createClassesModules(hooks) {
   function lowerImportDeclaration(ctx, node, loc) {
     const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
     const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
-    const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
+    const cjsExpReg = (targetFile && ctx._cjsModuleExportsReg) ? ctx._cjsModuleExportsReg.get(targetFile) : null;
     const specs = node.specifiers || [];
+    if (cjsExpReg != null) {
+      for (const s of specs) {
+        if (!s || !s.local || !s.local.name) continue;
+        if (s.type === 'ImportDefaultSpecifier') {
+          defineLexical(ctx.scope, s.local.name, cjsExpReg, BIND.CONST);
+        } else if (s.type === 'ImportNamespaceSpecifier') {
+          const nsReg = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.ALLOC,
+            dest: nsReg,
+            kind: 'Object',
+            fields: new Map([['default', cjsExpReg]]),
+            spreads: [cjsExpReg],
+            entries: [
+              { kind: 'spread', reg: cjsExpReg },
+              { kind: 'prop', key: 'default', valReg: cjsExpReg },
+            ],
+          }, loc);
+          defineLexical(ctx.scope, s.local.name, nsReg, BIND.CONST);
+        } else if (s.type === 'ImportSpecifier') {
+          const impName = exportNameOf(s.imported) || s.local.name;
+          if (impName === 'default') {
+            defineLexical(ctx.scope, s.local.name, cjsExpReg, BIND.CONST);
+          } else {
+            const propDest = newRegister(ctx.module);
+            emit(ctx.module, ctx.currentBlock, {
+              op: OP.GET_PROP,
+              dest: propDest,
+              object: cjsExpReg,
+              propName: impName,
+            }, loc);
+            defineLexical(ctx.scope, s.local.name, propDest, BIND.CONST);
+          }
+        }
+      }
+      return;
+    }
+    const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
     if (!depExports) {
       // External or unbundled module import: emit an explicit soundness
       // assumption so callers see the boundary, and bind each imported
@@ -882,6 +927,24 @@ function createClassesModules(hooks) {
     const specs = node.specifiers || [];
     if (node.source && typeof node.source.value === 'string') {
       const targetFile = resolveRelativeModulePath(ctx.filename, node.source.value, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
+      const cjsExpReg = (targetFile && ctx._cjsModuleExportsReg) ? ctx._cjsModuleExportsReg.get(targetFile) : null;
+      if (cjsExpReg != null) {
+        for (const s of specs) {
+          const localName = exportNameOf(s && s.local);
+          const expName = exportNameOf(s && s.exported);
+          if (localName == null || expName == null) continue;
+          if (localName === 'default') {
+            exportsMap[expName] = cjsExpReg;
+          } else {
+            const propDest = newRegister(ctx.module);
+            emit(ctx.module, ctx.currentBlock, {
+              op: OP.GET_PROP, dest: propDest, object: cjsExpReg, propName: localName,
+            }, loc);
+            exportsMap[expName] = propDest;
+          }
+        }
+        return;
+      }
       const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
       if (!depExports) {
         const dest = newRegister(ctx.module);

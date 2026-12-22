@@ -128,7 +128,7 @@ function resolvePackageExportsTarget(exportsField, subpathKey, condition) {
 
   const topKeys = Object.keys(exportsField);
   if (topKeys.length === 0) return null;
-  const isSubpathMap = topKeys.some(k => k.startsWith('.'));
+  const isSubpathMap = topKeys.some(k => k.startsWith('.') || k.startsWith('#'));
   if (!isSubpathMap) {
     return subpathKey === '.' ? unwrapTarget(exportsField) : null;
   }
@@ -137,7 +137,7 @@ function resolvePackageExportsTarget(exportsField, subpathKey, condition) {
     return unwrapTarget(exportsField[subpathKey]);
   }
 
-  // Wildcard subpath patterns (`"./*": "./dist/*.js"`), longest prefix match.
+  // Wildcard subpath patterns (`"./*": "./dist/*.js"`, `"#internal/*": "./src/*.js"`), longest prefix match.
   let bestKey = null;
   let bestStar = -1;
   let bestMatch = null;
@@ -245,6 +245,33 @@ function resolveNodePackageInMemory(fromFile, specifier, hasFile, readJson, opts
       const dirHit = resolveDirectoryEntryInMemory(targetBase, hasFile, readJson, opts);
       if (dirHit) return dirHit;
     }
+  }
+  return null;
+}
+
+// Resolve Node.js `package.json#imports` (`#subpath`) by walking upward from
+// `fromFile` to the nearest `package.json` (per PACKAGE_IMPORTS_RESOLVE).
+function resolvePackageImportsInMemory(fromFile, specifier, hasFile, readJson, opts) {
+  if (typeof specifier !== 'string' || !specifier.startsWith('#') || !readJson) return null;
+  const allowJson = !!(opts && opts.allowJson);
+  const cond = (opts && opts.condition) || 'require';
+  const norm = String(fromFile || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const dirParts = norm.split('/').slice(0, -1).filter(Boolean);
+  for (let i = dirParts.length; i >= 0; i--) {
+    const pkgDir = dirParts.slice(0, i).join('/');
+    const pkgJsonPath = pkgDir ? (pkgDir + '/package.json') : 'package.json';
+    const pkg = readJson(pkgJsonPath);
+    if (!pkg) continue;
+    // Nearest package.json wins per Node.js spec.
+    if (!pkg.imports || typeof pkg.imports !== 'object') return null;
+    const target = resolvePackageExportsTarget(pkg.imports, specifier, cond);
+    if (typeof target !== 'string' || !target.trim() || /\.node$/i.test(target.trim())) return null;
+    const trimmed = target.trim();
+    if (trimmed.startsWith('./') || trimmed.startsWith('../')) {
+      const targetBase = normalizePosixPath((pkgDir ? (pkgDir + '/') : '') + trimmed);
+      return resolveCandidateFromBase(targetBase, hasFile, allowJson);
+    }
+    return resolveNodePackageInMemory(pkgDir ? (pkgDir + '/package.json') : 'package.json', trimmed, hasFile, readJson, opts);
   }
   return null;
 }
@@ -1004,10 +1031,45 @@ function createExternalLoader(options, sharedCache, profiler) {
       }
 
       let found = null;
-      if (cleanSpec.startsWith('./') || cleanSpec.startsWith('../') || cleanSpec.startsWith('/')) {
-        const targetAbs = cleanSpec.startsWith('/')
-          ? (isPathWithinRoot(cleanSpec) ? pathMod.resolve(cleanSpec) : pathMod.resolve(nodeRootDir, cleanSpec.replace(/^\/+/, '')))
-          : pathMod.resolve(fromDir, cleanSpec);
+      let effectiveSpec = cleanSpec;
+      let effectiveFromDir = fromDir;
+      if (effectiveSpec.startsWith('#')) {
+        let curDir = fromDir;
+        let importTarget = null;
+        let pkgDirFound = null;
+        while (true) {
+          checkAborted(signal);
+          if (isPathWithinRoot(curDir)) {
+            const pkg = await readPackageJsonOnDisk(curDir);
+            if (pkg) {
+              pkgDirFound = curDir;
+              if (pkg.imports && typeof pkg.imports === 'object') {
+                importTarget = resolvePackageExportsTarget(pkg.imports, effectiveSpec, condition);
+              }
+              break;
+            }
+          }
+          if (!allowOutsideRoot && curDir === nodeRootDir) break;
+          const parent = pathMod.dirname(curDir);
+          if (parent === curDir) break;
+          curDir = parent;
+        }
+        if (typeof importTarget === 'string' && importTarget.trim()) {
+          effectiveSpec = importTarget.trim();
+          effectiveFromDir = pkgDirFound || fromDir;
+          if (/\.node$/i.test(effectiveSpec)) {
+            found = { absPath: pathMod.resolve(effectiveFromDir, effectiveSpec), stat: null, nativeAddon: true };
+          }
+        } else {
+          effectiveSpec = '';
+        }
+      }
+
+      if (!found && effectiveSpec &&
+          (effectiveSpec.startsWith('./') || effectiveSpec.startsWith('../') || effectiveSpec.startsWith('/'))) {
+        const targetAbs = effectiveSpec.startsWith('/')
+          ? (isPathWithinRoot(effectiveSpec) ? pathMod.resolve(effectiveSpec) : pathMod.resolve(nodeRootDir, effectiveSpec.replace(/^\/+/, '')))
+          : pathMod.resolve(effectiveFromDir, effectiveSpec);
         if (!isPathWithinRoot(targetAbs)) {
           return {
             status: 'external',
@@ -1017,10 +1079,10 @@ function createExternalLoader(options, sharedCache, profiler) {
           };
         }
         found = await resolveDiskFileOrDir(targetAbs, allowJson, condition);
-      } else {
-        const parsed = parseNodePackageSpecifier(cleanSpec);
+      } else if (!found && effectiveSpec) {
+        const parsed = parseNodePackageSpecifier(effectiveSpec);
         if (parsed) {
-          let curDir = fromDir;
+          let curDir = effectiveFromDir;
           while (true) {
             checkAborted(signal);
             if (pathMod.basename(curDir) !== 'node_modules') {
@@ -1239,4 +1301,5 @@ module.exports = Object.freeze({
   resolvePackageExportsTarget,
   resolveDirectoryEntryInMemory,
   resolveNodePackageInMemory,
+  resolvePackageImportsInMemory,
 });
