@@ -954,7 +954,10 @@ function stateRegsMentionObjId(state, objId, excludeReg) {
 
 function valueMentionsObjId(val, objId) {
   if (!val || typeof val !== 'object') return false;
-  if (val.kind === D.V.OBJECT) return val.objId === objId;
+  if (val.kind === D.V.OBJECT && !val.refinedProps && !val._promiseBox &&
+      !val.resolutionValue && !val.rejectionValue && !val.boundCall && !val.fnCell && !val.domCell) {
+    return val.objId === objId;
+  }
   const stack = [val];
   const seen = new Set();
   while (stack.length > 0) {
@@ -979,7 +982,11 @@ function valueMentionsObjId(val, objId) {
     }
     if (v.boundCall) {
       if (v.boundCall.target) stack.push(v.boundCall.target);
+      if (v.boundCall.thisArg) stack.push(v.boundCall.thisArg);
       if (v.boundCall.boundThis) stack.push(v.boundCall.boundThis);
+      if (Array.isArray(v.boundCall.args)) {
+        for (let bi = 0; bi < v.boundCall.args.length; bi++) stack.push(v.boundCall.args[bi]);
+      }
       if (Array.isArray(v.boundCall.boundArgs)) {
         for (let bi = 0; bi < v.boundCall.boundArgs.length; bi++) stack.push(v.boundCall.boundArgs[bi]);
       }
@@ -1001,6 +1008,7 @@ function valueMentionsObjId(val, objId) {
 function cellMentionsObjId(cell, objId) {
   if (!cell || typeof cell !== 'object') return false;
   if (cell.proto === objId) return true;
+  if (cell.copiedFrom && cell.copiedFrom.srcId === objId) return true;
   if (cell.protos) {
     if (typeof cell.protos.has === 'function') {
       if (cell.protos.has(objId)) return true;
@@ -1221,6 +1229,8 @@ module.exports = {
   receiverNullishThrowKind,
   markEscapedObjIds,
   stateRegsMentionObjId,
+  valueMentionsObjId,
+  cellMentionsObjId,
   isObjIdDeadGarbage,
   markEscapedArgsValue,
   noteObjectAllocation,

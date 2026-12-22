@@ -562,6 +562,78 @@ const tests = [
         'reading Node-only `global` in browser HTML mode must raise a precision environmental assumption');
     },
   },
+  {
+    name: 'construct-recency: loop-allocated new Ctor() starts from fresh empty this (precision) while preserving escaped/linked-list/thrown instances (soundness)',
+    fn: async () => {
+      // Precision: repeated `new Init(arr)` in an unbounded loop where previous
+      // instances escape into `saved` must still start from a fresh empty `this`
+      // inheriting `Init.prototype.length = 0`, keeping `r.length === 1` exact
+      // instead of widening to `[1, Infinity]` and entering the `for-in` fallback.
+      const tPrec = await analyze([
+        'function merge(e, t) {',
+        '  var n = +t.length, r = 0, i = e.length;',
+        '  for (; r < n; r++) e[i++] = t[r];',
+        '  return e.length = i, e;',
+        '}',
+        'function Init(arr) { return merge(this, arr); }',
+        'Init.prototype = { tag: "v1", length: 0, bad: function() { document.body.innerHTML = location.hash; } };',
+        'var saved = [];',
+        'function mk() { return new Init([document.createElement("script")]); }',
+        'for (var k = 0; k < location.search.length; k++) {',
+        '  var r = mk();',
+        '  saved.push(r);',
+        '  var t = !!r && "length" in r && r.length;',
+        '  var ok = (0 === t || ("number" == typeof t && 0 < t && (t - 1) in r));',
+        '  if (!ok) { for (var p in r) { if (typeof r[p] === "function") r[p](); } }',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(tPrec.partial, false, 'loop-allocated constructor with escaped prior instances must finish cleanly');
+      assertEqual(tPrec.taintFlows.length, 0,
+        'fresh empty `this` per ECMA-262 §10.2.2 must keep `r.length === 1` exact so the `!ok` for-in branch is unreachable');
+
+      // Soundness 1: when `this` escapes inside the constructor itself (`this.self = this; saved.push(this)`),
+      // recency abstraction must retain the `#init` cell on the heap rather than deleting it.
+      const tEsc = await analyze([
+        'var saved = [];',
+        'function Box(v) { this.val = v; this.self = this; saved.push(this); }',
+        'for (var k = 0; k < location.search.length; k++) {',
+        '  new Box(k === 0 ? "safe" : location.hash);',
+        '}',
+        'document.body.innerHTML = saved[saved.length - 1].self.val;',
+      ].join('\n'), { z3: false });
+      assertEqual(tEsc.partial, false, 'escaping-in-ctor loop must finish cleanly');
+      assert(tEsc.taintFlows.length >= 1,
+        'taint written to an instance that escapes inside the constructor must remain reachable');
+
+      // Soundness 2: linked-list construction (`prev = new Node(v, prev)`) passes
+      // the prior instance as an argument while constructing the new one.
+      const tList = await analyze([
+        'var prev = null;',
+        'function Node(v, p) { this.val = v; this.prev = p; }',
+        'for (var k = 0; k < location.search.length; k++) {',
+        '  prev = new Node(k === 0 ? location.hash : "safe", prev);',
+        '}',
+        'document.body.innerHTML = prev.prev.val;',
+      ].join('\n'), { z3: false });
+      assertEqual(tList.partial, false, 'linked-list constructor loop must finish cleanly');
+      assert(tList.taintFlows.length >= 1,
+        'folding `#init` into summary `objId` must preserve `prev.prev.val` taint across iterations');
+
+      // Soundness 3: throwing `this` inside a loop-allocated constructor preserves the thrown instance.
+      const tThrow = await analyze([
+        'function Boom(v) { this.msg = v; if (v) throw this; }',
+        'var out = "";',
+        'for (var k = 0; k < location.search.length; k++) {',
+        '  try { new Boom(k === 0 ? "" : location.hash); } catch (e) { out = e.msg; }',
+        '}',
+        'document.body.innerHTML = out;',
+      ].join('\n'), { z3: false });
+      assertEqual(tThrow.partial, false, 'throwing constructor loop must finish cleanly');
+      assert(tThrow.taintFlows.length >= 1,
+        'throwing `this` during fresh-init construction must retain the thrown `#init` cell');
+    },
+  },
 ];
 
 module.exports = { tests };
+

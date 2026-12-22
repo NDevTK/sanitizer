@@ -1023,17 +1023,19 @@ const CORPUS_CASES = [
     bodyHtml: '<div id="out"></div>',
     appJs: '$("#out").html(location.hash.slice(1));',
     expectedMinFlows: 1,
-    // Top-level $("#out").html(...) completes and traces both innerHTML and
-    // DOMEval script-execution sinks; post-top-level delegated event callback
-    // fixpoint remains bounded by timeoutMs.
-    allowPartial: true,
-    budget: { timeoutMs: 25000 },
+    allowPartial: false,
+    budget: { timeoutMs: 45000 },
     verify: (trace) => {
-      const hit = trace.taintFlows.some(f =>
+      const hitHtml = trace.taintFlows.some(f =>
         f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
         f.sink.location && f.sink.location.file === 'jquery.min.js'
       );
-      return hit ? null : 'expected innerHTML html flow inside jquery.min.js';
+      if (!hitHtml) return 'expected innerHTML html flow inside jquery.min.js';
+      const hitScript = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.prop === 'text' &&
+        f.sink.location && f.sink.location.file === 'jquery.min.js'
+      );
+      return hitScript ? null : 'expected DOMEval script.text code flow inside jquery.min.js';
     },
   },
 ];

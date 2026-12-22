@@ -9,7 +9,10 @@ const D = require('../domain.js');
 const TDB = require('../typedb.js');
 const { REASONS } = require('../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
-const { getFunctionById, markEscapedArgsValue, noteObjectAllocation } = require('./primitives.js');
+const {
+  getFunctionById, markEscapedArgsValue, noteObjectAllocation,
+  stateRegsMentionObjId, valueMentionsObjId, cellMentionsObjId, isObjIdDeadGarbage,
+} = require('./primitives.js');
 const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
 const { checkBudget, profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 
@@ -345,11 +348,71 @@ function createConstruct(deps) {
       }
     }
     const existingCtorCell = D.overlayGet(state.heap, objId);
-    const existedBefore = !!existingCtorCell;
+    const preInitRawHeap = D.overlayWithoutReadLog(state.heap);
+    let inRecCtor = false;
+    if (existingCtorCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+      let seenCur = 0;
+      for (let ci = 0; ci < state.callStack.length; ci++) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
+          seenCur++;
+          if (seenCur > 1) { inRecCtor = true; break; }
+        }
+      }
+    }
+    const excludeReg = (!inRecCtor && instr && instr.op === OP.NEW && instr.dest) ? instr.dest : null;
+    let ctorInputsMentionObj = false;
+    if (existingCtorCell) {
+      if (valueMentionsObjId(ctorValue, objId) || valueMentionsObjId(effectiveNewTarget, objId)) {
+        ctorInputsMentionObj = true;
+      } else if (Array.isArray(effectiveArgs)) {
+        for (let ai = 0; ai < effectiveArgs.length; ai++) {
+          if (valueMentionsObjId(effectiveArgs[ai], objId)) { ctorInputsMentionObj = true; break; }
+        }
+      }
+    }
+    let canStrongOverwrite = !existingCtorCell ||
+      (!inRecCtor &&
+       !ctorInputsMentionObj &&
+       !ctx.alloc.escapedObjIds.has(objId) &&
+       !stateRegsMentionObjId(state, objId, excludeReg));
+    if (!canStrongOverwrite && existingCtorCell && !inRecCtor && !ctorInputsMentionObj &&
+        objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
+      canStrongOverwrite = true;
+      if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+      ctx.frame.deadGcObjIds.add(objId);
+    }
+    const freshInitId = objId + '#init';
+    // ECMA-262 §10.2.2 OrdinaryCreateFromConstructor + recency abstraction:
+    // When `objId` already holds a live/escaped previous instance (e.g. a loop
+    // calling `new Ctor(...)` where earlier instances escaped into closures or
+    // collections), construct into a fresh empty `#init` cell so the constructor
+    // sees clean own properties and prototype inheritance (e.g. inherited
+    // `length: 0` instead of a prior instance's `length: 1`), then fold `#init`
+    // back into the summary cell `objId` if `#init` did not escape during construction.
+    const useFreshInit = !!(existingCtorCell && !canStrongOverwrite &&
+      chainEntries.length > 0 && !inRecCtor &&
+      !D.overlayGetRaw(preInitRawHeap, freshInitId));
+    const workObjId = useFreshInit ? freshInitId : objId;
+    const existedBefore = !!(existingCtorCell && !canStrongOverwrite && !useFreshInit);
+    if (useFreshInit) {
+      thisRef = D.objectRef(workObjId, typeName, loc);
+    }
     noteObjectAllocation(ctx, state, objId);
-    let newState = initHeapCell(state, objId, typeName);
-    if (existedBefore && existingCtorCell && !existingCtorCell.isSummary) {
-      newState = replaceHeapCell(newState, objId, Object.freeze(Object.assign({}, existingCtorCell, { isSummary: true })), false);
+    let newState;
+    if (existingCtorCell && canStrongOverwrite) {
+      const emptyBase = {
+        kind: 'object',
+        fields: Object.freeze(Object.create(null)),
+        typeName: typeName || null,
+        origin: null,
+      };
+      if (D.isDomCellKey(objId)) emptyBase.isDomCell = true;
+      newState = replaceHeapCell(state, objId, Object.freeze(emptyBase), false);
+    } else {
+      newState = initHeapCell(state, workObjId, typeName);
+      if (existedBefore && existingCtorCell && !existingCtorCell.isSummary) {
+        newState = replaceHeapCell(newState, objId, Object.freeze(Object.assign({}, existingCtorCell, { isSummary: true })), false);
+      }
     }
 
     // Link `[[Prototype]]` (`cell.proto` / `cell.protos`) on instances of user
@@ -391,11 +454,11 @@ function createConstruct(deps) {
         }
       }
       if (sawProtoOwner && protoSet.size > 0) {
-        const instCell0 = D.overlayGet(newState.heap, objId);
+        const instCell0 = D.overlayGet(newState.heap, workObjId);
         if (instCell0) {
           const nextInst = Object.assign({}, instCell0);
           D.applyProtoSet(nextInst, protoSet, false);
-          newState = replaceHeapCell(newState, objId, Object.freeze(nextInst), existedBefore);
+          newState = replaceHeapCell(newState, workObjId, Object.freeze(nextInst), existedBefore);
         }
       }
     }
@@ -406,7 +469,7 @@ function createConstruct(deps) {
     // `instanceof B` while running `A`'s constructor and private slots.
     if ((classChainCells && classChainCells.length > 0) ||
         (ctorClassChainCells && ctorClassChainCells.length > 0)) {
-      const instCell = D.overlayGet(newState.heap, objId);
+      const instCell = D.overlayGet(newState.heap, workObjId);
       if (instCell) {
         const publicProtoPairs = [
           ['protoFields', 'fields', true],
@@ -461,7 +524,7 @@ function createConstruct(deps) {
           if (protoNonEnum && protoNonEnum.size > 0) extra.nonEnum = D.freezeSet(protoNonEnum);
           if (classChainIds && classChainIds.length > 0) extra.classChain = Object.freeze(classChainIds);
           const updatedCell = D.cellPatchMaps(instCell, anyMapUpdate ? mapUpdates : null, extra);
-          newState = replaceHeapCell(newState, objId, updatedCell, existedBefore);
+          newState = replaceHeapCell(newState, workObjId, updatedCell, existedBefore);
         }
       }
     }
@@ -475,6 +538,79 @@ function createConstruct(deps) {
 
     const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr);
     const callbacksBefore = ctx && ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
+    const promiseBoxesBefore = ctx && ctx.events.promiseResolveBoxes ? ctx.events.promiseResolveBoxes.size : 0;
+    const promiseEpochBefore = (ctx && ctx.epochs && ctx.epochs.promise) || 0;
+    const yieldsBefore = (ctx && Array.isArray(ctx.frame.generatorYields)) ? ctx.frame.generatorYields.length : 0;
+
+    const didWorkObjEscape = (curSt, thrownVal, retVal) => {
+      if (ctx && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length !== callbacksBefore) return true;
+      if (ctx && ctx.events.promiseResolveBoxes && ctx.events.promiseResolveBoxes.size !== promiseBoxesBefore) return true;
+      if (((ctx && ctx.epochs && ctx.epochs.promise) || 0) !== promiseEpochBefore) return true;
+      if (ctx && Array.isArray(ctx.frame.generatorYields) && ctx.frame.generatorYields.length !== yieldsBefore) return true;
+      if (ctx && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) return true;
+      if (ctx && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) return true;
+      if (ctx && ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
+        for (const evVal of ctx.events.dispatchedEvents.values()) {
+          if (valueMentionsObjId(evVal, workObjId)) return true;
+        }
+      }
+      if (ctx && ctx.events.channelMessages && ctx.events.channelMessages.size > 0) {
+        for (const msgList of ctx.events.channelMessages.values()) {
+          for (let mi = 0; mi < msgList.length; mi++) {
+            if (valueMentionsObjId(msgList[mi], workObjId)) return true;
+          }
+        }
+      }
+      if (thrownVal && valueMentionsObjId(thrownVal, workObjId)) return true;
+      if (curSt && curSt.throws) {
+        if (curSt.throws.pending && valueMentionsObjId(curSt.throws.pending, workObjId)) return true;
+        if (curSt.throws.value && valueMentionsObjId(curSt.throws.value, workObjId)) return true;
+      }
+      if (retVal) {
+        for (const rv of D.disjunctVariants(retVal)) {
+          if (!rv) continue;
+          if (rv.kind === D.V.OBJECT && rv.objId === workObjId) {
+            if (rv._promiseBox && rv._promiseBox.objId === workObjId) return true;
+            if (rv.resolutionValue && valueMentionsObjId(rv.resolutionValue, workObjId)) return true;
+            if (rv.rejectionValue && valueMentionsObjId(rv.rejectionValue, workObjId)) return true;
+            if (rv.boundCall) {
+              if (valueMentionsObjId(rv.boundCall.target, workObjId)) return true;
+              if (valueMentionsObjId(rv.boundCall.thisArg, workObjId)) return true;
+              if (Array.isArray(rv.boundCall.args)) {
+                for (let bi = 0; bi < rv.boundCall.args.length; bi++) {
+                  if (valueMentionsObjId(rv.boundCall.args[bi], workObjId)) return true;
+                }
+              }
+            }
+            if (rv.refinedProps && typeof rv.refinedProps === 'object') {
+              for (const pk in rv.refinedProps) {
+                if (pk !== '_epoch' && valueMentionsObjId(rv.refinedProps[pk], workObjId)) return true;
+              }
+            }
+          } else if (valueMentionsObjId(rv, workObjId)) {
+            return true;
+          }
+        }
+      }
+      const rawCurHeap = D.overlayWithoutReadLog(curSt.heap);
+      const delta = D.overlaysDelta(preInitRawHeap, rawCurHeap);
+      for (const dk of delta.keys) {
+        const dc = D.overlayGetRaw(rawCurHeap, dk);
+        if (dc && cellMentionsObjId(dc, workObjId)) return true;
+      }
+      return false;
+    };
+
+    const finalizeFreshInitOnThrow = (curSt, thrownVal) => {
+      if (!useFreshInit) return curSt;
+      if (!didWorkObjEscape(curSt, thrownVal, null)) {
+        const nextHeap = D.overlayDelete(curSt.heap, workObjId);
+        const nextDyn = curSt.dynIdx ? D.invalidateDynIdxForObj(curSt.dynIdx, workObjId) : null;
+        return D.deriveState(curSt, { heap: nextHeap, dynIdx: nextDyn });
+      }
+      noteObjectAllocation(ctx, curSt, workObjId);
+      return curSt;
+    };
   
     let lastExitState = null;
     let lastExitVariants = null;
@@ -771,6 +907,7 @@ function createConstruct(deps) {
               if (parentReadLog !== undefined) th = D.overlayWithReadLog(th, parentReadLog);
               newState = D.withHeap(newState, th);
             }
+            newState = finalizeFreshInitOnThrow(newState, ctorCacheHit.thrownValue);
             newState = markDefiniteThrow(ctx, newState, ctorCacheHit.thrownValue, loc);
             return { state: newState, value: D.bottom() };
           }
@@ -892,11 +1029,11 @@ function createConstruct(deps) {
           ctorReadLog && !ctorReadLog._fullScan &&
           epochCacheTag(postEp, inputsHaveRefProps) === epochKey) {
         let hasShapeSplit = false;
-        if (!existedBefore && !ctorRet && calleeResult.exitVariants && calleeResult.exitVariants.length > 1) {
+        if (!existedBefore && !useFreshInit && !ctorRet && calleeResult.exitVariants && calleeResult.exitVariants.length > 1) {
           let firstSig = null;
           for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
             const vs = calleeResult.exitVariants[vi];
-            const c = vs && vs.heap ? D.overlayGet(vs.heap, objId) : null;
+            const c = vs && vs.heap ? D.overlayGet(vs.heap, workObjId) : null;
             if (!c || !c.fields) { firstSig = null; break; }
             const sig = Object.keys(c.fields).sort().join('\0') + '\x01' +
               (c.maybeAbsentFields && c.maybeAbsentFields.size > 0 ? Array.from(c.maybeAbsentFields).sort().join('\0') : '');
@@ -1022,6 +1159,7 @@ function createConstruct(deps) {
               : rawThrownHeap;
             newState = D.withHeap(newState, nextTh);
           }
+          newState = finalizeFreshInitOnThrow(newState, calleeResult.thrownValue);
           newState = markDefiniteThrow(ctx, newState, calleeResult.thrownValue, loc);
           return { state: newState, value: D.bottom() };
         }
@@ -1083,14 +1221,50 @@ function createConstruct(deps) {
         : effCtorReturn.nonPrimRet;
     }
 
-    // Preserve correlated own-property shapes of freshly constructed, non-escaped
-    // instances across constructor exitVariants (e.g. `{ 0: elem, length: 1 }` vs
-    // `{}` inheriting `length: 0`, or `{ ok: true, value }` vs `{ ok: false, error }`)
-    // by returning a Disjunct of shape-partitioned heap cells rather than smashing
-    // distinct shapes into one cell with `maybeAbsentFields`.
-    if (!existedBefore && resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === objId &&
-        lastExitState && lastExitVariants && lastExitVariants.length > 1 &&
-        !(ctx && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length !== callbacksBefore)) {
+    if (useFreshInit) {
+      if (!didWorkObjEscape(newState, anyThrownVal, resultVal)) {
+        const builtCell = D.overlayGet(newState.heap, workObjId);
+        const curOrigCell = D.overlayGet(newState.heap, objId);
+        const foldedHeap = D.overlayDelete(newState.heap, workObjId);
+        const foldedDyn = newState.dynIdx ? D.invalidateDynIdxForObj(newState.dynIdx, workObjId) : null;
+        newState = D.deriveState(newState, { heap: foldedHeap, dynIdx: foldedDyn });
+        if (builtCell) {
+          const summaryBuilt = builtCell.isSummary
+            ? builtCell
+            : Object.freeze(Object.assign({}, builtCell, { isSummary: true }));
+          const foldedCell = curOrigCell
+            ? D.joinObject(curOrigCell, summaryBuilt, null, null, { typeDB: ctx.typeDB }, D.join)
+            : summaryBuilt;
+          newState = replaceHeapCell(newState, objId, foldedCell, false);
+        }
+        const rewriteFreshRef = (v) => {
+          if (!v || v.kind !== D.V.OBJECT || v.objId !== workObjId) return v;
+          let r = D.objectRef(objId, v.typeName || typeName, v.provenance || loc, v.labels);
+          if (v.assumptionIds && v.assumptionIds.length > 0) r = D.withAssumptionIds(r, v.assumptionIds);
+          if (v.refinedProps) r = Object.freeze(Object.assign({}, r, { refinedProps: v.refinedProps }));
+          return r;
+        };
+        if (resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === workObjId) {
+          resultVal = rewriteFreshRef(resultVal);
+        } else if (resultVal && resultVal.kind === D.V.DISJUNCT && Array.isArray(resultVal.variants)) {
+          let changed = false;
+          const nextVars = resultVal.variants.map((v) => {
+            const nv = rewriteFreshRef(v);
+            if (nv !== v) changed = true;
+            return nv;
+          });
+          if (changed) resultVal = D.disjunct(nextVars, resultVal.provenance || loc);
+        }
+      } else {
+        noteObjectAllocation(ctx, newState, workObjId);
+      }
+    } else if (!existedBefore && resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === objId &&
+        lastExitState && lastExitVariants && lastExitVariants.length > 1) {
+      // Preserve correlated own-property shapes of freshly constructed, non-escaped
+      // instances across constructor exitVariants (e.g. `{ 0: elem, length: 1 }` vs
+      // `{}` inheriting `length: 0`, or `{ ok: true, value }` vs `{ ok: false, error }`)
+      // by returning a Disjunct of shape-partitioned heap cells rather than smashing
+      // distinct shapes into one cell with `maybeAbsentFields`.
       const shapeGroups = new Map();
       let allHaveCell = true;
       for (let vi = 0; vi < lastExitVariants.length; vi++) {
@@ -1105,81 +1279,24 @@ function createConstruct(deps) {
         const prev = shapeGroups.get(sig);
         shapeGroups.set(sig, prev ? D.joinObject(prev, c, null, null, { typeDB: ctx.typeDB }) : c);
       }
-      if (allHaveCell && shapeGroups.size > 1) {
-        let escaped = false;
-        const seenRefs = new Set();
-        const valRefsObj = (rootVal) => {
-          if (!rootVal || seenRefs.has(rootVal)) return false;
-          const stack = [rootVal];
-          while (stack.length > 0) {
-            const v = stack.pop();
-            if (!v || typeof v !== 'object' || seenRefs.has(v)) continue;
-            seenRefs.add(v);
-            if (v.kind === D.V.OBJECT && v.objId === objId) return true;
-            if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-              for (let i = 0; i < v.variants.length; i++) stack.push(v.variants[i]);
-            } else if (v.kind === D.V.CLOSURE) {
-              if (v.fnCell === objId) return true;
-              if (Array.isArray(v.captures)) {
-                for (let i = 0; i < v.captures.length; i++) {
-                  const cap = v.captures[i];
-                  if (!cap) continue;
-                  if (cap.envCellId === objId) return true;
-                  if (cap.envCellIds && cap.envCellIds.has(objId)) return true;
-                  if (cap.value) stack.push(cap.value);
-                }
-              }
-            }
-            if (v.boundCall) {
-              if (v.boundCall.target) stack.push(v.boundCall.target);
-              if (v.boundCall.thisArg) stack.push(v.boundCall.thisArg);
-              if (Array.isArray(v.boundCall.args)) {
-                for (let i = 0; i < v.boundCall.args.length; i++) stack.push(v.boundCall.args[i]);
-              }
-            }
-            if (v.resolutionValue) stack.push(v.resolutionValue);
-            if (v.rejectionValue) stack.push(v.rejectionValue);
-            if (v.refinedProps) {
-              for (const pk in v.refinedProps) stack.push(v.refinedProps[pk]);
-            }
-          }
-          return false;
-        };
-        if (anyThrownVal && valRefsObj(anyThrownVal)) escaped = true;
-        if (!escaped) {
-          const delta = D.overlaysDelta(state.heap, lastExitState.heap);
-          for (const dk of delta.keys) {
-            if (dk === objId) continue;
-            const dc = D.overlayGet(lastExitState.heap, dk);
-            if (!dc) continue;
-            const pids = D.cellProtoIds(dc);
-            for (let pi = 0; pi < pids.length; pi++) {
-              if (pids[pi] === objId) { escaped = true; break; }
-            }
-            if (escaped) break;
-            D.forEachCellValue(dc, (v) => {
-              if (!escaped && valRefsObj(v)) escaped = true;
-            });
-            if (escaped) break;
-          }
+      if (allHaveCell && shapeGroups.size > 1 && !didWorkObjEscape(newState, anyThrownVal, resultVal)) {
+        // Remove the unreferenced unsplit cell so subsequent invocations at the
+        // same call site see `!existedBefore` and continue partitioning by shape.
+        const splitHeap = D.overlayDelete(newState.heap, objId);
+        const splitDyn = newState.dynIdx ? D.invalidateDynIdxForObj(newState.dynIdx, objId) : null;
+        newState = D.deriveState(newState, { heap: splitHeap, dynIdx: splitDyn });
+        const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        const splitRefs = [];
+        for (let gi = 0; gi < sortedGroups.length; gi++) {
+          const groupCell = sortedGroups[gi][1];
+          const splitId = objId + '#s' + gi;
+          noteObjectAllocation(ctx, newState, splitId);
+          const prevSplit = D.overlayGet(newState.heap, splitId);
+          const finalCell = prevSplit ? D.joinObject(prevSplit, groupCell, null, null, { typeDB: ctx.typeDB }) : groupCell;
+          newState = writeHeapCell(newState, splitId, finalCell);
+          splitRefs.push(D.objectRef(splitId, thisRef.typeName, thisRef.provenance, thisRef.labels));
         }
-        if (!escaped) {
-          // Remove the unreferenced unsplit cell so subsequent invocations at the
-          // same call site see `!existedBefore` and continue partitioning by shape.
-          newState = D.withHeap(newState, D.overlayDelete(newState.heap, objId));
-          const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-          const splitRefs = [];
-          for (let gi = 0; gi < sortedGroups.length; gi++) {
-            const groupCell = sortedGroups[gi][1];
-            const splitId = objId + '#s' + gi;
-            noteObjectAllocation(ctx, newState, splitId);
-            const prevSplit = D.overlayGet(newState.heap, splitId);
-            const finalCell = prevSplit ? D.joinObject(prevSplit, groupCell, null, null, { typeDB: ctx.typeDB }) : groupCell;
-            newState = writeHeapCell(newState, splitId, finalCell);
-            splitRefs.push(D.objectRef(splitId, thisRef.typeName, thisRef.provenance, thisRef.labels));
-          }
-          resultVal = D.disjunct(splitRefs, loc);
-        }
+        resultVal = D.disjunct(splitRefs, loc);
       }
     }
     markEscapedArgsValue(ctx, resultVal, true);
