@@ -2414,6 +2414,7 @@ function resolveOuterIdent(ctx, name, loc) {
     return binding.boxed ? emitReadBox(ctx, binding, loc) : binding.reg;
   }
   if (name === 'arguments' && ctx.fn && !ctx.fn.isArrow && ctx.fn !== ctx.module.top) {
+    ctx.fn.usesArguments = true;
     const dest = newRegister(ctx.module);
     emit(ctx.module, ctx.currentBlock, { op: OP.GET_ARGS, dest }, loc);
     return dest;

@@ -1013,12 +1013,22 @@ function witnessToBindings(witness, flow, schema, symbolTable) {
 //     ancestor path (`basePath`), preserving any concrete guard fields solved
 //     by Z3 (e.g. `{"mode":"apply","data":{"__proto__":{"prop":payload}}}`).
 
-function primaryProtoPollutionStep(flow) {
+function primaryProtoPollutionStep(flow, childToParent) {
   const via = (flow && Array.isArray(flow.via)) ? flow.via : null;
   if (!via || via.length === 0) return null;
+  const symDepth = (st) => {
+    if (!st || !st.writeKeySymbol) return 1e9;
+    if (childToParent) {
+      return walkSymbolAncestry(st.writeKeySymbol, childToParent).path.length;
+    }
+    return String(st.writeKeySymbol).split('.').length;
+  };
   let fallback = null;
   let propFallback = null;
-  let ctorFallback = null;
+  let protoBest = null;
+  let protoBestDepth = Infinity;
+  let ctorBest = null;
+  let ctorBestDepth = Infinity;
   for (let i = via.length - 1; i >= 0; i--) {
     const st = via[i];
     if (!st || st.kind !== 'prototype-pollution') continue;
@@ -1027,14 +1037,21 @@ function primaryProtoPollutionStep(flow) {
       if (!propFallback) propFallback = st;
       const kp = Array.isArray(st.keyPath) ? st.keyPath : [];
       if (kp.length === 1 && kp[0] === '__proto__') {
-        return st;
-      }
-      if (!ctorFallback && kp.length === 2 && kp[0] === 'constructor' && kp[1] === 'prototype') {
-        ctorFallback = st;
+        const d = symDepth(st);
+        if (!protoBest || d < protoBestDepth) {
+          protoBest = st;
+          protoBestDepth = d;
+        }
+      } else if (kp.length === 2 && kp[0] === 'constructor' && kp[1] === 'prototype') {
+        const d = symDepth(st);
+        if (!ctorBest || d < ctorBestDepth) {
+          ctorBest = st;
+          ctorBestDepth = d;
+        }
       }
     }
   }
-  return ctorFallback || propFallback || fallback;
+  return protoBest || ctorBest || propFallback || fallback;
 }
 
 function buildProtoKeyChain(pp) {
@@ -1203,16 +1220,16 @@ function describeViaStep(step) {
 }
 
 function shapeProtoPollutionBindings(split, flow, payload, symbolTable, schema, witness) {
-  const pp = primaryProtoPollutionStep(flow);
+  symbolTable = symbolTable || {};
+  schema = schema || {};
+  const childToParent = buildChildToParentMap(schema, symbolTable);
+  const pp = primaryProtoPollutionStep(flow, childToParent);
   const ppKeys = buildProtoKeyChain(pp);
   if (!pp || !ppKeys) {
     return Object.assign({}, split, { viaNote: null });
   }
-  symbolTable = symbolTable || {};
-  schema = schema || {};
   const deliveries = (split.deliveries || []).map((d) => Object.assign({}, d));
   const prerequisites = split.prerequisites || [];
-  const childToParent = buildChildToParentMap(schema, symbolTable);
 
   // Case 1: Separate path-key source (`path.split('.')`, `ptr.split('/').slice(1)`).
   const splitInfo = resolveSplitKeyInfo(pp.writeKeySymbol, symbolTable);
@@ -1340,6 +1357,19 @@ function shapeProtoPollutionBindings(split, flow, payload, symbolTable, schema, 
     while (basePath.length > 0 && basePath[basePath.length - 1] === '0') {
       basePath.pop();
     }
+    const kpPrefix = Array.isArray(pp.keyPath) ? pp.keyPath : [];
+    if (kpPrefix.length > 0 && basePath.length >= kpPrefix.length) {
+      let matchesTail = true;
+      for (let ki = 0; ki < kpPrefix.length; ki++) {
+        if (basePath[basePath.length - kpPrefix.length + ki] !== kpPrefix[ki]) {
+          matchesTail = false;
+          break;
+        }
+      }
+      if (matchesTail) {
+        basePath.length = basePath.length - kpPrefix.length;
+      }
+    }
   }
   const rootMeta = targetRoot ? (symbolTable[targetRoot] || null) : null;
   let targetIdx = -1;
@@ -1396,7 +1426,8 @@ function shapeProtoPollutionBindings(split, flow, payload, symbolTable, schema, 
     for (const sym of Object.keys(witness)) {
       const anc = walkSymbolAncestry(sym, childToParent);
       if (anc.root !== targetRoot || anc.path.length === 0) continue;
-      if (pathStartsWithPrefix(anc.path, basePath) && isSyntheticZeroTail(anc.path, basePath.length)) {
+      if (pathStartsWithPrefix(anc.path, basePath) &&
+          (anc.path.length === basePath.length || isSyntheticZeroTail(anc.path, basePath.length))) {
         continue;
       }
       keptEntries.push({ path: anc.path, value: witness[sym] });

@@ -1677,6 +1677,7 @@ function createClassesModules(hooks) {
     const argsInfo = (!fn.isArrow && ctx._argumentsInfo) ? ctx._argumentsInfo.get(fn._astNode) : null;
     let mappedArgs = null;
     if (argsInfo && argsInfo.referenced) {
+      fn.usesArguments = true;
       const argsReg = newRegister(ctx.module);
       emit(ctx.module, ctx.currentBlock, { op: OP.GET_ARGS, dest: argsReg }, fn.location);
       const frameId = ctx.scope.frames[0].id;

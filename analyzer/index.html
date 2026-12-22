@@ -28,7 +28,7 @@
 <div class="toolbar">
   <button id="openFolder" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
   <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
-  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 294 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
+  <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 295 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
   <select id="demoPreset" class="mode-select" title="Load a curated security analysis example">
     <option value="default" selected>Demo: Full Page</option>
     <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
@@ -327,6 +327,7 @@
       <option value="cve-lodash-41711-zipobjectdeep-proto-pollution">Insecure: lodash 4.17.11 Full Bundle _.zipObjectDeep() Prototype Pollution -&gt; DOM XSS (CVE-2020-8203)</option>
       <option value="cve-deep-defaults-105-proto-pollution">Insecure: deep-defaults 1.0.5 Deep-Defaults Prototype Pollution -&gt; DOM XSS (CVE-2020-28270)</option>
       <option value="cve-shvl-203-regex-bypass-pp">Insecure: shvl 2.0.3 Whole-String Regex Anchor Guard Bypass -&gt; DOM XSS (CVE-2020-28278 Bypass)</option>
+      <option value="cve-lodash-defaultsdeep-460-proto-pollution">Insecure: lodash.defaultsdeep 4.6.0 constructor.prototype Pollution -&gt; DOM XSS (CVE-2019-10744)</option>
     </optgroup>
   </select>
   <button id="resetDemo" class="secondary" title="Restore the selected interactive demo">Reset Demo</button>

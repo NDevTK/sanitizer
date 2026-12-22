@@ -450,8 +450,8 @@ async function analyzeInternal(input, options, moduleCache) {
   const activeSolver = options.solver || Z3;
   const accept = normalizeAcceptSet(options);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
-  const budgetState = createBudgetState(options.budget);
   const profiler = options.profile === true ? createProfiler() : null;
+  const budgetState = createBudgetState(options.budget, profiler);
 
   const files = normalizeInputFiles(input, options);
   const trace = createInitialTrace(files, activeSolver);

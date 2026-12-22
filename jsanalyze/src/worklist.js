@@ -521,7 +521,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut);
+    const merged = D.tryMergeVariantStates(existing, newState, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB);
     if (!merged) continue;
     if (diagOut) { diagOut.reason = null; diagOut.key = null; }
     const mergedPath = D.joinPaths(existing.path, newState.path);
@@ -565,7 +565,7 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
           if (j === activeIdx) continue;
           const peer = list[j];
           if (!peer) continue;
-          const cm = D.tryMergeVariantStates(peer, cur, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs);
+          const cm = D.tryMergeVariantStates(peer, cur, liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps, singleUseReadRegs, entryHeap, ctrlLengthRegs, null, typeDB);
           if (!cm) continue;
           const cPath = D.joinPaths(peer.path, cur.path);
           const cSeen = new Set(peer.assumptionIds);
@@ -658,7 +658,7 @@ function receiverMayBeNonOrdinary(state, recv) {
   return false;
 }
 
-async function analyseFunction(module, fn, initialState, ctx) {
+async function analyseFunction(module, fn, initialState, ctx, opts) {
   if (ctx && !ctx._analyseFunction) ctx._analyseFunction = analyseFunction;
   if (ctx && ctx.budget && checkBudget(ctx.budget, fn, null, false)) {
     return {
@@ -686,10 +686,11 @@ async function analyseFunction(module, fn, initialState, ctx) {
   ctx._walkDepth = depth + 1;
   if (!ctx._fnStack) ctx._fnStack = [];
   if (!ctx._fnActStack) ctx._fnActStack = [];
+  const actId = (opts && opts.actId != null) ? opts.actId : (++ctx._fnActSeq);
   ctx._fnStack.push(fn);
-  ctx._fnActStack.push(++ctx._fnActSeq);
+  ctx._fnActStack.push(actId);
   const prof = (ctx && ctx.profiler) || null;
-  if (prof) profilerEnterFn(prof, fn, depth + 1);
+  if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
   const savedJobKey = ctx._jobKey || null;
   const savedInvalidated = ctx._jobInvalidated || null;
   if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
@@ -697,11 +698,13 @@ async function analyseFunction(module, fn, initialState, ctx) {
   try {
     if (!isCallbackJob) {
       walkRes = await _analyseFunctionBody(module, fn, cfg, initialState, ctx);
+      if (walkRes && typeof walkRes === 'object') walkRes._actId = actId;
       return walkRes;
     }
     const entryState = GEN.enterJob(ctx, initialState);
     const result = await _analyseFunctionBody(module, fn, cfg, entryState, ctx);
     walkRes = GEN.leaveJobResult(ctx, entryState, result);
+    if (walkRes && typeof walkRes === 'object') walkRes._actId = actId;
     return walkRes;
   } finally {
     if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
@@ -1168,7 +1171,22 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   // the branch unambiguously.
   const truthy = D.truthiness(cond);
   if (truthy === true) {
-    enqueue(term.trueTarget, state, blockId);
+    let nextState = state;
+    const condDef = defs && term.cond != null ? defs.get(term.cond) : null;
+    const mayStampBounds = !!(
+      (cond && (cond.kind === D.V.INTERVAL ||
+        (cond.kind === D.V.CONCRETE && typeof cond.value === 'number') ||
+        (cond.kind === D.V.ONE_OF && Array.isArray(cond.values) && cond.values.some(x => typeof x === 'number')))) ||
+      (condDef && condDef.op === OP.BIN_OP &&
+        (condDef.operator === '<' || condDef.operator === '<=' ||
+         condDef.operator === '>' || condDef.operator === '>='))
+    );
+    if (mayStampBounds) {
+      const effFromT = (inState._fromBlock && inState._fromBlock !== '__backedge__') ? inState._fromBlock : null;
+      const refT = refineForBranch(state, term.cond, defs, true, ctx.typeDB, effFromT, cfg.blocks, blockId, ctx);
+      if (refT && !refinementContradicts(state, refT)) nextState = refT;
+    }
+    enqueue(term.trueTarget, nextState, blockId);
     return;
   }
   if (truthy === false) {
@@ -1546,6 +1564,9 @@ function collectFunctionExitSummary(
   // When every exit variant returns a concrete boolean (`true` / `false`),
   // collapse all `true` variants into one and all `false` variants into one so
   // chained predicates (`a || b || c`) always produce at most 2 exit variants.
+  // Preserve strict parameter callability separation (`'obj'` vs `'fn'`) on
+  // small predicates (`<= 2` params, e.g. `typeof x == 'object' || typeof x == 'function'`)
+  // so callable functions and non-callable objects never cross-contaminate.
   if (exitVariants.length > 2) {
     let allBoolConc = true;
     for (let i = 0; i < exitVariantReturns.length; i++) {
@@ -1556,23 +1577,72 @@ function collectFunctionExitSummary(
       }
     }
     if (allBoolConc) {
-      let tState = null;
-      let tRet = null;
-      let fState = null;
-      let fRet = null;
-      for (let i = 0; i < exitVariants.length; i++) {
-        if (exitVariantReturns[i].value === true) {
-          tState = tState ? D.joinStates(tState, exitVariants[i], typeDB) : exitVariants[i];
-          tRet = tRet ? D.join(tRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
-        } else {
-          fState = fState ? D.joinStates(fState, exitVariants[i], typeDB) : exitVariants[i];
-          fRet = fRet ? D.join(fRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
+      let splitParamIdx = -1;
+      if (fn && Array.isArray(fn.params) && fn.params.length >= 1 && fn.params.length <= 2) {
+        for (let pi = 0; pi < fn.params.length; pi++) {
+          if (pi === fn.restParamIndex) continue;
+          const pr = fn.params[pi];
+          let tObj = false, tFn = false, fObj = false, fFn = false;
+          for (let i = 0; i < exitVariants.length; i++) {
+            const ct = D.valueCallabilityTag(D.getReg(exitVariants[i], pr), typeDB);
+            if (!ct) continue;
+            if (exitVariantReturns[i].value === true) {
+              if (ct === 'obj') tObj = true;
+              else if (ct === 'fn') tFn = true;
+            } else {
+              if (ct === 'obj') fObj = true;
+              else if (ct === 'fn') fFn = true;
+            }
+          }
+          if ((tObj && tFn) || (fObj && fFn)) {
+            splitParamIdx = pi;
+            break;
+          }
         }
       }
-      exitVariants.length = 0;
-      exitVariantReturns.length = 0;
-      if (tState) { exitVariants.push(tState); exitVariantReturns.push(tRet); }
-      if (fState) { exitVariants.push(fState); exitVariantReturns.push(fRet); }
+      if (splitParamIdx >= 0) {
+        const pr = fn.params[splitParamIdx];
+        const bucketMap = new Map();
+        const buckets = [];
+        for (let i = 0; i < exitVariants.length; i++) {
+          const bVal = exitVariantReturns[i].value === true ? 'T' : 'F';
+          const ct = D.valueCallabilityTag(D.getReg(exitVariants[i], pr), typeDB);
+          const bk = bVal + ':' + ct;
+          let entry = bucketMap.get(bk);
+          if (!entry) {
+            entry = { st: exitVariants[i], ret: exitVariantReturns[i] };
+            bucketMap.set(bk, entry);
+            buckets.push(entry);
+          } else {
+            entry.st = D.joinStates(entry.st, exitVariants[i], typeDB);
+            entry.ret = D.join(entry.ret, exitVariantReturns[i], typeDB);
+          }
+        }
+        exitVariants.length = 0;
+        exitVariantReturns.length = 0;
+        for (let bi = 0; bi < buckets.length; bi++) {
+          exitVariants.push(buckets[bi].st);
+          exitVariantReturns.push(buckets[bi].ret);
+        }
+      } else {
+        let tState = null;
+        let tRet = null;
+        let fState = null;
+        let fRet = null;
+        for (let i = 0; i < exitVariants.length; i++) {
+          if (exitVariantReturns[i].value === true) {
+            tState = tState ? D.joinStates(tState, exitVariants[i], typeDB) : exitVariants[i];
+            tRet = tRet ? D.join(tRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
+          } else {
+            fState = fState ? D.joinStates(fState, exitVariants[i], typeDB) : exitVariants[i];
+            fRet = fRet ? D.join(fRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
+          }
+        }
+        exitVariants.length = 0;
+        exitVariantReturns.length = 0;
+        if (tState) { exitVariants.push(tState); exitVariantReturns.push(tRet); }
+        if (fState) { exitVariants.push(fState); exitVariantReturns.push(fRet); }
+      }
     }
   }
   // If the function has no explicit Return-terminated block
@@ -2378,6 +2448,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // distinct shapes stay separate so cross-register correlation
   // survives join points.
   const blockVariants = new Map();       // BlockId → Variant[]
+  const takenEdges = new Set();          // `${pred}\0${target}` for executed CFG edges
   // Per-(block, variantIdx) out-state: the state produced after
   // running the block's instructions against that variant's
   // in-state. Used to resolve phis for successors and to collect
@@ -2983,6 +3054,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   function enqueue(blockId, state, fromBlock) {
+    if (fromBlock != null) takenEdges.add(fromBlock + '\0' + blockId);
     const target = cfg.blocks.get(blockId);
     let baked = state;
     if (target && fromBlock != null) {
@@ -3519,6 +3591,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const currentPath = state.path;
     const prevPath = ctx.currentPath;
     const prevBlockId = ctx.currentBlockId;
+    const prevFromBlock = ctx._currentFromBlock;
     const prevInLoopBlock = ctx._inLoopBlock;
     const prevStateIds = ctx._stateAssumptionIds;
     const prevForInKey = ctx._activeForInKey;
@@ -3585,6 +3658,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
     ctx.currentPath = currentPath;
     ctx.currentBlockId = blockId;
+    ctx._currentFromBlock = currentInFromBlock;
     ctx._inLoopBlock = allLoopBlocks.has(blockId);
     ctx._stateAssumptionIds = state.assumptionIds || [];
     ctx._activeForInKey = activeForInKey;
@@ -3751,6 +3825,11 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           ctx._preservedOpaqueDynKey = null;
           const splits = ctx._callSplitStates;
           ctx._callSplitStates = null;
+          if (!dropRefinements && ctx._refinedObj &&
+              ((curState && curState.heap !== prevHeap) ||
+               (splits && splits.some(s => s && s.heap !== prevHeap)))) {
+            dropRefinements = true;
+          }
           if (dropRefinements && (ctx._mutCount || 0) === mutCountBefore) ctx._mutCount = mutCountBefore + 1;
           const postMutated = (ctx._mutSeq || 0) !== mutSeqBefore || (ctx._mutCount || 0) !== mutCountBefore;
           const finalizeStep = (st) => {
@@ -3796,17 +3875,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             }
             return out;
           };
-          if (ctx._instrThrew) {
+          if (splits && splits.length >= 2) {
             ctx._instrThrew = false;
-            curState = finalizeStep(curState);
-            entry.instrThrew = true;
-            if (hasTrailingThrowCheck && ii < instrs.length - 1) {
-              curState = await applyInstruction(ctx, curState, lastInstr);
-              entry.threwRoutedToCheck = true;
-            }
-            entry.state = curState;
-            if (nextActive) nextActive.push(entry);
-          } else if (splits && splits.length >= 2) {
             if (!nextActive) nextActive = activeStates.slice(0, ai);
             for (let si = 0; si < splits.length; si++) {
               let sp = finalizeStep(splits[si]);
@@ -3822,6 +3892,16 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
                 threwRoutedToCheck: routedToCheck,
               });
             }
+          } else if (ctx._instrThrew) {
+            ctx._instrThrew = false;
+            curState = finalizeStep(curState);
+            entry.instrThrew = true;
+            if (hasTrailingThrowCheck && ii < instrs.length - 1) {
+              curState = await applyInstruction(ctx, curState, lastInstr);
+              entry.threwRoutedToCheck = true;
+            }
+            entry.state = curState;
+            if (nextActive) nextActive.push(entry);
           } else {
             entry.state = finalizeStep(curState);
             if (nextActive) nextActive.push(entry);
@@ -3851,6 +3931,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     } finally {
       ctx.currentPath = prevPath;
       ctx.currentBlockId = prevBlockId;
+      ctx._currentFromBlock = prevFromBlock;
       ctx._inLoopBlock = prevInLoopBlock;
       ctx._stateAssumptionIds = prevStateIds;
       ctx._activeForInKey = prevForInKey;
@@ -3944,6 +4025,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     exitVariants,
     exitVariantReturns,
     blockVariants,
+    takenEdges,
     returnValue,
     thrownValue,
     thrownHeap,

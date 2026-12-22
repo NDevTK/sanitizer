@@ -571,6 +571,24 @@ function cellProtoIds(cell) {
 }
 
 function applyProtoSet(target, protoSet, protoUnknown, protoMayHaveAccessors) {
+  // Record when an existing cell loses a custom or unknown [[Prototype]]
+  // (e.g. `Object.setPrototypeOf(o, other)` after `for..in`) so downstream
+  // `forInOf` narrowing never assumes previously inherited keys were absent.
+  const prevProtos = cellProtos(target);
+  const droppedCustomProto =
+    (target.protoUnknown && !protoUnknown) ||
+    prevProtos.some(p =>
+      p !== null &&
+      p !== 'builtin:Object.prototype' &&
+      p !== 'builtin:Array.prototype' &&
+      p !== 'builtin:Function.prototype' &&
+      !(protoSet && protoSet.has(p))
+    );
+  if (droppedCustomProto) {
+    const nextMeta = target.meta ? Object.assign(Object.create(null), target.meta) : Object.create(null);
+    nextMeta.hadProtoReplaced = concrete(true, 'boolean', null);
+    target.meta = Object.freeze(nextMeta);
+  }
   const size = protoSet ? protoSet.size : 0;
   const setUnknownFlags = () => {
     if (protoUnknown) {

@@ -638,6 +638,29 @@ function siteContextSuffix(state, includeRoot) {
       cs += '@p' + parentCs;
     }
   }
+  // Bounded 1-Object-Sensitivity: inside a non-recursive constructor or method
+  // that reads `this` on a single `new`-allocated receiver (`O:n:...`), propagate
+  // at most ONE receiver-origin tag (`@t:<site>`) to nested internal allocations
+  // (`this.__data__ = new Inner()`, `this.__data__ = []`, `r.push([k, v])`) so
+  // distinct instances (`new Stack()` at S1 vs S2) never alias backing cells
+  // while keeping the abstract heap strictly finite.
+  if (!inCallback && top && !top.isRecursive && top.usesThis &&
+      top.thisVal && top.thisVal.kind === D.V.OBJECT &&
+      typeof top.thisVal.objId === 'string' && top.thisVal.objId.startsWith('O:n:')) {
+    const tid = top.thisVal.objId;
+    const tIdx = tid.indexOf('@t:');
+    let ownerTag = null;
+    if (tIdx !== -1) {
+      let end = tid.indexOf('@', tIdx + 3);
+      const til = tid.indexOf('~', tIdx + 3);
+      if (til !== -1 && (end === -1 || til < end)) end = til;
+      ownerTag = end === -1 ? tid.slice(tIdx + 3) : tid.slice(tIdx + 3, end);
+    } else {
+      const m = /^O:n:(i\d+|u\d+)(@c\d+)?/.exec(tid);
+      if (m) ownerTag = m[1] + (m[2] ? '_' + m[2].slice(1) : '');
+    }
+    if (ownerTag) cs += '@t:' + ownerTag;
+  }
   return cs;
 }
 
@@ -676,6 +699,66 @@ function frameHasObjId(frame, id) {
   return false;
 }
 
+function stackHasObjId(callStack, id) {
+  if (!Array.isArray(callStack) || callStack.length === 0) return false;
+  for (let i = callStack.length - 1; i >= 0; i--) {
+    if (frameHasObjId(callStack[i], id)) return true;
+  }
+  return false;
+}
+
+function receiverReachableHasObjId(state, thisVal, targetId) {
+  if (!state || !state.heap || !thisVal || !targetId) return false;
+  const queue = [];
+  const seen = new Set();
+  const pushVal = (v) => {
+    if (!v || typeof v !== 'object') return false;
+    if (v.kind === D.V.OBJECT && v.objId) {
+      if (v.objId === targetId) return true;
+      if (!seen.has(v.objId) && seen.size < 24) {
+        seen.add(v.objId);
+        queue.push(v.objId);
+      }
+      return false;
+    }
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) {
+        if (pushVal(v.variants[i])) return true;
+      }
+    }
+    return false;
+  };
+  if (pushVal(thisVal)) return true;
+  let head = 0;
+  let depthLimit = queue.length;
+  let depth = 0;
+  while (head < queue.length && depth < 3) {
+    const cid = queue[head++];
+    const cell = D.overlayGet(state.heap, cid);
+    if (cell) {
+      if (cell.fields) {
+        for (const fk in cell.fields) {
+          if (pushVal(cell.fields[fk])) return true;
+        }
+      }
+      if (cell.meta) {
+        if (cell.meta.any && pushVal(cell.meta.any)) return true;
+        if (cell.meta.computedWrite && pushVal(cell.meta.computedWrite)) return true;
+      }
+      if (cell.symbols) {
+        for (const sk in cell.symbols) {
+          if (pushVal(cell.symbols[sk])) return true;
+        }
+      }
+    }
+    if (head === depthLimit) {
+      depth++;
+      depthLimit = queue.length;
+    }
+  }
+  return false;
+}
+
 function siteObjId(ctx, state, instr, tag) {
   const site = (instr && instr._id != null)
     ? ('i' + instr._id)
@@ -692,19 +775,34 @@ function siteObjId(ctx, state, instr, tag) {
     if (fk !== null) keySuffix = '#k:' + fk;
   }
   let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);
-  // A freshly allocated JS object/array/instance inside a function call can
-  // never alias an existing object that was already passed into that call as
-  // an argument or `this`. When 1-CFA reuse of a shared helper (e.g. sequential
-  // `merge(defaults, merge(user, {}))`) collides `id` with an incoming arg/`this`,
-  // flip to a bounded 2nd slot (`~1`) so destination and source stay disjoint
-  // without breaking heap finiteness (at most 2 cells per abstract site).
+  // ECMA-262 §10.1.12 / §10.4.2.2: a freshly allocated JS object/array/instance
+  // can never alias an existing object already live in any active call frame on
+  // `state.callStack` (its incoming args/`this`/closure captures) or stored
+  // inside `this`'s backing storage. When 1-CFA reuse collides `id` with a live
+  // stack or receiver-owned object, pick a bounded peer slot (`~1`..`~3`) so
+  // concurrent allocations stay disjoint while keeping the abstract heap finite.
   if (effTag !== 'fn' && effTag !== 'args' && effTag !== 'cc' &&
       effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn' &&
       state && state.callStack && state.callStack.length > 0) {
     const top = state.callStack[state.callStack.length - 1];
-    if (top && !top.isRecursive && frameHasObjId(top, id)) {
+    const checkRecv = !!(top && !top.isRecursive && effTag === 'a' && id.indexOf('@t:') !== -1 && top.usesThis && top.thisVal);
+    if (checkRecv && (frameHasObjId(top, id) || receiverReachableHasObjId(state, top.thisVal, id))) {
+      let picked = id + '~3';
+      for (let slot = 1; slot <= 3; slot++) {
+        const cand = id + '~' + slot;
+        if (!frameHasObjId(top, cand) && !receiverReachableHasObjId(state, top.thisVal, cand)) {
+          picked = cand;
+          break;
+        }
+      }
+      id = picked;
+    } else if (stackHasObjId(state.callStack, id)) {
       const alt = id + '~1';
-      if (!frameHasObjId(top, alt)) id = alt;
+      if (!stackHasObjId(state.callStack, alt)) id = alt;
+    }
+    if (ctx) {
+      if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+      ctx._stackAllocObjIds.add(id);
     }
   }
   return id;
@@ -845,6 +943,165 @@ function stateRegsMentionObjId(state, objId, excludeReg) {
   return false;
 }
 
+function valueMentionsObjId(val, objId) {
+  if (!val || typeof val !== 'object') return false;
+  if (val.kind === D.V.OBJECT) return val.objId === objId;
+  const stack = [val];
+  const seen = new Set();
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (!v || typeof v !== 'object' || seen.has(v)) continue;
+    seen.add(v);
+    if (v.kind === D.V.OBJECT) {
+      if (v.objId === objId) return true;
+    } else if (v.kind === D.V.CLOSURE) {
+      if (v.fnCell === objId) return true;
+      if (Array.isArray(v.captures)) {
+        for (let ci = 0; ci < v.captures.length; ci++) {
+          const cap = v.captures[ci];
+          if (!cap) continue;
+          if (cap.envCellId === objId) return true;
+          if (cap.envCellIds && cap.envCellIds.has(objId)) return true;
+          if (cap.value) stack.push(cap.value);
+        }
+      }
+    } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) stack.push(v.variants[i]);
+    }
+    if (v.boundCall) {
+      if (v.boundCall.target) stack.push(v.boundCall.target);
+      if (v.boundCall.boundThis) stack.push(v.boundCall.boundThis);
+      if (Array.isArray(v.boundCall.boundArgs)) {
+        for (let bi = 0; bi < v.boundCall.boundArgs.length; bi++) stack.push(v.boundCall.boundArgs[bi]);
+      }
+    }
+    if (v.fnCell === objId) return true;
+    if (v.domCell === objId) return true;
+    if (v._promiseBox && v._promiseBox.objId === objId) return true;
+    if (v.resolutionValue) stack.push(v.resolutionValue);
+    if (v.rejectionValue) stack.push(v.rejectionValue);
+    if (v.refinedProps && typeof v.refinedProps === 'object') {
+      for (const pk in v.refinedProps) {
+        if (pk !== '_epoch') stack.push(v.refinedProps[pk]);
+      }
+    }
+  }
+  return false;
+}
+
+function cellMentionsObjId(cell, objId) {
+  if (!cell || typeof cell !== 'object') return false;
+  if (cell.proto === objId) return true;
+  if (cell.protos) {
+    if (typeof cell.protos.has === 'function') {
+      if (cell.protos.has(objId)) return true;
+    } else if (Array.isArray(cell.protos)) {
+      for (let i = 0; i < cell.protos.length; i++) {
+        if (cell.protos[i] === objId) return true;
+      }
+    }
+  }
+  if (Array.isArray(cell.classChain)) {
+    for (let i = 0; i < cell.classChain.length; i++) {
+      if (cell.classChain[i] === objId) return true;
+    }
+  }
+  const maps = D.CELL_VALUE_MAPS;
+  for (let mi = 0; mi < maps.length; mi++) {
+    const m = cell[maps[mi]];
+    if (!m) continue;
+    for (const k in m) {
+      if (valueMentionsObjId(m[k], objId)) return true;
+    }
+  }
+  return false;
+}
+
+// Sound GC-unreachability check: returns true only when `objId` is provably
+// unreachable from current registers, every enclosing caller frame's registers /
+// `this` / arguments / callStack, pending throws, dynIdx entries, generator
+// yields, registered callbacks, opaque JSON escape sets, and every other heap
+// cell in `state.heap`. Used to permit strong-overwrite when a fresh allocation
+// reuses a dead slot instead of joining with unreachable garbage.
+function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
+  if (!ctx || !state || !objId) return false;
+  if (ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.has(objId)) return false;
+  if (ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.has(objId)) return false;
+  if (state.callStack && stackHasObjId(state.callStack, objId)) return false;
+  if (state.regs) {
+    for (const [reg, v] of D.overlayEntries(state.regs)) {
+      if (excludeReg && reg === excludeReg) continue;
+      if (valueMentionsObjId(v, objId)) return false;
+    }
+  }
+  const callerStack = ctx._callerRegsStack;
+  if (Array.isArray(callerStack)) {
+    for (let fi = 0; fi < callerStack.length; fi++) {
+      const fr = callerStack[fi];
+      if (!fr) continue;
+      if (fr.thisVal && valueMentionsObjId(fr.thisVal, objId)) return false;
+      if (Array.isArray(fr.args)) {
+        for (let ai = 0; ai < fr.args.length; ai++) {
+          if (valueMentionsObjId(fr.args[ai], objId)) return false;
+        }
+      }
+      if (fr.regs) {
+        for (const [, v] of D.overlayEntries(fr.regs)) {
+          if (valueMentionsObjId(v, objId)) return false;
+        }
+      }
+    }
+  }
+  if (state.throws) {
+    if (state.throws.pending && valueMentionsObjId(state.throws.pending, objId)) return false;
+    if (state.throws.value && valueMentionsObjId(state.throws.value, objId)) return false;
+  }
+  if (state.dynIdx) {
+    for (const dk in state.dynIdx) {
+      const entry = state.dynIdx[dk];
+      if (!entry) continue;
+      if (entry.val && valueMentionsObjId(entry.val, objId)) return false;
+      if (Array.isArray(entry.objIds) && entry.objIds.indexOf(objId) !== -1) return false;
+      if (Array.isArray(entry.cells) && entry.cells.indexOf(objId) !== -1) return false;
+    }
+  }
+  if (Array.isArray(ctx._currentGeneratorYields) && ctx._currentGeneratorYields.length > 0) {
+    for (let gi = 0; gi < ctx._currentGeneratorYields.length; gi++) {
+      if (valueMentionsObjId(ctx._currentGeneratorYields[gi], objId)) return false;
+    }
+  }
+  const cbs = ctx._registeredCallbacks;
+  if (Array.isArray(cbs) && cbs.length > 0) {
+    for (let ci = 0; ci < cbs.length; ci++) {
+      const cb = cbs[ci];
+      if (!cb) continue;
+      if (cb.thisVal && valueMentionsObjId(cb.thisVal, objId)) return false;
+      if (cb.fnCell === objId) return false;
+      if (Array.isArray(cb.boundArgs)) {
+        for (let bi = 0; bi < cb.boundArgs.length; bi++) {
+          if (valueMentionsObjId(cb.boundArgs[bi], objId)) return false;
+        }
+      }
+      if (Array.isArray(cb.captures)) {
+        for (let ki = 0; ki < cb.captures.length; ki++) {
+          const cap = cb.captures[ki];
+          if (!cap) continue;
+          if (cap.envCellId === objId) return false;
+          if (cap.envCellIds && cap.envCellIds.has(objId)) return false;
+          if (cap.value && valueMentionsObjId(cap.value, objId)) return false;
+        }
+      }
+    }
+  }
+  if (state.heap) {
+    for (const [k, c] of D.overlayEntries(state.heap)) {
+      if (k === objId) continue;
+      if (cellMentionsObjId(c, objId)) return false;
+    }
+  }
+  return true;
+}
+
 function markEscapedArgsValue(ctx, val, onlyInactive) {
   if (!val || !ctx) return;
   markEscapedObjIds(ctx, val);
@@ -950,6 +1207,7 @@ module.exports = {
   getCapturedSlotKeySet,
   siteContextSuffix,
   currentEnvCellId,
+  stackHasObjId,
   siteObjId,
   nextObjId,
   markMayThrow,
@@ -957,6 +1215,12 @@ module.exports = {
   receiverNullishThrowKind,
   markEscapedObjIds,
   stateRegsMentionObjId,
+  isObjIdDeadGarbage,
   markEscapedArgsValue,
   noteObjectAllocation,
+  noteArrayLengthShrunk(ctx) {
+    if (!ctx) return;
+    ctx._arrShrinkEpoch = (ctx._arrShrinkEpoch || 0) + 1;
+    ctx._frameShrunkArrLength = true;
+  },
 };

@@ -194,11 +194,28 @@ function createTypedbCalls(deps) {
     }
     if (v.kind === D.V.OPAQUE) {
       if (v.jsonDecoded) return true;
-      return !!(v.typeName && NON_CALLABLE_OPAQUE_TYPES.has(v.typeName));
+      const tns = (v.typeName || (v.typeNames && v.typeNames.size > 0)) ? D.allTypeNames(v) : null;
+      if (tns && tns.size > 0) {
+        let allNonCallable = true;
+        for (const tn of tns) {
+          if (NON_CALLABLE_OPAQUE_TYPES.has(tn)) continue;
+          if (v.jsonOrProto && tn === 'Object') continue;
+          allNonCallable = false;
+          break;
+        }
+        if (allNonCallable) return true;
+      }
+      return false;
     }
     if (v.kind === D.V.OBJECT && v.objId) {
       if (v.typeName === 'Function' || v.objId.startsWith('fn:') || v.objId === 'builtin:Function.prototype') {
         return false;
+      }
+      // ECMA-262: among built-in prototypes, only Function.prototype has [[Call]].
+      // All other built-in prototypes (Object.prototype, Array.prototype, ...) are
+      // non-callable even before their lazy heap cell is materialized.
+      if (v.objId.startsWith('builtin:') && v.objId.endsWith('.prototype')) {
+        return true;
       }
       const c = state && state.heap ? D.overlayGet(state.heap, v.objId) : null;
       if (!c) return false;
@@ -225,10 +242,24 @@ function createTypedbCalls(deps) {
     return set.has(methodName);
   }
 
+  function valueMayBeMissingMethod(v) {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    if (v.kind === D.V.CONCRETE) return v.value === undefined;
+    if (v.kind === D.V.ONE_OF) return Array.isArray(v.values) && v.values.indexOf(undefined) !== -1;
+    if (v.kind === D.V.OPAQUE) return !!(v.jsonDecoded && !v.typeName);
+    if (v.kind === D.V.DISJUNCT) return Array.isArray(v.variants) && v.variants.some(valueMayBeMissingMethod);
+    return false;
+  }
+
   // Is `callee` precisely known to be a non-function at this call?
   function isDefinitelyNotCallable(ctx, state, instr, callee, thisValue) {
     if (!isNonCallableValue(state, callee)) return false;
-    if (!instr.methodName || !thisValue) return true;
+    // ECMA-262 §7.2.3 (IsCallable) + §13.3.6.1 (EvaluateCall): a definite
+    // non-undefined non-callable value (primitive string/number/boolean/null,
+    // plain Object/Array/KeyList, typed non-callable opaque) always throws
+    // TypeError when invoked; only `undefined` (or an untyped jsonDecoded read)
+    // could reflect an unmodeled built-in/host method on `thisValue`.
+    if (!instr.methodName || !thisValue || !valueMayBeMissingMethod(callee)) return true;
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 0) return false;
     const knownMethod = isKnownTypeDBMethod(ctx && ctx.typeDB, instr.methodName);
@@ -895,6 +926,7 @@ function createTypedbCalls(deps) {
     recordTaintEscape,
     recordCallTaintEscapes,
     unresolvedCalleeReason,
+    isNonCallableValue,
     isDefinitelyNotCallable,
     codeEvaluatorOf,
     noteCodeFromData,

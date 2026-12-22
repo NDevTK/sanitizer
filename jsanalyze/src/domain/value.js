@@ -674,7 +674,7 @@ function refineByTypeCore(value, typeStr, db, negated) {
     return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
   }
   if (value.kind === V.OBJECT) {
-    const t = (value.typeName && value.typeName.startsWith('class:')) ? 'function' : 'object';
+    const t = ((value.typeName && value.typeName.startsWith('class:')) || value.objId === 'builtin:Function.prototype') ? 'function' : 'object';
     return matches(t) ? value : BOTTOM_VALUE;
   }
   if (value.kind === V.KEY_LIST) {
@@ -686,7 +686,7 @@ function refineByTypeCore(value, typeStr, db, negated) {
   if (value.kind === V.INTERVAL)    return matches('number') ? value : BOTTOM_VALUE;
   if (value.kind === V.STR_PATTERN) return matches('string') ? value : BOTTOM_VALUE;
   if (value.kind === V.OPAQUE) {
-    if (value.typeNames && value.typeNames.size > 0) {
+    if (value.typeName && value.typeNames && value.typeNames.size > 0) {
       const tns = allTypeNames(value);
       const kept = [];
       for (const tn of tns) {
@@ -709,6 +709,23 @@ function refineByTypeCore(value, typeStr, db, negated) {
     if (value.jsonOrProto && !negated &&
         (typeStr === 'symbol' || typeStr === 'bigint')) {
       return BOTTOM_VALUE;
+    }
+    if (value.typeNames && value.typeNames.size > 0) {
+      const kept = [];
+      for (const tn of value.typeNames) {
+        const exp = typeNameToTypeof(tn, db);
+        if (!exp || matches(exp)) kept.push(tn);
+      }
+      if (kept.length === 0) return BOTTOM_VALUE;
+      if (kept.length === value.typeNames.size && value.typeName) return value;
+      const copy = Object.assign({}, value, { typeName: kept[0] });
+      delete copy.typeNames;
+      if (kept.every(isPrimitiveTypeName)) {
+        if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+        if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+        if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+      }
+      return kept.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), kept);
     }
     if (!value.typeName && value.objectOrNull) {
       return matches('object') ? value : BOTTOM_VALUE;
@@ -1421,6 +1438,7 @@ function mergeDuplicateVariant(a, b, db, _memo) {
     const pickedType = (aGeneric && !bGeneric) ? b.typeName : (a.typeName || b.typeName);
     if (pickedType === a.typeName && !a.typeNames && !b.typeNames &&
         (a.implicitProtoKey || null) === (b.implicitProtoKey || null) &&
+        (a.valId || null) === (b.valId || null) &&
         facets.labels === (a.labels || EMPTY_LABELS) &&
         sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
         (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
@@ -1596,8 +1614,8 @@ function disjunct(variants, provenance, db, _memo) {
     const isPureSubsumable = (v) => !!(
       v && !v.formula && !v.ownKeyOf && !v.forInOf && !v.inBoundsOf && !v.inBoundsNextOf &&
       !v._protoPath && !v._keySourceSym && !v.singletonKeyId &&
-      !v.refinedProps && !v.implicitProtoKey && !v.hasOwnMeta &&
-      !v.notArray && !v.objectOrNull && !v.notNull &&
+      !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
+      !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
       !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
     );
@@ -1999,6 +2017,53 @@ function disjunct(variants, provenance, db, _memo) {
       if (unique.length === 1) return unique[0];
     }
   }
+  if (unique.length >= 2) {
+    let ibCount = 0;
+    for (let i = 0; i < unique.length; i++) {
+      const v = unique[i];
+      if (v && v.inBoundsOf && v.inBoundsOf.size > 0 && !v.formula &&
+          (v.kind === V.CONCRETE || v.kind === V.ONE_OF || v.kind === V.INTERVAL)) {
+        ibCount++;
+      }
+    }
+    if (ibCount >= 2) {
+      const ibKeyOf = (v) => Array.from(v.inBoundsOf).sort().join('\0');
+      const byIb = new Map();
+      const droppedIb = new Array(unique.length).fill(false);
+      let mergedIb = false;
+      for (let i = 0; i < unique.length; i++) {
+        const v = unique[i];
+        if (!v || !v.inBoundsOf || v.inBoundsOf.size === 0 || v.formula) continue;
+        const isNum = (v.kind === V.CONCRETE && typeof v.value === 'number' && !Number.isNaN(v.value)) ||
+          (v.kind === V.ONE_OF && v.typeName === 'number' && Array.isArray(v.values) && v.values.length > 0) ||
+          v.kind === V.INTERVAL;
+        if (!isNum) continue;
+        const k = ibKeyOf(v);
+        const prevIdx = byIb.get(k);
+        if (prevIdx !== undefined) {
+          unique[prevIdx] = join(unique[prevIdx], v, db, _memo);
+          uniqueKeys[prevIdx] = variantKey(unique[prevIdx]);
+          droppedIb[i] = true;
+          mergedIb = true;
+        } else {
+          byIb.set(k, i);
+        }
+      }
+      if (mergedIb) {
+        let wIdx = 0;
+        for (let i = 0; i < unique.length; i++) {
+          if (!droppedIb[i]) {
+            unique[wIdx] = unique[i];
+            uniqueKeys[wIdx] = uniqueKeys[i];
+            wIdx++;
+          }
+        }
+        unique.length = wIdx;
+        uniqueKeys.length = wIdx;
+        if (unique.length === 1) return unique[0];
+      }
+    }
+  }
 
   let singleLabels = null;
   let unionLabelsSet = null;
@@ -2256,6 +2321,10 @@ function singleVariantKey(v) {
       return 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
     case V.OPAQUE: {
       const base = 'X:' + (v.typeName || '') +
+        (!v.typeName && v.typeNames && v.typeNames.size > 0
+          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+          : '') +
+        (v.symbolName ? ':SYM[' + v.symbolName + ']' : '') +
         (v.entityId ? ':E[' + v.entityId + ']' : '') +
         (v.innerType ? '<' + v.innerType + '>' : '') +
         (v.domCell ? ':D[' + v.domCell + ']' : '') +
@@ -2549,19 +2618,25 @@ function valueFingerprint(root, ignoreAssumptions) {
         const resPart = v.resolutionValue ? ':PR[' + fpOf(v.resolutionValue) + ']' : '';
         const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
         const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
+        const symPart = v.symbolName ? ':SYM[' + v.symbolName + ']' : '';
         const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
-        const jpPart = v.jsonDecoded ? ':JD' : (v.jsonOrProto ? ':JP' : '');
+        const jpPart = v.jsonDecoded
+          ? (v.jsonDepth
+            ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
+            : ':JD')
+          : (v.jsonOrProto ? ':JP' : '');
         const nnPart = v.notNull ? ':NN' : '';
         const oonPart = v.objectOrNull ? ':OON' : '';
         const naPart = v.notArray ? ':NA' : '';
         const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+        const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
         const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
           ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
           : '';
         const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
           ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
           : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + jpPart + nnPart + oonPart + naPart + ipkPart + sePart + nmrPart + idsPart + resPart + rejPart + metaPart + formPart;
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {
@@ -2569,7 +2644,8 @@ function valueFingerprint(root, ignoreAssumptions) {
           ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
           : '';
         const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
-        out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + ipkPart + metaPart;
+        const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
+        out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + ipkPart + vidPart + metaPart;
         break;
       }
       case V.CLOSURE: {
@@ -2649,7 +2725,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !(v.typeNames && v.typeNames.size > 1) &&
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
+    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
     !v.jsonDecoded && !v.jsonOrProto);
 }
 
@@ -2658,7 +2734,7 @@ function isStringPatternOpaque(v) {
     !(v.typeNames && v.typeNames.size > 1) &&
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
+    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
     !v.jsonDecoded && !v.jsonOrProto);
 }
 
@@ -2755,6 +2831,7 @@ function attachWidenKeyAndVia(val, a, b) {
   const mProtoPath = SEMANTIC_FACETS._protoPath.merge(a, b);
   const mKeySrc = SEMANTIC_FACETS._keySourceSym.merge(a, b);
   const mJd = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonDecoded.merge(a, b);
+  const mJDepth = mJd ? SEMANTIC_FACETS.jsonDepth.merge(a, b) : null;
   const mJp = !mJd && val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonOrProto.merge(a, b);
   const mSe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.sliceExcl.merge(a, b);
   const mNmr = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.notMatchRe.merge(a, b);
@@ -2769,6 +2846,7 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mProtoPath) ex._protoPath = mProtoPath;
   if (mKeySrc) ex._keySourceSym = mKeySrc;
   if (mJd) ex.jsonDecoded = true;
+  if (mJDepth !== null) ex.jsonDepth = mJDepth;
   if (mJp) ex.jsonOrProto = true;
   if (mSe) ex.sliceExcl = mSe;
   if (mNmr) ex.notMatchRe = mNmr;
@@ -3089,12 +3167,33 @@ function widen(a, b, db, _memo) {
     }
 
     // Collapse multiple Opaque variants sharing the same structural base.
+    // Preserve up to 8 distinct named Symbol variants (unless an unnamed Symbol
+    // is already present) so well-known symbols like Symbol.hasInstance |
+    // Symbol.iterator do not collapse to unnamed any-Symbol while keeping
+    // widening height strictly finite.
+    let namedSymNames = null;
+    let hasUnnamedSym = false;
+    for (let i = 0; i < otherFinal.length; i++) {
+      const v = otherFinal[i];
+      if (v && v.kind === V.OPAQUE && v.typeName === 'Symbol' &&
+          !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
+        if (v.symbolName) {
+          if (!namedSymNames) namedSymNames = new Set();
+          namedSymNames.add(v.symbolName);
+        } else {
+          hasUnnamedSym = true;
+        }
+      }
+    }
+    const keepDistinctNamedSyms = !!(namedSymNames && !hasUnnamedSym && namedSymNames.size <= 8);
     const opqByBase = new Map();
     let hasDupOpqBase = false;
     for (let i = 0; i < otherFinal.length; i++) {
       const v = otherFinal[i];
       if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
-        const bk = (v.typeName || '') + '\0' + (v.innerType || '') + '\0' +
+        const bk = (v.typeName || '') + '\0' +
+          (keepDistinctNamedSyms && v.typeName === 'Symbol' ? (v.symbolName || '') : '') + '\0' +
+          (v.innerType || '') + '\0' +
           (v.elemTypes || '') + '\0' +
           (v.domCell || '') + '\0' + (v.globalName || '') + '\0' +
           (v.strPattern ? strPatternKey(v.strPattern) : '');
@@ -3520,6 +3619,10 @@ function join(a, b, db, _memo) {
         a.innerType && b.innerType && a.innerType !== b.innerType) {
       return disjunct([a, b], mergeProvenance(a, b));
     }
+    if (a.typeName === 'Symbol' && b.typeName === 'Symbol' &&
+        a.symbolName && b.symbolName && a.symbolName !== b.symbolName) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
     if (a.strPattern && b.strPattern &&
         strPatternKey(a.strPattern) !== strPatternKey(b.strPattern)) {
       return disjunct([a, b], mergeProvenance(a, b));
@@ -3539,11 +3642,34 @@ function join(a, b, db, _memo) {
 
   const hasLabels = mergedLabels.size > 0;
   const attachNumMeta = (val, ids, san) => attachWidenKeyAndVia(attachMeta(val, ids, san), a, b);
+  if ((a.inBoundsOf && a.inBoundsOf.size > 0) !== (b.inBoundsOf && b.inBoundsOf.size > 0)) {
+    const isNegPlain = (v) => {
+      if (!v || (v.inBoundsOf && v.inBoundsOf.size > 0) || (v.inBoundsNextOf && v.inBoundsNextOf.size > 0)) return false;
+      if (v.kind === V.CONCRETE && typeof v.value === 'number' && v.value < 0) return true;
+      if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+          v.values.every(n => typeof n === 'number' && n < 0)) return true;
+      if (v.kind === V.INTERVAL && typeof v.hi === 'number' && v.hi < 0) return true;
+      return false;
+    };
+    const isNonNegInBounds = (v) => {
+      if (!v || !v.inBoundsOf || v.inBoundsOf.size === 0) return false;
+      if (v.kind === V.CONCRETE && typeof v.value === 'number' && v.value >= 0) return true;
+      if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+          v.values.every(n => typeof n === 'number' && n >= 0)) return true;
+      if (v.kind === V.INTERVAL && typeof v.lo === 'number' && v.lo >= 0) return true;
+      return false;
+    };
+    if ((isNegPlain(a) && isNonNegInBounds(b)) || (isNegPlain(b) && isNonNegInBounds(a))) {
+      return disjunct([a, b], mergeProvenance(a, b));
+    }
+  }
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && canonKey(a.value) === canonKey(b.value)) {
     const mergedSan = hasLabels ? mergeSanitizedFor(a, b, db) : null;
     if (mergedLabels === (a.labels || EMPTY_LABELS) &&
         sanitizedForEqual(a.sanitizedFor, hasLabels ? mergedSan : null) &&
         !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
+        !a.ownKeyOf && !b.ownKeyOf && !a.forInOf && !b.forInOf &&
+        !a.execMatchPrefix && !b.execMatchPrefix &&
         (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
       return a;
     }
@@ -3632,6 +3758,7 @@ function join(a, b, db, _memo) {
       const mergedSan = hasLabels ? mergeSanitizedFor(a, b, db) : null;
       if (a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
           (a.implicitProtoKey || null) === (b.implicitProtoKey || null) &&
+          (a.valId || null) === (b.valId || null) &&
           mergedLabels === (a.labels || EMPTY_LABELS) &&
           sanitizedForEqual(a.sanitizedFor, hasLabels ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
@@ -4065,7 +4192,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   const numFacetsLeq = () =>
     SEMANTIC_FACETS.inBoundsOf.leq(a, b) &&
     SEMANTIC_FACETS.inBoundsNextOf.leq(a, b) &&
-    SEMANTIC_FACETS.execMatchPrefix.leq(a, b);
+    SEMANTIC_FACETS.execMatchPrefix.leq(a, b) &&
+    SEMANTIC_FACETS.ownKeyOf.leq(a, b) &&
+    SEMANTIC_FACETS.forInOf.leq(a, b);
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     const av = a.value;
     const bv = b.value;
@@ -4128,7 +4257,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return sanitizedForLeq(a, b, db) && numFacetsLeq();
   }
   if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
-    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern) && sanitizedForLeq(a, b, db);
+    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern) && sanitizedForLeq(a, b, db) && numFacetsLeq();
   }
   const leqChild = (_memo || ignoreAssumptions) ? (x, y, d) => leq(x, y, d, _memo, ignoreAssumptions) : leq;
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
@@ -4165,6 +4294,8 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys) && sanitizedForLeq(a, b, db);
     if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array') &&
         !b.entityId && !b.domCell && !b.globalName &&
+        !b.jsonDecoded && !b.jsonDepth && !b.notArray &&
+        !b.freshRandom && !b.freshExpando && !b.staticDataUrl &&
         (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;
   }
@@ -4175,7 +4306,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     !v.typeName && (!v.typeNames || v.typeNames.size === 0) &&
     !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom &&
+    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
     !v.objectOrNull && !v.notNull && !v.notArray
   );
   const isPrimSubsumingOpaque = (v, primType, allowStrPattern, sub) => !!(
@@ -4184,7 +4315,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     (allowStrPattern || !v.strPattern) &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.freshExpando && !v.freshRandom
+    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom
   );
   if (a.kind === V.CONCRETE && (a.value === null || a.value === undefined) &&
       isUntypedSubsumingOpaque(b, a)) {
@@ -4393,7 +4524,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         !pv.entityId && !pv.domCell && !pv.globalName && !pv.innerType &&
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
         !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf &&
-        !pv.singletonKeyId && !pv.implicitProtoKey && !pv.jsonDecoded && !pv.jsonOrProto) {
+        !pv.singletonKeyId && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
     } else {
       out.push(pv);

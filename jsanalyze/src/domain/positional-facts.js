@@ -984,8 +984,13 @@ function mergePositional(a, b, base, dbArg) {
   if (la && lb) return base;
   const db = dbArg || null;
   if (!la && !lb) {
-    if (!(a && a.sanitizedFor) && !(b && b.sanitizedFor) && !carriesText(a) && !carriesText(b)) return null;
-    return summaryTokens(mergeSummaries(trustedSummary(db, a), trustedSummary(db, b)));
+    if (!(a && a.sanitizedFor) && !(b && b.sanitizedFor) && !carriesText(a) && !carriesText(b)) return base || null;
+    const posToks = summaryTokens(mergeSummaries(trustedSummary(db, a), trustedSummary(db, b)));
+    if (!base || base.size === 0) return posToks;
+    if (!posToks || posToks.size === 0) return base;
+    const merged = new Set(posToks);
+    for (const x of base) merged.add(x);
+    return freeze(merged);
   }
   if (!base) return base;
   const hTok = findPrefixed(base, H_PREFIX);

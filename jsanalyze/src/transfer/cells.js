@@ -101,11 +101,12 @@ function createCells(deps) {
     if (!state._frozen) {
       state.heap.own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
-      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
+      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, existing, finalCell, state.heap);
       return state;
     }
     const newHeap = D.overlaySet(state.heap, objId, finalCell);
-    return D.deriveState(state, { heap: newHeap });
+    const nextDyn = state.dynIdx ? D.invalidateDynIdxForObj(state.dynIdx, objId, existing, finalCell, newHeap) : null;
+    return D.deriveState(state, { heap: newHeap, dynIdx: nextDyn });
   }
 
   function initHeapCell(state, objId, typeName) {
@@ -124,23 +125,26 @@ function createCells(deps) {
 
   function replaceHeapCell(state, objId, cell, weak) {
     if (weak) return writeHeapCell(state, objId, cell, true);
+    const prevCell = D.overlayGet(state.heap, objId);
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
       : cell;
     if (!state._frozen) {
       state.heap.own.set(objId, tagged);
       state.heap._ver = (state.heap._ver || 0) + 1;
-      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
+      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, tagged, state.heap);
       return state;
     }
     const newHeap = D.overlaySet(state.heap, objId, tagged);
-    return D.deriveState(state, { heap: newHeap });
+    const nextDyn = state.dynIdx ? D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, tagged, newHeap) : null;
+    return D.deriveState(state, { heap: newHeap, dynIdx: nextDyn });
   }
 
   function writeHeapMap(state, objId, mapName, key, value) {
-    let cell = (mapName === 'fields' && typeof key === 'string')
+    const prevCell = (mapName === 'fields' && typeof key === 'string')
       ? D.overlayGetField(state.heap, objId, key)
       : D.overlayGet(state.heap, objId);
+    let cell = prevCell;
     if (!cell) {
       const base = {
         kind: 'object',
@@ -155,10 +159,12 @@ function createCells(deps) {
     if (!state._frozen) {
       state.heap.own.set(objId, newCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
-      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId);
+      if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, newCell, state.heap);
       return state;
     }
-    return D.deriveState(state, { heap: D.overlaySet(state.heap, objId, newCell) });
+    const newHeap = D.overlaySet(state.heap, objId, newCell);
+    const nextDyn = state.dynIdx ? D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, newCell, newHeap) : null;
+    return D.deriveState(state, { heap: newHeap, dynIdx: nextDyn });
   }
 
   function writeHeapField(state, objId, field, value) {
@@ -416,6 +422,8 @@ function createCells(deps) {
         keyVal = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), {
           symbolName: k.slice('sym:'.length),
         }));
+      } else if (k.startsWith('jd:')) {
+        keyVal = D.cellMeta(cell, 'jdKey:' + k) || metaKeys || D.opaque([], null, loc);
       } else {
         keyVal = metaKeys || D.opaque([], null, loc);
       }
@@ -424,7 +432,7 @@ function createCells(deps) {
       joinedKeys = joinedKeys ? D.join(joinedKeys, keyVal) : keyVal;
     }
     if (anyVal) {
-      const anyKey = metaKeys || D.opaque([], null, loc);
+      const anyKey = D.cellMeta(cell, 'anyKeys') || metaKeys || D.opaque([], null, loc);
       entries.push({ key: anyKey, val: anyVal, slot: null });
       joinedVals = joinedVals ? D.join(joinedVals, anyVal) : anyVal;
     }
@@ -483,16 +491,22 @@ function createCells(deps) {
     return D.interval(Math.max(1, concCount), items.length, loc, undefined, true);
   }
 
-  function computeMapSize(entries, anyVal, maybeAbsentEntries, loc) {
+  function computeMapSize(entries, anyVal, maybeAbsentEntries, loc, meta) {
     const keys = entries ? Object.keys(entries) : [];
     let mustCount = 0;
+    let hasUnboundedJd = false;
     for (let i = 0; i < keys.length; i++) {
-      if (!(maybeAbsentEntries && maybeAbsentEntries.has(keys[i]))) mustCount++;
+      const k = keys[i];
+      if (k.startsWith('jd:')) {
+        const jdK = meta && hasOwn(meta, 'jdKey:' + k) ? meta['jdKey:' + k] : null;
+        if (!(jdK && typeof jdK.valId === 'string' && jdK.valId)) hasUnboundedJd = true;
+      }
+      if (!(maybeAbsentEntries && maybeAbsentEntries.has(k))) mustCount++;
     }
-    if (!anyVal && mustCount === keys.length) {
+    if (!anyVal && !hasUnboundedJd && mustCount === keys.length) {
       return D.withFormula(D.concrete(mustCount, 'number', loc), SMT.mkConst(mustCount));
     }
-    return D.interval(mustCount, anyVal ? Infinity : keys.length, loc, undefined, true);
+    return D.interval(mustCount, (anyVal || hasUnboundedJd) ? Infinity : keys.length, loc, undefined, true);
   }
 
   function isCallableValue(ctx, v) {

@@ -916,10 +916,13 @@ function createCast(deps) {
       };
       const cellCanEnumSpecial = (c, propName, guardFact) => {
         if (!c || c.kind === 'Proxy' || c.protoUnknown ||
-            D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any')) {
+            D.cellMeta(c, 'opaqueSource') ||
+            (c.kind !== 'Array' && c.kind !== 'array' && D.cellMeta(c, 'any'))) {
           return true;
         }
-        if (c.fields && hasOwn(c.fields, propName) && !(c.nonEnum && c.nonEnum.has(propName))) {
+        if (((c.fields && hasOwn(c.fields, propName)) ||
+             (c.getters && hasOwn(c.getters, propName))) &&
+            !(c.nonEnum && c.nonEnum.has(propName))) {
           return true;
         }
         if (D.cellMeta(c, 'computedWrite')) {
@@ -936,6 +939,7 @@ function createCast(deps) {
         const cellWork = [];
         const srcVars = D.disjunctVariants(src);
         let sawAnyObj = false;
+        let sawJsonArray = false;
         for (let vi = 0; vi < srcVars.length; vi++) {
           const vv = srcVars[vi];
           if (!vv || vv.kind === D.V.BOTTOM) continue;
@@ -946,6 +950,10 @@ function createCast(deps) {
               seenCellIds.add(vv.objId);
               cellWork.push(vv.objId);
             }
+          } else if (vv.kind === D.V.OPAQUE && vv.jsonDecoded && vv.typeName === 'Array' &&
+              !(ctx && ctx._opaqueArrayNonIdxMutated)) {
+            sawAnyObj = true;
+            sawJsonArray = true;
           } else if (!(vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined))) {
             canEnumProto = true;
             canEnumCtor = true;
@@ -958,11 +966,16 @@ function createCast(deps) {
           canEnumPrototype = true;
         }
         const builtinProtos = ['builtin:Object.prototype', 'builtin:Array.prototype', 'builtin:Function.prototype'];
-        let sawNullProtoOnly = cellWork.length > 0;
+        let sawNullProtoOnly = cellWork.length > 0 && !sawJsonArray;
         while (cellWork.length > 0) {
           const cid = cellWork.pop();
           const c = D.overlayGet(state.heap, cid);
           if (!c) {
+            if (cid === 'builtin:Object.prototype' || cid === 'builtin:Array.prototype' ||
+                cid === 'builtin:Function.prototype') {
+              if (cid !== 'builtin:Object.prototype') sawNullProtoOnly = false;
+              continue;
+            }
             sawNullProtoOnly = false;
             canEnumProto = true;
             canEnumCtor = true;
@@ -1019,14 +1032,31 @@ function createCast(deps) {
           v && v.kind !== D.V.BOTTOM &&
           !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
         );
-        if (nonNullVars.length === 1) {
-          const sv = nonNullVars[0];
-          const sc = (sv.kind === D.V.OBJECT && sv.objId && state && state.heap)
-            ? D.overlayGet(state.heap, sv.objId) : null;
-          if (!sc || sc.kind !== 'Proxy') {
+        if (nonNullVars.length >= 1) {
+          const allNonProxyForIn = nonNullVars.every((sv) => {
+            if (sv.kind === D.V.OBJECT && sv.objId) {
+              const sc = (state && state.heap) ? D.overlayGet(state.heap, sv.objId) : null;
+              return !sc || sc.kind !== 'Proxy';
+            }
+            if (sv.kind === D.V.CONCRETE || sv.kind === D.V.ONE_OF ||
+                sv.kind === D.V.INTERVAL || sv.kind === D.V.STR_PATTERN) return true;
+            if (sv.kind === D.V.OPAQUE) {
+              if (sv.typeName === 'String' || sv.typeName === 'Number' ||
+                  sv.typeName === 'Boolean' || sv.typeName === 'Symbol' ||
+                  sv.typeName === 'BigInt') return true;
+              return !!(sv.jsonDecoded && !(ctx && ctx._opaqueMetaMutated));
+            }
+            return false;
+          });
+          if (allNonProxyForIn) {
             const ids = [];
-            if (sv.kind === D.V.OBJECT && sv.objId && (!sc || !sc.isSummary)) {
-              ids.push(sv.objId);
+            if (nonNullVars.length === 1) {
+              const sv = nonNullVars[0];
+              const sc = (sv.kind === D.V.OBJECT && sv.objId && state && state.heap)
+                ? D.overlayGet(state.heap, sv.objId) : null;
+              if (sv.kind === D.V.OBJECT && sv.objId && (!sc || !sc.isSummary)) {
+                ids.push(sv.objId);
+              }
             }
             if (resolveOwnKeyRefToken && instr && instr.source != null) {
               const refTok = resolveOwnKeyRefToken(ctx, state, instr.source, true);

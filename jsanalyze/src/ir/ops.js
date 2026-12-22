@@ -172,6 +172,8 @@ function createFunction(module, name, paramNames) {
     isGenerator: false,
     isAsync: false,
     isArrow: false,
+    usesArguments: false,
+    hasDirectEval: false,
     hasExplicitSuper: false,
     _superBindingName: null,
     _funcInstrs: [],

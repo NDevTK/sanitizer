@@ -12,6 +12,8 @@ const { createObjectBuiltins } = require('./builtins/object.js');
 const { createCollectionBuiltins } = require('./builtins/collections.js');
 const { createWebBuiltins } = require('./builtins/web.js');
 const { createStringRegexpBuiltins } = require('./builtins/string-regexp.js');
+const { getFunctionById } = require('./primitives.js');
+const { refineClosureCellIfRead } = require('../worklist/refine.js');
 
 function decodeBase64Strict(raw) { return SMT.decodeBase64Latin1(raw); }
 function encodeBase64Latin1(raw) { return SMT.encodeBase64Latin1(raw); }
@@ -325,13 +327,19 @@ function createBuiltins(deps) {
       // alias both arms onto the same mutable state object.
       const okBase = D.freezeState(outState || state);
       const errBase = D.freezeState(throwOutState || state);
+      const curFn = (ctx && ctx.module && ctx._currentFnId)
+        ? getFunctionById(ctx.module, ctx._currentFnId)
+        : null;
+      const callerDefs = curFn && curFn._defs;
       let okSt = D.setDefiniteThrow(okBase, false);
       if (D.getReg(okSt, instr.thisArg) === thisValue && narrowedOk && narrowedOk !== thisValue) {
         okSt = D.refineReg(okSt, instr.thisArg, narrowedOk);
+        if (callerDefs) okSt = refineClosureCellIfRead(okSt, callerDefs, instr.thisArg, narrowedOk);
       }
       let errSt = errBase;
       if (D.getReg(errSt, instr.thisArg) === thisValue && narrowedErr && narrowedErr !== thisValue) {
         errSt = D.refineReg(errSt, instr.thisArg, narrowedErr);
+        if (callerDefs) errSt = refineClosureCellIfRead(errSt, callerDefs, instr.thisArg, narrowedErr);
       }
       return Object.assign({}, baseRes, {
         splitOutputs: [

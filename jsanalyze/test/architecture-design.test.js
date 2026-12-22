@@ -11499,8 +11499,281 @@ const tests = [
         'refineByConcreteAllowlist on (seg in cur) must NOT re-introduce excluded __proto__/constructor/prototype keys');
     },
   },
+  {
+    name: 'design 81: D95 ECMA-262 lattice/proto/shrink/valId/dead-param/readLog soundness & upgraded profiler API',
+    async fn() {
+      const api = require('../src/index.js');
+      const D = require('../src/domain.js');
+
+      // 1. Lattice soundness: undefined ⊑ O:?:JD, must-flags / inBoundsOf vs -1 sentinel join
+      const jdTop = D.opaque([], null, null, D.EMPTY_LABELS, null, { jsonDecoded: true });
+      const cUndef = D.concrete(undefined);
+      assert(D.leq(cUndef, jdTop), 'undefined must be <= untyped jsonDecoded opaque');
+      const idxInB = Object.freeze(Object.assign({}, D.interval(0, 3, true), { inBoundsOf: D.freezeSet(['arr1@se:0']) }));
+      const neg1 = D.concrete(-1);
+      const joinedIdx = D.join(idxInB, neg1);
+      assert(D.leq(neg1, joinedIdx) && D.leq(idxInB, joinedIdx),
+        'join of inBoundsOf index and -1 sentinel must subsume both inputs');
+      assert(!joinedIdx.inBoundsOf || joinedIdx.inBoundsOf.size === 0,
+        'join with -1 sentinel must drop must-in-bounds facet');
+
+      // 2. ECMA-262 §20.1.3.6 Object.prototype.toString narrowing + adversarial @@toStringTag
+      const rToStrNarrow = await api.analyze(`
+        const x = JSON.parse(new URLSearchParams(location.search).get('cfg') || '{}');
+        if (Object.prototype.toString.call(x) === '[object Object]') {
+          if (Array.isArray(x)) document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rToStrNarrow.taintFlows.length, 0,
+        'Object.prototype.toString.call(x) === "[object Object]" on clean JSON value must exclude Array');
+
+      const rToStrTagAdv = await api.analyze(`
+        const arr = [];
+        arr[Symbol.toStringTag] = 'Object';
+        if (Object.prototype.toString.call(arr) === '[object Object]') {
+          if (Array.isArray(arr)) document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rToStrTagAdv.taintFlows.length >= 1,
+        'adversarial @@toStringTag on Array must keep Array.isArray(arr) reachable');
+
+      // 3. Built-in prototype method exclusion / stableProps + adversarial prototype tamper
+      const rProtoMethodTamperAdv = await api.analyze(`
+        Object.prototype.toString = undefined;
+        try {
+          ({}).toString();
+        } catch (e) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rProtoMethodTamperAdv.taintFlows.length >= 1,
+        'tampering Object.prototype.toString = undefined must keep TypeError catch reachable');
+
+      // 4. ECMA-262 §10.1.2.1 prototype cycle detection & SameValue no-op on __proto__
+      const rProtoCycle = await api.analyze(`
+        const a = {};
+        const b = Object.create(a);
+        try {
+          a.__proto__ = b;
+        } catch (e) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rProtoCycle.taintFlows.length >= 1,
+        'ECMA-262 §10.1.2.1 cyclic __proto__ assignment must throw TypeError');
+
+      const rProtoSameValNoop = await api.analyze(`
+        const p = { safe: 'ok' };
+        const o = Object.create(p);
+        Object.preventExtensions(o);
+        o.__proto__ = p; // SameValue no-op must succeed even on non-extensible object
+        document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rProtoSameValNoop.taintFlows.length >= 1,
+        'SameValue __proto__ assignment on non-extensible object must be a no-op (not definite throw)');
+
+      // 5. ECMA-262 §10.1.8.1 Array prototype meta.any isolation & custom prototype constructor BFS
+      const rArrCtorBfs = await api.analyze(`
+        const a = [location.hash];
+        const b = new a.constructor(0);
+        if (Array.isArray(b) && b.length === 0) {
+          document.body.innerHTML = b[0] || '';
+        }
+      `, { z3: false });
+      assertEqual(rArrCtorBfs.taintFlows.length, 0,
+        'Array.constructor must resolve to GlobalArrayCtor rather than indexed meta.any taint');
+
+      // 6. Shrink-epoch inBoundsOf tracking, pop() OneOf length, splice() finite bounds, -1 sentinel
+      const rShrinkPop = await api.analyze(`
+        const arr = [location.hash, 'safe'];
+        const i = Math.random() > 0.5 ? 0 : 1;
+        if (i < arr.length) {
+          arr.pop();
+          if (arr[i] === undefined) {
+            document.body.innerHTML = location.hash;
+          }
+        }
+      `, { z3: false });
+      assert(rShrinkPop.taintFlows.length >= 1,
+        'arr.pop() must invalidate prior inBoundsOf so arr[1] === undefined stays reachable');
+
+      const rSpliceFinite = await api.analyze(`
+        const xs = ['a', 'b', 'c'];
+        const idx = xs.indexOf(location.hash);
+        if (idx !== -1) {
+          xs.splice(idx, 1);
+          if (xs.length === 2) document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rSpliceFinite.taintFlows.length >= 1,
+        'splice() on finite array must preserve exact post-splice length bound');
+
+      // 7. JSON_DEPTH_MAX = 5 acyclicity + adversarial cyclic plain object
+      const rJsonDepth5 = await api.analyze(`
+        const j = JSON.parse(new URLSearchParams(location.search).get('j') || '{}');
+        const v = j.a.b.c.d.e;
+        if (v === j) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rJsonDepth5.taintFlows.length, 0,
+        'clean reviver-free JSON.parse tree up to depth 5 must remain acyclic (j.a.b.c.d.e !== j)');
+
+      const rCyclicObjAdv = await api.analyze(`
+        const c = {};
+        c.self = c;
+        if (c.self === c) document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rCyclicObjAdv.taintFlows.length >= 1,
+        'adversarial cyclic plain object c.self === c MUST remain reachable');
+
+      // 8. Untyped opaque valId minting + adversarial NaN === NaN soundness
+      const rOpaqueValId = await api.analyze(`
+        function stackMatch(x) {
+          if (typeof x !== 'object' || x === null) return;
+          const entries = [[x, 'ok']];
+          if (entries[0][0] === x) {
+            entries.pop();
+          }
+          if (entries.length > 0) document.body.innerHTML = location.hash;
+        }
+        stackMatch(JSON.parse(new URLSearchParams(location.search).get('v') || 'null'));
+      `, { z3: false });
+      assertEqual(rOpaqueValId.taintFlows.length, 0,
+        'untyped opaque param narrowed to non-null Object must mint valId and prove x === x');
+
+      const rNaNValIdAdv = await api.analyze(`
+        function eqSelf(x) {
+          if (x !== x) document.body.innerHTML = location.hash;
+        }
+        eqSelf(Number(new URLSearchParams(location.search).get('n')));
+      `, { z3: false });
+      assert(rNaNValIdAdv.taintFlows.length >= 1,
+        'adversarial NaN !== NaN MUST stay reachable (valId must never fold NaN === NaN to true)');
+
+      // 9. ECMA-262 §7.2.3 non-undefined non-callable definite TypeError
+      const rNonCallableThrow = await api.analyze(`
+        const bad = Math.random() > 0.5 ? '' : {};
+        try {
+          bad();
+          document.body.innerHTML = location.hash;
+        } catch (e) {}
+      `, { z3: false });
+      assertEqual(rNonCallableThrow.taintFlows.length, 0,
+        'calling definite non-callable string/object must definitely throw TypeError');
+
+      // 10. Enumerable special-key receiver narrowing + adversarial setPrototypeOf & defineProperty
+      const rEnumProtoNarrow = await api.analyze(`
+        const obj = Math.random() > 0.5 ? { safe: 1 } : Object.create(null);
+        for (const k in obj) {
+          if (k === '__proto__') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rEnumProtoNarrow.taintFlows.length, 0,
+        'for..in over clean plain/null-proto objects must never yield enumerable "__proto__"');
+
+      const rEnumDefPropAdv = await api.analyze(`
+        const obj = {};
+        Object.defineProperty(obj, '__proto__', { value: 1, enumerable: true, configurable: true });
+        for (const k in obj) {
+          if (k === '__proto__') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rEnumDefPropAdv.taintFlows.length >= 1,
+        'adversarial enumerable own "__proto__" via Object.defineProperty MUST stay reachable');
+
+      const rEnumSetProtoAdv = await api.analyze(`
+        const proto = Object.defineProperty({}, '__proto__', { value: 1, enumerable: true });
+        const obj = {};
+        Object.setPrototypeOf(obj, proto);
+        for (const k in obj) {
+          if (k === '__proto__') document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rEnumSetProtoAdv.taintFlows.length >= 1,
+        'adversarial Object.setPrototypeOf with enumerable "__proto__" on proto MUST stay reachable');
+
+      // 11. Recursive dead non-escaping freshEnvSnapshot drop + adversarial recursive closure escape
+      const rRecClosEscapeAdv = await api.analyze(`
+        const cbs = [];
+        function rec(n, v) {
+          const captured = v;
+          cbs.push(() => captured);
+          if (n > 0) rec(n - 1, 'safe');
+        }
+        rec(1, location.hash);
+        document.body.innerHTML = cbs[0]();
+      `, { z3: false });
+      assert(rRecClosEscapeAdv.taintFlows.length >= 1,
+        'escaping closure captured inside recursive activation MUST retain live captured slot value');
+
+      // 12. Static/dynamic edge-aware dead-param masking (unboxed capture & takenEdges) + adversarial arguments[i]
+      const rEdgeDeadParam = await api.analyze(`
+        function makeRunner(flag) {
+          return function run(v, idx) {
+            if (flag) {
+              idx = v;
+            }
+            return idx;
+          };
+        }
+        const r = makeRunner([1]);
+        const a = r('ok', location.hash);
+        const b = r('ok', location.search);
+        document.body.innerHTML = a + b;
+      `, { z3: false, profile: true });
+      assertEqual(rEdgeDeadParam.taintFlows.length, 0,
+        'unboxed truthy capture branch must statically mask overwritten param idx on both calls');
+
+      const rArgsUsedAdv = await api.analyze(`
+        function sneaky(a, b) {
+          return arguments[1];
+        }
+        const safe = sneaky('x', 'clean');
+        const bad = sneaky('x', location.hash);
+        document.body.innerHTML = bad;
+      `, { z3: false });
+      assert(rArgsUsedAdv.taintFlows.length >= 1,
+        'adversarial arguments[1] access MUST disable dead-param masking and preserve taint');
+
+      // 13. Upgraded profile: true diagnostics API (hitKinds, callEdges, recNonCutoffReasons, timeoutStack, sample diffs)
+      const rProf = await api.analyze(`
+        function eq(a, b) { return a === b; }
+        function leaf(o) { return eq(o, o) ? o.v : ''; }
+        const o1 = { v: 'a' };
+        const o2 = { v: 'b' };
+        leaf(o1);
+        leaf(o1);
+        o2.extra = 1;
+        leaf(o2);
+      `, { z3: false, profile: true });
+      const st = rProf.stats;
+      assert(st && st.worklist && typeof st.worklist.summaryHitKinds === 'object',
+        'profile: true must expose stats.worklist.summaryHitKinds');
+      assert(st.worklist.recNonCutoffReasons && typeof st.worklist.recNonCutoffReasons === 'object',
+        'profile: true must expose stats.worklist.recNonCutoffReasons');
+      assert(Array.isArray(st.callEdges) && st.callEdges.length >= 1,
+        'profile: true must expose caller->callee stats.callEdges');
+      const eqSpot = st.hotspots.find(h => h.name === 'eq');
+      assert(eqSpot && eqSpot.hitKinds && eqSpot.callers && Object.keys(eqSpot.callers).length >= 1,
+        'hotspots must expose per-fn hitKinds and callers');
+      assert(!eqSpot.missReasons.heapCellDiff,
+        'pure reference-equality eq(a, b) must not log spurious heapCellDiff misses from post-walk readLog pollution');
+
+      const rTimeoutProf = await api.analyze(`
+        function spin(x) {
+          let s = 0;
+          for (let i = 0; i < 1000; i++) s += x.charCodeAt(i % 4);
+          return s;
+        }
+        spin(location.hash);
+      `, { z3: false, profile: true, budget: { worklistSteps: 5 } });
+      assert(rTimeoutProf.partial === true && rTimeoutProf.stats && Array.isArray(rTimeoutProf.stats.worklist.timeoutStack) &&
+        rTimeoutProf.stats.worklist.timeoutStack.length >= 1,
+        'budget abort with profile: true must snapshot active frames in stats.worklist.timeoutStack');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 
 

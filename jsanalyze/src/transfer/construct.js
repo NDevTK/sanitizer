@@ -12,7 +12,7 @@ const TDB = require('../typedb.js');
 const { REASONS } = require('../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
 const { getFunctionById, markEscapedArgsValue, noteObjectAllocation } = require('./primitives.js');
-const { snapshotEpochs, epochCacheTag } = require('./effects.js');
+const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
 const { checkBudget, profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 
 // WeakMap metadata attached to expanded argument arrays produced by
@@ -139,7 +139,7 @@ function createConstruct(deps) {
     inspectArrayCell, allocArrayFromValues,
     siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
-    recordCallTaintEscapes, unresolvedCalleeReason, replaceHeapCell,
+    recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell,
     writeHeapCell, initHeapCell, noteCodeFromData, materializeCustomIterable,
     coerceObjectToPrimitive, coerceTypedArrayWriteVal,
   } = deps;
@@ -248,7 +248,8 @@ function createConstruct(deps) {
         }
         const cv = ctorValue.variants[vi];
         if (!cv || cv.kind === D.V.BOTTOM) continue;
-        if (cv.kind === D.V.CONCRETE || cv.kind === D.V.ONE_OF || cv.kind === D.V.INTERVAL) {
+        if (isNonCallableValue(state, cv) ||
+            (cv.kind === D.V.OBJECT && cv.objId === 'builtin:Function.prototype')) {
           anyThrew = true;
           const thSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
           outState = outState ? D.joinStates(outState, thSt, ctx.typeDB) : thSt;
@@ -275,8 +276,8 @@ function createConstruct(deps) {
       }
       return { state, value: D.opaque([], 'Object', loc) };
     }
-    if (ctorValue && (ctorValue.kind === D.V.CONCRETE || ctorValue.kind === D.V.ONE_OF ||
-        ctorValue.kind === D.V.INTERVAL)) {
+    if (ctorValue && (isNonCallableValue(state, ctorValue) ||
+        (ctorValue.kind === D.V.OBJECT && ctorValue.objId === 'builtin:Function.prototype'))) {
       state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
       return { state, value: D.bottom() };
     }
@@ -705,7 +706,15 @@ function createConstruct(deps) {
           out = v;
         } else if (v.kind === D.V.OPAQUE && !v.typeName && (v.jsonDecoded || v.jsonOrProto)) {
           const base = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
-          out = Object.freeze(Object.assign({}, base, v.jsonDecoded ? { jsonDecoded: true } : { jsonOrProto: true }));
+          if (v.jsonDecoded) {
+            out = Object.freeze(Object.assign({}, base, { jsonDecoded: true }));
+          } else if (!v.typeNames || v.typeNames.size === 0 || v.typeNames.has('Function')) {
+            const objJp = Object.freeze(Object.assign({}, base, { jsonOrProto: true }));
+            const fnJp = Object.freeze(Object.assign({}, D.opaque(v.assumptionIds || [], 'Function', loc, v.labels), { jsonOrProto: true }));
+            out = D.disjunct([objJp, fnJp], loc);
+          } else {
+            out = Object.freeze(Object.assign({}, base, { jsonOrProto: true }));
+          }
         } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
           let oneAcc = null;
           let seenStr = false, seenNum = false, seenBool = false, seenNullish = false, seenOther = false;
@@ -987,6 +996,7 @@ function createConstruct(deps) {
               }
             } else {
               meta.any = meta.any ? D.join(meta.any, ev) : ev;
+              meta.anyKeys = meta.anyKeys ? D.join(meta.anyKeys, kv) : kv;
             }
           }
           if (allBadKey && !isMaybe) definiteThrow = true;
@@ -1005,6 +1015,8 @@ function createConstruct(deps) {
           }
         } else {
           meta.any = meta.any ? D.join(meta.any, ev) : ev;
+          const ak = ek || D.top(loc);
+          meta.anyKeys = meta.anyKeys ? D.join(meta.anyKeys, ak) : ak;
         }
         if (ek) meta.keys = meta.keys ? D.join(meta.keys, ek) : ek;
       };
@@ -1037,6 +1049,7 @@ function createConstruct(deps) {
             if (reached.labels.size > 0 || (pv && pv.kind !== D.V.CONCRETE)) {
               const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
               meta.any = meta.any ? D.join(meta.any, unk) : unk;
+              meta.anyKeys = D.top(loc);
             }
             continue;
           }
@@ -1098,10 +1111,14 @@ function createConstruct(deps) {
           if (web.hasTainted) {
             const tv = D.opaque(web.chainIds, 'String', loc, web.taintedLabels);
             meta.any = meta.any ? D.join(meta.any, tv) : tv;
+            meta.anyKeys = meta.anyKeys ? D.join(meta.anyKeys, tv) : tv;
             meta.keys = meta.keys ? D.join(meta.keys, tv) : tv;
           }
           const wcAny = wc ? D.cellMeta(wc, 'any') : null;
-          if (wcAny) meta.any = meta.any ? D.join(meta.any, wcAny) : wcAny;
+          if (wcAny) {
+            meta.any = meta.any ? D.join(meta.any, wcAny) : wcAny;
+            meta.anyKeys = D.top(loc);
+          }
           continue;
         }
         if (iv.kind === D.V.OBJECT && iv.objId) {
@@ -1109,7 +1126,7 @@ function createConstruct(deps) {
           if (ic && ic.kind === 'Map') {
             if (ic.entries) {
               for (const k in ic.entries) {
-                if (isWeak && !k.startsWith('obj:') && !k.startsWith('fn:') && !k.startsWith('sym:')) {
+                if (isWeak && !k.startsWith('obj:') && !k.startsWith('fn:') && !k.startsWith('sym:') && !k.startsWith('jd:')) {
                   state = markMayThrow(state);
                   if (!multiInit && !(ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k))) {
                     definiteThrow = true;
@@ -1117,6 +1134,10 @@ function createConstruct(deps) {
                   continue;
                 }
                 entries[k] = entries[k] ? D.join(entries[k], ic.entries[k]) : ic.entries[k];
+                if (k.startsWith('jd:')) {
+                  const jdk = D.cellMeta(ic, 'jdKey:' + k);
+                  if (jdk) meta['jdKey:' + k] = meta['jdKey:' + k] ? D.join(meta['jdKey:' + k], jdk) : jdk;
+                }
                 if (multiInit || (ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k))) {
                   if (!maybeAbsent) maybeAbsent = new Set();
                   maybeAbsent.add(k);
@@ -1124,9 +1145,12 @@ function createConstruct(deps) {
               }
             }
             const icAny = D.cellMeta(ic, 'any');
+            const icAnyKeys = D.cellMeta(ic, 'anyKeys');
             const icKeys = D.cellMeta(ic, 'keys');
             if (icAny) {
               meta.any = meta.any ? D.join(meta.any, icAny) : icAny;
+              const ak = icAnyKeys || D.top(loc);
+              meta.anyKeys = meta.anyKeys ? D.join(meta.anyKeys, ak) : ak;
               if (isWeak) state = markMayThrow(state);
             }
             if (icKeys) meta.keys = meta.keys ? D.join(meta.keys, icKeys) : icKeys;
@@ -1140,7 +1164,10 @@ function createConstruct(deps) {
             if (arrAny) absorbPairValue(arrAny, true);
             if (D.cellMeta(ic, 'widened') || inspectArrayCell(ic).exactLen === null) {
               state = markMayThrow(state);
-              if (!meta.any) meta.any = D.opaque([], null, loc);
+              if (!meta.any) {
+                meta.any = D.opaque([], null, loc);
+                meta.anyKeys = D.top(loc);
+              }
             }
           } else if (ic && (isSetCell(iv, ic) || isGeneratorCell(iv, ic))) {
             const se = collectSetElements(ic);
@@ -1149,7 +1176,10 @@ function createConstruct(deps) {
             }
             if (!se.exact) {
               state = markMayThrow(state);
-              if (!meta.any) meta.any = D.opaque([], null, loc);
+              if (!meta.any) {
+                meta.any = D.opaque([], null, loc);
+                meta.anyKeys = D.top(loc);
+              }
             }
           } else if (ic) {
             const customIt = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
@@ -1160,7 +1190,10 @@ function createConstruct(deps) {
               }
               if (!customIt.exact) {
                 state = markMayThrow(state);
-                if (!meta.any) meta.any = D.opaque([], null, loc);
+                if (!meta.any) {
+                  meta.any = D.opaque([], null, loc);
+                  meta.anyKeys = D.top(loc);
+                }
               }
             } else if (ic.fields) {
               state = markMayThrow(state);
@@ -1174,6 +1207,7 @@ function createConstruct(deps) {
           const reached = collectReachableHeapTaint(state, [iv]);
           const unk = D.opaque(reached.chainIds, null, loc, reached.labels);
           meta.any = meta.any ? D.join(meta.any, unk) : unk;
+          meta.anyKeys = D.top(loc);
         }
       }
       if ((invalidInitCount > 0 && validInitCount === 0) || definiteThrow) {
@@ -1182,7 +1216,7 @@ function createConstruct(deps) {
       }
       const fields = Object.create(null);
       if (kind === 'Map') {
-        fields.size = computeMapSize(entries, meta.any || null, maybeAbsent, loc);
+        fields.size = computeMapSize(entries, meta.any || null, maybeAbsent, loc, meta);
       }
       const cellObj = {
         kind, fields: Object.freeze(fields), typeName: kind, origin: loc,
@@ -2710,11 +2744,15 @@ function createConstruct(deps) {
       // Compute fingerprint AFTER binding params and captures into calleeInit!
       const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, closureCaptures, thisRef, false, effectiveArgs, true);
       const activeForInKey = typeof ctx._activeForInKey === 'string' ? ctx._activeForInKey : null;
+      const isRecursiveCtor = !!(newState.callStack && newState.callStack.some(f => f && f.funcId === fn.id));
       const ctorFrame = {
         funcId: fn.id,
         argsFp: ctorArgsFp,
         callSiteId: instr._id,
         forInKey: activeForInKey,
+        isRecursive: isRecursiveCtor,
+        thisVal: thisRef,
+        usesThis: !!(effectSummaryOf(ctx, fn).usesThis),
       };
       if (D.callStackContains(newState, ctorFrame)) continue;
       const ctorCallerPath = ctx.currentPath || null;
@@ -2970,6 +3008,7 @@ function createConstruct(deps) {
         _slotReadLog: ctorSlotReadLog,
         _currentEffectiveArgs: effectiveArgs,
         _frameArgsIds: null,
+        _sameValRegPairs: null,
       });
       const flowsBefore = ctx._flowEmitCount || 0;
       const cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;

@@ -15,7 +15,7 @@ function createAlloc(deps) {
     hasOwn, mergeLabelSets, unwrapPromiseValue, accessorClosures, invokeAccessor,
     iteratedElementTypeForValue, raiseGeneratorThrow, markMayThrow, implicitCallInstr,
     extractStringCandidates,
-    currentEnvCellId, markEscapedObjIds, stateRegsMentionObjId,
+    currentEnvCellId, markEscapedObjIds, stateRegsMentionObjId, isObjIdDeadGarbage,
     markEscapedArgsValue, siteObjId, recordSourceDelivery, instrLoc,
     sourceLabelToReason, materializeCustomIterable, propLookupForVariant,
     highestNumericKey, collectSetElements, collectMapEntries,
@@ -1107,10 +1107,16 @@ function createAlloc(deps) {
       }
     }
     const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
-    const canStrongOverwrite = !existingCell ||
+    let canStrongOverwrite = !existingCell ||
       (!inRecReentry &&
        !(ctx._escapedObjIds && ctx._escapedObjIds.has(objId)) &&
        !stateRegsMentionObjId(state, objId, excludeReg));
+    if (!canStrongOverwrite && existingCell && !inRecReentry &&
+        objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
+      canStrongOverwrite = true;
+      if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
+      ctx._deadGcObjIds.add(objId);
+    }
     const finalCell = canStrongOverwrite
       ? cell
       : D.joinObject(existingCell, Object.freeze(Object.assign({}, cell, { isSummary: true })), null, null, null, D.join);

@@ -64,7 +64,59 @@ function computeBlockLiveIn(fn, defs) {
     }
   }
 
+  // Pure read-only acyclic classifier/predicate helpers (e.g. `getType(x)`,
+  // `isPlainObject(x)`, `isMergeableObject(x)`): keep `fn.params` live at
+  // `OP.RETURN` so ternary/merge PHIs never collapse distinct `(returnVal, param)`
+  // correlations (like `"object"` vs `"function"` vs `"undefined"`).
+  const keepParamsAtReturn = (() => {
+    if (!fn || !Array.isArray(fn.params) || fn.params.length === 0 || fn.params.length > 4) return false;
+    if (cfg.blocks.size === 0 || cfg.blocks.size > 24) return false;
+    let hasReturn = false;
+    for (const [, blk] of cfg.blocks) {
+      if (!blk) continue;
+      if (blk.terminator && blk.terminator.op === OP.RETURN && typeof blk.terminator.value === 'string') {
+        hasReturn = true;
+      }
+      const ins = blk.instructions;
+      if (ins) {
+        for (let i = 0; i < ins.length; i++) {
+          const op = ins[i] && ins[i].op;
+          if (op === OP.SET_PROP || op === OP.SET_INDEX || op === OP.SET_GLOBAL ||
+              op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+            return false;
+          }
+        }
+      }
+    }
+    if (!hasReturn) return false;
+    const color = new Map();
+    for (const [startBid] of cfg.blocks) {
+      if (color.has(startBid)) continue;
+      const stk = [[startBid, 0]];
+      color.set(startBid, 1);
+      while (stk.length > 0) {
+        const top = stk[stk.length - 1];
+        const blk = cfg.blocks.get(top[0]);
+        const succs = (blk && blk.succs) || [];
+        if (top[1] < succs.length) {
+          const next = succs[top[1]++];
+          const c = color.get(next) || 0;
+          if (c === 1) return false;
+          if (c === 0 && cfg.blocks.has(next)) {
+            color.set(next, 1);
+            stk.push([next, 0]);
+          }
+        } else {
+          color.set(top[0], 2);
+          stk.pop();
+        }
+      }
+    }
+    return true;
+  })();
+
   const bodyUse = new Map();
+  const retKeepRegs = keepParamsAtReturn ? new Map() : null;
   const bodyDef = new Map();
   const phiDefs = new Map();
   const blockPhis = new Map();   // blockId -> Array<PhiInstr>
@@ -217,6 +269,16 @@ function computeBlockLiveIn(fn, defs) {
         if (typeof term.value === 'string' && !def.has(term.value)) use.add(term.value);
       } else if (term.op === OP.RETURN && typeof term.value === 'string') {
         if (!def.has(term.value)) use.add(term.value);
+        if (keepParamsAtReturn) {
+          let rk = retKeepRegs.get(bid);
+          for (let pi = 0; pi < fn.params.length; pi++) {
+            const pr = fn.params[pi];
+            if (typeof pr === 'string' && !def.has(pr)) {
+              if (!rk) { rk = new Set(); retKeepRegs.set(bid, rk); }
+              rk.add(pr);
+            }
+          }
+        }
         const rd = defs.get(term.value);
         if (rd && (rd.op === OP.PHI || (rd.op === OP.UN_OP && rd.operator === '!') ||
             (rd.op === OP.BIN_OP && (rd.operator === '===' || rd.operator === '!==' ||
@@ -333,7 +395,12 @@ function computeBlockLiveIn(fn, defs) {
   const wl = [];
   const inWl = new Set();
   for (const [bid] of cfg.blocks) {
-    liveAfterPhis.set(bid, new Set(bodyUse.get(bid)));
+    const seed = new Set(bodyUse.get(bid));
+    const rk = retKeepRegs && retKeepRegs.get(bid);
+    if (rk) {
+      for (const r of rk) seed.add(r);
+    }
+    liveAfterPhis.set(bid, seed);
     wl.push(bid);
     inWl.add(bid);
   }
@@ -775,17 +842,49 @@ function computeControlRelevant(fn, defs) {
       }
     }
   }
-  // Locally mark each OP.RETURN block's returned register as control-relevant
-  // at that return block ONLY (without backward propagation into loops/bodies),
-  // so correlated `(returnVal, narrowedParam)` variants arriving from
-  // short-circuit predicates (`return e && pred(e) || g(e)`) are never
-  // prematurely merged together right before `collectFunctionExitSummary`.
+  // Locally mark each OP.RETURN block's returned register — and any pure-PHI
+  // ternary/short-circuit merge blocks feeding directly into that return
+  // (`return a ? "x" : b ? "y" : c ? "z" : typeof e`) — as control-relevant
+  // without propagating into loops or general function bodies, so correlated
+  // `(returnVal, narrowedParam)` variants are never prematurely merged before
+  // `collectFunctionExitSummary`.
+  const isPurePhiJumpBlock = (blk) => {
+    if (!blk || !blk.terminator || blk.terminator.op !== OP.JUMP) return false;
+    const ins = blk.instructions;
+    if (!ins || ins.length === 0) return false;
+    for (let i = 0; i < ins.length; i++) {
+      if (!ins[i] || ins[i].op !== OP.PHI) return false;
+    }
+    return true;
+  };
+  const retCtrlWork = [];
+  const seenRetCtrl = new Set();
   for (const [bid, block] of cfg.blocks) {
     const term = block.terminator;
     if (term && term.op === OP.RETURN && typeof term.value === 'string') {
-      let sCtrl = ctrlAfterPhis.get(bid);
-      if (!sCtrl) { sCtrl = new Set(); ctrlAfterPhis.set(bid, sCtrl); }
-      sCtrl.add(term.value);
+      retCtrlWork.push([bid, term.value]);
+    }
+  }
+  while (retCtrlWork.length > 0) {
+    const [bid, reg] = retCtrlWork.pop();
+    const wk = bid + '\0' + reg;
+    if (seenRetCtrl.has(wk)) continue;
+    seenRetCtrl.add(wk);
+    let sCtrl = ctrlAfterPhis.get(bid);
+    if (!sCtrl) { sCtrl = new Set(); ctrlAfterPhis.set(bid, sCtrl); }
+    sCtrl.add(reg);
+    const blk = cfg.blocks.get(bid);
+    if (!blk || !blk.instructions) continue;
+    for (let ii = 0; ii < blk.instructions.length; ii++) {
+      const ins = blk.instructions[ii];
+      if (!ins || ins.op !== OP.PHI || ins.dest !== reg) continue;
+      for (const inc of ins.incoming || []) {
+        if (!inc || inc.pred == null || typeof inc.value !== 'string') continue;
+        const pBlk = cfg.blocks.get(inc.pred);
+        if (isPurePhiJumpBlock(pBlk)) {
+          retCtrlWork.push([inc.pred, inc.value]);
+        }
+      }
     }
   }
   const ctrlOrRetRegs = new Set();
@@ -1038,16 +1137,40 @@ function computeReversePostorder(cfg) {
 // is preserved.
 function bakePhis(targetBlock, predState, fromBlock) {
   let state = predState;
+  let phiAliases = null;
   for (const instr of targetBlock.instructions) {
     if (instr.op !== OP.PHI) break;
     let selected = null;
+    let selectedSrc = null;
+    let srcCount = 0;
     for (const { pred, value } of instr.incoming) {
       if (pred !== fromBlock) continue;
       const v = D.getReg(predState, value);
       selected = selected == null ? v : D.join(selected, v);
+      selectedSrc = value;
+      srcCount++;
     }
     if (selected != null) {
       state = D.setReg(state, instr.dest, selected);
+      if (srcCount === 1 && selectedSrc != null && selectedSrc !== instr.dest && predState && predState.dynIdx) {
+        if (!phiAliases) phiAliases = [];
+        phiAliases.push([selectedSrc, instr.dest]);
+      }
+    }
+  }
+  if (phiAliases && state.dynIdx) {
+    const preDi = predState.dynIdx;
+    for (let i = 0; i < phiAliases.length; i++) {
+      const srcReg = phiAliases[i][0];
+      const dstReg = phiAliases[i][1];
+      for (const dk in preDi) {
+        const pe = preDi[dk];
+        if (!pe || (pe.partial && !pe.specialOnly)) continue;
+        if (!Object.prototype.hasOwnProperty.call(state.dynIdx, dk)) continue;
+        if ((!pe.partial && pe.aliasReg === srcReg) || (pe.sameValRegs && pe.sameValRegs.indexOf(srcReg) !== -1)) {
+          state = D.addDynIdxSameValReg(state, dk, dstReg);
+        }
+      }
     }
   }
   return state;

@@ -1277,7 +1277,10 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           out = v;
         } else if (v.kind === D.V.OPAQUE && !v.typeName && (v.jsonDecoded || v.jsonOrProto)) {
           const base = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
-          out = Object.freeze(Object.assign({}, base, v.jsonDecoded ? { jsonDecoded: true } : { jsonOrProto: true }));
+          const jdMeta = v.jsonDecoded
+            ? (v.jsonDepth ? { jsonDecoded: true, jsonDepth: v.jsonDepth } : { jsonDecoded: true })
+            : { jsonOrProto: true };
+          out = Object.freeze(Object.assign({}, base, jdMeta));
         } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
           let oneAcc = null;
           let seenStr = false;
@@ -1399,8 +1402,36 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       if (argF && argF.expr && argF.stringResult) {
         out = D.withFormula(out, argF);
       }
-      if (arg.sanitizedFor && reached.labels.size > 0) {
-        out = D.withSanitizedFor(out, arg.sanitizedFor);
+      let outSan = (arg.sanitizedFor && reached.labels.size > 0) ? new Set(arg.sanitizedFor) : null;
+      const argVars = D.disjunctVariants(arg);
+      let allPrim = argVars.length > 0;
+      for (let vi = 0; vi < argVars.length; vi++) {
+        const av = argVars[vi];
+        if (!av || av.kind === D.V.BOTTOM) continue;
+        if (av.kind === D.V.CONCRETE) {
+          if (av.value !== null && (typeof av.value === 'object' || typeof av.value === 'function')) { allPrim = false; break; }
+        } else if (av.kind === D.V.INTERVAL || av.kind === D.V.STR_PATTERN) {
+          // primitive
+        } else if (av.kind === D.V.ONE_OF && Array.isArray(av.values)) {
+          if (!av.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'))) { allPrim = false; break; }
+        } else if (av.kind === D.V.OPAQUE && (av.typeName === 'Number' || av.typeName === 'Boolean' ||
+            av.typeName === 'BigInt' || av.typeName === 'Symbol' || av.typeName === 'String')) {
+          // primitive
+        } else {
+          allPrim = false;
+          break;
+        }
+      }
+      if (allPrim) {
+        for (const tok of ['!__proto__', '!constructor', '!prototype']) {
+          if (D.valueExcludesKey(arg, tok)) {
+            if (!outSan) outSan = new Set();
+            outSan.add(tok);
+          }
+        }
+      }
+      if (outSan && outSan.size > 0) {
+        out = D.withSanitizedFor(out, outSan);
       }
       if (argVia) out = D.withVia(out, argVia);
       return { state, value: out };
@@ -2186,7 +2217,8 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
           // or `JSON.parse(atob(location.hash.slice(1)))`), allocate a virtual
           // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
           // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
-          let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true }));
+          const rootJd = D.mkJsonDepth(0, 0);
+          let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
           if (v && v.formula && v.labels && v.labels.size > 0) {
             const argSymMeta = (v.formula.symName && ctx._symbolTable)
               ? ctx._symbolTable[v.formula.symName]
@@ -2197,7 +2229,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
                ctx._symbolTable[argSymMeta.parent].jsonRoot ||
                ctx._symbolTable[argSymMeta.parent].regexRoot));
             if (v.formula.symName && !isVirtualChild) {
-              out = Object.freeze(Object.assign({}, D.withFormula(out, v.formula), { jsonDecoded: true }));
+              out = Object.freeze(Object.assign({}, D.withFormula(out, v.formula), { jsonDecoded: true, jsonDepth: rootJd }));
             } else if (v.formula.expr) {
               const jsonRootName = '__json_' + instr._id + (variantIdx > 0 ? '_' + variantIdx : '');
               const firstLabel = Array.from(v.labels)[0] || 'url';
@@ -2212,7 +2244,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
                 fnId: ctx.currentFn ? ctx.currentFn.id : null,
               };
               const rootSym = SMT.mkSym(jsonRootName, 'String');
-              out = Object.freeze(Object.assign({}, D.withFormula(out, rootSym), { jsonDecoded: true }));
+              out = Object.freeze(Object.assign({}, D.withFormula(out, rootSym), { jsonDecoded: true, jsonDepth: rootJd }));
             }
           }
           return { state: curState, value: out, mayThrow: true };

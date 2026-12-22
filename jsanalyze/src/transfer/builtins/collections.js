@@ -313,7 +313,129 @@ function createCollectionBuiltins(deps) {
           (tv && tv.typeName === 'WeakMap');
         const entries = (mCell && mCell.entries) || Object.create(null);
         const anyVal = D.cellMeta(mCell, 'any');
+        const anyKeys = D.cellMeta(mCell, 'anyKeys');
+        const jsonTreeClean = !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueJsonTreeMutated));
         const keySlotOf = (kv) => isWeakMap ? weakKeyForValue(kv) : mapKeyForValue(kv);
+        const jsonDepthSlotOf = (kv) => {
+          if (!jsonTreeClean || !kv || kv.kind !== D.V.OPAQUE || !kv.jsonDecoded || !kv.jsonDepth) return null;
+          if (kv.jsonDepth.lo !== kv.jsonDepth.hi) return null;
+          const isObj = kv.typeName === 'Object' || kv.typeName === 'Array' ||
+            (!kv.typeName && !!(kv.objectOrNull && kv.notNull));
+          return isObj ? ('jd:' + kv.jsonDepth.lo) : null;
+        };
+        const isDefPrimKey = (v) => {
+          if (!v) return false;
+          if (v.kind === D.V.CONCRETE) return v.value === null || (typeof v.value !== 'object' && typeof v.value !== 'function');
+          if (v.kind === D.V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+          if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
+          if (v.kind === D.V.OPAQUE) {
+            const isP = (tn) => tn === 'String' || tn === 'string' || tn === 'Number' || tn === 'number' ||
+              tn === 'Boolean' || tn === 'boolean' || tn === 'Symbol' || tn === 'symbol' ||
+              tn === 'BigInt' || tn === 'bigint' || tn === 'undefined' || tn === 'null';
+            if (v.typeNames && v.typeNames.size > 0) {
+              for (const tn of v.typeNames) if (!isP(tn)) return false;
+              return true;
+            }
+            return isP(v.typeName);
+          }
+          return false;
+        };
+        const isDefNonPrimKey = (v) => !!(v && (
+          v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST ||
+          (v.kind === D.V.OPAQUE && (
+            v.typeName === 'Object' || v.typeName === 'Array' || v.typeName === 'Function' ||
+            (!v.typeName && !!(v.objectOrNull && v.notNull)) ||
+            (v.typeName && v.typeName.startsWith('Global') && v.typeName.endsWith('Ctor'))
+          ))
+        ));
+        const isDefJsonObjKey = (v) => !!(v && v.kind === D.V.OPAQUE && v.jsonDecoded && (
+          v.typeName === 'Object' || v.typeName === 'Array' ||
+          (!v.typeName && !!(v.objectOrNull && v.notNull))
+        ));
+        const isNonJsonDisjKey = (v) => !!(v && (
+          v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD ||
+          (v.kind === D.V.OPAQUE && (
+            v.domCell || v.boundCall || v._promiseBox ||
+            (v.typeName && !v.typeNames && (
+              v.typeName === 'Function' || v.typeName === 'Symbol' || v.typeName === 'BigInt' ||
+              v.typeName === 'RegExp' || v.typeName === 'Date' || v.typeName === 'Map' ||
+              v.typeName === 'Set' || v.typeName === 'WeakMap' || v.typeName === 'WeakSet' ||
+              v.typeName === 'Error' || v.typeName === 'Promise' ||
+              (v.typeName.startsWith('Global') && v.typeName.endsWith('Ctor'))
+            ))
+          ))
+        ));
+        const pairCanSameValueZero = (av, bv) => {
+          if (!av || av.kind === D.V.BOTTOM || !bv || bv.kind === D.V.BOTTOM) return false;
+          if (av.kind === D.V.TOP || bv.kind === D.V.TOP) return true;
+          if (av.kind === D.V.CONCRETE && bv.kind === D.V.CONCRETE) {
+            return sameValueZero(av.value, bv.value);
+          }
+          if (av.kind === D.V.OBJECT && bv.kind === D.V.OBJECT && av.objId && bv.objId && av.objId !== bv.objId) {
+            return false;
+          }
+          if ((isDefNonPrimKey(av) && isDefPrimKey(bv)) || (isDefNonPrimKey(bv) && isDefPrimKey(av))) {
+            return false;
+          }
+          if ((av.kind === D.V.OPAQUE && av.typeName === 'Array' && bv.kind === D.V.OPAQUE && bv.notArray) ||
+              (bv.kind === D.V.OPAQUE && bv.typeName === 'Array' && av.kind === D.V.OPAQUE && av.notArray)) {
+            return false;
+          }
+          if (jsonTreeClean) {
+            if (av.kind === D.V.OPAQUE && av.jsonDecoded && av.jsonDepth &&
+                bv.kind === D.V.OPAQUE && bv.jsonDecoded && bv.jsonDepth &&
+                (av.jsonDepth.hi < bv.jsonDepth.lo || bv.jsonDepth.hi < av.jsonDepth.lo) &&
+                (isDefJsonObjKey(av) || isDefJsonObjKey(bv))) {
+              return false;
+            }
+            if ((av.kind === D.V.OPAQUE && av.jsonDecoded && isNonJsonDisjKey(bv)) ||
+                (bv.kind === D.V.OPAQUE && bv.jsonDecoded && isNonJsonDisjKey(av))) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const canMapKeysOverlap = (a, b) => {
+          if (!a || !b) return true;
+          const aVars = D.disjunctVariants(a);
+          const bVars = D.disjunctVariants(b);
+          if (aVars.length === 0 || bVars.length === 0) return false;
+          for (let i = 0; i < aVars.length; i++) {
+            for (let j = 0; j < bVars.length; j++) {
+              if (pairCanSameValueZero(aVars[i], bVars[j])) return true;
+            }
+          }
+          return false;
+        };
+        const slotKeyValue = (slotStr, cellObj) => {
+          if (slotStr.startsWith('string:')) return D.concrete(slotStr.slice(7), 'string', loc);
+          if (slotStr.startsWith('number:')) return D.concrete(Number(slotStr.slice(7)), 'number', loc);
+          if (slotStr.startsWith('boolean:')) return D.concrete(slotStr.slice(8) === 'true', 'boolean', loc);
+          if (slotStr === 'object:null') return D.concrete(null, 'null', loc);
+          if (slotStr === 'undefined:undefined') return D.concrete(undefined, undefined, loc);
+          if (slotStr.startsWith('bigint:')) return D.concrete(BigInt(slotStr.slice(7)), 'bigint', loc);
+          if (slotStr.startsWith('sym:')) {
+            return Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: slotStr.slice(4) }));
+          }
+          if (slotStr.startsWith('obj:')) return D.objectRef(slotStr.slice(4), null, loc);
+          if (slotStr.startsWith('fn:')) return D.opaque([], 'Function', loc);
+          if (slotStr.startsWith('jd:')) {
+            const jdk = D.cellMeta(cellObj, 'jdKey:' + slotStr);
+            if (jdk) return jdk;
+            const dNum = Number(slotStr.slice(3));
+            const jdObj = Number.isInteger(dNum) ? D.mkJsonDepth(dNum, dNum) : null;
+            return Object.freeze(Object.assign({}, D.opaque([], 'Object', loc),
+              jdObj ? { jsonDecoded: true, jsonDepth: jdObj } : { jsonDecoded: true }));
+          }
+          return null;
+        };
+        const canKeyMatchSlot = (kv, slotStr, cellObj) => {
+          const sv = slotKeyValue(slotStr, cellObj);
+          return sv ? canMapKeysOverlap(kv, sv) : true;
+        };
+        const anyValMatchesKey = (kv, curAny, curAnyKeys) => !!(
+          curAny && (!curAnyKeys || canMapKeysOverlap(kv, curAnyKeys))
+        );
         const rawKeyArg = () => (effectiveArgs.length >= 1
           ? (isWeakMap ? effectiveArgs[0] : unwrapPromiseValue(effectiveArgs[0]))
           : D.concrete(undefined, undefined, loc));
@@ -329,14 +451,53 @@ function createCollectionBuiltins(deps) {
             }
             const val = effectiveArgs[1] || D.concrete(undefined, undefined, loc);
             const slot = keySlotOf(keyVal);
+            const jdSlot = !slot ? jsonDepthSlotOf(keyVal) : null;
             const entryPatch = Object.create(null);
             const metaPatch = Object.create(null);
             let hasEntry = false, hasMeta = false;
+            let nextMaybeAbsent = undefined;
             if (slot) {
               entryPatch[slot] = (weak && hasOwn(entries, slot)) ? D.join(entries[slot], val) : val;
               hasEntry = true;
+              if (!weak && mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot)) {
+                const s = new Set(mCell.maybeAbsentEntries);
+                s.delete(slot);
+                nextMaybeAbsent = s.size > 0 ? D.freezeSet(s) : undefined;
+              }
+            } else if (jdSlot) {
+              const hadSlot = hasOwn(entries, jdSlot);
+              const prevJdKey = D.cellMeta(mCell, 'jdKey:' + jdSlot);
+              const sameVid = !!(prevJdKey && prevJdKey.valId && keyVal.valId && prevJdKey.valId === keyVal.valId);
+              if (!weak && (!hadSlot || sameVid)) {
+                entryPatch[jdSlot] = val;
+                metaPatch['jdKey:' + jdSlot] = keyVal;
+                if (!keyVal.valId) {
+                  const s = new Set(mCell.maybeAbsentEntries || []);
+                  s.add(jdSlot);
+                  nextMaybeAbsent = D.freezeSet(s);
+                } else if (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(jdSlot)) {
+                  const s = new Set(mCell.maybeAbsentEntries);
+                  s.delete(jdSlot);
+                  nextMaybeAbsent = s.size > 0 ? D.freezeSet(s) : undefined;
+                }
+              } else {
+                entryPatch[jdSlot] = hadSlot ? D.join(entries[jdSlot], val) : val;
+                metaPatch['jdKey:' + jdSlot] = prevJdKey ? D.join(prevJdKey, keyVal) : keyVal;
+                const s = new Set(mCell.maybeAbsentEntries || []);
+                s.add(jdSlot);
+                nextMaybeAbsent = D.freezeSet(s);
+              }
+              hasEntry = true;
+              hasMeta = true;
             } else {
               metaPatch.any = anyVal ? D.join(anyVal, val) : val;
+              const prevAnyKeys = D.cellMeta(mCell, 'anyKeys');
+              if (!anyVal || prevAnyKeys) {
+                const ak = keyVal || D.top(loc);
+                metaPatch.anyKeys = prevAnyKeys ? D.join(prevAnyKeys, ak) : ak;
+              } else {
+                metaPatch.anyKeys = D.top(loc);
+              }
               hasMeta = true;
             }
             if (keyVal) {
@@ -347,11 +508,14 @@ function createCollectionBuiltins(deps) {
             const updates = {};
             if (hasEntry) updates.entries = entryPatch;
             if (hasMeta) updates.meta = metaPatch;
-            let nc = D.cellPatchMaps(mCell, updates);
+            const extra = nextMaybeAbsent !== undefined || (slot && !weak && mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot)) ||
+              (jdSlot && !weak && keyVal.valId && mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(jdSlot))
+              ? { maybeAbsentEntries: nextMaybeAbsent } : null;
+            let nc = D.cellPatchMaps(mCell, updates, extra);
             if (!isWeakMap) {
               nc = D.cellWithMap(
                 nc, 'fields', 'size',
-                computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc)
+                computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc, nc.meta)
               );
             }
             state = replaceHeapCell(state, tv.objId, nc, weak);
@@ -364,23 +528,39 @@ function createCollectionBuiltins(deps) {
               return { state, value: undef };
             }
             const slot = keySlotOf(keyVal);
+            const anyMatches = anyValMatchesKey(keyVal, anyVal, anyKeys);
             if (slot) {
               if (hasOwn(entries, slot)) {
                 let res = entries[slot];
-                if (anyVal) res = D.join(res, anyVal);
+                if (anyMatches) res = D.join(res, anyVal);
                 if (mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot)) {
                   res = D.join(res, undef);
                 }
                 return { state, value: res };
               }
-              if (anyVal) {
+              if (anyMatches) {
                 return { state, value: D.join(anyVal, undef) };
               }
               return { state, value: undef };
             }
-            const info = collectMapEntries(mCell, loc);
-            if (info.joinedVals) {
-              return { state, value: D.join(info.joinedVals, undef) };
+            const jdSlot = jsonDepthSlotOf(keyVal);
+            if (jdSlot && hasOwn(entries, jdSlot) && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(jdSlot))) {
+              const jdKey = D.cellMeta(mCell, 'jdKey:' + jdSlot);
+              if (jdKey && jdKey.valId && keyVal.valId && jdKey.valId === keyVal.valId) {
+                return { state, value: anyMatches ? D.join(entries[jdSlot], anyVal) : entries[jdSlot] };
+              }
+            }
+            let matched = null;
+            for (const k in entries) {
+              if (!entries[k]) continue;
+              if (!canKeyMatchSlot(keyVal, k, mCell)) continue;
+              matched = matched ? D.join(matched, entries[k]) : entries[k];
+            }
+            if (anyMatches) {
+              matched = matched ? D.join(matched, anyVal) : anyVal;
+            }
+            if (matched) {
+              return { state, value: D.join(matched, undef) };
             }
             return { state, value: undef };
           }
@@ -397,7 +577,8 @@ function createCollectionBuiltins(deps) {
             const slot = keySlotOf(keyVal);
             const hasExact = !!(slot && hasOwn(entries, slot));
             const isMaybeAbsent = !!(slot && mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
-            if (hasExact && !weak && !anyVal && !isMaybeAbsent) {
+            const anyMatches = anyValMatchesKey(keyVal, anyVal, anyKeys);
+            if (hasExact && !weak && !anyMatches && !isMaybeAbsent) {
               return { state, value: entries[slot] };
             }
             let insVal;
@@ -419,6 +600,7 @@ function createCollectionBuiltins(deps) {
             const curCell = D.overlayGet(state.heap, tv.objId) || mCell;
             const curEntries = curCell.entries || Object.create(null);
             const curAny = D.cellMeta(curCell, 'any');
+            const curAnyKeys = D.cellMeta(curCell, 'anyKeys');
             const entryPatch = Object.create(null);
             const metaPatch = Object.create(null);
             let hasEntry = false, hasMeta = false;
@@ -429,6 +611,12 @@ function createCollectionBuiltins(deps) {
               hasEntry = true;
             } else {
               metaPatch.any = curAny ? D.join(curAny, insVal) : insVal;
+              if (!curAny || curAnyKeys) {
+                const ak = keyVal || D.top(loc);
+                metaPatch.anyKeys = curAnyKeys ? D.join(curAnyKeys, ak) : ak;
+              } else {
+                metaPatch.anyKeys = D.top(loc);
+              }
               hasMeta = true;
             }
             if (keyVal) {
@@ -443,13 +631,13 @@ function createCollectionBuiltins(deps) {
             if (!isWeakMap) {
               nc = D.cellWithMap(
                 nc, 'fields', 'size',
-                computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc)
+                computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc, nc.meta)
               );
             }
             state = replaceHeapCell(state, tv.objId, nc, weak);
             let retVal = insVal;
             if (hasExact) retVal = D.join(entries[slot], retVal);
-            if (curAny) retVal = D.join(curAny, retVal);
+            if (anyValMatchesKey(keyVal, curAny, curAnyKeys)) retVal = D.join(curAny, retVal);
             return { state, value: retVal };
           }
           case 'has': {
@@ -458,7 +646,8 @@ function createCollectionBuiltins(deps) {
               return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             }
             const slot = keySlotOf(keyVal);
-            if (slot && !anyVal) {
+            const anyMatches = anyValMatchesKey(keyVal, anyVal, anyKeys);
+            if (slot && !anyMatches) {
               if (!hasOwn(entries, slot)) {
                 return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
               }
@@ -466,6 +655,22 @@ function createCollectionBuiltins(deps) {
                 return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
               }
               return { state, value: D.opaque([], 'Boolean', loc) };
+            }
+            if (!slot) {
+              const jdSlot = jsonDepthSlotOf(keyVal);
+              if (jdSlot && hasOwn(entries, jdSlot) && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(jdSlot))) {
+                const jdKey = D.cellMeta(mCell, 'jdKey:' + jdSlot);
+                if (jdKey && jdKey.valId && keyVal.valId && jdKey.valId === keyVal.valId) {
+                  return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+                }
+              }
+              let anySlotMatch = false;
+              for (const k in entries) {
+                if (entries[k] && canKeyMatchSlot(keyVal, k, mCell)) { anySlotMatch = true; break; }
+              }
+              if (!anySlotMatch && !anyMatches) {
+                return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+              }
             }
             if (!anyVal && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.size > 0)) {
               const argF = keyVal ? formulaForValue(ctx, keyVal, loc) : null;
@@ -498,43 +703,98 @@ function createCollectionBuiltins(deps) {
               return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             }
             const slot = keySlotOf(keyVal);
+            const anyMatches = anyValMatchesKey(keyVal, anyVal, anyKeys);
             if (slot && hasOwn(entries, slot)) {
-              const wasMust = !weak && !anyVal && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
+              const wasMust = !weak && !anyMatches && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(slot));
               let nc = D.cellDeleteMap(mCell, 'entries', slot);
               if (!isWeakMap) {
                 nc = D.cellWithMap(
                   nc, 'fields', 'size',
-                  computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc)
+                  computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc, nc.meta)
                 );
               }
               state = replaceHeapCell(state, tv.objId, nc, weak);
               if (wasMust) {
                 return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
               }
-            } else if (slot && !anyVal && !hasOwn(entries, slot)) {
+            } else if (slot && !anyMatches && !hasOwn(entries, slot)) {
               return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
             } else if (!slot) {
-              const existingKeys = Object.keys(entries);
-              if (existingKeys.length > 0) {
-                const allMaybe = D.freezeSet(new Set(existingKeys));
-                const fieldUpd = isWeakMap ? null : {
-                  fields: { size: D.interval(0, anyVal ? Infinity : existingKeys.length, loc, undefined, true) },
-                };
-                const nc = D.cellPatchMaps(mCell, fieldUpd, { maybeAbsentEntries: allMaybe });
-                state = replaceHeapCell(state, tv.objId, nc, weak);
+              const jdSlot = jsonDepthSlotOf(keyVal);
+              if (jdSlot) {
+                const hadSlot = hasOwn(entries, jdSlot);
+                const prevJdKey = hadSlot ? D.cellMeta(mCell, 'jdKey:' + jdSlot) : null;
+                if (hadSlot && !weak && prevJdKey && prevJdKey.valId && keyVal.valId && prevJdKey.valId === keyVal.valId) {
+                  const wasMust = !anyMatches && !(mCell.maybeAbsentEntries && mCell.maybeAbsentEntries.has(jdSlot));
+                  let nc = D.cellDeleteMap(mCell, 'entries', jdSlot);
+                  nc = D.cellPatchMaps(nc, { meta: { ['jdKey:' + jdSlot]: undefined } });
+                  if (nc.maybeAbsentEntries && nc.maybeAbsentEntries.has(jdSlot)) {
+                    const ns = new Set(nc.maybeAbsentEntries);
+                    ns.delete(jdSlot);
+                    nc = D.cellPatchMaps(nc, null, { maybeAbsentEntries: ns.size > 0 ? D.freezeSet(ns) : undefined });
+                  }
+                  if (!isWeakMap) {
+                    nc = D.cellWithMap(
+                      nc, 'fields', 'size',
+                      computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc, nc.meta)
+                    );
+                  }
+                  state = replaceHeapCell(state, tv.objId, nc, weak);
+                  if (wasMust) {
+                    return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+                  }
+                } else if (hadSlot) {
+                  const ns = new Set(mCell.maybeAbsentEntries || []);
+                  ns.add(jdSlot);
+                  let nc = D.cellPatchMaps(mCell, null, { maybeAbsentEntries: D.freezeSet(ns) });
+                  if (!isWeakMap) {
+                    nc = D.cellWithMap(
+                      nc, 'fields', 'size',
+                      computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc, nc.meta)
+                    );
+                  }
+                  state = replaceHeapCell(state, tv.objId, nc, weak);
+                } else if (!anyMatches) {
+                  return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+                }
+              } else {
+                const matchingKeys = [];
+                for (const k in entries) {
+                  if (entries[k] && canKeyMatchSlot(keyVal, k, mCell)) matchingKeys.push(k);
+                }
+                if (matchingKeys.length > 0) {
+                  const nextMaybe = new Set(mCell.maybeAbsentEntries || []);
+                  for (let mi = 0; mi < matchingKeys.length; mi++) nextMaybe.add(matchingKeys[mi]);
+                  let nc = D.cellPatchMaps(mCell, null, { maybeAbsentEntries: D.freezeSet(nextMaybe) });
+                  if (!isWeakMap) {
+                    nc = D.cellWithMap(
+                      nc, 'fields', 'size',
+                      computeMapSize(nc.entries, D.cellMeta(nc, 'any'), nc.maybeAbsentEntries, loc, nc.meta)
+                    );
+                  }
+                  state = replaceHeapCell(state, tv.objId, nc, weak);
+                } else if (!anyMatches) {
+                  return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+                }
               }
             }
             return { state, value: D.opaque([], 'Boolean', loc) };
           }
           case 'clear': {
+            const metaClear = { any: undefined, anyKeys: undefined, keys: undefined, widened: undefined };
+            if (mCell.meta) {
+              for (const mk in mCell.meta) {
+                if (mk.startsWith('jdKey:')) metaClear[mk] = undefined;
+              }
+            }
             const updates = {
               entries: null,
-              meta: { any: undefined, keys: undefined, widened: undefined },
+              meta: metaClear,
             };
             if (!isWeakMap) {
               updates.fields = { size: D.withFormula(D.concrete(0, 'number', loc), SMT.mkConst(0)) };
             }
-            const nc = D.cellPatchMaps(mCell, updates);
+            const nc = D.cellPatchMaps(mCell, updates, { maybeAbsentEntries: undefined });
             state = replaceHeapCell(state, tv.objId, nc, weak);
             return { state, value: D.concrete(undefined, undefined, loc) };
           }

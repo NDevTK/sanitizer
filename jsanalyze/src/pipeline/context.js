@@ -49,7 +49,7 @@ function checkAborted(signal) {
  * @param {{ timeoutMs?: number, worklistSteps?: number } | null | undefined} budgetOpt
  * @returns {object | null}
  */
-function createBudgetState(budgetOpt) {
+function createBudgetState(budgetOpt, profiler) {
   if (!budgetOpt || typeof budgetOpt !== 'object') return null;
   const hasTimeout = budgetOpt.timeoutMs != null;
   const hasSteps = budgetOpt.worklistSteps != null;
@@ -62,7 +62,25 @@ function createBudgetState(budgetOpt) {
     stepLimit: hasSteps ? budgetOpt.worklistSteps : null,
     steps: 0,
     exceeded: null,
+    profiler: profiler || null,
   };
+}
+
+function captureTimeoutStack(budget, now) {
+  const prof = budget && budget.profiler;
+  if (!prof || prof.timeoutStack || !Array.isArray(prof.timeStack)) return;
+  const clip = (s) => {
+    const str = String(s == null ? '' : s);
+    return str.length > 160 ? str.slice(0, 160) + '…' : str;
+  };
+  prof.timeoutStack = Object.freeze(prof.timeStack.map((f) => Object.freeze({
+    fnId: f.st.fnId,
+    fnName: f.st.name,
+    blockId: f.lastBlockId != null ? f.lastBlockId : null,
+    elapsedMs: now - f.startedAt,
+    recPass: f.recPass != null ? f.recPass : null,
+    argsFp: f.recFp ? clip(f.recFp) : null,
+  })));
 }
 
 function budgetLocForFn(fn) {
@@ -92,6 +110,7 @@ function checkBudget(budget, fn, blockId, countStep) {
   if (budget.exceeded) return true;
   if (countStep) budget.steps++;
   if (budget.stepLimit != null && budget.steps > budget.stepLimit) {
+    const now = Date.now();
     budget.exceeded = Object.freeze({
       kind: 'worklist-steps',
       limit: budget.stepLimit,
@@ -101,6 +120,7 @@ function checkBudget(budget, fn, blockId, countStep) {
       blockId: blockId != null ? blockId : null,
       loc: Object.freeze(budgetLocForFn(fn)),
     });
+    captureTimeoutStack(budget, now);
     return true;
   }
   if (budget.deadlineMs != null && (!countStep || (budget.steps & 15) === 0)) {
@@ -115,6 +135,7 @@ function checkBudget(budget, fn, blockId, countStep) {
         blockId: blockId != null ? blockId : null,
         loc: Object.freeze(budgetLocForFn(fn)),
       });
+      captureTimeoutStack(budget, now);
       return true;
     }
   }
@@ -144,6 +165,7 @@ function createProfiler() {
     totalCalls: 0,
     summaryHits: 0,
     summaryMisses: 0,
+    hitKinds: new Map(),
     widenings: 0,
     maxVariantsAtBlock: 0,
     maxDisjunctWidth: 0,
@@ -151,11 +173,14 @@ function createProfiler() {
     maxCallDepth: 0,
     byFn: new Map(),
     timeStack: [],
+    callEdges: new Map(),
     opaqueCallMeta: new Map(),
     precisionEvents: new Map(),
     missReasons: new Map(),
     storeSkips: new Map(),
     recFixpoints: [],
+    recNonCutoffReasons: new Map(),
+    timeoutStack: null,
   };
 }
 
@@ -243,10 +268,17 @@ function getOrCreateFnStat(profiler, fn) {
       calls: 0,
       summaryHits: 0,
       summaryMisses: 0,
+      hitKinds: new Map(),
       missReasons: new Map(),
       storeSkips: new Map(),
+      recNonCutoffReasons: new Map(),
+      callers: new Map(),
       lastStoredKeys: null,
       sampleMissDiff: null,
+      sampleHeapCellDiff: null,
+      samplePassMetaDiff: null,
+      sampleDynIdxBypass: null,
+      sampleGuardDiff: null,
       widenings: 0,
       maxVariants: 0,
       maxVariantsBlockId: null,
@@ -260,6 +292,24 @@ function getOrCreateFnStat(profiler, fn) {
     profiler.byFn.set(key, st);
   }
   return st;
+}
+
+function getOrCreateCallEdge(profiler, parentSt, childSt) {
+  const key = parentSt.fnId + '->' + childSt.fnId;
+  let edge = profiler.callEdges.get(key);
+  if (!edge) {
+    edge = {
+      callerId: parentSt.fnId,
+      callerName: parentSt.name,
+      calleeId: childSt.fnId,
+      calleeName: childSt.name,
+      calls: 0,
+      summaryHits: 0,
+      totalMs: 0,
+    };
+    profiler.callEdges.set(key, edge);
+  }
+  return edge;
 }
 
 function getOrCreateBlockStat(fnStat, blockId) {
@@ -278,15 +328,33 @@ function getOrCreateBlockStat(fnStat, blockId) {
   return bs;
 }
 
-function profilerEnterFn(profiler, fn, depth) {
+function profilerEnterFn(profiler, fn, depth, initialState) {
   profiler.totalCalls++;
   if (depth > profiler.maxCallDepth) profiler.maxCallDepth = depth;
   const st = getOrCreateFnStat(profiler, fn);
   st.calls++;
   st.activeCount++;
   if (depth > st.maxDepth) st.maxDepth = depth;
+  let edge = null;
+  if (profiler.timeStack.length > 0) {
+    const parentSt = profiler.timeStack[profiler.timeStack.length - 1].st;
+    edge = getOrCreateCallEdge(profiler, parentSt, st);
+    edge.calls++;
+    const ck = parentSt.fnId + ':' + parentSt.name;
+    st.callers.set(ck, (st.callers.get(ck) || 0) + 1);
+  }
+  let recPass = null;
+  let recFp = null;
+  const cs = initialState && initialState.callStack;
+  if (cs && cs.length > 0) {
+    const topCs = cs[cs.length - 1];
+    if (topCs && topCs.funcId === st.fnId) {
+      recPass = topCs.recFixpoint ? topCs.recFixpoint.pass : null;
+      recFp = topCs.recFp || topCs.argsFp || null;
+    }
+  }
   const now = Date.now();
-  profiler.timeStack.push({ st, startedAt: now, childMs: 0 });
+  profiler.timeStack.push({ st, edge, startedAt: now, childMs: 0, lastBlockId: null, recPass, recFp });
   return st;
 }
 
@@ -296,6 +364,7 @@ function profilerLeaveFn(profiler, exitVariantCount) {
   const elapsed = Date.now() - frame.startedAt;
   const selfDelta = elapsed > frame.childMs ? elapsed - frame.childMs : 0;
   frame.st.selfMs += selfDelta;
+  if (frame.edge) frame.edge.totalMs += elapsed;
   if (frame.st.activeCount > 0) frame.st.activeCount--;
   if (frame.st.activeCount === 0) frame.st.inclMs += elapsed;
   if (typeof exitVariantCount === 'number' && exitVariantCount > frame.st.maxExitVariants) {
@@ -306,10 +375,19 @@ function profilerLeaveFn(profiler, exitVariantCount) {
   }
 }
 
-function profilerRecordSummaryHit(profiler, fn) {
+function profilerRecordSummaryHit(profiler, fn, hitKind) {
   profiler.summaryHits++;
   const st = getOrCreateFnStat(profiler, fn);
   st.summaryHits++;
+  if (hitKind) {
+    st.hitKinds.set(hitKind, (st.hitKinds.get(hitKind) || 0) + 1);
+    profiler.hitKinds.set(hitKind, (profiler.hitKinds.get(hitKind) || 0) + 1);
+  }
+  if (profiler.timeStack.length > 0) {
+    const parentSt = profiler.timeStack[profiler.timeStack.length - 1].st;
+    const edge = getOrCreateCallEdge(profiler, parentSt, st);
+    edge.summaryHits++;
+  }
 }
 
 function profilerRecordSummaryStore(profiler, fn, keyParts) {
@@ -318,7 +396,91 @@ function profilerRecordSummaryStore(profiler, fn, keyParts) {
   st.lastStoredKeys = keyParts;
 }
 
-function profilerRecordSummaryMiss(profiler, fn, reason, curKeyParts) {
+function describeCellDiffForProfile(cellId, curCell, cachedCell, fieldNames) {
+  if (curCell === cachedCell) return null;
+  if (!curCell || !cachedCell) {
+    return Object.freeze({
+      cellId,
+      diff: !curCell ? 'cur:absent vs cached:present' : 'cur:present vs cached:absent',
+    });
+  }
+  if (curCell.kind !== cachedCell.kind) {
+    return Object.freeze({ cellId, diff: 'kind:' + cachedCell.kind + '->' + curCell.kind });
+  }
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const cf = curCell.fields || null;
+  const pf = cachedCell.fields || null;
+  if (Array.isArray(fieldNames) && fieldNames.length > 0) {
+    for (let i = 0; i < fieldNames.length; i++) {
+      const k = fieldNames[i];
+      const a = cf && hasOwn.call(cf, k) ? cf[k] : undefined;
+      const b = pf && hasOwn.call(pf, k) ? pf[k] : undefined;
+      if (a !== b) {
+        const sa = summarizeProfileValue(a);
+        const sb = summarizeProfileValue(b);
+        if (sa !== sb) {
+          return Object.freeze({ cellId, diff: 'field:' + k + ' cached=' + sb + ' cur=' + sa });
+        }
+        return Object.freeze({ cellId, diff: 'field:' + k + ' meta/formula diff (' + sa + ')' });
+      }
+    }
+    return Object.freeze({ cellId, diff: 'fields:' + fieldNames.slice(0, 4).join(',') + ' equiv-diff' });
+  }
+  if (cf || pf) {
+    const keys = new Set();
+    if (cf) for (const k in cf) keys.add(k);
+    if (pf) for (const k in pf) keys.add(k);
+    for (const k of keys) {
+      const a = cf && hasOwn.call(cf, k) ? cf[k] : undefined;
+      const b = pf && hasOwn.call(pf, k) ? pf[k] : undefined;
+      if (a !== b) {
+        const sa = summarizeProfileValue(a);
+        const sb = summarizeProfileValue(b);
+        if (sa !== sb) {
+          return Object.freeze({ cellId, diff: 'field:' + k + ' cached=' + sb + ' cur=' + sa });
+        }
+      }
+    }
+  }
+  if (!!curCell.nullProto !== !!cachedCell.nullProto) {
+    return Object.freeze({ cellId, diff: 'nullProto:' + !!cachedCell.nullProto + '->' + !!curCell.nullProto });
+  }
+  const cm = curCell.meta || null;
+  const pm = cachedCell.meta || null;
+  if (cm !== pm) {
+    const mKeys = new Set();
+    if (cm) for (const k in cm) mKeys.add(k);
+    if (pm) for (const k in pm) mKeys.add(k);
+    for (const k of mKeys) {
+      const a = cm && hasOwn.call(cm, k) ? cm[k] : undefined;
+      const b = pm && hasOwn.call(pm, k) ? pm[k] : undefined;
+      if (a !== b) {
+        return Object.freeze({ cellId, diff: 'meta:' + k + ' cached=' + summarizeProfileValue(b) + ' cur=' + summarizeProfileValue(a) });
+      }
+    }
+  }
+  const cma = curCell.maybeAbsentFields;
+  const pma = cachedCell.maybeAbsentFields;
+  if (cma !== pma) {
+    const cs = cma ? cma.size : 0;
+    const ps = pma ? pma.size : 0;
+    if (cs !== ps) return Object.freeze({ cellId, diff: 'maybeAbsent:' + ps + '->' + cs });
+  }
+  return Object.freeze({ cellId, diff: 'cell-meta/proto/formula-diff' });
+}
+
+function profilerNeedsMissDetail(profiler, fn, kind) {
+  if (!profiler || !fn) return false;
+  const st = profiler.byFn.get(fn.id);
+  if (!st) return true;
+  if (kind === 'heapCellDiff') return !st.sampleHeapCellDiff;
+  if (kind === 'passMetaDiff') return !st.samplePassMetaDiff;
+  if (kind === 'dynIdxBypass') return !st.sampleDynIdxBypass;
+  if (kind === 'guard') return !st.sampleGuardDiff;
+  return false;
+}
+
+function profilerRecordSummaryMiss(profiler, fn, reason, curKeyParts, detail) {
   profiler.summaryMisses++;
   const st = getOrCreateFnStat(profiler, fn);
   st.summaryMisses++;
@@ -353,10 +515,28 @@ function profilerRecordSummaryMiss(profiler, fn, reason, curKeyParts) {
       effReason = 'passMetaDiff';
     }
   }
+  if (detail) {
+    if (effReason === 'heapCellDiff' && !st.sampleHeapCellDiff) {
+      st.sampleHeapCellDiff = typeof detail === 'object' ? detail : Object.freeze({ cellId: null, diff: String(detail) });
+    } else if (effReason === 'passMetaDiff' && !st.samplePassMetaDiff) {
+      st.samplePassMetaDiff = String(detail);
+    } else if (effReason === 'dynIdxBypass' && !st.sampleDynIdxBypass) {
+      st.sampleDynIdxBypass = String(detail);
+    } else if ((effReason === 'mutCountDiff' || effReason === 'deadGcDiff' || effReason === 'stackAllocDiff') && !st.sampleGuardDiff) {
+      st.sampleGuardDiff = String(detail);
+    }
+  }
   if (effReason) {
     st.missReasons.set(effReason, (st.missReasons.get(effReason) || 0) + 1);
     profiler.missReasons.set(effReason, (profiler.missReasons.get(effReason) || 0) + 1);
   }
+}
+
+function profilerRecordRecNonCutoff(profiler, fn, reason) {
+  if (!profiler || !reason) return;
+  const st = getOrCreateFnStat(profiler, fn);
+  st.recNonCutoffReasons.set(reason, (st.recNonCutoffReasons.get(reason) || 0) + 1);
+  profiler.recNonCutoffReasons.set(reason, (profiler.recNonCutoffReasons.get(reason) || 0) + 1);
 }
 
 function profilerRecordSummaryStoreSkip(profiler, fn, reason) {
@@ -368,9 +548,12 @@ function profilerRecordSummaryStoreSkip(profiler, fn, reason) {
 
 function profilerRecordRecFixpoint(profiler, fn, pass, converged, reason) {
   if (!profiler) return;
+  const ts = profiler.timeStack;
+  const caller = ts.length > 0 ? (ts[ts.length - 1].st.fnId + ':' + ts[ts.length - 1].st.name) : null;
   profiler.recFixpoints.push(Object.freeze({
     fnId: (fn && fn.id) || '<unknown>',
     fnName: (fn && fn.name) || '<anonymous>',
+    caller,
     pass,
     converged: !!converged,
     reason: reason || null,
@@ -379,6 +562,9 @@ function profilerRecordRecFixpoint(profiler, fn, pass, converged, reason) {
 
 function profilerRecordStep(profiler, fn, blockId) {
   profiler.totalSteps++;
+  if (blockId != null && profiler.timeStack.length > 0) {
+    profiler.timeStack[profiler.timeStack.length - 1].lastBlockId = blockId;
+  }
   const st = fn ? profiler.byFn.get(fn.id) : null;
   if (!st) return;
   st.steps++;
@@ -456,9 +642,16 @@ function finalizeProfilerStats(profiler, budget, trace) {
       calls: s.calls,
       summaryHits: s.summaryHits,
       summaryMisses: s.summaryMisses,
+      hitKinds: freezeCountMap(s.hitKinds),
       missReasons: freezeCountMap(s.missReasons),
       storeSkips: freezeCountMap(s.storeSkips),
+      recNonCutoffReasons: freezeCountMap(s.recNonCutoffReasons),
+      callers: freezeCountMap(s.callers),
       sampleMissDiff: s.sampleMissDiff || null,
+      sampleHeapCellDiff: s.sampleHeapCellDiff || null,
+      samplePassMetaDiff: s.samplePassMetaDiff || null,
+      sampleDynIdxBypass: s.sampleDynIdxBypass || null,
+      sampleGuardDiff: s.sampleGuardDiff || null,
       widenings: s.widenings,
       maxVariants: s.maxVariants,
       maxVariantsBlockId: s.maxVariantsBlockId,
@@ -466,6 +659,18 @@ function finalizeProfilerStats(profiler, budget, trace) {
       maxDepth: s.maxDepth,
       selfMs: s.selfMs,
       inclMs: s.inclMs,
+    }));
+
+  const callEdges = Array.from(profiler.callEdges.values())
+    .sort((a, b) => (b.totalMs - a.totalMs) || (b.calls - a.calls) || (b.summaryHits - a.summaryHits))
+    .map(e => Object.freeze({
+      callerId: e.callerId,
+      callerName: e.callerName,
+      calleeId: e.calleeId,
+      calleeName: e.calleeName,
+      calls: e.calls,
+      summaryHits: e.summaryHits,
+      totalMs: e.totalMs,
     }));
 
   const hotBlocksRaw = [];
@@ -546,9 +751,12 @@ function finalizeProfilerStats(profiler, budget, trace) {
       totalCalls: profiler.totalCalls,
       summaryHits: profiler.summaryHits,
       summaryMisses: profiler.summaryMisses,
+      summaryHitKinds: freezeCountMap(profiler.hitKinds),
       summaryMissReasons: freezeCountMap(profiler.missReasons),
       summaryStoreSkips: freezeCountMap(profiler.storeSkips),
       recFixpoints: Object.freeze(profiler.recFixpoints.slice()),
+      recNonCutoffReasons: freezeCountMap(profiler.recNonCutoffReasons),
+      timeoutStack: profiler.timeoutStack || null,
       widenings: profiler.widenings,
       maxVariantsAtBlock: profiler.maxVariantsAtBlock,
       maxDisjunctWidth: profiler.maxDisjunctWidth,
@@ -565,6 +773,7 @@ function finalizeProfilerStats(profiler, budget, trace) {
     assumptionsByReason: Object.freeze(assumptionsByReason),
     precisionEvents,
     opaqueCalls: Object.freeze(opaqueCalls),
+    callEdges: Object.freeze(callEdges),
     hotBlocks: Object.freeze(hotBlocksRaw),
     hotspots: Object.freeze(hotspots),
   });
@@ -656,6 +865,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _sinkObsSeq: 0,
     _mutSeq: 0,
     _mutCount: 0,
+    _refinedObj: false,
     // Bumped on every user-function invocation (incl. implicit accessor /
     // ToPrimitive / Proxy-trap calls) so the worklist can tell an instruction
     // ran analysed code that may have written to opaque objects.
@@ -675,6 +885,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _slotReadLog: null,
     _branchTestSyms: null,
     _calleeCalledFns: null,
+    _ancRootHeapUsedFns: null,
     _envCells: null,
     _currentHandlerContext: null,
     _currentEffectiveArgs: null,
@@ -683,6 +894,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _currentGeneratorYields: null,
     currentPath: null,
     currentBlockId: null,
+    _currentFromBlock: null,
     _currentFnId: null,
     _activeForInKey: null,
     _currentInstr: null,
@@ -739,7 +951,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _opaqueNonEnumMutated: false,
     _opaqueToStringTagMutated: false,
     _opaqueArrayNonIdxMutated: false,
+    _opaqueArraySparseMutated: false,
     _opaqueJsonPropMutated: false,
+    _opaqueJsonTreeMutated: false,
     _opaqueJsonOrProtoMutated: false,
     _jsonEscapedObjIds: new Set(),
     _jsonEscapedLastCell: new Map(),
@@ -750,6 +964,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _mutatedLastIndexRegexes: new Set(),
     _entryDynIdxKeys: null,
     _entryDynIdxHit: false,
+    _sameValRegPairs: null,
     _symbolTable: Object.create(null),
     _symCache: new Map(),
     _symChildren: Object.create(null),
@@ -769,6 +984,15 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _fnStack: [],
     _fnActStack: [],
     _fnActSeq: 0,
+    _fnParamSregMap: null,
+    _callerRegsStack: [],
+    _deadGcObjIds: null,
+    _stackAllocObjIds: null,
+    _arrShrinkEpoch: 0,
+    _frameShrunkArrLength: false,
+    _lenReadShrinkEpoch: null,
+    _valIdBaseHeap: null,
+    _liveValIdCount: 0,
     _liveTopState: null,
     _inTopLevelWalk: false,
     _callbackFixpointWidening: false,
@@ -807,6 +1031,9 @@ module.exports = {
   profilerRecordSummaryMiss,
   profilerRecordSummaryStoreSkip,
   profilerRecordRecFixpoint,
+  profilerRecordRecNonCutoff,
+  profilerNeedsMissDetail,
+  describeCellDiffForProfile,
   profilerRecordStep,
   profilerRecordBlock,
   profilerRecordOpaqueCall,

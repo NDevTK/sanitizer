@@ -1008,12 +1008,13 @@ function makeMustFlagFacet(name) {
   return Object.freeze({
     name,
     kind: 'must-flag',
-    scope: 'meta-only',
+    scope: 'opaque',
     merge(a, b) {
       return !!(a && a[name] && b && b[name]);
     },
-    leq() {
-      return true;
+    leq(a, b) {
+      if (!b || !b[name]) return true;
+      return !!(a && a[name]);
     },
     attach(out, val) {
       if (val) {
@@ -1066,6 +1067,28 @@ function makeRecursiveValueFacet(name) {
       return false;
     },
   });
+}
+
+const JSON_DEPTH_MAX = 5;
+const JSON_DEPTH_TABLE = (() => {
+  const tbl = [];
+  for (let lo = 0; lo <= JSON_DEPTH_MAX; lo++) {
+    const row = [];
+    for (let hi = 0; hi <= JSON_DEPTH_MAX; hi++) {
+      row.push(hi >= lo ? Object.freeze({ lo, hi }) : null);
+    }
+    row.push(Object.freeze({ lo, hi: Infinity }));
+    tbl.push(Object.freeze(row));
+  }
+  return Object.freeze(tbl);
+})();
+
+function mkJsonDepth(lo, hi) {
+  if (typeof lo !== 'number' || typeof hi !== 'number') return null;
+  if (lo < 0 || lo > JSON_DEPTH_MAX || lo > hi) return null;
+  if (hi === Infinity) return JSON_DEPTH_TABLE[lo][JSON_DEPTH_MAX + 1];
+  if (hi > JSON_DEPTH_MAX) return JSON_DEPTH_TABLE[lo][JSON_DEPTH_MAX + 1];
+  return JSON_DEPTH_TABLE[lo][hi];
 }
 
 const SEMANTIC_FACETS = Object.freeze({
@@ -1328,7 +1351,7 @@ const SEMANTIC_FACETS = Object.freeze({
           return v.values.every(x => x === null || typeof x === 'string' ||
             typeof x === 'boolean' || typeof x === 'number');
         }
-        if (v.kind === 'opaque') {
+        if (v.kind === 'opaque' && (v.typeName || (v.typeNames && v.typeNames.size > 0))) {
           const tns = allTypeNames(v);
           if (tns && tns.size > 0) {
             for (const tn of tns) if (!isJsonPrimTypeName(tn)) return false;
@@ -1352,7 +1375,7 @@ const SEMANTIC_FACETS = Object.freeze({
         return a.values.every(x => x === null || typeof x === 'string' ||
           typeof x === 'boolean' || typeof x === 'number');
       }
-      if (a.kind === 'opaque') {
+      if (a.kind === 'opaque' && (a.typeName || (a.typeNames && a.typeNames.size > 0))) {
         const tns = allTypeNames(a);
         if (tns && tns.size > 0) {
           for (const tn of tns) {
@@ -1401,7 +1424,7 @@ const SEMANTIC_FACETS = Object.freeze({
         if (v.kind === 'oneOf' && Array.isArray(v.values)) {
           return v.values.every(isPrimOk);
         }
-        if (v.kind === 'opaque') {
+        if (v.kind === 'opaque' && (v.typeName || (v.typeNames && v.typeNames.size > 0))) {
           const tns = allTypeNames(v);
           if (tns && tns.size > 0) {
             for (const tn of tns) if (!isClosedTypeName(tn)) return false;
@@ -1424,7 +1447,7 @@ const SEMANTIC_FACETS = Object.freeze({
       if (a.kind === 'oneOf' && Array.isArray(a.values)) {
         return a.values.every(isPrimOk);
       }
-      if (a.kind === 'opaque') {
+      if (a.kind === 'opaque' && (a.typeName || (a.typeNames && a.typeNames.size > 0))) {
         const tns = allTypeNames(a);
         if (tns && tns.size > 0) {
           for (const tn of tns) {
@@ -1468,7 +1491,7 @@ const SEMANTIC_FACETS = Object.freeze({
         if (v.kind === V.CONCRETE) return v.value !== null;
         if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x !== null);
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
-        if (v.kind === V.OPAQUE) return !!(v.notNull || v.typeName || v.boundCall || v.domCell || v.strPattern);
+        if (v.kind === V.OPAQUE) return !!(v.notNull || v.typeName || (v.typeNames && v.typeNames.size > 0) || v.boundCall || v.domCell || v.strPattern);
         return true;
       };
       return ok(a) && ok(b);
@@ -1481,13 +1504,13 @@ const SEMANTIC_FACETS = Object.freeze({
         if (v.kind === V.CONCRETE) return v.value !== null;
         if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x !== null);
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
-        if (v.kind === V.OPAQUE) return !!(v.notNull || v.typeName || v.boundCall || v.domCell || v.strPattern);
+        if (v.kind === V.OPAQUE) return !!(v.notNull || v.typeName || (v.typeNames && v.typeNames.size > 0) || v.boundCall || v.domCell || v.strPattern);
         return true;
       };
       return ok(a);
     },
     attach(out, val) {
-      if (val && out.kind === V.OPAQUE && !out.typeName) {
+      if (val && out.kind === V.OPAQUE && !out.typeName && !(out.typeNames && out.typeNames.size > 0)) {
         if (out.notNull === true) return false;
         out.notNull = true;
         return true;
@@ -1523,7 +1546,8 @@ const SEMANTIC_FACETS = Object.freeze({
         if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x === null);
         if (v.kind === V.KEY_LIST) return true;
         if (v.kind === V.OBJECT) {
-          return !(typeof v.typeName === 'string' && v.typeName.startsWith('class:'));
+          return !(typeof v.typeName === 'string' && v.typeName.startsWith('class:')) &&
+            v.objId !== 'builtin:Function.prototype';
         }
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === V.OPAQUE) {
@@ -1558,7 +1582,8 @@ const SEMANTIC_FACETS = Object.freeze({
         if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x === null);
         if (v.kind === V.KEY_LIST) return true;
         if (v.kind === V.OBJECT) {
-          return !(typeof v.typeName === 'string' && v.typeName.startsWith('class:'));
+          return !(typeof v.typeName === 'string' && v.typeName.startsWith('class:')) &&
+            v.objId !== 'builtin:Function.prototype';
         }
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === V.OPAQUE) {
@@ -1577,7 +1602,7 @@ const SEMANTIC_FACETS = Object.freeze({
       return ok(a);
     },
     attach(out, val) {
-      if (val && out.kind === V.OPAQUE && !out.typeName) {
+      if (val && out.kind === V.OPAQUE && !out.typeName && !(out.typeNames && out.typeNames.size > 0)) {
         if (out.objectOrNull === true) return false;
         out.objectOrNull = true;
         return true;
@@ -1715,7 +1740,7 @@ const SEMANTIC_FACETS = Object.freeze({
   ownKeyOf: Object.freeze({
     name: 'ownKeyOf',
     kind: 'custom',
-    scope: 'meta-only',
+    scope: 'opaque',
     merge(a, b) {
       const sa = a && a.ownKeyOf;
       const sb = b && b.ownKeyOf;
@@ -1759,7 +1784,7 @@ const SEMANTIC_FACETS = Object.freeze({
   forInOf: Object.freeze({
     name: 'forInOf',
     kind: 'custom',
-    scope: 'meta-only',
+    scope: 'opaque',
     merge(a, b) {
       const sa = a && a.forInOf;
       const sb = b && b.forInOf;
@@ -1802,7 +1827,7 @@ const SEMANTIC_FACETS = Object.freeze({
   inBoundsOf: Object.freeze({
     name: 'inBoundsOf',
     kind: 'custom',
-    scope: 'meta-only',
+    scope: 'opaque',
     merge(a, b) {
       const sa = a && a.inBoundsOf;
       const sb = b && b.inBoundsOf;
@@ -1843,7 +1868,7 @@ const SEMANTIC_FACETS = Object.freeze({
   inBoundsNextOf: Object.freeze({
     name: 'inBoundsNextOf',
     kind: 'custom',
-    scope: 'meta-only',
+    scope: 'opaque',
     merge(a, b) {
       const sa = a && a.inBoundsNextOf;
       const sb = b && b.inBoundsNextOf;
@@ -1907,6 +1932,79 @@ const SEMANTIC_FACETS = Object.freeze({
       }
       if (Object.prototype.hasOwnProperty.call(out, 'implicitProtoKey')) {
         delete out.implicitProtoKey;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  // Must-equality runtime value identity token (`valId`): attached to
+  // non-NaN object/opaque parameter values for the lifetime of a single call
+  // activation (alpha-canonicalized at callee boundaries, stripped on exit).
+  // Two values whose variants all carry the same `valId` (and cannot be NaN)
+  // are guaranteed `===` at runtime. Must-facet: preserved on join only when
+  // identical, dropped otherwise (`valId: X ⊑ null`).
+  valId: Object.freeze({
+    name: 'valId',
+    kind: 'identity',
+    scope: 'opaque',
+    merge(a, b) {
+      const va = a && a.valId;
+      const vb = b && b.valId;
+      return (va && va === vb) ? va : null;
+    },
+    leq(a, b) {
+      const vb = b && b.valId;
+      if (!vb) return true;
+      return !!(a && a.valId === vb);
+    },
+    attach(out, val) {
+      if (val) {
+        if (out.valId === val) return false;
+        out.valId = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'valId')) {
+        delete out.valId;
+        return true;
+      }
+      return false;
+    },
+  }),
+
+  // Contravariant tree-depth interval facet (ECMA-262 §25.5.1): bounded
+  // depth range `{ lo, hi }` (`0 <= lo <= hi <= 5`) of a reviver-free
+  // `JSON.parse()` object/array from its parsed root while no `jsonDecoded`
+  // object property or metadata has been mutated. Finite height (<= 11) with
+  // pre-frozen interned objects (zero allocation on join/widen).
+  jsonDepth: Object.freeze({
+    name: 'jsonDepth',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      const da = a && a.jsonDepth;
+      const db = b && b.jsonDepth;
+      if (!da || !db) return null;
+      if (da === db) return da;
+      const lo = da.lo < db.lo ? da.lo : db.lo;
+      const hi = da.hi > db.hi ? da.hi : db.hi;
+      return mkJsonDepth(lo, hi);
+    },
+    leq(a, b) {
+      const db = b && b.jsonDepth;
+      if (!db) return true;
+      const da = a && a.jsonDepth;
+      if (!da) return false;
+      return da.lo >= db.lo && da.hi <= db.hi;
+    },
+    attach(out, val) {
+      if (val && typeof val.lo === 'number' && typeof val.hi === 'number' && out.jsonDecoded) {
+        if (out.jsonDepth === val) return false;
+        out.jsonDepth = val;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'jsonDepth')) {
+        delete out.jsonDepth;
         return true;
       }
       return false;
@@ -2053,7 +2151,7 @@ const SEMANTIC_FACETS = Object.freeze({
   execMatchPrefix: Object.freeze({
     name: 'execMatchPrefix',
     kind: 'custom',
-    scope: 'meta-only',
+    scope: 'opaque',
     merge(a, b) {
       const ea = a && a.execMatchPrefix;
       const eb = b && b.execMatchPrefix;
@@ -2404,6 +2502,9 @@ function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
   if (out.jsonDecoded && out.jsonOrProto) {
     out.jsonOrProto = false;
   }
+  if (!out.jsonDecoded && Object.prototype.hasOwnProperty.call(out, 'jsonDepth')) {
+    out.jsonDepth = null;
+  }
   return out;
 }
 
@@ -2432,18 +2533,27 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
   }
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     return SEMANTIC_FACETS.typeNames.leq(a, b, db, leqValFn) &&
-      SEMANTIC_FACETS.implicitProtoKey.leq(a, b, db, leqValFn);
+      SEMANTIC_FACETS.implicitProtoKey.leq(a, b, db, leqValFn) &&
+      SEMANTIC_FACETS.valId.leq(a, b, db, leqValFn);
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
-      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || b.typeName === 'String' || b.typeName === 'Boolean' || b.typeName === 'Number' || b.typeNames)) {
+      b.kind === V.OPAQUE) {
     if (b.strPattern && !strPatternLeq(a, b)) return false;
     if (b.sliceExcl && !SEMANTIC_FACETS.sliceExcl.leq(a, b)) return false;
     if (b.notMatchRe && !SEMANTIC_FACETS.notMatchRe.leq(a, b)) return false;
     if (b.execMatchPrefix && !SEMANTIC_FACETS.execMatchPrefix.leq(a, b)) return false;
+    if (b.ownKeyOf && !SEMANTIC_FACETS.ownKeyOf.leq(a, b)) return false;
+    if (b.forInOf && !SEMANTIC_FACETS.forInOf.leq(a, b)) return false;
+    if (b.inBoundsOf && !SEMANTIC_FACETS.inBoundsOf.leq(a, b)) return false;
+    if (b.inBoundsNextOf && !SEMANTIC_FACETS.inBoundsNextOf.leq(a, b)) return false;
+    if (b.freshRandom && !SEMANTIC_FACETS.freshRandom.leq(a, b)) return false;
+    if (b.freshExpando && !SEMANTIC_FACETS.freshExpando.leq(a, b)) return false;
+    if (b.staticDataUrl && !SEMANTIC_FACETS.staticDataUrl.leq(a, b)) return false;
     if (b.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.leq(a, b)) return false;
+    if (b.jsonDepth && !SEMANTIC_FACETS.jsonDepth.leq(a, b)) return false;
     if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
@@ -2574,6 +2684,8 @@ module.exports = {
   isTruthyOpaqueValue,
   // Reduced product registry & combinators
   SEMANTIC_FACETS,
+  JSON_DEPTH_MAX,
+  mkJsonDepth,
   viaStepKey,
   mergeVia,
   mergeProtoPath,

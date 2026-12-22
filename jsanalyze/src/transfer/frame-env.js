@@ -20,6 +20,7 @@
 const FRAME_ENV_KEYS = Object.freeze([
   'currentPath',
   'currentBlockId',
+  '_currentFromBlock',
   '_activeForInKey',
   '_currentThisValue',
   '_currentNewTarget',
@@ -27,18 +28,25 @@ const FRAME_ENV_KEYS = Object.freeze([
   '_slotReadLog',
   '_branchTestSyms',
   '_calleeCalledFns',
+  '_ancRootHeapUsedFns',
   '_envCells',
   '_currentEffectiveArgs',
   '_frameArgsIds',
   '_currentGeneratorYields',
   '_currentHandlerContext',
   '_currentRestEntry',
+  '_sameValRegPairs',
+  '_deadGcObjIds',
+  '_stackAllocObjIds',
+  '_frameShrunkArrLength',
+  '_lenReadShrinkEpoch',
 ]);
 
 /**
  * @typedef {object} FrameEnvSnapshot
  * @property {object | null | undefined} currentPath
  * @property {string | null | undefined} currentBlockId
+ * @property {string | null | undefined} _currentFromBlock
  * @property {string | null | undefined} _activeForInKey
  * @property {object | null | undefined} _currentThisValue
  * @property {object | null | undefined} _currentNewTarget
@@ -46,12 +54,18 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Set<string> | null | undefined} _slotReadLog
  * @property {Set<string> | null | undefined} _branchTestSyms
  * @property {Set<string> | null | undefined} _calleeCalledFns
+ * @property {Set<string> | null | undefined} _ancRootHeapUsedFns
  * @property {object | null | undefined} _envCells
  * @property {Array<object> | null | undefined} _currentEffectiveArgs
  * @property {Array<string> | null | undefined} _frameArgsIds
  * @property {object | null | undefined} _currentGeneratorYields
  * @property {object | null | undefined} _currentHandlerContext
  * @property {object | null | undefined} _currentRestEntry
+ * @property {Set<string> | null | undefined} _sameValRegPairs
+ * @property {Set<string> | null | undefined} _deadGcObjIds
+ * @property {Set<string> | null | undefined} _stackAllocObjIds
+ * @property {boolean} _frameShrunkArrLength
+ * @property {Map<string, number> | null | undefined} _lenReadShrinkEpoch
  * @property {boolean} _ownsFrameArgs
  */
 
@@ -72,6 +86,7 @@ function pushFrameEnv(ctx, patch) {
   const saved = {
     currentPath: ctx.currentPath,
     currentBlockId: ctx.currentBlockId,
+    _currentFromBlock: ctx._currentFromBlock,
     _activeForInKey: ctx._activeForInKey,
     _currentThisValue: ctx._currentThisValue,
     _currentNewTarget: ctx._currentNewTarget,
@@ -79,12 +94,18 @@ function pushFrameEnv(ctx, patch) {
     _slotReadLog: ctx._slotReadLog,
     _branchTestSyms: ctx._branchTestSyms,
     _calleeCalledFns: ctx._calleeCalledFns,
+    _ancRootHeapUsedFns: ctx._ancRootHeapUsedFns,
     _envCells: ctx._envCells,
     _currentEffectiveArgs: ctx._currentEffectiveArgs,
     _frameArgsIds: ctx._frameArgsIds,
     _currentGeneratorYields: ctx._currentGeneratorYields,
     _currentHandlerContext: ctx._currentHandlerContext,
     _currentRestEntry: ctx._currentRestEntry,
+    _sameValRegPairs: ctx._sameValRegPairs,
+    _deadGcObjIds: ctx._deadGcObjIds,
+    _stackAllocObjIds: ctx._stackAllocObjIds,
+    _frameShrunkArrLength: !!ctx._frameShrunkArrLength,
+    _lenReadShrinkEpoch: ctx._lenReadShrinkEpoch,
     _ownsFrameArgs: ownsFrameArgs,
   };
   if (patch) {

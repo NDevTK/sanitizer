@@ -2183,6 +2183,15 @@ function createExpr(hooks) {
           const calleeName = calleeNode.type === 'Identifier'
             ? calleeNode.name
             : null;
+          if (calleeName === 'eval') {
+            if (ctx.fn) ctx.fn.hasDirectEval = true;
+            if (ctx._funcStack) {
+              for (let fi = 0; fi < ctx._funcStack.length; fi++) {
+                const ef = ctx._funcStack[fi] && ctx._funcStack[fi].fn;
+                if (ef) ef.hasDirectEval = true;
+              }
+            }
+          }
           if (calleeName != null) {
             const withEntries = activeWithEntries(ctx, calleeName, loc);
             if (withEntries.length > 0) {

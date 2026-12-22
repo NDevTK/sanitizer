@@ -328,17 +328,200 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return attach(D.concrete(isEqOp, 'boolean', loc));
     }
   }
+  // ECMA-262 §25.5.1: every value produced by JSON.parse (without reviver) is a
+  // JSON primitive or a freshly allocated plain Object/Array; it can never be
+  // strictly equal (`===`) to a JS-allocated heap Object, built-in prototype,
+  // Closure, BoundMethod, constructor, DOM host object, or non-JSON opaque.
+  if ((op === '===' || op === '!==') && a && b) {
+    const isSingleJsonVal = (v) => !!(v && v.kind === D.V.OPAQUE && v.jsonDecoded);
+    const isJsonVal = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      if (v.kind === D.V.DISJUNCT) {
+        return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isSingleJsonVal);
+      }
+      return isSingleJsonVal(v);
+    };
+    const isSingleDisjointFromJson = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return true;
+      if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return true;
+      if (v.kind === D.V.OPAQUE) {
+        if (v.domCell || v.boundCall || v._promiseBox) return true;
+        if (v.typeName && !v.typeNames) {
+          return v.typeName === 'Function' || v.typeName === 'Symbol' || v.typeName === 'BigInt' ||
+            v.typeName === 'RegExp' || v.typeName === 'Date' || v.typeName === 'Map' ||
+            v.typeName === 'Set' || v.typeName === 'WeakMap' || v.typeName === 'WeakSet' ||
+            v.typeName === 'Error' || v.typeName === 'Promise' ||
+            (v.typeName.startsWith('Global') && v.typeName.endsWith('Ctor'));
+        }
+      }
+      return false;
+    };
+    const isDisjointFromJson = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      if (v.kind === D.V.DISJUNCT) {
+        return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isSingleDisjointFromJson);
+      }
+      return isSingleDisjointFromJson(v);
+    };
+    if ((isJsonVal(a) && isDisjointFromJson(b)) || (isJsonVal(b) && isDisjointFromJson(a))) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
+  }
+  // ECMA-262 §7.2.15 / §7.2.14: when every variant of `a` and every variant
+  // of `b` carry the same live activation-parameter identity token (`valId`)
+  // and cannot be `NaN`, both operands hold the exact same runtime value.
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') && a && b) {
+    const definiteNonNaNValId = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      const vs = D.disjunctVariants(v);
+      if (vs.length === 0) return null;
+      let id = null;
+      for (let i = 0; i < vs.length; i++) {
+        const u = vs[i];
+        if (!u || typeof u.valId !== 'string' || !u.valId) return null;
+        if (u.kind === D.V.OBJECT) {
+          // Objects are never NaN.
+        } else if (u.kind === D.V.OPAQUE) {
+          if (!u.typeName) {
+            if (!(u.objectOrNull && u.notNull)) return null;
+          } else {
+            if (u.typeName === 'Number' || u.typeName === 'number') return null;
+            if (u.typeNames) {
+              for (const tn of u.typeNames) {
+                if (!tn || tn === 'Number' || tn === 'number') return null;
+              }
+            }
+          }
+        } else {
+          return null;
+        }
+        if (id === null) id = u.valId;
+        else if (id !== u.valId) return null;
+      }
+      return id;
+    };
+    const vidA = definiteNonNaNValId(a);
+    if (vidA !== null && vidA === definiteNonNaNValId(b)) {
+      return attach(D.concrete(op === '===' || op === '==', 'boolean', loc));
+    }
+  }
+  // ECMA-262 §25.5.1 (JSON.parse without reviver) + §7.2.15 / §7.2.14 step 1:
+  // Every Object/Array produced by JSON.parse forms a strictly acyclic tree.
+  // While no `jsonDecoded` object property or metadata has been mutated,
+  // check pairwise variant disjointness across `a` and `b` combining
+  // disjoint JS types, distinct allocation sites, JSON-vs-JS-heap disjointness,
+  // and disjoint `jsonDepth` intervals.
+  if ((op === '===' || op === '!==' || op === '==' || op === '!=') && a && b &&
+      !(ctx && (ctx._opaqueMetaMutated || ctx._opaqueJsonPropMutated || ctx._opaqueJsonTreeMutated))) {
+    const aVars = D.disjunctVariants(a);
+    const bVars = D.disjunctVariants(b);
+    if (aVars.length > 0 && bVars.length > 0 &&
+        (aVars.some(v => v && v.jsonDecoded && v.jsonDepth) ||
+         bVars.some(v => v && v.jsonDecoded && v.jsonDepth))) {
+      const isDefPrim = (v) => {
+        if (!v) return false;
+        if (v.kind === D.V.CONCRETE) return v.value === null || (typeof v.value !== 'object' && typeof v.value !== 'function');
+        if (v.kind === D.V.ONE_OF) return Array.isArray(v.values) && v.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+        if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
+        if (v.kind === D.V.OPAQUE) {
+          const isP = (tn) => tn === 'String' || tn === 'string' || tn === 'Number' || tn === 'number' ||
+            tn === 'Boolean' || tn === 'boolean' || tn === 'Symbol' || tn === 'symbol' ||
+            tn === 'BigInt' || tn === 'bigint' || tn === 'undefined' || tn === 'null';
+          if (v.typeNames && v.typeNames.size > 0) {
+            for (const tn of v.typeNames) if (!isP(tn)) return false;
+            return true;
+          }
+          return isP(v.typeName);
+        }
+        return false;
+      };
+      const isDefNonPrimObj = (v) => !!(v && (
+        v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST ||
+        (v.kind === D.V.OPAQUE && (
+          v.typeName === 'Object' || v.typeName === 'Array' || v.typeName === 'Function' ||
+          (!v.typeName && !!(v.objectOrNull && v.notNull)) ||
+          (v.typeName && v.typeName.startsWith('Global') && v.typeName.endsWith('Ctor'))
+        ))
+      ));
+      const isSingleJsonDisj = (v) => !!(v && (
+        v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD ||
+        (v.kind === D.V.OPAQUE && (
+          v.domCell || v.boundCall || v._promiseBox ||
+          (v.typeName && !v.typeNames && (
+            v.typeName === 'Function' || v.typeName === 'Symbol' || v.typeName === 'BigInt' ||
+            v.typeName === 'RegExp' || v.typeName === 'Date' || v.typeName === 'Map' ||
+            v.typeName === 'Set' || v.typeName === 'WeakMap' || v.typeName === 'WeakSet' ||
+            v.typeName === 'Error' || v.typeName === 'Promise' ||
+            (v.typeName.startsWith('Global') && v.typeName.endsWith('Ctor'))
+          ))
+        ))
+      ));
+      const isDefJsonObj = (v) => !!(v && v.kind === D.V.OPAQUE && v.jsonDecoded && (
+        v.typeName === 'Object' || v.typeName === 'Array' ||
+        (!v.typeName && !!(v.objectOrNull && v.notNull))
+      ));
+      const isStrict = (op === '===' || op === '!==');
+      const pairDisjoint = (av, bv) => {
+        if (!av || av.kind === D.V.BOTTOM || !bv || bv.kind === D.V.BOTTOM) return true;
+        if (av.kind === D.V.OBJECT && bv.kind === D.V.OBJECT && av.objId && bv.objId && av.objId !== bv.objId) return true;
+        if (av.kind === D.V.OPAQUE && av.jsonDecoded && av.jsonDepth &&
+            bv.kind === D.V.OPAQUE && bv.jsonDecoded && bv.jsonDepth) {
+          if (av.jsonDepth.hi < bv.jsonDepth.lo || bv.jsonDepth.hi < av.jsonDepth.lo) {
+            if (isStrict ? (isDefJsonObj(av) || isDefJsonObj(bv)) : (isDefJsonObj(av) && isDefJsonObj(bv))) {
+              return true;
+            }
+          }
+        }
+        if (isStrict) {
+          if ((av.kind === D.V.OPAQUE && av.jsonDecoded && isSingleJsonDisj(bv)) ||
+              (bv.kind === D.V.OPAQUE && bv.jsonDecoded && isSingleJsonDisj(av))) {
+            return true;
+          }
+          if ((isDefNonPrimObj(av) && isDefPrim(bv)) || (isDefNonPrimObj(bv) && isDefPrim(av))) {
+            return true;
+          }
+          if ((av.kind === D.V.OPAQUE && av.typeName === 'Array' && bv.kind === D.V.OPAQUE && bv.notArray) ||
+              (bv.kind === D.V.OPAQUE && bv.typeName === 'Array' && av.kind === D.V.OPAQUE && av.notArray)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      let allDisjoint = true;
+      for (let i = 0; i < aVars.length && allDisjoint; i++) {
+        for (let j = 0; j < bVars.length; j++) {
+          if (!pairDisjoint(aVars[i], bVars[j])) { allDisjoint = false; break; }
+        }
+      }
+      if (allDisjoint) {
+        return attach(D.concrete(op === '!==' || op === '!=', 'boolean', loc));
+      }
+    }
+  }
+  if ((op === '===' || op === '!==') && a && b) {
+    if (a.kind === D.V.CONCRETE && typeof a.value === 'string' &&
+        (a.value === '__proto__' || a.value === 'constructor' || a.value === 'prototype') &&
+        D.valueExcludesKey(b, '!str:' + a.value)) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
+    if (b.kind === D.V.CONCRETE && typeof b.value === 'string' &&
+        (b.value === '__proto__' || b.value === 'constructor' || b.value === 'prototype') &&
+        D.valueExcludesKey(a, '!str:' + b.value)) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
+  }
   // Disjunct vs ObjectRef strict equality (`o[u] === Object.prototype`,
   // `x === SENTINEL`): when every variant in the Disjunct is provably a
-  // primitive, distinct allocation site, or incompatible function/global,
-  // `a === b` is definitely `false` (`a !== b` is definitely `true`).
+  // primitive, distinct allocation site, JSON.parse value, or incompatible
+  // function/global, `a === b` is definitely `false` (`a !== b` is `true`).
   if ((op === '===' || op === '!==') && a && b &&
       ((a.kind === D.V.DISJUNCT && b.kind === D.V.OBJECT && b.objId) ||
        (b.kind === D.V.DISJUNCT && a.kind === D.V.OBJECT && a.objId))) {
     const objSide = a.kind === D.V.OBJECT ? a : b;
     const disjSide = a.kind === D.V.OBJECT ? b : a;
     const objIsFnLike = objSide.objId === 'builtin:Function.prototype' ||
-      objSide.typeName === 'Function' || objSide.typeName === 'Proxy';
+      objSide.typeName === 'Function' || objSide.typeName === 'Proxy' ||
+      !!(objSide.typeName && objSide.typeName.startsWith('class:'));
     const isPrimOpaque = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
       tn === 'BigInt' || tn === 'Symbol' || tn === 'undefined' || tn === 'null';
     const variantDisjointFromObj = (v) => {
@@ -349,9 +532,12 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return true;
       }
       if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return !objIsFnLike;
-      if (v.kind === D.V.OPAQUE && v.typeName) {
-        if (isPrimOpaque(v.typeName)) return true;
-        if (!objIsFnLike && (v.typeName === 'Function' || v.typeName.startsWith('Global'))) return true;
+      if (v.kind === D.V.OPAQUE) {
+        if (v.jsonDecoded) return true;
+        if (v.typeName) {
+          if (isPrimOpaque(v.typeName)) return true;
+          if (!objIsFnLike && (v.typeName === 'Function' || v.typeName.startsWith('Global'))) return true;
+        }
       }
       return false;
     };
@@ -495,7 +681,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (v.kind === D.V.KEY_LIST) return 'object';
       if (v.kind === D.V.OBJECT) {
         if (v.typeName === 'Proxy') return null;
-        return (v.typeName && v.typeName.startsWith('class:')) ? 'function' : 'object';
+        return ((v.typeName && v.typeName.startsWith('class:')) || v.objId === 'builtin:Function.prototype') ? 'function' : 'object';
       }
       if (v.kind === D.V.OPAQUE) {
         if (v.boundCall || v.typeName === 'Function') return 'function';
@@ -947,15 +1133,50 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     ));
     const isFresh = !(val.labels && val.labels.size > 0) &&
       !!((a && (a.freshRandom || a.freshExpando)) || (b && (b.freshRandom || b.freshExpando)));
-    if (!pre && !suf && !isFresh) return val;
-    const patch = {};
-    if (pre || suf) {
-      patch.strPattern = exactWrap
-        ? Object.freeze({ prefix: pre, suffix: suf, exactWrap: true })
-        : Object.freeze({ prefix: pre, suffix: suf });
+    let outVal = val;
+    if (pre || suf || isFresh) {
+      const patch = {};
+      if (pre || suf) {
+        patch.strPattern = exactWrap
+          ? Object.freeze({ prefix: pre, suffix: suf, exactWrap: true })
+          : Object.freeze({ prefix: pre, suffix: suf });
+      }
+      if (isFresh) patch.freshExpando = true;
+      outVal = Object.freeze(Object.assign({}, val, patch));
     }
-    if (isFresh) patch.freshExpando = true;
-    return Object.freeze(Object.assign({}, val, patch));
+    // ECMA-262 §13.15.3 + §7.1.17: `prim + ""` / `"" + prim` on a non-object
+    // primitive (excluding Symbol, which throws TypeError) is `ToString(prim)`
+    // and preserves key-exclusion facts (`!__proto__`, `!constructor`, `!prototype`).
+    if ((aConc === '' && b) || (bConc === '' && a)) {
+      const other = aConc === '' ? b : a;
+      const otherIsPrim = D.disjunctVariants(other).every((vv) => {
+        if (!vv || vv.kind === D.V.BOTTOM) return true;
+        if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) return true;
+        if (vv.kind === D.V.CONCRETE) {
+          return vv.value === null || (typeof vv.value !== 'object' && typeof vv.value !== 'function' && typeof vv.value !== 'symbol');
+        }
+        if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+          return vv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function' && typeof x !== 'symbol'));
+        }
+        if (vv.kind === D.V.OPAQUE) {
+          const tn = vv.typeName;
+          return tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'BigInt';
+        }
+        return false;
+      });
+      if (otherIsPrim) {
+        const excl = [];
+        if (D.valueExcludesKey(other, '!__proto__')) excl.push('!__proto__');
+        if (D.valueExcludesKey(other, '!constructor')) excl.push('!constructor');
+        if (D.valueExcludesKey(other, '!prototype')) excl.push('!prototype');
+        if (excl.length > 0) {
+          const curSan = outVal.sanitizedFor ? new Set(outVal.sanitizedFor) : new Set();
+          for (let ei = 0; ei < excl.length; ei++) curSan.add(excl[ei]);
+          outVal = D.withSanitizedFor(outVal, curSan);
+        }
+      }
+    }
+    return outVal;
   };
 
   const isBigIntVal = (v) => !!(v && (
@@ -1002,7 +1223,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
       if (vv.kind === D.V.OPAQUE) {
         if (vv.jsonDecoded || vv.jsonOrProto) continue;
-        const tns = D.allTypeNames(vv);
+        const tns = vv.typeName ? D.allTypeNames(vv) : null;
         if (tns && tns.size > 0) {
           let ok = true;
           for (const tn of tns) {
