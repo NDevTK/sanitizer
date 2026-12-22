@@ -776,8 +776,8 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
   //    `for (a = -1, i = arr.length; i--; ) arr[++a]` where `i + (a - a0) <= arr.length`).
   if (!Number.isInteger(newRange.lo) || newRange.lo <= 0 || !state.heap) return state;
   const resolveEntryInvariantArrToken = (arrReg) => {
-    if (arrReg == null || !ctx || !ctx._fnStack || !ctx._fnActStack ||
-        ctx._fnStack.length === 0 || ctx._fnStack.length !== ctx._fnActStack.length) {
+    if (arrReg == null || !ctx || !ctx.walk.fnStack || !ctx.walk.fnActStack ||
+        ctx.walk.fnStack.length === 0 || ctx.walk.fnStack.length !== ctx.walk.fnActStack.length) {
       return null;
     }
     let cur = arrReg;
@@ -803,8 +803,8 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       }
     }
     if (!invariant) return null;
-    const curFn = ctx._fnStack[ctx._fnStack.length - 1];
-    const actId = ctx._fnActStack[ctx._fnActStack.length - 1];
+    const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
+    const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
     if (!curFn || actId == null) return null;
     return 'sreg:' + curFn.id + '#' + actId + ':' + cur;
   };

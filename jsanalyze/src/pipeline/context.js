@@ -963,6 +963,33 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     ownKeyCellUids: null,
   });
 
+  // Sealed whole-program walk, call-stack, generator & summary-tracking tables
+  // (replaces 22 flat ctx._* fields).
+  const walk = Object.seal({
+    walkDepth: 0,
+    inRecPass1: 0,
+    activeArgsCount: new Map(),
+    invokedFns: new Set(),
+    syncInvokedZeroArgFns: new Set(),
+    generatorMeta: new Map(),
+    entryDynIdxKeys: null,
+    entryDynIdxHit: false,
+    calledParamAssumptions: new Set(),
+    calledParamAssumptionIds: Object.create(null),
+    fnMayBe: Object.create(null),
+    reachedBlocks: new Set(),
+    fnStack: [],
+    fnActStack: [],
+    fnParamSregMap: null,
+    callerRegsStack: [],
+    valIdBaseHeap: null,
+    liveValIdCount: 0,
+    liveTopState: null,
+    inTopLevelWalk: false,
+    callbackFixpointWidening: false,
+    paramIdSet: new Set(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -977,6 +1004,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     tamper,
     epochs,
     caches,
+    walk,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -1006,14 +1034,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     stringLiterals: outputs.stringLiterals,
     domMutations: outputs.domMutations,
 
-    // 4. Monotonic IDs & recursion flags
+    // 4. Monotonic IDs
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
     _refinedObj: false,
-    _walkDepth: 0,
-    _inRecPass1: 0,
-    _activeArgsCount: new Map(),
 
     // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
     _currentThisValue: null,
@@ -1047,34 +1072,13 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _inLoopBlock: false,
     _preservedOpaqueDynKey: null,
     _idxProtoDedup: null,
-
-    // 6. Whole-program runtime tables, registries & caches
-    _invokedFns: new Set(),
-    _syncInvokedZeroArgFns: new Set(),
-    _generatorMeta: new Map(),
-    _entryDynIdxKeys: null,
-    _entryDynIdxHit: false,
     _sameValRegPairs: null,
-    _calledParamAssumptions: new Set(),
-    _calledParamAssumptionIds: Object.create(null),
-    _fnMayBe: Object.create(null),
-    _reachedBlocks: new Set(),
-    _fnStack: [],
-    _fnActStack: [],
-    _fnParamSregMap: null,
-    _callerRegsStack: [],
     _deadGcObjIds: null,
     _stackAllocObjIds: null,
     _frameShrunkArrLength: false,
     _lenReadShrinkEpoch: null,
-    _valIdBaseHeap: null,
-    _liveValIdCount: 0,
-    _liveTopState: null,
-    _inTopLevelWalk: false,
-    _callbackFixpointWidening: false,
-    _paramIdSet: new Set(),
 
-    // 7. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
+    // 6. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
     _lastAbortYieldAt: Date.now(),
   };
 }

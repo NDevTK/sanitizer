@@ -1158,7 +1158,7 @@ function createCollectionBuiltins(deps) {
       // --- 4d2. Generator instance methods (`next(arg)`, `return(val)`, `throw(err)`) ---
       if (isGeneratorCell(tv, mCell) && (m === 'next' || m === 'return' || m === 'throw')) {
         const origCursor = D.cellMeta(mCell, 'genCursor');
-        const meta = ctx._generatorMeta && tv.objId ? ctx._generatorMeta.get(tv.objId) : null;
+        const meta = ctx.walk.generatorMeta && tv.objId ? ctx.walk.generatorMeta.get(tv.objId) : null;
         const mergeReRunGen = (updatedGen) => {
           const nextMeta = Object.assign(Object.create(null), updatedGen.meta || null);
           if (origCursor) nextMeta.genCursor = origCursor;

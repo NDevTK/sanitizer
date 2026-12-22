@@ -7683,7 +7683,7 @@ function leaveJobResult(ctx, entryState, result) {
 //                            mutated so far: `location.hash = …`,
 //                            `history.pushState`, `localStorage.setItem`, an
 //                            opaque call for the labels the TypeDB lists
-// `ctx._fnStack`             functions currently being walked
+// `ctx.walk.fnStack`             functions currently being walked
 // `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source or
 //                            invalidated one: their call summaries are valid
 //                            for the job they were computed in only
@@ -7699,7 +7699,7 @@ function beginJob(ctx, jobKey) {
 }
 
 function markStackJobSensitive(ctx) {
-  const stack = ctx._fnStack;
+  const stack = ctx.walk.fnStack;
   if (!stack || stack.length === 0) return;
   const sens = ctx.gens.jobSensitiveFns;
   for (let i = 0; i < stack.length; i++) sens.add(stack[i]);
@@ -25879,7 +25879,7 @@ function applyGetArgs(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   if (ctx._currentEffectiveArgs) {
     const objId = siteObjId(ctx, state, instr, 'args');
-    const isActive = !!(ctx._activeArgsCount && ctx._activeArgsCount.get(objId) > 0);
+    const isActive = !!(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(objId) > 0);
     const isEscaped = ctx.alloc.escapedArgsIds.has(objId);
     const spreadTail = getSpreadTail(ctx._currentEffectiveArgs);
     const fields = Object.create(null);
@@ -25907,11 +25907,11 @@ function applyGetArgs(ctx, state, instr) {
     cellObj.fields = Object.freeze(fields);
     const cell = Object.freeze(cellObj);
     if (!isActive && !isEscaped) {
-      if (!ctx._activeArgsCount) ctx._activeArgsCount = new Map();
+      if (!ctx.walk.activeArgsCount) ctx.walk.activeArgsCount = new Map();
       if (!ctx._frameArgsIds) ctx._frameArgsIds = [];
       if (ctx._frameArgsIds.indexOf(objId) === -1) {
         ctx._frameArgsIds.push(objId);
-        ctx._activeArgsCount.set(objId, (ctx._activeArgsCount.get(objId) || 0) + 1);
+        ctx.walk.activeArgsCount.set(objId, (ctx.walk.activeArgsCount.get(objId) || 0) + 1);
       }
       const nextState = replaceHeapCell(state, objId, cell, false);
       return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Object', loc));
@@ -26507,7 +26507,7 @@ async function applyCall(ctx, state, instr) {
   // Calling a value that is KNOWN not to be a function is a TypeError.
   // "Known" is the operative word: a callee the engine merely has no
   // model for falls through to the unresolved-call fallback below.
-  if (ctx._inRecPass1 > 0 && callee && callee.kind === D.V.BOTTOM) {
+  if (ctx.walk.inRecPass1 > 0 && callee && callee.kind === D.V.BOTTOM) {
     return D.setReg(state, instr.dest, D.bottom());
   }
   if (isDefinitelyNotCallable(ctx, state, instr, callee, thisValue)) {
@@ -29966,14 +29966,14 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   // the module top level, or one invocation of a registered callback.
   // Callback jobs see the values earlier invocations stored as distinct
   // "previous" instances of per-invocation symbols (src/generations.js).
-  const depth = ctx._walkDepth || 0;
+  const depth = ctx.walk.walkDepth || 0;
   const isCallbackJob = depth === 0 && !!module && fn !== module.top;
-  ctx._walkDepth = depth + 1;
-  if (!ctx._fnStack) ctx._fnStack = [];
-  if (!ctx._fnActStack) ctx._fnActStack = [];
+  ctx.walk.walkDepth = depth + 1;
+  if (!ctx.walk.fnStack) ctx.walk.fnStack = [];
+  if (!ctx.walk.fnActStack) ctx.walk.fnActStack = [];
   const actId = (opts && opts.actId != null) ? opts.actId : (++ctx.epochs.fnAct);
-  ctx._fnStack.push(fn);
-  ctx._fnActStack.push(actId);
+  ctx.walk.fnStack.push(fn);
+  ctx.walk.fnActStack.push(actId);
   const prof = (ctx && ctx.profiler) || null;
   if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
   const savedJobKey = ctx.gens.jobKey;
@@ -29993,13 +29993,13 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
     return walkRes;
   } finally {
     if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
-    ctx._fnStack.pop();
-    ctx._fnActStack.pop();
+    ctx.walk.fnStack.pop();
+    ctx.walk.fnActStack.pop();
     if (depth === 0) {
       ctx.gens.jobKey = savedJobKey;
       ctx.gens.jobInvalidated = savedInvalidated;
     }
-    ctx._walkDepth = depth;
+    ctx.walk.walkDepth = depth;
     ctx._currentFnId = _savedFnId;
   }
 }
@@ -30666,7 +30666,7 @@ function isRefinableBoolReturn(rv, def, s, defs) {
 }
 
 // Collect per-variant exit states, return value, uncaught throws, and
-// named variable value sets (`ctx._fnMayBe`) once the CFG worklist reaches fixpoint.
+// named variable value sets (`ctx.walk.fnMayBe`) once the CFG worklist reaches fixpoint.
 function collectFunctionExitSummary(
   module, fn, cfg, initialState, variantOutStates, variantOutFrom, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
 ) {
@@ -31044,7 +31044,7 @@ function collectFunctionExitSummary(
 
   // Record named variable value sets for `trace.mayBe` / `query.valueSetOf`.
   if (fn._finalScope && exitState && exitState.regs) {
-    if (!ctx._fnMayBe) ctx._fnMayBe = Object.create(null);
+    if (!ctx.walk.fnMayBe) ctx.walk.fnMayBe = Object.create(null);
     const prefix = !isTopFn && fn.name ? fn.name + '.' : '';
     for (const varName in fn._finalScope) {
       const reg = fn._finalScope[varName];
@@ -31059,11 +31059,11 @@ function collectFunctionExitSummary(
       if (!val || val.kind === D.V.BOTTOM) continue;
       const key = isTopFn ? varName : (prefix ? prefix + varName : null);
       if (!key) continue;
-      ctx._fnMayBe[key] = ctx._fnMayBe[key] ? D.join(ctx._fnMayBe[key], val, typeDB) : val;
+      ctx.walk.fnMayBe[key] = ctx.walk.fnMayBe[key] ? D.join(ctx.walk.fnMayBe[key], val, typeDB) : val;
     }
   }
 
-  if (isTopFn && exitState) ctx._liveTopState = exitState;
+  if (isTopFn && exitState) ctx.walk.liveTopState = exitState;
 
   return {
     exitState,
@@ -32282,8 +32282,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         if (oRef && kRef) {
           const dk = oRef.key + '\0' + kRef.key;
           const dEntry = Object.prototype.hasOwnProperty.call(bs.dynIdx, dk) ? bs.dynIdx[dk] : null;
-          if (dEntry && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
-            ctx._entryDynIdxHit = true;
+          if (dEntry && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
+            ctx.walk.entryDynIdxHit = true;
           }
           if (dEntry && !dEntry.partial && Array.isArray(dEntry.objIds)) {
             let coversAll = true;
@@ -33240,7 +33240,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           const wasDefiniteThrow = D.isDefiniteThrow(curState);
           ctx.currentPath = curState.path;
           ctx._stateAssumptionIds = curState.assumptionIds || [];
-          if (isTopFn) ctx._liveTopState = curState;
+          if (isTopFn) ctx.walk.liveTopState = curState;
           ctx._instrThrew = false;
           ctx._callSplitStates = null;
           ctx._curInstrId = instr._id;
@@ -33550,12 +33550,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   // Compact variant lists and record reached blocks in O(|blocks|).
-  if (!ctx._reachedBlocks) ctx._reachedBlocks = new Set();
+  if (!ctx.walk.reachedBlocks) ctx.walk.reachedBlocks = new Set();
   for (const [blockId, list] of blockVariants) {
     const liveList = list.filter(Boolean);
     blockVariants.set(blockId, liveList);
     if (liveList.length > 0) {
-      ctx._reachedBlocks.add(fn.id + ':' + blockId);
+      ctx.walk.reachedBlocks.add(fn.id + ':' + blockId);
     }
   }
 
@@ -66695,6 +66695,33 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     ownKeyCellUids: null,
   });
 
+  // Sealed whole-program walk, call-stack, generator & summary-tracking tables
+  // (replaces 22 flat ctx._* fields).
+  const walk = Object.seal({
+    walkDepth: 0,
+    inRecPass1: 0,
+    activeArgsCount: new Map(),
+    invokedFns: new Set(),
+    syncInvokedZeroArgFns: new Set(),
+    generatorMeta: new Map(),
+    entryDynIdxKeys: null,
+    entryDynIdxHit: false,
+    calledParamAssumptions: new Set(),
+    calledParamAssumptionIds: Object.create(null),
+    fnMayBe: Object.create(null),
+    reachedBlocks: new Set(),
+    fnStack: [],
+    fnActStack: [],
+    fnParamSregMap: null,
+    callerRegsStack: [],
+    valIdBaseHeap: null,
+    liveValIdCount: 0,
+    liveTopState: null,
+    inTopLevelWalk: false,
+    callbackFixpointWidening: false,
+    paramIdSet: new Set(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -66709,6 +66736,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     tamper,
     epochs,
     caches,
+    walk,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -66738,14 +66766,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     stringLiterals: outputs.stringLiterals,
     domMutations: outputs.domMutations,
 
-    // 4. Monotonic IDs & recursion flags
+    // 4. Monotonic IDs
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
     _refinedObj: false,
-    _walkDepth: 0,
-    _inRecPass1: 0,
-    _activeArgsCount: new Map(),
 
     // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
     _currentThisValue: null,
@@ -66779,34 +66804,13 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _inLoopBlock: false,
     _preservedOpaqueDynKey: null,
     _idxProtoDedup: null,
-
-    // 6. Whole-program runtime tables, registries & caches
-    _invokedFns: new Set(),
-    _syncInvokedZeroArgFns: new Set(),
-    _generatorMeta: new Map(),
-    _entryDynIdxKeys: null,
-    _entryDynIdxHit: false,
     _sameValRegPairs: null,
-    _calledParamAssumptions: new Set(),
-    _calledParamAssumptionIds: Object.create(null),
-    _fnMayBe: Object.create(null),
-    _reachedBlocks: new Set(),
-    _fnStack: [],
-    _fnActStack: [],
-    _fnParamSregMap: null,
-    _callerRegsStack: [],
     _deadGcObjIds: null,
     _stackAllocObjIds: null,
     _frameShrunkArrLength: false,
     _lenReadShrinkEpoch: null,
-    _valIdBaseHeap: null,
-    _liveValIdCount: 0,
-    _liveTopState: null,
-    _inTopLevelWalk: false,
-    _callbackFixpointWidening: false,
-    _paramIdSet: new Set(),
 
-    // 7. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
+    // 6. Cooperative cancellation (see `abortYieldDue` in src/worklist.js)
     _lastAbortYieldAt: Date.now(),
   };
 }
@@ -66970,9 +66974,9 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   }
 
   // Named variable value sets (`trace.mayBe` / `query.valueSetOf`).
-  if (ctx._fnMayBe) {
-    for (const name in ctx._fnMayBe) {
-      const projected = ValueView.projectValue(ctx._fnMayBe[name]);
+  if (ctx.walk.fnMayBe) {
+    for (const name in ctx.walk.fnMayBe) {
+      const projected = ValueView.projectValue(ctx.walk.fnMayBe[name]);
       trace.mayBe[name] = trace.mayBe[name]
         ? D.join(trace.mayBe[name], projected, db)
         : projected;
@@ -66997,7 +67001,7 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     if (!fn || !fn.cfg) continue;
     for (const [blockId, block] of fn.cfg.blocks) {
       const reached = (fn === module.top && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
-        !!(ctx._reachedBlocks && ctx._reachedBlocks.has(fn.id + ':' + blockId));
+        !!(ctx.walk.reachedBlocks && ctx.walk.reachedBlocks.has(fn.id + ':' + blockId));
       for (const instr of block.instructions) {
         const rawLoc = module.sourceMap.get(instr._id);
         if (rawLoc) {
@@ -69539,7 +69543,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   for (;;) {
     topPass++;
     ctx.events.awaitReads = null;
-    ctx._callbackFixpointWidening = topPass > 1;
+    ctx.walk.callbackFixpointWidening = topPass > 1;
     // Pass 0: module top. During this walk, every callback
     // registration (addEventListener, .then, setTimeout-
     // with-function, etc.) records a CallbackRegistration on
@@ -69552,12 +69556,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
     // An uncaught throw ends the top-level job, not the program:
     // what it did before throwing persists, and every callback
     // it registered still runs (see "Jobs" above).
-    ctx._inTopLevelWalk = true;
+    ctx.walk.inTopLevelWalk = true;
     try {
       checkAborted(ctx.signal);
       result = await analyseFunction(module, module.top, initialState, ctx);
     } finally {
-      ctx._inTopLevelWalk = false;
+      ctx.walk.inTopLevelWalk = false;
     }
     if (result.thrownStates && result.thrownStates.length > 0) {
       const topEnd = jobEndState(result, typeDB);
@@ -69694,7 +69698,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         iter++;
         let iterChanged = false;
         const applyWiden = iter > 1 || topPass > 1;
-        ctx._callbackFixpointWidening = applyWiden;
+        ctx.walk.callbackFixpointWidening = applyWiden;
         // Promise boxes live outside the abstract state: a callback
         // that settled one changed what other reactions will read,
         // so another pass is needed even if the heap did not move.
@@ -69723,11 +69727,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (ctx.budget && checkBudget(ctx.budget, cb && cb.fn, null, false)) break;
           if (cb.opaqueFallback && cb.fn &&
               (!cb.fn.params || cb.fn.params.length === 0) &&
-              ctx._syncInvokedZeroArgFns && ctx._syncInvokedZeroArgFns.has(cb.fn.id)) {
+              ctx.walk.syncInvokedZeroArgFns && ctx.walk.syncInvokedZeroArgFns.has(cb.fn.id)) {
             walkedOnce.add(cb);
             continue;
           }
-          if (cb.onlyIfUncalled && cb.fn && ctx._invokedFns && ctx._invokedFns.has(cb.fn.id)) {
+          if (cb.onlyIfUncalled && cb.fn && ctx.walk.invokedFns && ctx.walk.invokedFns.has(cb.fn.id)) {
             walkedOnce.add(cb);
             continue;
           }
@@ -69877,7 +69881,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         dirtyForPass = nextAllDirty ? null : nextDirty;
         if (!iterChanged) break;
       }
-      ctx._callbackFixpointWidening = false;
+      ctx.walk.callbackFixpointWidening = false;
       if (fixpointWidened) {
         ctx.assumptions.raise(
           REASONS.LOOP_WIDENING,
@@ -76792,8 +76796,8 @@ function createConstruct(deps) {
     for (const entry of chainEntries) {
       const fn = entry.fn;
       const closure = entry.closure;
-      if (!ctx._invokedFns) ctx._invokedFns = new Set();
-      ctx._invokedFns.add(fn.id);
+      if (!ctx.walk.invokedFns) ctx.walk.invokedFns = new Set();
+      ctx.walk.invokedFns.add(fn.id);
       let calleeInit = D.createStateSharingHeap(newState);
       const closureCaptures = (closure && closure.captures) || fn.captures || [];
       for (const cap of closureCaptures) {
@@ -81516,12 +81520,12 @@ function pushFrameEnv(ctx, patch) {
  */
 function popFrameEnv(ctx, saved) {
   if (!saved) return;
-  if (saved._ownsFrameArgs && ctx._frameArgsIds && ctx._activeArgsCount) {
+  if (saved._ownsFrameArgs && ctx._frameArgsIds && ctx.walk && ctx.walk.activeArgsCount) {
     for (let i = 0; i < ctx._frameArgsIds.length; i++) {
       const aid = ctx._frameArgsIds[i];
-      const prevCount = ctx._activeArgsCount.get(aid) || 0;
-      if (prevCount <= 1) ctx._activeArgsCount.delete(aid);
-      else ctx._activeArgsCount.set(aid, prevCount - 1);
+      const prevCount = ctx.walk.activeArgsCount.get(aid) || 0;
+      if (prevCount <= 1) ctx.walk.activeArgsCount.delete(aid);
+      else ctx.walk.activeArgsCount.set(aid, prevCount - 1);
     }
   }
   for (let i = 0; i < FRAME_ENV_KEYS.length; i++) {
@@ -82111,7 +82115,7 @@ function createInterproc(deps) {
     let entryValIdCellKeys = null;
     const origCallerThisValue = thisValue;
     const origCallerEffectiveArgs = effArgsForCall;
-    if (ctx && ctx._liveValIdCount > 0) {
+    if (ctx && ctx.walk.liveValIdCount > 0) {
       const vidToCanon = new Map();
       const canonToVid = [];
       collectValIdsFromVal(thisValue, vidToCanon, canonToVid);
@@ -82136,8 +82140,8 @@ function createInterproc(deps) {
       const vidDeltaKeys = [];
       const effPreVid = effectSummaryOf(ctx, calleeFn);
       const calleeNeedsHeapValId = !(effPreVid && effPreVid.pure && !effPreVid.accessesProps);
-      if (calleeNeedsHeapValId && ctx._valIdBaseHeap && rawInitH && rawInitH !== ctx._valIdBaseHeap) {
-        const dk = D.overlaysDelta(ctx._valIdBaseHeap, rawInitH).keys;
+      if (calleeNeedsHeapValId && ctx.walk.valIdBaseHeap && rawInitH && rawInitH !== ctx.walk.valIdBaseHeap) {
+        const dk = D.overlaysDelta(ctx.walk.valIdBaseHeap, rawInitH).keys;
         if (dk && dk.size > 0) {
           const sortedKeys = Array.from(dk).sort();
           for (let ki = 0; ki < sortedKeys.length; ki++) {
@@ -82833,14 +82837,14 @@ function createInterproc(deps) {
 
     if ((!calleeFn.params || calleeFn.params.length === 0) &&
         (!effectiveArgs || effectiveArgs.length === 0)) {
-      if (!ctx._syncInvokedZeroArgFns) ctx._syncInvokedZeroArgFns = new Set();
-      ctx._syncInvokedZeroArgFns.add(calleeFn.id);
+      if (!ctx.walk.syncInvokedZeroArgFns) ctx.walk.syncInvokedZeroArgFns = new Set();
+      ctx.walk.syncInvokedZeroArgFns.add(calleeFn.id);
     }
     // Functions the analysed code itself calls (see entry points: a
     // function published on the global object is an entry point only
     // while nothing analysed calls it).
-    if (!ctx._invokedFns) ctx._invokedFns = new Set();
-    ctx._invokedFns.add(calleeFn.id);
+    if (!ctx.walk.invokedFns) ctx.walk.invokedFns = new Set();
+    ctx.walk.invokedFns.add(calleeFn.id);
     calleeInit = D.pushCallStack(calleeInit, recursionFrame);
 
     const calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
@@ -83043,7 +83047,7 @@ function createInterproc(deps) {
 
     // Generator functions return an iterable Generator object carrying all
     // yielded (and `yield*`-delegated) values, its exact step cursor, and its
-    // return value; `ctx._generatorMeta` retains invocation context so two-way
+    // return value; `ctx.walk.generatorMeta` retains invocation context so two-way
     // `gen.next(arg)` / `gen.throw(err)` can re-walk with consumer-supplied values.
     if (calleeFn.isGenerator) {
       let genRet = (calleeResult && calleeResult.returnValue) || null;
@@ -83078,8 +83082,8 @@ function createInterproc(deps) {
       };
       if (items.length > 0) genCellObj.entries = Object.freeze(gEntries);
       state = writeHeapCell(state, genId, Object.freeze(genCellObj));
-      if (!ctx._generatorMeta) ctx._generatorMeta = new Map();
-      ctx._generatorMeta.set(genId, {
+      if (!ctx.walk.generatorMeta) ctx.walk.generatorMeta = new Map();
+      ctx.walk.generatorMeta.set(genId, {
         callee: calleeVariant,
         calleeFn,
         thisValue: thisValue || D.concrete(undefined, undefined, loc),
@@ -86555,7 +86559,7 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
       if (valueMentionsObjId(v, objId)) return false;
     }
   }
-  const callerStack = ctx._callerRegsStack;
+  const callerStack = ctx.walk.callerRegsStack;
   if (Array.isArray(callerStack)) {
     for (let fi = 0; fi < callerStack.length; fi++) {
       const fr = callerStack[fi];
@@ -86633,7 +86637,7 @@ function markEscapedArgsValue(ctx, val, onlyInactive) {
     if (!v || typeof v !== 'object' || seen.has(v)) continue;
     seen.add(v);
     if (v.kind === D.V.OBJECT && v.objId && v.objId.startsWith('O:args:')) {
-      if (!onlyInactive || !(ctx._activeArgsCount && ctx._activeArgsCount.get(v.objId) > 0)) {
+      if (!onlyInactive || !(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(v.objId) > 0)) {
         if (ctx.alloc) ctx.alloc.escapedArgsIds.add(v.objId);
       }
       continue;
@@ -86954,8 +86958,8 @@ function createProps(deps) {
       return 'cell:' + ref.cellId + '#' + uid;
     }
     if (ref.reg != null && ctx && ctx.module && ctx._currentFnId != null) {
-      const fnStack = ctx._fnStack;
-      const actStack = ctx._fnActStack;
+      const fnStack = ctx.walk.fnStack;
+      const actStack = ctx.walk.fnActStack;
       if (!fnStack || !actStack || fnStack.length === 0 || fnStack.length !== actStack.length) return null;
       let curFn = getFunctionById(ctx.module, ctx._currentFnId);
       let curReg = ref.reg;
@@ -86989,11 +86993,11 @@ function createProps(deps) {
   }
 
   function resolveSummaryArrRegToken(ctx, reg, state) {
-    if (reg == null || !ctx || !ctx._fnStack || !ctx._fnActStack ||
-        ctx._fnStack.length === 0 || ctx._fnStack.length !== ctx._fnActStack.length) {
+    if (reg == null || !ctx || !ctx.walk.fnStack || !ctx.walk.fnActStack ||
+        ctx.walk.fnStack.length === 0 || ctx.walk.fnStack.length !== ctx.walk.fnActStack.length) {
       return null;
     }
-    let curFn = ctx._fnStack[ctx._fnStack.length - 1];
+    let curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
     if (!curFn) return null;
     let cur = reg;
     const peelCopies = (fn, r, curState, isTopFrame) => {
@@ -87057,9 +87061,9 @@ function createProps(deps) {
     }
     if (!curFn) return null;
     let actId = null;
-    for (let si = ctx._fnStack.length - 1; si >= 0; si--) {
-      if (ctx._fnStack[si] && ctx._fnStack[si].id === curFn.id) {
-        actId = ctx._fnActStack[si];
+    for (let si = ctx.walk.fnStack.length - 1; si >= 0; si--) {
+      if (ctx.walk.fnStack[si] && ctx.walk.fnStack[si].id === curFn.id) {
+        actId = ctx.walk.fnActStack[si];
         break;
       }
     }
@@ -87069,7 +87073,7 @@ function createProps(deps) {
 
   function canonicalSregRoot(ctx, tok) {
     if (!tok) return null;
-    const m = ctx && ctx._fnParamSregMap;
+    const m = ctx && ctx.walk.fnParamSregMap;
     if (!m || m.size === 0) return tok;
     let cur = tok;
     const seen = new Set();
@@ -87097,7 +87101,7 @@ function createProps(deps) {
   function inBoundsSetMatchesToken(ctx, ibSet, targetTok, cellHasLengthShrunk) {
     if (!ibSet || ibSet.size === 0 || !targetTok) return false;
     if (!cellHasLengthShrunk && ibSet.has(targetTok)) return true;
-    const m = ctx && ctx._fnParamSregMap;
+    const m = ctx && ctx.walk.fnParamSregMap;
     const targetRoot = (m && m.size > 0) ? canonicalSregRoot(ctx, targetTok) : null;
     for (const rawTok of ibSet) {
       const tok = stripValidInBoundsShrinkEpoch(ctx, rawTok, !!cellHasLengthShrunk);
@@ -88776,18 +88780,18 @@ function createSinks(deps) {
   // distinct symbols. Falls back to the containing function when the
   // receiver is not a callback argument.
   function eventKeyOf(ctx, receiverIds) {
-    const byParam = ctx._calledParamAssumptionIds;
+    const byParam = ctx.walk.calledParamAssumptionIds;
     if (byParam && receiverIds && receiverIds.length > 0) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        if (ctx._paramIdSet) {
+        if (ctx.walk.paramIdSet) {
           for (let i = 0; i < receiverIds.length; i++) {
-            if (ctx._paramIdSet.has(receiverIds[i])) return 'ev:' + receiverIds[i];
+            if (ctx.walk.paramIdSet.has(receiverIds[i])) return 'ev:' + receiverIds[i];
           }
         }
         if (attempt === 0) {
           const set = new Set();
           for (const k in byParam) set.add(byParam[k]);
-          ctx._paramIdSet = set;
+          ctx.walk.paramIdSet = set;
         }
       }
     }
@@ -97469,7 +97473,7 @@ function createCollectionBuiltins(deps) {
       // --- 4d2. Generator instance methods (`next(arg)`, `return(val)`, `throw(err)`) ---
       if (isGeneratorCell(tv, mCell) && (m === 'next' || m === 'return' || m === 'throw')) {
         const origCursor = D.cellMeta(mCell, 'genCursor');
-        const meta = ctx._generatorMeta && tv.objId ? ctx._generatorMeta.get(tv.objId) : null;
+        const meta = ctx.walk.generatorMeta && tv.objId ? ctx.walk.generatorMeta.get(tv.objId) : null;
         const mergeReRunGen = (updatedGen) => {
           const nextMeta = Object.assign(Object.create(null), updatedGen.meta || null);
           if (origCursor) nextMeta.genCursor = origCursor;
@@ -98982,7 +98986,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         if (depExports) {
           const nsId = siteObjId(ctx, state, instr, 'dimp');
           const nsFields = Object.create(null);
-          const topState = ctx._liveTopState || null;
+          const topState = ctx.walk.liveTopState || null;
           for (const expName in depExports) {
             const reg = depExports[expName];
             let ev = D.getReg(state, reg);
@@ -105472,8 +105476,8 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       if (!oRef || !oRef.key) return false;
       const dk = 'own:' + oRef.key + '\0lit:' + ks;
       const entry = state.dynIdx[dk];
-      if (entry && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
-        ctx._entryDynIdxHit = true;
+      if (entry && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
+        ctx.walk.entryDynIdxHit = true;
       }
       return !!(entry && entry.val && entry.val.kind === D.V.CONCRETE && entry.val.value === true &&
         (!entry.refMarker || GEN.refinementLive(ctx, entry.refMarker)));
@@ -113415,7 +113419,7 @@ function createCallbackHelpers(deps, hooks) {
       : null;
     // Published on the global object and already instantiated by the
     // analysed code: its callers are visible.
-    if (onlyIfUncalled && ctorFn && ctx._invokedFns && ctx._invokedFns.has(ctorFn.id)) return state;
+    if (onlyIfUncalled && ctorFn && ctx.walk.invokedFns && ctx.walk.invokedFns.has(ctorFn.id)) return state;
     const loc = entryPointLoc(ctx, ctorVal) || { file: ctx.module.name, line: 0, col: 0, pos: 0 };
     if (isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled)) return state;
     const nParams = (ctorFn && ctorFn.params) ? ctorFn.params.length : 0;
@@ -113601,9 +113605,9 @@ function createCallbackHelpers(deps, hooks) {
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
     const prev = evs.registeredCallbackBySite.get(siteKey) ||
-      (ctx._callbackFixpointWidening ? evs.registeredCallbackByBaseSite.get(baseSiteKey) : null);
+      (ctx.walk.callbackFixpointWidening ? evs.registeredCallbackByBaseSite.get(baseSiteKey) : null);
     if (prev) {
-      const comb = ctx._callbackFixpointWidening ? D.widen : D.join;
+      const comb = ctx.walk.callbackFixpointWidening ? D.widen : D.join;
       let changed = false;
       const mergeVal = (oldV, newV) => {
         if (!newV) return oldV;
@@ -113620,7 +113624,7 @@ function createCallbackHelpers(deps, hooks) {
           prev.boundArgs[i] = mergeVal(prev.boundArgs[i], boundArgs[i]);
         }
       }
-      const nextPath = ctx._callbackFixpointWidening
+      const nextPath = ctx.walk.callbackFixpointWidening
         ? D.widenPaths(prev.registrationPath, ctx.currentPath || null)
         : D.joinPaths(prev.registrationPath, ctx.currentPath || null);
       const pathChanged = nextPath !== prev.registrationPath &&
@@ -113771,7 +113775,7 @@ function createCallbackHelpers(deps, hooks) {
     }
     const params = cb.fn.params || [];
     const nBound = cb.boundArgs ? cb.boundArgs.length : 0;
-    if (!ctx._calledParamAssumptions) ctx._calledParamAssumptions = new Set();
+    if (!ctx.walk.calledParamAssumptions) ctx.walk.calledParamAssumptions = new Set();
     for (let ppi = 0; ppi < params.length; ppi++) {
       const paramReg = params[ppi];
       // Arguments fixed by `.bind(thisArg, a, b)` come first; the
@@ -113790,7 +113794,7 @@ function createCallbackHelpers(deps, hooks) {
       let aId;
       if (cb.opaqueFallback && cb.opaqueCallAssumptionId != null) {
         aId = cb.opaqueCallAssumptionId;
-      } else if (!ctx._calledParamAssumptions.has(paramKey)) {
+      } else if (!ctx.walk.calledParamAssumptions.has(paramKey)) {
         // An entry point's caller is code outside the analysis: what it
         // passes is unknown, and walking with an untainted placeholder
         // can miss a flow that depends on it — a soundness assumption.
@@ -113815,11 +113819,11 @@ function createCallbackHelpers(deps, hooks) {
               cb.registrationLoc
             );
         aId = a.id;
-        ctx._calledParamAssumptions.add(paramKey);
-        ctx._calledParamAssumptionIds = ctx._calledParamAssumptionIds || Object.create(null);
-        ctx._calledParamAssumptionIds[paramKey] = aId;
+        ctx.walk.calledParamAssumptions.add(paramKey);
+        ctx.walk.calledParamAssumptionIds = ctx.walk.calledParamAssumptionIds || Object.create(null);
+        ctx.walk.calledParamAssumptionIds[paramKey] = aId;
       } else {
-        aId = (ctx._calledParamAssumptionIds && ctx._calledParamAssumptionIds[paramKey]) || null;
+        aId = (ctx.walk.calledParamAssumptionIds && ctx.walk.calledParamAssumptionIds[paramKey]) || null;
       }
       // A known resolution value (see walkCallbackArgs) replaces
       // the opaque placeholder for the first parameter, so taint
@@ -114102,17 +114106,17 @@ async function runCalleeWalkAndFixpoint(args) {
   let calleeHitEntryDynIdx = false;
   const runCalleeWalk = async (isSpecPass1) => {
     const savedCallFrame = pushFrameEnv(ctx, framePatch);
-    const savedEntryDynKeys = ctx._entryDynIdxKeys;
-    const savedEntryDynHit = ctx._entryDynIdxHit;
-    ctx._entryDynIdxKeys = entryDynKeys;
-    ctx._entryDynIdxHit = false;
+    const savedEntryDynKeys = ctx.walk.entryDynIdxKeys;
+    const savedEntryDynHit = ctx.walk.entryDynIdxHit;
+    ctx.walk.entryDynIdxKeys = entryDynKeys;
+    ctx.walk.entryDynIdxHit = false;
     calleeHitEntryDynIdx = false;
-    if (isSpecPass1) ctx._inRecPass1 = (ctx._inRecPass1 || 0) + 1;
+    if (isSpecPass1) ctx.walk.inRecPass1 = (ctx.walk.inRecPass1 || 0) + 1;
     let pushedSregKeys = null;
     let mintedVid = false;
-    let savedValIdBaseHeap = ctx._valIdBaseHeap;
-    if (!ctx._callerRegsStack) ctx._callerRegsStack = [];
-    ctx._callerRegsStack.push({ regs: state.regs, thisVal: thisValue, args: effectiveArgs });
+    let savedValIdBaseHeap = ctx.walk.valIdBaseHeap;
+    if (!ctx.walk.callerRegsStack) ctx.walk.callerRegsStack = [];
+    ctx.walk.callerRegsStack.push({ regs: state.regs, thisVal: thisValue, args: effectiveArgs });
     try {
       const analyse = getAnalyseFunction(ctx);
       let mintParamIndices = null;
@@ -114136,13 +114140,13 @@ async function runCalleeWalkAndFixpoint(args) {
       if (needPreAct) {
         const preActId = ++ctx.epochs.fnAct;
         if (entryParamSregBindings && entryParamSregBindings.length > 0) {
-          if (!ctx._fnParamSregMap) ctx._fnParamSregMap = new Map();
+          if (!ctx.walk.fnParamSregMap) ctx.walk.fnParamSregMap = new Map();
           pushedSregKeys = [];
           const sPrefix = 'sreg:' + calleeFn.id + '#' + preActId + ':';
           for (let bi = 0; bi < entryParamSregBindings.length; bi++) {
             const [pReg, callerSTok] = entryParamSregBindings[bi];
             const k = sPrefix + pReg;
-            ctx._fnParamSregMap.set(k, callerSTok);
+            ctx.walk.fnParamSregMap.set(k, callerSTok);
             pushedSregKeys.push(k);
           }
         }
@@ -114187,8 +114191,8 @@ async function runCalleeWalkAndFixpoint(args) {
             if (nextV !== curV) walkInit = D.refineReg(walkInit, pReg, nextV);
           }
           walkBaseHeap = D.overlayWithoutReadLog(walkInit.heap);
-          if (ctx._liveValIdCount === 0) ctx._valIdBaseHeap = walkBaseHeap;
-          ctx._liveValIdCount++;
+          if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = walkBaseHeap;
+          ctx.walk.liveValIdCount++;
           mintedVid = true;
         }
         res = await analyse(ctx.module, calleeFn, walkInit, ctx, { actId: preActId });
@@ -114313,14 +114317,14 @@ async function runCalleeWalkAndFixpoint(args) {
       return res;
     } finally {
       if (mintedVid) {
-        ctx._liveValIdCount = Math.max(0, (ctx._liveValIdCount || 1) - 1);
-        if (ctx._liveValIdCount === 0) ctx._valIdBaseHeap = null;
-        else ctx._valIdBaseHeap = savedValIdBaseHeap;
+        ctx.walk.liveValIdCount = Math.max(0, (ctx.walk.liveValIdCount || 1) - 1);
+        if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = null;
+        else ctx.walk.valIdBaseHeap = savedValIdBaseHeap;
       }
-      ctx._callerRegsStack.pop();
-      if (pushedSregKeys && ctx._fnParamSregMap) {
+      ctx.walk.callerRegsStack.pop();
+      if (pushedSregKeys && ctx.walk.fnParamSregMap) {
         for (let bi = 0; bi < pushedSregKeys.length; bi++) {
-          ctx._fnParamSregMap.delete(pushedSregKeys[bi]);
+          ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
         }
       }
       const usedDeadGc = ctx._deadGcObjIds;
@@ -114328,11 +114332,11 @@ async function runCalleeWalkAndFixpoint(args) {
       const usedStackAlloc = ctx._stackAllocObjIds;
       calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
       if (ctx._frameShrunkArrLength) calleeShrunkArrLength = true;
-      calleeHitEntryDynIdx = !!ctx._entryDynIdxHit;
-      ctx._entryDynIdxKeys = savedEntryDynKeys;
-      ctx._entryDynIdxHit = savedEntryDynHit || (calleeHitEntryDynIdx && !!savedEntryDynKeys);
+      calleeHitEntryDynIdx = !!ctx.walk.entryDynIdxHit;
+      ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
+      ctx.walk.entryDynIdxHit = savedEntryDynHit || (calleeHitEntryDynIdx && !!savedEntryDynKeys);
       calleeFreshArgsIds = ctx._frameArgsIds ? ctx._frameArgsIds.slice() : null;
-      if (isSpecPass1) ctx._inRecPass1 = Math.max(0, (ctx._inRecPass1 || 1) - 1);
+      if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
       popFrameEnv(ctx, savedCallFrame);
       if (calleeShrunkArrLength) ctx._frameShrunkArrLength = true;
       if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
@@ -114844,7 +114848,7 @@ async function runCalleeWalkAndFixpoint(args) {
     if (calleeFreshArgsIds && calleeFreshArgsIds.length > 0) {
       for (let ai = 0; ai < calleeFreshArgsIds.length; ai++) {
         const aid = calleeFreshArgsIds[ai];
-        if (ctx._activeArgsCount && ctx._activeArgsCount.get(aid) > 0) continue;
+        if (ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(aid) > 0) continue;
         if (ctx.alloc.escapedArgsIds.has(aid)) continue;
         if (D.overlayGetRaw(rawPreCallHeap, aid) !== undefined) continue;
         freshArgsSet.add(aid);
@@ -114870,7 +114874,7 @@ async function runCalleeWalkAndFixpoint(args) {
           !dk.startsWith('O:fn:') && !dk.startsWith('O:bfn:') && !dk.startsWith('O:cls:') &&
           !dk.endsWith(':proto') &&
           postVal.kind !== 'ClosureCell' && postVal.kind !== 'Env' && postVal.kind !== 'Generator' &&
-          !(ctx._activeArgsCount && ctx._activeArgsCount.get(dk) > 0) &&
+          !(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(dk) > 0) &&
           !ctx.alloc.escapedArgsIds.has(dk);
         if (isFreshLocal) {
           candDead.add(dk);
@@ -114981,8 +114985,8 @@ async function runCalleeWalkAndFixpoint(args) {
           }
         }
       }
-      if (ctx._generatorMeta && ctx._generatorMeta.size > 0) {
-        for (const [gid, gm] of ctx._generatorMeta) {
+      if (ctx.walk.generatorMeta && ctx.walk.generatorMeta.size > 0) {
+        for (const [gid, gm] of ctx.walk.generatorMeta) {
           markLiveId(gid);
           if (gm) {
             scanLiveVal(gm.thisValue);
@@ -115226,7 +115230,7 @@ async function runCalleeWalkAndFixpoint(args) {
     flowsChangedAfter === flowsChangedBefore &&
     taintEscapesAfter === taintEscapesBefore &&
     innerHtmlAfter === innerHtmlBefore &&
-    !ctx._inRecPass1
+    !ctx.walk.inRecPass1
   );
   storeCallSummary({
     isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
@@ -115434,7 +115438,7 @@ function computeFreshExitSplits(args) {
   callerWantsExitSplits = false;
   hasDiscriminatedExitSplits = (() => {
     if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive) return false;
-    if (ctx._callbackFixpointWidening &&
+    if (ctx.walk.callbackFixpointWidening &&
         !(isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) &&
           (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)))) {
       return false;
@@ -115778,7 +115782,7 @@ function computeFreshExitSplits(args) {
         if (dynSig(evs[vi]) !== d0) { hasSanOrTaintSplit = true; hasCallerSanOrTaintSplit = true; hasDynSplit = true; break; }
       }
     }
-    const calleeWants = ctx._callbackFixpointWidening
+    const calleeWants = ctx.walk.callbackFixpointWidening
       ? (hasSanOrTaintSplit && hasDiscriminator)
       : ((hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator);
     if (!calleeWants) return false;
@@ -116973,7 +116977,7 @@ function createPromiseHelpers(deps, hooks) {
       const prev = b[slot];
       const slotTag = b.key + ':' + slot;
       const shouldWiden = !!(prev && (
-        ctx._callbackFixpointWidening ||
+        ctx.walk.callbackFixpointWidening ||
         (b._activeSettling || 0) > 0 ||
         b._widenedCycle ||
         settledInCall.has(slotTag)
@@ -117044,7 +117048,7 @@ function createPromiseHelpers(deps, hooks) {
   }
 
   function noteAwaitRead(ctx, box) {
-    if (!ctx._inTopLevelWalk) return;
+    if (!ctx.walk.inTopLevelWalk) return;
     if (!ctx.events.awaitReads) ctx.events.awaitReads = new Map();
     ctx.events.awaitReads.set(box, promiseBoxFingerprint(box));
   }
@@ -123634,8 +123638,8 @@ function createGetIndex(deps, hooks) {
         if (hasOwn(state.dynIdx, dk)) {
           dynEntry = state.dynIdx[dk];
           dynKeyHit = dk;
-          if (ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
-            ctx._entryDynIdxHit = true;
+          if (ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
+            ctx.walk.entryDynIdxHit = true;
           }
           // `ctx.opaque.metaMutated` is flow-insensitive and may have been set
           // after the entry was made: JSON-opaque coverage no longer holds.
@@ -126742,8 +126746,8 @@ function createGetProp(deps, hooks) {
           }
         }
       }
-      if (dynHit && dynHitKey && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dynHitKey)) {
-        ctx._entryDynIdxHit = true;
+      if (dynHit && dynHitKey && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dynHitKey)) {
+        ctx.walk.entryDynIdxHit = true;
       }
       if (dynHit && ctx.opaque.metaMutated && dynHit.coveredObjIds &&
           (dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
@@ -131511,8 +131515,8 @@ function createSetProp(deps, hooks) {
     const preKRef = resolveDynRef(ctx, state, instr.key);
     const preDynKey = (state.dynIdx && preORef && preKRef) ? (preORef.key + '\0' + preKRef.key) : null;
     const prevDynEntry = preDynKey ? state.dynIdx[preDynKey] : null;
-    if (prevDynEntry && preDynKey && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(preDynKey)) {
-      ctx._entryDynIdxHit = true;
+    if (prevDynEntry && preDynKey && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(preDynKey)) {
+      ctx.walk.entryDynIdxHit = true;
     }
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {
@@ -135638,8 +135642,8 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
   //    `for (a = -1, i = arr.length; i--; ) arr[++a]` where `i + (a - a0) <= arr.length`).
   if (!Number.isInteger(newRange.lo) || newRange.lo <= 0 || !state.heap) return state;
   const resolveEntryInvariantArrToken = (arrReg) => {
-    if (arrReg == null || !ctx || !ctx._fnStack || !ctx._fnActStack ||
-        ctx._fnStack.length === 0 || ctx._fnStack.length !== ctx._fnActStack.length) {
+    if (arrReg == null || !ctx || !ctx.walk.fnStack || !ctx.walk.fnActStack ||
+        ctx.walk.fnStack.length === 0 || ctx.walk.fnStack.length !== ctx.walk.fnActStack.length) {
       return null;
     }
     let cur = arrReg;
@@ -135665,8 +135669,8 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       }
     }
     if (!invariant) return null;
-    const curFn = ctx._fnStack[ctx._fnStack.length - 1];
-    const actId = ctx._fnActStack[ctx._fnActStack.length - 1];
+    const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
+    const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
     if (!curFn || actId == null) return null;
     return 'sreg:' + curFn.id + '#' + actId + ':' + cur;
   };
@@ -136756,9 +136760,9 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
               const oc = D.overlayGet(nextState.heap, objVarsOwn[0].objId);
               if (!oc || !oc.isSummary) ownTokens.push(objVarsOwn[0].objId);
             }
-            if (ctx && ctx._fnStack && ctx._fnActStack &&
-                ctx._fnStack.length > 0 && ctx._fnStack.length === ctx._fnActStack.length) {
-              let curFn = ctx._fnStack[ctx._fnStack.length - 1];
+            if (ctx && ctx.walk.fnStack && ctx.walk.fnActStack &&
+                ctx.walk.fnStack.length > 0 && ctx.walk.fnStack.length === ctx.walk.fnActStack.length) {
+              let curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
               let curReg = hasOwnObjReg;
               const seenCopy = new Set();
               while (curReg != null && defs && !seenCopy.has(curReg)) {
@@ -136800,9 +136804,9 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                 }
                 if (curFn) {
                   let actId = null;
-                  for (let si = ctx._fnStack.length - 1; si >= 0; si--) {
-                    if (ctx._fnStack[si] && ctx._fnStack[si].id === curFn.id) {
-                      actId = ctx._fnActStack[si];
+                  for (let si = ctx.walk.fnStack.length - 1; si >= 0; si--) {
+                    if (ctx.walk.fnStack[si] && ctx.walk.fnStack[si].id === curFn.id) {
+                      actId = ctx.walk.fnActStack[si];
                       break;
                     }
                   }
@@ -139640,8 +139644,8 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       const prevDyn = (outState.dynIdx && Object.prototype.hasOwnProperty.call(outState.dynIdx, meta.dynKey))
         ? outState.dynIdx[meta.dynKey]
         : null;
-      if (prevDyn && rctx && rctx._entryDynIdxKeys && rctx._entryDynIdxKeys.has(meta.dynKey)) {
-        rctx._entryDynIdxHit = true;
+      if (prevDyn && rctx && rctx.walk && rctx.walk.entryDynIdxKeys && rctx.walk.entryDynIdxKeys.has(meta.dynKey)) {
+        rctx.walk.entryDynIdxHit = true;
       }
       const aliasReg = (prevDyn && prevDyn.aliasReg && !meta.partial) ? prevDyn.aliasReg : null;
       const sameValRegs = (!meta.partial && prevDyn && prevDyn.sameValRegs) ? prevDyn.sameValRegs : null;
@@ -140775,8 +140779,8 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
       const singleDenseForBounds = singleDenseNonSummary || (singleDenseNoHoles && lenEpFresh);
       let boundsTok = singleDenseForBounds ? singleObj.objId : null;
       let summaryNeedsShrinkEpoch = false;
-      if (!boundsTok && ctx && ctx._fnStack && ctx._fnActStack &&
-          ctx._fnStack.length > 0 && ctx._fnStack.length === ctx._fnActStack.length) {
+      if (!boundsTok && ctx && ctx.walk.fnStack && ctx.walk.fnActStack &&
+          ctx.walk.fnStack.length > 0 && ctx.walk.fnStack.length === ctx.walk.fnActStack.length) {
         let curR = arrReg;
         const seenR = new Set();
         while (curR != null && !seenR.has(curR)) {
@@ -140815,8 +140819,8 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           }
           return true;
         })) {
-          const curFn = ctx._fnStack[ctx._fnStack.length - 1];
-          const actId = ctx._fnActStack[ctx._fnActStack.length - 1];
+          const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
+          const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
           if (curFn && actId != null) boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
         }
       }

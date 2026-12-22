@@ -310,9 +310,9 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
               const oc = D.overlayGet(nextState.heap, objVarsOwn[0].objId);
               if (!oc || !oc.isSummary) ownTokens.push(objVarsOwn[0].objId);
             }
-            if (ctx && ctx._fnStack && ctx._fnActStack &&
-                ctx._fnStack.length > 0 && ctx._fnStack.length === ctx._fnActStack.length) {
-              let curFn = ctx._fnStack[ctx._fnStack.length - 1];
+            if (ctx && ctx.walk.fnStack && ctx.walk.fnActStack &&
+                ctx.walk.fnStack.length > 0 && ctx.walk.fnStack.length === ctx.walk.fnActStack.length) {
+              let curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
               let curReg = hasOwnObjReg;
               const seenCopy = new Set();
               while (curReg != null && defs && !seenCopy.has(curReg)) {
@@ -354,9 +354,9 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                 }
                 if (curFn) {
                   let actId = null;
-                  for (let si = ctx._fnStack.length - 1; si >= 0; si--) {
-                    if (ctx._fnStack[si] && ctx._fnStack[si].id === curFn.id) {
-                      actId = ctx._fnActStack[si];
+                  for (let si = ctx.walk.fnStack.length - 1; si >= 0; si--) {
+                    if (ctx.walk.fnStack[si] && ctx.walk.fnStack[si].id === curFn.id) {
+                      actId = ctx.walk.fnActStack[si];
                       break;
                     }
                   }

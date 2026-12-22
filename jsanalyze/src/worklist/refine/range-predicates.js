@@ -121,8 +121,8 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
       const singleDenseForBounds = singleDenseNonSummary || (singleDenseNoHoles && lenEpFresh);
       let boundsTok = singleDenseForBounds ? singleObj.objId : null;
       let summaryNeedsShrinkEpoch = false;
-      if (!boundsTok && ctx && ctx._fnStack && ctx._fnActStack &&
-          ctx._fnStack.length > 0 && ctx._fnStack.length === ctx._fnActStack.length) {
+      if (!boundsTok && ctx && ctx.walk.fnStack && ctx.walk.fnActStack &&
+          ctx.walk.fnStack.length > 0 && ctx.walk.fnStack.length === ctx.walk.fnActStack.length) {
         let curR = arrReg;
         const seenR = new Set();
         while (curR != null && !seenR.has(curR)) {
@@ -161,8 +161,8 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           }
           return true;
         })) {
-          const curFn = ctx._fnStack[ctx._fnStack.length - 1];
-          const actId = ctx._fnActStack[ctx._fnActStack.length - 1];
+          const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
+          const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
           if (curFn && actId != null) boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
         }
       }

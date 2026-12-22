@@ -1043,7 +1043,7 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
       if (valueMentionsObjId(v, objId)) return false;
     }
   }
-  const callerStack = ctx._callerRegsStack;
+  const callerStack = ctx.walk.callerRegsStack;
   if (Array.isArray(callerStack)) {
     for (let fi = 0; fi < callerStack.length; fi++) {
       const fr = callerStack[fi];
@@ -1121,7 +1121,7 @@ function markEscapedArgsValue(ctx, val, onlyInactive) {
     if (!v || typeof v !== 'object' || seen.has(v)) continue;
     seen.add(v);
     if (v.kind === D.V.OBJECT && v.objId && v.objId.startsWith('O:args:')) {
-      if (!onlyInactive || !(ctx._activeArgsCount && ctx._activeArgsCount.get(v.objId) > 0)) {
+      if (!onlyInactive || !(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(v.objId) > 0)) {
         if (ctx.alloc) ctx.alloc.escapedArgsIds.add(v.objId);
       }
       continue;

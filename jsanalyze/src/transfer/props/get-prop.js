@@ -140,8 +140,8 @@ function createGetProp(deps, hooks) {
           }
         }
       }
-      if (dynHit && dynHitKey && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dynHitKey)) {
-        ctx._entryDynIdxHit = true;
+      if (dynHit && dynHitKey && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dynHitKey)) {
+        ctx.walk.entryDynIdxHit = true;
       }
       if (dynHit && ctx.opaque.metaMutated && dynHit.coveredObjIds &&
           (dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||

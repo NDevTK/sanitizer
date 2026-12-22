@@ -766,14 +766,14 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   // the module top level, or one invocation of a registered callback.
   // Callback jobs see the values earlier invocations stored as distinct
   // "previous" instances of per-invocation symbols (src/generations.js).
-  const depth = ctx._walkDepth || 0;
+  const depth = ctx.walk.walkDepth || 0;
   const isCallbackJob = depth === 0 && !!module && fn !== module.top;
-  ctx._walkDepth = depth + 1;
-  if (!ctx._fnStack) ctx._fnStack = [];
-  if (!ctx._fnActStack) ctx._fnActStack = [];
+  ctx.walk.walkDepth = depth + 1;
+  if (!ctx.walk.fnStack) ctx.walk.fnStack = [];
+  if (!ctx.walk.fnActStack) ctx.walk.fnActStack = [];
   const actId = (opts && opts.actId != null) ? opts.actId : (++ctx.epochs.fnAct);
-  ctx._fnStack.push(fn);
-  ctx._fnActStack.push(actId);
+  ctx.walk.fnStack.push(fn);
+  ctx.walk.fnActStack.push(actId);
   const prof = (ctx && ctx.profiler) || null;
   if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
   const savedJobKey = ctx.gens.jobKey;
@@ -793,13 +793,13 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
     return walkRes;
   } finally {
     if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
-    ctx._fnStack.pop();
-    ctx._fnActStack.pop();
+    ctx.walk.fnStack.pop();
+    ctx.walk.fnActStack.pop();
     if (depth === 0) {
       ctx.gens.jobKey = savedJobKey;
       ctx.gens.jobInvalidated = savedInvalidated;
     }
-    ctx._walkDepth = depth;
+    ctx.walk.walkDepth = depth;
     ctx._currentFnId = _savedFnId;
   }
 }
@@ -1466,7 +1466,7 @@ function isRefinableBoolReturn(rv, def, s, defs) {
 }
 
 // Collect per-variant exit states, return value, uncaught throws, and
-// named variable value sets (`ctx._fnMayBe`) once the CFG worklist reaches fixpoint.
+// named variable value sets (`ctx.walk.fnMayBe`) once the CFG worklist reaches fixpoint.
 function collectFunctionExitSummary(
   module, fn, cfg, initialState, variantOutStates, variantOutFrom, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
 ) {
@@ -1844,7 +1844,7 @@ function collectFunctionExitSummary(
 
   // Record named variable value sets for `trace.mayBe` / `query.valueSetOf`.
   if (fn._finalScope && exitState && exitState.regs) {
-    if (!ctx._fnMayBe) ctx._fnMayBe = Object.create(null);
+    if (!ctx.walk.fnMayBe) ctx.walk.fnMayBe = Object.create(null);
     const prefix = !isTopFn && fn.name ? fn.name + '.' : '';
     for (const varName in fn._finalScope) {
       const reg = fn._finalScope[varName];
@@ -1859,11 +1859,11 @@ function collectFunctionExitSummary(
       if (!val || val.kind === D.V.BOTTOM) continue;
       const key = isTopFn ? varName : (prefix ? prefix + varName : null);
       if (!key) continue;
-      ctx._fnMayBe[key] = ctx._fnMayBe[key] ? D.join(ctx._fnMayBe[key], val, typeDB) : val;
+      ctx.walk.fnMayBe[key] = ctx.walk.fnMayBe[key] ? D.join(ctx.walk.fnMayBe[key], val, typeDB) : val;
     }
   }
 
-  if (isTopFn && exitState) ctx._liveTopState = exitState;
+  if (isTopFn && exitState) ctx.walk.liveTopState = exitState;
 
   return {
     exitState,
@@ -3082,8 +3082,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         if (oRef && kRef) {
           const dk = oRef.key + '\0' + kRef.key;
           const dEntry = Object.prototype.hasOwnProperty.call(bs.dynIdx, dk) ? bs.dynIdx[dk] : null;
-          if (dEntry && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
-            ctx._entryDynIdxHit = true;
+          if (dEntry && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
+            ctx.walk.entryDynIdxHit = true;
           }
           if (dEntry && !dEntry.partial && Array.isArray(dEntry.objIds)) {
             let coversAll = true;
@@ -4040,7 +4040,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           const wasDefiniteThrow = D.isDefiniteThrow(curState);
           ctx.currentPath = curState.path;
           ctx._stateAssumptionIds = curState.assumptionIds || [];
-          if (isTopFn) ctx._liveTopState = curState;
+          if (isTopFn) ctx.walk.liveTopState = curState;
           ctx._instrThrew = false;
           ctx._callSplitStates = null;
           ctx._curInstrId = instr._id;
@@ -4350,12 +4350,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   // Compact variant lists and record reached blocks in O(|blocks|).
-  if (!ctx._reachedBlocks) ctx._reachedBlocks = new Set();
+  if (!ctx.walk.reachedBlocks) ctx.walk.reachedBlocks = new Set();
   for (const [blockId, list] of blockVariants) {
     const liveList = list.filter(Boolean);
     blockVariants.set(blockId, liveList);
     if (liveList.length > 0) {
-      ctx._reachedBlocks.add(fn.id + ':' + blockId);
+      ctx.walk.reachedBlocks.add(fn.id + ':' + blockId);
     }
   }
 

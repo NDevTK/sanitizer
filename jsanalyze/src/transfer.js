@@ -412,7 +412,7 @@ function applyGetArgs(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   if (ctx._currentEffectiveArgs) {
     const objId = siteObjId(ctx, state, instr, 'args');
-    const isActive = !!(ctx._activeArgsCount && ctx._activeArgsCount.get(objId) > 0);
+    const isActive = !!(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(objId) > 0);
     const isEscaped = ctx.alloc.escapedArgsIds.has(objId);
     const spreadTail = getSpreadTail(ctx._currentEffectiveArgs);
     const fields = Object.create(null);
@@ -440,11 +440,11 @@ function applyGetArgs(ctx, state, instr) {
     cellObj.fields = Object.freeze(fields);
     const cell = Object.freeze(cellObj);
     if (!isActive && !isEscaped) {
-      if (!ctx._activeArgsCount) ctx._activeArgsCount = new Map();
+      if (!ctx.walk.activeArgsCount) ctx.walk.activeArgsCount = new Map();
       if (!ctx._frameArgsIds) ctx._frameArgsIds = [];
       if (ctx._frameArgsIds.indexOf(objId) === -1) {
         ctx._frameArgsIds.push(objId);
-        ctx._activeArgsCount.set(objId, (ctx._activeArgsCount.get(objId) || 0) + 1);
+        ctx.walk.activeArgsCount.set(objId, (ctx.walk.activeArgsCount.get(objId) || 0) + 1);
       }
       const nextState = replaceHeapCell(state, objId, cell, false);
       return D.setReg(nextState, instr.dest, D.objectRef(objId, 'Object', loc));
@@ -1040,7 +1040,7 @@ async function applyCall(ctx, state, instr) {
   // Calling a value that is KNOWN not to be a function is a TypeError.
   // "Known" is the operative word: a callee the engine merely has no
   // model for falls through to the unresolved-call fallback below.
-  if (ctx._inRecPass1 > 0 && callee && callee.kind === D.V.BOTTOM) {
+  if (ctx.walk.inRecPass1 > 0 && callee && callee.kind === D.V.BOTTOM) {
     return D.setReg(state, instr.dest, D.bottom());
   }
   if (isDefinitelyNotCallable(ctx, state, instr, callee, thisValue)) {

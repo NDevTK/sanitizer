@@ -182,7 +182,7 @@ function computeFreshExitSplits(args) {
   callerWantsExitSplits = false;
   hasDiscriminatedExitSplits = (() => {
     if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive) return false;
-    if (ctx._callbackFixpointWidening &&
+    if (ctx.walk.callbackFixpointWidening &&
         !(isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) &&
           (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)))) {
       return false;
@@ -526,7 +526,7 @@ function computeFreshExitSplits(args) {
         if (dynSig(evs[vi]) !== d0) { hasSanOrTaintSplit = true; hasCallerSanOrTaintSplit = true; hasDynSplit = true; break; }
       }
     }
-    const calleeWants = ctx._callbackFixpointWidening
+    const calleeWants = ctx.walk.callbackFixpointWidening
       ? (hasSanOrTaintSplit && hasDiscriminator)
       : ((hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator);
     if (!calleeWants) return false;

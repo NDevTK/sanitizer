@@ -550,7 +550,7 @@ function createInterproc(deps) {
     let entryValIdCellKeys = null;
     const origCallerThisValue = thisValue;
     const origCallerEffectiveArgs = effArgsForCall;
-    if (ctx && ctx._liveValIdCount > 0) {
+    if (ctx && ctx.walk.liveValIdCount > 0) {
       const vidToCanon = new Map();
       const canonToVid = [];
       collectValIdsFromVal(thisValue, vidToCanon, canonToVid);
@@ -575,8 +575,8 @@ function createInterproc(deps) {
       const vidDeltaKeys = [];
       const effPreVid = effectSummaryOf(ctx, calleeFn);
       const calleeNeedsHeapValId = !(effPreVid && effPreVid.pure && !effPreVid.accessesProps);
-      if (calleeNeedsHeapValId && ctx._valIdBaseHeap && rawInitH && rawInitH !== ctx._valIdBaseHeap) {
-        const dk = D.overlaysDelta(ctx._valIdBaseHeap, rawInitH).keys;
+      if (calleeNeedsHeapValId && ctx.walk.valIdBaseHeap && rawInitH && rawInitH !== ctx.walk.valIdBaseHeap) {
+        const dk = D.overlaysDelta(ctx.walk.valIdBaseHeap, rawInitH).keys;
         if (dk && dk.size > 0) {
           const sortedKeys = Array.from(dk).sort();
           for (let ki = 0; ki < sortedKeys.length; ki++) {
@@ -1272,14 +1272,14 @@ function createInterproc(deps) {
 
     if ((!calleeFn.params || calleeFn.params.length === 0) &&
         (!effectiveArgs || effectiveArgs.length === 0)) {
-      if (!ctx._syncInvokedZeroArgFns) ctx._syncInvokedZeroArgFns = new Set();
-      ctx._syncInvokedZeroArgFns.add(calleeFn.id);
+      if (!ctx.walk.syncInvokedZeroArgFns) ctx.walk.syncInvokedZeroArgFns = new Set();
+      ctx.walk.syncInvokedZeroArgFns.add(calleeFn.id);
     }
     // Functions the analysed code itself calls (see entry points: a
     // function published on the global object is an entry point only
     // while nothing analysed calls it).
-    if (!ctx._invokedFns) ctx._invokedFns = new Set();
-    ctx._invokedFns.add(calleeFn.id);
+    if (!ctx.walk.invokedFns) ctx.walk.invokedFns = new Set();
+    ctx.walk.invokedFns.add(calleeFn.id);
     calleeInit = D.pushCallStack(calleeInit, recursionFrame);
 
     const calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
@@ -1482,7 +1482,7 @@ function createInterproc(deps) {
 
     // Generator functions return an iterable Generator object carrying all
     // yielded (and `yield*`-delegated) values, its exact step cursor, and its
-    // return value; `ctx._generatorMeta` retains invocation context so two-way
+    // return value; `ctx.walk.generatorMeta` retains invocation context so two-way
     // `gen.next(arg)` / `gen.throw(err)` can re-walk with consumer-supplied values.
     if (calleeFn.isGenerator) {
       let genRet = (calleeResult && calleeResult.returnValue) || null;
@@ -1517,8 +1517,8 @@ function createInterproc(deps) {
       };
       if (items.length > 0) genCellObj.entries = Object.freeze(gEntries);
       state = writeHeapCell(state, genId, Object.freeze(genCellObj));
-      if (!ctx._generatorMeta) ctx._generatorMeta = new Map();
-      ctx._generatorMeta.set(genId, {
+      if (!ctx.walk.generatorMeta) ctx.walk.generatorMeta = new Map();
+      ctx.walk.generatorMeta.set(genId, {
         callee: calleeVariant,
         calleeFn,
         thisValue: thisValue || D.concrete(undefined, undefined, loc),

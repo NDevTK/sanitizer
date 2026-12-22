@@ -140,8 +140,8 @@ function createGetIndex(deps, hooks) {
         if (hasOwn(state.dynIdx, dk)) {
           dynEntry = state.dynIdx[dk];
           dynKeyHit = dk;
-          if (ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(dk)) {
-            ctx._entryDynIdxHit = true;
+          if (ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
+            ctx.walk.entryDynIdxHit = true;
           }
           // `ctx.opaque.metaMutated` is flow-insensitive and may have been set
           // after the entry was made: JSON-opaque coverage no longer holds.

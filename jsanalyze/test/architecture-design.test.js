@@ -571,7 +571,7 @@ const tests = [
         _envCells: { F0: 'E0' },
         _currentEffectiveArgs: ['a0'],
         _frameArgsIds: ['args:outer'],
-        _activeArgsCount: new Map([['args:outer', 1]]),
+        walk: Object.seal({ activeArgsCount: new Map([['args:outer', 1]]) }),
         _currentGeneratorYields: null,
         _currentHandlerContext: 'H0',
       };
@@ -583,14 +583,14 @@ const tests = [
       assertEqual(ctx._currentThisValue, 'T1');
       assertEqual(ctx._currentHandlerContext, 'H1');
       ctx._frameArgsIds = ['args:inner'];
-      ctx._activeArgsCount.set('args:inner', 1);
+      ctx.walk.activeArgsCount.set('args:inner', 1);
       ctx.currentBlockId = 'B99';
       popFrameEnv(ctx, snap);
       assertEqual(ctx._currentThisValue, 'T0');
       assertEqual(ctx._currentHandlerContext, 'H0');
       assertEqual(ctx.currentBlockId, 'B0');
-      assertEqual(ctx._activeArgsCount.has('args:inner'), false, 'popFrameEnv must release popped frame args count');
-      assertEqual(ctx._activeArgsCount.get('args:outer'), 1, 'popFrameEnv must preserve outer frame args count');
+      assertEqual(ctx.walk.activeArgsCount.has('args:inner'), false, 'popFrameEnv must release popped frame args count');
+      assertEqual(ctx.walk.activeArgsCount.get('args:outer'), 1, 'popFrameEnv must preserve outer frame args count');
       assert(FRAME_ENV_KEYS.length >= 10);
 
       let threw = false;

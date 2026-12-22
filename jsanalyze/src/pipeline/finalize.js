@@ -130,9 +130,9 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   }
 
   // Named variable value sets (`trace.mayBe` / `query.valueSetOf`).
-  if (ctx._fnMayBe) {
-    for (const name in ctx._fnMayBe) {
-      const projected = ValueView.projectValue(ctx._fnMayBe[name]);
+  if (ctx.walk.fnMayBe) {
+    for (const name in ctx.walk.fnMayBe) {
+      const projected = ValueView.projectValue(ctx.walk.fnMayBe[name]);
       trace.mayBe[name] = trace.mayBe[name]
         ? D.join(trace.mayBe[name], projected, db)
         : projected;
@@ -157,7 +157,7 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     if (!fn || !fn.cfg) continue;
     for (const [blockId, block] of fn.cfg.blocks) {
       const reached = (fn === module.top && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
-        !!(ctx._reachedBlocks && ctx._reachedBlocks.has(fn.id + ':' + blockId));
+        !!(ctx.walk.reachedBlocks && ctx.walk.reachedBlocks.has(fn.id + ':' + blockId));
       for (const instr of block.instructions) {
         const rawLoc = module.sourceMap.get(instr._id);
         if (rawLoc) {

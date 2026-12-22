@@ -104,17 +104,17 @@ async function runCalleeWalkAndFixpoint(args) {
   let calleeHitEntryDynIdx = false;
   const runCalleeWalk = async (isSpecPass1) => {
     const savedCallFrame = pushFrameEnv(ctx, framePatch);
-    const savedEntryDynKeys = ctx._entryDynIdxKeys;
-    const savedEntryDynHit = ctx._entryDynIdxHit;
-    ctx._entryDynIdxKeys = entryDynKeys;
-    ctx._entryDynIdxHit = false;
+    const savedEntryDynKeys = ctx.walk.entryDynIdxKeys;
+    const savedEntryDynHit = ctx.walk.entryDynIdxHit;
+    ctx.walk.entryDynIdxKeys = entryDynKeys;
+    ctx.walk.entryDynIdxHit = false;
     calleeHitEntryDynIdx = false;
-    if (isSpecPass1) ctx._inRecPass1 = (ctx._inRecPass1 || 0) + 1;
+    if (isSpecPass1) ctx.walk.inRecPass1 = (ctx.walk.inRecPass1 || 0) + 1;
     let pushedSregKeys = null;
     let mintedVid = false;
-    let savedValIdBaseHeap = ctx._valIdBaseHeap;
-    if (!ctx._callerRegsStack) ctx._callerRegsStack = [];
-    ctx._callerRegsStack.push({ regs: state.regs, thisVal: thisValue, args: effectiveArgs });
+    let savedValIdBaseHeap = ctx.walk.valIdBaseHeap;
+    if (!ctx.walk.callerRegsStack) ctx.walk.callerRegsStack = [];
+    ctx.walk.callerRegsStack.push({ regs: state.regs, thisVal: thisValue, args: effectiveArgs });
     try {
       const analyse = getAnalyseFunction(ctx);
       let mintParamIndices = null;
@@ -138,13 +138,13 @@ async function runCalleeWalkAndFixpoint(args) {
       if (needPreAct) {
         const preActId = ++ctx.epochs.fnAct;
         if (entryParamSregBindings && entryParamSregBindings.length > 0) {
-          if (!ctx._fnParamSregMap) ctx._fnParamSregMap = new Map();
+          if (!ctx.walk.fnParamSregMap) ctx.walk.fnParamSregMap = new Map();
           pushedSregKeys = [];
           const sPrefix = 'sreg:' + calleeFn.id + '#' + preActId + ':';
           for (let bi = 0; bi < entryParamSregBindings.length; bi++) {
             const [pReg, callerSTok] = entryParamSregBindings[bi];
             const k = sPrefix + pReg;
-            ctx._fnParamSregMap.set(k, callerSTok);
+            ctx.walk.fnParamSregMap.set(k, callerSTok);
             pushedSregKeys.push(k);
           }
         }
@@ -189,8 +189,8 @@ async function runCalleeWalkAndFixpoint(args) {
             if (nextV !== curV) walkInit = D.refineReg(walkInit, pReg, nextV);
           }
           walkBaseHeap = D.overlayWithoutReadLog(walkInit.heap);
-          if (ctx._liveValIdCount === 0) ctx._valIdBaseHeap = walkBaseHeap;
-          ctx._liveValIdCount++;
+          if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = walkBaseHeap;
+          ctx.walk.liveValIdCount++;
           mintedVid = true;
         }
         res = await analyse(ctx.module, calleeFn, walkInit, ctx, { actId: preActId });
@@ -315,14 +315,14 @@ async function runCalleeWalkAndFixpoint(args) {
       return res;
     } finally {
       if (mintedVid) {
-        ctx._liveValIdCount = Math.max(0, (ctx._liveValIdCount || 1) - 1);
-        if (ctx._liveValIdCount === 0) ctx._valIdBaseHeap = null;
-        else ctx._valIdBaseHeap = savedValIdBaseHeap;
+        ctx.walk.liveValIdCount = Math.max(0, (ctx.walk.liveValIdCount || 1) - 1);
+        if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = null;
+        else ctx.walk.valIdBaseHeap = savedValIdBaseHeap;
       }
-      ctx._callerRegsStack.pop();
-      if (pushedSregKeys && ctx._fnParamSregMap) {
+      ctx.walk.callerRegsStack.pop();
+      if (pushedSregKeys && ctx.walk.fnParamSregMap) {
         for (let bi = 0; bi < pushedSregKeys.length; bi++) {
-          ctx._fnParamSregMap.delete(pushedSregKeys[bi]);
+          ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
         }
       }
       const usedDeadGc = ctx._deadGcObjIds;
@@ -330,11 +330,11 @@ async function runCalleeWalkAndFixpoint(args) {
       const usedStackAlloc = ctx._stackAllocObjIds;
       calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
       if (ctx._frameShrunkArrLength) calleeShrunkArrLength = true;
-      calleeHitEntryDynIdx = !!ctx._entryDynIdxHit;
-      ctx._entryDynIdxKeys = savedEntryDynKeys;
-      ctx._entryDynIdxHit = savedEntryDynHit || (calleeHitEntryDynIdx && !!savedEntryDynKeys);
+      calleeHitEntryDynIdx = !!ctx.walk.entryDynIdxHit;
+      ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
+      ctx.walk.entryDynIdxHit = savedEntryDynHit || (calleeHitEntryDynIdx && !!savedEntryDynKeys);
       calleeFreshArgsIds = ctx._frameArgsIds ? ctx._frameArgsIds.slice() : null;
-      if (isSpecPass1) ctx._inRecPass1 = Math.max(0, (ctx._inRecPass1 || 1) - 1);
+      if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
       popFrameEnv(ctx, savedCallFrame);
       if (calleeShrunkArrLength) ctx._frameShrunkArrLength = true;
       if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
@@ -846,7 +846,7 @@ async function runCalleeWalkAndFixpoint(args) {
     if (calleeFreshArgsIds && calleeFreshArgsIds.length > 0) {
       for (let ai = 0; ai < calleeFreshArgsIds.length; ai++) {
         const aid = calleeFreshArgsIds[ai];
-        if (ctx._activeArgsCount && ctx._activeArgsCount.get(aid) > 0) continue;
+        if (ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(aid) > 0) continue;
         if (ctx.alloc.escapedArgsIds.has(aid)) continue;
         if (D.overlayGetRaw(rawPreCallHeap, aid) !== undefined) continue;
         freshArgsSet.add(aid);
@@ -872,7 +872,7 @@ async function runCalleeWalkAndFixpoint(args) {
           !dk.startsWith('O:fn:') && !dk.startsWith('O:bfn:') && !dk.startsWith('O:cls:') &&
           !dk.endsWith(':proto') &&
           postVal.kind !== 'ClosureCell' && postVal.kind !== 'Env' && postVal.kind !== 'Generator' &&
-          !(ctx._activeArgsCount && ctx._activeArgsCount.get(dk) > 0) &&
+          !(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(dk) > 0) &&
           !ctx.alloc.escapedArgsIds.has(dk);
         if (isFreshLocal) {
           candDead.add(dk);
@@ -983,8 +983,8 @@ async function runCalleeWalkAndFixpoint(args) {
           }
         }
       }
-      if (ctx._generatorMeta && ctx._generatorMeta.size > 0) {
-        for (const [gid, gm] of ctx._generatorMeta) {
+      if (ctx.walk.generatorMeta && ctx.walk.generatorMeta.size > 0) {
+        for (const [gid, gm] of ctx.walk.generatorMeta) {
           markLiveId(gid);
           if (gm) {
             scanLiveVal(gm.thisValue);
@@ -1228,7 +1228,7 @@ async function runCalleeWalkAndFixpoint(args) {
     flowsChangedAfter === flowsChangedBefore &&
     taintEscapesAfter === taintEscapesBefore &&
     innerHtmlAfter === innerHtmlBefore &&
-    !ctx._inRecPass1
+    !ctx.walk.inRecPass1
   );
   storeCallSummary({
     isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle

@@ -1243,7 +1243,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
         if (depExports) {
           const nsId = siteObjId(ctx, state, instr, 'dimp');
           const nsFields = Object.create(null);
-          const topState = ctx._liveTopState || null;
+          const topState = ctx.walk.liveTopState || null;
           for (const expName in depExports) {
             const reg = depExports[expName];
             let ev = D.getReg(state, reg);

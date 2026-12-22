@@ -855,7 +855,7 @@ function createCallbackHelpers(deps, hooks) {
       : null;
     // Published on the global object and already instantiated by the
     // analysed code: its callers are visible.
-    if (onlyIfUncalled && ctorFn && ctx._invokedFns && ctx._invokedFns.has(ctorFn.id)) return state;
+    if (onlyIfUncalled && ctorFn && ctx.walk.invokedFns && ctx.walk.invokedFns.has(ctorFn.id)) return state;
     const loc = entryPointLoc(ctx, ctorVal) || { file: ctx.module.name, line: 0, col: 0, pos: 0 };
     if (isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled)) return state;
     const nParams = (ctorFn && ctorFn.params) ? ctorFn.params.length : 0;
@@ -1041,9 +1041,9 @@ function createCallbackHelpers(deps, hooks) {
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
     const prev = evs.registeredCallbackBySite.get(siteKey) ||
-      (ctx._callbackFixpointWidening ? evs.registeredCallbackByBaseSite.get(baseSiteKey) : null);
+      (ctx.walk.callbackFixpointWidening ? evs.registeredCallbackByBaseSite.get(baseSiteKey) : null);
     if (prev) {
-      const comb = ctx._callbackFixpointWidening ? D.widen : D.join;
+      const comb = ctx.walk.callbackFixpointWidening ? D.widen : D.join;
       let changed = false;
       const mergeVal = (oldV, newV) => {
         if (!newV) return oldV;
@@ -1060,7 +1060,7 @@ function createCallbackHelpers(deps, hooks) {
           prev.boundArgs[i] = mergeVal(prev.boundArgs[i], boundArgs[i]);
         }
       }
-      const nextPath = ctx._callbackFixpointWidening
+      const nextPath = ctx.walk.callbackFixpointWidening
         ? D.widenPaths(prev.registrationPath, ctx.currentPath || null)
         : D.joinPaths(prev.registrationPath, ctx.currentPath || null);
       const pathChanged = nextPath !== prev.registrationPath &&
@@ -1211,7 +1211,7 @@ function createCallbackHelpers(deps, hooks) {
     }
     const params = cb.fn.params || [];
     const nBound = cb.boundArgs ? cb.boundArgs.length : 0;
-    if (!ctx._calledParamAssumptions) ctx._calledParamAssumptions = new Set();
+    if (!ctx.walk.calledParamAssumptions) ctx.walk.calledParamAssumptions = new Set();
     for (let ppi = 0; ppi < params.length; ppi++) {
       const paramReg = params[ppi];
       // Arguments fixed by `.bind(thisArg, a, b)` come first; the
@@ -1230,7 +1230,7 @@ function createCallbackHelpers(deps, hooks) {
       let aId;
       if (cb.opaqueFallback && cb.opaqueCallAssumptionId != null) {
         aId = cb.opaqueCallAssumptionId;
-      } else if (!ctx._calledParamAssumptions.has(paramKey)) {
+      } else if (!ctx.walk.calledParamAssumptions.has(paramKey)) {
         // An entry point's caller is code outside the analysis: what it
         // passes is unknown, and walking with an untainted placeholder
         // can miss a flow that depends on it — a soundness assumption.
@@ -1255,11 +1255,11 @@ function createCallbackHelpers(deps, hooks) {
               cb.registrationLoc
             );
         aId = a.id;
-        ctx._calledParamAssumptions.add(paramKey);
-        ctx._calledParamAssumptionIds = ctx._calledParamAssumptionIds || Object.create(null);
-        ctx._calledParamAssumptionIds[paramKey] = aId;
+        ctx.walk.calledParamAssumptions.add(paramKey);
+        ctx.walk.calledParamAssumptionIds = ctx.walk.calledParamAssumptionIds || Object.create(null);
+        ctx.walk.calledParamAssumptionIds[paramKey] = aId;
       } else {
-        aId = (ctx._calledParamAssumptionIds && ctx._calledParamAssumptionIds[paramKey]) || null;
+        aId = (ctx.walk.calledParamAssumptionIds && ctx.walk.calledParamAssumptionIds[paramKey]) || null;
       }
       // A known resolution value (see walkCallbackArgs) replaces
       // the opaque placeholder for the first parameter, so taint

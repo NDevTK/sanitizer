@@ -206,8 +206,8 @@ function createProps(deps) {
       return 'cell:' + ref.cellId + '#' + uid;
     }
     if (ref.reg != null && ctx && ctx.module && ctx._currentFnId != null) {
-      const fnStack = ctx._fnStack;
-      const actStack = ctx._fnActStack;
+      const fnStack = ctx.walk.fnStack;
+      const actStack = ctx.walk.fnActStack;
       if (!fnStack || !actStack || fnStack.length === 0 || fnStack.length !== actStack.length) return null;
       let curFn = getFunctionById(ctx.module, ctx._currentFnId);
       let curReg = ref.reg;
@@ -241,11 +241,11 @@ function createProps(deps) {
   }
 
   function resolveSummaryArrRegToken(ctx, reg, state) {
-    if (reg == null || !ctx || !ctx._fnStack || !ctx._fnActStack ||
-        ctx._fnStack.length === 0 || ctx._fnStack.length !== ctx._fnActStack.length) {
+    if (reg == null || !ctx || !ctx.walk.fnStack || !ctx.walk.fnActStack ||
+        ctx.walk.fnStack.length === 0 || ctx.walk.fnStack.length !== ctx.walk.fnActStack.length) {
       return null;
     }
-    let curFn = ctx._fnStack[ctx._fnStack.length - 1];
+    let curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
     if (!curFn) return null;
     let cur = reg;
     const peelCopies = (fn, r, curState, isTopFrame) => {
@@ -309,9 +309,9 @@ function createProps(deps) {
     }
     if (!curFn) return null;
     let actId = null;
-    for (let si = ctx._fnStack.length - 1; si >= 0; si--) {
-      if (ctx._fnStack[si] && ctx._fnStack[si].id === curFn.id) {
-        actId = ctx._fnActStack[si];
+    for (let si = ctx.walk.fnStack.length - 1; si >= 0; si--) {
+      if (ctx.walk.fnStack[si] && ctx.walk.fnStack[si].id === curFn.id) {
+        actId = ctx.walk.fnActStack[si];
         break;
       }
     }
@@ -321,7 +321,7 @@ function createProps(deps) {
 
   function canonicalSregRoot(ctx, tok) {
     if (!tok) return null;
-    const m = ctx && ctx._fnParamSregMap;
+    const m = ctx && ctx.walk.fnParamSregMap;
     if (!m || m.size === 0) return tok;
     let cur = tok;
     const seen = new Set();
@@ -349,7 +349,7 @@ function createProps(deps) {
   function inBoundsSetMatchesToken(ctx, ibSet, targetTok, cellHasLengthShrunk) {
     if (!ibSet || ibSet.size === 0 || !targetTok) return false;
     if (!cellHasLengthShrunk && ibSet.has(targetTok)) return true;
-    const m = ctx && ctx._fnParamSregMap;
+    const m = ctx && ctx.walk.fnParamSregMap;
     const targetRoot = (m && m.size > 0) ? canonicalSregRoot(ctx, targetTok) : null;
     for (const rawTok of ibSet) {
       const tok = stripValidInBoundsShrinkEpoch(ctx, rawTok, !!cellHasLengthShrunk);

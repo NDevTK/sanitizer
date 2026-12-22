@@ -510,7 +510,7 @@ function leaveJobResult(ctx, entryState, result) {
 //                            mutated so far: `location.hash = …`,
 //                            `history.pushState`, `localStorage.setItem`, an
 //                            opaque call for the labels the TypeDB lists
-// `ctx._fnStack`             functions currently being walked
+// `ctx.walk.fnStack`             functions currently being walked
 // `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source or
 //                            invalidated one: their call summaries are valid
 //                            for the job they were computed in only
@@ -526,7 +526,7 @@ function beginJob(ctx, jobKey) {
 }
 
 function markStackJobSensitive(ctx) {
-  const stack = ctx._fnStack;
+  const stack = ctx.walk.fnStack;
   if (!stack || stack.length === 0) return;
   const sens = ctx.gens.jobSensitiveFns;
   for (let i = 0; i < stack.length; i++) sens.add(stack[i]);

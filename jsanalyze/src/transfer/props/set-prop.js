@@ -2066,8 +2066,8 @@ function createSetProp(deps, hooks) {
     const preKRef = resolveDynRef(ctx, state, instr.key);
     const preDynKey = (state.dynIdx && preORef && preKRef) ? (preORef.key + '\0' + preKRef.key) : null;
     const prevDynEntry = preDynKey ? state.dynIdx[preDynKey] : null;
-    if (prevDynEntry && preDynKey && ctx && ctx._entryDynIdxKeys && ctx._entryDynIdxKeys.has(preDynKey)) {
-      ctx._entryDynIdxHit = true;
+    if (prevDynEntry && preDynKey && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(preDynKey)) {
+      ctx.walk.entryDynIdxHit = true;
     }
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {

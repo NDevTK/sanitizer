@@ -526,8 +526,8 @@ function createConstruct(deps) {
     for (const entry of chainEntries) {
       const fn = entry.fn;
       const closure = entry.closure;
-      if (!ctx._invokedFns) ctx._invokedFns = new Set();
-      ctx._invokedFns.add(fn.id);
+      if (!ctx.walk.invokedFns) ctx.walk.invokedFns = new Set();
+      ctx.walk.invokedFns.add(fn.id);
       let calleeInit = D.createStateSharingHeap(newState);
       const closureCaptures = (closure && closure.captures) || fn.captures || [];
       for (const cap of closureCaptures) {

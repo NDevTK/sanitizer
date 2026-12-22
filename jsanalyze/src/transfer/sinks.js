@@ -144,18 +144,18 @@ function createSinks(deps) {
   // distinct symbols. Falls back to the containing function when the
   // receiver is not a callback argument.
   function eventKeyOf(ctx, receiverIds) {
-    const byParam = ctx._calledParamAssumptionIds;
+    const byParam = ctx.walk.calledParamAssumptionIds;
     if (byParam && receiverIds && receiverIds.length > 0) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        if (ctx._paramIdSet) {
+        if (ctx.walk.paramIdSet) {
           for (let i = 0; i < receiverIds.length; i++) {
-            if (ctx._paramIdSet.has(receiverIds[i])) return 'ev:' + receiverIds[i];
+            if (ctx.walk.paramIdSet.has(receiverIds[i])) return 'ev:' + receiverIds[i];
           }
         }
         if (attempt === 0) {
           const set = new Set();
           for (const k in byParam) set.add(byParam[k]);
-          ctx._paramIdSet = set;
+          ctx.walk.paramIdSet = set;
         }
       }
     }

@@ -1447,8 +1447,8 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       const prevDyn = (outState.dynIdx && Object.prototype.hasOwnProperty.call(outState.dynIdx, meta.dynKey))
         ? outState.dynIdx[meta.dynKey]
         : null;
-      if (prevDyn && rctx && rctx._entryDynIdxKeys && rctx._entryDynIdxKeys.has(meta.dynKey)) {
-        rctx._entryDynIdxHit = true;
+      if (prevDyn && rctx && rctx.walk && rctx.walk.entryDynIdxKeys && rctx.walk.entryDynIdxKeys.has(meta.dynKey)) {
+        rctx.walk.entryDynIdxHit = true;
       }
       const aliasReg = (prevDyn && prevDyn.aliasReg && !meta.partial) ? prevDyn.aliasReg : null;
       const sameValRegs = (!meta.partial && prevDyn && prevDyn.sameValRegs) ? prevDyn.sameValRegs : null;

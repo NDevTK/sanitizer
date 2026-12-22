@@ -366,7 +366,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   for (;;) {
     topPass++;
     ctx.events.awaitReads = null;
-    ctx._callbackFixpointWidening = topPass > 1;
+    ctx.walk.callbackFixpointWidening = topPass > 1;
     // Pass 0: module top. During this walk, every callback
     // registration (addEventListener, .then, setTimeout-
     // with-function, etc.) records a CallbackRegistration on
@@ -379,12 +379,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
     // An uncaught throw ends the top-level job, not the program:
     // what it did before throwing persists, and every callback
     // it registered still runs (see "Jobs" above).
-    ctx._inTopLevelWalk = true;
+    ctx.walk.inTopLevelWalk = true;
     try {
       checkAborted(ctx.signal);
       result = await analyseFunction(module, module.top, initialState, ctx);
     } finally {
-      ctx._inTopLevelWalk = false;
+      ctx.walk.inTopLevelWalk = false;
     }
     if (result.thrownStates && result.thrownStates.length > 0) {
       const topEnd = jobEndState(result, typeDB);
@@ -521,7 +521,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         iter++;
         let iterChanged = false;
         const applyWiden = iter > 1 || topPass > 1;
-        ctx._callbackFixpointWidening = applyWiden;
+        ctx.walk.callbackFixpointWidening = applyWiden;
         // Promise boxes live outside the abstract state: a callback
         // that settled one changed what other reactions will read,
         // so another pass is needed even if the heap did not move.
@@ -550,11 +550,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           if (ctx.budget && checkBudget(ctx.budget, cb && cb.fn, null, false)) break;
           if (cb.opaqueFallback && cb.fn &&
               (!cb.fn.params || cb.fn.params.length === 0) &&
-              ctx._syncInvokedZeroArgFns && ctx._syncInvokedZeroArgFns.has(cb.fn.id)) {
+              ctx.walk.syncInvokedZeroArgFns && ctx.walk.syncInvokedZeroArgFns.has(cb.fn.id)) {
             walkedOnce.add(cb);
             continue;
           }
-          if (cb.onlyIfUncalled && cb.fn && ctx._invokedFns && ctx._invokedFns.has(cb.fn.id)) {
+          if (cb.onlyIfUncalled && cb.fn && ctx.walk.invokedFns && ctx.walk.invokedFns.has(cb.fn.id)) {
             walkedOnce.add(cb);
             continue;
           }
@@ -704,7 +704,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         dirtyForPass = nextAllDirty ? null : nextDirty;
         if (!iterChanged) break;
       }
-      ctx._callbackFixpointWidening = false;
+      ctx.walk.callbackFixpointWidening = false;
       if (fixpointWidened) {
         ctx.assumptions.raise(
           REASONS.LOOP_WIDENING,

@@ -228,7 +228,7 @@ function createPromiseHelpers(deps, hooks) {
       const prev = b[slot];
       const slotTag = b.key + ':' + slot;
       const shouldWiden = !!(prev && (
-        ctx._callbackFixpointWidening ||
+        ctx.walk.callbackFixpointWidening ||
         (b._activeSettling || 0) > 0 ||
         b._widenedCycle ||
         settledInCall.has(slotTag)
@@ -299,7 +299,7 @@ function createPromiseHelpers(deps, hooks) {
   }
 
   function noteAwaitRead(ctx, box) {
-    if (!ctx._inTopLevelWalk) return;
+    if (!ctx.walk.inTopLevelWalk) return;
     if (!ctx.events.awaitReads) ctx.events.awaitReads = new Map();
     ctx.events.awaitReads.set(box, promiseBoxFingerprint(box));
   }

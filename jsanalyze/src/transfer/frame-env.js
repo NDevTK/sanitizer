@@ -128,12 +128,12 @@ function pushFrameEnv(ctx, patch) {
  */
 function popFrameEnv(ctx, saved) {
   if (!saved) return;
-  if (saved._ownsFrameArgs && ctx._frameArgsIds && ctx._activeArgsCount) {
+  if (saved._ownsFrameArgs && ctx._frameArgsIds && ctx.walk && ctx.walk.activeArgsCount) {
     for (let i = 0; i < ctx._frameArgsIds.length; i++) {
       const aid = ctx._frameArgsIds[i];
-      const prevCount = ctx._activeArgsCount.get(aid) || 0;
-      if (prevCount <= 1) ctx._activeArgsCount.delete(aid);
-      else ctx._activeArgsCount.set(aid, prevCount - 1);
+      const prevCount = ctx.walk.activeArgsCount.get(aid) || 0;
+      if (prevCount <= 1) ctx.walk.activeArgsCount.delete(aid);
+      else ctx.walk.activeArgsCount.set(aid, prevCount - 1);
     }
   }
   for (let i = 0; i < FRAME_ENV_KEYS.length; i++) {
