@@ -41,6 +41,33 @@ function createGetProp(deps, hooks) {
 
   const PROMISE_METHODS = new Set(['then', 'catch', 'finally']);
 
+  // Narrow a heap cell's `meta.computedWrite` for a concrete `propName` when
+  // `cell.cwCopiedFrom` proves every dynamic write to `cell` was a correlated
+  // copy `dst[k] = src[k]` from a plain source snapshot.
+  function resolveComputedWriteForProp(cell, cw, propName, loc) {
+    if (!cw || cw.kind === D.V.BOTTOM) return null;
+    if (typeof propName !== 'string' || propName.length === 0) return null;
+    if (!cwKeyCouldMatchProp(D.cellMeta(cell, 'computedWriteKey'), propName)) return null;
+    const cf = cell && cell.cwCopiedFrom;
+    if (cf && cf.fields) {
+      if (hasOwn(cf.fields, propName)) {
+        const sv = cf.fields[propName];
+        if (!sv || sv.kind === D.V.BOTTOM) return null;
+        const maybeAbs = !!(cf.maybeAbsentFields && cf.maybeAbsentFields.has(propName));
+        if (!maybeAbs || cf.keyOwnOnly) return sv;
+        if (cf.nullProto || D.OBJECT_PROTO_KEYS.indexOf(propName) === -1) {
+          return D.join(sv, D.concrete(undefined, undefined, loc));
+        }
+        return cw;
+      }
+      if (cf.keyOwnOnly) return null;
+      if (cf.nullProto || D.OBJECT_PROTO_KEYS.indexOf(propName) === -1) {
+        return D.concrete(undefined, undefined, loc);
+      }
+    }
+    return cw;
+  }
+
   async function applyGetProp(ctx, state, instr) {
     if (ctx && instr && instr.propName === 'length' && instr.dest != null && !instr.propKind) {
       if (!ctx.frame.lenReadShrinkEpoch) ctx.frame.lenReadShrinkEpoch = new Map();
@@ -339,11 +366,13 @@ function createGetProp(deps, hooks) {
               propName === 'constructor' || propName === '__proto__' ||
               (builtinOwner && db && TDB.lookupMethod(db, builtinOwner, propName))
             );
-            const cwKey = D.cellMeta(c, 'computedWriteKey');
-            if (!skipOrdinaryProtoCw && !skipBuiltinMember && cwKeyCouldMatchProp(cwKey, propName)) {
-              const taggedCw = isBuiltinProto ? tagProtoPollutionRead(ctx, cw, curId, propName, loc) : cw;
-              foundVal = foundVal ? D.join(foundVal, taggedCw, db) : taggedCw;
-              anyFound = true;
+            if (!skipOrdinaryProtoCw && !skipBuiltinMember) {
+              const effCw = resolveComputedWriteForProp(c, cw, propName, loc);
+              if (effCw) {
+                const taggedCw = isBuiltinProto ? tagProtoPollutionRead(ctx, effCw, curId, propName, loc) : effCw;
+                foundVal = foundVal ? D.join(foundVal, taggedCw, db) : taggedCw;
+                anyFound = true;
+              }
             }
           }
         }
@@ -916,12 +945,11 @@ function createGetProp(deps, hooks) {
                 const ownCw = D.cellMeta(cell, 'computedWrite');
                 if (ownCw && ownCw.kind !== D.V.BOTTOM &&
                     typeof instr.propName === 'string' && instr.propName.length > 0) {
-                  const cwKey = D.cellMeta(cell, 'computedWriteKey');
                   const omitVal = !D.cellMeta(cell, 'protoOpaque') ? D.cellMeta(cell, 'restOmit') : null;
-                  if (cwKeyCouldMatchProp(cwKey, instr.propName) &&
-                      !(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
+                  if (!(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
                         omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1)) {
-                    combined = D.join(combined, ownCw, ctx.typeDB);
+                    const effOwnCw = resolveComputedWriteForProp(cell, ownCw, instr.propName, loc);
+                    if (effOwnCw) combined = D.join(combined, effOwnCw, ctx.typeDB);
                   }
                 }
                 const ownOs = D.cellMeta(cell, 'opaqueSource');
@@ -959,12 +987,11 @@ function createGetProp(deps, hooks) {
               const ownCw = D.cellMeta(cell, 'computedWrite');
               if (ownCw && ownCw.kind !== D.V.BOTTOM &&
                   typeof instr.propName === 'string' && instr.propName.length > 0) {
-                const cwKey = D.cellMeta(cell, 'computedWriteKey');
                 const omitVal = !D.cellMeta(cell, 'protoOpaque') ? D.cellMeta(cell, 'restOmit') : null;
-                if (cwKeyCouldMatchProp(cwKey, instr.propName) &&
-                    !(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
+                if (!(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
                       omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1)) {
-                  combined = D.join(combined, ownCw, db);
+                  const effOwnCw = resolveComputedWriteForProp(cell, ownCw, instr.propName, loc);
+                  if (effOwnCw) combined = D.join(combined, effOwnCw, db);
                 }
               }
               const ownOs = D.cellMeta(cell, 'opaqueSource');
@@ -1273,16 +1300,17 @@ function createGetProp(deps, hooks) {
         const computedW = (!propAbsentOwn && cell) ? D.cellMeta(cell, 'computedWrite') : null;
         if (computedW && computedW.kind !== D.V.BOTTOM &&
             typeof instr.propName === 'string' && instr.propName.length > 0) {
-          const cwKey = D.cellMeta(cell, 'computedWriteKey');
           const omitVal = !D.cellMeta(cell, 'protoOpaque') ? D.cellMeta(cell, 'restOmit') : null;
-          if (cwKeyCouldMatchProp(cwKey, instr.propName) &&
-              !(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
+          if (!(omitVal && omitVal.kind === D.V.CONCRETE && typeof omitVal.value === 'string' &&
                 omitVal.value.indexOf('\0' + instr.propName + '\0') !== -1)) {
-            let cwOut = D.join(computedW, absentOwnFallback || D.concrete(undefined, undefined, loc));
-            if (obj.labels && obj.labels.size > 0 && instr.propName !== 'constructor') {
-              cwOut = D.join(cwOut, D.opaque(obj.assumptionIds || [], null, loc, obj.labels));
+            const effCw = resolveComputedWriteForProp(cell, computedW, instr.propName, loc);
+            if (effCw) {
+              let cwOut = D.join(effCw, absentOwnFallback || D.concrete(undefined, undefined, loc));
+              if (obj.labels && obj.labels.size > 0 && instr.propName !== 'constructor') {
+                cwOut = D.join(cwOut, D.opaque(obj.assumptionIds || [], null, loc, obj.labels));
+              }
+              return cwOut;
             }
-            return cwOut;
           }
         }
         // ECMA-262 §10.1.8: when no own `constructor` or matching computedWrite
@@ -1441,9 +1469,10 @@ function createGetProp(deps, hooks) {
         }
         if (fnHeapCell) {
           const cw = D.cellMeta(fnHeapCell, 'computedWrite');
-          if (cw && cw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(fnHeapCell, 'computedWriteKey'), instr.propName)) {
+          const effCw = resolveComputedWriteForProp(fnHeapCell, cw, instr.propName, loc);
+          if (effCw) {
             const customP = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'fields', loc);
-            return D.join(cw, customP !== undefined ? customP : D.concrete(undefined, undefined, loc), db);
+            return D.join(effCw, customP !== undefined ? customP : D.concrete(undefined, undefined, loc), db);
           }
           const customP = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'fields', loc);
           if (customP !== undefined) return customP;
@@ -2115,9 +2144,9 @@ function createGetProp(deps, hooks) {
           if (cw && cw.kind !== D.V.BOTTOM) {
             const skipProtoCw = instr.propName === '__proto__' && !D.cellMeta(pc, 'definedOwnProto');
             if (!skipProtoCw) {
-              const cwKey = D.cellMeta(pc, 'computedWriteKey');
-              if (cwKeyCouldMatchProp(cwKey, instr.propName)) {
-                protoMembers.push(tagProtoPollutionRead(ctx, cw, pid, instr.propName, loc));
+              const effCw = resolveComputedWriteForProp(pc, cw, instr.propName, loc);
+              if (effCw) {
+                protoMembers.push(tagProtoPollutionRead(ctx, effCw, pid, instr.propName, loc));
               }
             }
           }
@@ -2312,9 +2341,9 @@ function createGetProp(deps, hooks) {
         return fnHeapCell.fields[instr.propName];
       }
       const fnCw = fnHeapCell ? D.cellMeta(fnHeapCell, 'computedWrite') : null;
-      const fnCwMatch = (fnCw && fnCw.kind !== D.V.BOTTOM &&
-        instr.propName !== '__proto__' && instr.propName !== 'prototype' &&
-        cwKeyCouldMatchProp(D.cellMeta(fnHeapCell, 'computedWriteKey'), instr.propName)) ? fnCw : null;
+      const fnCwMatch = (fnHeapCell && instr.propName !== '__proto__' && instr.propName !== 'prototype')
+        ? resolveComputedWriteForProp(fnHeapCell, fnCw, instr.propName, loc)
+        : null;
       if (instr.propName === '__proto__') {
         const customProto = lookupFnCellCustomProto(ctx, state, fnHeapCell, '__proto__', 'fields', loc);
         if (customProto !== undefined) return customProto;

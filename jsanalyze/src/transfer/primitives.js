@@ -1009,6 +1009,7 @@ function cellMentionsObjId(cell, objId) {
   if (!cell || typeof cell !== 'object') return false;
   if (cell.proto === objId) return true;
   if (cell.copiedFrom && cell.copiedFrom.srcId === objId) return true;
+  if (cell.cwCopiedFrom && cell.cwCopiedFrom.srcId === objId) return true;
   if (cell.protos) {
     if (typeof cell.protos.has === 'function') {
       if (cell.protos.has(objId)) return true;

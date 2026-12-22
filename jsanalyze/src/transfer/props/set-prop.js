@@ -2660,10 +2660,54 @@ function createSetProp(deps, hooks) {
                 ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
                 : keyMetaVal;
               const cwWriteVal = preserveExistingFields ? val : effWriteVal;
+              const cwCorrSrcValid = !!(corrSrcId && corrSrcId !== targetId && corrSrcCell && corrSrcCell.fields &&
+                corrSrcCell.kind !== 'Proxy' && !corrSrcCell.getters && !D.cellMeta(corrSrcCell, 'hasAccessor'));
+              const cwCorrSrcProtos = cwCorrSrcValid ? D.cellProtos(corrSrcCell) : null;
+              const cwCorrSrcNoCustomProto = !!(cwCorrSrcValid && !corrSrcCell.protoUnknown &&
+                (cwCorrSrcProtos.length === 0 || (cwCorrSrcProtos.length === 1 && cwCorrSrcProtos[0] === null)));
+              const cwCorrSrcPlain = !!(cwCorrSrcNoCustomProto &&
+                !D.cellMeta(corrSrcCell, 'computedWrite') &&
+                !D.cellMeta(corrSrcCell, 'any') &&
+                !D.cellMeta(corrSrcCell, 'opaqueSource'));
+              const cwKeyOwnOfSrc = !!(cwCorrSrcValid && key &&
+                D.disjunctVariants(key).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(corrSrcId)));
+              let nextCwCopiedFrom;
+              if (cwCorrSrcPlain) {
+                if (!prevCw) {
+                  nextCwCopiedFrom = Object.freeze({
+                    srcId: corrSrcId,
+                    fields: corrSrcCell.fields,
+                    maybeAbsentFields: corrSrcCell.maybeAbsentFields || null,
+                    keyOwnOnly: cwKeyOwnOfSrc,
+                    nullProto: !!(corrSrcCell.nullProto && !corrSrcCell.protoUnknown),
+                  });
+                } else if (curObjCell.cwCopiedFrom &&
+                    curObjCell.cwCopiedFrom.srcId === corrSrcId &&
+                    curObjCell.cwCopiedFrom.fields === corrSrcCell.fields) {
+                  const mergedOwn = !!(curObjCell.cwCopiedFrom.keyOwnOnly && cwKeyOwnOfSrc);
+                  nextCwCopiedFrom = (mergedOwn === !!curObjCell.cwCopiedFrom.keyOwnOnly)
+                    ? curObjCell.cwCopiedFrom
+                    : Object.freeze({
+                        srcId: corrSrcId,
+                        fields: corrSrcCell.fields,
+                        maybeAbsentFields: corrSrcCell.maybeAbsentFields || null,
+                        keyOwnOnly: mergedOwn,
+                        nullProto: !!curObjCell.cwCopiedFrom.nullProto,
+                      });
+                }
+              }
               let cwCell = D.cellWithMeta(curObjCell, 'computedWrite', prevCw ? D.join(prevCw, cwWriteVal) : cwWriteVal);
               cwCell = D.cellWithMeta(cwCell, 'computedWriteKey', nextCwKey);
-              if (subsetCopyMeta) {
-                cwCell = D.cellPatchMaps(cwCell, null, { copiedFrom: subsetCopyMeta, copiedFromBroken: false });
+              if (subsetCopyMeta || nextCwCopiedFrom) {
+                const extraCp = {};
+                if (subsetCopyMeta) {
+                  extraCp.copiedFrom = subsetCopyMeta;
+                  extraCp.copiedFromBroken = false;
+                }
+                if (nextCwCopiedFrom) {
+                  extraCp.cwCopiedFrom = nextCwCopiedFrom;
+                }
+                cwCell = D.cellPatchMaps(cwCell, null, extraCp);
               }
               cur = replaceHeapCell(cur, targetId, cwCell, false);
               const prevOmit = D.cellMeta(cell, 'restOmit');

@@ -133,12 +133,28 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     const newIdxNum = (newIdxV && newIdxV.kind === D.V.CONCRETE && typeof newIdxV.value === 'number')
       ? newIdxV.value : null;
     if (newIdxNum !== null) {
+      if (list._exactIdxReg !== exactForInIdxReg) {
+        const buckets = new Map();
+        for (let i = 0; i < list.length; i++) {
+          const ex = list[i];
+          if (!ex) continue;
+          const exIdxV = D.getReg(ex, exactForInIdxReg);
+          if (exIdxV && exIdxV.kind === D.V.CONCRETE && typeof exIdxV.value === 'number') {
+            let b = buckets.get(exIdxV.value);
+            if (!b) { b = []; buckets.set(exIdxV.value, b); }
+            b.push(i);
+          }
+        }
+        list._exactIdxReg = exactForInIdxReg;
+        list._exactIdxBuckets = buckets;
+      }
       const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
-      for (let i = 0; i < list.length; i++) {
-        const existing = list[i];
-        if (!existing || existing._fromBlock !== newState._fromBlock) continue;
-        const exIdxV = D.getReg(existing, exactForInIdxReg);
-        if (exIdxV && exIdxV.kind === D.V.CONCRETE && exIdxV.value === newIdxNum) {
+      const bucket = list._exactIdxBuckets.get(newIdxNum);
+      if (bucket) {
+        for (let bi = 0; bi < bucket.length; bi++) {
+          const i = bucket[bi];
+          const existing = list[i];
+          if (!existing || existing._fromBlock !== newState._fromBlock) continue;
           // Preserve enclosing outer exact-loop indices (`noMergeRegs`) and
           // enclosing concrete string-shrink measures in nested loops so
           // inner iteration `j` from outer step A never collapses with inner
@@ -164,8 +180,12 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           return { added: true, variantIdx: i };
         }
       }
+      const newIdx = list.length;
       list.push(newState);
-      return { added: true, variantIdx: list.length - 1 };
+      let b = list._exactIdxBuckets.get(newIdxNum);
+      if (!b) { b = []; list._exactIdxBuckets.set(newIdxNum, b); }
+      b.push(newIdx);
+      return { added: true, variantIdx: newIdx };
     }
   }
   // Well-founded concrete string-shrink loop bucketing: at most `initLen`

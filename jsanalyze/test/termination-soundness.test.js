@@ -716,7 +716,59 @@ const tests = [
         'overriding re.test on a RegExp literal must still mark the receiver tampered');
     },
   },
+  {
+    name: 'correlated-copy: cwCopiedFrom projects widened dst[k]=src[k] reads onto exact per-key values across null-proto sources, Function targets, and path merges, and invalidates soundly',
+    fn: async () => {
+      const buildScript = (opts) => {
+        const lines = [
+          'function makeLib(flag) {',
+          '  function Lib(x) { return x; }',
+          '  var tag = flag ? "a" : "b";',
+          '  var exportsObj = { __proto__: null, tag: tag,',
+        ];
+        for (let i = 0; i < 70; i++) {
+          lines.push('    f' + i + ': function fn' + i + '(s) { document.body.innerHTML = s; return s; },');
+        }
+        lines.push(
+          '    safe: function safeFn(s) { return String(s).replace(/[&<>"\']/g, ""); },',
+          '    sink: function sinkFn(s) { document.body.innerHTML = s; }',
+          '  };',
+          '  var names = [];',
+          '  for (var k in exportsObj) { if (typeof exportsObj[k] === "function") names.push(k); }',
+          '  for (var i = 0; i < names.length; i++) { var n = names[i]; Lib[n] = exportsObj[n]; }',
+          '  Lib._ = Lib;',
+        );
+        if (opts && opts.uncorrelatedWrite) {
+          lines.push('  var dynK = location.search.slice(1);');
+          lines.push('  Lib[dynK] = function evil(s) { document.body.innerHTML = s; return s; };');
+        }
+        if (opts && opts.callSink) {
+          lines.push('  return Lib; } var L = makeLib(location.search.length > 0); L.sink(location.hash);');
+        } else {
+          lines.push('  return Lib; } var L = makeLib(location.search.length > 0); document.body.innerHTML = L.safe(location.hash);');
+        }
+        return lines.join('\n');
+      };
+
+      const tSafe = await analyze(buildScript({}), { z3: false });
+      assertEqual(tSafe.partial, false, 'widened null-proto Function mixin must converge cleanly');
+      assertEqual(tSafe.innerHtmlAssignments.length, 1, 'safe mixin must reach innerHTML sink');
+      assertEqual(tSafe.taintFlows.length, 0,
+        'cwCopiedFrom must resolve L.safe to safeFn alone without cross-method contamination from f0..f69');
+
+      const tSink = await analyze(buildScript({ callSink: true }), { z3: false });
+      assertEqual(tSink.partial, false, 'sink call through cwCopiedFrom must converge cleanly');
+      assert(tSink.taintFlows.length >= 1,
+        'cwCopiedFrom must still resolve L.sink to sinkFn and report the flow');
+
+      const tInvalid = await analyze(buildScript({ uncorrelatedWrite: true }), { z3: false });
+      assertEqual(tInvalid.partial, false, 'invalidated cwCopiedFrom must converge cleanly');
+      assert(tInvalid.taintFlows.length >= 1,
+        'an uncorrelated dynamic write to Lib[dynK] must drop cwCopiedFrom and soundly report the flow');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 

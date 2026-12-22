@@ -172,6 +172,9 @@ function cellWithMap(cell, mapName, key, value) {
     delete out.copiedFrom;
     out.copiedFromBroken = true;
   }
+  if (out.cwCopiedFrom && mapName === 'meta' && key === 'computedWrite') {
+    delete out.cwCopiedFrom;
+  }
   if (out.absentOwn) {
     if (mapName === 'fields' || mapName === 'getters' || mapName === 'setters') {
       if (out.absentOwn.has(key)) {
@@ -294,6 +297,13 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
       out.copiedFromBroken = true;
     }
   }
+  if (mapUpdates && out.cwCopiedFrom &&
+      !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'cwCopiedFrom'))) {
+    const mu = mapUpdates.meta;
+    if (mu && Object.prototype.hasOwnProperty.call(mu, 'computedWrite')) {
+      delete out.cwCopiedFrom;
+    }
+  }
   if (mapUpdates) {
     for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
       const mName = CELL_VALUE_MAPS[mi];
@@ -390,6 +400,9 @@ function mapCellValues(cell, fn) {
       patch.symbols || patch.symbolGetters || patch.symbolSetters || patch.meta)) {
     delete out.copiedFrom;
     out.copiedFromBroken = true;
+  }
+  if (out.cwCopiedFrom && patch.meta) {
+    delete out.cwCopiedFrom;
   }
   return Object.freeze(out);
 }
@@ -981,13 +994,64 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   } else if (a.copiedFrom || b.copiedFrom) {
     cell.copiedFromBroken = true;
   }
+  const aHasCw = !!(a.meta && a.meta.computedWrite);
+  const bHasCw = !!(b.meta && b.meta.computedWrite);
+  if (aHasCw && !bHasCw) {
+    if (a.cwCopiedFrom) cell.cwCopiedFrom = a.cwCopiedFrom;
+  } else if (bHasCw && !aHasCw) {
+    if (b.cwCopiedFrom) cell.cwCopiedFrom = b.cwCopiedFrom;
+  } else if (aHasCw && bHasCw && a.cwCopiedFrom && b.cwCopiedFrom &&
+      a.cwCopiedFrom.srcId === b.cwCopiedFrom.srcId) {
+    const acf = a.cwCopiedFrom;
+    const bcf = b.cwCopiedFrom;
+    const mergedOwn = !!(acf.keyOwnOnly && bcf.keyOwnOnly);
+    const mergedNull = !!(acf.nullProto && bcf.nullProto);
+    if (acf.fields === bcf.fields &&
+        setsEqual(acf.maybeAbsentFields, bcf.maybeAbsentFields)) {
+      cell.cwCopiedFrom = (mergedOwn === !!acf.keyOwnOnly && mergedNull === !!acf.nullProto)
+        ? acf
+        : Object.freeze({
+            srcId: acf.srcId,
+            fields: acf.fields,
+            maybeAbsentFields: acf.maybeAbsentFields || null,
+            keyOwnOnly: mergedOwn,
+            nullProto: mergedNull,
+          });
+    } else {
+      const mergedCfFields = joinValueMap(acf.fields, bcf.fields, pathA, pathB, opts, comb, isWidening, db, false);
+      const mergedCfMaf = new Set();
+      for (const k in mergedCfFields) {
+        if ((acf.maybeAbsentFields && acf.maybeAbsentFields.has(k)) ||
+            (bcf.maybeAbsentFields && bcf.maybeAbsentFields.has(k)) ||
+            !hasOwnProp(acf.fields, k) || !hasOwnProp(bcf.fields, k)) {
+          mergedCfMaf.add(k);
+        }
+      }
+      const nextMaf = mergedCfMaf.size > 0 ? freezeSet(mergedCfMaf) : null;
+      if (mergedCfFields === acf.fields &&
+          setsEqual(nextMaf, acf.maybeAbsentFields) &&
+          mergedOwn === !!acf.keyOwnOnly &&
+          mergedNull === !!acf.nullProto) {
+        cell.cwCopiedFrom = acf;
+      } else {
+        cell.cwCopiedFrom = Object.freeze({
+          srcId: acf.srcId,
+          fields: mergedCfFields,
+          maybeAbsentFields: nextMaf,
+          keyOwnOnly: mergedOwn,
+          nullProto: mergedNull,
+        });
+      }
+    }
+  }
   if (sameAsA &&
       !!cell.isSummary === !!a.isSummary &&
       !!cell.frozen === !!a.frozen &&
       !!cell.sealed === !!a.sealed &&
       !!cell.nonExtensible === !!a.nonExtensible &&
       !!cell.copiedFromBroken === !!a.copiedFromBroken &&
-      cell.copiedFrom === a.copiedFrom) {
+      cell.copiedFrom === a.copiedFrom &&
+      cell.cwCopiedFrom === a.cwCopiedFrom) {
     return a;
   }
   return Object.freeze(cell);
@@ -1023,6 +1087,23 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
       !(ca.copiedFrom && ca.copiedFrom.srcId === cb.copiedFrom.srcId && ca.copiedFrom.fields === cb.copiedFrom.fields) &&
       !isCellSubsetOfFields(ca, cb.copiedFrom.fields)) {
     return false;
+  }
+  if (cb.cwCopiedFrom && ca.meta && ca.meta.computedWrite) {
+    const acf = ca.cwCopiedFrom;
+    const bcf = cb.cwCopiedFrom;
+    if (!acf || acf.srcId !== bcf.srcId ||
+        (bcf.keyOwnOnly && !acf.keyOwnOnly) ||
+        (bcf.nullProto && !acf.nullProto)) {
+      return false;
+    }
+    if (acf.fields !== bcf.fields && !valueMapLeq(acf.fields, bcf.fields, db, ignoreAssumptions)) {
+      return false;
+    }
+    if (acf.maybeAbsentFields) {
+      for (const k of acf.maybeAbsentFields) {
+        if (!(bcf.maybeAbsentFields && bcf.maybeAbsentFields.has(k))) return false;
+      }
+    }
   }
   if (cb.builtinBase && ca.builtinBase !== cb.builtinBase) return false;
   if (ca.protoUnknown && !cb.protoUnknown) return false;
@@ -1298,7 +1379,47 @@ function cellFlagsTag(c) {
     (c.nullProto ? 64 : 0) |
     ((c.protoUnknown && c.protoMayHaveAccessors === false) ? 128 : 0) |
     (c.copiedFromBroken ? 256 : 0) |
-    (c.copiedFrom ? 512 : 0);
+    (c.copiedFrom ? 512 : 0) |
+    (c.cwCopiedFrom ? (c.cwCopiedFrom.keyOwnOnly ? 1024 : 2048) : 0) |
+    (c.cwCopiedFrom && c.cwCopiedFrom.nullProto ? 4096 : 0);
+}
+
+function cwCopiedFromCacheTag(cf) {
+  if (!cf) return '';
+  const fh = cf.fields ? valueMapHash(cf.fields) : null;
+  const fTag = fh && fh.count > 0 ? (fh.count + ':' + fh.h1 + ':' + fh.h2) : '';
+  return cf.srcId + '\x1e' + fTag + '\x1e' + setCacheTag(cf.maybeAbsentFields);
+}
+
+function cwCopiedFromEquivForCache(ca, cb) {
+  if (ca === cb) return true;
+  if (!ca || !cb) return false;
+  if (ca.srcId !== cb.srcId ||
+      !!ca.keyOwnOnly !== !!cb.keyOwnOnly ||
+      !!ca.nullProto !== !!cb.nullProto) {
+    return false;
+  }
+  if (!setsEqualForCache(ca.maybeAbsentFields, cb.maybeAbsentFields)) return false;
+  const ma = ca.fields;
+  const mb = cb.fields;
+  if (ma === mb) return true;
+  if (!ma || !mb) return false;
+  const ha = valueMapHash(ma);
+  const hb = valueMapHash(mb);
+  if ((ha ? ha.count : 0) !== (hb ? hb.count : 0)) return false;
+  if (!ha || ha.count === 0) return true;
+  if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
+  for (const k in ma) {
+    if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+    if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
+    const va = ma[k];
+    const vb = mb[k];
+    if (va === vb) continue;
+    if ((va ? valueFingerprint(va, true) : '\x00') !== (vb ? valueFingerprint(vb, true) : '\x00')) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function cellCacheFingerprint(c) {
@@ -1323,6 +1444,7 @@ function cellCacheFingerprint(c) {
     classChainCacheTag(c.classChain),
     cellFlagsTag(c),
     c.copiedFrom ? c.copiedFrom.srcId : '',
+    cwCopiedFromCacheTag(c.cwCopiedFrom),
     protoTag,
     setCacheTag(c.maybeAbsentFields),
     setCacheTag(c.maybeAbsentEntries),
@@ -1354,6 +1476,9 @@ function cellsEquivalentForCache(ca, cb) {
       !(ca.copiedFrom && cb.copiedFrom &&
         ca.copiedFrom.srcId === cb.copiedFrom.srcId &&
         ca.copiedFrom.fields === cb.copiedFrom.fields)) {
+    return false;
+  }
+  if ((ca.cwCopiedFrom || cb.cwCopiedFrom) && !cwCopiedFromEquivForCache(ca.cwCopiedFrom, cb.cwCopiedFrom)) {
     return false;
   }
   if (!cellProtosEqual(ca, cb)) return false;
@@ -1416,6 +1541,7 @@ function cellStructCacheFingerprint(c) {
     classChainCacheTag(c.classChain),
     cellFlagsTag(c),
     c.copiedFrom ? c.copiedFrom.srcId : '',
+    cwCopiedFromCacheTag(c.cwCopiedFrom),
     protoTag,
     setCacheTag(c.maybeAbsentEntries),
     setCacheTag(c.nonEnumSymbols),
@@ -1445,6 +1571,9 @@ function cellStructEquivForFieldCache(ca, cb) {
       !(ca.copiedFrom && cb.copiedFrom &&
         ca.copiedFrom.srcId === cb.copiedFrom.srcId &&
         ca.copiedFrom.fields === cb.copiedFrom.fields)) {
+    return false;
+  }
+  if ((ca.cwCopiedFrom || cb.cwCopiedFrom) && !cwCopiedFromEquivForCache(ca.cwCopiedFrom, cb.cwCopiedFrom)) {
     return false;
   }
   if (!cellProtosEqual(ca, cb)) return false;
