@@ -8,7 +8,7 @@ types defined here.
 ## Package Entry Points & Namespaces
 
 - `require('jsanalyze')` (`jsanalyze/index.js`) — full public API: core engine exports plus the frozen `security` namespace.
-- `require('jsanalyze/core')` (`jsanalyze/src/index.js`) — core engine only (`analyze`, `createAnalyzer`, `createZ3Solver`, `extendTypeDB`, `createTypeDB`, `parse`, `ast`, `query` including `query.deadCode`, `smt`, `z3`, `html`, `external`, `defaultTypeDB`, `resetCache`, `AssumptionTracker`, `REASONS`, `DEFAULT_ACCEPT`), with zero consumer modules loaded.
+- `require('jsanalyze/core')` (`jsanalyze/src/index.js`) — core engine only (`analyze`, `createAnalyzer`, `createZ3Solver`, `extendTypeDB`, `createTypeDB`, `parse`, `ast`, `query` including `query.deadCode`, `smt`, `z3`, `html`, `external`, `defaultTypeDB`, `nodeTypeDB`, `resetCache`, `AssumptionTracker`, `REASONS`, `DEFAULT_ACCEPT`), with zero consumer modules loaded.
 - `require('jsanalyze/security')` (`api.security`) — `{ audit, taintReport, cspDerive, domConvert, fetchTrace, htmlTemplates, pocOracle }` (individual consumers also available at `jsanalyze/security/{taint-report,csp-derive,dom-convert,fetch-trace,html-templates,poc-oracle}`).
 - Browser bundle (`jsanalyze/browser-bundle.js`) — sets `globalThis.Jsanalyze` with the exact same core exports plus `Jsanalyze.security` (build with `--core-only` to omit consumers).
 
@@ -38,13 +38,16 @@ given a fixed input, TypeDB, and precision setting.
   - Object: analysed as a multi-file project. Keys are filenames,
     values are source strings. Evaluation order is supplied
     explicitly via `options.project: string[]`; when absent the
-    engine walks files in dictionary-key order. The project files
-    share one top-level scope — mirroring how a browser evaluates
-    multiple `<script src="…">` tags into a single global.
+    engine walks files in dictionary-key order. Classic scripts in a
+    project share one top-level scope (matching browser `<script src>`
+    tags); ES modules (`import`/`export`, `.mjs`) link via static
+    module graphs; when `options.platform === 'node'`, CommonJS files
+    (`require()` / `module.exports` / `exports`, `.js`/`.cjs`/`.json`)
+    are wrapped per-file with authentic Node.js CommonJS semantics.
 
 - `options?: AnalyzeOptions`
 
-Passing a malformed `input` (anything other than a `string` or plain object map) or malformed `options` (`options` non-object, `accept` not an iterable of strings / raw string, `z3` non-boolean, `smtTimeoutMs` negative/`NaN`/non-number, `project` non-string-array, malformed `typeDB`/`solver`/`signal`, invalid `sourceType`/`inputType`, or non-function `watchers.*`/`onCall`/`logger`) rejects eagerly with `TypeError`.
+Passing a malformed `input` (anything other than a `string` or plain object map) or malformed `options` (`options` non-object, `accept` not an iterable of strings / raw string, `z3` non-boolean, `smtTimeoutMs` negative/`NaN`/non-number, `project` non-string-array, malformed `typeDB`/`solver`/`signal`, invalid `platform`/`sourceType`/`inputType`, or non-function `watchers.*`/`onCall`/`logger`) rejects eagerly with `TypeError`.
 
 ### `createAnalyzer(defaults?) → AnalyzerInstance`
 
@@ -52,27 +55,41 @@ Creates a frozen, isolated analyzer instance bound to default `AnalyzeOptions` (
 
 ### `createZ3Solver(options?) → SmtSolver`
 
-Creates a frozen, isolated Z3 WASM solver instance with its own `Context`, FIFO mutex, and LRU cache (validating `options` with `TypeError`). Pass it via `options.solver` (or `createAnalyzer({ solver })`) so concurrent analyses, tests, or custom solver mocks stay completely isolated. In browser bundles, register the Z3 WASM initializer explicitly via `z3.setZ3Init(initFn)` (instead of mutating `globalThis`). All public module exports and exported constant sets (`DEFAULT_ACCEPT`, `html.*_ELEMENTS`, `query.value.INTERNAL_VALUE_KEYS`) are frozen (`FrozenSet`) and isolated from engine internals.
+Creates a frozen, isolated Z3 WASM solver instance with its own `Context`, FIFO mutex, and LRU cache (validating `options` with `TypeError`). Pass it via `options.solver` (or `createAnalyzer({ solver })`) so concurrent analyses, tests, or custom solver mocks stay completely isolated. In browser bundles, register the Z3 WASM initializer explicitly via `z3.setZ3Init(initFn)` (instead of mutating `globalThis`). All public module exports and exported constant sets (`DEFAULT_ACCEPT`, `html.*_ELEMENTS`, `html.JS_SCRIPT_MIME_TYPES`, `query.value.INTERNAL_VALUE_KEYS`) are frozen (`FrozenSet`) and isolated from engine internals.
 
 ### `extendTypeDB(patch)` / `extendTypeDB(base, patch) → TypeDB` & `createTypeDB(spec?) → TypeDB`
 
-`defaultTypeDB` is deep-frozen at load time so callers cannot accidentally mutate shared state across analyses. Use `extendTypeDB(patch)` to derive a fresh, deep-frozen TypeDB extending `defaultTypeDB` with custom `roots`, `types`, `tagMap`, `attrSinks`, or `exploits` (automatically re-syncing `Document.createElement*` tag maps and `Element.setAttribute*` sink tables), or `createTypeDB(spec)` for a minimal standalone TypeDB. Non-plain-object arguments throw `TypeError`.
+`defaultTypeDB` (browser/DOM) and `nodeTypeDB` (opt-in Node.js runtime + built-in `modules` map) are deep-frozen at load time so callers cannot accidentally mutate shared state across analyses. Use `extendTypeDB(patch)` to derive a fresh, deep-frozen TypeDB extending `defaultTypeDB`, `extendTypeDB(nodeTypeDB, patch)` to extend `nodeTypeDB` with custom `roots`, `types`, `modules`, `tagMap`, `attrSinks`, or `exploits` (automatically re-syncing `Document.createElement*` tag maps and `Element.setAttribute*` sink tables), or `createTypeDB(spec)` for a minimal standalone TypeDB. Non-plain-object arguments throw `TypeError`.
 
 ### `ast` (`src/ast-scope.js`)
 
-Canonical iterative ESTree utilities: `parse` (alias of top-level `parse()`), `traverse`, `analyzeScopes`, `isSingleAssignment`, `isFunctionNode`, `usesFunctionContext`, `isPureExpr`, `collectPatternIdentifiers`, `hasUseStrictDirective`, `isAstNode`, `memberName`, plus scope-accurate refactoring and auditing helpers:
-- `analyzeRegion(scopeInfoOrAst, range)` — given an AST node, non-empty array of AST nodes, `{ startLine, endLine }`, `{ startPos, endPos }`, or ESTree `{ start, end }`, returns exact lexical `{ freeReads, freeWrites, escapingDecls, internalDecls, unusedDecls, unresolvedGlobals, controlFlow }` (with `controlFlow.alwaysExits` indicating whether the region definitely exits via `return`/`throw`, while ignoring shadowed names, comments, and control-flow inside nested functions).
+Canonical iterative ESTree utilities backed by the exact same parser (`parseModule`), HTML/unit extractor (`prepareUnits`), module specifier scanner (`scanModuleSpecifiers`), and path resolver (`resolveModulePath`) as `analyze()` and `query.deadCode()`:
+- `parse`, `traverse`, `analyzeScopes`, `isSingleAssignment`, `isFunctionNode`, `usesFunctionContext`, `isPureExpr`, `collectPatternIdentifiers`, `hasUseStrictDirective`, `isAstNode`, `memberName`
+- `prepareUnits(inputOrTrace, opts?)` — synchronous unit normalizer (returns `trace.units` directly when given a `Trace`, or extracts JS/HTML inline/srcdoc/ESM/CJS units from a string or `{ [file]: source }` map).
+- `scanModuleSpecifiers(source, filename?, opts?)` — canonical lexer-based ES `import`/`export ... from`/dynamic `import()` specifier scanner with exact `{ spec, pos, endPos, specStart, specEnd, quote, kind, isDynamic, isRequire }` spans (pass `{ includeRequire: true }` to also scan bare CommonJS `require("...")` calls).
+- `resolveModulePath(fromFile, specifier, fileSet, importMap?, opts?)` — pure local/import-map module path resolver (`.js`, `.mjs`, `.cjs`, `/index.*`, and `.json` when `{ allowJson: true }`).
+- `analyzeRegion(scopeInfoOrAst, range)` — given an AST node, non-empty array of AST nodes, `{ startLine, endLine }`, `{ startPos, endPos }`, or ESTree `{ start, end }`, returns exact lexical `{ freeReads, freeWrites, escapingDecls, internalDecls, unusedDecls, unresolvedGlobals, controlFlow }`.
 - `freeVariables(scopeInfoOrAst, targetNode)` — exact lexical `{ reads, writes, unresolved, details }` for any function, block, or expression AST node.
-- `declarationGraph(scopeInfoOrAst, opts?)` — intra-scope declaration dependency graph and reverse-topological strongly connected components (`{ declarations, edges, sccs }`, leaves first via iterative Tarjan SCC). Defaults to top-level program declarations; pass `{ scopeNode }` to inspect declarations inside any function or block.
-- `findUnusedBindings(scopeInfoOrAst, opts?)` — scope-accurate unused lexical bindings with `isParam` and `isDestructuredParam` flags (filterable by `{ range, kinds, includeParams, includeDestructuredParams }`).
-- `findPropertyAccesses(scopeInfoOrAst, targetName, opts?)` — scope-aware read/write/delete/call/method-call/destructuring-read inventory of `target.prop`, `target['prop']`, and `const { prop } = target` accesses across an AST (filterable by `{ range, prefix, includeUnresolved }`).
+- `declarationGraph(scopeInfoOrAstOrProjectOrTrace, opts?)` — intra-scope declaration dependency graph and reverse-topological strongly connected components (`{ declarations, edges, sccs }`, leaves first via iterative Tarjan SCC). Accepts a single AST/scopeInfo, a `Trace`, or a multi-file project/HTML map (`{ files, byFile, parseErrors }`).
+- `findUnusedBindings(scopeInfoOrAstOrProjectOrTrace, opts?)` — scope-accurate unused lexical bindings with `isParam` and `isDestructuredParam` flags (filterable by `{ range, kinds, includeParams, includeDestructuredParams }`). Accepts a single AST/scopeInfo, a `Trace`, or a multi-file project/HTML map (`{ files, byFile, unused, parseErrors }`).
+- `findPropertyAccesses(scopeInfoOrAstOrProjectOrTrace, targetName, opts?)` — scope-aware read/write/delete/call/method-call/destructuring-read inventory of `target.prop`, `target['prop']`, and `const { prop } = target` accesses, with sound lexical alias tracking (`const a = target`, single-origin `let` aliases, non-escaping local helper parameters; opt out via `{ followAliases: false }`). Accepts a single AST/scopeInfo, a `Trace`, or a multi-file project/HTML map (returning merged `properties` / `summary` / `aliases` plus `byFile` and per-site `file`/`unitId`/`alias`).
 
-Shared by engine passes, built-in consumers (`html-templates`), and external refactoring/codemod tools.
+Shared by engine passes, built-in consumers (`html-templates`, `dom-convert`), and external refactoring/codemod tools.
 
 ### `AnalyzeOptions`
 
 ```ts
 type AnalyzeOptions = {
+  // Runtime platform profile: `'browser'` (default) or `'node'` (opt-in).
+  // When `'node'`, `analyze()` defaults `typeDB` to `nodeTypeDB`, links
+  // multi-file CommonJS `require()` / `module.exports` / `exports` / `.json`
+  // modules with per-file lexical isolation, module caching, circular require
+  // support, `__filename`/`__dirname`, `this === exports`, and top-level
+  // `return`, and resolves built-in Node modules (`fs`, `node:child_process`,
+  // `http`, `vm`, ...) in both CommonJS and ESM.
+  // Passing any value other than `'browser'` or `'node'` throws `TypeError`.
+  platform?: 'browser' | 'node';
+
   // How to read a bare-string `input`: 'html' or 'js'. Omitted: decided
   // from the text (see `input` above). Ignored for an object input,
   // where the file name decides (`.html` / `.htm` files are HTML).
@@ -101,16 +118,13 @@ type AnalyzeOptions = {
   signal?: AbortSignal;
 
   // Explicit file evaluation order for a multi-file input.
-  // Must be a subset of the input object's keys. The engine
-  // concatenates these files' top-level statements into a
-  // single project module whose scope is shared, matching how
-  // `<script src="…">` tags evaluate in a browser. Files in
-  // the input but NOT in `project` are walked independently
-  // after the shared project module.
+  // Must be a subset of the input object's keys. In browser mode, classic
+  // scripts concatenate into a single shared-scope project module; ES modules
+  // topologically link by `import`/`export`; in `platform: 'node'` mode,
+  // transitive local CommonJS `require()` targets are linked automatically.
   project?: string[];
 
-  // Custom TypeDB. Overrides the default browser TypeDB
-  // (see `src/default-typedb.js` for the canonical schema).
+  // Custom TypeDB. Overrides `defaultTypeDB` (or `nodeTypeDB` when `platform: 'node'`).
   typeDB?: TypeDB;
 
   // Instance-scoped pluggable SMT solver (e.g. `createZ3Solver()` or

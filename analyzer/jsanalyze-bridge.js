@@ -141,6 +141,9 @@
     if (options && typeof options.z3 === 'boolean') {
       opts.z3 = options.z3;
     }
+    if (options && typeof options.platform === 'string') {
+      opts.platform = options.platform;
+    }
     if (options && options.signal) {
       opts.signal = options.signal;
     }

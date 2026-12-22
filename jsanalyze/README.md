@@ -163,9 +163,10 @@ const {
   // Canonical engine utilities exposed through the public entry point:
   smt,              // AST-first SMT constructors, astOf, rewriters, codecs & evaluator
   z3,               // checkPathSat, getModelWithStatus, solveWitness, refuteTrace
-  html,             // HTML tokenizer, parser & source-preserving serializer
+  html,             // HTML tokenizer, parser, script classifiers & source-preserving serializer
   external,         // Opt-in external script/module URL resolution & loader
   defaultTypeDB,    // Default browser/DOM TypeDB
+  nodeTypeDB,       // Opt-in Node.js runtime & built-in modules TypeDB
   // Security & reporting namespace (on root `jsanalyze`, omitted on `jsanalyze/core`):
   security,         // { audit, taintReport, cspDerive, domConvert, fetchTrace, htmlTemplates, pocOracle }
 } = require('./jsanalyze');
@@ -192,7 +193,7 @@ for (const flow of query.taintFlows(trace)) {
 const dead = query.deadCode(trace);
 ```
 
-### Analyzing a multi-file project
+### Analyzing a multi-file project (browser, ESM, or opt-in Node.js/CommonJS)
 
 ```js
 const trace = await analyze(
@@ -203,6 +204,17 @@ const trace = await analyze(
   },
   { project: ['store.js', 'app.js'] }
 );
+
+// Opt-in Node.js platform (`platform: 'node'`): links CommonJS `require()` /
+// `module.exports` / `.json` modules, Node built-in modules (`fs`, `child_process`,
+// `http`, `vm`, ...), and defaults `typeDB` to `nodeTypeDB`:
+const nodeTrace = await analyze(
+  {
+    'app.js':    'const { run } = require("./runner"); run(process.argv[2]);',
+    'runner.js': 'const cp = require("node:child_process"); exports.run = (c) => cp.exec(c);',
+  },
+  { platform: 'node' }
+);
 ```
 
 HTML files in multi-file inputs are tokenized once by the engine: inline
@@ -210,7 +222,9 @@ HTML files in multi-file inputs are tokenized once by the engine: inline
 documents are analyzed automatically, normalized JS units are recorded on
 `trace.units`, DOM `id`/`class`/`name` tags narrow `getElementById`/
 `querySelector` element types, and static HTML/CSS origins populate
-`trace.htmlResources`.
+`trace.htmlResources`. Multi-file `ast.*` queries (`ast.findPropertyAccesses`,
+`ast.findUnusedBindings`, `ast.declarationGraph`) share the exact same unit
+preparation and parser, accepting a single AST, a `Trace`, or a multi-file map.
 
 ### Writing your own consumer
 
