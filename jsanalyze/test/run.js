@@ -10,6 +10,9 @@
 
 const path = require('path');
 const fs = require('fs');
+const util = require('util');
+
+const DEFAULT_TEST_TIMEOUT_MS = Number(process.env.JSANALYZE_TEST_TIMEOUT_MS || 120000);
 
 const testFiles = [
   'parse.test.js',
@@ -90,10 +93,37 @@ const testFiles = [
   'architecture-boundary.test.js',
 ];
 
+function parseCliArgs(argv) {
+  const filters = [];
+  let nameFilter = null;
+  let timeoutMs = DEFAULT_TEST_TIMEOUT_MS;
+  let showSlow = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith('--name=')) {
+      nameFilter = arg.slice('--name='.length);
+    } else if (arg === '--name' && i + 1 < argv.length) {
+      nameFilter = argv[++i];
+    } else if (arg.startsWith('--timeout=')) {
+      const n = Number(arg.slice('--timeout='.length));
+      if (Number.isFinite(n) && n >= 0) timeoutMs = n;
+    } else if (arg === '--timeout' && i + 1 < argv.length) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n >= 0) timeoutMs = n;
+    } else if (arg === '--slow') {
+      showSlow = true;
+    } else {
+      filters.push(arg);
+    }
+  }
+  return { filters, nameFilter, timeoutMs, showSlow };
+}
+
 // The list above fixes the execution order of the established suites.
 // Any other `*.test.js` file in this directory is discovered and run
 // after them, so a new suite can never be silently left out. Optional
-// CLI arguments filter by substring: `node run.js parse html`.
+// CLI arguments filter by substring: `node run.js parse html`, plus
+// `--name=<substr>`, `--timeout=<ms>` (0 disables), and `--slow`.
 function resolveTestFiles(filters) {
   const onDisk = fs.readdirSync(__dirname).filter(f => f.endsWith('.test.js')).sort();
   const listed = new Set(testFiles);
@@ -102,10 +132,26 @@ function resolveTestFiles(filters) {
   return all.filter(f => filters.some(q => f.includes(q)));
 }
 
+function runWithTimeout(fn, timeoutMs, label) {
+  if (!timeoutMs || timeoutMs <= 0) return Promise.resolve().then(fn);
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('test timed out after ' + timeoutMs + 'ms: ' + label));
+    }, timeoutMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([Promise.resolve().then(fn), timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 async function main() {
+  const runStart = Date.now();
   let total = 0, passed = 0, failed = 0;
   const failures = [];
-  const filters = process.argv.slice(2);
+  const timings = [];
+  const { filters, nameFilter, timeoutMs, showSlow } = parseCliArgs(process.argv.slice(2));
   const selected = resolveTestFiles(filters);
   if (selected.length === 0) {
     console.log('No test files match: ' + filters.join(' '));
@@ -126,12 +172,18 @@ async function main() {
       failures.push({ file: tf, name: '(load)', error: new Error('test file does not export a `tests` array') });
       continue;
     }
+    const matching = nameFilter
+      ? mod.tests.filter(t => t && typeof t.name === 'string' && t.name.includes(nameFilter))
+      : mod.tests;
+    if (matching.length === 0) continue;
     console.log('\n' + tf);
     console.log('-'.repeat(tf.length));
-    for (const t of mod.tests) {
+    for (const t of matching) {
       total++;
+      const t0 = Date.now();
+      const effectiveTimeout = (typeof t.timeoutMs === 'number' && t.timeoutMs >= 0) ? t.timeoutMs : timeoutMs;
       try {
-        await t.fn();
+        await runWithTimeout(t.fn, effectiveTimeout, tf + ' :: ' + t.name);
         passed++;
         process.stdout.write('.');
       } catch (e) {
@@ -139,11 +191,22 @@ async function main() {
         process.stdout.write('F');
         failures.push({ file: tf, name: t.name, error: e });
       }
+      timings.push({ file: tf, name: t.name, ms: Date.now() - t0 });
     }
     console.log('');
   }
+  const elapsedMs = Date.now() - runStart;
   console.log('\n' + '='.repeat(60));
-  console.log('Total: ' + total + '  Passed: ' + passed + '  Failed: ' + failed);
+  console.log('Total: ' + total + '  Passed: ' + passed + '  Failed: ' + failed + '  (' + elapsedMs + ' ms)');
+  if ((showSlow || selected.length > 5) && timings.length > 0) {
+    const slowest = timings.slice().sort((a, b) => b.ms - a.ms).slice(0, 5);
+    if (slowest[0].ms >= 200) {
+      console.log('Slowest tests:');
+      for (const s of slowest) {
+        console.log('  ' + String(s.ms).padStart(6) + ' ms  ' + s.file + ' :: ' + s.name);
+      }
+    }
+  }
   if (failures.length > 0) {
     console.log('');
     for (const f of failures) {
@@ -158,6 +221,65 @@ async function main() {
   process.exit(0);
 }
 
+// Order-insensitive structural deep equality supporting plain & null-prototype
+// objects, arrays, Sets, Maps, Dates, RegExps, NaN, and circular graphs.
+function deepEqual(a, b) {
+  const stack = [[a, b]];
+  const seen = new WeakMap();
+  while (stack.length > 0) {
+    const [x, y] = stack.pop();
+    if (x === y) continue;
+    if (typeof x === 'number' && typeof y === 'number' && Number.isNaN(x) && Number.isNaN(y)) continue;
+    if (x === null || y === null || typeof x !== 'object' || typeof y !== 'object') return false;
+    let paired = seen.get(x);
+    if (paired && paired.has(y)) continue;
+    if (!paired) { paired = new WeakSet(); seen.set(x, paired); }
+    paired.add(y);
+    if (Array.isArray(x) !== Array.isArray(y)) return false;
+    if (Array.isArray(x)) {
+      if (x.length !== y.length) return false;
+      for (let i = 0; i < x.length; i++) stack.push([x[i], y[i]]);
+      continue;
+    }
+    if ((x instanceof Date) !== (y instanceof Date)) return false;
+    if (x instanceof Date) {
+      if (!Object.is(x.getTime(), y.getTime())) return false;
+      continue;
+    }
+    if ((x instanceof RegExp) !== (y instanceof RegExp)) return false;
+    if (x instanceof RegExp) {
+      if (x.source !== y.source || x.flags !== y.flags) return false;
+      continue;
+    }
+    if ((x instanceof Set) !== (y instanceof Set)) return false;
+    if (x instanceof Set) {
+      if (x.size !== y.size) return false;
+      for (const v of x) {
+        if (!y.has(v)) return false;
+      }
+      continue;
+    }
+    if ((x instanceof Map) !== (y instanceof Map)) return false;
+    if (x instanceof Map) {
+      if (x.size !== y.size) return false;
+      for (const [k, v] of x) {
+        if (!y.has(k)) return false;
+        stack.push([v, y.get(k)]);
+      }
+      continue;
+    }
+    const kx = Object.keys(x);
+    const ky = Object.keys(y);
+    if (kx.length !== ky.length) return false;
+    for (let i = 0; i < kx.length; i++) {
+      const k = kx[i];
+      if (!Object.prototype.hasOwnProperty.call(y, k)) return false;
+      stack.push([x[k], y[k]]);
+    }
+  }
+  return true;
+}
+
 // Simple assertion helpers used by test files.
 function assert(cond, msg) {
   if (!cond) throw new Error('assertion failed: ' + (msg || ''));
@@ -168,10 +290,12 @@ function assertEqual(actual, expected, msg) {
   }
 }
 function assertDeepEqual(actual, expected, msg) {
-  const a = JSON.stringify(actual);
-  const e = JSON.stringify(expected);
-  if (a !== e) {
-    throw new Error((msg || 'values differ') + '\n  expected: ' + e + '\n  actual:   ' + a);
+  if (!deepEqual(actual, expected)) {
+    throw new Error(
+      (msg || 'values differ') +
+      '\n  expected: ' + util.inspect(expected, { depth: 6, breakLength: Infinity }) +
+      '\n  actual:   ' + util.inspect(actual, { depth: 6, breakLength: Infinity })
+    );
   }
 }
 function assertThrows(fn, msg) {
@@ -180,6 +304,6 @@ function assertThrows(fn, msg) {
   if (!threw) throw new Error('expected to throw: ' + (msg || ''));
 }
 
-module.exports = { assert, assertEqual, assertDeepEqual, assertThrows };
+module.exports = { assert, assertEqual, assertDeepEqual, assertThrows, deepEqual };
 
 if (require.main === module) main();
