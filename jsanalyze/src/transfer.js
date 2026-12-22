@@ -59,6 +59,8 @@ const {
 const { createSelectors } = require('./transfer/selectors.js');
 const { createCells } = require('./transfer/cells.js');
 const { createBuiltins } = require('./transfer/builtins.js');
+const { createConstructEs } = require('./transfer/construct-es.js');
+const { createConstructWeb } = require('./transfer/construct-web.js');
 const { createConstruct } = require('./transfer/construct.js');
 const { createSinks } = require('./transfer/sinks.js');
 const { createEvalOps } = require('./transfer/eval-ops.js');
@@ -1499,31 +1501,49 @@ const {
 ])));
 
 const {
-  applyNew,
   buildErrorObject,
+} = _reg.register('construct-es', createConstructEs(_reg.scopedView('construct-es', [
+  'ERROR_CTORS', 'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue',
+  'wrapPromiseValue', 'collectReachableHeapTaint', 'invokeCalleeValue',
+  'buildConcreteRegExpValue', 'isArrayCell', 'isMapCell', 'isSetCell',
+  'isGeneratorCell', 'mapKeyForValue', 'weakKeyForValue', 'collectSetElements',
+  'collectMapEntries', 'collectWebPairEntries', 'dedupPushSetItem',
+  'computeSetSize', 'computeMapSize', 'inspectArrayCell', 'allocArrayFromValues',
+  'siteObjId', 'markMayThrow', 'markDefiniteThrow', 'resolveProxyChain',
+  'promiseBoxFor', 'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
+  'writeHeapCell', 'materializeCustomIterable', 'coerceObjectToPrimitive',
+  'coerceTypedArrayWriteVal', 'getSpreadTail',
+])));
+
+_reg.register('construct-web', createConstructWeb(_reg.scopedView('construct-web', [
+  'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue', 'collectReachableHeapTaint',
+  'extractValueFormula', 'constructLiveUrl', 'isArrayCell', 'isSetCell',
+  'isGeneratorCell', 'collectSetElements', 'inspectArrayCell', 'siteObjId',
+  'writeHeapCell', 'materializeCustomIterable',
+])));
+
+const {
+  applyNew,
   expandSpreadArgs,
   getSpreadTail,
   allocRestArray,
   ctorTypeName,
   adoptBuiltinInstance,
 } = _reg.register('construct', createConstruct(_reg.scopedView('construct', [
-  'ERROR_CTORS', 'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue',
-  'wrapPromiseValue', 'collectReachableHeapTaint', 'extractValueFormula',
-  'instrLoc', 'getAnalyseFunction', 'buildArgsFingerprint',
-  'resolveUserFunctionByName', 'resolveCaptureValue', 'buildMergedLiveSlots', 'readLiveSlotFrame',
+  'hasOwn', 'unwrapPromiseValue', 'collectReachableHeapTaint', 'instrLoc',
+  'getAnalyseFunction', 'buildArgsFingerprint', 'resolveUserFunctionByName',
+  'resolveCaptureValue', 'buildMergedLiveSlots', 'readLiveSlotFrame',
   'recordCallSite', 'recordStringLiteralArgs', 'maybeEmitSinkFlowForCall',
-  'resolveCallReturnViaDB', 'applyCallWrites', 'invokeCalleeValue', 'unwrapBoundCall',
-  'buildConcreteRegExpValue', 'constructLiveUrl', 'isArrayCell', 'isMapCell', 'isSetCell',
-  'isGeneratorCell', 'mapKeyForValue', 'weakKeyForValue', 'collectSetElements',
-  'collectMapEntries', 'collectWebPairEntries',
-  'dedupPushSetItem', 'computeSetSize', 'computeMapSize',
+  'resolveCallReturnViaDB', 'applyCallWrites', 'invokeCalleeValue',
+  'unwrapBoundCall', 'isArrayCell', 'isMapCell', 'isSetCell', 'isGeneratorCell',
+  'collectSetElements', 'collectMapEntries', 'collectWebPairEntries',
   'inspectArrayCell', 'allocArrayFromValues', 'siteObjId', 'markMayThrow',
-  'markDefiniteThrow', 'resolveProxyChain', 'promiseBoxFor',
-  'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
-  'recordCallTaintEscapes', 'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
-  'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'tryCompileDynamicFunction', 'materializeCustomIterable',
-  'applyOpaqueCallArgEffects',
-  'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
+  'markDefiniteThrow', 'resolveProxyChain', 'recordCallTaintEscapes',
+  'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
+  'writeHeapCell', 'initHeapCell', 'noteCodeFromData',
+  'tryCompileDynamicFunction', 'materializeCustomIterable',
+  'applyOpaqueCallArgEffects', 'constructEsBuiltin', 'constructWebBuiltin',
+  'isDefinitelyNonIterablePrim',
 ])));
 
 const {
@@ -1531,7 +1551,7 @@ const {
   moduleGraph: transferModuleGraph,
   cycles: transferModuleCycles,
 } = _reg.finalize({
-  expectedCycles: [['alloc', 'builtins', 'construct', 'eval-ops', 'interproc', 'props']],
+  expectedCycles: [['alloc', 'builtins', 'construct', 'construct-es', 'construct-web', 'eval-ops', 'interproc', 'props']],
 });
 
 function flushPerIterationSlots(state, fnId, pairs, typeDB) {

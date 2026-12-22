@@ -25526,6 +25526,8 @@ const {
 const { createSelectors } = require('./transfer/selectors.js');
 const { createCells } = require('./transfer/cells.js');
 const { createBuiltins } = require('./transfer/builtins.js');
+const { createConstructEs } = require('./transfer/construct-es.js');
+const { createConstructWeb } = require('./transfer/construct-web.js');
 const { createConstruct } = require('./transfer/construct.js');
 const { createSinks } = require('./transfer/sinks.js');
 const { createEvalOps } = require('./transfer/eval-ops.js');
@@ -26966,31 +26968,49 @@ const {
 ])));
 
 const {
-  applyNew,
   buildErrorObject,
+} = _reg.register('construct-es', createConstructEs(_reg.scopedView('construct-es', [
+  'ERROR_CTORS', 'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue',
+  'wrapPromiseValue', 'collectReachableHeapTaint', 'invokeCalleeValue',
+  'buildConcreteRegExpValue', 'isArrayCell', 'isMapCell', 'isSetCell',
+  'isGeneratorCell', 'mapKeyForValue', 'weakKeyForValue', 'collectSetElements',
+  'collectMapEntries', 'collectWebPairEntries', 'dedupPushSetItem',
+  'computeSetSize', 'computeMapSize', 'inspectArrayCell', 'allocArrayFromValues',
+  'siteObjId', 'markMayThrow', 'markDefiniteThrow', 'resolveProxyChain',
+  'promiseBoxFor', 'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
+  'writeHeapCell', 'materializeCustomIterable', 'coerceObjectToPrimitive',
+  'coerceTypedArrayWriteVal', 'getSpreadTail',
+])));
+
+_reg.register('construct-web', createConstructWeb(_reg.scopedView('construct-web', [
+  'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue', 'collectReachableHeapTaint',
+  'extractValueFormula', 'constructLiveUrl', 'isArrayCell', 'isSetCell',
+  'isGeneratorCell', 'collectSetElements', 'inspectArrayCell', 'siteObjId',
+  'writeHeapCell', 'materializeCustomIterable',
+])));
+
+const {
+  applyNew,
   expandSpreadArgs,
   getSpreadTail,
   allocRestArray,
   ctorTypeName,
   adoptBuiltinInstance,
 } = _reg.register('construct', createConstruct(_reg.scopedView('construct', [
-  'ERROR_CTORS', 'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue',
-  'wrapPromiseValue', 'collectReachableHeapTaint', 'extractValueFormula',
-  'instrLoc', 'getAnalyseFunction', 'buildArgsFingerprint',
-  'resolveUserFunctionByName', 'resolveCaptureValue', 'buildMergedLiveSlots', 'readLiveSlotFrame',
+  'hasOwn', 'unwrapPromiseValue', 'collectReachableHeapTaint', 'instrLoc',
+  'getAnalyseFunction', 'buildArgsFingerprint', 'resolveUserFunctionByName',
+  'resolveCaptureValue', 'buildMergedLiveSlots', 'readLiveSlotFrame',
   'recordCallSite', 'recordStringLiteralArgs', 'maybeEmitSinkFlowForCall',
-  'resolveCallReturnViaDB', 'applyCallWrites', 'invokeCalleeValue', 'unwrapBoundCall',
-  'buildConcreteRegExpValue', 'constructLiveUrl', 'isArrayCell', 'isMapCell', 'isSetCell',
-  'isGeneratorCell', 'mapKeyForValue', 'weakKeyForValue', 'collectSetElements',
-  'collectMapEntries', 'collectWebPairEntries',
-  'dedupPushSetItem', 'computeSetSize', 'computeMapSize',
+  'resolveCallReturnViaDB', 'applyCallWrites', 'invokeCalleeValue',
+  'unwrapBoundCall', 'isArrayCell', 'isMapCell', 'isSetCell', 'isGeneratorCell',
+  'collectSetElements', 'collectMapEntries', 'collectWebPairEntries',
   'inspectArrayCell', 'allocArrayFromValues', 'siteObjId', 'markMayThrow',
-  'markDefiniteThrow', 'resolveProxyChain', 'promiseBoxFor',
-  'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
-  'recordCallTaintEscapes', 'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
-  'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'tryCompileDynamicFunction', 'materializeCustomIterable',
-  'applyOpaqueCallArgEffects',
-  'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
+  'markDefiniteThrow', 'resolveProxyChain', 'recordCallTaintEscapes',
+  'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
+  'writeHeapCell', 'initHeapCell', 'noteCodeFromData',
+  'tryCompileDynamicFunction', 'materializeCustomIterable',
+  'applyOpaqueCallArgEffects', 'constructEsBuiltin', 'constructWebBuiltin',
+  'isDefinitelyNonIterablePrim',
 ])));
 
 const {
@@ -26998,7 +27018,7 @@ const {
   moduleGraph: transferModuleGraph,
   cycles: transferModuleCycles,
 } = _reg.finalize({
-  expectedCycles: [['alloc', 'builtins', 'construct', 'eval-ops', 'interproc', 'props']],
+  expectedCycles: [['alloc', 'builtins', 'construct', 'construct-es', 'construct-web', 'eval-ops', 'interproc', 'props']],
 });
 
 function flushPerIterationSlots(state, fnId, pairs, typeDB) {
@@ -73979,38 +73999,16 @@ module.exports = Object.freeze({ createCells });
 
   };
 
-  __modules["src/transfer/construct.js"] = function (module, exports, require, __id) {
-// transfer/construct.js — `new` / constructor transfer semantics & Web-API
-// constructors (URL, URLSearchParams, Headers, FormData, Blob, File, Request,
-// RegExp, Map, Set, Error, Proxy, DOMParser, user classes/constructors).
-// Wired via dependency injection from src/transfer.js (zero circular requires).
+  __modules["src/transfer/construct-es.js"] = function (module, exports, require, __id) {
+// transfer/construct-es.js — ECMAScript built-in constructor models
+// (ArrayBuffer, TypedArray, DataView, Object, String, Array, Map, WeakMap,
+// RegExp, Set, WeakSet, Promise, Proxy, Error, WeakRef).
+// Strictly iterative, catch-free TransferRegistry module.
 
 'use strict';
 
-const { OP } = require('../ir.js');
 const D = require('../domain.js');
 const SMT = require('../smt.js');
-const TDB = require('../typedb.js');
-const { REASONS } = require('../assumptions.js');
-const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
-const { getFunctionById, markEscapedArgsValue, noteObjectAllocation } = require('./primitives.js');
-const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
-const { checkBudget, profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerRecordOpaqueCall } = require('../pipeline/context.js');
-
-// WeakMap metadata attached to expanded argument arrays produced by
-// `expandSpreadArgs` when an unknown-length iterable was spread. Keeps
-// `effectiveArgs` a plain JS Array while allowing formal-parameter binding,
-// `...rest`, and `arguments` to preserve widened element taint and min length.
-const _spreadTailMeta = new WeakMap();
-
-function withSpreadTail(args, tail, tailStart, minLen) {
-  _spreadTailMeta.set(args, Object.freeze({ tail, tailStart, minLen }));
-  return args;
-}
-
-function getSpreadTail(args) {
-  return (args && _spreadTailMeta.get(args)) || null;
-}
 
 // ECMA-262 §7.1.22 ToIndex classification for ArrayBuffer / TypedArray / DataView.
 function classifyToIndex(v) {
@@ -74106,24 +74104,16 @@ function isDefinitelyNonIterablePrim(v, allowString) {
   return false;
 }
 
-function createConstruct(deps) {
+function createConstructEs(deps) {
   const {
     ERROR_CTORS, hasOwn, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
-    collectReachableHeapTaint, extractValueFormula, instrLoc,
-    getAnalyseFunction, buildArgsFingerprint, resolveUserFunctionByName,
-    resolveCaptureValue, buildMergedLiveSlots, readLiveSlotFrame,
-    recordCallSite, recordStringLiteralArgs, maybeEmitSinkFlowForCall,
-    resolveCallReturnViaDB, applyCallWrites, invokeCalleeValue, unwrapBoundCall,
-    buildConcreteRegExpValue, constructLiveUrl,
-    isArrayCell, isMapCell, isSetCell, isGeneratorCell, mapKeyForValue, weakKeyForValue,
-    collectSetElements, collectMapEntries, collectWebPairEntries,
-    dedupPushSetItem, computeSetSize, computeMapSize,
-    inspectArrayCell, allocArrayFromValues,
-    siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
-    promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
-    recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell,
-    writeHeapCell, initHeapCell, noteCodeFromData, tryCompileDynamicFunction, materializeCustomIterable,
-    coerceObjectToPrimitive, coerceTypedArrayWriteVal, applyOpaqueCallArgEffects,
+    collectReachableHeapTaint, invokeCalleeValue, buildConcreteRegExpValue, isArrayCell, isMapCell,
+    isSetCell, isGeneratorCell, mapKeyForValue, weakKeyForValue, collectSetElements,
+    collectMapEntries, collectWebPairEntries, dedupPushSetItem, computeSetSize, computeMapSize,
+    inspectArrayCell, allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow,
+    resolveProxyChain, promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
+    writeHeapCell, materializeCustomIterable, coerceObjectToPrimitive, coerceTypedArrayWriteVal,
+    getSpreadTail,
   } = deps;
 
   const TYPED_ARRAY_BPE = Object.freeze({
@@ -74189,152 +74179,7 @@ function createConstruct(deps) {
     return { state, value: ref };
   }
 
-  async function applyNew(ctx, state, instr) {
-    const loc = instrLoc(ctx, instr);
-    const ctorValue = unwrapPromiseValue(D.getReg(state, instr.ctor));
-    const rawArgValues = instr.args.map(r => D.getReg(state, r));
-    const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
-    state = spreadRes.state;
-    if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
-    const effectiveArgs = spreadRes.args;
-    const res = await applyConstructValue(ctx, state, instr, ctorValue, effectiveArgs, loc);
-    return D.setReg(res.state, instr.dest, res.value);
-  }
-
-  async function applyConstructValue(ctx, state, instr, ctorValue, effectiveArgs, loc, newTargetVal) {
-    const origCtorValue = ctorValue;
-    // Bound function constructor (`new (C.bind(thisArg, ...boundArgs))(...args)`):
-    // per ECMA-262 §10.4.1.2 `[[Construct]]`, bound `thisArg` is ignored, bound
-    // arguments are prepended, and `newTarget` becomes the unwrapped target
-    // unless a distinct `newTargetVal` was supplied (e.g. via `Reflect.construct`).
-    if (ctorValue && ctorValue.boundCall) {
-      const ub = unwrapBoundCall(ctorValue, null, effectiveArgs);
-      if (ub.callee && ub.callee !== ctorValue) {
-        const nextNewTarget = (newTargetVal && newTargetVal !== origCtorValue) ? newTargetVal : ub.callee;
-        return await applyConstructValue(ctx, state, instr, ub.callee, ub.args, loc, nextNewTarget);
-      }
-    }
-    if (ctorValue && ctorValue.kind === D.V.DISJUNCT && Array.isArray(ctorValue.variants) &&
-        ctorValue.variants.length > 0) {
-      state = D.freezeState(state);
-      const savedInstrThrew = ctx._instrThrew;
-      let outState = null;
-      let outVal = null;
-      let allThrew = true;
-      let anyThrew = false;
-      for (let vi = 0; vi < ctorValue.variants.length; vi++) {
-        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
-          outVal = D.top(loc);
-          allThrew = false;
-          break;
-        }
-        const cv = ctorValue.variants[vi];
-        if (!cv || cv.kind === D.V.BOTTOM) continue;
-        if (isNonCallableValue(state, cv) ||
-            (cv.kind === D.V.OBJECT && cv.objId === 'builtin:Function.prototype')) {
-          anyThrew = true;
-          const thSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-          outState = outState ? D.joinStates(outState, thSt, ctx.typeDB) : thSt;
-          continue;
-        }
-        ctx._instrThrew = false;
-        const nextNT = (newTargetVal && newTargetVal !== origCtorValue) ? newTargetVal : cv;
-        const r2 = await applyConstructValue(ctx, state, instr, cv, effectiveArgs, loc, nextNT);
-        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r2.state));
-        if (vDefThrew) anyThrew = true;
-        else allThrew = false;
-        outState = outState ? D.joinStates(outState, r2.state, ctx.typeDB) : r2.state;
-        if (!vDefThrew && r2.value && r2.value.kind !== D.V.BOTTOM) {
-          outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
-        }
-      }
-      ctx._instrThrew = allThrew ? true : savedInstrThrew;
-      if (anyThrew && !allThrew && outState) {
-        outState = D.setDefiniteThrow(outState, false);
-        outState = D.setMayThrow(outState, true);
-      }
-      if (outState) {
-        return { state: outState, value: allThrew ? D.bottom() : (outVal || D.opaque([], 'Object', loc)) };
-      }
-      return { state, value: D.opaque([], 'Object', loc) };
-    }
-    if (ctorValue && (isNonCallableValue(state, ctorValue) ||
-        (ctorValue.kind === D.V.OBJECT && ctorValue.objId === 'builtin:Function.prototype'))) {
-      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-      return { state, value: D.bottom() };
-    }
-    const effectiveNewTarget = newTargetVal || origCtorValue;
-    // Wave 12b: record every `new X(...)` as a call site too.
-    // Consumers (fetch-trace, csp-derive) filter trace.calls
-    // by callee name — `new WebSocket(...)`, `new Function(...)`,
-    // etc. need to appear there alongside plain calls.
-    // Synthesize a minimal instr shape so recordCallSite
-    // produces a consistent record: the ctor's name goes into
-    // `calleeName` (matching the legacy engine's flat-callable
-    // view).
-    const ctorBuiltin = TDB.builtinNameOf(ctx.typeDB, ctorValue);
-    const newInstr = {
-      _id: instr._id,
-      calleeName: (instr.op === OP.NEW && instr.calleeName) ? instr.calleeName : ctorBuiltin,
-      methodName: null,
-      thisArg: null,
-      args: instr.args,
-      spreadAt: instr.spreadAt,
-    };
-    recordCallSite(ctx, newInstr, ctorValue, null, effectiveArgs, loc, state, true);
-    recordStringLiteralArgs(ctx, newInstr, ctorValue, null, effectiveArgs, loc);
-    // `new Function(…, body)` with a body that was not a literal.
-    noteCodeFromData(ctx, ctorValue, effectiveArgs, loc);
-  
-    // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
-    maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
-
-    // ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`): compile concrete
-    // `new Function(...)` / `new AsyncFunction(...)` / `new GeneratorFunction(...)`
-    // / `new AsyncGeneratorFunction(...)` directly into IR closures.
-    const dynFnRes = tryCompileDynamicFunction(ctx, ctorValue, effectiveArgs, loc);
-    if (dynFnRes) {
-      if (dynFnRes.syntaxError) {
-        state = markDefiniteThrow(ctx, state, D.opaque([], 'SyntaxError', loc), loc);
-        return { state, value: D.bottom() };
-      }
-      return { state, value: dynFnRes.value };
-    }
-  
-    // Proxy `construct` trap (`new proxy(...args)`):
-    if (ctorValue && ctorValue.kind === D.V.OBJECT && ctorValue.objId) {
-      const pCell = D.overlayGet(state.heap, ctorValue.objId);
-      if (pCell && pCell.kind === 'Proxy') {
-        const chain = resolveProxyChain(state, ctorValue, 'construct');
-        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-          return { state, value: D.bottom() };
-        }
-        if (chain.revoked) state = markMayThrow(state);
-        state = D.freezeState(state);
-        let outState = null;
-        let outVal = null;
-        for (const tr of chain.traps) {
-          const argArr = allocArrayFromValues(ctx, state, instr, 'pc', effectiveArgs, effectiveArgs.length, loc);
-          const r = await invokeCalleeValue(
-            ctx, argArr.state, instr, tr.trap, tr.handler,
-            [tr.target, argArr.ref, effectiveNewTarget], loc
-          );
-          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-        }
-        for (const tgt of chain.targets) {
-          const r2 = await applyConstructValue(ctx, state, instr, tgt, effectiveArgs, loc, effectiveNewTarget);
-          outState = outState ? D.joinStates(outState, r2.state, ctx.typeDB) : r2.state;
-          outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
-        }
-        if (outState) {
-          return { state: outState, value: outVal || D.opaque([], 'Object', loc) };
-        }
-        return { state, value: D.opaque([], 'Object', loc) };
-      }
-    }
-
+  async function constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc) {
     // Builtin `new ArrayBuffer(byteLength)` / `new SharedArrayBuffer(byteLength)`.
     if (ctorBuiltin === 'ArrayBuffer' || ctorBuiltin === 'SharedArrayBuffer') {
       const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
@@ -75552,7 +75397,95 @@ function createConstruct(deps) {
         : D.opaque([], 'Promise', loc);
       return { state, value: withPromiseBox(known, box, loc) };
     }
+
+    // Builtin `new Proxy(target, handler)` — live Proxy cell forwarding
+    // property/index reads and writes through `handler.get`/`handler.set` traps
+    // or directly to `target`.
+    if (ctorBuiltin === 'Proxy') {
+      const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+      const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
+      const proxyId = siteObjId(ctx, state, instr, 'pxy');
+      const pMeta = Object.freeze({
+        proxyTarget: pTarget,
+        proxyHandler: pHandler,
+      });
+      const pType = (pTarget && pTarget.typeName) || null;
+      const pCell = Object.freeze({
+        kind: 'Proxy',
+        fields: Object.freeze(Object.create(null)),
+        meta: pMeta,
+        typeName: pType,
+        origin: loc,
+      });
+      state = writeHeapCell(state, proxyId, pCell);
+      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
+      let pRef = D.objectRef(proxyId, pType, loc);
+      if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
+        pRef = D.withLabels(pRef, pTarget.labels);
+        if (pTarget.assumptionIds) pRef = D.withAssumptionIds(pRef, pTarget.assumptionIds);
+      }
+      return { state, value: pRef };
+    }
   
+    // Builtin `new Error(msg, { cause })` / `TypeError` / `AggregateError`.
+    if (ctorBuiltin && ERROR_CTORS.has(ctorBuiltin)) {
+      return buildErrorObject(ctx, state, instr, ctorBuiltin, effectiveArgs, loc);
+    }
+  
+    // Builtin `new WeakRef(target)` — live cell exposing `deref() -> target`.
+    if (ctorBuiltin === 'WeakRef') {
+      const target = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
+      const refId = siteObjId(ctx, state, instr, 'wref');
+      const wCell = Object.freeze({
+        kind: 'WeakRef',
+        fields: Object.freeze(Object.create(null)),
+        meta: Object.freeze({ weakTarget: target }),
+        typeName: 'WeakRef',
+        origin: loc,
+      });
+      state = writeHeapCell(state, refId, wCell);
+      let wRef = D.objectRef(refId, 'WeakRef', loc);
+      const reached = collectReachableHeapTaint(state, [target]);
+      if (reached.labels.size > 0) {
+        wRef = D.withLabels(wRef, reached.labels);
+        if (reached.chainIds.length > 0) wRef = D.withAssumptionIds(wRef, reached.chainIds);
+      }
+      return { state, value: wRef };
+    }
+    return null;
+  }
+
+  return {
+    constructEsBuiltin,
+    buildErrorObject,
+    isDefinitelyNonIterablePrim,
+  };
+}
+
+module.exports = { createConstructEs };
+
+  };
+
+  __modules["src/transfer/construct-web.js"] = function (module, exports, require, __id) {
+// transfer/construct-web.js — Web-API built-in constructor models
+// (Blob, File, URL, Request, Response, AbortController, Event, CustomEvent,
+// Headers, FormData, URLSearchParams, XMLHttpRequest, MessageChannel, BroadcastChannel).
+// Strictly iterative, catch-free TransferRegistry module.
+
+'use strict';
+
+const D = require('../domain.js');
+const SMT = require('../smt.js');
+const { noteObjectAllocation } = require('./primitives.js');
+
+function createConstructWeb(deps) {
+  const {
+    hasOwn, mergeLabelSets, unwrapPromiseValue, collectReachableHeapTaint, extractValueFormula,
+    constructLiveUrl, isArrayCell, isSetCell, isGeneratorCell, collectSetElements,
+    inspectArrayCell, siteObjId, writeHeapCell, materializeCustomIterable,
+  } = deps;
+
+  async function constructWebBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc) {
     // Builtin `new Blob(parts, options?)` / `new File(parts, name, options?)` —
     // track MIME type and concatenated content formula so `URL.createObjectURL(blob)`
     // suppresses false positives on inert downloads (`text/plain`, `text/csv`,
@@ -75864,62 +75797,7 @@ function createConstruct(deps) {
       }));
       return { state, value: D.objectRef(acId, 'AbortController', loc) };
     }
-  
-    // Builtin `new Proxy(target, handler)` — live Proxy cell forwarding
-    // property/index reads and writes through `handler.get`/`handler.set` traps
-    // or directly to `target`.
-    if (ctorBuiltin === 'Proxy') {
-      const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
-      const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
-      const proxyId = siteObjId(ctx, state, instr, 'pxy');
-      const pMeta = Object.freeze({
-        proxyTarget: pTarget,
-        proxyHandler: pHandler,
-      });
-      const pType = (pTarget && pTarget.typeName) || null;
-      const pCell = Object.freeze({
-        kind: 'Proxy',
-        fields: Object.freeze(Object.create(null)),
-        meta: pMeta,
-        typeName: pType,
-        origin: loc,
-      });
-      state = writeHeapCell(state, proxyId, pCell);
-      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
-      let pRef = D.objectRef(proxyId, pType, loc);
-      if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
-        pRef = D.withLabels(pRef, pTarget.labels);
-        if (pTarget.assumptionIds) pRef = D.withAssumptionIds(pRef, pTarget.assumptionIds);
-      }
-      return { state, value: pRef };
-    }
-  
-    // Builtin `new Error(msg, { cause })` / `TypeError` / `AggregateError`.
-    if (ctorBuiltin && ERROR_CTORS.has(ctorBuiltin)) {
-      return buildErrorObject(ctx, state, instr, ctorBuiltin, effectiveArgs, loc);
-    }
-  
-    // Builtin `new WeakRef(target)` — live cell exposing `deref() -> target`.
-    if (ctorBuiltin === 'WeakRef') {
-      const target = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
-      const refId = siteObjId(ctx, state, instr, 'wref');
-      const wCell = Object.freeze({
-        kind: 'WeakRef',
-        fields: Object.freeze(Object.create(null)),
-        meta: Object.freeze({ weakTarget: target }),
-        typeName: 'WeakRef',
-        origin: loc,
-      });
-      state = writeHeapCell(state, refId, wCell);
-      let wRef = D.objectRef(refId, 'WeakRef', loc);
-      const reached = collectReachableHeapTaint(state, [target]);
-      if (reached.labels.size > 0) {
-        wRef = D.withLabels(wRef, reached.labels);
-        if (reached.chainIds.length > 0) wRef = D.withAssumptionIds(wRef, reached.chainIds);
-      }
-      return { state, value: wRef };
-    }
-  
+
     // Builtin `new CustomEvent(type, { detail })` / `new Event(type)`.
     if (ctorBuiltin === 'CustomEvent' || ctorBuiltin === 'Event') {
       const evCtorName = ctorBuiltin;
@@ -76373,7 +76251,214 @@ function createConstruct(deps) {
       state = writeHeapCell(state, bcId, bcCell);
       return { state, value: D.objectRef(bcId, 'BroadcastChannel', loc) };
     }
+    return null;
+  }
+
+  return {
+    constructWebBuiltin,
+  };
+}
+
+module.exports = { createConstructWeb };
+
+  };
+
+  __modules["src/transfer/construct.js"] = function (module, exports, require, __id) {
+// transfer/construct.js — `new` / user class & closure constructor execution,
+// constructor summary caching, spread argument expansion & builtin dispatch.
+// Wired via TransferRegistry in src/transfer.js (zero circular requires).
+
+'use strict';
+
+const { OP } = require('../ir.js');
+const D = require('../domain.js');
+const TDB = require('../typedb.js');
+const { REASONS } = require('../assumptions.js');
+const { pushFrameEnv, popFrameEnv } = require('./frame-env.js');
+const { getFunctionById, markEscapedArgsValue, noteObjectAllocation } = require('./primitives.js');
+const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('./effects.js');
+const { checkBudget, profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerRecordOpaqueCall } = require('../pipeline/context.js');
+
+// WeakMap metadata attached to expanded argument arrays produced by
+// `expandSpreadArgs` when an unknown-length iterable was spread. Keeps
+// `effectiveArgs` a plain JS Array while allowing formal-parameter binding,
+// `...rest`, and `arguments` to preserve widened element taint and min length.
+const _spreadTailMeta = new WeakMap();
+
+function withSpreadTail(args, tail, tailStart, minLen) {
+  _spreadTailMeta.set(args, Object.freeze({ tail, tailStart, minLen }));
+  return args;
+}
+
+function getSpreadTail(args) {
+  return (args && _spreadTailMeta.get(args)) || null;
+}
+
+function createConstruct(deps) {
+  const {
+    hasOwn, unwrapPromiseValue, collectReachableHeapTaint, instrLoc, getAnalyseFunction,
+    buildArgsFingerprint, resolveUserFunctionByName, resolveCaptureValue, buildMergedLiveSlots, readLiveSlotFrame,
+    recordCallSite, recordStringLiteralArgs, maybeEmitSinkFlowForCall, resolveCallReturnViaDB, applyCallWrites,
+    invokeCalleeValue, unwrapBoundCall, isArrayCell, isMapCell, isSetCell,
+    isGeneratorCell, collectSetElements, collectMapEntries, collectWebPairEntries, inspectArrayCell,
+    allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
+    recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell, writeHeapCell,
+    initHeapCell, noteCodeFromData, tryCompileDynamicFunction, materializeCustomIterable, applyOpaqueCallArgEffects,
+    constructEsBuiltin, constructWebBuiltin, isDefinitelyNonIterablePrim,
+  } = deps;
+
+  async function applyNew(ctx, state, instr) {
+    const loc = instrLoc(ctx, instr);
+    const ctorValue = unwrapPromiseValue(D.getReg(state, instr.ctor));
+    const rawArgValues = instr.args.map(r => D.getReg(state, r));
+    const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
+    state = spreadRes.state;
+    if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
+    const effectiveArgs = spreadRes.args;
+    const res = await applyConstructValue(ctx, state, instr, ctorValue, effectiveArgs, loc);
+    return D.setReg(res.state, instr.dest, res.value);
+  }
+
+  async function applyConstructValue(ctx, state, instr, ctorValue, effectiveArgs, loc, newTargetVal) {
+    const origCtorValue = ctorValue;
+    // Bound function constructor (`new (C.bind(thisArg, ...boundArgs))(...args)`):
+    // per ECMA-262 §10.4.1.2 `[[Construct]]`, bound `thisArg` is ignored, bound
+    // arguments are prepended, and `newTarget` becomes the unwrapped target
+    // unless a distinct `newTargetVal` was supplied (e.g. via `Reflect.construct`).
+    if (ctorValue && ctorValue.boundCall) {
+      const ub = unwrapBoundCall(ctorValue, null, effectiveArgs);
+      if (ub.callee && ub.callee !== ctorValue) {
+        const nextNewTarget = (newTargetVal && newTargetVal !== origCtorValue) ? newTargetVal : ub.callee;
+        return await applyConstructValue(ctx, state, instr, ub.callee, ub.args, loc, nextNewTarget);
+      }
+    }
+    if (ctorValue && ctorValue.kind === D.V.DISJUNCT && Array.isArray(ctorValue.variants) &&
+        ctorValue.variants.length > 0) {
+      state = D.freezeState(state);
+      const savedInstrThrew = ctx._instrThrew;
+      let outState = null;
+      let outVal = null;
+      let allThrew = true;
+      let anyThrew = false;
+      for (let vi = 0; vi < ctorValue.variants.length; vi++) {
+        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+          outVal = D.top(loc);
+          allThrew = false;
+          break;
+        }
+        const cv = ctorValue.variants[vi];
+        if (!cv || cv.kind === D.V.BOTTOM) continue;
+        if (isNonCallableValue(state, cv) ||
+            (cv.kind === D.V.OBJECT && cv.objId === 'builtin:Function.prototype')) {
+          anyThrew = true;
+          const thSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          outState = outState ? D.joinStates(outState, thSt, ctx.typeDB) : thSt;
+          continue;
+        }
+        ctx._instrThrew = false;
+        const nextNT = (newTargetVal && newTargetVal !== origCtorValue) ? newTargetVal : cv;
+        const r2 = await applyConstructValue(ctx, state, instr, cv, effectiveArgs, loc, nextNT);
+        const vDefThrew = !!(ctx._instrThrew || D.isDefiniteThrow(r2.state));
+        if (vDefThrew) anyThrew = true;
+        else allThrew = false;
+        outState = outState ? D.joinStates(outState, r2.state, ctx.typeDB) : r2.state;
+        if (!vDefThrew && r2.value && r2.value.kind !== D.V.BOTTOM) {
+          outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
+        }
+      }
+      ctx._instrThrew = allThrew ? true : savedInstrThrew;
+      if (anyThrew && !allThrew && outState) {
+        outState = D.setDefiniteThrow(outState, false);
+        outState = D.setMayThrow(outState, true);
+      }
+      if (outState) {
+        return { state: outState, value: allThrew ? D.bottom() : (outVal || D.opaque([], 'Object', loc)) };
+      }
+      return { state, value: D.opaque([], 'Object', loc) };
+    }
+    if (ctorValue && (isNonCallableValue(state, ctorValue) ||
+        (ctorValue.kind === D.V.OBJECT && ctorValue.objId === 'builtin:Function.prototype'))) {
+      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return { state, value: D.bottom() };
+    }
+    const effectiveNewTarget = newTargetVal || origCtorValue;
+    // Wave 12b: record every `new X(...)` as a call site too.
+    // Consumers (fetch-trace, csp-derive) filter trace.calls
+    // by callee name — `new WebSocket(...)`, `new Function(...)`,
+    // etc. need to appear there alongside plain calls.
+    // Synthesize a minimal instr shape so recordCallSite
+    // produces a consistent record: the ctor's name goes into
+    // `calleeName` (matching the legacy engine's flat-callable
+    // view).
+    const ctorBuiltin = TDB.builtinNameOf(ctx.typeDB, ctorValue);
+    const newInstr = {
+      _id: instr._id,
+      calleeName: (instr.op === OP.NEW && instr.calleeName) ? instr.calleeName : ctorBuiltin,
+      methodName: null,
+      thisArg: null,
+      args: instr.args,
+      spreadAt: instr.spreadAt,
+    };
+    recordCallSite(ctx, newInstr, ctorValue, null, effectiveArgs, loc, state, true);
+    recordStringLiteralArgs(ctx, newInstr, ctorValue, null, effectiveArgs, loc);
+    // `new Function(…, body)` with a body that was not a literal.
+    noteCodeFromData(ctx, ctorValue, effectiveArgs, loc);
   
+    // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
+    maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
+
+    // ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`): compile concrete
+    // `new Function(...)` / `new AsyncFunction(...)` / `new GeneratorFunction(...)`
+    // / `new AsyncGeneratorFunction(...)` directly into IR closures.
+    const dynFnRes = tryCompileDynamicFunction(ctx, ctorValue, effectiveArgs, loc);
+    if (dynFnRes) {
+      if (dynFnRes.syntaxError) {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'SyntaxError', loc), loc);
+        return { state, value: D.bottom() };
+      }
+      return { state, value: dynFnRes.value };
+    }
+  
+    // Proxy `construct` trap (`new proxy(...args)`):
+    if (ctorValue && ctorValue.kind === D.V.OBJECT && ctorValue.objId) {
+      const pCell = D.overlayGet(state.heap, ctorValue.objId);
+      if (pCell && pCell.kind === 'Proxy') {
+        const chain = resolveProxyChain(state, ctorValue, 'construct');
+        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return { state, value: D.bottom() };
+        }
+        if (chain.revoked) state = markMayThrow(state);
+        state = D.freezeState(state);
+        let outState = null;
+        let outVal = null;
+        for (const tr of chain.traps) {
+          const argArr = allocArrayFromValues(ctx, state, instr, 'pc', effectiveArgs, effectiveArgs.length, loc);
+          const r = await invokeCalleeValue(
+            ctx, argArr.state, instr, tr.trap, tr.handler,
+            [tr.target, argArr.ref, effectiveNewTarget], loc
+          );
+          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        for (const tgt of chain.targets) {
+          const r2 = await applyConstructValue(ctx, state, instr, tgt, effectiveArgs, loc, effectiveNewTarget);
+          outState = outState ? D.joinStates(outState, r2.state, ctx.typeDB) : r2.state;
+          outVal = outVal ? D.join(outVal, r2.value, ctx.typeDB) : r2.value;
+        }
+        if (outState) {
+          return { state: outState, value: outVal || D.opaque([], 'Object', loc) };
+        }
+        return { state, value: D.opaque([], 'Object', loc) };
+      }
+    }
+
+
+    const esBuilt = await constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc);
+    if (esBuilt !== null) return esBuilt;
+    const webBuilt = await constructWebBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc);
+    if (webBuilt !== null) return webBuilt;
+
     // Class objects: when a class is lowered via ClassDeclaration,
     // the class name is bound to a heap-allocated object with
     // `meta.ctor` pointing at the real constructor closure.
@@ -77820,7 +77905,6 @@ function createConstruct(deps) {
   }
 
   return {
-    buildErrorObject,
     applyNew,
     applyConstructValue,
     adoptBuiltinInstance,

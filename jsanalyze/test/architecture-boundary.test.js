@@ -214,7 +214,7 @@ const tests = [
           'expected modular src/ir/' + sub);
       }
       const transferDir = path.join(srcRoot, 'transfer');
-      for (const sub of ['primitives.js', 'cells.js', 'effects.js', 'frame-env.js', 'eval-ops.js', 'typedb-calls.js', 'props.js', 'interproc.js', 'alloc.js', 'cast.js', 'operators.js', 'selectors.js', 'sinks.js', 'builtins.js', 'construct.js']) {
+      for (const sub of ['primitives.js', 'cells.js', 'effects.js', 'frame-env.js', 'eval-ops.js', 'typedb-calls.js', 'props.js', 'interproc.js', 'alloc.js', 'cast.js', 'operators.js', 'selectors.js', 'sinks.js', 'builtins.js', 'construct-es.js', 'construct-web.js', 'construct.js']) {
         assert(fs.existsSync(path.join(transferDir, sub)),
           'expected modular src/transfer/' + sub);
       }
@@ -694,7 +694,7 @@ const tests = [
       assert(Array.isArray(T.transferModuleCycles) && Object.isFrozen(T.transferModuleCycles),
         'transferModuleCycles must be a frozen array');
       assertEqual(T.transferModuleCycles.length, 1, 'TransferRegistry must have exactly 1 audited evaluation SCC');
-      assertEqual(T.transferModuleCycles[0].join(','), 'alloc,builtins,construct,eval-ops,interproc,props',
+      assertEqual(T.transferModuleCycles[0].join(','), 'alloc,builtins,construct,construct-es,construct-web,eval-ops,interproc,props',
         'TransferRegistry lower layers (primitives, selectors, sinks, cells, typedb-calls, cast) must stay outside the evaluation SCC');
       const IRMod = require('../src/ir.js');
       assert(Array.isArray(IRMod.irModuleCycles) && Object.isFrozen(IRMod.irModuleCycles),
