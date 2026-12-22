@@ -185,6 +185,11 @@ function resolveReturnType(methodDesc, argStrings) {
   return null;
 }
 
+function lookupModule(db, specifier) {
+  if (!db || !db.modules || typeof specifier !== 'string') return null;
+  return hasOwn(db.modules, specifier) ? db.modules[specifier] : null;
+}
+
 // --- Default severity per sink kind ---------------------------------------
 //
 // Every sink kind has a default severity. Individual descriptors
@@ -193,10 +198,12 @@ function resolveReturnType(methodDesc, argStrings) {
 function defaultSinkSeverity(sinkKind) {
   switch (sinkKind) {
     case 'code':       return 'critical';
+    case 'command':    return 'critical';
     case 'safe':       return 'safe';
     case 'text':       return 'safe';
     case 'navigation': return 'high';
     case 'html':       return 'high';
+    case 'path':       return 'high';
     case 'url':        return 'high';
     case 'css':        return 'medium';
     default:           return 'high';
@@ -1035,7 +1042,7 @@ function extendTypeDB(base, patch) {
   if (patch !== undefined && !isPlainMergeObject(patch)) {
     throw new TypeError('extendTypeDB: patch must be a plain object');
   }
-  const out = cloneTypeDBValue(base || { roots: {}, types: {}, tagMap: {}, eventMap: {}, attrSinks: {}, exploits: {} });
+  const out = cloneTypeDBValue(base || { roots: {}, types: {}, modules: {}, tagMap: {}, eventMap: {}, attrSinks: {}, exploits: {} });
   if (patch) {
     mergePlainInto(out, patch);
   }
@@ -1056,6 +1063,7 @@ function createTypeDB(spec) {
   const base = {
     roots: {},
     types: {},
+    modules: {},
     tagMap: {},
     eventMap: {},
     attrSinks: {},
@@ -1071,6 +1079,7 @@ function createTypeDB(spec) {
 module.exports = {
   lookupProp,
   lookupMethod,
+  lookupModule,
   resolveReturnType,
   canonicalTypeName,
   builtinNameOf,

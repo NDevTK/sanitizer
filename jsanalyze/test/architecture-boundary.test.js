@@ -69,6 +69,8 @@ const tests = [
       assert(Object.isFrozen(api.external), 'api.external must be frozen');
       assert(api.defaultTypeDB && typeof api.defaultTypeDB === 'object');
       assert(Object.isFrozen(api.defaultTypeDB), 'defaultTypeDB must be deep-frozen');
+      assert(api.nodeTypeDB && typeof api.nodeTypeDB === 'object');
+      assert(Object.isFrozen(api.nodeTypeDB), 'nodeTypeDB must be deep-frozen');
       assertEqual(typeof api.resetCache, 'function');
       assertEqual(typeof api.AssumptionTracker, 'function');
       assert(api.REASONS && typeof api.REASONS === 'object');
@@ -92,7 +94,7 @@ const tests = [
           for (const k of Object.keys(obj)) {
             if (k.startsWith('_')) leaked.push(prefix + '.' + k);
             const v = obj[k];
-            if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Set) && !(v instanceof Map) && k !== 'defaultTypeDB') {
+            if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Set) && !(v instanceof Map) && k !== 'defaultTypeDB' && k !== 'nodeTypeDB') {
               stack.push([v, prefix + '.' + k, depth + 1]);
             }
           }

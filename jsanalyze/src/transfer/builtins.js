@@ -440,6 +440,7 @@ function createBuiltins(deps) {
     applyBuiltinOnVariant,
     deepCloneValue: _core.deepCloneValue,
     serializeConcreteHeapJson: _core.serializeConcreteHeapJson,
+    materializeJsonValue: _core.materializeJsonValue,
     isSafeBaseUrlArg: _web.isSafeBaseUrlArg,
     constructLiveUrl: _web.constructLiveUrl,
     applyBuiltinGlobalCall: _core.applyBuiltinGlobalCall,

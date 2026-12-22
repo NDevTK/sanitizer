@@ -493,7 +493,11 @@ function createSinks(deps) {
       case 'referrer':
       case 'postMessage':
       case 'window.name':
+      case 'argv':
+      case 'stdin':
         return REASONS.ATTACKER_INPUT;
+      case 'env':
+        return REASONS.ENVIRONMENTAL;
       case 'cookie':
       case 'storage':
         return REASONS.PERSISTENT_STATE;

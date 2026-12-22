@@ -869,6 +869,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     dispatchedFired: new Set(),
   });
 
+  // Sealed CommonJS module cache for opt-in `platform: 'node'` runs.
+  const cjs = Object.seal({
+    cache: new Map(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -876,6 +881,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     dedup,
     gens,
     events,
+    cjs,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,

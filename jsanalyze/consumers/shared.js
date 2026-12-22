@@ -14,6 +14,7 @@ const ANALYZE_OPTION_KEYS = Object.freeze([
   'signal',
   'sourceType',
   'inputType',
+  'platform',
   'project',
   'contextUrl',
   'fetchExternal',
@@ -43,7 +44,9 @@ function isTrace(value) {
 
 function extractAnalyzeOptions(options) {
   const opts = options || {};
-  const out = { typeDB: opts.typeDB || TDB };
+  const out = {};
+  if (opts.typeDB !== undefined) out.typeDB = opts.typeDB;
+  else if (opts.platform !== 'node') out.typeDB = TDB;
   for (let i = 0; i < ANALYZE_OPTION_KEYS.length; i++) {
     const k = ANALYZE_OPTION_KEYS[i];
     if (opts[k] !== undefined) out[k] = opts[k];

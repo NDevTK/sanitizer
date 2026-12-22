@@ -29,6 +29,7 @@ const HTML_ENTITIES = require('./html/entities.js');
 const HTML_TREE = require('./html/tree-builder.js');
 const HTML_SERIALIZE = require('./html/serialize.js');
 const DEFAULT_TYPEDB = require('./default-typedb.js');
+const NODE_TYPEDB = require('./node-typedb.js');
 const { extendTypeDB: _extendTypeDB, createTypeDB } = require('./typedb.js');
 const query = require('./query.js');
 const AST = require('./ast-scope.js');
@@ -114,6 +115,9 @@ function validateAnalyzeOptions(options) {
   }
   if (options.inputType != null && options.inputType !== 'html' && options.inputType !== 'js') {
     throw new TypeError('jsanalyze: options.inputType must be "html" or "js"');
+  }
+  if (options.platform != null && options.platform !== 'browser' && options.platform !== 'node') {
+    throw new TypeError('jsanalyze: options.platform must be "browser" or "node"');
   }
   if (options.z3 != null && typeof options.z3 !== 'boolean') {
     throw new TypeError('jsanalyze: options.z3 must be a boolean');
@@ -262,7 +266,7 @@ function createInitialTrace(files, activeSolver) {
 // --- Engine fault-isolation boundaries (exact 3 try/catch sites in src/) ---
 
 // Boundary 1: parse / IR lowering with string-literal inline-code retry.
-function buildUnit(unit, workingFiles, trace, assumptions, options, importMap) {
+function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || undefined;
   let module = null;
@@ -282,13 +286,16 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap) {
         }
         module = buildProjectModule(projectFiles, unit.order, filename, {
           isEsModuleGroup: !!unit.isEsModuleGroup || explicitSourceType === 'module',
+          isCjsModuleGroup: !!unit.isCjsModuleGroup,
+          entries: unit.entries || null,
+          jsonFiles: unit.isCjsModuleGroup ? (jsonFiles || null) : null,
           inlineLiterals,
           inlineStats,
           importMap,
         });
       } else {
         module = buildModule(workingFiles[filename], filename, {
-          sourceType: explicitSourceType,
+          sourceType: unit.isEsModuleGroup ? 'module' : explicitSourceType,
           inlineLiterals,
           inlineStats,
           importMap,
@@ -394,15 +401,28 @@ function getCacheTypeDbId(moduleCache, typeDB) {
   return id;
 }
 
-function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache) {
+function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache, jsonFiles) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || '';
+  const platform = (options && options.platform) || 'browser';
   const esFlag = (unit.order
     ? (!!unit.isEsModuleGroup || explicitSourceType === 'module')
-    : (explicitSourceType === 'module')) ? '1' : '0';
+    : (!!unit.isEsModuleGroup || explicitSourceType === 'module')) ? '1' : '0';
+  const cjsFlag = unit.isCjsModuleGroup ? '1' : '0';
   const imKey = importMap ? JSON.stringify(importMap) : '';
   const tdbTag = moduleCache ? ('T:' + getCacheTypeDbId(moduleCache, options && options.typeDB)) : '';
-  const parts = [filename, explicitSourceType, esFlag, imKey, tdbTag];
+  const parts = [filename, platform, explicitSourceType, esFlag, cjsFlag, imKey, tdbTag];
+  if (unit.entries && unit.entries.length > 0) {
+    parts.push('E:' + unit.entries.join(','));
+  }
+  if (unit.isCjsModuleGroup && jsonFiles) {
+    const jKeys = Object.keys(jsonFiles).sort();
+    for (let ji = 0; ji < jKeys.length; ji++) {
+      const jk = jKeys[ji];
+      const jv = jsonFiles[jk];
+      parts.push('J:' + jk + '\0' + jv.length + '\0' + jv);
+    }
+  }
   if (unit.order) {
     parts.push('P:' + unit.order.length);
     for (let i = 0; i < unit.order.length; i++) {
@@ -441,7 +461,8 @@ function resetModuleRunCaches(module) {
  * Runs the 3-stage pipeline: prepare -> schedule -> finalize.
  *
  * Options (see docs/API.md §AnalyzeOptions):
- *   - `typeDB`       — custom TypeDB; falls back to `DEFAULT_TYPEDB`.
+ *   - `platform`     — `'browser'` (default) or `'node'` (opt-in CommonJS + `nodeTypeDB`).
+ *   - `typeDB`       — custom TypeDB; falls back to `nodeTypeDB` (`platform: 'node'`) or `defaultTypeDB`.
  *   - `solver`       — pluggable `SmtSolver` instance (e.g. `createZ3Solver()`).
  *   - `z3`           — pass `false` to skip Z3 SMT checks (shorthand for `SMT_SKIPPED`).
  *   - `signal`       — optional `AbortSignal` for cooperative cancellation.
@@ -467,21 +488,26 @@ async function analyzeInternal(input, options, moduleCache) {
   validateAnalyzeInput(input);
   validateAnalyzeOptions(options);
   options = options || {};
-  const signal = options.signal || null;
+  const platform = options.platform || 'browser';
+  const activeTypeDB = options.typeDB || (platform === 'node' ? NODE_TYPEDB : DEFAULT_TYPEDB);
+  const effectiveOptions = options.typeDB === activeTypeDB
+    ? options
+    : Object.assign({}, options, { typeDB: activeTypeDB });
+  const signal = effectiveOptions.signal || null;
   checkAborted(signal);
 
-  const smtTimeoutMs = options.smtTimeoutMs != null ? options.smtTimeoutMs : 5000;
-  const watchers = options.watchers || null;
-  const activeSolver = options.solver || Z3;
-  const accept = normalizeAcceptSet(options);
+  const smtTimeoutMs = effectiveOptions.smtTimeoutMs != null ? effectiveOptions.smtTimeoutMs : 5000;
+  const watchers = effectiveOptions.watchers || null;
+  const activeSolver = effectiveOptions.solver || Z3;
+  const accept = normalizeAcceptSet(effectiveOptions);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
-  const profiler = options.profile === true ? createProfiler() : null;
-  const effectiveBudget = options.budget === undefined
+  const profiler = effectiveOptions.profile === true ? createProfiler() : null;
+  const effectiveBudget = effectiveOptions.budget === undefined
     ? { timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS, isDefault: true }
-    : (options.budget === false || options.budget === null ? null : options.budget);
+    : (effectiveOptions.budget === false || effectiveOptions.budget === null ? null : effectiveOptions.budget);
   const budgetState = createBudgetState(effectiveBudget, profiler);
 
-  const files = normalizeInputFiles(input, options);
+  const files = normalizeInputFiles(input, effectiveOptions);
   const trace = createInitialTrace(files, activeSolver);
   const assumptions = new AssumptionTracker();
 
@@ -498,6 +524,7 @@ async function analyzeInternal(input, options, moduleCache) {
   const tPrep0 = profiler ? Date.now() : 0;
   const {
     workingFiles,
+    jsonFiles,
     inlineOrigin,
     htmlDomIndex,
     externalImportSites,
@@ -505,11 +532,12 @@ async function analyzeInternal(input, options, moduleCache) {
     importMap,
   } = await prepareAnalysis(
     files,
-    options,
+    effectiveOptions,
     trace,
     assumptions,
     moduleCache ? moduleCache.external : null,
-    profiler
+    profiler,
+    activeTypeDB
   );
   if (profiler) profiler.stages.prepareMs = Date.now() - tPrep0;
   checkAborted(signal);
@@ -546,7 +574,7 @@ async function analyzeInternal(input, options, moduleCache) {
     let module = null;
     let cacheEntry = null;
     if (moduleCache) {
-      const unitKey = computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache);
+      const unitKey = computeUnitCacheKey(unit, workingFiles, effectiveOptions, importMap, moduleCache, jsonFiles);
       const existing = moduleCache.modules.get(unitKey);
       if (existing && !existing.busy) {
         existing.busy = true;
@@ -556,14 +584,14 @@ async function analyzeInternal(input, options, moduleCache) {
         if (profiler) profiler.cache.moduleHits++;
       } else {
         if (profiler) profiler.cache.moduleMisses++;
-        module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+        module = buildUnit(unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles);
         if (module !== null && !existing) {
           cacheEntry = { module, busy: true };
           moduleCache.modules.set(unitKey, cacheEntry);
         }
       }
     } else {
-      module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+      module = buildUnit(unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles);
     }
     if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
     if (module === null) {
@@ -583,7 +611,7 @@ async function analyzeInternal(input, options, moduleCache) {
       }
     }
 
-    const ctx = createAnalysisContext(module, options, {
+    const ctx = createAnalysisContext(module, effectiveOptions, {
       assumptions,
       nextSymId: globalNextSymId,
       nextFlowId: globalNextFlowId,
@@ -602,7 +630,7 @@ async function analyzeInternal(input, options, moduleCache) {
     const tWalk0 = profiler ? Date.now() : 0;
     const releaseCacheEntry = cacheEntry ? () => { resetModuleRunCaches(module); cacheEntry.busy = false; } : null;
     const result = await runUnitWalk(filename, trace, assumptions, () =>
-      runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded),
+      runUnitFixpoint(module, ctx, effectiveOptions, filename, unitRootFiles, walkCallbackGuarded),
       releaseCacheEntry
     );
     if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
@@ -633,7 +661,7 @@ async function analyzeInternal(input, options, moduleCache) {
   // Stage 3: post-pass Z3 refutation, streaming findings, assumption filtering.
   return finalizeTrace(
     trace,
-    options,
+    effectiveOptions,
     activeSolver,
     assumptions,
     accept,
@@ -793,6 +821,7 @@ module.exports = Object.freeze({
   html: publicHtml,
   external: publicExternal,
   defaultTypeDB: DEFAULT_TYPEDB,
+  nodeTypeDB: NODE_TYPEDB,
   resetCache,
   // Re-exports for consumers that want direct access to the
   // assumption system (e.g. tests, browser UIs that need to

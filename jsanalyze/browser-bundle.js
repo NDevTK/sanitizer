@@ -8042,6 +8042,7 @@ const HTML_ENTITIES = require('./html/entities.js');
 const HTML_TREE = require('./html/tree-builder.js');
 const HTML_SERIALIZE = require('./html/serialize.js');
 const DEFAULT_TYPEDB = require('./default-typedb.js');
+const NODE_TYPEDB = require('./node-typedb.js');
 const { extendTypeDB: _extendTypeDB, createTypeDB } = require('./typedb.js');
 const query = require('./query.js');
 const AST = require('./ast-scope.js');
@@ -8127,6 +8128,9 @@ function validateAnalyzeOptions(options) {
   }
   if (options.inputType != null && options.inputType !== 'html' && options.inputType !== 'js') {
     throw new TypeError('jsanalyze: options.inputType must be "html" or "js"');
+  }
+  if (options.platform != null && options.platform !== 'browser' && options.platform !== 'node') {
+    throw new TypeError('jsanalyze: options.platform must be "browser" or "node"');
   }
   if (options.z3 != null && typeof options.z3 !== 'boolean') {
     throw new TypeError('jsanalyze: options.z3 must be a boolean');
@@ -8275,7 +8279,7 @@ function createInitialTrace(files, activeSolver) {
 // --- Engine fault-isolation boundaries (exact 3 try/catch sites in src/) ---
 
 // Boundary 1: parse / IR lowering with string-literal inline-code retry.
-function buildUnit(unit, workingFiles, trace, assumptions, options, importMap) {
+function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || undefined;
   let module = null;
@@ -8295,13 +8299,16 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap) {
         }
         module = buildProjectModule(projectFiles, unit.order, filename, {
           isEsModuleGroup: !!unit.isEsModuleGroup || explicitSourceType === 'module',
+          isCjsModuleGroup: !!unit.isCjsModuleGroup,
+          entries: unit.entries || null,
+          jsonFiles: unit.isCjsModuleGroup ? (jsonFiles || null) : null,
           inlineLiterals,
           inlineStats,
           importMap,
         });
       } else {
         module = buildModule(workingFiles[filename], filename, {
-          sourceType: explicitSourceType,
+          sourceType: unit.isEsModuleGroup ? 'module' : explicitSourceType,
           inlineLiterals,
           inlineStats,
           importMap,
@@ -8407,15 +8414,28 @@ function getCacheTypeDbId(moduleCache, typeDB) {
   return id;
 }
 
-function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache) {
+function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache, jsonFiles) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || '';
+  const platform = (options && options.platform) || 'browser';
   const esFlag = (unit.order
     ? (!!unit.isEsModuleGroup || explicitSourceType === 'module')
-    : (explicitSourceType === 'module')) ? '1' : '0';
+    : (!!unit.isEsModuleGroup || explicitSourceType === 'module')) ? '1' : '0';
+  const cjsFlag = unit.isCjsModuleGroup ? '1' : '0';
   const imKey = importMap ? JSON.stringify(importMap) : '';
   const tdbTag = moduleCache ? ('T:' + getCacheTypeDbId(moduleCache, options && options.typeDB)) : '';
-  const parts = [filename, explicitSourceType, esFlag, imKey, tdbTag];
+  const parts = [filename, platform, explicitSourceType, esFlag, cjsFlag, imKey, tdbTag];
+  if (unit.entries && unit.entries.length > 0) {
+    parts.push('E:' + unit.entries.join(','));
+  }
+  if (unit.isCjsModuleGroup && jsonFiles) {
+    const jKeys = Object.keys(jsonFiles).sort();
+    for (let ji = 0; ji < jKeys.length; ji++) {
+      const jk = jKeys[ji];
+      const jv = jsonFiles[jk];
+      parts.push('J:' + jk + '\0' + jv.length + '\0' + jv);
+    }
+  }
   if (unit.order) {
     parts.push('P:' + unit.order.length);
     for (let i = 0; i < unit.order.length; i++) {
@@ -8454,7 +8474,8 @@ function resetModuleRunCaches(module) {
  * Runs the 3-stage pipeline: prepare -> schedule -> finalize.
  *
  * Options (see docs/API.md §AnalyzeOptions):
- *   - `typeDB`       — custom TypeDB; falls back to `DEFAULT_TYPEDB`.
+ *   - `platform`     — `'browser'` (default) or `'node'` (opt-in CommonJS + `nodeTypeDB`).
+ *   - `typeDB`       — custom TypeDB; falls back to `nodeTypeDB` (`platform: 'node'`) or `defaultTypeDB`.
  *   - `solver`       — pluggable `SmtSolver` instance (e.g. `createZ3Solver()`).
  *   - `z3`           — pass `false` to skip Z3 SMT checks (shorthand for `SMT_SKIPPED`).
  *   - `signal`       — optional `AbortSignal` for cooperative cancellation.
@@ -8480,21 +8501,26 @@ async function analyzeInternal(input, options, moduleCache) {
   validateAnalyzeInput(input);
   validateAnalyzeOptions(options);
   options = options || {};
-  const signal = options.signal || null;
+  const platform = options.platform || 'browser';
+  const activeTypeDB = options.typeDB || (platform === 'node' ? NODE_TYPEDB : DEFAULT_TYPEDB);
+  const effectiveOptions = options.typeDB === activeTypeDB
+    ? options
+    : Object.assign({}, options, { typeDB: activeTypeDB });
+  const signal = effectiveOptions.signal || null;
   checkAborted(signal);
 
-  const smtTimeoutMs = options.smtTimeoutMs != null ? options.smtTimeoutMs : 5000;
-  const watchers = options.watchers || null;
-  const activeSolver = options.solver || Z3;
-  const accept = normalizeAcceptSet(options);
+  const smtTimeoutMs = effectiveOptions.smtTimeoutMs != null ? effectiveOptions.smtTimeoutMs : 5000;
+  const watchers = effectiveOptions.watchers || null;
+  const activeSolver = effectiveOptions.solver || Z3;
+  const accept = normalizeAcceptSet(effectiveOptions);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
-  const profiler = options.profile === true ? createProfiler() : null;
-  const effectiveBudget = options.budget === undefined
+  const profiler = effectiveOptions.profile === true ? createProfiler() : null;
+  const effectiveBudget = effectiveOptions.budget === undefined
     ? { timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS, isDefault: true }
-    : (options.budget === false || options.budget === null ? null : options.budget);
+    : (effectiveOptions.budget === false || effectiveOptions.budget === null ? null : effectiveOptions.budget);
   const budgetState = createBudgetState(effectiveBudget, profiler);
 
-  const files = normalizeInputFiles(input, options);
+  const files = normalizeInputFiles(input, effectiveOptions);
   const trace = createInitialTrace(files, activeSolver);
   const assumptions = new AssumptionTracker();
 
@@ -8511,6 +8537,7 @@ async function analyzeInternal(input, options, moduleCache) {
   const tPrep0 = profiler ? Date.now() : 0;
   const {
     workingFiles,
+    jsonFiles,
     inlineOrigin,
     htmlDomIndex,
     externalImportSites,
@@ -8518,11 +8545,12 @@ async function analyzeInternal(input, options, moduleCache) {
     importMap,
   } = await prepareAnalysis(
     files,
-    options,
+    effectiveOptions,
     trace,
     assumptions,
     moduleCache ? moduleCache.external : null,
-    profiler
+    profiler,
+    activeTypeDB
   );
   if (profiler) profiler.stages.prepareMs = Date.now() - tPrep0;
   checkAborted(signal);
@@ -8559,7 +8587,7 @@ async function analyzeInternal(input, options, moduleCache) {
     let module = null;
     let cacheEntry = null;
     if (moduleCache) {
-      const unitKey = computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache);
+      const unitKey = computeUnitCacheKey(unit, workingFiles, effectiveOptions, importMap, moduleCache, jsonFiles);
       const existing = moduleCache.modules.get(unitKey);
       if (existing && !existing.busy) {
         existing.busy = true;
@@ -8569,14 +8597,14 @@ async function analyzeInternal(input, options, moduleCache) {
         if (profiler) profiler.cache.moduleHits++;
       } else {
         if (profiler) profiler.cache.moduleMisses++;
-        module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+        module = buildUnit(unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles);
         if (module !== null && !existing) {
           cacheEntry = { module, busy: true };
           moduleCache.modules.set(unitKey, cacheEntry);
         }
       }
     } else {
-      module = buildUnit(unit, workingFiles, trace, assumptions, options, importMap);
+      module = buildUnit(unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles);
     }
     if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
     if (module === null) {
@@ -8596,7 +8624,7 @@ async function analyzeInternal(input, options, moduleCache) {
       }
     }
 
-    const ctx = createAnalysisContext(module, options, {
+    const ctx = createAnalysisContext(module, effectiveOptions, {
       assumptions,
       nextSymId: globalNextSymId,
       nextFlowId: globalNextFlowId,
@@ -8615,7 +8643,7 @@ async function analyzeInternal(input, options, moduleCache) {
     const tWalk0 = profiler ? Date.now() : 0;
     const releaseCacheEntry = cacheEntry ? () => { resetModuleRunCaches(module); cacheEntry.busy = false; } : null;
     const result = await runUnitWalk(filename, trace, assumptions, () =>
-      runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded),
+      runUnitFixpoint(module, ctx, effectiveOptions, filename, unitRootFiles, walkCallbackGuarded),
       releaseCacheEntry
     );
     if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
@@ -8646,7 +8674,7 @@ async function analyzeInternal(input, options, moduleCache) {
   // Stage 3: post-pass Z3 refutation, streaming findings, assumption filtering.
   return finalizeTrace(
     trace,
-    options,
+    effectiveOptions,
     activeSolver,
     assumptions,
     accept,
@@ -8806,6 +8834,7 @@ module.exports = Object.freeze({
   html: publicHtml,
   external: publicExternal,
   defaultTypeDB: DEFAULT_TYPEDB,
+  nodeTypeDB: NODE_TYPEDB,
   resetCache,
   // Re-exports for consumers that want direct access to the
   // assumption system (e.g. tests, browser UIs that need to
@@ -9983,6 +10012,7 @@ const {
   applyImportMap,
   resolveRelativeModulePath,
   preRegisterEsModules,
+  createHoistedFunctionShell,
   enqueueFunctionBody,
   createClassesModules,
 } = require('./ir/classes-modules.js');
@@ -10130,31 +10160,115 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   // (var, let, const, class, function) share a single hoisted
   // top-level scope for classic scripts, or isolated per-module
   // frames with explicit import/export wiring for ES modules.
+  const isCjsGroup = !!opts.isCjsModuleGroup;
   const parsedFiles = [];
   for (const fname of orderedNames) {
     const src = files[fname];
     if (src == null) continue;
-    const isEsMod = !!opts.isEsModuleGroup || isMjsFilename(fname);
+    const isEsMod = !isCjsGroup && (!!opts.isEsModuleGroup || isMjsFilename(fname));
     const ast = parseModule(src, fname, { sourceType: isEsMod ? 'module' : 'script' });
-    parsedFiles.push({ fname, ast });
+    if (isCjsGroup) {
+      const zeroLoc = { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } };
+      const wrapperNode = {
+        type: 'FunctionExpression',
+        id: null,
+        params: ['exports', 'require', 'module', '__filename', '__dirname'].map(name => ({
+          type: 'Identifier',
+          name,
+          start: 0,
+          end: 0,
+          loc: zeroLoc,
+        })),
+        body: {
+          type: 'BlockStatement',
+          body: ast.body,
+          start: ast.start,
+          end: ast.end,
+          loc: ast.loc,
+        },
+        async: false,
+        generator: false,
+        start: ast.start,
+        end: ast.end,
+        loc: ast.loc,
+      };
+      const syntheticProg = {
+        type: 'Program',
+        body: [{ type: 'ExpressionStatement', expression: wrapperNode, start: ast.start, end: ast.end, loc: ast.loc }],
+        start: ast.start,
+        end: ast.end,
+        loc: ast.loc,
+      };
+      parsedFiles.push({ fname, ast, wrapperNode, syntheticProg });
+    } else {
+      parsedFiles.push({ fname, ast });
+    }
   }
+  const analysisAsts = isCjsGroup ? parsedFiles.map(pf => pf.syntheticProg) : parsedFiles.map(pf => pf.ast);
   // [engine-model E11] `eval("…")` / `setTimeout("…")` / `Function("…")` of a string literal is code.
-  module._inlinedCodeSites = inlineLiteralCode(parsedFiles.map(pf => pf.ast), {
+  module._inlinedCodeSites = inlineLiteralCode(analysisAsts, {
     enabled: opts.inlineLiterals !== false,
     stats: opts.inlineStats || null,
   });
-  // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
-  if (!opts.isEsModuleGroup) {
-    module._globalVarNames = aliasGlobalObjectVars(parsedFiles.map(pf => pf.ast));
+  // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations
+  // (classic browser scripts only — ES modules and CommonJS modules are file-scoped).
+  if (!opts.isEsModuleGroup && !isCjsGroup) {
+    module._globalVarNames = aliasGlobalObjectVars(analysisAsts);
   }
   const scopeFacts = analyzeScopes(
-    parsedFiles.map(pf => pf.ast), topScopeKey, !!opts.isEsModuleGroup
+    analysisAsts, topScopeKey, !!opts.isEsModuleGroup
   );
   ctx._boxedByScope = scopeFacts.boxedByScope;
   ctx._argumentsInfo = scopeFacts.argumentsInfo;
 
   ctx._work = [];
-  if (opts.isEsModuleGroup) {
+  if (isCjsGroup) {
+    module._cjsModules = new Map();
+    module._cjsModulesSet = new Set();
+    module._cjsJsonFiles = opts.jsonFiles || null;
+    const savedFilename = ctx.filename;
+    for (let fi = 0; fi < parsedFiles.length; fi++) {
+      const { fname, ast, wrapperNode } = parsedFiles[fi];
+      ctx.filename = fname;
+      const shell = createHoistedFunctionShell(ctx, wrapperNode, locFromNode(ast, fname));
+      shell.fn.name = '<cjs:' + fname + '>';
+      module._cjsModules.set(fname, shell.fn);
+      module._cjsModulesSet.add(fname);
+      enqueueFunctionBody(ctx, shell.fn, wrapperNode);
+      drainWork(ctx);
+    }
+    ctx.filename = savedFilename;
+    const entries = (Array.isArray(opts.entries) && opts.entries.length > 0)
+      ? opts.entries.filter(e => module._cjsModules.has(e))
+      : (parsedFiles.length > 0 ? [parsedFiles[0].fname] : []);
+    module._cjsEntries = entries;
+    if (entries.length > 0) {
+      const reqReg = newRegister(module);
+      emit(module, ctx.currentBlock, {
+        op: OP.GET_GLOBAL,
+        dest: reqReg,
+        name: 'require',
+      }, null);
+      for (let ei = 0; ei < entries.length; ei++) {
+        const entryFile = entries[ei];
+        const entryLoc = { file: entryFile, line: 1, col: 0, pos: 0, endPos: 0 };
+        const specReg = newRegister(module);
+        emit(module, ctx.currentBlock, {
+          op: OP.CONST,
+          dest: specReg,
+          value: entryFile,
+        }, entryLoc);
+        const resReg = newRegister(module);
+        emit(module, ctx.currentBlock, {
+          op: OP.CALL,
+          dest: resReg,
+          callee: reqReg,
+          args: [specReg],
+          calleeName: 'require',
+        }, entryLoc);
+      }
+    }
+  } else if (opts.isEsModuleGroup) {
     preRegisterEsModules(ctx, parsedFiles);
     for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
       const { fname, ast } = parsedFiles[fi];
@@ -10165,14 +10279,15 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       }
       ctx._work.push({ kind: 'module_enter', fname, bodyNodes: ast.body, astNode: ast });
     }
+    drainWork(ctx);
   } else {
     for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
       const { fname, ast } = parsedFiles[fi];
       ctx._work.push({ kind: 'script_enter', filename: fname, bodyNodes: ast.body });
     }
     ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
+    drainWork(ctx);
   }
-  drainWork(ctx);
 
   if (ctx.fn) {
     recordFinalSlotRegs(ctx.fn, ctx.scope);
@@ -11563,6 +11678,815 @@ function createTokenizer(source, filename, options) {
 }
 
 module.exports = { createTokenizer, PUNCT_TYPES, KEYWORDS };
+
+  };
+
+  __modules["src/node-typedb.js"] = function (module, exports, require, __id) {
+// node-typedb.js — declarative TypeDB for the opt-in Node.js platform
+// (`analyze(input, { platform: 'node' })`).
+//
+// Pure data, following the exact same descriptor vocabulary as
+// `src/default-typedb.js` so the engine applies the same generic TypeDB
+// lookup and taint/callback rules with zero Node-specific hardcoding.
+//
+// Built-in Node modules (`fs`, `node:fs`, `child_process`, `node:child_process`,
+// `http`, `vm`, `path`, `url`, `os`, `crypto`, `events`, `querystring`, `util`,
+// `stream`, `buffer`) are declared under `modules` and resolved generically by
+// CommonJS `require()` and ES `import` lookups. Callers can extend or replace
+// any entry with `extendTypeDB(nodeTypeDB, patch)`.
+
+'use strict';
+
+const NODE_TYPE_DB = {
+  types: {
+    // --- Base event & stream primitives ---
+    EventTarget: {
+      eventTypes: { '*': 'Event' },
+      methods: {
+        addEventListener:    { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
+        removeEventListener: { args: [{}, {}] },
+        dispatchEvent:       { args: [{}] },
+      },
+    },
+    Event: {
+      extends: 'EventTarget',
+      props: {
+        type: { readType: 'String' },
+      },
+    },
+    NodeEventEmitter: {
+      extends: 'EventTarget',
+      methods: {
+        on:                  { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
+        once:                { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
+        addListener:         { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
+        prependListener:     { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
+        prependOnceListener: { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
+        off:                 { args: [{}, {}] },
+        removeListener:      { args: [{}, {}] },
+        removeAllListeners:  {},
+        emit:                { returnType: 'Boolean' },
+        listeners:           { returnType: 'Array' },
+        listenerCount:       { returnType: 'Number' },
+      },
+    },
+    NodeReadableStream: {
+      extends: 'NodeEventEmitter',
+      eventTypes: {
+        data:  'NodeBuffer',
+        error: 'Error',
+        '*':   'Event',
+      },
+      methods: {
+        read:        { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
+        pipe:        { returnType: 'NodeWritableStream' },
+        setEncoding: { returnType: 'NodeReadableStream' },
+        pause:       { returnType: 'NodeReadableStream' },
+        resume:      { returnType: 'NodeReadableStream' },
+        destroy:     { returnType: 'NodeReadableStream' },
+      },
+    },
+    NodeWritableStream: {
+      extends: 'NodeEventEmitter',
+      methods: {
+        write:   { returnType: 'Boolean' },
+        end:     { returnType: 'NodeWritableStream' },
+        destroy: { returnType: 'NodeWritableStream' },
+      },
+    },
+
+    // --- Core JS / Web-standard runtime types available in Node.js ---
+    String: {
+      props: { length: { readType: 'Number' } },
+      methods: {
+        slice:            { returnType: 'String', preservesLabelsFromReceiver: true },
+        substring:        { returnType: 'String', preservesLabelsFromReceiver: true },
+        substr:           { returnType: 'String', preservesLabelsFromReceiver: true },
+        trim:             { returnType: 'String', preservesLabelsFromReceiver: true },
+        trimStart:        { returnType: 'String', preservesLabelsFromReceiver: true },
+        trimEnd:          { returnType: 'String', preservesLabelsFromReceiver: true },
+        toLowerCase:      { returnType: 'String', preservesLabelsFromReceiver: true },
+        toUpperCase:      { returnType: 'String', preservesLabelsFromReceiver: true },
+        replace:          { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+        replaceAll:       { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+        concat:           { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+        split:            { returnType: 'Array',  preservesLabelsFromReceiver: true },
+        match:            { returnType: 'Array',  preservesLabelsFromReceiver: true, nullable: true },
+        charAt:           { returnType: 'String', preservesLabelsFromReceiver: true },
+        at:               { returnType: 'String', preservesLabelsFromReceiver: true, nullable: true },
+        normalize:        { returnType: 'String', preservesLabelsFromReceiver: true },
+        padStart:         { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+        padEnd:           { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+        repeat:           { returnType: 'String', preservesLabelsFromReceiver: true },
+        indexOf:          { returnType: 'Number' },
+        lastIndexOf:      { returnType: 'Number' },
+        includes:         { returnType: 'Boolean' },
+        startsWith:       { returnType: 'Boolean' },
+        endsWith:         { returnType: 'Boolean' },
+        search:           { returnType: 'Number' },
+        toString:         { returnType: 'String', preservesLabelsFromReceiver: true },
+        valueOf:          { returnType: 'String', preservesLabelsFromReceiver: true },
+      },
+    },
+    Array: {
+      props: { length: { readType: 'Number' } },
+      methods: {
+        join:    { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+        slice:   { returnType: 'Array',  preservesLabelsFromReceiver: true },
+        concat:  { returnType: 'Array',  preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
+        map:     { returnType: 'Array',  callbackArgs: [0] },
+        filter:  { returnType: 'Array',  callbackArgs: [0] },
+        forEach: { callbackArgs: [0] },
+        flatMap: { returnType: 'Array',  callbackArgs: [0] },
+        reduce:  { callbackArgs: [0] },
+        find:    { callbackArgs: [0] },
+        some:    { returnType: 'Boolean', callbackArgs: [0] },
+        every:   { returnType: 'Boolean', callbackArgs: [0] },
+        includes:{ returnType: 'Boolean' },
+        indexOf: { returnType: 'Number' },
+        toString:{ returnType: 'String', preservesLabelsFromReceiver: true },
+      },
+    },
+    Promise: {
+      methods: {
+        then:    { returnType: 'Promise', callbackArgs: [0, 1], callbackResolvesReceiver: true, callbackRejectArg: 1 },
+        catch:   { returnType: 'Promise', callbackArgs: [0], callbackRejectArg: 0 },
+        finally: { returnType: 'Promise', callbackArgs: [0] },
+      },
+    },
+    URL: {
+      props: {
+        href:         { readType: 'String', preservesLabelsFromReceiver: true },
+        origin:       { readType: 'String', preservesLabelsFromReceiver: true },
+        protocol:     { readType: 'String', preservesLabelsFromReceiver: true },
+        username:     { readType: 'String', preservesLabelsFromReceiver: true },
+        password:     { readType: 'String', preservesLabelsFromReceiver: true },
+        host:         { readType: 'String', preservesLabelsFromReceiver: true },
+        hostname:     { readType: 'String', preservesLabelsFromReceiver: true },
+        port:         { readType: 'String', preservesLabelsFromReceiver: true },
+        pathname:     { readType: 'String', preservesLabelsFromReceiver: true },
+        search:       { readType: 'String', preservesLabelsFromReceiver: true },
+        hash:         { readType: 'String', preservesLabelsFromReceiver: true },
+        searchParams: { readType: 'URLSearchParams', preservesLabelsFromReceiver: true },
+      },
+      methods: {
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true },
+        toJSON:   { returnType: 'String', preservesLabelsFromReceiver: true },
+      },
+    },
+    URLSearchParams: {
+      methods: {
+        get:      { returnType: 'String', nullable: true, preservesLabelsFromReceiver: true },
+        getAll:   { returnType: 'Array',  preservesLabelsFromReceiver: true },
+        has:      { returnType: 'Boolean' },
+        set:      {},
+        append:   {},
+        delete:   {},
+        toString: { returnType: 'String', preservesLabelsFromReceiver: true },
+        forEach:  { callbackArgs: [0] },
+      },
+    },
+    Headers: {
+      methods: {
+        get:     { source: 'network', returnType: 'String', nullable: true, delivery: 'http-header' },
+        has:     { returnType: 'Boolean' },
+        set:     {},
+        append:  {},
+        delete:  {},
+        forEach: { callbackArgs: [0] },
+      },
+    },
+    Response: {
+      props: {
+        url:     { source: 'network', readType: 'String', delivery: 'network-response' },
+        status:  { readType: 'Number' },
+        ok:      { readType: 'Boolean' },
+        headers: { readType: 'Headers' },
+        body:    { readType: 'NodeReadableStream' },
+      },
+      methods: {
+        text:        { source: 'network', returnType: 'Promise', innerType: 'String', delivery: 'network-response' },
+        json:        { source: 'network', returnType: 'Promise', innerType: 'Object', delivery: 'network-response' },
+        arrayBuffer: { source: 'network', returnType: 'Promise', delivery: 'network-response' },
+        bytes:       { source: 'network', returnType: 'Promise', delivery: 'network-response' },
+        clone:       { returnType: 'Response' },
+      },
+    },
+    Request: {
+      props: {
+        url:     { readType: 'String' },
+        method:  { readType: 'String' },
+        headers: { readType: 'Headers' },
+      },
+    },
+    TextEncoder: {
+      methods: {
+        encode: { returnType: 'Uint8Array', preservesLabelsFromArg: 0 },
+      },
+    },
+    TextDecoder: {
+      methods: {
+        decode: { returnType: 'String', preservesLabelsFromArg: 0 },
+      },
+    },
+    Console: {
+      methods: {
+        log: {}, info: {}, warn: {}, error: {}, debug: {}, trace: {}, dir: {}, table: {}, time: {}, timeEnd: {}, assert: {},
+      },
+    },
+    Crypto: {
+      methods: {
+        randomUUID:      { returnType: 'String' },
+        getRandomValues: { returnType: 'Uint8Array' },
+      },
+    },
+
+    // --- Node.js Buffer & Process globals ---
+    NodeBuffer: {
+      props: {
+        length:     { readType: 'Number' },
+        byteLength: { readType: 'Number' },
+      },
+      methods: {
+        toString: { returnType: 'String',     preservesLabelsFromReceiver: true },
+        slice:    { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
+        subarray: { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
+        toJSON:   { returnType: 'Object',     preservesLabelsFromReceiver: true },
+        equals:   { returnType: 'Boolean' },
+        compare:  { returnType: 'Number' },
+        indexOf:  { returnType: 'Number' },
+        includes: { returnType: 'Boolean' },
+        write:    { returnType: 'Number' },
+        copy:     { returnType: 'Number' },
+      },
+    },
+    GlobalBufferCtor: {
+      construct: { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
+      methods: {
+        from:        { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
+        alloc:       { returnType: 'NodeBuffer' },
+        allocUnsafe: { returnType: 'NodeBuffer' },
+        concat:      { returnType: 'NodeBuffer', preservesLabelsFromArgs: true },
+        isBuffer:    { returnType: 'Boolean' },
+        byteLength:  { returnType: 'Number' },
+        compare:     { returnType: 'Number' },
+      },
+    },
+    NodeProcess: {
+      extends: 'NodeEventEmitter',
+      props: {
+        argv:     { source: 'argv',  readType: 'Array',              delivery: 'node-argv'  },
+        argv0:    { source: 'argv',  readType: 'String',             delivery: 'node-argv'  },
+        env:      { source: 'env',   readType: 'Object',             delivery: 'node-env'   },
+        stdin:    { source: 'stdin', readType: 'NodeReadableStream', delivery: 'node-stdin' },
+        stdout:   { readType: 'NodeWritableStream' },
+        stderr:   { readType: 'NodeWritableStream' },
+        platform: { readType: 'String' },
+        arch:     { readType: 'String' },
+        version:  { readType: 'String' },
+        versions: { readType: 'Object' },
+        pid:      { readType: 'Number' },
+        ppid:     { readType: 'Number' },
+        exitCode: { readType: 'Number' },
+      },
+      methods: {
+        cwd:         { returnType: 'String' },
+        chdir:       { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        exit:        {},
+        nextTick:    { args: [{}], callbackArgs: [0] },
+        hrtime:      { returnType: 'Array' },
+        memoryUsage: { returnType: 'Object' },
+        uptime:      { returnType: 'Number' },
+        kill:        {},
+      },
+    },
+    NodeGlobal: {
+      props: {
+        process:         { readType: 'NodeProcess' },
+        Buffer:          { readType: 'GlobalBufferCtor' },
+        console:         { readType: 'Console' },
+        global:          { readType: 'NodeGlobal' },
+        globalThis:      { readType: 'NodeGlobal' },
+        crypto:          { readType: 'Crypto' },
+        URL:             { readType: 'GlobalURLCtor' },
+        URLSearchParams: { readType: 'GlobalURLSearchParamsCtor' },
+        TextEncoder:     { readType: 'GlobalTextEncoderCtor' },
+        TextDecoder:     { readType: 'GlobalTextDecoderCtor' },
+        fetch:           { readType: 'GlobalFetch' },
+        Response:        { readType: 'GlobalResponseCtor' },
+        Request:         { readType: 'GlobalRequestCtor' },
+        Headers:         { readType: 'GlobalHeadersCtor' },
+      },
+      methods: {
+        eval:               { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }] },
+        setTimeout:         { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+        setInterval:        { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+        setImmediate:       { args: [{}], callbackArgs: [0], callbackExtraArgsFrom: 1 },
+        clearTimeout:       {},
+        clearInterval:      {},
+        clearImmediate:     {},
+        queueMicrotask:     { args: [{}], callbackArgs: [0] },
+        fetch:              { args: [{ sink: 'url', severity: 'high' }], returnType: 'Promise', innerType: 'Response', effect: { kind: 'network-request', urlArg: 0 } },
+        atob:               { returnType: 'String', preservesLabelsFromArg: 0 },
+        btoa:               { returnType: 'String', preservesLabelsFromArg: 0 },
+        encodeURIComponent: { returnType: 'String', sanitizer: true, sanitizerContext: ['url-param'] },
+        decodeURIComponent: { returnType: 'String', preservesLabelsFromArg: 0 },
+        encodeURI:          { returnType: 'String', sanitizer: true, sanitizerContext: ['url-path'] },
+        decodeURI:          { returnType: 'String', preservesLabelsFromArg: 0 },
+        parseInt:           { returnType: 'Number', sanitizer: true, sanitizerContext: ['number'] },
+        parseFloat:         { returnType: 'Number', sanitizer: true, sanitizerContext: ['number'] },
+        structuredClone:    { preservesLabelsFromArg: 0 },
+      },
+    },
+
+    // --- Global callables / constructors ---
+    GlobalEval: {
+      call: { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }] },
+    },
+    GlobalFunctionCtor: {
+      call:      { restSink: { sink: 'code', severity: 'critical', exploit: 'js-expression' }, returnType: 'Function' },
+      construct: { restSink: { sink: 'code', severity: 'critical', exploit: 'js-expression' }, returnType: 'Function' },
+    },
+    GlobalSetTimeout: {
+      call: { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+    },
+    GlobalSetInterval: {
+      call: { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+    },
+    GlobalSetImmediate: {
+      call: { args: [{}], callbackArgs: [0], callbackExtraArgsFrom: 1 },
+    },
+    GlobalQueueMicrotask: {
+      call: { args: [{}], callbackArgs: [0] },
+    },
+    GlobalFetch: {
+      call: {
+        args: [{ sink: 'url', severity: 'high' }],
+        returnType: 'Promise',
+        innerType: 'Response',
+        effect: { kind: 'network-request', urlArg: 0 },
+      },
+    },
+    GlobalImport: {
+      call: {
+        args: [{ sink: 'code', severity: 'critical', exploit: 'path-traversal' }],
+        returnType: 'Promise',
+      },
+    },
+    GlobalURLCtor: {
+      construct: { returnType: 'URL', preservesLabelsFromArg: 0 },
+      methods: {
+        canParse: { returnType: 'Boolean' },
+        parse:    { returnType: 'URL', nullable: true, preservesLabelsFromArg: 0 },
+      },
+    },
+    GlobalURLSearchParamsCtor: {
+      construct: { returnType: 'URLSearchParams', preservesLabelsFromArg: 0 },
+    },
+    GlobalTextEncoderCtor: {
+      construct: { returnType: 'TextEncoder' },
+    },
+    GlobalTextDecoderCtor: {
+      construct: { returnType: 'TextDecoder' },
+    },
+    GlobalRequestCtor: {
+      construct: { args: [{ sink: 'url', severity: 'high' }], returnType: 'Request', effect: { kind: 'network-request', urlArg: 0 } },
+    },
+    GlobalResponseCtor: {
+      construct: { returnType: 'Response' },
+    },
+    GlobalHeadersCtor: {
+      construct: { returnType: 'Headers' },
+    },
+    GlobalAbortControllerCtor: {
+      construct: { returnType: 'Object' },
+    },
+    GlobalAbortSignalCtor: {
+      methods: {
+        abort:   { returnType: 'Object' },
+        timeout: { returnType: 'Object' },
+      },
+    },
+    GlobalAtob: {
+      call: { returnType: 'String', preservesLabelsFromArg: 0 },
+    },
+    GlobalBtoa: {
+      call: { returnType: 'String', preservesLabelsFromArg: 0 },
+    },
+    GlobalDecodeURIComponent: {
+      call: { returnType: 'String', preservesLabelsFromArg: 0 },
+    },
+    GlobalDecodeURI: {
+      call: { returnType: 'String', preservesLabelsFromArg: 0 },
+    },
+    GlobalEncodeURIComponent: {
+      call: { returnType: 'String', sanitizer: true, sanitizerContext: ['url-param'] },
+    },
+    GlobalEncodeURI: {
+      call: { returnType: 'String', sanitizer: true, sanitizerContext: ['url-path'] },
+    },
+    GlobalParseInt: {
+      call: { returnType: 'Number', sanitizer: true, sanitizerContext: ['number'] },
+    },
+    GlobalParseFloat: {
+      call: { returnType: 'Number', sanitizer: true, sanitizerContext: ['number'] },
+    },
+    GlobalStructuredClone: {
+      call: { preservesLabelsFromArg: 0 },
+    },
+    GlobalNoop: {
+      call: {},
+    },
+
+    // --- Node.js built-in module types (resolved via `modules` table) ---
+    NodeChildProcess: {
+      methods: {
+        exec:         { args: [{ sink: 'command', severity: 'critical', exploit: 'shell-command' }], callbackArgs: [1, 2], returnType: 'NodeEventEmitter' },
+        execSync:     { args: [{ sink: 'command', severity: 'critical', exploit: 'shell-command' }], returnType: 'NodeBuffer' },
+        execFile:     { args: [{ sink: 'command', severity: 'critical', exploit: 'shell-command' }], callbackArgs: [2, 3], returnType: 'NodeEventEmitter' },
+        execFileSync: { args: [{ sink: 'command', severity: 'critical', exploit: 'shell-command' }], returnType: 'NodeBuffer' },
+        spawn:        { args: [{ sink: 'command', severity: 'critical', exploit: 'shell-command' }], returnType: 'NodeEventEmitter' },
+        spawnSync:    { args: [{ sink: 'command', severity: 'critical', exploit: 'shell-command' }], returnType: 'Object' },
+        fork:         { args: [{ sink: 'path',    severity: 'critical', exploit: 'path-traversal' }], returnType: 'NodeEventEmitter' },
+      },
+    },
+    NodeFsPromises: {
+      methods: {
+        readFile:   { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise', innerType: 'NodeBuffer' },
+        writeFile:  { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        appendFile: { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        unlink:     { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        rm:         { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        rmdir:      { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        mkdir:      { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        readdir:    { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise', innerType: 'Array' },
+        stat:       { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise', innerType: 'Object' },
+        lstat:      { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise', innerType: 'Object' },
+        open:       { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise', innerType: 'Object' },
+        access:     { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        realpath:   { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise', innerType: 'String' },
+        rename:     { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }, { sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+        copyFile:   { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }, { sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Promise' },
+      },
+    },
+    NodeFs: {
+      props: {
+        promises:  { readType: 'NodeFsPromises' },
+        constants: { readType: 'Object' },
+      },
+      methods: {
+        readFile:          { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        readFileSync:      { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'NodeBuffer' },
+        writeFile:         { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [2, 3] },
+        writeFileSync:     { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        appendFile:        { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [2, 3] },
+        appendFileSync:    { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        unlink:            { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1] },
+        unlinkSync:        { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        rm:                { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        rmSync:            { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        rmdir:             { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        rmdirSync:         { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        mkdir:             { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        mkdirSync:         { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        readdir:           { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        readdirSync:       { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Array' },
+        stat:              { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        statSync:          { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Object' },
+        lstat:             { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        lstatSync:         { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Object' },
+        open:              { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [2, 3] },
+        openSync:          { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Number' },
+        createReadStream:  { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'NodeReadableStream' },
+        createWriteStream: { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'NodeWritableStream' },
+        rename:            { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }, { sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [2] },
+        renameSync:        { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }, { sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        copyFile:          { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }, { sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [2, 3] },
+        copyFileSync:      { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }, { sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        existsSync:        { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'Boolean' },
+        realpath:          { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        realpathSync:      { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], returnType: 'String' },
+        access:            { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }], callbackArgs: [1, 2] },
+        accessSync:        { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+      },
+    },
+    NodeVmScriptCtor: {
+      construct: { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }], returnType: 'NodeVmScript' },
+    },
+    NodeVmScript: {
+      methods: {
+        runInThisContext: {},
+        runInNewContext:  {},
+        runInContext:     {},
+      },
+    },
+    NodeVm: {
+      props: {
+        Script: { readType: 'NodeVmScriptCtor' },
+      },
+      methods: {
+        runInThisContext: { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }] },
+        runInNewContext:  { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }] },
+        runInContext:     { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }] },
+        compileFunction:  { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }], returnType: 'Function' },
+        createContext:    { returnType: 'Object' },
+        isContext:        { returnType: 'Boolean' },
+      },
+    },
+    NodeIncomingMessage: {
+      extends: 'NodeReadableStream',
+      sourceScope: 'call',
+      props: {
+        url:         { source: 'network', readType: 'String', delivery: 'http-url'    },
+        headers:     { source: 'network', readType: 'Object', delivery: 'http-header' },
+        rawHeaders:  { source: 'network', readType: 'Array',  delivery: 'http-header' },
+        method:      { source: 'network', readType: 'String', delivery: 'http-method' },
+        httpVersion: { readType: 'String' },
+      },
+    },
+    NodeServerResponse: {
+      extends: 'NodeWritableStream',
+      props: {
+        statusCode:    { readType: 'Number' },
+        statusMessage: { readType: 'String' },
+        headersSent:   { readType: 'Boolean' },
+      },
+      methods: {
+        write:        { args: [{ sink: 'html', severity: 'high', exploit: 'html-document-write' }], returnType: 'Boolean' },
+        end:          { args: [{ sink: 'html', severity: 'high', exploit: 'html-document-write' }], returnType: 'NodeServerResponse' },
+        setHeader:    {},
+        getHeader:    { returnType: 'String', nullable: true },
+        removeHeader: {},
+        writeHead:    { returnType: 'NodeServerResponse' },
+      },
+    },
+    NodeHttpServer: {
+      extends: 'NodeEventEmitter',
+      methods: {
+        listen: { callbackArgs: [1, 2, 3], returnType: 'NodeHttpServer' },
+        close:  { callbackArgs: [0], returnType: 'NodeHttpServer' },
+      },
+    },
+    NodeHttp: {
+      methods: {
+        createServer: {
+          callbackArgs: [0, 1],
+          callbackParamTypes: ['NodeIncomingMessage', 'NodeServerResponse'],
+          returnType: 'NodeHttpServer',
+        },
+        request: {
+          args: [{ sink: 'url', severity: 'high' }],
+          callbackArgs: [1, 2],
+          callbackParamTypes: ['NodeIncomingMessage'],
+          returnType: 'NodeWritableStream',
+          effect: { kind: 'network-request', urlArg: 0 },
+        },
+        get: {
+          args: [{ sink: 'url', severity: 'high' }],
+          callbackArgs: [1, 2],
+          callbackParamTypes: ['NodeIncomingMessage'],
+          returnType: 'NodeWritableStream',
+          effect: { kind: 'network-request', urlArg: 0 },
+        },
+      },
+    },
+    NodePath: {
+      props: {
+        sep:       { readType: 'String' },
+        delimiter: { readType: 'String' },
+        posix:     { readType: 'NodePath' },
+        win32:     { readType: 'NodePath' },
+      },
+      methods: {
+        join:       { returnType: 'String', preservesLabelsFromArgs: true },
+        resolve:    { returnType: 'String', preservesLabelsFromArgs: true },
+        normalize:  { returnType: 'String', preservesLabelsFromArg: 0 },
+        dirname:    { returnType: 'String', preservesLabelsFromArg: 0 },
+        basename:   { returnType: 'String', preservesLabelsFromArg: 0 },
+        extname:    { returnType: 'String', preservesLabelsFromArg: 0 },
+        relative:   { returnType: 'String', preservesLabelsFromArgs: true },
+        format:     { returnType: 'String', preservesLabelsFromArg: 0 },
+        parse:      { returnType: 'Object', preservesLabelsFromArg: 0 },
+        isAbsolute: { returnType: 'Boolean' },
+      },
+    },
+    NodeUrl: {
+      props: {
+        URL:             { readType: 'GlobalURLCtor' },
+        URLSearchParams: { readType: 'GlobalURLSearchParamsCtor' },
+      },
+      methods: {
+        parse:         { returnType: 'URL',    preservesLabelsFromArg: 0 },
+        format:        { returnType: 'String', preservesLabelsFromArg: 0 },
+        resolve:       { returnType: 'String', preservesLabelsFromArgs: true },
+        fileURLToPath: { returnType: 'String', preservesLabelsFromArg: 0 },
+        pathToFileURL: { returnType: 'URL',    preservesLabelsFromArg: 0 },
+      },
+    },
+    NodeOs: {
+      props: {
+        EOL: { readType: 'String' },
+      },
+      methods: {
+        tmpdir:   { returnType: 'String' },
+        homedir:  { returnType: 'String' },
+        platform: { returnType: 'String' },
+        arch:     { returnType: 'String' },
+        hostname: { returnType: 'String' },
+        release:  { returnType: 'String' },
+        type:     { returnType: 'String' },
+        cpus:     { returnType: 'Array' },
+        freemem:  { returnType: 'Number' },
+        totalmem: { returnType: 'Number' },
+      },
+    },
+    NodeCryptoHash: {
+      methods: {
+        update: { returnType: 'NodeCryptoHash' },
+        digest: { returnType: 'String' },
+      },
+    },
+    NodeCrypto: {
+      props: {
+        webcrypto: { readType: 'Crypto' },
+      },
+      methods: {
+        createHash:      { returnType: 'NodeCryptoHash' },
+        createHmac:      { returnType: 'NodeCryptoHash' },
+        randomBytes:     { returnType: 'NodeBuffer' },
+        randomUUID:      { returnType: 'String' },
+        randomInt:       { returnType: 'Number' },
+        timingSafeEqual: { returnType: 'Boolean' },
+      },
+    },
+    NodeEventsModule: {
+      props: {
+        EventEmitter: { readType: 'NodeEventEmitterCtor' },
+      },
+      methods: {
+        once: { returnType: 'Promise' },
+      },
+    },
+    NodeEventEmitterCtor: {
+      construct: { returnType: 'NodeEventEmitter' },
+    },
+    NodeQueryString: {
+      methods: {
+        parse:     { returnType: 'Object', preservesLabelsFromArg: 0 },
+        decode:    { returnType: 'Object', preservesLabelsFromArg: 0 },
+        stringify: { returnType: 'String', preservesLabelsFromArg: 0 },
+        encode:    { returnType: 'String', preservesLabelsFromArg: 0 },
+        escape:    { returnType: 'String', sanitizer: true, sanitizerContext: ['url-param'] },
+        unescape:  { returnType: 'String', preservesLabelsFromArg: 0 },
+      },
+    },
+    NodeUtil: {
+      methods: {
+        format:     { returnType: 'String', preservesLabelsFromArgs: true },
+        inspect:    { returnType: 'String', preservesLabelsFromArg: 0 },
+        promisify:  { returnType: 'Function' },
+        deprecate:  { returnType: 'Function' },
+      },
+    },
+    NodeStream: {
+      props: {
+        Readable: { readType: 'NodeReadableStream' },
+        Writable: { readType: 'NodeWritableStream' },
+      },
+      methods: {
+        pipeline: { callbackArgs: [2, 3] },
+        finished: { callbackArgs: [1, 2] },
+      },
+    },
+    NodeBufferModule: {
+      props: {
+        Buffer: { readType: 'GlobalBufferCtor' },
+      },
+    },
+  },
+
+  roots: {
+    process:         'NodeProcess',
+    Buffer:          'GlobalBufferCtor',
+    console:         'Console',
+    global:          'NodeGlobal',
+    globalThis:      'NodeGlobal',
+    eval:            'GlobalEval',
+    Function:        'GlobalFunctionCtor',
+    setTimeout:      'GlobalSetTimeout',
+    setInterval:     'GlobalSetInterval',
+    setImmediate:    'GlobalSetImmediate',
+    clearTimeout:    'GlobalNoop',
+    clearInterval:   'GlobalNoop',
+    clearImmediate:  'GlobalNoop',
+    queueMicrotask:  'GlobalQueueMicrotask',
+    fetch:           'GlobalFetch',
+    import:          'GlobalImport',
+    URL:             'GlobalURLCtor',
+    URLSearchParams: 'GlobalURLSearchParamsCtor',
+    TextEncoder:     'GlobalTextEncoderCtor',
+    TextDecoder:     'GlobalTextDecoderCtor',
+    Request:         'GlobalRequestCtor',
+    Response:        'GlobalResponseCtor',
+    Headers:         'GlobalHeadersCtor',
+    AbortController: 'GlobalAbortControllerCtor',
+    AbortSignal:     'GlobalAbortSignalCtor',
+    crypto:          'Crypto',
+    atob:            'GlobalAtob',
+    btoa:            'GlobalBtoa',
+    encodeURIComponent: 'GlobalEncodeURIComponent',
+    decodeURIComponent: 'GlobalDecodeURIComponent',
+    encodeURI:       'GlobalEncodeURI',
+    decodeURI:       'GlobalDecodeURI',
+    parseInt:        'GlobalParseInt',
+    parseFloat:      'GlobalParseFloat',
+    structuredClone: 'GlobalStructuredClone',
+  },
+
+  // Built-in Node.js module specifier → TypeDB type name mapping.
+  // Supports both bare specifiers (`fs`) and `node:`-prefixed specifiers (`node:fs`).
+  modules: {
+    'fs':                  'NodeFs',
+    'node:fs':             'NodeFs',
+    'fs/promises':         'NodeFsPromises',
+    'node:fs/promises':    'NodeFsPromises',
+    'child_process':       'NodeChildProcess',
+    'node:child_process':  'NodeChildProcess',
+    'vm':                  'NodeVm',
+    'node:vm':             'NodeVm',
+    'http':                'NodeHttp',
+    'node:http':           'NodeHttp',
+    'https':               'NodeHttp',
+    'node:https':          'NodeHttp',
+    'path':                'NodePath',
+    'node:path':           'NodePath',
+    'path/posix':          'NodePath',
+    'node:path/posix':     'NodePath',
+    'path/win32':          'NodePath',
+    'node:path/win32':     'NodePath',
+    'url':                 'NodeUrl',
+    'node:url':            'NodeUrl',
+    'os':                  'NodeOs',
+    'node:os':             'NodeOs',
+    'crypto':              'NodeCrypto',
+    'node:crypto':         'NodeCrypto',
+    'events':              'NodeEventsModule',
+    'node:events':         'NodeEventsModule',
+    'querystring':         'NodeQueryString',
+    'node:querystring':    'NodeQueryString',
+    'util':                'NodeUtil',
+    'node:util':           'NodeUtil',
+    'stream':              'NodeStream',
+    'node:stream':         'NodeStream',
+    'buffer':              'NodeBufferModule',
+    'node:buffer':         'NodeBufferModule',
+  },
+
+  tagMap: {},
+  eventMap: {
+    data:    'NodeBuffer',
+    request: 'NodeIncomingMessage',
+    error:   'Error',
+  },
+  attrSinks: {},
+
+  exploits: {
+    'shell-command': {
+      attempts: [
+        { name: 'shell-semicolon', trigger: 'contains', payload: '; id' },
+        { name: 'shell-subshell',  trigger: 'contains', payload: '$(id)' },
+        { name: 'shell-backtick',  trigger: 'contains', payload: '`id`' },
+      ],
+    },
+    'path-traversal': {
+      attempts: [
+        { name: 'dotdot-passwd', trigger: 'contains', payload: '../../etc/passwd' },
+        { name: 'dotdot-rel',    trigger: 'contains', payload: '../secret' },
+      ],
+    },
+    'js-expression': {
+      attempts: [
+        { name: 'code-exec', trigger: 'contains', payload: 'process.exit(1)' },
+      ],
+    },
+    'html-document-write': {
+      attempts: [
+        { name: 'script-tag',  trigger: 'contains', payload: '<script>alert(1)</script>' },
+        { name: 'img-onerror', trigger: 'contains', payload: '<img src=x onerror=alert(1)>' },
+      ],
+    },
+    'url-javascript-scheme': {
+      attempts: [
+        { name: 'ssrf-internal', trigger: 'equals', payload: 'http://169.254.169.254/latest/meta-data/' },
+      ],
+    },
+  },
+};
+
+require('./typedb-es-builtins.js').install(NODE_TYPE_DB);
+require('./typedb.js').deepFreezeTypeDB(NODE_TYPE_DB);
+
+module.exports = NODE_TYPE_DB;
 
   };
 
@@ -24169,14 +25093,20 @@ function applyGetGlobal(ctx, state, instr) {
   if (globalStored) {
     return D.setReg(state, instr.dest, globalStored);
   }
-  // Browser global environment is `Window` (which extends `EventTarget`):
-  // bare calls to Window methods like `addEventListener`, `postMessage`,
-  // `open`, `requestAnimationFrame`, and `queueMicrotask` resolve to the
-  // corresponding TypeDB method descriptor.
-  if (db && dbType(db, 'Window')) {
-    const winMethod = TDB.lookupMethod(db, 'Window', instr.name);
-    if (winMethod) {
-      return D.setReg(state, instr.dest, D.boundMethod('Window', instr.name, loc));
+  if (ctx.module && ctx.module._cjsModules && instr.name === 'require') {
+    return D.setReg(state, instr.dest, D.boundMethod('CjsRequire', ctx.module.name || '', loc));
+  }
+  // Browser global environment is `Window` (which extends `EventTarget`);
+  // opt-in Node.js global environment is `NodeGlobal`. Bare calls to methods
+  // declared on the active global object resolve to their TypeDB descriptors.
+  if (db) {
+    const globalObjType = dbType(db, 'Window') ? 'Window'
+      : (dbType(db, 'NodeGlobal') ? 'NodeGlobal' : null);
+    if (globalObjType) {
+      const globalMethod = TDB.lookupMethod(db, globalObjType, instr.name);
+      if (globalMethod) {
+        return D.setReg(state, instr.dest, D.boundMethod(globalObjType, instr.name, loc));
+      }
     }
   }
   // A bare global the TypeDB names as the page's own origin (`origin`,
@@ -24194,7 +25124,8 @@ function applyGetGlobal(ctx, state, instr) {
   // in the page explicitly assigned them on `window` (checked above). Returning
   // `undefined` avoids walking dead CommonJS/AMD UMD branches in browser bundles.
   const domIdx = ctx.htmlDomIndex;
-  if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
+  if (!(ctx.module && ctx.module._cjsModules) &&
+      domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
       (instr.name === 'module' || instr.name === 'exports' || instr.name === 'define') &&
       !(domIdx.byId && domIdx.byId.has(instr.name)) &&
       !(domIdx.byName && domIdx.byName.has(instr.name))) {
@@ -25033,6 +25964,12 @@ function applyOpaqueInstr(ctx, state, instr) {
       return D.setReg(state, instr.dest, fb);
     }
   }
+  if (instr.moduleSpecifier && ctx.typeDB) {
+    const modType = TDB.lookupModule(ctx.typeDB, instr.moduleSpecifier);
+    if (modType) {
+      return D.setReg(state, instr.dest, D.opaque([], modType, loc));
+    }
+  }
   const a = ctx.assumptions.raise(
     instr.reason || REASONS.UNIMPLEMENTED,
     instr.details || 'opaque value introduced by IR builder',
@@ -25252,7 +26189,7 @@ const {
   'propLookupForVariant', 'writeHeapMeta',
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
-  'applyOpaqueCallArgEffects',
+  'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow',
 ])));
 
 const {
@@ -25977,6 +26914,11 @@ function resolveReturnType(methodDesc, argStrings) {
   return null;
 }
 
+function lookupModule(db, specifier) {
+  if (!db || !db.modules || typeof specifier !== 'string') return null;
+  return hasOwn(db.modules, specifier) ? db.modules[specifier] : null;
+}
+
 // --- Default severity per sink kind ---------------------------------------
 //
 // Every sink kind has a default severity. Individual descriptors
@@ -25985,10 +26927,12 @@ function resolveReturnType(methodDesc, argStrings) {
 function defaultSinkSeverity(sinkKind) {
   switch (sinkKind) {
     case 'code':       return 'critical';
+    case 'command':    return 'critical';
     case 'safe':       return 'safe';
     case 'text':       return 'safe';
     case 'navigation': return 'high';
     case 'html':       return 'high';
+    case 'path':       return 'high';
     case 'url':        return 'high';
     case 'css':        return 'medium';
     default:           return 'high';
@@ -26827,7 +27771,7 @@ function extendTypeDB(base, patch) {
   if (patch !== undefined && !isPlainMergeObject(patch)) {
     throw new TypeError('extendTypeDB: patch must be a plain object');
   }
-  const out = cloneTypeDBValue(base || { roots: {}, types: {}, tagMap: {}, eventMap: {}, attrSinks: {}, exploits: {} });
+  const out = cloneTypeDBValue(base || { roots: {}, types: {}, modules: {}, tagMap: {}, eventMap: {}, attrSinks: {}, exploits: {} });
   if (patch) {
     mergePlainInto(out, patch);
   }
@@ -26848,6 +27792,7 @@ function createTypeDB(spec) {
   const base = {
     roots: {},
     types: {},
+    modules: {},
     tagMap: {},
     eventMap: {},
     attrSinks: {},
@@ -26863,6 +27808,7 @@ function createTypeDB(spec) {
 module.exports = {
   lookupProp,
   lookupMethod,
+  lookupModule,
   resolveReturnType,
   canonicalTypeName,
   builtinNameOf,
@@ -54030,7 +54976,7 @@ function applyImportMap(fromFile, specifier, importMap) {
 // Pure path resolution for local ES module relative/root-relative specifiers,
 // HTML `<script type="importmap">` mappings, and fetched remote URL modules.
 // Returns the matching key in `fileSet` (a Set or plain Object) or null.
-function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap) {
+function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts) {
   if (!specifier || !fileSet) return null;
   let cleaned = String(specifier).trim();
   if (!cleaned) return null;
@@ -54090,7 +55036,11 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap) {
     base + '.cjs',
     base + '/index.js',
     base + '/index.mjs',
+    base + '/index.cjs',
   ];
+  if (opts && opts.allowJson) {
+    candidates.push(base + '.json', base + '/index.json');
+  }
   for (const c of candidates) {
     if (hasFile(c)) return c;
   }
@@ -54529,9 +55479,23 @@ function createClassesModules(hooks) {
         reason: REASONS.UNIMPLEMENTED,
         details: 'unresolved external module import: ' + JSON.stringify(spec),
         affects: null,
+        moduleSpecifier: spec,
       }, loc);
       for (const s of specs) {
-        if (s && s.local && s.local.name) {
+        if (!s || !s.local || !s.local.name) continue;
+        if (s.type === 'ImportSpecifier') {
+          const impName = (s.imported && s.imported.type === 'Identifier')
+            ? s.imported.name
+            : (s.imported && s.imported.type === 'Literal' ? String(s.imported.value) : s.local.name);
+          const propDest = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.GET_PROP,
+            dest: propDest,
+            object: baseDest,
+            propName: impName,
+          }, loc);
+          defineLexical(ctx.scope, s.local.name, propDest, BIND.CONST);
+        } else {
           defineLexical(ctx.scope, s.local.name, baseDest, BIND.CONST);
         }
       }
@@ -64801,6 +65765,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     dispatchedFired: new Set(),
   });
 
+  // Sealed CommonJS module cache for opt-in `platform: 'node'` runs.
+  const cjs = Object.seal({
+    cache: new Map(),
+  });
+
   return {
     // Structured read-only / sealed group handles
     config,
@@ -64808,6 +65777,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     dedup,
     gens,
     events,
+    cjs,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -65592,6 +66562,7 @@ const { applyImportMap, resolveRelativeModulePath } = require('../ir.js');
 const { createTokenStream } = require('../parse.js');
 const { parseJsonSafe } = require('../json-safe.js');
 const { REASONS } = require('../assumptions.js');
+const { lookupModule } = require('../typedb.js');
 const { tokenize: htmlTokenize } = require('../html/tree-builder.js');
 const {
   urlScheme: htmlUrlScheme,
@@ -66088,6 +67059,65 @@ function extractStaticModuleDeps(filename, source, workingFiles, importMap) {
   return deps;
 }
 
+function extractStaticCjsDeps(filename, source, workingFiles, importMap) {
+  if (!source || source.indexOf('require') < 0) return [];
+  const deps = [];
+  const seen = new Set();
+  const found = scanStaticModuleSpecifiers(source, filename, { includeRequire: true });
+  for (let i = 0; i < found.length; i++) {
+    if (!found[i].isRequire) continue;
+    const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap);
+    if (resolved && resolved !== filename && !seen.has(resolved)) {
+      seen.add(resolved);
+      deps.push(resolved);
+    }
+  }
+  return deps;
+}
+
+function hasTopLevelEsModuleSyntax(src, fn) {
+  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) return false;
+  const lex = createTokenStream(src, fn);
+  let depth = 0;
+  let prevLabel = null;
+  let tok = lex.getToken();
+  while (tok && tok.type.label !== 'eof') {
+    const lbl = tok.type.label;
+    if (lbl === '{' || lbl === '${') {
+      depth++;
+      prevLabel = lbl;
+      tok = lex.getToken();
+      continue;
+    }
+    if (lbl === '}') {
+      if (depth > 0) depth--;
+      prevLabel = lbl;
+      tok = lex.getToken();
+      continue;
+    }
+    if (depth === 0 && prevLabel !== '.' && prevLabel !== '?.') {
+      if (lbl === 'export') return true;
+      if (lbl === 'import') {
+        const nextTok = lex.getToken();
+        if (nextTok && nextTok.type.label !== '(' && nextTok.type.label !== '.') return true;
+        prevLabel = lbl;
+        tok = nextTok;
+        continue;
+      }
+    }
+    prevLabel = lbl;
+    tok = lex.getToken();
+  }
+  return false;
+}
+
+function isEsModuleSource(filename, source, options) {
+  if (options && options.sourceType === 'module') return true;
+  if (/\.mjs$/i.test(filename)) return true;
+  if (/\.cjs$/i.test(filename)) return false;
+  return hasTopLevelEsModuleSyntax(source, filename);
+}
+
 const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
 
 function recordDomIndexTag(map, key, tag) {
@@ -66328,6 +67358,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
   // Assemble the list of walk units. Each unit is either a single
   // file (`order: null`) or an ordered shared-scope bundle
   // (`order: string[]`) lowered via `buildProjectModule`.
+  const isNodePlatform = !!(options && options.platform === 'node');
   const walkUnits = [];
   if (Array.isArray(options.project)) {
     const expandedOrder = [];
@@ -66357,6 +67388,38 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
           projDepMap.set(fn, deps);
           hasEsEdge = true;
         }
+      }
+      if (isNodePlatform && !hasHtmlGroup && !hasEsEdge &&
+          !expandedOrder.some(fn => isEsModuleSource(fn, workingFiles[fn], options))) {
+        // Pull in transitive local `require()` targets so passing only the entry
+        // file(s) in `options.project` still links all local CommonJS dependencies.
+        const cjsOrder = expandedOrder.slice();
+        const cjsSet = new Set(cjsOrder);
+        const requiredByOther = new Set();
+        const q = cjsOrder.slice();
+        while (q.length > 0) {
+          const cur = q.shift();
+          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap);
+          for (let di = 0; di < deps.length; di++) {
+            const d = deps[di];
+            requiredByOther.add(d);
+            if (!cjsSet.has(d)) {
+              cjsSet.add(d);
+              cjsOrder.push(d);
+              q.push(d);
+            }
+          }
+        }
+        const rootEntries = expandedOrder.filter(fn => !requiredByOther.has(fn));
+        const entries = rootEntries.length > 0 ? rootEntries : [expandedOrder[0]];
+        walkUnits.push({
+          name: entries[0],
+          order: cjsOrder,
+          entries,
+          isEsModuleGroup: false,
+          isCjsModuleGroup: true,
+        });
+        return walkUnits;
       }
       const finalOrder = hasEsEdge ? topoSortModuleDeps(expandedOrder, projDepMap) : expandedOrder;
       walkUnits.push({
@@ -66433,9 +67496,87 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
     }
   }
 
+  // In opt-in `platform: 'node'` mode, group remaining non-ESM files connected
+  // by CommonJS `require()` edges into CJS project units (including single
+  // standalone CJS files so `exports`/`require`/`module`/`__filename`/`__dirname`
+  // and top-level `return` work uniformly for 1..N files).
+  if (isNodePlatform) {
+    const allWorkingKeys = Object.keys(workingFiles);
+    const cjsCandidates = [];
+    const cjsCandidateSet = new Set();
+    for (let i = 0; i < allWorkingKeys.length; i++) {
+      const fn = allWorkingKeys[i];
+      if (groupedSynths.has(fn)) continue;
+      if (isEsModuleSource(fn, workingFiles[fn], options)) continue;
+      cjsCandidates.push(fn);
+      cjsCandidateSet.add(fn);
+    }
+    const cjsDeps = new Map();
+    const cjsUndir = new Map();
+    for (let i = 0; i < cjsCandidates.length; i++) {
+      const fn = cjsCandidates[i];
+      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap)
+        .filter(d => cjsCandidateSet.has(d));
+      cjsDeps.set(fn, deps);
+      if (!cjsUndir.has(fn)) cjsUndir.set(fn, new Set());
+      for (let di = 0; di < deps.length; di++) {
+        const d = deps[di];
+        cjsUndir.get(fn).add(d);
+        if (!cjsUndir.has(d)) cjsUndir.set(d, new Set());
+        cjsUndir.get(d).add(fn);
+      }
+    }
+    const visitedCjs = new Set();
+    const keyIndex = new Map();
+    for (let i = 0; i < cjsCandidates.length; i++) keyIndex.set(cjsCandidates[i], i);
+    for (let i = 0; i < cjsCandidates.length; i++) {
+      const seed = cjsCandidates[i];
+      if (visitedCjs.has(seed)) continue;
+      const comp = [];
+      const queue = [seed];
+      visitedCjs.add(seed);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        comp.push(cur);
+        const nbrs = cjsUndir.get(cur);
+        if (nbrs) {
+          for (const nb of nbrs) {
+            if (!visitedCjs.has(nb)) {
+              visitedCjs.add(nb);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+      comp.sort((a, b) => keyIndex.get(a) - keyIndex.get(b));
+      const inDeg = new Map();
+      for (let ci = 0; ci < comp.length; ci++) inDeg.set(comp[ci], 0);
+      for (let ci = 0; ci < comp.length; ci++) {
+        const ds = cjsDeps.get(comp[ci]) || [];
+        for (let di = 0; di < ds.length; di++) {
+          if (inDeg.has(ds[di])) inDeg.set(ds[di], inDeg.get(ds[di]) + 1);
+        }
+      }
+      const roots = comp.filter(f => inDeg.get(f) === 0);
+      const entries = roots.length > 0 ? roots : [comp[0]];
+      for (let ci = 0; ci < comp.length; ci++) groupedSynths.add(comp[ci]);
+      walkUnits.push({
+        name: entries[0],
+        order: comp,
+        entries,
+        isEsModuleGroup: false,
+        isCjsModuleGroup: true,
+      });
+    }
+  }
+
   for (const fn of Object.keys(workingFiles)) {
     if (groupedSynths.has(fn)) continue;
-    walkUnits.push({ name: fn, order: null, isEsModuleGroup: false });
+    walkUnits.push({
+      name: fn,
+      order: null,
+      isEsModuleGroup: isNodePlatform && isEsModuleSource(fn, workingFiles[fn], options),
+    });
   }
   return walkUnits;
 }
@@ -66447,6 +67588,9 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
   // Group multiple inline scripts from the same HTML file so
   // they share global scope in document order just as in a browser.
   const extracted = Object.create(null);
+  const jsonFiles = Object.create(null);
+  let hasJsonFiles = false;
+  const isNodePlatform = !!(options && options.platform === 'node');
   const inlineOrigin = Object.create(null);
   const inlineModuleFiles = new Set();
   const htmlScriptGroups = Object.create(null);
@@ -66530,6 +67674,11 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
             source: 'css-file',
           });
         }
+        continue;
+      }
+      if (isNodePlatform && /\.json$/i.test(filename) && typeof files[filename] === 'string') {
+        jsonFiles[filename] = files[filename];
+        hasJsonFiles = true;
         continue;
       }
       if (NON_JS_ASSET_RE.test(filename)) continue;
@@ -66758,6 +67907,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
 
   return {
     workingFiles: extracted,
+    jsonFiles: hasJsonFiles ? Object.freeze(jsonFiles) : null,
     inlineOrigin,
     inlineModuleFiles,
     htmlScriptGroups,
@@ -66844,7 +67994,7 @@ function prepareSyncUnits(inputOrTrace, options) {
   );
 }
 
-async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler) {
+async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler, activeTypeDB) {
   const externalLoader = createExternalLoader(options, externalCache, profiler);
   const moduleScanQueue = [];
   const scannedModuleFiles = new Set();
@@ -66860,6 +68010,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex);
   const {
     workingFiles,
+    jsonFiles,
     inlineOrigin,
     inlineModuleFiles,
     htmlScriptGroups,
@@ -66953,6 +68104,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const { spec, pos: impPos, endPos: impEndPos, isDynamic } = foundSpecs[si];
       if (!spec || isDynamic) continue;
       if (resolveRelativeModulePath(fn, spec, workingFiles, importMap)) continue;
+      if (activeTypeDB && lookupModule(activeTypeDB, spec)) continue;
       const impSite = remapLocation({
         file: fn,
         pos: impPos,
@@ -67042,6 +68194,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
 
   return {
     workingFiles,
+    jsonFiles,
     inlineOrigin,
     htmlDomIndex,
     externalImportSites,
@@ -69544,6 +70697,7 @@ function createBuiltins(deps) {
     applyBuiltinOnVariant,
     deepCloneValue: _core.deepCloneValue,
     serializeConcreteHeapJson: _core.serializeConcreteHeapJson,
+    materializeJsonValue: _core.materializeJsonValue,
     isSafeBaseUrlArg: _web.isSafeBaseUrlArg,
     constructLiveUrl: _web.constructLiveUrl,
     applyBuiltinGlobalCall: _core.applyBuiltinGlobalCall,
@@ -86904,7 +88058,11 @@ function createSinks(deps) {
       case 'referrer':
       case 'postMessage':
       case 'window.name':
+      case 'argv':
+      case 'stdin':
         return REASONS.ATTACKER_INPUT;
+      case 'env':
+        return REASONS.ENVIRONMENTAL;
       case 'cookie':
       case 'storage':
         return REASONS.PERSISTENT_STATE;
@@ -96617,8 +97775,10 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     const isWinThis = !thisValue ||
       (thisValue.kind === D.V.CONCRETE && thisValue.value === undefined) ||
       thisValue.typeName === 'Window' ||
+      thisValue.typeName === 'NodeGlobal' ||
       thisValue.globalName === 'window' ||
       thisValue.globalName === 'self' ||
+      thisValue.globalName === 'global' ||
       thisValue.globalName === 'globalThis';
     const directBuiltinName = TDB.builtinNameOf(ctx.typeDB, callee);
     const isDirectOrWin = isWinThis || !!directBuiltinName;
@@ -98374,6 +99534,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
   return {
     deepCloneValue,
     serializeConcreteHeapJson,
+    materializeJsonValue,
     applyBuiltinGlobalCall,
     handleFunctionAndPromise,
     handleStatics,
@@ -108825,6 +109986,9 @@ module.exports = {
 
 const D = require('../../domain.js');
 const TDB = require('../../typedb.js');
+const { REASONS } = require('../../assumptions.js');
+const { parseJsonSafe } = require('../../json-safe.js');
+const { resolveRelativeModulePath } = require('../../ir/classes-modules.js');
 const { getFunctionById } = require('../primitives.js');
 const { refineClosureCellIfRead } = require('../../worklist/refine.js');
 const { coalesceSplitsForCaller } = require('./recursion-helpers.js');
@@ -108834,6 +109998,7 @@ function createBuiltinDispatch(deps, hooks) {
     dbType, unwrapPromiseValue, iteratedElementTypeForValue, evalObjectHasKey,
     markMayThrow, isArrayCell, allocArrayFromValues, applyBuiltinMethodCall,
     resolveProxyChain, propLookupForVariant, cellHasCustomProtoForMeta,
+    writeHeapCell, materializeJsonValue, emitTaintFlow,
   } = deps;
   const { invokeCalleeValue } = hooks;
 
@@ -108941,8 +110106,172 @@ function createBuiltinDispatch(deps, hooks) {
     return objectToStringTagSingle(state, val, db);
   }
 
+  function cjsDirnameOf(filePath) {
+    const norm = String(filePath || '').replace(/\\/g, '/');
+    const slash = norm.lastIndexOf('/');
+    if (slash < 0) return '.';
+    return slash === 0 ? '/' : norm.slice(0, slash);
+  }
+
+  async function execCjsRequire(ctx, state, instr, fromFile, effArgs, loc) {
+    const specVal = unwrapPromiseValue(effArgs && effArgs.length > 0 ? effArgs[0] : null);
+    let specs = null;
+    if (specVal && specVal.kind === D.V.CONCRETE && typeof specVal.value === 'string') {
+      specs = [specVal.value];
+    } else if (specVal && specVal.kind === D.V.ONE_OF && Array.isArray(specVal.values) &&
+               specVal.values.length > 0 && specVal.values.every(v => typeof v === 'string')) {
+      specs = specVal.values;
+    }
+    if (!specs) {
+      if (ctx.taintEnabled && specVal && specVal.labels && specVal.labels.size > 0) {
+        emitTaintFlow(ctx, {
+          type: 'code',
+          severity: 'critical',
+          prop: 'require',
+          exploit: 'path-traversal',
+        }, loc, specVal, 'CjsRequire');
+      }
+      const a = ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'dynamic require() specifier could not be resolved statically',
+        loc,
+        { affects: 'require' }
+      );
+      return { state, value: D.opaque([a.id], null, loc) };
+    }
+
+    const resolveSingleSpec = async (curState, spec) => {
+      const mod = ctx.module;
+      // 1. Local CommonJS project module (with real Node.js caching & circular require semantics).
+      if (mod && mod._cjsModules && mod._cjsModulesSet) {
+        const targetFile = resolveRelativeModulePath(fromFile, spec, mod._cjsModulesSet, mod._importMap);
+        if (targetFile && mod._cjsModules.has(targetFile)) {
+          const modId = 'cjs_mod:' + targetFile;
+          const expId = 'cjs_exp:' + targetFile;
+          const existingModCell = D.overlayGet(curState.heap, modId);
+          if (existingModCell && existingModCell.fields && existingModCell.fields.exports !== undefined) {
+            return { state: curState, value: existingModCell.fields.exports };
+          }
+          const expRef = D.objectRef(expId, 'Object', loc);
+          const modRef = D.objectRef(modId, 'Object', loc);
+          if (!ctx._multiAllocObjIds.has(expId)) ctx._singletonObjIds.add(expId);
+          if (!ctx._multiAllocObjIds.has(modId)) ctx._singletonObjIds.add(modId);
+          curState = writeHeapCell(curState, expId, Object.freeze({
+            kind: 'Object',
+            fields: Object.freeze(Object.create(null)),
+            typeName: 'Object',
+            origin: loc,
+          }));
+          const modFields = Object.create(null);
+          modFields.exports = expRef;
+          modFields.id = D.concrete(targetFile, 'string', loc);
+          modFields.filename = D.concrete(targetFile, 'string', loc);
+          modFields.loaded = D.concrete(false, 'boolean', loc);
+          curState = writeHeapCell(curState, modId, Object.freeze({
+            kind: 'Object',
+            fields: Object.freeze(modFields),
+            typeName: 'Object',
+            origin: loc,
+          }));
+          if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.set(targetFile, modId);
+
+          const modFn = mod._cjsModules.get(targetFile);
+          const closureVal = D.closure(modFn.id, null, null, loc);
+          const boundReq = D.boundMethod('CjsRequire', targetFile, loc);
+          const dirName = cjsDirnameOf(targetFile);
+          const modArgs = [
+            expRef,
+            boundReq,
+            modRef,
+            D.concrete(targetFile, 'string', loc),
+            D.concrete(dirName, 'string', loc),
+          ];
+          const res = await invokeCalleeValue(ctx, curState, instr, closureVal, expRef, modArgs, loc);
+          let nextState = (res && res.state) ? res.state : curState;
+          const afterModCell = D.overlayGet(nextState.heap, modId);
+          if (afterModCell && afterModCell.fields) {
+            const updatedFields = Object.assign(Object.create(null), afterModCell.fields, {
+              loaded: D.concrete(true, 'boolean', loc),
+            });
+            nextState = writeHeapCell(nextState, modId, Object.freeze(Object.assign({}, afterModCell, {
+              fields: Object.freeze(updatedFields),
+            })));
+            const finalExports = afterModCell.fields.exports !== undefined ? afterModCell.fields.exports : expRef;
+            return { state: nextState, value: finalExports };
+          }
+          return { state: nextState, value: expRef };
+        }
+      }
+
+      // 2. Local JSON project module (`require('./data.json')`).
+      if (mod && mod._cjsJsonFiles) {
+        const jsonFile = resolveRelativeModulePath(
+          fromFile, spec, mod._cjsJsonFiles, mod._importMap, { allowJson: true }
+        );
+        if (jsonFile && typeof mod._cjsJsonFiles[jsonFile] === 'string') {
+          const jsonCacheId = 'cjs_json:' + jsonFile;
+          const cachedCell = D.overlayGet(curState.heap, jsonCacheId);
+          if (cachedCell && cachedCell.fields && cachedCell.fields.v !== undefined) {
+            return { state: curState, value: cachedCell.fields.v };
+          }
+          const parsed = parseJsonSafe(mod._cjsJsonFiles[jsonFile]);
+          if (parsed.ok) {
+            const mat = materializeJsonValue(ctx, curState, instr, parsed.value, null, null, loc);
+            const boxFields = Object.create(null);
+            boxFields.v = mat.value;
+            const nextState = writeHeapCell(mat.state, jsonCacheId, Object.freeze({
+              kind: 'Object',
+              fields: Object.freeze(boxFields),
+              typeName: 'Object',
+              origin: loc,
+            }));
+            if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.set(jsonFile, jsonCacheId);
+            return { state: nextState, value: mat.value };
+          }
+          const a = ctx.assumptions.raise(
+            REASONS.UNIMPLEMENTED,
+            'JSON module `' + jsonFile + '` could not be parsed',
+            loc,
+            { affects: spec }
+          );
+          return { state: curState, value: D.opaque([a.id], null, loc) };
+        }
+      }
+
+      // 3. Declarative platform built-in module in `ctx.typeDB.modules` (`fs`, `node:child_process`, ...).
+      const builtInType = TDB.lookupModule(ctx.typeDB, spec);
+      if (builtInType) {
+        return { state: curState, value: D.opaque([], builtInType, loc) };
+      }
+
+      // 4. Unresolved external CommonJS package.
+      const a = ctx.assumptions.raise(
+        REASONS.EXTERNAL_MODULE,
+        'external CommonJS module `' + spec + '` was not analyzed',
+        loc,
+        { affects: spec }
+      );
+      return { state: curState, value: D.opaque([a.id], null, loc) };
+    };
+
+    if (specs.length === 1) {
+      return await resolveSingleSpec(state, specs[0]);
+    }
+    let joinedState = null;
+    let joinedVal = D.bottom();
+    for (let i = 0; i < specs.length; i++) {
+      const r = await resolveSingleSpec(state, specs[i]);
+      joinedState = joinedState ? D.joinStates(joinedState, r.state, ctx.typeDB) : r.state;
+      joinedVal = D.join(joinedVal, r.value, ctx.typeDB);
+    }
+    return { state: joinedState || state, value: joinedVal };
+  }
+
   async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
     if (!effCallee || effCallee.kind !== D.V.BOUND_METHOD) return null;
+    if (effCallee.ownerType === 'CjsRequire') {
+      return await execCjsRequire(ctx, state, instr, effCallee.methodName || '', effArgs, loc);
+    }
     if (effCallee.namespaceName && effCallee.methodName) {
       const nsRecv = D.opaque([], effCallee.ownerType, loc);
       const nsInstr = {
@@ -110296,10 +111625,25 @@ function createCallbackHelpers(deps, hooks) {
       }
       if (skipEmptyLiveForEach) continue;
 
+      let typedExtraCbArgs = null;
+      if (Array.isArray(desc.callbackParamTypes) && desc.callbackParamTypes.length > 0) {
+        if (!firstParamType && !firstParamValue && desc.callbackParamTypes[0] &&
+            dbType(db, desc.callbackParamTypes[0])) {
+          firstParamType = desc.callbackParamTypes[0];
+        }
+        if (desc.callbackParamTypes.length > 1) {
+          typedExtraCbArgs = [null];
+          for (let pti = 1; pti < desc.callbackParamTypes.length; pti++) {
+            const ptn = desc.callbackParamTypes[pti];
+            typedExtraCbArgs.push(ptn && dbType(db, ptn) ? D.opaque([], ptn, loc) : D.opaque([], null, loc));
+          }
+        }
+      }
+
       const extraCbArgs = (typeof desc.callbackExtraArgsFrom === 'number' &&
         argValues.length > desc.callbackExtraArgsFrom)
         ? argValues.slice(desc.callbackExtraArgsFrom)
-        : webCollectionExtraArgs;
+        : (webCollectionExtraArgs || typedExtraCbArgs);
 
       const msgChanInfo = eventName === 'message' ? channelKeyForTarget(state, tv) : null;
       for (const idx of desc.callbackArgs) {
@@ -111222,20 +112566,22 @@ function createCallbackHelpers(deps, hooks) {
   // targets that are not closures (promise resolvers).
   function callbackRuntimeArgs(ctx, cb) {
     const out = cb.boundArgs ? cb.boundArgs.slice() : [];
+    const buildFirstArg = () => {
+      const p0 = callbackFirstArg(cb);
+      if (p0) return p0;
+      let pv = D.opaque([], cb.firstParamType || null, cb.registrationLoc);
+      if (cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+      return pv;
+    };
     if (cb.extraArgs && cb.extraArgs.length > 0) {
       for (let i = 0; i < cb.extraArgs.length; i++) {
-        out.push(cb.extraArgs[i] || D.concrete(undefined, undefined, cb.registrationLoc));
+        if (cb.extraArgs[i] != null) out.push(cb.extraArgs[i]);
+        else if (i === 0) out.push(buildFirstArg());
+        else out.push(D.concrete(undefined, undefined, cb.registrationLoc));
       }
       return out;
     }
-    const p0 = callbackFirstArg(cb);
-    if (p0) {
-      out.push(p0);
-    } else {
-      let pv = D.opaque([], cb.firstParamType || null, cb.registrationLoc);
-      if (cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
-      out.push(pv);
-    }
+    out.push(buildFirstArg());
     return out;
   }
 
@@ -144171,6 +145517,7 @@ const ANALYZE_OPTION_KEYS = Object.freeze([
   'signal',
   'sourceType',
   'inputType',
+  'platform',
   'project',
   'contextUrl',
   'fetchExternal',
@@ -144200,7 +145547,9 @@ function isTrace(value) {
 
 function extractAnalyzeOptions(options) {
   const opts = options || {};
-  const out = { typeDB: opts.typeDB || TDB };
+  const out = {};
+  if (opts.typeDB !== undefined) out.typeDB = opts.typeDB;
+  else if (opts.platform !== 'node') out.typeDB = TDB;
   for (let i = 0; i < ANALYZE_OPTION_KEYS.length; i++) {
     const k = ANALYZE_OPTION_KEYS[i];
     if (opts[k] !== undefined) out[k] = opts[k];

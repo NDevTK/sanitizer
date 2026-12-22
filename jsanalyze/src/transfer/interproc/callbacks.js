@@ -358,10 +358,25 @@ function createCallbackHelpers(deps, hooks) {
       }
       if (skipEmptyLiveForEach) continue;
 
+      let typedExtraCbArgs = null;
+      if (Array.isArray(desc.callbackParamTypes) && desc.callbackParamTypes.length > 0) {
+        if (!firstParamType && !firstParamValue && desc.callbackParamTypes[0] &&
+            dbType(db, desc.callbackParamTypes[0])) {
+          firstParamType = desc.callbackParamTypes[0];
+        }
+        if (desc.callbackParamTypes.length > 1) {
+          typedExtraCbArgs = [null];
+          for (let pti = 1; pti < desc.callbackParamTypes.length; pti++) {
+            const ptn = desc.callbackParamTypes[pti];
+            typedExtraCbArgs.push(ptn && dbType(db, ptn) ? D.opaque([], ptn, loc) : D.opaque([], null, loc));
+          }
+        }
+      }
+
       const extraCbArgs = (typeof desc.callbackExtraArgsFrom === 'number' &&
         argValues.length > desc.callbackExtraArgsFrom)
         ? argValues.slice(desc.callbackExtraArgsFrom)
-        : webCollectionExtraArgs;
+        : (webCollectionExtraArgs || typedExtraCbArgs);
 
       const msgChanInfo = eventName === 'message' ? channelKeyForTarget(state, tv) : null;
       for (const idx of desc.callbackArgs) {
@@ -1284,20 +1299,22 @@ function createCallbackHelpers(deps, hooks) {
   // targets that are not closures (promise resolvers).
   function callbackRuntimeArgs(ctx, cb) {
     const out = cb.boundArgs ? cb.boundArgs.slice() : [];
+    const buildFirstArg = () => {
+      const p0 = callbackFirstArg(cb);
+      if (p0) return p0;
+      let pv = D.opaque([], cb.firstParamType || null, cb.registrationLoc);
+      if (cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+      return pv;
+    };
     if (cb.extraArgs && cb.extraArgs.length > 0) {
       for (let i = 0; i < cb.extraArgs.length; i++) {
-        out.push(cb.extraArgs[i] || D.concrete(undefined, undefined, cb.registrationLoc));
+        if (cb.extraArgs[i] != null) out.push(cb.extraArgs[i]);
+        else if (i === 0) out.push(buildFirstArg());
+        else out.push(D.concrete(undefined, undefined, cb.registrationLoc));
       }
       return out;
     }
-    const p0 = callbackFirstArg(cb);
-    if (p0) {
-      out.push(p0);
-    } else {
-      let pv = D.opaque([], cb.firstParamType || null, cb.registrationLoc);
-      if (cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
-      out.push(pv);
-    }
+    out.push(buildFirstArg());
     return out;
   }
 

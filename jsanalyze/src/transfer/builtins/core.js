@@ -1209,8 +1209,10 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     const isWinThis = !thisValue ||
       (thisValue.kind === D.V.CONCRETE && thisValue.value === undefined) ||
       thisValue.typeName === 'Window' ||
+      thisValue.typeName === 'NodeGlobal' ||
       thisValue.globalName === 'window' ||
       thisValue.globalName === 'self' ||
+      thisValue.globalName === 'global' ||
       thisValue.globalName === 'globalThis';
     const directBuiltinName = TDB.builtinNameOf(ctx.typeDB, callee);
     const isDirectOrWin = isWinThis || !!directBuiltinName;
@@ -2966,6 +2968,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
   return {
     deepCloneValue,
     serializeConcreteHeapJson,
+    materializeJsonValue,
     applyBuiltinGlobalCall,
     handleFunctionAndPromise,
     handleStatics,

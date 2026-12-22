@@ -277,7 +277,7 @@ function applyImportMap(fromFile, specifier, importMap) {
 // Pure path resolution for local ES module relative/root-relative specifiers,
 // HTML `<script type="importmap">` mappings, and fetched remote URL modules.
 // Returns the matching key in `fileSet` (a Set or plain Object) or null.
-function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap) {
+function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts) {
   if (!specifier || !fileSet) return null;
   let cleaned = String(specifier).trim();
   if (!cleaned) return null;
@@ -337,7 +337,11 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap) {
     base + '.cjs',
     base + '/index.js',
     base + '/index.mjs',
+    base + '/index.cjs',
   ];
+  if (opts && opts.allowJson) {
+    candidates.push(base + '.json', base + '/index.json');
+  }
   for (const c of candidates) {
     if (hasFile(c)) return c;
   }
@@ -776,9 +780,23 @@ function createClassesModules(hooks) {
         reason: REASONS.UNIMPLEMENTED,
         details: 'unresolved external module import: ' + JSON.stringify(spec),
         affects: null,
+        moduleSpecifier: spec,
       }, loc);
       for (const s of specs) {
-        if (s && s.local && s.local.name) {
+        if (!s || !s.local || !s.local.name) continue;
+        if (s.type === 'ImportSpecifier') {
+          const impName = (s.imported && s.imported.type === 'Identifier')
+            ? s.imported.name
+            : (s.imported && s.imported.type === 'Literal' ? String(s.imported.value) : s.local.name);
+          const propDest = newRegister(ctx.module);
+          emit(ctx.module, ctx.currentBlock, {
+            op: OP.GET_PROP,
+            dest: propDest,
+            object: baseDest,
+            propName: impName,
+          }, loc);
+          defineLexical(ctx.scope, s.local.name, propDest, BIND.CONST);
+        } else {
           defineLexical(ctx.scope, s.local.name, baseDest, BIND.CONST);
         }
       }

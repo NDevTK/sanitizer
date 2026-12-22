@@ -11,6 +11,7 @@ const { applyImportMap, resolveRelativeModulePath } = require('../ir.js');
 const { createTokenStream } = require('../parse.js');
 const { parseJsonSafe } = require('../json-safe.js');
 const { REASONS } = require('../assumptions.js');
+const { lookupModule } = require('../typedb.js');
 const { tokenize: htmlTokenize } = require('../html/tree-builder.js');
 const {
   urlScheme: htmlUrlScheme,
@@ -507,6 +508,65 @@ function extractStaticModuleDeps(filename, source, workingFiles, importMap) {
   return deps;
 }
 
+function extractStaticCjsDeps(filename, source, workingFiles, importMap) {
+  if (!source || source.indexOf('require') < 0) return [];
+  const deps = [];
+  const seen = new Set();
+  const found = scanStaticModuleSpecifiers(source, filename, { includeRequire: true });
+  for (let i = 0; i < found.length; i++) {
+    if (!found[i].isRequire) continue;
+    const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap);
+    if (resolved && resolved !== filename && !seen.has(resolved)) {
+      seen.add(resolved);
+      deps.push(resolved);
+    }
+  }
+  return deps;
+}
+
+function hasTopLevelEsModuleSyntax(src, fn) {
+  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) return false;
+  const lex = createTokenStream(src, fn);
+  let depth = 0;
+  let prevLabel = null;
+  let tok = lex.getToken();
+  while (tok && tok.type.label !== 'eof') {
+    const lbl = tok.type.label;
+    if (lbl === '{' || lbl === '${') {
+      depth++;
+      prevLabel = lbl;
+      tok = lex.getToken();
+      continue;
+    }
+    if (lbl === '}') {
+      if (depth > 0) depth--;
+      prevLabel = lbl;
+      tok = lex.getToken();
+      continue;
+    }
+    if (depth === 0 && prevLabel !== '.' && prevLabel !== '?.') {
+      if (lbl === 'export') return true;
+      if (lbl === 'import') {
+        const nextTok = lex.getToken();
+        if (nextTok && nextTok.type.label !== '(' && nextTok.type.label !== '.') return true;
+        prevLabel = lbl;
+        tok = nextTok;
+        continue;
+      }
+    }
+    prevLabel = lbl;
+    tok = lex.getToken();
+  }
+  return false;
+}
+
+function isEsModuleSource(filename, source, options) {
+  if (options && options.sourceType === 'module') return true;
+  if (/\.mjs$/i.test(filename)) return true;
+  if (/\.cjs$/i.test(filename)) return false;
+  return hasTopLevelEsModuleSyntax(source, filename);
+}
+
 const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
 
 function recordDomIndexTag(map, key, tag) {
@@ -747,6 +807,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
   // Assemble the list of walk units. Each unit is either a single
   // file (`order: null`) or an ordered shared-scope bundle
   // (`order: string[]`) lowered via `buildProjectModule`.
+  const isNodePlatform = !!(options && options.platform === 'node');
   const walkUnits = [];
   if (Array.isArray(options.project)) {
     const expandedOrder = [];
@@ -776,6 +837,38 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
           projDepMap.set(fn, deps);
           hasEsEdge = true;
         }
+      }
+      if (isNodePlatform && !hasHtmlGroup && !hasEsEdge &&
+          !expandedOrder.some(fn => isEsModuleSource(fn, workingFiles[fn], options))) {
+        // Pull in transitive local `require()` targets so passing only the entry
+        // file(s) in `options.project` still links all local CommonJS dependencies.
+        const cjsOrder = expandedOrder.slice();
+        const cjsSet = new Set(cjsOrder);
+        const requiredByOther = new Set();
+        const q = cjsOrder.slice();
+        while (q.length > 0) {
+          const cur = q.shift();
+          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap);
+          for (let di = 0; di < deps.length; di++) {
+            const d = deps[di];
+            requiredByOther.add(d);
+            if (!cjsSet.has(d)) {
+              cjsSet.add(d);
+              cjsOrder.push(d);
+              q.push(d);
+            }
+          }
+        }
+        const rootEntries = expandedOrder.filter(fn => !requiredByOther.has(fn));
+        const entries = rootEntries.length > 0 ? rootEntries : [expandedOrder[0]];
+        walkUnits.push({
+          name: entries[0],
+          order: cjsOrder,
+          entries,
+          isEsModuleGroup: false,
+          isCjsModuleGroup: true,
+        });
+        return walkUnits;
       }
       const finalOrder = hasEsEdge ? topoSortModuleDeps(expandedOrder, projDepMap) : expandedOrder;
       walkUnits.push({
@@ -852,9 +945,87 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
     }
   }
 
+  // In opt-in `platform: 'node'` mode, group remaining non-ESM files connected
+  // by CommonJS `require()` edges into CJS project units (including single
+  // standalone CJS files so `exports`/`require`/`module`/`__filename`/`__dirname`
+  // and top-level `return` work uniformly for 1..N files).
+  if (isNodePlatform) {
+    const allWorkingKeys = Object.keys(workingFiles);
+    const cjsCandidates = [];
+    const cjsCandidateSet = new Set();
+    for (let i = 0; i < allWorkingKeys.length; i++) {
+      const fn = allWorkingKeys[i];
+      if (groupedSynths.has(fn)) continue;
+      if (isEsModuleSource(fn, workingFiles[fn], options)) continue;
+      cjsCandidates.push(fn);
+      cjsCandidateSet.add(fn);
+    }
+    const cjsDeps = new Map();
+    const cjsUndir = new Map();
+    for (let i = 0; i < cjsCandidates.length; i++) {
+      const fn = cjsCandidates[i];
+      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap)
+        .filter(d => cjsCandidateSet.has(d));
+      cjsDeps.set(fn, deps);
+      if (!cjsUndir.has(fn)) cjsUndir.set(fn, new Set());
+      for (let di = 0; di < deps.length; di++) {
+        const d = deps[di];
+        cjsUndir.get(fn).add(d);
+        if (!cjsUndir.has(d)) cjsUndir.set(d, new Set());
+        cjsUndir.get(d).add(fn);
+      }
+    }
+    const visitedCjs = new Set();
+    const keyIndex = new Map();
+    for (let i = 0; i < cjsCandidates.length; i++) keyIndex.set(cjsCandidates[i], i);
+    for (let i = 0; i < cjsCandidates.length; i++) {
+      const seed = cjsCandidates[i];
+      if (visitedCjs.has(seed)) continue;
+      const comp = [];
+      const queue = [seed];
+      visitedCjs.add(seed);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        comp.push(cur);
+        const nbrs = cjsUndir.get(cur);
+        if (nbrs) {
+          for (const nb of nbrs) {
+            if (!visitedCjs.has(nb)) {
+              visitedCjs.add(nb);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+      comp.sort((a, b) => keyIndex.get(a) - keyIndex.get(b));
+      const inDeg = new Map();
+      for (let ci = 0; ci < comp.length; ci++) inDeg.set(comp[ci], 0);
+      for (let ci = 0; ci < comp.length; ci++) {
+        const ds = cjsDeps.get(comp[ci]) || [];
+        for (let di = 0; di < ds.length; di++) {
+          if (inDeg.has(ds[di])) inDeg.set(ds[di], inDeg.get(ds[di]) + 1);
+        }
+      }
+      const roots = comp.filter(f => inDeg.get(f) === 0);
+      const entries = roots.length > 0 ? roots : [comp[0]];
+      for (let ci = 0; ci < comp.length; ci++) groupedSynths.add(comp[ci]);
+      walkUnits.push({
+        name: entries[0],
+        order: comp,
+        entries,
+        isEsModuleGroup: false,
+        isCjsModuleGroup: true,
+      });
+    }
+  }
+
   for (const fn of Object.keys(workingFiles)) {
     if (groupedSynths.has(fn)) continue;
-    walkUnits.push({ name: fn, order: null, isEsModuleGroup: false });
+    walkUnits.push({
+      name: fn,
+      order: null,
+      isEsModuleGroup: isNodePlatform && isEsModuleSource(fn, workingFiles[fn], options),
+    });
   }
   return walkUnits;
 }
@@ -866,6 +1037,9 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
   // Group multiple inline scripts from the same HTML file so
   // they share global scope in document order just as in a browser.
   const extracted = Object.create(null);
+  const jsonFiles = Object.create(null);
+  let hasJsonFiles = false;
+  const isNodePlatform = !!(options && options.platform === 'node');
   const inlineOrigin = Object.create(null);
   const inlineModuleFiles = new Set();
   const htmlScriptGroups = Object.create(null);
@@ -949,6 +1123,11 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
             source: 'css-file',
           });
         }
+        continue;
+      }
+      if (isNodePlatform && /\.json$/i.test(filename) && typeof files[filename] === 'string') {
+        jsonFiles[filename] = files[filename];
+        hasJsonFiles = true;
         continue;
       }
       if (NON_JS_ASSET_RE.test(filename)) continue;
@@ -1177,6 +1356,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
 
   return {
     workingFiles: extracted,
+    jsonFiles: hasJsonFiles ? Object.freeze(jsonFiles) : null,
     inlineOrigin,
     inlineModuleFiles,
     htmlScriptGroups,
@@ -1263,7 +1443,7 @@ function prepareSyncUnits(inputOrTrace, options) {
   );
 }
 
-async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler) {
+async function prepareAnalysis(files, options, trace, assumptions, externalCache, profiler, activeTypeDB) {
   const externalLoader = createExternalLoader(options, externalCache, profiler);
   const moduleScanQueue = [];
   const scannedModuleFiles = new Set();
@@ -1279,6 +1459,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex);
   const {
     workingFiles,
+    jsonFiles,
     inlineOrigin,
     inlineModuleFiles,
     htmlScriptGroups,
@@ -1372,6 +1553,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const { spec, pos: impPos, endPos: impEndPos, isDynamic } = foundSpecs[si];
       if (!spec || isDynamic) continue;
       if (resolveRelativeModulePath(fn, spec, workingFiles, importMap)) continue;
+      if (activeTypeDB && lookupModule(activeTypeDB, spec)) continue;
       const impSite = remapLocation({
         file: fn,
         pos: impPos,
@@ -1461,6 +1643,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
 
   return {
     workingFiles,
+    jsonFiles,
     inlineOrigin,
     htmlDomIndex,
     externalImportSites,

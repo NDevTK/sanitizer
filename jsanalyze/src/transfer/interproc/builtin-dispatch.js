@@ -8,6 +8,9 @@
 
 const D = require('../../domain.js');
 const TDB = require('../../typedb.js');
+const { REASONS } = require('../../assumptions.js');
+const { parseJsonSafe } = require('../../json-safe.js');
+const { resolveRelativeModulePath } = require('../../ir/classes-modules.js');
 const { getFunctionById } = require('../primitives.js');
 const { refineClosureCellIfRead } = require('../../worklist/refine.js');
 const { coalesceSplitsForCaller } = require('./recursion-helpers.js');
@@ -17,6 +20,7 @@ function createBuiltinDispatch(deps, hooks) {
     dbType, unwrapPromiseValue, iteratedElementTypeForValue, evalObjectHasKey,
     markMayThrow, isArrayCell, allocArrayFromValues, applyBuiltinMethodCall,
     resolveProxyChain, propLookupForVariant, cellHasCustomProtoForMeta,
+    writeHeapCell, materializeJsonValue, emitTaintFlow,
   } = deps;
   const { invokeCalleeValue } = hooks;
 
@@ -124,8 +128,172 @@ function createBuiltinDispatch(deps, hooks) {
     return objectToStringTagSingle(state, val, db);
   }
 
+  function cjsDirnameOf(filePath) {
+    const norm = String(filePath || '').replace(/\\/g, '/');
+    const slash = norm.lastIndexOf('/');
+    if (slash < 0) return '.';
+    return slash === 0 ? '/' : norm.slice(0, slash);
+  }
+
+  async function execCjsRequire(ctx, state, instr, fromFile, effArgs, loc) {
+    const specVal = unwrapPromiseValue(effArgs && effArgs.length > 0 ? effArgs[0] : null);
+    let specs = null;
+    if (specVal && specVal.kind === D.V.CONCRETE && typeof specVal.value === 'string') {
+      specs = [specVal.value];
+    } else if (specVal && specVal.kind === D.V.ONE_OF && Array.isArray(specVal.values) &&
+               specVal.values.length > 0 && specVal.values.every(v => typeof v === 'string')) {
+      specs = specVal.values;
+    }
+    if (!specs) {
+      if (ctx.taintEnabled && specVal && specVal.labels && specVal.labels.size > 0) {
+        emitTaintFlow(ctx, {
+          type: 'code',
+          severity: 'critical',
+          prop: 'require',
+          exploit: 'path-traversal',
+        }, loc, specVal, 'CjsRequire');
+      }
+      const a = ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'dynamic require() specifier could not be resolved statically',
+        loc,
+        { affects: 'require' }
+      );
+      return { state, value: D.opaque([a.id], null, loc) };
+    }
+
+    const resolveSingleSpec = async (curState, spec) => {
+      const mod = ctx.module;
+      // 1. Local CommonJS project module (with real Node.js caching & circular require semantics).
+      if (mod && mod._cjsModules && mod._cjsModulesSet) {
+        const targetFile = resolveRelativeModulePath(fromFile, spec, mod._cjsModulesSet, mod._importMap);
+        if (targetFile && mod._cjsModules.has(targetFile)) {
+          const modId = 'cjs_mod:' + targetFile;
+          const expId = 'cjs_exp:' + targetFile;
+          const existingModCell = D.overlayGet(curState.heap, modId);
+          if (existingModCell && existingModCell.fields && existingModCell.fields.exports !== undefined) {
+            return { state: curState, value: existingModCell.fields.exports };
+          }
+          const expRef = D.objectRef(expId, 'Object', loc);
+          const modRef = D.objectRef(modId, 'Object', loc);
+          if (!ctx._multiAllocObjIds.has(expId)) ctx._singletonObjIds.add(expId);
+          if (!ctx._multiAllocObjIds.has(modId)) ctx._singletonObjIds.add(modId);
+          curState = writeHeapCell(curState, expId, Object.freeze({
+            kind: 'Object',
+            fields: Object.freeze(Object.create(null)),
+            typeName: 'Object',
+            origin: loc,
+          }));
+          const modFields = Object.create(null);
+          modFields.exports = expRef;
+          modFields.id = D.concrete(targetFile, 'string', loc);
+          modFields.filename = D.concrete(targetFile, 'string', loc);
+          modFields.loaded = D.concrete(false, 'boolean', loc);
+          curState = writeHeapCell(curState, modId, Object.freeze({
+            kind: 'Object',
+            fields: Object.freeze(modFields),
+            typeName: 'Object',
+            origin: loc,
+          }));
+          if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.set(targetFile, modId);
+
+          const modFn = mod._cjsModules.get(targetFile);
+          const closureVal = D.closure(modFn.id, null, null, loc);
+          const boundReq = D.boundMethod('CjsRequire', targetFile, loc);
+          const dirName = cjsDirnameOf(targetFile);
+          const modArgs = [
+            expRef,
+            boundReq,
+            modRef,
+            D.concrete(targetFile, 'string', loc),
+            D.concrete(dirName, 'string', loc),
+          ];
+          const res = await invokeCalleeValue(ctx, curState, instr, closureVal, expRef, modArgs, loc);
+          let nextState = (res && res.state) ? res.state : curState;
+          const afterModCell = D.overlayGet(nextState.heap, modId);
+          if (afterModCell && afterModCell.fields) {
+            const updatedFields = Object.assign(Object.create(null), afterModCell.fields, {
+              loaded: D.concrete(true, 'boolean', loc),
+            });
+            nextState = writeHeapCell(nextState, modId, Object.freeze(Object.assign({}, afterModCell, {
+              fields: Object.freeze(updatedFields),
+            })));
+            const finalExports = afterModCell.fields.exports !== undefined ? afterModCell.fields.exports : expRef;
+            return { state: nextState, value: finalExports };
+          }
+          return { state: nextState, value: expRef };
+        }
+      }
+
+      // 2. Local JSON project module (`require('./data.json')`).
+      if (mod && mod._cjsJsonFiles) {
+        const jsonFile = resolveRelativeModulePath(
+          fromFile, spec, mod._cjsJsonFiles, mod._importMap, { allowJson: true }
+        );
+        if (jsonFile && typeof mod._cjsJsonFiles[jsonFile] === 'string') {
+          const jsonCacheId = 'cjs_json:' + jsonFile;
+          const cachedCell = D.overlayGet(curState.heap, jsonCacheId);
+          if (cachedCell && cachedCell.fields && cachedCell.fields.v !== undefined) {
+            return { state: curState, value: cachedCell.fields.v };
+          }
+          const parsed = parseJsonSafe(mod._cjsJsonFiles[jsonFile]);
+          if (parsed.ok) {
+            const mat = materializeJsonValue(ctx, curState, instr, parsed.value, null, null, loc);
+            const boxFields = Object.create(null);
+            boxFields.v = mat.value;
+            const nextState = writeHeapCell(mat.state, jsonCacheId, Object.freeze({
+              kind: 'Object',
+              fields: Object.freeze(boxFields),
+              typeName: 'Object',
+              origin: loc,
+            }));
+            if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.set(jsonFile, jsonCacheId);
+            return { state: nextState, value: mat.value };
+          }
+          const a = ctx.assumptions.raise(
+            REASONS.UNIMPLEMENTED,
+            'JSON module `' + jsonFile + '` could not be parsed',
+            loc,
+            { affects: spec }
+          );
+          return { state: curState, value: D.opaque([a.id], null, loc) };
+        }
+      }
+
+      // 3. Declarative platform built-in module in `ctx.typeDB.modules` (`fs`, `node:child_process`, ...).
+      const builtInType = TDB.lookupModule(ctx.typeDB, spec);
+      if (builtInType) {
+        return { state: curState, value: D.opaque([], builtInType, loc) };
+      }
+
+      // 4. Unresolved external CommonJS package.
+      const a = ctx.assumptions.raise(
+        REASONS.EXTERNAL_MODULE,
+        'external CommonJS module `' + spec + '` was not analyzed',
+        loc,
+        { affects: spec }
+      );
+      return { state: curState, value: D.opaque([a.id], null, loc) };
+    };
+
+    if (specs.length === 1) {
+      return await resolveSingleSpec(state, specs[0]);
+    }
+    let joinedState = null;
+    let joinedVal = D.bottom();
+    for (let i = 0; i < specs.length; i++) {
+      const r = await resolveSingleSpec(state, specs[i]);
+      joinedState = joinedState ? D.joinStates(joinedState, r.state, ctx.typeDB) : r.state;
+      joinedVal = D.join(joinedVal, r.value, ctx.typeDB);
+    }
+    return { state: joinedState || state, value: joinedVal };
+  }
+
   async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
     if (!effCallee || effCallee.kind !== D.V.BOUND_METHOD) return null;
+    if (effCallee.ownerType === 'CjsRequire') {
+      return await execCjsRequire(ctx, state, instr, effCallee.methodName || '', effArgs, loc);
+    }
     if (effCallee.namespaceName && effCallee.methodName) {
       const nsRecv = D.opaque([], effCallee.ownerType, loc);
       const nsInstr = {

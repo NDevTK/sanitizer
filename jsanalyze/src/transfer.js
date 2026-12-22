@@ -332,14 +332,20 @@ function applyGetGlobal(ctx, state, instr) {
   if (globalStored) {
     return D.setReg(state, instr.dest, globalStored);
   }
-  // Browser global environment is `Window` (which extends `EventTarget`):
-  // bare calls to Window methods like `addEventListener`, `postMessage`,
-  // `open`, `requestAnimationFrame`, and `queueMicrotask` resolve to the
-  // corresponding TypeDB method descriptor.
-  if (db && dbType(db, 'Window')) {
-    const winMethod = TDB.lookupMethod(db, 'Window', instr.name);
-    if (winMethod) {
-      return D.setReg(state, instr.dest, D.boundMethod('Window', instr.name, loc));
+  if (ctx.module && ctx.module._cjsModules && instr.name === 'require') {
+    return D.setReg(state, instr.dest, D.boundMethod('CjsRequire', ctx.module.name || '', loc));
+  }
+  // Browser global environment is `Window` (which extends `EventTarget`);
+  // opt-in Node.js global environment is `NodeGlobal`. Bare calls to methods
+  // declared on the active global object resolve to their TypeDB descriptors.
+  if (db) {
+    const globalObjType = dbType(db, 'Window') ? 'Window'
+      : (dbType(db, 'NodeGlobal') ? 'NodeGlobal' : null);
+    if (globalObjType) {
+      const globalMethod = TDB.lookupMethod(db, globalObjType, instr.name);
+      if (globalMethod) {
+        return D.setReg(state, instr.dest, D.boundMethod(globalObjType, instr.name, loc));
+      }
     }
   }
   // A bare global the TypeDB names as the page's own origin (`origin`,
@@ -357,7 +363,8 @@ function applyGetGlobal(ctx, state, instr) {
   // in the page explicitly assigned them on `window` (checked above). Returning
   // `undefined` avoids walking dead CommonJS/AMD UMD branches in browser bundles.
   const domIdx = ctx.htmlDomIndex;
-  if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
+  if (!(ctx.module && ctx.module._cjsModules) &&
+      domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
       (instr.name === 'module' || instr.name === 'exports' || instr.name === 'define') &&
       !(domIdx.byId && domIdx.byId.has(instr.name)) &&
       !(domIdx.byName && domIdx.byName.has(instr.name))) {
@@ -1196,6 +1203,12 @@ function applyOpaqueInstr(ctx, state, instr) {
       return D.setReg(state, instr.dest, fb);
     }
   }
+  if (instr.moduleSpecifier && ctx.typeDB) {
+    const modType = TDB.lookupModule(ctx.typeDB, instr.moduleSpecifier);
+    if (modType) {
+      return D.setReg(state, instr.dest, D.opaque([], modType, loc));
+    }
+  }
   const a = ctx.assumptions.raise(
     instr.reason || REASONS.UNIMPLEMENTED,
     instr.details || 'opaque value introduced by IR builder',
@@ -1415,7 +1428,7 @@ const {
   'propLookupForVariant', 'writeHeapMeta',
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
-  'applyOpaqueCallArgEffects',
+  'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow',
 ])));
 
 const {

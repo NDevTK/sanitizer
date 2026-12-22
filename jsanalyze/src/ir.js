@@ -55,6 +55,7 @@ const {
   applyImportMap,
   resolveRelativeModulePath,
   preRegisterEsModules,
+  createHoistedFunctionShell,
   enqueueFunctionBody,
   createClassesModules,
 } = require('./ir/classes-modules.js');
@@ -202,31 +203,115 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   // (var, let, const, class, function) share a single hoisted
   // top-level scope for classic scripts, or isolated per-module
   // frames with explicit import/export wiring for ES modules.
+  const isCjsGroup = !!opts.isCjsModuleGroup;
   const parsedFiles = [];
   for (const fname of orderedNames) {
     const src = files[fname];
     if (src == null) continue;
-    const isEsMod = !!opts.isEsModuleGroup || isMjsFilename(fname);
+    const isEsMod = !isCjsGroup && (!!opts.isEsModuleGroup || isMjsFilename(fname));
     const ast = parseModule(src, fname, { sourceType: isEsMod ? 'module' : 'script' });
-    parsedFiles.push({ fname, ast });
+    if (isCjsGroup) {
+      const zeroLoc = { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } };
+      const wrapperNode = {
+        type: 'FunctionExpression',
+        id: null,
+        params: ['exports', 'require', 'module', '__filename', '__dirname'].map(name => ({
+          type: 'Identifier',
+          name,
+          start: 0,
+          end: 0,
+          loc: zeroLoc,
+        })),
+        body: {
+          type: 'BlockStatement',
+          body: ast.body,
+          start: ast.start,
+          end: ast.end,
+          loc: ast.loc,
+        },
+        async: false,
+        generator: false,
+        start: ast.start,
+        end: ast.end,
+        loc: ast.loc,
+      };
+      const syntheticProg = {
+        type: 'Program',
+        body: [{ type: 'ExpressionStatement', expression: wrapperNode, start: ast.start, end: ast.end, loc: ast.loc }],
+        start: ast.start,
+        end: ast.end,
+        loc: ast.loc,
+      };
+      parsedFiles.push({ fname, ast, wrapperNode, syntheticProg });
+    } else {
+      parsedFiles.push({ fname, ast });
+    }
   }
+  const analysisAsts = isCjsGroup ? parsedFiles.map(pf => pf.syntheticProg) : parsedFiles.map(pf => pf.ast);
   // [engine-model E11] `eval("…")` / `setTimeout("…")` / `Function("…")` of a string literal is code.
-  module._inlinedCodeSites = inlineLiteralCode(parsedFiles.map(pf => pf.ast), {
+  module._inlinedCodeSites = inlineLiteralCode(analysisAsts, {
     enabled: opts.inlineLiterals !== false,
     stats: opts.inlineStats || null,
   });
-  // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
-  if (!opts.isEsModuleGroup) {
-    module._globalVarNames = aliasGlobalObjectVars(parsedFiles.map(pf => pf.ast));
+  // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations
+  // (classic browser scripts only — ES modules and CommonJS modules are file-scoped).
+  if (!opts.isEsModuleGroup && !isCjsGroup) {
+    module._globalVarNames = aliasGlobalObjectVars(analysisAsts);
   }
   const scopeFacts = analyzeScopes(
-    parsedFiles.map(pf => pf.ast), topScopeKey, !!opts.isEsModuleGroup
+    analysisAsts, topScopeKey, !!opts.isEsModuleGroup
   );
   ctx._boxedByScope = scopeFacts.boxedByScope;
   ctx._argumentsInfo = scopeFacts.argumentsInfo;
 
   ctx._work = [];
-  if (opts.isEsModuleGroup) {
+  if (isCjsGroup) {
+    module._cjsModules = new Map();
+    module._cjsModulesSet = new Set();
+    module._cjsJsonFiles = opts.jsonFiles || null;
+    const savedFilename = ctx.filename;
+    for (let fi = 0; fi < parsedFiles.length; fi++) {
+      const { fname, ast, wrapperNode } = parsedFiles[fi];
+      ctx.filename = fname;
+      const shell = createHoistedFunctionShell(ctx, wrapperNode, locFromNode(ast, fname));
+      shell.fn.name = '<cjs:' + fname + '>';
+      module._cjsModules.set(fname, shell.fn);
+      module._cjsModulesSet.add(fname);
+      enqueueFunctionBody(ctx, shell.fn, wrapperNode);
+      drainWork(ctx);
+    }
+    ctx.filename = savedFilename;
+    const entries = (Array.isArray(opts.entries) && opts.entries.length > 0)
+      ? opts.entries.filter(e => module._cjsModules.has(e))
+      : (parsedFiles.length > 0 ? [parsedFiles[0].fname] : []);
+    module._cjsEntries = entries;
+    if (entries.length > 0) {
+      const reqReg = newRegister(module);
+      emit(module, ctx.currentBlock, {
+        op: OP.GET_GLOBAL,
+        dest: reqReg,
+        name: 'require',
+      }, null);
+      for (let ei = 0; ei < entries.length; ei++) {
+        const entryFile = entries[ei];
+        const entryLoc = { file: entryFile, line: 1, col: 0, pos: 0, endPos: 0 };
+        const specReg = newRegister(module);
+        emit(module, ctx.currentBlock, {
+          op: OP.CONST,
+          dest: specReg,
+          value: entryFile,
+        }, entryLoc);
+        const resReg = newRegister(module);
+        emit(module, ctx.currentBlock, {
+          op: OP.CALL,
+          dest: resReg,
+          callee: reqReg,
+          args: [specReg],
+          calleeName: 'require',
+        }, entryLoc);
+      }
+    }
+  } else if (opts.isEsModuleGroup) {
     preRegisterEsModules(ctx, parsedFiles);
     for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
       const { fname, ast } = parsedFiles[fi];
@@ -237,14 +322,15 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       }
       ctx._work.push({ kind: 'module_enter', fname, bodyNodes: ast.body, astNode: ast });
     }
+    drainWork(ctx);
   } else {
     for (let fi = parsedFiles.length - 1; fi >= 0; fi--) {
       const { fname, ast } = parsedFiles[fi];
       ctx._work.push({ kind: 'script_enter', filename: fname, bodyNodes: ast.body });
     }
     ctx._work.push({ kind: 'hoist_project_decls', parsedFiles });
+    drainWork(ctx);
   }
-  drainWork(ctx);
 
   if (ctx.fn) {
     recordFinalSlotRegs(ctx.fn, ctx.scope);
