@@ -20,9 +20,15 @@ const {
   mergeRecPassObs,
 } = require('./recursion-helpers.js');
 
+const {
+  renameValFormulas,
+  renamePatchFormulas,
+  renameFieldPatchFormulas,
+} = require('./alpha-canon.js');
+
 function lookupCallSummary(args) {
   let {
-    callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cacheHit, calleeFn, calleeResult, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, entryDynCellChecks, epochKey, exactFlowOk, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, hitAlphaCanon, hitKind, instr, isAlphaHit, isFpHit, isStructHit, loc, matchSlotReadSnap, missDetail, missReason, needDynDetail, needGuardDetail, needHeapDetail, needPassDetail, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, renameFieldPatchFormulas, renamePatchFormulas, renameValFormulas, siteCacheKey, state, structCanon, trackMiss
+    callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cacheHit, calleeFn, calleeResult, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, entryDynCellChecks, epochKey, exactFlowOk, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, hitAlphaCanon, hitKind, instr, isAlphaHit, isFpHit, isStructHit, loc, matchSlotReadSnap, missDetail, missReason, needDynDetail, needGuardDetail, needHeapDetail, needPassDetail, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state, trackMiss
   } = args;
   if (cacheAllowed && !dynIdxBypassCache) {
     if (trackMiss && calleeFn._summaryCache.size === 0) missReason = 'cold';
@@ -707,28 +713,28 @@ function lookupCallSummary(args) {
         revMap.set('$ALPHA_' + ai + '$', hitAlphaCanon.idxToSym[ai]);
       }
       const nextRet = calleeResult.alphaRetRenamed
-        ? renameValFormulas(calleeResult.returnValue, revMap)
+        ? renameValFormulas(calleeResult.returnValue, revMap, false, ctx.typeDB)
         : calleeResult.returnValue;
       const nextWP = calleeResult.alphaPatchRenamed
-        ? renamePatchFormulas(calleeResult.writtenPatch, revMap)
+        ? renamePatchFormulas(calleeResult.writtenPatch, revMap, ctx.typeDB)
         : calleeResult.writtenPatch;
       const nextWFP = calleeResult.alphaPatchRenamed
-        ? renameFieldPatchFormulas(calleeResult.writtenFieldPatch, revMap)
+        ? renameFieldPatchFormulas(calleeResult.writtenFieldPatch, revMap, ctx.typeDB)
         : calleeResult.writtenFieldPatch;
       let nextSplits = calleeResult.splitSummaries;
       if ((calleeResult.alphaSplitRenamed || calleeResult.alphaPatchRenamed) && Array.isArray(calleeResult.splitSummaries)) {
         nextSplits = calleeResult.splitSummaries.map((sb) => {
           let nextPn = sb.paramNarrowings;
           if (calleeResult.alphaSplitRenamed && Array.isArray(sb.paramNarrowings)) {
-            nextPn = sb.paramNarrowings.map(pn => ({ pi: pn.pi, val: renameValFormulas(pn.val, revMap) }));
+            nextPn = sb.paramNarrowings.map(pn => ({ pi: pn.pi, val: renameValFormulas(pn.val, revMap, false, ctx.typeDB) }));
           }
           return Object.assign({}, sb, {
-            value: calleeResult.alphaSplitRenamed ? renameValFormulas(sb.value, revMap) : sb.value,
-            param0: (calleeResult.alphaSplitRenamed && sb.param0) ? renameValFormulas(sb.param0, revMap) : sb.param0,
+            value: calleeResult.alphaSplitRenamed ? renameValFormulas(sb.value, revMap, false, ctx.typeDB) : sb.value,
+            param0: (calleeResult.alphaSplitRenamed && sb.param0) ? renameValFormulas(sb.param0, revMap, false, ctx.typeDB) : sb.param0,
             pathDelta: (calleeResult.alphaSplitRenamed && sb.pathDelta) ? SMT.renameSymbols(sb.pathDelta, revMap) : sb.pathDelta,
             paramNarrowings: nextPn,
-            writtenPatch: calleeResult.alphaPatchRenamed ? renamePatchFormulas(sb.writtenPatch, revMap) : sb.writtenPatch,
-            writtenFieldPatch: calleeResult.alphaPatchRenamed ? renameFieldPatchFormulas(sb.writtenFieldPatch, revMap) : sb.writtenFieldPatch,
+            writtenPatch: calleeResult.alphaPatchRenamed ? renamePatchFormulas(sb.writtenPatch, revMap, ctx.typeDB) : sb.writtenPatch,
+            writtenFieldPatch: calleeResult.alphaPatchRenamed ? renameFieldPatchFormulas(sb.writtenFieldPatch, revMap, ctx.typeDB) : sb.writtenFieldPatch,
           });
         });
       }
@@ -774,9 +780,10 @@ function lookupCallSummary(args) {
         }
         for (let fi = 0; fi < fieldNames.length; fi++) fset.add(fieldNames[fi]);
       };
-      if (isStructHit && structCanon) {
-        for (let ci = 0; ci < structCanon.canonOids.length; ci++) {
-          markParentFull(structCanon.canonOids[ci]);
+      const hitStructCanon = isStructHit ? getStructCanon() : null;
+      if (isStructHit && hitStructCanon) {
+        for (let ci = 0; ci < hitStructCanon.canonOids.length; ci++) {
+          markParentFull(hitStructCanon.canonOids[ci]);
         }
         const os = calleeResult.otherReadSnap;
         if (os) {

@@ -19,9 +19,15 @@ const {
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
 
+const {
+  renameValFormulas,
+  renamePatchFormulas,
+  renameFieldPatchFormulas,
+} = require('./alpha-canon.js');
+
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, renameFieldPatchFormulas, renamePatchFormulas, renameValFormulas, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   } = args;
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && !exitDynBlocksCache && calleeResult && calleeResult.exitState && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const rawExitHeapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ||
@@ -1192,24 +1198,24 @@ function storeCallSummary(args) {
         for (let ai = 0; ai < ac.idxToSym.length; ai++) {
           fwdMap.set(ac.idxToSym[ai], '$ALPHA_' + ai + '$');
         }
-        if (retStatus === 1) nextRet = renameValFormulas(cacheEntry.returnValue, fwdMap);
+        if (retStatus === 1) nextRet = renameValFormulas(cacheEntry.returnValue, fwdMap, false, ctx.typeDB);
         if (patchNeedRename) {
-          nextWP = renamePatchFormulas(cacheEntry.writtenPatch, fwdMap);
-          nextWFP = renameFieldPatchFormulas(cacheEntry.writtenFieldPatch, fwdMap);
+          nextWP = renamePatchFormulas(cacheEntry.writtenPatch, fwdMap, ctx.typeDB);
+          nextWFP = renameFieldPatchFormulas(cacheEntry.writtenFieldPatch, fwdMap, ctx.typeDB);
         }
         if ((splitNeedRename || patchNeedRename) && Array.isArray(cacheEntry.splitSummaries)) {
           nextSplits = cacheEntry.splitSummaries.map((sb) => {
             let nextPn = sb.paramNarrowings;
             if (splitNeedRename && Array.isArray(sb.paramNarrowings)) {
-              nextPn = sb.paramNarrowings.map(pn => ({ pi: pn.pi, val: renameValFormulas(pn.val, fwdMap) }));
+              nextPn = sb.paramNarrowings.map(pn => ({ pi: pn.pi, val: renameValFormulas(pn.val, fwdMap, false, ctx.typeDB) }));
             }
             return Object.assign({}, sb, {
-              value: splitNeedRename ? renameValFormulas(sb.value, fwdMap) : sb.value,
-              param0: (splitNeedRename && sb.param0) ? renameValFormulas(sb.param0, fwdMap) : sb.param0,
+              value: splitNeedRename ? renameValFormulas(sb.value, fwdMap, false, ctx.typeDB) : sb.value,
+              param0: (splitNeedRename && sb.param0) ? renameValFormulas(sb.param0, fwdMap, false, ctx.typeDB) : sb.param0,
               pathDelta: (splitNeedRename && sb.pathDelta) ? SMT.renameSymbols(sb.pathDelta, fwdMap) : sb.pathDelta,
               paramNarrowings: nextPn,
-              writtenPatch: patchNeedRename ? renamePatchFormulas(sb.writtenPatch, fwdMap) : sb.writtenPatch,
-              writtenFieldPatch: patchNeedRename ? renameFieldPatchFormulas(sb.writtenFieldPatch, fwdMap) : sb.writtenFieldPatch,
+              writtenPatch: patchNeedRename ? renamePatchFormulas(sb.writtenPatch, fwdMap, ctx.typeDB) : sb.writtenPatch,
+              writtenFieldPatch: patchNeedRename ? renameFieldPatchFormulas(sb.writtenFieldPatch, fwdMap, ctx.typeDB) : sb.writtenFieldPatch,
             });
           });
         }

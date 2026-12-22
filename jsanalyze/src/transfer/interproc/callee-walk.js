@@ -1,0 +1,1250 @@
+// transfer/interproc/callee-walk.js — cache-miss callee worklist walk,
+// Tarski recursive fixpoint iteration, heap-delta/stack-GC extraction,
+// exit-split computation, and summary cache storage.
+//
+// Strictly iterative; zero catch clauses; zero circular requires.
+
+'use strict';
+
+const D = require('../../domain.js');
+const {
+  attachParamValId,
+  cloneRecPassObs,
+  createRecPassObs,
+  getOrCreateSccObs,
+  mergeRecPassObs,
+  recSummarySubsumes,
+  recordRecPassObservation,
+  remapHeapDeltaKeyOwners,
+  remapValIdInHeapKeys,
+  remapValIdInVal,
+  remapValKeyOwners,
+  resolveEffectiveHeadRf,
+  rollbackCtxForRecPass,
+  shouldMintParamValId,
+  snapshotAncestorRecCutoffs,
+  snapshotCtxForRecPass,
+  widenRecSummary,
+} = require('./recursion-helpers.js');
+const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/context.js');
+const { computeFreshExitSplits } = require('./exit-splits.js');
+const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
+const { projectPathKeyForSyms, rebindDynIdx } = require('./alpha-canon.js');
+const { storeCallSummary } = require('./summary-store.js');
+
+async function runCalleeWalkAndFixpoint(args) {
+  let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, dynIdxBypassCache, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
+  const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
+  const calleeSlotReadLog = (cacheAllowed || parentSlotReadLog) ? new Set() : null;
+  // An arrow function has no `this` of its own: one that reads
+  // `this` directly (rather than through its host's lexical
+  // register) sits at the top level, where `this` is the global.
+  const calleeReadLog = (cacheAllowed || parentReadLog !== undefined) ? D.createReadLog() : null;
+  if (calleeReadLog) {
+    calleeInit = D.withHeap(calleeInit, D.overlayWithReadLog(rawPreCallHeap, calleeReadLog));
+  }
+  const calleeCalledFns = new Set();
+  const calleeRootHeapUsedFns = new Set();
+  const framePatch = {
+    _activeForInKey: null,
+    _currentThisValue: calleeFn.isArrow ? null : (thisValue || null),
+    _currentNewTarget: callNewTarget,
+    _liveSlots: mergedLiveSlots,
+    _slotReadLog: calleeSlotReadLog,
+    _branchTestSyms: new Set(),
+    _calleeCalledFns: calleeCalledFns,
+    _ancRootHeapUsedFns: calleeRootHeapUsedFns,
+    _envCells: nextEnvCells,
+    _currentEffectiveArgs: effectiveArgs,
+    _frameArgsIds: null,
+    _currentRestEntry: restEntryObjId ? { objId: restEntryObjId, cell: restEntryCell } : null,
+    _sameValRegPairs: calleeSameValPairs,
+    _deadGcObjIds: null,
+    _stackAllocObjIds: null,
+    _frameShrunkArrLength: false,
+    _lenReadShrinkEpoch: null,
+  };
+  const calleeBranchSyms = framePatch._branchTestSyms;
+  if (calleeFn.isGenerator) framePatch._currentGeneratorYields = genYieldBag;
+  const ownRecFixpoint = recursionFrame.recFixpoint;
+  const ancestorRecFrame = existingRecRoot;
+  let ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
+  const recPassSnap = ownRecFixpoint ? snapshotCtxForRecPass(ctx) : null;
+  const snapshotCtxSideEffects = () => {
+    let pwLens = null;
+    if (ctx._protoWrites && ctx._protoWrites.size > 0) {
+      pwLens = new Map();
+      for (const [k, arr] of ctx._protoWrites) pwLens.set(k, arr ? arr.length : 0);
+    }
+    return {
+      bpTouched: !!ctx._builtinProtoTouched,
+      opaqueMeta: !!ctx._opaqueMetaMutated,
+      opaqueNonEnum: !!ctx._opaqueNonEnumMutated,
+      opaqueToStringTag: !!ctx._opaqueToStringTagMutated,
+      opaqueArrayNonIdx: !!ctx._opaqueArrayNonIdxMutated,
+      opaqueArraySparse: !!ctx._opaqueArraySparseMutated,
+      opaqueJsonProp: !!ctx._opaqueJsonPropMutated,
+      opaqueJsonTree: !!ctx._opaqueJsonTreeMutated,
+      opaqueJsonOrProto: !!ctx._opaqueJsonOrProtoMutated,
+      jsonEscIds: ctx._jsonEscapedObjIds && ctx._jsonEscapedObjIds.size > 0 ? new Set(ctx._jsonEscapedObjIds) : null,
+      jsonProtoEscIds: ctx._jsonOrProtoEscapedObjIds && ctx._jsonOrProtoEscapedObjIds.size > 0 ? new Set(ctx._jsonOrProtoEscapedObjIds) : null,
+      pwLens,
+    };
+  };
+  let sideEffBefore = snapshotCtxSideEffects();
+  let flowsBefore = ctx._flowEmitCount || 0;
+  let flowsChangedBefore = ctx._flowChangedCount || 0;
+  let taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
+  let innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
+  let cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+  let pathObsBefore = ctx._pathObsSeq || 0;
+  let pathPrunedBefore = ctx._pathPrunedSeq || 0;
+  let sinkObsBefore = ctx._sinkObsSeq || 0;
+  let calleeFreshArgsIds = null;
+  let calleeHitEntryDynIdx = false;
+  const runCalleeWalk = async (isSpecPass1) => {
+    const savedCallFrame = pushFrameEnv(ctx, framePatch);
+    const savedEntryDynKeys = ctx._entryDynIdxKeys;
+    const savedEntryDynHit = ctx._entryDynIdxHit;
+    ctx._entryDynIdxKeys = entryDynKeys;
+    ctx._entryDynIdxHit = false;
+    calleeHitEntryDynIdx = false;
+    if (isSpecPass1) ctx._inRecPass1 = (ctx._inRecPass1 || 0) + 1;
+    let pushedSregKeys = null;
+    let mintedVid = false;
+    let savedValIdBaseHeap = ctx._valIdBaseHeap;
+    if (!ctx._callerRegsStack) ctx._callerRegsStack = [];
+    ctx._callerRegsStack.push({ regs: state.regs, thisVal: thisValue, args: effectiveArgs });
+    try {
+      const analyse = getAnalyseFunction(ctx);
+      let mintParamIndices = null;
+      if (!calleeFn.usesArguments && !calleeFn.hasDirectEval &&
+          !calleeFn.isGenerator && !calleeFn.isAsync &&
+          Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+        for (let pi = 0; pi < calleeFn.params.length; pi++) {
+          if (pi === calleeFn.restParamIndex || isArgDeadForRec(pi)) continue;
+          const pReg = calleeFn.params[pi];
+          if (pReg == null) continue;
+          if (shouldMintParamValId(D.getReg(calleeInit, pReg))) {
+            if (!mintParamIndices) mintParamIndices = [];
+            mintParamIndices.push(pi);
+          }
+        }
+      }
+      const needPreAct = !!(((entryKeyOwnerRel || entryParamSregBindings) && Array.isArray(calleeFn.params)) || mintParamIndices);
+      let res;
+      let mintedVidPrefix = null;
+      let walkBaseHeap = null;
+      if (needPreAct) {
+        const preActId = ++ctx._fnActSeq;
+        if (entryParamSregBindings && entryParamSregBindings.length > 0) {
+          if (!ctx._fnParamSregMap) ctx._fnParamSregMap = new Map();
+          pushedSregKeys = [];
+          const sPrefix = 'sreg:' + calleeFn.id + '#' + preActId + ':';
+          for (let bi = 0; bi < entryParamSregBindings.length; bi++) {
+            const [pReg, callerSTok] = entryParamSregBindings[bi];
+            const k = sPrefix + pReg;
+            ctx._fnParamSregMap.set(k, callerSTok);
+            pushedSregKeys.push(k);
+          }
+        }
+        let walkInit = calleeInit;
+        if (entryKeyOwnerRel) {
+          const entryTokMap = new Map();
+          for (const [cTok, pis] of entryKeyOwnerRel.tokToParamIndices) {
+            const reps = [cTok];
+            for (let k = 0; k < pis.length; k++) {
+              const pReg = calleeFn.params[pis[k]];
+              if (pReg != null) reps.push('reg:' + calleeFn.id + '#' + preActId + ':' + pReg);
+            }
+            entryTokMap.set(cTok, reps);
+          }
+          if (entryKeyOwnerRel.inBTokToParamIndices) {
+            for (const [ibTok, pis] of entryKeyOwnerRel.inBTokToParamIndices) {
+              const reps = [ibTok];
+              for (let k = 0; k < pis.length; k++) {
+                const pReg = calleeFn.params[pis[k]];
+                if (pReg != null) reps.push('sreg:' + calleeFn.id + '#' + preActId + ':' + pReg);
+              }
+              entryTokMap.set(ibTok, reps);
+            }
+          }
+          const entrySeOpt = { keepEpoch: (ctx && ctx._arrShrinkEpoch) || 0 };
+          for (let i = 0; i < entryKeyOwnerRel.argIndices.length; i++) {
+            const ai = entryKeyOwnerRel.argIndices[i];
+            const pReg = calleeFn.params[ai];
+            if (pReg == null) continue;
+            const curV = D.getReg(walkInit, pReg);
+            const nextV = remapValKeyOwners(curV, entryTokMap, null, null, entrySeOpt);
+            if (nextV !== curV) walkInit = D.refineReg(walkInit, pReg, nextV);
+          }
+        }
+        if (mintParamIndices && mintParamIndices.length > 0) {
+          mintedVidPrefix = 'vid:' + preActId + ':';
+          for (let mi = 0; mi < mintParamIndices.length; mi++) {
+            const pi = mintParamIndices[mi];
+            const pReg = calleeFn.params[pi];
+            const curV = D.getReg(walkInit, pReg);
+            const nextV = attachParamValId(curV, mintedVidPrefix + pi);
+            if (nextV !== curV) walkInit = D.refineReg(walkInit, pReg, nextV);
+          }
+          walkBaseHeap = D.overlayWithoutReadLog(walkInit.heap);
+          if (ctx._liveValIdCount === 0) ctx._valIdBaseHeap = walkBaseHeap;
+          ctx._liveValIdCount++;
+          mintedVid = true;
+        }
+        res = await analyse(ctx.module, calleeFn, walkInit, ctx, { actId: preActId });
+      } else {
+        res = await analyse(ctx.module, calleeFn, calleeInit, ctx);
+      }
+      if (mintedVidPrefix && res) {
+        const stripHeap = (h) => {
+          if (!h) return h;
+          const rl = h._readLog;
+          const raw = D.overlayWithoutReadLog(h);
+          if (!raw || raw === walkBaseHeap) return h;
+          const dk = D.overlaysDelta(walkBaseHeap, raw).keys;
+          if (!dk || dk.size === 0) return h;
+          const nextRaw = remapValIdInHeapKeys(raw, dk, null, mintedVidPrefix);
+          if (nextRaw === raw) return h;
+          return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
+        };
+        const stripDynIdx = (di) => {
+          if (!di) return di;
+          let out = null;
+          for (const dk in di) {
+            const e = di[dk];
+            if (!e || !e.val) continue;
+            const nv = remapValIdInVal(e.val, null, mintedVidPrefix);
+            if (nv !== e.val) {
+              if (!out) out = Object.assign(Object.create(null), di);
+              out[dk] = Object.freeze(Object.assign({}, e, { val: nv }));
+            }
+          }
+          return out ? Object.freeze(out) : di;
+        };
+        const stripExitState = (st) => {
+          if (!st) return st;
+          let cur = st;
+          const origDynIdx = cur.dynIdx;
+          if (cur.heap) {
+            const nH = stripHeap(cur.heap);
+            if (nH !== cur.heap) cur = D.withHeap(cur, nH);
+          }
+          if (calleeFn.params && calleeFn.params.length > 0) {
+            for (let pi = 0; pi < calleeFn.params.length; pi++) {
+              const pr = calleeFn.params[pi];
+              const pv = D.getReg(cur, pr);
+              if (!pv) continue;
+              const npv = remapValIdInVal(pv, null, mintedVidPrefix);
+              if (npv !== pv) cur = D.setReg(cur, pr, npv);
+            }
+          }
+          if (calleeFn._finalSlotRegs) {
+            for (const sk in calleeFn._finalSlotRegs) {
+              const sr = calleeFn._finalSlotRegs[sk];
+              const sv = D.getReg(cur, sr);
+              if (!sv) continue;
+              const nsv = remapValIdInVal(sv, null, mintedVidPrefix);
+              if (nsv !== sv) cur = D.setReg(cur, sr, nsv);
+            }
+          }
+          if (origDynIdx) {
+            const ndi = stripDynIdx(origDynIdx);
+            if (ndi !== cur.dynIdx) cur = Object.freeze(Object.assign({}, cur, { dynIdx: ndi }));
+          }
+          return cur;
+        };
+        let patched = null;
+        const nRet = remapValIdInVal(res.returnValue, null, mintedVidPrefix);
+        if (nRet !== res.returnValue) patched = Object.assign({}, res, { returnValue: nRet });
+        if (res.thrownValue) {
+          const nThr = remapValIdInVal(res.thrownValue, null, mintedVidPrefix);
+          if (nThr !== res.thrownValue) {
+            patched = patched || Object.assign({}, res);
+            patched.thrownValue = nThr;
+          }
+        }
+        if (res.exitState) {
+          const nES = stripExitState(res.exitState);
+          if (nES !== res.exitState) {
+            patched = patched || Object.assign({}, res);
+            patched.exitState = nES;
+          }
+        }
+        if (res.thrownState && res.thrownState.heap) {
+          const nTH = stripHeap(res.thrownState.heap);
+          if (nTH !== res.thrownState.heap) {
+            patched = patched || Object.assign({}, res);
+            patched.thrownState = D.withHeap(res.thrownState, nTH);
+          }
+        }
+        if (Array.isArray(res.exitVariants) && res.exitVariants.length > 0) {
+          let nEvs = null;
+          for (let vi = 0; vi < res.exitVariants.length; vi++) {
+            const ev = res.exitVariants[vi];
+            if (!ev) continue;
+            const nEv = stripExitState(ev);
+            if (nEv !== ev) {
+              if (!nEvs) nEvs = res.exitVariants.slice();
+              nEvs[vi] = nEv;
+            }
+          }
+          if (nEvs) {
+            patched = patched || Object.assign({}, res);
+            patched.exitVariants = nEvs;
+          }
+        }
+        if (Array.isArray(res.exitVariantReturns) && res.exitVariantReturns.length > 0) {
+          let nEvR = null;
+          for (let vi = 0; vi < res.exitVariantReturns.length; vi++) {
+            const rv = res.exitVariantReturns[vi];
+            const nrv = remapValIdInVal(rv, null, mintedVidPrefix);
+            if (nrv !== rv) {
+              if (!nEvR) nEvR = res.exitVariantReturns.slice();
+              nEvR[vi] = nrv;
+            }
+          }
+          if (nEvR) {
+            patched = patched || Object.assign({}, res);
+            patched.exitVariantReturns = nEvR;
+          }
+        }
+        if (patched) res = patched;
+      }
+      return res;
+    } finally {
+      if (mintedVid) {
+        ctx._liveValIdCount = Math.max(0, (ctx._liveValIdCount || 1) - 1);
+        if (ctx._liveValIdCount === 0) ctx._valIdBaseHeap = null;
+        else ctx._valIdBaseHeap = savedValIdBaseHeap;
+      }
+      ctx._callerRegsStack.pop();
+      if (pushedSregKeys && ctx._fnParamSregMap) {
+        for (let bi = 0; bi < pushedSregKeys.length; bi++) {
+          ctx._fnParamSregMap.delete(pushedSregKeys[bi]);
+        }
+      }
+      const usedDeadGc = ctx._deadGcObjIds;
+      calleeDeadGcObjIds = (usedDeadGc && usedDeadGc.size > 0) ? Array.from(usedDeadGc) : null;
+      const usedStackAlloc = ctx._stackAllocObjIds;
+      calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
+      if (ctx._frameShrunkArrLength) calleeShrunkArrLength = true;
+      calleeHitEntryDynIdx = !!ctx._entryDynIdxHit;
+      ctx._entryDynIdxKeys = savedEntryDynKeys;
+      ctx._entryDynIdxHit = savedEntryDynHit || (calleeHitEntryDynIdx && !!savedEntryDynKeys);
+      calleeFreshArgsIds = ctx._frameArgsIds ? ctx._frameArgsIds.slice() : null;
+      if (isSpecPass1) ctx._inRecPass1 = Math.max(0, (ctx._inRecPass1 || 1) - 1);
+      popFrameEnv(ctx, savedCallFrame);
+      if (calleeShrunkArrLength) ctx._frameShrunkArrLength = true;
+      if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
+        if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
+        for (let di = 0; di < calleeDeadGcObjIds.length; di++) {
+          ctx._deadGcObjIds.add(calleeDeadGcObjIds[di]);
+        }
+      }
+      if (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0) {
+        if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+        for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
+          ctx._stackAllocObjIds.add(calleeStackAllocObjIds[si]);
+        }
+      }
+    }
+  };
+  const hasAncestorInPass1Cutoff = () => {
+    if (!Array.isArray(state.callStack)) return false;
+    for (let ci = 0; ci < state.callStack.length; ci++) {
+      const fr = state.callStack[ci];
+      if (fr && fr.recFixpoint && !fr.recFixpoint.delegatedTo &&
+          fr.recFixpoint.pass === 1 && fr.recFixpoint.cutoffHit &&
+          (fr.recFixpoint.cutoffUsedRet || fr.recFixpoint.cutoffUsedArgObj)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  calleeResult = await runCalleeWalk(!!ownRecFixpoint);
+  let deferredOwnRecFixpoint = false;
+  if (ownRecFixpoint && ownRecFixpoint.delegatedTo) {
+    const targetHead = resolveEffectiveHeadRf(ownRecFixpoint);
+    if (targetHead && calleeResult) {
+      const mKey = ownRecFixpoint.delegatedMemberKey || recMemberKey;
+      const delExitHeap = calleeResult.exitState
+        ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
+        : null;
+      const mObs = getOrCreateSccObs(targetHead, mKey);
+      recordRecPassObservation(
+        mObs, rawPreCallHeap, delExitHeap,
+        thisValue, effectiveArgs, calleeResult.returnValue,
+        !!calleeResult.alwaysThrows, ctx.typeDB
+      );
+      if (ownRecFixpoint.obs) mergeRecPassObs(mObs, ownRecFixpoint.obs, ctx.typeDB);
+      targetHead.obsCount = (targetHead.obsCount || 0) + 1;
+    }
+  } else if (ownRecFixpoint && ownRecFixpoint.cutoffHit &&
+      (ownRecFixpoint.cutoffUsedRet || ownRecFixpoint.cutoffUsedArgObj)) {
+    if (hasAncestorInPass1Cutoff()) {
+      deferredOwnRecFixpoint = true;
+    } else {
+    const p1ExitHeap = (calleeResult && calleeResult.exitState)
+      ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
+      : null;
+    recordRecPassObservation(
+      ownRecFixpoint.obs, rawPreCallHeap, p1ExitHeap,
+      thisValue, effectiveArgs,
+      calleeResult ? calleeResult.returnValue : null,
+      !!(calleeResult && calleeResult.alwaysThrows), ctx.typeDB
+    );
+    let p1Unsafe = !!ownRecFixpoint.obs.unsafeMeta;
+    if (!p1Unsafe && ownRecFixpoint.sccObs && ownRecFixpoint.sccObs.size > 0) {
+      for (const [, mObs] of ownRecFixpoint.sccObs) {
+        if (mObs && mObs.unsafeMeta) { p1Unsafe = true; break; }
+      }
+    }
+    if (p1Unsafe) {
+      if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 1, false, 'unsafeMeta');
+      ownRecFixpoint.pass = 6;
+    } else {
+      ownRecFixpoint.summary = ownRecFixpoint.obs;
+      if (ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) {
+        const nextSccSums = new Map();
+        if (ownRecFixpoint.sccObs) {
+          for (const [mk, mObs] of ownRecFixpoint.sccObs) nextSccSums.set(mk, mObs);
+        }
+        ownRecFixpoint.sccSummaries = nextSccSums;
+      }
+      ownRecFixpoint.pass = 2;
+    }
+    while (ownRecFixpoint.pass <= 6) {
+      if (checkBudget(ctx.budget, calleeFn, null, false)) {
+        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
+        break;
+      }
+      if (hasAncestorInPass1Cutoff()) { deferredOwnRecFixpoint = true; break; }
+      rollbackCtxForRecPass(ctx, recPassSnap);
+      ownRecFixpoint.obs = createRecPassObs();
+      ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
+      ownRecFixpoint.sccMemberAddedThisPass = false;
+      ownRecFixpoint.obsCount = 0;
+      ownRecFixpoint.unseenArgKindHit = false;
+      ownRecFixpoint.passCache = new Map();
+      ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
+      if (calleeReadLog) {
+        calleeReadLog.clear();
+        if (calleeReadLog._full) calleeReadLog._full.clear();
+        if (calleeReadLog._fields) calleeReadLog._fields.clear();
+        delete calleeReadLog._fullScan;
+      }
+      if (calleeSlotReadLog) calleeSlotReadLog.clear();
+      calleeBranchSyms.clear();
+      calleeCalledFns.clear();
+      calleeRootHeapUsedFns.clear();
+      sideEffBefore = snapshotCtxSideEffects();
+      flowsBefore = ctx._flowEmitCount || 0;
+      flowsChangedBefore = ctx._flowChangedCount || 0;
+      taintEscapesBefore = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
+      innerHtmlBefore = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
+      cbsBefore = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+      pathObsBefore = ctx._pathObsSeq || 0;
+      pathPrunedBefore = ctx._pathPrunedSeq || 0;
+      sinkObsBefore = ctx._sinkObsSeq || 0;
+      calleeResult = await runCalleeWalk(false);
+      if (ownRecFixpoint.pass >= 6) {
+        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 6, false, 'pass6TopFallback');
+        break;
+      }
+      const curExitHeap = (calleeResult && calleeResult.exitState)
+        ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
+        : null;
+      recordRecPassObservation(
+        ownRecFixpoint.obs, rawPreCallHeap, curExitHeap,
+        thisValue, effectiveArgs,
+        calleeResult ? calleeResult.returnValue : null,
+        !!(calleeResult && calleeResult.alwaysThrows), ctx.typeDB
+      );
+      const subDiag = ctx.profiler ? { reason: null } : null;
+      let jointConverged = !ownRecFixpoint.unseenArgKindHit &&
+        !ownRecFixpoint.sccMemberAddedThisPass &&
+        recSummarySubsumes(ownRecFixpoint.obs, ownRecFixpoint.summary, ctx.typeDB, subDiag);
+      if (jointConverged && ownRecFixpoint.sccObs && ownRecFixpoint.sccObs.size > 0) {
+        for (const [mk, mObs] of ownRecFixpoint.sccObs) {
+          const prevS = ownRecFixpoint.sccSummaries ? ownRecFixpoint.sccSummaries.get(mk) : null;
+          const mDiag = subDiag ? { reason: null } : null;
+          if (!prevS || !recSummarySubsumes(mObs, prevS, ctx.typeDB, mDiag)) {
+            if (subDiag) subDiag.reason = 'scc:' + mk + ':' + (mDiag && mDiag.reason ? mDiag.reason : 'noSummary');
+            jointConverged = false;
+            break;
+          }
+        }
+      }
+      if (jointConverged) {
+        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, true, 'ok');
+        break;
+      }
+      if (ctx.profiler) {
+        const failR = ownRecFixpoint.unseenArgKindHit ? 'unseenArgKind'
+          : (ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason));
+        profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, failR);
+      }
+      if (ownRecFixpoint.pass < 5) {
+        ownRecFixpoint.summary = widenRecSummary(ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB);
+        let anyUnsafe = !!ownRecFixpoint.summary.unsafeMeta;
+        if (ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) {
+          const nextSccSums = new Map();
+          if (ownRecFixpoint.sccSummaries) {
+            for (const [mk, ps] of ownRecFixpoint.sccSummaries) nextSccSums.set(mk, ps);
+          }
+          if (ownRecFixpoint.sccObs) {
+            for (const [mk, mObs] of ownRecFixpoint.sccObs) {
+              const prevS = nextSccSums.get(mk);
+              const widened = prevS ? widenRecSummary(prevS, mObs, ctx.typeDB) : mObs;
+              if (widened && widened.unsafeMeta) anyUnsafe = true;
+              nextSccSums.set(mk, widened);
+            }
+          }
+          ownRecFixpoint.sccSummaries = nextSccSums;
+        }
+        ownRecFixpoint.pass = anyUnsafe ? 6 : (ownRecFixpoint.pass + 1);
+      } else {
+        ownRecFixpoint.pass = 6;
+      }
+    }
+    }
+  }
+  let ancestorCutoffsClean = true;
+  let passCacheStoreRf = null;
+  let passCacheHitList = null;
+  if (ancCutoffSnap) {
+    for (let ai = 0; ai < ancCutoffSnap.length; ai++) {
+      const sn = ancCutoffSnap[ai];
+      const cutoffInc = sn.rf.cutoffCount !== sn.count;
+      const obsInc = (sn.rf.obsCount || 0) !== sn.obsCount;
+      if (cutoffInc || obsInc) {
+        ancestorCutoffsClean = false;
+        if (!passCacheHitList) passCacheHitList = [];
+        let sccObsSnap = null;
+        if (obsInc && sn.rf.sccObs && sn.rf.sccObs.size > 0) {
+          sccObsSnap = new Map();
+          for (const [mk, mObs] of sn.rf.sccObs) sccObsSnap.set(mk, cloneRecPassObs(mObs));
+        }
+        passCacheHitList.push({
+          rf: sn.rf,
+          funcId: sn.funcId,
+          argFnKey: sn.argFnKey,
+          pass: sn.rf.pass,
+          summary: sn.rf.summary,
+          sccSummaries: sn.rf.sccSummaries || null,
+          sccMemberCount: sn.rf.sccMembers ? sn.rf.sccMembers.size : 0,
+          cutoffInc,
+          obsInc,
+          obsSnap: obsInc ? cloneRecPassObs(sn.rf.obs) : null,
+          sccObsSnap,
+          flags: cutoffInc ? {
+            hit: sn.rf.cutoffHit,
+            usedRet: sn.rf.cutoffUsedRet,
+            usedArgObj: sn.rf.cutoffUsedArgObj,
+            unseenKind: sn.rf.unseenArgKindHit,
+            sccMemberAdded: !!sn.rf.sccMemberAddedThisPass,
+          } : null,
+        });
+        // Store on the OUTERMOST affected ancestor recFixpoint so transient
+        // inner frames (e.g. loop-iteration callbacks) don't drop reusable
+        // summaries on return; obsInc entries replay `obsSnap` onto live rfs.
+        if (!passCacheStoreRf) passCacheStoreRf = sn.rf;
+      }
+    }
+  }
+  if (deferredOwnRecFixpoint && ancestorCutoffsClean) {
+    ancestorCutoffsClean = false;
+    if (Array.isArray(state.callStack)) {
+      for (let ci = 0; ci < state.callStack.length; ci++) {
+        const fr = state.callStack[ci];
+        if (fr && fr.recFixpoint && !fr.recFixpoint.delegatedTo &&
+            fr.recFixpoint.pass === 1 && fr.recFixpoint.cutoffHit &&
+            (fr.recFixpoint.cutoffUsedRet || fr.recFixpoint.cutoffUsedArgObj)) {
+          passCacheStoreRf = fr.recFixpoint;
+          passCacheHitList = [{
+            rf: fr.recFixpoint,
+            funcId: fr.funcId,
+            argFnKey: fr.argFnKey || '',
+            pass: fr.recFixpoint.pass,
+            summary: fr.recFixpoint.summary,
+            sccSummaries: fr.recFixpoint.sccSummaries || null,
+            sccMemberCount: fr.recFixpoint.sccMembers ? fr.recFixpoint.sccMembers.size : 0,
+            cutoffInc: false,
+            obsInc: false,
+            flags: null,
+          }];
+          break;
+        }
+      }
+    }
+  }
+  if (parentCalledFns && calleeCalledFns.size > 0) {
+    for (const fid of calleeCalledFns) parentCalledFns.add(fid);
+  }
+  if (parentRootHeapUsedFns && calleeRootHeapUsedFns.size > 0) {
+    for (const fid of calleeRootHeapUsedFns) parentRootHeapUsedFns.add(fid);
+  }
+  if (parentBranchTestSyms && calleeBranchSyms.size > 0) {
+    for (const sn of calleeBranchSyms) parentBranchTestSyms.add(sn);
+  }
+  const flowsAfter = ctx._flowEmitCount || 0;
+  const flowsChangedAfter = ctx._flowChangedCount || 0;
+  const taintEscapesAfter = ctx.taintEscapes ? ctx.taintEscapes.length : 0;
+  const innerHtmlAfter = ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0;
+  const cbsAfter = ctx._registeredCallbacks ? ctx._registeredCallbacks.length : 0;
+  let rawExitHeap = (calleeResult && calleeResult.exitState)
+    ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
+    : null;
+  let rawThrownHeap = (calleeResult && calleeResult.thrownHeap)
+    ? D.overlayWithoutReadLog(calleeResult.thrownHeap)
+    : null;
+  if (calleeResult && calleeResult._actId != null && !calleeResult.alwaysThrows &&
+      !calleeFn.isAsync && !calleeFn.isGenerator) {
+    const calleeActPrefix = 'reg:' + calleeFn.id + '#' + calleeResult._actId + ':';
+    const calleeToCanon = new Map();
+    if (Array.isArray(calleeFn.params)) {
+      for (let pi = 0; pi < calleeFn.params.length; pi++) {
+        if (pi === calleeFn.restParamIndex) continue;
+        const pr = calleeFn.params[pi];
+        if (pr != null) {
+          calleeToCanon.set(calleeActPrefix + pr, 'p:' + pi);
+          calleeToCanon.set('s' + calleeActPrefix + pr, 'sp:' + pi);
+        }
+      }
+    }
+    const canonHit = { mapped: false };
+    const storeSeOpt = { fromEpoch: (ctx && ctx._arrShrinkEpoch) || 0, toTag: 'EXIT' };
+    const nextRet = remapValKeyOwners(calleeResult.returnValue, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
+    let nextRawExitHeap = rawExitHeap;
+    if (rawExitHeap && rawExitHeap !== rawPreCallHeap) {
+      const dKeys = D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys;
+      if (dKeys && dKeys.size > 0) {
+        nextRawExitHeap = remapHeapDeltaKeyOwners(rawExitHeap, dKeys, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
+      }
+    }
+    let nextEvs = null;
+    if (Array.isArray(calleeResult.exitVariants) && calleeResult.exitVariants.length > 0) {
+      for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+        const ev = calleeResult.exitVariants[vi];
+        if (!ev || !ev.heap) continue;
+        const rawVh = D.overlayWithoutReadLog(ev.heap);
+        if (!rawVh || rawVh === rawPreCallHeap) continue;
+        const dKeys = D.overlaysDelta(rawPreCallHeap, rawVh).keys;
+        if (!dKeys || dKeys.size === 0) continue;
+        const nextVh = remapHeapDeltaKeyOwners(rawVh, dKeys, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
+        if (nextVh !== rawVh) {
+          if (!nextEvs) nextEvs = calleeResult.exitVariants.slice();
+          nextEvs[vi] = D.withHeap(ev, nextVh);
+        }
+      }
+    }
+    let nextEvRets = null;
+    if (Array.isArray(calleeResult.exitVariantReturns) && calleeResult.exitVariantReturns.length > 0) {
+      for (let vi = 0; vi < calleeResult.exitVariantReturns.length; vi++) {
+        const rv = calleeResult.exitVariantReturns[vi];
+        const nrv = remapValKeyOwners(rv, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
+        if (nrv !== rv) {
+          if (!nextEvRets) nextEvRets = calleeResult.exitVariantReturns.slice();
+          nextEvRets[vi] = nrv;
+        }
+      }
+    }
+    if (nextRet !== calleeResult.returnValue || nextRawExitHeap !== rawExitHeap ||
+        nextEvs || nextEvRets || canonHit.mapped) {
+      rawExitHeap = nextRawExitHeap;
+      const patchRes = {};
+      if (nextRet !== calleeResult.returnValue) patchRes.returnValue = nextRet;
+      if (calleeResult.exitState && nextRawExitHeap && nextRawExitHeap !== calleeResult.exitState.heap) {
+        patchRes.exitState = D.withHeap(calleeResult.exitState, nextRawExitHeap);
+      }
+      if (nextEvs) patchRes.exitVariants = nextEvs;
+      if (nextEvRets) patchRes.exitVariantReturns = nextEvRets;
+      if (canonHit.mapped) patchRes.hasCanonKeyOwners = true;
+      calleeResult = Object.assign({}, calleeResult, patchRes);
+    }
+  }
+  let freshEnvSnapshot = null;
+  if (calleeResult && calleeResult.exitState && calleeFn._finalSlotRegs) {
+    const capturedKeys = getCapturedSlotKeySet(ctx);
+    for (const sk in calleeFn._finalSlotRegs) {
+      if (capturedKeys && !capturedKeys.has(sk)) continue;
+      const v = D.getReg(calleeResult.exitState, calleeFn._finalSlotRegs[sk]);
+      if (v && v.kind !== D.V.BOTTOM) {
+        if (!freshEnvSnapshot) freshEnvSnapshot = Object.create(null);
+        freshEnvSnapshot[sk] = v;
+      }
+    }
+  }
+  // Drop dead `freshEnvSnapshot` for non-escaping inner callbacks (e.g.
+  // `arr.forEach(k => ...)` / `.map` / `.filter` / `.replace`): when no
+  // closure capturing `calleeEnvCellId` escapes via return/thrown values,
+  // mutated heap cells, exit variants, dynIdx, registered callbacks,
+  // promises, or async/generator suspension, `calleeEnvCellId` is
+  // unreachable on return — freeing local temporaries and unlocking split
+  // and site-free summary caching.
+  // Only dynIdx entries that `rebindDynIdx` / `cachedExitDynIdx` can carry
+  // across the callee exit boundary (c:, p:, callee `this` rp:, or callee
+  // param regs, excluding intraprocedural opaque-JSON entries) can keep
+  // callee-local closures or fresh heap cells observable to the caller.
+  const calleeExitThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
+  let calleeExitParamDynKeys = null;
+  if (Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+    calleeExitParamDynKeys = new Set();
+    for (let pi = 0; pi < calleeFn.params.length; pi++) {
+      if (calleeFn.params[pi] != null) calleeExitParamDynKeys.add('r:' + calleeFn.params[pi]);
+    }
+  }
+  const isExportableExitDynPart = (part) => (
+    part.startsWith('c:') || part.startsWith('p:') ||
+    (calleeExitThisPrefix !== null && part.startsWith(calleeExitThisPrefix)) ||
+    !!(calleeExitParamDynKeys && calleeExitParamDynKeys.has(part))
+  );
+  const isExportableExitDynEntry = (dk, de) => {
+    if (!de || (!de.specialOnly && (!de.val || de.val.kind === D.V.BOTTOM))) return false;
+    const sep = dk.indexOf('\0');
+    if (sep === -1) return false;
+    if (!isExportableExitDynPart(dk.slice(0, sep)) || !isExportableExitDynPart(dk.slice(sep + 1))) return false;
+    if (de.coveredObjIds && (de.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
+        de.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) return false;
+    return true;
+  };
+  if (freshEnvSnapshot &&
+      cbsAfter === cbsBefore &&
+      !calleeFn.isGenerator && !calleeFn.isAsync &&
+      (ctx._promiseEpoch || 0) === preEp.promiseEpoch &&
+      !D.overlayGetRaw(rawPreCallHeap, calleeEnvCellId)) {
+    const envSeenVals = new Set();
+    const envSeenCells = new Set();
+    let envEscapes = false;
+    const scanForEnvEscape = (rootVal, heapForScan) => {
+      if (envEscapes || !rootVal) return;
+      const st = [rootVal];
+      while (st.length > 0) {
+        const v = st.pop();
+        if (!v || envSeenVals.has(v)) continue;
+        envSeenVals.add(v);
+        if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+          for (let ci = 0; ci < v.captures.length; ci++) {
+            const cap = v.captures[ci];
+            if (!cap) continue;
+            if (cap.envCellId === calleeEnvCellId ||
+                (cap.envCellIds && cap.envCellIds.has(calleeEnvCellId))) {
+              envEscapes = true;
+              return;
+            }
+            if (cap.value) st.push(cap.value);
+          }
+        }
+        if (v.boundCall) {
+          if (v.boundCall.callee) st.push(v.boundCall.callee);
+          if (v.boundCall.target) st.push(v.boundCall.target);
+          if (v.boundCall.thisArg) st.push(v.boundCall.thisArg);
+          if (v.boundCall.boundThis) st.push(v.boundCall.boundThis);
+          if (Array.isArray(v.boundCall.args)) {
+            for (let ai = 0; ai < v.boundCall.args.length; ai++) st.push(v.boundCall.args[ai]);
+          }
+          if (Array.isArray(v.boundCall.boundArgs)) {
+            for (let ai = 0; ai < v.boundCall.boundArgs.length; ai++) st.push(v.boundCall.boundArgs[ai]);
+          }
+        }
+        if (v.refinedProps && typeof v.refinedProps === 'object') {
+          for (const pk in v.refinedProps) {
+            if (pk !== '_epoch') st.push(v.refinedProps[pk]);
+          }
+        }
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let vi = 0; vi < v.variants.length; vi++) st.push(v.variants[vi]);
+        } else if (v.kind === D.V.OPAQUE) {
+          if (v.resolutionValue) st.push(v.resolutionValue);
+          if (v.rejectionValue) st.push(v.rejectionValue);
+        }
+        const oid = (v.kind === D.V.OBJECT && v.objId) ? v.objId : (v.fnCell || v.domCell || (v._promiseBox && v._promiseBox.objId) || null);
+        if (oid && oid !== calleeEnvCellId && heapForScan && !envSeenCells.has(oid)) {
+          envSeenCells.add(oid);
+          const c = D.overlayGetRaw(heapForScan, oid);
+          if (c) {
+            for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+              const m = c[D.CELL_VALUE_MAPS[mi]];
+              if (!m) continue;
+              for (const fk in m) st.push(m[fk]);
+            }
+          }
+        }
+      }
+    };
+    const scanHeapDeltaForEnv = (h) => {
+      if (envEscapes || !h || h === rawPreCallHeap) return;
+      const dKeys = D.overlaysDelta(rawPreCallHeap, h).keys;
+      for (const dk of dKeys) {
+        if (dk === calleeEnvCellId) continue;
+        const c = D.overlayGetRaw(h, dk);
+        if (!c) continue;
+        // Only cells that existed pre-call or are global/dom/builtin/env can
+        // escape directly without being referenced from return/thrown values.
+        const directlyEscapes = dk.startsWith('builtin:') || dk.startsWith('dom:') || dk.startsWith('env:') ||
+          D.overlayGetRaw(rawPreCallHeap, dk) !== undefined;
+        if (!directlyEscapes) continue;
+        if (envSeenCells.has(dk)) continue;
+        envSeenCells.add(dk);
+        for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+          const m = c[D.CELL_VALUE_MAPS[mi]];
+          if (!m) continue;
+          for (const fk in m) {
+            scanForEnvEscape(m[fk], h);
+            if (envEscapes) return;
+          }
+        }
+      }
+    };
+    scanForEnvEscape(calleeResult.returnValue, rawExitHeap);
+    scanForEnvEscape(calleeResult.thrownValue, rawThrownHeap || rawExitHeap);
+    if (!envEscapes && calleeResult.exitState && calleeResult.exitState.dynIdx) {
+      for (const dk in calleeResult.exitState.dynIdx) {
+        const de = calleeResult.exitState.dynIdx[dk];
+        if (!isExportableExitDynEntry(dk, de)) continue;
+        if (de.val) scanForEnvEscape(de.val, rawExitHeap);
+        if (envEscapes) break;
+      }
+    }
+    scanHeapDeltaForEnv(rawExitHeap);
+    scanHeapDeltaForEnv(rawThrownHeap);
+    if (!envEscapes && Array.isArray(calleeResult.exitVariantReturns)) {
+      for (let vi = 0; vi < calleeResult.exitVariantReturns.length; vi++) {
+        const ev = calleeResult.exitVariants && calleeResult.exitVariants[vi];
+        const evH = (ev && ev.heap) ? D.overlayWithoutReadLog(ev.heap) : rawExitHeap;
+        scanForEnvEscape(calleeResult.exitVariantReturns[vi], evH);
+        scanHeapDeltaForEnv(evH);
+        if (envEscapes) break;
+      }
+    }
+    if (!envEscapes) freshEnvSnapshot = null;
+  }
+  // ECMA-262 §10.4.4 & garbage-collectible local temporaries: any
+  // activation-local `Arguments` cell (`!isActive && !isEscaped`) or freshly
+  // allocated local cell (`preVal === undefined`, non-builtin/dom/env) that
+  // is unreachable from the return value, thrown value, env snapshot,
+  // exitVariants, dynIdx, or any surviving modified heap cell is dead on
+  // return. Reclaiming it prevents dead temporaries (e.g. `let n = []` or
+  // `arguments`) from leaking into caller heaps and poisoning summary cache
+  // footprints (`localAllocOnly`, `siteFreeEntry`, `passCache`).
+  if (calleeResult && (rawExitHeap || rawThrownHeap)) {
+    const canReclaimFresh = !!(
+      cbsAfter === cbsBefore &&
+      !calleeFn.isGenerator &&
+      !calleeFn.isAsync &&
+      (ctx._promiseEpoch || 0) === preEp.promiseEpoch
+    );
+    const exitDeltaKeys = (rawExitHeap && rawExitHeap !== rawPreCallHeap)
+      ? D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys
+      : null;
+    const thrownDeltaKeys = (rawThrownHeap && rawThrownHeap !== rawPreCallHeap)
+      ? D.overlaysDelta(rawPreCallHeap, rawThrownHeap).keys
+      : null;
+    const freshArgsSet = new Set();
+    if (calleeFreshArgsIds && calleeFreshArgsIds.length > 0) {
+      for (let ai = 0; ai < calleeFreshArgsIds.length; ai++) {
+        const aid = calleeFreshArgsIds[ai];
+        if (ctx._activeArgsCount && ctx._activeArgsCount.get(aid) > 0) continue;
+        if (ctx._escapedArgsIds && ctx._escapedArgsIds.has(aid)) continue;
+        if (D.overlayGetRaw(rawPreCallHeap, aid) !== undefined) continue;
+        freshArgsSet.add(aid);
+      }
+    }
+    const candDead = new Set(freshArgsSet);
+    const rootIds = [];
+    const liveIds = new Set();
+    const markLiveId = (id) => {
+      if (typeof id === 'string' && !liveIds.has(id)) {
+        liveIds.add(id);
+        rootIds.push(id);
+      }
+    };
+    const classifyDelta = (dKeys, postH) => {
+      if (!dKeys || !postH) return;
+      for (const dk of dKeys) {
+        if (freshArgsSet.has(dk)) continue;
+        const preVal = D.overlayGetRaw(rawPreCallHeap, dk);
+        const postVal = D.overlayGetRaw(postH, dk);
+        const isFreshLocal = canReclaimFresh && preVal === undefined && postVal &&
+          !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:') &&
+          !dk.startsWith('O:fn:') && !dk.startsWith('O:bfn:') && !dk.startsWith('O:cls:') &&
+          !dk.endsWith(':proto') &&
+          postVal.kind !== 'ClosureCell' && postVal.kind !== 'Env' && postVal.kind !== 'Generator' &&
+          !(ctx._activeArgsCount && ctx._activeArgsCount.get(dk) > 0) &&
+          !(ctx._escapedArgsIds && ctx._escapedArgsIds.has(dk));
+        if (isFreshLocal) {
+          candDead.add(dk);
+        } else {
+          markLiveId(dk);
+        }
+      }
+    };
+    classifyDelta(exitDeltaKeys, rawExitHeap);
+    classifyDelta(thrownDeltaKeys, rawThrownHeap);
+    if (candDead.size > 0) {
+      // Every `dk` in `candDead` was absent from `rawPreCallHeap`.
+      // If its implicit `:proto` sibling already existed in `rawPreCallHeap`,
+      // that pre-existing cell is live in the caller so `dk` must stay live.
+      for (const dk of candDead) {
+        if (dk.endsWith(':proto')) {
+          const baseId = dk.slice(0, -6);
+          if (D.overlayGetRaw(rawPreCallHeap, baseId) !== undefined) markLiveId(dk);
+        } else if (D.overlayGetRaw(rawPreCallHeap, dk + ':proto') !== undefined) {
+          markLiveId(dk);
+        }
+      }
+      const seenVals = new Set();
+      const scanLiveVal = (root) => {
+        if (!root || seenVals.has(root)) return;
+        const stk = [root];
+        while (stk.length > 0) {
+          const v = stk.pop();
+          if (!v || seenVals.has(v)) continue;
+          seenVals.add(v);
+          if (v.objId) markLiveId(v.objId);
+          if (v.fnCell) markLiveId(v.fnCell);
+          if (v.domCell) markLiveId(v.domCell);
+          if (v.boundCall) {
+            if (v.boundCall.target) stk.push(v.boundCall.target);
+            if (v.boundCall.thisArg) stk.push(v.boundCall.thisArg);
+            const bArgs = v.boundCall.boundArgs || v.boundCall.args;
+            if (Array.isArray(bArgs)) {
+              for (let bi = 0; bi < bArgs.length; bi++) stk.push(bArgs[bi]);
+            }
+          }
+          if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+            for (let vi = 0; vi < v.variants.length; vi++) if (v.variants[vi]) stk.push(v.variants[vi]);
+          } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+            for (let ci = 0; ci < v.captures.length; ci++) {
+              const cap = v.captures[ci];
+              if (cap) {
+                if (cap.envCellId) markLiveId(cap.envCellId);
+                if (cap.envCellIds) {
+                  for (const eid of cap.envCellIds) markLiveId(eid);
+                }
+                if (cap.value) stk.push(cap.value);
+              }
+            }
+          } else if (v.kind === D.V.OPAQUE) {
+            if (v.resolutionValue) stk.push(v.resolutionValue);
+            if (v.rejectionValue) stk.push(v.rejectionValue);
+          }
+        }
+      };
+      scanLiveVal(calleeResult.returnValue);
+      scanLiveVal(calleeResult.thrownValue);
+      if (calleeResult.exitState && calleeResult.exitState.throws) {
+        scanLiveVal(calleeResult.exitState.throws.pending);
+      }
+      scanLiveVal(thisValue);
+      if (Array.isArray(effectiveArgs)) {
+        for (let ai = 0; ai < effectiveArgs.length; ai++) scanLiveVal(effectiveArgs[ai]);
+      }
+      if (Array.isArray(closureCaptures)) {
+        for (let ci = 0; ci < closureCaptures.length; ci++) {
+          const cap = closureCaptures[ci];
+          if (!cap) continue;
+          if (cap.envCellId) markLiveId(cap.envCellId);
+          if (cap.envCellIds) {
+            for (const eid of cap.envCellIds) markLiveId(eid);
+          }
+          if (cap.value) scanLiveVal(cap.value);
+          if (cap.innerReg != null) scanLiveVal(D.getReg(calleeInit, cap.innerReg));
+        }
+      }
+      if (freshEnvSnapshot) {
+        for (const sk in freshEnvSnapshot) scanLiveVal(freshEnvSnapshot[sk]);
+      }
+      if (Array.isArray(calleeResult.exitVariantReturns)) {
+        for (let ri = 0; ri < calleeResult.exitVariantReturns.length; ri++) scanLiveVal(calleeResult.exitVariantReturns[ri]);
+      }
+      if (Array.isArray(calleeResult.exitVariants)) {
+        const pRegs = Array.isArray(calleeFn.params) ? calleeFn.params : null;
+        for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+          const ev = calleeResult.exitVariants[vi];
+          if (!ev) continue;
+          if (ev.throws) scanLiveVal(ev.throws.pending);
+          if (pRegs) {
+            for (let pi = 0; pi < pRegs.length; pi++) {
+              if (pRegs[pi] != null) scanLiveVal(D.getReg(ev, pRegs[pi]));
+            }
+          }
+        }
+      }
+      if (ctx._dispatchedEvents && ctx._dispatchedEvents.size > 0) {
+        for (const evVal of ctx._dispatchedEvents.values()) scanLiveVal(evVal);
+      }
+      if (ctx._channelMessages && ctx._channelMessages.size > 0) {
+        for (const msgList of ctx._channelMessages.values()) {
+          if (Array.isArray(msgList)) {
+            for (let mi = 0; mi < msgList.length; mi++) scanLiveVal(msgList[mi]);
+          }
+        }
+      }
+      if (ctx._generatorMeta && ctx._generatorMeta.size > 0) {
+        for (const [gid, gm] of ctx._generatorMeta) {
+          markLiveId(gid);
+          if (gm) {
+            scanLiveVal(gm.thisValue);
+            if (Array.isArray(gm.args)) {
+              for (let gi = 0; gi < gm.args.length; gi++) scanLiveVal(gm.args[gi]);
+            }
+            if (Array.isArray(gm.captures)) {
+              for (let ci = 0; ci < gm.captures.length; ci++) {
+                const cap = gm.captures[ci];
+                if (cap) {
+                  if (cap.envCellId) markLiveId(cap.envCellId);
+                  if (cap.value) scanLiveVal(cap.value);
+                }
+              }
+            }
+          }
+        }
+      }
+      const scanLiveDyn = (dm) => {
+        if (!dm) return;
+        for (const dk in dm) {
+          const de = dm[dk];
+          if (!isExportableExitDynEntry(dk, de)) continue;
+          scanLiveVal(de.val);
+          scanLiveVal(de.obj);
+          scanLiveVal(de.key);
+          if (Array.isArray(de.objIds)) {
+            for (let oi = 0; oi < de.objIds.length; oi++) markLiveId(de.objIds[oi]);
+          }
+          if (Array.isArray(de.coveredObjIds)) {
+            for (let oi = 0; oi < de.coveredObjIds.length; oi++) markLiveId(de.coveredObjIds[oi]);
+          }
+          if (de.cells) {
+            for (const cid in de.cells) markLiveId(cid);
+          }
+        }
+      };
+      if (calleeResult.exitState) scanLiveDyn(calleeResult.exitState.dynIdx);
+      if (Array.isArray(calleeResult.exitVariants)) {
+        for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+          const ev = calleeResult.exitVariants[vi];
+          if (ev) scanLiveDyn(ev.dynIdx);
+        }
+      }
+      const scanCellObj = (c) => {
+        if (!c) return;
+        const ps = D.cellProtos(c);
+        for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') markLiveId(ps[pi]);
+        if (Array.isArray(c.classChain)) {
+          for (let ci = 0; ci < c.classChain.length; ci++) if (typeof c.classChain[ci] === 'string') markLiveId(c.classChain[ci]);
+        }
+        D.forEachCellValue(c, scanLiveVal);
+      };
+      for (let qi = 0; qi < rootIds.length; qi++) {
+        const id = rootIds[qi];
+        // Implicit `:proto` sibling cell pairing (ECMA-262 constructor/class
+        // `.prototype` cells live at `<id>:proto` and inherit class methods
+        // from `<id>` without an explicit `fields.prototype` pointer).
+        if (id.endsWith(':proto')) {
+          const baseId = id.slice(0, -6);
+          if (candDead.has(baseId)) markLiveId(baseId);
+        } else {
+          const protoId = id + ':proto';
+          if (candDead.has(protoId)) markLiveId(protoId);
+        }
+        // Any cell identical to its frozen `rawPreCallHeap` snapshot cannot
+        // reference a fresh cell in `candDead` (absent from `rawPreCallHeap`),
+        // and every modified pre-entry cell is already seeded in `rootIds`.
+        const preC = D.overlayGetRaw(rawPreCallHeap, id);
+        const ec = rawExitHeap ? D.overlayGetRaw(rawExitHeap, id) : undefined;
+        const tc = rawThrownHeap ? D.overlayGetRaw(rawThrownHeap, id) : undefined;
+        if (ec && ec !== preC) scanCellObj(ec);
+        if (tc && tc !== ec && tc !== preC) scanCellObj(tc);
+        if (Array.isArray(calleeResult.exitVariants)) {
+          for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+            const ev = calleeResult.exitVariants[vi];
+            const vc = (ev && ev.heap) ? D.overlayGetRaw(ev.heap, id) : undefined;
+            if (vc && vc !== ec && vc !== tc && vc !== preC) scanCellObj(vc);
+          }
+        }
+      }
+      const deadIds = [];
+      for (const dk of candDead) {
+        if (!liveIds.has(dk)) deadIds.push(dk);
+      }
+      if (deadIds.length > 0) {
+        const restoreDeadInHeap = (h) => {
+          if (!h || h === rawPreCallHeap) return h;
+          let out = h;
+          for (let di = 0; di < deadIds.length; di++) {
+            const dk = deadIds[di];
+            const preVal = D.overlayGetRaw(rawPreCallHeap, dk);
+            const curVal = D.overlayGetRaw(out, dk);
+            if (curVal !== preVal) {
+              out = preVal === undefined ? D.overlayDelete(out, dk) : D.overlaySet(out, dk, preVal);
+            }
+          }
+          if (out !== rawPreCallHeap && D.overlaysDelta(rawPreCallHeap, out).keys.size === 0) {
+            return rawPreCallHeap;
+          }
+          return out;
+        };
+        rawExitHeap = restoreDeadInHeap(rawExitHeap);
+        rawThrownHeap = restoreDeadInHeap(rawThrownHeap);
+        if (calleeReadLog) {
+          for (let di = 0; di < deadIds.length; di++) {
+            calleeReadLog.delete(deadIds[di]);
+            if (calleeReadLog._full) calleeReadLog._full.delete(deadIds[di]);
+            if (calleeReadLog._fields) calleeReadLog._fields.delete(deadIds[di]);
+          }
+        }
+        if (Array.isArray(calleeResult.exitVariants)) {
+          let nextEvs = null;
+          for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+            const ev = calleeResult.exitVariants[vi];
+            if (!ev || !ev.heap) continue;
+            const rawVh = D.overlayWithoutReadLog(ev.heap);
+            const cleanedVh = restoreDeadInHeap(rawVh);
+            if (cleanedVh !== rawVh) {
+              if (!nextEvs) nextEvs = calleeResult.exitVariants.slice();
+              nextEvs[vi] = D.withHeap(ev, cleanedVh);
+            }
+          }
+          if (nextEvs) {
+            calleeResult = Object.assign({}, calleeResult, { exitVariants: nextEvs });
+          }
+        }
+      }
+    }
+  }
+  if (calleeReadLog && parentReadLog !== undefined) {
+    if (calleeReadLog._fullScan) {
+      parentReadLog._fullScan = true;
+    } else {
+      for (const rk of calleeReadLog) {
+        parentReadLog.add(rk);
+        if (!parentReadLog._full) continue;
+        const isFull = !calleeReadLog._full || calleeReadLog._full.has(rk);
+        if (isFull) {
+          parentReadLog._full.add(rk);
+        } else if (!parentReadLog._full.has(rk)) {
+          const srcFields = calleeReadLog._fields && calleeReadLog._fields.get(rk);
+          if (srcFields) {
+            let dstFields = parentReadLog._fields.get(rk);
+            if (!dstFields) {
+              dstFields = new Set();
+              parentReadLog._fields.set(rk, dstFields);
+            }
+            for (const fn of srcFields) dstFields.add(fn);
+          } else {
+            parentReadLog._full.add(rk);
+          }
+        }
+      }
+    }
+  }
+  if (calleeSlotReadLog && parentSlotReadLog && calleeSlotReadLog.size > 0) {
+    const ck = getCallerCapturedKeys();
+    for (const sk of calleeSlotReadLog) {
+      if (!callerShadowsLiveSlot(state, callerLiveBindings, callerFinalSlots, ck, sk)) {
+        parentSlotReadLog.add(sk);
+      }
+    }
+  }
+  if (calleeResult) {
+    if (ancestorRecFrame && ancestorRecFrame.recFixpoint) {
+      const effRf = resolveEffectiveHeadRf(ancestorRecFrame.recFixpoint);
+      const targetObs = (effRf && effRf !== ancestorRecFrame.recFixpoint)
+        ? getOrCreateSccObs(effRf, ancestorRecFrame.recFixpoint.delegatedMemberKey || recMemberKey)
+        : (effRf && effRf.obs);
+      if (effRf && targetObs) {
+        recordRecPassObservation(
+          targetObs, rawPreCallHeap, rawExitHeap,
+          thisValue, effectiveArgs, calleeResult.returnValue,
+          !!calleeResult.alwaysThrows, ctx.typeDB
+        );
+        effRf.obsCount = (effRf.obsCount || 0) + 1;
+      }
+    } else if (enclosingSccHead) {
+      const effRf = resolveEffectiveHeadRf(enclosingSccHead);
+      if (effRf) {
+        recordRecPassObservation(
+          getOrCreateSccObs(effRf, recMemberKey), rawPreCallHeap, rawExitHeap,
+          thisValue, effectiveArgs, calleeResult.returnValue,
+          !!calleeResult.alwaysThrows, ctx.typeDB
+        );
+        effRf.obsCount = (effRf.obsCount || 0) + 1;
+      }
+    }
+  }
+  let freshExitPath, freshThrownPath, freshHasThrown, freshParamAddedSan, freshParamTruth;
+  ({
+    callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit,
+    splitChangedParamIndices, splitDiscPropPairs,
+    freshExitPath, freshThrownPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
+  } = computeFreshExitSplits({
+    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
+  }));
+  let cachedExitDynIdx = null;
+  let exitDynBlocksCache = false;
+  if (!calleeFn.isAsync && !calleeFn.isGenerator &&
+      calleeResult && !calleeResult.alwaysThrows &&
+      calleeResult.exitState && calleeResult.exitState.dynIdx) {
+    const exitDm = calleeResult.exitState.dynIdx;
+    const calleeThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
+    let paramKeySet = null;
+    if (Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+      paramKeySet = new Set();
+      for (let pi = 0; pi < calleeFn.params.length; pi++) {
+        if (calleeFn.params[pi] != null) paramKeySet.add('r:' + calleeFn.params[pi]);
+      }
+    }
+    const isRebindablePart = (part) => (
+      part.startsWith('c:') || part.startsWith('p:') ||
+      (calleeThisPrefix !== null && part.startsWith(calleeThisPrefix)) ||
+      !!(paramKeySet && paramKeySet.has(part))
+    );
+    let kept = null;
+    for (const dk in exitDm) {
+      if (entryDynEntryByKey && entryDynEntryByKey.has(dk) && exitDm[dk] === entryDynEntryByKey.get(dk)) continue;
+      const sep = dk.indexOf('\0');
+      if (sep === -1) continue;
+      if (!isRebindablePart(dk.slice(0, sep)) || !isRebindablePart(dk.slice(sep + 1))) continue;
+      const e = exitDm[dk];
+      if (!e || (!e.specialOnly && (!e.val || e.val.kind === D.V.BOTTOM))) continue;
+      if (e.coveredObjIds && (e.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
+          e.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) continue;
+      if (!kept) kept = Object.create(null);
+      kept[dk] = e;
+    }
+    if (kept) {
+      if (entryCanonToVid && entryCanonToVid.length > 0) {
+        exitDynBlocksCache = true;
+      } else {
+        cachedExitDynIdx = Object.freeze(kept);
+      }
+    }
+  }
+  const exactNoOpFlowReplay = !!(
+    flowsAfter !== flowsBefore &&
+    flowsChangedAfter === flowsChangedBefore &&
+    taintEscapesAfter === taintEscapesBefore &&
+    innerHtmlAfter === innerHtmlBefore &&
+    !ctx._inRecPass1
+  );
+  storeCallSummary({
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+  });
+  if (calleeResult) {
+    calleeResult = Object.assign({}, calleeResult, {
+      exitHeap: rawExitHeap,
+      thrownHeap: rawThrownHeap,
+      exitPath: freshExitPath,
+      thrownPath: freshThrownPath,
+      paramAddedSan: freshParamAddedSan,
+      paramTruth: freshParamTruth,
+      envSnapshot: freshEnvSnapshot,
+    });
+  }
+  return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
+}
+
+module.exports = { runCalleeWalkAndFixpoint };

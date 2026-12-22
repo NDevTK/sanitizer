@@ -1,0 +1,627 @@
+// transfer/interproc/post-call-remap.js — post-call side-effect replay,
+// canonical key-owner & valId remapping, heap-delta application, and
+// recursive fixpoint thrown-heap weakening.
+//
+// Strictly iterative; zero catch clauses; zero circular requires.
+
+'use strict';
+
+const D = require('../../domain.js');
+const {
+  getOrCreateSccObs,
+  recordRecPassObservation,
+  remapCellKeyOwners,
+  remapFieldDeltaKeyOwners,
+  remapHeapDeltaKeyOwners,
+  remapValIdInCell,
+  remapValIdInFieldDelta,
+  remapValIdInHeapKeys,
+  remapValIdInVal,
+  remapValKeyOwners,
+  resolveEffectiveHeadRf,
+} = require('./recursion-helpers.js');
+
+function replayAndRemapCalleeResult(args) {
+  let { applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue } = args;
+  if (cacheHit && calleeResult) {
+    const se = calleeResult.ctxSideEffects;
+    if (se) {
+      if (se.bpTouched) ctx._builtinProtoTouched = true;
+      if (se.opaqueMeta) ctx._opaqueMetaMutated = true;
+      if (se.opaqueNonEnum) ctx._opaqueNonEnumMutated = true;
+      if (se.opaqueToStringTag) ctx._opaqueToStringTagMutated = true;
+      if (se.opaqueArrayNonIdx) ctx._opaqueArrayNonIdxMutated = true;
+      if (se.opaqueArraySparse) ctx._opaqueArraySparseMutated = true;
+      if (se.opaqueJsonProp) ctx._opaqueJsonPropMutated = true;
+      if (se.opaqueJsonTree) ctx._opaqueJsonTreeMutated = true;
+      if (se.opaqueJsonOrProto) ctx._opaqueJsonOrProtoMutated = true;
+      if (se.jsonEscDelta && se.jsonEscDelta.length > 0 && ctx._jsonEscapedObjIds) {
+        for (let ji = 0; ji < se.jsonEscDelta.length; ji++) {
+          const oid = se.jsonEscDelta[ji];
+          ctx._jsonEscapedObjIds.add(oid);
+          if (ctx._jsonEscapedLastCell) ctx._jsonEscapedLastCell.delete(oid);
+        }
+      }
+      if (se.jsonProtoEscDelta && se.jsonProtoEscDelta.length > 0 && ctx._jsonOrProtoEscapedObjIds) {
+        for (let ji = 0; ji < se.jsonProtoEscDelta.length; ji++) {
+          const oid = se.jsonProtoEscDelta[ji];
+          ctx._jsonOrProtoEscapedObjIds.add(oid);
+          if (ctx._jsonOrProtoEscapedLastCell) ctx._jsonOrProtoEscapedLastCell.delete(oid);
+        }
+      }
+      if (se.pwDelta && se.pwDelta.length > 0) {
+        if (!ctx._protoWrites) ctx._protoWrites = new Map();
+        let anyAdded = false;
+        for (let pi = 0; pi < se.pwDelta.length; pi++) {
+          const [pk, entries] = se.pwDelta[pi];
+          let list = ctx._protoWrites.get(pk);
+          if (!list) { list = []; list._ver = 0; ctx._protoWrites.set(pk, list); }
+          for (let ei = 0; ei < entries.length; ei++) {
+            const ent = entries[ei];
+            if (list.indexOf(ent) === -1) {
+              list.push(ent);
+              list._ver = (list._ver || 0) + 1;
+              anyAdded = true;
+            }
+          }
+        }
+        if (anyAdded && ctx._protoReadCache) ctx._protoReadCache.clear();
+      }
+    }
+    if (calleeResult.writtenHeapKeys) {
+      for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {
+        const wk = calleeResult.writtenHeapKeys[wi];
+        if (typeof wk === 'string' && wk.startsWith('builtin:')) ctx._builtinProtoTouched = true;
+        if (ctx._singletonObjIds && ctx._singletonObjIds.size > 0 && D.overlayGetRaw(preCallHeap, wk)) {
+          ctx._singletonObjIds.delete(wk);
+          if (!ctx._multiAllocObjIds) ctx._multiAllocObjIds = new Set();
+          ctx._multiAllocObjIds.add(wk);
+        }
+      }
+    }
+    if (ctx._singletonFnCells && ctx._singletonFnCells.size > 0) {
+      const dropFnCellsFromVal = (root) => {
+        if (!root || root.kind === D.V.BOTTOM) return;
+        const vs = D.disjunctVariants(root);
+        for (let vi = 0; vi < vs.length; vi++) {
+          const vv = vs[vi];
+          if (vv && vv.kind === D.V.CLOSURE && vv.fnCell && ctx._singletonFnCells.has(vv.fnCell)) {
+            ctx._singletonFnCells.delete(vv.fnCell);
+            if (ctx._multiAllocFnCells) ctx._multiAllocFnCells.add(vv.fnCell);
+          }
+        }
+      };
+      if (calleeResult.returnValue) dropFnCellsFromVal(calleeResult.returnValue);
+      if (calleeResult.thrownValue) dropFnCellsFromVal(calleeResult.thrownValue);
+      if (calleeResult.splitSummaries) {
+        for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
+          dropFnCellsFromVal(calleeResult.splitSummaries[bi].value);
+        }
+      }
+      if (calleeResult.writtenPatch) {
+        for (const cell of calleeResult.writtenPatch.values()) {
+          if (cell && cell.fields) {
+            for (const fk in cell.fields) dropFnCellsFromVal(cell.fields[fk]);
+          }
+        }
+      }
+      if (calleeResult.writtenFieldPatch) {
+        for (const delta of calleeResult.writtenFieldPatch.values()) {
+          if (delta && delta.entries) {
+            for (let ei = 0; ei < delta.entries.length; ei++) {
+              if (delta.entries[ei].hasVal) dropFnCellsFromVal(delta.entries[ei].val);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (calleeResult && calleeResult.hasCanonKeyOwners) {
+    const canonToCaller = new Map();
+    if (directArgRegs && Array.isArray(calleeFn.params)) {
+      for (let pi = 0; pi < directArgRegs.length; pi++) {
+        const aReg = directArgRegs[pi];
+        if (aReg == null || pi === calleeFn.restParamIndex) continue;
+        const toks = [];
+        const cTok = resolveOwnKeyRefToken(ctx, state, aReg, true);
+        if (cTok) toks.push(cTok);
+        const av = effectiveArgs && effectiveArgs[pi];
+        if (av && av.kind === D.V.OBJECT && av.objId && state.heap) {
+          const ac = D.overlayGet(state.heap, av.objId);
+          if (!ac || !ac.isSummary) {
+            if (toks.indexOf(av.objId) === -1) toks.push(av.objId);
+          }
+        }
+        if (toks.length > 0) canonToCaller.set('p:' + pi, toks);
+        const sToks = [];
+        const csTok = resolveSummaryArrRegToken(ctx, aReg);
+        if (csTok) sToks.push(csTok);
+        if (av && av.kind === D.V.OBJECT && av.objId && state.heap) {
+          const ac = D.overlayGet(state.heap, av.objId);
+          if (!ac || !ac.isSummary) {
+            if (sToks.indexOf(av.objId) === -1) sToks.push(av.objId);
+          }
+        }
+        if (sToks.length > 0) canonToCaller.set('sp:' + pi, sToks);
+      }
+    }
+    const hitSeOpt = { fromTag: 'EXIT', toEpoch: (ctx && ctx._arrShrinkEpoch) || 0 };
+    const remapPatchMap = (pm) => {
+      if (!pm || pm.size === 0) return pm;
+      let out = null;
+      for (const [k, cell] of pm) {
+        const nc = remapCellKeyOwners(cell, canonToCaller, 'p:', null, hitSeOpt);
+        if (nc !== cell) {
+          if (!out) out = new Map(pm);
+          out.set(k, nc);
+        }
+      }
+      return out || pm;
+    };
+    const remapFieldPatchMap = (fpm) => {
+      if (!fpm || fpm.size === 0) return fpm;
+      let out = null;
+      for (const [k, delta] of fpm) {
+        const nd = remapFieldDeltaKeyOwners(delta, canonToCaller, 'p:', null, hitSeOpt);
+        if (nd !== delta) {
+          if (!out) out = new Map(fpm);
+          out.set(k, nd);
+        }
+      }
+      return out || fpm;
+    };
+    const resPatch = {};
+    let resChanged = false;
+    const nRet = remapValKeyOwners(calleeResult.returnValue, canonToCaller, 'p:', null, hitSeOpt);
+    if (nRet !== calleeResult.returnValue) { resPatch.returnValue = nRet; resChanged = true; }
+    const nWP = remapPatchMap(calleeResult.writtenPatch);
+    if (nWP !== calleeResult.writtenPatch) { resPatch.writtenPatch = nWP; resChanged = true; }
+    const nWFP = remapFieldPatchMap(calleeResult.writtenFieldPatch);
+    if (nWFP !== calleeResult.writtenFieldPatch) { resPatch.writtenFieldPatch = nWFP; resChanged = true; }
+    const baseH = D.overlayWithoutReadLog(state.heap);
+    if (calleeResult.exitHeap && !calleeResult.heapClean) {
+      const dKeys = calleeResult.writtenHeapKeys || D.overlaysDelta(baseH, calleeResult.exitHeap).keys;
+      const nEH = remapHeapDeltaKeyOwners(calleeResult.exitHeap, dKeys, canonToCaller, 'p:', null, hitSeOpt);
+      if (nEH !== calleeResult.exitHeap) { resPatch.exitHeap = nEH; resChanged = true; }
+    }
+    if (calleeResult.exitState && calleeResult.exitState.heap && !calleeResult.heapClean) {
+      const rawSH = D.overlayWithoutReadLog(calleeResult.exitState.heap);
+      const dKeys = calleeResult.writtenHeapKeys || D.overlaysDelta(baseH, rawSH).keys;
+      const nSH = remapHeapDeltaKeyOwners(rawSH, dKeys, canonToCaller, 'p:', null, hitSeOpt);
+      if (nSH !== rawSH) { resPatch.exitState = D.withHeap(calleeResult.exitState, nSH); resChanged = true; }
+    }
+    if (Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.length > 0) {
+      let nSplits = null;
+      for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
+        const sb = calleeResult.splitSummaries[bi];
+        if (!sb) continue;
+        const nv = remapValKeyOwners(sb.value, canonToCaller, 'p:', null, hitSeOpt);
+        const nsp = remapPatchMap(sb.writtenPatch);
+        const nsfp = remapFieldPatchMap(sb.writtenFieldPatch);
+        let nsh = sb.heap;
+        if (sb.heap) {
+          const dKeys = D.overlaysDelta(baseH, sb.heap).keys;
+          nsh = remapHeapDeltaKeyOwners(sb.heap, dKeys, canonToCaller, 'p:', null, hitSeOpt);
+        }
+        if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch || nsh !== sb.heap) {
+          if (!nSplits) nSplits = calleeResult.splitSummaries.slice();
+          nSplits[bi] = Object.assign({}, sb, { value: nv, writtenPatch: nsp, writtenFieldPatch: nsfp, heap: nsh });
+        }
+      }
+      if (nSplits) { resPatch.splitSummaries = nSplits; resChanged = true; }
+    }
+    if (Array.isArray(calleeResult.exitVariants) && calleeResult.exitVariants.length > 0) {
+      let nEvs = null;
+      for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+        const ev = calleeResult.exitVariants[vi];
+        if (!ev || !ev.heap) continue;
+        const rawVh = D.overlayWithoutReadLog(ev.heap);
+        const dKeys = D.overlaysDelta(baseH, rawVh).keys;
+        const nVh = remapHeapDeltaKeyOwners(rawVh, dKeys, canonToCaller, 'p:', null, hitSeOpt);
+        if (nVh !== rawVh) {
+          if (!nEvs) nEvs = calleeResult.exitVariants.slice();
+          nEvs[vi] = D.withHeap(ev, nVh);
+        }
+      }
+      if (nEvs) { resPatch.exitVariants = nEvs; resChanged = true; }
+    }
+    if (Array.isArray(calleeResult.exitVariantReturns) && calleeResult.exitVariantReturns.length > 0) {
+      let nEvRets = null;
+      for (let vi = 0; vi < calleeResult.exitVariantReturns.length; vi++) {
+        const rv = calleeResult.exitVariantReturns[vi];
+        const nrv = remapValKeyOwners(rv, canonToCaller, 'p:', null, hitSeOpt);
+        if (nrv !== rv) {
+          if (!nEvRets) nEvRets = calleeResult.exitVariantReturns.slice();
+          nEvRets[vi] = nrv;
+        }
+      }
+      if (nEvRets) { resPatch.exitVariantReturns = nEvRets; resChanged = true; }
+    }
+    if (resChanged) {
+      calleeResult = Object.assign({}, calleeResult, resPatch);
+    }
+  }
+  if (entryCanonToVid && entryCanonToVid.length > 0) {
+    thisValue = origCallerThisValue;
+    effectiveArgs = origCallerEffectiveArgs;
+  }
+  if (calleeResult && entryCanonToVid && entryCanonToVid.length > 0) {
+    const canonBackMap = new Map();
+    for (let vi = 0; vi < entryCanonToVid.length; vi++) {
+      canonBackMap.set('$v' + vi, entryCanonToVid[vi]);
+    }
+    const remapVidPatchMap = (pm) => {
+      if (!pm || pm.size === 0) return pm;
+      let out = null;
+      for (const [k, cell] of pm) {
+        const nc = remapValIdInCell(cell, canonBackMap, null);
+        if (nc !== cell) {
+          if (!out) out = new Map(pm);
+          out.set(k, nc);
+        }
+      }
+      return out || pm;
+    };
+    const remapVidFieldPatchMap = (fpm) => {
+      if (!fpm || fpm.size === 0) return fpm;
+      let out = null;
+      for (const [k, delta] of fpm) {
+        const nd = remapValIdInFieldDelta(delta, canonBackMap, null);
+        if (nd !== delta) {
+          if (!out) out = new Map(fpm);
+          out.set(k, nd);
+        }
+      }
+      return out || fpm;
+    };
+    const remapVidHeap = (h, knownKeys) => {
+      if (!h) return h;
+      const rl = h._readLog;
+      const raw = D.overlayWithoutReadLog(h);
+      let keysToRemap = null;
+      if (entryValIdCellKeys && entryValIdCellKeys.length > 0) {
+        keysToRemap = new Set(entryValIdCellKeys);
+      }
+      const dk = knownKeys || (raw !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, raw).keys : null);
+      if (dk) {
+        if (!keysToRemap) keysToRemap = dk;
+        else { for (const k of dk) keysToRemap.add(k); }
+      }
+      if (!keysToRemap) return h;
+      const nextRaw = remapValIdInHeapKeys(raw, keysToRemap, canonBackMap, null);
+      if (nextRaw === raw) return h;
+      return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
+    };
+    const remapVidDynIdx = (di) => {
+      if (!di) return di;
+      let out = null;
+      for (const dk in di) {
+        const e = di[dk];
+        if (!e || !e.val) continue;
+        const nv = remapValIdInVal(e.val, canonBackMap, null);
+        if (nv !== e.val) {
+          if (!out) out = Object.assign(Object.create(null), di);
+          out[dk] = Object.freeze(Object.assign({}, e, { val: nv }));
+        }
+      }
+      return out ? Object.freeze(out) : di;
+    };
+    const remapVidExitState = (st, remapHeap) => {
+      if (!st) return st;
+      let cur = st;
+      const origDynIdx = cur.dynIdx;
+      if (remapHeap && cur.heap) {
+        const nh = remapVidHeap(cur.heap, null);
+        if (nh !== cur.heap) cur = D.withHeap(cur, nh);
+      }
+      if (calleeFn.params && calleeFn.params.length > 0) {
+        for (let pi = 0; pi < calleeFn.params.length; pi++) {
+          const pr = calleeFn.params[pi];
+          const pv = D.getReg(cur, pr);
+          if (!pv) continue;
+          const npv = remapValIdInVal(pv, canonBackMap, null);
+          if (npv !== pv) cur = D.setReg(cur, pr, npv);
+        }
+      }
+      if (calleeFn._finalSlotRegs) {
+        for (const sk in calleeFn._finalSlotRegs) {
+          const sr = calleeFn._finalSlotRegs[sk];
+          const sv = D.getReg(cur, sr);
+          if (!sv) continue;
+          const nsv = remapValIdInVal(sv, canonBackMap, null);
+          if (nsv !== sv) cur = D.setReg(cur, sr, nsv);
+        }
+      }
+      if (origDynIdx) {
+        const ndi = remapVidDynIdx(origDynIdx);
+        if (ndi !== cur.dynIdx) cur = Object.freeze(Object.assign({}, cur, { dynIdx: ndi }));
+      }
+      return cur;
+    };
+    const vPatch = {};
+    let vChanged = false;
+    const nvRet = remapValIdInVal(calleeResult.returnValue, canonBackMap, null);
+    if (nvRet !== calleeResult.returnValue) { vPatch.returnValue = nvRet; vChanged = true; }
+    if (calleeResult.thrownValue) {
+      const nvThr = remapValIdInVal(calleeResult.thrownValue, canonBackMap, null);
+      if (nvThr !== calleeResult.thrownValue) { vPatch.thrownValue = nvThr; vChanged = true; }
+    }
+    const nvWP = remapVidPatchMap(calleeResult.writtenPatch);
+    if (nvWP !== calleeResult.writtenPatch) { vPatch.writtenPatch = nvWP; vChanged = true; }
+    const nvWFP = remapVidFieldPatchMap(calleeResult.writtenFieldPatch);
+    if (nvWFP !== calleeResult.writtenFieldPatch) { vPatch.writtenFieldPatch = nvWFP; vChanged = true; }
+    const nvTP = remapVidPatchMap(calleeResult.thrownPatch);
+    if (nvTP !== calleeResult.thrownPatch) { vPatch.thrownPatch = nvTP; vChanged = true; }
+    const nvTFP = remapVidFieldPatchMap(calleeResult.thrownFieldPatch);
+    if (nvTFP !== calleeResult.thrownFieldPatch) { vPatch.thrownFieldPatch = nvTFP; vChanged = true; }
+    if (calleeResult.exitHeap && !calleeResult.heapClean) {
+      const nvEH = remapVidHeap(calleeResult.exitHeap, calleeResult.writtenHeapKeys);
+      if (nvEH !== calleeResult.exitHeap) { vPatch.exitHeap = nvEH; vChanged = true; }
+    }
+    if (calleeResult.exitState) {
+      const nvES = remapVidExitState(calleeResult.exitState, !calleeResult.heapClean);
+      if (nvES !== calleeResult.exitState) { vPatch.exitState = nvES; vChanged = true; }
+    }
+    if (calleeResult.thrownHeap) {
+      const nvTH = remapVidHeap(calleeResult.thrownHeap, null);
+      if (nvTH !== calleeResult.thrownHeap) { vPatch.thrownHeap = nvTH; vChanged = true; }
+    }
+    if (calleeResult.thrownState && calleeResult.thrownState.heap) {
+      const nvTSH = remapVidHeap(calleeResult.thrownState.heap, null);
+      if (nvTSH !== calleeResult.thrownState.heap) { vPatch.thrownState = D.withHeap(calleeResult.thrownState, nvTSH); vChanged = true; }
+    }
+    if (Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.length > 0) {
+      let nvSplits = null;
+      for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
+        const sb = calleeResult.splitSummaries[bi];
+        if (!sb) continue;
+        const nv = remapValIdInVal(sb.value, canonBackMap, null);
+        const nsp = remapVidPatchMap(sb.writtenPatch);
+        const nsfp = remapVidFieldPatchMap(sb.writtenFieldPatch);
+        const nsh = sb.heap ? remapVidHeap(sb.heap, null) : sb.heap;
+        const np0 = sb.param0 ? remapValIdInVal(sb.param0, canonBackMap, null) : sb.param0;
+        let npn = sb.paramNarrowings;
+        if (Array.isArray(sb.paramNarrowings) && sb.paramNarrowings.length > 0) {
+          let nextPN = null;
+          for (let ni = 0; ni < sb.paramNarrowings.length; ni++) {
+            const pn = sb.paramNarrowings[ni];
+            const nnv = pn && pn.val ? remapValIdInVal(pn.val, canonBackMap, null) : pn && pn.val;
+            if (pn && nnv !== pn.val) {
+              if (!nextPN) nextPN = sb.paramNarrowings.slice();
+              nextPN[ni] = { pi: pn.pi, val: nnv };
+            }
+          }
+          if (nextPN) npn = nextPN;
+        }
+        if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch ||
+            nsh !== sb.heap || np0 !== sb.param0 || npn !== sb.paramNarrowings) {
+          if (!nvSplits) nvSplits = calleeResult.splitSummaries.slice();
+          nvSplits[bi] = Object.assign({}, sb, {
+            value: nv,
+            writtenPatch: nsp,
+            writtenFieldPatch: nsfp,
+            heap: nsh,
+            param0: np0,
+            paramNarrowings: npn,
+          });
+        }
+      }
+      if (nvSplits) { vPatch.splitSummaries = nvSplits; vChanged = true; }
+    }
+    if (Array.isArray(calleeResult.exitVariants) && calleeResult.exitVariants.length > 0) {
+      let nvEvs = null;
+      for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+        const ev = calleeResult.exitVariants[vi];
+        if (!ev) continue;
+        const nev = remapVidExitState(ev, !calleeResult.heapClean);
+        if (nev !== ev) {
+          if (!nvEvs) nvEvs = calleeResult.exitVariants.slice();
+          nvEvs[vi] = nev;
+        }
+      }
+      if (nvEvs) { vPatch.exitVariants = nvEvs; vChanged = true; }
+    }
+    if (Array.isArray(calleeResult.exitVariantReturns) && calleeResult.exitVariantReturns.length > 0) {
+      let nvEvR = null;
+      for (let vi = 0; vi < calleeResult.exitVariantReturns.length; vi++) {
+        const rv = calleeResult.exitVariantReturns[vi];
+        const nrv = remapValIdInVal(rv, canonBackMap, null);
+        if (nrv !== rv) {
+          if (!nvEvR) nvEvR = calleeResult.exitVariantReturns.slice();
+          nvEvR[vi] = nrv;
+        }
+      }
+      if (nvEvR) { vPatch.exitVariantReturns = nvEvR; vChanged = true; }
+    }
+    if (vChanged) {
+      calleeResult = Object.assign({}, calleeResult, vPatch);
+    }
+  }
+  if (calleeResult && !calleeResult.heapClean) {
+    if (isFpHit && (calleeResult.writtenPatch || calleeResult.writtenFieldPatch || calleeResult.deletedKeys)) {
+      let patchedHeap = state.heap;
+      const writtenKeys = state.dynIdx ? new Set() : null;
+      if (calleeResult.writtenPatch && calleeResult.writtenPatch.size > 0) {
+        patchedHeap = D.overlayMergeMap(patchedHeap, calleeResult.writtenPatch);
+        if (writtenKeys) {
+          for (const wk of calleeResult.writtenPatch.keys()) writtenKeys.add(wk);
+        }
+      }
+      if (calleeResult.writtenFieldPatch && calleeResult.writtenFieldPatch.size > 0) {
+        patchedHeap = applyFieldDeltaMapToHeap(patchedHeap, calleeResult.writtenFieldPatch);
+        if (writtenKeys) {
+          for (const wk of calleeResult.writtenFieldPatch.keys()) writtenKeys.add(wk);
+        }
+      }
+      if (calleeResult.deletedKeys) {
+        for (let di = 0; di < calleeResult.deletedKeys.length; di++) {
+          const dk = calleeResult.deletedKeys[di];
+          patchedHeap = D.overlayDelete(patchedHeap, dk);
+          if (writtenKeys) writtenKeys.add(dk);
+        }
+      }
+      const nextDyn = state.dynIdx
+        ? D.invalidateDynIdxForHeap(state.dynIdx, state.heap, patchedHeap, writtenKeys)
+        : null;
+      if (patchedHeap !== state.heap || nextDyn !== state.dynIdx) {
+        state = D.deriveState(state, { heap: patchedHeap, dynIdx: nextDyn });
+      }
+    } else {
+      const calleeExitHeap = calleeResult.exitHeap || (calleeResult.exitState && calleeResult.exitState.heap) || null;
+      if (calleeExitHeap && !isEmptyOverlayOver(calleeExitHeap, state.heap)) {
+        const nextHeap = parentReadLog !== undefined
+          ? D.overlayWithReadLog(calleeExitHeap, parentReadLog)
+          : calleeExitHeap;
+        let nextDyn = state.dynIdx;
+        if (nextDyn) {
+          const writtenKeys = calleeResult.writtenHeapKeys
+            ? new Set(calleeResult.writtenHeapKeys)
+            : D.overlaysDelta(state.heap, calleeExitHeap).keys;
+          nextDyn = D.invalidateDynIdxForHeap(nextDyn, state.heap, nextHeap, writtenKeys);
+        }
+        state = nextDyn !== state.dynIdx
+          ? D.deriveState(state, { heap: nextHeap, dynIdx: nextDyn })
+          : D.withHeap(state, nextHeap);
+      }
+    }
+  }
+  if (cacheHit && calleeResult) {
+    if (existingRecRoot && existingRecRoot.recFixpoint) {
+      const effRf = resolveEffectiveHeadRf(existingRecRoot.recFixpoint);
+      const targetObs = (effRf && effRf !== existingRecRoot.recFixpoint)
+        ? getOrCreateSccObs(effRf, existingRecRoot.recFixpoint.delegatedMemberKey || recMemberKey)
+        : (effRf && effRf.obs);
+      if (effRf && targetObs) {
+        recordRecPassObservation(
+          targetObs,
+          D.overlayWithoutReadLog(preCallHeap),
+          D.overlayWithoutReadLog(state.heap),
+          thisValue, effectiveArgs, calleeResult.returnValue,
+          !!calleeResult.alwaysThrows, ctx.typeDB
+        );
+        effRf.obsCount = (effRf.obsCount || 0) + 1;
+      }
+    } else if (enclosingSccHead) {
+      const effRf = resolveEffectiveHeadRf(enclosingSccHead);
+      if (effRf) {
+        recordRecPassObservation(
+          getOrCreateSccObs(effRf, recMemberKey),
+          D.overlayWithoutReadLog(preCallHeap),
+          D.overlayWithoutReadLog(state.heap),
+          thisValue, effectiveArgs, calleeResult.returnValue,
+          !!calleeResult.alwaysThrows, ctx.typeDB
+        );
+        effRf.obsCount = (effRf.obsCount || 0) + 1;
+      }
+    }
+  }
+  return { calleeResult, effectiveArgs, state, thisValue };
+}
+
+function applyThrownHeapWeakening(args) {
+  let { calleeResult, ctx, hasThrownHeapWeakening, isEmptyOverlayOver, isFpHit, preCallHeap, state } = args;
+  if (calleeResult && isFpHit && ((calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
+      (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0))) {
+    let heapUpdates = null;
+    if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
+      for (const [k, tc] of calleeResult.thrownPatch) {
+        if (!tc) continue;
+        const pc = D.overlayGet(preCallHeap, k);
+        if (tc === pc) continue;
+        const sc = D.overlayGet(state.heap, k);
+        if (tc === sc) continue;
+        if (!pc || !sc) {
+          const merged = sc ? D.joinObject(sc, tc) : tc;
+          if (merged !== sc) {
+            if (sc) hasThrownHeapWeakening = true;
+            if (!heapUpdates) heapUpdates = new Map();
+            heapUpdates.set(k, merged);
+          }
+          continue;
+        }
+        if (!tc.fields) continue;
+        let nf = null;
+        for (const f in tc.fields) {
+          const tv = tc.fields[f];
+          const sv = sc.fields ? sc.fields[f] : undefined;
+          if (tv === sv) continue;
+          const pv = pc.fields ? pc.fields[f] : undefined;
+          if (tv === pv || (tv && pv && D.equals(tv, pv))) continue;
+          const jv = (sv && tv) ? D.join(sv, tv, ctx.typeDB) : (tv || sv);
+          if (jv !== sv) {
+            if (!nf) nf = Object.assign(Object.create(null), sc.fields || null);
+            nf[f] = jv;
+          }
+        }
+        if (nf) {
+          hasThrownHeapWeakening = true;
+          const updated = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nf) }));
+          if (!heapUpdates) heapUpdates = new Map();
+          heapUpdates.set(k, updated);
+        }
+      }
+    }
+    if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
+      for (const [k, delta] of calleeResult.thrownFieldPatch) {
+        const sc = D.overlayGetRaw(state.heap, k);
+        if (!sc) continue;
+        const res = D.applyThrownFieldDeltaPatch(sc, delta, ctx.typeDB);
+        if (res.weakened) {
+          hasThrownHeapWeakening = true;
+          if (!heapUpdates) heapUpdates = new Map();
+          heapUpdates.set(k, res.cell);
+        }
+      }
+    }
+    if (heapUpdates) state = D.withHeap(state, D.overlayMergeMap(state.heap, heapUpdates));
+  } else if (calleeResult && calleeResult.thrownHeap &&
+      calleeResult.thrownHeap !== state.heap &&
+      !isEmptyOverlayOver(calleeResult.thrownHeap, preCallHeap)) {
+    const tDelta = D.overlaysDelta(calleeResult.thrownHeap, preCallHeap);
+    let heapUpdates = null;
+    for (const k of tDelta.keys) {
+      const tc = D.overlayGet(calleeResult.thrownHeap, k);
+      if (!tc) continue;
+      const pc = D.overlayGet(preCallHeap, k);
+      if (tc === pc) continue;
+      const sc = D.overlayGet(state.heap, k);
+      if (tc === sc) continue;
+      if (!pc || !sc) {
+        const merged = sc ? D.joinObject(sc, tc) : tc;
+        if (merged !== sc) {
+          if (sc) hasThrownHeapWeakening = true;
+          if (!heapUpdates) heapUpdates = new Map();
+          heapUpdates.set(k, merged);
+        }
+        continue;
+      }
+      if (!tc.fields) continue;
+      let nf = null;
+      for (const f in tc.fields) {
+        const tv = tc.fields[f];
+        const sv = sc.fields ? sc.fields[f] : undefined;
+        if (tv === sv) continue;
+        const pv = pc.fields ? pc.fields[f] : undefined;
+        if (tv === pv || (tv && pv && D.equals(tv, pv))) continue;
+        const jv = (sv && tv) ? D.join(sv, tv, ctx.typeDB) : (tv || sv);
+        if (jv !== sv) {
+          if (!nf) nf = Object.assign(Object.create(null), sc.fields || null);
+          nf[f] = jv;
+        }
+      }
+      if (nf) {
+        hasThrownHeapWeakening = true;
+        const updated = Object.freeze(Object.assign({}, sc, { fields: Object.freeze(nf) }));
+        if (!heapUpdates) heapUpdates = new Map();
+        heapUpdates.set(k, updated);
+      }
+    }
+    if (heapUpdates) state = D.withHeap(state, D.overlayMergeMap(state.heap, heapUpdates));
+  }
+  return { hasThrownHeapWeakening, state };
+}
+
+module.exports = {
+  replayAndRemapCalleeResult,
+  applyThrownHeapWeakening,
+};
