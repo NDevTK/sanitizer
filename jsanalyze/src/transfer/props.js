@@ -253,10 +253,10 @@ function createProps(deps) {
       if (!defs) return r;
       let x = r;
       const seen = new Set();
-      const rawFb = isTopFrame ? ((curState && curState._fromBlock) || ctx._currentFromBlock) : null;
+      const rawFb = isTopFrame ? ((curState && curState._fromBlock) || ctx.frame.fromBlock) : null;
       const fb = (rawFb && rawFb !== '__backedge__') ? rawFb : null;
-      const curBlk = (fb && ctx.currentBlockId != null && fn.cfg && fn.cfg.blocks)
-        ? fn.cfg.blocks.get(ctx.currentBlockId) : null;
+      const curBlk = (fb && ctx.frame.blockId != null && fn.cfg && fn.cfg.blocks)
+        ? fn.cfg.blocks.get(ctx.frame.blockId) : null;
       while (x != null && !seen.has(x)) {
         seen.add(x);
         const d = defs.get(x);

@@ -992,7 +992,7 @@ function valueHasRefinedProps(root) {
 
 // Returns true iff `root` carries a `refinedProps` map whose liveness was
 // epoch-bound to `entryMutCount` at call entry. Permanent refinements (absent
-// from `ctx._refinementEpoch`) stay live forever and already-expired ones
+// from `ctx.gens.refinementEpoch`) stay live forever and already-expired ones
 // (`epoch < entryMutCount`) stay dead forever because `ctx.epochs.mutCount` is
 // strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {

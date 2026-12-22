@@ -25617,8 +25617,8 @@ async function applyInstructionByOp(ctx, state, instr) {
 async function applyYield(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   const yielded = D.getReg(state, instr.value);
-  if (ctx._currentGeneratorYields && yielded && yielded.kind !== D.V.BOTTOM) {
-    const bag = ctx._currentGeneratorYields;
+  if (ctx.frame.generatorYields && yielded && yielded.kind !== D.V.BOTTOM) {
+    const bag = ctx.frame.generatorYields;
     if (instr.delegate) {
       const variants = D.disjunctVariants(unwrapPromiseValue(yielded));
       for (const v of variants) {
@@ -25876,7 +25876,7 @@ function applyGetGlobal(ctx, state, instr) {
 function applyGetThis(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   if (instr.isNewTarget) {
-    return D.setReg(state, instr.dest, ctx._currentNewTarget || D.concrete(undefined, undefined, loc));
+    return D.setReg(state, instr.dest, ctx.frame.newTarget || D.concrete(undefined, undefined, loc));
   }
   // If the engine is currently walking a constructor / method
   // body that was entered with an explicit `this` value (see
@@ -25884,8 +25884,8 @@ function applyGetThis(ctx, state, instr) {
   // the top level resolves to the module-level this binding,
   // which in script mode is the global — we model that as an
   // opaque with a soundness assumption.
-  if (ctx._currentThisValue) {
-    return D.setReg(state, instr.dest, ctx._currentThisValue);
+  if (ctx.frame.thisValue) {
+    return D.setReg(state, instr.dest, ctx.frame.thisValue);
   }
   // Top-level / unbound `this` in browser script mode resolves to `window`.
   return D.setReg(state, instr.dest,
@@ -25894,11 +25894,11 @@ function applyGetThis(ctx, state, instr) {
 
 function applyGetArgs(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  if (ctx._currentEffectiveArgs) {
+  if (ctx.frame.effectiveArgs) {
     const objId = siteObjId(ctx, state, instr, 'args');
     const isActive = !!(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(objId) > 0);
     const isEscaped = ctx.alloc.escapedArgsIds.has(objId);
-    const spreadTail = getSpreadTail(ctx._currentEffectiveArgs);
+    const spreadTail = getSpreadTail(ctx.frame.effectiveArgs);
     const fields = Object.create(null);
     const cellObj = {
       kind: 'Arguments',
@@ -25907,8 +25907,8 @@ function applyGetArgs(ctx, state, instr) {
       origin: loc,
     };
     if (spreadTail) {
-      for (let i = 0; i < spreadTail.tailStart && i < ctx._currentEffectiveArgs.length; i++) {
-        fields[String(i)] = ctx._currentEffectiveArgs[i];
+      for (let i = 0; i < spreadTail.tailStart && i < ctx.frame.effectiveArgs.length; i++) {
+        fields[String(i)] = ctx.frame.effectiveArgs[i];
       }
       fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
       cellObj.meta = Object.freeze({
@@ -25916,18 +25916,18 @@ function applyGetArgs(ctx, state, instr) {
         any: spreadTail.tail,
       });
     } else {
-      for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
-        fields[String(i)] = ctx._currentEffectiveArgs[i];
+      for (let i = 0; i < ctx.frame.effectiveArgs.length; i++) {
+        fields[String(i)] = ctx.frame.effectiveArgs[i];
       }
-      fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
+      fields.length = D.concrete(ctx.frame.effectiveArgs.length, 'number', loc);
     }
     cellObj.fields = Object.freeze(fields);
     const cell = Object.freeze(cellObj);
     if (!isActive && !isEscaped) {
       if (!ctx.walk.activeArgsCount) ctx.walk.activeArgsCount = new Map();
-      if (!ctx._frameArgsIds) ctx._frameArgsIds = [];
-      if (ctx._frameArgsIds.indexOf(objId) === -1) {
-        ctx._frameArgsIds.push(objId);
+      if (!ctx.frame.argsIds) ctx.frame.argsIds = [];
+      if (ctx.frame.argsIds.indexOf(objId) === -1) {
+        ctx.frame.argsIds.push(objId);
         ctx.walk.activeArgsCount.set(objId, (ctx.walk.activeArgsCount.get(objId) || 0) + 1);
       }
       const nextState = replaceHeapCell(state, objId, cell, false);
@@ -26180,8 +26180,8 @@ async function applyCall(ctx, state, instr) {
         !(ctx && ctx.step.currentFnId == null)) {
       const curFn = PRIM.getFunctionById(ctx.module, ctx.step.currentFnId);
       const calleeDef = curFn && curFn._defs ? curFn._defs.get(instr.callee) : null;
-      const curBlk = curFn && curFn.cfg && ctx.currentBlockId != null
-        ? curFn.cfg.blocks.get(ctx.currentBlockId)
+      const curBlk = curFn && curFn.cfg && ctx.frame.blockId != null
+        ? curFn.cfg.blocks.get(ctx.frame.blockId)
         : null;
       if (calleeDef && calleeDef.op === OP.GET_PROP && !calleeDef.superProp &&
           calleeDef.propName === instr.methodName && calleeDef.object === instr.thisArg &&
@@ -29264,7 +29264,7 @@ module.exports = Object.freeze({
 //
 // Transfer functions are unchanged: they still operate on a
 // single State at a time. The worklist loop processes each
-// variant independently, restoring `ctx.currentPath` per
+// variant independently, restoring `ctx.frame.path` per
 // variant so emitTaintFlow can attach the correct per-variant
 // pathFormula to any flow it emits.
 //
@@ -29960,7 +29960,7 @@ function receiverMayBeNonOrdinary(state, recv) {
 }
 
 async function analyseFunction(module, fn, initialState, ctx, opts) {
-  if (ctx && !ctx._analyseFunction) ctx._analyseFunction = analyseFunction;
+  if (ctx && !ctx.analyseFunction) ctx.analyseFunction = analyseFunction;
   if (ctx && ctx.budget && checkBudget(ctx.budget, fn, null, false)) {
     return {
       exitState: initialState,
@@ -30530,7 +30530,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   }
   if (condForm || trueState.path !== varPath || falseState.path !== varPath) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
-    const bts = ctx._branchTestSyms;
+    const bts = ctx.frame.branchTestSyms;
     if (bts) {
       if (condForm && condForm.sorts) {
         for (const sn in condForm.sorts) bts.add(sn);
@@ -30772,8 +30772,8 @@ function collectFunctionExitSummary(
               ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
-          if (ctx._branchTestSyms && (condForm || ts.path !== varPath || fs.path !== varPath)) {
-            const bts = ctx._branchTestSyms;
+          if (ctx.frame.branchTestSyms && (condForm || ts.path !== varPath || fs.path !== varPath)) {
+            const bts = ctx.frame.branchTestSyms;
             if (condForm && condForm.sorts) {
               for (const sn in condForm.sorts) bts.add(sn);
             }
@@ -33169,15 +33169,15 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
 
     // Expose the variant's path to the transfer functions so
     // sink emission attaches the correct per-variant pathFormula.
-    // `ctx.currentPath` is a read-only side channel; transfer
+    // `ctx.frame.path` is a read-only side channel; transfer
     // functions must not mutate it.
     const currentPath = state.path;
-    const prevPath = ctx.currentPath;
-    const prevBlockId = ctx.currentBlockId;
-    const prevFromBlock = ctx._currentFromBlock;
+    const prevPath = ctx.frame.path;
+    const prevBlockId = ctx.frame.blockId;
+    const prevFromBlock = ctx.frame.fromBlock;
     const prevInLoopBlock = ctx.step.inLoopBlock;
     const prevStateIds = ctx.step.stateAssumptionIds;
-    const prevForInKey = ctx._activeForInKey;
+    const prevForInKey = ctx.frame.activeForInKey;
     let activeForInKey = null;
     const forInInfo = exactForInLoopOfBlock.get(blockId);
     if (forInInfo) {
@@ -33239,12 +33239,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }
       }
     }
-    ctx.currentPath = currentPath;
-    ctx.currentBlockId = blockId;
-    ctx._currentFromBlock = currentInFromBlock;
+    ctx.frame.path = currentPath;
+    ctx.frame.blockId = blockId;
+    ctx.frame.fromBlock = currentInFromBlock;
     ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
     ctx.step.stateAssumptionIds = state.assumptionIds || [];
-    ctx._activeForInKey = activeForInKey;
+    ctx.frame.activeForInKey = activeForInKey;
 
     const curBlkList = blockVariants.get(blockId);
     let curBlkLive = 0;
@@ -33274,7 +33274,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
           let curState = entry.state;
           const wasDefiniteThrow = D.isDefiniteThrow(curState);
-          ctx.currentPath = curState.path;
+          ctx.frame.path = curState.path;
           ctx.step.stateAssumptionIds = curState.assumptionIds || [];
           if (isTopFn) ctx.walk.liveTopState = curState;
           ctx.step.instrThrew = false;
@@ -33584,12 +33584,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         activeStates[ai].state = D.freezeState(activeStates[ai].state);
       }
     } finally {
-      ctx.currentPath = prevPath;
-      ctx.currentBlockId = prevBlockId;
-      ctx._currentFromBlock = prevFromBlock;
+      ctx.frame.path = prevPath;
+      ctx.frame.blockId = prevBlockId;
+      ctx.frame.fromBlock = prevFromBlock;
       ctx.step.inLoopBlock = prevInLoopBlock;
       ctx.step.stateAssumptionIds = prevStateIds;
-      ctx._activeForInKey = prevForInKey;
+      ctx.frame.activeForInKey = prevForInKey;
       ctx.step.instrThrew = false;
       ctx.step.callSplitStates = prevCallSplitStates;
     }
@@ -43852,9 +43852,9 @@ function setDynIdx(state, dynKey, entry) {
 function areSameValueRegs(ctx, state, r1, r2) {
   if (r1 == null || r2 == null) return false;
   if (r1 === r2) return true;
-  if (ctx && ctx._sameValRegPairs && ctx._sameValRegPairs.size > 0) {
+  if (ctx && ctx.frame && ctx.frame.sameValRegPairs && ctx.frame.sameValRegPairs.size > 0) {
     const pk = r1 < r2 ? (r1 + '\0' + r2) : (r2 + '\0' + r1);
-    if (ctx._sameValRegPairs.has(pk)) return true;
+    if (ctx.frame.sameValRegPairs.has(pk)) return true;
   }
   const di = state && state.dynIdx;
   if (di) {
@@ -67021,7 +67021,34 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     lastAbortYieldAt: Date.now(),
   });
 
-  return {
+  // Sealed per-call dynamic execution frame slots (save/restored via
+  // `src/transfer/frame-env.js`; replaces 22 flat frame fields on `ctx`).
+  const frame = Object.seal({
+    path: null,
+    blockId: null,
+    fromBlock: null,
+    activeForInKey: null,
+    thisValue: null,
+    newTarget: null,
+    liveSlots: null,
+    slotReadLog: null,
+    branchTestSyms: null,
+    calleeCalledFns: null,
+    ancRootHeapUsedFns: null,
+    envCells: null,
+    effectiveArgs: null,
+    argsIds: null,
+    generatorYields: null,
+    handlerContext: null,
+    restEntry: null,
+    sameValRegPairs: null,
+    deadGcObjIds: null,
+    stackAllocObjIds: null,
+    shrunkArrLength: false,
+    lenReadShrinkEpoch: null,
+  });
+
+  return Object.seal({
     // Structured read-only / sealed group handles
     config,
     outputs,
@@ -67037,6 +67064,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     caches,
     walk,
     step,
+    frame,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -67051,7 +67079,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     profiler,
 
     // 2. Engine hooks & callbacks
-    _analyseFunction: analyseFunction,
+    analyseFunction,
     assumptions: env.assumptions,
     solverCheckPathSat: env.solverCheckPathSat || null,
     onCall: (watchers && typeof watchers.onCall === 'function') ? watchers.onCall : null,
@@ -67070,31 +67098,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
-
-    // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
-    _currentThisValue: null,
-    _currentNewTarget: null,
-    _liveSlots: null,
-    _slotReadLog: null,
-    _branchTestSyms: null,
-    _calleeCalledFns: null,
-    _ancRootHeapUsedFns: null,
-    _envCells: null,
-    _currentHandlerContext: null,
-    _currentEffectiveArgs: null,
-    _currentRestEntry: null,
-    _frameArgsIds: null,
-    _currentGeneratorYields: null,
-    currentPath: null,
-    currentBlockId: null,
-    _currentFromBlock: null,
-    _activeForInKey: null,
-    _sameValRegPairs: null,
-    _deadGcObjIds: null,
-    _stackAllocObjIds: null,
-    _frameShrunkArrLength: false,
-    _lenReadShrinkEpoch: null,
-  };
+  });
 }
 
 module.exports = {
@@ -71360,8 +71364,8 @@ function createAlloc(deps) {
     if (!canStrongOverwrite && existingCell && !inRecReentry &&
         objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrongOverwrite = true;
-      if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
-      ctx._deadGcObjIds.add(objId);
+      if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+      ctx.frame.deadGcObjIds.add(objId);
     }
     const finalCell = canStrongOverwrite
       ? cell
@@ -71429,8 +71433,8 @@ function createAlloc(deps) {
           if (declFnId) {
             if (declFnId === ctx.step.currentFnId) {
               envCellId = currentEnvCellId(state, declFnId);
-            } else if (ctx._envCells && ctx._envCells[declFnId]) {
-              envCellId = ctx._envCells[declFnId];
+            } else if (ctx.frame.envCells && ctx.frame.envCells[declFnId]) {
+              envCellId = ctx.frame.envCells[declFnId];
             }
           }
         }
@@ -77122,7 +77126,7 @@ function createConstruct(deps) {
       }
       // Compute fingerprint AFTER binding params and captures into calleeInit!
       const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, closureCaptures, thisRef, false, effectiveArgs, true);
-      const activeForInKey = typeof ctx._activeForInKey === 'string' ? ctx._activeForInKey : null;
+      const activeForInKey = typeof ctx.frame.activeForInKey === 'string' ? ctx.frame.activeForInKey : null;
       const isRecursiveCtor = !!(newState.callStack && newState.callStack.some(f => f && f.funcId === fn.id));
       const ctorFrame = {
         funcId: fn.id,
@@ -77134,12 +77138,12 @@ function createConstruct(deps) {
         usesThis: !!(effectSummaryOf(ctx, fn).usesThis),
       };
       if (D.callStackContains(newState, ctorFrame)) continue;
-      const ctorCallerPath = ctx.currentPath || null;
+      const ctorCallerPath = ctx.frame.path || null;
       if (ctorCallerPath) calleeInit = D.withPath(calleeInit, ctorCallerPath);
       calleeInit = D.pushCallStack(calleeInit, ctorFrame);
 
       const parentReadLog = newState.heap ? newState.heap._readLog : undefined;
-      const parentSlotReadLog = ctx._slotReadLog || null;
+      const parentSlotReadLog = ctx.frame.slotReadLog || null;
       const rawPreCtorHeap = D.overlayWithoutReadLog(calleeInit.heap);
       const ctorCacheAllowed = !fn.isGenerator &&
         (ctx.accept == null || ctx.accept.has(REASONS.SUMMARY_REUSED));
@@ -77379,14 +77383,14 @@ function createConstruct(deps) {
         calleeInit = D.withHeap(calleeInit, D.overlayWithReadLog(rawPreCtorHeap, ctorReadLog));
       }
       const savedFrame = pushFrameEnv(ctx, {
-        _activeForInKey: null,
-        _currentThisValue: thisRef,
-        _currentNewTarget: effectiveNewTarget || D.concrete(undefined, undefined, loc),
-        _liveSlots: mergedLiveSlots,
-        _slotReadLog: ctorSlotReadLog,
-        _currentEffectiveArgs: effectiveArgs,
-        _frameArgsIds: null,
-        _sameValRegPairs: null,
+        activeForInKey: null,
+        thisValue: thisRef,
+        newTarget: effectiveNewTarget || D.concrete(undefined, undefined, loc),
+        liveSlots: mergedLiveSlots,
+        slotReadLog: ctorSlotReadLog,
+        effectiveArgs: effectiveArgs,
+        argsIds: null,
+        sameValRegPairs: null,
       });
       const flowsBefore = ctx.epochs.flowEmit || 0;
       const cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
@@ -78576,7 +78580,7 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
 
 // Record closure slot keys transitively reachable by an installed getter,
 // setter, or Proxy trap so callers that access heap properties (`eff.accessesProps`)
-// keep those live outer lexical slots visible in `ctx._liveSlots` and
+// keep those live outer lexical slots visible in `ctx.frame.liveSlots` and
 // `effLiveSlotsKey` without copying unrelated slots.
 function noteAccessorClosures(ctx, val) {
   if (!ctx || ctx.tamper.accessorSlotKeysWildcard || !val) return;
@@ -81688,67 +81692,68 @@ module.exports = { createEvalOps, OBJECT_PROTO_KEYS };
 'use strict';
 
 /**
- * Canonical list of dynamic per-frame fields stored on the transfer context.
+ * Canonical list of dynamic per-frame fields stored on `ctx.frame`.
  * @type {readonly string[]}
  */
 const FRAME_ENV_KEYS = Object.freeze([
-  'currentPath',
-  'currentBlockId',
-  '_currentFromBlock',
-  '_activeForInKey',
-  '_currentThisValue',
-  '_currentNewTarget',
-  '_liveSlots',
-  '_slotReadLog',
-  '_branchTestSyms',
-  '_calleeCalledFns',
-  '_ancRootHeapUsedFns',
-  '_envCells',
-  '_currentEffectiveArgs',
-  '_frameArgsIds',
-  '_currentGeneratorYields',
-  '_currentHandlerContext',
-  '_currentRestEntry',
-  '_sameValRegPairs',
-  '_deadGcObjIds',
-  '_stackAllocObjIds',
-  '_frameShrunkArrLength',
-  '_lenReadShrinkEpoch',
+  'path',
+  'blockId',
+  'fromBlock',
+  'activeForInKey',
+  'thisValue',
+  'newTarget',
+  'liveSlots',
+  'slotReadLog',
+  'branchTestSyms',
+  'calleeCalledFns',
+  'ancRootHeapUsedFns',
+  'envCells',
+  'effectiveArgs',
+  'argsIds',
+  'generatorYields',
+  'handlerContext',
+  'restEntry',
+  'sameValRegPairs',
+  'deadGcObjIds',
+  'stackAllocObjIds',
+  'shrunkArrLength',
+  'lenReadShrinkEpoch',
 ]);
 
 /**
  * @typedef {object} FrameEnvSnapshot
- * @property {object | null | undefined} currentPath
- * @property {string | null | undefined} currentBlockId
- * @property {string | null | undefined} _currentFromBlock
- * @property {string | null | undefined} _activeForInKey
- * @property {object | null | undefined} _currentThisValue
- * @property {object | null | undefined} _currentNewTarget
- * @property {object | null | undefined} _liveSlots
- * @property {Set<string> | null | undefined} _slotReadLog
- * @property {Set<string> | null | undefined} _branchTestSyms
- * @property {Set<string> | null | undefined} _calleeCalledFns
- * @property {Set<string> | null | undefined} _ancRootHeapUsedFns
- * @property {object | null | undefined} _envCells
- * @property {Array<object> | null | undefined} _currentEffectiveArgs
- * @property {Array<string> | null | undefined} _frameArgsIds
- * @property {object | null | undefined} _currentGeneratorYields
- * @property {object | null | undefined} _currentHandlerContext
- * @property {object | null | undefined} _currentRestEntry
- * @property {Set<string> | null | undefined} _sameValRegPairs
- * @property {Set<string> | null | undefined} _deadGcObjIds
- * @property {Set<string> | null | undefined} _stackAllocObjIds
- * @property {boolean} _frameShrunkArrLength
- * @property {Map<string, number> | null | undefined} _lenReadShrinkEpoch
+ * @property {object | null | undefined} path
+ * @property {string | null | undefined} blockId
+ * @property {string | null | undefined} fromBlock
+ * @property {string | null | undefined} activeForInKey
+ * @property {object | null | undefined} thisValue
+ * @property {object | null | undefined} newTarget
+ * @property {object | null | undefined} liveSlots
+ * @property {Set<string> | null | undefined} slotReadLog
+ * @property {Set<string> | null | undefined} branchTestSyms
+ * @property {Set<string> | null | undefined} calleeCalledFns
+ * @property {Set<string> | null | undefined} ancRootHeapUsedFns
+ * @property {object | null | undefined} envCells
+ * @property {Array<object> | null | undefined} effectiveArgs
+ * @property {Array<string> | null | undefined} argsIds
+ * @property {object | null | undefined} generatorYields
+ * @property {object | null | undefined} handlerContext
+ * @property {object | null | undefined} restEntry
+ * @property {Set<string> | null | undefined} sameValRegPairs
+ * @property {Set<string> | null | undefined} deadGcObjIds
+ * @property {Set<string> | null | undefined} stackAllocObjIds
+ * @property {boolean} shrunkArrLength
+ * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
  * @property {boolean} _ownsFrameArgs
  */
 
 /**
- * Snapshot the current dynamic frame fields on `ctx` and install every key
- * explicitly provided on `patch`.
+ * Snapshot the current dynamic frame fields on `ctx.frame` and install every
+ * key explicitly provided on `patch`. Because `ctx.frame` is sealed, passing
+ * any unknown key in `patch` throws immediately in strict mode.
  *
- * When `patch` owns a fresh `arguments` scope (`_frameArgsIds` present on
- * `patch`, typically `null`), `popFrameEnv` will decrement `_activeArgsCount`
+ * When `patch` owns a fresh `arguments` scope (`argsIds` present on `patch`,
+ * typically `null`), `popFrameEnv` will decrement `ctx.walk.activeArgsCount`
  * for any `arguments` heap cell ids allocated while this frame was active.
  *
  * @param {object} ctx
@@ -81756,37 +81761,37 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @returns {FrameEnvSnapshot}
  */
 function pushFrameEnv(ctx, patch) {
-  const ownsFrameArgs = !!(patch && Object.prototype.hasOwnProperty.call(patch, '_frameArgsIds'));
+  const frame = ctx.frame;
+  const ownsFrameArgs = !!(patch && Object.prototype.hasOwnProperty.call(patch, 'argsIds'));
   const saved = {
-    currentPath: ctx.currentPath,
-    currentBlockId: ctx.currentBlockId,
-    _currentFromBlock: ctx._currentFromBlock,
-    _activeForInKey: ctx._activeForInKey,
-    _currentThisValue: ctx._currentThisValue,
-    _currentNewTarget: ctx._currentNewTarget,
-    _liveSlots: ctx._liveSlots,
-    _slotReadLog: ctx._slotReadLog,
-    _branchTestSyms: ctx._branchTestSyms,
-    _calleeCalledFns: ctx._calleeCalledFns,
-    _ancRootHeapUsedFns: ctx._ancRootHeapUsedFns,
-    _envCells: ctx._envCells,
-    _currentEffectiveArgs: ctx._currentEffectiveArgs,
-    _frameArgsIds: ctx._frameArgsIds,
-    _currentGeneratorYields: ctx._currentGeneratorYields,
-    _currentHandlerContext: ctx._currentHandlerContext,
-    _currentRestEntry: ctx._currentRestEntry,
-    _sameValRegPairs: ctx._sameValRegPairs,
-    _deadGcObjIds: ctx._deadGcObjIds,
-    _stackAllocObjIds: ctx._stackAllocObjIds,
-    _frameShrunkArrLength: !!ctx._frameShrunkArrLength,
-    _lenReadShrinkEpoch: ctx._lenReadShrinkEpoch,
+    path: frame.path,
+    blockId: frame.blockId,
+    fromBlock: frame.fromBlock,
+    activeForInKey: frame.activeForInKey,
+    thisValue: frame.thisValue,
+    newTarget: frame.newTarget,
+    liveSlots: frame.liveSlots,
+    slotReadLog: frame.slotReadLog,
+    branchTestSyms: frame.branchTestSyms,
+    calleeCalledFns: frame.calleeCalledFns,
+    ancRootHeapUsedFns: frame.ancRootHeapUsedFns,
+    envCells: frame.envCells,
+    effectiveArgs: frame.effectiveArgs,
+    argsIds: frame.argsIds,
+    generatorYields: frame.generatorYields,
+    handlerContext: frame.handlerContext,
+    restEntry: frame.restEntry,
+    sameValRegPairs: frame.sameValRegPairs,
+    deadGcObjIds: frame.deadGcObjIds,
+    stackAllocObjIds: frame.stackAllocObjIds,
+    shrunkArrLength: !!frame.shrunkArrLength,
+    lenReadShrinkEpoch: frame.lenReadShrinkEpoch,
     _ownsFrameArgs: ownsFrameArgs,
   };
   if (patch) {
-    for (let i = 0; i < FRAME_ENV_KEYS.length; i++) {
-      const k = FRAME_ENV_KEYS[i];
+    for (const k in patch) {
       if (Object.prototype.hasOwnProperty.call(patch, k)) {
-        ctx[k] = patch[k];
+        frame[k] = patch[k];
       }
     }
   }
@@ -81794,17 +81799,18 @@ function pushFrameEnv(ctx, patch) {
 }
 
 /**
- * Restore a previously pushed `FrameEnvSnapshot` onto `ctx`, releasing any
- * active `arguments` cell reference counts accumulated in the popped frame.
+ * Restore a previously pushed `FrameEnvSnapshot` onto `ctx.frame`, releasing
+ * any active `arguments` cell reference counts accumulated in the popped frame.
  *
  * @param {object} ctx
  * @param {FrameEnvSnapshot} saved
  */
 function popFrameEnv(ctx, saved) {
   if (!saved) return;
-  if (saved._ownsFrameArgs && ctx._frameArgsIds && ctx.walk && ctx.walk.activeArgsCount) {
-    for (let i = 0; i < ctx._frameArgsIds.length; i++) {
-      const aid = ctx._frameArgsIds[i];
+  const frame = ctx.frame;
+  if (saved._ownsFrameArgs && frame.argsIds && ctx.walk && ctx.walk.activeArgsCount) {
+    for (let i = 0; i < frame.argsIds.length; i++) {
+      const aid = frame.argsIds[i];
       const prevCount = ctx.walk.activeArgsCount.get(aid) || 0;
       if (prevCount <= 1) ctx.walk.activeArgsCount.delete(aid);
       else ctx.walk.activeArgsCount.set(aid, prevCount - 1);
@@ -81812,7 +81818,7 @@ function popFrameEnv(ctx, saved) {
   }
   for (let i = 0; i < FRAME_ENV_KEYS.length; i++) {
     const k = FRAME_ENV_KEYS[i];
-    ctx[k] = saved[k];
+    frame[k] = saved[k];
   }
 }
 
@@ -82131,8 +82137,8 @@ function createInterproc(deps) {
   // expanded `effectiveArgs`, returning `{ state, value }`.
   async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
-    const parentCalledFns = ctx._calleeCalledFns || null;
-    const parentRootHeapUsedFns = ctx._ancRootHeapUsedFns || null;
+    const parentCalledFns = ctx.frame.calleeCalledFns || null;
+    const parentRootHeapUsedFns = ctx.frame.ancRootHeapUsedFns || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);
     let calleeInit = D.createStateSharingHeap(state);
     // Interprocedural path-sensitivity (Phase D / Wave 11):
@@ -82145,7 +82151,7 @@ function createInterproc(deps) {
     // seeding, the callee analyses under an empty `path` and
     // the Z3 refutation layer cannot use caller-side
     // constraints to prove infeasibility.
-    const callerPath = ctx.currentPath || null;
+    const callerPath = ctx.frame.path || null;
     if (callerPath) {
       calleeInit = D.withPath(calleeInit, callerPath);
     }
@@ -82188,7 +82194,7 @@ function createInterproc(deps) {
     }
     const isSuperCtorCall = !!(instr && instr.isSuperCtorCall);
     const callNewTarget = isSuperCtorCall
-      ? (ctx._currentNewTarget || D.concrete(undefined, undefined, loc))
+      ? (ctx.frame.newTarget || D.concrete(undefined, undefined, loc))
       : D.concrete(undefined, undefined, loc);
     if (calleeFn.newTargetReg != null) {
       calleeInit = D.setReg(calleeInit, calleeFn.newTargetReg, callNewTarget);
@@ -82521,8 +82527,8 @@ function createInterproc(deps) {
         slotFilterKeys = combined;
       }
     }
-    const prevLiveSlots = ctx._liveSlots || null;
-    const parentSlotReadLog = ctx._slotReadLog || null;
+    const prevLiveSlots = ctx.frame.liveSlots || null;
+    const parentSlotReadLog = ctx.frame.slotReadLog || null;
     const callerLiveBindings = (instr && instr.liveBindings) || null;
     const callerFn = (ctx && ctx.module && ctx.step.currentFnId)
       ? getFunctionById(ctx.module, ctx.step.currentFnId)
@@ -82916,7 +82922,7 @@ function createInterproc(deps) {
       }
       if (svTags.length > 0) entrySameValTag = '|sv=' + svTags.join(',');
     }
-    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const pathKey = ctx.frame.path ? ctx.frame.path.expr : '';
     const heapTag = heapIdentityTag(ctx, calleeInit.heap);
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
     // semantically identical calls whose inputs accumulated extra audit
@@ -83036,7 +83042,7 @@ function createInterproc(deps) {
       }
       return parts.length > 0 ? (baseEpochKey + '|rp=' + parts.join(';')) : baseEpochKey;
     };
-    const parentBranchTestSyms = ctx._branchTestSyms || null;
+    const parentBranchTestSyms = ctx.frame.branchTestSyms || null;
     const pathProjOk = (entry) => {
       if (!entry || !entry.testedSyms || entry.testedSyms.size === 0) return true;
       const pk = projectPathKeyForSyms(callerPath, entry.testedSyms);
@@ -83068,7 +83074,7 @@ function createInterproc(deps) {
     const getFlowInputKey = () => {
       if (flowInputKeyCache !== null) return flowInputKeyCache;
       const parts = [
-        ctx._currentHandlerContext || '',
+        ctx.frame.handlerContext || '',
         (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length > 0) ? ctx.step.stateAssumptionIds.join(',') : '',
         thisValue ? valueFlowMetaSig(thisValue) : '',
       ];
@@ -83130,7 +83136,7 @@ function createInterproc(deps) {
     calleeInit = D.pushCallStack(calleeInit, recursionFrame);
 
     const calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
-    const nextEnvCells = Object.assign(Object.create(null), ctx._envCells || null);
+    const nextEnvCells = Object.assign(Object.create(null), ctx.frame.envCells || null);
     if (closureCaptures && closureCaptures.length > 0) {
       for (let ci = 0; ci < closureCaptures.length; ci++) {
         const cap = closureCaptures[ci];
@@ -83205,7 +83211,7 @@ function createInterproc(deps) {
         }
       } else {
         const spreadSet = new Set(spreadList);
-        const curRest = ctx._currentRestEntry || null;
+        const curRest = ctx.frame.restEntry || null;
         let effIdx = 0;
         for (let ai = 0; ai < instr.args.length; ai++) {
           const argReg = instr.args[ai];
@@ -85992,10 +85998,10 @@ function collectReachableHeapTaint(state, values) {
 // worklist / pipeline scheduler, breaking the `transfer.js` <-> `worklist.js`
 // dependency cycle cleanly.
 function getAnalyseFunction(ctx) {
-  if (ctx && typeof ctx._analyseFunction === 'function') {
-    return ctx._analyseFunction;
+  if (ctx && typeof ctx.analyseFunction === 'function') {
+    return ctx.analyseFunction;
   }
-  throw new Error('jsanalyze: analysis context is missing `_analyseFunction`');
+  throw new Error('jsanalyze: analysis context is missing `analyseFunction`');
 }
 
 const _moduleFnIndex = new WeakMap();
@@ -86573,7 +86579,7 @@ function siteObjId(ctx, state, instr, tag) {
   const includeRoot = (effTag !== 'fn' && effTag !== 'args');
   let keySuffix = '';
   if (effTag === 'a' || effTag === 'spl' || effTag === 'rm') {
-    let fk = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
+    let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
     if (fk === null && state && state.callStack && state.callStack.length > 0) {
       const top = state.callStack[state.callStack.length - 1];
       if (top && typeof top.forInKey === 'string') fk = top.forInKey;
@@ -86609,8 +86615,8 @@ function siteObjId(ctx, state, instr, tag) {
         if (!stackHasObjId(state.callStack, alt)) id = alt;
       }
       if (ctx) {
-        if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
-        ctx._stackAllocObjIds.add(baseId);
+        if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
+        ctx.frame.stackAllocObjIds.add(baseId);
       }
     }
   }
@@ -86872,9 +86878,9 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
       if (Array.isArray(entry.cells) && entry.cells.indexOf(objId) !== -1) return false;
     }
   }
-  if (Array.isArray(ctx._currentGeneratorYields) && ctx._currentGeneratorYields.length > 0) {
-    for (let gi = 0; gi < ctx._currentGeneratorYields.length; gi++) {
-      if (valueMentionsObjId(ctx._currentGeneratorYields[gi], objId)) return false;
+  if (Array.isArray(ctx.frame.generatorYields) && ctx.frame.generatorYields.length > 0) {
+    for (let gi = 0; gi < ctx.frame.generatorYields.length; gi++) {
+      if (valueMentionsObjId(ctx.frame.generatorYields[gi], objId)) return false;
     }
   }
   const cbs = ctx.events.registeredCallbacks;
@@ -87025,7 +87031,7 @@ module.exports = {
   noteArrayLengthShrunk(ctx) {
     if (!ctx) return;
     ctx.epochs.arrShrink = (ctx.epochs.arrShrink || 0) + 1;
-    ctx._frameShrunkArrLength = true;
+    ctx.frame.shrunkArrLength = true;
   },
 };
 
@@ -87287,10 +87293,10 @@ function createProps(deps) {
       if (!defs) return r;
       let x = r;
       const seen = new Set();
-      const rawFb = isTopFrame ? ((curState && curState._fromBlock) || ctx._currentFromBlock) : null;
+      const rawFb = isTopFrame ? ((curState && curState._fromBlock) || ctx.frame.fromBlock) : null;
       const fb = (rawFb && rawFb !== '__backedge__') ? rawFb : null;
-      const curBlk = (fb && ctx.currentBlockId != null && fn.cfg && fn.cfg.blocks)
-        ? fn.cfg.blocks.get(ctx.currentBlockId) : null;
+      const curBlk = (fb && ctx.frame.blockId != null && fn.cfg && fn.cfg.blocks)
+        ? fn.cfg.blocks.get(ctx.frame.blockId) : null;
       while (x != null && !seen.has(x)) {
         seen.add(x);
         const d = defs.get(x);
@@ -89048,7 +89054,7 @@ function createSinks(deps) {
     ctx.symbols.table[name] = Object.assign({
       name,
       fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
-      handlerContext: ctx._currentHandlerContext || null,
+      handlerContext: ctx.frame.handlerContext || null,
     }, meta || {});
   }
 
@@ -89439,7 +89445,7 @@ function createSinks(deps) {
   //     trust floor for each finding.
   //
   // B3: when a flow fires, the worklist exposes the current
-  // block's accumulated path via `ctx.currentPath`. We attach
+  // block's accumulated path via `ctx.frame.path`. We attach
   // BOTH the block-level path AND the value's own formula (built
   // up by computeBinOp / source reads) so the Z3 refutation layer
   // has the full SMT context needed to refute the flow:
@@ -89492,7 +89498,7 @@ function createSinks(deps) {
   // message data and the delivery code of the sender-origin property).
   function isFromTrustedOrigin(ctx, value) {
     const oc = ctx.typeDB && ctx.typeDB.originChecks;
-    if (!oc || !ctx.currentPath) return false;
+    if (!oc || !ctx.frame.path) return false;
     const variants = D.disjunctVariants(value);
     let any = false;
     for (let i = 0; i < variants.length; i++) {
@@ -89506,7 +89512,7 @@ function createSinks(deps) {
       if (!events || events.size === 0) return false;
       for (const ev of events) {
         const originSyms = ctx.symbols.originSymsByEvent[ev];
-        if (!originSyms || !pathEntailsTrustedOrigin(ctx, ctx.currentPath, originSyms)) return false;
+        if (!originSyms || !pathEntailsTrustedOrigin(ctx, ctx.frame.path, originSyms)) return false;
       }
     }
     return any;
@@ -89649,7 +89655,7 @@ function createSinks(deps) {
             label,
             location: prov[prov.length - 1] || loc,
             delivery: d.delivery,
-            handlerContext: ctx._currentHandlerContext || null,
+            handlerContext: ctx.frame.handlerContext || null,
           };
           if (d.queryParam) srcEntry.queryParam = d.queryParam;
           if (d.storageKey) srcEntry.storageKey = d.storageKey;
@@ -89661,7 +89667,7 @@ function createSinks(deps) {
           label,
           location: prov[prov.length - 1] || loc,
           delivery: sourceDeliveryForLabel(ctx, label),
-          handlerContext: ctx._currentHandlerContext || null,
+          handlerContext: ctx.frame.handlerContext || null,
         });
       }
     }
@@ -89679,7 +89685,7 @@ function createSinks(deps) {
     return {
       source,
       assumptionIds,
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
       deliveriesByLabel,
     };
   }
@@ -89767,7 +89773,7 @@ function createSinks(deps) {
         existingFlow.via = nextVia;
       }
       const oldPath = existingFlow.pathFormula || null;
-      const newPath = ctx.currentPath || null;
+      const newPath = ctx.frame.path || null;
       const nextPath = D.joinPaths(oldPath, newPath);
       if (nextPath !== oldPath && (nextPath ? nextPath.expr : null) !== (oldPath ? oldPath.expr : null)) {
         flowChanged = true;
@@ -89835,7 +89841,7 @@ function createSinks(deps) {
                 label,
                 location: provNow[provNow.length - 1] || sinkLoc,
                 delivery: d.delivery,
-                handlerContext: ctx._currentHandlerContext || null,
+                handlerContext: ctx.frame.handlerContext || null,
               };
               if (d.queryParam) srcEntry.queryParam = d.queryParam;
               if (d.storageKey) srcEntry.storageKey = d.storageKey;
@@ -89863,7 +89869,7 @@ function createSinks(deps) {
         fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
       },
       severity: sinkInfo.severity,
-      pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability
+      pathFormula: ctx.frame.path || null,  // SMT formula for the block's reachability
       valueFormula: valueFormula || null,    // SMT formula for the value at the sink
       assumptionIds: flowIds,
       via: cleanFlowVia(valVia),
@@ -90725,7 +90731,7 @@ function createSinks(deps) {
           });
         }
       }
-      const curPath = ctx.currentPath || null;
+      const curPath = ctx.frame.path || null;
       if (prev.pathFormula !== curPath) {
         prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
       }
@@ -90748,7 +90754,7 @@ function createSinks(deps) {
       thisArg: thisValue || null,
       site: loc,
       reachability: 'reachable',    // if we're in transfer, the instr is reachable
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
     };
     ctx.dedup.callsByKey.set(ck, rec);
     ctx.calls.push(rec);
@@ -90811,7 +90817,7 @@ function createSinks(deps) {
           prev.args[ai] = pa || ca;
         }
       }
-      const curPath = ctx.currentPath || null;
+      const curPath = ctx.frame.path || null;
       if (prev.pathFormula !== curPath) prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
       return;
     }
@@ -90822,7 +90828,7 @@ function createSinks(deps) {
       target: thisValue,
       args: argValues.slice(),
       site: loc,
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
     };
     ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);
@@ -90863,7 +90869,7 @@ function createSinks(deps) {
           prev.args[0] = pa || val;
         }
       }
-      const curPath = ctx.currentPath || null;
+      const curPath = ctx.frame.path || null;
       if (prev.pathFormula !== curPath) prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
       return;
     }
@@ -90874,7 +90880,7 @@ function createSinks(deps) {
       target: obj,
       args: [val],
       site: loc,
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
     };
     ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);
@@ -93287,9 +93293,9 @@ function createArrayIterBuiltins(deps, helpers) {
               ? info.fields[String(i)]
               : D.concrete(undefined, undefined, loc);
             const preIterState = state;
-            const prevKey = ctx._activeForInKey;
+            const prevKey = ctx.frame.activeForInKey;
             if (elem && elem.kind === D.V.CONCRETE && typeof elem.value === 'string') {
-              ctx._activeForInKey = elem.value;
+              ctx.frame.activeForInKey = elem.value;
             }
             const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId &&
                 (!isFind || hasOwn(info.fields, String(i))))
@@ -93299,7 +93305,7 @@ function createArrayIterBuiltins(deps, helpers) {
               ctx, state, instr, cb, cbThis,
               [elem, D.concrete(i, 'number', loc), tv], loc, elemAliasOpts
             );
-            ctx._activeForInKey = prevKey;
+            ctx.frame.activeForInKey = prevKey;
             state = mayHaveExited ? D.joinStates(preIterState, r.state, ctx.typeDB) : r.state;
             if (m === 'map') {
               mapped[i] = r.value;
@@ -112785,7 +112791,7 @@ async function buildCallReturn(args) {
               if (D.getReg(preCallState, entry.reg) !== effectiveArgs[pi]) continue;
               out = refineForBranch(
                 out, entry.reg, callerDefs, t, ctx.typeDB,
-                out._fromBlock || null, callerBlocks || null, ctx.currentBlockId || null, ctx
+                out._fromBlock || null, callerBlocks || null, ctx.frame.blockId || null, ctx
               );
             } else if (entry.spreadObjId != null) {
               const preCell = D.overlayGet(preCallState.heap, entry.spreadObjId);
@@ -113431,9 +113437,9 @@ function createCallbackHelpers(deps, hooks) {
       // ECMA-262 §9.1: when invoked from the closure's declaring/forwarding
       // function in the same lexical activation, check the current frame's
       // `liveBindings` and transitive capture registers BEFORE walking ancestor
-      // frames on `ctx._liveSlots` (otherwise recursive inner activations with
+      // frames on `ctx.frame.liveSlots` (otherwise recursive inner activations with
       // transitively-captured bindings would read the outer activation's stale
-      // frame from `ctx._liveSlots`).
+      // frame from `ctx.frame.liveSlots`).
       const curEnvId = inDeclFn ? currentEnvCellId(state, declFnId) : null;
       const envMatchesCurrent = !inDeclFn || !c.envCellId || c.envCellId === curEnvId;
       if (envMatchesCurrent) {
@@ -113450,10 +113456,10 @@ function createCallbackHelpers(deps, hooks) {
         }
       }
       if (!inDeclFn || envMatchesCurrent) {
-        if (ctx._slotReadLog) ctx._slotReadLog.add(c.slotKey);
-        const ancestorVal = readLiveSlotFrame(ctx._liveSlots, c.slotKey);
+        if (ctx.frame.slotReadLog) ctx.frame.slotReadLog.add(c.slotKey);
+        const ancestorVal = readLiveSlotFrame(ctx.frame.liveSlots, c.slotKey);
         if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) {
-          const ancEnv = (ctx._envCells && declFnId) ? ctx._envCells[declFnId] : null;
+          const ancEnv = (ctx.frame.envCells && declFnId) ? ctx.frame.envCells[declFnId] : null;
           if (!c.envCellId || !ancEnv || c.envCellId === ancEnv) {
             return ancestorVal;
           }
@@ -113552,7 +113558,7 @@ function createCallbackHelpers(deps, hooks) {
   // function's live mutated bindings without copying 200+ enclosing UMD slots.
   function buildMergedLiveSlots(ctx, state, instr, onlyKeys) {
     if (onlyKeys && onlyKeys.size === 0) return null;
-    const prev = ctx._liveSlots || null;
+    const prev = ctx.frame.liveSlots || null;
     const curFn = (ctx && ctx.module && ctx.step.currentFnId)
       ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
@@ -113727,13 +113733,13 @@ function createCallbackHelpers(deps, hooks) {
       op: OP.NEW, _id: 'entry:' + classRef.objId, dest: null, ctor: null, args: [], spreadAt: null,
       calleeName: null,
     };
-    const savedPath = ctx.currentPath;
-    ctx.currentPath = null;
+    const savedPath = ctx.frame.path;
+    ctx.frame.path = null;
     let working = D.unfreezeState(D.freezeState(state));
     const savedThrew = ctx.step.instrThrew;
     const res = await applyConstructValue(ctx, working, synthInstr, classRef, args, loc);
     ctx.step.instrThrew = savedThrew;
-    ctx.currentPath = savedPath;
+    ctx.frame.path = savedPath;
     const instance = res.value;
     working = clearThrowRegs(res.state);
     state = D.freezeState(working);
@@ -113836,7 +113842,7 @@ function createCallbackHelpers(deps, hooks) {
     const paramFp = (firstParamType || '') + '|' +
       (firstParamValue ? D.valueFingerprint(firstParamValue) : '') + extraFp + bindFp;
     const evKey = (handlerContext && handlerContext.event) || '';
-    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const pathKey = ctx.frame.path ? ctx.frame.path.expr : '';
     const calleeKey = calleeFn
       ? (calleeFn.id || 0)
       : ('native:' + (nativeCallee._promiseResolveToken || nativeCallee._promiseRejectToken || ''));
@@ -113923,8 +113929,8 @@ function createCallbackHelpers(deps, hooks) {
         }
       }
       const nextPath = ctx.walk.callbackFixpointWidening
-        ? D.widenPaths(prev.registrationPath, ctx.currentPath || null)
-        : D.joinPaths(prev.registrationPath, ctx.currentPath || null);
+        ? D.widenPaths(prev.registrationPath, ctx.frame.path || null)
+        : D.joinPaths(prev.registrationPath, ctx.frame.path || null);
       const pathChanged = nextPath !== prev.registrationPath &&
         !(prev.registrationPath && nextPath && SMT.astEquals(SMT.astOf(prev.registrationPath), SMT.astOf(nextPath)));
       if (pathChanged) {
@@ -113975,7 +113981,7 @@ function createCallbackHelpers(deps, hooks) {
       extraArgs: extraArgs || null,
       handlerContext,
       registrationLoc: loc,
-      registrationPath: ctx.currentPath || null,
+      registrationPath: ctx.frame.path || null,
       opaqueFallback: !!opaqueFallback,
       opaqueCallAssumptionId: (callOpts && callOpts.opaqueCallAssumptionId != null) ? callOpts.opaqueCallAssumptionId : null,
       native: nativeCallee,
@@ -114192,10 +114198,10 @@ function createCallbackHelpers(deps, hooks) {
       let st = D.createStateSharingHeap(persistedState);
       if (cb.registrationPath) st = D.withPath(st, cb.registrationPath);
       const savedNativeFrame = pushFrameEnv(ctx, {
-        _activeForInKey: null,
-        currentPath: cb.registrationPath || null,
-        _currentHandlerContext: cb.handlerContext || null,
-        _sameValRegPairs: null,
+        activeForInKey: null,
+        path: cb.registrationPath || null,
+        handlerContext: cb.handlerContext || null,
+        sameValRegPairs: null,
       });
       try {
         const r = await invokeCalleeValue(
@@ -114230,12 +114236,12 @@ function createCallbackHelpers(deps, hooks) {
       effArgs.push((pv && pv.kind !== D.V.BOTTOM) ? pv : (runtimeArgs[ai] || D.concrete(undefined, undefined, cb.registrationLoc)));
     }
     const savedCbFrame = pushFrameEnv(ctx, {
-      _activeForInKey: null,
-      _currentThisValue: cbThis,
-      _currentHandlerContext: cb.handlerContext || null,
-      _currentEffectiveArgs: effArgs,
-      _frameArgsIds: null,
-      _sameValRegPairs: null,
+      activeForInKey: null,
+      thisValue: cbThis,
+      handlerContext: cb.handlerContext || null,
+      effectiveArgs: effArgs,
+      argsIds: null,
+      sameValRegPairs: null,
     });
     try {
       const analyse = getAnalyseFunction(ctx);
@@ -114346,26 +114352,26 @@ async function runCalleeWalkAndFixpoint(args) {
   const calleeCalledFns = new Set();
   const calleeRootHeapUsedFns = new Set();
   const framePatch = {
-    _activeForInKey: null,
-    _currentThisValue: calleeFn.isArrow ? null : (thisValue || null),
-    _currentNewTarget: callNewTarget,
-    _liveSlots: mergedLiveSlots,
-    _slotReadLog: calleeSlotReadLog,
-    _branchTestSyms: new Set(),
-    _calleeCalledFns: calleeCalledFns,
-    _ancRootHeapUsedFns: calleeRootHeapUsedFns,
-    _envCells: nextEnvCells,
-    _currentEffectiveArgs: effectiveArgs,
-    _frameArgsIds: null,
-    _currentRestEntry: restEntryObjId ? { objId: restEntryObjId, cell: restEntryCell } : null,
-    _sameValRegPairs: calleeSameValPairs,
-    _deadGcObjIds: null,
-    _stackAllocObjIds: null,
-    _frameShrunkArrLength: false,
-    _lenReadShrinkEpoch: null,
+    activeForInKey: null,
+    thisValue: calleeFn.isArrow ? null : (thisValue || null),
+    newTarget: callNewTarget,
+    liveSlots: mergedLiveSlots,
+    slotReadLog: calleeSlotReadLog,
+    branchTestSyms: new Set(),
+    calleeCalledFns: calleeCalledFns,
+    ancRootHeapUsedFns: calleeRootHeapUsedFns,
+    envCells: nextEnvCells,
+    effectiveArgs: effectiveArgs,
+    argsIds: null,
+    restEntry: restEntryObjId ? { objId: restEntryObjId, cell: restEntryCell } : null,
+    sameValRegPairs: calleeSameValPairs,
+    deadGcObjIds: null,
+    stackAllocObjIds: null,
+    shrunkArrLength: false,
+    lenReadShrinkEpoch: null,
   };
-  const calleeBranchSyms = framePatch._branchTestSyms;
-  if (calleeFn.isGenerator) framePatch._currentGeneratorYields = genYieldBag;
+  const calleeBranchSyms = framePatch.branchTestSyms;
+  if (calleeFn.isGenerator) framePatch.generatorYields = genYieldBag;
   const ownRecFixpoint = recursionFrame.recFixpoint;
   const ancestorRecFrame = existingRecRoot;
   let ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
@@ -114625,28 +114631,28 @@ async function runCalleeWalkAndFixpoint(args) {
           ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
         }
       }
-      const usedDeadGc = ctx._deadGcObjIds;
+      const usedDeadGc = ctx.frame.deadGcObjIds;
       calleeDeadGcObjIds = (usedDeadGc && usedDeadGc.size > 0) ? Array.from(usedDeadGc) : null;
-      const usedStackAlloc = ctx._stackAllocObjIds;
+      const usedStackAlloc = ctx.frame.stackAllocObjIds;
       calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
-      if (ctx._frameShrunkArrLength) calleeShrunkArrLength = true;
+      if (ctx.frame.shrunkArrLength) calleeShrunkArrLength = true;
       calleeHitEntryDynIdx = !!ctx.walk.entryDynIdxHit;
       ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
       ctx.walk.entryDynIdxHit = savedEntryDynHit || (calleeHitEntryDynIdx && !!savedEntryDynKeys);
-      calleeFreshArgsIds = ctx._frameArgsIds ? ctx._frameArgsIds.slice() : null;
+      calleeFreshArgsIds = ctx.frame.argsIds ? ctx.frame.argsIds.slice() : null;
       if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
       popFrameEnv(ctx, savedCallFrame);
-      if (calleeShrunkArrLength) ctx._frameShrunkArrLength = true;
+      if (calleeShrunkArrLength) ctx.frame.shrunkArrLength = true;
       if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
-        if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
+        if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
         for (let di = 0; di < calleeDeadGcObjIds.length; di++) {
-          ctx._deadGcObjIds.add(calleeDeadGcObjIds[di]);
+          ctx.frame.deadGcObjIds.add(calleeDeadGcObjIds[di]);
         }
       }
       if (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0) {
-        if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+        if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
         for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
-          ctx._stackAllocObjIds.add(calleeStackAllocObjIds[si]);
+          ctx.frame.stackAllocObjIds.add(calleeStackAllocObjIds[si]);
         }
       }
     }
@@ -115641,7 +115647,7 @@ function computeFreshExitSplits(args) {
       if (callerFn.params && callerFn.params.indexOf(r) !== -1) return true;
       const rDef = callerFn._defs && callerFn._defs.get(r);
       if (rDef && rDef.op === OP.LOAD_CELL) return true;
-      const blkId0 = ctx.currentBlockId;
+      const blkId0 = ctx.frame.blockId;
       const blk0 = (blkId0 != null && callerFn.cfg && callerFn.cfg.blocks)
         ? callerFn.cfg.blocks.get(blkId0) : null;
       if (blk0 && callerFn._liveAfterPhis) {
@@ -115665,7 +115671,7 @@ function computeFreshExitSplits(args) {
         if ((kv0 && kv0.kind === D.V.CONCRETE) || isRegLiveInSuccs(ad.key)) return true;
       }
     }
-    const blkId = ctx.currentBlockId;
+    const blkId = ctx.frame.blockId;
     const blk = (blkId != null && callerFn.cfg && callerFn.cfg.blocks)
       ? callerFn.cfg.blocks.get(blkId) : null;
     if (!blk) return true;
@@ -118398,7 +118404,7 @@ function buildRecursionFrame(args) {
       collectIntrinsicIds(capVal, true, 1, slotTok);
     }
   }
-  let activeForInKey = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
+  let activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
   if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
     const topFrame = state.callStack[state.callStack.length - 1];
     if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
@@ -119511,7 +119517,7 @@ function valueHasRefinedProps(root) {
 
 // Returns true iff `root` carries a `refinedProps` map whose liveness was
 // epoch-bound to `entryMutCount` at call entry. Permanent refinements (absent
-// from `ctx._refinementEpoch`) stay live forever and already-expired ones
+// from `ctx.gens.refinementEpoch`) stay live forever and already-expired ones
 // (`epoch < entryMutCount`) stay dead forever because `ctx.epochs.mutCount` is
 // strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {
@@ -122018,15 +122024,15 @@ function lookupCallSummary(args) {
       }
     }
     if (calleeResult.deadGcObjIds && calleeResult.deadGcObjIds.length > 0) {
-      if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
+      if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       for (let di = 0; di < calleeResult.deadGcObjIds.length; di++) {
-        ctx._deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
+        ctx.frame.deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
       }
     }
     if (calleeResult.stackAllocChecks && calleeResult.stackAllocChecks.length > 0) {
-      if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+      if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
       for (let si = 0; si < calleeResult.stackAllocChecks.length; si += 2) {
-        ctx._stackAllocObjIds.add(calleeResult.stackAllocChecks[si]);
+        ctx.frame.stackAllocObjIds.add(calleeResult.stackAllocChecks[si]);
       }
     }
     if (calleeResult.shrunkArrLength) {
@@ -127010,8 +127016,8 @@ function createGetProp(deps, hooks) {
 
   async function applyGetProp(ctx, state, instr) {
     if (ctx && instr && instr.propName === 'length' && instr.dest != null && !instr.propKind) {
-      if (!ctx._lenReadShrinkEpoch) ctx._lenReadShrinkEpoch = new Map();
-      ctx._lenReadShrinkEpoch.set(instr.dest, ctx.epochs.arrShrink || 0);
+      if (!ctx.frame.lenReadShrinkEpoch) ctx.frame.lenReadShrinkEpoch = new Map();
+      ctx.frame.lenReadShrinkEpoch.set(instr.dest, ctx.epochs.arrShrink || 0);
     }
     const loc = instrLoc(ctx, instr);
     let obj = D.getReg(state, instr.object);
@@ -136293,7 +136299,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       const singleObj = arrV.kind === D.V.OBJECT && arrV.objId ? arrV : null;
       const singleCell = singleObj ? D.overlayGet(state.heap, singleObj.objId) : null;
       const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
-      const lenReadEp = (ctx && ctx._lenReadShrinkEpoch && d.dest != null) ? ctx._lenReadShrinkEpoch.get(d.dest) : undefined;
+      const lenReadEp = (ctx && ctx.frame && ctx.frame.lenReadShrinkEpoch && d.dest != null) ? ctx.frame.lenReadShrinkEpoch.get(d.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
         singleCell.fields && singleCell.fields.length &&
@@ -141333,7 +141339,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
       const singleObj = arrV.kind === D.V.OBJECT && arrV.objId ? arrV : null;
       const singleCell = singleObj ? D.overlayGet(st.heap, singleObj.objId) : null;
       const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
-      const lenReadEp = (ctx && ctx._lenReadShrinkEpoch && lenDef.dest != null) ? ctx._lenReadShrinkEpoch.get(lenDef.dest) : undefined;
+      const lenReadEp = (ctx && ctx.frame && ctx.frame.lenReadShrinkEpoch && lenDef.dest != null) ? ctx.frame.lenReadShrinkEpoch.get(lenDef.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
         singleCell.fields && singleCell.fields.length &&

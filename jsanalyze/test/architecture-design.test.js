@@ -561,49 +561,71 @@ const tests = [
       assertEqual(V.asConcrete(pubProps.body), 'hi');
       assertEqual(V.props({ kind: 'concrete', value: 'not-an-obj' }), null);
 
-      // FrameEnv push/pop & _activeArgsCount cleanup across normal and throwing frames
+      // FrameEnv push/pop & activeArgsCount cleanup across normal and throwing frames
       const ctx = {
-        currentPath: 'P0',
-        currentBlockId: 'B0',
-        _currentThisValue: 'T0',
-        _currentNewTarget: 'NT0',
-        _liveSlots: { a: 1 },
-        _envCells: { F0: 'E0' },
-        _currentEffectiveArgs: ['a0'],
-        _frameArgsIds: ['args:outer'],
+        frame: Object.seal({
+          path: 'P0',
+          blockId: 'B0',
+          fromBlock: null,
+          activeForInKey: null,
+          thisValue: 'T0',
+          newTarget: 'NT0',
+          liveSlots: { a: 1 },
+          slotReadLog: null,
+          branchTestSyms: null,
+          calleeCalledFns: null,
+          ancRootHeapUsedFns: null,
+          envCells: { F0: 'E0' },
+          effectiveArgs: ['a0'],
+          argsIds: ['args:outer'],
+          generatorYields: null,
+          handlerContext: 'H0',
+          restEntry: null,
+          sameValRegPairs: null,
+          deadGcObjIds: null,
+          stackAllocObjIds: null,
+          shrunkArrLength: false,
+          lenReadShrinkEpoch: null,
+        }),
         walk: Object.seal({ activeArgsCount: new Map([['args:outer', 1]]) }),
-        _currentGeneratorYields: null,
-        _currentHandlerContext: 'H0',
       };
       const snap = pushFrameEnv(ctx, {
-        _currentThisValue: 'T1',
-        _frameArgsIds: null,
-        _currentHandlerContext: 'H1',
+        thisValue: 'T1',
+        argsIds: null,
+        handlerContext: 'H1',
       });
-      assertEqual(ctx._currentThisValue, 'T1');
-      assertEqual(ctx._currentHandlerContext, 'H1');
-      ctx._frameArgsIds = ['args:inner'];
+      assertEqual(ctx.frame.thisValue, 'T1');
+      assertEqual(ctx.frame.handlerContext, 'H1');
+      ctx.frame.argsIds = ['args:inner'];
       ctx.walk.activeArgsCount.set('args:inner', 1);
-      ctx.currentBlockId = 'B99';
+      ctx.frame.blockId = 'B99';
       popFrameEnv(ctx, snap);
-      assertEqual(ctx._currentThisValue, 'T0');
-      assertEqual(ctx._currentHandlerContext, 'H0');
-      assertEqual(ctx.currentBlockId, 'B0');
+      assertEqual(ctx.frame.thisValue, 'T0');
+      assertEqual(ctx.frame.handlerContext, 'H0');
+      assertEqual(ctx.frame.blockId, 'B0');
       assertEqual(ctx.walk.activeArgsCount.has('args:inner'), false, 'popFrameEnv must release popped frame args count');
       assertEqual(ctx.walk.activeArgsCount.get('args:outer'), 1, 'popFrameEnv must preserve outer frame args count');
-      assert(FRAME_ENV_KEYS.length >= 10);
+      assertEqual(FRAME_ENV_KEYS.length, Object.keys(ctx.frame).length);
+
+      let typoRejected = false;
+      try {
+        pushFrameEnv(ctx, { unknownFrameSlot: 123 });
+      } catch (e) {
+        typoRejected = e instanceof TypeError;
+      }
+      assert(typoRejected, 'sealed ctx.frame must reject unknown keys in pushFrameEnv');
 
       let threw = false;
       try {
-        await withFrameEnv(ctx, { _currentThisValue: 'T2' }, async () => {
-          assertEqual(ctx._currentThisValue, 'T2');
+        await withFrameEnv(ctx, { thisValue: 'T2' }, async () => {
+          assertEqual(ctx.frame.thisValue, 'T2');
           throw new Error('boom');
         });
       } catch (e) {
         threw = e.message === 'boom';
       }
       assert(threw, 'withFrameEnv must rethrow error');
-      assertEqual(ctx._currentThisValue, 'T0', 'withFrameEnv must restore frame even on throw');
+      assertEqual(ctx.frame.thisValue, 'T0', 'withFrameEnv must restore frame even on throw');
 
       // Frozen TransferRegistry completeness check
       assert(T.transferRegistry && Object.isFrozen(T.transferRegistry),

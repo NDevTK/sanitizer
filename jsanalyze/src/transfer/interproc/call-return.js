@@ -481,7 +481,7 @@ async function buildCallReturn(args) {
               if (D.getReg(preCallState, entry.reg) !== effectiveArgs[pi]) continue;
               out = refineForBranch(
                 out, entry.reg, callerDefs, t, ctx.typeDB,
-                out._fromBlock || null, callerBlocks || null, ctx.currentBlockId || null, ctx
+                out._fromBlock || null, callerBlocks || null, ctx.frame.blockId || null, ctx
               );
             } else if (entry.spreadObjId != null) {
               const preCell = D.overlayGet(preCallState.heap, entry.spreadObjId);

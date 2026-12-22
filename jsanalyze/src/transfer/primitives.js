@@ -194,10 +194,10 @@ function collectReachableHeapTaint(state, values) {
 // worklist / pipeline scheduler, breaking the `transfer.js` <-> `worklist.js`
 // dependency cycle cleanly.
 function getAnalyseFunction(ctx) {
-  if (ctx && typeof ctx._analyseFunction === 'function') {
-    return ctx._analyseFunction;
+  if (ctx && typeof ctx.analyseFunction === 'function') {
+    return ctx.analyseFunction;
   }
-  throw new Error('jsanalyze: analysis context is missing `_analyseFunction`');
+  throw new Error('jsanalyze: analysis context is missing `analyseFunction`');
 }
 
 const _moduleFnIndex = new WeakMap();
@@ -775,7 +775,7 @@ function siteObjId(ctx, state, instr, tag) {
   const includeRoot = (effTag !== 'fn' && effTag !== 'args');
   let keySuffix = '';
   if (effTag === 'a' || effTag === 'spl' || effTag === 'rm') {
-    let fk = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
+    let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
     if (fk === null && state && state.callStack && state.callStack.length > 0) {
       const top = state.callStack[state.callStack.length - 1];
       if (top && typeof top.forInKey === 'string') fk = top.forInKey;
@@ -811,8 +811,8 @@ function siteObjId(ctx, state, instr, tag) {
         if (!stackHasObjId(state.callStack, alt)) id = alt;
       }
       if (ctx) {
-        if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
-        ctx._stackAllocObjIds.add(baseId);
+        if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
+        ctx.frame.stackAllocObjIds.add(baseId);
       }
     }
   }
@@ -1074,9 +1074,9 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
       if (Array.isArray(entry.cells) && entry.cells.indexOf(objId) !== -1) return false;
     }
   }
-  if (Array.isArray(ctx._currentGeneratorYields) && ctx._currentGeneratorYields.length > 0) {
-    for (let gi = 0; gi < ctx._currentGeneratorYields.length; gi++) {
-      if (valueMentionsObjId(ctx._currentGeneratorYields[gi], objId)) return false;
+  if (Array.isArray(ctx.frame.generatorYields) && ctx.frame.generatorYields.length > 0) {
+    for (let gi = 0; gi < ctx.frame.generatorYields.length; gi++) {
+      if (valueMentionsObjId(ctx.frame.generatorYields[gi], objId)) return false;
     }
   }
   const cbs = ctx.events.registeredCallbacks;
@@ -1227,6 +1227,6 @@ module.exports = {
   noteArrayLengthShrunk(ctx) {
     if (!ctx) return;
     ctx.epochs.arrShrink = (ctx.epochs.arrShrink || 0) + 1;
-    ctx._frameShrunkArrLength = true;
+    ctx.frame.shrunkArrLength = true;
   },
 };

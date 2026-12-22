@@ -1011,7 +1011,34 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     lastAbortYieldAt: Date.now(),
   });
 
-  return {
+  // Sealed per-call dynamic execution frame slots (save/restored via
+  // `src/transfer/frame-env.js`; replaces 22 flat frame fields on `ctx`).
+  const frame = Object.seal({
+    path: null,
+    blockId: null,
+    fromBlock: null,
+    activeForInKey: null,
+    thisValue: null,
+    newTarget: null,
+    liveSlots: null,
+    slotReadLog: null,
+    branchTestSyms: null,
+    calleeCalledFns: null,
+    ancRootHeapUsedFns: null,
+    envCells: null,
+    effectiveArgs: null,
+    argsIds: null,
+    generatorYields: null,
+    handlerContext: null,
+    restEntry: null,
+    sameValRegPairs: null,
+    deadGcObjIds: null,
+    stackAllocObjIds: null,
+    shrunkArrLength: false,
+    lenReadShrinkEpoch: null,
+  });
+
+  return Object.seal({
     // Structured read-only / sealed group handles
     config,
     outputs,
@@ -1027,6 +1054,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     caches,
     walk,
     step,
+    frame,
 
     // 1. Immutable configuration (flat aliases for zero-overhead hot reads)
     module,
@@ -1041,7 +1069,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     profiler,
 
     // 2. Engine hooks & callbacks
-    _analyseFunction: analyseFunction,
+    analyseFunction,
     assumptions: env.assumptions,
     solverCheckPathSat: env.solverCheckPathSat || null,
     onCall: (watchers && typeof watchers.onCall === 'function') ? watchers.onCall : null,
@@ -1060,31 +1088,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     nextObjId: 0,
     nextSymId: env.nextSymId || 0,
     nextFlowId: env.nextFlowId || 1,
-
-    // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)
-    _currentThisValue: null,
-    _currentNewTarget: null,
-    _liveSlots: null,
-    _slotReadLog: null,
-    _branchTestSyms: null,
-    _calleeCalledFns: null,
-    _ancRootHeapUsedFns: null,
-    _envCells: null,
-    _currentHandlerContext: null,
-    _currentEffectiveArgs: null,
-    _currentRestEntry: null,
-    _frameArgsIds: null,
-    _currentGeneratorYields: null,
-    currentPath: null,
-    currentBlockId: null,
-    _currentFromBlock: null,
-    _activeForInKey: null,
-    _sameValRegPairs: null,
-    _deadGcObjIds: null,
-    _stackAllocObjIds: null,
-    _frameShrunkArrLength: false,
-    _lenReadShrinkEpoch: null,
-  };
+  });
 }
 
 module.exports = {

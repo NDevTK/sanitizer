@@ -14,67 +14,68 @@
 'use strict';
 
 /**
- * Canonical list of dynamic per-frame fields stored on the transfer context.
+ * Canonical list of dynamic per-frame fields stored on `ctx.frame`.
  * @type {readonly string[]}
  */
 const FRAME_ENV_KEYS = Object.freeze([
-  'currentPath',
-  'currentBlockId',
-  '_currentFromBlock',
-  '_activeForInKey',
-  '_currentThisValue',
-  '_currentNewTarget',
-  '_liveSlots',
-  '_slotReadLog',
-  '_branchTestSyms',
-  '_calleeCalledFns',
-  '_ancRootHeapUsedFns',
-  '_envCells',
-  '_currentEffectiveArgs',
-  '_frameArgsIds',
-  '_currentGeneratorYields',
-  '_currentHandlerContext',
-  '_currentRestEntry',
-  '_sameValRegPairs',
-  '_deadGcObjIds',
-  '_stackAllocObjIds',
-  '_frameShrunkArrLength',
-  '_lenReadShrinkEpoch',
+  'path',
+  'blockId',
+  'fromBlock',
+  'activeForInKey',
+  'thisValue',
+  'newTarget',
+  'liveSlots',
+  'slotReadLog',
+  'branchTestSyms',
+  'calleeCalledFns',
+  'ancRootHeapUsedFns',
+  'envCells',
+  'effectiveArgs',
+  'argsIds',
+  'generatorYields',
+  'handlerContext',
+  'restEntry',
+  'sameValRegPairs',
+  'deadGcObjIds',
+  'stackAllocObjIds',
+  'shrunkArrLength',
+  'lenReadShrinkEpoch',
 ]);
 
 /**
  * @typedef {object} FrameEnvSnapshot
- * @property {object | null | undefined} currentPath
- * @property {string | null | undefined} currentBlockId
- * @property {string | null | undefined} _currentFromBlock
- * @property {string | null | undefined} _activeForInKey
- * @property {object | null | undefined} _currentThisValue
- * @property {object | null | undefined} _currentNewTarget
- * @property {object | null | undefined} _liveSlots
- * @property {Set<string> | null | undefined} _slotReadLog
- * @property {Set<string> | null | undefined} _branchTestSyms
- * @property {Set<string> | null | undefined} _calleeCalledFns
- * @property {Set<string> | null | undefined} _ancRootHeapUsedFns
- * @property {object | null | undefined} _envCells
- * @property {Array<object> | null | undefined} _currentEffectiveArgs
- * @property {Array<string> | null | undefined} _frameArgsIds
- * @property {object | null | undefined} _currentGeneratorYields
- * @property {object | null | undefined} _currentHandlerContext
- * @property {object | null | undefined} _currentRestEntry
- * @property {Set<string> | null | undefined} _sameValRegPairs
- * @property {Set<string> | null | undefined} _deadGcObjIds
- * @property {Set<string> | null | undefined} _stackAllocObjIds
- * @property {boolean} _frameShrunkArrLength
- * @property {Map<string, number> | null | undefined} _lenReadShrinkEpoch
+ * @property {object | null | undefined} path
+ * @property {string | null | undefined} blockId
+ * @property {string | null | undefined} fromBlock
+ * @property {string | null | undefined} activeForInKey
+ * @property {object | null | undefined} thisValue
+ * @property {object | null | undefined} newTarget
+ * @property {object | null | undefined} liveSlots
+ * @property {Set<string> | null | undefined} slotReadLog
+ * @property {Set<string> | null | undefined} branchTestSyms
+ * @property {Set<string> | null | undefined} calleeCalledFns
+ * @property {Set<string> | null | undefined} ancRootHeapUsedFns
+ * @property {object | null | undefined} envCells
+ * @property {Array<object> | null | undefined} effectiveArgs
+ * @property {Array<string> | null | undefined} argsIds
+ * @property {object | null | undefined} generatorYields
+ * @property {object | null | undefined} handlerContext
+ * @property {object | null | undefined} restEntry
+ * @property {Set<string> | null | undefined} sameValRegPairs
+ * @property {Set<string> | null | undefined} deadGcObjIds
+ * @property {Set<string> | null | undefined} stackAllocObjIds
+ * @property {boolean} shrunkArrLength
+ * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
  * @property {boolean} _ownsFrameArgs
  */
 
 /**
- * Snapshot the current dynamic frame fields on `ctx` and install every key
- * explicitly provided on `patch`.
+ * Snapshot the current dynamic frame fields on `ctx.frame` and install every
+ * key explicitly provided on `patch`. Because `ctx.frame` is sealed, passing
+ * any unknown key in `patch` throws immediately in strict mode.
  *
- * When `patch` owns a fresh `arguments` scope (`_frameArgsIds` present on
- * `patch`, typically `null`), `popFrameEnv` will decrement `_activeArgsCount`
+ * When `patch` owns a fresh `arguments` scope (`argsIds` present on `patch`,
+ * typically `null`), `popFrameEnv` will decrement `ctx.walk.activeArgsCount`
  * for any `arguments` heap cell ids allocated while this frame was active.
  *
  * @param {object} ctx
@@ -82,37 +83,37 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @returns {FrameEnvSnapshot}
  */
 function pushFrameEnv(ctx, patch) {
-  const ownsFrameArgs = !!(patch && Object.prototype.hasOwnProperty.call(patch, '_frameArgsIds'));
+  const frame = ctx.frame;
+  const ownsFrameArgs = !!(patch && Object.prototype.hasOwnProperty.call(patch, 'argsIds'));
   const saved = {
-    currentPath: ctx.currentPath,
-    currentBlockId: ctx.currentBlockId,
-    _currentFromBlock: ctx._currentFromBlock,
-    _activeForInKey: ctx._activeForInKey,
-    _currentThisValue: ctx._currentThisValue,
-    _currentNewTarget: ctx._currentNewTarget,
-    _liveSlots: ctx._liveSlots,
-    _slotReadLog: ctx._slotReadLog,
-    _branchTestSyms: ctx._branchTestSyms,
-    _calleeCalledFns: ctx._calleeCalledFns,
-    _ancRootHeapUsedFns: ctx._ancRootHeapUsedFns,
-    _envCells: ctx._envCells,
-    _currentEffectiveArgs: ctx._currentEffectiveArgs,
-    _frameArgsIds: ctx._frameArgsIds,
-    _currentGeneratorYields: ctx._currentGeneratorYields,
-    _currentHandlerContext: ctx._currentHandlerContext,
-    _currentRestEntry: ctx._currentRestEntry,
-    _sameValRegPairs: ctx._sameValRegPairs,
-    _deadGcObjIds: ctx._deadGcObjIds,
-    _stackAllocObjIds: ctx._stackAllocObjIds,
-    _frameShrunkArrLength: !!ctx._frameShrunkArrLength,
-    _lenReadShrinkEpoch: ctx._lenReadShrinkEpoch,
+    path: frame.path,
+    blockId: frame.blockId,
+    fromBlock: frame.fromBlock,
+    activeForInKey: frame.activeForInKey,
+    thisValue: frame.thisValue,
+    newTarget: frame.newTarget,
+    liveSlots: frame.liveSlots,
+    slotReadLog: frame.slotReadLog,
+    branchTestSyms: frame.branchTestSyms,
+    calleeCalledFns: frame.calleeCalledFns,
+    ancRootHeapUsedFns: frame.ancRootHeapUsedFns,
+    envCells: frame.envCells,
+    effectiveArgs: frame.effectiveArgs,
+    argsIds: frame.argsIds,
+    generatorYields: frame.generatorYields,
+    handlerContext: frame.handlerContext,
+    restEntry: frame.restEntry,
+    sameValRegPairs: frame.sameValRegPairs,
+    deadGcObjIds: frame.deadGcObjIds,
+    stackAllocObjIds: frame.stackAllocObjIds,
+    shrunkArrLength: !!frame.shrunkArrLength,
+    lenReadShrinkEpoch: frame.lenReadShrinkEpoch,
     _ownsFrameArgs: ownsFrameArgs,
   };
   if (patch) {
-    for (let i = 0; i < FRAME_ENV_KEYS.length; i++) {
-      const k = FRAME_ENV_KEYS[i];
+    for (const k in patch) {
       if (Object.prototype.hasOwnProperty.call(patch, k)) {
-        ctx[k] = patch[k];
+        frame[k] = patch[k];
       }
     }
   }
@@ -120,17 +121,18 @@ function pushFrameEnv(ctx, patch) {
 }
 
 /**
- * Restore a previously pushed `FrameEnvSnapshot` onto `ctx`, releasing any
- * active `arguments` cell reference counts accumulated in the popped frame.
+ * Restore a previously pushed `FrameEnvSnapshot` onto `ctx.frame`, releasing
+ * any active `arguments` cell reference counts accumulated in the popped frame.
  *
  * @param {object} ctx
  * @param {FrameEnvSnapshot} saved
  */
 function popFrameEnv(ctx, saved) {
   if (!saved) return;
-  if (saved._ownsFrameArgs && ctx._frameArgsIds && ctx.walk && ctx.walk.activeArgsCount) {
-    for (let i = 0; i < ctx._frameArgsIds.length; i++) {
-      const aid = ctx._frameArgsIds[i];
+  const frame = ctx.frame;
+  if (saved._ownsFrameArgs && frame.argsIds && ctx.walk && ctx.walk.activeArgsCount) {
+    for (let i = 0; i < frame.argsIds.length; i++) {
+      const aid = frame.argsIds[i];
       const prevCount = ctx.walk.activeArgsCount.get(aid) || 0;
       if (prevCount <= 1) ctx.walk.activeArgsCount.delete(aid);
       else ctx.walk.activeArgsCount.set(aid, prevCount - 1);
@@ -138,7 +140,7 @@ function popFrameEnv(ctx, saved) {
   }
   for (let i = 0; i < FRAME_ENV_KEYS.length; i++) {
     const k = FRAME_ENV_KEYS[i];
-    ctx[k] = saved[k];
+    frame[k] = saved[k];
   }
 }
 

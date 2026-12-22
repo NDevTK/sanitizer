@@ -367,7 +367,7 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
 
 // Record closure slot keys transitively reachable by an installed getter,
 // setter, or Proxy trap so callers that access heap properties (`eff.accessesProps`)
-// keep those live outer lexical slots visible in `ctx._liveSlots` and
+// keep those live outer lexical slots visible in `ctx.frame.liveSlots` and
 // `effLiveSlotsKey` without copying unrelated slots.
 function noteAccessorClosures(ctx, val) {
   if (!ctx || ctx.tamper.accessorSlotKeysWildcard || !val) return;

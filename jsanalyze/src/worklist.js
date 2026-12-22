@@ -47,7 +47,7 @@
 //
 // Transfer functions are unchanged: they still operate on a
 // single State at a time. The worklist loop processes each
-// variant independently, restoring `ctx.currentPath` per
+// variant independently, restoring `ctx.frame.path` per
 // variant so emitTaintFlow can attach the correct per-variant
 // pathFormula to any flow it emits.
 //
@@ -743,7 +743,7 @@ function receiverMayBeNonOrdinary(state, recv) {
 }
 
 async function analyseFunction(module, fn, initialState, ctx, opts) {
-  if (ctx && !ctx._analyseFunction) ctx._analyseFunction = analyseFunction;
+  if (ctx && !ctx.analyseFunction) ctx.analyseFunction = analyseFunction;
   if (ctx && ctx.budget && checkBudget(ctx.budget, fn, null, false)) {
     return {
       exitState: initialState,
@@ -1313,7 +1313,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
   }
   if (condForm || trueState.path !== varPath || falseState.path !== varPath) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
-    const bts = ctx._branchTestSyms;
+    const bts = ctx.frame.branchTestSyms;
     if (bts) {
       if (condForm && condForm.sorts) {
         for (const sn in condForm.sorts) bts.add(sn);
@@ -1555,8 +1555,8 @@ function collectFunctionExitSummary(
               ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
-          if (ctx._branchTestSyms && (condForm || ts.path !== varPath || fs.path !== varPath)) {
-            const bts = ctx._branchTestSyms;
+          if (ctx.frame.branchTestSyms && (condForm || ts.path !== varPath || fs.path !== varPath)) {
+            const bts = ctx.frame.branchTestSyms;
             if (condForm && condForm.sorts) {
               for (const sn in condForm.sorts) bts.add(sn);
             }
@@ -3952,15 +3952,15 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
 
     // Expose the variant's path to the transfer functions so
     // sink emission attaches the correct per-variant pathFormula.
-    // `ctx.currentPath` is a read-only side channel; transfer
+    // `ctx.frame.path` is a read-only side channel; transfer
     // functions must not mutate it.
     const currentPath = state.path;
-    const prevPath = ctx.currentPath;
-    const prevBlockId = ctx.currentBlockId;
-    const prevFromBlock = ctx._currentFromBlock;
+    const prevPath = ctx.frame.path;
+    const prevBlockId = ctx.frame.blockId;
+    const prevFromBlock = ctx.frame.fromBlock;
     const prevInLoopBlock = ctx.step.inLoopBlock;
     const prevStateIds = ctx.step.stateAssumptionIds;
-    const prevForInKey = ctx._activeForInKey;
+    const prevForInKey = ctx.frame.activeForInKey;
     let activeForInKey = null;
     const forInInfo = exactForInLoopOfBlock.get(blockId);
     if (forInInfo) {
@@ -4022,12 +4022,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }
       }
     }
-    ctx.currentPath = currentPath;
-    ctx.currentBlockId = blockId;
-    ctx._currentFromBlock = currentInFromBlock;
+    ctx.frame.path = currentPath;
+    ctx.frame.blockId = blockId;
+    ctx.frame.fromBlock = currentInFromBlock;
     ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
     ctx.step.stateAssumptionIds = state.assumptionIds || [];
-    ctx._activeForInKey = activeForInKey;
+    ctx.frame.activeForInKey = activeForInKey;
 
     const curBlkList = blockVariants.get(blockId);
     let curBlkLive = 0;
@@ -4057,7 +4057,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
           let curState = entry.state;
           const wasDefiniteThrow = D.isDefiniteThrow(curState);
-          ctx.currentPath = curState.path;
+          ctx.frame.path = curState.path;
           ctx.step.stateAssumptionIds = curState.assumptionIds || [];
           if (isTopFn) ctx.walk.liveTopState = curState;
           ctx.step.instrThrew = false;
@@ -4367,12 +4367,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         activeStates[ai].state = D.freezeState(activeStates[ai].state);
       }
     } finally {
-      ctx.currentPath = prevPath;
-      ctx.currentBlockId = prevBlockId;
-      ctx._currentFromBlock = prevFromBlock;
+      ctx.frame.path = prevPath;
+      ctx.frame.blockId = prevBlockId;
+      ctx.frame.fromBlock = prevFromBlock;
       ctx.step.inLoopBlock = prevInLoopBlock;
       ctx.step.stateAssumptionIds = prevStateIds;
-      ctx._activeForInKey = prevForInKey;
+      ctx.frame.activeForInKey = prevForInKey;
       ctx.step.instrThrew = false;
       ctx.step.callSplitStates = prevCallSplitStates;
     }

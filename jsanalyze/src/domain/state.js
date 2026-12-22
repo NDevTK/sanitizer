@@ -1793,9 +1793,9 @@ function setDynIdx(state, dynKey, entry) {
 function areSameValueRegs(ctx, state, r1, r2) {
   if (r1 == null || r2 == null) return false;
   if (r1 === r2) return true;
-  if (ctx && ctx._sameValRegPairs && ctx._sameValRegPairs.size > 0) {
+  if (ctx && ctx.frame && ctx.frame.sameValRegPairs && ctx.frame.sameValRegPairs.size > 0) {
     const pk = r1 < r2 ? (r1 + '\0' + r2) : (r2 + '\0' + r1);
-    if (ctx._sameValRegPairs.has(pk)) return true;
+    if (ctx.frame.sameValRegPairs.has(pk)) return true;
   }
   const di = state && state.dynIdx;
   if (di) {

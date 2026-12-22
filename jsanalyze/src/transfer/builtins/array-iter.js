@@ -104,9 +104,9 @@ function createArrayIterBuiltins(deps, helpers) {
               ? info.fields[String(i)]
               : D.concrete(undefined, undefined, loc);
             const preIterState = state;
-            const prevKey = ctx._activeForInKey;
+            const prevKey = ctx.frame.activeForInKey;
             if (elem && elem.kind === D.V.CONCRETE && typeof elem.value === 'string') {
-              ctx._activeForInKey = elem.value;
+              ctx.frame.activeForInKey = elem.value;
             }
             const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId &&
                 (!isFind || hasOwn(info.fields, String(i))))
@@ -116,7 +116,7 @@ function createArrayIterBuiltins(deps, helpers) {
               ctx, state, instr, cb, cbThis,
               [elem, D.concrete(i, 'number', loc), tv], loc, elemAliasOpts
             );
-            ctx._activeForInKey = prevKey;
+            ctx.frame.activeForInKey = prevKey;
             state = mayHaveExited ? D.joinStates(preIterState, r.state, ctx.typeDB) : r.state;
             if (m === 'map') {
               mapped[i] = r.value;

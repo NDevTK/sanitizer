@@ -488,7 +488,7 @@ function buildRecursionFrame(args) {
       collectIntrinsicIds(capVal, true, 1, slotTok);
     }
   }
-  let activeForInKey = (ctx && typeof ctx._activeForInKey === 'string') ? ctx._activeForInKey : null;
+  let activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
   if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
     const topFrame = state.callStack[state.callStack.length - 1];
     if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;

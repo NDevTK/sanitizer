@@ -569,9 +569,9 @@ function createCallbackHelpers(deps, hooks) {
       // ECMA-262 §9.1: when invoked from the closure's declaring/forwarding
       // function in the same lexical activation, check the current frame's
       // `liveBindings` and transitive capture registers BEFORE walking ancestor
-      // frames on `ctx._liveSlots` (otherwise recursive inner activations with
+      // frames on `ctx.frame.liveSlots` (otherwise recursive inner activations with
       // transitively-captured bindings would read the outer activation's stale
-      // frame from `ctx._liveSlots`).
+      // frame from `ctx.frame.liveSlots`).
       const curEnvId = inDeclFn ? currentEnvCellId(state, declFnId) : null;
       const envMatchesCurrent = !inDeclFn || !c.envCellId || c.envCellId === curEnvId;
       if (envMatchesCurrent) {
@@ -588,10 +588,10 @@ function createCallbackHelpers(deps, hooks) {
         }
       }
       if (!inDeclFn || envMatchesCurrent) {
-        if (ctx._slotReadLog) ctx._slotReadLog.add(c.slotKey);
-        const ancestorVal = readLiveSlotFrame(ctx._liveSlots, c.slotKey);
+        if (ctx.frame.slotReadLog) ctx.frame.slotReadLog.add(c.slotKey);
+        const ancestorVal = readLiveSlotFrame(ctx.frame.liveSlots, c.slotKey);
         if (ancestorVal && ancestorVal.kind !== D.V.BOTTOM) {
-          const ancEnv = (ctx._envCells && declFnId) ? ctx._envCells[declFnId] : null;
+          const ancEnv = (ctx.frame.envCells && declFnId) ? ctx.frame.envCells[declFnId] : null;
           if (!c.envCellId || !ancEnv || c.envCellId === ancEnv) {
             return ancestorVal;
           }
@@ -690,7 +690,7 @@ function createCallbackHelpers(deps, hooks) {
   // function's live mutated bindings without copying 200+ enclosing UMD slots.
   function buildMergedLiveSlots(ctx, state, instr, onlyKeys) {
     if (onlyKeys && onlyKeys.size === 0) return null;
-    const prev = ctx._liveSlots || null;
+    const prev = ctx.frame.liveSlots || null;
     const curFn = (ctx && ctx.module && ctx.step.currentFnId)
       ? getFunctionById(ctx.module, ctx.step.currentFnId)
       : null;
@@ -865,13 +865,13 @@ function createCallbackHelpers(deps, hooks) {
       op: OP.NEW, _id: 'entry:' + classRef.objId, dest: null, ctor: null, args: [], spreadAt: null,
       calleeName: null,
     };
-    const savedPath = ctx.currentPath;
-    ctx.currentPath = null;
+    const savedPath = ctx.frame.path;
+    ctx.frame.path = null;
     let working = D.unfreezeState(D.freezeState(state));
     const savedThrew = ctx.step.instrThrew;
     const res = await applyConstructValue(ctx, working, synthInstr, classRef, args, loc);
     ctx.step.instrThrew = savedThrew;
-    ctx.currentPath = savedPath;
+    ctx.frame.path = savedPath;
     const instance = res.value;
     working = clearThrowRegs(res.state);
     state = D.freezeState(working);
@@ -974,7 +974,7 @@ function createCallbackHelpers(deps, hooks) {
     const paramFp = (firstParamType || '') + '|' +
       (firstParamValue ? D.valueFingerprint(firstParamValue) : '') + extraFp + bindFp;
     const evKey = (handlerContext && handlerContext.event) || '';
-    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const pathKey = ctx.frame.path ? ctx.frame.path.expr : '';
     const calleeKey = calleeFn
       ? (calleeFn.id || 0)
       : ('native:' + (nativeCallee._promiseResolveToken || nativeCallee._promiseRejectToken || ''));
@@ -1061,8 +1061,8 @@ function createCallbackHelpers(deps, hooks) {
         }
       }
       const nextPath = ctx.walk.callbackFixpointWidening
-        ? D.widenPaths(prev.registrationPath, ctx.currentPath || null)
-        : D.joinPaths(prev.registrationPath, ctx.currentPath || null);
+        ? D.widenPaths(prev.registrationPath, ctx.frame.path || null)
+        : D.joinPaths(prev.registrationPath, ctx.frame.path || null);
       const pathChanged = nextPath !== prev.registrationPath &&
         !(prev.registrationPath && nextPath && SMT.astEquals(SMT.astOf(prev.registrationPath), SMT.astOf(nextPath)));
       if (pathChanged) {
@@ -1113,7 +1113,7 @@ function createCallbackHelpers(deps, hooks) {
       extraArgs: extraArgs || null,
       handlerContext,
       registrationLoc: loc,
-      registrationPath: ctx.currentPath || null,
+      registrationPath: ctx.frame.path || null,
       opaqueFallback: !!opaqueFallback,
       opaqueCallAssumptionId: (callOpts && callOpts.opaqueCallAssumptionId != null) ? callOpts.opaqueCallAssumptionId : null,
       native: nativeCallee,
@@ -1330,10 +1330,10 @@ function createCallbackHelpers(deps, hooks) {
       let st = D.createStateSharingHeap(persistedState);
       if (cb.registrationPath) st = D.withPath(st, cb.registrationPath);
       const savedNativeFrame = pushFrameEnv(ctx, {
-        _activeForInKey: null,
-        currentPath: cb.registrationPath || null,
-        _currentHandlerContext: cb.handlerContext || null,
-        _sameValRegPairs: null,
+        activeForInKey: null,
+        path: cb.registrationPath || null,
+        handlerContext: cb.handlerContext || null,
+        sameValRegPairs: null,
       });
       try {
         const r = await invokeCalleeValue(
@@ -1368,12 +1368,12 @@ function createCallbackHelpers(deps, hooks) {
       effArgs.push((pv && pv.kind !== D.V.BOTTOM) ? pv : (runtimeArgs[ai] || D.concrete(undefined, undefined, cb.registrationLoc)));
     }
     const savedCbFrame = pushFrameEnv(ctx, {
-      _activeForInKey: null,
-      _currentThisValue: cbThis,
-      _currentHandlerContext: cb.handlerContext || null,
-      _currentEffectiveArgs: effArgs,
-      _frameArgsIds: null,
-      _sameValRegPairs: null,
+      activeForInKey: null,
+      thisValue: cbThis,
+      handlerContext: cb.handlerContext || null,
+      effectiveArgs: effArgs,
+      argsIds: null,
+      sameValRegPairs: null,
     });
     try {
       const analyse = getAnalyseFunction(ctx);

@@ -383,10 +383,14 @@ const tests = [
         });
       }
 
-      // Every ctx._* slot accessed anywhere in src/ (excluding src/ir.js and src/ir/*.js)
-      // must be declared in src/pipeline/context.js, and every declared slot must be used.
+      // AnalysisContext must have ZERO flat `ctx._*` side-channel fields: every
+      // mutable slot lives on an explicit sealed subsystem object (`dedup`,
+      // `gens`, `events`, `cjs`, `symbols`, `alloc`, `opaque`, `tamper`,
+      // `epochs`, `caches`, `walk`, `step`, `frame`), and `ctx` itself is sealed.
       const ctxSchemaSrc = fs.readFileSync(path.join(srcRoot, 'pipeline', 'context.js'), 'utf8');
       const declaredCtxFields = new Set(Array.from(ctxSchemaSrc.matchAll(/^\s*(_[A-Za-z0-9_]+)\s*:/gm), m => m[1]));
+      assertEqual(declaredCtxFields.size, 0,
+        'src/pipeline/context.js must not declare flat underscore fields: ' + [...declaredCtxFields].join(', '));
       const irDirPrefix = path.join(srcRoot, 'ir') + path.sep;
       const irEntryFile = path.join(srcRoot, 'ir.js');
       const ctxSchemaFile = path.join(srcRoot, 'pipeline', 'context.js');
@@ -396,17 +400,30 @@ const tests = [
         ctxFiles[path.relative(pkgRoot, sf)] = fs.readFileSync(sf, 'utf8');
       }
       const ctxAccesses = api.ast.findPropertyAccesses(ctxFiles, 'ctx', { prefix: '_' });
-      const usedCtxFields = new Set();
-      for (const [field, entry] of ctxAccesses.properties) {
-        usedCtxFields.add(field);
-        const firstSite = entry.sites[0];
-        assert(declaredCtxFields.has(field),
-          'src/pipeline/context.js must declare AnalysisContext field `' + field + '` used by ' +
-            (firstSite ? firstSite.file : '<unknown>'));
+      const usedCtxFields = [...ctxAccesses.properties.keys()];
+      assertEqual(usedCtxFields.length, 0,
+        'src/ must not access flat ctx._* side-channel fields: ' + usedCtxFields.join(', '));
+
+      // Verify runtime sealing of AnalysisContext and all structured subsystem groups,
+      // and 1-to-1 alignment between `ctx.frame` and `FRAME_ENV_KEYS`.
+      const { createAnalysisContext } = require('../src/pipeline/context.js');
+      const { FRAME_ENV_KEYS } = require('../src/transfer/frame-env.js');
+      const sampleCtx = createAnalysisContext(null, {}, { assumptions: null }, () => null);
+      assert(Object.isSealed(sampleCtx), 'createAnalysisContext() must return a sealed AnalysisContext');
+      assert(Object.isFrozen(sampleCtx.config), 'ctx.config must be frozen');
+      assert(Object.isFrozen(sampleCtx.outputs), 'ctx.outputs must be frozen');
+      const sealedGroups = [
+        'dedup', 'gens', 'events', 'cjs', 'symbols', 'alloc',
+        'opaque', 'tamper', 'epochs', 'caches', 'walk', 'step', 'frame',
+      ];
+      for (const grp of sealedGroups) {
+        assert(sampleCtx[grp] && Object.isSealed(sampleCtx[grp]),
+          'ctx.' + grp + ' must be sealed');
       }
-      const unusedCtxFields = [...declaredCtxFields].filter(f => !usedCtxFields.has(f));
-      assertEqual(unusedCtxFields.length, 0,
-        'src/pipeline/context.js must not declare unused AnalysisContext fields: ' + unusedCtxFields.join(', '));
+      const frameKeys = Object.keys(sampleCtx.frame).sort();
+      const expectedFrameKeys = [...FRAME_ENV_KEYS].sort();
+      assertEqual(frameKeys.join(','), expectedFrameKeys.join(','),
+        'ctx.frame keys must match FRAME_ENV_KEYS 1-to-1');
 
       // Every ctx._* slot accessed across src/ir.js and src/ir/*.js must be declared in
       // src/ir/ops.js#createIrContext, and every declared slot must be used.

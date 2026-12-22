@@ -66,7 +66,7 @@ function computeFreshExitSplits(args) {
       if (callerFn.params && callerFn.params.indexOf(r) !== -1) return true;
       const rDef = callerFn._defs && callerFn._defs.get(r);
       if (rDef && rDef.op === OP.LOAD_CELL) return true;
-      const blkId0 = ctx.currentBlockId;
+      const blkId0 = ctx.frame.blockId;
       const blk0 = (blkId0 != null && callerFn.cfg && callerFn.cfg.blocks)
         ? callerFn.cfg.blocks.get(blkId0) : null;
       if (blk0 && callerFn._liveAfterPhis) {
@@ -90,7 +90,7 @@ function computeFreshExitSplits(args) {
         if ((kv0 && kv0.kind === D.V.CONCRETE) || isRegLiveInSuccs(ad.key)) return true;
       }
     }
-    const blkId = ctx.currentBlockId;
+    const blkId = ctx.frame.blockId;
     const blk = (blkId != null && callerFn.cfg && callerFn.cfg.blocks)
       ? callerFn.cfg.blocks.get(blkId) : null;
     if (!blk) return true;

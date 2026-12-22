@@ -130,7 +130,7 @@ function createSinks(deps) {
     ctx.symbols.table[name] = Object.assign({
       name,
       fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
-      handlerContext: ctx._currentHandlerContext || null,
+      handlerContext: ctx.frame.handlerContext || null,
     }, meta || {});
   }
 
@@ -521,7 +521,7 @@ function createSinks(deps) {
   //     trust floor for each finding.
   //
   // B3: when a flow fires, the worklist exposes the current
-  // block's accumulated path via `ctx.currentPath`. We attach
+  // block's accumulated path via `ctx.frame.path`. We attach
   // BOTH the block-level path AND the value's own formula (built
   // up by computeBinOp / source reads) so the Z3 refutation layer
   // has the full SMT context needed to refute the flow:
@@ -574,7 +574,7 @@ function createSinks(deps) {
   // message data and the delivery code of the sender-origin property).
   function isFromTrustedOrigin(ctx, value) {
     const oc = ctx.typeDB && ctx.typeDB.originChecks;
-    if (!oc || !ctx.currentPath) return false;
+    if (!oc || !ctx.frame.path) return false;
     const variants = D.disjunctVariants(value);
     let any = false;
     for (let i = 0; i < variants.length; i++) {
@@ -588,7 +588,7 @@ function createSinks(deps) {
       if (!events || events.size === 0) return false;
       for (const ev of events) {
         const originSyms = ctx.symbols.originSymsByEvent[ev];
-        if (!originSyms || !pathEntailsTrustedOrigin(ctx, ctx.currentPath, originSyms)) return false;
+        if (!originSyms || !pathEntailsTrustedOrigin(ctx, ctx.frame.path, originSyms)) return false;
       }
     }
     return any;
@@ -731,7 +731,7 @@ function createSinks(deps) {
             label,
             location: prov[prov.length - 1] || loc,
             delivery: d.delivery,
-            handlerContext: ctx._currentHandlerContext || null,
+            handlerContext: ctx.frame.handlerContext || null,
           };
           if (d.queryParam) srcEntry.queryParam = d.queryParam;
           if (d.storageKey) srcEntry.storageKey = d.storageKey;
@@ -743,7 +743,7 @@ function createSinks(deps) {
           label,
           location: prov[prov.length - 1] || loc,
           delivery: sourceDeliveryForLabel(ctx, label),
-          handlerContext: ctx._currentHandlerContext || null,
+          handlerContext: ctx.frame.handlerContext || null,
         });
       }
     }
@@ -761,7 +761,7 @@ function createSinks(deps) {
     return {
       source,
       assumptionIds,
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
       deliveriesByLabel,
     };
   }
@@ -849,7 +849,7 @@ function createSinks(deps) {
         existingFlow.via = nextVia;
       }
       const oldPath = existingFlow.pathFormula || null;
-      const newPath = ctx.currentPath || null;
+      const newPath = ctx.frame.path || null;
       const nextPath = D.joinPaths(oldPath, newPath);
       if (nextPath !== oldPath && (nextPath ? nextPath.expr : null) !== (oldPath ? oldPath.expr : null)) {
         flowChanged = true;
@@ -917,7 +917,7 @@ function createSinks(deps) {
                 label,
                 location: provNow[provNow.length - 1] || sinkLoc,
                 delivery: d.delivery,
-                handlerContext: ctx._currentHandlerContext || null,
+                handlerContext: ctx.frame.handlerContext || null,
               };
               if (d.queryParam) srcEntry.queryParam = d.queryParam;
               if (d.storageKey) srcEntry.storageKey = d.storageKey;
@@ -945,7 +945,7 @@ function createSinks(deps) {
         fnId: ctx.step.currentFnId != null ? ctx.step.currentFnId : null,
       },
       severity: sinkInfo.severity,
-      pathFormula: ctx.currentPath || null,  // SMT formula for the block's reachability
+      pathFormula: ctx.frame.path || null,  // SMT formula for the block's reachability
       valueFormula: valueFormula || null,    // SMT formula for the value at the sink
       assumptionIds: flowIds,
       via: cleanFlowVia(valVia),
@@ -1807,7 +1807,7 @@ function createSinks(deps) {
           });
         }
       }
-      const curPath = ctx.currentPath || null;
+      const curPath = ctx.frame.path || null;
       if (prev.pathFormula !== curPath) {
         prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
       }
@@ -1830,7 +1830,7 @@ function createSinks(deps) {
       thisArg: thisValue || null,
       site: loc,
       reachability: 'reachable',    // if we're in transfer, the instr is reachable
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
     };
     ctx.dedup.callsByKey.set(ck, rec);
     ctx.calls.push(rec);
@@ -1893,7 +1893,7 @@ function createSinks(deps) {
           prev.args[ai] = pa || ca;
         }
       }
-      const curPath = ctx.currentPath || null;
+      const curPath = ctx.frame.path || null;
       if (prev.pathFormula !== curPath) prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
       return;
     }
@@ -1904,7 +1904,7 @@ function createSinks(deps) {
       target: thisValue,
       args: argValues.slice(),
       site: loc,
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
     };
     ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);
@@ -1945,7 +1945,7 @@ function createSinks(deps) {
           prev.args[0] = pa || val;
         }
       }
-      const curPath = ctx.currentPath || null;
+      const curPath = ctx.frame.path || null;
       if (prev.pathFormula !== curPath) prev.pathFormula = D.joinPaths(prev.pathFormula, curPath);
       return;
     }
@@ -1956,7 +1956,7 @@ function createSinks(deps) {
       target: obj,
       args: [val],
       site: loc,
-      pathFormula: ctx.currentPath || null,
+      pathFormula: ctx.frame.path || null,
     };
     ctx.dedup.domMutationsByKey.set(dk, rec);
     ctx.domMutations.push(rec);

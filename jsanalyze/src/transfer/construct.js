@@ -570,7 +570,7 @@ function createConstruct(deps) {
       }
       // Compute fingerprint AFTER binding params and captures into calleeInit!
       const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, closureCaptures, thisRef, false, effectiveArgs, true);
-      const activeForInKey = typeof ctx._activeForInKey === 'string' ? ctx._activeForInKey : null;
+      const activeForInKey = typeof ctx.frame.activeForInKey === 'string' ? ctx.frame.activeForInKey : null;
       const isRecursiveCtor = !!(newState.callStack && newState.callStack.some(f => f && f.funcId === fn.id));
       const ctorFrame = {
         funcId: fn.id,
@@ -582,12 +582,12 @@ function createConstruct(deps) {
         usesThis: !!(effectSummaryOf(ctx, fn).usesThis),
       };
       if (D.callStackContains(newState, ctorFrame)) continue;
-      const ctorCallerPath = ctx.currentPath || null;
+      const ctorCallerPath = ctx.frame.path || null;
       if (ctorCallerPath) calleeInit = D.withPath(calleeInit, ctorCallerPath);
       calleeInit = D.pushCallStack(calleeInit, ctorFrame);
 
       const parentReadLog = newState.heap ? newState.heap._readLog : undefined;
-      const parentSlotReadLog = ctx._slotReadLog || null;
+      const parentSlotReadLog = ctx.frame.slotReadLog || null;
       const rawPreCtorHeap = D.overlayWithoutReadLog(calleeInit.heap);
       const ctorCacheAllowed = !fn.isGenerator &&
         (ctx.accept == null || ctx.accept.has(REASONS.SUMMARY_REUSED));
@@ -827,14 +827,14 @@ function createConstruct(deps) {
         calleeInit = D.withHeap(calleeInit, D.overlayWithReadLog(rawPreCtorHeap, ctorReadLog));
       }
       const savedFrame = pushFrameEnv(ctx, {
-        _activeForInKey: null,
-        _currentThisValue: thisRef,
-        _currentNewTarget: effectiveNewTarget || D.concrete(undefined, undefined, loc),
-        _liveSlots: mergedLiveSlots,
-        _slotReadLog: ctorSlotReadLog,
-        _currentEffectiveArgs: effectiveArgs,
-        _frameArgsIds: null,
-        _sameValRegPairs: null,
+        activeForInKey: null,
+        thisValue: thisRef,
+        newTarget: effectiveNewTarget || D.concrete(undefined, undefined, loc),
+        liveSlots: mergedLiveSlots,
+        slotReadLog: ctorSlotReadLog,
+        effectiveArgs: effectiveArgs,
+        argsIds: null,
+        sameValRegPairs: null,
       });
       const flowsBefore = ctx.epochs.flowEmit || 0;
       const cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;

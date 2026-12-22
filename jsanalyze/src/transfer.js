@@ -141,8 +141,8 @@ async function applyInstructionByOp(ctx, state, instr) {
 async function applyYield(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   const yielded = D.getReg(state, instr.value);
-  if (ctx._currentGeneratorYields && yielded && yielded.kind !== D.V.BOTTOM) {
-    const bag = ctx._currentGeneratorYields;
+  if (ctx.frame.generatorYields && yielded && yielded.kind !== D.V.BOTTOM) {
+    const bag = ctx.frame.generatorYields;
     if (instr.delegate) {
       const variants = D.disjunctVariants(unwrapPromiseValue(yielded));
       for (const v of variants) {
@@ -400,7 +400,7 @@ function applyGetGlobal(ctx, state, instr) {
 function applyGetThis(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   if (instr.isNewTarget) {
-    return D.setReg(state, instr.dest, ctx._currentNewTarget || D.concrete(undefined, undefined, loc));
+    return D.setReg(state, instr.dest, ctx.frame.newTarget || D.concrete(undefined, undefined, loc));
   }
   // If the engine is currently walking a constructor / method
   // body that was entered with an explicit `this` value (see
@@ -408,8 +408,8 @@ function applyGetThis(ctx, state, instr) {
   // the top level resolves to the module-level this binding,
   // which in script mode is the global — we model that as an
   // opaque with a soundness assumption.
-  if (ctx._currentThisValue) {
-    return D.setReg(state, instr.dest, ctx._currentThisValue);
+  if (ctx.frame.thisValue) {
+    return D.setReg(state, instr.dest, ctx.frame.thisValue);
   }
   // Top-level / unbound `this` in browser script mode resolves to `window`.
   return D.setReg(state, instr.dest,
@@ -418,11 +418,11 @@ function applyGetThis(ctx, state, instr) {
 
 function applyGetArgs(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  if (ctx._currentEffectiveArgs) {
+  if (ctx.frame.effectiveArgs) {
     const objId = siteObjId(ctx, state, instr, 'args');
     const isActive = !!(ctx.walk.activeArgsCount && ctx.walk.activeArgsCount.get(objId) > 0);
     const isEscaped = ctx.alloc.escapedArgsIds.has(objId);
-    const spreadTail = getSpreadTail(ctx._currentEffectiveArgs);
+    const spreadTail = getSpreadTail(ctx.frame.effectiveArgs);
     const fields = Object.create(null);
     const cellObj = {
       kind: 'Arguments',
@@ -431,8 +431,8 @@ function applyGetArgs(ctx, state, instr) {
       origin: loc,
     };
     if (spreadTail) {
-      for (let i = 0; i < spreadTail.tailStart && i < ctx._currentEffectiveArgs.length; i++) {
-        fields[String(i)] = ctx._currentEffectiveArgs[i];
+      for (let i = 0; i < spreadTail.tailStart && i < ctx.frame.effectiveArgs.length; i++) {
+        fields[String(i)] = ctx.frame.effectiveArgs[i];
       }
       fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
       cellObj.meta = Object.freeze({
@@ -440,18 +440,18 @@ function applyGetArgs(ctx, state, instr) {
         any: spreadTail.tail,
       });
     } else {
-      for (let i = 0; i < ctx._currentEffectiveArgs.length; i++) {
-        fields[String(i)] = ctx._currentEffectiveArgs[i];
+      for (let i = 0; i < ctx.frame.effectiveArgs.length; i++) {
+        fields[String(i)] = ctx.frame.effectiveArgs[i];
       }
-      fields.length = D.concrete(ctx._currentEffectiveArgs.length, 'number', loc);
+      fields.length = D.concrete(ctx.frame.effectiveArgs.length, 'number', loc);
     }
     cellObj.fields = Object.freeze(fields);
     const cell = Object.freeze(cellObj);
     if (!isActive && !isEscaped) {
       if (!ctx.walk.activeArgsCount) ctx.walk.activeArgsCount = new Map();
-      if (!ctx._frameArgsIds) ctx._frameArgsIds = [];
-      if (ctx._frameArgsIds.indexOf(objId) === -1) {
-        ctx._frameArgsIds.push(objId);
+      if (!ctx.frame.argsIds) ctx.frame.argsIds = [];
+      if (ctx.frame.argsIds.indexOf(objId) === -1) {
+        ctx.frame.argsIds.push(objId);
         ctx.walk.activeArgsCount.set(objId, (ctx.walk.activeArgsCount.get(objId) || 0) + 1);
       }
       const nextState = replaceHeapCell(state, objId, cell, false);
@@ -704,8 +704,8 @@ async function applyCall(ctx, state, instr) {
         !(ctx && ctx.step.currentFnId == null)) {
       const curFn = PRIM.getFunctionById(ctx.module, ctx.step.currentFnId);
       const calleeDef = curFn && curFn._defs ? curFn._defs.get(instr.callee) : null;
-      const curBlk = curFn && curFn.cfg && ctx.currentBlockId != null
-        ? curFn.cfg.blocks.get(ctx.currentBlockId)
+      const curBlk = curFn && curFn.cfg && ctx.frame.blockId != null
+        ? curFn.cfg.blocks.get(ctx.frame.blockId)
         : null;
       if (calleeDef && calleeDef.op === OP.GET_PROP && !calleeDef.superProp &&
           calleeDef.propName === instr.methodName && calleeDef.object === instr.thisArg &&

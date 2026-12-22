@@ -284,8 +284,8 @@ function createInterproc(deps) {
   // expanded `effectiveArgs`, returning `{ state, value }`.
   async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
-    const parentCalledFns = ctx._calleeCalledFns || null;
-    const parentRootHeapUsedFns = ctx._ancRootHeapUsedFns || null;
+    const parentCalledFns = ctx.frame.calleeCalledFns || null;
+    const parentRootHeapUsedFns = ctx.frame.ancRootHeapUsedFns || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);
     let calleeInit = D.createStateSharingHeap(state);
     // Interprocedural path-sensitivity (Phase D / Wave 11):
@@ -298,7 +298,7 @@ function createInterproc(deps) {
     // seeding, the callee analyses under an empty `path` and
     // the Z3 refutation layer cannot use caller-side
     // constraints to prove infeasibility.
-    const callerPath = ctx.currentPath || null;
+    const callerPath = ctx.frame.path || null;
     if (callerPath) {
       calleeInit = D.withPath(calleeInit, callerPath);
     }
@@ -341,7 +341,7 @@ function createInterproc(deps) {
     }
     const isSuperCtorCall = !!(instr && instr.isSuperCtorCall);
     const callNewTarget = isSuperCtorCall
-      ? (ctx._currentNewTarget || D.concrete(undefined, undefined, loc))
+      ? (ctx.frame.newTarget || D.concrete(undefined, undefined, loc))
       : D.concrete(undefined, undefined, loc);
     if (calleeFn.newTargetReg != null) {
       calleeInit = D.setReg(calleeInit, calleeFn.newTargetReg, callNewTarget);
@@ -674,8 +674,8 @@ function createInterproc(deps) {
         slotFilterKeys = combined;
       }
     }
-    const prevLiveSlots = ctx._liveSlots || null;
-    const parentSlotReadLog = ctx._slotReadLog || null;
+    const prevLiveSlots = ctx.frame.liveSlots || null;
+    const parentSlotReadLog = ctx.frame.slotReadLog || null;
     const callerLiveBindings = (instr && instr.liveBindings) || null;
     const callerFn = (ctx && ctx.module && ctx.step.currentFnId)
       ? getFunctionById(ctx.module, ctx.step.currentFnId)
@@ -1069,7 +1069,7 @@ function createInterproc(deps) {
       }
       if (svTags.length > 0) entrySameValTag = '|sv=' + svTags.join(',');
     }
-    const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
+    const pathKey = ctx.frame.path ? ctx.frame.path.expr : '';
     const heapTag = heapIdentityTag(ctx, calleeInit.heap);
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
     // semantically identical calls whose inputs accumulated extra audit
@@ -1189,7 +1189,7 @@ function createInterproc(deps) {
       }
       return parts.length > 0 ? (baseEpochKey + '|rp=' + parts.join(';')) : baseEpochKey;
     };
-    const parentBranchTestSyms = ctx._branchTestSyms || null;
+    const parentBranchTestSyms = ctx.frame.branchTestSyms || null;
     const pathProjOk = (entry) => {
       if (!entry || !entry.testedSyms || entry.testedSyms.size === 0) return true;
       const pk = projectPathKeyForSyms(callerPath, entry.testedSyms);
@@ -1221,7 +1221,7 @@ function createInterproc(deps) {
     const getFlowInputKey = () => {
       if (flowInputKeyCache !== null) return flowInputKeyCache;
       const parts = [
-        ctx._currentHandlerContext || '',
+        ctx.frame.handlerContext || '',
         (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length > 0) ? ctx.step.stateAssumptionIds.join(',') : '',
         thisValue ? valueFlowMetaSig(thisValue) : '',
       ];
@@ -1283,7 +1283,7 @@ function createInterproc(deps) {
     calleeInit = D.pushCallStack(calleeInit, recursionFrame);
 
     const calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
-    const nextEnvCells = Object.assign(Object.create(null), ctx._envCells || null);
+    const nextEnvCells = Object.assign(Object.create(null), ctx.frame.envCells || null);
     if (closureCaptures && closureCaptures.length > 0) {
       for (let ci = 0; ci < closureCaptures.length; ci++) {
         const cap = closureCaptures[ci];
@@ -1358,7 +1358,7 @@ function createInterproc(deps) {
         }
       } else {
         const spreadSet = new Set(spreadList);
-        const curRest = ctx._currentRestEntry || null;
+        const curRest = ctx.frame.restEntry || null;
         let effIdx = 0;
         for (let ai = 0; ai < instr.args.length; ai++) {
           const argReg = instr.args[ai];

@@ -1159,8 +1159,8 @@ function createAlloc(deps) {
     if (!canStrongOverwrite && existingCell && !inRecReentry &&
         objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrongOverwrite = true;
-      if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
-      ctx._deadGcObjIds.add(objId);
+      if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+      ctx.frame.deadGcObjIds.add(objId);
     }
     const finalCell = canStrongOverwrite
       ? cell
@@ -1228,8 +1228,8 @@ function createAlloc(deps) {
           if (declFnId) {
             if (declFnId === ctx.step.currentFnId) {
               envCellId = currentEnvCellId(state, declFnId);
-            } else if (ctx._envCells && ctx._envCells[declFnId]) {
-              envCellId = ctx._envCells[declFnId];
+            } else if (ctx.frame.envCells && ctx.frame.envCells[declFnId]) {
+              envCellId = ctx.frame.envCells[declFnId];
             }
           }
         }

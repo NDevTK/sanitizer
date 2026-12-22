@@ -46,26 +46,26 @@ async function runCalleeWalkAndFixpoint(args) {
   const calleeCalledFns = new Set();
   const calleeRootHeapUsedFns = new Set();
   const framePatch = {
-    _activeForInKey: null,
-    _currentThisValue: calleeFn.isArrow ? null : (thisValue || null),
-    _currentNewTarget: callNewTarget,
-    _liveSlots: mergedLiveSlots,
-    _slotReadLog: calleeSlotReadLog,
-    _branchTestSyms: new Set(),
-    _calleeCalledFns: calleeCalledFns,
-    _ancRootHeapUsedFns: calleeRootHeapUsedFns,
-    _envCells: nextEnvCells,
-    _currentEffectiveArgs: effectiveArgs,
-    _frameArgsIds: null,
-    _currentRestEntry: restEntryObjId ? { objId: restEntryObjId, cell: restEntryCell } : null,
-    _sameValRegPairs: calleeSameValPairs,
-    _deadGcObjIds: null,
-    _stackAllocObjIds: null,
-    _frameShrunkArrLength: false,
-    _lenReadShrinkEpoch: null,
+    activeForInKey: null,
+    thisValue: calleeFn.isArrow ? null : (thisValue || null),
+    newTarget: callNewTarget,
+    liveSlots: mergedLiveSlots,
+    slotReadLog: calleeSlotReadLog,
+    branchTestSyms: new Set(),
+    calleeCalledFns: calleeCalledFns,
+    ancRootHeapUsedFns: calleeRootHeapUsedFns,
+    envCells: nextEnvCells,
+    effectiveArgs: effectiveArgs,
+    argsIds: null,
+    restEntry: restEntryObjId ? { objId: restEntryObjId, cell: restEntryCell } : null,
+    sameValRegPairs: calleeSameValPairs,
+    deadGcObjIds: null,
+    stackAllocObjIds: null,
+    shrunkArrLength: false,
+    lenReadShrinkEpoch: null,
   };
-  const calleeBranchSyms = framePatch._branchTestSyms;
-  if (calleeFn.isGenerator) framePatch._currentGeneratorYields = genYieldBag;
+  const calleeBranchSyms = framePatch.branchTestSyms;
+  if (calleeFn.isGenerator) framePatch.generatorYields = genYieldBag;
   const ownRecFixpoint = recursionFrame.recFixpoint;
   const ancestorRecFrame = existingRecRoot;
   let ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
@@ -325,28 +325,28 @@ async function runCalleeWalkAndFixpoint(args) {
           ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
         }
       }
-      const usedDeadGc = ctx._deadGcObjIds;
+      const usedDeadGc = ctx.frame.deadGcObjIds;
       calleeDeadGcObjIds = (usedDeadGc && usedDeadGc.size > 0) ? Array.from(usedDeadGc) : null;
-      const usedStackAlloc = ctx._stackAllocObjIds;
+      const usedStackAlloc = ctx.frame.stackAllocObjIds;
       calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
-      if (ctx._frameShrunkArrLength) calleeShrunkArrLength = true;
+      if (ctx.frame.shrunkArrLength) calleeShrunkArrLength = true;
       calleeHitEntryDynIdx = !!ctx.walk.entryDynIdxHit;
       ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
       ctx.walk.entryDynIdxHit = savedEntryDynHit || (calleeHitEntryDynIdx && !!savedEntryDynKeys);
-      calleeFreshArgsIds = ctx._frameArgsIds ? ctx._frameArgsIds.slice() : null;
+      calleeFreshArgsIds = ctx.frame.argsIds ? ctx.frame.argsIds.slice() : null;
       if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
       popFrameEnv(ctx, savedCallFrame);
-      if (calleeShrunkArrLength) ctx._frameShrunkArrLength = true;
+      if (calleeShrunkArrLength) ctx.frame.shrunkArrLength = true;
       if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
-        if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
+        if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
         for (let di = 0; di < calleeDeadGcObjIds.length; di++) {
-          ctx._deadGcObjIds.add(calleeDeadGcObjIds[di]);
+          ctx.frame.deadGcObjIds.add(calleeDeadGcObjIds[di]);
         }
       }
       if (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0) {
-        if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+        if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
         for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
-          ctx._stackAllocObjIds.add(calleeStackAllocObjIds[si]);
+          ctx.frame.stackAllocObjIds.add(calleeStackAllocObjIds[si]);
         }
       }
     }

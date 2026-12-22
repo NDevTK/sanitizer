@@ -818,15 +818,15 @@ function lookupCallSummary(args) {
       }
     }
     if (calleeResult.deadGcObjIds && calleeResult.deadGcObjIds.length > 0) {
-      if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
+      if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       for (let di = 0; di < calleeResult.deadGcObjIds.length; di++) {
-        ctx._deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
+        ctx.frame.deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
       }
     }
     if (calleeResult.stackAllocChecks && calleeResult.stackAllocChecks.length > 0) {
-      if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+      if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
       for (let si = 0; si < calleeResult.stackAllocChecks.length; si += 2) {
-        ctx._stackAllocObjIds.add(calleeResult.stackAllocChecks[si]);
+        ctx.frame.stackAllocObjIds.add(calleeResult.stackAllocChecks[si]);
       }
     }
     if (calleeResult.shrunkArrLength) {
