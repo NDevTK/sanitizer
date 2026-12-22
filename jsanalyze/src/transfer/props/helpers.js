@@ -1,0 +1,424 @@
+// transfer/props/helpers.js — ECMA-262 built-in prototype property tables
+// and pure key/pattern overlap helpers extracted from transfer/props.js.
+//
+// Strictly iterative, zero silent catches, strictly acyclic dependencies.
+
+'use strict';
+
+const D = require('../../domain.js');
+
+// Complete ECMA-262 + Annex B property name sets for primitive wrapper prototypes
+// (plus Object.prototype). Any property outside these sets on a primitive
+// receiver (e.g. `"#btn".nodeType`, `(1).nodeType`) is guaranteed `undefined`
+// unless user code installed a computed/unknown property on the built-in proto.
+const KNOWN_PRIM_PROTO_PROPS = Object.freeze({
+  String: new Set([
+    ...D.OBJECT_PROTO_KEYS,
+    'length', 'anchor', 'at', 'big', 'blink', 'bold', 'charAt', 'charCodeAt',
+    'codePointAt', 'concat', 'endsWith', 'fixed', 'fontcolor', 'fontsize',
+    'includes', 'indexOf', 'isWellFormed', 'italics', 'lastIndexOf', 'link',
+    'localeCompare', 'match', 'matchAll', 'normalize', 'padEnd', 'padStart',
+    'repeat', 'replace', 'replaceAll', 'search', 'slice', 'small', 'split',
+    'startsWith', 'strike', 'sub', 'substr', 'substring', 'sup',
+    'toLocaleLowerCase', 'toLocaleUpperCase', 'toLowerCase', 'toString',
+    'toUpperCase', 'toWellFormed', 'trim', 'trimEnd', 'trimLeft', 'trimRight',
+    'trimStart', 'valueOf',
+  ]),
+  Number: new Set([
+    ...D.OBJECT_PROTO_KEYS,
+    'toExponential', 'toFixed', 'toLocaleString', 'toPrecision', 'toString', 'valueOf',
+  ]),
+  Boolean: new Set([
+    ...D.OBJECT_PROTO_KEYS,
+    'toString', 'valueOf',
+  ]),
+  BigInt: new Set([
+    ...D.OBJECT_PROTO_KEYS,
+    'toLocaleString', 'toString', 'valueOf',
+  ]),
+  Symbol: new Set([
+    ...D.OBJECT_PROTO_KEYS,
+    'description', 'toString', 'valueOf',
+  ]),
+  Error: new Set([
+    ...D.OBJECT_PROTO_KEYS,
+    'name', 'message', 'stack', 'cause', 'errors',
+    'fileName', 'lineNumber', 'columnNumber', 'description', 'number',
+  ]),
+});
+const KNOWN_ERROR_PROTO_SET = KNOWN_PRIM_PROTO_PROPS.Error;
+const CLOSED_ERROR_OPAQUE_TYPES = new Set([
+  'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+  'URIError', 'EvalError', 'AggregateError',
+]);
+const PRIMITIVE_OPAQUE_TYPES = new Set([
+  'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
+]);
+const KNOWN_JSON_PROTO_PROPS = new Set([
+  ...KNOWN_PRIM_PROTO_PROPS.String,
+  ...KNOWN_PRIM_PROTO_PROPS.Number,
+  ...KNOWN_PRIM_PROTO_PROPS.Boolean,
+  ...Object.getOwnPropertyNames(Array.prototype),
+  '__proto__',
+]);
+
+const FN_PROTO_KEYS = [
+  ...D.OBJECT_PROTO_KEYS,
+  'name', 'length', 'prototype', 'call', 'apply', 'bind', 'arguments', 'caller',
+];
+
+const TYPED_ARRAY_CTOR_KEYS = new Set([
+  ...FN_PROTO_KEYS, 'BYTES_PER_ELEMENT', 'from', 'of',
+]);
+
+// Complete ECMA-262 static property sets for closed intrinsic constructors
+// (plus Function.prototype + Object.prototype). Any absent property on these
+// constructors (e.g. `Object.isBuffer` on plain `{}.constructor`) is guaranteed
+// `undefined` unless user code installed it on the constructor or Function.prototype.
+const KNOWN_BUILTIN_CTOR_PROPS = Object.freeze({
+  GlobalObjectCtor: new Set([
+    ...FN_PROTO_KEYS,
+    'assign', 'create', 'defineProperties', 'defineProperty', 'entries',
+    'freeze', 'fromEntries', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors',
+    'getOwnPropertyNames', 'getOwnPropertySymbols', 'getPrototypeOf', 'groupBy',
+    'hasOwn', 'is', 'isExtensible', 'isFrozen', 'isSealed', 'keys',
+    'preventExtensions', 'seal', 'setPrototypeOf', 'values',
+  ]),
+  GlobalArrayCtor: new Set([
+    ...FN_PROTO_KEYS, 'from', 'fromAsync', 'isArray', 'of',
+  ]),
+  GlobalStringCtor: new Set([
+    ...FN_PROTO_KEYS, 'fromCharCode', 'fromCodePoint', 'raw',
+  ]),
+  GlobalNumber: new Set([
+    ...FN_PROTO_KEYS,
+    'EPSILON', 'MAX_SAFE_INTEGER', 'MAX_VALUE', 'MIN_SAFE_INTEGER', 'MIN_VALUE',
+    'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY',
+    'isFinite', 'isInteger', 'isNaN', 'isSafeInteger', 'parseFloat', 'parseInt',
+  ]),
+  GlobalBoolean: new Set([...FN_PROTO_KEYS]),
+  GlobalFunctionCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalAsyncFunctionCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalGeneratorFunctionCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalAsyncGeneratorFunctionCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalDateCtor: new Set([...FN_PROTO_KEYS, 'now', 'parse', 'UTC']),
+  GlobalRegExpCtor: new Set([
+    ...FN_PROTO_KEYS, 'escape', 'input', '$_', 'lastMatch', '$&', 'lastParen', '$+',
+    'leftContext', '$`', 'rightContext', "$'",
+    '$1', '$2', '$3', '$4', '$5', '$6', '$7', '$8', '$9',
+  ]),
+  GlobalMapCtor: new Set([...FN_PROTO_KEYS, 'groupBy']),
+  GlobalSetCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalWeakMapCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalWeakSetCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalWeakRefCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalFinalizationRegistryCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalProxyCtor: new Set([...FN_PROTO_KEYS, 'revocable']),
+  GlobalPromiseCtor: new Set([
+    ...FN_PROTO_KEYS, 'all', 'allSettled', 'any', 'race', 'reject', 'resolve',
+    'try', 'withResolvers',
+  ]),
+  GlobalSymbolCtor: new Set([
+    ...FN_PROTO_KEYS, 'for', 'keyFor',
+    'asyncDispose', 'asyncIterator', 'dispose', 'hasInstance', 'isConcatSpreadable',
+    'iterator', 'match', 'matchAll', 'replace', 'search', 'species', 'split',
+    'toPrimitive', 'toStringTag', 'unscopables',
+  ]),
+  GlobalBigInt: new Set([...FN_PROTO_KEYS, 'asIntN', 'asUintN']),
+  GlobalArrayBufferCtor: new Set([...FN_PROTO_KEYS, 'isView']),
+  GlobalSharedArrayBufferCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalDataViewCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalErrorCtor: new Set([
+    ...FN_PROTO_KEYS, 'captureStackTrace', 'isError', 'prepareStackTrace', 'stackTraceLimit',
+  ]),
+  GlobalTypeErrorCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalRangeErrorCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalSyntaxErrorCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalReferenceErrorCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalURIErrorCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalEvalErrorCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalAggregateErrorCtor: new Set([...FN_PROTO_KEYS]),
+  GlobalTypedArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalUint8ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalInt8ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalUint8ClampedArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalInt16ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalUint16ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalInt32ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalUint32ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalFloat16ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalFloat32ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalFloat64ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalBigInt64ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+  GlobalBigUint64ArrayCtor: TYPED_ARRAY_CTOR_KEYS,
+});
+
+function boundMethodCellKey(v) {
+  return 'dom:bound:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '');
+}
+
+function protoRefTypeName(state, protoId) {
+  if (protoId === 'builtin:Array.prototype') return 'Array';
+  if (protoId === 'builtin:Function.prototype') return 'Function';
+  if (state && state.heap && typeof protoId === 'string') {
+    const pc = D.overlayGet(state.heap, protoId);
+    if (pc) {
+      if (pc.typeName && pc.typeName !== 'Object' && pc.typeName !== 'object') return pc.typeName;
+      if (pc.kind === 'Array') return 'Array';
+      if (pc.kind === 'Function') return 'Function';
+    }
+  }
+  return 'Object';
+}
+
+const _uniqueTagByDB = new WeakMap();
+
+// Map an Element TypeDB subtype to its unique lowercase HTML tag name when
+// exactly one entry in `db.tagMap` maps to that type (e.g. `HTMLButtonElement`
+// -> `'button'`, `HTMLInputElement` -> `'input'`). Ambiguous types such as
+// `HTMLElement` or `HTMLHeadingElement` return null.
+function uniqueTagForElementType(db, typeName) {
+  if (!db || !typeName || !db.tagMap) return null;
+  let byType = _uniqueTagByDB.get(db);
+  if (!byType) {
+    byType = new Map();
+    const counts = new Map();
+    for (const tag in db.tagMap) {
+      if (!Object.prototype.hasOwnProperty.call(db.tagMap, tag)) continue;
+      const tn = db.tagMap[tag];
+      if (!tn) continue;
+      counts.set(tn, (counts.get(tn) || 0) + 1);
+      if (counts.get(tn) === 1) byType.set(tn, tag);
+      else byType.delete(tn);
+    }
+    if (Object.isFrozen(db) && Object.isFrozen(db.tagMap)) _uniqueTagByDB.set(db, byType);
+  }
+  return byType.get(typeName) || null;
+}
+
+function builtinProtoHasUnknown(state, primType) {
+  if (!state || !state.heap) return false;
+  const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
+  for (let i = 0; i < ids.length; i++) {
+    const c = D.overlayGet(state.heap, ids[i]);
+    if (!c) continue;
+    if (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
+        D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'opaqueSource')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Like `builtinProtoHasUnknown`, except tracked `computedWrite` summaries are
+// excluded when the caller explicitly consults `computedWrite` (or already ran
+// `lookupUserBuiltinProto`).
+function builtinProtoHasOpaqueMeta(state, primType) {
+  if (!state || !state.heap) return false;
+  const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
+  for (let i = 0; i < ids.length; i++) {
+    const c = D.overlayGet(state.heap, ids[i]);
+    if (!c) continue;
+    if (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
+        D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'hasAccessor') ||
+        (c.getters && Object.keys(c.getters).length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ECMA-262 §6.1.7: String-keyed properties and dynamic string writes
+// (`fields`/`any`/`computedWrite`) never collide with Symbol-keyed properties.
+function builtinProtoHasUnknownSymbol(state, primType) {
+  if (!state || !state.heap) return false;
+  const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
+  for (let i = 0; i < ids.length; i++) {
+    const c = D.overlayGet(state.heap, ids[i]);
+    if (!c) continue;
+    if (D.cellMeta(c, 'anySymbol') || D.cellMeta(c, 'opaqueSource') ||
+        D.cellMeta(c, 'hasAccessor') ||
+        (c.symbolGetters && Object.keys(c.symbolGetters).length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function strPatternOfKey(key) {
+  if (!key) return null;
+  if (key.kind === D.V.STR_PATTERN) {
+    const p = key.prefix || '';
+    const s = key.suffix || '';
+    return (p.length > 0 || s.length > 0) ? { prefix: p, suffix: s } : null;
+  }
+  if (key.kind === D.V.OPAQUE && key.strPattern && typeof key.strPattern === 'object') {
+    const sp = key.strPattern;
+    const p = sp.prefix || '';
+    const s = sp.suffix || '';
+    const hasLen = sp.exactLength !== undefined || sp.minLength !== undefined || sp.maxLength !== undefined;
+    if (p.length > 0 || s.length > 0 || hasLen) {
+      return {
+        prefix: p,
+        suffix: s,
+        exactLength: sp.exactLength,
+        minLength: sp.minLength,
+        maxLength: sp.maxLength,
+      };
+    }
+  }
+  return null;
+}
+
+function exactStrKey(key) {
+  if (!key) return null;
+  if (key.kind === D.V.CONCRETE) return String(key.value);
+  if (key.kind === D.V.INTERVAL && key.isInt !== false &&
+      Number.isFinite(key.lo) && key.lo === key.hi && Number.isInteger(key.lo)) {
+    return String(key.lo);
+  }
+  if (key.kind === D.V.OPAQUE && key.strPattern && typeof key.strPattern.exactLength === 'number') {
+    const p = key.strPattern.prefix || '';
+    if (p.length === key.strPattern.exactLength) return p;
+    const s = key.strPattern.suffix || '';
+    if (s.length === key.strPattern.exactLength) return s;
+  }
+  return null;
+}
+
+function strPatternMatches(pat, name) {
+  if (!pat) return true;
+  if (typeof name !== 'string') return false;
+  if (pat.exactLength !== undefined && name.length !== pat.exactLength) return false;
+  if (pat.minLength !== undefined && name.length < pat.minLength) return false;
+  if (pat.maxLength !== undefined && name.length > pat.maxLength) return false;
+  if (name.length < pat.prefix.length + pat.suffix.length) return false;
+  if (pat.prefix.length > 0 && !name.startsWith(pat.prefix)) return false;
+  if (pat.suffix.length > 0 && !name.endsWith(pat.suffix)) return false;
+  return true;
+}
+
+function cwKeyCouldMatchProp(cwKey, propName) {
+  if (!cwKey) return true;
+  if (typeof propName !== 'string') return true;
+  const vs = D.disjunctVariants(cwKey);
+  if (vs.length === 0) return true;
+  const isNumProp = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$|^NaN$|^-?Infinity$/.test(propName);
+  for (let i = 0; i < vs.length; i++) {
+    const kv = vs[i];
+    if (!kv || kv.kind === D.V.BOTTOM) continue;
+    if (kv.kind === D.V.CONCRETE) {
+      if (kv.value === null || (typeof kv.value !== 'object' && typeof kv.value !== 'function')) {
+        if (String(kv.value) === propName) return true;
+        continue;
+      }
+      return true;
+    }
+    if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+      for (let vi = 0; vi < kv.values.length; vi++) {
+        const x = kv.values[vi];
+        if (x !== null && (typeof x === 'object' || typeof x === 'function')) return true;
+        if (String(x) === propName) return true;
+      }
+      continue;
+    }
+    if (kv.kind === D.V.INTERVAL) {
+      if (isNumProp) return true;
+      continue;
+    }
+    if (kv.kind === D.V.STR_PATTERN) {
+      const pat = strPatternOfKey(kv);
+      if (pat && !strPatternMatches(pat, propName)) continue;
+      if (kv.sanitizedFor && (kv.sanitizedFor.has('!' + propName) || kv.sanitizedFor.has('!str:' + propName))) continue;
+      return true;
+    }
+    if (kv.kind === D.V.OPAQUE) {
+      const pat = strPatternOfKey(kv);
+      if (pat && !strPatternMatches(pat, propName)) continue;
+      const isDefStr = (kv.typeName === 'String' || kv.typeName === 'string') &&
+        !(kv.typeNames && kv.typeNames.size > 1);
+      if (kv.typeName === 'Number' || kv.typeName === 'number') {
+        if (!isNumProp) continue;
+      } else if (kv.typeName === 'Boolean' || kv.typeName === 'boolean') {
+        if (propName !== 'true' && propName !== 'false') continue;
+      } else if (kv.typeName === 'Symbol' || kv.typeName === 'symbol') {
+        continue;
+      }
+      if (kv.sanitizedFor && (kv.sanitizedFor.has('!' + propName) || (isDefStr && kv.sanitizedFor.has('!str:' + propName)))) continue;
+      return true;
+    }
+    return true;
+  }
+  return false;
+}
+
+function strPatternsCouldOverlap(p1, p2) {
+  if (!p1 || !p2) return true;
+  const pre1 = p1.prefix || '';
+  const pre2 = p2.prefix || '';
+  if (pre1.length > 0 && pre2.length > 0 &&
+      !pre1.startsWith(pre2) && !pre2.startsWith(pre1)) {
+    return false;
+  }
+  const suf1 = p1.suffix || '';
+  const suf2 = p2.suffix || '';
+  if (suf1.length > 0 && suf2.length > 0 &&
+      !suf1.endsWith(suf2) && !suf2.endsWith(suf1)) {
+    return false;
+  }
+  return true;
+}
+
+function numericKeyCouldMatchProp(key, propName) {
+  if (!key) return true;
+  const vars = D.disjunctVariants(key);
+  if (vars.length === 0) return true;
+  for (let i = 0; i < vars.length; i++) {
+    const kv = vars[i];
+    if (!kv || kv.kind === D.V.BOTTOM) continue;
+    if (kv.kind === D.V.INTERVAL) {
+      if (propName === 'NaN') return true;
+      if (propName === 'Infinity') { if (kv.hi === Infinity) return true; continue; }
+      if (propName === '-Infinity') { if (kv.lo === -Infinity) return true; continue; }
+      const n = Number(propName);
+      if (Number.isNaN(n) || String(n) !== propName) continue;
+      if (n < kv.lo || n > kv.hi) continue;
+      if (kv.isInt && !Number.isInteger(n)) continue;
+      return true;
+    }
+    if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') {
+      if (propName === 'NaN' || propName === 'Infinity' || propName === '-Infinity') return true;
+      const n = Number(propName);
+      if (!Number.isNaN(n) && String(n) === propName) return true;
+      continue;
+    }
+    if (kv.kind === D.V.CONCRETE && typeof kv.value === 'number') {
+      if (String(kv.value) === propName) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+module.exports = Object.freeze({
+  CLOSED_ERROR_OPAQUE_TYPES,
+  FN_PROTO_KEYS,
+  KNOWN_BUILTIN_CTOR_PROPS,
+  KNOWN_ERROR_PROTO_SET,
+  KNOWN_JSON_PROTO_PROPS,
+  KNOWN_PRIM_PROTO_PROPS,
+  PRIMITIVE_OPAQUE_TYPES,
+  boundMethodCellKey,
+  builtinProtoHasOpaqueMeta,
+  builtinProtoHasUnknown,
+  builtinProtoHasUnknownSymbol,
+  cwKeyCouldMatchProp,
+  exactStrKey,
+  numericKeyCouldMatchProp,
+  protoRefTypeName,
+  strPatternMatches,
+  strPatternOfKey,
+  strPatternsCouldOverlap,
+  uniqueTagForElementType,
+});
