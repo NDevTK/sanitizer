@@ -931,6 +931,24 @@ function createCast(deps) {
         }
         return false;
       };
+      const BUILTIN_CTOR_GLOBAL_NAMES = {
+        GlobalObjectCtor: 'Object',
+        GlobalArrayCtor: 'Array',
+        GlobalFunctionCtor: 'Function',
+        GlobalStringCtor: 'String',
+        GlobalNumber: 'Number',
+        GlobalBoolean: 'Boolean',
+        GlobalRegExpCtor: 'RegExp',
+        GlobalDateCtor: 'Date',
+        GlobalErrorCtor: 'Error',
+        GlobalPromiseCtor: 'Promise',
+        GlobalMapCtor: 'Map',
+        GlobalSetCtor: 'Set',
+        GlobalWeakMapCtor: 'WeakMap',
+        GlobalWeakSetCtor: 'WeakSet',
+        GlobalSymbolCtor: 'Symbol',
+        GlobalBigIntCtor: 'BigInt',
+      };
       let canEnumProto = !(src && state && state.heap);
       let canEnumCtor = canEnumProto;
       let canEnumPrototype = canEnumProto;
@@ -940,12 +958,17 @@ function createCast(deps) {
         const srcVars = D.disjunctVariants(src);
         let sawAnyObj = false;
         let sawJsonArray = false;
+        let sawAnyNonNullish = false;
+        let allShadowPrototype = true;
         for (let vi = 0; vi < srcVars.length; vi++) {
           const vv = srcVars[vi];
           if (!vv || vv.kind === D.V.BOTTOM) continue;
           if (vv.labels && vv.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, vv.labels);
+          if (vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined)) continue;
+          sawAnyNonNullish = true;
           if (vv.kind === D.V.OBJECT && vv.objId) {
             sawAnyObj = true;
+            allShadowPrototype = false;
             if (!seenCellIds.has(vv.objId)) {
               seenCellIds.add(vv.objId);
               cellWork.push(vv.objId);
@@ -954,7 +977,27 @@ function createCast(deps) {
               !(ctx && ctx.opaque.arrayNonIdxMutated)) {
             sawAnyObj = true;
             sawJsonArray = true;
-          } else if (!(vv.kind === D.V.CONCRETE && (vv.value === null || vv.value === undefined))) {
+            allShadowPrototype = false;
+          } else if (vv.kind === D.V.OPAQUE && !vv.typeNames &&
+              vv.typeName && hasOwn(BUILTIN_CTOR_GLOBAL_NAMES, vv.typeName)) {
+            // ECMA-262 §17 / §14.7.5.6: standard built-in constructors inherit
+            // from Function.prototype -> Object.prototype and have own
+            // non-configurable, non-enumerable `prototype`, permanently
+            // shadowing any inherited `prototype` key.
+            sawAnyObj = true;
+            const gcId = 'dom:global:' + BUILTIN_CTOR_GLOBAL_NAMES[vv.typeName];
+            if (D.overlayGet(state.heap, gcId) && !seenCellIds.has(gcId)) {
+              seenCellIds.add(gcId);
+              cellWork.push(gcId);
+            }
+            for (const bp of ['builtin:Function.prototype', 'builtin:Object.prototype']) {
+              if (!seenCellIds.has(bp)) {
+                seenCellIds.add(bp);
+                cellWork.push(bp);
+              }
+            }
+          } else {
+            allShadowPrototype = false;
             canEnumProto = true;
             canEnumCtor = true;
             canEnumPrototype = true;
@@ -1021,6 +1064,9 @@ function createCast(deps) {
             if (os && os.labels && os.labels.size > 0) keyLabels = mergeLabelSets(keyLabels, os.labels);
           }
         }
+        if (sawAnyNonNullish && allShadowPrototype) {
+          canEnumPrototype = false;
+        }
       }
       const forInExcl = [];
       if (!canEnumProto) forInExcl.push('!__proto__');
@@ -1044,6 +1090,7 @@ function createCast(deps) {
               if (sv.typeName === 'String' || sv.typeName === 'Number' ||
                   sv.typeName === 'Boolean' || sv.typeName === 'Symbol' ||
                   sv.typeName === 'BigInt') return true;
+              if (!sv.typeNames && sv.typeName && hasOwn(BUILTIN_CTOR_GLOBAL_NAMES, sv.typeName)) return true;
               return !!(sv.jsonDecoded && !(ctx && ctx.opaque.metaMutated));
             }
             return false;

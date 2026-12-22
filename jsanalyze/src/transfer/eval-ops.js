@@ -55,6 +55,28 @@ function createEvalOps(deps) {
     allocArrayFromValues,
   } = deps;
 
+  // ECMA-262 §17 / §14.7.5.6: standard built-in constructors have no built-in
+  // enumerable own properties and define an own non-configurable, non-enumerable
+  // `prototype` property that permanently shadows any inherited `prototype` key.
+  const BUILTIN_CTOR_GLOBAL_NAMES = Object.freeze({
+    GlobalObjectCtor: 'Object',
+    GlobalArrayCtor: 'Array',
+    GlobalFunctionCtor: 'Function',
+    GlobalStringCtor: 'String',
+    GlobalNumber: 'Number',
+    GlobalBoolean: 'Boolean',
+    GlobalRegExpCtor: 'RegExp',
+    GlobalDateCtor: 'Date',
+    GlobalErrorCtor: 'Error',
+    GlobalPromiseCtor: 'Promise',
+    GlobalMapCtor: 'Map',
+    GlobalSetCtor: 'Set',
+    GlobalWeakMapCtor: 'WeakMap',
+    GlobalWeakSetCtor: 'WeakSet',
+    GlobalSymbolCtor: 'Symbol',
+    GlobalBigIntCtor: 'BigInt',
+  });
+
   function extractExactOwnObjectKeys(state, objVal, opts) {
     if (!objVal || !state.heap) return null;
     const includeNonEnum = !!(opts && opts.includeNonEnum);
@@ -78,16 +100,37 @@ function createEvalOps(deps) {
       return { keys: [], nullProto: false, isArray: false, isFn: false, cell: null };
     }
     let cellId = null;
-    const isFn = !!(v.kind === D.V.CLOSURE || v.boundCall);
+    let isBuiltinCtor = false;
+    let isFn = !!(v.kind === D.V.CLOSURE || v.boundCall);
     if (v.kind === D.V.OBJECT && v.objId) cellId = v.objId;
     else if (isFn && v.fnCell) cellId = v.fnCell;
-    else return null;
+    else if (!includeNonEnum && v.kind === D.V.OPAQUE && !v.typeNames &&
+             v.typeName && hasOwn(BUILTIN_CTOR_GLOBAL_NAMES, v.typeName)) {
+      cellId = 'dom:global:' + BUILTIN_CTOR_GLOBAL_NAMES[v.typeName];
+      isBuiltinCtor = true;
+      isFn = true;
+    } else return null;
     const isUserCtorProto = v.kind === D.V.OBJECT && typeof cellId === 'string' &&
       cellId.endsWith(':proto') && (cellId.startsWith('O:fn:') || cellId.startsWith('O:cls:'));
     const cell = D.overlayGet(state.heap, cellId);
     if (!cell || !cell.fields) {
-      if (v.kind === D.V.CLOSURE) {
-        return { keys: [], nullProto: false, isArray: false, isFn: true, proto: undefined, cell: cell || null };
+      if (v.kind === D.V.CLOSURE || isBuiltinCtor) {
+        if (cell && (cell.kind === 'Proxy' || cell.protoUnknown ||
+            D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+            D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite'))) {
+          return null;
+        }
+        return {
+          keys: [],
+          nullProto: !!(cell && cell.nullProto && !cell.protoUnknown),
+          isArray: false,
+          isFn: true,
+          proto: cell ? cell.proto : undefined,
+          protos: cell ? D.cellProtos(cell) : undefined,
+          protoUnknown: !!(cell && cell.protoUnknown),
+          shadowedNonEnum: isBuiltinCtor ? ['prototype'] : null,
+          cell: cell || null,
+        };
       }
       // ECMA-262 §10.2.5 MakeConstructor: an unmaterialized ordinary constructor
       // `.prototype` object inherits from `%Object.prototype%` and has a single
@@ -108,6 +151,7 @@ function createEvalOps(deps) {
       }
       return null;
     }
+    if (cell.kind === 'Proxy') return null;
     if (v.kind === D.V.OBJECT && cell.kind !== 'object' && cell.kind !== 'Object' &&
         cell.kind !== 'Array' && cell.kind !== 'Arguments') return null;
     if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
@@ -117,20 +161,23 @@ function createEvalOps(deps) {
     const seen = new Set();
     for (const k in fields) {
       if (k === 'length' && (cell.kind === 'Array' || cell.kind === 'Arguments') && !includeNonEnum) continue;
+      if (isBuiltinCtor && k === 'prototype' && !includeNonEnum) continue;
       if (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(k)) continue;
       seen.add(k);
       keys.push(k);
     }
     if (cell.getters) {
       for (const k in cell.getters) {
-        if (seen.has(k) || (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(k))) continue;
+        if (seen.has(k) || (isBuiltinCtor && k === 'prototype' && !includeNonEnum) ||
+            (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(k))) continue;
         seen.add(k);
         keys.push(k);
       }
     }
     if (cell.setters) {
       for (const k in cell.setters) {
-        if (seen.has(k) || (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(k))) continue;
+        if (seen.has(k) || (isBuiltinCtor && k === 'prototype' && !includeNonEnum) ||
+            (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(k))) continue;
         seen.add(k);
         keys.push(k);
       }
@@ -157,6 +204,7 @@ function createEvalOps(deps) {
       protos,
       protoUnknown: !!cell.protoUnknown,
       maybeAbsentFields,
+      shadowedNonEnum: isBuiltinCtor ? ['prototype'] : null,
       cell,
     };
   }
@@ -211,6 +259,15 @@ function createEvalOps(deps) {
     if (own.nullProto) return own;
     const keys = own.keys.slice();
     const seenKeys = new Set(keys);
+    // ECMA-262 §14.7.5.6 step 6: own non-enumerable properties (such as
+    // standard built-in constructor `.prototype` or `nonEnum` keys) are added
+    // to `visited` and shadow enumerable properties of the same name on prototypes.
+    if (own.shadowedNonEnum) {
+      for (let si = 0; si < own.shadowedNonEnum.length; si++) seenKeys.add(own.shadowedNonEnum[si]);
+    }
+    if (own.cell && own.cell.nonEnum) {
+      for (const nek of own.cell.nonEnum) seenKeys.add(nek);
+    }
     const seenCells = new Set();
     const work = [];
     let endsAtNull = false;
@@ -235,6 +292,9 @@ function createEvalOps(deps) {
       if (!inherited || inherited.protoUnknown) return null;
       for (const k of inherited.keys) {
         if (!seenKeys.has(k)) { seenKeys.add(k); keys.push(k); }
+      }
+      if (inherited.cell && inherited.cell.nonEnum) {
+        for (const nek of inherited.cell.nonEnum) seenKeys.add(nek);
       }
       if (inherited.nullProto) continue;
       if (!inherited.protos || inherited.protos.length === 0) {
@@ -265,6 +325,9 @@ function createEvalOps(deps) {
         if (!bInfo) return null;
         for (const k of bInfo.keys) {
           if (!seenKeys.has(k)) { seenKeys.add(k); keys.push(k); }
+        }
+        if (bInfo.cell && bInfo.cell.nonEnum) {
+          for (const nek of bInfo.cell.nonEnum) seenKeys.add(nek);
         }
       }
     }

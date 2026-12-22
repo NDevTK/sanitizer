@@ -679,11 +679,33 @@ function withTypeNames(v, names) {
   return Object.freeze(copy);
 }
 
+function isUntypedOpaque(v) {
+  return !!(v && v.kind === V.OPAQUE && !v.typeName && (!v.typeNames || v.typeNames.size === 0));
+}
+
+function isPrimitiveOnlyOpaque(v) {
+  if (!v || v.kind !== V.OPAQUE) return false;
+  if (v.typeName) {
+    if (!isPrimitiveTypeName(v.typeName)) return false;
+    if (v.typeNames && v.typeNames.size > 0) {
+      for (const t of v.typeNames) if (!isPrimitiveTypeName(t)) return false;
+    }
+    return true;
+  }
+  if (!v.typeNames || v.typeNames.size === 0) return false;
+  for (const t of v.typeNames) if (!isPrimitiveTypeName(t)) return false;
+  return true;
+}
+
 // Compute the covariant nominal type set merging `a` and `b`.
 // When `db` is supplied and both carry distinct `typeName`s with a common
 // TypeDB ancestor, the LUB supertype is also included so both the common
 // supertype and every concrete subtype are preserved.
 function mergeTypeNames(a, b, db) {
+  if ((isUntypedOpaque(a) && isPrimitiveOnlyOpaque(b)) ||
+      (isUntypedOpaque(b) && isPrimitiveOnlyOpaque(a))) {
+    return EMPTY_TYPE_NAMES;
+  }
   if (a && b && a.kind !== V.DISJUNCT && b.kind !== V.DISJUNCT &&
       !a.typeNames && !b.typeNames && a.typeName === b.typeName) {
     return a.typeName ? singletonTypeSet(a.typeName) : EMPTY_TYPE_NAMES;
@@ -717,11 +739,19 @@ function mergeTypeNames(a, b, db) {
 
 // Product-lattice ordering on (primary typeName, covariant typeNames):
 //   a ⊑ b iff:
-//     1. Primary type: on OPAQUE, untyped never subsumes typed, and
-//        a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
+//     1. Primary type: on OPAQUE, untyped subsumes primitive-only opaques (not
+//        host/object types), untyped is never subsumed by typed/typeNames-restricted
+//        opaques, and a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
 //     2. Covariant set: if `a.typeNames` is present, `a.typeNames ⊆ b.typeNames`.
 function typeNamesLeq(a, b, db) {
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
+    const aUntyped = isUntypedOpaque(a);
+    const bUntyped = isUntypedOpaque(b);
+    if (aUntyped) return bUntyped;
+    if (bUntyped) {
+      return !!(isPrimitiveOnlyOpaque(a) &&
+        !b.domCell && !b.globalName && !b.entityId && !b.boundCall);
+    }
     if (a.typeName && !b.typeName) {
       if (!(isPrimitiveTypeName(a.typeName) && b.typeNames && b.typeNames.has(a.typeName) &&
             !b.domCell && !b.globalName && !b.entityId && !b.boundCall)) {
@@ -2673,6 +2703,8 @@ module.exports = {
   typeChainIncludes,
   typeNameToTypeof,
   isPrimitiveTypeName,
+  isUntypedOpaque,
+  isPrimitiveOnlyOpaque,
   hasTypeInDB,
   allTypeNames,
   withTypeNames,

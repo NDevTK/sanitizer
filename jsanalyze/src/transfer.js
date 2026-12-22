@@ -1467,6 +1467,7 @@ const {
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
   'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow',
+  'allocChildSym', 'parentScopeFromSym',
 ])));
 
 const {

@@ -429,8 +429,6 @@ async function runCalleeWalkAndFixpoint(args) {
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
       ownRecFixpoint.sccMemberAddedThisPass = false;
       ownRecFixpoint.obsCount = 0;
-      ownRecFixpoint.unseenArgKindHit = false;
-      ownRecFixpoint.unseenArgKinds = null;
       ownRecFixpoint.passCache = new Map();
       ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
       if (calleeReadLog) {
@@ -473,8 +471,7 @@ async function runCalleeWalkAndFixpoint(args) {
         !!(calleeResult && calleeResult.alwaysThrows), ctx.typeDB
       );
       const subDiag = ctx.profiler ? { reason: null } : null;
-      let jointConverged = !ownRecFixpoint.unseenArgKindHit &&
-        !ownRecFixpoint.sccMemberAddedThisPass &&
+      let jointConverged = !ownRecFixpoint.sccMemberAddedThisPass &&
         recSummarySubsumes(ownRecFixpoint.obs, ownRecFixpoint.summary, ctx.typeDB, subDiag);
       if (jointConverged && ownRecFixpoint.sccObs && ownRecFixpoint.sccObs.size > 0) {
         for (const [mk, mObs] of ownRecFixpoint.sccObs) {
@@ -492,8 +489,7 @@ async function runCalleeWalkAndFixpoint(args) {
         break;
       }
       if (ctx.profiler) {
-        const failR = ownRecFixpoint.unseenArgKindHit ? 'unseenArgKind'
-          : (ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason));
+        const failR = ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason);
         profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, failR);
       }
       if (ownRecFixpoint.pass < maxRecPasses - 1) {
@@ -513,28 +509,6 @@ async function runCalleeWalkAndFixpoint(args) {
             }
           }
           ownRecFixpoint.sccSummaries = nextSccSums;
-        }
-        // Any accumulator kind hit at a cutoff that was STILL not observed by
-        // any non-cutoff call during this pass cannot become observed on
-        // identical retries; promote it to `fallbackArgKinds` so the very next
-        // pass applies the sound conservative `recTaint` write and converges.
-        if (ownRecFixpoint.unseenArgKindHit && ownRecFixpoint.unseenArgKinds && ownRecFixpoint.unseenArgKinds.size > 0) {
-          for (const kindKey of ownRecFixpoint.unseenArgKinds) {
-            const bar = kindKey.lastIndexOf('|');
-            const mKey = bar >= 0 ? kindKey.slice(0, bar) : '';
-            const rest = bar >= 0 ? kindKey.slice(bar + 1) : kindKey;
-            const sep = rest.indexOf(':');
-            const pi = Number(rest.slice(0, sep));
-            const nk = rest.slice(sep + 1);
-            const sumObj = mKey
-              ? (ownRecFixpoint.sccSummaries && ownRecFixpoint.sccSummaries.get(mKey))
-              : ownRecFixpoint.summary;
-            const sk = sumObj && sumObj.seenArgKinds && sumObj.seenArgKinds.get(pi);
-            if (!sk || !sk.has(nk)) {
-              if (!ownRecFixpoint.fallbackArgKinds) ownRecFixpoint.fallbackArgKinds = new Set();
-              ownRecFixpoint.fallbackArgKinds.add(kindKey);
-            }
-          }
         }
         ownRecFixpoint.pass = anyUnsafe ? maxRecPasses : (ownRecFixpoint.pass + 1);
       } else {
@@ -575,9 +549,6 @@ async function runCalleeWalkAndFixpoint(args) {
             hit: sn.rf.cutoffHit,
             usedRet: sn.rf.cutoffUsedRet,
             usedArgObj: sn.rf.cutoffUsedArgObj,
-            unseenKind: sn.rf.unseenArgKindHit,
-            unseenArgKinds: (sn.rf.unseenArgKinds && sn.rf.unseenArgKinds.size > 0)
-              ? Array.from(sn.rf.unseenArgKinds) : null,
             sccMemberAdded: !!sn.rf.sccMemberAddedThisPass,
           } : null,
         });

@@ -41,6 +41,7 @@ function handleRecursionCutoff(args) {
       '` with the same argument fingerprint already on the call stack — return value conservatively inherits all argument labels',
     loc
   );
+  if (ctx.alloc && ctx.alloc.recCutoffAssumptionIds) ctx.alloc.recCutoffAssumptionIds.add(a.id);
   const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
   const recChain = [a.id, ...reached.chainIds];
   const recTaint = D.opaque(recChain, null, loc, reached.labels);
@@ -236,23 +237,20 @@ function handleRecursionCutoff(args) {
   const rootRecFrame = existingRecRoot;
   let rf = null;
   let cutoffSummary = null;
-  let cutoffMemberKey = '';
   if (enclosingSccHead) {
     rf = resolveEffectiveHeadRf(enclosingSccHead);
-    cutoffMemberKey = recMemberKey || '';
     cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(recMemberKey) || null) : null;
   } else if (rootRecFrame && rootRecFrame.recFixpoint) {
     const mutualHead = findMutualRecHeadForCutoff(state.callStack, rootRecFrame);
     if (mutualHead && mutualHead !== rootRecFrame.recFixpoint) {
       const rootMKey = rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '');
       rf = delegateSccMember(mutualHead, rootRecFrame.recFixpoint, rootMKey, ctx.typeDB);
-      cutoffMemberKey = rootMKey;
       cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(rootMKey) || null) : null;
     } else {
       rf = resolveEffectiveHeadRf(rootRecFrame.recFixpoint);
       if (rf && rf !== rootRecFrame.recFixpoint) {
-        cutoffMemberKey = rootRecFrame.recFixpoint.delegatedMemberKey || '';
-        cutoffSummary = (rf.sccSummaries && rf.sccSummaries.get(cutoffMemberKey)) || null;
+        const dmk = rootRecFrame.recFixpoint.delegatedMemberKey || '';
+        cutoffSummary = (rf.sccSummaries && rf.sccSummaries.get(dmk)) || null;
       } else {
         cutoffSummary = rf ? rf.summary : null;
       }
@@ -461,14 +459,7 @@ function handleRecursionCutoff(args) {
           matSm = { syms: matSyms, anySymbol: matAnySym };
         }
         if (!seenKinds || !seenKinds.has(normKind)) {
-          const kindKey = cutoffMemberKey + '|' + pi + ':' + normKind;
-          if (rf.pass < maxRecPasses - 1 && !(rf.fallbackArgKinds && rf.fallbackArgKinds.has(kindKey))) {
-            rf.unseenArgKindHit = true;
-            if (!rf.unseenArgKinds) rf.unseenArgKinds = new Set();
-            rf.unseenArgKinds.add(kindKey);
-          } else {
-            applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);
-          }
+          applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);
         } else if ((cutoffSummary.argWrites && cutoffSummary.argWrites.has(pi)) || matPm || matSm) {
           let matVal = null;
           let wk = null;

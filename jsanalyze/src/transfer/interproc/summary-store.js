@@ -8,6 +8,7 @@
 
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
+const GEN = require('../../generations.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
 const { siteContextSuffix } = require('../primitives.js');
 const { profilerRecordSummaryStore, profilerRecordSummaryStoreSkip } = require('../../pipeline/context.js');
@@ -984,19 +985,60 @@ function storeCallSummary(args) {
         if (f._lastIndexOfZero && (formLeaksAlpha(f._lastIndexOfZero.haystack) || formLeaksAlpha(f._lastIndexOfZero.needle))) return true;
         return false;
       };
+      const derivedBySym = new Map();
+      const derivedSpecs = [];
+      const resolveDerivedAlpha = (sn) => {
+        if (!symTable || ac.symSet.has(sn)) return null;
+        if (derivedBySym.has(sn)) return derivedBySym.get(sn);
+        const revSteps = [];
+        const guard = new Set();
+        let cur = sn;
+        while (cur && !ac.symSet.has(cur)) {
+          if (guard.has(cur) || GEN.isInstance(ctx, cur) || GEN.isMutatedSym(ctx, cur)) {
+            derivedBySym.set(sn, null);
+            return null;
+          }
+          guard.add(cur);
+          const meta = symTable[cur];
+          if (!meta || typeof meta.parent !== 'string' || meta.prop === undefined || meta.prop === null ||
+              meta.reGroupIndex !== undefined || meta.splitIndex !== undefined ||
+              meta.splitRoot || meta.jsonRoot || meta.reRoot || meta.decodeKind ||
+              meta.splitSourceExpr || meta.matchSourceExpr || meta.execSourceExpr ||
+              meta.replaceSourceExpr || meta.jsonSourceExpr) {
+            derivedBySym.set(sn, null);
+            return null;
+          }
+          revSteps.push({ prop: meta.prop, jsonEncoded: !!meta.jsonEncoded });
+          cur = meta.parent;
+        }
+        if (!cur || !ac.symToIdx.has(cur) || GEN.isInstance(ctx, cur) || GEN.isMutatedSym(ctx, cur)) {
+          derivedBySym.set(sn, null);
+          return null;
+        }
+        const spec = {
+          placeholder: '$ALPHA_D_' + derivedSpecs.length + '$',
+          rootIdx: ac.symToIdx.get(cur),
+          steps: revSteps.reverse(),
+        };
+        derivedSpecs.push(spec);
+        derivedBySym.set(sn, spec);
+        return spec;
+      };
       // Classify a Formula for alpha output substitution:
       //  0 = mentions no alpha-dependent symbol (no rename needed)
-      //  1 = mentions alpha symbols, and every symbol in the formula is
-      //      directly in `ac.symSet` (safe closed alpha substitution)
-      // -1 = mentions derived/mixed symbols that cannot be closed-renamed
+      //  1 = mentions alpha symbols (direct or pure field-derived children),
+      //      with no foreign symbols mixed into the same formula
+      // -1 = mentions non-field derived or mixed symbols that cannot be closed-renamed
       const classifyFormAlpha = (f) => {
         if (!f || !f.sorts) return 0;
         let hasDirect = false;
         let hasForeign = false;
         for (const sn in f.sorts) {
           if (ac.symSet.has(sn)) hasDirect = true;
-          else if (symDepAlpha(sn)) return -1;
-          else hasForeign = true;
+          else if (symDepAlpha(sn)) {
+            if (resolveDerivedAlpha(sn)) hasDirect = true;
+            else return -1;
+          } else hasForeign = true;
         }
         const sub = (pair) => {
           if (!pair) return 0;
@@ -1108,32 +1150,7 @@ function storeCallSummary(args) {
         }
         return status;
       };
-      const patchLeaksAlpha = (patch) => {
-        if (!patch) return false;
-        for (const cell of patch.values()) {
-          if (!cell) continue;
-          for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
-            const m = cell[D.CELL_VALUE_MAPS[mi]];
-            if (!m) continue;
-            for (const fk in m) if (valLeaksAlpha(m[fk])) return true;
-          }
-        }
-        return false;
-      };
-      const fieldPatchLeaksAlpha = (fPatch) => {
-        if (!fPatch) return false;
-        for (const delta of fPatch.values()) {
-          if (!delta || !delta.entries) continue;
-          for (let ei = 0; ei < delta.entries.length; ei++) {
-            if (delta.entries[ei].hasVal && valLeaksAlpha(delta.entries[ei].val)) return true;
-          }
-        }
-        return false;
-      };
-      let blocked = valLeaksAlpha(cacheEntry.thrownValue) ||
-        patchLeaksAlpha(thrownPatch) ||
-        fieldPatchLeaksAlpha(thrownFieldPatch) ||
-        formLeaksAlpha(cacheEntry.exitPath) ||
+      let blocked = formLeaksAlpha(cacheEntry.exitPath) ||
         formLeaksAlpha(cacheEntry.thrownPath) ||
         formLeaksAlpha(cacheEntry.thrownPathDelta);
       if (!blocked && freshEnvSnapshot) {
@@ -1142,6 +1159,13 @@ function storeCallSummary(args) {
         }
       }
       if (blocked) return;
+      const tvStatus = classifyValAlpha(cacheEntry.thrownValue);
+      if (tvStatus === -1) return;
+      const tpStatus = classifyPatchAlpha(thrownPatch);
+      if (tpStatus === -1) return;
+      const tfpStatus = classifyFieldPatchAlpha(thrownFieldPatch);
+      if (tfpStatus === -1) return;
+      const thrownNeedRename = (tvStatus === 1 || tpStatus === 1 || tfpStatus === 1);
       const wpStatus = classifyPatchAlpha(writtenPatch);
       if (wpStatus === -1) return;
       const wfpStatus = classifyFieldPatchAlpha(writtenFieldPatch);
@@ -1196,16 +1220,27 @@ function storeCallSummary(args) {
       let nextRet = cacheEntry.returnValue;
       let nextWP = cacheEntry.writtenPatch;
       let nextWFP = cacheEntry.writtenFieldPatch;
+      let nextTV = cacheEntry.thrownValue;
+      let nextTP = cacheEntry.thrownPatch;
+      let nextTFP = cacheEntry.thrownFieldPatch;
       let nextSplits = cacheEntry.splitSummaries;
-      if (retStatus === 1 || splitNeedRename || patchNeedRename) {
+      if (retStatus === 1 || splitNeedRename || patchNeedRename || thrownNeedRename) {
         const fwdMap = new Map();
         for (let ai = 0; ai < ac.idxToSym.length; ai++) {
           fwdMap.set(ac.idxToSym[ai], '$ALPHA_' + ai + '$');
+        }
+        for (const [sn, spec] of derivedBySym) {
+          if (spec) fwdMap.set(sn, spec.placeholder);
         }
         if (retStatus === 1) nextRet = renameValFormulas(cacheEntry.returnValue, fwdMap, false, ctx.typeDB);
         if (patchNeedRename) {
           nextWP = renamePatchFormulas(cacheEntry.writtenPatch, fwdMap, ctx.typeDB);
           nextWFP = renameFieldPatchFormulas(cacheEntry.writtenFieldPatch, fwdMap, ctx.typeDB);
+        }
+        if (thrownNeedRename) {
+          if (tvStatus === 1) nextTV = renameValFormulas(cacheEntry.thrownValue, fwdMap, false, ctx.typeDB);
+          if (tpStatus === 1) nextTP = renamePatchFormulas(cacheEntry.thrownPatch, fwdMap, ctx.typeDB);
+          if (tfpStatus === 1) nextTFP = renameFieldPatchFormulas(cacheEntry.thrownFieldPatch, fwdMap, ctx.typeDB);
         }
         if ((splitNeedRename || patchNeedRename) && Array.isArray(cacheEntry.splitSummaries)) {
           nextSplits = cacheEntry.splitSummaries.map((sb) => {
@@ -1225,16 +1260,21 @@ function storeCallSummary(args) {
         }
       }
       const needClone = alphaTestedSyms !== testedSymsForEntry || !!testedAlphaIndices ||
-        retStatus === 1 || splitNeedRename || patchNeedRename;
+        retStatus === 1 || splitNeedRename || patchNeedRename || thrownNeedRename;
       const alphaEntry = needClone
         ? Object.assign({}, cacheEntry, {
             returnValue: nextRet,
             writtenPatch: nextWP,
             writtenFieldPatch: nextWFP,
+            thrownValue: nextTV,
+            thrownPatch: nextTP,
+            thrownFieldPatch: nextTFP,
             splitSummaries: nextSplits,
             alphaRetRenamed: retStatus === 1,
             alphaSplitRenamed: splitNeedRename,
             alphaPatchRenamed: patchNeedRename,
+            alphaThrownRenamed: thrownNeedRename,
+            alphaDerivedSpecs: derivedSpecs.length > 0 ? derivedSpecs : null,
             testedSyms: alphaTestedSyms,
             testedAlphaIndices,
           })

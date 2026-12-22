@@ -822,6 +822,13 @@ function siteObjId(ctx, state, instr, tag) {
       }
     }
   }
+  if (ctx && ctx.alloc && state && state.heap &&
+      id.indexOf('@t:') !== -1 && !ctx.alloc.birthHeap.has(id)) {
+    const rawH = D.overlayWithoutReadLog(state.heap);
+    if (!D.overlayGetRaw(rawH, id)) {
+      ctx.alloc.birthHeap.set(id, D.overlayFreeze(rawH));
+    }
+  }
   return id;
 }
 
@@ -1119,9 +1126,36 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
     }
   }
   if (state.heap) {
-    for (const [k, c] of D.overlayEntries(state.heap)) {
-      if (k === objId) continue;
-      if (cellMentionsObjId(c, objId)) return false;
+    // Strip any active callee readLog: dead-GC validity is already tracked
+    // explicitly via `deadGcObjIds` on call summaries and re-checked on replay,
+    // so scanning the heap here must never poison `_readLog._fullScan`.
+    const rawHeap = D.overlayWithoutReadLog(state.heap);
+    const hint = ctx.alloc && ctx.alloc.lastLiveHolder ? ctx.alloc.lastLiveHolder.get(objId) : null;
+    if (hint && hint !== objId) {
+      const hc = D.overlayGetRaw(rawHeap, hint);
+      if (hc && cellMentionsObjId(hc, objId)) return false;
+    }
+    const birth = ctx.alloc && ctx.alloc.birthHeap ? ctx.alloc.birthHeap.get(objId) : null;
+    if (birth) {
+      // Every cell identical (by HAMT structural sharing) to the snapshot taken
+      // before `objId` was first created cannot possibly contain `objId`.
+      const delta = D.overlaysDelta(birth, rawHeap);
+      for (const k of delta.keys) {
+        if (k === objId) continue;
+        const c = D.overlayGetRaw(rawHeap, k);
+        if (c && cellMentionsObjId(c, objId)) {
+          if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
+          return false;
+        }
+      }
+    } else {
+      for (const [k, c] of D.overlayEntries(rawHeap)) {
+        if (k === objId) continue;
+        if (cellMentionsObjId(c, objId)) {
+          if (ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
+          return false;
+        }
+      }
     }
   }
   return true;

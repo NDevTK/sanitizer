@@ -460,7 +460,7 @@ function buildRecursionFrame(args) {
         argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
       }
     } else if (closureDepth > 0 && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-      const vk = pfx + '\0' + (v.fnId || '') + '\0' + (v.fnCell || '');
+      const vk = pfx + '\0' + (v.functionId || '') + '\0' + (v.fnCell || '');
       if (seenIntrinsicCells.has(vk)) return;
       seenIntrinsicCells.add(vk);
       for (let ci = 0; ci < v.captures.length; ci++) {
@@ -563,7 +563,14 @@ function buildRecursionFrame(args) {
           return allPrim ? 1 : 0;
         }
         if (u.typeName === 'String' || u.typeName === 'Number') return 1;
-        if (u.typeName === 'Array' && !u.jsonDecoded && !u.jsonOrProto) return 2;
+        if (u.typeName === 'Array' && !u.jsonDecoded && !u.jsonOrProto) {
+          const recIds = ctx && ctx.alloc && ctx.alloc.recCutoffAssumptionIds;
+          if (recIds && recIds.size > 0 && Array.isArray(u.assumptionIds) &&
+              u.assumptionIds.some(aid => recIds.has(aid))) {
+            return 0;
+          }
+          return 2;
+        }
       }
       return 0;
     };
@@ -628,9 +635,6 @@ function buildRecursionFrame(args) {
       obsCount: 0,
       cutoffUsedRet: false,
       cutoffUsedArgObj: false,
-      unseenArgKindHit: false,
-      unseenArgKinds: null,
-      fallbackArgKinds: null,
       summary: null,
       obs: createRecPassObs(),
       passCache: new Map(),

@@ -1212,6 +1212,88 @@ const tests = [
         'hasOwn wrapper returning true on plain object without __proto__ must exclude __proto__ on jsonDecoded keys');
     },
   },
+  {
+    name: 'ecmascript: for-in on built-in constructors shadows inherited prototype and dead-GC HAMT-delta preserves live receiver-scoped cells',
+    fn: async () => {
+      // ECMA-262 §14.7.5.6: clean built-in constructors enumerate zero keys.
+      const tClean = await analyze([
+        'var hit = "";',
+        'for (var k in Array) hit += k;',
+        'for (var j in Object) hit += j;',
+        'if (hit) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tClean.partial, false);
+      assertEqual(tClean.taintFlows.length, 0,
+        'clean Array/Object built-in constructors must yield zero for-in keys');
+
+      // ECMA-262 §14.7.5.6 step 6: own non-configurable non-enumerable `prototype`
+      // on built-in constructors permanently shadows inherited `Object.prototype.prototype`.
+      const tShadow = await analyze([
+        'var p = JSON.parse(location.hash.slice(1));',
+        'Object.prototype[p.k] = p.v;',
+        'for (var k in Array) {',
+        '  if (k === "prototype") document.body.innerHTML = location.search;',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(tShadow.partial, false);
+      assertEqual(tShadow.taintFlows.length, 0,
+        'for-in on Array must never yield shadowed non-enumerable "prototype" even when Object.prototype is polluted');
+
+      // Derived alpha child symbols: calling a helper with two distinct JSON parents
+      // must preserve distinct child symbols and taint flows across alpha cache hits.
+      const tAlphaDerived = await analyze([
+        'function copyField(dst, src) {',
+        '  dst.val = src.inner;',
+        '  return dst;',
+        '}',
+        'var j = JSON.parse(location.hash.slice(1));',
+        'var a = copyField({}, j.first);',
+        'var b = copyField({}, j.second);',
+        'document.body.innerHTML = a.val;',
+        'document.body.innerHTML = b.val;',
+      ].join('\n'), { z3: false });
+      assertEqual(tAlphaDerived.partial, false);
+      assert(tAlphaDerived.taintFlows.length >= 2,
+        'derived alpha summary replay must preserve taint flows on both distinct JSON parents');
+
+      // HAMT-delta dead-GC soundness: a receiver-scoped allocation (@t:) that stays
+      // reachable via `this.items` must NOT be strongly overwritten on the next call,
+      // while a genuinely dead temporary may be overwritten cleanly.
+      const tGc = await analyze([
+        'function Bag() { this.items = []; }',
+        'Bag.prototype.add = function(v) {',
+        '  var pair = [v, "safe"];',
+        '  this.items.push(pair);',
+        '};',
+        'var b = new Bag();',
+        'b.add(location.hash);',
+        'b.add("clean");',
+        'document.body.innerHTML = b.items[0][0];',
+      ].join('\n'), { z3: false });
+      assertEqual(tGc.partial, false);
+      assert(tGc.taintFlows.length >= 1,
+        'HAMT-delta dead-GC check must detect live receiver-scoped allocations stored on this.items');
+
+      // Lattice soundness: untyped Opaque subsumes primitive-only Opaques (never vice versa),
+      // and widening untyped Opaque with primitive-only Opaques must keep it untyped.
+      const opqAny = D.opaque([], null);
+      const opqPrim = Object.freeze(Object.assign({}, D.opaque([], null), {
+        typeNames: D.freezeSet(['String', 'Number', 'Boolean']),
+      }));
+      const opqStr = D.opaque([], 'String');
+      assertEqual(D.leq(opqAny, opqPrim), false, 'untyped Opaque must NOT be <= primitive-union Opaque');
+      assertEqual(D.leq(opqPrim, opqAny), true, 'primitive-union Opaque must be <= untyped Opaque');
+      assertEqual(D.leq(opqStr, opqAny), true, 'Opaque(String) must be <= untyped Opaque');
+      const o1 = D.objectRef('O:lat1', 'Object');
+      const o2 = D.objectRef('O:lat2', 'Object');
+      const wAnyPrim = D.widen(D.disjunct([o1, opqAny]), D.disjunct([o2, opqPrim]));
+      assertEqual(D.leq(opqAny, wAnyPrim), true, 'untyped Opaque <= widen(untyped, primUnion)');
+      assertEqual(D.leq(opqPrim, wAnyPrim), true, 'primUnion <= widen(untyped, primUnion)');
+      const wAnyStr = D.widen(D.disjunct([o1, opqAny]), D.disjunct([o1, opqStr]));
+      assertEqual(D.leq(opqAny, wAnyStr), true, 'untyped Opaque <= widen(untyped, Opaque(String))');
+      assertEqual(D.leq(opqStr, wAnyStr), true, 'Opaque(String) <= widen(untyped, Opaque(String))');
+    },
+  },
 ];
 
 module.exports = { tests };

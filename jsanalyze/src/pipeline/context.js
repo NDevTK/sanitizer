@@ -901,6 +901,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     rootHeapIdSeq: 0,
     heapIdMap: new WeakMap(),
     nextHeapId: 1,
+    birthHeap: new Map(),
+    lastLiveHolder: new Map(),
+    recCutoffAssumptionIds: new Set(),
   });
 
   // Sealed opaque-object & JSON-escape mutation flags (replaces 12 flat ctx._* fields).

@@ -30,6 +30,8 @@ const {
   mergeSanitizedFor,
   sanitizedForEqual,
   typeChainIncludes,
+  isUntypedOpaque,
+  isPrimitiveOnlyOpaque,
   SEMANTIC_FACETS,
   mergeVia,
   mergeProtoPath,
@@ -1956,7 +1958,7 @@ function widen(a, b, db, _memo, thresholds) {
     for (let i = 0; i < otherFinal.length; i++) {
       const v = otherFinal[i];
       if (v && v.kind === V.OPAQUE && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
-        const bk = (v.typeName || '') + '\0' +
+        const bk = (v.typeName || (v.typeNames && v.typeNames.size > 0 ? '\x01prim' : '')) + '\0' +
           (keepDistinctNamedSyms && v.typeName === 'Symbol' ? (v.symbolName || '') : '') + '\0' +
           (v.innerType || '') + '\0' +
           (v.elemTypes || '') + '\0' +
@@ -1990,12 +1992,12 @@ function widen(a, b, db, _memo, thresholds) {
       otherFinal = nextList;
     }
 
-    // Untyped plain Opaque absorbs primitive-wrapper plain Opaques on widen
+    // Untyped plain Opaque absorbs primitive-only plain Opaques on widen
     // (never absorbing host/DOM types whose sink/source descriptors must survive).
     let untypedOpqIdx = -1;
     for (let i = 0; i < otherFinal.length; i++) {
       const v = otherFinal[i];
-      if (v && v.kind === V.OPAQUE && !v.typeName && !v.innerType && !v.domCell &&
+      if (isUntypedOpaque(v) && !v.innerType && !v.domCell &&
           !v.globalName && !v.strPattern && !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
         untypedOpqIdx = i;
         break;
@@ -2007,10 +2009,8 @@ function widen(a, b, db, _memo, thresholds) {
       for (let i = 0; i < otherFinal.length; i++) {
         if (i === untypedOpqIdx) continue;
         const v = otherFinal[i];
-        if (v && v.kind === V.OPAQUE && !v.domCell && !v.globalName &&
-            !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern && !v.entityId &&
-            (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
-             v.typeName === 'BigInt' || v.typeName === 'Symbol')) {
+        if (isPrimitiveOnlyOpaque(v) && !v.domCell && !v.globalName &&
+            !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern && !v.entityId) {
           const facets = mergeProductFacets(accU, v, 'widen', db, (x, y) => widen(x, y, db, memo));
           const base = opaque(facets.assumptionIds || [], null, facets.provenance, facets.labels);
           accU = attachProductFacets(base, facets);
