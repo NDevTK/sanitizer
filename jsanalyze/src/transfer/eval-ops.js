@@ -533,6 +533,31 @@ function createEvalOps(deps) {
         }
       }
     }
+    // ECMA-262 §20.1.2 / §20.2.2: own `prototype` (non-configurable on built-in
+    // constructors) and own static methods on built-in `Global*` constructors/namespaces.
+    if (!includeProto && db && db.types && obj0 && obj0.kind === D.V.OPAQUE &&
+        typeof obj0.typeName === 'string' && obj0.typeName.startsWith('Global') &&
+        kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
+      const ks0 = kv0.value;
+      const tDesc = db.types[obj0.typeName];
+      const bName = TDB.builtinNameOf(db, obj0);
+      const gc = (bName && state && state.heap) ? D.overlayGet(state.heap, 'dom:global:' + bName) : null;
+      if (ks0 === 'prototype') {
+        if (tDesc && tDesc.noPrototype) {
+          if (!gc || (!D.cellMeta(gc, 'computedWrite') && !D.cellMeta(gc, 'any') && !D.cellMeta(gc, 'opaqueSource') &&
+              !(gc.fields && Object.prototype.hasOwnProperty.call(gc.fields, 'prototype')) &&
+              !(gc.getters && Object.prototype.hasOwnProperty.call(gc.getters, 'prototype')))) {
+            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+          }
+        } else if (builtinInstanceTypeOfCtor(db, obj0)) {
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+      } else if (tDesc && tDesc.methods && Object.prototype.hasOwnProperty.call(tDesc.methods, ks0)) {
+        if (!(gc && (D.cellMeta(gc, 'hasDeletedProp') || (gc.absentOwn && gc.absentOwn.has(ks0))))) {
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+      }
+    }
     // ECMA-262 §25.5.1 + §6.1.5: JSON.parse only produces string-keyed data
     // properties (never Symbol keys), and string computed writes (`obj[str] = v`)
     // live in a disjoint key space from Symbols. On a JSON-decoded value whose

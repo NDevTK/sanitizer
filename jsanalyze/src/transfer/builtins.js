@@ -58,7 +58,9 @@ function createBuiltins(deps) {
     const m = instr.methodName;
     if (!m || !tv || tv.kind === D.V.BOTTOM) return null;
     for (let i = 0; i < handlers.length; i++) {
-      const res = await handlers[i](ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      const raw = handlers[i](ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      if (!raw) continue;
+      const res = typeof raw.then === 'function' ? await raw : raw;
       if (res) return res;
     }
     return null;

@@ -876,6 +876,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _walkDepth: 0,
     _inRecPass1: 0,
     _activeArgsCount: new Map(),
+    _dynamicFnCache: null,
     _baseUrlSymSeq: 0,
 
     // 5. Per-call dynamic frame slots (save/restored via transfer/frame-env.js)

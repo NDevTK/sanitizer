@@ -11,6 +11,7 @@ const D = require('../domain.js');
 const TDB = require('../typedb.js');
 const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
+const { compileDynamicFunction } = require('../ir.js');
 const { formulaOf, applySmtCallOp } = require('./operators.js');
 
 function createTypedbCalls(deps) {
@@ -416,12 +417,61 @@ function createTypedbCalls(deps) {
       : null;
   }
 
+  function dynamicFunctionKindOf(ctx, callee) {
+    if (!callee || callee.kind !== D.V.OPAQUE) return null;
+    const bName = TDB.builtinNameOf(ctx.typeDB, callee);
+    if (callee.typeName === 'GlobalFunctionCtor' || bName === 'Function') return 'Function';
+    if (callee.typeName === 'GlobalAsyncFunctionCtor' || bName === 'AsyncFunction') return 'AsyncFunction';
+    if (callee.typeName === 'GlobalGeneratorFunctionCtor' || bName === 'GeneratorFunction') return 'GeneratorFunction';
+    if (callee.typeName === 'GlobalAsyncGeneratorFunctionCtor' || bName === 'AsyncGeneratorFunction') return 'AsyncGeneratorFunction';
+    return null;
+  }
+
+  function canCompileDynamicFunctionArgs(args) {
+    if (!Array.isArray(args) || args.length > 16) return false;
+    let totalLen = 0;
+    for (let i = 0; i < args.length; i++) {
+      const v = unwrapPromiseValue(args[i]);
+      if (!v || v.kind !== D.V.CONCRETE) return false;
+      if (v.labels && v.labels.size > 0) return false;
+      if (typeof v.value === 'symbol') return false;
+      if (v.value !== null && (typeof v.value === 'object' || typeof v.value === 'function')) return false;
+      totalLen += String(v.value).length;
+      if (totalLen > 32768) return false;
+    }
+    return true;
+  }
+
+  function tryCompileDynamicFunction(ctx, callee, args, loc) {
+    if (!ctx || !ctx.module) return null;
+    const kind = dynamicFunctionKindOf(ctx, callee);
+    if (!kind || !canCompileDynamicFunctionArgs(args)) return null;
+    const paramStrs = [];
+    for (let i = 0; i < args.length - 1; i++) {
+      paramStrs.push(String(unwrapPromiseValue(args[i]).value));
+    }
+    const bodyStr = args.length > 0 ? String(unwrapPromiseValue(args[args.length - 1]).value) : '';
+    const cacheKey = kind + '\0' + paramStrs.join('\x1f') + '\0' + bodyStr;
+    if (!ctx._dynamicFnCache) ctx._dynamicFnCache = new Map();
+    let entry = ctx._dynamicFnCache.get(cacheKey);
+    if (!entry) {
+      entry = compileDynamicFunction(ctx.module, kind, paramStrs, bodyStr, (loc && loc.file) || '<dynamic-function>');
+      ctx._dynamicFnCache.set(cacheKey, entry);
+    }
+    if (!entry) return null;
+    if (entry.syntaxError) return { syntaxError: true, value: null };
+    return { syntaxError: false, value: D.closure(entry.fn.id, [], loc) };
+  }
+
   function noteCodeFromData(ctx, callee, args, loc) {
     const kind = codeEvaluatorOf(ctx, callee);
     if (!kind || !args || args.length === 0) return null;
     // The literal at this call was inlined beside it: nothing unseen runs.
     const inlinedSites = ctx.module && ctx.module._inlinedCodeSites;
     if (inlinedSites && loc && inlinedSites.has((loc.file || '') + ':' + (loc.pos || 0))) return null;
+    if (kind === 'Function' && ctx && ctx.module && dynamicFunctionKindOf(ctx, callee) && canCompileDynamicFunctionArgs(args)) {
+      return null;
+    }
     const code = unwrapPromiseValue(kind === 'Function' ? args[args.length - 1] : args[0]);
     if (!code || code.kind === D.V.BOTTOM) return null;
     const variants = D.disjunctVariants(code);
@@ -929,6 +979,7 @@ function createTypedbCalls(deps) {
     isNonCallableValue,
     isDefinitelyNotCallable,
     codeEvaluatorOf,
+    tryCompileDynamicFunction,
     noteCodeFromData,
     resolveCallReturnViaDB,
     applyCallWrites,

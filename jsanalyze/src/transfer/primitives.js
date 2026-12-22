@@ -219,7 +219,15 @@ function getFunctionById(mod, fnId) {
     if (mod.top && mod.top.id) idx.set(mod.top.id, mod.top);
     _moduleFnIndex.set(mod, idx);
   }
-  return idx.get(fnId) || null;
+  let fn = idx.get(fnId);
+  if (!fn && Array.isArray(mod.functions) && idx.size < mod.functions.length) {
+    for (let i = 0; i < mod.functions.length; i++) {
+      const f = mod.functions[i];
+      if (f && f.id) idx.set(f.id, f);
+    }
+    fn = idx.get(fnId);
+  }
+  return fn || null;
 }
 
 // --- Class prototype & accessor lookup ----------------------------------
@@ -786,6 +794,7 @@ function siteObjId(ctx, state, instr, tag) {
       state && state.callStack && state.callStack.length > 0) {
     const top = state.callStack[state.callStack.length - 1];
     const checkRecv = !!(top && !top.isRecursive && effTag === 'a' && id.indexOf('@t:') !== -1 && top.usesThis && top.thisVal);
+    const baseId = id;
     if (checkRecv && (frameHasObjId(top, id) || receiverReachableHasObjId(state, top.thisVal, id))) {
       let picked = id + '~3';
       for (let slot = 1; slot <= 3; slot++) {
@@ -796,13 +805,15 @@ function siteObjId(ctx, state, instr, tag) {
         }
       }
       id = picked;
-    } else if (stackHasObjId(state.callStack, id)) {
-      const alt = id + '~1';
-      if (!stackHasObjId(state.callStack, alt)) id = alt;
-    }
-    if (ctx) {
-      if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
-      ctx._stackAllocObjIds.add(id);
+    } else {
+      if (stackHasObjId(state.callStack, baseId)) {
+        const alt = baseId + '~1';
+        if (!stackHasObjId(state.callStack, alt)) id = alt;
+      }
+      if (ctx) {
+        if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+        ctx._stackAllocObjIds.add(baseId);
+      }
     }
   }
   return id;

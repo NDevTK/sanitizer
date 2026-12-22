@@ -11771,9 +11771,195 @@ const tests = [
         'budget abort with profile: true must snapshot active frames in stats.worklist.timeoutStack');
     },
   },
+  {
+    name: 'design 82: §20.2.1.1.1 CreateDynamicFunction compilation, hasOwnProperty dynIdx key filtering, Global*Ctor.prototype descriptors & forInOf, Object.keys non-empty refinement, & interproc guard/caching precision',
+    fn: async () => {
+      // 1. Concrete Function / new Function / AsyncFunction / GeneratorFunction compilation
+      const rDynFn = await api.analyze(`
+        const add = Function('a', 'b', 'return a + b;');
+        const mul = new Function('x', 'y', 'return x * y;');
+        const getAsyncCtor = Function('"use strict"; return (async function(){}).constructor;')();
+        const getGenCtor = Function('"use strict"; return (function*(){}).constructor;')();
+        if (add(20, 22) !== 42) document.body.innerHTML = location.hash;
+        if (mul(6, 7) !== 42) document.body.innerHTML = location.hash;
+        if (typeof getAsyncCtor !== 'function') document.body.innerHTML = location.hash;
+        if (typeof getGenCtor !== 'function') document.body.innerHTML = location.hash;
+        const af = getAsyncCtor('return 1;');
+        const gf = getGenCtor('yield 2;');
+        if (typeof af !== 'function' || typeof gf !== 'function') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assertEqual(rDynFn.taintFlows.length, 0,
+        'concrete Function/AsyncFunction/GeneratorFunction compilation must evaluate precisely with 0 flows');
+      const dynOpq = (rDynFn.assumptions || []).filter(a => a.reason === 'opaque-call' || a.reason === 'code-from-data');
+      assertEqual(dynOpq.length, 0,
+        'concrete Function compilation must emit 0 opaque-call and 0 code-from-data assumptions');
+
+      // 2. Adversarial CreateDynamicFunction: parameter-escape SyntaxError MUST throw, never compile
+      const rParamEsc = await api.analyze(`
+        let tag = 'init';
+        try {
+          const f = Function('a) { return 1; } ({', 'return 2;');
+          tag = 'compiled';
+        } catch (e) {
+          tag = 'syntax-error';
+        }
+        if (tag === 'compiled') document.body.innerHTML = location.hash;
+        if (tag === 'syntax-error') fetch('/syntax-err-caught');
+      `, { z3: false });
+      assertEqual(rParamEsc.taintFlows.length, 0,
+        'ECMA-262 §20.2.1.1.1 parameter-escape syntax must throw SyntaxError and never reach compiled branch');
+      assert(rParamEsc.calls.some(c => c.callee && c.callee.calleeName === 'fetch' && c.args && c.args[0] && c.args[0].value === '/syntax-err-caught'),
+        'parameter-escape SyntaxError catch branch must be reachable');
+
+      // 3. Adversarial CreateDynamicFunction: tainted body & tainted call argument MUST remain flagged
+      const rDynTaintBody = await api.analyze(`
+        const f = Function(location.hash);
+        f();
+      `, { z3: false });
+      assert(rDynTaintBody.taintFlows.length >= 1,
+        'tainted Function(location.hash) must still emit code-eval taint flow');
+
+      const rDynTaintArg = await api.analyze(`
+        const id = Function('x', 'return x;');
+        document.body.innerHTML = id(location.hash);
+      `, { z3: false });
+      assert(rDynTaintArg.taintFlows.length >= 1,
+        'compiled concrete Function("x", "return x;") must propagate tainted call argument to sink');
+
+      // 4. hasOwnProperty dynIdx concrete-key precision: maybeAbsent concrete key must NOT leak sibling fields
+      const rHasOwnPrec = await api.analyze(`
+        const table = { secret: location.hash, safe: 'clean' };
+        if (Math.random() > 0.5) delete table.safe;
+        if (Object.prototype.hasOwnProperty.call(table, 'safe')) {
+          document.body.innerHTML = table['safe'];
+        }
+      `, { z3: false });
+      assertEqual(rHasOwnPrec.taintFlows.length, 0,
+        'hasOwnProperty(table, "safe") on maybeAbsent concrete key must not join table.secret into dynIdx');
+
+      // Adversarial: dynamic opaque key under hasOwnProperty MUST still flag taint from table.secret
+      const rHasOwnDynAdv = await api.analyze(`
+        const table = { secret: location.hash, safe: 'clean' };
+        const k = new URLSearchParams(location.search).get('k') || 'safe';
+        if (Object.prototype.hasOwnProperty.call(table, k)) {
+          document.body.innerHTML = table[k];
+        }
+      `, { z3: false });
+      assert(rHasOwnDynAdv.taintFlows.length >= 1,
+        'hasOwnProperty(table, dynamicKey) must still collect table.secret');
+
+      // 5. Global*Ctor.prototype own-property & descriptor semantics
+      const rCtorProto = await api.analyze(`
+        const hasFn = Object.prototype.hasOwnProperty.call(Function, 'prototype');
+        const hasObj = Object.prototype.hasOwnProperty.call(Object, 'prototype');
+        const desc = Object.getOwnPropertyDescriptor(Object, 'prototype');
+        if (!hasFn || !hasObj) document.body.innerHTML = location.hash;
+        if (!desc || desc.value !== Object.prototype || desc.writable !== false ||
+            desc.enumerable !== false || desc.configurable !== false) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assertEqual(rCtorProto.taintFlows.length, 0,
+        'Global*Ctor.prototype must be a non-writable, non-enumerable, non-configurable own property pointing to builtin:<Inst>.prototype');
+
+      // Adversarial: user property written onto GlobalObjectCtor must be visible via getOwnPropertyDescriptor
+      const rCtorUserProp = await api.analyze(`
+        Object.customTag = location.hash;
+        const d = Object.getOwnPropertyDescriptor(Object, 'customTag');
+        document.body.innerHTML = d ? d.value : '';
+      `, { z3: false });
+      assert(rCtorUserProp.taintFlows.length >= 1,
+        'Object.getOwnPropertyDescriptor(Object, "customTag") must reflect materialized dom:global:Object field taint');
+
+      // 6. Object.keys allNoOwnProto across unmaterialized builtin:Array.prototype + sameRefTok with String + Global*Ctor forInOf + refineObjectKeysArgNonEmpty
+      const rKeysCompact = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const v = new URLSearchParams(location.search).get('v') || 'x';
+        const obj = {};
+        obj[k] = [v];
+        const queue = [{ obj: { o: obj }, prop: 'o' }];
+        for (let t = 0; t < queue.length; ++t) {
+          const item = queue[t];
+          const f = item.obj[item.prop];
+          const ks = Object.keys(f);
+          for (let d = 0; d < ks.length; ++d) {
+            const u = ks[d];
+            const g = f[u];
+            if (typeof g === 'object' && g !== null) {
+              queue.push({ obj: f, prop: u });
+            }
+          }
+        }
+        for (let i = queue.length - 1; i >= 1; --i) {
+          const it = queue[i];
+          const cur = it.obj[it.prop];
+          if (Array.isArray(cur)) it.obj[it.prop] = cur.slice();
+        }
+        document.body.innerHTML = ({}).banner || '';
+      `, { z3: false });
+      assertEqual(rKeysCompact.taintFlows.length, 0,
+        'compact-style Object.keys queue traversal over plain object with Array proto candidate must not falsely pollute Object.prototype');
+
+      // Adversarial A: null-prototype object CAN hold own "__proto__" in Object.keys
+      const rNullProtoKeysAdv = await api.analyze(`
+        const k = new URLSearchParams(location.search).get('k') || 'a';
+        const o = Object.create(null);
+        o[k] = location.hash;
+        const ks = Object.keys(o);
+        if (ks[0] === '__proto__') document.body.innerHTML = location.hash;
+      `, { z3: false });
+      assert(rNullProtoKeysAdv.taintFlows.length >= 1,
+        'Object.create(null) with dynamic write CAN have own "__proto__" in Object.keys');
+
+      // Adversarial B: mutating l = Object.keys(x) via l.push() MUST disable refineObjectKeysArgNonEmpty
+      const rMutatedKeysAdv = await api.analyze(`
+        const x = Math.random() > 0.5 ? { a: 1 } : Object;
+        const l = Object.keys(x);
+        l.push('extra');
+        if (l.length > 0 && x === Object) {
+          document.body.innerHTML = location.hash;
+        }
+      `, { z3: false });
+      assert(rMutatedKeysAdv.taintFlows.length >= 1,
+        'mutating Object.keys(x) via push() must prevent refineObjectKeysArgNonEmpty from dropping Object');
+
+      // Adversarial C: materializing an enumerable property on Object MUST prevent dropping Object
+      const rEnumGlobalAdv = await api.analyze(`
+        Object.customEnum = location.hash;
+        const x = Math.random() > 0.5 ? { a: 1 } : Object;
+        const l = Object.keys(x);
+        for (let i = 0; i < l.length; i++) {
+          if (x === Object) document.body.innerHTML = x.customEnum;
+        }
+      `, { z3: false });
+      assert(rEnumGlobalAdv.taintFlows.length >= 1,
+        'materialized enumerable property on Object must prevent refineObjectKeysArgNonEmpty from dropping Object');
+
+      // 7. Rebindable exitDynIdx caching & pure-scalar recursion cutoff preserve taint and hit summaries
+      const rInterproc = await api.analyze(`
+        function readChecked(box, key) {
+          if (Object.prototype.hasOwnProperty.call(box, key)) return box[key];
+          return '';
+        }
+        function walkIdx(arr, i) {
+          if (i >= arr.length) return '';
+          return arr[i] + walkIdx(arr, i + 1);
+        }
+        const b1 = { x: 'ok' };
+        const b2 = { x: location.hash };
+        const out1 = readChecked(b1, 'x');
+        const out2 = readChecked(b2, 'x');
+        const joined = walkIdx([out1, out2], 0);
+        document.body.innerHTML = joined;
+      `, { z3: false, profile: true });
+      assert(rInterproc.taintFlows.length >= 1 && !rInterproc.partial,
+        'rebindable exitDynIdx summary & recursive scalar index walk must converge cleanly and preserve taint');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 
 
 

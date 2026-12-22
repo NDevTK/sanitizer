@@ -6672,20 +6672,39 @@ function createProps(deps) {
         if (!cellHasOpaqueAccess(gc) && !cellHasOpaqueAccess(fpc) && !cellHasOpaqueAccess(opc)) {
           const readPatC = strPatternOfKey(key);
           const keyCouldBeSym = indexKeyCouldBeSymbol(ctx, state, key);
-          const out = [
-            D.concrete(undefined, undefined, loc),
-            Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc), { jsonOrProto: true })),
-          ];
-          if (cm.inst === 'Array' && keyCouldBeSym) {
-            out.push(D.opaque(obj.assumptionIds || [], 'GlobalArrayCtor', loc));
-          }
-          if ((!readPatC || strPatternMatches(readPatC, 'name')) && numericKeyCouldMatchProp(key, 'name')) {
-            out.push(D.concrete(cm.name, 'string', loc));
-          }
-          if (cm.numConsts) {
-            out.push(D.opaque(obj.assumptionIds || [], 'Number', loc));
-          } else if ((!readPatC || strPatternMatches(readPatC, 'length')) && numericKeyCouldMatchProp(key, 'length')) {
-            out.push(D.concrete(1, 'number', loc));
+          const ctorRecvRefTok = (instr && instr.object != null)
+            ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
+            : null;
+          const ctorKeyVars = (key && key.kind !== D.V.BOTTOM) ? D.disjunctVariants(key) : [];
+          const ctorHasDeleted = !!((gc && D.cellMeta(gc, 'hasDeletedProp')) ||
+            (fpc && D.cellMeta(fpc, 'hasDeletedProp')) ||
+            (opc && D.cellMeta(opc, 'hasDeletedProp')));
+          const ctorIsOwnKey = !ctorHasDeleted && !(ctx && ctx._opaqueMetaMutated) &&
+            !!ctorRecvRefTok && ctorKeyVars.length > 0 &&
+            ctorKeyVars.every((kv) => !!(kv && kv.ownKeyOf && kv.ownKeyOf.has(ctorRecvRefTok)));
+          const ctorIsEnumKey = !ctorHasDeleted && !(ctx && ctx._opaqueMetaMutated) &&
+            !!ctorRecvRefTok && ctorKeyVars.length > 0 &&
+            ctorKeyVars.every((kv) => !!(kv && kv.forInOf && kv.forInOf.has(ctorRecvRefTok)));
+          const ctorCellHasDynOrFields = (c) => !!(c && (
+            D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
+            c.protoUnknown || (c.fields && Object.keys(c.fields).length > 0)
+          ));
+          const skipNonEnumBuiltins = ctorIsEnumKey &&
+            !ctorCellHasDynOrFields(gc) && !ctorCellHasDynOrFields(fpc) && !ctorCellHasDynOrFields(opc);
+          const out = [D.concrete(undefined, undefined, loc)];
+          if (!skipNonEnumBuiltins) {
+            out.push(Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc), { jsonOrProto: true })));
+            if (cm.inst === 'Array' && keyCouldBeSym) {
+              out.push(D.opaque(obj.assumptionIds || [], 'GlobalArrayCtor', loc));
+            }
+            if ((!readPatC || strPatternMatches(readPatC, 'name')) && numericKeyCouldMatchProp(key, 'name')) {
+              out.push(D.concrete(cm.name, 'string', loc));
+            }
+            if (cm.numConsts) {
+              out.push(D.opaque(obj.assumptionIds || [], 'Number', loc));
+            } else if ((!readPatC || strPatternMatches(readPatC, 'length')) && numericKeyCouldMatchProp(key, 'length')) {
+              out.push(D.concrete(1, 'number', loc));
+            }
           }
           const keyIsPrimCtor = !!(key && key.kind !== D.V.BOTTOM &&
             D.disjunctVariants(key).every((kv) => {
@@ -6723,7 +6742,11 @@ function createProps(deps) {
             }
             return matched;
           };
-          if (keyCouldBeSpecial(key, 'prototype', '!prototype') &&
+          // ECMA-262 §§20.1.2.15, 20.2.2, 23.1.2.5, 22.1.2, 21.1.2, 20.3.2:
+          // `prototype` on standard built-in constructors is non-enumerable
+          // and non-configurable, so enumerable key iteration (`Object.keys` /
+          // `for..in` on the constructor) can never produce `'prototype'`.
+          if (!ctorIsEnumKey && keyCouldBeSpecial(key, 'prototype', '!prototype') &&
               (!readPatC || strPatternMatches(readPatC, 'prototype'))) {
             const objCtorCoerced = !!(obj._protoPath && obj._protoPath.length > 0 &&
               obj._protoPath.every(p => typeof p === 'string' && p.endsWith(':coerced')));
@@ -6734,7 +6757,13 @@ function createProps(deps) {
               ? Object.freeze(Object.assign({}, protoRef, { implicitProtoKey: 'prototype' }))
               : protoRef);
           }
-          if (keyCouldBeSpecial(key, '__proto__', '!__proto__') &&
+          const cellHasEnumProtoKey = (c) => !!(c && (
+            c.protoUnknown || D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'any') ||
+            (c.fields && hasOwn(c.fields, '__proto__') && !(c.nonEnum && c.nonEnum.has('__proto__')))
+          ));
+          const skipInheritedProtoCtor = ctorIsOwnKey ||
+            (ctorIsEnumKey && !cellHasEnumProtoKey(gc) && !cellHasEnumProtoKey(fpc) && !cellHasEnumProtoKey(opc));
+          if (!skipInheritedProtoCtor && keyCouldBeSpecial(key, '__proto__', '!__proto__') &&
               (!readPatC || strPatternMatches(readPatC, '__proto__'))) {
             const protoCoerced = keyMatchesOnlyCoercedCtor('__proto__', '!__proto__');
             // Annex B `__proto__` getter = [[GetPrototypeOf]] of the constructor.
@@ -6785,7 +6814,9 @@ function createProps(deps) {
             }
           };
           collectCellMatches(gc, null);
-          const ctorChain = dynamicProtoChainIds(ctx, state, ctorGlobalProtoStart(gc, out, loc, ctx, state, keyCouldBeSym));
+          const ctorChain = ctorIsOwnKey
+            ? { ids: [], unknown: false, unbounded: false, opaques: [] }
+            : dynamicProtoChainIds(ctx, state, ctorGlobalProtoStart(gc, out, loc, ctx, state, keyCouldBeSym));
           const cDedup = ctx && ctx._idxProtoDedup && ctx._idxProtoDedup.heap === state.heap &&
             ctx._idxProtoDedup.key === key ? ctx._idxProtoDedup.seen : null;
           for (let ci = 0; ci < ctorChain.ids.length; ci++) {

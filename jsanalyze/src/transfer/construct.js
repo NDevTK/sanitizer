@@ -140,7 +140,7 @@ function createConstruct(deps) {
     siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
     promiseBoxFor, promiseResolverValues, withPromiseBox, settlePromiseBox,
     recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell,
-    writeHeapCell, initHeapCell, noteCodeFromData, materializeCustomIterable,
+    writeHeapCell, initHeapCell, noteCodeFromData, tryCompileDynamicFunction, materializeCustomIterable,
     coerceObjectToPrimitive, coerceTypedArrayWriteVal,
   } = deps;
 
@@ -306,6 +306,18 @@ function createConstruct(deps) {
   
     // Classify constructor sinks (`new Function("a", h)`, `new Worker(h)`, etc.).
     maybeEmitSinkFlowForCall(ctx, newInstr, null, effectiveArgs, loc, ctorValue, true);
+
+    // ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`): compile concrete
+    // `new Function(...)` / `new AsyncFunction(...)` / `new GeneratorFunction(...)`
+    // / `new AsyncGeneratorFunction(...)` directly into IR closures.
+    const dynFnRes = tryCompileDynamicFunction(ctx, ctorValue, effectiveArgs, loc);
+    if (dynFnRes) {
+      if (dynFnRes.syntaxError) {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'SyntaxError', loc), loc);
+        return { state, value: D.bottom() };
+      }
+      return { state, value: dynFnRes.value };
+    }
   
     // Proxy `construct` trap (`new proxy(...args)`):
     if (ctorValue && ctorValue.kind === D.V.OBJECT && ctorValue.objId) {
@@ -2661,19 +2673,26 @@ function createConstruct(deps) {
     let lastFn = null;
     let lastCachedReturn = null;
     let anyThrownVal = null;
-    const valHasRefinedPropsCtor = (root) => {
-      if (!root || !ctx._hasRefinements) return false;
-      if (root.refinedProps) return true;
-      if (root.kind !== D.V.DISJUNCT) return false;
+    const valHasRefinedPropsCtor = (root, entryMutCount) => {
+      if (!root || !ctx._hasRefinements || !ctx._refinementEpoch) return false;
+      const epMap = ctx._refinementEpoch;
+      const wantEp = entryMutCount != null ? entryMutCount : (ctx._mutCount || 0);
+      if (root.refinedProps && epMap.get(root.refinedProps) === wantEp) return true;
+      if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
       const st = [root];
       const seen = new Set();
       while (st.length > 0) {
         const v = st.pop();
         if (!v || seen.has(v)) continue;
         seen.add(v);
-        if (v.refinedProps) return true;
+        if (v.refinedProps && epMap.get(v.refinedProps) === wantEp) return true;
         if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
           for (let i = 0; i < v.variants.length; i++) st.push(v.variants[i]);
+        } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+          for (let i = 0; i < v.captures.length; i++) {
+            const cv = v.captures[i] && v.captures[i].value;
+            if (cv) st.push(cv);
+          }
         }
       }
       return false;
@@ -3086,7 +3105,7 @@ function createConstruct(deps) {
             let ssi = 0;
             for (const sk of ctorSlotReadLog) {
               const sv = readLiveSlotFrame(mergedLiveSlots, sk);
-              if (!inputsHaveRefProps && ctx._hasRefinements && sv && valHasRefinedPropsCtor(sv)) {
+              if (!inputsHaveRefProps && ctx._hasRefinements && sv && valHasRefinedPropsCtor(sv, preEp.mutCount)) {
                 readCellHasRefProps = true;
               }
               slotReadSnap[ssi++] = sk;
@@ -3130,7 +3149,7 @@ function createConstruct(deps) {
             const rc = D.overlayGetRaw(rawPreCtorHeap, rk);
             if (!inputsHaveRefProps && ctx._hasRefinements && rc && rc.fields) {
               for (const fk in rc.fields) {
-                if (valHasRefinedPropsCtor(rc.fields[fk])) { readCellHasRefProps = true; break; }
+                if (valHasRefinedPropsCtor(rc.fields[fk], preEp.mutCount)) { readCellHasRefProps = true; break; }
               }
             }
             readSnap[si++] = rk;

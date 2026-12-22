@@ -817,10 +817,23 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
 // `Object.prototype.hasOwnProperty.call(obj, k)` is proven true (ECMA-262
 // §20.1.3.2 & §10.4.3). Returns `null` when own values cannot be bounded
 // (e.g. opaque/unknown source or getters).
-function collectOwnObjectValues(state, objVal, db, ctx) {
+function collectOwnObjectValues(state, objVal, db, ctx, keyVal) {
   if (!state || !state.heap || !objVal) return null;
   const ovs = disjunctVariants(objVal);
   if (ovs.length === 0) return null;
+  let allowedKeys = null;
+  if (keyVal && keyVal.kind === V.CONCRETE && typeof keyVal.value !== 'symbol') {
+    allowedKeys = [String(keyVal.value)];
+  } else if (keyVal && keyVal.kind === V.ONE_OF && Array.isArray(keyVal.values) &&
+      keyVal.values.length > 0 && keyVal.values.every(x => typeof x !== 'symbol')) {
+    const uniq = [];
+    const seen = new Set();
+    for (let ki = 0; ki < keyVal.values.length; ki++) {
+      const ks = String(keyVal.values[ki]);
+      if (!seen.has(ks)) { seen.add(ks); uniq.push(ks); }
+    }
+    allowedKeys = uniq;
+  }
   const collected = [];
   for (let i = 0; i < ovs.length; i++) {
     const ov = ovs[i];
@@ -834,10 +847,30 @@ function collectOwnObjectValues(state, objVal, db, ctx) {
       if (primW === 'String') {
         // ECMA-262 §10.4.3 StringGetOwnProperty: own keys are character indices
         // (1-char Strings carrying the string's labels) and `"length"` (uint32).
-        collected.push(opaque(ov.assumptionIds || [], 'String', ov.provenance, ov.labels));
-        collected.push(ov.kind === V.CONCRETE && typeof ov.value === 'string'
-          ? concrete(ov.value.length, 'number', ov.provenance)
-          : interval(0, Infinity, ov.provenance, undefined, true));
+        if (allowedKeys) {
+          for (let ki = 0; ki < allowedKeys.length; ki++) {
+            const ks = allowedKeys[ki];
+            if (ks === 'length') {
+              collected.push(ov.kind === V.CONCRETE && typeof ov.value === 'string'
+                ? concrete(ov.value.length, 'number', ov.provenance)
+                : interval(0, Infinity, ov.provenance, undefined, true));
+            } else if (/^(0|[1-9]\d*)$/.test(ks)) {
+              const idx = Number(ks);
+              if (ov.kind === V.CONCRETE && typeof ov.value === 'string') {
+                if (idx < ov.value.length) {
+                  collected.push(concrete(ov.value[idx], 'string', ov.provenance, ov.labels));
+                }
+              } else {
+                collected.push(opaque(ov.assumptionIds || [], 'String', ov.provenance, ov.labels));
+              }
+            }
+          }
+        } else {
+          collected.push(opaque(ov.assumptionIds || [], 'String', ov.provenance, ov.labels));
+          collected.push(ov.kind === V.CONCRETE && typeof ov.value === 'string'
+            ? concrete(ov.value.length, 'number', ov.provenance)
+            : interval(0, Infinity, ov.provenance, undefined, true));
+        }
       }
       // Number / Boolean / Symbol / BigInt wrappers have zero own properties
       // (hasOwnProperty is always false), so they contribute nothing here.
@@ -863,18 +896,42 @@ function collectOwnObjectValues(state, objVal, db, ctx) {
     if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object' && cell.kind !== 'Array')) return null;
     if (cellHasAccessors(cell)) return null;
     if (cellMeta(cell, 'opaqueSource') || cellMeta(cell, 'urlParamsBacked')) return null;
-    if (cell.fields) {
-      for (const k in cell.fields) {
-        if (cell.fields[k]) collected.push(cell.fields[k]);
+    if (allowedKeys) {
+      if (cell.fields) {
+        for (let ki = 0; ki < allowedKeys.length; ki++) {
+          const k = allowedKeys[ki];
+          if (Object.prototype.hasOwnProperty.call(cell.fields, k) && cell.fields[k]) {
+            collected.push(cell.fields[k]);
+          }
+        }
       }
+      if (cell.kind === 'Array' && allowedKeys.indexOf('length') !== -1 &&
+          (!cell.fields || !Object.prototype.hasOwnProperty.call(cell.fields, 'length'))) {
+        collected.push(interval(0, Infinity, ov.provenance, undefined, true));
+      }
+      const cw = cellMeta(cell, 'computedWrite');
+      if (cw && cw.kind !== V.BOTTOM) {
+        const cwKey = cellMeta(cell, 'computedWriteKey');
+        if (!cwKey || allowedKeys.some(k => !keyValueExcludesProp(cwKey, k))) {
+          collected.push(cw);
+        }
+      }
+      const anyV = cellMeta(cell, 'any');
+      if (anyV && anyV.kind !== V.BOTTOM) collected.push(anyV);
+    } else {
+      if (cell.fields) {
+        for (const k in cell.fields) {
+          if (cell.fields[k]) collected.push(cell.fields[k]);
+        }
+      }
+      if (cell.kind === 'Array' && (!cell.fields || !Object.prototype.hasOwnProperty.call(cell.fields, 'length'))) {
+        collected.push(interval(0, Infinity, ov.provenance, undefined, true));
+      }
+      const cw = cellMeta(cell, 'computedWrite');
+      if (cw && cw.kind !== V.BOTTOM) collected.push(cw);
+      const anyV = cellMeta(cell, 'any');
+      if (anyV && anyV.kind !== V.BOTTOM) collected.push(anyV);
     }
-    if (cell.kind === 'Array' && (!cell.fields || !Object.prototype.hasOwnProperty.call(cell.fields, 'length'))) {
-      collected.push(interval(0, Infinity, ov.provenance, undefined, true));
-    }
-    const cw = cellMeta(cell, 'computedWrite');
-    if (cw && cw.kind !== V.BOTTOM) collected.push(cw);
-    const anyV = cellMeta(cell, 'any');
-    if (anyV && anyV.kind !== V.BOTTOM) collected.push(anyV);
   }
   if (collected.length === 0) return bottom();
   return joinMany(collected, db);
@@ -1935,6 +1992,7 @@ function callStackContains(state, frame, outFlags) {
   }
   if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar) return true;
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
+      (ancestorHasOpaqueArg && (!frame.argObjIds || frame.argObjIds.size === 0)) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
     let hasFreshObj = false;
     let freshObjId = null;

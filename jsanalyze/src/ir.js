@@ -12,7 +12,7 @@
 
 'use strict';
 
-const { parseModule, locFromNode } = require('./parse.js');
+const { parseModule, tryParse, locFromNode } = require('./parse.js');
 const { REASONS } = require('./assumptions.js');
 const { aliasGlobalObjectVars } = require('./global-alias.js');   // [engine-model E8]
 const { inlineLiteralCode } = require('./inline-code.js');        // [engine-model E11]
@@ -480,12 +480,79 @@ function lowerStatement(ctx, node) {
   }
 }
 
+// ECMA-262 §20.2.1.1.1 (`CreateDynamicFunction`): parse and lower a dynamic
+// `Function` / `AsyncFunction` / `GeneratorFunction` / `AsyncGeneratorFunction`
+// whose parameter strings and body string are statically concrete at analysis
+// time. Validates formal parameters independently via `tryParse` before parsing
+// the full function expression (rejecting parameter-escape syntax errors), then
+// lowers directly into disjoint function/block/register IDs and appends the
+// resulting IR functions to `targetModule`.
+function compileDynamicFunction(targetModule, kind, paramStrs, bodyStr, filename) {
+  if (!targetModule) return null;
+  const prefix = kind === 'AsyncFunction' ? 'async function'
+    : kind === 'GeneratorFunction' ? 'function*'
+    : kind === 'AsyncGeneratorFunction' ? 'async function*'
+    : 'function';
+  const paramSrc = Array.isArray(paramStrs) && paramStrs.length > 0 ? paramStrs.join(',') : '';
+  const fname = filename || '<dynamic-function>';
+  const isSingleFnExpr = (ast) => !!(
+    ast && Array.isArray(ast.body) && ast.body.length === 1 &&
+    ast.body[0] && ast.body[0].type === 'ExpressionStatement' &&
+    ast.body[0].expression && ast.body[0].expression.type === 'FunctionExpression'
+  );
+  const paramAst = tryParse('(' + prefix + '(' + paramSrc + '\n){})', fname, { sourceType: 'script' });
+  if (!isSingleFnExpr(paramAst)) return { syntaxError: true, fn: null };
+  const body = typeof bodyStr === 'string' ? bodyStr : '';
+  const fullAst = tryParse('(' + prefix + '(' + paramSrc + '\n){\n' + body + '\n})', fname, { sourceType: 'script' });
+  if (!isSingleFnExpr(fullAst)) return { syntaxError: true, fn: null };
+
+  const subMod = createModule(fname);
+  subMod.nextInstrId = targetModule.nextInstrId;
+  subMod.nextBlockId = targetModule.nextBlockId;
+  subMod.nextFunctionId = targetModule.nextFunctionId;
+  subMod.nextRegister = targetModule.nextRegister;
+  subMod.nextFrameId = targetModule.nextFrameId;
+
+  const topFn = createFunction(subMod, '<dyn-top>', []);
+  subMod.top = topFn;
+  const topScopeKey = { _topScope: true };
+  const scopeFacts = analyzeScopes([fullAst], topScopeKey, false);
+  const scope = createScopeMap(subMod, topScopeKey);
+  const entry = createBlock(subMod);
+  topFn.cfg = { entry: entry.id, exit: null, blocks: new Map([[entry.id, entry]]) };
+  const irCtx = createIrContext(subMod, fname, topFn, scope, entry, {
+    boxedByScope: scopeFacts.boxedByScope,
+    argumentsInfo: scopeFacts.argumentsInfo,
+    strict: false,
+  });
+  subMod._implicitCallSink = (instr) => recordCallInstr(irCtx, instr);
+  lowerProgram(irCtx, fullAst);
+  finalizeModule(subMod, irCtx, entry);
+
+  targetModule.nextInstrId = subMod.nextInstrId;
+  targetModule.nextBlockId = subMod.nextBlockId;
+  targetModule.nextFunctionId = subMod.nextFunctionId;
+  targetModule.nextRegister = subMod.nextRegister;
+  targetModule.nextFrameId = subMod.nextFrameId;
+  if (subMod.sourceMap && targetModule.sourceMap) {
+    for (const [iid, l] of subMod.sourceMap) targetModule.sourceMap.set(iid, l);
+  }
+  const dynFn = subMod.functions.length >= 2 ? subMod.functions[1] : null;
+  if (!dynFn) return { syntaxError: true, fn: null };
+  dynFn.name = 'anonymous';
+  for (let i = 1; i < subMod.functions.length; i++) {
+    targetModule.functions.push(subMod.functions[i]);
+  }
+  return { syntaxError: false, fn: dynFn };
+}
+
 module.exports = Object.freeze({
   OP,
   TERMINATOR_KINDS,
   IMPLICIT_ERR_SENTINEL,
   buildModule,
   buildProjectModule,
+  compileDynamicFunction,
   applyImportMap,
   resolveRelativeModulePath,
   createModule,

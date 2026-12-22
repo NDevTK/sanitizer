@@ -27,6 +27,7 @@ function createCoreBuiltins(deps) {
     isArrayCell, isMapCell, isSetCell, isGeneratorCell,
     collectSetElements, collectMapEntries, inspectArrayCell, allocArrayFromValues, isCallableValue,
     materializeCustomIterable, resolveProxyChain, markMayThrow, applyConstructValue,
+    tryCompileDynamicFunction,
   } = deps;
 
   function isSymbolVal(v) {
@@ -1172,6 +1173,17 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     const gName = directBuiltinName || (!thisValue ? instr.calleeName : null);
     const mName = thisValue && isWinThis ? instr.methodName : null;
     const effectiveName = gName || mName;
+
+    if (effectiveName === 'Function' || effectiveName === 'AsyncFunction' ||
+        effectiveName === 'GeneratorFunction' || effectiveName === 'AsyncGeneratorFunction') {
+      const dynRes = tryCompileDynamicFunction(ctx, callee, effectiveArgs, loc);
+      if (dynRes) {
+        if (dynRes.syntaxError) {
+          return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+        }
+        return { state, value: dynRes.value };
+      }
+    }
 
     if (effectiveName === 'import' && isWinThis) {
       const specArg = unwrapPromiseValue(effectiveArgs[0]);

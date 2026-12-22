@@ -1480,7 +1480,7 @@ const {
   'DEFAULT_ITERATOR_METHOD', 'ERROR_CTORS',
   'PROMISE_METHODS',
   'allocArrayFromValues', 'allocChildSym', 'allocSourceSym', 'applyCallWrites',
-  'applyConstructValue', 'buildConcreteRegExpValue', 'classifyBlobMime',
+  'applyConstructValue', 'buildConcreteRegExpValue', 'builtinInstanceTypeOfCtor', 'builtinProtoId', 'classifyBlobMime', 'tryCompileDynamicFunction',
   'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal', 'collectMapEntries', 'collectReachableHeapTaint',
   'collectSetElements', 'collectWebPairEntries', 'dbType',
   'deletePropFromObjectCell', 'derivedPromiseBox',
@@ -1525,7 +1525,7 @@ const {
   'markDefiniteThrow', 'resolveProxyChain', 'promiseBoxFor',
   'promiseResolverValues', 'withPromiseBox', 'settlePromiseBox',
   'recordCallTaintEscapes', 'unresolvedCalleeReason', 'isNonCallableValue', 'replaceHeapCell',
-  'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'materializeCustomIterable',
+  'writeHeapCell', 'initHeapCell', 'noteCodeFromData', 'tryCompileDynamicFunction', 'materializeCustomIterable',
   'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal',
 ])));
 
