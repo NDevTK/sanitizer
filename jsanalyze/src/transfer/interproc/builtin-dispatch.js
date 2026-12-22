@@ -164,9 +164,18 @@ function createBuiltinDispatch(deps, hooks) {
 
     const resolveSingleSpec = async (curState, spec) => {
       const mod = ctx.module;
-      // 1. Local CommonJS project module (with real Node.js caching & circular require semantics).
+      const cjsResolveOpts = {
+        nodeModules: !!(mod && mod._nodeModules),
+        jsonFiles: (mod && mod._cjsJsonFiles) || null,
+        resolvedSpecifiers: (mod && mod._resolvedSpecifiers) || null,
+        condition: 'require',
+      };
+      // 1. Local / loaded CommonJS project or node_modules JS module
+      //    (real Node.js caching & circular require semantics; traced until native call).
       if (mod && mod._cjsModules && mod._cjsModulesSet) {
-        const targetFile = resolveRelativeModulePath(fromFile, spec, mod._cjsModulesSet, mod._importMap);
+        const targetFile = resolveRelativeModulePath(
+          fromFile, spec, mod._cjsModulesSet, mod._importMap, cjsResolveOpts
+        );
         if (targetFile && mod._cjsModules.has(targetFile)) {
           const modId = 'cjs_mod:' + targetFile;
           const expId = 'cjs_exp:' + targetFile;
@@ -225,10 +234,11 @@ function createBuiltinDispatch(deps, hooks) {
         }
       }
 
-      // 2. Local JSON project module (`require('./data.json')`).
+      // 2. Local / loaded JSON module (`require('./data.json')`, `require('pkg/package.json')`).
       if (mod && mod._cjsJsonFiles) {
         const jsonFile = resolveRelativeModulePath(
-          fromFile, spec, mod._cjsJsonFiles, mod._importMap, { allowJson: true }
+          fromFile, spec, mod._cjsJsonFiles, mod._importMap,
+          Object.assign({ allowJson: true }, cjsResolveOpts)
         );
         if (jsonFile && typeof mod._cjsJsonFiles[jsonFile] === 'string') {
           const jsonCacheId = 'cjs_json:' + jsonFile;
@@ -266,10 +276,13 @@ function createBuiltinDispatch(deps, hooks) {
         return { state: curState, value: D.opaque([], builtInType, loc) };
       }
 
-      // 4. Unresolved external CommonJS package.
+      // 4. Native binary addon (.node) or unresolved external CommonJS package.
+      const isNativeAddon = /\.node$/i.test(spec);
       const a = ctx.assumptions.raise(
         REASONS.EXTERNAL_MODULE,
-        'external CommonJS module `' + spec + '` was not analyzed',
+        isNativeAddon
+          ? ('native Node.js addon `' + spec + '` cannot be analyzed statically')
+          : ('external CommonJS module `' + spec + '` was not analyzed'),
         loc,
         { affects: spec }
       );

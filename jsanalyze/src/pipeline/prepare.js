@@ -493,13 +493,13 @@ function scanStaticModuleSpecifiers(src, fn, opts) {
   return specs;
 }
 
-function extractStaticModuleDeps(filename, source, workingFiles, importMap) {
+function extractStaticModuleDeps(filename, source, workingFiles, importMap, resolveOpts) {
   if (!source || (source.indexOf('import') < 0 && source.indexOf('export') < 0)) return [];
   const deps = [];
   const seen = new Set();
   const found = scanStaticModuleSpecifiers(source, filename);
   for (let i = 0; i < found.length; i++) {
-    const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap);
+    const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap, resolveOpts);
     if (resolved && resolved !== filename && !seen.has(resolved)) {
       seen.add(resolved);
       deps.push(resolved);
@@ -508,14 +508,14 @@ function extractStaticModuleDeps(filename, source, workingFiles, importMap) {
   return deps;
 }
 
-function extractStaticCjsDeps(filename, source, workingFiles, importMap) {
+function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolveOpts) {
   if (!source || source.indexOf('require') < 0) return [];
   const deps = [];
   const seen = new Set();
   const found = scanStaticModuleSpecifiers(source, filename, { includeRequire: true });
   for (let i = 0; i < found.length; i++) {
     if (!found[i].isRequire) continue;
-    const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap);
+    const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap, resolveOpts);
     if (resolved && resolved !== filename && !seen.has(resolved)) {
       seen.add(resolved);
       deps.push(resolved);
@@ -803,11 +803,17 @@ function topoSortModuleDeps(nodes, depMap) {
   return ordered;
 }
 
-function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
+function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, jsonFiles, resolvedSpecifiers) {
   // Assemble the list of walk units. Each unit is either a single
   // file (`order: null`) or an ordered shared-scope bundle
   // (`order: string[]`) lowered via `buildProjectModule`.
   const isNodePlatform = !!(options && options.platform === 'node');
+  const esmResolveOpts = (isNodePlatform || resolvedSpecifiers || jsonFiles)
+    ? { nodeModules: isNodePlatform, jsonFiles: jsonFiles || null, resolvedSpecifiers: resolvedSpecifiers || null, condition: 'import' }
+    : null;
+  const cjsResolveOpts = (isNodePlatform || resolvedSpecifiers || jsonFiles)
+    ? { nodeModules: isNodePlatform, jsonFiles: jsonFiles || null, resolvedSpecifiers: resolvedSpecifiers || null, condition: 'require' }
+    : null;
   const walkUnits = [];
   if (Array.isArray(options.project)) {
     const expandedOrder = [];
@@ -831,7 +837,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
       const projDepMap = new Map();
       let hasEsEdge = false;
       for (const fn of expandedOrder) {
-        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap)
+        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap, esmResolveOpts)
           .filter(d => projSet.has(d));
         if (deps.length > 0) {
           projDepMap.set(fn, deps);
@@ -840,15 +846,15 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
       }
       if (isNodePlatform && !hasHtmlGroup && !hasEsEdge &&
           !expandedOrder.some(fn => isEsModuleSource(fn, workingFiles[fn], options))) {
-        // Pull in transitive local `require()` targets so passing only the entry
-        // file(s) in `options.project` still links all local CommonJS dependencies.
+        // Pull in transitive local & node_modules `require()` targets so passing only
+        // the entry file(s) in `options.project` still links all CommonJS dependencies.
         const cjsOrder = expandedOrder.slice();
         const cjsSet = new Set(cjsOrder);
         const requiredByOther = new Set();
         const q = cjsOrder.slice();
         while (q.length > 0) {
           const cur = q.shift();
-          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap);
+          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts);
           for (let di = 0; di < deps.length; di++) {
             const d = deps[di];
             requiredByOther.add(d);
@@ -898,7 +904,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
   const esNodes = new Set();
   for (const fn of Object.keys(workingFiles)) {
     if (groupedSynths.has(fn)) continue;
-    const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap);
+    const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap, esmResolveOpts);
     if (deps.length > 0) {
       const filteredDeps = deps.filter(d => !groupedSynths.has(d));
       if (filteredDeps.length > 0) {
@@ -964,7 +970,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap) {
     const cjsUndir = new Map();
     for (let i = 0; i < cjsCandidates.length; i++) {
       const fn = cjsCandidates[i];
-      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap)
+      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap, cjsResolveOpts)
         .filter(d => cjsCandidateSet.has(d));
       cjsDeps.set(fn, deps);
       if (!cjsUndir.has(fn)) cjsUndir.set(fn, new Set());
@@ -1356,7 +1362,8 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
 
   return {
     workingFiles: extracted,
-    jsonFiles: hasJsonFiles ? Object.freeze(jsonFiles) : null,
+    jsonFiles,
+    hasJsonFiles,
     inlineOrigin,
     inlineModuleFiles,
     htmlScriptGroups,
@@ -1437,7 +1444,14 @@ function prepareSyncUnits(inputOrTrace, options) {
   const files = normalizeInputFiles(inputOrTrace, opts);
   const local = extractLocalSources(files, opts, null, null);
   finalizeHtmlScriptGroups(local.htmlScriptGroups, null);
-  const walkUnits = buildWalkUnits(local.workingFiles, local.htmlScriptGroups, opts, local.importMap);
+  const walkUnits = buildWalkUnits(
+    local.workingFiles,
+    local.htmlScriptGroups,
+    opts,
+    local.importMap,
+    local.hasJsonFiles ? local.jsonFiles : null,
+    null
+  );
   return buildSourceUnits(
     walkUnits, local.workingFiles, local.inlineOrigin, local.inlineModuleFiles, null, opts
   );
@@ -1531,13 +1545,16 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   }
   finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx);
 
-  // Resolve static ES `import` / `export ... from` specifiers that are not in
-  // `workingFiles`. When `fetchExternal` or `loadExternal` is enabled, newly
-  // fetched modules are queued iteratively so transitive remote imports resolve
-  // cleanly (cycles terminate via `scannedModuleFiles`). Unresolved specifiers
-  // record an entry in `trace.htmlResources.scripts` and raise EXTERNAL_MODULE.
-  // `file:pos` of every import statement whose module could not be
-  // provided — values bound by those imports are external code.
+  // Resolve static ES `import` / `export ... from` and (in `platform: 'node'`)
+  // CommonJS `require('...')` specifiers that are not in `workingFiles` or
+  // `jsonFiles` (including in-memory `node_modules/`). When `fetchExternal` or
+  // `loadExternal` is enabled, newly loaded JS libraries are queued iteratively
+  // so transitive imports/requires inside `node_modules/` are traced until they
+  // reach a native platform built-in (`activeTypeDB.modules`) or `.node` addon
+  // (cycles terminate via `scannedModuleFiles`).
+  const isNodePlatform = !!(options && options.platform === 'node');
+  const resolvedSpecifiers = new Map();
+  let hasJsonFiles = !!local.hasJsonFiles;
   const externalImportSites = new Set();
   for (const fn of Object.keys(workingFiles)) {
     moduleScanQueue.push(fn);
@@ -1547,13 +1564,26 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     if (scannedModuleFiles.has(fn)) continue;
     scannedModuleFiles.add(fn);
     const src = workingFiles[fn];
-    if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) continue;
-    const foundSpecs = scanStaticModuleSpecifiers(src, fn);
+    if (!src) continue;
+    const hasEsKw = src.indexOf('import') >= 0 || src.indexOf('export') >= 0;
+    const hasReqKw = isNodePlatform && src.indexOf('require') >= 0;
+    if (!hasEsKw && !hasReqKw) continue;
+    const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform });
     for (let si = 0; si < foundSpecs.length; si++) {
-      const { spec, pos: impPos, endPos: impEndPos, isDynamic } = foundSpecs[si];
+      const { spec, pos: impPos, endPos: impEndPos, isDynamic, isRequire } = foundSpecs[si];
       if (!spec || isDynamic) continue;
-      if (resolveRelativeModulePath(fn, spec, workingFiles, importMap)) continue;
       if (activeTypeDB && lookupModule(activeTypeDB, spec)) continue;
+      const resolveOpts = {
+        nodeModules: isNodePlatform,
+        jsonFiles: hasJsonFiles ? jsonFiles : null,
+        resolvedSpecifiers,
+        condition: isRequire ? 'require' : 'import',
+      };
+      if (resolveRelativeModulePath(fn, spec, workingFiles, importMap, resolveOpts)) continue;
+      if (isRequire && hasJsonFiles &&
+          resolveRelativeModulePath(fn, spec, jsonFiles, importMap, Object.assign({ allowJson: true }, resolveOpts))) {
+        continue;
+      }
       const impSite = remapLocation({
         file: fn,
         pos: impPos,
@@ -1561,26 +1591,33 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
         line: countNewlines(src, 0, impPos) + 1,
         col: 0,
       }, inlineOrigin);
-      const mappedSpec = importMap ? applyImportMap(fn, spec, importMap) : spec;
+      const mappedSpec = (!isRequire && importMap) ? applyImportMap(fn, spec, importMap) : spec;
+      const loadKind = isRequire ? 'cjs-require' : 'es-import';
       const outcome = await externalLoader.resolveAndLoad(mappedSpec, {
         fromFile: fn,
-        kind: 'es-import',
-        isModule: true,
+        kind: loadKind,
+        isModule: !isRequire,
       });
       if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
         const fetchedKey = outcome.resolvedUrl || mappedSpec;
-        if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
-        if (!(fetchedKey in workingFiles)) {
-          workingFiles[fetchedKey] = outcome.source;
-          moduleScanQueue.push(fetchedKey);
+        resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
+        if (isNodePlatform && /\.json$/i.test(fetchedKey)) {
+          jsonFiles[fetchedKey] = outcome.source;
+          hasJsonFiles = true;
+        } else {
+          if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+          if (!(fetchedKey in workingFiles)) {
+            workingFiles[fetchedKey] = outcome.source;
+            moduleScanQueue.push(fetchedKey);
+          }
         }
         trace.htmlResources.scripts.push({
           url: spec,
           resolvedUrl: outcome.resolvedUrl,
           resolvedPath: fetchedKey,
           fromFile: impSite.file,
-          kind: 'es-import',
-          isModule: true,
+          kind: loadKind,
+          isModule: !isRequire,
           integrity: null,
           crossorigin: null,
           async: false,
@@ -1595,8 +1632,8 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
           resolvedUrl: outcome.resolvedUrl,
           resolvedPath: null,
           fromFile: impSite.file,
-          kind: 'es-import',
-          isModule: true,
+          kind: loadKind,
+          isModule: !isRequire,
           integrity: null,
           crossorigin: null,
           async: false,
@@ -1605,17 +1642,26 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
           error: outcome.error || null,
           site: impSite,
         });
-        externalImportSites.add(fn + ':' + impPos);
-        assumptions.raise(
-          REASONS.EXTERNAL_MODULE,
-          'external ES module `' + spec + '` was not analyzed' +
-            (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
-          impSite
-        );
+        if (!isRequire) {
+          externalImportSites.add(fn + ':' + impPos);
+          assumptions.raise(
+            REASONS.EXTERNAL_MODULE,
+            'external ES module `' + spec + '` was not analyzed' +
+              (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
+            impSite
+          );
+        } else if (outcome.status === 'fetch-failed') {
+          assumptions.raise(
+            REASONS.EXTERNAL_MODULE,
+            'external CommonJS module `' + spec + '` failed to load (' + (outcome.error || 'unknown error') + ')',
+            impSite
+          );
+        }
       }
     }
   }
 
+  const frozenJsonFiles = hasJsonFiles ? Object.freeze(jsonFiles) : null;
   if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
     for (const sc of trace.htmlResources.scripts) {
       if (sc && sc.status && sc.status !== 'fetched') {
@@ -1624,7 +1670,9 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       }
     }
   }
-  const walkUnits = buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap);
+  const walkUnits = buildWalkUnits(
+    workingFiles, htmlScriptGroups, options, importMap, frozenJsonFiles, resolvedSpecifiers
+  );
 
   // Build normalized analyzed JS unit descriptors once on `trace.units` so
   // core queries (`query.deadCode`, `ast.*`) and consumers never re-tokenize
@@ -1643,7 +1691,8 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
 
   return {
     workingFiles,
-    jsonFiles,
+    jsonFiles: frozenJsonFiles,
+    resolvedSpecifiers: resolvedSpecifiers.size > 0 ? resolvedSpecifiers : null,
     inlineOrigin,
     htmlDomIndex,
     externalImportSites,

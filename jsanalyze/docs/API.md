@@ -85,8 +85,11 @@ type AnalyzeOptions = {
   // multi-file CommonJS `require()` / `module.exports` / `exports` / `.json`
   // modules with per-file lexical isolation, module caching, circular require
   // support, `__filename`/`__dirname`, `this === exports`, and top-level
-  // `return`, and resolves built-in Node modules (`fs`, `node:child_process`,
-  // `http`, `vm`, ...) in both CommonJS and ESM.
+  // `return`, resolves `node_modules/` packages (`package.json` `exports` /
+  // `main` / `module`, scoped packages, nested `node_modules`) in-memory or
+  // via `loadExternal` / opt-in `fetchExternal`, and traces JavaScript
+  // libraries until native Node built-ins (`fs`, `node:child_process`,
+  // `http`, `vm`, ...) or `.node` native addons.
   // Passing any value other than `'browser'` or `'node'` throws `TypeError`.
   platform?: 'browser' | 'node';
 
@@ -195,34 +198,48 @@ type AnalyzeOptions = {
   // graph, string literals, and value sets. Default: true.
   taint?: boolean;
 
-  // Opt-in external script / ES module fetching. Default `false`
-  // (core analysis is strictly offline unless opted in).
-  //   * `true` → fetch `http:` / `https:` `<script src>` and static ES
-  //     `import` / `export ... from` URLs using `globalThis.fetch`.
-  //   * object → `{ baseUrl?, allowOrigins?, fetch?, timeoutMs?, headers?, credentials? }`
-  //     where `allowOrigins` may be `'same-origin'` or `string[]`.
-  // Any unresolved, disallowed, or failed external script raises a
-  // `REASONS.EXTERNAL_MODULE` soundness assumption and is recorded
-  // in `trace.htmlResources.scripts`.
+  // Opt-in external script / module fetching. Default `false`
+  // (core analysis performs zero network or filesystem I/O unless opted in).
+  //   * Browser mode (`platform: 'browser'`):
+  //       - `true` → fetch `http:` / `https:` `<script src>` and static ES
+  //         `import` / `export ... from` URLs using `globalThis.fetch`.
+  //       - object → `{ baseUrl?, allowOrigins?, fetch?, timeoutMs?, maxBytes?, headers?, credentials? }`
+  //         where `allowOrigins` may be `'same-origin'` or `string[]`.
+  //   * Node mode (`platform: 'node'`):
+  //       - `true` or `{ rootDir?, allowOutsideRoot?, maxBytes? }` → statically
+  //         resolve local files and `node_modules/` packages (`package.json`
+  //         `exports`, `main`, `module`, nested `node_modules`) from disk via
+  //         `fs.promises` (zero code execution), tracing JavaScript libraries
+  //         transitively until reaching a native Node built-in (`nodeTypeDB.modules`)
+  //         or `.node` native addon. Relative paths and symlinks are confined to
+  //         `rootDir` (default `process.cwd()`) unless `allowOutsideRoot: true`.
+  // Any unresolved, disallowed, native `.node`, or failed external module raises
+  // a `REASONS.EXTERNAL_MODULE` soundness assumption and is recorded in
+  // `trace.htmlResources.scripts`.
   fetchExternal?: boolean | {
     baseUrl?: string;
     allowOrigins?: 'same-origin' | string[];
     fetch?: typeof fetch;
     timeoutMs?: number;
+    maxBytes?: number;
     headers?: Record<string, string>;
     credentials?: 'omit' | 'same-origin' | 'include';
+    rootDir?: string;
+    allowOutsideRoot?: boolean;
   };
 
-  // Optional custom loader for external `<script src>` and ES module
-  // specifiers (invoked before `fetchExternal`). Return JS source text,
-  // `{ source, url? }`, or `null` to fall through.
+  // Optional custom loader for external `<script src>`, ES module `import`, and
+  // (in `platform: 'node'`) CommonJS `require()` specifiers (invoked before
+  // `fetchExternal`). Return JS/JSON source text, `{ source, url? }`, or `null`
+  // to fall through.
   loadExternal?: (specifier: string, info: {
     fromFile: string | null;
-    kind: 'html-script' | 'es-import';
+    kind: 'html-script' | 'es-import' | 'cjs-require';
     isModule: boolean;
     resolvedUrl: string | null;
     integrity: string | null;
     crossorigin: string | null;
+    signal: AbortSignal | null;
   }) => Promise<string | { source: string; url?: string } | null> | string | { source: string; url?: string } | null;
 
   // Base page URL used for resolving relative external scripts when

@@ -266,9 +266,10 @@ function createInitialTrace(files, activeSolver) {
 // --- Engine fault-isolation boundaries (exact 3 try/catch sites in src/) ---
 
 // Boundary 1: parse / IR lowering with string-literal inline-code retry.
-function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles) {
+function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles, resolvedSpecifiers) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || undefined;
+  const isNodePlatform = !!(options && options.platform === 'node');
   let module = null;
   // Code written as a string literal (`eval("…")`) is inlined while
   // the IR is built. If such a string does not parse or lower, the
@@ -288,7 +289,9 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, j
           isEsModuleGroup: !!unit.isEsModuleGroup || explicitSourceType === 'module',
           isCjsModuleGroup: !!unit.isCjsModuleGroup,
           entries: unit.entries || null,
-          jsonFiles: unit.isCjsModuleGroup ? (jsonFiles || null) : null,
+          jsonFiles: (unit.isCjsModuleGroup || isNodePlatform) ? (jsonFiles || null) : null,
+          nodeModules: isNodePlatform,
+          resolvedSpecifiers: resolvedSpecifiers || null,
           inlineLiterals,
           inlineStats,
           importMap,
@@ -401,7 +404,7 @@ function getCacheTypeDbId(moduleCache, typeDB) {
   return id;
 }
 
-function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache, jsonFiles) {
+function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache, jsonFiles, resolvedSpecifiers) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || '';
   const platform = (options && options.platform) || 'browser';
@@ -415,12 +418,19 @@ function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache
   if (unit.entries && unit.entries.length > 0) {
     parts.push('E:' + unit.entries.join(','));
   }
-  if (unit.isCjsModuleGroup && jsonFiles) {
+  if ((unit.isCjsModuleGroup || platform === 'node') && jsonFiles) {
     const jKeys = Object.keys(jsonFiles).sort();
     for (let ji = 0; ji < jKeys.length; ji++) {
       const jk = jKeys[ji];
       const jv = jsonFiles[jk];
       parts.push('J:' + jk + '\0' + jv.length + '\0' + jv);
+    }
+  }
+  if (resolvedSpecifiers && resolvedSpecifiers.size > 0) {
+    const rsKeys = Array.from(resolvedSpecifiers.keys()).sort();
+    for (let ri = 0; ri < rsKeys.length; ri++) {
+      const rk = rsKeys[ri];
+      parts.push('R:' + rk + '\0' + resolvedSpecifiers.get(rk));
     }
   }
   if (unit.order) {
@@ -525,6 +535,7 @@ async function analyzeInternal(input, options, moduleCache) {
   const {
     workingFiles,
     jsonFiles,
+    resolvedSpecifiers,
     inlineOrigin,
     htmlDomIndex,
     externalImportSites,
@@ -574,7 +585,9 @@ async function analyzeInternal(input, options, moduleCache) {
     let module = null;
     let cacheEntry = null;
     if (moduleCache) {
-      const unitKey = computeUnitCacheKey(unit, workingFiles, effectiveOptions, importMap, moduleCache, jsonFiles);
+      const unitKey = computeUnitCacheKey(
+        unit, workingFiles, effectiveOptions, importMap, moduleCache, jsonFiles, resolvedSpecifiers
+      );
       const existing = moduleCache.modules.get(unitKey);
       if (existing && !existing.busy) {
         existing.busy = true;
@@ -584,14 +597,18 @@ async function analyzeInternal(input, options, moduleCache) {
         if (profiler) profiler.cache.moduleHits++;
       } else {
         if (profiler) profiler.cache.moduleMisses++;
-        module = buildUnit(unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles);
+        module = buildUnit(
+          unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles, resolvedSpecifiers
+        );
         if (module !== null && !existing) {
           cacheEntry = { module, busy: true };
           moduleCache.modules.set(unitKey, cacheEntry);
         }
       }
     } else {
-      module = buildUnit(unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles);
+      module = buildUnit(
+        unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles, resolvedSpecifiers
+      );
     }
     if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
     if (module === null) {
@@ -624,7 +641,9 @@ async function analyzeInternal(input, options, moduleCache) {
       budget: budgetState,
       profiler,
     });
-    const unitRootFiles = computeUnitRootFiles(unit, workingFiles, importMap);
+    const unitRootFiles = computeUnitRootFiles(
+      unit, workingFiles, importMap, module._moduleResolveOpts || null
+    );
     const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
 
     const tWalk0 = profiler ? Date.now() : 0;

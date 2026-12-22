@@ -147,6 +147,7 @@ function createIrContext(module, filename, fn, scope, entry, opts) {
     _moduleExportBoxed: o.moduleExportBoxed || null,
     _projectFileSet: o.projectFileSet || null,
     _importMap: o.importMap || null,
+    _moduleResolveOpts: o.moduleResolveOpts || null,
     _preAllocatedModuleCells: null,
     _preAllocatedModuleDefaultCell: null,
     _preAllocatedModuleExportCells: null,

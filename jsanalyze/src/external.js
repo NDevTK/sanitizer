@@ -27,12 +27,227 @@
 
 'use strict';
 
+const { parseJsonSafe } = require('./json-safe.js');
+
 const HTTP_URL_RE = /^https?:\/\/[^\s"'<>]+$/i;
 const PROTO_REL_RE = /^\/\/[^\s"'<>]+$/;
 const ANY_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS = 5;
+
+function loadNodeFsModules() {
+  if (typeof process === 'undefined' || !process.versions || !process.versions.node) return null;
+  if (typeof require !== 'function') return null;
+  const fs = require('fs');
+  const path = require('path');
+  if (!fs || !fs.promises || !path || typeof path.resolve !== 'function') return null;
+  return { fs, path };
+}
+
+function normalizePosixPath(p) {
+  const parts = String(p || '').replace(/\\/g, '/').split('/');
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  return out.join('/');
+}
+
+function parseNodePackageSpecifier(spec) {
+  if (typeof spec !== 'string' || !spec) return null;
+  if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/') ||
+      spec.startsWith('#') || ANY_SCHEME_RE.test(spec)) {
+    return null;
+  }
+  const norm = spec.replace(/\\/g, '/');
+  if (norm.startsWith('@')) {
+    const s1 = norm.indexOf('/');
+    if (s1 <= 1) return null;
+    const s2 = norm.indexOf('/', s1 + 1);
+    if (s2 < 0) return { pkgName: norm, subpath: '' };
+    return { pkgName: norm.slice(0, s2), subpath: norm.slice(s2 + 1) };
+  }
+  const s1 = norm.indexOf('/');
+  if (s1 < 0) return { pkgName: norm, subpath: '' };
+  return { pkgName: norm.slice(0, s1), subpath: norm.slice(s1 + 1) };
+}
+
+function nodeModulesAncestorDirs(fromFile) {
+  const norm = String(fromFile || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const dirParts = norm.split('/').slice(0, -1).filter(Boolean);
+  const dirs = [];
+  for (let i = dirParts.length; i >= 0; i--) {
+    if (i > 0 && dirParts[i - 1] === 'node_modules') continue;
+    const prefix = dirParts.slice(0, i).join('/');
+    dirs.push(prefix ? (prefix + '/node_modules') : 'node_modules');
+  }
+  return dirs;
+}
+
+// Resolve a Node.js `package.json` `exports` target for `subpathKey` (e.g.
+// `.` or `./sub`) under `condition` (`'require'` or `'import'`). Strictly
+// iterative with cycle detection. Returns a matched relative string target or null.
+function resolvePackageExportsTarget(exportsField, subpathKey, condition) {
+  if (exportsField == null) return null;
+  const activeConds = new Set(['node', condition === 'import' ? 'import' : 'require', 'default']);
+
+  const unwrapTarget = (entry) => {
+    const stack = [entry];
+    const seen = new WeakSet();
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (typeof cur === 'string') return cur;
+      if (!cur || typeof cur !== 'object') continue;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      if (Array.isArray(cur)) {
+        for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+        continue;
+      }
+      const keys = Object.keys(cur);
+      // Push matching conditions in reverse so the FIRST matching condition in
+      // object key order wins (matching Node's package-exports spec).
+      for (let i = keys.length - 1; i >= 0; i--) {
+        if (activeConds.has(keys[i])) stack.push(cur[keys[i]]);
+      }
+    }
+    return null;
+  };
+
+  if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+    return subpathKey === '.' ? unwrapTarget(exportsField) : null;
+  }
+  if (typeof exportsField !== 'object') return null;
+
+  const topKeys = Object.keys(exportsField);
+  if (topKeys.length === 0) return null;
+  const isSubpathMap = topKeys.some(k => k.startsWith('.'));
+  if (!isSubpathMap) {
+    return subpathKey === '.' ? unwrapTarget(exportsField) : null;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(exportsField, subpathKey)) {
+    return unwrapTarget(exportsField[subpathKey]);
+  }
+
+  // Wildcard subpath patterns (`"./*": "./dist/*.js"`), longest prefix match.
+  let bestKey = null;
+  let bestStar = -1;
+  let bestMatch = null;
+  for (let i = 0; i < topKeys.length; i++) {
+    const pat = topKeys[i];
+    const star = pat.indexOf('*');
+    if (star < 0 || pat.indexOf('*', star + 1) >= 0) continue;
+    const pre = pat.slice(0, star);
+    const suf = pat.slice(star + 1);
+    if (subpathKey.length >= pre.length + suf.length &&
+        subpathKey.startsWith(pre) && subpathKey.endsWith(suf)) {
+      if (bestKey === null || pre.length > bestStar ||
+          (pre.length === bestStar && pat.length > bestKey.length)) {
+        bestKey = pat;
+        bestStar = pre.length;
+        bestMatch = subpathKey.slice(pre.length, subpathKey.length - suf.length);
+      }
+    }
+  }
+  if (bestKey !== null) {
+    const rawTarget = unwrapTarget(exportsField[bestKey]);
+    if (typeof rawTarget === 'string') {
+      return rawTarget.replace(/\*/g, bestMatch);
+    }
+  }
+  return null;
+}
+
+function resolveCandidateFromBase(base, hasFile, allowJson) {
+  if (!base) return null;
+  const exts = ['', '.js', '.mjs', '.cjs'];
+  if (allowJson) exts.push('.json');
+  for (let i = 0; i < exts.length; i++) {
+    const c = base + exts[i];
+    if (hasFile(c)) return c;
+  }
+  const idxExts = ['/index.js', '/index.mjs', '/index.cjs'];
+  if (allowJson) idxExts.push('/index.json');
+  for (let i = 0; i < idxExts.length; i++) {
+    const c = base + idxExts[i];
+    if (hasFile(c)) return c;
+  }
+  return null;
+}
+
+function resolveDirectoryEntryInMemory(dirBase, hasFile, readJson, opts) {
+  const allowJson = !!(opts && opts.allowJson);
+  const cond = (opts && opts.condition) || 'require';
+  if (readJson) {
+    const pkg = readJson(dirBase + '/package.json');
+    if (pkg && typeof pkg === 'object' && !Array.isArray(pkg)) {
+      const fields = cond === 'import' ? ['module', 'main'] : ['main'];
+      for (let fi = 0; fi < fields.length; fi++) {
+        const entry = pkg[fields[fi]];
+        if (typeof entry === 'string' && entry.trim()) {
+          if (/\.node$/i.test(entry.trim())) return null;
+          const targetBase = normalizePosixPath(dirBase + '/' + entry.trim());
+          const hit = resolveCandidateFromBase(targetBase, hasFile, allowJson);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+  const idxExts = ['/index.js', '/index.mjs', '/index.cjs'];
+  if (allowJson) idxExts.push('/index.json');
+  for (let i = 0; i < idxExts.length; i++) {
+    const c = dirBase + idxExts[i];
+    if (hasFile(c)) return c;
+  }
+  return null;
+}
+
+function resolveNodePackageInMemory(fromFile, specifier, hasFile, readJson, opts) {
+  const parsed = parseNodePackageSpecifier(specifier);
+  if (!parsed) return null;
+  const allowJson = !!(opts && opts.allowJson);
+  const cond = (opts && opts.condition) || 'require';
+  const nmDirs = nodeModulesAncestorDirs(fromFile);
+  for (let ni = 0; ni < nmDirs.length; ni++) {
+    const pkgDir = nmDirs[ni] + '/' + parsed.pkgName;
+    const pkg = readJson ? readJson(pkgDir + '/package.json') : null;
+    if (pkg && typeof pkg === 'object' && !Array.isArray(pkg) &&
+        Object.prototype.hasOwnProperty.call(pkg, 'exports')) {
+      const subKey = parsed.subpath ? ('./' + parsed.subpath) : '.';
+      const expTarget = resolvePackageExportsTarget(pkg.exports, subKey, cond);
+      if (typeof expTarget === 'string' && expTarget.trim() && !/\.node$/i.test(expTarget.trim())) {
+        const targetBase = normalizePosixPath(pkgDir + '/' + expTarget.trim());
+        const hit = resolveCandidateFromBase(targetBase, hasFile, allowJson);
+        if (hit) return hit;
+      }
+      // Package defines `exports`: do not bypass exports encapsulation for this pkgDir.
+      continue;
+    }
+    if (!parsed.subpath) {
+      const hit = resolveDirectoryEntryInMemory(pkgDir, hasFile, readJson, opts);
+      if (hit) return hit;
+    } else {
+      if (/\.node$/i.test(parsed.subpath)) continue;
+      const targetBase = normalizePosixPath(pkgDir + '/' + parsed.subpath);
+      const fileExts = ['', '.js', '.mjs', '.cjs'];
+      if (allowJson) fileExts.push('.json');
+      for (let i = 0; i < fileExts.length; i++) {
+        if (hasFile(targetBase + fileExts[i])) return targetBase + fileExts[i];
+      }
+      const dirHit = resolveDirectoryEntryInMemory(targetBase, hasFile, readJson, opts);
+      if (dirHit) return dirHit;
+    }
+  }
+  return null;
+}
 
 function isValidPort(port) {
   return port === '' || (/^\d{1,5}$/.test(port) && Number(port) <= 65535);
@@ -194,9 +409,9 @@ function resolveExternalUrl(specifier, fromFile, baseUrl, kind) {
   // Reject non-http(s) explicit schemes (javascript:, data:, file:, blob:, etc.).
   if (ANY_SCHEME_RE.test(raw)) return null;
 
-  // Bare ES module specifiers (`"react"`, `"lodash/get"`) are package names,
+  // Bare ES/CJS module specifiers (`"react"`, `"lodash/get"`) are package names,
   // not relative URLs — do not resolve them against `baseUrl`.
-  if (kind === 'es-import' &&
+  if ((kind === 'es-import' || kind === 'cjs-require') &&
       !raw.startsWith('./') && !raw.startsWith('../') && !raw.startsWith('/')) {
     return null;
   }
@@ -323,6 +538,12 @@ function createExternalLoader(options, sharedCache, profiler) {
   const fetchCfg = opts.fetchExternal;
   const fetchEnabled = !!(fetchCfg && fetchCfg !== false);
   const fetchObj = (fetchCfg && typeof fetchCfg === 'object') ? fetchCfg : {};
+  const isNodePlatform = opts.platform === 'node';
+  const nodeFs = (isNodePlatform && fetchEnabled) ? loadNodeFsModules() : null;
+  const nodeRootDir = nodeFs
+    ? nodeFs.path.resolve(fetchObj.rootDir || opts.rootDir || process.cwd())
+    : null;
+  const allowOutsideRoot = !!fetchObj.allowOutsideRoot;
 
   const baseUrl = fetchObj.baseUrl || opts.contextUrl || null;
   const allowOrigins = normalizeAllowedOrigins(fetchObj.allowOrigins, baseUrl);
@@ -644,6 +865,262 @@ function createExternalLoader(options, sharedCache, profiler) {
     return p;
   }
 
+  const pkgJsonCache = new Map();
+
+  function isPathWithinRoot(absPath) {
+    if (allowOutsideRoot || !nodeFs || !nodeRootDir) return true;
+    const norm = nodeFs.path.resolve(absPath);
+    return norm === nodeRootDir || norm.startsWith(nodeRootDir + nodeFs.path.sep);
+  }
+
+  function toProjectKey(absPath) {
+    if (!nodeFs) return absPath;
+    const pathMod = nodeFs.path;
+    const norm = pathMod.resolve(absPath);
+    if (nodeRootDir && (norm === nodeRootDir || norm.startsWith(nodeRootDir + pathMod.sep))) {
+      return pathMod.relative(nodeRootDir, norm).split(pathMod.sep).join('/');
+    }
+    return norm.split(pathMod.sep).join('/');
+  }
+
+  function statFileOnDisk(absPath) {
+    return nodeFs.fs.promises.stat(absPath).then(
+      (st) => (st && st.isFile() ? st : null),
+      () => null
+    );
+  }
+
+  function readPackageJsonOnDisk(pkgDirAbs) {
+    if (pkgJsonCache.has(pkgDirAbs)) return pkgJsonCache.get(pkgDirAbs);
+    const pkgPath = nodeFs.path.join(pkgDirAbs, 'package.json');
+    const p = statFileOnDisk(pkgPath).then((st) => {
+      if (!st || (maxBytes > 0 && st.size > maxBytes)) return null;
+      return nodeFs.fs.promises.readFile(pkgPath, 'utf8').then(
+        (raw) => {
+          const parsed = parseJsonSafe(raw);
+          return (parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value))
+            ? parsed.value
+            : null;
+        },
+        () => null
+      );
+    });
+    pkgJsonCache.set(pkgDirAbs, p);
+    return p;
+  }
+
+  async function resolveDiskFileOrDir(baseAbs, allowJson, condition) {
+    checkAborted(signal);
+    const fileExts = ['', '.js', '.mjs', '.cjs'];
+    if (allowJson) fileExts.push('.json');
+    for (let i = 0; i < fileExts.length; i++) {
+      const cand = baseAbs + fileExts[i];
+      if (!isPathWithinRoot(cand)) continue;
+      const st = await statFileOnDisk(cand);
+      if (st) return { absPath: cand, stat: st, nativeAddon: /\.node$/i.test(cand) };
+    }
+    if (isPathWithinRoot(baseAbs)) {
+      const pkg = await readPackageJsonOnDisk(baseAbs);
+      if (pkg) {
+        const fields = condition === 'import' ? ['module', 'main'] : ['main'];
+        for (let fi = 0; fi < fields.length; fi++) {
+          const entry = pkg[fields[fi]];
+          if (typeof entry !== 'string' || !entry.trim()) continue;
+          const entryAbs = nodeFs.path.resolve(baseAbs, entry.trim());
+          if (/\.node$/i.test(entryAbs)) {
+            return { absPath: entryAbs, stat: null, nativeAddon: true };
+          }
+          for (let ei = 0; ei < fileExts.length; ei++) {
+            const c = entryAbs + fileExts[ei];
+            if (!isPathWithinRoot(c)) continue;
+            const st = await statFileOnDisk(c);
+            if (st) return { absPath: c, stat: st, nativeAddon: false };
+          }
+          const subIdx = ['index.js', 'index.mjs', 'index.cjs'];
+          if (allowJson) subIdx.push('index.json');
+          for (let ii = 0; ii < subIdx.length; ii++) {
+            const c = nodeFs.path.join(entryAbs, subIdx[ii]);
+            if (!isPathWithinRoot(c)) continue;
+            const st = await statFileOnDisk(c);
+            if (st) return { absPath: c, stat: st, nativeAddon: false };
+          }
+        }
+      }
+      const idxNames = ['index.js', 'index.mjs', 'index.cjs'];
+      if (allowJson) idxNames.push('index.json');
+      for (let ii = 0; ii < idxNames.length; ii++) {
+        const cand = nodeFs.path.join(baseAbs, idxNames[ii]);
+        if (!isPathWithinRoot(cand)) continue;
+        const st = await statFileOnDisk(cand);
+        if (st) return { absPath: cand, stat: st, nativeAddon: false };
+      }
+    }
+    return null;
+  }
+
+  function loadNodeModuleFromDisk(specifier, meta) {
+    checkAborted(signal);
+    const kind = (meta && meta.kind) || 'cjs-require';
+    const condition = kind === 'es-import' ? 'import' : 'require';
+    const allowJson = kind === 'cjs-require';
+    const fromFile = (meta && meta.fromFile) || '';
+    const diskKey = 'nodefs:' + condition + ':' + specifier + '@' + fromFile;
+    if (cache.has(diskKey)) return cache.get(diskKey);
+
+    const sharedDiskKey = sharedCache
+      ? ('nodefs:' + nodeRootDir + ':' + (allowOutsideRoot ? '1' : '0') + ':' + maxBytes + ':' + diskKey)
+      : null;
+    if (sharedDiskKey && sharedCache.map.has(sharedDiskKey)) {
+      if (profiler) profiler.cache.externalHits++;
+      const hitP = Promise.resolve(sharedCache.map.get(sharedDiskKey));
+      cache.set(diskKey, hitP);
+      return hitP;
+    }
+    if (sharedDiskKey && profiler) profiler.cache.externalMisses++;
+
+    const p = (async () => {
+      checkAborted(signal);
+      const pathMod = nodeFs.path;
+      const cleanSpec = String(specifier || '').trim();
+      if (!cleanSpec) {
+        return { status: 'external', resolvedUrl: null, source: null, error: 'empty module specifier' };
+      }
+      if (/\.node$/i.test(cleanSpec)) {
+        return {
+          status: 'external',
+          resolvedUrl: cleanSpec,
+          source: null,
+          error: 'native Node.js addon (.node) cannot be analyzed statically',
+        };
+      }
+      let fromDir = nodeRootDir;
+      if (fromFile && !fromFile.startsWith('<') && !isHttpUrl(fromFile)) {
+        const fromAbs = pathMod.isAbsolute(fromFile)
+          ? pathMod.resolve(fromFile)
+          : pathMod.resolve(nodeRootDir, fromFile);
+        if (isPathWithinRoot(fromAbs)) {
+          fromDir = pathMod.dirname(fromAbs);
+        }
+      }
+
+      let found = null;
+      if (cleanSpec.startsWith('./') || cleanSpec.startsWith('../') || cleanSpec.startsWith('/')) {
+        const targetAbs = cleanSpec.startsWith('/')
+          ? (isPathWithinRoot(cleanSpec) ? pathMod.resolve(cleanSpec) : pathMod.resolve(nodeRootDir, cleanSpec.replace(/^\/+/, '')))
+          : pathMod.resolve(fromDir, cleanSpec);
+        if (!isPathWithinRoot(targetAbs)) {
+          return {
+            status: 'external',
+            resolvedUrl: null,
+            source: null,
+            error: 'resolved path escapes rootDir (pass fetchExternal: { allowOutsideRoot: true } to allow)',
+          };
+        }
+        found = await resolveDiskFileOrDir(targetAbs, allowJson, condition);
+      } else {
+        const parsed = parseNodePackageSpecifier(cleanSpec);
+        if (parsed) {
+          let curDir = fromDir;
+          while (true) {
+            checkAborted(signal);
+            if (pathMod.basename(curDir) !== 'node_modules') {
+              const pkgDir = pathMod.join(curDir, 'node_modules', parsed.pkgName);
+              if (isPathWithinRoot(pkgDir)) {
+                const pkg = await readPackageJsonOnDisk(pkgDir);
+                if (pkg && Object.prototype.hasOwnProperty.call(pkg, 'exports')) {
+                  const subKey = parsed.subpath ? ('./' + parsed.subpath) : '.';
+                  const expTarget = resolvePackageExportsTarget(pkg.exports, subKey, condition);
+                  if (typeof expTarget === 'string' && expTarget.trim()) {
+                    const expAbs = pathMod.resolve(pkgDir, expTarget.trim());
+                    if (/\.node$/i.test(expAbs)) {
+                      found = { absPath: expAbs, stat: null, nativeAddon: true };
+                    } else if (isPathWithinRoot(expAbs)) {
+                      found = await resolveDiskFileOrDir(expAbs, allowJson, condition);
+                    }
+                  }
+                  if (found) break;
+                } else {
+                  const targetAbs = parsed.subpath ? pathMod.join(pkgDir, parsed.subpath) : pkgDir;
+                  found = await resolveDiskFileOrDir(targetAbs, allowJson, condition);
+                  if (found) break;
+                }
+              }
+            }
+            if (!allowOutsideRoot && curDir === nodeRootDir) break;
+            const parent = pathMod.dirname(curDir);
+            if (parent === curDir) break;
+            curDir = parent;
+          }
+        }
+      }
+
+      if (!found) {
+        return {
+          status: 'external',
+          resolvedUrl: null,
+          source: null,
+          error: 'module `' + cleanSpec + '` not found in project or node_modules under ' + nodeRootDir,
+        };
+      }
+      if (found.nativeAddon) {
+        return {
+          status: 'external',
+          resolvedUrl: toProjectKey(found.absPath),
+          source: null,
+          error: 'native Node.js addon (.node) cannot be analyzed statically',
+        };
+      }
+      if (!allowOutsideRoot) {
+        const realAbs = await nodeFs.fs.promises.realpath(found.absPath).then(r => r, () => null);
+        if (!realAbs || !isPathWithinRoot(realAbs)) {
+          return {
+            status: 'external',
+            resolvedUrl: null,
+            source: null,
+            error: 'resolved symlink escapes rootDir (pass fetchExternal: { allowOutsideRoot: true } to allow)',
+          };
+        }
+      }
+      if (maxBytes > 0 && found.stat && found.stat.size > maxBytes) {
+        return {
+          status: 'fetch-failed',
+          resolvedUrl: toProjectKey(found.absPath),
+          source: null,
+          error: 'file exceeds maxBytes limit (' + found.stat.size + ' > ' + maxBytes + ')',
+        };
+      }
+      const relKey = toProjectKey(found.absPath);
+      return await nodeFs.fs.promises.readFile(found.absPath, 'utf8').then(
+        (text) => {
+          checkAborted(signal);
+          const outcome = Object.freeze({
+            status: 'fetched',
+            resolvedUrl: relKey,
+            source: text,
+            error: null,
+          });
+          if (sharedDiskKey) sharedCache.map.set(sharedDiskKey, outcome);
+          return outcome;
+        },
+        (err) => {
+          if ((signal && signal.aborted) || (err && err.name === 'AbortError')) {
+            cache.delete(diskKey);
+            throw (err && err.name === 'AbortError' ? err : createAbortError(signal));
+          }
+          return {
+            status: 'fetch-failed',
+            resolvedUrl: relKey,
+            source: null,
+            error: err && err.message ? err.message : String(err),
+          };
+        }
+      );
+    })();
+
+    cache.set(diskKey, p);
+    return p;
+  }
+
   async function resolveAndLoad(specifier, meta) {
     checkAborted(signal);
     const kind = (meta && meta.kind) || 'html-script';
@@ -718,6 +1195,18 @@ function createExternalLoader(options, sharedCache, profiler) {
     }
 
     if (fetchEnabled) {
+      if (isNodePlatform && (kind === 'cjs-require' || kind === 'es-import') &&
+          !isHttpUrl(specifier) && !String(specifier || '').trim().startsWith('//')) {
+        if (!nodeFs) {
+          return {
+            status: 'external',
+            resolvedUrl: null,
+            source: null,
+            error: 'Node.js filesystem loader is unavailable in this runtime (pass loadExternal or include node_modules in input files)',
+          };
+        }
+        return await loadNodeModuleFromDisk(specifier, meta);
+      }
       if (!resolvedUrl) {
         return {
           status: 'external',
@@ -745,4 +1234,9 @@ module.exports = Object.freeze({
   isHttpUrl,
   resolveExternalUrl,
   createExternalLoader,
+  parseNodePackageSpecifier,
+  nodeModulesAncestorDirs,
+  resolvePackageExportsTarget,
+  resolveDirectoryEntryInMemory,
+  resolveNodePackageInMemory,
 });

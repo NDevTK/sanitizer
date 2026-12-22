@@ -227,6 +227,214 @@ const tests = [
       assertEqual(threw, true, 'invalid options.platform must throw TypeError');
     },
   },
+  {
+    name: 'node platform: in-memory node_modules resolution (package.json main/exports, nested node_modules, ESM) traces JS libs until native call',
+    async fn() {
+      const hasLabel = (f, lbl) => Array.isArray(f.source) && f.source.some(s => s && s.label === lbl);
+      // 1. Nested node_modules + package.json#main + scoped package.json#exports (exact + wildcard).
+      const files = {
+        'src/app.js': [
+          'const wrap = require("shell-wrap");',
+          'const scoped = require("@acme/fs-helper");',
+          'const sub = require("@acme/fs-helper/safe/reader");',
+          'wrap.exec(process.argv[2]);',
+          'scoped.read(process.env.SECRET_FILE);',
+          'sub.check("ok");',
+        ].join('\n'),
+        'node_modules/shell-wrap/package.json': JSON.stringify({ name: 'shell-wrap', main: './lib/run.js' }),
+        'node_modules/shell-wrap/lib/run.js': [
+          'const inner = require("inner-exec");',
+          'exports.exec = function(cmd) { return inner.go("sh -c " + cmd); };',
+        ].join('\n'),
+        'node_modules/shell-wrap/node_modules/inner-exec/index.js': [
+          'const cp = require("node:child_process");',
+          'exports.go = function(c) { return cp.execSync(c); };',
+        ].join('\n'),
+        'node_modules/@acme/fs-helper/package.json': JSON.stringify({
+          name: '@acme/fs-helper',
+          exports: {
+            '.': { node: { require: './cjs/entry.cjs' }, default: './cjs/fallback.js' },
+            './safe/*': './cjs/*.cjs',
+          },
+        }),
+        'node_modules/@acme/fs-helper/cjs/entry.cjs': [
+          'const fs = require("fs");',
+          'exports.read = function(p) { return fs.readFileSync(p, "utf8"); };',
+        ].join('\n'),
+        'node_modules/@acme/fs-helper/cjs/reader.cjs': [
+          'exports.check = function(x) { return String(x); };',
+        ].join('\n'),
+      };
+
+      const trace = await api.analyze(files, { platform: 'node', z3: false });
+      assertEqual(trace.warnings.length, 0, 'unexpected warnings: ' + JSON.stringify(trace.warnings));
+      const flows = api.query.taintFlows(trace);
+      assert(flows.some(f => f.sink.kind === 'command' && hasLabel(f, 'argv')),
+        'must trace argv through shell-wrap (main) -> nested inner-exec -> native child_process.execSync');
+      assert(flows.some(f => f.sink.kind === 'path' && hasLabel(f, 'env')),
+        'must trace env through scoped @acme/fs-helper (exports.node.require) -> native fs.readFileSync');
+      assertEqual(api.query.assumptions(trace, { reason: api.REASONS.EXTERNAL_MODULE }).length, 0,
+        'all in-memory node_modules JS libs and Node builtins must resolve without EXTERNAL_MODULE');
+
+      // 2. Package exports encapsulation: unexported internal subpath must NOT resolve.
+      const encapTrace = await api.analyze({
+        'app.js': 'const priv = require("encap/internal");',
+        'node_modules/encap/package.json': JSON.stringify({
+          name: 'encap',
+          exports: { '.': './index.js' },
+        }),
+        'node_modules/encap/index.js': 'exports.ok = 1;',
+        'node_modules/encap/internal.js': 'exports.secret = 2;',
+      }, { platform: 'node', z3: false });
+      assert(api.query.assumptions(encapTrace, { reason: api.REASONS.EXTERNAL_MODULE }).length >= 1,
+        'unexported package subpath must not bypass package.json#exports');
+
+      // 3. Node ESM `import` resolves node_modules package via package.json#exports.import.
+      const esmPkgTrace = await api.analyze({
+        'entry.mjs': [
+          'import { launch } from "esm-runner";',
+          'launch(process.argv[2]);',
+        ].join('\n'),
+        'node_modules/esm-runner/package.json': JSON.stringify({
+          name: 'esm-runner',
+          type: 'module',
+          exports: { '.': { import: './esm/index.mjs', require: './cjs/index.cjs' } },
+        }),
+        'node_modules/esm-runner/esm/index.mjs': [
+          'import { execSync } from "node:child_process";',
+          'export function launch(arg) { return execSync(arg); }',
+        ].join('\n'),
+      }, { platform: 'node', z3: false });
+      assertEqual(esmPkgTrace.warnings.length, 0);
+      assertEqual(api.query.taintFlows(esmPkgTrace).length, 1,
+        'Node ESM import must resolve node_modules via exports.import and trace until native execSync');
+    },
+  },
+  {
+    name: 'node platform: loadExternal resolves transitive CommonJS require() libraries and JSON until native call',
+    async fn() {
+      const hasLabel = (f, lbl) => Array.isArray(f.source) && f.source.some(s => s && s.label === lbl);
+      const calls = [];
+      const virtualPkgs = {
+        'lib-a': {
+          url: 'node_modules/lib-a/index.js',
+          source: [
+            'const cfg = require("./defaults.json");',
+            'const libB = require("lib-b");',
+            'exports.invoke = function(x) {',
+            '  if (cfg.allow) return libB.execIt(x);',
+            '};',
+          ].join('\n'),
+        },
+        './defaults.json': {
+          url: 'node_modules/lib-a/defaults.json',
+          source: '{"allow": true}',
+        },
+        'lib-b': {
+          url: 'node_modules/lib-b/index.js',
+          source: [
+            'const cp = require("child_process");',
+            'exports.execIt = function(c) { return cp.exec(c); };',
+          ].join('\n'),
+        },
+      };
+
+      const trace = await api.analyze({
+        'app.js': 'const a = require("lib-a"); a.invoke(process.argv[2]);',
+      }, {
+        platform: 'node',
+        z3: false,
+        loadExternal(spec, info) {
+          calls.push({ spec, kind: info.kind, fromFile: info.fromFile, isModule: info.isModule });
+          return virtualPkgs[spec] || null;
+        },
+      });
+      assertEqual(trace.warnings.length, 0, 'unexpected warnings: ' + JSON.stringify(trace.warnings));
+      assert(calls.some(c => c.spec === 'lib-a' && c.kind === 'cjs-require' && c.fromFile === 'app.js' && c.isModule === false),
+        'loadExternal must receive cjs-require metadata for top-level require');
+      assert(calls.some(c => c.spec === 'lib-b' && c.kind === 'cjs-require' && c.fromFile === 'node_modules/lib-a/index.js'),
+        'loadExternal must be called transitively for dependencies inside loaded JS libraries');
+      const flows = api.query.taintFlows(trace);
+      assert(flows.some(f => f.sink.kind === 'command' && hasLabel(f, 'argv')),
+        'must trace argv through loadExternal lib-a -> JSON gate -> lib-b -> native child_process.exec');
+      assert(trace.htmlResources.scripts.some(s => s.url === 'lib-a' && s.kind === 'cjs-require' && s.status === 'fetched'),
+        'fetched CJS require must be recorded in trace.htmlResources.scripts');
+    },
+  },
+  {
+    name: 'node platform: opt-in fetchExternal reads node_modules statically from disk (zero I/O by default, rootDir confined, .node boundary)',
+    async fn() {
+      const fs = require('fs');
+      const os = require('os');
+      const path = require('path');
+      const hasLabel = (f, lbl) => Array.isArray(f.source) && f.source.some(s => s && s.label === lbl);
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jsanalyze-node-nm-'));
+      try {
+        fs.mkdirSync(path.join(tmpDir, 'node_modules', 'pkg-a', 'lib'), { recursive: true });
+        fs.mkdirSync(path.join(tmpDir, 'node_modules', 'pkg-b', 'dist'), { recursive: true });
+        fs.writeFileSync(
+          path.join(tmpDir, 'node_modules', 'pkg-a', 'package.json'),
+          JSON.stringify({ name: 'pkg-a', main: './lib/a.js' })
+        );
+        // Include a throw/side-effect if ever executed by Node require() — static analysis never runs it.
+        fs.writeFileSync(
+          path.join(tmpDir, 'node_modules', 'pkg-a', 'lib', 'a.js'),
+          'const b = require("pkg-b");\nexports.run = function(v) { return b.exec(v); };\n'
+        );
+        fs.writeFileSync(
+          path.join(tmpDir, 'node_modules', 'pkg-b', 'package.json'),
+          JSON.stringify({ name: 'pkg-b', exports: { '.': { require: './dist/b.cjs' } } })
+        );
+        fs.writeFileSync(
+          path.join(tmpDir, 'node_modules', 'pkg-b', 'dist', 'b.cjs'),
+          'const cp = require("node:child_process");\nexports.exec = function(x) { return cp.execSync(x); };\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'binding.node'), Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+
+        const appCode = [
+          'const a = require("pkg-a");',
+          'const nativeAddon = require("./binding.node");',
+          'const escaped = require("../../../../etc/passwd");',
+          'a.run(process.argv[2]);',
+          'void nativeAddon; void escaped;',
+        ].join('\n');
+
+        // 1. Default (no fetchExternal): zero filesystem I/O, pkg-a stays external.
+        const defaultTrace = await api.analyze({ 'app.js': appCode }, { platform: 'node', z3: false });
+        assertEqual(api.query.taintFlows(defaultTrace).length, 0,
+          'without fetchExternal, disk node_modules must NOT be read');
+        assert(api.query.assumptions(defaultTrace, { reason: api.REASONS.EXTERNAL_MODULE }).length >= 1,
+          'without fetchExternal, unresolved pkg-a must raise EXTERNAL_MODULE');
+
+        // 2. With opt-in fetchExternal: { rootDir }: reads pkg-a + transitive pkg-b from disk,
+        //    confines relative escapes, and stops at native .node addon + native child_process.
+        const diskTrace = await api.analyze({ 'app.js': appCode }, {
+          platform: 'node',
+          z3: false,
+          fetchExternal: { rootDir: tmpDir },
+        });
+        assertEqual(diskTrace.warnings.length, 0, 'disk trace warnings: ' + JSON.stringify(diskTrace.warnings));
+        const flows = api.query.taintFlows(diskTrace);
+        assert(flows.some(f => f.sink.kind === 'command' && hasLabel(f, 'argv')),
+          'fetchExternal: { rootDir } must load pkg-a -> pkg-b from disk and trace until native child_process.execSync');
+        assert(diskTrace.htmlResources.scripts.some(
+          s => s.url === 'pkg-a' && s.resolvedPath === 'node_modules/pkg-a/lib/a.js' && s.status === 'fetched'
+        ), 'pkg-a must resolve to node_modules/pkg-a/lib/a.js');
+        assert(diskTrace.htmlResources.scripts.some(
+          s => s.url === 'pkg-b' && s.resolvedPath === 'node_modules/pkg-b/dist/b.cjs' && s.status === 'fetched'
+        ), 'transitive pkg-b must resolve to node_modules/pkg-b/dist/b.cjs');
+        const extAssumps = api.query.assumptions(diskTrace, { reason: api.REASONS.EXTERNAL_MODULE });
+        assert(extAssumps.some(a => /native Node\.js addon/i.test(a.details || '')),
+          'native .node addon must stop tracing with a native addon EXTERNAL_MODULE assumption');
+        assert(diskTrace.htmlResources.scripts.some(
+          s => s.url === '../../../../etc/passwd' && s.status === 'external' && /escapes rootDir/i.test(s.error || '')
+        ), 'relative path escaping rootDir must be blocked by default');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

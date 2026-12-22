@@ -1236,7 +1236,9 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
       if (specArg && specArg.kind === D.V.CONCRETE && typeof specArg.value === 'string' &&
           ctx.module && ctx.module._moduleExports && ctx.module._projectFileSet) {
         const curFile = (loc && loc.file) || ctx.module.name || '';
-        const targetFile = resolveRelativeModulePath(curFile, specArg.value, ctx.module._projectFileSet, ctx.module._importMap);
+        const targetFile = resolveRelativeModulePath(
+          curFile, specArg.value, ctx.module._projectFileSet, ctx.module._importMap, ctx.module._moduleResolveOpts
+        );
         const depExports = targetFile ? ctx.module._moduleExports.get(targetFile) : null;
         if (depExports) {
           const nsId = siteObjId(ctx, state, instr, 'dimp');

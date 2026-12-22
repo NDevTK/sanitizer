@@ -183,6 +183,15 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   const entry = createBlock(module);
   topFn.cfg = { entry: entry.id, exit: null, blocks: new Map([[entry.id, entry]]) };
 
+  const moduleResolveOpts = (opts.nodeModules || opts.resolvedSpecifiers || opts.jsonFiles)
+    ? Object.freeze({
+        nodeModules: !!opts.nodeModules,
+        jsonFiles: opts.jsonFiles || null,
+        resolvedSpecifiers: opts.resolvedSpecifiers || null,
+        condition: opts.isCjsModuleGroup ? 'require' : 'import',
+      })
+    : null;
+
   const ctx = createIrContext(
     module,
     moduleName || orderedNames[0] || '<project>',
@@ -194,6 +203,7 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       moduleExportBoxed: new Map(),
       projectFileSet: new Set(orderedNames),
       importMap: opts.importMap || null,
+      moduleResolveOpts,
       strict: false,
     }
   );
@@ -269,6 +279,8 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     module._cjsModules = new Map();
     module._cjsModulesSet = new Set();
     module._cjsJsonFiles = opts.jsonFiles || null;
+    module._nodeModules = !!opts.nodeModules;
+    module._resolvedSpecifiers = opts.resolvedSpecifiers || null;
     const savedFilename = ctx.filename;
     for (let fi = 0; fi < parsedFiles.length; fi++) {
       const { fname, ast, wrapperNode } = parsedFiles[fi];
@@ -382,6 +394,7 @@ function finalizeModule(module, ctx, entry) {
   if (ctx._moduleExportBoxed) module._moduleExportBoxed = ctx._moduleExportBoxed;
   if (ctx._projectFileSet) module._projectFileSet = ctx._projectFileSet;
   if (ctx._importMap) module._importMap = ctx._importMap;
+  if (ctx._moduleResolveOpts) module._moduleResolveOpts = ctx._moduleResolveOpts;
 
   // Ensure every reachable or dead block across every function
   // has a terminator (blocks created by afterStmtStep after the

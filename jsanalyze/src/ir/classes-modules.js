@@ -8,7 +8,10 @@
 
 const { locFromNode } = require('../parse.js');
 const { REASONS } = require('../assumptions.js');
-const { isHttpUrl, resolveExternalUrl } = require('../external.js');
+const { parseJsonSafe } = require('../json-safe.js');
+const {
+  isHttpUrl, resolveExternalUrl, resolveDirectoryEntryInMemory, resolveNodePackageInMemory,
+} = require('../external.js');
 const {
   OP, BIND, isAccessorKind,
   createFunction, createBlock, newRegister, emit, addEdge,
@@ -63,7 +66,7 @@ function preRegisterEsModules(ctx, parsedFiles) {
     const reExportDeps = new Set();
     const noteTarget = (spec, isReExport) => {
       if (typeof spec !== 'string') return null;
-      const target = resolveRelativeModulePath(fname, spec, ctx._projectFileSet, ctx._importMap);
+      const target = resolveRelativeModulePath(fname, spec, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
       if (!target) return null;
       const j = fileIndex.get(target);
       if (j != null && j >= i) forwardImported.add(target);
@@ -283,6 +286,13 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts
   if (!cleaned) return null;
   const hasFile = (k) => (fileSet instanceof Set ? fileSet.has(k) : Object.prototype.hasOwnProperty.call(fileSet, k));
 
+  // Explicit specifier -> target path mapping populated by external loaders
+  // (`loadExternal` / Node disk `fetchExternal`) during preparation.
+  if (opts && opts.resolvedSpecifiers) {
+    const mappedKey = opts.resolvedSpecifiers.get((fromFile || '') + '\0' + cleaned);
+    if (mappedKey && hasFile(mappedKey)) return mappedKey;
+  }
+
   // Direct hit (e.g. a fetched external URL `https://cdn.example/lib.js`
   // or custom-loaded package specifier already present in `fileSet`).
   if (hasFile(cleaned)) return cleaned;
@@ -305,15 +315,36 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts
     }
   }
 
-  // Bare package specifiers (`"react"`, `"m"`) not in `fileSet` are external.
+  const readJson = (opts && (opts.jsonFiles || !(fileSet instanceof Set)))
+    ? (jsonPath) => {
+        let raw = null;
+        if (opts.jsonFiles && Object.prototype.hasOwnProperty.call(opts.jsonFiles, jsonPath)) {
+          raw = opts.jsonFiles[jsonPath];
+        } else if (!(fileSet instanceof Set) && Object.prototype.hasOwnProperty.call(fileSet, jsonPath) &&
+                   typeof fileSet[jsonPath] === 'string') {
+          raw = fileSet[jsonPath];
+        }
+        if (typeof raw !== 'string') return null;
+        const parsed = parseJsonSafe(raw);
+        return (parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value))
+          ? parsed.value
+          : null;
+      }
+    : null;
+
+  // Bare package specifiers (`"pkg"`, `"@scope/pkg/sub"`): resolve via Node
+  // `node_modules` walk + `package.json` `exports`/`main` when `opts.nodeModules` is enabled.
   if (!cleaned.startsWith('./') && !cleaned.startsWith('../') && !cleaned.startsWith('/')) {
+    if (opts && opts.nodeModules) {
+      return resolveNodePackageInMemory(fromFile, cleaned, hasFile, readJson, opts);
+    }
     return null;
   }
   const qIdx = cleaned.indexOf('?');
   if (qIdx >= 0) cleaned = cleaned.slice(0, qIdx);
   const hIdx = cleaned.indexOf('#');
   if (hIdx >= 0) cleaned = cleaned.slice(0, hIdx);
-  if (!cleaned) return null;
+  if (!cleaned || /\.node$/i.test(cleaned)) return null;
   const isRootRel = cleaned.startsWith('/');
   const baseParts = isRootRel
     ? []
@@ -330,19 +361,26 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts
   }
   const base = out.join('/');
   if (!base) return null;
-  const candidates = [
+  const fileCandidates = [
     base,
     base + '.js',
     base + '.mjs',
     base + '.cjs',
+  ];
+  if (opts && opts.allowJson) fileCandidates.push(base + '.json');
+  for (const c of fileCandidates) {
+    if (hasFile(c)) return c;
+  }
+  if (opts && opts.nodeModules) {
+    return resolveDirectoryEntryInMemory(base, hasFile, readJson, opts);
+  }
+  const dirCandidates = [
     base + '/index.js',
     base + '/index.mjs',
     base + '/index.cjs',
   ];
-  if (opts && opts.allowJson) {
-    candidates.push(base + '.json', base + '/index.json');
-  }
-  for (const c of candidates) {
+  if (opts && opts.allowJson) dirCandidates.push(base + '/index.json');
+  for (const c of dirCandidates) {
     if (hasFile(c)) return c;
   }
   return null;
@@ -766,7 +804,7 @@ function resolveSuperClassReg(ctx, loc) {
 function createClassesModules(hooks) {
   function lowerImportDeclaration(ctx, node, loc) {
     const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
-    const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet, ctx._importMap);
+    const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
     const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
     const specs = node.specifiers || [];
     if (!depExports) {
@@ -843,7 +881,7 @@ function createClassesModules(hooks) {
     }
     const specs = node.specifiers || [];
     if (node.source && typeof node.source.value === 'string') {
-      const targetFile = resolveRelativeModulePath(ctx.filename, node.source.value, ctx._projectFileSet, ctx._importMap);
+      const targetFile = resolveRelativeModulePath(ctx.filename, node.source.value, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
       const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
       if (!depExports) {
         const dest = newRegister(ctx.module);
@@ -914,7 +952,7 @@ function createClassesModules(hooks) {
     const exportsMap = ensureModuleExports(ctx, ctx.filename);
     const boxedSet = ctx._moduleExportBoxed ? ctx._moduleExportBoxed.get(ctx.filename) : null;
     const spec = node.source && typeof node.source.value === 'string' ? node.source.value : '';
-    const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet, ctx._importMap);
+    const targetFile = resolveRelativeModulePath(ctx.filename, spec, ctx._projectFileSet, ctx._importMap, ctx._moduleResolveOpts);
     const depExports = (targetFile && ctx._moduleExports) ? ctx._moduleExports.get(targetFile) : null;
     if (!depExports) {
       const dest = newRegister(ctx.module);
