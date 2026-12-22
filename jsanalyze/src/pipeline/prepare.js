@@ -1499,6 +1499,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     byName: new Map(),
     isHtmlDocument: false,
     hasUnloadedExternalScripts: false,
+    loadedScriptFiles: new Set(),
   };
 
   const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex);
@@ -1695,9 +1696,11 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const frozenJsonFiles = hasJsonFiles ? Object.freeze(jsonFiles) : null;
   if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
     for (const sc of trace.htmlResources.scripts) {
-      if (sc && sc.status && sc.status !== 'fetched' && sc.status !== 'local') {
+      if (!sc || !sc.status) continue;
+      if (sc.status === 'fetched' || sc.status === 'local') {
+        if (sc.resolvedPath) htmlDomIndex.loadedScriptFiles.add(sc.resolvedPath);
+      } else {
         htmlDomIndex.hasUnloadedExternalScripts = true;
-        break;
       }
     }
   }

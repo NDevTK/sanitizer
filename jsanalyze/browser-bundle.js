@@ -66771,6 +66771,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     byName: new Map(),
     isHtmlDocument: false,
     hasUnloadedExternalScripts: false,
+    loadedScriptFiles: new Set(),
   };
 
   const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex);
@@ -66967,9 +66968,11 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const frozenJsonFiles = hasJsonFiles ? Object.freeze(jsonFiles) : null;
   if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
     for (const sc of trace.htmlResources.scripts) {
-      if (sc && sc.status && sc.status !== 'fetched' && sc.status !== 'local') {
+      if (!sc || !sc.status) continue;
+      if (sc.status === 'fetched' || sc.status === 'local') {
+        if (sc.resolvedPath) htmlDomIndex.loadedScriptFiles.add(sc.resolvedPath);
+      } else {
         htmlDomIndex.hasUnloadedExternalScripts = true;
-        break;
       }
     }
   }
@@ -111554,10 +111557,11 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   function isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled) {
-    return !!(onlyIfUncalled && loc && typeof loc.file === 'string' &&
-      /^https?:\/\//i.test(loc.file) &&
-      ctx && ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument &&
-      !ctx.htmlDomIndex.hasUnloadedExternalScripts);
+    if (!onlyIfUncalled || !loc || typeof loc.file !== 'string') return false;
+    const domIdx = ctx && ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts) return false;
+    if (domIdx.loadedScriptFiles && domIdx.loadedScriptFiles.has(loc.file)) return true;
+    return /^https?:\/\//i.test(loc.file);
   }
 
   async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {

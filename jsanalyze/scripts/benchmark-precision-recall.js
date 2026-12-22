@@ -1038,6 +1038,56 @@ const CORPUS_CASES = [
       return hitScript ? null : 'expected DOMEval script.text code flow inside jquery.min.js';
     },
   },
+  {
+    id: 'corpus-d3-7-text-tn',
+    bundle: 'd3.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'd3.select("#out").text(location.hash.slice(1));',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const appTextCall = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'text');
+      if (!appTextCall) return 'app script on index.html did not invoke .text() (vacuous)';
+      const mut = trace.domMutations.some(m =>
+        m.kind === 'textContent' && m.target && m.target.domCell === 'dom:getElementById(out)' &&
+        m.site && m.site.file === 'd3.min.js'
+      );
+      return mut ? null : 'd3 .text() did not reach textContent DOM mutation on #out (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-d3-7-attr-href-tp',
+    bundle: 'd3.min.js',
+    bodyHtml: '<a id="link"></a>',
+    appJs: 'd3.select("#link").attr("href", location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'url' && f.sink.prop === 'setAttribute(href)' &&
+        f.sink.location && f.sink.location.file === 'd3.min.js'
+      );
+      return hit ? null : 'expected setAttribute(href) url flow inside d3.min.js';
+    },
+  },
+  {
+    id: 'corpus-d3-7-html-tp',
+    bundle: 'd3.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'd3.select("#out").html(location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'd3.min.js'
+      );
+      return hit ? null : 'expected innerHTML html flow inside d3.min.js';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

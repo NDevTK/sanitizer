@@ -824,10 +824,11 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   function isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled) {
-    return !!(onlyIfUncalled && loc && typeof loc.file === 'string' &&
-      /^https?:\/\//i.test(loc.file) &&
-      ctx && ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument &&
-      !ctx.htmlDomIndex.hasUnloadedExternalScripts);
+    if (!onlyIfUncalled || !loc || typeof loc.file !== 'string') return false;
+    const domIdx = ctx && ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts) return false;
+    if (domIdx.loadedScriptFiles && domIdx.loadedScriptFiles.has(loc.file)) return true;
+    return /^https?:\/\//i.test(loc.file);
   }
 
   async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {

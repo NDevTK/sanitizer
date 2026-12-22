@@ -633,6 +633,43 @@ const tests = [
         'throwing `this` during fresh-init construction must retain the thrown `#init` cell');
     },
   },
+  {
+    name: 'html-bootstrap: local <script src> skips uncalled library globals in complete HTML documents but preserves them when unloaded scripts exist or standalone',
+    fn: async () => {
+      const libSrc = [
+        'window.Lib = {',
+        '  safeText: function(el, s) { el.textContent = s; },',
+        '  unusedFetchEval: function(url) {',
+        '    return fetch(url).then(function(r) { return r.text(); }).then(function(txt) {',
+        '      return new Function("d", txt);',
+        '    });',
+        '  },',
+        '};',
+      ].join('\n');
+
+      // Complete HTML document: only safeText is called; unusedFetchEval must NOT be fabricated as an entry point.
+      const tComplete = await analyze({
+        'index.html': '<!doctype html><html><body><div id="out"></div><script src="lib.js"></script><script>Lib.safeText(document.getElementById("out"), location.hash);</script></body></html>',
+        'lib.js': libSrc,
+      }, { z3: false });
+      assertEqual(tComplete.partial, false, 'complete HTML document with local <script src> must finish cleanly');
+      assertEqual(tComplete.taintFlows.length, 0,
+        'uncalled library method in local <script src> must not be spuriously entered when HTML document has no unloaded scripts');
+
+      // Incomplete HTML document (unloaded external <script src>): unknown caller could invoke window.Lib.unusedFetchEval.
+      const tIncomplete = await analyze({
+        'index.html': '<!doctype html><html><body><div id="out"></div><script src="lib.js"></script><script src="https://cdn.example.invalid/unknown.js"></script></body></html>',
+        'lib.js': libSrc,
+      }, { z3: false });
+      assert(tIncomplete.taintFlows.length >= 1,
+        'incomplete HTML document with unloaded external script must still walk published window.Lib entry points');
+
+      // Standalone JS library (no HTML host): published window.Lib entry points remain walked.
+      const tStandalone = await analyze(libSrc, { z3: false });
+      assert(tStandalone.taintFlows.length >= 1,
+        'standalone JS analysis without HTML document must still walk published window.Lib entry points');
+    },
+  },
 ];
 
 module.exports = { tests };
