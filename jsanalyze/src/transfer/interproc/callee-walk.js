@@ -33,6 +33,7 @@ const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
 const { projectPathKeyForSyms, rebindDynIdx } = require('./alpha-canon.js');
 const { storeCallSummary } = require('./summary-store.js');
+const { foldRecencyAllocs } = require('./recency-fold.js');
 
 async function runCalleeWalkAndFixpoint(args) {
   let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, dynIdxBypassCache, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
@@ -65,6 +66,8 @@ async function runCalleeWalkAndFixpoint(args) {
     stackAllocObjIds: null,
     shrunkArrLength: false,
     lenReadShrinkEpoch: null,
+    recencyPreHeap: calleeFn.isGenerator ? null : D.overlayFreeze(rawPreCallHeap),
+    recencyAllocs: null,
   };
   const calleeBranchSyms = framePatch.branchTestSyms;
   if (calleeFn.isGenerator) framePatch.generatorYields = genYieldBag;
@@ -106,6 +109,18 @@ async function runCalleeWalkAndFixpoint(args) {
   let calleeHitEntryDynIdx = false;
   const runCalleeWalk = async (isSpecPass1) => {
     const savedCallFrame = pushFrameEnv(ctx, framePatch);
+    ctx.frame.recencyAllocs = null;
+    const recencySnap = {
+      promBoxesBefore: ctx.events.promiseResolveBoxes ? ctx.events.promiseResolveBoxes.size : 0,
+      promEpochBefore: ctx.epochs.promise || 0,
+      yieldsBefore: Array.isArray(ctx.frame.generatorYields) ? ctx.frame.generatorYields.length : 0,
+      pwLens: (() => {
+        if (!ctx.tamper.protoWrites || ctx.tamper.protoWrites.size === 0) return null;
+        const m = new Map();
+        for (const [k, arr] of ctx.tamper.protoWrites) m.set(k, arr ? arr.length : 0);
+        return m;
+      })(),
+    };
     const savedEntryDynKeys = ctx.walk.entryDynIdxKeys;
     const savedEntryDynHit = ctx.walk.entryDynIdxHit;
     ctx.walk.entryDynIdxKeys = entryDynKeys;
@@ -313,6 +328,9 @@ async function runCalleeWalkAndFixpoint(args) {
           }
         }
         if (patched) res = patched;
+      }
+      if (ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.size > 0 && res) {
+        res = foldRecencyAllocs(ctx, calleeFn, res, ctx.frame.recencyAllocs, ctx.frame.recencyPreHeap || rawPreCallHeap, recencySnap);
       }
       return res;
     } finally {

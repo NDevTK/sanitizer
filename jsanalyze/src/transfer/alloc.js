@@ -1180,12 +1180,30 @@ function createAlloc(deps) {
       if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       ctx.frame.deadGcObjIds.add(objId);
     }
+    let targetObjId = objId;
+    if (!canStrongOverwrite && existingCell && !inRecReentry &&
+        (instr.kind === 'Object' || instr.kind === 'object' ||
+         instr.kind === 'Array' || instr.kind === 'ClosureCell') &&
+        ctx && ctx.frame && ctx.frame.recencyPreHeap &&
+        !D.isDomCellKey(objId) &&
+        objId.indexOf('#r') === -1 && objId.indexOf('#init') === -1) {
+      const recentId = objId + '#r';
+      const rawCurHeap = D.overlayWithoutReadLog(state.heap);
+      if (!(ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(recentId)) &&
+          !D.overlayGetRaw(ctx.frame.recencyPreHeap, recentId) &&
+          !D.overlayGetRaw(rawCurHeap, recentId)) {
+        targetObjId = recentId;
+        canStrongOverwrite = true;
+        if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+        ctx.frame.recencyAllocs.set(recentId, objId);
+      }
+    }
     const finalCell = canStrongOverwrite
       ? cell
       : D.joinObject(existingCell, Object.freeze(Object.assign({}, cell, { isSummary: true })), null, null, null, D.join);
     const refTypeName = instr.kind === 'Class' ? 'class:' + (instr.className || 'anon')
       : (instr.kind || null);
-    let ref = D.objectRef(objId, refTypeName, loc, allocMeta.labels);
+    let ref = D.objectRef(targetObjId, refTypeName, loc, allocMeta.labels);
     if (allocMeta.ids.length > 0) ref = D.withAssumptionIds(ref, allocMeta.ids);
     const allocPreservesDynIdx = !canStrongOverwrite &&
       (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
@@ -1197,12 +1215,12 @@ function createAlloc(deps) {
       !D.cellMeta(cell, 'hasAccessor');
     const nextDynAfterAlloc = (di) => {
       if (!di) return null;
-      if (!allocPreservesDynIdx) return D.invalidateDynIdxForObj(di, objId);
+      if (!allocPreservesDynIdx) return D.invalidateDynIdxForObj(di, targetObjId);
       let next = null;
       let kept = 0;
       for (const dk in di) {
         const entry = di[dk];
-        if (entry && entry.cells && entry.cells.indexOf(objId) !== -1) {
+        if (entry && entry.cells && entry.cells.indexOf(targetObjId) !== -1) {
           if (!next) {
             next = Object.create(null);
             for (const pk in di) {
@@ -1222,12 +1240,12 @@ function createAlloc(deps) {
       return kept > 0 ? Object.freeze(next) : null;
     };
     if (!state._frozen) {
-      state.heap.own.set(objId, finalCell);
+      state.heap.own.set(targetObjId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
       if (state.dynIdx) state.dynIdx = nextDynAfterAlloc(state.dynIdx);
       return D.setReg(state, instr.dest, ref);
     }
-    const newHeap = D.overlaySet(state.heap, objId, finalCell);
+    const newHeap = D.overlaySet(state.heap, targetObjId, finalCell);
     const newState = D.deriveState(state, { heap: newHeap, dynIdx: nextDynAfterAlloc(state.dynIdx) });
     return D.setReg(newState, instr.dest, ref);
   }

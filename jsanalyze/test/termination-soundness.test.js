@@ -1429,9 +1429,100 @@ const tests = [
         'only the own-property call to the dynamically compiled function must flow to innerHTML');
     },
   },
+  {
+    name: 'recency: function-scoped #r MRAB + exit fold preserves strong updates on loop-called escaped objects and closure cells',
+    fn: async () => {
+      const makeSrc = (overrideLit) => [
+        'var saved = [];',
+        'function makeConfig(override) {',
+        '  var done;',
+        '  var cfg = {};',
+        '  cfg.debug = true;',
+        '  if (override) cfg.debug = false;',
+        '  saved.push(function() { done = true; return cfg.debug; });',
+        '  if (done) return true;',
+        '  return cfg.debug;',
+        '}',
+        'var n = location.hash.length;',
+        'for (var i = 0; i < n; i++) {',
+        '  if (makeConfig(' + overrideLit + ')) {',
+        '    document.body.innerHTML = location.hash;',
+        '  }',
+        '}',
+      ].join('\n');
+      const tSafe = await analyze(makeSrc('true'), { z3: false, budget: { timeoutMs: 10000 } });
+      assertEqual(tSafe.partial, false, 'recency TN must converge cleanly');
+      assertEqual(tSafe.taintFlows.length, 0,
+        'escaped object and ClosureCell from earlier loop iterations must not weak-pollute fresh allocations');
+
+      const tVuln = await analyze(makeSrc('false'), { z3: false, budget: { timeoutMs: 10000 } });
+      assertEqual(tVuln.partial, false, 'recency positive control must converge cleanly');
+      assertEqual(tVuln.taintFlows.length, 1,
+        'positive control (override=false) must still report innerHTML taint flow');
+    },
+  },
+  {
+    name: 'wto + variants: non-exact multi-branch loop caps 2^N boolean tuples at MAX_BLOCK_VARIANTS without dropping taint',
+    fn: async () => {
+      const code = [
+        'var h = location.hash;',
+        'var acc = "";',
+        'var n = h.length;',
+        'for (var i = 0; i < n; i++) {',
+        '  var a = h.charCodeAt(i) > 40;',
+        '  var b = h.charCodeAt(i + 1) > 41;',
+        '  var c = h.charCodeAt(i + 2) > 42;',
+        '  var d = h.charCodeAt(i + 3) > 43;',
+        '  var e = h.charCodeAt(i + 4) > 44;',
+        '  var f = h.charCodeAt(i + 5) > 45;',
+        '  if (a) acc += "a";',
+        '  if (b) acc += "b";',
+        '  if (c) acc += "c";',
+        '  if (d) acc += "d";',
+        '  if (e) acc += "e";',
+        '  if (f) acc += h;',
+        '}',
+        'document.body.innerHTML = acc;',
+      ].join('\n');
+      const t = await analyze(code, { z3: false, budget: { timeoutMs: 10000 }, profile: true });
+      assertEqual(t.partial, false, '2^6 boolean-tuple loop under WTO + cross-bucket cap must converge quickly');
+      assert(t.taintFlows.length >= 1, 'variant coalescing must preserve taint flow from branch f');
+      assert(t.stats && t.stats.worklist.maxVariantsAtBlock <= 17,
+        'non-exact multi-branch block must stay bounded near MAX_BLOCK_VARIANTS, got ' +
+        (t.stats && t.stats.worklist.maxVariantsAtBlock));
+    },
+  },
+  {
+    name: 'promises: extractPromiseOutcomes breaks thenable cycles cleanly and handles wide primitive disjuncts without spurious step cap',
+    fn: async () => {
+      const prims = [];
+      for (let i = 0; i < 40; i++) prims.push('"v' + i + '"');
+      prims.push('location.hash');
+      const tPrim = await analyze(
+        'var a = [' + prims.join(',') + ']; ' +
+        'Promise.resolve(a[window.idx]).then(function(v) { document.body.innerHTML = v; });',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tPrim.partial, false, 'wide primitive disjunct promise must converge');
+      assertEqual(tPrim.taintFlows.length, 1, 'tainted primitive past index 32 must still flow');
+      assert(!tPrim.assumptions.some(a => /PROMISE_UNWRAP_STEP_LIMIT/.test(a.details)),
+        'plain primitive disjuncts must not spuriously trip PROMISE_UNWRAP_STEP_LIMIT');
+
+      const tCyc = await analyze(
+        'var o = { then: function(res) { res(o); res(location.hash); } }; ' +
+        'Promise.resolve(o).then(function(v) { document.body.innerHTML = v; });',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tCyc.partial, false, 'self-cyclic thenable must terminate via objId cycle tracking');
+      assert(tCyc.taintFlows.length >= 1, 'non-cyclic resolution branch alongside cycle must still flow');
+      assert(!tCyc.assumptions.some(a => /PROMISE_UNWRAP_STEP_LIMIT/.test(a.details)),
+        'single self-cyclic thenable must break on objId revisit instead of burning PROMISE_UNWRAP_STEP_LIMIT');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 
 
 

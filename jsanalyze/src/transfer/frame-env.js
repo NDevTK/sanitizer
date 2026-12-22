@@ -40,6 +40,8 @@ const FRAME_ENV_KEYS = Object.freeze([
   'stackAllocObjIds',
   'shrunkArrLength',
   'lenReadShrinkEpoch',
+  'recencyPreHeap',
+  'recencyAllocs',
 ]);
 
 /**
@@ -66,6 +68,8 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Set<string> | null | undefined} stackAllocObjIds
  * @property {boolean} shrunkArrLength
  * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
+ * @property {object | null | undefined} recencyPreHeap
+ * @property {Map<string, string> | null | undefined} recencyAllocs
  * @property {boolean} _ownsFrameArgs
  */
 
@@ -108,6 +112,8 @@ function pushFrameEnv(ctx, patch) {
     stackAllocObjIds: frame.stackAllocObjIds,
     shrunkArrLength: !!frame.shrunkArrLength,
     lenReadShrinkEpoch: frame.lenReadShrinkEpoch,
+    recencyPreHeap: frame.recencyPreHeap,
+    recencyAllocs: frame.recencyAllocs,
     _ownsFrameArgs: ownsFrameArgs,
   };
   if (patch) {

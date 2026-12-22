@@ -472,6 +472,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     loopBlocksOfHeader,
     enclosingLoopHeaders,
     resolveLoopThresholds,
+    wtoFwdKey,
+    wtoBackKey,
   } = getFnCfgAnalysis(fn, cfg);
   const concreteLoopStates = new Map(); // hdrBid -> { entryPath, steps, disabled }
   const variantConcreteStep = new Map(); // blockId -> Array<string | null>
@@ -548,14 +550,24 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   function heapLess(a, b) {
-    return a.order !== b.order ? a.order < b.order : a.seq < b.seq;
+    const ka = a.key;
+    const kb = b.key;
+    const len = ka.length < kb.length ? ka.length : kb.length;
+    for (let i = 0; i < len; i++) {
+      if (ka[i] !== kb[i]) return ka[i] < kb[i];
+    }
+    if (ka.length !== kb.length) return ka.length < kb.length;
+    return a.seq < b.seq;
   }
 
-  function enqueueVariant(blockId, variantIdx) {
+  function enqueueVariant(blockId, variantIdx, isBackEdge) {
     const key = makeKey(blockId, variantIdx);
     if (queuedKeys.has(key)) return;
     queuedKeys.add(key);
-    const item = { blockId, variantIdx, order: blockOrder.get(blockId) || 0, seq: ++enqueueSeq };
+    const wtoKey = isBackEdge
+      ? (wtoBackKey.get(blockId) || [blockOrder.get(blockId) || 0])
+      : (wtoFwdKey.get(blockId) || [blockOrder.get(blockId) || 0]);
+    const item = { blockId, variantIdx, key: wtoKey, seq: ++enqueueSeq };
     let i = pending.length;
     pending.push(item);
     while (i > 0) {
@@ -1158,6 +1170,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     const bodyConcreteStep = (!exactConcreteStep && !isWideningJoin && !exactLoopIdxReg && !exactShrinkSpec)
       ? stepTag
       : null;
+    const inExactLoop = !!(exactForInLoopOfBlock.has(blockId) || exactArrLoopOfBlock.has(blockId) ||
+      (bodyConcreteStep != null) || (exactConcreteStep != null));
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
       wideningJoin: isWideningJoin,
       liveRegs: liveAfterPhis.get(blockId),
@@ -1176,6 +1190,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctrlLengthRegs,
       diagOut: mergeDiag,
       inLoopBlock,
+      inExactLoop,
       thresholdsByReg,
       exactConcreteStep,
       bodyConcreteStep,
@@ -1236,7 +1251,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         const sList = variantConcreteStep.get(blockId);
         if (sList && variantIdx < sList.length) sList[variantIdx] = null;
       }
-      enqueueVariant(blockId, variantIdx);
+      enqueueVariant(blockId, variantIdx, isBackEdge);
     }
   }
 
@@ -1336,7 +1351,9 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
               if (pel && pel.kind === D.V.CONCRETE && pel.value === el.value) { dup = true; break; }
             }
             activeForInKey = dup ? (el.value + ':' + iv.value) : el.value;
-          } else if (iv.value < BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+          } else if (el && el.kind !== D.V.OPAQUE && el.kind !== D.V.TOP &&
+              !D.cellMeta(ac, 'any') && !D.cellMeta(ac, 'widened') &&
+              iv.value < BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
             activeForInKey = 'ai:' + iv.value;
           }
         }

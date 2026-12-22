@@ -64,6 +64,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     ctrlLengthRegs = null,
     diagOut = null,
     inLoopBlock = false,
+    inExactLoop = false,
     thresholdsByReg = null,
     exactConcreteStep = null,
     bodyConcreteStep = null,
@@ -555,18 +556,24 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     if (list[idx]) bucketLiveCount++;
   }
   let capTriggered = bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS;
-  if (!capTriggered && useNmIndex && bucketLiveCount >= 2) {
+  let capCrossBucket = false;
+  if (!capTriggered && useNmIndex && (bucketLiveCount >= 2 || (!inExactLoop && noMergeRegs && noMergeRegs.size >= 2))) {
     let totalLiveCount = 0;
     for (let li = 0; li < list.length; li++) {
       if (list[li]) totalLiveCount++;
     }
-    if (totalLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS) capTriggered = true;
+    if (totalLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS) {
+      capTriggered = true;
+      if (bucketLiveCount === 0) capCrossBucket = true;
+    }
   }
   if (capTriggered) {
     let capTargetIdx = -1;
     let capTargetScore = -1;
-    for (let bi = 0; bi < bucketLen; bi++) {
-      const idx = bucketScan ? bucketScan[bi] : bi;
+    const scanArr = capCrossBucket ? null : bucketScan;
+    const scanLen = scanArr ? scanArr.length : list.length;
+    for (let bi = 0; bi < scanLen; bi++) {
+      const idx = scanArr ? scanArr[bi] : bi;
       const ex = list[idx];
       if (!ex) continue;
       const score = (ex._fromBlock === newState._fromBlock ? 100 : 0) + 1 +
@@ -605,6 +612,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
       list[capTargetIdx] = nextState;
+      if (capCrossBucket && list._nmSig !== undefined) list._nmSig = undefined;
       return {
         added: !subsumed || pcChanged || fromCleared || deadPropagate,
         variantIdx: capTargetIdx,

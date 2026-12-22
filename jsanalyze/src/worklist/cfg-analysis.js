@@ -1243,6 +1243,32 @@ function getFnCfgAnalysis(fn, cfg) {
     }
   }
   const singleUseReadRegs = computeSingleUseReadRegs(cfg, fn);
+  // Bourdoncle Weak Topological Ordering (WTO) priority keys per block:
+  // Each block's key is `[order(H_0), ..., order(H_{k-1}), order(b)]` where
+  // `H_0 .. H_{k-1}` are its enclosing loop headers in ascending RPO order.
+  // Back-edge re-enqueues to a loop header use `0x3fffffff` as the trailing
+  // element so every body block of the loop finishes its current pass before
+  // the header re-pops once, while every loop still stabilizes completely
+  // before any post-loop continuation block runs.
+  const wtoFwdKey = new Map();
+  const wtoBackKey = new Map();
+  const WTO_BACK_SENTINEL = 0x3fffffff;
+  for (const [bid] of cfg.blocks) {
+    const ord = blockOrder.get(bid) || 0;
+    const hdrs = enclosingLoopHeaders.get(bid);
+    if (!hdrs || hdrs.length === 0) {
+      wtoFwdKey.set(bid, [ord]);
+      wtoBackKey.set(bid, [ord]);
+    } else {
+      const hOrds = [];
+      for (let hi = 0; hi < hdrs.length; hi++) {
+        hOrds.push(blockOrder.get(hdrs[hi]) || 0);
+      }
+      if (hOrds.length > 1) hOrds.sort((a, b) => a - b);
+      wtoFwdKey.set(bid, hOrds.concat([ord]));
+      wtoBackKey.set(bid, hOrds.concat([WTO_BACK_SENTINEL]));
+    }
+  }
   cached = {
     cfg,
     defs,
@@ -1252,6 +1278,8 @@ function getFnCfgAnalysis(fn, cfg) {
     ctrlLengthRegs,
     noMergeRegs,
     blockOrder,
+    wtoFwdKey,
+    wtoBackKey,
     backPreds,
     exactArrLoops,
     loopNoMergeRegs,

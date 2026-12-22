@@ -904,6 +904,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     birthHeap: new Map(),
     lastLiveHolder: new Map(),
     recCutoffAssumptionIds: new Set(),
+    leakedRecencyIds: new Set(),
   });
 
   // Sealed opaque-object & JSON-escape mutation flags (replaces 12 flat ctx._* fields).
@@ -1040,6 +1041,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     stackAllocObjIds: null,
     shrunkArrLength: false,
     lenReadShrinkEpoch: null,
+    recencyPreHeap: null,
+    recencyAllocs: null,
   });
 
   return Object.seal({

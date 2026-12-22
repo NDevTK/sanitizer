@@ -645,8 +645,12 @@ function createCoreBuiltins(deps) {
     let canReject = false;
     let definiteReject = false;
     const seen = new Set();
+    const adoptedObjIds = new Set();
+    const checkedNonThenableObjIds = new Set();
     const queue = [rawVal];
+    let qHead = 0;
     let steps = 0;
+    let truncated = null;
     const addFul = (v) => {
       if (!v || v.kind === D.V.BOTTOM) return;
       canFulfill = true;
@@ -660,16 +664,15 @@ function createCoreBuiltins(deps) {
         explicitRejVal = explicitRejVal ? D.join(explicitRejVal, v, ctx.typeDB) : v;
       }
     };
-    while (queue.length > 0 && steps < BOUNDS.PROMISE_UNWRAP_STEP_LIMIT) {
-      steps++;
-      const cur = queue.shift();
+    while (qHead < queue.length) {
+      const cur = queue[qHead++];
       if (!cur || cur.kind === D.V.BOTTOM) continue;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
       if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
         for (let i = 0; i < cur.variants.length; i++) queue.push(cur.variants[i]);
         continue;
       }
-      if (seen.has(cur)) continue;
-      seen.add(cur);
       const isPromise = cur.typeName === 'Promise' || !!cur._promiseBox ||
         !!cur.resolutionValue || !!cur.rejectionValue;
       if (isPromise) {
@@ -709,16 +712,27 @@ function createCoreBuiltins(deps) {
         continue;
       }
       if (cur.kind === D.V.OBJECT && cur.objId) {
-        const adopted = await promiseResolvedWith(ctx, curState, instr, cur, loc, tag || 'pout');
-        if (adopted) {
-          curState = adopted.state;
-          if (adopted.value) queue.push(adopted.value);
-          continue;
+        if (adoptedObjIds.has(cur.objId)) continue;
+        if (!checkedNonThenableObjIds.has(cur.objId)) {
+          if (steps >= BOUNDS.PROMISE_UNWRAP_STEP_LIMIT) {
+            if (!truncated) truncated = [];
+            truncated.push(cur);
+            continue;
+          }
+          steps++;
+          const adopted = await promiseResolvedWith(ctx, curState, instr, cur, loc, tag || 'pout');
+          if (adopted) {
+            adoptedObjIds.add(cur.objId);
+            curState = adopted.state;
+            if (adopted.value) queue.push(adopted.value);
+            continue;
+          }
+          checkedNonThenableObjIds.add(cur.objId);
         }
       }
       addFul(cur);
     }
-    if (queue.length > 0) {
+    if (truncated && truncated.length > 0) {
       const remLabels = new Set();
       const remIds = [];
       const remIdSet = new Set();
@@ -733,7 +747,7 @@ function createCoreBuiltins(deps) {
       );
       if (a) addId(a.id);
       const remSeen = new Set();
-      const remStack = queue.slice();
+      const remStack = truncated.slice();
       while (remStack.length > 0) {
         const rv = remStack.pop();
         if (!rv || rv.kind === D.V.BOTTOM || remSeen.has(rv)) continue;
