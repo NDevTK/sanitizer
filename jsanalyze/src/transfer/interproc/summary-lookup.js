@@ -1,0 +1,842 @@
+// transfer/interproc/summary-lookup.js — state-correlated k-CFA function
+// summary cache lookup, validation (heap/epoch/slot/dynIdx/path/guard),
+// and alpha-canonical/structural hit replay.
+//
+// Strictly iterative, zero silent catches, strictly acyclic dependencies.
+
+'use strict';
+
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const { REASONS } = require('../../assumptions.js');
+const { noteArrayLengthShrunk, siteContextSuffix } = require('../primitives.js');
+const { profilerRecordSummaryHit, profilerRecordSummaryMiss, describeCellDiffForProfile } = require('../../pipeline/context.js');
+const {
+  stackAllocMask,
+  getOrCreateSccObs,
+  recFrameSig,
+  valueFlowMetaSig,
+  cellsFlowMetaEqual,
+  mergeRecPassObs,
+} = require('./recursion-helpers.js');
+
+function lookupCallSummary(args) {
+  let {
+    callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cacheHit, calleeFn, calleeResult, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, entryDynCellChecks, epochKey, exactFlowOk, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, hitAlphaCanon, hitKind, instr, isAlphaHit, isFpHit, isStructHit, loc, matchSlotReadSnap, missDetail, missReason, needDynDetail, needGuardDetail, needHeapDetail, needPassDetail, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, renameFieldPatchFormulas, renamePatchFormulas, renameValFormulas, siteCacheKey, state, structCanon, trackMiss
+  } = args;
+  if (cacheAllowed && !dynIdxBypassCache) {
+    if (trackMiss && calleeFn._summaryCache.size === 0) missReason = 'cold';
+    let lastGuardReason = 'mutCountDiff';
+    let lastGuardDetail = null;
+    const mutCountOk = (e) => {
+      if (e.requiredMutCount != null && e.requiredMutCount !== preEp.mutCount) {
+        if (trackMiss) {
+          lastGuardReason = 'mutCountDiff';
+          if (needGuardDetail) lastGuardDetail = 'mutCount:' + e.requiredMutCount + '->' + preEp.mutCount;
+        }
+        return false;
+      }
+      if (e.deadGcObjIds && e.deadGcObjIds.length > 0) {
+        for (let di = 0; di < e.deadGcObjIds.length; di++) {
+          if (!isObjIdDeadGarbage(ctx, state, e.deadGcObjIds[di], null)) {
+            if (trackMiss) {
+              lastGuardReason = 'deadGcDiff';
+              if (needGuardDetail) lastGuardDetail = 'deadGc:' + e.deadGcObjIds[di];
+            }
+            return false;
+          }
+        }
+      }
+      if (e.stackAllocChecks && e.stackAllocChecks.length > 0) {
+        const cs = state.callStack;
+        for (let si = 0; si < e.stackAllocChecks.length; si += 2) {
+          const bid = e.stackAllocChecks[si];
+          const wantMask = e.stackAllocChecks[si + 1];
+          const curMask = stackAllocMask(cs, bid);
+          if (curMask !== wantMask) {
+            if (trackMiss) {
+              lastGuardReason = 'stackAllocDiff';
+              if (needGuardDetail) lastGuardDetail = 'stackAlloc:' + bid + '(' + wantMask + '->' + curMask + ')';
+            }
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    let lastDynFailDetail = null;
+    const dynIdxSafeHit = (e) => {
+      if (!entryDynCellChecks) return true;
+      if (!e || e.readLogFullScan) {
+        if (needDynDetail) lastDynFailDetail = 'readLogFullScan';
+        return false;
+      }
+      if (e.isPureHit) return true;
+      const rks = e.readKeysSet;
+      if (!rks) {
+        if (needDynDetail) lastDynFailDetail = 'noReadKeysSet';
+        return false;
+      }
+      for (let ci = 0; ci < entryDynCellChecks.length; ci++) {
+        const chk = entryDynCellChecks[ci];
+        if (!rks.has(chk.cid)) continue;
+        if (chk.prop !== null && e.fieldReadSnap && e.fieldReadSnap.length > 0) {
+          let inFull = false;
+          if (e.readSnap) {
+            for (let si = 0; si < e.readSnap.length; si += 2) {
+              if (e.readSnap[si] === chk.cid) { inFull = true; break; }
+            }
+          }
+          if (!inFull) {
+            let propTouched = false;
+            let foundInField = false;
+            for (let fi = 0; fi < e.fieldReadSnap.length; fi += 3) {
+              if (e.fieldReadSnap[fi] === chk.cid) {
+                foundInField = true;
+                if (e.fieldReadSnap[fi + 2].indexOf(chk.prop) !== -1) propTouched = true;
+                break;
+              }
+            }
+            if (foundInField && !propTouched) continue;
+          }
+        }
+        if (needDynDetail) lastDynFailDetail = 'cell:' + chk.cid + (chk.prop != null ? '.' + chk.prop : '');
+        return false;
+      }
+      return true;
+    };
+    const matchMapSlot = (slot, pred) => {
+      if (!slot) return null;
+      if (Array.isArray(slot)) {
+        for (let bi = slot.length - 1; bi >= 0; bi--) {
+          if (pred(slot[bi])) return slot[bi];
+        }
+        return null;
+      }
+      return pred(slot) ? slot : null;
+    };
+    if (pureCacheKey) {
+      const hit = matchMapSlot(calleeFn._summaryCache.get(pureCacheKey),
+        (e) => mutCountOk(e) && dynIdxSafeHit(e) && matchSlotReadSnap(e.slotReadSnap));
+      if (hit) {
+        calleeResult = hit;
+        cacheHit = true;
+        hitKind = 'pure';
+      } else if (pureAnyPathKey) {
+        const apHit = matchMapSlot(calleeFn._summaryCache.get(pureAnyPathKey),
+          (e) => mutCountOk(e) && dynIdxSafeHit(e) && pathProjOk(e) && matchSlotReadSnap(e.slotReadSnap));
+        if (apHit) {
+          calleeResult = apHit;
+          cacheHit = true;
+          hitKind = 'pureAnyPath';
+        }
+      }
+    }
+    if (!cacheHit) {
+      const bHit = matchMapSlot(calleeFn._summaryCache.get(baseCacheKey),
+        (e) => mutCountOk(e) && dynIdxSafeHit(e) && matchSlotReadSnap(e.slotReadSnap));
+      if (bHit) {
+        calleeResult = bHit;
+        cacheHit = true;
+        hitKind = 'exactBase';
+      } else {
+        const sHit = matchMapSlot(calleeFn._summaryCache.get(siteCacheKey),
+          (e) => mutCountOk(e) && dynIdxSafeHit(e) && exactFlowOk(e) && matchSlotReadSnap(e.slotReadSnap, !!e.exactFlowOnly));
+        if (sHit) {
+          calleeResult = sHit;
+          cacheHit = true;
+          hitKind = 'exactSite';
+        }
+      }
+    }
+    if (!cacheHit) {
+      // Read-footprint summary lookup: match across unrelated heap and
+      // live-slot mutations whenever every heap cell and enclosing live slot
+      // actually read (or written) by the cached walk matches in the current
+      // pre-call state.
+      let heapLookupCache = null;
+      const readCellCached = (k) => {
+        if (heapLookupCache) {
+          const hit = heapLookupCache.get(k);
+          if (hit !== undefined) return hit === null ? undefined : hit;
+          const c = D.overlayGetRaw(rawPreCallHeap, k);
+          heapLookupCache.set(k, c === undefined ? null : c);
+          return c;
+        }
+        return D.overlayGetRaw(rawPreCallHeap, k);
+      };
+      const cellsFieldsFlowMetaEqual = (ca, cb, fieldNames) => {
+        if (ca === cb) return true;
+        if (!ca || !cb) return false;
+        const fa = ca.fields;
+        const fb = cb.fields;
+        for (let i = 0; i < fieldNames.length; i++) {
+          const f = fieldNames[i];
+          const va = (fa && Object.prototype.hasOwnProperty.call(fa, f)) ? fa[f] : undefined;
+          const vb = (fb && Object.prototype.hasOwnProperty.call(fb, f)) ? fb[f] : undefined;
+          if (va === vb) continue;
+          if (valueFlowMetaSig(va) !== valueFlowMetaSig(vb)) return false;
+        }
+        return true;
+      };
+      const recordGuardMiss = () => {
+        missReason = lastGuardReason;
+        if (needGuardDetail && !missDetail && lastGuardDetail) missDetail = lastGuardDetail;
+      };
+      const recordDynMiss = () => {
+        missReason = 'dynIdxBypass';
+        if (needDynDetail && !missDetail && lastDynFailDetail) missDetail = lastDynFailDetail;
+      };
+      const recordHeapMiss = (cid, curCell, cachedCell, fieldNames) => {
+        missReason = 'heapCellDiff';
+        if (needHeapDetail && !missDetail) {
+          missDetail = describeCellDiffForProfile(cid, curCell, cachedCell, fieldNames);
+        }
+      };
+      const matchEntrySnap = (entry, startIdx, checkProj) => {
+        if (!mutCountOk(entry)) { if (trackMiss) recordGuardMiss(); return false; }
+        if (!dynIdxSafeHit(entry)) { if (trackMiss) recordDynMiss(); return false; }
+        if (!exactFlowOk(entry)) { if (trackMiss) missReason = 'flowMetaDiff'; return false; }
+        if (checkProj && !pathProjOk(entry)) { if (trackMiss) missReason = 'pathProjDiff'; return false; }
+        const checkFlow = !!entry.exactFlowOnly;
+        const snap = entry.readSnap;
+        const hotIdx = entry._hotIdx || 0;
+        if (hotIdx >= startIdx && hotIdx < snap.length) {
+          const hc = readCellCached(snap[hotIdx]);
+          const hCached = snap[hotIdx + 1];
+          if (hc !== hCached && (!D.cellsEquivalentForCache(hc, hCached) || (checkFlow && !cellsFlowMetaEqual(hc, hCached)))) {
+            if (trackMiss) recordHeapMiss(snap[hotIdx], hc, hCached, null);
+            return false;
+          }
+        }
+        for (let si = startIdx; si < snap.length; si += 2) {
+          if (si === hotIdx && hotIdx >= startIdx) continue;
+          const curCell = readCellCached(snap[si]);
+          const cachedCell = snap[si + 1];
+          if (curCell !== cachedCell && (!D.cellsEquivalentForCache(curCell, cachedCell) || (checkFlow && !cellsFlowMetaEqual(curCell, cachedCell)))) {
+            entry._hotIdx = si;
+            if (trackMiss) recordHeapMiss(snap[si], curCell, cachedCell, null);
+            return false;
+          }
+        }
+        const fSnap = entry.fieldReadSnap;
+        if (fSnap && fSnap.length > 0) {
+          for (let fi = 0; fi < fSnap.length; fi += 3) {
+            const curCell = readCellCached(fSnap[fi]);
+            const cachedCell = fSnap[fi + 1];
+            const fNames = fSnap[fi + 2];
+            if (curCell !== cachedCell && (!D.cellsFieldsEquivForCache(curCell, cachedCell, fNames) || (checkFlow && !cellsFieldsFlowMetaEqual(curCell, cachedCell, fNames)))) {
+              if (trackMiss) recordHeapMiss(fSnap[fi], curCell, cachedCell, fNames);
+              return false;
+            }
+          }
+        }
+        if (!matchSlotReadSnap(entry.slotReadSnap, checkFlow)) {
+          if (trackMiss) missReason = 'slotDiff';
+          return false;
+        }
+        return true;
+      };
+      let lastPassFailDetail = null;
+      const matchFpBucket = (targetMap, bKey, checkProj, extraOk) => {
+        const bucket = targetMap.get(bKey);
+        if (!bucket) return null;
+        if (!heapLookupCache) heapLookupCache = new Map();
+        if (bucket.byFirst) {
+          for (const [firstId, fpMap] of bucket.byFirst) {
+            const curCell = readCellCached(firstId);
+            const list = fpMap.get(D.cellCacheFingerprint(curCell));
+            if (!list) {
+              if (trackMiss && !missReason) {
+                missReason = 'heapCellDiff';
+                if (needHeapDetail && !missDetail) {
+                  const firstBucketList = fpMap.values().next().value;
+                  const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
+                  let cachedFirst = undefined;
+                  if (sampleEntry && sampleEntry.readSnap) {
+                    for (let si = 0; si < sampleEntry.readSnap.length; si += 2) {
+                      if (sampleEntry.readSnap[si] === firstId) { cachedFirst = sampleEntry.readSnap[si + 1]; break; }
+                    }
+                  }
+                  missDetail = describeCellDiffForProfile(firstId, curCell, cachedFirst, null);
+                }
+              }
+              continue;
+            }
+            for (let bi = list.length - 1; bi >= 0; bi--) {
+              if (extraOk && !extraOk(list[bi])) {
+                if (trackMiss && !missReason) {
+                  missReason = 'passMetaDiff';
+                  if (needPassDetail && !missDetail && lastPassFailDetail) missDetail = lastPassFailDetail;
+                }
+                continue;
+              }
+              if (matchEntrySnap(list[bi], 0, checkProj)) return list[bi];
+            }
+          }
+        }
+        if (bucket.byFirstField) {
+          for (const fSlot of bucket.byFirstField.values()) {
+            const curCell = readCellCached(fSlot.firstId);
+            const list = fSlot.fpMap.get(D.cellFieldsCacheFingerprint(curCell, fSlot.fieldNames));
+            if (!list) {
+              if (trackMiss && !missReason) {
+                missReason = 'heapCellDiff';
+                if (needHeapDetail && !missDetail) {
+                  const firstBucketList = fSlot.fpMap.values().next().value;
+                  const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
+                  let cachedFirst = undefined;
+                  if (sampleEntry && sampleEntry.fieldReadSnap) {
+                    for (let fi = 0; fi < sampleEntry.fieldReadSnap.length; fi += 3) {
+                      if (sampleEntry.fieldReadSnap[fi] === fSlot.firstId) { cachedFirst = sampleEntry.fieldReadSnap[fi + 1]; break; }
+                    }
+                  }
+                  missDetail = describeCellDiffForProfile(fSlot.firstId, curCell, cachedFirst, fSlot.fieldNames);
+                }
+              }
+              continue;
+            }
+            for (let bi = list.length - 1; bi >= 0; bi--) {
+              if (extraOk && !extraOk(list[bi])) {
+                if (trackMiss && !missReason) {
+                  missReason = 'passMetaDiff';
+                  if (needPassDetail && !missDetail && lastPassFailDetail) missDetail = lastPassFailDetail;
+                }
+                continue;
+              }
+              if (matchEntrySnap(list[bi], 0, checkProj)) return list[bi];
+            }
+          }
+        }
+        if (bucket.empty) {
+          for (let bi = bucket.empty.length - 1; bi >= 0; bi--) {
+            const e = bucket.empty[bi];
+            if (extraOk && !extraOk(e)) {
+              if (trackMiss && !missReason) {
+                missReason = 'passMetaDiff';
+                if (needPassDetail && !missDetail && lastPassFailDetail) missDetail = lastPassFailDetail;
+              }
+              continue;
+            }
+            if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); continue; }
+            if (!dynIdxSafeHit(e)) { if (trackMiss) recordDynMiss(); continue; }
+            if (!exactFlowOk(e)) { if (trackMiss) missReason = 'flowMetaDiff'; continue; }
+            if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; continue; }
+            if (!matchSlotReadSnap(e.slotReadSnap, !!e.exactFlowOnly)) { if (trackMiss) missReason = 'slotDiff'; continue; }
+            return e;
+          }
+        }
+        return null;
+      };
+      const fpHit = matchFpBucket(calleeFn._summaryCache, fpBaseKey, false) ||
+        matchFpBucket(calleeFn._summaryCache, fpSiteKey, false) ||
+        matchFpBucket(calleeFn._summaryCache, fpAnyPBaseKey, true) ||
+        matchFpBucket(calleeFn._summaryCache, fpAnyPSiteKey, true);
+      if (fpHit) {
+        calleeResult = fpHit;
+        cacheHit = true;
+        hitKind = 'fp';
+        isFpHit = true;
+      }
+      if (!cacheHit && calleeFn._hasStructCache) {
+        const sc = getStructCanon();
+        if (sc) {
+          const matchStructList = (list, checkProj) => {
+            if (!list) return null;
+            if (!heapLookupCache) heapLookupCache = new Map();
+            for (let bi = list.length - 1; bi >= 0; bi--) {
+              const e = list[bi];
+              if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); continue; }
+              if (!dynIdxSafeHit(e)) { if (trackMiss) recordDynMiss(); continue; }
+              if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; continue; }
+              if (!e.canonCells || e.canonCells.length !== sc.canonCells.length) {
+                if (trackMiss && !missReason) missReason = 'structCellDiff';
+                continue;
+              }
+              let cellsOk = true;
+              for (let ci = 0; ci < sc.canonCells.length; ci++) {
+                const ca = sc.canonCells[ci];
+                const cb = e.canonCells[ci];
+                if (ca !== cb && !D.cellsEquivalentForCache(ca, cb)) { cellsOk = false; break; }
+              }
+              if (!cellsOk) { if (trackMiss) missReason = 'structCellDiff'; continue; }
+              const os = e.otherReadSnap;
+              let otherOk = true;
+              for (let si = 0; si < os.length; si += 2) {
+                const curC = readCellCached(os[si]);
+                const cabC = os[si + 1];
+                if (curC !== cabC && !D.cellsEquivalentForCache(curC, cabC)) {
+                  otherOk = false;
+                  if (trackMiss) recordHeapMiss(os[si], curC, cabC, null);
+                  break;
+                }
+              }
+              if (!otherOk) continue;
+              const ofs = e.otherFieldReadSnap;
+              if (ofs && ofs.length > 0) {
+                let fieldOk = true;
+                for (let fi = 0; fi < ofs.length; fi += 3) {
+                  const curC = readCellCached(ofs[fi]);
+                  const cabC = ofs[fi + 1];
+                  if (curC !== cabC && !D.cellsFieldsEquivForCache(curC, cabC, ofs[fi + 2])) {
+                    fieldOk = false;
+                    if (trackMiss) recordHeapMiss(ofs[fi], curC, cabC, ofs[fi + 2]);
+                    break;
+                  }
+                }
+                if (!fieldOk) continue;
+              }
+              if (!matchSlotReadSnap(e.slotReadSnap)) { if (trackMiss) missReason = 'slotDiff'; continue; }
+              return e;
+            }
+            return null;
+          };
+          const stHit = matchStructList(calleeFn._summaryCache.get(sc.structKey), false) ||
+            matchStructList(calleeFn._summaryCache.get(sc.structAnyPKey), true);
+          if (stHit) {
+            calleeResult = stHit;
+            cacheHit = true;
+            hitKind = 'struct';
+            isFpHit = true;
+            isStructHit = true;
+          }
+        }
+      }
+      const pickPureSlot = (map, pKey, pAnyKey, extraOk) => {
+        if (pKey) {
+          const pv = map.get(pKey);
+          if (Array.isArray(pv)) {
+            for (let bi = pv.length - 1; bi >= 0; bi--) {
+              const e = pv[bi];
+              if ((!extraOk || extraOk(e)) && mutCountOk(e) && dynIdxSafeHit(e) && matchSlotReadSnap(e.slotReadSnap)) return e;
+            }
+          } else if (pv && (!extraOk || extraOk(pv)) && mutCountOk(pv) && dynIdxSafeHit(pv) && matchSlotReadSnap(pv.slotReadSnap)) {
+            return pv;
+          }
+        }
+        if (pAnyKey) {
+          const pav = map.get(pAnyKey);
+          if (Array.isArray(pav)) {
+            for (let bi = pav.length - 1; bi >= 0; bi--) {
+              const e = pav[bi];
+              if ((!extraOk || extraOk(e)) && mutCountOk(e) && dynIdxSafeHit(e) && pathProjOk(e) && matchSlotReadSnap(e.slotReadSnap)) return e;
+            }
+          } else if (pav && (!extraOk || extraOk(pav)) && mutCountOk(pav) && dynIdxSafeHit(pav) && pathProjOk(pav) && matchSlotReadSnap(pav.slotReadSnap)) {
+            return pav;
+          }
+        }
+        return null;
+      };
+      const tryAlphaLookup = (map, ac, extraOk) => {
+        if (!ac) return null;
+        let hit = null;
+        let fp = false;
+        if (ac.pureKey || ac.pureAnyPKey) {
+          hit = pickPureSlot(map, ac.pureKey, ac.pureAnyPKey, extraOk);
+        }
+        if (!hit) {
+          const afh = matchFpBucket(map, ac.fpBaseKey, false, extraOk) ||
+            matchFpBucket(map, ac.fpSiteKey, false, extraOk) ||
+            matchFpBucket(map, ac.fpAnyPBaseKey, true, extraOk) ||
+            matchFpBucket(map, ac.fpAnyPSiteKey, true, extraOk);
+          if (afh) { hit = afh; fp = true; }
+        }
+        return hit ? { entry: hit, isFp: fp, ac } : null;
+      };
+      const tryMaskedLookup = (map, extraOk) => {
+        if (!canParamMask || !calleeFn._usedParamMasks || calleeFn._usedParamMasks.size === 0) return null;
+        const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+        for (const maskStr of calleeFn._usedParamMasks) {
+          const mArgsFp = buildMaskedArgsFp(maskStr);
+          const mEp = buildMaskedEpochKey(maskStr);
+          const mPureKey = 'mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
+          const mPureAnyPKey = 'mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
+          const mpHit = pickPureSlot(map, mPureKey, mPureAnyPKey, extraOk);
+          if (mpHit) return { entry: mpHit, isFp: false, isAlpha: false, ac: null };
+          const mFpBase = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
+          const mFpAnyP = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
+          const mfh = matchFpBucket(map, mFpBase, false, extraOk) ||
+            matchFpBucket(map, mFpBase + siteSfx, false, extraOk) ||
+            matchFpBucket(map, mFpAnyP, true, extraOk) ||
+            matchFpBucket(map, mFpAnyP + siteSfx, true, extraOk);
+          if (mfh) return { entry: mfh, isFp: true, isAlpha: false, ac: null };
+          if (calleeFn._hasAlphaCache) {
+            const mac = buildAlphaCanonFor(maskStr, !extraArgsTag, mEp);
+            const mah = tryAlphaLookup(map, mac, extraOk);
+            if (mah) return { entry: mah.entry, isFp: mah.isFp, isAlpha: true, ac: mah.ac };
+          }
+        }
+        return null;
+      };
+      if (!cacheHit && calleeFn._hasAlphaCache) {
+        const ah = tryAlphaLookup(calleeFn._summaryCache, getAlphaCanon(), null);
+        if (ah) {
+          calleeResult = ah.entry;
+          cacheHit = true;
+          hitKind = ah.isFp ? 'alphaFp' : 'alphaPure';
+          isFpHit = ah.isFp;
+          isAlphaHit = true;
+          hitAlphaCanon = ah.ac;
+        }
+      }
+      if (!cacheHit && calleeFn._usedParamMasks && calleeFn._usedParamMasks.size > 0) {
+        const mh = tryMaskedLookup(calleeFn._summaryCache, null);
+        if (mh) {
+          calleeResult = mh.entry;
+          cacheHit = true;
+          hitKind = mh.isAlpha ? 'maskedAlpha' : (mh.isFp ? 'maskedFp' : 'maskedPure');
+          isFpHit = mh.isFp;
+          isAlphaHit = mh.isAlpha;
+          hitAlphaCanon = mh.ac;
+        }
+      }
+      // Pass-scoped recursion cache: reuse summaries computed earlier in the
+      // exact same active ancestor Tarski fixpoint pass(es), validated against
+      // every ancestor frame whose funcId was invoked during the cached walk.
+      if (!cacheHit && state.callStack && state.callStack.length > 0) {
+        let activeRfSet = null;
+        let curSiteCtxSuffix = null;
+        let curAncPass1Cutoff = null;
+        const curTopInLoop = !!(state.callStack[state.callStack.length - 1] &&
+          state.callStack[state.callStack.length - 1].inLoop);
+        const findLiveRf = (h) => {
+          for (let ai = 0; ai < state.callStack.length; ai++) {
+            const af = state.callStack[ai];
+            if (!af || !af.recFixpoint) continue;
+            if (af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey) {
+              return af.recFixpoint;
+            }
+          }
+          return null;
+        };
+        const passMetaOk = (entry) => {
+          const pm = entry && entry.passMeta;
+          if (!pm) { if (needPassDetail) lastPassFailDetail = 'noPassMeta'; return false; }
+          if (pm.topInLoop !== curTopInLoop) {
+            if (needPassDetail) lastPassFailDetail = 'topInLoop:' + pm.topInLoop + '->' + curTopInLoop;
+            return false;
+          }
+          if (pm.ancPass1Cutoff) {
+            if (curAncPass1Cutoff === null) {
+              curAncPass1Cutoff = false;
+              for (let ci = 0; ci < state.callStack.length; ci++) {
+                const fr = state.callStack[ci];
+                if (fr && fr.recFixpoint && fr.recFixpoint.pass === 1 && fr.recFixpoint.cutoffHit &&
+                    (fr.recFixpoint.cutoffUsedRet || fr.recFixpoint.cutoffUsedArgObj)) {
+                  curAncPass1Cutoff = true;
+                  break;
+                }
+              }
+            }
+            if (!curAncPass1Cutoff) {
+              if (needPassDetail) lastPassFailDetail = 'ancPass1Cutoff';
+              return false;
+            }
+          }
+          for (let hi = 0; hi < pm.hitList.length; hi++) {
+            const h = pm.hitList[hi];
+            const liveRf = findLiveRf(h);
+            if (!liveRf || liveRf.pass !== h.pass || liveRf.summary !== h.summary ||
+                (liveRf.sccSummaries || null) !== (h.sccSummaries || null) ||
+                (liveRf.sccMembers ? liveRf.sccMembers.size : 0) !== (h.sccMemberCount || 0)) {
+              if (needPassDetail) lastPassFailDetail = 'hitList:' + h.funcId + '(p' + h.pass + ')';
+              return false;
+            }
+          }
+          if (pm.siteCtxSuffix !== null) {
+            if (curSiteCtxSuffix === null) curSiteCtxSuffix = siteContextSuffix(state, true);
+            if (pm.siteCtxSuffix !== curSiteCtxSuffix) {
+              if (needPassDetail) lastPassFailDetail = 'siteCtxSuffix';
+              return false;
+            }
+          }
+          if (pm.forInKey !== activeForInKey) {
+            if (needPassDetail) lastPassFailDetail = 'forInKey:' + String(pm.forInKey) + '->' + String(activeForInKey);
+            return false;
+          }
+          if (pm.calledFns && pm.calledFns.size > 0) {
+            const rhSet = entry.rootHeapUsedFns;
+            for (const [fid, reqSigs] of pm.ancFrameSigs) {
+              const incRh = !!(rhSet && rhSet.has(fid));
+              let idx = 0;
+              for (let si = 0; si < state.callStack.length; si++) {
+                const sf = state.callStack[si];
+                if (sf && sf.funcId === fid) {
+                  if (idx >= reqSigs.length || recFrameSig(ctx, sf, incRh) !== reqSigs[idx]) {
+                    if (needPassDetail) lastPassFailDetail = 'ancFrameSig:' + fid;
+                    return false;
+                  }
+                  idx++;
+                }
+              }
+              if (idx !== reqSigs.length) {
+                if (needPassDetail) lastPassFailDetail = 'ancFrameCount:' + fid;
+                return false;
+              }
+            }
+            for (let si = 0; si < state.callStack.length; si++) {
+              const sf = state.callStack[si];
+              if (sf && pm.calledFns.has(sf.funcId) && !pm.ancFrameSigs.has(sf.funcId)) {
+                if (needPassDetail) lastPassFailDetail = 'extraAnc:' + sf.funcId;
+                return false;
+              }
+            }
+          }
+          return true;
+        };
+        const pickPassSlot = (val, checkProj) => {
+          if (!val) return null;
+          if (Array.isArray(val)) {
+            for (let bi = val.length - 1; bi >= 0; bi--) {
+              const e = val[bi];
+              if (!passMetaOk(e)) {
+                if (trackMiss && !missReason) {
+                  missReason = 'passMetaDiff';
+                  if (needPassDetail && !missDetail && lastPassFailDetail) missDetail = lastPassFailDetail;
+                }
+                continue;
+              }
+              if (mutCountOk(e) && dynIdxSafeHit(e) && exactFlowOk(e) && (!checkProj || pathProjOk(e)) && matchSlotReadSnap(e.slotReadSnap, !!e.exactFlowOnly)) return e;
+            }
+            return null;
+          }
+          if (!passMetaOk(val)) {
+            if (trackMiss && !missReason) {
+              missReason = 'passMetaDiff';
+              if (needPassDetail && !missDetail && lastPassFailDetail) missDetail = lastPassFailDetail;
+            }
+            return null;
+          }
+          return (mutCountOk(val) && dynIdxSafeHit(val) && exactFlowOk(val) && (!checkProj || pathProjOk(val)) && matchSlotReadSnap(val.slotReadSnap, !!val.exactFlowOnly)) ? val : null;
+        };
+        for (let ci = state.callStack.length - 1; ci >= 0 && !cacheHit; ci--) {
+          const rf = state.callStack[ci] && state.callStack[ci].recFixpoint;
+          if (!rf || !rf.passCache || rf.passCache.size === 0) continue;
+          const pcMap = rf.passCache.get(calleeFn.id);
+          if (!pcMap || pcMap.size === 0) continue;
+          if (!activeRfSet) {
+            activeRfSet = new Set();
+            for (let ai = 0; ai < state.callStack.length; ai++) {
+              const arf = state.callStack[ai] && state.callStack[ai].recFixpoint;
+              if (arf) activeRfSet.add(arf);
+            }
+          }
+          if (trackMiss && missReason === 'cold') missReason = null;
+          let pcHit = null;
+          let pcKind = null;
+          let pcFp = false;
+          let pcAlpha = false;
+          let pcAc = null;
+          if (pureCacheKey) {
+            pcHit = pickPassSlot(pcMap.get(pureCacheKey), false) ||
+              (pureAnyPathKey ? pickPassSlot(pcMap.get(pureAnyPathKey), true) : null);
+            if (pcHit) pcKind = 'passCache:pure';
+          }
+          if (!pcHit) {
+            pcHit = pickPassSlot(pcMap.get(baseCacheKey), false) ||
+              pickPassSlot(pcMap.get(siteCacheKey), false);
+            if (pcHit) pcKind = 'passCache:exact';
+          }
+          if (!pcHit) {
+            const fh = matchFpBucket(pcMap, fpBaseKey, false, passMetaOk) ||
+              matchFpBucket(pcMap, fpSiteKey, false, passMetaOk) ||
+              matchFpBucket(pcMap, fpAnyPBaseKey, true, passMetaOk) ||
+              matchFpBucket(pcMap, fpAnyPSiteKey, true, passMetaOk);
+            if (fh) { pcHit = fh; pcFp = true; pcKind = 'passCache:fp'; }
+          }
+          if (!pcHit && calleeFn._hasAlphaCache) {
+            const ah = tryAlphaLookup(pcMap, getAlphaCanon(), passMetaOk);
+            if (ah) { pcHit = ah.entry; pcFp = ah.isFp; pcAlpha = true; pcAc = ah.ac; pcKind = 'passCache:alpha'; }
+          }
+          if (!pcHit && calleeFn._usedParamMasks && calleeFn._usedParamMasks.size > 0) {
+            const mh = tryMaskedLookup(pcMap, passMetaOk);
+            if (mh) { pcHit = mh.entry; pcFp = mh.isFp; pcAlpha = mh.isAlpha; pcAc = mh.ac; pcKind = mh.isAlpha ? 'passCache:maskedAlpha' : 'passCache:masked'; }
+          }
+          if (pcHit) {
+            calleeResult = pcHit;
+            cacheHit = true;
+            hitKind = pcKind;
+            isFpHit = pcFp;
+            isAlphaHit = pcAlpha;
+            hitAlphaCanon = pcAc;
+            const hitList = pcHit.passMeta.hitList;
+            for (let hi = 0; hi < hitList.length; hi++) {
+              const h = hitList[hi];
+              const liveRf = findLiveRf(h);
+              if (!liveRf) continue;
+              if (h.cutoffInc) {
+                liveRf.cutoffCount++;
+                if (h.flags) {
+                  if (h.flags.hit) liveRf.cutoffHit = true;
+                  if (h.flags.usedRet) liveRf.cutoffUsedRet = true;
+                  if (h.flags.usedArgObj) liveRf.cutoffUsedArgObj = true;
+                  if (h.flags.unseenKind) liveRf.unseenArgKindHit = true;
+                  if (h.flags.sccMemberAdded) liveRf.sccMemberAddedThisPass = true;
+                }
+              }
+              if (h.obsInc && (h.obsSnap || h.sccObsSnap)) {
+                if (liveRf !== h.rf) {
+                  if (h.obsSnap) mergeRecPassObs(liveRf.obs, h.obsSnap, ctx.typeDB);
+                  if (h.sccObsSnap) {
+                    for (const [mk, mSnap] of h.sccObsSnap) {
+                      mergeRecPassObs(getOrCreateSccObs(liveRf, mk), mSnap, ctx.typeDB);
+                    }
+                  }
+                }
+                liveRf.obsCount = (liveRf.obsCount || 0) + 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!cacheHit && trackMiss && !missReason) missReason = 'argsOrPathMiss';
+  } else if (trackMiss) {
+    missReason = !cacheAllowed ? 'ineligible' : 'dynIdxBypass';
+    if (missReason === 'dynIdxBypass' && dynIdxBypassDetail) missDetail = dynIdxBypassDetail;
+  }
+  if (ctx && ctx.profiler) {
+    if (cacheHit) profilerRecordSummaryHit(ctx.profiler, calleeFn, hitKind);
+    else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id }, missDetail);
+  }
+  if (cacheHit) {
+    if (isAlphaHit && hitAlphaCanon && calleeResult &&
+        (calleeResult.alphaRetRenamed || calleeResult.alphaSplitRenamed || calleeResult.alphaPatchRenamed)) {
+      const revMap = new Map();
+      for (let ai = 0; ai < hitAlphaCanon.idxToSym.length; ai++) {
+        revMap.set('$ALPHA_' + ai + '$', hitAlphaCanon.idxToSym[ai]);
+      }
+      const nextRet = calleeResult.alphaRetRenamed
+        ? renameValFormulas(calleeResult.returnValue, revMap)
+        : calleeResult.returnValue;
+      const nextWP = calleeResult.alphaPatchRenamed
+        ? renamePatchFormulas(calleeResult.writtenPatch, revMap)
+        : calleeResult.writtenPatch;
+      const nextWFP = calleeResult.alphaPatchRenamed
+        ? renameFieldPatchFormulas(calleeResult.writtenFieldPatch, revMap)
+        : calleeResult.writtenFieldPatch;
+      let nextSplits = calleeResult.splitSummaries;
+      if ((calleeResult.alphaSplitRenamed || calleeResult.alphaPatchRenamed) && Array.isArray(calleeResult.splitSummaries)) {
+        nextSplits = calleeResult.splitSummaries.map((sb) => {
+          let nextPn = sb.paramNarrowings;
+          if (calleeResult.alphaSplitRenamed && Array.isArray(sb.paramNarrowings)) {
+            nextPn = sb.paramNarrowings.map(pn => ({ pi: pn.pi, val: renameValFormulas(pn.val, revMap) }));
+          }
+          return Object.assign({}, sb, {
+            value: calleeResult.alphaSplitRenamed ? renameValFormulas(sb.value, revMap) : sb.value,
+            param0: (calleeResult.alphaSplitRenamed && sb.param0) ? renameValFormulas(sb.param0, revMap) : sb.param0,
+            pathDelta: (calleeResult.alphaSplitRenamed && sb.pathDelta) ? SMT.renameSymbols(sb.pathDelta, revMap) : sb.pathDelta,
+            paramNarrowings: nextPn,
+            writtenPatch: calleeResult.alphaPatchRenamed ? renamePatchFormulas(sb.writtenPatch, revMap) : sb.writtenPatch,
+            writtenFieldPatch: calleeResult.alphaPatchRenamed ? renameFieldPatchFormulas(sb.writtenFieldPatch, revMap) : sb.writtenFieldPatch,
+          });
+        });
+      }
+      calleeResult = Object.assign({}, calleeResult, {
+        returnValue: nextRet,
+        writtenPatch: nextWP,
+        writtenFieldPatch: nextWFP,
+        splitSummaries: nextSplits,
+      });
+    }
+    if (parentCalledFns && calleeResult && calleeResult.calledFns) {
+      for (const fid of calleeResult.calledFns) parentCalledFns.add(fid);
+    }
+    if (parentRootHeapUsedFns && calleeResult && calleeResult.rootHeapUsedFns) {
+      for (const fid of calleeResult.rootHeapUsedFns) parentRootHeapUsedFns.add(fid);
+    }
+    if (calleeResult && calleeResult.mutatedRefinements && ctx._hasRefinements) {
+      ctx._mutCount = (ctx._mutCount || 0) + 1;
+    }
+    if (parentBranchTestSyms && calleeResult) {
+      if (calleeResult.testedSyms) {
+        for (const sn of calleeResult.testedSyms) parentBranchTestSyms.add(sn);
+      }
+      if (isAlphaHit && hitAlphaCanon && calleeResult.testedAlphaIndices) {
+        for (let ti = 0; ti < calleeResult.testedAlphaIndices.length; ti++) {
+          const mapped = hitAlphaCanon.idxToSym[calleeResult.testedAlphaIndices[ti]];
+          if (mapped) parentBranchTestSyms.add(mapped);
+        }
+      }
+    }
+    if (parentReadLog !== undefined) {
+      const markParentFull = (cid) => {
+        parentReadLog.add(cid);
+        if (parentReadLog._full) parentReadLog._full.add(cid);
+      };
+      const markParentFields = (cid, fieldNames) => {
+        parentReadLog.add(cid);
+        if (!parentReadLog._full || parentReadLog._full.has(cid)) return;
+        let fset = parentReadLog._fields.get(cid);
+        if (!fset) {
+          fset = new Set();
+          parentReadLog._fields.set(cid, fset);
+        }
+        for (let fi = 0; fi < fieldNames.length; fi++) fset.add(fieldNames[fi]);
+      };
+      if (isStructHit && structCanon) {
+        for (let ci = 0; ci < structCanon.canonOids.length; ci++) {
+          markParentFull(structCanon.canonOids[ci]);
+        }
+        const os = calleeResult.otherReadSnap;
+        if (os) {
+          for (let si = 0; si < os.length; si += 2) markParentFull(os[si]);
+        }
+        const ofs = calleeResult.otherFieldReadSnap;
+        if (ofs) {
+          for (let fi = 0; fi < ofs.length; fi += 3) markParentFields(ofs[fi], ofs[fi + 2]);
+        }
+      } else if (calleeResult.readSnap || calleeResult.fieldReadSnap) {
+        if (calleeResult.readSnap) {
+          for (let si = 0; si < calleeResult.readSnap.length; si += 2) {
+            markParentFull(calleeResult.readSnap[si]);
+          }
+        }
+        if (calleeResult.fieldReadSnap) {
+          for (let fi = 0; fi < calleeResult.fieldReadSnap.length; fi += 3) {
+            markParentFields(calleeResult.fieldReadSnap[fi], calleeResult.fieldReadSnap[fi + 2]);
+          }
+        }
+      } else if (!calleeResult.isPureHit) {
+        parentReadLog._fullScan = true;
+      }
+    }
+    if (parentSlotReadLog && calleeResult.slotReadSnap && calleeResult.slotReadSnap.length > 0) {
+      const ck = getCallerCapturedKeys();
+      const ss = calleeResult.slotReadSnap;
+      for (let si = 0; si < ss.length; si += 2) {
+        if (!callerShadowsLiveSlot(state, callerLiveBindings, callerFinalSlots, ck, ss[si])) {
+          parentSlotReadLog.add(ss[si]);
+        }
+      }
+    }
+    if (calleeResult.deadGcObjIds && calleeResult.deadGcObjIds.length > 0) {
+      if (!ctx._deadGcObjIds) ctx._deadGcObjIds = new Set();
+      for (let di = 0; di < calleeResult.deadGcObjIds.length; di++) {
+        ctx._deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
+      }
+    }
+    if (calleeResult.stackAllocChecks && calleeResult.stackAllocChecks.length > 0) {
+      if (!ctx._stackAllocObjIds) ctx._stackAllocObjIds = new Set();
+      for (let si = 0; si < calleeResult.stackAllocChecks.length; si += 2) {
+        ctx._stackAllocObjIds.add(calleeResult.stackAllocChecks[si]);
+      }
+    }
+    if (calleeResult.shrunkArrLength) {
+      noteArrayLengthShrunk(ctx);
+    }
+    ctx.assumptions.raise(
+      REASONS.SUMMARY_REUSED,
+      'call to `' + (calleeFn.name || calleeFn.id) + '` replayed from summary cache instead of walking fresh',
+      loc
+    );
+  }
+  return {
+    cacheHit, calleeResult, hitAlphaCanon, hitKind,
+    isAlphaHit, isFpHit, isStructHit, missDetail, missReason,
+  };
+}
+
+module.exports = Object.freeze({
+  lookupCallSummary,
+});
