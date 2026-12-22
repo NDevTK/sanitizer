@@ -367,6 +367,8 @@ function makeCallbackBoundary(filename, trace, assumptions) {
 function createModuleCache() {
   return {
     modules: new Map(),
+    typeDbIds: new WeakMap(),
+    nextTypeDbId: 0,
     external: {
       map: new Map(),
       fnIds: new WeakMap(),
@@ -375,14 +377,25 @@ function createModuleCache() {
   };
 }
 
-function computeUnitCacheKey(unit, workingFiles, options, importMap) {
+function getCacheTypeDbId(moduleCache, typeDB) {
+  const db = typeDB || DEFAULT_TYPEDB;
+  let id = moduleCache.typeDbIds.get(db);
+  if (id === undefined) {
+    id = ++moduleCache.nextTypeDbId;
+    moduleCache.typeDbIds.set(db, id);
+  }
+  return id;
+}
+
+function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || '';
   const esFlag = (unit.order
     ? (!!unit.isEsModuleGroup || explicitSourceType === 'module')
     : (explicitSourceType === 'module')) ? '1' : '0';
   const imKey = importMap ? JSON.stringify(importMap) : '';
-  const parts = [filename, explicitSourceType, esFlag, imKey];
+  const tdbTag = moduleCache ? ('T:' + getCacheTypeDbId(moduleCache, options && options.typeDB)) : '';
+  const parts = [filename, explicitSourceType, esFlag, imKey, tdbTag];
   if (unit.order) {
     parts.push('P:' + unit.order.length);
     for (let i = 0; i < unit.order.length; i++) {
@@ -398,9 +411,10 @@ function computeUnitCacheKey(unit, workingFiles, options, importMap) {
   return parts.join('\x01');
 }
 
-// Clear every per-run interprocedural/constructor summary cache on a reused
-// lowered IR module while keeping pure CFG/liveness caches (`_defs`,
-// `_liveAfterPhis`, `_controlRelevant`, `_returnSpec`, …) intact.
+// Clear every per-run interprocedural/constructor summary cache and ctx
+// back-reference on a reused lowered IR module while keeping pure
+// CFG/liveness caches (`_defs`, `_liveAfterPhis`, `_controlRelevant`,
+// `_returnSpec`, …) intact.
 function resetModuleRunCaches(module) {
   if (!module || !Array.isArray(module.functions)) return;
   for (let i = 0; i < module.functions.length; i++) {
@@ -409,6 +423,9 @@ function resetModuleRunCaches(module) {
     if (fn._summaryCache) delete fn._summaryCache;
     if (fn._ctorSummaryCache) delete fn._ctorSummaryCache;
     if (fn._hasStructCache) delete fn._hasStructCache;
+    if (fn._usedParamMasks) delete fn._usedParamMasks;
+    if (fn._hasAlphaCache) delete fn._hasAlphaCache;
+    if (fn._defs && fn._defs._ctx) delete fn._defs._ctx;
   }
 }
 
@@ -522,7 +539,7 @@ async function analyzeInternal(input, options, moduleCache) {
     let module = null;
     let cacheEntry = null;
     if (moduleCache) {
-      const unitKey = computeUnitCacheKey(unit, workingFiles, options, importMap);
+      const unitKey = computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache);
       const existing = moduleCache.modules.get(unitKey);
       if (existing && !existing.busy) {
         existing.busy = true;
@@ -576,7 +593,7 @@ async function analyzeInternal(input, options, moduleCache) {
     const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
 
     const tWalk0 = profiler ? Date.now() : 0;
-    const releaseCacheEntry = cacheEntry ? () => { cacheEntry.busy = false; } : null;
+    const releaseCacheEntry = cacheEntry ? () => { resetModuleRunCaches(module); cacheEntry.busy = false; } : null;
     const result = await runUnitWalk(filename, trace, assumptions, () =>
       runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded),
       releaseCacheEntry

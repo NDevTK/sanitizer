@@ -280,7 +280,7 @@ async function _solveWithUrlProtocolAxioms(inst, formula, timeoutMs, opts) {
     const nextExpr = '(and ' + cur + ' ' + allAx.join(' ') + ')';
     const res = await _solveWithCustomJsOps(inst, { expr: nextExpr, sorts, isBool: true }, timeoutMs, opts);
     if (!res || res.status !== 'sat' || !res.model) {
-      if (hasHrefFixedPoint && res && res.status === 'unsat') {
+      if (hasHrefFixedPoint && res && (res.status === 'unsat' || res.status === 'unknown')) {
         const soundSorts = Object.assign(Object.create(null), formula.sorts || Object.create(null));
         const soundAxioms = buildUrlOpAxioms(entries, 'witness', {
           expr: cur, sorts: soundSorts, omitHrefFixedPoint: true,

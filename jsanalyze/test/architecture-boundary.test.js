@@ -1069,6 +1069,63 @@ const tests = [
       }
     },
   },
+  {
+    name: 'isolation: createAnalyzer({ cacheModules }) keys by typeDB, clears per-run IR caches, and is deterministic across runs',
+    async fn() {
+      const dbWithSink = api.extendTypeDB({
+        roots: { customSink: 'CustomSinkFn' },
+        types: {
+          CustomSinkFn: {
+            call: {
+              returnType: 'undefined',
+              sink: { kind: 'html', arg: 0, severity: 'high' },
+            },
+          },
+        },
+      });
+      const dbWithoutSink = api.extendTypeDB({
+        roots: { customSink: 'CustomSafeFn' },
+        types: {
+          CustomSafeFn: {
+            call: { returnType: 'undefined' },
+          },
+        },
+      });
+      const code = `
+        class Box {
+          constructor(v) { this.v = v; }
+          get() { return this.v; }
+        }
+        function forward(a, unused) { return a.get(); }
+        const b = new Box(location.hash);
+        customSink(forward(b, 1));
+        document.body.innerHTML = forward(b, 2);
+      `;
+      const analyzer = api.createAnalyzer({ cacheModules: true, z3: false, profile: true });
+      try {
+        const r1 = await analyzer.analyze(code, { typeDB: dbWithSink });
+        assertEqual(r1.taintFlows.length, 2, 'dbWithSink must flag both customSink and innerHTML');
+        assertEqual(r1.stats.cache.moduleMisses, 1);
+
+        const r2 = await analyzer.analyze(code, { typeDB: dbWithoutSink });
+        assertEqual(r2.taintFlows.length, 1, 'dbWithoutSink must not reuse dbWithSink cached module');
+        assertEqual(r2.stats.cache.moduleMisses, 1, 'distinct typeDB must miss module cache');
+
+        const r3 = await analyzer.analyze(code, { typeDB: dbWithSink });
+        assertEqual(r3.taintFlows.length, 2, 're-running dbWithSink must still report both flows');
+        assertEqual(r3.stats.cache.moduleHits, 1, 'same typeDB must hit module cache');
+
+        // Zero process-global counter drift: two serialized traces for the same
+        // input + typeDB must be byte-for-byte identical (ignoring wall-clock stats).
+        const s1 = Object.assign({}, api.query.serializeTrace(r1), { stats: null });
+        const s3 = Object.assign({}, api.query.serializeTrace(r3), { stats: null });
+        assertEqual(JSON.stringify(s1), JSON.stringify(s3),
+          'repeated analyses must produce deterministic serialized traces with zero counter drift');
+      } finally {
+        analyzer.release();
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

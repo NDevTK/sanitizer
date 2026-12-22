@@ -402,16 +402,13 @@ function findMutualRecHeadForCutoff(callStack, rootRecFrame) {
   return null;
 }
 
-let _recFrameIdSeq = 0;
-
-const _rootHeapIds = new WeakMap();
-let _rootHeapIdSeq = 0;
-function getRootHeapId(h) {
-  if (!h) return 0;
-  let id = _rootHeapIds.get(h);
+function getRootHeapId(ctx, h) {
+  if (!h || !ctx) return 0;
+  if (!ctx._rootHeapIds) ctx._rootHeapIds = new WeakMap();
+  let id = ctx._rootHeapIds.get(h);
   if (id === undefined) {
-    id = ++_rootHeapIdSeq;
-    _rootHeapIds.set(h, id);
+    id = (ctx._rootHeapIdSeq = (ctx._rootHeapIdSeq || 0) + 1);
+    ctx._rootHeapIds.set(h, id);
   }
   return id;
 }
@@ -460,9 +457,9 @@ function recFrameBaseSig(sf) {
   return sig;
 }
 
-function recFrameSig(sf, includeRootHeap) {
+function recFrameSig(ctx, sf, includeRootHeap) {
   const base = recFrameBaseSig(sf);
-  return (includeRootHeap && sf.rootHeap) ? (base + '|rh=' + getRootHeapId(sf.rootHeap)) : base;
+  return (includeRootHeap && sf.rootHeap) ? (base + '|rh=' + getRootHeapId(ctx, sf.rootHeap)) : base;
 }
 
 // Static CFG parameter-usage reachability: given incoming arguments for a
@@ -820,7 +817,7 @@ function snapshotAncestorRecCutoffs(callStack) {
   return list;
 }
 
-function buildAncFrameSigsMap(callStack, calledFns, rootHeapUsedFns) {
+function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns) {
   const map = new Map();
   if (!callStack || callStack.length === 0 || !calledFns || calledFns.size === 0) return map;
   for (let i = 0; i < callStack.length; i++) {
@@ -829,7 +826,7 @@ function buildAncFrameSigsMap(callStack, calledFns, rootHeapUsedFns) {
     const incRh = !!(rootHeapUsedFns && rootHeapUsedFns.has(f.funcId));
     let arr = map.get(f.funcId);
     if (!arr) { arr = []; map.set(f.funcId, arr); }
-    arr.push(recFrameSig(f, incRh));
+    arr.push(recFrameSig(ctx, f, incRh));
   }
   return map;
 }
@@ -4038,37 +4035,42 @@ function createInterproc(deps) {
     };
   }
 
-  function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, includeHeap, effectiveArgs, ignoreAssumptions) {
+  function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, includeHeap, effectiveArgs, ignoreAssumptions, ctx) {
     const fp = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effectiveArgs, ignoreAssumptions).full;
-    return includeHeap ? (fp + '|h=' + heapIdentityTag(calleeInit.heap)) : fp;
+    return includeHeap ? (fp + '|h=' + heapIdentityTag(ctx, calleeInit.heap)) : fp;
   }
 
-  // Assign a stable, process-unique id + in-place mutation epoch to
-  // each heap overlay object. Unfrozen intra-block mutations bump
-  // `o._ver`, so a heap write between two calls in the same basic
-  // block always invalidates the summary cache key.
-  const _heapIdMap = new WeakMap();
-  let _nextHeapId = 1;
-  function heapIdentityTag(heap) {
-    if (!heap) return '0';
+  // Assign a stable, per-run id + in-place mutation epoch to each heap
+  // overlay object. Unfrozen intra-block mutations bump `o._ver`, so a
+  // heap write between two calls in the same basic block always
+  // invalidates the summary cache key.
+  function heapIdentityTag(ctx, heap) {
+    if (!heap || !ctx) return '0';
+    let idMap = ctx._heapIdMap;
+    if (!idMap) { idMap = new WeakMap(); ctx._heapIdMap = idMap; }
+    const nextId = () => {
+      const id = ctx._nextHeapId || 1;
+      ctx._nextHeapId = id + 1;
+      return id;
+    };
     if (heap._trie !== undefined) {
       if (heap._mutable && heap.own && heap.own.size > 0) {
-        let id = _heapIdMap.get(heap);
-        if (id == null) { id = _nextHeapId++; _heapIdMap.set(heap, id); }
+        let id = idMap.get(heap);
+        if (id == null) { id = nextId(); idMap.set(heap, id); }
         return 'm' + id + ':' + (heap._ver || 0);
       }
       const keyObj = heap._trie || heap;
-      let id = _heapIdMap.get(keyObj);
-      if (id == null) { id = _nextHeapId++; _heapIdMap.set(keyObj, id); }
+      let id = idMap.get(keyObj);
+      if (id == null) { id = nextId(); idMap.set(keyObj, id); }
       return id + ':0';
     }
     let o = heap;
     while (o && o.own && o.own.size === 0 && o.parent) o = o.parent;
     if (!o) return '0';
-    let id = _heapIdMap.get(o);
+    let id = idMap.get(o);
     if (id == null) {
-      id = _nextHeapId++;
-      _heapIdMap.set(o, id);
+      id = nextId();
+      idMap.set(o, id);
     }
     return id + ':' + (o._ver || 0);
   }
@@ -4856,16 +4858,36 @@ function createInterproc(deps) {
       v.kind === D.V.OPAQUE || v.kind === D.V.TOP ||
       (v.kind === D.V.INTERVAL && (!Number.isFinite(v.lo) || !Number.isFinite(v.hi)))
     ));
+    const isUnboundedRecCell = (objId) => {
+      if (!objId || !state || !state.heap) return false;
+      const c = D.overlayGetRaw(state.heap, objId);
+      if (!c) return false;
+      if (D.cellMeta(c, 'widened') || D.cellMeta(c, 'opaqueSource')) return true;
+      const cw = D.cellMeta(c, 'computedWrite');
+      if (cw && D.disjunctVariants(cw).some(isUnboundedRecArg)) return true;
+      const any = D.cellMeta(c, 'any');
+      if (any && D.disjunctVariants(any).some(isUnboundedRecArg)) return true;
+      if (c.kind === 'Array' && c.fields && c.fields.length) {
+        const lv = c.fields.length;
+        if (lv.kind === D.V.OPAQUE || lv.kind === D.V.TOP ||
+            (lv.kind === D.V.INTERVAL && !Number.isFinite(lv.hi))) {
+          return true;
+        }
+      }
+      return false;
+    };
     const inspectArgForRec = (v) => {
       if (!v) return;
-      if (isUnboundedRecArg(v)) {
+      if (isUnboundedRecArg(v) || (v.kind === D.V.OBJECT && isUnboundedRecCell(v.objId))) {
         hasOpaqueArg = true;
       } else if (v.kind === D.V.CONCRETE) {
         concParts.push(typeof v.value + ':' + String(v.value));
       } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
         for (let vi = 0; vi < v.variants.length; vi++) {
           const vv = v.variants[vi];
-          if (isUnboundedRecArg(vv)) hasOpaqueArg = true;
+          if (isUnboundedRecArg(vv) || (vv && vv.kind === D.V.OBJECT && isUnboundedRecCell(vv.objId))) {
+            hasOpaqueArg = true;
+          }
         }
       }
     };
@@ -5361,7 +5383,7 @@ function createInterproc(deps) {
     const existingRecRoot = findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey);
     const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
     const recursionFrame = {
-      _frameId: ++_recFrameIdSeq,
+      _frameId: (ctx._recFrameIdSeq = (ctx._recFrameIdSeq || 0) + 1),
       funcId: calleeFn.id,
       argsFp: recFp,
       recFp,
@@ -6365,7 +6387,7 @@ function createInterproc(deps) {
       if (svTags.length > 0) entrySameValTag = '|sv=' + svTags.join(',');
     }
     const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
-    const heapTag = heapIdentityTag(calleeInit.heap);
+    const heapTag = heapIdentityTag(ctx, calleeInit.heap);
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
     // semantically identical calls whose inputs accumulated extra audit
     // `assumptionIds` across loop iterations still hit the summary cache; any
@@ -7660,7 +7682,7 @@ function createInterproc(deps) {
                 for (let si = 0; si < state.callStack.length; si++) {
                   const sf = state.callStack[si];
                   if (sf && sf.funcId === fid) {
-                    if (idx >= reqSigs.length || recFrameSig(sf, incRh) !== reqSigs[idx]) {
+                    if (idx >= reqSigs.length || recFrameSig(ctx, sf, incRh) !== reqSigs[idx]) {
                       if (needPassDetail) lastPassFailDetail = 'ancFrameSig:' + fid;
                       return false;
                     }
@@ -10796,7 +10818,7 @@ function createInterproc(deps) {
         if (isPassCacheStore) {
           cacheEntry.passMeta = {
             hitList: passCacheHitList,
-            ancFrameSigs: buildAncFrameSigsMap(state.callStack, calleeCalledFns, calleeRootHeapUsedFns),
+            ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns),
             calledFns: cacheEntry.calledFns,
             siteCtxSuffix: siteFreeEntry ? null : siteContextSuffix(state, true),
             forInKey: activeForInKey,
@@ -12802,6 +12824,11 @@ function createInterproc(deps) {
     if (target.kind === D.V.CLOSURE || target.kind === D.V.BOUND_METHOD || target.boundCall) return 'Function';
     if (target.kind === D.V.KEY_LIST) return 'Array';
     if (target.kind === D.V.OBJECT && target.objId) {
+      if (target.objId === 'builtin:Function.prototype') return 'Function';
+      if (target.objId === 'builtin:Array.prototype') return 'Array';
+      if (target.objId === 'builtin:Number.prototype') return 'Number';
+      if (target.objId === 'builtin:String.prototype') return 'String';
+      if (target.objId === 'builtin:Boolean.prototype') return 'Boolean';
       const c = D.overlayGet(state.heap, target.objId);
       if (!c) return 'Object';
       if (c.kind === 'Proxy') {
@@ -12837,7 +12864,7 @@ function createInterproc(deps) {
       if (c.kind === 'Event') return c.typeName || 'Event';
       return 'Object';
     }
-    if (target.kind === D.V.OPAQUE && target.typeName) {
+    if (target.kind === D.V.OPAQUE && target.typeName && !(target.typeNames && target.typeNames.size > 1)) {
       if (target.typeName === 'String') return 'String';
       if (target.typeName === 'Boolean') return 'Boolean';
       if (target.typeName === 'Number') return 'Number';

@@ -6603,6 +6603,8 @@ function makeCallbackBoundary(filename, trace, assumptions) {
 function createModuleCache() {
   return {
     modules: new Map(),
+    typeDbIds: new WeakMap(),
+    nextTypeDbId: 0,
     external: {
       map: new Map(),
       fnIds: new WeakMap(),
@@ -6611,14 +6613,25 @@ function createModuleCache() {
   };
 }
 
-function computeUnitCacheKey(unit, workingFiles, options, importMap) {
+function getCacheTypeDbId(moduleCache, typeDB) {
+  const db = typeDB || DEFAULT_TYPEDB;
+  let id = moduleCache.typeDbIds.get(db);
+  if (id === undefined) {
+    id = ++moduleCache.nextTypeDbId;
+    moduleCache.typeDbIds.set(db, id);
+  }
+  return id;
+}
+
+function computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || '';
   const esFlag = (unit.order
     ? (!!unit.isEsModuleGroup || explicitSourceType === 'module')
     : (explicitSourceType === 'module')) ? '1' : '0';
   const imKey = importMap ? JSON.stringify(importMap) : '';
-  const parts = [filename, explicitSourceType, esFlag, imKey];
+  const tdbTag = moduleCache ? ('T:' + getCacheTypeDbId(moduleCache, options && options.typeDB)) : '';
+  const parts = [filename, explicitSourceType, esFlag, imKey, tdbTag];
   if (unit.order) {
     parts.push('P:' + unit.order.length);
     for (let i = 0; i < unit.order.length; i++) {
@@ -6634,9 +6647,10 @@ function computeUnitCacheKey(unit, workingFiles, options, importMap) {
   return parts.join('\x01');
 }
 
-// Clear every per-run interprocedural/constructor summary cache on a reused
-// lowered IR module while keeping pure CFG/liveness caches (`_defs`,
-// `_liveAfterPhis`, `_controlRelevant`, `_returnSpec`, …) intact.
+// Clear every per-run interprocedural/constructor summary cache and ctx
+// back-reference on a reused lowered IR module while keeping pure
+// CFG/liveness caches (`_defs`, `_liveAfterPhis`, `_controlRelevant`,
+// `_returnSpec`, …) intact.
 function resetModuleRunCaches(module) {
   if (!module || !Array.isArray(module.functions)) return;
   for (let i = 0; i < module.functions.length; i++) {
@@ -6645,6 +6659,9 @@ function resetModuleRunCaches(module) {
     if (fn._summaryCache) delete fn._summaryCache;
     if (fn._ctorSummaryCache) delete fn._ctorSummaryCache;
     if (fn._hasStructCache) delete fn._hasStructCache;
+    if (fn._usedParamMasks) delete fn._usedParamMasks;
+    if (fn._hasAlphaCache) delete fn._hasAlphaCache;
+    if (fn._defs && fn._defs._ctx) delete fn._defs._ctx;
   }
 }
 
@@ -6758,7 +6775,7 @@ async function analyzeInternal(input, options, moduleCache) {
     let module = null;
     let cacheEntry = null;
     if (moduleCache) {
-      const unitKey = computeUnitCacheKey(unit, workingFiles, options, importMap);
+      const unitKey = computeUnitCacheKey(unit, workingFiles, options, importMap, moduleCache);
       const existing = moduleCache.modules.get(unitKey);
       if (existing && !existing.busy) {
         existing.busy = true;
@@ -6812,7 +6829,7 @@ async function analyzeInternal(input, options, moduleCache) {
     const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
 
     const tWalk0 = profiler ? Date.now() : 0;
-    const releaseCacheEntry = cacheEntry ? () => { cacheEntry.busy = false; } : null;
+    const releaseCacheEntry = cacheEntry ? () => { resetModuleRunCaches(module); cacheEntry.busy = false; } : null;
     const result = await runUnitWalk(filename, trace, assumptions, () =>
       runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded),
       releaseCacheEntry
@@ -30093,7 +30110,7 @@ async function _solveWithUrlProtocolAxioms(inst, formula, timeoutMs, opts) {
     const nextExpr = '(and ' + cur + ' ' + allAx.join(' ') + ')';
     const res = await _solveWithCustomJsOps(inst, { expr: nextExpr, sorts, isBool: true }, timeoutMs, opts);
     if (!res || res.status !== 'sat' || !res.model) {
-      if (hasHrefFixedPoint && res && res.status === 'unsat') {
+      if (hasHrefFixedPoint && res && (res.status === 'unsat' || res.status === 'unknown')) {
         const soundSorts = Object.assign(Object.create(null), formula.sorts || Object.create(null));
         const soundAxioms = buildUrlOpAxioms(entries, 'witness', {
           expr: cur, sorts: soundSorts, omitHrefFixedPoint: true,
@@ -33767,8 +33784,6 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
 
 const _cellCacheFpMemo = new WeakMap();
 const _valueMapHashMemo = new WeakMap();
-const _classChainIds = new WeakMap();
-let _nextClassChainId = 1;
 
 function fnvMixStr1(seed, s) {
   let h = seed >>> 0;
@@ -33843,14 +33858,7 @@ function setsEqualForCache(a, b) {
 
 function classChainCacheTag(cc) {
   if (cc == null) return cc === undefined ? 'u' : 'n';
-  if (typeof cc === 'object') {
-    let id = _classChainIds.get(cc);
-    if (id === undefined) {
-      id = _nextClassChainId++;
-      _classChainIds.set(cc, id);
-    }
-    return 'o' + id;
-  }
+  if (Array.isArray(cc)) return 'a:' + cc.join('\x1f');
   return 'p' + String(cc);
 }
 
@@ -40162,7 +40170,7 @@ function callStackContains(state, frame, outFlags) {
         // productions) carry no new input data and would otherwise explore all
         // K! grammar-rule permutations.
         const sites = frame.nonEmptyArgObjSites || frame.argObjSites;
-        const ancSites = frame.nonEmptyArgObjSites ? ancestorNonEmptyObjSites : ancestorObjSites;
+        const ancSites = ancestorObjSites;
         if (sites) {
           let hasFreshSite = false;
           for (const s of sites) {
@@ -62730,6 +62738,11 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     _joinedSplitMeta: null,
     _ownKeyCellUids: null,
     _ownKeyCellUidSeq: 0,
+    _recFrameIdSeq: 0,
+    _rootHeapIds: new WeakMap(),
+    _rootHeapIdSeq: 0,
+    _heapIdMap: new WeakMap(),
+    _nextHeapId: 1,
     _singletonKeyPatterns: new Map(),
     _accessorSlotKeys: new Set(),
     _accessorSlotKeysWildcard: false,
@@ -77324,16 +77337,13 @@ function findMutualRecHeadForCutoff(callStack, rootRecFrame) {
   return null;
 }
 
-let _recFrameIdSeq = 0;
-
-const _rootHeapIds = new WeakMap();
-let _rootHeapIdSeq = 0;
-function getRootHeapId(h) {
-  if (!h) return 0;
-  let id = _rootHeapIds.get(h);
+function getRootHeapId(ctx, h) {
+  if (!h || !ctx) return 0;
+  if (!ctx._rootHeapIds) ctx._rootHeapIds = new WeakMap();
+  let id = ctx._rootHeapIds.get(h);
   if (id === undefined) {
-    id = ++_rootHeapIdSeq;
-    _rootHeapIds.set(h, id);
+    id = (ctx._rootHeapIdSeq = (ctx._rootHeapIdSeq || 0) + 1);
+    ctx._rootHeapIds.set(h, id);
   }
   return id;
 }
@@ -77382,9 +77392,9 @@ function recFrameBaseSig(sf) {
   return sig;
 }
 
-function recFrameSig(sf, includeRootHeap) {
+function recFrameSig(ctx, sf, includeRootHeap) {
   const base = recFrameBaseSig(sf);
-  return (includeRootHeap && sf.rootHeap) ? (base + '|rh=' + getRootHeapId(sf.rootHeap)) : base;
+  return (includeRootHeap && sf.rootHeap) ? (base + '|rh=' + getRootHeapId(ctx, sf.rootHeap)) : base;
 }
 
 // Static CFG parameter-usage reachability: given incoming arguments for a
@@ -77742,7 +77752,7 @@ function snapshotAncestorRecCutoffs(callStack) {
   return list;
 }
 
-function buildAncFrameSigsMap(callStack, calledFns, rootHeapUsedFns) {
+function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns) {
   const map = new Map();
   if (!callStack || callStack.length === 0 || !calledFns || calledFns.size === 0) return map;
   for (let i = 0; i < callStack.length; i++) {
@@ -77751,7 +77761,7 @@ function buildAncFrameSigsMap(callStack, calledFns, rootHeapUsedFns) {
     const incRh = !!(rootHeapUsedFns && rootHeapUsedFns.has(f.funcId));
     let arr = map.get(f.funcId);
     if (!arr) { arr = []; map.set(f.funcId, arr); }
-    arr.push(recFrameSig(f, incRh));
+    arr.push(recFrameSig(ctx, f, incRh));
   }
   return map;
 }
@@ -80960,37 +80970,42 @@ function createInterproc(deps) {
     };
   }
 
-  function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, includeHeap, effectiveArgs, ignoreAssumptions) {
+  function buildArgsFingerprint(calleeFn, calleeInit, closureCaptures, thisValue, includeHeap, effectiveArgs, ignoreAssumptions, ctx) {
     const fp = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effectiveArgs, ignoreAssumptions).full;
-    return includeHeap ? (fp + '|h=' + heapIdentityTag(calleeInit.heap)) : fp;
+    return includeHeap ? (fp + '|h=' + heapIdentityTag(ctx, calleeInit.heap)) : fp;
   }
 
-  // Assign a stable, process-unique id + in-place mutation epoch to
-  // each heap overlay object. Unfrozen intra-block mutations bump
-  // `o._ver`, so a heap write between two calls in the same basic
-  // block always invalidates the summary cache key.
-  const _heapIdMap = new WeakMap();
-  let _nextHeapId = 1;
-  function heapIdentityTag(heap) {
-    if (!heap) return '0';
+  // Assign a stable, per-run id + in-place mutation epoch to each heap
+  // overlay object. Unfrozen intra-block mutations bump `o._ver`, so a
+  // heap write between two calls in the same basic block always
+  // invalidates the summary cache key.
+  function heapIdentityTag(ctx, heap) {
+    if (!heap || !ctx) return '0';
+    let idMap = ctx._heapIdMap;
+    if (!idMap) { idMap = new WeakMap(); ctx._heapIdMap = idMap; }
+    const nextId = () => {
+      const id = ctx._nextHeapId || 1;
+      ctx._nextHeapId = id + 1;
+      return id;
+    };
     if (heap._trie !== undefined) {
       if (heap._mutable && heap.own && heap.own.size > 0) {
-        let id = _heapIdMap.get(heap);
-        if (id == null) { id = _nextHeapId++; _heapIdMap.set(heap, id); }
+        let id = idMap.get(heap);
+        if (id == null) { id = nextId(); idMap.set(heap, id); }
         return 'm' + id + ':' + (heap._ver || 0);
       }
       const keyObj = heap._trie || heap;
-      let id = _heapIdMap.get(keyObj);
-      if (id == null) { id = _nextHeapId++; _heapIdMap.set(keyObj, id); }
+      let id = idMap.get(keyObj);
+      if (id == null) { id = nextId(); idMap.set(keyObj, id); }
       return id + ':0';
     }
     let o = heap;
     while (o && o.own && o.own.size === 0 && o.parent) o = o.parent;
     if (!o) return '0';
-    let id = _heapIdMap.get(o);
+    let id = idMap.get(o);
     if (id == null) {
-      id = _nextHeapId++;
-      _heapIdMap.set(o, id);
+      id = nextId();
+      idMap.set(o, id);
     }
     return id + ':' + (o._ver || 0);
   }
@@ -81778,16 +81793,36 @@ function createInterproc(deps) {
       v.kind === D.V.OPAQUE || v.kind === D.V.TOP ||
       (v.kind === D.V.INTERVAL && (!Number.isFinite(v.lo) || !Number.isFinite(v.hi)))
     ));
+    const isUnboundedRecCell = (objId) => {
+      if (!objId || !state || !state.heap) return false;
+      const c = D.overlayGetRaw(state.heap, objId);
+      if (!c) return false;
+      if (D.cellMeta(c, 'widened') || D.cellMeta(c, 'opaqueSource')) return true;
+      const cw = D.cellMeta(c, 'computedWrite');
+      if (cw && D.disjunctVariants(cw).some(isUnboundedRecArg)) return true;
+      const any = D.cellMeta(c, 'any');
+      if (any && D.disjunctVariants(any).some(isUnboundedRecArg)) return true;
+      if (c.kind === 'Array' && c.fields && c.fields.length) {
+        const lv = c.fields.length;
+        if (lv.kind === D.V.OPAQUE || lv.kind === D.V.TOP ||
+            (lv.kind === D.V.INTERVAL && !Number.isFinite(lv.hi))) {
+          return true;
+        }
+      }
+      return false;
+    };
     const inspectArgForRec = (v) => {
       if (!v) return;
-      if (isUnboundedRecArg(v)) {
+      if (isUnboundedRecArg(v) || (v.kind === D.V.OBJECT && isUnboundedRecCell(v.objId))) {
         hasOpaqueArg = true;
       } else if (v.kind === D.V.CONCRETE) {
         concParts.push(typeof v.value + ':' + String(v.value));
       } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
         for (let vi = 0; vi < v.variants.length; vi++) {
           const vv = v.variants[vi];
-          if (isUnboundedRecArg(vv)) hasOpaqueArg = true;
+          if (isUnboundedRecArg(vv) || (vv && vv.kind === D.V.OBJECT && isUnboundedRecCell(vv.objId))) {
+            hasOpaqueArg = true;
+          }
         }
       }
     };
@@ -82283,7 +82318,7 @@ function createInterproc(deps) {
     const existingRecRoot = findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey);
     const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
     const recursionFrame = {
-      _frameId: ++_recFrameIdSeq,
+      _frameId: (ctx._recFrameIdSeq = (ctx._recFrameIdSeq || 0) + 1),
       funcId: calleeFn.id,
       argsFp: recFp,
       recFp,
@@ -83287,7 +83322,7 @@ function createInterproc(deps) {
       if (svTags.length > 0) entrySameValTag = '|sv=' + svTags.join(',');
     }
     const pathKey = ctx.currentPath ? ctx.currentPath.expr : '';
-    const heapTag = heapIdentityTag(calleeInit.heap);
+    const heapTag = heapIdentityTag(ctx, calleeInit.heap);
     // Use assumption-ID-free fingerprints (`recFp`) for summary cache lookup so
     // semantically identical calls whose inputs accumulated extra audit
     // `assumptionIds` across loop iterations still hit the summary cache; any
@@ -84582,7 +84617,7 @@ function createInterproc(deps) {
                 for (let si = 0; si < state.callStack.length; si++) {
                   const sf = state.callStack[si];
                   if (sf && sf.funcId === fid) {
-                    if (idx >= reqSigs.length || recFrameSig(sf, incRh) !== reqSigs[idx]) {
+                    if (idx >= reqSigs.length || recFrameSig(ctx, sf, incRh) !== reqSigs[idx]) {
                       if (needPassDetail) lastPassFailDetail = 'ancFrameSig:' + fid;
                       return false;
                     }
@@ -87718,7 +87753,7 @@ function createInterproc(deps) {
         if (isPassCacheStore) {
           cacheEntry.passMeta = {
             hitList: passCacheHitList,
-            ancFrameSigs: buildAncFrameSigsMap(state.callStack, calleeCalledFns, calleeRootHeapUsedFns),
+            ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns),
             calledFns: cacheEntry.calledFns,
             siteCtxSuffix: siteFreeEntry ? null : siteContextSuffix(state, true),
             forInKey: activeForInKey,
@@ -89724,6 +89759,11 @@ function createInterproc(deps) {
     if (target.kind === D.V.CLOSURE || target.kind === D.V.BOUND_METHOD || target.boundCall) return 'Function';
     if (target.kind === D.V.KEY_LIST) return 'Array';
     if (target.kind === D.V.OBJECT && target.objId) {
+      if (target.objId === 'builtin:Function.prototype') return 'Function';
+      if (target.objId === 'builtin:Array.prototype') return 'Array';
+      if (target.objId === 'builtin:Number.prototype') return 'Number';
+      if (target.objId === 'builtin:String.prototype') return 'String';
+      if (target.objId === 'builtin:Boolean.prototype') return 'Boolean';
       const c = D.overlayGet(state.heap, target.objId);
       if (!c) return 'Object';
       if (c.kind === 'Proxy') {
@@ -89759,7 +89799,7 @@ function createInterproc(deps) {
       if (c.kind === 'Event') return c.typeName || 'Event';
       return 'Object';
     }
-    if (target.kind === D.V.OPAQUE && target.typeName) {
+    if (target.kind === D.V.OPAQUE && target.typeName && !(target.typeNames && target.typeNames.size > 1)) {
       if (target.typeName === 'String') return 'String';
       if (target.typeName === 'Boolean') return 'Boolean';
       if (target.typeName === 'Number') return 'Number';
@@ -133484,6 +133524,99 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         if (tag !== null) {
           return (wantEq ? tag === lit : tag !== lit) ? vv : D.bottom();
         }
+        if (vv.kind === D.V.OPAQUE && !vv.domCell && vv.typeNames && vv.typeNames.size > 1) {
+          const tagOfTypeName = (tn) => {
+            if (tn === 'String') {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:String.prototype'))))
+                ? '[object String]' : null;
+            }
+            if (tn === 'Number') {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Number.prototype'))))
+                ? '[object Number]' : null;
+            }
+            if (tn === 'Boolean') {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Boolean.prototype'))))
+                ? '[object Boolean]' : null;
+            }
+            if (!opaqueTagClean) return null;
+            if (tn === 'Function' || isGlobalCtorTypeName(tn) ||
+                (ctx && ctx.typeDB && ctx.typeDB.types && ctx.typeDB.types[tn] &&
+                 (ctx.typeDB.types[tn].call || ctx.typeDB.types[tn].construct))) {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Function.prototype'))))
+                ? '[object Function]' : null;
+            }
+            if (tn === 'Array') return arrTagClean ? '[object Array]' : null;
+            if (tn === 'RegExp') return '[object RegExp]';
+            if (tn === 'Date') return '[object Date]';
+            if (tn === 'Map') return '[object Map]';
+            if (tn === 'Set') return '[object Set]';
+            return null;
+          };
+          const mkSub = (tn, tns, setNotArray) => {
+            const copy = Object.assign({}, vv, { typeName: tn });
+            if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+            if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+            if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+            if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
+            if (setNotArray) copy.notArray = true;
+            const base = Object.freeze(copy);
+            return (tns && tns.length > 1) ? D.withTypeNames(base, tns) : base;
+          };
+          let anyChanged = false;
+          let keepPlainObj = false;
+          let keepPlainObjNotArr = !!vv.notArray;
+          let keepArr = false;
+          const keptOther = [];
+          for (const tn of vv.typeNames) {
+            if (tn === 'Object' && (vv.jsonDecoded || vv.jsonOrProto) && opaqueTagClean) {
+              if (wantEq && lit === '[object Object]' && arrTagClean) {
+                keepPlainObj = true;
+                keepPlainObjNotArr = true;
+                if (!vv.notArray) anyChanged = true;
+                continue;
+              }
+              if (wantEq && lit === '[object Array]' && arrTagClean) {
+                if (!vv.notArray) keepArr = true;
+                anyChanged = true;
+                continue;
+              }
+              if (!wantEq && lit === '[object Array]' && arrTagClean) {
+                keepPlainObj = true;
+                keepPlainObjNotArr = true;
+                if (!vv.notArray) anyChanged = true;
+                continue;
+              }
+              if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
+                  !(ctx && ctx._opaqueMetaMutated)) {
+                if (!vv.notArray) keepArr = true;
+                anyChanged = true;
+                continue;
+              }
+              keepPlainObj = true;
+              continue;
+            }
+            const t = tagOfTypeName(tn);
+            if (t !== null) {
+              if (wantEq ? (t === lit) : (t !== lit)) {
+                if (tn === 'Array') keepArr = true;
+                else keptOther.push(tn);
+              } else {
+                anyChanged = true;
+              }
+            } else {
+              keptOther.push(tn);
+            }
+          }
+          if (anyChanged) {
+            const parts = [];
+            if (keepPlainObj) parts.push(mkSub('Object', null, keepPlainObjNotArr));
+            if (keepArr) parts.push(mkSub('Array', null, false));
+            if (keptOther.length > 0) parts.push(mkSub(keptOther[0], keptOther, false));
+            if (parts.length === 0) return D.bottom();
+            return parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance);
+          }
+          return vv;
+        }
         // ECMA-262 §20.1.3.6: when no own or built-in @@toStringTag overrides
         // the default tag, an Array always yields "[object Array]", and among
         // JSON (+ proto) values only a non-Array plain Object yields "[object Object]".
@@ -133505,76 +133638,52 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
             if (vv._via && vv._via.length > 0) nv = D.withVia(nv, vv._via);
             return nv;
           };
-          if (!(vv.typeNames && vv.typeNames.size > 1)) {
-            if (wantEq && lit === '[object Object]' && arrTagClean) {
-              if (vv.typeName === 'Object' && !vv.notArray) {
+          if (wantEq && lit === '[object Object]' && arrTagClean) {
+            if (vv.typeName === 'Object' && !vv.notArray) {
+              return Object.freeze(Object.assign({}, vv, { notArray: true }));
+            }
+            if (!vv.typeName) {
+              if (primTagsClean(!!vv.jsonOrProto)) {
+                const copy = Object.assign({}, vv, { typeName: 'Object', notArray: true });
+                if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+                if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+                if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
+                return Object.freeze(copy);
+              }
+              if (!vv.notArray) {
                 return Object.freeze(Object.assign({}, vv, { notArray: true }));
               }
-              if (!vv.typeName) {
-                if (primTagsClean(!!vv.jsonOrProto)) {
-                  const copy = Object.assign({}, vv, { typeName: 'Object', notArray: true });
-                  if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
-                  if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
-                  if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
-                  return Object.freeze(copy);
-                }
-                if (!vv.notArray) {
-                  return Object.freeze(Object.assign({}, vv, { notArray: true }));
-                }
-              }
-            } else if (wantEq && lit === '[object Array]' && arrTagClean && primTagsClean(!!vv.jsonOrProto)) {
-              if (vv.notArray) return D.bottom();
-              if (!vv.typeName || vv.typeName === 'Object') {
-                return mkTypedJson('Array', null);
-              }
-            } else if (!wantEq && lit === '[object Array]' && arrTagClean) {
-              if ((!vv.typeName || vv.typeName === 'Object') && !vv.notArray) {
-                return Object.freeze(Object.assign({}, vv, { notArray: true }));
-              }
-            } else if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
-                       !(ctx && ctx._opaqueMetaMutated)) {
-              // ECMA-262 §25.5.1 + §20.1.3.6: a reviver-free JSON.parse plain Object
-              // has [[Prototype]] = Object.prototype and no Symbol.toStringTag, so
-              // Object.prototype.toString.call(v) !== "[object Object]" excludes plain
-              // Object, leaving only Array / String / Number / Boolean / null.
-              if (vv.typeName === 'Object') {
-                return vv.notArray ? D.bottom() : mkTypedJson('Array', null);
-              }
-              if (!vv.typeName) {
-                if (vv.objectOrNull) {
-                  const parts = [];
-                  if (!vv.notArray) parts.push(mkTypedJson('Array', null));
-                  if (!vv.notNull) parts.push(mkNullJson());
-                  return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
-                }
+            }
+          } else if (wantEq && lit === '[object Array]' && arrTagClean && primTagsClean(!!vv.jsonOrProto)) {
+            if (vv.notArray) return D.bottom();
+            if (!vv.typeName || vv.typeName === 'Object') {
+              return mkTypedJson('Array', null);
+            }
+          } else if (!wantEq && lit === '[object Array]' && arrTagClean) {
+            if ((!vv.typeName || vv.typeName === 'Object') && !vv.notArray) {
+              return Object.freeze(Object.assign({}, vv, { notArray: true }));
+            }
+          } else if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
+                     !(ctx && ctx._opaqueMetaMutated)) {
+            // ECMA-262 §25.5.1 + §20.1.3.6: a reviver-free JSON.parse plain Object
+            // has [[Prototype]] = Object.prototype and no Symbol.toStringTag, so
+            // Object.prototype.toString.call(v) !== "[object Object]" excludes plain
+            // Object, leaving only Array / String / Number / Boolean / null.
+            if (vv.typeName === 'Object') {
+              return vv.notArray ? D.bottom() : mkTypedJson('Array', null);
+            }
+            if (!vv.typeName) {
+              if (vv.objectOrNull) {
                 const parts = [];
                 if (!vv.notArray) parts.push(mkTypedJson('Array', null));
-                parts.push(mkTypedJson('String', ['String', 'Number', 'Boolean']));
                 if (!vv.notNull) parts.push(mkNullJson());
-                return parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance);
-              }
-            }
-          } else {
-            if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
-                !(ctx && ctx._opaqueMetaMutated) && vv.typeNames.has('Object')) {
-              const prims = [];
-              let hasArr = !vv.notArray;
-              for (const tn of vv.typeNames) {
-                if (tn === 'Object') continue;
-                if (tn === 'Array') { hasArr = true; continue; }
-                prims.push(tn);
+                return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
               }
               const parts = [];
-              if (hasArr) parts.push(mkTypedJson('Array', null));
-              if (prims.length > 0) parts.push(mkTypedJson(prims[0], prims));
-              return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
-            }
-            if (!wantEq && lit === '[object Array]' && arrTagClean && vv.typeNames.has('Array')) {
-              const kept = [];
-              for (const tn of vv.typeNames) if (tn !== 'Array') kept.push(tn);
-              if (kept.length === 0) return D.bottom();
-              const res = mkTypedJson(kept[0], kept);
-              return kept.indexOf('Object') !== -1 ? Object.freeze(Object.assign({}, res, { notArray: true })) : res;
+              if (!vv.notArray) parts.push(mkTypedJson('Array', null));
+              parts.push(mkTypedJson('String', ['String', 'Number', 'Boolean']));
+              if (!vv.notNull) parts.push(mkNullJson());
+              return parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance);
             }
           }
         }

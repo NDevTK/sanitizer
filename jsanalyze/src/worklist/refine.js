@@ -5982,6 +5982,99 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
         if (tag !== null) {
           return (wantEq ? tag === lit : tag !== lit) ? vv : D.bottom();
         }
+        if (vv.kind === D.V.OPAQUE && !vv.domCell && vv.typeNames && vv.typeNames.size > 1) {
+          const tagOfTypeName = (tn) => {
+            if (tn === 'String') {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:String.prototype'))))
+                ? '[object String]' : null;
+            }
+            if (tn === 'Number') {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Number.prototype'))))
+                ? '[object Number]' : null;
+            }
+            if (tn === 'Boolean') {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Boolean.prototype'))))
+                ? '[object Boolean]' : null;
+            }
+            if (!opaqueTagClean) return null;
+            if (tn === 'Function' || isGlobalCtorTypeName(tn) ||
+                (ctx && ctx.typeDB && ctx.typeDB.types && ctx.typeDB.types[tn] &&
+                 (ctx.typeDB.types[tn].call || ctx.typeDB.types[tn].construct))) {
+              return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:Function.prototype'))))
+                ? '[object Function]' : null;
+            }
+            if (tn === 'Array') return arrTagClean ? '[object Array]' : null;
+            if (tn === 'RegExp') return '[object RegExp]';
+            if (tn === 'Date') return '[object Date]';
+            if (tn === 'Map') return '[object Map]';
+            if (tn === 'Set') return '[object Set]';
+            return null;
+          };
+          const mkSub = (tn, tns, setNotArray) => {
+            const copy = Object.assign({}, vv, { typeName: tn });
+            if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+            if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+            if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+            if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
+            if (setNotArray) copy.notArray = true;
+            const base = Object.freeze(copy);
+            return (tns && tns.length > 1) ? D.withTypeNames(base, tns) : base;
+          };
+          let anyChanged = false;
+          let keepPlainObj = false;
+          let keepPlainObjNotArr = !!vv.notArray;
+          let keepArr = false;
+          const keptOther = [];
+          for (const tn of vv.typeNames) {
+            if (tn === 'Object' && (vv.jsonDecoded || vv.jsonOrProto) && opaqueTagClean) {
+              if (wantEq && lit === '[object Object]' && arrTagClean) {
+                keepPlainObj = true;
+                keepPlainObjNotArr = true;
+                if (!vv.notArray) anyChanged = true;
+                continue;
+              }
+              if (wantEq && lit === '[object Array]' && arrTagClean) {
+                if (!vv.notArray) keepArr = true;
+                anyChanged = true;
+                continue;
+              }
+              if (!wantEq && lit === '[object Array]' && arrTagClean) {
+                keepPlainObj = true;
+                keepPlainObjNotArr = true;
+                if (!vv.notArray) anyChanged = true;
+                continue;
+              }
+              if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
+                  !(ctx && ctx._opaqueMetaMutated)) {
+                if (!vv.notArray) keepArr = true;
+                anyChanged = true;
+                continue;
+              }
+              keepPlainObj = true;
+              continue;
+            }
+            const t = tagOfTypeName(tn);
+            if (t !== null) {
+              if (wantEq ? (t === lit) : (t !== lit)) {
+                if (tn === 'Array') keepArr = true;
+                else keptOther.push(tn);
+              } else {
+                anyChanged = true;
+              }
+            } else {
+              keptOther.push(tn);
+            }
+          }
+          if (anyChanged) {
+            const parts = [];
+            if (keepPlainObj) parts.push(mkSub('Object', null, keepPlainObjNotArr));
+            if (keepArr) parts.push(mkSub('Array', null, false));
+            if (keptOther.length > 0) parts.push(mkSub(keptOther[0], keptOther, false));
+            if (parts.length === 0) return D.bottom();
+            return parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance);
+          }
+          return vv;
+        }
         // ECMA-262 §20.1.3.6: when no own or built-in @@toStringTag overrides
         // the default tag, an Array always yields "[object Array]", and among
         // JSON (+ proto) values only a non-Array plain Object yields "[object Object]".
@@ -6003,76 +6096,52 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
             if (vv._via && vv._via.length > 0) nv = D.withVia(nv, vv._via);
             return nv;
           };
-          if (!(vv.typeNames && vv.typeNames.size > 1)) {
-            if (wantEq && lit === '[object Object]' && arrTagClean) {
-              if (vv.typeName === 'Object' && !vv.notArray) {
+          if (wantEq && lit === '[object Object]' && arrTagClean) {
+            if (vv.typeName === 'Object' && !vv.notArray) {
+              return Object.freeze(Object.assign({}, vv, { notArray: true }));
+            }
+            if (!vv.typeName) {
+              if (primTagsClean(!!vv.jsonOrProto)) {
+                const copy = Object.assign({}, vv, { typeName: 'Object', notArray: true });
+                if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+                if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+                if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
+                return Object.freeze(copy);
+              }
+              if (!vv.notArray) {
                 return Object.freeze(Object.assign({}, vv, { notArray: true }));
               }
-              if (!vv.typeName) {
-                if (primTagsClean(!!vv.jsonOrProto)) {
-                  const copy = Object.assign({}, vv, { typeName: 'Object', notArray: true });
-                  if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
-                  if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
-                  if (Object.prototype.hasOwnProperty.call(copy, 'typeNames')) delete copy.typeNames;
-                  return Object.freeze(copy);
-                }
-                if (!vv.notArray) {
-                  return Object.freeze(Object.assign({}, vv, { notArray: true }));
-                }
-              }
-            } else if (wantEq && lit === '[object Array]' && arrTagClean && primTagsClean(!!vv.jsonOrProto)) {
-              if (vv.notArray) return D.bottom();
-              if (!vv.typeName || vv.typeName === 'Object') {
-                return mkTypedJson('Array', null);
-              }
-            } else if (!wantEq && lit === '[object Array]' && arrTagClean) {
-              if ((!vv.typeName || vv.typeName === 'Object') && !vv.notArray) {
-                return Object.freeze(Object.assign({}, vv, { notArray: true }));
-              }
-            } else if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
-                       !(ctx && ctx._opaqueMetaMutated)) {
-              // ECMA-262 §25.5.1 + §20.1.3.6: a reviver-free JSON.parse plain Object
-              // has [[Prototype]] = Object.prototype and no Symbol.toStringTag, so
-              // Object.prototype.toString.call(v) !== "[object Object]" excludes plain
-              // Object, leaving only Array / String / Number / Boolean / null.
-              if (vv.typeName === 'Object') {
-                return vv.notArray ? D.bottom() : mkTypedJson('Array', null);
-              }
-              if (!vv.typeName) {
-                if (vv.objectOrNull) {
-                  const parts = [];
-                  if (!vv.notArray) parts.push(mkTypedJson('Array', null));
-                  if (!vv.notNull) parts.push(mkNullJson());
-                  return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
-                }
+            }
+          } else if (wantEq && lit === '[object Array]' && arrTagClean && primTagsClean(!!vv.jsonOrProto)) {
+            if (vv.notArray) return D.bottom();
+            if (!vv.typeName || vv.typeName === 'Object') {
+              return mkTypedJson('Array', null);
+            }
+          } else if (!wantEq && lit === '[object Array]' && arrTagClean) {
+            if ((!vv.typeName || vv.typeName === 'Object') && !vv.notArray) {
+              return Object.freeze(Object.assign({}, vv, { notArray: true }));
+            }
+          } else if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
+                     !(ctx && ctx._opaqueMetaMutated)) {
+            // ECMA-262 §25.5.1 + §20.1.3.6: a reviver-free JSON.parse plain Object
+            // has [[Prototype]] = Object.prototype and no Symbol.toStringTag, so
+            // Object.prototype.toString.call(v) !== "[object Object]" excludes plain
+            // Object, leaving only Array / String / Number / Boolean / null.
+            if (vv.typeName === 'Object') {
+              return vv.notArray ? D.bottom() : mkTypedJson('Array', null);
+            }
+            if (!vv.typeName) {
+              if (vv.objectOrNull) {
                 const parts = [];
                 if (!vv.notArray) parts.push(mkTypedJson('Array', null));
-                parts.push(mkTypedJson('String', ['String', 'Number', 'Boolean']));
                 if (!vv.notNull) parts.push(mkNullJson());
-                return parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance);
-              }
-            }
-          } else {
-            if (!wantEq && lit === '[object Object]' && vv.jsonDecoded && objTagClean &&
-                !(ctx && ctx._opaqueMetaMutated) && vv.typeNames.has('Object')) {
-              const prims = [];
-              let hasArr = !vv.notArray;
-              for (const tn of vv.typeNames) {
-                if (tn === 'Object') continue;
-                if (tn === 'Array') { hasArr = true; continue; }
-                prims.push(tn);
+                return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
               }
               const parts = [];
-              if (hasArr) parts.push(mkTypedJson('Array', null));
-              if (prims.length > 0) parts.push(mkTypedJson(prims[0], prims));
-              return parts.length === 0 ? D.bottom() : (parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance));
-            }
-            if (!wantEq && lit === '[object Array]' && arrTagClean && vv.typeNames.has('Array')) {
-              const kept = [];
-              for (const tn of vv.typeNames) if (tn !== 'Array') kept.push(tn);
-              if (kept.length === 0) return D.bottom();
-              const res = mkTypedJson(kept[0], kept);
-              return kept.indexOf('Object') !== -1 ? Object.freeze(Object.assign({}, res, { notArray: true })) : res;
+              if (!vv.notArray) parts.push(mkTypedJson('Array', null));
+              parts.push(mkTypedJson('String', ['String', 'Number', 'Boolean']));
+              if (!vv.notNull) parts.push(mkNullJson());
+              return parts.length === 1 ? parts[0] : D.disjunct(parts, vv.provenance);
             }
           }
         }

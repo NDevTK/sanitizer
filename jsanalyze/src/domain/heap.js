@@ -1135,8 +1135,6 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
 
 const _cellCacheFpMemo = new WeakMap();
 const _valueMapHashMemo = new WeakMap();
-const _classChainIds = new WeakMap();
-let _nextClassChainId = 1;
 
 function fnvMixStr1(seed, s) {
   let h = seed >>> 0;
@@ -1211,14 +1209,7 @@ function setsEqualForCache(a, b) {
 
 function classChainCacheTag(cc) {
   if (cc == null) return cc === undefined ? 'u' : 'n';
-  if (typeof cc === 'object') {
-    let id = _classChainIds.get(cc);
-    if (id === undefined) {
-      id = _nextClassChainId++;
-      _classChainIds.set(cc, id);
-    }
-    return 'o' + id;
-  }
+  if (Array.isArray(cc)) return 'a:' + cc.join('\x1f');
   return 'p' + String(cc);
 }
 

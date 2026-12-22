@@ -2089,7 +2089,7 @@ function callStackContains(state, frame, outFlags) {
         // productions) carry no new input data and would otherwise explore all
         // K! grammar-rule permutations.
         const sites = frame.nonEmptyArgObjSites || frame.argObjSites;
-        const ancSites = frame.nonEmptyArgObjSites ? ancestorNonEmptyObjSites : ancestorObjSites;
+        const ancSites = ancestorObjSites;
         if (sites) {
           let hasFreshSite = false;
           for (const s of sites) {
