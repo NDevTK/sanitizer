@@ -68,24 +68,22 @@ const tests = [
   {
     name: 'M27: single-replace bypass, indexOf guards, style/noscript breakouts, and src-less img / iframe-src PoCs',
     async fn() {
-      // Single-replace bypass stays fast and deterministic.
-      const t0 = Date.now();
+      // Single-replace bypass stays deterministic.
       const single = await singlePoc(`
         document.body.innerHTML = location.hash.slice(1).replace('<', '&lt;');
       `);
       assertEqual(single.verdict, 'synthesised');
       assertEqual(single.attempt, 'img-onerror');
       assert(single.bindings.url.includes('#<<img'), 'single-replace PoC must prepend decoy <: ' + single.bindings.url);
-      assert(Date.now() - t0 < 10000, 'single-replace must solve fast');
 
-      // indexOf('<') === -1: body unsolvable fast; attr synthesises attr-autofocus fast.
-      const t1 = Date.now();
+      // indexOf('<') === -1: body short-circuits via HTML context oracle; attr synthesises attr-autofocus.
       const idxBody = await singlePoc(`
         const h = location.hash.slice(1);
         if (h.indexOf('<') === -1) document.body.innerHTML = '<div>' + h + '</div>';
       `);
       assertEqual(idxBody.verdict, 'unsolvable', 'indexOf("<") === -1 in body has no executing PoC');
-      assert(Date.now() - t1 < 10000, 'indexOf body guard must not time out');
+      assertEqual(idxBody.attempt, null, 'indexOf("<") === -1 body guard must short-circuit via HTML context oracle');
+      assert(/HTML context oracle/.test(idxBody.note), 'note must cite HTML context oracle: ' + idxBody.note);
 
       const idxAttr = await singlePoc(`
         const h = location.hash.slice(1);

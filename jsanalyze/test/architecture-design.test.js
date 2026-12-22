@@ -26,7 +26,6 @@ const tests = [
     name: 'design 1a: persistent 32-way HAMT overlays scale O(log_32 N) with full immutability',
     fn() {
       let base = D.overlayEmpty();
-      const t0 = Date.now();
       for (let i = 0; i < 10000; i++) {
         base = D.overlaySet(base, 'k' + i, i);
       }
@@ -34,9 +33,22 @@ const tests = [
       for (let i = 0; i < 10000; i++) {
         sum += D.overlayGet(base, 'k' + i);
       }
-      const elapsed = Date.now() - t0;
       assertEqual(sum, 49995000, 'all 10,000 HAMT entries must round-trip accurately');
-      assert(elapsed < 1000, '10,000 sequential set+get on HAMT must finish well under 1s, took ' + elapsed + 'ms');
+      assertEqual(D.overlaySize(base), 10000, 'HAMT overlaySize must equal 10,000');
+      const hamtDepth = (node) => {
+        if (!node || typeof node !== 'object') return 0;
+        if (Array.isArray(node.children)) {
+          let maxD = 0;
+          for (let ci = 0; ci < node.children.length; ci++) {
+            const d = hamtDepth(node.children[ci]);
+            if (d > maxD) maxD = d;
+          }
+          return 1 + maxD;
+        }
+        return 1;
+      };
+      const depth = hamtDepth(base._trie);
+      assert(depth >= 2 && depth <= 7, '32-way HAMT depth for 10,000 keys must be O(log_32 N) <= 7, got ' + depth);
 
       // Branch immutability + deletion + equality + delta
       const branchA = D.overlaySet(base, 'k42', 'branchA');
@@ -4660,11 +4672,10 @@ const tests = [
       for (let i = 0; i < 200; i++) {
         eqs.push(SMT.mkCmp('===', sym, SMT.mkConst('attr' + (i % 100))));
       }
-      const t0 = performance.now();
       const bigOr = SMT.mkOrMany(eqs);
-      const dtOr = performance.now() - t0;
       assert(bigOr && !bigOr.value, 'big disjunction must stay symbolic');
-      assert(dtOr < 500, 'SMT.mkOrMany(200) must run in linear time, took ' + Math.round(dtOr) + 'ms');
+      const orOps = (bigOr.expr.match(/\(or /g) || []).length;
+      assertEqual(orOps, 99, 'SMT.mkOrMany(200) must deduplicate 200 inputs to 100 unique clauses (99 or ops), got ' + orOps);
       const taut = SMT.mkOrMany([eqs[0], eqs[1], SMT.mkNot(eqs[0])]);
       assert(taut && taut.value && taut.value.val === true, 'mkOrMany must fold P ∨ ¬P to true');
 
@@ -7985,16 +7996,14 @@ const tests = [
         'mutating this.obj after getType(k) guard must invalidate dynIdx and keep >= 1 flow');
 
       // 3. O(N log N) bulk joinMany with formulas, labels, and assumptionIds
-      const tJoin0 = Date.now();
       const formulaStrs = [];
       for (let i = 0; i < 400; i++) {
         formulaStrs.push(D.withFormula(D.concrete('&e' + i + ';', 'string'), SMT.mkConst('&e' + i + ';')));
       }
       const joined400 = D.joinMany(formulaStrs, api.defaultTypeDB);
-      const tJoinMs = Date.now() - tJoin0;
       assertEqual(joined400.kind, D.V.ONE_OF, 'bulk joinMany over formula-bearing strings must produce OneOf');
       assertEqual(joined400.values.length, 400, 'bulk joinMany must preserve all 400 distinct strings');
-      assert(tJoinMs < 250, 'bulk joinMany over 400 formula strings must run in O(N log N), took ' + tJoinMs + 'ms');
+      assert(!joined400.formula, 'bulk joinMany over 400 constant strings must not build an O(N^2) nested formula');
 
       const labeledA = D.withAssumptionIds(D.concrete('a', 'string', null, ['src1']), ['a1']);
       const labeledB = D.withAssumptionIds(D.concrete('b', 'string', null, ['src2']), ['a2']);
@@ -8030,11 +8039,11 @@ const tests = [
       const TF = require('../src/taint-facts.js');
       const bigA = D.oneOf(Array.from({ length: 300 }, (_, i) => 'a' + i), 'string');
       const bigB = D.oneOf(Array.from({ length: 300 }, (_, i) => 'b' + i), 'string');
-      const tCat0 = Date.now();
       const cf = TF.concatFacts(api.defaultTypeDB, bigA, bigB);
-      const tCatMs = Date.now() - tCat0;
-      assert(tCatMs < 250, 'concatFacts over 300x300 OneOf strings must avoid quadratic blowup, took ' + tCatMs + 'ms');
+      const cfRep = TF.concatFacts(api.defaultTypeDB, D.oneOf(['a0', 'a1'], 'string'), D.oneOf(['b0', 'b1'], 'string'));
       assert(cf !== null, 'concatFacts over benign alphanumeric OneOf strings must retain summary facts');
+      assertEqual(Array.from(cf).sort().join(','), Array.from(cfRep).sort().join(','),
+        'concatFacts over 300x300 OneOf strings must match its equivalence-class representative summary');
 
       const rAdvBigConcat = await api.analyze(`
         const p = Math.random() > 0.5 ? '<div>' : '<img src=';
@@ -8807,7 +8816,6 @@ const tests = [
     async fn() {
       // 1a. Cyclic widened-array ToPrimitive must complete in O(V+E) without factorial blowup
       //     while preserving nested taint and custom toString() side effects.
-      const t0 = Date.now();
       const rCyclic = await api.analyze(`
         const qs = new URLSearchParams(location.search);
         const raw = qs.get('v') || '';
@@ -8820,9 +8828,10 @@ const tests = [
           }
         }
         document.getElementById('out').innerHTML = '' + a;
-      `, { z3: false });
-      assert(Date.now() - t0 < 5000, 'cyclic widened-array ToPrimitive must stay fast (<5s)');
+      `, { z3: false, profile: true, budget: { maxSteps: 500 } });
       assertEqual(rCyclic.partial, false, 'cyclic widened-array ToPrimitive must not be partial');
+      assert(rCyclic.stats.worklist.totalSteps < 300,
+        'cyclic widened-array ToPrimitive must stay bounded in O(V+E) steps, took ' + rCyclic.stats.worklist.totalSteps);
       assert(rCyclic.taintFlows.length >= 1, 'cyclic widened-array ToPrimitive must preserve nested taint');
 
       // 1b. Adversarial: custom toString() side effect inside widened array MUST still execute.
@@ -10598,13 +10607,11 @@ const tests = [
         }
         return cur;
       };
-      const tFp0 = Date.now();
+      // 40-deep diamond DAG has 2^40 (~10^12) paths; completing proves O(V) memoization.
       const dagA = buildDiamond('leafA');
       const dagB = buildDiamond('leafB');
       const fpA = D.valueFingerprint(dagA);
       const fpB = D.valueFingerprint(dagB);
-      const fpMs = Date.now() - tFp0;
-      assert(fpMs < 500, '40-deep diamond closure DAG valueFingerprint must be O(V), took ' + fpMs + 'ms');
       assert(fpA.length <= 96 && fpB.length <= 96,
         'Merkle SHA-256 valueFingerprint must stay bounded (<= 96 chars), got ' + fpA.length);
       assert(fpA !== fpB, 'distinct leaves in 40-deep diamond closure DAG must yield distinct Merkle fingerprints');

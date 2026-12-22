@@ -62,14 +62,14 @@ const tests = [
           label + ' concrete JS must parse and call alert(1): ' + concrete);
       }
 
-      // Proper backslash-before-quote escaper must prove unsolvable in milliseconds.
-      const t0 = Date.now();
+      // Proper backslash-before-quote escaper must short-circuit via JS context oracle.
       const { poc: safePoc } = await singlePoc(
         `const h = location.hash.slice(1).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"'); eval('var s = "' + h + '";');`
       );
       assertEqual(safePoc.verdict, 'unsolvable', 'proper \\\\ then " escaper has no executing PoC');
+      assertEqual(safePoc.attempt, null, 'JS context oracle must short-circuit before Z3 attempts');
+      assertEqual(safePoc.witness, null, 'unsolvable JS escaper must carry no witness');
       assert(/JS context oracle/.test(safePoc.note), 'note must cite JS context oracle: ' + safePoc.note);
-      assert(Date.now() - t0 < 5000, 'proper escaper must short-circuit without Z3 timeouts');
     },
   },
 

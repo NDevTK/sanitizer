@@ -150,13 +150,12 @@ const tests = [
       // With back-edge widening the per-iteration variants
       // collapse into a single widening variant and the loop
       // converges in a few milliseconds.
-      const start = Date.now();
       const t = await analyze(
         'var x = 0; while (x < 1000) { x = x + 1; }',
-        { typeDB: TDB });
-      const elapsed = Date.now() - start;
+        { typeDB: TDB, profile: true, budget: { maxSteps: 100 } });
       assertEqual(t.partial, false);
-      assert(elapsed < 2000, '1000-iter loop must converge in <2s, took ' + elapsed + 'ms');
+      assert(t.stats.worklist.totalSteps < 50,
+        '1000-iter loop must widen and converge in O(1) steps, took ' + t.stats.worklist.totalSteps);
     },
   },
   {

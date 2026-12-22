@@ -145,11 +145,15 @@ const tests = [
         function b(x) { var tmp2 = {}; a(x); }
         a(false);
       `;
-      const t0 = Date.now();
-      const tr = await analyze(ifs.join('\n') + '\n' + fallbacks.join('\n') + '\n' + loops + '\n' + mutRec);
-      const elapsed = Date.now() - t0;
-      assert(elapsed < 5000, 'scalability stress program must finish well under 5s, took ' + elapsed + 'ms');
+      const tr = await analyze(
+        ifs.join('\n') + '\n' + fallbacks.join('\n') + '\n' + loops + '\n' + mutRec,
+        { profile: true, budget: { maxSteps: 1000 } }
+      );
       assertEqual(tr.partial, false, 'analysis completed without partial flag');
+      assert(tr.stats.worklist.totalSteps < 500,
+        'scalability stress program must converge linearly (steps=' + tr.stats.worklist.totalSteps + ')');
+      assert(tr.stats.worklist.maxVariantsAtBlock <= 8,
+        'sequential guards and fallbacks must merge without exponential variant blowup (maxVariants=' + tr.stats.worklist.maxVariantsAtBlock + ')');
 
       // B4 cross-variable correlation must remain 100% intact!
       const b4 = `

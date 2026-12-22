@@ -70,15 +70,14 @@ const tests = [
   {
     name: 'M26: body-context escapers no longer produce false attribute-breakout PoCs (and finish fast)',
     async fn() {
-      const t0 = Date.now();
       const p = await poc(`
         const h = location.hash.slice(1);
         document.body.innerHTML = '<div>' + h.replace(/</g, '&lt;') + '</div>';
       `);
-      const dt = Date.now() - t0;
       assertEqual(p.verdict, 'unsolvable', 'escaped body text has no executing PoC');
-      assert(/HTML context/.test(p.note), 'note must cite HTML context oracle: ' + p.note);
-      assert(dt < 15000, 'escaper PoC search must not burn Z3 timeouts (took ' + dt + 'ms)');
+      assertEqual(p.attempt, null, 'HTML context oracle must short-circuit before trying any Z3 payload attempt');
+      assertEqual(p.witness, null, 'unsolvable escaper must carry no witness');
+      assert(/HTML context oracle/.test(p.note), 'note must cite HTML context oracle: ' + p.note);
     },
   },
   {

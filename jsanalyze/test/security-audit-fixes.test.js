@@ -388,10 +388,9 @@ const tests = [
       assert(t2.taintFlows.length >= 1, 'HTMLElement || HTMLScriptElement must keep script.src sink');
 
       // 2.2: Set.add in loop terminates quickly
-      const t0 = Date.now();
-      const t3 = await analyze('const s = new Set(); while (window.innerWidth > 10) { s.add(1); } document.body.innerHTML = location.hash;');
-      assert(Date.now() - t0 < 3000, 'Set.add loop must terminate rapidly');
+      const t3 = await analyze('const s = new Set(); while (window.innerWidth > 10) { s.add(1); } document.body.innerHTML = location.hash;', { profile: true, budget: { maxSteps: 100 } });
       assertEqual(t3.partial, false);
+      assert(t3.stats.worklist.totalSteps < 50, 'Set.add loop must converge in O(1) steps, took ' + t3.stats.worklist.totalSteps);
       assert(t3.taintFlows.length >= 1);
 
       // 2.3: Interval + NaN must not crash worklist
@@ -404,9 +403,9 @@ const tests = [
       for (let i = 0; i < 20; i++) lines.push('let x' + i + ' = window.innerWidth > ' + i + ' ? "a" : "b";');
       lines.push('let s = ' + Array.from({ length: 20 }, (_, i) => 'x' + i).join(' + ') + ';');
       lines.push('document.body.innerHTML = s + location.hash;');
-      const tStart = Date.now();
-      const t5 = await analyze(lines.join('\n'));
-      assert(Date.now() - tStart < 3000, '20 chained ternaries must terminate rapidly');
+      const t5 = await analyze(lines.join('\n'), { profile: true, budget: { maxSteps: 500 } });
+      assertEqual(t5.partial, false, '20 chained ternaries must complete within step budget');
+      assert(t5.stats.worklist.totalSteps < 200, '20 chained ternaries must converge linearly, took ' + t5.stats.worklist.totalSteps + ' steps');
       assert(t5.assumptions.some(a => /ONEOF_PRODUCT_LIMIT/.test(a.details)), 'ONEOF_PRODUCT_LIMIT assumption raised');
       assert(t5.taintFlows.length >= 1);
 

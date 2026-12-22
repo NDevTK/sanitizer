@@ -128,13 +128,12 @@ const tests = [
   {
     name: 'accept: default → loop-widening fires and loops converge fast',
     fn: async () => {
-      const start = Date.now();
       const t = await analyze(
         'var x = 0; while (x < 100) { x = x + 1; }',
-        { typeDB: TDB });
-      const elapsed = Date.now() - start;
+        { typeDB: TDB, profile: true, budget: { maxSteps: 100 } });
       assertEqual(t.partial, false);
-      assert(elapsed < 2000, 'widened loop converges fast (<2s)');
+      assert(t.stats.worklist.totalSteps < 50,
+        'widened loop must converge in far fewer steps than 100 iterations (got ' + t.stats.worklist.totalSteps + ')');
       // loop-widening MAY have been raised (depends on whether
       // the back edge produced a non-trivial join).
       const widened = t.assumptions.filter(a => a.reason === 'loop-widening');

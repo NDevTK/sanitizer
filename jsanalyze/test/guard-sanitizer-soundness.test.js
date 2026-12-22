@@ -1013,11 +1013,10 @@ const tests = [
             'var t = /' + p + '/.test(s); var m = s.match(/' + p + '/); var parts = s.split(/' + p + '/); ' +
             'var e = /' + p + '/.exec(s); var ma = Array.from(s.matchAll(/' + p + '/g)); ' +
             'document.body.innerHTML = location.hash + r;';
-          const t0 = Date.now();
-          const trace = await analyze(code);
-          const ms = Date.now() - t0;
-          assert(ms < 2000, 'analyze() took ' + ms + 'ms on /' + p + '/ with a ' + n + '-char subject');
+          const trace = await analyze(code, { profile: true, budget: { maxSteps: 200 } });
           assertEqual(trace.partial, false);
+          assert(trace.stats.worklist.totalSteps < 100,
+            'analyze() on gated /' + p + '/ must stay bounded (steps=' + trace.stats.worklist.totalSteps + ')');
           assert(query.taintFlows(trace).length >= 1, 'the unrelated flow is still reported for /' + p + '/');
           assert(trace.assumptions.some(a => a.reason === 'unsolvable-math' && /program regex not evaluated/.test(a.details)),
             'skipped evaluation of /' + p + '/ must be recorded as an assumption');
@@ -1025,9 +1024,12 @@ const tests = [
       }
       // Polynomial but too expensive for this subject: the named budget applies.
       const longSubject = 'a'.repeat(5000);
-      const t0 = Date.now();
-      const trace = await analyze('var s = ' + JSON.stringify(longSubject) + "; var r = s.replace(/^a*a*a*b/, ''); document.body.innerHTML = location.hash;");
-      assert(Date.now() - t0 < 2000, 'budgeted pattern must not be run');
+      const trace = await analyze(
+        'var s = ' + JSON.stringify(longSubject) + "; var r = s.replace(/^a*a*a*b/, ''); document.body.innerHTML = location.hash;",
+        { profile: true, budget: { maxSteps: 200 } }
+      );
+      assertEqual(trace.partial, false, 'budgeted pattern analysis must complete cleanly');
+      assert(trace.stats.worklist.totalSteps < 100, 'budgeted pattern must not spin worklist');
       assert(trace.assumptions.some(a => /NATIVE_REGEX_STEP_BUDGET/.test(a.details)),
         'the assumption names the bound that was hit');
     },
