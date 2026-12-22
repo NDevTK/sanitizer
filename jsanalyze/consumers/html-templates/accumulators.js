@@ -1869,7 +1869,6 @@ function parseFragmentTree(rawFrags, allowMultiRoot) {
 
   const slotRe = new RegExp(slotPrefix + '(\\d+)end', 'g');
   const seenCounts = new Array(exprs.length).fill(0);
-  const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
 
   const splitParts = (str) => {
     const parts = [];
@@ -1953,7 +1952,7 @@ function parseFragmentTree(rawFrags, allowMultiRoot) {
       if (frame.key === 'out') frame.target.out = outElem;
       else frame.target.push(outElem);
 
-      const childRawText = frame.inRawText || RAW_TEXT_TAGS.has(n.tag);
+      const childRawText = frame.inRawText || html.RAW_TEXT_ELEMENTS.has(n.tag);
       const kids = n.children || [];
       for (let ci = kids.length - 1; ci >= 0; ci--) {
         stack.push({ src: kids[ci], target: outElem.children, key: null, inRawText: childRawText });

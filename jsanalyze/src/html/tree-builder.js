@@ -91,16 +91,21 @@ const BREAKOUT_TAGS = new Set(('b big blockquote body br center code dd div dl d
   'strong strike sub sup table tt u ul var').split(' '));
 
 const SVG_TAG_NAMES = new Map();
+const SVG_TAG_CASE = Object.create(null);
 for (const name of ('altGlyph altGlyphDef altGlyphItem animateColor animateMotion ' +
   'animateTransform clipPath feBlend feColorMatrix feComponentTransfer feComposite ' +
   'feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood ' +
   'feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology ' +
   'feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence foreignObject ' +
   'glyphRef linearGradient radialGradient textPath').split(' ')) {
-  SVG_TAG_NAMES.set(name.toLowerCase(), name);
+  const lower = name.toLowerCase();
+  SVG_TAG_NAMES.set(lower, name);
+  SVG_TAG_CASE[lower] = name;
 }
+Object.freeze(SVG_TAG_CASE);
 
 const SVG_ATTR_NAMES = new Map();
+const SVG_ATTR_CASE = Object.create(null);
 for (const name of ('attributeName attributeType baseFrequency baseProfile calcMode ' +
   'clipPathUnits diffuseConstant edgeMode filterUnits glyphRef gradientTransform ' +
   'gradientUnits kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust ' +
@@ -111,8 +116,11 @@ for (const name of ('attributeName attributeType baseFrequency baseProfile calcM
   'specularExponent spreadMethod startOffset stdDeviation stitchTiles surfaceScale ' +
   'systemLanguage tableValues targetX targetY textLength viewBox viewTarget ' +
   'xChannelSelector yChannelSelector zoomAndPan').split(' ')) {
-  SVG_ATTR_NAMES.set(name.toLowerCase(), name);
+  const lower = name.toLowerCase();
+  SVG_ATTR_NAMES.set(lower, name);
+  SVG_ATTR_CASE[lower] = name;
 }
+Object.freeze(SVG_ATTR_CASE);
 
 // "in body" start tag dispatch.
 const BODY_START = new Map();
@@ -2323,4 +2331,6 @@ module.exports = {
   isClosedComment,
   endState,
   parse,
+  SVG_TAG_CASE,
+  SVG_ATTR_CASE,
 };

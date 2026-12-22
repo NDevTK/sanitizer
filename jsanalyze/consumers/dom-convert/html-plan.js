@@ -35,24 +35,8 @@ const applyReplacements = applyEditsToSpan;
 // lowercases every name, then SVG element/attribute names with a canonical
 // mixed-case spelling are restored, and a fixed set of prefixed attributes
 // is placed in the XLink / XML / XMLNS namespaces.
-const SVG_TAG_CASE = Object.create(null);
-('altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath ' +
- 'feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting ' +
- 'feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR ' +
- 'feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight ' +
- 'feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef linearGradient ' +
- 'radialGradient textPath').split(' ').forEach(n => { SVG_TAG_CASE[n.toLowerCase()] = n; });
-const SVG_ATTR_CASE = Object.create(null);
-('attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant ' +
- 'edgeMode filterUnits glyphRef gradientTransform gradientUnits kernelMatrix kernelUnitLength ' +
- 'keyPoints keySplines keyTimes lengthAdjust limitingConeAngle markerHeight markerUnits ' +
- 'markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits ' +
- 'patternTransform patternUnits pointsAtX pointsAtY pointsAtZ preserveAlpha ' +
- 'preserveAspectRatio primitiveUnits refX refY repeatCount repeatDur requiredExtensions ' +
- 'requiredFeatures specularConstant specularExponent spreadMethod startOffset stdDeviation ' +
- 'stitchTiles surfaceScale systemLanguage tableValues targetX targetY textLength viewBox ' +
- 'viewTarget xChannelSelector yChannelSelector zoomAndPan')
-  .split(' ').forEach(n => { SVG_ATTR_CASE[n.toLowerCase()] = n; });
+const SVG_TAG_CASE = html.SVG_TAG_CASE;
+const SVG_ATTR_CASE = html.SVG_ATTR_CASE;
 const FOREIGN_ATTR_NS = Object.assign(Object.create(null), {
   'xlink:actuate': XLINK_NS, 'xlink:arcrole': XLINK_NS, 'xlink:href': XLINK_NS,
   'xlink:role': XLINK_NS, 'xlink:show': XLINK_NS, 'xlink:title': XLINK_NS,
@@ -204,8 +188,8 @@ const HTML_CAPS = (() => {
   return Object.freeze(caps);
 })();
 
-const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'iframe', 'noscript']);
-const RCDATA_TAGS = new Set(['textarea', 'title']);
+const RAW_TEXT_TAGS = html.RAW_TEXT_ELEMENTS;
+const RCDATA_TAGS = html.RCDATA_ELEMENTS;
 const FORMATTING_TAGS = new Set(['a', 'b', 'big', 'code', 'em', 'font', 'i', 'nobr', 's', 'small',
   'strike', 'strong', 'tt', 'u']);
 const OPTIONAL_END_TAGS = new Set(['li', 'dd', 'dt', 'p', 'option', 'optgroup', 'rb', 'rp', 'rt',

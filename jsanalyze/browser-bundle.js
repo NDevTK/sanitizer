@@ -6998,6 +6998,8 @@ const publicHtml = Object.freeze({
   RAW_TEXT_ELEMENTS: freezeSet(HTML_ENTITIES.RAW_TEXT_ELEMENTS, true),
   RAWTEXT_ELEMENTS: freezeSet(HTML_ENTITIES.RAWTEXT_ELEMENTS, true),
   RCDATA_ELEMENTS: freezeSet(HTML_ENTITIES.RCDATA_ELEMENTS, true),
+  SVG_TAG_CASE: HTML_TREE.SVG_TAG_CASE,
+  SVG_ATTR_CASE: HTML_TREE.SVG_ATTR_CASE,
   NAMED_ENTITIES: HTML_ENTITIES.NAMED_ENTITIES,
 });
 const publicExternal = Object.freeze(Object.assign({}, EXTERNAL));
@@ -49377,16 +49379,21 @@ const BREAKOUT_TAGS = new Set(('b big blockquote body br center code dd div dl d
   'strong strike sub sup table tt u ul var').split(' '));
 
 const SVG_TAG_NAMES = new Map();
+const SVG_TAG_CASE = Object.create(null);
 for (const name of ('altGlyph altGlyphDef altGlyphItem animateColor animateMotion ' +
   'animateTransform clipPath feBlend feColorMatrix feComponentTransfer feComposite ' +
   'feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood ' +
   'feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology ' +
   'feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence foreignObject ' +
   'glyphRef linearGradient radialGradient textPath').split(' ')) {
-  SVG_TAG_NAMES.set(name.toLowerCase(), name);
+  const lower = name.toLowerCase();
+  SVG_TAG_NAMES.set(lower, name);
+  SVG_TAG_CASE[lower] = name;
 }
+Object.freeze(SVG_TAG_CASE);
 
 const SVG_ATTR_NAMES = new Map();
+const SVG_ATTR_CASE = Object.create(null);
 for (const name of ('attributeName attributeType baseFrequency baseProfile calcMode ' +
   'clipPathUnits diffuseConstant edgeMode filterUnits glyphRef gradientTransform ' +
   'gradientUnits kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust ' +
@@ -49397,8 +49404,11 @@ for (const name of ('attributeName attributeType baseFrequency baseProfile calcM
   'specularExponent spreadMethod startOffset stdDeviation stitchTiles surfaceScale ' +
   'systemLanguage tableValues targetX targetY textLength viewBox viewTarget ' +
   'xChannelSelector yChannelSelector zoomAndPan').split(' ')) {
-  SVG_ATTR_NAMES.set(name.toLowerCase(), name);
+  const lower = name.toLowerCase();
+  SVG_ATTR_NAMES.set(lower, name);
+  SVG_ATTR_CASE[lower] = name;
 }
+Object.freeze(SVG_ATTR_CASE);
 
 // "in body" start tag dispatch.
 const BODY_START = new Map();
@@ -51609,6 +51619,8 @@ module.exports = {
   isClosedComment,
   endState,
   parse,
+  SVG_TAG_CASE,
+  SVG_ATTR_CASE,
 };
 
   };
@@ -143904,24 +143916,8 @@ const applyReplacements = applyEditsToSpan;
 // lowercases every name, then SVG element/attribute names with a canonical
 // mixed-case spelling are restored, and a fixed set of prefixed attributes
 // is placed in the XLink / XML / XMLNS namespaces.
-const SVG_TAG_CASE = Object.create(null);
-('altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath ' +
- 'feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting ' +
- 'feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR ' +
- 'feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight ' +
- 'feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef linearGradient ' +
- 'radialGradient textPath').split(' ').forEach(n => { SVG_TAG_CASE[n.toLowerCase()] = n; });
-const SVG_ATTR_CASE = Object.create(null);
-('attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant ' +
- 'edgeMode filterUnits glyphRef gradientTransform gradientUnits kernelMatrix kernelUnitLength ' +
- 'keyPoints keySplines keyTimes lengthAdjust limitingConeAngle markerHeight markerUnits ' +
- 'markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits ' +
- 'patternTransform patternUnits pointsAtX pointsAtY pointsAtZ preserveAlpha ' +
- 'preserveAspectRatio primitiveUnits refX refY repeatCount repeatDur requiredExtensions ' +
- 'requiredFeatures specularConstant specularExponent spreadMethod startOffset stdDeviation ' +
- 'stitchTiles surfaceScale systemLanguage tableValues targetX targetY textLength viewBox ' +
- 'viewTarget xChannelSelector yChannelSelector zoomAndPan')
-  .split(' ').forEach(n => { SVG_ATTR_CASE[n.toLowerCase()] = n; });
+const SVG_TAG_CASE = html.SVG_TAG_CASE;
+const SVG_ATTR_CASE = html.SVG_ATTR_CASE;
 const FOREIGN_ATTR_NS = Object.assign(Object.create(null), {
   'xlink:actuate': XLINK_NS, 'xlink:arcrole': XLINK_NS, 'xlink:href': XLINK_NS,
   'xlink:role': XLINK_NS, 'xlink:show': XLINK_NS, 'xlink:title': XLINK_NS,
@@ -144073,8 +144069,8 @@ const HTML_CAPS = (() => {
   return Object.freeze(caps);
 })();
 
-const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'iframe', 'noscript']);
-const RCDATA_TAGS = new Set(['textarea', 'title']);
+const RAW_TEXT_TAGS = html.RAW_TEXT_ELEMENTS;
+const RCDATA_TAGS = html.RCDATA_ELEMENTS;
 const FORMATTING_TAGS = new Set(['a', 'b', 'big', 'code', 'em', 'font', 'i', 'nobr', 's', 'small',
   'strike', 'strong', 'tt', 'u']);
 const OPTIONAL_END_TAGS = new Set(['li', 'dd', 'dt', 'p', 'option', 'optgroup', 'rb', 'rp', 'rt',
@@ -151512,7 +151508,6 @@ function parseFragmentTree(rawFrags, allowMultiRoot) {
 
   const slotRe = new RegExp(slotPrefix + '(\\d+)end', 'g');
   const seenCounts = new Array(exprs.length).fill(0);
-  const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
 
   const splitParts = (str) => {
     const parts = [];
@@ -151596,7 +151591,7 @@ function parseFragmentTree(rawFrags, allowMultiRoot) {
       if (frame.key === 'out') frame.target.out = outElem;
       else frame.target.push(outElem);
 
-      const childRawText = frame.inRawText || RAW_TEXT_TAGS.has(n.tag);
+      const childRawText = frame.inRawText || html.RAW_TEXT_ELEMENTS.has(n.tag);
       const kids = n.children || [];
       for (let ci = kids.length - 1; ci >= 0; ci--) {
         stack.push({ src: kids[ci], target: outElem.children, key: null, inRawText: childRawText });

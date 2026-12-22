@@ -1,0 +1,2 @@
+# Mark generated browser bundle so GitHub PR diffs and language stats stay clean.
+jsanalyze/browser-bundle.js linguist-generated=true -diff
