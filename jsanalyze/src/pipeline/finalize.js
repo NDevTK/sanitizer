@@ -165,6 +165,13 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
           trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
         }
       }
+      if (block.terminator) {
+        const termLoc = module.sourceMap.get(block.terminator._id);
+        if (termLoc) {
+          const loc = remapLocation(termLoc, inlineOrigin);
+          trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
+        }
+      }
     }
   }
 
