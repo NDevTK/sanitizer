@@ -10,6 +10,8 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
 const { checkBudget } = require('../../pipeline/context.js');
 
 function createCoreBuiltins(deps) {
@@ -658,7 +660,7 @@ function createCoreBuiltins(deps) {
         explicitRejVal = explicitRejVal ? D.join(explicitRejVal, v, ctx.typeDB) : v;
       }
     };
-    while (queue.length > 0 && steps < 32) {
+    while (queue.length > 0 && steps < BOUNDS.PROMISE_UNWRAP_STEP_LIMIT) {
       steps++;
       const cur = queue.shift();
       if (!cur || cur.kind === D.V.BOTTOM) continue;
@@ -715,6 +717,48 @@ function createCoreBuiltins(deps) {
         }
       }
       addFul(cur);
+    }
+    if (queue.length > 0) {
+      const remLabels = new Set();
+      const remIds = [];
+      const remIdSet = new Set();
+      const addId = (id) => {
+        if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
+      };
+      if (ctx && ctx.assumptions) {
+        const a = ctx.assumptions.raise(
+          REASONS.UNIMPLEMENTED,
+          'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
+            BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
+          loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+        );
+        addId(a.id);
+      }
+      const remSeen = new Set();
+      const remStack = queue.slice();
+      while (remStack.length > 0) {
+        const rv = remStack.pop();
+        if (!rv || rv.kind === D.V.BOTTOM || remSeen.has(rv)) continue;
+        remSeen.add(rv);
+        if (rv.labels && rv.labels.size > 0) {
+          for (const l of rv.labels) remLabels.add(l);
+        }
+        if (Array.isArray(rv.assumptionIds)) {
+          for (let ai = 0; ai < rv.assumptionIds.length; ai++) addId(rv.assumptionIds[ai]);
+        }
+        if (rv.kind === D.V.DISJUNCT && Array.isArray(rv.variants)) {
+          for (let vi = 0; vi < rv.variants.length; vi++) remStack.push(rv.variants[vi]);
+        }
+        if (rv.resolutionValue) remStack.push(rv.resolutionValue);
+        if (rv.rejectionValue) remStack.push(rv.rejectionValue);
+        if (rv._promiseBox) {
+          if (rv._promiseBox.value) remStack.push(rv._promiseBox.value);
+          if (rv._promiseBox.rejected) remStack.push(rv._promiseBox.rejected);
+        }
+      }
+      const fallback = D.opaque(remIds, null, loc, remLabels.size > 0 ? remLabels : null);
+      addFul(fallback);
+      addRej(fallback, false);
     }
     definiteReject = canReject && !canFulfill;
     return { state: curState, fulVal, rejVal, explicitRejVal, canFulfill, canReject, definiteReject };

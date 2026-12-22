@@ -867,6 +867,11 @@ the same contract — hitting it falls back to the conservative result
 | `WITNESS_DECODER_NESTING_LIMIT` | decoder / virtual-root nesting peeled by the PoC witness solver | witness status `unknown`; never affects which flows are reported |
 | `ONEOF_PRODUCT_LIMIT` | cardinality of a `OneOf × OneOf` cartesian product in binary operators (`transfer/operators.js`) | conservative fallback (preserving labels/types/bounds); `unsolvable-math` assumption naming it |
 | `OPAQUE_ARG_MUTATION_CELL_LIMIT` | reachable mutable heap cells traversed when propagating an `opaque-call` assumption into argument objects (`transfer/cells.js`) | deeper cells left unmarked; `heap-escape` assumption naming it |
+| `DEFAULT_ANALYSIS_TIMEOUT_MS` | default wall-clock safety-net timeout (ms) when `options.budget` is omitted (disable with `budget: null` or `budget: false`) | clean partial degradation (`trace.partial = true`); soundness `budget-exceeded` assumption naming it |
+| `MAX_BLOCK_VARIANTS` | simultaneous non-exact path-partitioned variants retained per CFG block bucket (`worklist.js#insertVariant`) | incoming variant widened soundly into an existing bucket slot; `loop-widening` assumption naming it |
+| `JSON_DEPTH_MAX` | finite-height lattice cap for the `jsonDepth` reduced-product facet (`domain/product.js`) | deeper intervals widen conservatively to `Infinity` |
+| `VIA_HEAP_TRAVERSAL_LIMIT` | reachable heap cells scanned during prototype-pollution `_via` provenance propagation (`transfer/builtins.js`) | deeper cells left unscanned (preserving ancestor `_via` on truncated nodes); `heap-escape` assumption naming it |
+| `PROMISE_UNWRAP_STEP_LIMIT` | unwrapping iterations over nested promises/thenables in `extractPromiseOutcomes` (`transfer/builtins/core.js`) | remaining queued values folded conservatively with all labels preserved; `unimplemented` assumption naming it |
 
 Branch refinement of `&&` / `||` chains has no nesting cap any more: it
 is driven by an explicit stack.

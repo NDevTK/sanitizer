@@ -65,4 +65,33 @@ module.exports = Object.freeze({
   // an `opaque-call` assumption into objects passed to an unresolved callee.
   // Exceeding this raises an explicit `heap-escape` assumption naming the bound.
   OPAQUE_ARG_MUTATION_CELL_LIMIT: 64,
+
+  // Default wall-clock safety-net timeout (ms) applied when `options.budget`
+  // is omitted (`undefined`). Pass `budget: null` or `budget: false` to run
+  // without a budget, or `{ timeoutMs, worklistSteps }` to override. Exceeding
+  // the budget degrades cleanly to `trace.partial = true` with a soundness
+  // `budget-exceeded` assumption.
+  DEFAULT_ANALYSIS_TIMEOUT_MS: 30000,
+
+  // Maximum number of simultaneous non-exact path-partitioned variants kept
+  // per CFG block bucket in `worklist.js#insertVariant` before coalescing via
+  // `D.widenStates`. Prevents 2^N blowup on independent sequential branches;
+  // hitting it widens soundly and raises a `loop-widening` assumption naming it.
+  MAX_BLOCK_VARIANTS: 16,
+
+  // Finite-height lattice bound for the `jsonDepth` product-domain facet
+  // (`src/domain/product.js`). Depths strictly above this widen conservatively
+  // to `Infinity`.
+  JSON_DEPTH_MAX: 5,
+
+  // Maximum number of reachable heap cells traversed by prototype-pollution
+  // `_via` provenance propagation in `src/transfer/builtins.js`. Exceeding
+  // this raises an explicit `heap-escape` assumption naming the bound.
+  VIA_HEAP_TRAVERSAL_LIMIT: 32,
+
+  // Maximum unwrapping steps performed by `extractPromiseOutcomes` when
+  // resolving nested promises / thenables in `src/transfer/builtins/core.js`.
+  // Exceeding this folds all remaining queued values conservatively (keeping
+  // every label) and raises an `unimplemented` assumption naming the bound.
+  PROMISE_UNWRAP_STEP_LIMIT: 32,
 });

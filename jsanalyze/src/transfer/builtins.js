@@ -6,6 +6,8 @@
 
 const D = require('../domain.js');
 const SMT = require('../smt.js');
+const BOUNDS = require('../bounds.js');
+const { REASONS } = require('../assumptions.js');
 const { createCoreBuiltins } = require('./builtins/core.js');
 const { createArrayBuiltins } = require('./builtins/array.js');
 const { createObjectBuiltins } = require('./builtins/object.js');
@@ -68,10 +70,11 @@ function createBuiltins(deps) {
 
   const applyBuiltinGlobalCall = _core.applyBuiltinGlobalCall;
 
-  function collectReachableLabelsForVia(val, heap, outSet) {
+  function collectReachableLabelsForVia(val, heap, outSet, ctx, loc) {
     if (!val || val.kind === D.V.BOTTOM) return;
     const queue = [];
     const visited = new Set();
+    let truncated = false;
     const enqueueVal = (v) => {
       if (!v || v.kind === D.V.BOTTOM) return;
       if (v.labels && v.labels.size > 0) {
@@ -81,7 +84,11 @@ function createBuiltins(deps) {
       const vars = D.disjunctVariants(v);
       for (let i = 0; i < vars.length; i++) {
         const vv = vars[i];
-        if (vv && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId) && visited.size < 32) {
+        if (vv && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId)) {
+          if (visited.size >= BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT) {
+            truncated = true;
+            continue;
+          }
           visited.add(vv.objId);
           queue.push(vv.objId);
         }
@@ -102,9 +109,17 @@ function createBuiltins(deps) {
       const os = D.cellMeta(cell, 'opaqueSource');
       if (os) enqueueVal(os);
     }
+    if (truncated && ctx && ctx.assumptions) {
+      ctx.assumptions.raise(
+        REASONS.HEAP_ESCAPE,
+        'prototype-pollution provenance label traversal exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
+          BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper nested cells were not scanned',
+        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+      );
+    }
   }
 
-  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state) {
+  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state, loc) {
     if (!ctx || !ctx._protoWrites || !res || res.threw || !res.value) return res;
     const directOutLabels = (res.value.labels && res.value.labels.size > 0) ? res.value.labels : null;
     const outHeap = (res.state && res.state.heap) || (state && state.heap) || null;
@@ -117,12 +132,13 @@ function createBuiltins(deps) {
       }
       if (!hasObjOut || !outHeap) return res;
       const reachLabels = new Set();
-      collectReachableLabelsForVia(res.value, outHeap, reachLabels);
+      collectReachableLabelsForVia(res.value, outHeap, reachLabels, ctx, loc);
       if (reachLabels.size === 0) return res;
       targetLabels = reachLabels;
     }
     const outVia = [];
     const seen = new Set();
+    let truncated = false;
     const pushSteps = (steps) => {
       if (!steps || steps.length === 0) return;
       for (let i = 0; i < steps.length; i++) {
@@ -153,7 +169,12 @@ function createBuiltins(deps) {
           if (effVia && labelsOverlap(vv.labels)) {
             pushSteps(effVia);
           }
-          if (heap && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId) && visited.size < 32) {
+          if (heap && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId)) {
+            if (visited.size >= BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT) {
+              truncated = true;
+              if (effVia) pushSteps(effVia);
+              continue;
+            }
             visited.add(vv.objId);
             queue.push({ objId: vv.objId, via: effVia });
           }
@@ -180,6 +201,14 @@ function createBuiltins(deps) {
     if (Array.isArray(effectiveArgs)) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) collectFromVal(effectiveArgs[ai]);
     }
+    if (truncated && ctx && ctx.assumptions) {
+      ctx.assumptions.raise(
+        REASONS.HEAP_ESCAPE,
+        'prototype-pollution provenance propagation exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
+          BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper argument cells were not scanned',
+        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+      );
+    }
     if (outVia.length === 0) return res;
     const nextVal = D.attachViaIfFlowCarrier(res.value, outVia);
     if (nextVal === res.value) return res;
@@ -188,7 +217,7 @@ function createBuiltins(deps) {
 
   async function applyBuiltinMethodCall(ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
     const globalRes = await applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-    if (globalRes) return propagateBuiltinVia(ctx, globalRes, thisValue, effectiveArgs, state);
+    if (globalRes) return propagateBuiltinVia(ctx, globalRes, thisValue, effectiveArgs, state, loc);
     if (!instr.methodName || !thisValue) return null;
     // User-assigned closure property overrides builtin prototype methods,
     // including when joined with a builtin method in a Disjunct callee.
@@ -203,7 +232,7 @@ function createBuiltins(deps) {
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 1) {
       const singleRes = await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
-      return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state);
+      return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
     }
     state = D.freezeState(state);
     const savedInstrThrew = ctx._instrThrew;
@@ -367,7 +396,7 @@ function createBuiltins(deps) {
       state: finalState,
       value: outVal || D.concrete(undefined, undefined, loc),
       mayThrow: anyThrew || anyMayThrow,
-    }, thisValue, effectiveArgs, state);
+    }, thisValue, effectiveArgs, state, loc);
     // ECMA-262 §13.3.6.1: when a method call on a Disjunct receiver provably
     // throws on some variants (`throwingThis`, e.g. `null`/`undefined` or a
     // non-callable own JSON property) and succeeds on others (`survivingThis`),

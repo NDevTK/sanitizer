@@ -3646,8 +3646,12 @@ function createInterproc(deps) {
           prev.boundArgs[i] = mergeVal(prev.boundArgs[i], boundArgs[i]);
         }
       }
-      const nextPath = D.joinPaths(prev.registrationPath, ctx.currentPath || null);
-      if (nextPath !== prev.registrationPath) {
+      const nextPath = ctx._callbackFixpointWidening
+        ? D.widenPaths(prev.registrationPath, ctx.currentPath || null)
+        : D.joinPaths(prev.registrationPath, ctx.currentPath || null);
+      const pathChanged = nextPath !== prev.registrationPath &&
+        !(prev.registrationPath && nextPath && SMT.astEquals(SMT.astOf(prev.registrationPath), SMT.astOf(nextPath)));
+      if (pathChanged) {
         prev.registrationPath = nextPath;
         changed = true;
       }
@@ -4199,7 +4203,7 @@ function createInterproc(deps) {
   //   * `ctx._promiseEpoch` counts box growth, and the driver keeps
   //     iterating while it changes (and re-walks the top level when a
   //     top-level `await` read a box that later grew).
-  function promiseBoxFor(ctx, key) {
+  function promiseBoxFor(ctx, key, sites) {
     if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
     let box = ctx._promiseResolveBoxes.get(key);
     if (!box) {
@@ -4212,8 +4216,13 @@ function createInterproc(deps) {
         fired: new Set(),
         passFulfil: [],     // boxes that adopt this box's fulfilment unchanged
         passReject: [],     // boxes that adopt this box's rejection unchanged
+        sites: sites ? new Set(sites) : new Set(),
+        _activeSettling: 0,
+        _widenedCycle: false,
       };
       ctx._promiseResolveBoxes.set(key, box);
+    } else if (sites) {
+      for (const s of sites) box.sites.add(s);
     }
     return box;
   }
@@ -4251,9 +4260,19 @@ function createInterproc(deps) {
   }
 
   // The box a `then` / `catch` call on a boxed promise
-  // settles: one per (parent box, call site).
+  // settles: one per (parent box, call site), folding cyclic chains
+  // (`p = p.then(...)` across loops or callbacks) to a canonical
+  // per-site box so the set of promise boxes stays strictly finite.
   function derivedPromiseBox(ctx, parentBox, instr) {
-    return promiseBoxFor(ctx, 'then:' + parentBox.key + '@' + (instr && instr._id != null ? instr._id : '?'));
+    const siteTag = String(instr && instr._id != null ? instr._id : '?');
+    if (parentBox && parentBox.sites && parentBox.sites.has(siteTag)) {
+      const cyc = promiseBoxFor(ctx, 'then@' + siteTag, [siteTag]);
+      cyc._widenedCycle = true;
+      return cyc;
+    }
+    const nextSites = new Set(parentBox && parentBox.sites ? parentBox.sites : null);
+    nextSites.add(siteTag);
+    return promiseBoxFor(ctx, 'then:' + parentBox.key + '@' + siteTag, nextSites);
   }
 
   function linkPromisePassThrough(ctx, from, to, kind) {
@@ -4296,7 +4315,9 @@ function createInterproc(deps) {
   async function settlePromiseBox(ctx, state, instr, box, isReject, val, loc) {
     const work = [{ box, isReject, val }];
     const linked = new Set();
+    const settledInCall = new Set();
     while (work.length > 0) {
+      if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
       const item = work.pop();
       const b = item.box;
       let v = item.val || D.concrete(undefined, undefined, loc);
@@ -4344,10 +4365,34 @@ function createInterproc(deps) {
       }
       const slot = item.isReject ? 'rejected' : 'value';
       const prev = b[slot];
-      const next = prev ? D.join(prev, v) : v;
-      if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
+      const slotTag = b.key + ':' + slot;
+      const shouldWiden = !!(prev && (
+        ctx._callbackFixpointWidening ||
+        (b._activeSettling || 0) > 0 ||
+        b._widenedCycle ||
+        settledInCall.has(slotTag)
+      ));
+      settledInCall.add(slotTag);
+      const next = prev
+        ? (shouldWiden ? D.widen(prev, v, ctx.typeDB) : D.join(prev, v, ctx.typeDB))
+        : v;
+      const grew = !prev || !D.leq(next, prev, ctx.typeDB, null, true);
+      if (grew) {
         b[slot] = next;
         ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+        if (shouldWiden && ctx.assumptions) {
+          ctx.assumptions.raise(
+            REASONS.LOOP_WIDENING,
+            'promise settlement slot "' + b.key + '.' + slot + '" widened to guarantee lattice termination',
+            loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+          );
+        }
+      } else if (prev && next !== prev) {
+        // Semantically subsumed: keep merged assumptionIds without advancing _promiseEpoch.
+        const mergedIds = D.unionAssumptionIds ? D.unionAssumptionIds(prev, next) : null;
+        if (mergedIds && mergedIds !== prev.assumptionIds) {
+          b[slot] = Object.freeze(Object.assign({}, prev, { assumptionIds: mergedIds }));
+        }
       }
       // Reactions registered before this settlement run now, in the
       // settling job's state (their own walk as registered callbacks
@@ -4355,16 +4400,22 @@ function createInterproc(deps) {
       const waiters = item.isReject ? b.onRejected : b.onFulfilled;
       if (waiters && waiters.length > 0) {
         const vfp = D.valueFingerprint(b[slot]);
-        for (let wi = 0; wi < waiters.length; wi++) {
-          const w = waiters[wi];
-          const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
-          if (b.fired.has(fireKey)) continue;
-          b.fired.add(fireKey);
-          const r = await invokeCalleeValue(
-            ctx, state, w.instr || instr, w.cb,
-            D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
-          );
-          state = r.state;
+        b._activeSettling = (b._activeSettling || 0) + 1;
+        try {
+          for (let wi = 0; wi < waiters.length; wi++) {
+            if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+            const w = waiters[wi];
+            const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
+            if (b.fired.has(fireKey)) continue;
+            b.fired.add(fireKey);
+            const r = await invokeCalleeValue(
+              ctx, state, w.instr || instr, w.cb,
+              D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
+            );
+            state = r.state;
+          }
+        } finally {
+          b._activeSettling--;
         }
       }
       const pass = item.isReject ? b.passReject : b.passFulfil;

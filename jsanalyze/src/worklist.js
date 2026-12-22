@@ -115,6 +115,7 @@ const SMT = require("./smt.js");
 const TF = require("./taint-facts.js");
 const GEN = require("./generations.js");
 const { REASONS } = require("./assumptions.js");
+const BOUNDS = require("./bounds.js");
 const { checkAborted, checkBudget, profilerEnterFn, profilerLeaveFn, profilerRecordStep, profilerRecordBlock } = require("./pipeline/context.js");
 const {
   buildDefs,
@@ -595,6 +596,57 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     // Never re-enqueue a block solely because a DEAD register or audit
     // assumptionId list changed without changing any semantic value.
     return { added: anyChanged, variantIdx: activeIdx };
+  }
+  // Cap non-exact path-partitioned variants per bucket at
+  // `BOUNDS.MAX_BLOCK_VARIANTS` to prevent exponential 2^N blowups on
+  // independent sequential branches (e.g. parser/tokenizer dispatchers).
+  // When the current bucket is full, soundly widen `newState` into an
+  // existing live variant in the same bucket (preserving exact concrete
+  // `noMergeRegs` tuples) and signal `variantCapped: true` so the caller
+  // raises an explicit `loop-widening` assumption naming the bound.
+  const bucketScan = useNmIndex
+    ? (nmKey !== null ? list._nmBuckets.get(nmKey) : list._nmWild)
+    : null;
+  const bucketLen = bucketScan ? bucketScan.length : (useNmIndex ? 0 : list.length);
+  let bucketLiveCount = 0;
+  let capTargetIdx = -1;
+  let capTargetScore = -1;
+  for (let bi = 0; bi < bucketLen; bi++) {
+    const idx = bucketScan ? bucketScan[bi] : bi;
+    const ex = list[idx];
+    if (!ex) continue;
+    bucketLiveCount++;
+    const score = (ex._fromBlock === newState._fromBlock ? 2 : 0) + 1;
+    if (score >= capTargetScore) {
+      capTargetScore = score;
+      capTargetIdx = idx;
+    }
+  }
+  if (bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS && capTargetIdx >= 0) {
+    const existing = list[capTargetIdx];
+    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
+    const widened = D.widenStates(existing, newState, widenOpts);
+    const mergedPath = D.widenPaths(existing.path, newState.path);
+    const pcChanged = existing.path !== mergedPath &&
+      !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+    const deadMerge = keepDeadRegs
+      ? D.mergeDeadRegs({ regs: widened.regs }, newState, liveRegs, keepDeadRegs)
+      : { regs: widened.regs, changed: false };
+    const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+    const fromCleared = existing._fromBlock != null && nextFrom === null;
+    const nextState = D.deriveState(widened, {
+      regs: deadMerge.regs,
+      path: mergedPath,
+      _fromBlock: nextFrom,
+    });
+    const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
+    const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
+    list[capTargetIdx] = nextState;
+    return {
+      added: !subsumed || pcChanged || fromCleared || deadPropagate,
+      variantIdx: capTargetIdx,
+      variantCapped: true,
+    };
   }
   const newIdx = list.length;
   list.push(newState);
@@ -2456,6 +2508,50 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   const variantOutStates = new Map();    // BlockId → Array<State>
   const variantOutFrom = new Map();      // BlockId → Array<BlockId | null>
   const shrinkLoopStates = new Map();    // HeaderBlockId -> { locked, cands }
+  const exactArrInitLens = new Map();    // HeaderBlockId -> Map<objId | '__str__' | '__deferred__', number | true>
+  const recordExactArrEntryLen = (hdrBid, arrVal, heap) => {
+    let m = exactArrInitLens.get(hdrBid);
+    if (!m) { m = new Map(); exactArrInitLens.set(hdrBid, m); }
+    if (!arrVal || arrVal.kind === D.V.BOTTOM) {
+      m.set('__deferred__', true);
+      return;
+    }
+    let recorded = false;
+    const vs = D.disjunctVariants(arrVal);
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v) continue;
+      if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+        const prev = m.get('__str__');
+        if (prev === undefined || v.value.length > prev) m.set('__str__', v.value.length);
+        recorded = true;
+      } else if (v.kind === D.V.OBJECT && v.objId && heap) {
+        const ac = D.overlayGet(heap, v.objId);
+        const lv = ac && ac.fields && ac.fields.length;
+        if (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+            Number.isInteger(lv.value) && lv.value >= 0) {
+          const prev = m.get(v.objId);
+          if (prev === undefined || lv.value > prev) m.set(v.objId, lv.value);
+          recorded = true;
+        }
+      }
+    }
+    if (!recorded) m.set('__deferred__', true);
+  };
+  const checkExactArrInitBound = (hdrBid, key, maxLen) => {
+    const m = exactArrInitLens.get(hdrBid);
+    if (!m) return false;
+    let initLen = m.get(key);
+    if (initLen === undefined) {
+      if (m.get('__deferred__') === true) {
+        m.set(key, maxLen);
+        initLen = maxLen;
+      } else {
+        return false;
+      }
+    }
+    return maxLen <= initLen;
+  };
   const {
     defs,
     liveAfterPhis,
@@ -3174,6 +3270,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     // values. Termination is structurally guaranteed by `idx <= len`.
     let isExactFiniteForInStep = false;
     let exactLoopIdxReg = null;
+    if (!isBackEdge) {
+      if (target && target._exactForInIdx && target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
+        recordExactArrEntryLen(blockId, D.getReg(baked, target._exactForInIdx.keysReg), baked.heap);
+      } else if (exactArrLoops.has(blockId)) {
+        const meta = exactArrLoops.get(blockId);
+        recordExactArrEntryLen(blockId, D.getReg(baked, meta.arrReg), baked.heap);
+      }
+    }
     if (isBackEdge && target && target._exactForInIdx) {
       const idxV = D.getReg(baked, target._exactForInIdx.idxReg);
       const lenV = D.getReg(baked, target._exactForInIdx.lenReg);
@@ -3203,7 +3307,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         maxLen >= 0 && idxV.value <= maxLen;
       if (exactOk && target._exactForInIdx.isForOf) {
         exactOk = false;
-        if (keysV && keysV.kind === D.V.OBJECT && keysV.objId) {
+        if (keysV && keysV.kind === D.V.OBJECT && keysV.objId &&
+            checkExactArrInitBound(blockId, keysV.objId, maxLen)) {
           const ac = D.overlayGet(baked.heap, keysV.objId);
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || keysV.typeName === 'Array')) {
@@ -3249,10 +3354,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           Number.isInteger(idxV.value) && idxV.value >= minIdx &&
           maxLen >= 0 && idxV.value <= maxLen && arrV) {
         if (arrV.kind === D.V.CONCRETE && typeof arrV.value === 'string' &&
-            arrV.value.length >= maxLen) {
+            arrV.value.length >= maxLen &&
+            checkExactArrInitBound(blockId, '__str__', maxLen)) {
           isExactFiniteForInStep = true;
           exactLoopIdxReg = meta.idxReg;
-        } else if (arrV.kind === D.V.OBJECT && arrV.objId) {
+        } else if (arrV.kind === D.V.OBJECT && arrV.objId &&
+            checkExactArrInitBound(blockId, arrV.objId, maxLen)) {
           const ac = D.overlayGet(baked.heap, arrV.objId);
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
@@ -3511,7 +3618,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
     const profNow = (ctx && ctx.profiler) || null;
     const mergeDiag = profNow ? { reason: null, key: null } : null;
-    const { added, variantIdx } = insertVariant(
+    const { added, variantIdx, variantCapped } = insertVariant(
       blockVariants, blockId, stamped,
       isWideningJoin,
       liveAfterPhis.get(blockId),
@@ -3530,6 +3637,26 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctrlLengthRegs,
       mergeDiag
     );
+
+    if (variantCapped && ctx.assumptions) {
+      const capBlk = cfg.blocks.get(blockId);
+      const capLoc = (capBlk && capBlk.instructions[0] &&
+        module.sourceMap.get(capBlk.instructions[0]._id)) ||
+        { file: module.name || '<input>', line: 0, col: 0, pos: 0 };
+      const capA = ctx.assumptions.raise(
+        REASONS.LOOP_WIDENING,
+        'block ' + blockId + ' reached MAX_BLOCK_VARIANTS (' + BOUNDS.MAX_BLOCK_VARIANTS +
+          '); excess path-partitioned variants widened conservatively into one slot',
+        capLoc
+      );
+      const capList = blockVariants.get(blockId);
+      const capSt = capList && variantIdx >= 0 ? capList[variantIdx] : null;
+      if (capSt && (!capSt.assumptionIds || capSt.assumptionIds.indexOf(capA.id) < 0)) {
+        capList[variantIdx] = D.deriveState(capSt, {
+          assumptionIds: Object.freeze((capSt.assumptionIds || []).concat([capA.id])),
+        });
+      }
+    }
 
     if (profNow) {
       const vList = blockVariants.get(blockId);

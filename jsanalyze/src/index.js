@@ -33,6 +33,7 @@ const { extendTypeDB: _extendTypeDB, createTypeDB } = require('./typedb.js');
 const query = require('./query.js');
 const AST = require('./ast-scope.js');
 const EXTERNAL = require('./external.js');
+const BOUNDS = require('./bounds.js');
 
 const { normalizeInputFiles, prepareAnalysis } = require('./pipeline/prepare.js');
 const { checkAborted, createBudgetState, checkBudget, createProfiler } = require('./pipeline/context.js');
@@ -170,9 +171,9 @@ function validateAnalyzeOptions(options) {
   if (options.profile != null && typeof options.profile !== 'boolean') {
     throw new TypeError('jsanalyze: options.profile must be a boolean');
   }
-  if (options.budget != null) {
+  if (options.budget != null && options.budget !== false) {
     if (typeof options.budget !== 'object' || Array.isArray(options.budget)) {
-      throw new TypeError('jsanalyze: options.budget must be a plain object');
+      throw new TypeError('jsanalyze: options.budget must be a plain object, null, or false');
     }
     if (options.budget.timeoutMs != null &&
         (typeof options.budget.timeoutMs !== 'number' || !Number.isFinite(options.budget.timeoutMs) || options.budget.timeoutMs <= 0)) {
@@ -420,7 +421,7 @@ function resetModuleRunCaches(module) {
  *   - `solver`       — pluggable `SmtSolver` instance (e.g. `createZ3Solver()`).
  *   - `z3`           — pass `false` to skip Z3 SMT checks (shorthand for `SMT_SKIPPED`).
  *   - `signal`       — optional `AbortSignal` for cooperative cancellation.
- *   - `budget`       — optional `{ timeoutMs?, worklistSteps? }` opt-in budget (degrades cleanly to `partial: true`).
+ *   - `budget`       — `{ timeoutMs?, worklistSteps? }` budget (defaults to `{ timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS }`; pass `null` or `false` to disable).
  *   - `profile`      — pass `true` to populate `trace.stats` with stage timings & per-function hotspots.
  *   - `inputType`    — `'html'` or `'js'` override for bare string input.
  *   - `sourceType`   — `'script'` or `'module'` parse mode override.
@@ -451,7 +452,10 @@ async function analyzeInternal(input, options, moduleCache) {
   const accept = normalizeAcceptSet(options);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
   const profiler = options.profile === true ? createProfiler() : null;
-  const budgetState = createBudgetState(options.budget, profiler);
+  const effectiveBudget = options.budget === undefined
+    ? { timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS, isDefault: true }
+    : (options.budget === false || options.budget === null ? null : options.budget);
+  const budgetState = createBudgetState(effectiveBudget, profiler);
 
   const files = normalizeInputFiles(input, options);
   const trace = createInitialTrace(files, activeSolver);
@@ -592,8 +596,10 @@ async function analyzeInternal(input, options, moduleCache) {
     trace.partial = true;
     assumptions.raise(
       REASONS.BUDGET_EXCEEDED,
-      'analysis budget (' + ex.kind + '=' + ex.limit + ') exceeded at ' +
-      ex.observed + ' inside ' + ex.fnName + (ex.blockId != null ? ' (B' + ex.blockId + ')' : ''),
+      'analysis budget (' + ex.kind + '=' + ex.limit +
+      (budgetState.isDefault ? ', DEFAULT_ANALYSIS_TIMEOUT_MS' : '') +
+      ') exceeded at ' + ex.observed + ' inside ' + ex.fnName +
+      (ex.blockId != null ? ' (B' + ex.blockId + ')' : ''),
       ex.loc,
       { severity: SEVERITIES.SOUNDNESS }
     );

@@ -12,6 +12,7 @@
 
 const { canonicalTypeName, typeLUB } = require('../typedb.js');
 const { freezeSet } = require('../immutable.js');
+const { JSON_DEPTH_MAX } = require('../bounds.js');
 const RX = require('../regex.js');
 const { V } = require('./kinds.js');
 const { mergePositional, leqPositional } = require('./positional-facts.js');
@@ -1069,7 +1070,6 @@ function makeRecursiveValueFacet(name) {
   });
 }
 
-const JSON_DEPTH_MAX = 5;
 const JSON_DEPTH_TABLE = (() => {
   const tbl = [];
   for (let lo = 0; lo <= JSON_DEPTH_MAX; lo++) {

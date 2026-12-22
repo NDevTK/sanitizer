@@ -730,12 +730,12 @@ function createProps(deps) {
     const m = ctx && ctx._fnParamSregMap;
     if (!m || m.size === 0) return tok;
     let cur = tok;
-    let hops = 0;
-    while (hops < 32 && m.has(cur)) {
+    const seen = new Set();
+    while (m.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
       const next = m.get(cur);
       if (!next || next === cur) break;
       cur = next;
-      hops++;
     }
     return cur;
   }
@@ -8003,7 +8003,7 @@ function createProps(deps) {
             if (candId === targetOid) return true;
             let curId = candId;
             const seen = new Set();
-            for (let depth = 0; depth < 16 && curId && !seen.has(curId); depth++) {
+            while (curId && !seen.has(curId)) {
               seen.add(curId);
               if (curId === 'builtin:Object.prototype') return false;
               const cc = D.overlayGet(newState.heap, curId);

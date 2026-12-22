@@ -1017,6 +1017,35 @@ module.exports = Object.freeze({
   // an `opaque-call` assumption into objects passed to an unresolved callee.
   // Exceeding this raises an explicit `heap-escape` assumption naming the bound.
   OPAQUE_ARG_MUTATION_CELL_LIMIT: 64,
+
+  // Default wall-clock safety-net timeout (ms) applied when `options.budget`
+  // is omitted (`undefined`). Pass `budget: null` or `budget: false` to run
+  // without a budget, or `{ timeoutMs, worklistSteps }` to override. Exceeding
+  // the budget degrades cleanly to `trace.partial = true` with a soundness
+  // `budget-exceeded` assumption.
+  DEFAULT_ANALYSIS_TIMEOUT_MS: 30000,
+
+  // Maximum number of simultaneous non-exact path-partitioned variants kept
+  // per CFG block bucket in `worklist.js#insertVariant` before coalescing via
+  // `D.widenStates`. Prevents 2^N blowup on independent sequential branches;
+  // hitting it widens soundly and raises a `loop-widening` assumption naming it.
+  MAX_BLOCK_VARIANTS: 16,
+
+  // Finite-height lattice bound for the `jsonDepth` product-domain facet
+  // (`src/domain/product.js`). Depths strictly above this widen conservatively
+  // to `Infinity`.
+  JSON_DEPTH_MAX: 5,
+
+  // Maximum number of reachable heap cells traversed by prototype-pollution
+  // `_via` provenance propagation in `src/transfer/builtins.js`. Exceeding
+  // this raises an explicit `heap-escape` assumption naming the bound.
+  VIA_HEAP_TRAVERSAL_LIMIT: 32,
+
+  // Maximum unwrapping steps performed by `extractPromiseOutcomes` when
+  // resolving nested promises / thenables in `src/transfer/builtins/core.js`.
+  // Exceeding this folds all remaining queued values conservatively (keeping
+  // every label) and raises an `unimplemented` assumption naming the bound.
+  PROMISE_UNWRAP_STEP_LIMIT: 32,
 });
 
   };
@@ -6240,6 +6269,7 @@ const { extendTypeDB: _extendTypeDB, createTypeDB } = require('./typedb.js');
 const query = require('./query.js');
 const AST = require('./ast-scope.js');
 const EXTERNAL = require('./external.js');
+const BOUNDS = require('./bounds.js');
 
 const { normalizeInputFiles, prepareAnalysis } = require('./pipeline/prepare.js');
 const { checkAborted, createBudgetState, checkBudget, createProfiler } = require('./pipeline/context.js');
@@ -6377,9 +6407,9 @@ function validateAnalyzeOptions(options) {
   if (options.profile != null && typeof options.profile !== 'boolean') {
     throw new TypeError('jsanalyze: options.profile must be a boolean');
   }
-  if (options.budget != null) {
+  if (options.budget != null && options.budget !== false) {
     if (typeof options.budget !== 'object' || Array.isArray(options.budget)) {
-      throw new TypeError('jsanalyze: options.budget must be a plain object');
+      throw new TypeError('jsanalyze: options.budget must be a plain object, null, or false');
     }
     if (options.budget.timeoutMs != null &&
         (typeof options.budget.timeoutMs !== 'number' || !Number.isFinite(options.budget.timeoutMs) || options.budget.timeoutMs <= 0)) {
@@ -6627,7 +6657,7 @@ function resetModuleRunCaches(module) {
  *   - `solver`       — pluggable `SmtSolver` instance (e.g. `createZ3Solver()`).
  *   - `z3`           — pass `false` to skip Z3 SMT checks (shorthand for `SMT_SKIPPED`).
  *   - `signal`       — optional `AbortSignal` for cooperative cancellation.
- *   - `budget`       — optional `{ timeoutMs?, worklistSteps? }` opt-in budget (degrades cleanly to `partial: true`).
+ *   - `budget`       — `{ timeoutMs?, worklistSteps? }` budget (defaults to `{ timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS }`; pass `null` or `false` to disable).
  *   - `profile`      — pass `true` to populate `trace.stats` with stage timings & per-function hotspots.
  *   - `inputType`    — `'html'` or `'js'` override for bare string input.
  *   - `sourceType`   — `'script'` or `'module'` parse mode override.
@@ -6658,7 +6688,10 @@ async function analyzeInternal(input, options, moduleCache) {
   const accept = normalizeAcceptSet(options);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
   const profiler = options.profile === true ? createProfiler() : null;
-  const budgetState = createBudgetState(options.budget, profiler);
+  const effectiveBudget = options.budget === undefined
+    ? { timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS, isDefault: true }
+    : (options.budget === false || options.budget === null ? null : options.budget);
+  const budgetState = createBudgetState(effectiveBudget, profiler);
 
   const files = normalizeInputFiles(input, options);
   const trace = createInitialTrace(files, activeSolver);
@@ -6799,8 +6832,10 @@ async function analyzeInternal(input, options, moduleCache) {
     trace.partial = true;
     assumptions.raise(
       REASONS.BUDGET_EXCEEDED,
-      'analysis budget (' + ex.kind + '=' + ex.limit + ') exceeded at ' +
-      ex.observed + ' inside ' + ex.fnName + (ex.blockId != null ? ' (B' + ex.blockId + ')' : ''),
+      'analysis budget (' + ex.kind + '=' + ex.limit +
+      (budgetState.isDefault ? ', DEFAULT_ANALYSIS_TIMEOUT_MS' : '') +
+      ') exceeded at ' + ex.observed + ' inside ' + ex.fnName +
+      (ex.blockId != null ? ' (B' + ex.blockId + ')' : ''),
       ex.loc,
       { severity: SEVERITIES.SOUNDNESS }
     );
@@ -25695,6 +25730,7 @@ const SMT = require("./smt.js");
 const TF = require("./taint-facts.js");
 const GEN = require("./generations.js");
 const { REASONS } = require("./assumptions.js");
+const BOUNDS = require("./bounds.js");
 const { checkAborted, checkBudget, profilerEnterFn, profilerLeaveFn, profilerRecordStep, profilerRecordBlock } = require("./pipeline/context.js");
 const {
   buildDefs,
@@ -26175,6 +26211,57 @@ function insertVariant(blockVariants, blockId, newState, wideningJoin, liveRegs,
     // Never re-enqueue a block solely because a DEAD register or audit
     // assumptionId list changed without changing any semantic value.
     return { added: anyChanged, variantIdx: activeIdx };
+  }
+  // Cap non-exact path-partitioned variants per bucket at
+  // `BOUNDS.MAX_BLOCK_VARIANTS` to prevent exponential 2^N blowups on
+  // independent sequential branches (e.g. parser/tokenizer dispatchers).
+  // When the current bucket is full, soundly widen `newState` into an
+  // existing live variant in the same bucket (preserving exact concrete
+  // `noMergeRegs` tuples) and signal `variantCapped: true` so the caller
+  // raises an explicit `loop-widening` assumption naming the bound.
+  const bucketScan = useNmIndex
+    ? (nmKey !== null ? list._nmBuckets.get(nmKey) : list._nmWild)
+    : null;
+  const bucketLen = bucketScan ? bucketScan.length : (useNmIndex ? 0 : list.length);
+  let bucketLiveCount = 0;
+  let capTargetIdx = -1;
+  let capTargetScore = -1;
+  for (let bi = 0; bi < bucketLen; bi++) {
+    const idx = bucketScan ? bucketScan[bi] : bi;
+    const ex = list[idx];
+    if (!ex) continue;
+    bucketLiveCount++;
+    const score = (ex._fromBlock === newState._fromBlock ? 2 : 0) + 1;
+    if (score >= capTargetScore) {
+      capTargetScore = score;
+      capTargetIdx = idx;
+    }
+  }
+  if (bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS && capTargetIdx >= 0) {
+    const existing = list[capTargetIdx];
+    const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
+    const widened = D.widenStates(existing, newState, widenOpts);
+    const mergedPath = D.widenPaths(existing.path, newState.path);
+    const pcChanged = existing.path !== mergedPath &&
+      !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+    const deadMerge = keepDeadRegs
+      ? D.mergeDeadRegs({ regs: widened.regs }, newState, liveRegs, keepDeadRegs)
+      : { regs: widened.regs, changed: false };
+    const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+    const fromCleared = existing._fromBlock != null && nextFrom === null;
+    const nextState = D.deriveState(widened, {
+      regs: deadMerge.regs,
+      path: mergedPath,
+      _fromBlock: nextFrom,
+    });
+    const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
+    const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
+    list[capTargetIdx] = nextState;
+    return {
+      added: !subsumed || pcChanged || fromCleared || deadPropagate,
+      variantIdx: capTargetIdx,
+      variantCapped: true,
+    };
   }
   const newIdx = list.length;
   list.push(newState);
@@ -28036,6 +28123,50 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   const variantOutStates = new Map();    // BlockId → Array<State>
   const variantOutFrom = new Map();      // BlockId → Array<BlockId | null>
   const shrinkLoopStates = new Map();    // HeaderBlockId -> { locked, cands }
+  const exactArrInitLens = new Map();    // HeaderBlockId -> Map<objId | '__str__' | '__deferred__', number | true>
+  const recordExactArrEntryLen = (hdrBid, arrVal, heap) => {
+    let m = exactArrInitLens.get(hdrBid);
+    if (!m) { m = new Map(); exactArrInitLens.set(hdrBid, m); }
+    if (!arrVal || arrVal.kind === D.V.BOTTOM) {
+      m.set('__deferred__', true);
+      return;
+    }
+    let recorded = false;
+    const vs = D.disjunctVariants(arrVal);
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v) continue;
+      if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+        const prev = m.get('__str__');
+        if (prev === undefined || v.value.length > prev) m.set('__str__', v.value.length);
+        recorded = true;
+      } else if (v.kind === D.V.OBJECT && v.objId && heap) {
+        const ac = D.overlayGet(heap, v.objId);
+        const lv = ac && ac.fields && ac.fields.length;
+        if (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+            Number.isInteger(lv.value) && lv.value >= 0) {
+          const prev = m.get(v.objId);
+          if (prev === undefined || lv.value > prev) m.set(v.objId, lv.value);
+          recorded = true;
+        }
+      }
+    }
+    if (!recorded) m.set('__deferred__', true);
+  };
+  const checkExactArrInitBound = (hdrBid, key, maxLen) => {
+    const m = exactArrInitLens.get(hdrBid);
+    if (!m) return false;
+    let initLen = m.get(key);
+    if (initLen === undefined) {
+      if (m.get('__deferred__') === true) {
+        m.set(key, maxLen);
+        initLen = maxLen;
+      } else {
+        return false;
+      }
+    }
+    return maxLen <= initLen;
+  };
   const {
     defs,
     liveAfterPhis,
@@ -28754,6 +28885,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     // values. Termination is structurally guaranteed by `idx <= len`.
     let isExactFiniteForInStep = false;
     let exactLoopIdxReg = null;
+    if (!isBackEdge) {
+      if (target && target._exactForInIdx && target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
+        recordExactArrEntryLen(blockId, D.getReg(baked, target._exactForInIdx.keysReg), baked.heap);
+      } else if (exactArrLoops.has(blockId)) {
+        const meta = exactArrLoops.get(blockId);
+        recordExactArrEntryLen(blockId, D.getReg(baked, meta.arrReg), baked.heap);
+      }
+    }
     if (isBackEdge && target && target._exactForInIdx) {
       const idxV = D.getReg(baked, target._exactForInIdx.idxReg);
       const lenV = D.getReg(baked, target._exactForInIdx.lenReg);
@@ -28783,7 +28922,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         maxLen >= 0 && idxV.value <= maxLen;
       if (exactOk && target._exactForInIdx.isForOf) {
         exactOk = false;
-        if (keysV && keysV.kind === D.V.OBJECT && keysV.objId) {
+        if (keysV && keysV.kind === D.V.OBJECT && keysV.objId &&
+            checkExactArrInitBound(blockId, keysV.objId, maxLen)) {
           const ac = D.overlayGet(baked.heap, keysV.objId);
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || keysV.typeName === 'Array')) {
@@ -28829,10 +28969,12 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           Number.isInteger(idxV.value) && idxV.value >= minIdx &&
           maxLen >= 0 && idxV.value <= maxLen && arrV) {
         if (arrV.kind === D.V.CONCRETE && typeof arrV.value === 'string' &&
-            arrV.value.length >= maxLen) {
+            arrV.value.length >= maxLen &&
+            checkExactArrInitBound(blockId, '__str__', maxLen)) {
           isExactFiniteForInStep = true;
           exactLoopIdxReg = meta.idxReg;
-        } else if (arrV.kind === D.V.OBJECT && arrV.objId) {
+        } else if (arrV.kind === D.V.OBJECT && arrV.objId &&
+            checkExactArrInitBound(blockId, arrV.objId, maxLen)) {
           const ac = D.overlayGet(baked.heap, arrV.objId);
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
@@ -29091,7 +29233,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
     const profNow = (ctx && ctx.profiler) || null;
     const mergeDiag = profNow ? { reason: null, key: null } : null;
-    const { added, variantIdx } = insertVariant(
+    const { added, variantIdx, variantCapped } = insertVariant(
       blockVariants, blockId, stamped,
       isWideningJoin,
       liveAfterPhis.get(blockId),
@@ -29110,6 +29252,26 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctrlLengthRegs,
       mergeDiag
     );
+
+    if (variantCapped && ctx.assumptions) {
+      const capBlk = cfg.blocks.get(blockId);
+      const capLoc = (capBlk && capBlk.instructions[0] &&
+        module.sourceMap.get(capBlk.instructions[0]._id)) ||
+        { file: module.name || '<input>', line: 0, col: 0, pos: 0 };
+      const capA = ctx.assumptions.raise(
+        REASONS.LOOP_WIDENING,
+        'block ' + blockId + ' reached MAX_BLOCK_VARIANTS (' + BOUNDS.MAX_BLOCK_VARIANTS +
+          '); excess path-partitioned variants widened conservatively into one slot',
+        capLoc
+      );
+      const capList = blockVariants.get(blockId);
+      const capSt = capList && variantIdx >= 0 ? capList[variantIdx] : null;
+      if (capSt && (!capSt.assumptionIds || capSt.assumptionIds.indexOf(capA.id) < 0)) {
+        capList[variantIdx] = D.deriveState(capSt, {
+          assumptionIds: Object.freeze((capSt.assumptionIds || []).concat([capA.id])),
+        });
+      }
+    }
 
     if (profNow) {
       const vList = blockVariants.get(blockId);
@@ -35224,6 +35386,7 @@ module.exports = Object.freeze({
 
 const { canonicalTypeName, typeLUB } = require('../typedb.js');
 const { freezeSet } = require('../immutable.js');
+const { JSON_DEPTH_MAX } = require('../bounds.js');
 const RX = require('../regex.js');
 const { V } = require('./kinds.js');
 const { mergePositional, leqPositional } = require('./positional-facts.js');
@@ -36281,7 +36444,6 @@ function makeRecursiveValueFacet(name) {
   });
 }
 
-const JSON_DEPTH_MAX = 5;
 const JSON_DEPTH_TABLE = (() => {
   const tbl = [];
   for (let lo = 0; lo <= JSON_DEPTH_MAX; lo++) {
@@ -61668,10 +61830,10 @@ function checkAborted(signal) {
 }
 
 /**
- * Create a mutable per-analyze budget tracker for opt-in `options.budget`.
- * Returns `null` when no budget was requested (preserving exact unbounded
- * D14 fixpoint semantics by default).
- * @param {{ timeoutMs?: number, worklistSteps?: number } | null | undefined} budgetOpt
+ * Create a mutable per-analyze budget tracker for `options.budget` (or the
+ * default `DEFAULT_ANALYSIS_TIMEOUT_MS` safety net when omitted).
+ * Returns `null` when explicitly disabled (`budget: null` / `budget: false` / `{}`).
+ * @param {{ timeoutMs?: number, worklistSteps?: number, isDefault?: boolean } | null | undefined} budgetOpt
  * @returns {object | null}
  */
 function createBudgetState(budgetOpt, profiler) {
@@ -61685,6 +61847,7 @@ function createBudgetState(budgetOpt, profiler) {
     timeoutMs: hasTimeout ? budgetOpt.timeoutMs : null,
     deadlineMs: hasTimeout ? startedAt + budgetOpt.timeoutMs : null,
     stepLimit: hasSteps ? budgetOpt.worklistSteps : null,
+    isDefault: !!budgetOpt.isDefault,
     steps: 0,
     exceeded: null,
     profiler: profiler || null,
@@ -64856,8 +65019,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   // settled with more than the await saw: an await cannot be
   // resumed on its own, so the job containing it is walked again.
   // Promise boxes only grow, so this terminates with the lattice.
+  let topPass = 0;
   for (;;) {
+    topPass++;
     ctx._awaitReads = null;
+    ctx._callbackFixpointWidening = topPass > 1;
     // Pass 0: module top. During this walk, every callback
     // registration (addEventListener, .then, setTimeout-
     // with-function, etc.) records a CallbackRegistration on
@@ -65011,7 +65177,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
         iter++;
         let iterChanged = false;
-        const applyWiden = iter > 1;
+        const applyWiden = iter > 1 || topPass > 1;
         ctx._callbackFixpointWidening = applyWiden;
         // Promise boxes live outside the abstract state: a callback
         // that settled one changed what other reactions will read,
@@ -65178,13 +65344,18 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         const nCallbacks = callbacks.length;
         const withEntries = await registerEntryPoints(ctx, persistedState, globalEntryPoints(persistedState, module));
         if (withEntries !== persistedState) {
-          const joinedEntries = D.joinStates(persistedState, withEntries, typeDB);
-          if (!nextAllDirty) {
-            if (joinedEntries.path !== persistedState.path) nextAllDirty = true;
-            else wakeForHeapDelta(nextDirty, persistedState.heap, joinedEntries.heap);
+          const joinedEntries = applyWiden
+            ? D.gatherWidenStates(persistedState, withEntries, typeDB)
+            : D.joinStates(persistedState, withEntries, typeDB);
+          if (!D.stateLeq(joinedEntries, persistedState, typeDB)) {
+            if (!nextAllDirty) {
+              if (joinedEntries.path !== persistedState.path) nextAllDirty = true;
+              else wakeForHeapDelta(nextDirty, persistedState.heap, joinedEntries.heap);
+            }
+            persistedState = joinedEntries;
+            iterChanged = true;
+            if (applyWiden) fixpointWidened = true;
           }
-          persistedState = joinedEntries;
-          iterChanged = true;
         }
         if (callbacks.length !== nCallbacks) iterChanged = true;
         dirtyForPass = nextAllDirty ? null : nextDirty;
@@ -66524,6 +66695,8 @@ module.exports = { createAlloc };
 
 const D = require('../domain.js');
 const SMT = require('../smt.js');
+const BOUNDS = require('../bounds.js');
+const { REASONS } = require('../assumptions.js');
 const { createCoreBuiltins } = require('./builtins/core.js');
 const { createArrayBuiltins } = require('./builtins/array.js');
 const { createObjectBuiltins } = require('./builtins/object.js');
@@ -66586,10 +66759,11 @@ function createBuiltins(deps) {
 
   const applyBuiltinGlobalCall = _core.applyBuiltinGlobalCall;
 
-  function collectReachableLabelsForVia(val, heap, outSet) {
+  function collectReachableLabelsForVia(val, heap, outSet, ctx, loc) {
     if (!val || val.kind === D.V.BOTTOM) return;
     const queue = [];
     const visited = new Set();
+    let truncated = false;
     const enqueueVal = (v) => {
       if (!v || v.kind === D.V.BOTTOM) return;
       if (v.labels && v.labels.size > 0) {
@@ -66599,7 +66773,11 @@ function createBuiltins(deps) {
       const vars = D.disjunctVariants(v);
       for (let i = 0; i < vars.length; i++) {
         const vv = vars[i];
-        if (vv && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId) && visited.size < 32) {
+        if (vv && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId)) {
+          if (visited.size >= BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT) {
+            truncated = true;
+            continue;
+          }
           visited.add(vv.objId);
           queue.push(vv.objId);
         }
@@ -66620,9 +66798,17 @@ function createBuiltins(deps) {
       const os = D.cellMeta(cell, 'opaqueSource');
       if (os) enqueueVal(os);
     }
+    if (truncated && ctx && ctx.assumptions) {
+      ctx.assumptions.raise(
+        REASONS.HEAP_ESCAPE,
+        'prototype-pollution provenance label traversal exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
+          BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper nested cells were not scanned',
+        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+      );
+    }
   }
 
-  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state) {
+  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state, loc) {
     if (!ctx || !ctx._protoWrites || !res || res.threw || !res.value) return res;
     const directOutLabels = (res.value.labels && res.value.labels.size > 0) ? res.value.labels : null;
     const outHeap = (res.state && res.state.heap) || (state && state.heap) || null;
@@ -66635,12 +66821,13 @@ function createBuiltins(deps) {
       }
       if (!hasObjOut || !outHeap) return res;
       const reachLabels = new Set();
-      collectReachableLabelsForVia(res.value, outHeap, reachLabels);
+      collectReachableLabelsForVia(res.value, outHeap, reachLabels, ctx, loc);
       if (reachLabels.size === 0) return res;
       targetLabels = reachLabels;
     }
     const outVia = [];
     const seen = new Set();
+    let truncated = false;
     const pushSteps = (steps) => {
       if (!steps || steps.length === 0) return;
       for (let i = 0; i < steps.length; i++) {
@@ -66671,7 +66858,12 @@ function createBuiltins(deps) {
           if (effVia && labelsOverlap(vv.labels)) {
             pushSteps(effVia);
           }
-          if (heap && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId) && visited.size < 32) {
+          if (heap && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId)) {
+            if (visited.size >= BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT) {
+              truncated = true;
+              if (effVia) pushSteps(effVia);
+              continue;
+            }
             visited.add(vv.objId);
             queue.push({ objId: vv.objId, via: effVia });
           }
@@ -66698,6 +66890,14 @@ function createBuiltins(deps) {
     if (Array.isArray(effectiveArgs)) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) collectFromVal(effectiveArgs[ai]);
     }
+    if (truncated && ctx && ctx.assumptions) {
+      ctx.assumptions.raise(
+        REASONS.HEAP_ESCAPE,
+        'prototype-pollution provenance propagation exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
+          BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper argument cells were not scanned',
+        loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+      );
+    }
     if (outVia.length === 0) return res;
     const nextVal = D.attachViaIfFlowCarrier(res.value, outVia);
     if (nextVal === res.value) return res;
@@ -66706,7 +66906,7 @@ function createBuiltins(deps) {
 
   async function applyBuiltinMethodCall(ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
     const globalRes = await applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-    if (globalRes) return propagateBuiltinVia(ctx, globalRes, thisValue, effectiveArgs, state);
+    if (globalRes) return propagateBuiltinVia(ctx, globalRes, thisValue, effectiveArgs, state, loc);
     if (!instr.methodName || !thisValue) return null;
     // User-assigned closure property overrides builtin prototype methods,
     // including when joined with a builtin method in a Disjunct callee.
@@ -66721,7 +66921,7 @@ function createBuiltins(deps) {
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 1) {
       const singleRes = await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
-      return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state);
+      return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
     }
     state = D.freezeState(state);
     const savedInstrThrew = ctx._instrThrew;
@@ -66885,7 +67085,7 @@ function createBuiltins(deps) {
       state: finalState,
       value: outVal || D.concrete(undefined, undefined, loc),
       mayThrow: anyThrew || anyMayThrow,
-    }, thisValue, effectiveArgs, state);
+    }, thisValue, effectiveArgs, state, loc);
     // ECMA-262 §13.3.6.1: when a method call on a Disjunct receiver provably
     // throws on some variants (`throwingThis`, e.g. `null`/`undefined` or a
     // non-callable own JSON property) and succeeds on others (`survivingThis`),
@@ -80368,8 +80568,12 @@ function createInterproc(deps) {
           prev.boundArgs[i] = mergeVal(prev.boundArgs[i], boundArgs[i]);
         }
       }
-      const nextPath = D.joinPaths(prev.registrationPath, ctx.currentPath || null);
-      if (nextPath !== prev.registrationPath) {
+      const nextPath = ctx._callbackFixpointWidening
+        ? D.widenPaths(prev.registrationPath, ctx.currentPath || null)
+        : D.joinPaths(prev.registrationPath, ctx.currentPath || null);
+      const pathChanged = nextPath !== prev.registrationPath &&
+        !(prev.registrationPath && nextPath && SMT.astEquals(SMT.astOf(prev.registrationPath), SMT.astOf(nextPath)));
+      if (pathChanged) {
         prev.registrationPath = nextPath;
         changed = true;
       }
@@ -80921,7 +81125,7 @@ function createInterproc(deps) {
   //   * `ctx._promiseEpoch` counts box growth, and the driver keeps
   //     iterating while it changes (and re-walks the top level when a
   //     top-level `await` read a box that later grew).
-  function promiseBoxFor(ctx, key) {
+  function promiseBoxFor(ctx, key, sites) {
     if (!ctx._promiseResolveBoxes) ctx._promiseResolveBoxes = new Map();
     let box = ctx._promiseResolveBoxes.get(key);
     if (!box) {
@@ -80934,8 +81138,13 @@ function createInterproc(deps) {
         fired: new Set(),
         passFulfil: [],     // boxes that adopt this box's fulfilment unchanged
         passReject: [],     // boxes that adopt this box's rejection unchanged
+        sites: sites ? new Set(sites) : new Set(),
+        _activeSettling: 0,
+        _widenedCycle: false,
       };
       ctx._promiseResolveBoxes.set(key, box);
+    } else if (sites) {
+      for (const s of sites) box.sites.add(s);
     }
     return box;
   }
@@ -80973,9 +81182,19 @@ function createInterproc(deps) {
   }
 
   // The box a `then` / `catch` call on a boxed promise
-  // settles: one per (parent box, call site).
+  // settles: one per (parent box, call site), folding cyclic chains
+  // (`p = p.then(...)` across loops or callbacks) to a canonical
+  // per-site box so the set of promise boxes stays strictly finite.
   function derivedPromiseBox(ctx, parentBox, instr) {
-    return promiseBoxFor(ctx, 'then:' + parentBox.key + '@' + (instr && instr._id != null ? instr._id : '?'));
+    const siteTag = String(instr && instr._id != null ? instr._id : '?');
+    if (parentBox && parentBox.sites && parentBox.sites.has(siteTag)) {
+      const cyc = promiseBoxFor(ctx, 'then@' + siteTag, [siteTag]);
+      cyc._widenedCycle = true;
+      return cyc;
+    }
+    const nextSites = new Set(parentBox && parentBox.sites ? parentBox.sites : null);
+    nextSites.add(siteTag);
+    return promiseBoxFor(ctx, 'then:' + parentBox.key + '@' + siteTag, nextSites);
   }
 
   function linkPromisePassThrough(ctx, from, to, kind) {
@@ -81018,7 +81237,9 @@ function createInterproc(deps) {
   async function settlePromiseBox(ctx, state, instr, box, isReject, val, loc) {
     const work = [{ box, isReject, val }];
     const linked = new Set();
+    const settledInCall = new Set();
     while (work.length > 0) {
+      if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
       const item = work.pop();
       const b = item.box;
       let v = item.val || D.concrete(undefined, undefined, loc);
@@ -81066,10 +81287,34 @@ function createInterproc(deps) {
       }
       const slot = item.isReject ? 'rejected' : 'value';
       const prev = b[slot];
-      const next = prev ? D.join(prev, v) : v;
-      if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
+      const slotTag = b.key + ':' + slot;
+      const shouldWiden = !!(prev && (
+        ctx._callbackFixpointWidening ||
+        (b._activeSettling || 0) > 0 ||
+        b._widenedCycle ||
+        settledInCall.has(slotTag)
+      ));
+      settledInCall.add(slotTag);
+      const next = prev
+        ? (shouldWiden ? D.widen(prev, v, ctx.typeDB) : D.join(prev, v, ctx.typeDB))
+        : v;
+      const grew = !prev || !D.leq(next, prev, ctx.typeDB, null, true);
+      if (grew) {
         b[slot] = next;
         ctx._promiseEpoch = (ctx._promiseEpoch || 0) + 1;
+        if (shouldWiden && ctx.assumptions) {
+          ctx.assumptions.raise(
+            REASONS.LOOP_WIDENING,
+            'promise settlement slot "' + b.key + '.' + slot + '" widened to guarantee lattice termination',
+            loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+          );
+        }
+      } else if (prev && next !== prev) {
+        // Semantically subsumed: keep merged assumptionIds without advancing _promiseEpoch.
+        const mergedIds = D.unionAssumptionIds ? D.unionAssumptionIds(prev, next) : null;
+        if (mergedIds && mergedIds !== prev.assumptionIds) {
+          b[slot] = Object.freeze(Object.assign({}, prev, { assumptionIds: mergedIds }));
+        }
       }
       // Reactions registered before this settlement run now, in the
       // settling job's state (their own walk as registered callbacks
@@ -81077,16 +81322,22 @@ function createInterproc(deps) {
       const waiters = item.isReject ? b.onRejected : b.onFulfilled;
       if (waiters && waiters.length > 0) {
         const vfp = D.valueFingerprint(b[slot]);
-        for (let wi = 0; wi < waiters.length; wi++) {
-          const w = waiters[wi];
-          const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
-          if (b.fired.has(fireKey)) continue;
-          b.fired.add(fireKey);
-          const r = await invokeCalleeValue(
-            ctx, state, w.instr || instr, w.cb,
-            D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
-          );
-          state = r.state;
+        b._activeSettling = (b._activeSettling || 0) + 1;
+        try {
+          for (let wi = 0; wi < waiters.length; wi++) {
+            if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+            const w = waiters[wi];
+            const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
+            if (b.fired.has(fireKey)) continue;
+            b.fired.add(fireKey);
+            const r = await invokeCalleeValue(
+              ctx, state, w.instr || instr, w.cb,
+              D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
+            );
+            state = r.state;
+          }
+        } finally {
+          b._activeSettling--;
         }
       }
       const pass = item.isReject ? b.passReject : b.passFulfil;
@@ -94275,12 +94526,12 @@ function createProps(deps) {
     const m = ctx && ctx._fnParamSregMap;
     if (!m || m.size === 0) return tok;
     let cur = tok;
-    let hops = 0;
-    while (hops < 32 && m.has(cur)) {
+    const seen = new Set();
+    while (m.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
       const next = m.get(cur);
       if (!next || next === cur) break;
       cur = next;
-      hops++;
     }
     return cur;
   }
@@ -101548,7 +101799,7 @@ function createProps(deps) {
             if (candId === targetOid) return true;
             let curId = candId;
             const seen = new Set();
-            for (let depth = 0; depth < 16 && curId && !seen.has(curId); depth++) {
+            while (curId && !seen.has(curId)) {
               seen.add(curId);
               if (curId === 'builtin:Object.prototype') return false;
               const cc = D.overlayGet(newState.heap, curId);
@@ -113142,6 +113393,8 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
 const { checkBudget } = require('../../pipeline/context.js');
 
 function createCoreBuiltins(deps) {
@@ -113790,7 +114043,7 @@ function createCoreBuiltins(deps) {
         explicitRejVal = explicitRejVal ? D.join(explicitRejVal, v, ctx.typeDB) : v;
       }
     };
-    while (queue.length > 0 && steps < 32) {
+    while (queue.length > 0 && steps < BOUNDS.PROMISE_UNWRAP_STEP_LIMIT) {
       steps++;
       const cur = queue.shift();
       if (!cur || cur.kind === D.V.BOTTOM) continue;
@@ -113847,6 +114100,48 @@ function createCoreBuiltins(deps) {
         }
       }
       addFul(cur);
+    }
+    if (queue.length > 0) {
+      const remLabels = new Set();
+      const remIds = [];
+      const remIdSet = new Set();
+      const addId = (id) => {
+        if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
+      };
+      if (ctx && ctx.assumptions) {
+        const a = ctx.assumptions.raise(
+          REASONS.UNIMPLEMENTED,
+          'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
+            BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
+          loc || { file: (ctx.module && ctx.module.name) || '<input>', line: 0, col: 0, pos: 0 }
+        );
+        addId(a.id);
+      }
+      const remSeen = new Set();
+      const remStack = queue.slice();
+      while (remStack.length > 0) {
+        const rv = remStack.pop();
+        if (!rv || rv.kind === D.V.BOTTOM || remSeen.has(rv)) continue;
+        remSeen.add(rv);
+        if (rv.labels && rv.labels.size > 0) {
+          for (const l of rv.labels) remLabels.add(l);
+        }
+        if (Array.isArray(rv.assumptionIds)) {
+          for (let ai = 0; ai < rv.assumptionIds.length; ai++) addId(rv.assumptionIds[ai]);
+        }
+        if (rv.kind === D.V.DISJUNCT && Array.isArray(rv.variants)) {
+          for (let vi = 0; vi < rv.variants.length; vi++) remStack.push(rv.variants[vi]);
+        }
+        if (rv.resolutionValue) remStack.push(rv.resolutionValue);
+        if (rv.rejectionValue) remStack.push(rv.rejectionValue);
+        if (rv._promiseBox) {
+          if (rv._promiseBox.value) remStack.push(rv._promiseBox.value);
+          if (rv._promiseBox.rejected) remStack.push(rv._promiseBox.rejected);
+        }
+      }
+      const fallback = D.opaque(remIds, null, loc, remLabels.size > 0 ? remLabels : null);
+      addFul(fallback);
+      addRej(fallback, false);
     }
     definiteReject = canReject && !canFulfill;
     return { state: curState, fulVal, rejVal, explicitRejVal, canFulfill, canReject, definiteReject };

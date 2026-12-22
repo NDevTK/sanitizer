@@ -362,8 +362,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   // settled with more than the await saw: an await cannot be
   // resumed on its own, so the job containing it is walked again.
   // Promise boxes only grow, so this terminates with the lattice.
+  let topPass = 0;
   for (;;) {
+    topPass++;
     ctx._awaitReads = null;
+    ctx._callbackFixpointWidening = topPass > 1;
     // Pass 0: module top. During this walk, every callback
     // registration (addEventListener, .then, setTimeout-
     // with-function, etc.) records a CallbackRegistration on
@@ -517,7 +520,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
         iter++;
         let iterChanged = false;
-        const applyWiden = iter > 1;
+        const applyWiden = iter > 1 || topPass > 1;
         ctx._callbackFixpointWidening = applyWiden;
         // Promise boxes live outside the abstract state: a callback
         // that settled one changed what other reactions will read,
@@ -684,13 +687,18 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         const nCallbacks = callbacks.length;
         const withEntries = await registerEntryPoints(ctx, persistedState, globalEntryPoints(persistedState, module));
         if (withEntries !== persistedState) {
-          const joinedEntries = D.joinStates(persistedState, withEntries, typeDB);
-          if (!nextAllDirty) {
-            if (joinedEntries.path !== persistedState.path) nextAllDirty = true;
-            else wakeForHeapDelta(nextDirty, persistedState.heap, joinedEntries.heap);
+          const joinedEntries = applyWiden
+            ? D.gatherWidenStates(persistedState, withEntries, typeDB)
+            : D.joinStates(persistedState, withEntries, typeDB);
+          if (!D.stateLeq(joinedEntries, persistedState, typeDB)) {
+            if (!nextAllDirty) {
+              if (joinedEntries.path !== persistedState.path) nextAllDirty = true;
+              else wakeForHeapDelta(nextDirty, persistedState.heap, joinedEntries.heap);
+            }
+            persistedState = joinedEntries;
+            iterChanged = true;
+            if (applyWiden) fixpointWidened = true;
           }
-          persistedState = joinedEntries;
-          iterChanged = true;
         }
         if (callbacks.length !== nCallbacks) iterChanged = true;
         dirtyForPass = nextAllDirty ? null : nextDirty;

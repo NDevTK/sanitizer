@@ -43,10 +43,10 @@ function checkAborted(signal) {
 }
 
 /**
- * Create a mutable per-analyze budget tracker for opt-in `options.budget`.
- * Returns `null` when no budget was requested (preserving exact unbounded
- * D14 fixpoint semantics by default).
- * @param {{ timeoutMs?: number, worklistSteps?: number } | null | undefined} budgetOpt
+ * Create a mutable per-analyze budget tracker for `options.budget` (or the
+ * default `DEFAULT_ANALYSIS_TIMEOUT_MS` safety net when omitted).
+ * Returns `null` when explicitly disabled (`budget: null` / `budget: false` / `{}`).
+ * @param {{ timeoutMs?: number, worklistSteps?: number, isDefault?: boolean } | null | undefined} budgetOpt
  * @returns {object | null}
  */
 function createBudgetState(budgetOpt, profiler) {
@@ -60,6 +60,7 @@ function createBudgetState(budgetOpt, profiler) {
     timeoutMs: hasTimeout ? budgetOpt.timeoutMs : null,
     deadlineMs: hasTimeout ? startedAt + budgetOpt.timeoutMs : null,
     stepLimit: hasSteps ? budgetOpt.worklistSteps : null,
+    isDefault: !!budgetOpt.isDefault,
     steps: 0,
     exceeded: null,
     profiler: profiler || null,

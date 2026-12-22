@@ -5,7 +5,7 @@
 
 'use strict';
 
-const { analyze, query, DEFAULT_ACCEPT } = require('../src/index.js');
+const { analyze, query, DEFAULT_ACCEPT, REASONS } = require('../src/index.js');
 const D = require('../src/domain.js');
 const TDB = require('../src/default-typedb.js');
 const { assert, assertEqual } = require('./run.js');
@@ -259,6 +259,128 @@ const tests = [
       );
       assertEqual(t.taintFlows.length, 0);
       assertEqual(seen.length, 0, 'onFinding must not fire for Z3-refuted flows');
+    },
+  },
+  {
+    name: 'termination: growing-array for/for-of and growing-string loops widen instead of infinite unrolling',
+    fn: async () => {
+      const tFor = await analyze(
+        'var a = [1, 2]; for (var i = 0; i < a.length; i++) { a.push(i); } document.body.innerHTML = location.hash;',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tFor.partial, false, 'growing-array for loop must terminate via widening');
+      assert(tFor.assumptions.some(a => a.reason === REASONS.LOOP_WIDENING),
+        'growing-array for loop must raise LOOP_WIDENING');
+      assertEqual(tFor.taintFlows.length, 1);
+
+      const tForOf = await analyze(
+        'var a = [1]; for (var x of a) { a.push(x); } document.body.innerHTML = location.hash;',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tForOf.partial, false, 'growing-array for-of loop must terminate via widening');
+      assertEqual(tForOf.taintFlows.length, 1);
+
+      const tStr = await analyze(
+        'var s = "ab"; for (var i = 0; i < s.length; i++) { s += "c"; } document.body.innerHTML = location.hash;',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tStr.partial, false, 'growing-string for loop must terminate via widening');
+      assert(tStr.assumptions.some(a => a.reason === REASONS.LOOP_WIDENING),
+        'growing-string for loop must raise LOOP_WIDENING');
+      assertEqual(tStr.taintFlows.length, 1);
+
+      // Fixed-length array loop must stay exact (no false positive).
+      const tFixed = await analyze(
+        'var a = [location.hash, "safe"]; var out = ""; for (var i = 0; i < a.length; i++) { if (i === 1) out = a[i]; } document.body.innerHTML = out;',
+        { z3: false }
+      );
+      assertEqual(tFixed.partial, false);
+      assertEqual(tFixed.taintFlows.length, 0, 'fixed-length exact array loop must preserve per-index precision');
+    },
+  },
+  {
+    name: 'termination: independent sequential branches coalesce at MAX_BLOCK_VARIANTS and raise assumption',
+    fn: async () => {
+      const lines = ['var h = location.hash; var a = 0, b = 0;'];
+      for (let i = 0; i < 6; i++) {
+        lines.push('if (window.f' + i + ') { a = a + ' + (1 << i) + '; b = b + ' + (1 << i) + '; }');
+      }
+      lines.push('if (a === 7 && b === 7) document.body.innerHTML = h;');
+      const t = await analyze(lines.join('\n'), { z3: false, budget: { timeoutMs: 5000 } });
+      assertEqual(t.partial, false, '2^6 sequential correlated multi-diff branches must terminate via MAX_BLOCK_VARIANTS');
+      assert(t.assumptions.some(a => a.reason === REASONS.LOOP_WIDENING && /MAX_BLOCK_VARIANTS/.test(a.details)),
+        'coalescing excess block variants must raise LOOP_WIDENING naming MAX_BLOCK_VARIANTS');
+      assertEqual(t.taintFlows.length, 1, 'variant coalescing must preserve taint flow soundness');
+    },
+  },
+  {
+    name: 'termination: re-entrant promise settlement, callback promise widening, and cyclic .then chain converge',
+    fn: async () => {
+      const tSelf = await analyze(
+        'var res; var p = new Promise(function(r) { res = r; }); ' +
+        'p.then(function(x) { res(x + 1); }); ' +
+        'res(0); document.body.innerHTML = location.hash;',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tSelf.partial, false, 'self-settling promise must terminate');
+      assertEqual(tSelf.taintFlows.length, 1);
+
+      const tWiden = await analyze(
+        'var res; var p = new Promise(function(r) { res = r; }); var n = 0; ' +
+        'setTimeout(function() { n = n + 1; res(n); }, 0); ' +
+        'p.then(function(v) { document.body.innerHTML = location.hash; });',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tWiden.partial, false, 'callback-updated promise slot must widen and terminate');
+      assert(tWiden.assumptions.some(a => a.reason === REASONS.LOOP_WIDENING && /promise settlement slot/.test(a.details)),
+        'widening a promise settlement slot must raise LOOP_WIDENING');
+      assertEqual(tWiden.taintFlows.length, 1);
+
+      const tChain = await analyze(
+        'var p = Promise.resolve(0); ' +
+        'setTimeout(function() { p = p.then(function(x) { return x + 1; }); }, 0); ' +
+        'document.body.innerHTML = location.hash;',
+        { z3: false, budget: { timeoutMs: 5000 } }
+      );
+      assertEqual(tChain.partial, false, 'cyclic .then chain in callback fixpoint must terminate');
+      assertEqual(tChain.taintFlows.length, 1);
+    },
+  },
+  {
+    name: 'termination: default budget is active with null/false opt-out and strict validation',
+    fn: async () => {
+      const tNull = await analyze('document.body.innerHTML = location.hash;', { z3: false, budget: null });
+      assertEqual(tNull.partial, false, 'budget: null must be accepted as unbounded opt-out');
+      assertEqual(tNull.taintFlows.length, 1);
+
+      const tFalse = await analyze('document.body.innerHTML = location.hash;', { z3: false, budget: false });
+      assertEqual(tFalse.partial, false, 'budget: false must be accepted as unbounded opt-out');
+      assertEqual(tFalse.taintFlows.length, 1);
+
+      let threwTrue = false;
+      try {
+        await analyze('var x = 1;', { budget: true });
+      } catch (e) {
+        threwTrue = e instanceof TypeError;
+      }
+      assert(threwTrue, 'budget: true must still throw TypeError');
+    },
+  },
+  {
+    name: 'termination: PROMISE_UNWRAP_STEP_LIMIT raises assumption and preserves labels past the limit',
+    fn: async () => {
+      const elems = [];
+      for (let i = 0; i < 36; i++) elems.push('{ k' + i + ': ' + i + ' }');
+      // Place tainted element past PROMISE_UNWRAP_STEP_LIMIT (32) so dropping queued items would lose the flow.
+      elems.push('location.hash');
+      const code = 'var arr = [' + elems.join(',') + ']; var p = arr[window.idx]; ' +
+        'Promise.all([p]).then(function(vals) { document.body.innerHTML = vals[0]; });';
+      const t = await analyze(code, { z3: false, budget: { timeoutMs: 5000 } });
+      assertEqual(t.partial, false, 'wide disjunct promise unwrapping must terminate cleanly');
+      assert(t.assumptions.some(a => a.reason === REASONS.UNIMPLEMENTED && /PROMISE_UNWRAP_STEP_LIMIT/.test(a.details)),
+        'exceeding PROMISE_UNWRAP_STEP_LIMIT must raise UNIMPLEMENTED naming the bound');
+      assert(t.taintFlows.length >= 1,
+        'hitting PROMISE_UNWRAP_STEP_LIMIT must preserve remaining taint labels conservatively');
     },
   },
 ];
