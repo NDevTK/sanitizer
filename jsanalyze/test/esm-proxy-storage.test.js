@@ -158,6 +158,36 @@ const tests = [
       assert(tCw.taintFlows.length >= 1, 'Array.prototype.copyWithin copies tainted element to target index');
     },
   },
+
+  {
+    name: 'M12: Proxy get, dynamic set, has, and deleteProperty traps coerce non-Symbol keys via ToPropertyKey (§7.1.19)',
+    async fn() {
+      const t = await analyze([
+        'const sym = Symbol("k");',
+        'let seenGet = "", seenSet = "", seenHas = "", seenDel = "";',
+        'const p = new Proxy({}, {',
+        '  get(target, prop) { seenGet = typeof prop === "string" ? prop : "sym"; return target[prop]; },',
+        '  set(target, prop, val) { seenSet = typeof prop === "string" ? prop : "sym"; target[prop] = val; return true; },',
+        '  has(target, prop) { seenHas = typeof prop === "string" ? prop : "sym"; return prop in target; },',
+        '  deleteProperty(target, prop) { seenDel = typeof prop === "string" ? prop : "sym"; return delete target[prop]; },',
+        '});',
+        'p[0] = location.hash;',
+        'const v = p[0];',
+        'const has0 = 0 in p;',
+        'delete p[0];',
+        'if (seenSet !== "0" || seenGet !== "0" || seenHas !== "0" || seenDel !== "0") {',
+        '  document.getElementById("dead").innerHTML = location.search;',
+        '}',
+        'const hasSym = sym in p;',
+        'if (seenHas !== "sym") {',
+        '  document.getElementById("dead2").innerHTML = location.search;',
+        '}',
+        'document.getElementById("live").innerHTML = v;',
+      ].join('\n'), { z3: false });
+      assertEqual(t.taintFlows.length, 1, 'Proxy dynamic set/get/has/deleteProperty coerce numeric keys to strings and preserve Symbol keys');
+      assertEqual(t.taintFlows[0].sink.location.line, 20);
+    },
+  },
 ];
 
 module.exports = { tests };

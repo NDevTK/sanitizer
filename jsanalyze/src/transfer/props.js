@@ -695,6 +695,58 @@ function createProps(deps) {
     return false;
   }
 
+  // ECMA-262 §7.1.19 (`ToPropertyKey`) for Proxy trap keys (`get`, `set`,
+  // `has`, `deleteProperty`). Converts non-Symbol keys to String while
+  // preserving String/Symbol facets (and soundly dropping `!str:*` exclusions
+  // when coercing a non-String value such as `["__proto__"]` to String).
+  function toProxyTrapKey(ctx, state, key, loc) {
+    if (!key || key.kind === D.V.BOTTOM) return D.concrete('undefined', 'string', loc);
+    if (key.kind === D.V.CONCRETE) {
+      if (typeof key.value === 'string' || typeof key.value === 'symbol') return key;
+      let sk = D.concrete(String(key.value), 'string', loc, key.labels);
+      if (key.assumptionIds && key.assumptionIds.length > 0) {
+        sk = D.withAssumptionIds(sk, key.assumptionIds);
+      }
+      return sk;
+    }
+    if (key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
+      if (key.values.every(x => typeof x === 'string')) return key;
+      if (key.values.every(x => typeof x !== 'symbol')) {
+        let sk = D.oneOf(key.values.map(x => String(x)), 'string', loc, key.labels);
+        if (key.assumptionIds && key.assumptionIds.length > 0) {
+          sk = D.withAssumptionIds(sk, key.assumptionIds);
+        }
+        return sk;
+      }
+      return key;
+    }
+    if (key.kind === D.V.INTERVAL) {
+      return D.opaque(key.assumptionIds || [], 'String', loc, key.labels);
+    }
+    if (key.kind === D.V.STR_PATTERN) return key;
+    if (key.kind === D.V.OPAQUE) {
+      if (key.typeName === 'String' || key.typeName === 'Symbol') return key;
+      if (!indexKeyCouldBeSymbol(ctx, state, key)) {
+        return D.opaque(key.assumptionIds || [], 'String', loc, key.labels);
+      }
+      return key;
+    }
+    if (key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0) {
+      const mapped = [];
+      let changed = false;
+      for (let i = 0; i < key.variants.length; i++) {
+        const mv = toProxyTrapKey(ctx, state, key.variants[i], loc);
+        if (mv !== key.variants[i]) changed = true;
+        mapped.push(mv);
+      }
+      return changed ? D.joinMany(mapped, ctx ? ctx.typeDB : null) : key;
+    }
+    if (!indexKeyCouldBeSymbol(ctx, state, key)) {
+      return D.opaque(key.assumptionIds || [], 'String', loc, key.labels);
+    }
+    return key;
+  }
+
   function protoOpaqueReadValue(ctx, state, po, loc, isSymKey) {
     const poVars = po ? D.disjunctVariants(po) : [];
     if (!isSymKey && poVars.length > 0 && !(ctx && ctx.opaque.metaMutated)) {
@@ -1295,7 +1347,7 @@ function createProps(deps) {
 
   const {
     applyDeleteIndex, applyDeleteProp, deletePropFromObjectCell, deletePropWithProxy
-  } = createDeleteProp(deps);
+  } = createDeleteProp(deps, { toProxyTrapKey });
 
   let setProp;
   const getProp = createGetProp(deps, {
@@ -1306,14 +1358,14 @@ function createProps(deps) {
   } = getProp;
 
   const getIndex = createGetIndex(deps, {
-    PROMISE_METHODS, applyGetProp, attachViaIfFlowCarrier, builtinCtorValue, builtinProtoId, closureDefaultProtoId, ctorGlobalProtoStart, dynamicProtoChainIds, flushDirectIndexOut, highestNumericKey, inBoundsSetMatchesToken, indexKeyCouldBeSymbol, isDefinitelyNumberVal, isKeyInBoundsForDenseArray, keyDisjointFromPattern: (...a) => setProp.keyDisjointFromPattern(...a), lookupFnCellCustomProto, nextJsonDepthForRead: (...a) => setProp.nextJsonDepthForRead(...a), primitiveWrapperType, propLookupForVariant, protoCellStaysInJsonClosure: (...a) => setProp.protoCellStaysInJsonClosure(...a), protoOpaqueReadValue, pushProtoChainIndexMatches, readOpaqueWriteSummary: (...a) => setProp.readOpaqueWriteSummary(...a), resolveDynRef, resolveOwnKeyRefToken, resolveSummaryArrRegToken, tagProtoPollutionRead, valueStaysInJsonClosure: (...a) => setProp.valueStaysInJsonClosure(...a)
+    PROMISE_METHODS, applyGetProp, attachViaIfFlowCarrier, builtinCtorValue, builtinProtoId, closureDefaultProtoId, ctorGlobalProtoStart, dynamicProtoChainIds, flushDirectIndexOut, highestNumericKey, inBoundsSetMatchesToken, indexKeyCouldBeSymbol, isDefinitelyNumberVal, isKeyInBoundsForDenseArray, keyDisjointFromPattern: (...a) => setProp.keyDisjointFromPattern(...a), lookupFnCellCustomProto, nextJsonDepthForRead: (...a) => setProp.nextJsonDepthForRead(...a), primitiveWrapperType, propLookupForVariant, protoCellStaysInJsonClosure: (...a) => setProp.protoCellStaysInJsonClosure(...a), protoOpaqueReadValue, pushProtoChainIndexMatches, readOpaqueWriteSummary: (...a) => setProp.readOpaqueWriteSummary(...a), resolveDynRef, resolveOwnKeyRefToken, resolveSummaryArrRegToken, tagProtoPollutionRead, toProxyTrapKey, valueStaysInJsonClosure: (...a) => setProp.valueStaysInJsonClosure(...a)
   });
   const {
     applyGetIndex, indexLookupForVariant, keyCouldBeSpecial
   } = getIndex;
 
   setProp = createSetProp(deps, {
-    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef, resolveOwnKeyRefToken
+    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef, resolveOwnKeyRefToken, toProxyTrapKey
   });
   const {
     applySetGlobal, applySetIndex, applySetProp, cellHasCustomProtoForMeta, coerceForStringSink, coerceSinkArgs, globalVarAliasGap, keyDisjointFromPattern, nextJsonDepthForRead, noteOpaquePropWrite, protoCellStaysInJsonClosure, readOpaqueWriteSummary, recordDynamicOpaqueWrite, valueStaysInJsonClosure, verifyJsonEscapedHeapCells, writePropCore

@@ -586,11 +586,52 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const aIsSym = a.kind === D.V.OPAQUE && a.typeName === 'Symbol';
     const bIsSym = b.kind === D.V.OPAQUE && b.typeName === 'Symbol';
     const isEqOp = (op === '===' || op === '==');
+    const isStrictOp = (op === '===' || op === '!==');
     if (aIsSym && bIsSym && a.symbolName && b.symbolName && a.symbolName !== 'any' && b.symbolName !== 'any') {
       const same = a.symbolName === b.symbolName;
       return attach(D.concrete(isEqOp ? same : !same, 'boolean', loc));
     }
-    if ((aIsSym && b.kind === D.V.CONCRETE) || (bIsSym && a.kind === D.V.CONCRETE)) {
+    const isNonSymPrimType = (tn) => tn === 'String' || tn === 'string' ||
+      tn === 'Number' || tn === 'number' ||
+      tn === 'Boolean' || tn === 'boolean' ||
+      tn === 'BigInt' || tn === 'bigint' ||
+      tn === 'Undefined' || tn === 'undefined' ||
+      tn === 'Null' || tn === 'null';
+    const isProvablyNonSymbol = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return true;
+      if (v.kind === D.V.CONCRETE) return typeof v.value !== 'symbol';
+      if (v.kind === D.V.ONE_OF) {
+        return Array.isArray(v.values) && v.values.length > 0 &&
+          v.values.every(x => typeof x !== 'symbol');
+      }
+      if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
+      if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
+          v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
+        return isStrictOp;
+      }
+      if (v.kind === D.V.OPAQUE) {
+        if (v.typeName === 'Symbol' || v.typeName === 'symbol') return false;
+        if (v.typeNames && v.typeNames.size > 0) {
+          for (const tn of v.typeNames) {
+            if (tn === 'Symbol' || tn === 'symbol') return false;
+            if (!isStrictOp && !isNonSymPrimType(tn)) return false;
+          }
+          return true;
+        }
+        if (v.typeName) {
+          return isStrictOp || isNonSymPrimType(v.typeName);
+        }
+        // ECMA-262 §25.5.1: JSON.parse only produces null, boolean, number,
+        // string, plain Array, or plain Object — never a Symbol.
+        if (v.jsonDecoded) return isStrictOp;
+        return false;
+      }
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+        return v.variants.every(isProvablyNonSymbol);
+      }
+      return false;
+    };
+    if ((aIsSym && isProvablyNonSymbol(b)) || (bIsSym && isProvablyNonSymbol(a))) {
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
   }

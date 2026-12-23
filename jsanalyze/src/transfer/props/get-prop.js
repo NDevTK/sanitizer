@@ -1441,6 +1441,97 @@ function createGetProp(deps, hooks) {
         if (isClassCell || isClosedShapeCell(ctx, state, obj, cell, instr.propName)) {
           return D.concrete(undefined, undefined, loc);
         }
+        // ECMA-262 §10.1.8.1 (OrdinaryGet): when a plain ordinary Object/Array
+        // cell fails `isClosedShapeCell` only because its [[Prototype]] chain
+        // includes a bounded `protoOpaque` (e.g. `Object.create(Object.getPrototypeOf(x))`)
+        // or a standard built-in prototype (`String.prototype`, `Number.prototype`,
+        // `Boolean.prototype`, `Array.prototype`, `Function.prototype`, `Object.prototype`),
+        // resolve the property directly against those prototypes so taint labels,
+        // `jsonDecoded`/`jsonOrProto` closure, and absent-property `undefined`
+        // are preserved rather than widening to an untagged `unknownBuiltinMember`.
+        const isPlainObjOrArr = (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
+          !cell.builtinBase &&
+          !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'urlParamsBacked') &&
+          (cell.kind === 'Array' || !D.cellMeta(cell, 'any')) &&
+          (!obj.typeName || obj.typeName === 'Object' || (cell.kind === 'Array' && obj.typeName === 'Array')) &&
+          (!cell.typeName || cell.typeName === 'Object' || (cell.kind === 'Array' && cell.typeName === 'Array'));
+        if (isPlainObjOrArr && !(instr._protoVisited && instr._protoVisited.has(obj.objId))) {
+          const STD_BP_TYPE = {
+            'builtin:Object.prototype': 'Object',
+            'builtin:Array.prototype': 'Array',
+            'builtin:Function.prototype': 'Function',
+            'builtin:String.prototype': 'String',
+            'builtin:Number.prototype': 'Number',
+            'builtin:Boolean.prototype': 'Boolean',
+          };
+          const visitedSet = instr._protoVisited ? new Set(instr._protoVisited) : new Set();
+          visitedSet.add(obj.objId);
+          const subInstr = Object.assign({}, instr, { _protoVisited: visitedSet });
+          const protoParts = [];
+          const pSeen = new Set([obj.objId]);
+          const pWork = [];
+          let allProtoClosed = true;
+          let anyNullOrClosedMiss = false;
+          const enqueueProtos = (c) => {
+            if (c.protoUnknown) {
+              const po = D.cellMeta(c, 'protoOpaque');
+              if (!po || po.kind === D.V.BOTTOM) { allProtoClosed = false; return; }
+              const pvs = D.disjunctVariants(po);
+              for (let pi = 0; pi < pvs.length; pi++) {
+                const pv = pvs[pi];
+                if (!pv || pv.kind === D.V.BOTTOM) continue;
+                if (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined)) {
+                  anyNullOrClosedMiss = true;
+                  continue;
+                }
+                if (pv.kind === D.V.OBJECT && pv.objId && visitedSet.has(pv.objId)) continue;
+                const pvRes = propLookupForVariant(ctx, state, pv, subInstr, loc);
+                if (pvRes && pvRes.kind !== D.V.BOTTOM) protoParts.push(pvRes);
+              }
+            }
+            const ps = D.cellProtos(c);
+            if (ps.length === 0) {
+              if (c.nullProto) anyNullOrClosedMiss = true;
+              else if (!c.protoUnknown) pWork.push(c.kind === 'Array' ? 'builtin:Array.prototype' : 'builtin:Object.prototype');
+              return;
+            }
+            for (let pi = 0; pi < ps.length; pi++) {
+              const np = ps[pi];
+              if (np === null) anyNullOrClosedMiss = true;
+              else if (typeof np === 'string' && !pSeen.has(np)) { pSeen.add(np); pWork.push(np); }
+            }
+          };
+          enqueueProtos(cell);
+          while (allProtoClosed && pWork.length > 0) {
+            const pid = pWork.pop();
+            if (pid.startsWith('builtin:')) {
+              if (!hasOwn(STD_BP_TYPE, pid)) { allProtoClosed = false; break; }
+              if (visitedSet.has(pid)) continue;
+              visitedSet.add(pid);
+              const bpRes = propLookupForVariant(ctx, state, D.objectRef(pid, STD_BP_TYPE[pid], loc), subInstr, loc);
+              if (bpRes && bpRes.kind !== D.V.BOTTOM) protoParts.push(bpRes);
+              continue;
+            }
+            const pc = D.overlayGet(state.heap, pid);
+            if (!pc) { anyNullOrClosedMiss = true; continue; }
+            if (pc.builtinBase || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'urlParamsBacked') ||
+                (pc.kind !== 'Array' && D.cellMeta(pc, 'any'))) {
+              allProtoClosed = false;
+              break;
+            }
+            if (pc.kind !== 'Object' && pc.kind !== 'object' && pc.kind !== 'Array') {
+              allProtoClosed = false;
+              break;
+            }
+            enqueueProtos(pc);
+          }
+          if (allProtoClosed) {
+            if (anyNullOrClosedMiss || protoParts.length === 0) {
+              protoParts.push(D.concrete(undefined, undefined, loc));
+            }
+            return protoParts.length === 1 ? protoParts[0] : D.joinMany(protoParts, db);
+          }
+        }
         // A built-in instance (Map, Date, Error, DOM object …) or an
         // object with a built-in base: the name has no model, which is
         // not the same as the property being absent.
@@ -2059,6 +2150,27 @@ function createGetProp(deps, hooks) {
             }
           }
         }
+        if (instr.propName === '__proto__' &&
+            (KNOWN_PRIM_PROTO_PROPS[obj.typeName] ||
+             (obj.typeName === 'Function' && obj.jsonOrProto && !(ctx && ctx.opaque.metaMutated)))) {
+          const op = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+          const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
+          const protoGetterIntact = !(op && (
+            D.cellMeta(op, 'hasDeletedProp') || D.cellMeta(op, 'definedOwnProto') ||
+            D.cellMeta(op, 'opaqueSource') || D.cellMeta(op, 'hasAccessor') ||
+            (op.deleted && op.deleted.has('__proto__')) ||
+            (op.fields && hasOwn(op.fields, '__proto__')) ||
+            (op.getters && hasOwn(op.getters, '__proto__'))
+          )) && !(ownP && (
+            D.cellMeta(ownP, 'definedOwnProto') || D.cellMeta(ownP, 'opaqueSource') ||
+            D.cellMeta(ownP, 'hasAccessor') ||
+            (ownP.fields && hasOwn(ownP.fields, '__proto__')) ||
+            (ownP.getters && hasOwn(ownP.getters, '__proto__'))
+          ));
+          if (protoGetterIntact) {
+            return D.withProtoPath(D.objectRef('builtin:' + obj.typeName + '.prototype', obj.typeName, loc), ['__proto__']);
+          }
+        }
         if (instr.propName === 'constructor' &&
             (KNOWN_PRIM_PROTO_PROPS[obj.typeName] || obj.typeName === 'Function')) {
           const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
@@ -2431,6 +2543,25 @@ function createGetProp(deps, hooks) {
         const mdesc = TDB.lookupMethod(db, primType, instr.propName);
         if (mdesc) {
           return D.boundMethod(primType, instr.propName, loc, obj.labels, obj.assumptionIds);
+        }
+      }
+      if (instr.propName === '__proto__') {
+        const op = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+        const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + primType + '.prototype') : null;
+        const protoGetterIntact = !(op && (
+          D.cellMeta(op, 'hasDeletedProp') || D.cellMeta(op, 'definedOwnProto') ||
+          D.cellMeta(op, 'opaqueSource') || D.cellMeta(op, 'hasAccessor') ||
+          (op.deleted && op.deleted.has('__proto__')) ||
+          (op.fields && hasOwn(op.fields, '__proto__')) ||
+          (op.getters && hasOwn(op.getters, '__proto__'))
+        )) && !(ownP && (
+          D.cellMeta(ownP, 'definedOwnProto') || D.cellMeta(ownP, 'opaqueSource') ||
+          D.cellMeta(ownP, 'hasAccessor') ||
+          (ownP.fields && hasOwn(ownP.fields, '__proto__')) ||
+          (ownP.getters && hasOwn(ownP.getters, '__proto__'))
+        ));
+        if (protoGetterIntact) {
+          return D.withProtoPath(D.objectRef('builtin:' + primType + '.prototype', primType, loc), ['__proto__']);
         }
       }
       if (instr.propName === 'constructor') {

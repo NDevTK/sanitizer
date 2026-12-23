@@ -31,7 +31,7 @@ function createSetProp(deps, hooks) {
     RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeMutateCell, emitTaintFlow, extractStringCandidates, formulaForValue, getFunctionById, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitDynamicDomWriteSink, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
-    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef, resolveOwnKeyRefToken
+    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, recordProtoPollutionWrite, resolveDynRef, resolveOwnKeyRefToken, toProxyTrapKey
   } = hooks;
 
   async function coerceForStringSink(ctx, state, val, loc) {
@@ -2409,11 +2409,13 @@ function createSetProp(deps, hooks) {
     if (!keyIsNumeric && indexKeyCouldBeSymbol(ctx, cur, key)) {
       cur = await writePropCore(ctx, cur, obj, 'any', val, loc, true, 'symbol', undefined, defineOwnOnly);
     }
-    const objVariants = D.disjunctVariants(obj);
+    const objVariants = D.disjunctVariants(obj).slice();
+    const seenProxyIds = new Set();
     const isSingleDomTarget = objVariants.length === 1;
     let cachedKeyMetaVal = null;
     const getKeyMetaVal = () => cachedKeyMetaVal || (cachedKeyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null));
-    for (const variant of objVariants) {
+    for (let ovi = 0; ovi < objVariants.length; ovi++) {
+      const variant = objVariants[ovi];
       if (!variant) continue;
       if (variant.kind === D.V.BOUND_METHOD) {
         cur = recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
@@ -2435,6 +2437,32 @@ function createSetProp(deps, hooks) {
       if (variant.kind !== D.V.OBJECT && !isFnDynTarget) continue;
       const targetId = isFnDynTarget ? variant.fnCell : variant.objId;
       let cell = D.overlayGet(cur.heap, targetId);
+      if (!defineOwnOnly && !isFnDynTarget && cell && cell.kind === 'Proxy') {
+        if (seenProxyIds.has(targetId)) continue;
+        seenProxyIds.add(targetId);
+        const chain = resolveProxyChain(cur, variant, 'set');
+        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+          if (objVariants.length === 1) {
+            return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
+          }
+          cur = markMayThrow(cur);
+          continue;
+        }
+        if (chain.revoked) cur = markMayThrow(cur);
+        const trapKey = toProxyTrapKey(ctx, cur, key, loc);
+        for (const tr of chain.traps) {
+          const r = await invokeCalleeValue(
+            ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
+            [tr.target, trapKey, val, tr.proxy], loc
+          );
+          cur = r.state;
+        }
+        for (const tgt of chain.targets) {
+          const tgtVars = D.disjunctVariants(tgt);
+          for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
+        }
+        continue;
+      }
       if (isFnDynTarget && !cell) {
         cell = Object.freeze({
           kind: 'object',

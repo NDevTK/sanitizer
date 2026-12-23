@@ -14,7 +14,7 @@ const TDB = require('../typedb.js');
 const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
 const { computeBinOp, binOpThrowInfo, isStringLikeValue } = require('./operators.js');
-const { getFunctionById, siteObjId, classProtoParentId } = require('./primitives.js');
+const { getFunctionById, siteObjId, classProtoParentId, intrinsicDefaultParentId } = require('./primitives.js');
 const { checkBudget } = require('../pipeline/context.js');
 
 const { OBJECT_PROTO_KEYS } = D;
@@ -644,6 +644,35 @@ function createEvalOps(deps) {
           D.cellMeta(pc, 'anySymbol')
         );
       };
+      if (!includeProto) {
+        // ECMA-262 §7.1.18 + §7.3.12: ToObject on primitive values yields
+        // wrapper objects with zero own Symbol properties (String wrappers
+        // only define own string keys `'length'` and integer indices).
+        if (obj0.kind === D.V.CONCRETE && obj0.value !== null && obj0.value !== undefined &&
+            typeof obj0.value !== 'object' && typeof obj0.value !== 'function') {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+        if (obj0.kind === D.V.INTERVAL || obj0.kind === D.V.STR_PATTERN) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+        if (obj0.kind === D.V.ONE_OF && Array.isArray(obj0.values) && obj0.values.length > 0 &&
+            obj0.values.every(x => x !== null && x !== undefined && typeof x !== 'object' && typeof x !== 'function')) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        }
+        if (obj0.kind === D.V.OPAQUE && (obj0.typeName || (obj0.typeNames && obj0.typeNames.size > 0))) {
+          const tns = D.allTypeNames(obj0);
+          let allPrim = tns.size > 0;
+          for (const tn of tns) {
+            if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean' && tn !== 'BigInt' && tn !== 'Symbol') {
+              allPrim = false;
+              break;
+            }
+          }
+          if (allPrim) {
+            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+          }
+        }
+      }
       const objProtoHasSym = protoHasSym('builtin:Object.prototype');
       if (!objProtoHasSym) {
         if (obj0.kind === D.V.OPAQUE && (obj0.jsonDecoded || obj0.jsonOrProto) &&
@@ -722,7 +751,7 @@ function createEvalOps(deps) {
             c.kind === 'Arguments' ||
             (obj0.objId === 'builtin:Function.prototype' && symKey !== 'hasInstance')
           ));
-          if (isStdNonSymKind && !c.protoUnknown && !D.cellMeta(c, 'protoOpaque')) {
+          if (isStdNonSymKind && (!includeProto || (!c.protoUnknown && !D.cellMeta(c, 'protoOpaque')))) {
             const ownSt = cellHasSymbolStatus(c, symKey, obj0.objId, ctx);
             if (ownSt === 'yes') {
               return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
@@ -730,13 +759,14 @@ function createEvalOps(deps) {
             if (ownSt === 'no') {
               if (!includeProto) {
                 if ((c.kind === 'Arguments' && symKey === 'iterator') ||
+                    (obj0.objId === 'builtin:String.prototype' && symKey === 'iterator') ||
                     (obj0.objId === 'builtin:Array.prototype' && (symKey === 'iterator' || symKey === 'unscopables'))) {
                   return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
                 }
                 return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
               }
               if (((c.kind === 'Array' || obj0.objId === 'builtin:Array.prototype') && (symKey === 'iterator' || symKey === 'unscopables')) ||
-                  ((c.kind === 'String' || c.kind === 'Arguments') && symKey === 'iterator')) {
+                  ((c.kind === 'String' || obj0.objId === 'builtin:String.prototype' || c.kind === 'Arguments') && symKey === 'iterator')) {
                 return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
               }
               if (c.nullProto && !c.protos) {
@@ -1443,8 +1473,10 @@ function createEvalOps(deps) {
       }
       if ((ov.kind === D.V.OBJECT && ov.objId) || (ov.kind === D.V.CLOSURE && ov.fnCell)) {
         const cellId = ov.kind === D.V.CLOSURE ? ov.fnCell : ov.objId;
+        const isIntrinsicProto = typeof cellId === 'string' &&
+          cellId.startsWith('builtin:') && cellId.endsWith('.prototype');
         const cell = D.overlayGetStruct(state.heap, cellId);
-        if (!cell && !isDirectProto) return null;
+        if (!cell && !isDirectProto && !isIntrinsicProto) return null;
         let matched = false;
         let anyUnknown = false;
         if (!isDirectProto && cell && targetClass && Array.isArray(cell.classChain) && cell.classChain.includes(targetClass)) {
@@ -1454,8 +1486,13 @@ function createEvalOps(deps) {
         let endsAtNull = isDirectProto ? true : !!(cell && cell.nullProto);
         if (!matched) {
           const seen = new Set();
-          const startIds = isDirectProto ? [cellId] : D.cellProtoIds(cell);
-          let multiProto = isDirectProto ? false : (startIds.length > 1 || (startIds.length > 0 && cell.nullProto));
+          let startIds = isDirectProto ? [cellId] : (cell ? D.cellProtoIds(cell) : []);
+          if (!isDirectProto && isIntrinsicProto && startIds.length === 0 && !(cell && (cell.nullProto || cell.protoUnknown))) {
+            const defP = intrinsicDefaultParentId(db, cellId);
+            if (defP === null) endsAtNull = true;
+            else if (typeof defP === 'string') startIds = [defP];
+          }
+          let multiProto = isDirectProto ? false : (startIds.length > 1 || (startIds.length > 0 && !!(cell && cell.nullProto)));
           const work = startIds.slice();
           const targetMatchesFnProto = !!(
             targetBuiltin === 'Object' || targetBuiltin === 'Function' ||
@@ -1569,6 +1606,12 @@ function createEvalOps(deps) {
             }
             const pc = D.overlayGetStruct(state.heap, cur);
             if (!pc) {
+              const ip = intrinsicDefaultParentId(db, cur);
+              if (ip === null) { endsAtNull = true; continue; }
+              if (typeof ip === 'string') {
+                if (!seen.has(ip)) work.push(ip);
+                continue;
+              }
               const pp = classProtoParentId(state, cur);
               if (pp !== undefined) {
                 if (pp === null) endsAtNull = true;
@@ -1593,18 +1636,25 @@ function createEvalOps(deps) {
                 if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
               }
             } else if (!pc.nullProto && cur !== 'builtin:Object.prototype') {
-              const pp = classProtoParentId(state, cur);
-              if (pp === null) endsAtNull = true;
-              else if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
-              else if (pc.kind && pc.kind !== 'Object' && pc.kind !== 'object') {
-                const impBt = (pc.kind === 'array' || pc.kind === 'Array') ? 'Array'
-                  : (pc.kind === 'Class' ? 'Function' : (pc.typeName || pc.kind));
-                if (impBt && db && dbType(db, impBt)) {
-                  const impPid = builtinProtoId(impBt);
-                  if (impPid && !seen.has(impPid)) work.push(impPid);
+              const ip = intrinsicDefaultParentId(db, cur);
+              if (ip === null) {
+                endsAtNull = true;
+              } else if (typeof ip === 'string') {
+                if (!seen.has(ip)) work.push(ip);
+              } else {
+                const pp = classProtoParentId(state, cur);
+                if (pp === null) endsAtNull = true;
+                else if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
+                else if (pc.kind && pc.kind !== 'Object' && pc.kind !== 'object') {
+                  const impBt = (pc.kind === 'array' || pc.kind === 'Array') ? 'Array'
+                    : (pc.kind === 'Class' ? 'Function' : (pc.typeName || pc.kind));
+                  if (impBt && db && dbType(db, impBt)) {
+                    const impPid = builtinProtoId(impBt);
+                    if (impPid && !seen.has(impPid)) work.push(impPid);
+                  }
+                } else if (isDirectProto && !cur.startsWith('builtin:')) {
+                  if (!seen.has('builtin:Object.prototype')) work.push('builtin:Object.prototype');
                 }
-              } else if (isDirectProto && !cur.startsWith('builtin:')) {
-                if (!seen.has('builtin:Object.prototype')) work.push('builtin:Object.prototype');
               }
             }
           }
@@ -1617,7 +1667,7 @@ function createEvalOps(deps) {
               break;
             }
           }
-          if (!matched && !endsAtNull && cell) {
+          if (!matched && !endsAtNull && !isIntrinsicProto && !isDirectProto && cell) {
             const effType = ov.kind === D.V.CLOSURE
               ? 'Function'
               : ((cell.kind === 'array' || cell.kind === 'Array')
@@ -2385,12 +2435,26 @@ function createEvalOps(deps) {
           if (chain.revoked) state = markMayThrow(state);
           let trapOut = null;
           let trapKey = left || D.concrete(undefined, undefined, loc);
-          if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string') {
+          if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string' && typeof trapKey.value !== 'symbol') {
             let sk = D.concrete(String(trapKey.value), 'string', loc, trapKey.labels);
             if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
               sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
             }
             trapKey = sk;
+          } else if (trapKey.kind === D.V.ONE_OF && Array.isArray(trapKey.values) &&
+              trapKey.values.length > 0 && trapKey.values.every(x => typeof x !== 'symbol') &&
+              !trapKey.values.every(x => typeof x === 'string')) {
+            let sk = D.oneOf(trapKey.values.map(x => String(x)), 'string', loc, trapKey.labels);
+            if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
+              sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+            }
+            trapKey = sk;
+          } else if (trapKey.kind === D.V.INTERVAL) {
+            trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
+          } else if (trapKey.kind === D.V.OPAQUE && trapKey.typeName !== 'String' && trapKey.typeName !== 'Symbol' &&
+              (trapKey.jsonDecoded || trapKey.typeName === 'Number' || trapKey.typeName === 'Boolean' ||
+               trapKey.typeName === 'BigInt')) {
+            trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
           }
           for (const trEntry of chain.traps) {
             const r = await invokeCalleeValue(ctx, state, instr, trEntry.trap, trEntry.handler, [trEntry.target, trapKey], loc);

@@ -32,7 +32,7 @@ function createGetIndex(deps, hooks) {
     accessorClosures, allocArrayFromValues, coerceObjectToPrimitive, collectMapEntries, collectSetElements, dbType, extractStringCandidates, getFunctionById, hasOwn, instrLoc, invokeAccessor, invokeCalleeValue, iteratedElementType, markDefiniteThrow, markMayThrow, mergeLabelSets, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, unwrapPromiseValue
   } = deps;
   const {
-    PROMISE_METHODS, applyGetProp, attachViaIfFlowCarrier, builtinCtorValue, builtinProtoId, closureDefaultProtoId, ctorGlobalProtoStart, dynamicProtoChainIds, flushDirectIndexOut, highestNumericKey, inBoundsSetMatchesToken, indexKeyCouldBeSymbol, isDefinitelyNumberVal, isKeyInBoundsForDenseArray, keyDisjointFromPattern, lookupFnCellCustomProto, nextJsonDepthForRead, primitiveWrapperType, propLookupForVariant, protoCellStaysInJsonClosure, protoOpaqueReadValue, pushProtoChainIndexMatches, readOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, resolveSummaryArrRegToken, tagProtoPollutionRead, valueStaysInJsonClosure
+    PROMISE_METHODS, applyGetProp, attachViaIfFlowCarrier, builtinCtorValue, builtinProtoId, closureDefaultProtoId, ctorGlobalProtoStart, dynamicProtoChainIds, flushDirectIndexOut, highestNumericKey, inBoundsSetMatchesToken, indexKeyCouldBeSymbol, isDefinitelyNumberVal, isKeyInBoundsForDenseArray, keyDisjointFromPattern, lookupFnCellCustomProto, nextJsonDepthForRead, primitiveWrapperType, propLookupForVariant, protoCellStaysInJsonClosure, protoOpaqueReadValue, pushProtoChainIndexMatches, readOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, resolveSummaryArrRegToken, tagProtoPollutionRead, toProxyTrapKey, valueStaysInJsonClosure
   } = hooks;
 
   function getMultiUseRegSet(fn) {
@@ -832,14 +832,7 @@ function createGetIndex(deps, hooks) {
         if (chain.revoked) state = markMayThrow(state);
         let outState = null;
         let outVal = null;
-        let trapKey = key || D.concrete(undefined, undefined, loc);
-        if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string') {
-          let sk = D.concrete(String(trapKey.value), 'string', loc, trapKey.labels);
-          if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
-            sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
-          }
-          trapKey = sk;
-        }
+        const trapKey = toProxyTrapKey(ctx, state, key, loc);
         for (const tr of chain.traps) {
           const r = await invokeCalleeValue(
             ctx, state, instr, tr.trap, tr.handler,

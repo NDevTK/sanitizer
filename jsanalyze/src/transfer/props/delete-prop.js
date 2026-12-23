@@ -11,10 +11,11 @@ const {
   strPatternsCouldOverlap,
 } = require('./helpers.js');
 
-function createDeleteProp(deps) {
+function createDeleteProp(deps, hooks) {
   const {
     coerceObjectToPrimitive, domCellDeleteDatasetKey, hasOwn, instrLoc, invokeCalleeValue, markDefiniteThrow, markMayThrow, receiverNullishThrowKind, replaceHeapCell, resolveProxyChain
   } = deps;
+  const { toProxyTrapKey } = hooks;
 
   function deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind) {
     if (!objVal || objVal.kind !== D.V.OBJECT || objVal.objId == null) {
@@ -289,8 +290,9 @@ function createDeleteProp(deps) {
               continue;
             }
             if (chain.revoked) nextState = markMayThrow(nextState);
+            const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
             for (const tr of chain.traps) {
-              const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, key], loc);
+              const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
               nextState = r.state;
               const trBool = D.truthiness(r.value);
               const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);

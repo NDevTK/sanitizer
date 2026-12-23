@@ -1450,12 +1450,21 @@ const SEMANTIC_FACETS = Object.freeze({
         tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
         tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
         tn === 'GlobalNumber' || tn === 'GlobalBoolean';
+      const isClosedBuiltinProtoObj = (v) => !!(v && v.kind === 'object' && (
+        v.objId === 'builtin:Object.prototype' ||
+        v.objId === 'builtin:Array.prototype' ||
+        v.objId === 'builtin:Function.prototype' ||
+        v.objId === 'builtin:String.prototype' ||
+        v.objId === 'builtin:Number.prototype' ||
+        v.objId === 'builtin:Boolean.prototype'
+      ));
       const isPrimOk = (x) => x === null || x === undefined ||
         typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number';
       const ok = (v) => {
         if (!v || v.kind === 'bottom') return true;
         if (v.jsonDecoded || v.jsonOrProto) return true;
         if (v.kind === 'boundMethod') return true;
+        if (isClosedBuiltinProtoObj(v)) return true;
         if (v.kind === 'concrete') return isPrimOk(v.value);
         if (v.kind === 'interval' || v.kind === 'strPattern') return true;
         if (v.kind === 'oneOf' && Array.isArray(v.values)) {
@@ -1477,6 +1486,14 @@ const SEMANTIC_FACETS = Object.freeze({
       if (!a || a.kind === 'bottom') return true;
       if (a.jsonDecoded || a.jsonOrProto) return true;
       if (a.kind === 'boundMethod') return true;
+      if (a.kind === 'object' && (
+        a.objId === 'builtin:Object.prototype' ||
+        a.objId === 'builtin:Array.prototype' ||
+        a.objId === 'builtin:Function.prototype' ||
+        a.objId === 'builtin:String.prototype' ||
+        a.objId === 'builtin:Number.prototype' ||
+        a.objId === 'builtin:Boolean.prototype'
+      )) return true;
       const isPrimOk = (x) => x === null || x === undefined ||
         typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number';
       if (a.kind === 'concrete') return isPrimOk(a.value);

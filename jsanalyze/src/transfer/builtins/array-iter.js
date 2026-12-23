@@ -882,8 +882,10 @@ function createArrayIterBuiltins(deps, helpers) {
           if (tv.labels && tv.labels.size > 0) {
             elem = D.withSanitizedFor(elem, TF.propagate('substring', TF.factsOfValue(tv)));
           }
-          if (tv.jsonDecoded) {
+          if (tv.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) {
             elem = Object.freeze(Object.assign({}, elem, { jsonDecoded: true }));
+          } else if ((tv.jsonDecoded || tv.jsonOrProto) && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
+            elem = Object.freeze(Object.assign({}, elem, { jsonOrProto: true }));
           }
         }
         let idxVal = D.interval(0, Infinity, loc, undefined, true);
@@ -1193,8 +1195,10 @@ function createArrayIterBuiltins(deps, helpers) {
             if (tv.labels && tv.labels.size > 0) {
               elem = D.withSanitizedFor(elem, TF.propagate('substring', TF.factsOfValue(tv)));
             }
-            if (tv.jsonDecoded) {
+            if (tv.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) {
               elem = Object.freeze(Object.assign({}, elem, { jsonDecoded: true }));
+            } else if ((tv.jsonDecoded || tv.jsonOrProto) && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
+              elem = Object.freeze(Object.assign({}, elem, { jsonOrProto: true }));
             }
           }
           coalescedRecvs.push(tv);

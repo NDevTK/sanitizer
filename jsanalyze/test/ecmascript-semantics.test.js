@@ -483,6 +483,40 @@ const tests = [
       assertEqual(r.taintFlows[0].sink.location.line, 20);
     },
   },
+
+  {
+    name: 'ECMA: Symbol equality vs JSON.parse, intrinsic prototype instanceof, primitive __proto__, Object.getOwnPropertyDescriptors, and Symbol hasOwnProperty',
+    async fn() {
+      const r = await analyze([
+        'const parsed = JSON.parse(location.hash.slice(1));',
+        'const sym = Symbol.for("tag");',
+        // 1. Symbol !== JSON.parse value (§7.2.14 / §25.5.1)
+        'if (parsed === sym) document.getElementById("d1").innerHTML = location.hash;',
+        // 2. Intrinsic prototype instanceof (§10.4.7 / §7.3.21)
+        'if (Object.prototype instanceof Object) document.getElementById("d2").innerHTML = location.hash;',
+        'if (String.prototype instanceof String) document.getElementById("d3").innerHTML = location.hash;',
+        'if (String.prototype instanceof Map) document.getElementById("d4").innerHTML = location.hash;',
+        'if (!(String.prototype instanceof Object)) document.getElementById("d5").innerHTML = location.hash;',
+        // 3. jsonDecoded object instanceof Map is definitely false
+        'if (parsed instanceof Map) document.getElementById("d6").innerHTML = location.hash;',
+        // 4. Own-property Symbol check on primitives and Object.create(unknownProto) (§7.1.18 / §7.3.12)
+        'const primStr = location.search;',
+        'if (Object.prototype.hasOwnProperty.call(primStr, sym)) document.getElementById("d7").innerHTML = location.hash;',
+        'if (Object.prototype.hasOwnProperty.call(42, sym)) document.getElementById("d8").innerHTML = location.hash;',
+        'const clone = Object.create(Object.getPrototypeOf(parsed), Object.getOwnPropertyDescriptors(parsed));',
+        'if (Object.prototype.hasOwnProperty.call(clone, sym)) document.getElementById("d9").innerHTML = location.hash;',
+        // 5. Autoboxed primitive __proto__ resolves to intrinsic prototype (Annex B.2.2.1.1)
+        'if (primStr.__proto__ !== String.prototype) document.getElementById("d10").innerHTML = location.hash;',
+        'const mixed = location.search ? "a" : 1;',
+        'const mp = Object.getPrototypeOf(mixed);',
+        'if (mp instanceof Map) document.getElementById("d11").innerHTML = location.hash;',
+        // Positive control: clone copied dynamic tainted properties via getOwnPropertyDescriptors
+        'document.getElementById("live").innerHTML = clone.payload;',
+      ].join('\n'), { z3: false });
+      assertEqual(r.taintFlows.length, 1, 'all dead branches pruned cleanly while getOwnPropertyDescriptors preserves tainted properties');
+      assertEqual(r.taintFlows[0].sink.location.line, 18);
+    },
+  },
 ];
 
 module.exports = { tests };

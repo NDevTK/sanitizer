@@ -1602,6 +1602,9 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
       const hasCustomHeapProto = (v) => {
         if (!v || !state.heap) return false;
         if (v.kind === D.V.OBJECT && v.objId) {
+          if (typeof v.objId === 'string' && v.objId.startsWith('builtin:') && v.objId.endsWith('.prototype')) {
+            return true;
+          }
           const c = D.overlayGet(state.heap, v.objId);
           if (!c) return false;
           if (c.kind === 'Proxy' || c.nullProto || c.protoUnknown) return true;
@@ -1620,10 +1623,22 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
         return false;
       };
       // ECMA-262 §7.3.21: evaluate OrdinaryHasInstance(C, v) for heap cells
-      // with nullProto / explicit protos / bounded protoOpaque against builtin
-      // constructor `ctorName` (`Object.create(null) instanceof Map === false`,
-      // `Object.setPrototypeOf({}, Map.prototype) instanceof Map === true`).
+      // with nullProto / explicit protos / bounded protoOpaque / intrinsic
+      // builtin prototypes against builtin constructor `ctorName`.
       const targetBuiltinProto = 'builtin:' + ctorName + '.prototype';
+      const isJsonProtoBuiltin = (b) => b === 'Object' || b === 'Array' || b === 'Function' ||
+        b === 'String' || b === 'Number' || b === 'Boolean';
+      const intrinsicProtoParent = (protoId) => {
+        if (protoId === 'builtin:Object.prototype') return null;
+        if (typeof protoId !== 'string' || !protoId.startsWith('builtin:') || !protoId.endsWith('.prototype')) {
+          return undefined;
+        }
+        const bt = protoId.slice(8, -10);
+        const td = db && db.types ? db.types[bt] : null;
+        return (td && typeof td.extends === 'string' && td.extends && td.extends !== bt)
+          ? 'builtin:' + td.extends + '.prototype'
+          : 'builtin:Object.prototype';
+      };
       const builtinMatchesCtor = (bt) => {
         if (!bt) return false;
         if (bt === ctorName) return true;
@@ -1640,20 +1655,25 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
       };
       const evalCustomProtoBuiltin = (v) => {
         const cellId = (v.kind === D.V.CLOSURE && v.fnCell) ? v.fnCell : v.objId;
+        const isIntrinsicProto = typeof cellId === 'string' &&
+          cellId.startsWith('builtin:') && cellId.endsWith('.prototype');
         const cell = cellId && state.heap ? D.overlayGet(state.heap, cellId) : null;
-        if (!cell || cell.kind === 'Proxy') return 'unknown';
+        if ((!cell && !isIntrinsicProto) || (cell && cell.kind === 'Proxy')) return 'unknown';
         let matched = false;
         let anyUnknown = false;
-        let endsAtNull = !!cell.nullProto;
-        const startIds = D.cellProtoIds(cell);
-        let multiBranch = startIds.length > 1 || (startIds.length > 0 && !!cell.nullProto);
+        let endsAtNull = !!(cell && cell.nullProto);
+        let startIds = cell ? D.cellProtoIds(cell) : [];
+        if (isIntrinsicProto && startIds.length === 0 && !(cell && (cell.nullProto || cell.protoUnknown))) {
+          const defP = intrinsicProtoParent(cellId);
+          if (defP === null) endsAtNull = true;
+          else if (typeof defP === 'string') startIds = [defP];
+        }
+        let multiBranch = startIds.length > 1 || (startIds.length > 0 && !!(cell && cell.nullProto));
         const seen = new Set();
         const work = startIds.slice();
         const reachedBuiltins = [];
         const isPrimName = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
           tn === 'BigInt' || tn === 'Symbol' || tn === 'Undefined' || tn === 'Null';
-        const isJsonProtoBuiltin = (b) => b === 'Object' || b === 'Array' || b === 'Function' ||
-          b === 'String' || b === 'Number' || b === 'Boolean';
         const targetMatchesFn = builtinMatchesCtor('Function');
         const checkPo = (cObj) => {
           const po = D.cellMeta(cObj, 'protoOpaque');
@@ -1724,7 +1744,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
             return;
           }
         };
-        if (cell.protoUnknown) checkPo(cell);
+        if (cell && cell.protoUnknown) checkPo(cell);
         while (work.length > 0) {
           const cur = work.pop();
           if (typeof cur !== 'string' || seen.has(cur)) continue;
@@ -1740,6 +1760,12 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
           }
           const pc = D.overlayGet(state.heap, cur);
           if (!pc) {
+            const ip = intrinsicProtoParent(cur);
+            if (ip === null) { endsAtNull = true; continue; }
+            if (typeof ip === 'string') {
+              if (!seen.has(ip)) work.push(ip);
+              continue;
+            }
             if (!cur.startsWith('builtin:') && !cur.endsWith(':proto')) anyUnknown = true;
             continue;
           }
@@ -1752,7 +1778,12 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
               if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
             }
           } else if (!pc.nullProto) {
-            if (pc.kind && pc.kind !== 'Object' && pc.kind !== 'object') {
+            const ip = intrinsicProtoParent(cur);
+            if (ip === null) {
+              endsAtNull = true;
+            } else if (typeof ip === 'string') {
+              if (!seen.has(ip)) work.push(ip);
+            } else if (pc.kind && pc.kind !== 'Object' && pc.kind !== 'object') {
               const impBt = (pc.kind === 'array' || pc.kind === 'Array') ? 'Array'
                 : (pc.kind === 'Class' ? 'Function' : (pc.typeName || pc.kind));
               if (impBt) {
@@ -1769,7 +1800,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
               break;
             }
           }
-          if (!matched && !endsAtNull && startIds.length === 0) {
+          if (!matched && !endsAtNull && !isIntrinsicProto && cell && startIds.length === 0) {
             const effType = v.kind === D.V.CLOSURE
               ? 'Function'
               : ((cell.kind === 'array' || cell.kind === 'Array')
@@ -1790,6 +1821,18 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
           const st = evalCustomProtoBuiltin(v);
           if (taken ? st === 'false' : st === 'true') return D.bottom();
           return v;
+        }
+        if (v && v.kind === D.V.OPAQUE && (v.jsonDecoded || v.jsonOrProto)) {
+          if (!(ctx && ctx.opaque.metaMutated)) {
+            const allowFn = !!v.jsonOrProto && !v.jsonDecoded;
+            if (ctorName !== 'Object' && ctorName !== 'Array' && (!allowFn || ctorName !== 'Function')) {
+              return taken ? D.bottom() : v;
+            }
+          } else if (!(ctx && ctx.opaque.jsonOrProtoMutated)) {
+            if (!isJsonProtoBuiltin(ctorName)) {
+              return taken ? D.bottom() : v;
+            }
+          }
         }
         return taken
           ? D.refineInstanceof(v, ctorName, db)
@@ -1898,18 +1941,36 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
         return 'unknown';
       }
       if (ov.kind === D.V.OBJECT && ov.objId) {
+        const isIntrinsicProto = typeof ov.objId === 'string' &&
+          ov.objId.startsWith('builtin:') && ov.objId.endsWith('.prototype');
         const cell = D.overlayGet(state.heap, ov.objId);
-        if (!cell) return 'unknown';
+        if (!cell && !isIntrinsicProto) return 'unknown';
         // §10.5.1 Proxy [[GetPrototypeOf]] invokes the `getPrototypeOf` trap.
-        if (cell.kind === 'Proxy' || D.cellMeta(cell, 'any')) return 'unknown';
-        if (targetClass && Array.isArray(cell.classChain) && cell.classChain.includes(targetClass)) {
+        if (cell && (cell.kind === 'Proxy' || D.cellMeta(cell, 'any'))) return 'unknown';
+        if (cell && targetClass && Array.isArray(cell.classChain) && cell.classChain.includes(targetClass)) {
           return 'true';
         }
+        const intrinsicParent = (protoId) => {
+          if (protoId === 'builtin:Object.prototype') return null;
+          if (typeof protoId !== 'string' || !protoId.startsWith('builtin:') || !protoId.endsWith('.prototype')) {
+            return undefined;
+          }
+          const bt = protoId.slice(8, -10);
+          const td = db && db.types ? db.types[bt] : null;
+          return (td && typeof td.extends === 'string' && td.extends && td.extends !== bt)
+            ? 'builtin:' + td.extends + '.prototype'
+            : 'builtin:Object.prototype';
+        };
         let matched = false;
         let anyUnknown = false;
-        let endsAtNull = !!cell.nullProto;
-        const startIds = D.cellProtoIds(cell);
-        let multiBranch = startIds.length > 1 || (startIds.length > 0 && !!cell.nullProto);
+        let endsAtNull = !!(cell && cell.nullProto);
+        let startIds = cell ? D.cellProtoIds(cell) : [];
+        if (isIntrinsicProto && startIds.length === 0 && !(cell && (cell.nullProto || cell.protoUnknown))) {
+          const defP = intrinsicParent(ov.objId);
+          if (defP === null) endsAtNull = true;
+          else if (typeof defP === 'string') startIds = [defP];
+        }
+        let multiBranch = startIds.length > 1 || (startIds.length > 0 && !!(cell && cell.nullProto));
         const seen = new Set();
         const work = startIds.slice();
         const targetMatchesFnProto = !!(
@@ -1993,7 +2054,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
             return;
           }
         };
-        if (cell.protoUnknown) checkProtoOpaqueRef(cell);
+        if (cell && cell.protoUnknown) checkProtoOpaqueRef(cell);
         while (work.length > 0) {
           const cur = work.pop();
           if (typeof cur !== 'string' || seen.has(cur)) continue;
@@ -2005,6 +2066,12 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
           }
           const pc = D.overlayGet(state.heap, cur);
           if (!pc) {
+            const ip = intrinsicParent(cur);
+            if (ip === null) { endsAtNull = true; continue; }
+            if (typeof ip === 'string') {
+              if (!seen.has(ip)) work.push(ip);
+              continue;
+            }
             const pp = classParentProto(cur);
             if (pp === 'unknown') { anyUnknown = true; continue; }
             if (pp !== undefined) {
@@ -2024,16 +2091,23 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
               if (!seen.has(nextIds[ni])) work.push(nextIds[ni]);
             }
           } else if (!pc.nullProto) {
-            const pp = classParentProto(cur);
-            if (pp === 'unknown') anyUnknown = true;
-            else if (pp === null) endsAtNull = true;
-            else if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
-            else if (pc.kind && pc.kind !== 'Object' && pc.kind !== 'object') {
-              const impBt = (pc.kind === 'array' || pc.kind === 'Array') ? 'Array'
-                : (pc.kind === 'Class' ? 'Function' : (pc.typeName || pc.kind));
-              if (impBt) {
-                const impPid = 'builtin:' + impBt + '.prototype';
-                if (!seen.has(impPid)) work.push(impPid);
+            const ip = intrinsicParent(cur);
+            if (ip === null) {
+              endsAtNull = true;
+            } else if (typeof ip === 'string') {
+              if (!seen.has(ip)) work.push(ip);
+            } else {
+              const pp = classParentProto(cur);
+              if (pp === 'unknown') anyUnknown = true;
+              else if (pp === null) endsAtNull = true;
+              else if (typeof pp === 'string' && !seen.has(pp)) work.push(pp);
+              else if (pc.kind && pc.kind !== 'Object' && pc.kind !== 'object') {
+                const impBt = (pc.kind === 'array' || pc.kind === 'Array') ? 'Array'
+                  : (pc.kind === 'Class' ? 'Function' : (pc.typeName || pc.kind));
+                if (impBt) {
+                  const impPid = 'builtin:' + impBt + '.prototype';
+                  if (!seen.has(impPid)) work.push(impPid);
+                }
               }
             }
           }
