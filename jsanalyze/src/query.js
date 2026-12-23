@@ -553,11 +553,29 @@ function serializeTrace(trace) {
   return rootHolder.out;
 }
 
+function probes(trace, filter) {
+  const out = [];
+  for (const p of (trace && Array.isArray(trace.probes) ? trace.probes : [])) {
+    if (filter) {
+      if (filter.probeIndex != null && p.probeIndex !== filter.probeIndex) continue;
+      if (filter.kind && p.kind !== filter.kind) continue;
+      if (filter.op && (!p.op || p.op.replace(/_/g, '').toLowerCase() !== String(filter.op).replace(/_/g, '').toLowerCase())) continue;
+      if (filter.fnId && p.fnId !== filter.fnId) continue;
+      if (filter.fnName && p.fnName !== filter.fnName) continue;
+      if (filter.file && (!p.location || p.location.file !== filter.file)) continue;
+      if (filter.pos != null && (!p.location || p.location.pos !== filter.pos)) continue;
+      if (filter.line != null && (!p.location || p.location.line !== filter.line)) continue;
+    }
+    out.push(p);
+  }
+  return out;
+}
+
 const { deadCode, DEAD_CODE_BLOCKING_REASONS } = require('./dead-code.js');
 
 module.exports = Object.freeze({
   calls, effects, taintFlows, taintEscapes, innerHtmlAssignments, domMutations, stringLiterals,
-  valueSetOf, callGraph, assumptions, reachability, pathTo,
+  valueSetOf, callGraph, assumptions, reachability, pathTo, probes,
   asConcrete, enumerate, typeName, serializeTrace,
   deadCode, DEAD_CODE_BLOCKING_REASONS,
   value: valueView,

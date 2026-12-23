@@ -115,7 +115,19 @@ const TF = require('./taint-facts.js');
 const GEN = require('./generations.js');
 const { REASONS } = require('./assumptions.js');
 const BOUNDS = require('./bounds.js');
-const { checkAborted, checkBudget, profilerEnterFn, profilerLeaveFn, profilerRecordStep, profilerRecordBlock } = require('./pipeline/context.js');
+const ValueView = require('./value-view.js');
+const {
+  checkAborted,
+  checkBudget,
+  summarizeProfileValue,
+  profilerEnterFn,
+  profilerLeaveFn,
+  profilerRecordStep,
+  profilerRecordBlock,
+  profilerRecordOpaqueOrigin,
+  matchProbes,
+  recordProbeObservation,
+} = require('./pipeline/context.js');
 const { bakePhis } = require('./worklist/liveness.js');
 const {
   refineForBranch,
@@ -135,6 +147,53 @@ const {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
 } = require('./worklist/loop-exit-narrow.js');
+
+function valueHasUntaggedOpaque(val) {
+  if (!val || val.kind === D.V.BOTTOM) return false;
+  const vs = D.disjunctVariants(val);
+  for (let i = 0; i < vs.length; i++) {
+    const v = vs[i];
+    if (!v) continue;
+    if (v.kind === D.V.TOP) return true;
+    if (v.kind === D.V.OPAQUE && !v.typeName && !v.jsonDecoded && !v.jsonOrProto) return true;
+  }
+  return false;
+}
+
+function collectInstrInputEntries(state, instr) {
+  const out = [];
+  const pushReg = (label, reg) => {
+    if (reg == null) return;
+    out.push({ label, value: D.getReg(state, reg) });
+  };
+  pushReg('callee', instr.callee);
+  pushReg('this', instr.thisArg);
+  pushReg('obj', instr.object);
+  pushReg('key', instr.key);
+  pushReg('val', instr.value);
+  pushReg('left', instr.left);
+  pushReg('right', instr.right);
+  pushReg('arg', instr.arg);
+  pushReg('operand', instr.operand);
+  pushReg('target', instr.target);
+  pushReg('src', instr.src);
+  pushReg('iter', instr.iterable);
+  if (Array.isArray(instr.args)) {
+    for (let i = 0; i < instr.args.length; i++) {
+      pushReg('arg' + i, instr.args[i]);
+    }
+  }
+  return out;
+}
+
+function summarizeInstrExtras(instr) {
+  const parts = [];
+  if (instr.propName != null) parts.push('prop=' + JSON.stringify(instr.propName));
+  if (instr.methodName != null) parts.push('method=' + JSON.stringify(instr.methodName));
+  if (instr.name != null) parts.push('name=' + JSON.stringify(instr.name));
+  if (instr.operator != null) parts.push('op=' + JSON.stringify(instr.operator));
+  return parts;
+}
 
 // Cooperative cancellation. Every `await` inside the engine resolves
 // through the microtask queue, so a timer (`setTimeout(() =>
@@ -234,9 +293,24 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
 // through all 5 layers in order, stopping at the first layer that can decide.
-async function handleBranchTerminator(module, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
+async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
   const varPath = state.path;
   const cond = D.getReg(state, term.cond);
+  const recordBranchProbe = (thenTaken, elseTaken) => {
+    if (!ctx || !ctx.probes) return;
+    const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
+      { file: module.name, line: 0, col: 0, pos: 0 };
+    const hits = matchProbes(ctx.probes, termLoc, fn, OP.BRANCH);
+    if (!hits) return;
+    recordProbeObservation(ctx.probes, hits, ctx, termLoc, fn, blockId, {
+      kind: 'branch',
+      op: OP.BRANCH,
+      cond: ValueView.projectValue(cond),
+      condSummary: summarizeProfileValue(cond, 12),
+      thenTaken: !!thenTaken,
+      elseTaken: !!elseTaken,
+    });
+  };
   // Layer 2 (constant fold): concrete truthiness decides
   // the branch unambiguously.
   const truthy = D.truthiness(cond);
@@ -256,10 +330,12 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       const refT = refineForBranch(state, term.cond, defs, true, ctx.typeDB, effFromT, cfg.blocks, blockId, ctx);
       if (refT && !refinementContradicts(state, refT)) nextState = refT;
     }
+    recordBranchProbe(true, false);
     enqueue(term.trueTarget, nextState, blockId);
     return;
   }
   if (truthy === false) {
+    recordBranchProbe(false, true);
     enqueue(term.falseTarget, state, blockId);
     return;
   }
@@ -377,6 +453,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
   }
+  recordBranchProbe(!trueDead, !falseDead);
   if (!trueDead && !falseDead && onBranchSplit) onBranchSplit();
   if (!trueDead) {
     enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
@@ -1558,6 +1635,16 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
           const userInvokeBefore = ctx.epochs.userInvoke || 0;
           const prevHeap = curState.heap;
+          let probeHits = null;
+          let probePreInputs = null;
+          if (ctx.probes) {
+            const pLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
+              { file: module.name, line: 0, col: 0, pos: 0 };
+            probeHits = matchProbes(ctx.probes, pLoc, fn, instr.op);
+            if (probeHits) {
+              probePreInputs = { loc: pLoc, entries: collectInstrInputEntries(curState, instr) };
+            }
+          }
           ctx.step.preservedOpaqueDynKey = null;
           let stepRes = applyInstruction(ctx, curState, instr);
           curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
@@ -1567,6 +1654,54 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           ctx.step.preservedOpaqueDynKey = null;
           const splits = ctx.step.callSplitStates;
           ctx.step.callSplitStates = null;
+          if (ctx.profiler && instr.dest != null) {
+            const checkOriginState = (st) => {
+              if (!st) return;
+              const resVal = D.getReg(st, instr.dest);
+              if (!valueHasUntaggedOpaque(resVal)) return;
+              const inEntries = collectInstrInputEntries(st, instr);
+              for (let ei = 0; ei < inEntries.length; ei++) {
+                if (valueHasUntaggedOpaque(inEntries[ei].value)) return;
+              }
+              const oLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
+                { file: module.name, line: 0, col: 0, pos: 0 };
+              const summaries = summarizeInstrExtras(instr);
+              for (let ei = 0; ei < inEntries.length; ei++) {
+                summaries.push(inEntries[ei].label + '=' + summarizeProfileValue(inEntries[ei].value, 8));
+              }
+              profilerRecordOpaqueOrigin(ctx.profiler, oLoc, fn, blockId, instr.op, resVal, summaries);
+            };
+            if (splits && splits.length >= 2) {
+              for (let si = 0; si < splits.length; si++) checkOriginState(splits[si]);
+            } else {
+              checkOriginState(curState);
+            }
+          }
+          if (probeHits && probePreInputs) {
+            const projInputs = Object.create(null);
+            const inputSummaries = summarizeInstrExtras(instr);
+            for (let ei = 0; ei < probePreInputs.entries.length; ei++) {
+              const e = probePreInputs.entries[ei];
+              projInputs[e.label] = ValueView.projectValue(e.value);
+              inputSummaries.push(e.label + '=' + summarizeProfileValue(e.value, 10));
+            }
+            const resVal = instr.dest != null
+              ? ((splits && splits.length >= 2)
+                ? splits.reduce((acc, sp) => {
+                    const sv = sp ? D.getReg(sp, instr.dest) : null;
+                    return sv ? (acc ? D.join(acc, sv, ctx.typeDB) : sv) : acc;
+                  }, null)
+                : (curState ? D.getReg(curState, instr.dest) : null))
+              : null;
+            recordProbeObservation(ctx.probes, probeHits, ctx, probePreInputs.loc, fn, blockId, {
+              kind: 'instr',
+              op: instr.op,
+              inputs: Object.freeze(projInputs),
+              inputSummaries: Object.freeze(inputSummaries),
+              result: resVal ? ValueView.projectValue(resVal) : null,
+              resultSummary: resVal ? summarizeProfileValue(resVal, 12) : null,
+            });
+          }
           if (!dropRefinements && ctx.gens.refinedObj &&
               ((curState && curState.heap !== prevHeap) ||
                (splits && splits.some(s => s && s.heap !== prevHeap)))) {
@@ -1788,7 +1923,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }
         case OP.BRANCH: {
           await handleBranchTerminator(
-            module, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
+            module, fn, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
             () => disableConcreteLoopsForBlock(blockId)
           );
           break;

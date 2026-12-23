@@ -352,7 +352,7 @@ function createConstruct(deps) {
         !v.objId.startsWith('builtin:') && !v.objId.startsWith('dom:') && !v.objId.startsWith('env:')
       ));
       if (reachedArgs.labels.size > 0 || hasMutableObjArg) {
-        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue);
+        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue, undefined, effectiveArgs);
         const a = ctx.assumptions.raise(
           REASONS.OPAQUE_CALL,
           'construction with an unresolved or unanalysed constructor — the instance conservatively inherits all argument labels',

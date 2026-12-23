@@ -1924,7 +1924,7 @@ function createInterproc(deps) {
       (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
        (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
     if (isUnknownCallable) {
-      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee);
+      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee, effThis, effArgs);
       const a = ctx.assumptions.raise(
         REASONS.OPAQUE_CALL,
         'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',

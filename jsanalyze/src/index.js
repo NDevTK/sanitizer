@@ -43,7 +43,7 @@ const {
   isModuleScriptAttrs,
   JS_SCRIPT_MIME_TYPES,
 } = require('./pipeline/prepare.js');
-const { checkAborted, createBudgetState, checkBudget, createProfiler } = require('./pipeline/context.js');
+const { checkAborted, createBudgetState, checkBudget, createProfiler, createProbeCollector } = require('./pipeline/context.js');
 const { computeUnitRootFiles, createAnalysisContext, runUnitFixpoint } = require('./pipeline/schedule.js');
 const { mergeUnitIntoTrace, finalizeTrace } = require('./pipeline/finalize.js');
 
@@ -90,16 +90,33 @@ function validateAnalyzeInput(input) {
   );
 }
 
+const KNOWN_ANALYZE_OPTIONS = new Set([
+  'accept', 'budget', 'closedWorld', 'contextUrl', 'fetchExternal',
+  'htmlSchemaSources', 'includeUncalledFunctions', 'inputType',
+  'loadExternal', 'logger', 'onCall', 'onFlow', 'platform', 'probes',
+  'profile', 'project', 'signal', 'smtTimeoutMs', 'solver', 'sourceType',
+  'taint', 'typeDB', 'watchers', 'z3',
+]);
+const KNOWN_BUDGET_OPTIONS = new Set(['timeoutMs', 'worklistSteps']);
+const KNOWN_WATCHER_OPTIONS = new Set(['onCall', 'onFinding', 'onAssumption']);
+const KNOWN_PROBE_OPTIONS = new Set(['file', 'pos', 'line', 'fnName', 'fnId', 'op', 'maxSamples']);
+const KNOWN_FACTORY_OPTIONS = new Set(['isolatedSolver', 'cacheModules', 'solverOptions']);
+
 /**
  * Validate caller-supplied `AnalyzeOptions` eagerly so misconfigured solvers,
- * signals, timeouts, accept sets, or modes fail loudly with a `TypeError`
- * instead of falling back silently.
+ * signals, timeouts, accept sets, unknown option keys, or modes fail loudly
+ * with a `TypeError` instead of falling back silently.
  * @param {unknown} options
  */
 function validateAnalyzeOptions(options) {
   if (options === undefined) return;
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new TypeError('jsanalyze: options must be a plain object');
+  }
+  for (const k of Object.keys(options)) {
+    if (!KNOWN_ANALYZE_OPTIONS.has(k)) {
+      throw new TypeError('jsanalyze: unknown option `' + k + '`');
+    }
   }
   if (options.solver != null && !Z3.isSolverInterface(options.solver)) {
     throw new TypeError(
@@ -118,6 +135,12 @@ function validateAnalyzeOptions(options) {
   }
   if (options.platform != null && options.platform !== 'browser' && options.platform !== 'node') {
     throw new TypeError('jsanalyze: options.platform must be "browser" or "node"');
+  }
+  if (options.closedWorld != null && typeof options.closedWorld !== 'boolean') {
+    throw new TypeError('jsanalyze: options.closedWorld must be a boolean');
+  }
+  if (options.taint != null && typeof options.taint !== 'boolean') {
+    throw new TypeError('jsanalyze: options.taint must be a boolean');
   }
   if (options.z3 != null && typeof options.z3 !== 'boolean') {
     throw new TypeError('jsanalyze: options.z3 must be a boolean');
@@ -145,7 +168,10 @@ function validateAnalyzeOptions(options) {
     if (typeof options.watchers !== 'object' || Array.isArray(options.watchers)) {
       throw new TypeError('jsanalyze: options.watchers must be an object');
     }
-    for (const k of ['onCall', 'onFinding', 'onAssumption']) {
+    for (const k of Object.keys(options.watchers)) {
+      if (!KNOWN_WATCHER_OPTIONS.has(k)) {
+        throw new TypeError('jsanalyze: unknown options.watchers key `' + k + '`');
+      }
       if (options.watchers[k] != null && typeof options.watchers[k] !== 'function') {
         throw new TypeError('jsanalyze: options.watchers.' + k + ' must be a function');
       }
@@ -181,9 +207,48 @@ function validateAnalyzeOptions(options) {
   if (options.profile != null && typeof options.profile !== 'boolean') {
     throw new TypeError('jsanalyze: options.profile must be a boolean');
   }
+  if (options.probes != null) {
+    if (!Array.isArray(options.probes)) {
+      throw new TypeError('jsanalyze: options.probes must be an array of probe specifications');
+    }
+    for (let i = 0; i < options.probes.length; i++) {
+      const p = options.probes[i];
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '] must be a plain object');
+      }
+      let hasFilter = false;
+      for (const k of Object.keys(p)) {
+        if (!KNOWN_PROBE_OPTIONS.has(k)) {
+          throw new TypeError('jsanalyze: unknown options.probes[' + i + '] key `' + k + '`');
+        }
+        if (k !== 'maxSamples' && p[k] != null) hasFilter = true;
+      }
+      if (!hasFilter) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '] must specify at least one matcher (file, pos, line, fnName, fnId, or op)');
+      }
+      if (p.file != null && typeof p.file !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].file must be a string');
+      if (p.fnName != null && typeof p.fnName !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].fnName must be a string');
+      if (p.fnId != null && typeof p.fnId !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].fnId must be a string');
+      if (p.op != null && typeof p.op !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].op must be a string');
+      if (p.pos != null && (typeof p.pos !== 'number' || !Number.isInteger(p.pos) || p.pos < 0)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '].pos must be a non-negative integer');
+      }
+      if (p.line != null && (typeof p.line !== 'number' || !Number.isInteger(p.line) || p.line < 1)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '].line must be a positive integer');
+      }
+      if (p.maxSamples != null && (typeof p.maxSamples !== 'number' || !Number.isInteger(p.maxSamples) || p.maxSamples < 1)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '].maxSamples must be a positive integer');
+      }
+    }
+  }
   if (options.budget != null && options.budget !== false) {
     if (typeof options.budget !== 'object' || Array.isArray(options.budget)) {
       throw new TypeError('jsanalyze: options.budget must be a plain object, null, or false');
+    }
+    for (const k of Object.keys(options.budget)) {
+      if (!KNOWN_BUDGET_OPTIONS.has(k)) {
+        throw new TypeError('jsanalyze: unknown options.budget key `' + k + '`');
+      }
     }
     if (options.budget.timeoutMs != null &&
         (typeof options.budget.timeoutMs !== 'number' || !Number.isFinite(options.budget.timeoutMs) || options.budget.timeoutMs <= 0)) {
@@ -248,6 +313,7 @@ function createInitialTrace(files, activeSolver) {
     warnings: [],
     partial: false,
     stats: null,
+    probes: null,
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
     solveWitness: null,
@@ -517,6 +583,7 @@ async function analyzeInternal(input, options, moduleCache) {
   const accept = normalizeAcceptSet(effectiveOptions);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
   const profiler = effectiveOptions.profile === true ? createProfiler() : null;
+  const probeCollector = createProbeCollector(effectiveOptions.probes);
   const effectiveBudget = effectiveOptions.budget === undefined
     ? { timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS, isDefault: true }
     : (effectiveOptions.budget === false || effectiveOptions.budget === null ? null : effectiveOptions.budget);
@@ -645,6 +712,7 @@ async function analyzeInternal(input, options, moduleCache) {
       signal,
       budget: budgetState,
       profiler,
+      probes: probeCollector,
     });
     const unitRootFiles = computeUnitRootFiles(
       unit, workingFiles, importMap, module._moduleResolveOpts || null
@@ -695,7 +763,8 @@ async function analyzeInternal(input, options, moduleCache) {
     inlineOrigin,
     signal,
     budgetState,
-    profiler
+    profiler,
+    probeCollector
   );
 }
 
@@ -715,21 +784,28 @@ function createAnalyzer(defaults) {
   if (defaults !== undefined && (typeof defaults !== 'object' || defaults === null || Array.isArray(defaults))) {
     throw new TypeError('createAnalyzer: defaults must be a plain options object');
   }
-  const cfg = defaults ? Object.assign({}, defaults) : {};
-  validateAnalyzeOptions(cfg);
-  if (cfg.isolatedSolver !== undefined && typeof cfg.isolatedSolver !== 'boolean') {
+  const raw = defaults || {};
+  const isolatedSolver = raw.isolatedSolver;
+  const cacheModules = raw.cacheModules;
+  const solverOptions = raw.solverOptions;
+  if (isolatedSolver !== undefined && typeof isolatedSolver !== 'boolean') {
     throw new TypeError('createAnalyzer: defaults.isolatedSolver must be a boolean');
   }
-  if (cfg.cacheModules !== undefined && typeof cfg.cacheModules !== 'boolean') {
+  if (cacheModules !== undefined && typeof cacheModules !== 'boolean') {
     throw new TypeError('createAnalyzer: defaults.cacheModules must be a boolean');
   }
-  if (cfg.solverOptions !== undefined &&
-      (typeof cfg.solverOptions !== 'object' || cfg.solverOptions === null || Array.isArray(cfg.solverOptions))) {
+  if (solverOptions !== undefined &&
+      (typeof solverOptions !== 'object' || solverOptions === null || Array.isArray(solverOptions))) {
     throw new TypeError('createAnalyzer: defaults.solverOptions must be an object');
   }
-  const ownedSolver = !cfg.solver && cfg.isolatedSolver !== false;
-  const solver = cfg.solver || (ownedSolver ? Z3.createZ3Solver(cfg.solverOptions) : publicZ3);
-  const moduleCache = cfg.cacheModules === true ? createModuleCache() : null;
+  const cfg = {};
+  for (const k of Object.keys(raw)) {
+    if (!KNOWN_FACTORY_OPTIONS.has(k)) cfg[k] = raw[k];
+  }
+  validateAnalyzeOptions(cfg);
+  const ownedSolver = !cfg.solver && isolatedSolver !== false;
+  const solver = cfg.solver || (ownedSolver ? Z3.createZ3Solver(solverOptions) : publicZ3);
+  const moduleCache = cacheModules === true ? createModuleCache() : null;
   return Object.freeze({
     solver,
     analyze(input, opts) {

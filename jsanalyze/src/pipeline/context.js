@@ -176,6 +176,7 @@ function createProfiler() {
     timeStack: [],
     callEdges: new Map(),
     opaqueCallMeta: new Map(),
+    opaqueOrigins: new Map(),
     precisionEvents: new Map(),
     missReasons: new Map(),
     storeSkips: new Map(),
@@ -183,6 +184,24 @@ function createProfiler() {
     recNonCutoffReasons: new Map(),
     timeoutStack: null,
   };
+}
+
+function snapshotProfilerStack(profiler, maxFrames) {
+  if (!profiler || !Array.isArray(profiler.timeStack) || profiler.timeStack.length === 0) {
+    return Object.freeze([]);
+  }
+  const lim = typeof maxFrames === 'number' && maxFrames > 0 ? maxFrames : 10;
+  const slice = profiler.timeStack.slice(-lim);
+  const out = new Array(slice.length);
+  for (let i = 0; i < slice.length; i++) {
+    const f = slice[i];
+    out[i] = Object.freeze({
+      fnId: f.st ? f.st.fnId : null,
+      name: f.st ? f.st.name : null,
+      blockId: f.lastBlockId != null ? f.lastBlockId : null,
+    });
+  }
+  return Object.freeze(out);
 }
 
 function summarizeProfileValue(v, maxVariants) {
@@ -205,7 +224,7 @@ function summarizeProfileValue(v, maxVariants) {
     return 'OneOf(' + n + ')[' + head + (n > 4 ? ',...' : '') + ']';
   }
   if (k === 'object') return 'Obj(' + (v.objId || v.typeName || '?') + ')';
-  if (k === 'closure') return 'Clos(' + (v.fnId || '?') + ')';
+  if (k === 'closure') return 'Clos(' + (v.functionId || v.fnId || '?') + ')';
   if (k === 'boundMethod') return 'BM(' + (v.ownerType || '?') + '.' + (v.methodName || '?') + ')';
   if (k === 'keyList') return 'KL(' + (v.objId || '?') + ')';
   if (k === 'opaque') {
@@ -222,37 +241,182 @@ function summarizeProfileValue(v, maxVariants) {
   return String(k || '?');
 }
 
-function profilerRecordOpaqueCall(profiler, loc, op, calleeVal) {
+function profilerRecordOpaqueCall(profiler, loc, op, calleeVal, thisArgVal, argVals) {
   if (!profiler || !loc) return;
-  const k = (loc.file || '<unknown>') + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos || 0);
+  const locKey = (loc.file || '<unknown>') + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos || 0);
+  const slot = op === 'GET_GLOBAL' ? 'global' : 'call';
+  const k = locKey + '|' + slot;
   if (!profiler.opaqueCallMeta.has(k)) {
     const stack = profiler.timeStack.length > 0
       ? Object.freeze(profiler.timeStack.slice(-8).map(f => f.st.name))
       : Object.freeze([]);
+    const callStack = snapshotProfilerStack(profiler, 10);
+    const argsSummary = Array.isArray(argVals)
+      ? Object.freeze(argVals.slice(0, 6).map(a => summarizeProfileValue(a, 8)))
+      : null;
     profiler.opaqueCallMeta.set(k, {
       op: op || null,
-      callee: calleeVal !== undefined ? summarizeProfileValue(calleeVal) : null,
+      step: profiler.totalSteps,
+      callee: calleeVal !== undefined ? summarizeProfileValue(calleeVal, 8) : null,
+      thisArg: thisArgVal !== undefined ? summarizeProfileValue(thisArgVal, 8) : null,
+      args: argsSummary,
       stack,
+      callStack,
     });
   }
 }
 
+function profilerRecordOpaqueOrigin(profiler, loc, fn, blockId, op, resultVal, inputSummaries) {
+  if (!profiler || !loc) return;
+  const file = loc.file || '<unknown>';
+  const line = loc.line || 0;
+  const col = loc.col || 0;
+  const pos = loc.pos || 0;
+  const key = file + ':' + pos + ':' + (op || '?');
+  const existing = profiler.opaqueOrigins.get(key);
+  if (existing) {
+    existing.count++;
+    return;
+  }
+  profiler.opaqueOrigins.set(key, {
+    file,
+    line,
+    col,
+    pos,
+    op: op || null,
+    step: profiler.totalSteps,
+    fnId: (fn && fn.id) || null,
+    fnName: (fn && fn.name) || null,
+    blockId: blockId != null ? blockId : null,
+    result: summarizeProfileValue(resultVal, 10),
+    inputs: Array.isArray(inputSummaries) ? Object.freeze(inputSummaries.slice(0, 6)) : Object.freeze([]),
+    callStack: snapshotProfilerStack(profiler, 10),
+    count: 1,
+  });
+}
+
 function profilerRecordPrecisionEvent(profiler, flag, loc, targetVal, keyVal, detail) {
   if (!profiler || !flag || profiler.precisionEvents.has(flag)) return;
-  const curFnName = profiler.timeStack.length > 0
-    ? profiler.timeStack[profiler.timeStack.length - 1].st.name
+  const topFrame = profiler.timeStack.length > 0
+    ? profiler.timeStack[profiler.timeStack.length - 1]
     : null;
   profiler.precisionEvents.set(flag, Object.freeze({
     flag,
-    fnName: curFnName,
+    step: profiler.totalSteps,
+    fnId: topFrame && topFrame.st ? topFrame.st.fnId : null,
+    fnName: topFrame && topFrame.st ? topFrame.st.name : null,
     file: (loc && loc.file) || '<unknown>',
     line: (loc && loc.line) || 0,
     col: (loc && loc.col) || 0,
     pos: (loc && loc.pos) || 0,
-    target: targetVal !== undefined ? summarizeProfileValue(targetVal) : null,
-    key: keyVal !== undefined ? summarizeProfileValue(keyVal) : null,
+    target: targetVal !== undefined ? summarizeProfileValue(targetVal, 8) : null,
+    key: keyVal !== undefined ? summarizeProfileValue(keyVal, 8) : null,
     detail: detail == null ? null : (typeof detail === 'string' ? detail : summarizeProfileValue(detail, 12)),
+    callStack: snapshotProfilerStack(profiler, 10),
   }));
+}
+
+function normalizeOpName(op) {
+  return typeof op === 'string' ? op.replace(/_/g, '').toLowerCase() : '';
+}
+
+function createProbeCollector(probeSpecs) {
+  if (!Array.isArray(probeSpecs) || probeSpecs.length === 0) return null;
+  const matchers = new Array(probeSpecs.length);
+  for (let i = 0; i < probeSpecs.length; i++) {
+    const spec = probeSpecs[i];
+    matchers[i] = {
+      probeIndex: i,
+      file: spec.file != null ? spec.file : null,
+      pos: spec.pos != null ? spec.pos : null,
+      line: spec.line != null ? spec.line : null,
+      fnName: spec.fnName != null ? spec.fnName : null,
+      fnId: spec.fnId != null ? spec.fnId : null,
+      opNorm: spec.op != null ? normalizeOpName(spec.op) : null,
+      maxSamples: spec.maxSamples != null ? spec.maxSamples : 32,
+      samples: 0,
+    };
+  }
+  return {
+    matchers,
+    records: [],
+    stepSeq: 0,
+  };
+}
+
+function matchProbes(collector, loc, fn, op) {
+  if (!collector) return null;
+  let hits = null;
+  const ms = collector.matchers;
+  const opNorm = op != null ? normalizeOpName(op) : '';
+  for (let i = 0; i < ms.length; i++) {
+    const m = ms[i];
+    if (m.samples >= m.maxSamples) continue;
+    if (m.file !== null && (!loc || loc.file !== m.file)) continue;
+    if (m.pos !== null && (!loc || loc.pos !== m.pos)) continue;
+    if (m.line !== null && (!loc || loc.line !== m.line)) continue;
+    if (m.fnId !== null && (!fn || fn.id !== m.fnId)) continue;
+    if (m.fnName !== null && (!fn || fn.name !== m.fnName)) continue;
+    if (m.opNorm !== null && opNorm !== m.opNorm) continue;
+    if (!hits) hits = [];
+    hits.push(m);
+  }
+  return hits;
+}
+
+function probeCallStack(ctx) {
+  if (ctx && ctx.profiler) return snapshotProfilerStack(ctx.profiler, 10);
+  const fns = ctx && ctx.walk && Array.isArray(ctx.walk.fnStack) ? ctx.walk.fnStack : null;
+  if (!fns || fns.length === 0) return Object.freeze([]);
+  const slice = fns.slice(-10);
+  const out = new Array(slice.length);
+  for (let i = 0; i < slice.length; i++) {
+    const f = slice[i];
+    out[i] = Object.freeze({
+      fnId: (f && f.id) || (typeof f === 'string' ? f : null),
+      name: (f && f.name) || null,
+      blockId: null,
+    });
+  }
+  return Object.freeze(out);
+}
+
+function recordProbeObservation(collector, hits, ctx, loc, fn, blockId, entry) {
+  if (!collector || !hits || hits.length === 0) return;
+  const step = ctx && ctx.profiler ? ctx.profiler.totalSteps : ++collector.stepSeq;
+  const callStack = probeCallStack(ctx);
+  const baseLoc = loc
+    ? { file: loc.file || '<unknown>', line: loc.line || 0, col: loc.col || 0, pos: loc.pos || 0 }
+    : { file: '<unknown>', line: 0, col: 0, pos: 0 };
+  for (let i = 0; i < hits.length; i++) {
+    const m = hits[i];
+    if (m.samples >= m.maxSamples) continue;
+    m.samples++;
+    collector.records.push(Object.assign({
+      probeIndex: m.probeIndex,
+      step,
+      location: baseLoc,
+      fnId: (fn && fn.id) || null,
+      fnName: (fn && fn.name) || null,
+      blockId: blockId != null ? blockId : null,
+      callStack,
+    }, entry));
+  }
+}
+
+function finalizeProbes(collector, remapLocation, inlineOrigin) {
+  if (!collector) return null;
+  const out = new Array(collector.records.length);
+  for (let i = 0; i < collector.records.length; i++) {
+    const r = collector.records[i];
+    const remapped = (inlineOrigin && r.location && inlineOrigin[r.location.file])
+      ? remapLocation(r.location, inlineOrigin)
+      : r.location;
+    out[i] = Object.freeze(Object.assign({}, r, {
+      location: Object.freeze(remapped),
+    }));
+  }
+  return Object.freeze(out);
 }
 
 function getOrCreateFnStat(profiler, fn) {
@@ -717,7 +881,11 @@ function finalizeProfilerStats(profiler, budget, trace) {
       const oKey = file + ':' + line + ':' + col + ':' + details;
       let oEnt = opaqueMap.get(oKey);
       if (!oEnt) {
-        const meta = profiler.opaqueCallMeta.get(file + ':' + line + ':' + col + ':' + pos) || null;
+        const locKey = file + ':' + line + ':' + col + ':' + pos;
+        const slot = details.startsWith('global identifier ') ? 'global' : 'call';
+        const meta = profiler.opaqueCallMeta.get(locKey + '|' + slot) ||
+          profiler.opaqueCallMeta.get(locKey + '|call') ||
+          profiler.opaqueCallMeta.get(locKey + '|global') || null;
         oEnt = {
           file,
           line,
@@ -725,8 +893,12 @@ function finalizeProfilerStats(profiler, budget, trace) {
           pos,
           details,
           op: meta ? meta.op : null,
+          step: meta && meta.step != null ? meta.step : null,
           callee: meta ? meta.callee : null,
+          thisArg: meta ? meta.thisArg : null,
+          args: meta ? meta.args : null,
           stack: meta && meta.stack ? meta.stack : Object.freeze([]),
+          callStack: meta && meta.callStack ? meta.callStack : Object.freeze([]),
           count: 0,
         };
         opaqueMap.set(oKey, oEnt);
@@ -736,6 +908,9 @@ function finalizeProfilerStats(profiler, budget, trace) {
   }
   const opaqueCalls = Array.from(opaqueMap.values())
     .sort((a, b) => (b.count - a.count) || (a.pos - b.pos))
+    .map(o => Object.freeze(o));
+  const opaqueOrigins = Array.from(profiler.opaqueOrigins.values())
+    .sort((a, b) => (a.step - b.step) || (a.pos - b.pos))
     .map(o => Object.freeze(o));
   const precisionEvents = Object.freeze(Array.from(profiler.precisionEvents.values()));
 
@@ -773,6 +948,7 @@ function finalizeProfilerStats(profiler, budget, trace) {
     budgetExceeded: (budget && budget.exceeded) || null,
     assumptionsByReason: Object.freeze(assumptionsByReason),
     precisionEvents,
+    opaqueOrigins: Object.freeze(opaqueOrigins),
     opaqueCalls: Object.freeze(opaqueCalls),
     callEdges: Object.freeze(callEdges),
     hotBlocks: Object.freeze(hotBlocksRaw),
@@ -794,14 +970,17 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const watchers = (options && options.watchers) || null;
   const typeDB = (options && options.typeDB !== undefined) ? options.typeDB : DEFAULT_TYPEDB;
   const taintEnabled = !options || options.taint !== false;
+  const closedWorld = (options && options.closedWorld !== undefined) ? options.closedWorld : undefined;
   const signal = (env && env.signal) || (options && options.signal) || null;
   const budget = (env && env.budget) || null;
   const profiler = (env && env.profiler) || null;
+  const probes = (env && env.probes) || null;
 
   const config = Object.freeze({
     module,
     typeDB,
     taintEnabled,
+    closedWorld,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
@@ -809,6 +988,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     signal,
     budget,
     profiler,
+    probes,
   });
 
   const outputs = Object.freeze({
@@ -1067,6 +1247,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     module,
     typeDB,
     taintEnabled,
+    closedWorld,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
@@ -1074,6 +1255,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     signal,
     budget,
     profiler,
+    probes,
 
     // 2. Engine hooks & callbacks
     analyseFunction,
@@ -1104,6 +1286,7 @@ module.exports = {
   createBudgetState,
   checkBudget,
   createProfiler,
+  summarizeProfileValue,
   profilerEnterFn,
   profilerLeaveFn,
   profilerRecordSummaryHit,
@@ -1117,7 +1300,12 @@ module.exports = {
   profilerRecordStep,
   profilerRecordBlock,
   profilerRecordOpaqueCall,
+  profilerRecordOpaqueOrigin,
   profilerRecordPrecisionEvent,
+  createProbeCollector,
+  matchProbes,
+  recordProbeObservation,
+  finalizeProbes,
   finalizeProfilerStats,
   createAnalysisContext,
 };

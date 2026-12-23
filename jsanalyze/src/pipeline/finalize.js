@@ -21,7 +21,7 @@ const {
   remapLocationField,
   collectHtmlResources,
 } = require('./prepare.js');
-const { checkAborted, checkBudget, finalizeProfilerStats } = require('./context.js');
+const { checkAborted, checkBudget, finalizeProfilerStats, finalizeProbes } = require('./context.js');
 
 // Iteratively join two trace-projected Values while preserving `.props` and
 // `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
@@ -492,7 +492,7 @@ function collectDynamicHtmlWriteResources(trace) {
   }
 }
 
-async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler) {
+async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler, probeCollector) {
   const activeSignal = signal || (options && options.signal) || null;
   const finalizeStart = profiler ? Date.now() : 0;
   checkAborted(activeSignal);
@@ -551,6 +551,10 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
   }
   if (trace.rejectedAssumptions.length > 0) {
     trace.partial = true;
+  }
+
+  if (probeCollector) {
+    trace.probes = finalizeProbes(probeCollector, remapLocation, inlineOrigin);
   }
 
   if (profiler) {

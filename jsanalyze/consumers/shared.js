@@ -24,6 +24,8 @@ const ANALYZE_OPTION_KEYS = Object.freeze([
   'onFlow',
   'budget',
   'profile',
+  'closedWorld',
+  'probes',
 ]);
 
 function assertPlainOptions(caller, options) {

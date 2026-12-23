@@ -152,7 +152,7 @@ const tests = [
       // converges in a few milliseconds.
       const t = await analyze(
         'var x = 0; while (x < 1000) { x = x + 1; }',
-        { typeDB: TDB, profile: true, budget: { maxSteps: 100 } });
+        { typeDB: TDB, profile: true, budget: { worklistSteps: 100 } });
       assertEqual(t.partial, false);
       assert(t.stats.worklist.totalSteps < 50,
         '1000-iter loop must widen and converge in O(1) steps, took ' + t.stats.worklist.totalSteps);

@@ -8828,7 +8828,7 @@ const tests = [
           }
         }
         document.getElementById('out').innerHTML = '' + a;
-      `, { z3: false, profile: true, budget: { maxSteps: 500 } });
+      `, { z3: false, profile: true, budget: { worklistSteps: 500 } });
       assertEqual(rCyclic.partial, false, 'cyclic widened-array ToPrimitive must not be partial');
       assert(rCyclic.stats.worklist.totalSteps < 300,
         'cyclic widened-array ToPrimitive must stay bounded in O(V+E) steps, took ' + rCyclic.stats.worklist.totalSteps);

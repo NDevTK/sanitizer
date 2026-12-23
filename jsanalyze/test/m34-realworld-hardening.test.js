@@ -147,7 +147,7 @@ const tests = [
       `;
       const tr = await analyze(
         ifs.join('\n') + '\n' + fallbacks.join('\n') + '\n' + loops + '\n' + mutRec,
-        { profile: true, budget: { maxSteps: 1000 } }
+        { profile: true, budget: { worklistSteps: 1000 } }
       );
       assertEqual(tr.partial, false, 'analysis completed without partial flag');
       assert(tr.stats.worklist.totalSteps < 500,

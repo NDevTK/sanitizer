@@ -235,9 +235,14 @@ const tests = [
       assert(!h1.includes("'unsafe-inline'"), 'CSP injection via malformed URL blocked: ' + h1);
       assert(!h1.includes('script-src *'), 'CSP directive injection blocked: ' + h1);
 
-      // top (loop widened) must emit '*'
-      const p2 = await csp.derive({
+      // Deterministic concrete loop resolves exact origin; unbounded widened loop must emit '*'
+      const p2Exact = await csp.derive({
         'a.js': 'let u = "https://api"; for (let i = 0; i < 10; i++) u += ".evil.com"; fetch(u);',
+      });
+      assert(p2Exact['connect-src'].includes('https://api' + '.evil.com'.repeat(10)),
+        'deterministic 10-iteration loop fetch URL resolves exact concrete origin');
+      const p2 = await csp.derive({
+        'a.js': 'let u = "https://api"; for (let i = 0; i < window.n; i++) u += ".evil.com"; fetch(u);',
       });
       assert(p2['connect-src'].includes('*'), 'widened fetch URL must include * in connect-src');
 
@@ -388,7 +393,7 @@ const tests = [
       assert(t2.taintFlows.length >= 1, 'HTMLElement || HTMLScriptElement must keep script.src sink');
 
       // 2.2: Set.add in loop terminates quickly
-      const t3 = await analyze('const s = new Set(); while (window.innerWidth > 10) { s.add(1); } document.body.innerHTML = location.hash;', { profile: true, budget: { maxSteps: 100 } });
+      const t3 = await analyze('const s = new Set(); while (window.innerWidth > 10) { s.add(1); } document.body.innerHTML = location.hash;', { profile: true, budget: { worklistSteps: 100 } });
       assertEqual(t3.partial, false);
       assert(t3.stats.worklist.totalSteps < 50, 'Set.add loop must converge in O(1) steps, took ' + t3.stats.worklist.totalSteps);
       assert(t3.taintFlows.length >= 1);
@@ -403,7 +408,7 @@ const tests = [
       for (let i = 0; i < 20; i++) lines.push('let x' + i + ' = window.innerWidth > ' + i + ' ? "a" : "b";');
       lines.push('let s = ' + Array.from({ length: 20 }, (_, i) => 'x' + i).join(' + ') + ';');
       lines.push('document.body.innerHTML = s + location.hash;');
-      const t5 = await analyze(lines.join('\n'), { profile: true, budget: { maxSteps: 500 } });
+      const t5 = await analyze(lines.join('\n'), { profile: true, budget: { worklistSteps: 500 } });
       assertEqual(t5.partial, false, '20 chained ternaries must complete within step budget');
       assert(t5.stats.worklist.totalSteps < 200, '20 chained ternaries must converge linearly, took ' + t5.stats.worklist.totalSteps + ' steps');
       assert(t5.assumptions.some(a => /ONEOF_PRODUCT_LIMIT/.test(a.details)), 'ONEOF_PRODUCT_LIMIT assumption raised');

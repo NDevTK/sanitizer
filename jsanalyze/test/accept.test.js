@@ -130,7 +130,7 @@ const tests = [
     fn: async () => {
       const t = await analyze(
         'var x = 0; while (x < 100) { x = x + 1; }',
-        { typeDB: TDB, profile: true, budget: { maxSteps: 100 } });
+        { typeDB: TDB, profile: true, budget: { worklistSteps: 100 } });
       assertEqual(t.partial, false);
       assert(t.stats.worklist.totalSteps < 50,
         'widened loop must converge in far fewer steps than 100 iterations (got ' + t.stats.worklist.totalSteps + ')');

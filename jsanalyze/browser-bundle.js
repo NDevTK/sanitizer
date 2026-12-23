@@ -8689,7 +8689,7 @@ const {
   isModuleScriptAttrs,
   JS_SCRIPT_MIME_TYPES,
 } = require('./pipeline/prepare.js');
-const { checkAborted, createBudgetState, checkBudget, createProfiler } = require('./pipeline/context.js');
+const { checkAborted, createBudgetState, checkBudget, createProfiler, createProbeCollector } = require('./pipeline/context.js');
 const { computeUnitRootFiles, createAnalysisContext, runUnitFixpoint } = require('./pipeline/schedule.js');
 const { mergeUnitIntoTrace, finalizeTrace } = require('./pipeline/finalize.js');
 
@@ -8736,16 +8736,33 @@ function validateAnalyzeInput(input) {
   );
 }
 
+const KNOWN_ANALYZE_OPTIONS = new Set([
+  'accept', 'budget', 'closedWorld', 'contextUrl', 'fetchExternal',
+  'htmlSchemaSources', 'includeUncalledFunctions', 'inputType',
+  'loadExternal', 'logger', 'onCall', 'onFlow', 'platform', 'probes',
+  'profile', 'project', 'signal', 'smtTimeoutMs', 'solver', 'sourceType',
+  'taint', 'typeDB', 'watchers', 'z3',
+]);
+const KNOWN_BUDGET_OPTIONS = new Set(['timeoutMs', 'worklistSteps']);
+const KNOWN_WATCHER_OPTIONS = new Set(['onCall', 'onFinding', 'onAssumption']);
+const KNOWN_PROBE_OPTIONS = new Set(['file', 'pos', 'line', 'fnName', 'fnId', 'op', 'maxSamples']);
+const KNOWN_FACTORY_OPTIONS = new Set(['isolatedSolver', 'cacheModules', 'solverOptions']);
+
 /**
  * Validate caller-supplied `AnalyzeOptions` eagerly so misconfigured solvers,
- * signals, timeouts, accept sets, or modes fail loudly with a `TypeError`
- * instead of falling back silently.
+ * signals, timeouts, accept sets, unknown option keys, or modes fail loudly
+ * with a `TypeError` instead of falling back silently.
  * @param {unknown} options
  */
 function validateAnalyzeOptions(options) {
   if (options === undefined) return;
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new TypeError('jsanalyze: options must be a plain object');
+  }
+  for (const k of Object.keys(options)) {
+    if (!KNOWN_ANALYZE_OPTIONS.has(k)) {
+      throw new TypeError('jsanalyze: unknown option `' + k + '`');
+    }
   }
   if (options.solver != null && !Z3.isSolverInterface(options.solver)) {
     throw new TypeError(
@@ -8764,6 +8781,12 @@ function validateAnalyzeOptions(options) {
   }
   if (options.platform != null && options.platform !== 'browser' && options.platform !== 'node') {
     throw new TypeError('jsanalyze: options.platform must be "browser" or "node"');
+  }
+  if (options.closedWorld != null && typeof options.closedWorld !== 'boolean') {
+    throw new TypeError('jsanalyze: options.closedWorld must be a boolean');
+  }
+  if (options.taint != null && typeof options.taint !== 'boolean') {
+    throw new TypeError('jsanalyze: options.taint must be a boolean');
   }
   if (options.z3 != null && typeof options.z3 !== 'boolean') {
     throw new TypeError('jsanalyze: options.z3 must be a boolean');
@@ -8791,7 +8814,10 @@ function validateAnalyzeOptions(options) {
     if (typeof options.watchers !== 'object' || Array.isArray(options.watchers)) {
       throw new TypeError('jsanalyze: options.watchers must be an object');
     }
-    for (const k of ['onCall', 'onFinding', 'onAssumption']) {
+    for (const k of Object.keys(options.watchers)) {
+      if (!KNOWN_WATCHER_OPTIONS.has(k)) {
+        throw new TypeError('jsanalyze: unknown options.watchers key `' + k + '`');
+      }
       if (options.watchers[k] != null && typeof options.watchers[k] !== 'function') {
         throw new TypeError('jsanalyze: options.watchers.' + k + ' must be a function');
       }
@@ -8827,9 +8853,48 @@ function validateAnalyzeOptions(options) {
   if (options.profile != null && typeof options.profile !== 'boolean') {
     throw new TypeError('jsanalyze: options.profile must be a boolean');
   }
+  if (options.probes != null) {
+    if (!Array.isArray(options.probes)) {
+      throw new TypeError('jsanalyze: options.probes must be an array of probe specifications');
+    }
+    for (let i = 0; i < options.probes.length; i++) {
+      const p = options.probes[i];
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '] must be a plain object');
+      }
+      let hasFilter = false;
+      for (const k of Object.keys(p)) {
+        if (!KNOWN_PROBE_OPTIONS.has(k)) {
+          throw new TypeError('jsanalyze: unknown options.probes[' + i + '] key `' + k + '`');
+        }
+        if (k !== 'maxSamples' && p[k] != null) hasFilter = true;
+      }
+      if (!hasFilter) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '] must specify at least one matcher (file, pos, line, fnName, fnId, or op)');
+      }
+      if (p.file != null && typeof p.file !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].file must be a string');
+      if (p.fnName != null && typeof p.fnName !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].fnName must be a string');
+      if (p.fnId != null && typeof p.fnId !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].fnId must be a string');
+      if (p.op != null && typeof p.op !== 'string') throw new TypeError('jsanalyze: options.probes[' + i + '].op must be a string');
+      if (p.pos != null && (typeof p.pos !== 'number' || !Number.isInteger(p.pos) || p.pos < 0)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '].pos must be a non-negative integer');
+      }
+      if (p.line != null && (typeof p.line !== 'number' || !Number.isInteger(p.line) || p.line < 1)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '].line must be a positive integer');
+      }
+      if (p.maxSamples != null && (typeof p.maxSamples !== 'number' || !Number.isInteger(p.maxSamples) || p.maxSamples < 1)) {
+        throw new TypeError('jsanalyze: options.probes[' + i + '].maxSamples must be a positive integer');
+      }
+    }
+  }
   if (options.budget != null && options.budget !== false) {
     if (typeof options.budget !== 'object' || Array.isArray(options.budget)) {
       throw new TypeError('jsanalyze: options.budget must be a plain object, null, or false');
+    }
+    for (const k of Object.keys(options.budget)) {
+      if (!KNOWN_BUDGET_OPTIONS.has(k)) {
+        throw new TypeError('jsanalyze: unknown options.budget key `' + k + '`');
+      }
     }
     if (options.budget.timeoutMs != null &&
         (typeof options.budget.timeoutMs !== 'number' || !Number.isFinite(options.budget.timeoutMs) || options.budget.timeoutMs <= 0)) {
@@ -8894,6 +8959,7 @@ function createInitialTrace(files, activeSolver) {
     warnings: [],
     partial: false,
     stats: null,
+    probes: null,
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
     solveWitness: null,
@@ -9163,6 +9229,7 @@ async function analyzeInternal(input, options, moduleCache) {
   const accept = normalizeAcceptSet(effectiveOptions);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
   const profiler = effectiveOptions.profile === true ? createProfiler() : null;
+  const probeCollector = createProbeCollector(effectiveOptions.probes);
   const effectiveBudget = effectiveOptions.budget === undefined
     ? { timeoutMs: BOUNDS.DEFAULT_ANALYSIS_TIMEOUT_MS, isDefault: true }
     : (effectiveOptions.budget === false || effectiveOptions.budget === null ? null : effectiveOptions.budget);
@@ -9291,6 +9358,7 @@ async function analyzeInternal(input, options, moduleCache) {
       signal,
       budget: budgetState,
       profiler,
+      probes: probeCollector,
     });
     const unitRootFiles = computeUnitRootFiles(
       unit, workingFiles, importMap, module._moduleResolveOpts || null
@@ -9341,7 +9409,8 @@ async function analyzeInternal(input, options, moduleCache) {
     inlineOrigin,
     signal,
     budgetState,
-    profiler
+    profiler,
+    probeCollector
   );
 }
 
@@ -9361,21 +9430,28 @@ function createAnalyzer(defaults) {
   if (defaults !== undefined && (typeof defaults !== 'object' || defaults === null || Array.isArray(defaults))) {
     throw new TypeError('createAnalyzer: defaults must be a plain options object');
   }
-  const cfg = defaults ? Object.assign({}, defaults) : {};
-  validateAnalyzeOptions(cfg);
-  if (cfg.isolatedSolver !== undefined && typeof cfg.isolatedSolver !== 'boolean') {
+  const raw = defaults || {};
+  const isolatedSolver = raw.isolatedSolver;
+  const cacheModules = raw.cacheModules;
+  const solverOptions = raw.solverOptions;
+  if (isolatedSolver !== undefined && typeof isolatedSolver !== 'boolean') {
     throw new TypeError('createAnalyzer: defaults.isolatedSolver must be a boolean');
   }
-  if (cfg.cacheModules !== undefined && typeof cfg.cacheModules !== 'boolean') {
+  if (cacheModules !== undefined && typeof cacheModules !== 'boolean') {
     throw new TypeError('createAnalyzer: defaults.cacheModules must be a boolean');
   }
-  if (cfg.solverOptions !== undefined &&
-      (typeof cfg.solverOptions !== 'object' || cfg.solverOptions === null || Array.isArray(cfg.solverOptions))) {
+  if (solverOptions !== undefined &&
+      (typeof solverOptions !== 'object' || solverOptions === null || Array.isArray(solverOptions))) {
     throw new TypeError('createAnalyzer: defaults.solverOptions must be an object');
   }
-  const ownedSolver = !cfg.solver && cfg.isolatedSolver !== false;
-  const solver = cfg.solver || (ownedSolver ? Z3.createZ3Solver(cfg.solverOptions) : publicZ3);
-  const moduleCache = cfg.cacheModules === true ? createModuleCache() : null;
+  const cfg = {};
+  for (const k of Object.keys(raw)) {
+    if (!KNOWN_FACTORY_OPTIONS.has(k)) cfg[k] = raw[k];
+  }
+  validateAnalyzeOptions(cfg);
+  const ownedSolver = !cfg.solver && isolatedSolver !== false;
+  const solver = cfg.solver || (ownedSolver ? Z3.createZ3Solver(solverOptions) : publicZ3);
+  const moduleCache = cacheModules === true ? createModuleCache() : null;
   return Object.freeze({
     solver,
     analyze(input, opts) {
@@ -17096,11 +17172,29 @@ function serializeTrace(trace) {
   return rootHolder.out;
 }
 
+function probes(trace, filter) {
+  const out = [];
+  for (const p of (trace && Array.isArray(trace.probes) ? trace.probes : [])) {
+    if (filter) {
+      if (filter.probeIndex != null && p.probeIndex !== filter.probeIndex) continue;
+      if (filter.kind && p.kind !== filter.kind) continue;
+      if (filter.op && (!p.op || p.op.replace(/_/g, '').toLowerCase() !== String(filter.op).replace(/_/g, '').toLowerCase())) continue;
+      if (filter.fnId && p.fnId !== filter.fnId) continue;
+      if (filter.fnName && p.fnName !== filter.fnName) continue;
+      if (filter.file && (!p.location || p.location.file !== filter.file)) continue;
+      if (filter.pos != null && (!p.location || p.location.pos !== filter.pos)) continue;
+      if (filter.line != null && (!p.location || p.location.line !== filter.line)) continue;
+    }
+    out.push(p);
+  }
+  return out;
+}
+
 const { deadCode, DEAD_CODE_BLOCKING_REASONS } = require('./dead-code.js');
 
 module.exports = Object.freeze({
   calls, effects, taintFlows, taintEscapes, innerHtmlAssignments, domMutations, stringLiterals,
-  valueSetOf, callGraph, assumptions, reachability, pathTo,
+  valueSetOf, callGraph, assumptions, reachability, pathTo, probes,
   asConcrete, enumerate, typeName, serializeTrace,
   deadCode, DEAD_CODE_BLOCKING_REASONS,
   value: valueView,
@@ -26036,16 +26130,21 @@ function applyGetGlobal(ctx, state, instr) {
   // above). Returning `undefined` avoids walking dead Node/CommonJS/AMD UMD
   // branches in browser bundles, with an explicit environmental assumption.
   const domIdx = ctx.htmlDomIndex;
+  const closedWorldOpt = ctx.closedWorld;
+  const isClosedBrowserWorld = closedWorldOpt === true ||
+    (closedWorldOpt !== false && !!(domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts));
   if (!(ctx.module && ctx.module._cjsModules) &&
       db && dbType(db, 'Window') && !dbType(db, 'NodeGlobal') &&
-      domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
+      isClosedBrowserWorld &&
       (instr.name === 'module' || instr.name === 'exports' || instr.name === 'define' || instr.name === 'global') &&
-      !(domIdx.byId && domIdx.byId.has(instr.name)) &&
-      !(domIdx.byName && domIdx.byName.has(instr.name))) {
+      !(domIdx && domIdx.byId && domIdx.byId.has(instr.name)) &&
+      !(domIdx && domIdx.byName && domIdx.byName.has(instr.name))) {
     state = markMayThrow(state);
     const envA = ctx.assumptions.raise(
       REASONS.ENVIRONMENTAL,
-      'browser HTML document assumes non-Web UMD global `' + instr.name + '` is absent',
+      (closedWorldOpt === true
+        ? 'closed-world browser analysis assumes non-Web UMD global `'
+        : 'browser HTML document assumes non-Web UMD global `') + instr.name + '` is absent',
       loc,
       { affects: instr.name }
     );
@@ -26750,7 +26849,7 @@ async function applyCall(ctx, state, instr) {
   const unmodelledOwner = (callee && callee.unknownMemberOf) ||
     (instr.methodName && thisValue ? primitiveTypeOfValue(thisValue) : null);
   if (ctx.profiler) {
-    profilerRecordOpaqueCall(ctx.profiler, loc, unmodelledOwner ? 'CALL_UNMODELLED' : 'CALL', callee);
+    profilerRecordOpaqueCall(ctx.profiler, loc, unmodelledOwner ? 'CALL_UNMODELLED' : 'CALL', callee, thisValue, effectiveArgs);
   }
   const a = ctx.assumptions.raise(
     REASONS.OPAQUE_CALL,
@@ -29537,7 +29636,19 @@ const TF = require('./taint-facts.js');
 const GEN = require('./generations.js');
 const { REASONS } = require('./assumptions.js');
 const BOUNDS = require('./bounds.js');
-const { checkAborted, checkBudget, profilerEnterFn, profilerLeaveFn, profilerRecordStep, profilerRecordBlock } = require('./pipeline/context.js');
+const ValueView = require('./value-view.js');
+const {
+  checkAborted,
+  checkBudget,
+  summarizeProfileValue,
+  profilerEnterFn,
+  profilerLeaveFn,
+  profilerRecordStep,
+  profilerRecordBlock,
+  profilerRecordOpaqueOrigin,
+  matchProbes,
+  recordProbeObservation,
+} = require('./pipeline/context.js');
 const { bakePhis } = require('./worklist/liveness.js');
 const {
   refineForBranch,
@@ -29557,6 +29668,53 @@ const {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
 } = require('./worklist/loop-exit-narrow.js');
+
+function valueHasUntaggedOpaque(val) {
+  if (!val || val.kind === D.V.BOTTOM) return false;
+  const vs = D.disjunctVariants(val);
+  for (let i = 0; i < vs.length; i++) {
+    const v = vs[i];
+    if (!v) continue;
+    if (v.kind === D.V.TOP) return true;
+    if (v.kind === D.V.OPAQUE && !v.typeName && !v.jsonDecoded && !v.jsonOrProto) return true;
+  }
+  return false;
+}
+
+function collectInstrInputEntries(state, instr) {
+  const out = [];
+  const pushReg = (label, reg) => {
+    if (reg == null) return;
+    out.push({ label, value: D.getReg(state, reg) });
+  };
+  pushReg('callee', instr.callee);
+  pushReg('this', instr.thisArg);
+  pushReg('obj', instr.object);
+  pushReg('key', instr.key);
+  pushReg('val', instr.value);
+  pushReg('left', instr.left);
+  pushReg('right', instr.right);
+  pushReg('arg', instr.arg);
+  pushReg('operand', instr.operand);
+  pushReg('target', instr.target);
+  pushReg('src', instr.src);
+  pushReg('iter', instr.iterable);
+  if (Array.isArray(instr.args)) {
+    for (let i = 0; i < instr.args.length; i++) {
+      pushReg('arg' + i, instr.args[i]);
+    }
+  }
+  return out;
+}
+
+function summarizeInstrExtras(instr) {
+  const parts = [];
+  if (instr.propName != null) parts.push('prop=' + JSON.stringify(instr.propName));
+  if (instr.methodName != null) parts.push('method=' + JSON.stringify(instr.methodName));
+  if (instr.name != null) parts.push('name=' + JSON.stringify(instr.name));
+  if (instr.operator != null) parts.push('op=' + JSON.stringify(instr.operator));
+  return parts;
+}
 
 // Cooperative cancellation. Every `await` inside the engine resolves
 // through the microtask queue, so a timer (`setTimeout(() =>
@@ -29656,9 +29814,24 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
 // through all 5 layers in order, stopping at the first layer that can decide.
-async function handleBranchTerminator(module, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
+async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
   const varPath = state.path;
   const cond = D.getReg(state, term.cond);
+  const recordBranchProbe = (thenTaken, elseTaken) => {
+    if (!ctx || !ctx.probes) return;
+    const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
+      { file: module.name, line: 0, col: 0, pos: 0 };
+    const hits = matchProbes(ctx.probes, termLoc, fn, OP.BRANCH);
+    if (!hits) return;
+    recordProbeObservation(ctx.probes, hits, ctx, termLoc, fn, blockId, {
+      kind: 'branch',
+      op: OP.BRANCH,
+      cond: ValueView.projectValue(cond),
+      condSummary: summarizeProfileValue(cond, 12),
+      thenTaken: !!thenTaken,
+      elseTaken: !!elseTaken,
+    });
+  };
   // Layer 2 (constant fold): concrete truthiness decides
   // the branch unambiguously.
   const truthy = D.truthiness(cond);
@@ -29678,10 +29851,12 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       const refT = refineForBranch(state, term.cond, defs, true, ctx.typeDB, effFromT, cfg.blocks, blockId, ctx);
       if (refT && !refinementContradicts(state, refT)) nextState = refT;
     }
+    recordBranchProbe(true, false);
     enqueue(term.trueTarget, nextState, blockId);
     return;
   }
   if (truthy === false) {
+    recordBranchProbe(false, true);
     enqueue(term.falseTarget, state, blockId);
     return;
   }
@@ -29799,6 +29974,7 @@ async function handleBranchTerminator(module, cfg, blockId, inState, state, term
       ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
   }
+  recordBranchProbe(!trueDead, !falseDead);
   if (!trueDead && !falseDead && onBranchSplit) onBranchSplit();
   if (!trueDead) {
     enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
@@ -30980,6 +31156,16 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           }
           const userInvokeBefore = ctx.epochs.userInvoke || 0;
           const prevHeap = curState.heap;
+          let probeHits = null;
+          let probePreInputs = null;
+          if (ctx.probes) {
+            const pLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
+              { file: module.name, line: 0, col: 0, pos: 0 };
+            probeHits = matchProbes(ctx.probes, pLoc, fn, instr.op);
+            if (probeHits) {
+              probePreInputs = { loc: pLoc, entries: collectInstrInputEntries(curState, instr) };
+            }
+          }
           ctx.step.preservedOpaqueDynKey = null;
           let stepRes = applyInstruction(ctx, curState, instr);
           curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
@@ -30989,6 +31175,54 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           ctx.step.preservedOpaqueDynKey = null;
           const splits = ctx.step.callSplitStates;
           ctx.step.callSplitStates = null;
+          if (ctx.profiler && instr.dest != null) {
+            const checkOriginState = (st) => {
+              if (!st) return;
+              const resVal = D.getReg(st, instr.dest);
+              if (!valueHasUntaggedOpaque(resVal)) return;
+              const inEntries = collectInstrInputEntries(st, instr);
+              for (let ei = 0; ei < inEntries.length; ei++) {
+                if (valueHasUntaggedOpaque(inEntries[ei].value)) return;
+              }
+              const oLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
+                { file: module.name, line: 0, col: 0, pos: 0 };
+              const summaries = summarizeInstrExtras(instr);
+              for (let ei = 0; ei < inEntries.length; ei++) {
+                summaries.push(inEntries[ei].label + '=' + summarizeProfileValue(inEntries[ei].value, 8));
+              }
+              profilerRecordOpaqueOrigin(ctx.profiler, oLoc, fn, blockId, instr.op, resVal, summaries);
+            };
+            if (splits && splits.length >= 2) {
+              for (let si = 0; si < splits.length; si++) checkOriginState(splits[si]);
+            } else {
+              checkOriginState(curState);
+            }
+          }
+          if (probeHits && probePreInputs) {
+            const projInputs = Object.create(null);
+            const inputSummaries = summarizeInstrExtras(instr);
+            for (let ei = 0; ei < probePreInputs.entries.length; ei++) {
+              const e = probePreInputs.entries[ei];
+              projInputs[e.label] = ValueView.projectValue(e.value);
+              inputSummaries.push(e.label + '=' + summarizeProfileValue(e.value, 10));
+            }
+            const resVal = instr.dest != null
+              ? ((splits && splits.length >= 2)
+                ? splits.reduce((acc, sp) => {
+                    const sv = sp ? D.getReg(sp, instr.dest) : null;
+                    return sv ? (acc ? D.join(acc, sv, ctx.typeDB) : sv) : acc;
+                  }, null)
+                : (curState ? D.getReg(curState, instr.dest) : null))
+              : null;
+            recordProbeObservation(ctx.probes, probeHits, ctx, probePreInputs.loc, fn, blockId, {
+              kind: 'instr',
+              op: instr.op,
+              inputs: Object.freeze(projInputs),
+              inputSummaries: Object.freeze(inputSummaries),
+              result: resVal ? ValueView.projectValue(resVal) : null,
+              resultSummary: resVal ? summarizeProfileValue(resVal, 12) : null,
+            });
+          }
           if (!dropRefinements && ctx.gens.refinedObj &&
               ((curState && curState.heap !== prevHeap) ||
                (splits && splits.some(s => s && s.heap !== prevHeap)))) {
@@ -31210,7 +31444,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         }
         case OP.BRANCH: {
           await handleBranchTerminator(
-            module, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
+            module, fn, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
             () => disableConcreteLoopsForBlock(blockId)
           );
           break;
@@ -64677,6 +64911,7 @@ function createProfiler() {
     timeStack: [],
     callEdges: new Map(),
     opaqueCallMeta: new Map(),
+    opaqueOrigins: new Map(),
     precisionEvents: new Map(),
     missReasons: new Map(),
     storeSkips: new Map(),
@@ -64684,6 +64919,24 @@ function createProfiler() {
     recNonCutoffReasons: new Map(),
     timeoutStack: null,
   };
+}
+
+function snapshotProfilerStack(profiler, maxFrames) {
+  if (!profiler || !Array.isArray(profiler.timeStack) || profiler.timeStack.length === 0) {
+    return Object.freeze([]);
+  }
+  const lim = typeof maxFrames === 'number' && maxFrames > 0 ? maxFrames : 10;
+  const slice = profiler.timeStack.slice(-lim);
+  const out = new Array(slice.length);
+  for (let i = 0; i < slice.length; i++) {
+    const f = slice[i];
+    out[i] = Object.freeze({
+      fnId: f.st ? f.st.fnId : null,
+      name: f.st ? f.st.name : null,
+      blockId: f.lastBlockId != null ? f.lastBlockId : null,
+    });
+  }
+  return Object.freeze(out);
 }
 
 function summarizeProfileValue(v, maxVariants) {
@@ -64706,7 +64959,7 @@ function summarizeProfileValue(v, maxVariants) {
     return 'OneOf(' + n + ')[' + head + (n > 4 ? ',...' : '') + ']';
   }
   if (k === 'object') return 'Obj(' + (v.objId || v.typeName || '?') + ')';
-  if (k === 'closure') return 'Clos(' + (v.fnId || '?') + ')';
+  if (k === 'closure') return 'Clos(' + (v.functionId || v.fnId || '?') + ')';
   if (k === 'boundMethod') return 'BM(' + (v.ownerType || '?') + '.' + (v.methodName || '?') + ')';
   if (k === 'keyList') return 'KL(' + (v.objId || '?') + ')';
   if (k === 'opaque') {
@@ -64723,37 +64976,182 @@ function summarizeProfileValue(v, maxVariants) {
   return String(k || '?');
 }
 
-function profilerRecordOpaqueCall(profiler, loc, op, calleeVal) {
+function profilerRecordOpaqueCall(profiler, loc, op, calleeVal, thisArgVal, argVals) {
   if (!profiler || !loc) return;
-  const k = (loc.file || '<unknown>') + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos || 0);
+  const locKey = (loc.file || '<unknown>') + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos || 0);
+  const slot = op === 'GET_GLOBAL' ? 'global' : 'call';
+  const k = locKey + '|' + slot;
   if (!profiler.opaqueCallMeta.has(k)) {
     const stack = profiler.timeStack.length > 0
       ? Object.freeze(profiler.timeStack.slice(-8).map(f => f.st.name))
       : Object.freeze([]);
+    const callStack = snapshotProfilerStack(profiler, 10);
+    const argsSummary = Array.isArray(argVals)
+      ? Object.freeze(argVals.slice(0, 6).map(a => summarizeProfileValue(a, 8)))
+      : null;
     profiler.opaqueCallMeta.set(k, {
       op: op || null,
-      callee: calleeVal !== undefined ? summarizeProfileValue(calleeVal) : null,
+      step: profiler.totalSteps,
+      callee: calleeVal !== undefined ? summarizeProfileValue(calleeVal, 8) : null,
+      thisArg: thisArgVal !== undefined ? summarizeProfileValue(thisArgVal, 8) : null,
+      args: argsSummary,
       stack,
+      callStack,
     });
   }
 }
 
+function profilerRecordOpaqueOrigin(profiler, loc, fn, blockId, op, resultVal, inputSummaries) {
+  if (!profiler || !loc) return;
+  const file = loc.file || '<unknown>';
+  const line = loc.line || 0;
+  const col = loc.col || 0;
+  const pos = loc.pos || 0;
+  const key = file + ':' + pos + ':' + (op || '?');
+  const existing = profiler.opaqueOrigins.get(key);
+  if (existing) {
+    existing.count++;
+    return;
+  }
+  profiler.opaqueOrigins.set(key, {
+    file,
+    line,
+    col,
+    pos,
+    op: op || null,
+    step: profiler.totalSteps,
+    fnId: (fn && fn.id) || null,
+    fnName: (fn && fn.name) || null,
+    blockId: blockId != null ? blockId : null,
+    result: summarizeProfileValue(resultVal, 10),
+    inputs: Array.isArray(inputSummaries) ? Object.freeze(inputSummaries.slice(0, 6)) : Object.freeze([]),
+    callStack: snapshotProfilerStack(profiler, 10),
+    count: 1,
+  });
+}
+
 function profilerRecordPrecisionEvent(profiler, flag, loc, targetVal, keyVal, detail) {
   if (!profiler || !flag || profiler.precisionEvents.has(flag)) return;
-  const curFnName = profiler.timeStack.length > 0
-    ? profiler.timeStack[profiler.timeStack.length - 1].st.name
+  const topFrame = profiler.timeStack.length > 0
+    ? profiler.timeStack[profiler.timeStack.length - 1]
     : null;
   profiler.precisionEvents.set(flag, Object.freeze({
     flag,
-    fnName: curFnName,
+    step: profiler.totalSteps,
+    fnId: topFrame && topFrame.st ? topFrame.st.fnId : null,
+    fnName: topFrame && topFrame.st ? topFrame.st.name : null,
     file: (loc && loc.file) || '<unknown>',
     line: (loc && loc.line) || 0,
     col: (loc && loc.col) || 0,
     pos: (loc && loc.pos) || 0,
-    target: targetVal !== undefined ? summarizeProfileValue(targetVal) : null,
-    key: keyVal !== undefined ? summarizeProfileValue(keyVal) : null,
+    target: targetVal !== undefined ? summarizeProfileValue(targetVal, 8) : null,
+    key: keyVal !== undefined ? summarizeProfileValue(keyVal, 8) : null,
     detail: detail == null ? null : (typeof detail === 'string' ? detail : summarizeProfileValue(detail, 12)),
+    callStack: snapshotProfilerStack(profiler, 10),
   }));
+}
+
+function normalizeOpName(op) {
+  return typeof op === 'string' ? op.replace(/_/g, '').toLowerCase() : '';
+}
+
+function createProbeCollector(probeSpecs) {
+  if (!Array.isArray(probeSpecs) || probeSpecs.length === 0) return null;
+  const matchers = new Array(probeSpecs.length);
+  for (let i = 0; i < probeSpecs.length; i++) {
+    const spec = probeSpecs[i];
+    matchers[i] = {
+      probeIndex: i,
+      file: spec.file != null ? spec.file : null,
+      pos: spec.pos != null ? spec.pos : null,
+      line: spec.line != null ? spec.line : null,
+      fnName: spec.fnName != null ? spec.fnName : null,
+      fnId: spec.fnId != null ? spec.fnId : null,
+      opNorm: spec.op != null ? normalizeOpName(spec.op) : null,
+      maxSamples: spec.maxSamples != null ? spec.maxSamples : 32,
+      samples: 0,
+    };
+  }
+  return {
+    matchers,
+    records: [],
+    stepSeq: 0,
+  };
+}
+
+function matchProbes(collector, loc, fn, op) {
+  if (!collector) return null;
+  let hits = null;
+  const ms = collector.matchers;
+  const opNorm = op != null ? normalizeOpName(op) : '';
+  for (let i = 0; i < ms.length; i++) {
+    const m = ms[i];
+    if (m.samples >= m.maxSamples) continue;
+    if (m.file !== null && (!loc || loc.file !== m.file)) continue;
+    if (m.pos !== null && (!loc || loc.pos !== m.pos)) continue;
+    if (m.line !== null && (!loc || loc.line !== m.line)) continue;
+    if (m.fnId !== null && (!fn || fn.id !== m.fnId)) continue;
+    if (m.fnName !== null && (!fn || fn.name !== m.fnName)) continue;
+    if (m.opNorm !== null && opNorm !== m.opNorm) continue;
+    if (!hits) hits = [];
+    hits.push(m);
+  }
+  return hits;
+}
+
+function probeCallStack(ctx) {
+  if (ctx && ctx.profiler) return snapshotProfilerStack(ctx.profiler, 10);
+  const fns = ctx && ctx.walk && Array.isArray(ctx.walk.fnStack) ? ctx.walk.fnStack : null;
+  if (!fns || fns.length === 0) return Object.freeze([]);
+  const slice = fns.slice(-10);
+  const out = new Array(slice.length);
+  for (let i = 0; i < slice.length; i++) {
+    const f = slice[i];
+    out[i] = Object.freeze({
+      fnId: (f && f.id) || (typeof f === 'string' ? f : null),
+      name: (f && f.name) || null,
+      blockId: null,
+    });
+  }
+  return Object.freeze(out);
+}
+
+function recordProbeObservation(collector, hits, ctx, loc, fn, blockId, entry) {
+  if (!collector || !hits || hits.length === 0) return;
+  const step = ctx && ctx.profiler ? ctx.profiler.totalSteps : ++collector.stepSeq;
+  const callStack = probeCallStack(ctx);
+  const baseLoc = loc
+    ? { file: loc.file || '<unknown>', line: loc.line || 0, col: loc.col || 0, pos: loc.pos || 0 }
+    : { file: '<unknown>', line: 0, col: 0, pos: 0 };
+  for (let i = 0; i < hits.length; i++) {
+    const m = hits[i];
+    if (m.samples >= m.maxSamples) continue;
+    m.samples++;
+    collector.records.push(Object.assign({
+      probeIndex: m.probeIndex,
+      step,
+      location: baseLoc,
+      fnId: (fn && fn.id) || null,
+      fnName: (fn && fn.name) || null,
+      blockId: blockId != null ? blockId : null,
+      callStack,
+    }, entry));
+  }
+}
+
+function finalizeProbes(collector, remapLocation, inlineOrigin) {
+  if (!collector) return null;
+  const out = new Array(collector.records.length);
+  for (let i = 0; i < collector.records.length; i++) {
+    const r = collector.records[i];
+    const remapped = (inlineOrigin && r.location && inlineOrigin[r.location.file])
+      ? remapLocation(r.location, inlineOrigin)
+      : r.location;
+    out[i] = Object.freeze(Object.assign({}, r, {
+      location: Object.freeze(remapped),
+    }));
+  }
+  return Object.freeze(out);
 }
 
 function getOrCreateFnStat(profiler, fn) {
@@ -65218,7 +65616,11 @@ function finalizeProfilerStats(profiler, budget, trace) {
       const oKey = file + ':' + line + ':' + col + ':' + details;
       let oEnt = opaqueMap.get(oKey);
       if (!oEnt) {
-        const meta = profiler.opaqueCallMeta.get(file + ':' + line + ':' + col + ':' + pos) || null;
+        const locKey = file + ':' + line + ':' + col + ':' + pos;
+        const slot = details.startsWith('global identifier ') ? 'global' : 'call';
+        const meta = profiler.opaqueCallMeta.get(locKey + '|' + slot) ||
+          profiler.opaqueCallMeta.get(locKey + '|call') ||
+          profiler.opaqueCallMeta.get(locKey + '|global') || null;
         oEnt = {
           file,
           line,
@@ -65226,8 +65628,12 @@ function finalizeProfilerStats(profiler, budget, trace) {
           pos,
           details,
           op: meta ? meta.op : null,
+          step: meta && meta.step != null ? meta.step : null,
           callee: meta ? meta.callee : null,
+          thisArg: meta ? meta.thisArg : null,
+          args: meta ? meta.args : null,
           stack: meta && meta.stack ? meta.stack : Object.freeze([]),
+          callStack: meta && meta.callStack ? meta.callStack : Object.freeze([]),
           count: 0,
         };
         opaqueMap.set(oKey, oEnt);
@@ -65237,6 +65643,9 @@ function finalizeProfilerStats(profiler, budget, trace) {
   }
   const opaqueCalls = Array.from(opaqueMap.values())
     .sort((a, b) => (b.count - a.count) || (a.pos - b.pos))
+    .map(o => Object.freeze(o));
+  const opaqueOrigins = Array.from(profiler.opaqueOrigins.values())
+    .sort((a, b) => (a.step - b.step) || (a.pos - b.pos))
     .map(o => Object.freeze(o));
   const precisionEvents = Object.freeze(Array.from(profiler.precisionEvents.values()));
 
@@ -65274,6 +65683,7 @@ function finalizeProfilerStats(profiler, budget, trace) {
     budgetExceeded: (budget && budget.exceeded) || null,
     assumptionsByReason: Object.freeze(assumptionsByReason),
     precisionEvents,
+    opaqueOrigins: Object.freeze(opaqueOrigins),
     opaqueCalls: Object.freeze(opaqueCalls),
     callEdges: Object.freeze(callEdges),
     hotBlocks: Object.freeze(hotBlocksRaw),
@@ -65295,14 +65705,17 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const watchers = (options && options.watchers) || null;
   const typeDB = (options && options.typeDB !== undefined) ? options.typeDB : DEFAULT_TYPEDB;
   const taintEnabled = !options || options.taint !== false;
+  const closedWorld = (options && options.closedWorld !== undefined) ? options.closedWorld : undefined;
   const signal = (env && env.signal) || (options && options.signal) || null;
   const budget = (env && env.budget) || null;
   const profiler = (env && env.profiler) || null;
+  const probes = (env && env.probes) || null;
 
   const config = Object.freeze({
     module,
     typeDB,
     taintEnabled,
+    closedWorld,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
@@ -65310,6 +65723,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     signal,
     budget,
     profiler,
+    probes,
   });
 
   const outputs = Object.freeze({
@@ -65568,6 +65982,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     module,
     typeDB,
     taintEnabled,
+    closedWorld,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
@@ -65575,6 +65990,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     signal,
     budget,
     profiler,
+    probes,
 
     // 2. Engine hooks & callbacks
     analyseFunction,
@@ -65605,6 +66021,7 @@ module.exports = {
   createBudgetState,
   checkBudget,
   createProfiler,
+  summarizeProfileValue,
   profilerEnterFn,
   profilerLeaveFn,
   profilerRecordSummaryHit,
@@ -65618,7 +66035,12 @@ module.exports = {
   profilerRecordStep,
   profilerRecordBlock,
   profilerRecordOpaqueCall,
+  profilerRecordOpaqueOrigin,
   profilerRecordPrecisionEvent,
+  createProbeCollector,
+  matchProbes,
+  recordProbeObservation,
+  finalizeProbes,
   finalizeProfilerStats,
   createAnalysisContext,
 };
@@ -65649,7 +66071,7 @@ const {
   remapLocationField,
   collectHtmlResources,
 } = require('./prepare.js');
-const { checkAborted, checkBudget, finalizeProfilerStats } = require('./context.js');
+const { checkAborted, checkBudget, finalizeProfilerStats, finalizeProbes } = require('./context.js');
 
 // Iteratively join two trace-projected Values while preserving `.props` and
 // `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
@@ -66120,7 +66542,7 @@ function collectDynamicHtmlWriteResources(trace) {
   }
 }
 
-async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler) {
+async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler, probeCollector) {
   const activeSignal = signal || (options && options.signal) || null;
   const finalizeStart = profiler ? Date.now() : 0;
   checkAborted(activeSignal);
@@ -66179,6 +66601,10 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
   }
   if (trace.rejectedAssumptions.length > 0) {
     trace.partial = true;
+  }
+
+  if (probeCollector) {
+    trace.probes = finalizeProbes(probeCollector, remapLocation, inlineOrigin);
   }
 
   if (profiler) {
@@ -75763,7 +76189,7 @@ function createConstruct(deps) {
         !v.objId.startsWith('builtin:') && !v.objId.startsWith('dom:') && !v.objId.startsWith('env:')
       ));
       if (reachedArgs.labels.size > 0 || hasMutableObjArg) {
-        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue);
+        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue, undefined, effectiveArgs);
         const a = ctx.assumptions.raise(
           REASONS.OPAQUE_CALL,
           'construction with an unresolved or unanalysed constructor — the instance conservatively inherits all argument labels',
@@ -82951,7 +83377,7 @@ function createInterproc(deps) {
       (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
        (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
     if (isUnknownCallable) {
-      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee);
+      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee, effThis, effArgs);
       const a = ctx.assumptions.raise(
         REASONS.OPAQUE_CALL,
         'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
@@ -133078,7 +133504,7 @@ function createSetProp(deps, hooks) {
   // to `__proto__` (ECMA-262 Annex B §B.2.2.1.2 ignores primitives, and `null`,
   // plain `{}`/`[]` inheriting standard prototypes, or `jsonDecoded` objects
   // can never introduce custom constructor prototypes like Date/RegExp/Buffer).
-  function valueCanIntroduceCustomProto(state, val, _seenOids, forToStringTag) {
+  function valueCanIntroduceCustomProto(state, val, _seenOids, forToStringTag, diag) {
     if (!val || val.kind === D.V.BOTTOM) return false;
     const seen = _seenOids || new Set();
     const vs = D.disjunctVariants(val);
@@ -133086,11 +133512,17 @@ function createSetProp(deps, hooks) {
       const v = vs[i];
       if (!v || v.kind === D.V.BOTTOM) continue;
       if (v.kind === D.V.CONCRETE) {
-        if (v.value !== null && (typeof v.value === 'object' || typeof v.value === 'function')) return true;
+        if (v.value !== null && (typeof v.value === 'object' || typeof v.value === 'function')) {
+          if (diag) diag.reason = 'concrete-obj:' + typeof v.value;
+          return true;
+        }
         continue;
       }
       if (v.kind === D.V.ONE_OF) {
-        if (Array.isArray(v.values) && v.values.some(x => x !== null && (typeof x === 'object' || typeof x === 'function'))) return true;
+        if (Array.isArray(v.values) && v.values.some(x => x !== null && (typeof x === 'object' || typeof x === 'function'))) {
+          if (diag) diag.reason = 'oneOf-obj';
+          return true;
+        }
         continue;
       }
       if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) continue;
@@ -133110,6 +133542,7 @@ function createSetProp(deps, hooks) {
           }
           if (allSafe) continue;
         }
+        if (diag) diag.reason = 'opaque:' + (v.typeName || '?');
         return true;
       }
       if (v.kind === D.V.BOUND_METHOD || v.boundCall) continue;
@@ -133135,8 +133568,8 @@ function createSetProp(deps, hooks) {
           if (cMetaClean) {
             const po = D.cellMeta(c, 'protoOpaque');
             const protoOpaqueOk = c.protoUnknown
-              ? !!(po && po.kind !== D.V.BOTTOM && !valueCanIntroduceCustomProto(state, po, seen, forToStringTag))
-              : !(po && po.kind !== D.V.BOTTOM && valueCanIntroduceCustomProto(state, po, seen, forToStringTag));
+              ? !!(po && po.kind !== D.V.BOTTOM && !valueCanIntroduceCustomProto(state, po, seen, forToStringTag, diag))
+              : !(po && po.kind !== D.V.BOTTOM && valueCanIntroduceCustomProto(state, po, seen, forToStringTag, diag));
             if (protoOpaqueOk) {
               const ps = D.cellProtos(c);
               let allProtosSafe = true;
@@ -133145,23 +133578,32 @@ function createSetProp(deps, hooks) {
                 if (p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype' ||
                     p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
                     p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype') continue;
-                if (typeof p !== 'string' || valueCanIntroduceCustomProto(state, D.objectRef(p, null, null), seen, forToStringTag)) {
+                if (typeof p !== 'string' || valueCanIntroduceCustomProto(state, D.objectRef(p, null, null), seen, forToStringTag, diag)) {
+                  if (diag && !diag.reason) diag.reason = 'proto:' + String(p);
                   allProtosSafe = false;
                   break;
                 }
               }
               if (allProtosSafe) continue;
+            } else if (diag) {
+              diag.reason = v.objId + '.protoOpaque(' + (diag.reason || 'unbounded') + ')';
             }
+          } else if (diag) {
+            const syms = c.symbols ? Object.keys(c.symbols).join(',') : '';
+            diag.reason = v.objId + '.meta(syms=' + syms + ',anySym=' + !!D.cellMeta(c, 'anySymbol') + ')';
           }
+        } else if (diag) {
+          diag.reason = v.objId + '.kind=' + (c ? (c.kind + (c.classChain ? '+cls' : '')) : 'missing');
         }
         return true;
       }
+      if (diag) diag.reason = 'kind:' + v.kind;
       return true;
     }
     return false;
   }
 
-  function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids) {
+  function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag) {
     if (!val || val.kind === D.V.BOTTOM) return true;
     const seen = _seenOids || new Set();
     const vs = D.disjunctVariants(val);
@@ -133170,13 +133612,19 @@ function createSetProp(deps, hooks) {
       if (!vv || vv.kind === D.V.BOTTOM) continue;
       if (vv.kind === D.V.CONCRETE) {
         if (vv.value !== null && (typeof vv.value === 'object' || typeof vv.value === 'function' ||
-            typeof vv.value === 'symbol' || typeof vv.value === 'bigint')) return false;
+            typeof vv.value === 'symbol' || typeof vv.value === 'bigint')) {
+          if (diag) diag.reason = 'concrete:' + typeof vv.value;
+          return false;
+        }
         continue;
       }
       if (vv.kind === D.V.ONE_OF) {
         if (!Array.isArray(vv.values) || !vv.values.every(x =>
             x === null || (typeof x !== 'object' && typeof x !== 'function' &&
-            typeof x !== 'symbol' && typeof x !== 'bigint'))) return false;
+            typeof x !== 'symbol' && typeof x !== 'bigint'))) {
+          if (diag) diag.reason = 'oneOf-non-json';
+          return false;
+        }
         continue;
       }
       if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) continue;
@@ -133198,6 +133646,7 @@ function createSetProp(deps, hooks) {
           }
           if (allOk) continue;
         }
+        if (diag) diag.reason = 'opaque:' + (vv.typeName || '?') + (vv.jsonOrProto ? ':JP' : '');
         return false;
       }
       if (vv.kind === D.V.OBJECT && vv.objId) {
@@ -133205,42 +133654,71 @@ function createSetProp(deps, hooks) {
             vv.objId === 'builtin:Function.prototype' || vv.objId === 'builtin:String.prototype' ||
             vv.objId === 'builtin:Number.prototype' || vv.objId === 'builtin:Boolean.prototype') {
           if (allowProtoFn) continue;
+          if (diag) diag.reason = 'builtin-proto:' + vv.objId;
           return false;
         }
-        if (typeof vv.objId === 'string' && vv.objId.startsWith('builtin:')) return false;
+        if (typeof vv.objId === 'string' && vv.objId.startsWith('builtin:')) {
+          if (diag) diag.reason = 'builtin:' + vv.objId;
+          return false;
+        }
         if (seen.has(vv.objId)) continue;
         seen.add(vv.objId);
         const vc = state && state.heap ? D.overlayGet(state.heap, vv.objId) : null;
-        if (!vc || vc.isDomCell) return false;
+        if (!vc || vc.isDomCell) {
+          if (diag) diag.reason = vv.objId + ':' + (!vc ? 'missing' : 'domCell');
+          return false;
+        }
         const okKind = vc.kind === 'Object' || vc.kind === 'object' || vc.kind === 'Array' ||
           (allowProtoFn && (vc.kind === 'String' || vc.kind === 'Number' || vc.kind === 'Boolean'));
-        if (!okKind) return false;
-        if (vc.classChain) return false;
+        if (!okKind) {
+          if (diag) diag.reason = vv.objId + '.kind=' + vc.kind;
+          return false;
+        }
+        if (vc.classChain) {
+          if (diag) diag.reason = vv.objId + '.classChain';
+          return false;
+        }
         if (!allowProtoFn && (vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
             (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
-            (vc.meta && vc.meta.hasNonWritable))) return false;
+            (vc.meta && vc.meta.hasNonWritable))) {
+          if (diag) diag.reason = vv.objId + '.nonWritableOrFrozen';
+          return false;
+        }
         const po = D.cellMeta(vc, 'protoOpaque');
         if (vc.protoUnknown) {
-          if (!po || po.kind === D.V.BOTTOM || !valueStaysInJsonClosure(state, po, allowProtoFn, seen)) return false;
-        } else if (po && po.kind !== D.V.BOTTOM && !valueStaysInJsonClosure(state, po, allowProtoFn, seen)) {
+          if (!po || po.kind === D.V.BOTTOM || !valueStaysInJsonClosure(state, po, allowProtoFn, seen, diag)) {
+            if (diag) diag.reason = vv.objId + '.protoOpaque->' + (diag.reason || 'unbounded');
+            return false;
+          }
+        } else if (po && po.kind !== D.V.BOTTOM && !valueStaysInJsonClosure(state, po, allowProtoFn, seen, diag)) {
+          if (diag) diag.reason = vv.objId + '.protoOpaque->' + (diag.reason || '?');
           return false;
         }
         const okTypeName = !vc.typeName || vc.typeName === 'Object' || vc.typeName === 'object' || vc.typeName === 'Array' ||
           (allowProtoFn && (vc.typeName === 'String' || vc.typeName === 'Number' || vc.typeName === 'Boolean'));
-        if (!okTypeName) return false;
-        if (vc.getters && Object.keys(vc.getters).length > 0) return false;
-        if (vc.setters && Object.keys(vc.setters).length > 0) return false;
-        if (vc.symbolGetters && Object.keys(vc.symbolGetters).length > 0) return false;
-        if (vc.symbolSetters && Object.keys(vc.symbolSetters).length > 0) return false;
-        if (D.cellMeta(vc, 'anySymbol')) return false;
+        if (!okTypeName) {
+          if (diag) diag.reason = vv.objId + '.typeName=' + vc.typeName;
+          return false;
+        }
+        if (vc.getters && Object.keys(vc.getters).length > 0) { if (diag) diag.reason = vv.objId + '.getters'; return false; }
+        if (vc.setters && Object.keys(vc.setters).length > 0) { if (diag) diag.reason = vv.objId + '.setters'; return false; }
+        if (vc.symbolGetters && Object.keys(vc.symbolGetters).length > 0) { if (diag) diag.reason = vv.objId + '.symbolGetters'; return false; }
+        if (vc.symbolSetters && Object.keys(vc.symbolSetters).length > 0) { if (diag) diag.reason = vv.objId + '.symbolSetters'; return false; }
+        if (D.cellMeta(vc, 'anySymbol')) { if (diag) diag.reason = vv.objId + '.anySymbol'; return false; }
         if (vc.symbols) {
           const sks = Object.keys(vc.symbols);
           if (sks.length > 0) {
-            if (!allowProtoFn) return false;
+            if (!allowProtoFn) { if (diag) diag.reason = vv.objId + '.symbols:' + sks.join(','); return false; }
             for (let si = 0; si < sks.length; si++) {
               const sk = sks[si];
-              if (sk !== 'iterator' && sk !== 'unscopables' && sk !== 'hasInstance' && sk !== 'species') return false;
-              if (!valueStaysInJsonClosure(state, vc.symbols[sk], true, seen)) return false;
+              if (sk !== 'iterator' && sk !== 'unscopables' && sk !== 'hasInstance' && sk !== 'species') {
+                if (diag) diag.reason = vv.objId + '.symbol:' + sk;
+                return false;
+              }
+              if (!valueStaysInJsonClosure(state, vc.symbols[sk], true, seen, diag)) {
+                if (diag) diag.reason = vv.objId + '.symbol[' + sk + ']->' + (diag.reason || '?');
+                return false;
+              }
             }
           }
         }
@@ -133250,33 +133728,49 @@ function createSetProp(deps, hooks) {
           if (p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype') continue;
           if (allowProtoFn && (p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
               p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype')) continue;
-          if (typeof p !== 'string' || !valueStaysInJsonClosure(state, D.objectRef(p, null, null), allowProtoFn, seen)) {
+          if (typeof p !== 'string' || !valueStaysInJsonClosure(state, D.objectRef(p, null, null), allowProtoFn, seen, diag)) {
+            if (diag) diag.reason = vv.objId + '.proto(' + String(p) + ')->' + (diag.reason || '?');
             return false;
           }
         }
-        if (D.cellMeta(vc, 'any') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'any'), allowProtoFn, seen)) return false;
-        if (D.cellMeta(vc, 'computedWrite') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'computedWrite'), allowProtoFn, seen)) return false;
+        if (D.cellMeta(vc, 'any') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'any'), allowProtoFn, seen, diag)) {
+          if (diag) diag.reason = vv.objId + '.any->' + (diag.reason || '?');
+          return false;
+        }
+        if (D.cellMeta(vc, 'computedWrite') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'computedWrite'), allowProtoFn, seen, diag)) {
+          if (diag) diag.reason = vv.objId + '.cw->' + (diag.reason || '?');
+          return false;
+        }
         if (vc.fields) {
           for (const fk in vc.fields) {
-            if (!valueStaysInJsonClosure(state, vc.fields[fk], allowProtoFn, seen)) return false;
+            if (!valueStaysInJsonClosure(state, vc.fields[fk], allowProtoFn, seen, diag)) {
+              if (diag) diag.reason = vv.objId + '.field[' + fk + ']->' + (diag.reason || '?');
+              return false;
+            }
           }
         }
         continue;
       }
+      if (diag) diag.reason = 'kind:' + vv.kind;
       return false;
     }
     return true;
   }
 
-  function cellHasCustomProtoForMeta(state, vc, forToStringTag) {
+  function cellHasCustomProtoForMeta(state, vc, forToStringTag, diag) {
     const po = D.cellMeta(vc, 'protoOpaque');
     if (vc.protoUnknown) {
       if (!po || po.kind === D.V.BOTTOM) {
-        if (vc.protoMayHaveAccessors !== false) return true;
-      } else if (valueCanIntroduceCustomProto(state, po, null, forToStringTag)) {
+        if (vc.protoMayHaveAccessors !== false) {
+          if (diag) diag.reason = 'protoUnknown(unbounded)';
+          return true;
+        }
+      } else if (valueCanIntroduceCustomProto(state, po, null, forToStringTag, diag)) {
+        if (diag) diag.reason = 'protoOpaque->' + (diag.reason || '?');
         return true;
       }
-    } else if (po && po.kind !== D.V.BOTTOM && valueCanIntroduceCustomProto(state, po, null, forToStringTag)) {
+    } else if (po && po.kind !== D.V.BOTTOM && valueCanIntroduceCustomProto(state, po, null, forToStringTag, diag)) {
+      if (diag) diag.reason = 'protoOpaque->' + (diag.reason || '?');
       return true;
     }
     const ps = D.cellProtoIds(vc);
@@ -133285,40 +133779,50 @@ function createSetProp(deps, hooks) {
       if (p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype' ||
           p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
           p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype') continue;
-      if (typeof p !== 'string' || valueCanIntroduceCustomProto(state, D.objectRef(p, null, null), null, forToStringTag)) return true;
+      if (typeof p !== 'string' || valueCanIntroduceCustomProto(state, D.objectRef(p, null, null), null, forToStringTag, diag)) {
+        if (diag) diag.reason = 'proto(' + String(p) + ')->' + (diag.reason || '?');
+        return true;
+      }
     }
     return false;
   }
 
-  function cellViolatesOpaqueMeta(state, vc) {
+  function cellViolatesOpaqueMeta(state, vc, diag) {
     if (!vc) return false;
-    if (vc.kind === 'Proxy' || vc.classChain) return true;
-    if (vc.getters && Object.keys(vc.getters).length > 0) return true;
-    if (vc.setters && Object.keys(vc.setters).length > 0) return true;
-    if (vc.symbolGetters && Object.keys(vc.symbolGetters).length > 0) return true;
-    if (vc.symbolSetters && Object.keys(vc.symbolSetters).length > 0) return true;
-    if ((vc.symbols && Object.keys(vc.symbols).length > 0) || D.cellMeta(vc, 'anySymbol')) return true;
+    if (vc.kind === 'Proxy' || vc.classChain) { if (diag) diag.reason = vc.kind === 'Proxy' ? 'Proxy' : 'classChain'; return true; }
+    if (vc.getters && Object.keys(vc.getters).length > 0) { if (diag) diag.reason = 'getters:' + Object.keys(vc.getters).join(','); return true; }
+    if (vc.setters && Object.keys(vc.setters).length > 0) { if (diag) diag.reason = 'setters:' + Object.keys(vc.setters).join(','); return true; }
+    if (vc.symbolGetters && Object.keys(vc.symbolGetters).length > 0) { if (diag) diag.reason = 'symbolGetters'; return true; }
+    if (vc.symbolSetters && Object.keys(vc.symbolSetters).length > 0) { if (diag) diag.reason = 'symbolSetters'; return true; }
+    if ((vc.symbols && Object.keys(vc.symbols).length > 0) || D.cellMeta(vc, 'anySymbol')) {
+      if (diag) diag.reason = 'symbols:' + (vc.symbols ? Object.keys(vc.symbols).join(',') : 'anySymbol');
+      return true;
+    }
     if (vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
         (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
-        (vc.meta && vc.meta.hasNonWritable)) return true;
-    return cellHasCustomProtoForMeta(state, vc, false);
+        (vc.meta && vc.meta.hasNonWritable)) {
+      if (diag) diag.reason = 'frozenOrNonWritable';
+      return true;
+    }
+    return cellHasCustomProtoForMeta(state, vc, false, diag);
   }
 
   // ECMA-262 §20.1.3.6: Object.prototype.toString / direct @@toStringTag reads
   // depend only on Proxy/exotic internal slots, own/inherited @@toStringTag
   // (or an unknown symbol), and custom [[Prototype]]s — NOT on unrelated
   // concrete symbols (e.g. @@hasInstance, @@iterator) or string getters/frozen flags.
-  function cellViolatesToStringTag(state, vc) {
+  function cellViolatesToStringTag(state, vc, diag) {
     if (!vc) return false;
-    if (vc.kind === 'Proxy' || vc.classChain) return true;
+    if (vc.kind === 'Proxy' || vc.classChain) { if (diag) diag.reason = vc.kind === 'Proxy' ? 'Proxy' : 'classChain'; return true; }
     if (vc.kind && vc.kind !== 'Object' && vc.kind !== 'object' && vc.kind !== 'Array' &&
         vc.kind !== 'Function' && vc.kind !== 'String' && vc.kind !== 'Number' && vc.kind !== 'Boolean') {
+      if (diag) diag.reason = 'kind=' + vc.kind;
       return true;
     }
-    if (D.cellMeta(vc, 'anySymbol')) return true;
-    if (vc.symbols && (hasOwn(vc.symbols, 'toStringTag') || hasOwn(vc.symbols, 'any'))) return true;
-    if (vc.symbolGetters && (hasOwn(vc.symbolGetters, 'toStringTag') || hasOwn(vc.symbolGetters, 'any'))) return true;
-    return cellHasCustomProtoForMeta(state, vc, true);
+    if (D.cellMeta(vc, 'anySymbol')) { if (diag) diag.reason = 'anySymbol'; return true; }
+    if (vc.symbols && (hasOwn(vc.symbols, 'toStringTag') || hasOwn(vc.symbols, 'any'))) { if (diag) diag.reason = 'symbols:toStringTag'; return true; }
+    if (vc.symbolGetters && (hasOwn(vc.symbolGetters, 'toStringTag') || hasOwn(vc.symbolGetters, 'any'))) { if (diag) diag.reason = 'symbolGetters:toStringTag'; return true; }
+    return cellHasCustomProtoForMeta(state, vc, true, diag);
   }
 
   function registerJsonEscapedObjs(ctx, state, seen, pure) {
@@ -133343,26 +133847,34 @@ function createSetProp(deps, hooks) {
     const checkPure = !!(pureSet && pureSet.size > 0 && (!ctx.opaque.jsonPropMutated || !ctx.opaque.metaMutated || !ctx.opaque.toStringTagMutated));
     const checkProto = !!(protoSet && protoSet.size > 0 && (!ctx.opaque.jsonOrProtoMutated || !ctx.opaque.metaMutated || !ctx.opaque.toStringTagMutated));
     if (!checkPure && !checkProto) return;
+    const mkDiag = () => (ctx.profiler ? { reason: null } : null);
     if (checkPure) {
       const lastMap = ctx.opaque.jsonEscapedLastCell;
       for (const oid of Array.from(pureSet)) {
         const cur = D.overlayGet(state.heap, oid);
         if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
-        if (!ctx.opaque.metaMutated && cellViolatesOpaqueMeta(state, cur)) {
-          ctx.opaque.metaMutated = true;
-          if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, oid, null, 'json-escaped-cell');
+        if (!ctx.opaque.metaMutated) {
+          const d = mkDiag();
+          if (cellViolatesOpaqueMeta(state, cur, d)) {
+            ctx.opaque.metaMutated = true;
+            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, oid, null, 'json-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
+          }
         }
-        if (!ctx.opaque.toStringTagMutated && cellViolatesToStringTag(state, cur)) {
-          ctx.opaque.toStringTagMutated = true;
-          if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, oid, null, 'json-escaped-cell');
+        if (!ctx.opaque.toStringTagMutated) {
+          const d = mkDiag();
+          if (cellViolatesToStringTag(state, cur, d)) {
+            ctx.opaque.toStringTagMutated = true;
+            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, oid, null, 'json-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
+          }
         }
         if (!ctx.opaque.jsonPropMutated) {
           const newlySeen = new Set();
-          if (valueStaysInJsonClosure(state, D.objectRef(oid, null, null), false, newlySeen)) {
+          const d = mkDiag();
+          if (valueStaysInJsonClosure(state, D.objectRef(oid, null, null), false, newlySeen, d)) {
             registerJsonEscapedObjs(ctx, state, newlySeen, true);
           } else {
             ctx.opaque.jsonPropMutated = true;
-            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropMutated', loc, oid, null, 'json-escaped-cell');
+            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropMutated', loc, oid, null, 'json-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
           }
         }
         if (lastMap) lastMap.set(oid, cur);
@@ -133373,21 +133885,28 @@ function createSetProp(deps, hooks) {
       for (const oid of Array.from(protoSet)) {
         const cur = D.overlayGet(state.heap, oid);
         if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
-        if (!ctx.opaque.metaMutated && cellViolatesOpaqueMeta(state, cur)) {
-          ctx.opaque.metaMutated = true;
-          if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, oid, null, 'json-or-proto-escaped-cell');
+        if (!ctx.opaque.metaMutated) {
+          const d = mkDiag();
+          if (cellViolatesOpaqueMeta(state, cur, d)) {
+            ctx.opaque.metaMutated = true;
+            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, oid, null, 'json-or-proto-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
+          }
         }
-        if (!ctx.opaque.toStringTagMutated && cellViolatesToStringTag(state, cur)) {
-          ctx.opaque.toStringTagMutated = true;
-          if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, oid, null, 'json-or-proto-escaped-cell');
+        if (!ctx.opaque.toStringTagMutated) {
+          const d = mkDiag();
+          if (cellViolatesToStringTag(state, cur, d)) {
+            ctx.opaque.toStringTagMutated = true;
+            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, oid, null, 'json-or-proto-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
+          }
         }
         if (!ctx.opaque.jsonOrProtoMutated) {
           const newlySeen = new Set();
-          if (valueStaysInJsonClosure(state, D.objectRef(oid, null, null), true, newlySeen)) {
+          const d = mkDiag();
+          if (valueStaysInJsonClosure(state, D.objectRef(oid, null, null), true, newlySeen, d)) {
             registerJsonEscapedObjs(ctx, state, newlySeen, false);
           } else {
             ctx.opaque.jsonOrProtoMutated = true;
-            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, oid, null, 'json-or-proto-escaped-cell');
+            if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, oid, null, 'json-or-proto-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
           }
         }
         if (lastMap) lastMap.set(oid, cur);
@@ -152811,6 +153330,8 @@ const ANALYZE_OPTION_KEYS = Object.freeze([
   'onFlow',
   'budget',
   'profile',
+  'closedWorld',
+  'probes',
 ]);
 
 function assertPlainOptions(caller, options) {

@@ -389,16 +389,21 @@ function applyGetGlobal(ctx, state, instr) {
   // above). Returning `undefined` avoids walking dead Node/CommonJS/AMD UMD
   // branches in browser bundles, with an explicit environmental assumption.
   const domIdx = ctx.htmlDomIndex;
+  const closedWorldOpt = ctx.closedWorld;
+  const isClosedBrowserWorld = closedWorldOpt === true ||
+    (closedWorldOpt !== false && !!(domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts));
   if (!(ctx.module && ctx.module._cjsModules) &&
       db && dbType(db, 'Window') && !dbType(db, 'NodeGlobal') &&
-      domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts &&
+      isClosedBrowserWorld &&
       (instr.name === 'module' || instr.name === 'exports' || instr.name === 'define' || instr.name === 'global') &&
-      !(domIdx.byId && domIdx.byId.has(instr.name)) &&
-      !(domIdx.byName && domIdx.byName.has(instr.name))) {
+      !(domIdx && domIdx.byId && domIdx.byId.has(instr.name)) &&
+      !(domIdx && domIdx.byName && domIdx.byName.has(instr.name))) {
     state = markMayThrow(state);
     const envA = ctx.assumptions.raise(
       REASONS.ENVIRONMENTAL,
-      'browser HTML document assumes non-Web UMD global `' + instr.name + '` is absent',
+      (closedWorldOpt === true
+        ? 'closed-world browser analysis assumes non-Web UMD global `'
+        : 'browser HTML document assumes non-Web UMD global `') + instr.name + '` is absent',
       loc,
       { affects: instr.name }
     );
@@ -1103,7 +1108,7 @@ async function applyCall(ctx, state, instr) {
   const unmodelledOwner = (callee && callee.unknownMemberOf) ||
     (instr.methodName && thisValue ? primitiveTypeOfValue(thisValue) : null);
   if (ctx.profiler) {
-    profilerRecordOpaqueCall(ctx.profiler, loc, unmodelledOwner ? 'CALL_UNMODELLED' : 'CALL', callee);
+    profilerRecordOpaqueCall(ctx.profiler, loc, unmodelledOwner ? 'CALL_UNMODELLED' : 'CALL', callee, thisValue, effectiveArgs);
   }
   const a = ctx.assumptions.raise(
     REASONS.OPAQUE_CALL,

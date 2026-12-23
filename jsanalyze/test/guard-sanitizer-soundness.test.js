@@ -1041,7 +1041,7 @@ const tests = [
             'var t = /' + p + '/.test(s); var m = s.match(/' + p + '/); var parts = s.split(/' + p + '/); ' +
             'var e = /' + p + '/.exec(s); var ma = Array.from(s.matchAll(/' + p + '/g)); ' +
             'document.body.innerHTML = location.hash + r;';
-          const trace = await analyze(code, { profile: true, budget: { maxSteps: 200 } });
+          const trace = await analyze(code, { profile: true, budget: { worklistSteps: 200 } });
           assertEqual(trace.partial, false);
           assert(trace.stats.worklist.totalSteps < 100,
             'analyze() on gated /' + p + '/ must stay bounded (steps=' + trace.stats.worklist.totalSteps + ')');
@@ -1054,7 +1054,7 @@ const tests = [
       const longSubject = 'a'.repeat(5000);
       const trace = await analyze(
         'var s = ' + JSON.stringify(longSubject) + "; var r = s.replace(/^a*a*a*b/, ''); document.body.innerHTML = location.hash;",
-        { profile: true, budget: { maxSteps: 200 } }
+        { profile: true, budget: { worklistSteps: 200 } }
       );
       assertEqual(trace.partial, false, 'budgeted pattern analysis must complete cleanly');
       assert(trace.stats.worklist.totalSteps < 100, 'budgeted pattern must not spin worklist');
