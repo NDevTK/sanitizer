@@ -766,6 +766,109 @@ const tests = [
         'polluted Object.prototype key and branching lastIndex must remain reachable');
     },
   },
+
+  {
+    name: 'ECMA §9.1 early-return captured-slot soundness across branches, finally, popped blocks, and for-let',
+    async fn() {
+      // 1. Single un-cached call: reassigning a captured var on an early-return
+      // path must NOT be overwritten by the tail block's stale binding.
+      const r1 = await analyze(`
+        function makeOrSkip(flag, payload) {
+          var captured = "safe";
+          if (flag) {
+            captured = payload;
+            return { ok: true, read: function() { return captured; } };
+          }
+          return { ok: false, read: null };
+        }
+        var r = makeOrSkip(window.cond, location.hash);
+        if (r.ok) document.getElementById("a").innerHTML = r.read();
+      `, { z3: false });
+      assertEqual(r1.partial, false);
+      assertEqual(r1.taintFlows.length, 1,
+        'early-return closure created after reassigning captured var must see reassigned payload');
+
+      // 2. Closure created BEFORE reassignment, then reassigned on early return.
+      const r2 = await analyze(`
+        function makeEarly(flag, payload) {
+          var captured = "safe";
+          var read = function() { return captured; };
+          if (flag) {
+            captured = payload;
+            return read;
+          }
+          return function() { return "clean"; };
+        }
+        var fn = makeEarly(window.cond, location.hash);
+        document.getElementById("a").innerHTML = fn();
+      `, { z3: false });
+      assertEqual(r2.partial, false);
+      assertEqual(r2.taintFlows.length, 1,
+        'closure created before reassignment and returned early must observe reassigned payload');
+
+      // 3. ECMA-262 §14.15: finally runs before return completes and overwrites captured slot.
+      const r3 = await analyze(`
+        function withFinally(flag, payload) {
+          var captured = "safe";
+          if (flag) {
+            try {
+              captured = payload;
+              return function() { return captured; };
+            } finally {
+              captured = "safe-final";
+            }
+          }
+          return function() { return "clean"; };
+        }
+        var fn = withFinally(window.cond, location.hash);
+        document.getElementById("a").innerHTML = fn();
+      `, { z3: false });
+      assertEqual(r3.partial, false);
+      assertEqual(r3.taintFlows.length, 0,
+        'finally assignment before return completion must overwrite captured binding');
+
+      // 4. Popped block-scoped let mutated both in early return and before mid-body call.
+      const r4 = await analyze(`
+        function poppedBlock(flag, payload) {
+          var cb;
+          {
+            let x = "safe";
+            cb = function() { return x; };
+            if (flag) {
+              x = "early";
+              return cb;
+            }
+            x = payload;
+          }
+          return function() { return cb(); };
+        }
+        var fn = poppedBlock(false, location.hash);
+        document.getElementById("a").innerHTML = fn();
+      `, { z3: false });
+      assertEqual(r4.partial, false);
+      assertEqual(r4.taintFlows.length, 1,
+        'mid-body call after block exit must still observe popped-block mutated slot');
+
+      // 5. Per-iteration for-let bindings stay distinct when loop has an early return.
+      const r5 = await analyze(`
+        function loopEarly(flag, payload) {
+          var cbs = [];
+          for (let i = 0; i < 2; i++) {
+            let v = i === 0 ? "safe" : payload;
+            cbs.push(function() { return v; });
+            if (flag && i === 1) return cbs;
+          }
+          return cbs;
+        }
+        var list = loopEarly(window.cond, location.hash);
+        document.getElementById("safe").innerHTML = list[0]();
+        document.getElementById("vuln").innerHTML = list[1]();
+      `, { z3: false });
+      assertEqual(r5.partial, false);
+      assertEqual(r5.taintFlows.length, 1,
+        'for-let per-iteration binding must preserve list[0] as safe and list[1] as tainted');
+    },
+  },
 ];
 
 module.exports = { tests };

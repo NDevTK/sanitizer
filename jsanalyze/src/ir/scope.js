@@ -2081,6 +2081,27 @@ function recordFinalSlotRegs(fn, scope) {
   }
 }
 
+const EXIT_SLOT_FALLBACK = Symbol.for('jsanalyze.exitSlotFallback');
+
+// Snapshot all non-TDZ function-owned slot registers at an explicit
+// `OP.RETURN` terminator so `runCaptureFixup` can synthesize canonical
+// exit-slot copies when early returns disagree with `fn._finalSlotRegs`.
+function snapshotReturnSlotRegs(fn, scope) {
+  if (!fn || !scope) return null;
+  let map = null;
+  for (const frame of scope.frames) {
+    const prefix = fn.id + ':' + frame.id + ':';
+    forEachFrameBinding(frame, (name, b) => {
+      if (b.originSlotKey) return;
+      if (!b.tdz && b.reg != null) {
+        if (!map) map = Object.create(null);
+        map[prefix + name] = b.reg;
+      }
+    });
+  }
+  return map;
+}
+
 // runCaptureFixup — populate each OP.FUNC instruction's `captures`
 // using the exact register live for each captured (frameId, name)
 // slot AT THAT OP.FUNC SITE (preserving early-returned closures,
@@ -2090,6 +2111,75 @@ function recordFinalSlotRegs(fn, scope) {
 // enclosing function are observed at call time without clobbering
 // escaped or pre-mutation snapshots.
 function runCaptureFixup(module, ctx) {
+  const capturedSlotKeys = new Set();
+  for (const fn of module.functions) {
+    if (fn.captures && fn.captures.length > 0) {
+      for (let ci = 0; ci < fn.captures.length; ci++) {
+        const sk = fn.captures[ci] && fn.captures[ci].slotKey;
+        if (sk) capturedSlotKeys.add(sk);
+      }
+    }
+  }
+  // ECMA-262 §9.1: when a function reassigns a captured binding on an
+  // early-return path and returns before the function tail, `fn._finalSlotRegs`
+  // only recorded the tail-block register. Synthesize a canonical exit register
+  // and per-terminator `exitSlotCopies` so every return path populates the
+  // exact value live at that return without clobbering sibling paths.
+  for (const fn of module.functions) {
+    if (!fn.cfg || !fn.cfg.blocks) continue;
+    const retTerms = [];
+    for (const [, block] of fn.cfg.blocks) {
+      const t = block && block.terminator;
+      if (t && t.op === OP.RETURN) retTerms.push(t);
+    }
+    if (retTerms.length > 0 && capturedSlotKeys.size > 0) {
+      let mismatchKeys = null;
+      const finalSlots = fn._finalSlotRegs || null;
+      const perIter = fn._perIterationSlots || null;
+      for (let ri = 0; ri < retTerms.length; ri++) {
+        const rs = retTerms[ri]._returnSlotRegs;
+        if (!rs) continue;
+        for (const sk in rs) {
+          if (!capturedSlotKeys.has(sk)) continue;
+          if (perIter && perIter.has(sk)) continue;
+          const tailReg = finalSlots ? (finalSlots[sk] || null) : null;
+          if (rs[sk] !== tailReg) {
+            if (!mismatchKeys) mismatchKeys = new Set();
+            mismatchKeys.add(sk);
+          }
+        }
+      }
+      if (mismatchKeys) {
+        if (!fn._finalSlotRegs) fn._finalSlotRegs = Object.create(null);
+        if (!fn._mutatedOrHoistedSlots) fn._mutatedOrHoistedSlots = new Set();
+        let fallbackRegs = fn._finalSlotRegs[EXIT_SLOT_FALLBACK] || null;
+        for (const sk of mismatchKeys) {
+          const oldFinal = fn._finalSlotRegs[sk] || null;
+          const exitReg = newRegister(module);
+          fn._finalSlotRegs[sk] = exitReg;
+          fn._mutatedOrHoistedSlots.add(sk);
+          if (oldFinal != null) {
+            if (!fallbackRegs) fallbackRegs = Object.create(null);
+            fallbackRegs[sk] = oldFinal;
+            if (!fn._exitSlotFallbackCopies) fn._exitSlotFallbackCopies = [];
+            fn._exitSlotFallbackCopies.push([exitReg, oldFinal]);
+          }
+          for (let ri = 0; ri < retTerms.length; ri++) {
+            const t = retTerms[ri];
+            const srcReg = (t._returnSlotRegs && t._returnSlotRegs[sk]) || oldFinal;
+            if (srcReg != null) {
+              if (!t.exitSlotCopies) t.exitSlotCopies = [];
+              t.exitSlotCopies.push([exitReg, srcReg]);
+            }
+          }
+        }
+        if (fallbackRegs) fn._finalSlotRegs[EXIT_SLOT_FALLBACK] = fallbackRegs;
+      }
+    }
+    for (let ri = 0; ri < retTerms.length; ri++) {
+      if (retTerms[ri]._returnSlotRegs !== undefined) delete retTerms[ri]._returnSlotRegs;
+    }
+  }
   for (const fn of module.functions) {
     const funcInstrs = fn._funcInstrs || (fn._funcInstr ? [fn._funcInstr] : []);
     if (fn.captures && fn.captures.length > 0) {
@@ -2689,6 +2779,7 @@ module.exports = {
   recordCallInstr,
   recordDyingFrameSlots,
   recordFinalSlotRegs,
+  snapshotReturnSlotRegs,
   hasActiveLoop,
   tryCaptureFromOuterScope,
   runCaptureFixup,

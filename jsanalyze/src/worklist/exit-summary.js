@@ -116,8 +116,18 @@ function collectFunctionExitSummary(
     return false;
   };
   let returnValue = null;
-  const pushExit = (s, rv) => {
-    exitVariants.push(s);
+  const applyExitSlotCopies = (s, copies) => {
+    if (!copies) return s;
+    let out = s;
+    for (let ci = 0; ci < copies.length; ci++) {
+      const pair = copies[ci];
+      const sv = D.getReg(out, pair[1]);
+      if (sv && sv.kind !== D.V.BOTTOM) out = D.setReg(out, pair[0], sv);
+    }
+    return out;
+  };
+  const pushExit = (s, rv, copies) => {
+    exitVariants.push(applyExitSlotCopies(s, copies));
     exitVariantReturns.push(rv);
     if (rv && rv.kind !== D.V.BOTTOM) {
       returnValue = returnValue ? D.join(returnValue, rv, typeDB) : rv;
@@ -201,7 +211,7 @@ function collectFunctionExitSummary(
                 const nt = D.getReg(ts, t.value);
                 tv = (nt && nt.kind !== D.V.BOTTOM) ? nt : D.concrete(true, 'boolean', loc, rv.labels);
               }
-              pushExit(D.withPath(ts, tEdge), tv);
+              pushExit(D.withPath(ts, tEdge), tv, t.exitSlotCopies);
             }
             if (!fDead) {
               let fv;
@@ -212,7 +222,7 @@ function collectFunctionExitSummary(
                 const nf = D.getReg(fs, t.value);
                 fv = (nf && nf.kind !== D.V.BOTTOM) ? nf : D.concrete(false, 'boolean', loc, rv.labels);
               }
-              pushExit(D.withPath(fs, fEdge), fv);
+              pushExit(D.withPath(fs, fEdge), fv, t.exitSlotCopies);
             }
             return;
           }
@@ -250,14 +260,14 @@ function collectFunctionExitSummary(
               }
               if (anyRefined && tagSplits.length >= 1) {
                 for (let si = 0; si < tagSplits.length; si++) {
-                  pushExit(tagSplits[si].st, tagSplits[si].val);
+                  pushExit(tagSplits[si].st, tagSplits[si].val, t.exitSlotCopies);
                 }
                 return;
               }
             }
           }
         }
-        pushExit(s, rv);
+        pushExit(s, rv, t.exitSlotCopies);
       });
     }
   }
@@ -349,7 +359,7 @@ function collectFunctionExitSummary(
   // (void function), fall back to the exit block's variants.
   if (exitVariants.length === 0) {
     eachOutState(variantOutStates.get(cfg.exit), (s) => {
-      exitVariants.push(s);
+      exitVariants.push(applyExitSlotCopies(s, fn._exitSlotFallbackCopies));
       exitVariantReturns.push(D.concrete(undefined, undefined, null));
     });
   }

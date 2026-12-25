@@ -267,28 +267,36 @@ function computeBlockLiveIn(fn, defs) {
       let sliceRoot = null;
       if (term.op === OP.THROW) {
         if (typeof term.value === 'string' && !def.has(term.value)) use.add(term.value);
-      } else if (term.op === OP.RETURN && typeof term.value === 'string') {
-        if (!def.has(term.value)) use.add(term.value);
-        if (keepParamsAtReturn) {
-          let rk = retKeepRegs.get(bid);
-          for (let pi = 0; pi < fn.params.length; pi++) {
-            const pr = fn.params[pi];
-            if (typeof pr === 'string' && !def.has(pr)) {
-              if (!rk) { rk = new Set(); retKeepRegs.set(bid, rk); }
-              rk.add(pr);
+      } else if (term.op === OP.RETURN) {
+        if (typeof term.value === 'string') {
+          if (!def.has(term.value)) use.add(term.value);
+          if (keepParamsAtReturn) {
+            let rk = retKeepRegs.get(bid);
+            for (let pi = 0; pi < fn.params.length; pi++) {
+              const pr = fn.params[pi];
+              if (typeof pr === 'string' && !def.has(pr)) {
+                if (!rk) { rk = new Set(); retKeepRegs.set(bid, rk); }
+                rk.add(pr);
+              }
             }
           }
+          const rd = defs.get(term.value);
+          if (rd && (rd.op === OP.PHI || (rd.op === OP.UN_OP && rd.operator === '!') ||
+              (rd.op === OP.BIN_OP && (rd.operator === '===' || rd.operator === '!==' ||
+                rd.operator === '==' || rd.operator === '!=' || rd.operator === '<' ||
+                rd.operator === '<=' || rd.operator === '>' || rd.operator === '>=' ||
+                rd.operator === 'in' || rd.operator === 'instanceof')) ||
+              (rd.op === OP.CALL && (rd.methodName === 'has' || rd.methodName === 'includes' ||
+                rd.methodName === 'isArray' || rd.methodName === 'test' ||
+                rd.methodName === 'hasOwn' || rd.methodName === 'hasOwnProperty')))) {
+            sliceRoot = term.value;
+          }
         }
-        const rd = defs.get(term.value);
-        if (rd && (rd.op === OP.PHI || (rd.op === OP.UN_OP && rd.operator === '!') ||
-            (rd.op === OP.BIN_OP && (rd.operator === '===' || rd.operator === '!==' ||
-              rd.operator === '==' || rd.operator === '!=' || rd.operator === '<' ||
-              rd.operator === '<=' || rd.operator === '>' || rd.operator === '>=' ||
-              rd.operator === 'in' || rd.operator === 'instanceof')) ||
-            (rd.op === OP.CALL && (rd.methodName === 'has' || rd.methodName === 'includes' ||
-              rd.methodName === 'isArray' || rd.methodName === 'test' ||
-              rd.methodName === 'hasOwn' || rd.methodName === 'hasOwnProperty')))) {
-          sliceRoot = term.value;
+        if (term.exitSlotCopies) {
+          for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
+            const srcR = term.exitSlotCopies[ci][1];
+            if (typeof srcR === 'string' && !def.has(srcR)) use.add(srcR);
+          }
         }
       } else if (term.op === OP.BRANCH && typeof term.cond === 'string') {
         sliceRoot = term.cond;
@@ -379,6 +387,12 @@ function computeBlockLiveIn(fn, defs) {
       }
     }
 
+    if (bid === cfg.exit && fn._exitSlotFallbackCopies) {
+      for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+        const srcR = fn._exitSlotFallbackCopies[ci][1];
+        if (typeof srcR === 'string' && !def.has(srcR)) use.add(srcR);
+      }
+    }
     bodyUse.set(bid, use);
     bodyDef.set(bid, def);
     phiDefs.set(bid, pDef);
@@ -1226,6 +1240,11 @@ function computeSingleUseReadRegs(cfg, fn) {
     if (fn._finalSlotRegs) {
       for (const k in fn._finalSlotRegs) noteUse(fn._finalSlotRegs[k], false);
     }
+    if (fn._exitSlotFallbackCopies) {
+      for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+        noteUse(fn._exitSlotFallbackCopies[ci][1], false);
+      }
+    }
     if (Array.isArray(fn.returns)) {
       for (let i = 0; i < fn.returns.length; i++) noteUse(fn.returns[i], false);
     }
@@ -1364,7 +1383,14 @@ function computeSingleUseReadRegs(cfg, fn) {
     }
     const term = block.terminator;
     if (term) {
-      if (term.op === OP.RETURN || term.op === OP.THROW) noteUse(term.value, false);
+      if (term.op === OP.RETURN || term.op === OP.THROW) {
+        noteUse(term.value, false);
+        if (term.op === OP.RETURN && term.exitSlotCopies) {
+          for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
+            noteUse(term.exitSlotCopies[ci][1], false);
+          }
+        }
+      }
       else if (term.op === OP.BRANCH) noteUse(term.cond, false);
       else if (term.op === OP.SWITCH) {
         noteUse(term.discriminant, false);

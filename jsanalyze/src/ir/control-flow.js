@@ -17,7 +17,7 @@ const {
   nearestFunctionFrame, defineLexical, lookupBinding, updateName,
   snapshotScope, restoreScope, lookupInSnapshot,
   trimSnapshotToDepth, trimScopeInPlace, emitScopePhis,
-  recordDyingFrameSlots, hasActiveLoop, asBranchStatement, prebindDirectLexicals,
+  recordDyingFrameSlots, snapshotReturnSlotRegs, hasActiveLoop, asBranchStatement, prebindDirectLexicals,
   collectPatternIdentifiers, collectPatternAssignedNames,
   collectAssignedNames, collectAssignedNamesFromExpression,
   enclosingWithChainEntry, emitIdentStore,
@@ -2541,9 +2541,10 @@ function createControlFlow(hooks) {
 
   function emitReturnInstr(ctx, reg, loc) {
     if (!isLiveOpenBlock(ctx.currentBlock)) return;
-    emit(ctx.module, ctx.currentBlock, {
-      op: OP.RETURN, value: reg,
-    }, loc);
+    const term = { op: OP.RETURN, value: reg };
+    const retSlots = snapshotReturnSlotRegs(ctx.fn, ctx.scope);
+    if (retSlots) term._returnSlotRegs = retSlots;
+    emit(ctx.module, ctx.currentBlock, term, loc);
     ctx.fn.returns.push(reg);
   }
 

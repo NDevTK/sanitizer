@@ -58107,7 +58107,7 @@ const {
   nearestFunctionFrame, defineLexical, lookupBinding, updateName,
   snapshotScope, restoreScope, lookupInSnapshot,
   trimSnapshotToDepth, trimScopeInPlace, emitScopePhis,
-  recordDyingFrameSlots, hasActiveLoop, asBranchStatement, prebindDirectLexicals,
+  recordDyingFrameSlots, snapshotReturnSlotRegs, hasActiveLoop, asBranchStatement, prebindDirectLexicals,
   collectPatternIdentifiers, collectPatternAssignedNames,
   collectAssignedNames, collectAssignedNamesFromExpression,
   enclosingWithChainEntry, emitIdentStore,
@@ -60631,9 +60631,10 @@ function createControlFlow(hooks) {
 
   function emitReturnInstr(ctx, reg, loc) {
     if (!isLiveOpenBlock(ctx.currentBlock)) return;
-    emit(ctx.module, ctx.currentBlock, {
-      op: OP.RETURN, value: reg,
-    }, loc);
+    const term = { op: OP.RETURN, value: reg };
+    const retSlots = snapshotReturnSlotRegs(ctx.fn, ctx.scope);
+    if (retSlots) term._returnSlotRegs = retSlots;
+    emit(ctx.module, ctx.currentBlock, term, loc);
     ctx.fn.returns.push(reg);
   }
 
@@ -65747,6 +65748,27 @@ function recordFinalSlotRegs(fn, scope) {
   }
 }
 
+const EXIT_SLOT_FALLBACK = Symbol.for('jsanalyze.exitSlotFallback');
+
+// Snapshot all non-TDZ function-owned slot registers at an explicit
+// `OP.RETURN` terminator so `runCaptureFixup` can synthesize canonical
+// exit-slot copies when early returns disagree with `fn._finalSlotRegs`.
+function snapshotReturnSlotRegs(fn, scope) {
+  if (!fn || !scope) return null;
+  let map = null;
+  for (const frame of scope.frames) {
+    const prefix = fn.id + ':' + frame.id + ':';
+    forEachFrameBinding(frame, (name, b) => {
+      if (b.originSlotKey) return;
+      if (!b.tdz && b.reg != null) {
+        if (!map) map = Object.create(null);
+        map[prefix + name] = b.reg;
+      }
+    });
+  }
+  return map;
+}
+
 // runCaptureFixup — populate each OP.FUNC instruction's `captures`
 // using the exact register live for each captured (frameId, name)
 // slot AT THAT OP.FUNC SITE (preserving early-returned closures,
@@ -65756,6 +65778,75 @@ function recordFinalSlotRegs(fn, scope) {
 // enclosing function are observed at call time without clobbering
 // escaped or pre-mutation snapshots.
 function runCaptureFixup(module, ctx) {
+  const capturedSlotKeys = new Set();
+  for (const fn of module.functions) {
+    if (fn.captures && fn.captures.length > 0) {
+      for (let ci = 0; ci < fn.captures.length; ci++) {
+        const sk = fn.captures[ci] && fn.captures[ci].slotKey;
+        if (sk) capturedSlotKeys.add(sk);
+      }
+    }
+  }
+  // ECMA-262 §9.1: when a function reassigns a captured binding on an
+  // early-return path and returns before the function tail, `fn._finalSlotRegs`
+  // only recorded the tail-block register. Synthesize a canonical exit register
+  // and per-terminator `exitSlotCopies` so every return path populates the
+  // exact value live at that return without clobbering sibling paths.
+  for (const fn of module.functions) {
+    if (!fn.cfg || !fn.cfg.blocks) continue;
+    const retTerms = [];
+    for (const [, block] of fn.cfg.blocks) {
+      const t = block && block.terminator;
+      if (t && t.op === OP.RETURN) retTerms.push(t);
+    }
+    if (retTerms.length > 0 && capturedSlotKeys.size > 0) {
+      let mismatchKeys = null;
+      const finalSlots = fn._finalSlotRegs || null;
+      const perIter = fn._perIterationSlots || null;
+      for (let ri = 0; ri < retTerms.length; ri++) {
+        const rs = retTerms[ri]._returnSlotRegs;
+        if (!rs) continue;
+        for (const sk in rs) {
+          if (!capturedSlotKeys.has(sk)) continue;
+          if (perIter && perIter.has(sk)) continue;
+          const tailReg = finalSlots ? (finalSlots[sk] || null) : null;
+          if (rs[sk] !== tailReg) {
+            if (!mismatchKeys) mismatchKeys = new Set();
+            mismatchKeys.add(sk);
+          }
+        }
+      }
+      if (mismatchKeys) {
+        if (!fn._finalSlotRegs) fn._finalSlotRegs = Object.create(null);
+        if (!fn._mutatedOrHoistedSlots) fn._mutatedOrHoistedSlots = new Set();
+        let fallbackRegs = fn._finalSlotRegs[EXIT_SLOT_FALLBACK] || null;
+        for (const sk of mismatchKeys) {
+          const oldFinal = fn._finalSlotRegs[sk] || null;
+          const exitReg = newRegister(module);
+          fn._finalSlotRegs[sk] = exitReg;
+          fn._mutatedOrHoistedSlots.add(sk);
+          if (oldFinal != null) {
+            if (!fallbackRegs) fallbackRegs = Object.create(null);
+            fallbackRegs[sk] = oldFinal;
+            if (!fn._exitSlotFallbackCopies) fn._exitSlotFallbackCopies = [];
+            fn._exitSlotFallbackCopies.push([exitReg, oldFinal]);
+          }
+          for (let ri = 0; ri < retTerms.length; ri++) {
+            const t = retTerms[ri];
+            const srcReg = (t._returnSlotRegs && t._returnSlotRegs[sk]) || oldFinal;
+            if (srcReg != null) {
+              if (!t.exitSlotCopies) t.exitSlotCopies = [];
+              t.exitSlotCopies.push([exitReg, srcReg]);
+            }
+          }
+        }
+        if (fallbackRegs) fn._finalSlotRegs[EXIT_SLOT_FALLBACK] = fallbackRegs;
+      }
+    }
+    for (let ri = 0; ri < retTerms.length; ri++) {
+      if (retTerms[ri]._returnSlotRegs !== undefined) delete retTerms[ri]._returnSlotRegs;
+    }
+  }
   for (const fn of module.functions) {
     const funcInstrs = fn._funcInstrs || (fn._funcInstr ? [fn._funcInstr] : []);
     if (fn.captures && fn.captures.length > 0) {
@@ -66355,6 +66446,7 @@ module.exports = {
   recordCallInstr,
   recordDyingFrameSlots,
   recordFinalSlotRegs,
+  snapshotReturnSlotRegs,
   hasActiveLoop,
   tryCaptureFromOuterScope,
   runCaptureFixup,
@@ -119813,9 +119905,14 @@ function createCallbackHelpers(deps, hooks) {
           if (live && live.kind !== D.V.BOTTOM) return live;
         }
         if (inDeclFn && !isPerIter && declFn) {
-          const finalReg = declFn._finalSlotRegs && declFn._finalSlotRegs[c.slotKey];
+          const finalSlots = declFn._finalSlotRegs;
+          const finalReg = finalSlots && finalSlots[c.slotKey];
           if (finalReg != null && (finalReg === c.outerReg || isMutatedOrHoisted)) {
-            const liveFinal = D.getReg(state, finalReg);
+            let liveFinal = D.getReg(state, finalReg);
+            if (!liveFinal || liveFinal.kind === D.V.BOTTOM) {
+              const fb = finalSlots[EXIT_SLOT_FALLBACK];
+              if (fb && fb[c.slotKey] != null) liveFinal = D.getReg(state, fb[c.slotKey]);
+            }
             if (liveFinal && liveFinal.kind !== D.V.BOTTOM) return liveFinal;
           }
         }
@@ -119854,6 +119951,16 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   const LIVE_SLOT_FRAME_TAG = Symbol('LiveSlotFrame');
+  const EXIT_SLOT_FALLBACK = Symbol.for('jsanalyze.exitSlotFallback');
+
+  function readFinalSlotWithFallback(state, finalSlots, sk) {
+    let v = D.getReg(state, finalSlots[sk]);
+    if (!v || v.kind === D.V.BOTTOM) {
+      const fb = finalSlots[EXIT_SLOT_FALLBACK];
+      if (fb && fb[sk] != null) v = D.getReg(state, fb[sk]);
+    }
+    return v;
+  }
 
   function readLiveSlotFrame(frame, sk) {
     if (!frame) return undefined;
@@ -119881,7 +119988,7 @@ function createCallbackHelpers(deps, hooks) {
       if (cur.liveBindings && cur.liveBindings[sk] != null) {
         v = D.getReg(cur.state, cur.liveBindings[sk]);
       } else if (cur.finalSlots && cur.finalSlots[sk] != null && (!cur.capturedKeys || cur.capturedKeys.has(sk))) {
-        v = D.getReg(cur.state, cur.finalSlots[sk]);
+        v = readFinalSlotWithFallback(cur.state, cur.finalSlots, sk);
       }
       if (v && v.kind !== D.V.BOTTOM) {
         res = v;
@@ -119901,7 +120008,7 @@ function createCallbackHelpers(deps, hooks) {
     if (liveBindings && liveBindings[sk] != null) {
       v = D.getReg(state, liveBindings[sk]);
     } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
-      v = D.getReg(state, finalSlots[sk]);
+      v = readFinalSlotWithFallback(state, finalSlots, sk);
     }
     if (v && v.kind !== D.V.BOTTOM) return v;
     return readLiveSlotFrame(prev, sk);
@@ -119912,7 +120019,7 @@ function createCallbackHelpers(deps, hooks) {
       const v = D.getReg(state, liveBindings[sk]);
       if (v && v.kind !== D.V.BOTTOM) return true;
     } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
-      const v = D.getReg(state, finalSlots[sk]);
+      const v = readFinalSlotWithFallback(state, finalSlots, sk);
       if (v && v.kind !== D.V.BOTTOM) return true;
     }
     return false;
@@ -146399,8 +146506,18 @@ function collectFunctionExitSummary(
     return false;
   };
   let returnValue = null;
-  const pushExit = (s, rv) => {
-    exitVariants.push(s);
+  const applyExitSlotCopies = (s, copies) => {
+    if (!copies) return s;
+    let out = s;
+    for (let ci = 0; ci < copies.length; ci++) {
+      const pair = copies[ci];
+      const sv = D.getReg(out, pair[1]);
+      if (sv && sv.kind !== D.V.BOTTOM) out = D.setReg(out, pair[0], sv);
+    }
+    return out;
+  };
+  const pushExit = (s, rv, copies) => {
+    exitVariants.push(applyExitSlotCopies(s, copies));
     exitVariantReturns.push(rv);
     if (rv && rv.kind !== D.V.BOTTOM) {
       returnValue = returnValue ? D.join(returnValue, rv, typeDB) : rv;
@@ -146484,7 +146601,7 @@ function collectFunctionExitSummary(
                 const nt = D.getReg(ts, t.value);
                 tv = (nt && nt.kind !== D.V.BOTTOM) ? nt : D.concrete(true, 'boolean', loc, rv.labels);
               }
-              pushExit(D.withPath(ts, tEdge), tv);
+              pushExit(D.withPath(ts, tEdge), tv, t.exitSlotCopies);
             }
             if (!fDead) {
               let fv;
@@ -146495,7 +146612,7 @@ function collectFunctionExitSummary(
                 const nf = D.getReg(fs, t.value);
                 fv = (nf && nf.kind !== D.V.BOTTOM) ? nf : D.concrete(false, 'boolean', loc, rv.labels);
               }
-              pushExit(D.withPath(fs, fEdge), fv);
+              pushExit(D.withPath(fs, fEdge), fv, t.exitSlotCopies);
             }
             return;
           }
@@ -146533,14 +146650,14 @@ function collectFunctionExitSummary(
               }
               if (anyRefined && tagSplits.length >= 1) {
                 for (let si = 0; si < tagSplits.length; si++) {
-                  pushExit(tagSplits[si].st, tagSplits[si].val);
+                  pushExit(tagSplits[si].st, tagSplits[si].val, t.exitSlotCopies);
                 }
                 return;
               }
             }
           }
         }
-        pushExit(s, rv);
+        pushExit(s, rv, t.exitSlotCopies);
       });
     }
   }
@@ -146632,7 +146749,7 @@ function collectFunctionExitSummary(
   // (void function), fall back to the exit block's variants.
   if (exitVariants.length === 0) {
     eachOutState(variantOutStates.get(cfg.exit), (s) => {
-      exitVariants.push(s);
+      exitVariants.push(applyExitSlotCopies(s, fn._exitSlotFallbackCopies));
       exitVariantReturns.push(D.concrete(undefined, undefined, null));
     });
   }
@@ -147056,28 +147173,36 @@ function computeBlockLiveIn(fn, defs) {
       let sliceRoot = null;
       if (term.op === OP.THROW) {
         if (typeof term.value === 'string' && !def.has(term.value)) use.add(term.value);
-      } else if (term.op === OP.RETURN && typeof term.value === 'string') {
-        if (!def.has(term.value)) use.add(term.value);
-        if (keepParamsAtReturn) {
-          let rk = retKeepRegs.get(bid);
-          for (let pi = 0; pi < fn.params.length; pi++) {
-            const pr = fn.params[pi];
-            if (typeof pr === 'string' && !def.has(pr)) {
-              if (!rk) { rk = new Set(); retKeepRegs.set(bid, rk); }
-              rk.add(pr);
+      } else if (term.op === OP.RETURN) {
+        if (typeof term.value === 'string') {
+          if (!def.has(term.value)) use.add(term.value);
+          if (keepParamsAtReturn) {
+            let rk = retKeepRegs.get(bid);
+            for (let pi = 0; pi < fn.params.length; pi++) {
+              const pr = fn.params[pi];
+              if (typeof pr === 'string' && !def.has(pr)) {
+                if (!rk) { rk = new Set(); retKeepRegs.set(bid, rk); }
+                rk.add(pr);
+              }
             }
           }
+          const rd = defs.get(term.value);
+          if (rd && (rd.op === OP.PHI || (rd.op === OP.UN_OP && rd.operator === '!') ||
+              (rd.op === OP.BIN_OP && (rd.operator === '===' || rd.operator === '!==' ||
+                rd.operator === '==' || rd.operator === '!=' || rd.operator === '<' ||
+                rd.operator === '<=' || rd.operator === '>' || rd.operator === '>=' ||
+                rd.operator === 'in' || rd.operator === 'instanceof')) ||
+              (rd.op === OP.CALL && (rd.methodName === 'has' || rd.methodName === 'includes' ||
+                rd.methodName === 'isArray' || rd.methodName === 'test' ||
+                rd.methodName === 'hasOwn' || rd.methodName === 'hasOwnProperty')))) {
+            sliceRoot = term.value;
+          }
         }
-        const rd = defs.get(term.value);
-        if (rd && (rd.op === OP.PHI || (rd.op === OP.UN_OP && rd.operator === '!') ||
-            (rd.op === OP.BIN_OP && (rd.operator === '===' || rd.operator === '!==' ||
-              rd.operator === '==' || rd.operator === '!=' || rd.operator === '<' ||
-              rd.operator === '<=' || rd.operator === '>' || rd.operator === '>=' ||
-              rd.operator === 'in' || rd.operator === 'instanceof')) ||
-            (rd.op === OP.CALL && (rd.methodName === 'has' || rd.methodName === 'includes' ||
-              rd.methodName === 'isArray' || rd.methodName === 'test' ||
-              rd.methodName === 'hasOwn' || rd.methodName === 'hasOwnProperty')))) {
-          sliceRoot = term.value;
+        if (term.exitSlotCopies) {
+          for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
+            const srcR = term.exitSlotCopies[ci][1];
+            if (typeof srcR === 'string' && !def.has(srcR)) use.add(srcR);
+          }
         }
       } else if (term.op === OP.BRANCH && typeof term.cond === 'string') {
         sliceRoot = term.cond;
@@ -147168,6 +147293,12 @@ function computeBlockLiveIn(fn, defs) {
       }
     }
 
+    if (bid === cfg.exit && fn._exitSlotFallbackCopies) {
+      for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+        const srcR = fn._exitSlotFallbackCopies[ci][1];
+        if (typeof srcR === 'string' && !def.has(srcR)) use.add(srcR);
+      }
+    }
     bodyUse.set(bid, use);
     bodyDef.set(bid, def);
     phiDefs.set(bid, pDef);
@@ -148015,6 +148146,11 @@ function computeSingleUseReadRegs(cfg, fn) {
     if (fn._finalSlotRegs) {
       for (const k in fn._finalSlotRegs) noteUse(fn._finalSlotRegs[k], false);
     }
+    if (fn._exitSlotFallbackCopies) {
+      for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+        noteUse(fn._exitSlotFallbackCopies[ci][1], false);
+      }
+    }
     if (Array.isArray(fn.returns)) {
       for (let i = 0; i < fn.returns.length; i++) noteUse(fn.returns[i], false);
     }
@@ -148153,7 +148289,14 @@ function computeSingleUseReadRegs(cfg, fn) {
     }
     const term = block.terminator;
     if (term) {
-      if (term.op === OP.RETURN || term.op === OP.THROW) noteUse(term.value, false);
+      if (term.op === OP.RETURN || term.op === OP.THROW) {
+        noteUse(term.value, false);
+        if (term.op === OP.RETURN && term.exitSlotCopies) {
+          for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
+            noteUse(term.exitSlotCopies[ci][1], false);
+          }
+        }
+      }
       else if (term.op === OP.BRANCH) noteUse(term.cond, false);
       else if (term.op === OP.SWITCH) {
         noteUse(term.discriminant, false);

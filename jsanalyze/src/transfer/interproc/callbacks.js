@@ -580,9 +580,14 @@ function createCallbackHelpers(deps, hooks) {
           if (live && live.kind !== D.V.BOTTOM) return live;
         }
         if (inDeclFn && !isPerIter && declFn) {
-          const finalReg = declFn._finalSlotRegs && declFn._finalSlotRegs[c.slotKey];
+          const finalSlots = declFn._finalSlotRegs;
+          const finalReg = finalSlots && finalSlots[c.slotKey];
           if (finalReg != null && (finalReg === c.outerReg || isMutatedOrHoisted)) {
-            const liveFinal = D.getReg(state, finalReg);
+            let liveFinal = D.getReg(state, finalReg);
+            if (!liveFinal || liveFinal.kind === D.V.BOTTOM) {
+              const fb = finalSlots[EXIT_SLOT_FALLBACK];
+              if (fb && fb[c.slotKey] != null) liveFinal = D.getReg(state, fb[c.slotKey]);
+            }
             if (liveFinal && liveFinal.kind !== D.V.BOTTOM) return liveFinal;
           }
         }
@@ -621,6 +626,16 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   const LIVE_SLOT_FRAME_TAG = Symbol('LiveSlotFrame');
+  const EXIT_SLOT_FALLBACK = Symbol.for('jsanalyze.exitSlotFallback');
+
+  function readFinalSlotWithFallback(state, finalSlots, sk) {
+    let v = D.getReg(state, finalSlots[sk]);
+    if (!v || v.kind === D.V.BOTTOM) {
+      const fb = finalSlots[EXIT_SLOT_FALLBACK];
+      if (fb && fb[sk] != null) v = D.getReg(state, fb[sk]);
+    }
+    return v;
+  }
 
   function readLiveSlotFrame(frame, sk) {
     if (!frame) return undefined;
@@ -648,7 +663,7 @@ function createCallbackHelpers(deps, hooks) {
       if (cur.liveBindings && cur.liveBindings[sk] != null) {
         v = D.getReg(cur.state, cur.liveBindings[sk]);
       } else if (cur.finalSlots && cur.finalSlots[sk] != null && (!cur.capturedKeys || cur.capturedKeys.has(sk))) {
-        v = D.getReg(cur.state, cur.finalSlots[sk]);
+        v = readFinalSlotWithFallback(cur.state, cur.finalSlots, sk);
       }
       if (v && v.kind !== D.V.BOTTOM) {
         res = v;
@@ -668,7 +683,7 @@ function createCallbackHelpers(deps, hooks) {
     if (liveBindings && liveBindings[sk] != null) {
       v = D.getReg(state, liveBindings[sk]);
     } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
-      v = D.getReg(state, finalSlots[sk]);
+      v = readFinalSlotWithFallback(state, finalSlots, sk);
     }
     if (v && v.kind !== D.V.BOTTOM) return v;
     return readLiveSlotFrame(prev, sk);
@@ -679,7 +694,7 @@ function createCallbackHelpers(deps, hooks) {
       const v = D.getReg(state, liveBindings[sk]);
       if (v && v.kind !== D.V.BOTTOM) return true;
     } else if (finalSlots && finalSlots[sk] != null && (!capturedKeys || capturedKeys.has(sk))) {
-      const v = D.getReg(state, finalSlots[sk]);
+      const v = readFinalSlotWithFallback(state, finalSlots, sk);
       if (v && v.kind !== D.V.BOTTOM) return true;
     }
     return false;
