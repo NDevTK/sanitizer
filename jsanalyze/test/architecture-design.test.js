@@ -595,6 +595,7 @@ const tests = [
           restEntry: null,
           sameValRegPairs: null,
           deadGcObjIds: null,
+          unaliasedObjIds: null,
           stackAllocObjIds: null,
           shrunkArrLength: false,
           lenReadShrinkEpoch: null,
