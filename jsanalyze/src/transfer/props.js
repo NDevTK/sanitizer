@@ -38,6 +38,7 @@ const { createDeleteProp } = require('./props/delete-prop.js');
 const { createGetProp } = require('./props/get-prop.js');
 const { createGetIndex } = require('./props/get-index.js');
 const { createSetProp } = require('./props/set-prop.js');
+const { createSetIndex } = require('./props/set-index.js');
 
 function createProps(deps) {
   const {
@@ -1294,9 +1295,15 @@ function createProps(deps) {
   });
 
   const {
-    applySetGlobal, applySetIndex, applySetProp, coerceForStringSink, coerceSinkArgs, recordDynamicOpaqueWrite, writePropCore
+    applySetGlobal, applySetProp, coerceForStringSink, coerceSinkArgs, propCouldMutateDomAttrs, recordOpaqueWriteSummary, writePropCore
   } = createSetProp(deps, {
-    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, resolveDynRef, resolveOwnKeyRefToken, toProxyTrapKey
+    closureDefaultProtoId, isIntrinsicGetterOnlyProp
+  });
+
+  const {
+    applySetIndex, recordDynamicOpaqueWrite
+  } = createSetIndex(deps, {
+    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, propCouldMutateDomAttrs, recordOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, toProxyTrapKey, writePropCore
   });
 
 
