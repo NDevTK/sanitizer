@@ -1,0 +1,1132 @@
+// transfer/props/get-prop-opaque.js — synchronous property lookup on
+// opaque/TypeDB/DOM values (extracted leaf from props/get-prop.js).
+//
+// Strictly iterative, zero silent catches, strictly acyclic dependencies.
+
+'use strict';
+
+const D = require('../../domain.js');
+const GEN = require('../../generations.js');
+const { REASONS } = require('../../assumptions.js');
+const SMT = require('../../smt.js');
+const TDB = require('../../typedb.js');
+const TF = require('../../taint-facts.js');
+const { applySmtCallOp } = require('../operators.js');
+const { builtinCtorDefaultParent } = require('../primitives.js');
+const {
+  CLOSED_ERROR_OPAQUE_TYPES,
+  FN_PROTO_KEYS,
+  KNOWN_BUILTIN_CTOR_PROPS,
+  KNOWN_ERROR_PROTO_SET,
+  KNOWN_JSON_PROTO_PROPS,
+  KNOWN_PRIM_PROTO_PROPS,
+  PRIMITIVE_OPAQUE_TYPES,
+  builtinProtoHasOpaqueMeta,
+  builtinProtoHasUnknown,
+  cwKeyCouldMatchProp,
+  globalVarAliasGap,
+  protoRefTypeName,
+  readOpaqueWriteSummary,
+  uniqueTagForElementType,
+} = require('./helpers.js');
+const {
+  nextJsonDepthForRead,
+  protoCellStaysInJsonClosure,
+} = require('./json-closure.js');
+const { tagProtoPollutionRead } = require('./proto-provenance.js');
+
+function createGetPropOpaque(deps, hooks) {
+  const {
+    allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
+    domStateFallbackRead, formulaForValue, hasOwn, isTrackedDomSubtreeCell,
+    iteratedElementTypeForValue, parentScopeFromSym, readTypeToSort,
+    recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
+  } = deps;
+  const {
+    builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId,
+    lookupFnCellCustomProto, lookupUserBuiltinProto,
+    resolveComputedWriteForProp, unknownBuiltinMember,
+  } = hooks;
+
+  function lookupOpaqueProp(ctx, state, obj, instr, loc) {
+    const db = ctx.typeDB;
+    if (obj.typeName === 'Symbol' && instr.propName === 'description' &&
+        obj.symbolName && obj.symbolName !== 'any') {
+      const descStr = obj.symbolName.startsWith('for:')
+        ? obj.symbolName.slice(4)
+        : ('Symbol.' + obj.symbolName);
+      let dv = D.withFormula(D.concrete(descStr, 'string', loc, obj.labels), SMT.mkConst(descStr));
+      if (obj.assumptionIds && obj.assumptionIds.length > 0) dv = D.withAssumptionIds(dv, obj.assumptionIds);
+      return dv;
+    }
+    if (obj.boundCall && obj.fnCell) {
+      const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
+      if (fnHeapCell && fnHeapCell.fields && fnHeapCell.fields[instr.propName] !== undefined) {
+        return fnHeapCell.fields[instr.propName];
+      }
+      if (fnHeapCell) {
+        const cw = D.cellMeta(fnHeapCell, 'computedWrite');
+        const effCw = resolveComputedWriteForProp(fnHeapCell, cw, instr.propName, loc);
+        if (effCw) {
+          const customP = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'fields', loc);
+          return D.join(effCw, customP !== undefined ? customP : D.concrete(undefined, undefined, loc), db);
+        }
+        const customP = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'fields', loc);
+        if (customP !== undefined) return customP;
+      }
+    }
+    // DOM state channel: a value analyzed code wrote through
+    // this same access path wins over the opaque read. The
+    // stored value carries its own labels and formula, so taint
+    // and symbolic reasoning flow through the DOM unbroken.
+    const tracked = domCellRead(state, obj.domCell, instr.propName);
+    if (tracked) return tracked;
+    if (!obj.domCell && ctx && ctx.tamper.builtinProtoTouched && db && obj.typeName) {
+      const tdG = dbType(db, obj.typeName);
+      if (tdG && typeof tdG.builtinName === 'string') {
+        const gTracked = domCellRead(state, 'dom:global:' + tdG.builtinName, instr.propName);
+        if (gTracked) return gTracked;
+      }
+    }
+    const aliasGap = globalVarAliasGap(ctx, obj, instr.propName, loc, false);
+    if (aliasGap) return D.opaque([aliasGap.id], null, loc, obj.labels);
+    if (obj.refinedProps && hasOwn(obj.refinedProps, instr.propName) &&
+        GEN.refinementLive(ctx, obj.refinedProps)) {
+      return obj.refinedProps[instr.propName];
+    }
+    const viaDom = domStateFallbackRead(ctx, state, obj, instr.propName, loc);
+    if (viaDom) return viaDom;
+    const buildElemTypesValue = (chainIds, sym) => {
+      if (!obj.elemTypes || obj.typeName !== 'Array') return null;
+      const parts = obj.elemTypes.split('|');
+      const nextJd = nextJsonDepthForRead(ctx, state, obj, !!instr.isOwnKey);
+      const outVars = [];
+      for (let pi = 0; pi < parts.length; pi++) {
+        let v = D.opaque(chainIds, parts[pi], loc, obj.labels);
+        if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) {
+          v = Object.freeze(Object.assign({}, v, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
+        } else if ((obj.jsonDecoded || obj.jsonOrProto) && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
+          v = Object.freeze(Object.assign({}, v, { jsonOrProto: true }));
+        }
+        if (sym && parts[pi] === 'String') v = D.withFormula(v, sym);
+        outVars.push(v);
+      }
+      return outVars.length === 1 ? outVars[0] : D.disjunct(outVars, loc);
+    };
+    const opaqueOwnFallback = (ownOnly) => {
+      const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+      const isArrNumProp = obj.typeName === 'Array' && /^\d+$/.test(instr.propName);
+      const canPropagateJsonOrProto = () => !!(
+        (obj.jsonDecoded || obj.jsonOrProto) &&
+        !(ctx && ctx.opaque.jsonOrProtoMutated) &&
+        instr.propKind !== 'symbol' &&
+        (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array' || obj.typeName === 'Function') &&
+        protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
+        protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
+        protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
+        (obj.typeName ? true : (
+          protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)))
+      );
+      const isOwnOrNonProto = !!(ownOnly || instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName));
+      if (obj.formula && obj.formula.symName &&
+          obj.labels && obj.labels.size > 0) {
+        const parentName = obj.formula.symName;
+        const scope = parentScopeFromSym(ctx, parentName);
+        const childName = parentName + '.' + instr.propName;
+        const childMeta = obj.jsonDecoded ? { jsonEncoded: true } : undefined;
+        const childSym = allocChildSym(ctx, childName, parentName, instr.propName, scope, childMeta);
+        if (isArrNumProp && obj.elemTypes) {
+          const etv = buildElemTypesValue(chainIds, childSym);
+          if (etv) return etv;
+        }
+        let v = D.opaque(chainIds, null, loc, obj.labels);
+        if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
+            isOwnOrNonProto) {
+          const nextJd = nextJsonDepthForRead(ctx, state, obj, !!(ownOnly || instr.isOwnKey));
+          v = Object.freeze(Object.assign({}, v, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
+        } else if (canPropagateJsonOrProto()) {
+          v = Object.freeze(Object.assign({}, v, { jsonOrProto: true }));
+        }
+        return D.withFormula(v, childSym);
+      }
+      if (isArrNumProp && obj.elemTypes) {
+        const etv = buildElemTypesValue(chainIds, null);
+        if (etv) return etv;
+      }
+      if (obj.formula) {
+        const a = ctx.assumptions.raise(
+          REASONS.UNSOLVABLE_MATH,
+          'property `' + instr.propName + '` on ' +
+          (obj.typeName || 'opaque') + ' not in TypeDB; ' +
+          'receiver formula cannot be propagated',
+          loc,
+          { chain: chainIds.length > 0 ? chainIds : undefined }
+        );
+        chainIds.push(a.id);
+      }
+      if (isArrNumProp && obj.innerType) {
+        return D.opaque(chainIds, obj.innerType, loc, obj.labels);
+      }
+      let out = D.opaque(chainIds, null, loc, obj.labels);
+      if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
+          isOwnOrNonProto) {
+        const nextJd = nextJsonDepthForRead(ctx, state, obj, !!(ownOnly || instr.isOwnKey));
+        out = Object.freeze(Object.assign({}, out, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
+      } else if (canPropagateJsonOrProto()) {
+        out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
+      }
+      return out;
+    };
+    if (db && obj.typeName) {
+      if (instr.propName === '__proto__') {
+        const tdG = dbType(db, obj.typeName);
+        const gCellKey = (tdG && typeof tdG.builtinName === 'string') ? ('dom:global:' + tdG.builtinName) : null;
+        const gc = gCellKey && state && state.heap ? D.overlayGet(state.heap, gCellKey) : null;
+        if (gc) {
+          const gProtos = D.cellProtos(gc);
+          const gPo = D.cellMeta(gc, 'protoOpaque');
+          if (gProtos.length > 0 || gc.protoUnknown) {
+            let gAcc = null;
+            for (let gi = 0; gi < gProtos.length; gi++) {
+              const pv = gProtos[gi] === null
+                ? D.concrete(null, 'null', loc)
+                : D.withProtoPath(D.objectRef(gProtos[gi], protoRefTypeName(state, gProtos[gi]), loc), ['__proto__']);
+              gAcc = gAcc ? D.join(gAcc, pv, db) : pv;
+            }
+            if (gc.protoUnknown) {
+              const unkP = (gPo && gPo.kind !== D.V.BOTTOM)
+                ? D.withProtoPath(gPo, ['__proto__'])
+                : D.opaque([], null, loc);
+              gAcc = gAcc ? D.join(gAcc, unkP, db) : unkP;
+            }
+            return gAcc;
+          }
+        }
+        const ctorParent = builtinCtorDefaultParent(db, obj.typeName);
+        if (ctorParent) {
+          const pVal = ctorParent.kind === 'opaque'
+            ? D.opaque([], ctorParent.typeName, loc)
+            : D.objectRef(ctorParent.objId, ctorParent.typeName, loc);
+          return D.withProtoPath(pVal, ['__proto__']);
+        }
+      }
+      if (instr.propName === 'prototype') {
+        // `X.prototype` of a built-in constructor is a real heap object
+        // analysed code can extend (`String.prototype.fmt = …`).
+        const tdP = dbType(db, obj.typeName);
+        if (tdP && tdP.noPrototype) {
+          return D.concrete(undefined, undefined, loc);
+        }
+        const instType = builtinInstanceTypeOfCtor(db, obj);
+        if (instType) {
+          const viaCtor = !!((obj._protoPath && obj._protoPath.indexOf('constructor') !== -1) ||
+            obj.implicitProtoKey === 'constructor');
+          const ref = D.objectRef(builtinProtoId(instType), instType, loc);
+          return D.withProtoPath(ref, [viaCtor ? 'constructor.prototype' : (instType + '.prototype')]);
+        }
+      }
+      // ECMA-262 §10.4.2.4 (Array) & §10.4.3.5 (String): `length` is an own
+      // non-configurable data property on every Array/String exotic object
+      // and can never inherit from Array.prototype/String.prototype/Object.prototype.
+      const isOwnNonConfigLength = instr.propName === 'length' && !obj.domCell &&
+        (obj.typeName === 'Array' || obj.typeName === 'String');
+      // ECMA-262 §10.1.8.1 (OrdinaryGet): own properties always take
+      // precedence over [[Prototype]]. Proven own keys (`Object.keys(o)`)
+      // never consult built-in prototypes; Opaque receivers that may hold
+      // arbitrary own properties (JSON.parse results, generic Objects,
+      // indexed Strings/Arrays, or tainted non-primitive objects) must join
+      // their own-property fallback with any inherited prototype value.
+      const userDef = (instr.isOwnKey || isOwnNonConfigLength)
+        ? undefined
+        : lookupUserBuiltinProto(ctx, state, obj.typeName, instr.propName, undefined, loc);
+      const makeStrIdxChar = () => {
+        let ch = D.opaque(obj.assumptionIds ? obj.assumptionIds.slice() : [], 'String', loc, obj.labels);
+        if (obj.labels && obj.labels.size > 0) {
+          const subF = TF.propagate('substring', TF.factsOfValue(obj));
+          if (subF) ch = D.withSanitizedFor(ch, subF);
+        }
+        return Object.freeze(Object.assign({}, ch, {
+          strPattern: Object.freeze({ prefix: '', suffix: '', exactLength: 1 }),
+        }));
+      };
+      const strIdxCheck = obj.typeName === 'String' && /^(0|[1-9]\d*)$/.test(instr.propName)
+        ? Number(instr.propName) : -1;
+      if (strIdxCheck >= 0 && strIdxCheck < 0x1fffffffffffff) {
+        const sp = obj.strPattern;
+        const defIn = !!(sp && ((typeof sp.exactLength === 'number' && strIdxCheck < sp.exactLength) ||
+          (typeof sp.minLength === 'number' && strIdxCheck < sp.minLength)));
+        const defOut = !!(sp && ((typeof sp.exactLength === 'number' && strIdxCheck >= sp.exactLength) ||
+          (typeof sp.maxLength === 'number' && strIdxCheck >= sp.maxLength)));
+        if (defIn) return makeStrIdxChar();
+        if (defOut) {
+          if (userDef !== undefined) return userDef;
+          if (!builtinProtoHasOpaqueMeta(state, 'String')) {
+            return D.concrete(undefined, undefined, loc);
+          }
+        }
+        if (!defOut && userDef !== undefined) {
+          return D.join(makeStrIdxChar(), userDef, db);
+        }
+      }
+      if (userDef !== undefined) {
+        const isStrIdx = obj.typeName === 'String' && /^\d+$/.test(instr.propName);
+        const isPrimOpaque = PRIMITIVE_OPAQUE_TYPES.has(obj.typeName);
+        const isJsonArrNonIdx = !!(obj.typeName === 'Array' &&
+          (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
+          !(ctx && ctx.opaque.arrayNonIdxMutated) && !/^\d+$/.test(instr.propName));
+        const mayHaveUnknownOwn = !isJsonArrNonIdx && !!(
+          isStrIdx ||
+          (obj.jsonDecoded && !isPrimOpaque) ||
+          obj.typeName === 'Object' ||
+          (obj.typeName === 'Array' && (/^\d+$/.test(instr.propName) || (obj.labels && obj.labels.size > 0))) ||
+          (obj.labels && obj.labels.size > 0 && !isPrimOpaque)
+        );
+        if (!mayHaveUnknownOwn) return userDef;
+        return D.join(opaqueOwnFallback(true), userDef, db);
+      }
+      if (obj.domEmpty) {
+        if (instr.propName === 'length') return D.concrete(0, 'number', loc);
+        if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
+      }
+      // WHATWG DOM §4.9: static HTML attributes for unique-id elements whose
+      // attributes have not been dynamically mutated in `state.heap`.
+      if (obj.domCell && obj.typeName === 'NamedNodeMap') {
+        const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
+        if (am) {
+          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+          if (staticAttrs) {
+            if (instr.propName === 'length') return D.concrete(staticAttrs.length, 'number', loc);
+            if (/^(?:0|[1-9]\d*)$/.test(instr.propName)) {
+              const idx = Number(instr.propName);
+              if (idx < staticAttrs.length) {
+                return D.withDomCell(
+                  D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+                  obj.domCell + '[' + idx + ']'
+                );
+              }
+              return D.concrete(undefined, undefined, loc);
+            }
+          }
+        }
+      } else if (obj.domCell && obj.typeName === 'Attr') {
+        const am = /^dom:getElementById\(([^()]+)\)\.attributes\[(\d+)\]$/.exec(obj.domCell);
+        if (am) {
+          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+          const idx = Number(am[2]);
+          if (staticAttrs && idx < staticAttrs.length) {
+            if (instr.propName === 'name' || instr.propName === 'localName') {
+              return D.concrete(staticAttrs[idx].name, 'string', loc);
+            }
+            if (instr.propName === 'value') {
+              return D.concrete(staticAttrs[idx].value, 'string', loc);
+            }
+            if (instr.propName === 'specified') {
+              return D.concrete(true, 'boolean', loc);
+            }
+          }
+        }
+      }
+      // Standard DOM Node/Element metadata derivable directly from the TypeDB
+      // inheritance chain and `db.tagMap` (e.g. `HTMLButtonElement.nodeType === 1`,
+      // `HTMLButtonElement.nodeName === 'BUTTON'`, `Document.nodeType === 9`).
+      // Evaluated before generic TypeDB prop fallback so concrete tag/nodeType
+      // values take precedence over `Node.nodeType: Number` / `Element.tagName: String`.
+      if (instr.propName === 'nodeType' || instr.propName === 'nodeName' ||
+          instr.propName === 'tagName' || instr.propName === 'localName') {
+        let curT = obj.typeName;
+        let isElement = false;
+        let isDocument = false;
+        const seenT = new Set();
+        while (curT && !seenT.has(curT)) {
+          seenT.add(curT);
+          if (curT === 'Element') { isElement = true; break; }
+          if (curT === 'Document') { isDocument = true; break; }
+          const td = dbType(db, curT);
+          curT = td && td.extends ? td.extends : null;
+        }
+        if (instr.propName === 'nodeType') {
+          if (isElement) return D.concrete(1, 'number', loc);
+          if (isDocument) return D.concrete(9, 'number', loc);
+          if (obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') return D.concrete(11, 'number', loc);
+          if (obj.typeName === 'Text' || obj.domSelfTag === '#text') return D.concrete(3, 'number', loc);
+          if (obj.typeName === 'Comment' || obj.domSelfTag === '#comment') return D.concrete(8, 'number', loc);
+          if (obj.typeName === 'Attr') return D.concrete(2, 'number', loc);
+        } else if (obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') {
+          if (instr.propName === 'nodeName') return D.concrete('#document-fragment', 'string', loc);
+          return D.concrete(undefined, undefined, loc);
+        } else if (obj.typeName === 'Text' || obj.domSelfTag === '#text') {
+          if (instr.propName === 'nodeName') return D.concrete('#text', 'string', loc);
+          return D.concrete(undefined, undefined, loc);
+        } else if (obj.typeName === 'Comment' || obj.domSelfTag === '#comment') {
+          if (instr.propName === 'nodeName') return D.concrete('#comment', 'string', loc);
+          return D.concrete(undefined, undefined, loc);
+        } else if (isElement) {
+          let uniqueTag = (obj.domSelfTag && obj.domSelfTag.charCodeAt(0) !== 35)
+            ? obj.domSelfTag
+            : uniqueTagForElementType(db, obj.typeName);
+          if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
+            const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
+            if (m) {
+              const tags = ctx.htmlDomIndex.byId.get(m[1]);
+              if (tags && tags.size === 1) uniqueTag = tags.values().next().value;
+            }
+          }
+          if (uniqueTag) {
+            const s = instr.propName === 'localName' ? uniqueTag : uniqueTag.toUpperCase();
+            return D.concrete(s, 'string', loc);
+          }
+          if (obj.domHtml) {
+            return Object.freeze(Object.assign({},
+              D.opaque(obj.assumptionIds || [], 'String', loc, obj.labels),
+              { domHtml: obj.domHtml }));
+          }
+        } else if (isDocument) {
+          if (instr.propName === 'nodeName') return D.concrete('#document', 'string', loc);
+          if (instr.propName === 'tagName' || instr.propName === 'localName') return D.concrete(undefined, undefined, loc);
+        } else if (instr.propName === 'nodeName' && obj.domHtml) {
+          return Object.freeze(Object.assign({},
+            D.opaque(obj.assumptionIds || [], 'String', loc, obj.labels),
+            { domHtml: obj.domHtml }));
+        }
+      }
+      const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
+      if (desc) {
+        // A sub-object of a tracked element (`el.dataset`) is
+        // itself tracked, keyed by the receiver's cell plus the
+        // property name.
+        const isDocSingleton = desc.domIdentity === 'singleton' && obj.typeName === 'Document';
+        const derivedCell = (desc.domIdentity && (!isDocSingleton || obj.domCell === 'dom:global:document'))
+          ? domCellKey(desc.domIdentity, obj.typeName, instr.propName,
+              null, obj.domCell)
+          : null;
+        if (derivedCell) {
+          let dv = D.withDomCell(
+            D.opaque(obj.assumptionIds || [], desc.readType || null, loc,
+              obj.labels),
+            derivedCell);
+          if (isDocSingleton && obj.domCell === 'dom:global:document' &&
+              ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument) {
+            // WHATWG HTML §3.1.1 / §3.2.1: in an HTML document,
+            // documentElement is <html>, head is <head>, and body is
+            // <body> unless the document uses <frameset>.
+            let singletonTag = null;
+            if (instr.propName === 'documentElement') singletonTag = 'html';
+            else if (instr.propName === 'head') singletonTag = 'head';
+            else if (instr.propName === 'body' && !ctx.htmlDomIndex.hasFrameset) singletonTag = 'body';
+            if (singletonTag) {
+              dv = Object.freeze(Object.assign({}, dv, { domSelfTag: singletonTag }));
+            }
+          }
+          if (desc.nullable === true) dv = D.disjunct([dv, D.concrete(null, 'null', loc)], loc);
+          return dv;
+        }
+        if (isDocSingleton && typeof obj.domCell === 'string' && obj.domCell.startsWith('celdoc:')) {
+          let dv = D.withDomCell(
+            D.opaque(obj.assumptionIds || [], desc.readType || null, loc, obj.labels),
+            'celchild:detached'
+          );
+          if (desc.nullable === true) dv = D.disjunct([dv, D.concrete(null, 'null', loc)], loc);
+          return dv;
+        }
+        const resultType = desc.readType || null;
+        const existingLabels = obj.labels || D.EMPTY_LABELS;
+        let resultLabels = existingLabels;
+        const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+        let resultFormula = null;
+        if (desc.source) {
+          const reason = sourceLabelToReason(desc.source);
+          const assumption = ctx.assumptions.raise(
+            reason,
+            'read `' + instr.propName + '` from ' + obj.typeName +
+              ' (TypeDB source: ' + desc.source + ')',
+            loc,
+            {
+              affects: instr.propName,
+              chain: chainIds.length > 0 ? chainIds : undefined,
+            }
+          );
+          const merged = new Set(existingLabels);
+          merged.add(desc.source);
+          resultLabels = D.freezeSet(merged);
+          chainIds.push(assumption.id);
+          // Allocate an SMT symbol for this source read. The
+          // discriminator combines the receiver type and prop
+          // name; `location.hash` and `location.search` get
+          // distinct syms. Scope decides whether two reads of
+          // THE SAME property share a sym:
+          //
+          //   'page' (default): YES — `location.hash` is a
+          //     stable per-page value, so correlation is sound.
+          //   'call':           NO — `MessageEvent.data` is
+          //     per-invocation, so each syntactic read site
+          //     gets its own sym (two message handlers reading
+          //     event.data must be independent in Z3 — they
+          //     receive different postMessages).
+          //
+          // The source scope can be declared on the type itself
+          // (`sourceScope` on the type descriptor) or on the
+          // property descriptor. Property-level overrides the
+          // type-level default.
+          const typeDesc = dbType(db, obj.typeName);
+          const scope = (desc.sourceScope != null ? desc.sourceScope :
+            (typeDesc && typeDesc.sourceScope != null ? typeDesc.sourceScope : 'page'));
+          let inheritedCookieKey = null;
+          if (desc.delivery === 'cookie' && obj.formula && obj.formula.symName &&
+              ctx.symbols.table[obj.formula.symName] &&
+              ctx.symbols.table[obj.formula.symName].cookieKey) {
+            inheritedCookieKey = ctx.symbols.table[obj.formula.symName].cookieKey;
+          }
+          const propDisc = obj.typeName + '.' + instr.propName +
+            (inheritedCookieKey ? ':' + inheritedCookieKey : '');
+          const propSymMeta = {
+            delivery: desc.delivery || null,
+            typeName: obj.typeName, prop: instr.propName,
+            receiverIds: obj.assumptionIds || null,
+          };
+          if (inheritedCookieKey) propSymMeta.cookieKey = inheritedCookieKey;
+          resultFormula = allocSourceSym(ctx, desc.source, loc,
+            propDisc,
+            readTypeToSort(desc.readType), scope,
+            propSymMeta);
+          // Record the delivery declared on this specific
+          // descriptor so flow emission can attribute the
+          // correct delivery mechanism to the source. For
+          // Location.hash this is 'location-fragment'; for
+          // MessageEvent.data it is 'postMessage:data'.
+          if (desc.delivery) {
+            recordSourceDelivery(ctx, desc.source, desc.delivery, assumption.id, null,
+              inheritedCookieKey ? { cookieKey: inheritedCookieKey } : null);
+          }
+        }
+        // Derived-formula propagation for non-source props (e.g.
+        // `.length` on a String). When the prop descriptor names
+        // an `smtOp` AND the receiver carries a formula, build a
+        // formula for the read's result so `str.length > N` style
+        // path conditions stay symbolic. When the op is
+        // unmodelled and the receiver had a formula, raise
+        // unsolvable-math so the precision drop is visible.
+        if (!resultFormula && desc.smtOp) {
+          const recvFormula = formulaForValue(ctx, obj, loc);
+          if (recvFormula) {
+            const derived = applySmtCallOp(desc.smtOp, recvFormula, []);
+            if (derived) {
+              resultFormula = derived;
+            } else {
+              const opLabel = desc.smtOp.indexOf('unmodelled:') === 0
+                ? desc.smtOp.slice('unmodelled:'.length)
+                : desc.smtOp;
+              const a = ctx.assumptions.raise(
+                REASONS.UNSOLVABLE_MATH,
+                'SMT model for property `' + instr.propName +
+                '` (op: ' + opLabel + ') not yet implemented; ' +
+                'downstream PoC synthesis loses precision here',
+                loc,
+                { chain: chainIds.length > 0 ? chainIds : undefined }
+              );
+              chainIds.push(a.id);
+            }
+          }
+        }
+        let v = D.opaque(chainIds, resultType, loc, resultLabels);
+        if (resultType === 'Symbol' && TDB.builtinNameOf(db, obj) === 'Symbol') {
+          v = Object.freeze(Object.assign({}, v, { symbolName: instr.propName }));
+        }
+        if (desc.innerType) {
+          v = Object.freeze(Object.assign({}, v, { innerType: desc.innerType }));
+        }
+        if ((resultType === 'Number' || resultType === 'Boolean' || resultType === 'BigInt') &&
+            v.labels && v.labels.size > 0) {
+          v = D.withSanitizedFor(v, TF.NUM_ATOM);
+        } else if (!desc.source && obj.sanitizedFor && v.labels && v.labels.size > 0) {
+          v = D.withSanitizedFor(v, obj.sanitizedFor);
+        }
+        if (desc.source === 'url' && desc.delivery === 'location-href' &&
+            (instr.propName === 'href' || instr.propName === 'origin' ||
+             instr.propName === 'URL' || instr.propName === 'documentURI' ||
+             instr.propName === 'baseURI') &&
+            v.labels && v.labels.size > 0) {
+          v = D.withSanitizedFor(v, TF.closeAtom([TF.U_PREFIX + 'W']));
+        }
+        if (resultFormula) v = D.withFormula(v, resultFormula);
+        if (instr.propName === 'childNodes' || instr.propName === 'children' ||
+            instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+            instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild') {
+          let subDh = null;
+          let detachedChildCell = null;
+          if (obj.domCell) {
+            if (isTrackedDomSubtreeCell(obj.domCell)) {
+              const tc = D.overlayGet(state.heap, obj.domCell);
+              const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
+              if (sub && sub.domHtml) subDh = sub.domHtml;
+              if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
+                detachedChildCell = 'celchild:' + obj.domCell;
+              }
+            } else if (obj.domCell.startsWith('celchild:')) {
+              const rootId = obj.domCell.startsWith('celchild:cel:')
+                ? obj.domCell.slice('celchild:'.length)
+                : obj.domCell;
+              const rtc = D.overlayGet(state.heap, rootId);
+              if (!(rtc && rtc.meta && (rtc.meta.hasForeignChild || rtc.meta.attachedToDoc))) {
+                detachedChildCell = obj.domCell;
+              }
+            }
+          } else if (obj.domHtml) {
+            subDh = obj.domHtml;
+          } else if (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') {
+            subDh = D.EMPTY_DOM_HTML;
+          }
+          if (subDh) {
+            v = Object.freeze(Object.assign({}, v, { domHtml: subDh }));
+          }
+          if (detachedChildCell) {
+            v = D.withDomCell(v, detachedChildCell);
+          }
+        }
+        if (instr.propName === 'attributes' && resultType === 'NamedNodeMap' && obj.domCell &&
+            /^dom:getElementById\([^()]+\)$/.test(obj.domCell)) {
+          return D.withDomCell(v, obj.domCell + '.attributes');
+        }
+        if ((instr.propName === 'style' && resultType === 'CSSStyleDeclaration') ||
+            (instr.propName === 'classList' && resultType === 'DOMTokenList')) {
+          if (obj.domCell) {
+            return D.withDomCell(v, obj.domCell + '.' + instr.propName);
+          }
+        }
+        if (obj.domCell === 'dom:global:document' && instr.propName === 'defaultView') {
+          return D.withDomCell(D.opaque(chainIds, 'Window', loc, resultLabels), 'dom:global:window');
+        }
+        if (obj.domCell === 'dom:global:window' && instr.propName === 'document' && resultType === 'Document') {
+          return D.withDomCell(v, 'dom:global:document');
+        }
+        if (instr.propName === 'ownerDocument' && resultType === 'Document') {
+          if (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) {
+            return D.concrete(null, 'null', loc);
+          }
+          if (obj.domCell &&
+              (obj.domCell === 'dom:Document.body' || obj.domCell === 'dom:Document.head' ||
+               obj.domCell === 'dom:Document.documentElement' ||
+               obj.domCell.startsWith('dom:getElementById(') ||
+               obj.domCell.startsWith('dom:querySelector(') ||
+               (obj.domCell.startsWith('cel:') && !obj.domCell.startsWith('cel:ext:')) ||
+               (obj.domCell.startsWith('celchild:cel:') && !obj.domCell.startsWith('celchild:cel:ext:')))) {
+            return D.withDomCell(v, 'dom:global:document');
+          }
+        }
+        if (desc.nullable === true) {
+          v = D.disjunct([v, D.concrete(null, 'null', loc)], loc);
+        }
+        return v;
+      }
+      // Method lookup: preserve the resolved (ownerType, methodName)
+      // on the returned value so computed calls (`window["eval"](h)`,
+      // `document["write"](h)`) and detached aliases (`var w = document.write; w(h)`)
+      // still resolve to their TypeDB method descriptor at call time.
+      const mdesc = TDB.lookupMethod(db, obj.typeName, instr.propName);
+      if (mdesc) {
+        const td = dbType(db, obj.typeName);
+        const nsName = (td && typeof td.builtinName === 'string') ? td.builtinName : null;
+        return D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds, nsName);
+      }
+      // WHATWG DOM §4.4: `Node` is an abstract interface whose concrete
+      // instances include `Element` (unless `domSelfTag` proves `#text`,
+      // `#comment`, or `#document-fragment`). Looking up an `Element`
+      // method on an untyped `Node` yields `Element.prototype[m]` when the
+      // node is an `Element` or `undefined` on non-Element `Node` subtypes.
+      if (obj.typeName === 'Node' &&
+          obj.domSelfTag !== '#text' && obj.domSelfTag !== '#comment' &&
+          obj.domSelfTag !== '#document-fragment' &&
+          !builtinProtoHasOpaqueMeta(state, 'Node') &&
+          !builtinProtoHasOpaqueMeta(state, 'Element') &&
+          !builtinProtoHasOpaqueMeta(state, 'Object')) {
+        const elMdesc = TDB.lookupMethod(db, 'Element', instr.propName);
+        if (elMdesc) {
+          const parts = [
+            D.boundMethod('Element', instr.propName, loc, obj.labels, obj.assumptionIds, null),
+            D.concrete(undefined, undefined, loc),
+          ];
+          const elUserDef = lookupUserBuiltinProto(ctx, state, 'Element', instr.propName, undefined, loc);
+          if (elUserDef !== undefined) parts.push(elUserDef);
+          const nodeUw = readOpaqueWriteSummary(
+            ctx, state, 'dom:__untracked_writes__', 'Node',
+            D.concrete(instr.propName, 'string', loc), null
+          );
+          if (nodeUw && nodeUw.kind !== D.V.BOTTOM) parts.push(nodeUw);
+          return D.disjunct(parts, loc, db);
+        }
+      }
+      // ECMA-262 §9.3.1 / HTML Window: every global root binding (e.g.
+      // TypeError, BigInt, Float64Array, URL, parseInt) is an own property
+      // of the global object (`window` / `globalThis` / `self`).
+      if (obj.typeName === 'Window' && typeof instr.propName === 'string') {
+        const rootType = dbRoot(db, instr.propName);
+        if (rootType && dbType(db, rootType)) {
+          if (rootType === 'Window') {
+            return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Window', loc, obj.labels), 'dom:global:window');
+          }
+          if (rootType === 'Document' && instr.propName === 'document' && obj.domCell === 'dom:global:window') {
+            return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Document', loc, obj.labels), 'dom:global:document');
+          }
+          return D.opaque(obj.assumptionIds || [], rootType, loc, obj.labels);
+        }
+        // WHATWG HTML Window: Node.js / core-js-only runtime globals (`process`,
+        // `Buffer`, `require`, `__core-js_shared__`) are not defined on browser
+        // `Window` unless assigned by analyzed code (checked via `domCellRead`
+        // above), declared in a custom TypeDB, exposed via a DOM `id`/`name`,
+        // or potentially installed by an unloaded external script/module.
+        if (instr.propName === 'process' || instr.propName === 'Buffer' ||
+            instr.propName === 'require' || instr.propName === '__core-js_shared__') {
+          const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
+          const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
+            D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
+          const domIdx = ctx.htmlDomIndex;
+          const domHasNamed = !!(domIdx && (
+            domIdx.hasUnloadedExternalScripts ||
+            (domIdx.byId && domIdx.byId.has(instr.propName)) ||
+            (domIdx.byName && domIdx.byName.has(instr.propName))
+          ));
+          const hasUnloadedExt = !!(ctx.externalScripts &&
+            ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+          if (!winUnknown && !domHasNamed && !hasUnloadedExt && !builtinProtoHasUnknown(state, 'Window')) {
+            return D.concrete(undefined, undefined, loc);
+          }
+        }
+      }
+      // Callable TypeDB globals (`Object`, `Array`, `String`, `XMLHttpRequest`, etc.)
+      // inherit `Function.prototype` methods (`call`, `apply`, `bind`, `toString`).
+      const tdCallable = dbType(db, obj.typeName);
+      if (tdCallable && (tdCallable.call || tdCallable.construct || tdCallable.prototypeName) && TDB.lookupMethod(db, 'Function', instr.propName)) {
+        return D.boundMethod('Function', instr.propName, loc);
+      }
+      if (obj.typeName === 'HTMLCollection' && instr.propName !== 'length' &&
+          instr.propName !== 'constructor' && instr.propName !== 'toString' &&
+          instr.propName !== '__proto__') {
+        if (obj.domEmpty) return D.concrete(undefined, undefined, loc);
+        const elemType = iteratedElementTypeForValue(ctx, obj);
+        if (elemType) {
+          let ev = D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
+          if (obj.domHtml) ev = Object.freeze(Object.assign({}, ev, { domHtml: obj.domHtml }));
+          return ev;
+        }
+      }
+      // Standard WHATWG DOM Living Standard invariants on Document:
+      // a Document is always the root of its node tree (never has a parent
+      // node/element or ownerDocument).
+      if (obj.typeName === 'Document' &&
+          (instr.propName === 'parentNode' || instr.propName === 'parentElement' || instr.propName === 'ownerDocument')) {
+        return D.concrete(null, 'null', loc);
+      }
+      // WHATWG DOM Living Standard (§4.4/§4.9/§4.11):
+      // - `DocumentFragment` / `ShadowRoot` do not define `getElementsByTagName*`
+      //   or `getElementsByClassName`.
+      // - `Text` / `Comment` (`CharacterData`) define no DOM query methods.
+      // - An abstract `Node` (`firstChild`, `lastChild`) is either an `Element`
+      //   (inheriting `Element.prototype`'s query methods) or a non-Element node
+      //   where those properties are `undefined`.
+      if (!builtinProtoHasUnknown(state, obj.typeName)) {
+        if ((obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') &&
+            (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+             instr.propName === 'getElementsByClassName')) {
+          return D.concrete(undefined, undefined, loc);
+        }
+        if ((obj.typeName === 'Text' || obj.typeName === 'Comment' ||
+             obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') &&
+            (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+             instr.propName === 'getElementsByClassName' || instr.propName === 'querySelectorAll' ||
+             instr.propName === 'querySelector')) {
+          return D.concrete(undefined, undefined, loc);
+        }
+        // HTML Living Standard §7.2: `.window` and `.document` are defined on
+        // `Window`, not on DOM collection/node interfaces (unless added as an
+        // expando or on the prototype chain, checked via `domCellRead`,
+        // `lookupUserBuiltinProto`, and `readOpaqueWriteSummary`).
+        // WHATWG DOM §4.2.10: `.nodeType` is defined on `Node` (and `Document`),
+        // not on DOM collection interfaces (`NodeList`, `HTMLCollection`, etc.).
+        const isDomCollection = obj.typeName === 'NodeList' || obj.typeName === 'HTMLCollection' ||
+          obj.typeName === 'FileList' || obj.typeName === 'StyleSheetList' ||
+          obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap';
+        if (((instr.propName === 'window' || instr.propName === 'document') &&
+             (isDomCollection || obj.typeName === 'Document' ||
+              D.typeChainIncludes(db, obj.typeName, 'Document') ||
+              D.typeChainIncludes(db, obj.typeName, 'Node'))) ||
+            (instr.propName === 'nodeType' && isDomCollection)) {
+          const winWrite = readOpaqueWriteSummary(
+            ctx, state, 'dom:__untracked_writes__', obj.typeName,
+            D.concrete(instr.propName, 'string', loc), null
+          );
+          if (!winWrite || winWrite.kind === D.V.BOTTOM) {
+            return D.concrete(undefined, undefined, loc);
+          }
+        }
+      }
+      if (instr.propName === '__proto__' &&
+          (KNOWN_PRIM_PROTO_PROPS[obj.typeName] ||
+           (obj.typeName === 'Function' && obj.jsonOrProto && !(ctx && ctx.opaque.metaMutated)))) {
+        const op = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+        const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
+        const protoGetterSafe = !(op && (
+          D.cellMeta(op, 'definedOwnProto') ||
+          D.cellMeta(op, 'opaqueSource') || D.cellMeta(op, 'hasAccessor') ||
+          (op.fields && hasOwn(op.fields, '__proto__')) ||
+          (op.getters && hasOwn(op.getters, '__proto__'))
+        )) && !(ownP && (
+          D.cellMeta(ownP, 'definedOwnProto') || D.cellMeta(ownP, 'opaqueSource') ||
+          D.cellMeta(ownP, 'hasAccessor') ||
+          (ownP.fields && hasOwn(ownP.fields, '__proto__')) ||
+          (ownP.getters && hasOwn(ownP.getters, '__proto__'))
+        ));
+        if (protoGetterSafe) {
+          if (op && op.deleted && op.deleted.has('__proto__')) {
+            return D.concrete(undefined, undefined, loc);
+          }
+          const protoRef = D.withProtoPath(D.objectRef('builtin:' + obj.typeName + '.prototype', obj.typeName, loc), ['__proto__']);
+          if (op && D.cellMeta(op, 'hasDeletedProp')) {
+            return D.join(protoRef, D.concrete(undefined, undefined, loc), db);
+          }
+          return protoRef;
+        }
+      }
+      if (instr.propName === 'constructor' &&
+          (KNOWN_PRIM_PROTO_PROPS[obj.typeName] || obj.typeName === 'Function')) {
+        const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
+        const ownPOpaque = !!(ownP && (D.cellMeta(ownP, 'any') || D.cellMeta(ownP, 'widened') ||
+          D.cellMeta(ownP, 'opaqueSource') || D.cellMeta(ownP, 'hasAccessor') ||
+          (ownP.getters && Object.keys(ownP.getters).length > 0) ||
+          (ownP.deleted && ownP.deleted.has('constructor'))));
+        if (!ownPOpaque) {
+          const ctorVal = builtinCtorValue(ctx, obj.typeName, loc);
+          if (ctorVal) {
+            const ownCw = ownP ? resolveComputedWriteForProp(ownP, D.cellMeta(ownP, 'computedWrite'), 'constructor', loc) : null;
+            if (ownCw && ownCw.kind !== D.V.BOTTOM) {
+              const tagged = tagProtoPollutionRead(ctx, ownCw, 'builtin:' + obj.typeName + '.prototype', 'constructor', loc);
+              return D.join(tagged, ctorVal, db);
+            }
+            return ctorVal;
+          }
+        }
+      }
+      // ECMA-262 §25.5.1 + §23.1.3.1: JSON.parse arrays (and Array.prototype)
+      // have no non-standard own `constructor`, and `Array.prototype.constructor`
+      // shadows `Object.prototype.constructor`.
+      if (instr.propName === 'constructor' && obj.typeName === 'Array' &&
+          (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
+          !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated))) {
+        const ac = state && state.heap ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
+        const arrProtoUnknown = !!(ac && (D.cellMeta(ac, 'any') || D.cellMeta(ac, 'widened') ||
+          D.cellMeta(ac, 'opaqueSource') || D.cellMeta(ac, 'hasAccessor') ||
+          (ac.getters && Object.keys(ac.getters).length > 0) ||
+          (ac.deleted && ac.deleted.has('constructor'))));
+        if (!arrProtoUnknown) {
+          const ctorVal = builtinCtorValue(ctx, 'Array', loc);
+          if (ctorVal) {
+            const arrCw = ac ? resolveComputedWriteForProp(ac, D.cellMeta(ac, 'computedWrite'), 'constructor', loc) : null;
+            if (arrCw && arrCw.kind !== D.V.BOTTOM) {
+              const tagged = tagProtoPollutionRead(ctx, arrCw, 'builtin:Array.prototype', 'constructor', loc);
+              return D.join(tagged, ctorVal, db);
+            }
+            return ctorVal;
+          }
+        }
+      }
+      const knownOpaquePrim = KNOWN_PRIM_PROTO_PROPS[obj.typeName] ||
+        (CLOSED_ERROR_OPAQUE_TYPES.has(obj.typeName) ? KNOWN_ERROR_PROTO_SET : null);
+      if (knownOpaquePrim && !knownOpaquePrim.has(instr.propName) &&
+          !builtinProtoHasOpaqueMeta(state, obj.typeName) &&
+          !(CLOSED_ERROR_OPAQUE_TYPES.has(obj.typeName) && builtinProtoHasOpaqueMeta(state, 'Error'))) {
+        if (strIdxCheck >= 0 && strIdxCheck < 0x1fffffffffffff) {
+          return D.join(makeStrIdxChar(), D.concrete(undefined, undefined, loc), db);
+        }
+        const isStrIdx = obj.typeName === 'String' && /^\d+$/.test(instr.propName);
+        if (!isStrIdx) {
+          return D.concrete(undefined, undefined, loc);
+        }
+      }
+      if (strIdxCheck >= 0 && strIdxCheck < 0x1fffffffffffff) {
+        return D.join(makeStrIdxChar(), opaqueOwnFallback(), db);
+      }
+      const knownCtorProps = KNOWN_BUILTIN_CTOR_PROPS[obj.typeName];
+      if (knownCtorProps) {
+        const tdCtor = dbType(db, obj.typeName);
+        const globalCellKey = (tdCtor && typeof tdCtor.builtinName === 'string')
+          ? ('dom:global:' + tdCtor.builtinName) : null;
+        const globalCellVal = globalCellKey ? domCellRead(state, globalCellKey, instr.propName) : null;
+        if (globalCellVal) return globalCellVal;
+        const gc = globalCellKey && state.heap ? D.overlayGet(state.heap, globalCellKey) : null;
+        const gcHasOpaqueMeta = !!(gc && (D.cellMeta(gc, 'any') || D.cellMeta(gc, 'widened') ||
+          D.cellMeta(gc, 'opaqueSource') || D.cellMeta(gc, 'hasAccessor') ||
+          (gc.getters && Object.keys(gc.getters).length > 0)));
+        const gcCw = gc ? resolveComputedWriteForProp(gc, D.cellMeta(gc, 'computedWrite'), instr.propName, loc) : null;
+        const gcCwMatch = !!(gcCw && gcCw.kind !== D.V.BOTTOM);
+        if (!gcHasOpaqueMeta && !builtinProtoHasOpaqueMeta(state, 'Function')) {
+          const fnProtoHit = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, undefined, loc);
+          if (!knownCtorProps.has(instr.propName)) {
+            let outV = fnProtoHit !== undefined ? fnProtoHit : D.concrete(undefined, undefined, loc);
+            if (gcCwMatch) outV = D.join(gcCw, outV, db);
+            return outV;
+          }
+          if (instr.propName === 'constructor') {
+            let baseCtor = fnProtoHit !== undefined ? fnProtoHit : builtinCtorValue(ctx, 'Function', loc);
+            const fpc = state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+            const fpCw = fpc ? resolveComputedWriteForProp(fpc, D.cellMeta(fpc, 'computedWrite'), 'constructor', loc) : null;
+            if (fpCw && fpCw.kind !== D.V.BOTTOM) {
+              const tFpCw = tagProtoPollutionRead(ctx, fpCw, 'builtin:Function.prototype', 'constructor', loc);
+              baseCtor = baseCtor ? D.join(tFpCw, baseCtor, db) : tFpCw;
+            }
+            if (baseCtor) return gcCwMatch ? D.join(gcCw, baseCtor, db) : baseCtor;
+          }
+          if (instr.propName === 'name' && tdCtor && typeof tdCtor.builtinName === 'string') {
+            const baseName = D.concrete(tdCtor.builtinName, 'string', loc);
+            return gcCwMatch ? D.join(gcCw, baseName, db) : baseName;
+          }
+          if (instr.propName === 'length') {
+            const baseLen = D.opaque([], 'Number', loc);
+            return gcCwMatch ? D.join(gcCw, baseLen, db) : baseLen;
+          }
+        }
+      }
+      // ECMA-262 §10.3 / §20.2.4: built-in non-constructor methods (`O:Function:JP`)
+      // have only own `name` (String) and `length` (Number), `[[Prototype]] === Function.prototype`,
+      // and no `.prototype` property; any absent property resolves through
+      // `Function.prototype` / `Object.prototype` and `dom:__untracked_writes__['Function']`.
+      if (obj.jsonOrProto && obj.typeName === 'Function' && !obj.domCell &&
+          !(obj.typeNames && obj.typeNames.size > 1) &&
+          !(ctx && ctx.opaque.metaMutated) &&
+          !builtinProtoHasOpaqueMeta(state, 'Function')) {
+        const propKeyVal = D.concrete(instr.propName, 'string', loc);
+        const untrackedW = readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', 'Function', propKeyVal, null);
+        const fnProtoHit = lookupUserBuiltinProto(ctx, state, 'Function', instr.propName, undefined, loc);
+        const fnL = obj.labels;
+        let outV = null;
+        if (instr.propName === 'name') {
+          outV = D.opaque(obj.assumptionIds || [], 'String', loc, fnL);
+        } else if (instr.propName === 'length') {
+          outV = D.interval(0, Infinity, loc, fnL, true);
+        } else if (instr.propName === 'constructor') {
+          outV = fnProtoHit !== undefined ? fnProtoHit : builtinCtorValue(ctx, 'Function', loc);
+          if (outV && fnL && fnL.size > 0) outV = D.withLabels(outV, fnL);
+        } else if (instr.propName === 'prototype' || !FN_PROTO_KEYS.includes(instr.propName)) {
+          outV = fnProtoHit !== undefined ? fnProtoHit : D.concrete(undefined, undefined, loc, fnL);
+        } else {
+          outV = fnProtoHit !== undefined
+            ? fnProtoHit
+            : Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc, fnL), { jsonOrProto: true }));
+        }
+        const fpc = state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+        const fpCw = fpc ? D.cellMeta(fpc, 'computedWrite') : null;
+        if (fpCw && fpCw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(fpc, 'computedWriteKey'), instr.propName)) {
+          const tFpCw = tagProtoPollutionRead(ctx, fpCw, 'builtin:Function.prototype', instr.propName, loc);
+          outV = outV ? D.join(tFpCw, outV, db) : tFpCw;
+        }
+        if (untrackedW && untrackedW.kind !== D.V.BOTTOM) {
+          outV = outV ? D.join(untrackedW, outV, db) : untrackedW;
+        }
+        if (outV) return outV;
+      }
+    }
+    // No TypeDB info. If the receiver has a source formula AND
+    // a source label, model this as a symbolic object-field
+    // read: mint a CHILD SMT symbol representing the specific
+    // property. Path conditions like `ev.data.action === 'run'`
+    // and exploits like `ev.data.payload === 'alert(1)'` become
+    // directly solvable; Z3's witness supplies each field's
+    // value, and the PoC consumer reconstructs the object
+    // shape from the parent-child relation recorded on ctx.
+    //
+    // This is the right model for opaque attacker-controlled
+    // objects (postMessage payloads, storage values, network
+    // responses). The parent sym's scope (page vs call) is
+    // inherited by the child — two message handlers' children
+    // of `ev.data.foo` stay independent.
+    //
+    // When the receiver has a formula but NO source label
+    // (e.g. a typed-object value that happens to carry an SMT
+    // sym from some other op), we fall back to the
+    // unsolvable-math announcement — we don't know enough to
+    // reason about its shape.
+    // ECMA-262 §25.5.1: an untyped or `Object`-tagged `jsonDecoded` value
+    // may be a JSON String, Array, plain Object, Number, Boolean, or null.
+    // When reading a known prototype property (e.g. `e.split`, `e.trim`,
+    // `e.flat`, `e.hasOwnProperty`), materialize the matching built-in
+    // prototype methods alongside the non-callable own JSON property value
+    // instead of dropping `jsonDecoded` and falling through to opaque-call.
+    if (db && (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated) &&
+          (obj.typeName === 'Object' || obj.typeName === 'Array' || obj.objectOrNull))) &&
+        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
+        !instr.isOwnKey && (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array') &&
+        KNOWN_JSON_PROTO_PROPS.has(instr.propName) &&
+        instr.propName !== 'length') {
+      const candTypes = obj.typeName === 'Array'
+        ? ['Array']
+        : ((obj.typeName === 'Object' || obj.objectOrNull)
+          ? (obj.notArray ? ['Object'] : ['Object', 'Array'])
+          : (obj.notArray ? ['String', 'Object', 'Number', 'Boolean'] : ['String', 'Array', 'Object', 'Number', 'Boolean']));
+      const protoSafeForProp = (pid) => {
+        const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        if (!pc) return true;
+        if (D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
+            D.cellMeta(pc, 'hasAccessor')) return false;
+        if ((pc.getters && Object.keys(pc.getters).length > 0) ||
+            (pc.symbolGetters && Object.keys(pc.symbolGetters).length > 0)) return false;
+        if (pc.protoUnknown || pc.protos) return false;
+        if (pid === 'builtin:Object.prototype') {
+          if (pc.proto !== undefined && pc.proto !== null) return false;
+        } else if (pc.proto !== undefined && pc.proto !== null && pc.proto !== 'builtin:Object.prototype') {
+          return false;
+        }
+        return true;
+      };
+      const protoMembers = [];
+      let bailed = !protoSafeForProp('builtin:Object.prototype');
+      const ocObjProto = !bailed && state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+      const collectProtoCwForProp = (pid, pc) => {
+        if (!pc) return;
+        const anyV = D.cellMeta(pc, 'any');
+        if (anyV && anyV.kind !== D.V.BOTTOM) {
+          protoMembers.push(tagProtoPollutionRead(ctx, anyV, pid, instr.propName, loc));
+        }
+        const cw = D.cellMeta(pc, 'computedWrite');
+        if (cw && cw.kind !== D.V.BOTTOM) {
+          const skipProtoCw = instr.propName === '__proto__' && !D.cellMeta(pc, 'definedOwnProto');
+          if (!skipProtoCw) {
+            const effCw = resolveComputedWriteForProp(pc, cw, instr.propName, loc);
+            if (effCw) {
+              protoMembers.push(tagProtoPollutionRead(ctx, effCw, pid, instr.propName, loc));
+            }
+          }
+        }
+      };
+      let objProtoCwCollected = false;
+      const collectObjProtoCwOnce = () => {
+        if (objProtoCwCollected || !ocObjProto) return;
+        objProtoCwCollected = true;
+        collectProtoCwForProp('builtin:Object.prototype', ocObjProto);
+      };
+      const isDeletedOnProto = (pc, prop) => !!(pc && ((pc.deleted && pc.deleted.has(prop)) || D.cellMeta(pc, 'hasDeletedProp')));
+      const builtinProtoNativeObj = (jt) => {
+        if (jt === 'Array') return Array.prototype;
+        if (jt === 'String') return String.prototype;
+        if (jt === 'Number') return Number.prototype;
+        if (jt === 'Boolean') return Boolean.prototype;
+        return null;
+      };
+      for (let ci = 0; !bailed && ci < candTypes.length; ci++) {
+        const jt = candTypes[ci];
+        const pid = builtinProtoId(jt);
+        if (pid !== 'builtin:Object.prototype' && !protoSafeForProp(pid)) {
+          bailed = true;
+          break;
+        }
+        const pCell = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        if (pid === 'builtin:Object.prototype') {
+          collectObjProtoCwOnce();
+        } else {
+          if (pCell) collectProtoCwForProp(pid, pCell);
+          const ownOnSubProto = !!(
+            (pCell && pCell.fields && hasOwn(pCell.fields, instr.propName)) ||
+            (!isDeletedOnProto(pCell, instr.propName) && (
+              instr.propName === 'constructor' ||
+              (builtinProtoNativeObj(jt) && hasOwn(builtinProtoNativeObj(jt), instr.propName))
+            ))
+          );
+          if (!ownOnSubProto) collectObjProtoCwOnce();
+        }
+        if (pCell && pCell.fields && hasOwn(pCell.fields, instr.propName)) {
+          protoMembers.push(tagProtoPollutionRead(ctx, pCell.fields[instr.propName], pid, instr.propName, loc));
+          continue;
+        }
+        if (instr.propName === '__proto__') {
+          if (ocObjProto && ocObjProto.fields && hasOwn(ocObjProto.fields, '__proto__')) {
+            protoMembers.push(tagProtoPollutionRead(ctx, ocObjProto.fields['__proto__'], 'builtin:Object.prototype', '__proto__', loc));
+            continue;
+          }
+          if (ocObjProto && ocObjProto.deleted && ocObjProto.deleted.has('__proto__')) {
+            protoMembers.push(D.concrete(undefined, undefined, loc));
+            continue;
+          }
+          if (ocObjProto && D.cellMeta(ocObjProto, 'hasDeletedProp')) {
+            protoMembers.push(D.concrete(undefined, undefined, loc));
+          }
+          protoMembers.push(D.withProtoPath(D.objectRef(pid, jt, loc), ['__proto__']));
+          continue;
+        }
+        if (instr.propName === 'constructor') {
+          const defDelCtor = !!(pCell && pCell.deleted && pCell.deleted.has('constructor'));
+          if (isDeletedOnProto(pCell, 'constructor')) {
+            if (jt !== 'Object') {
+              collectObjProtoCwOnce();
+              if (ocObjProto && ocObjProto.fields && hasOwn(ocObjProto.fields, 'constructor')) {
+                protoMembers.push(tagProtoPollutionRead(ctx, ocObjProto.fields['constructor'], 'builtin:Object.prototype', 'constructor', loc));
+              } else if (isDeletedOnProto(ocObjProto, 'constructor')) {
+                protoMembers.push(D.concrete(undefined, undefined, loc));
+                if (!(ocObjProto && ocObjProto.deleted && ocObjProto.deleted.has('constructor'))) {
+                  const objCtor = builtinCtorValue(ctx, 'Object', loc);
+                  if (objCtor) protoMembers.push(D.withProtoPath(objCtor, ['constructor']));
+                }
+              } else {
+                const objCtor = builtinCtorValue(ctx, 'Object', loc);
+                if (objCtor) protoMembers.push(D.withProtoPath(objCtor, ['constructor']));
+              }
+            } else {
+              protoMembers.push(D.concrete(undefined, undefined, loc));
+            }
+            if (defDelCtor) continue;
+          }
+          const ctorVal = builtinCtorValue(ctx, jt, loc);
+          if (ctorVal) protoMembers.push(D.withProtoPath(ctorVal, ['constructor']));
+          continue;
+        }
+        const td = dbType(db, jt);
+        if (td && td.methods && hasOwn(td.methods, instr.propName)) {
+          protoMembers.push(D.boundMethod(jt, instr.propName, loc, obj.labels, obj.assumptionIds));
+          continue;
+        }
+        const isUnmodelledPrimMethod =
+          (jt !== 'Object' && jt !== 'Array' &&
+           KNOWN_PRIM_PROTO_PROPS[jt] && KNOWN_PRIM_PROTO_PROPS[jt].has(instr.propName) &&
+           !D.OBJECT_PROTO_KEYS.includes(instr.propName) &&
+           !(td && td.props && hasOwn(td.props, instr.propName))) ||
+          (jt === 'Array' && hasOwn(Array.prototype, instr.propName) &&
+           !D.OBJECT_PROTO_KEYS.includes(instr.propName) &&
+           !(td && td.props && hasOwn(td.props, instr.propName)));
+        if (isUnmodelledPrimMethod) {
+          protoMembers.push(unknownBuiltinMember(obj, jt, instr.propName, loc));
+        }
+      }
+      if (!bailed) {
+        const isJsonArrNonIdx = !!(obj.typeName === 'Array' &&
+          !(ctx && ctx.opaque.arrayNonIdxMutated) && !/^\d+$/.test(instr.propName));
+        if (isJsonArrNonIdx) {
+          return protoMembers.length > 0
+            ? D.joinMany(protoMembers, db)
+            : D.concrete(undefined, undefined, loc);
+        }
+        let ownVal = opaqueOwnFallback();
+        if (ownVal && ownVal.kind === D.V.OPAQUE && !ownVal.jsonDecoded &&
+            !(ctx && ctx.opaque.jsonPropMutated)) {
+          const nextJd = nextJsonDepthForRead(ctx, state, obj, true);
+          const copy = Object.assign({}, ownVal, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true });
+          if (hasOwn(copy, 'jsonOrProto')) delete copy.jsonOrProto;
+          ownVal = Object.freeze(copy);
+        }
+        return protoMembers.length > 0 ? D.joinMany([ownVal, ...protoMembers], db) : ownVal;
+      }
+    }
+    if (obj.jsonDecoded && obj.typeName === 'Array' &&
+        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.arrayNonIdxMutated)) &&
+        !/^\d+$/.test(instr.propName) && instr.propName !== 'length' &&
+        !KNOWN_JSON_PROTO_PROPS.has(instr.propName) &&
+        !hasOwn(Array.prototype, instr.propName) &&
+        !hasOwn(Object.prototype, instr.propName) &&
+        !builtinProtoHasOpaqueMeta(state, 'Array')) {
+      return D.concrete(undefined, undefined, loc);
+    }
+    return opaqueOwnFallback();
+  }
+
+  return { lookupOpaqueProp };
+}
+
+module.exports = Object.freeze({
+  createGetPropOpaque,
+});
