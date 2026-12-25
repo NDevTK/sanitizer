@@ -12,6 +12,7 @@ const SMT = require('../../smt.js');
 const { REASONS } = require('../../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 const { getFunctionById } = require('../primitives.js');
+const { addFnCtrlTaint } = require('../../taint-sites.js');
 const { profilerRecordOpaqueCall } = require('../../pipeline/context.js');
 
 function createCallbackHelpers(deps, hooks) {
@@ -951,6 +952,9 @@ function createCallbackHelpers(deps, hooks) {
       ? getFunctionById(ctx.module, closureValue.functionId)
       : null;
     if (!nativeCallee && (!calleeFn || !calleeFn.cfg)) return;
+    if (calleeFn && ctx.step.activeCtrlTaintLabels) {
+      addFnCtrlTaint(ctx, calleeFn.id, ctx.step.activeCtrlTaintLabels);
+    }
     const cbThis = (callOpts && callOpts.thisValue) || null;
     const boundArgs = (callOpts && callOpts.boundArgs && callOpts.boundArgs.length > 0)
       ? callOpts.boundArgs.slice() : null;

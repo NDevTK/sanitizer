@@ -22,6 +22,7 @@ const {
   collectHtmlResources,
 } = require('./prepare.js');
 const { checkAborted, checkBudget, finalizeProfilerStats, finalizeProbes } = require('./context.js');
+const { stampBlockControlTaint, expandControlTaintedFunctions } = require('../taint-sites.js');
 
 // Iteratively join two trace-projected Values while preserving `.props` and
 // `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
@@ -216,6 +217,83 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     }
     esc.id = trace.taintEscapes.length + 1;
     trace.taintEscapes.push(esc);
+  }
+
+  // Instruction-level taint sites (data- and control-dependent) for
+  // `query.attackerSlice()`. Expand control-tainted functions transitively
+  // across call edges so callees served from summary cache still stamp their
+  // reached blocks, then project with inlineOrigin remapping.
+  if (ctx.walk.ctrlTaintedFns && ctx.walk.ctrlTaintedFns.size > 0) {
+    const expandedCtrl = expandControlTaintedFunctions(ctx.walk.ctrlTaintedFns, ctx.walk.fnCallees);
+    if (expandedCtrl.size > 0) {
+      const fnById = new Map();
+      for (const fn of module.functions) {
+        if (fn && fn.id) fnById.set(fn.id, fn);
+      }
+      for (const [fnId, lbls] of expandedCtrl) {
+        const fn = fnById.get(fnId);
+        if (!fn || !fn.cfg) continue;
+        for (const [blockId] of fn.cfg.blocks) {
+          const reached = (fn === module.top && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
+            !!(ctx.walk.reachedBlocks && ctx.walk.reachedBlocks.has(fn.id + ':' + blockId));
+          if (reached) stampBlockControlTaint(ctx, module, fn, blockId, lbls);
+        }
+      }
+    }
+  }
+  if (ctx.walk.taintSites && ctx.walk.taintSites.size > 0) {
+    const siteByKey = new Map();
+    for (let i = 0; i < trace.taintSites.length; i++) {
+      const prev = trace.taintSites[i];
+      const pl = prev.location;
+      const pk = (pl ? (pl.file + ':' + pl.line + ':' + pl.col + ':' + pl.pos) : '?') + '|' + prev.fnId + '|' + prev.op;
+      siteByKey.set(pk, {
+        fnId: prev.fnId,
+        op: prev.op,
+        hasData: prev.kind === 'data' || prev.kind === 'both',
+        hasControl: prev.kind === 'control' || prev.kind === 'both',
+        labels: new Set(prev.labels),
+        location: pl,
+      });
+    }
+    for (const raw of ctx.walk.taintSites.values()) {
+      const loc = remapLocation(raw.location, inlineOrigin);
+      if (!loc || !loc.file) continue;
+      const sk = loc.file + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos != null ? loc.pos : -1) +
+        '|' + raw.fnId + '|' + raw.op;
+      let acc = siteByKey.get(sk);
+      if (!acc) {
+        acc = {
+          fnId: raw.fnId,
+          op: raw.op,
+          hasData: raw.hasData,
+          hasControl: raw.hasControl,
+          labels: new Set(raw.labels),
+          location: loc,
+        };
+        siteByKey.set(sk, acc);
+      } else {
+        if (raw.hasData) acc.hasData = true;
+        if (raw.hasControl) acc.hasControl = true;
+        for (const l of raw.labels) acc.labels.add(l);
+      }
+    }
+    const projected = Array.from(siteByKey.values()).map((e) => Object.freeze({
+      fnId: e.fnId,
+      op: e.op,
+      kind: e.hasData && e.hasControl ? 'both' : (e.hasData ? 'data' : 'control'),
+      labels: Object.freeze(Array.from(e.labels).sort()),
+      location: Object.freeze(e.location),
+    }));
+    projected.sort((a, b) => {
+      if (a.location.file !== b.location.file) return a.location.file < b.location.file ? -1 : 1;
+      if ((a.location.line || 0) !== (b.location.line || 0)) return (a.location.line || 0) - (b.location.line || 0);
+      if ((a.location.col || 0) !== (b.location.col || 0)) return (a.location.col || 0) - (b.location.col || 0);
+      if ((a.location.pos || 0) !== (b.location.pos || 0)) return (a.location.pos || 0) - (b.location.pos || 0);
+      if (a.fnId !== b.fnId) return a.fnId < b.fnId ? -1 : 1;
+      return a.op < b.op ? -1 : (a.op > b.op ? 1 : 0);
+    });
+    trace.taintSites = projected;
   }
 
   if (ctx.symbols && ctx.symbols.table) {

@@ -674,6 +674,10 @@
     var cspResults = null;
     var fetchResults = null;
     var deadCodeResults = null;
+    var attackerSliceResults = null;
+    var activeSurfaceSourceFilter = 'all';
+    var surfaceShowCode = false;
+    var surfaceIncludeControl = true;
     var rejectedAssumptions = [];
     var allAssumptions = [];
     // Set when the engine could not complete the walk (parse
@@ -1101,6 +1105,7 @@
           cspResults          = all.csp    || null;
           fetchResults        = all.fetches || [];
           deadCodeResults     = all.deadCode || null;
+          attackerSliceResults = all.attackerSlice || null;
           rejectedAssumptions = all.rejectedAssumptions || [];
           allAssumptions      = all.allAssumptions || [];
           externalScriptsList = all.externalScripts || [];
@@ -1109,6 +1114,7 @@
         } else {
           outputFiles = Object.create(null);
           deadCodeResults = null;
+          attackerSliceResults = null;
           externalScriptsList = [];
         }
         var elapsedMs = Math.max(0, Math.round(
@@ -1154,6 +1160,7 @@
         renderCsp();
         renderFetch();
         renderDeadCode();
+        renderAttackSurface();
         renderRejected();
         updateTabCounts();
         updateEditorDecorations();
@@ -1210,6 +1217,7 @@
       }).length : 0;
       var n = fetchResults ? fetchResults.length : 0;
       var d = (deadCodeResults && Array.isArray(deadCodeResults.findings)) ? deadCodeResults.findings.length : 0;
+      var s = (attackerSliceResults && attackerSliceResults.summary) ? (attackerSliceResults.summary.statements || 0) : 0;
       var r = rejectedAssumptions ? rejectedAssumptions.length : 0;
       document.getElementById('countTaint').textContent = t;
       document.getElementById('countTaint').classList.toggle('high', t > 0);
@@ -1217,6 +1225,11 @@
       document.getElementById('countNetwork').textContent = n;
       var dcEl = document.getElementById('countDeadCode');
       if (dcEl) dcEl.textContent = d;
+      var sfEl = document.getElementById('countSurface');
+      if (sfEl) {
+        sfEl.textContent = s;
+        sfEl.classList.toggle('high', s > 0);
+      }
       document.getElementById('countRejected').textContent = r;
       document.getElementById('countRejected').classList.toggle('high', r > 0);
     }
@@ -1294,6 +1307,15 @@
           summary: deadCodeResults.summary,
           soundness: deadCodeResults.soundness,
           findings: deadCodeResults.findings,
+        } : null,
+        attackerSlice: attackerSliceResults ? {
+          summary: attackerSliceResults.summary,
+          soundness: attackerSliceResults.soundness,
+          sources: attackerSliceResults.sources,
+          functions: attackerSliceResults.functions,
+          statements: attackerSliceResults.statements,
+          files: attackerSliceResults.files,
+          code: attackerSliceResults.code,
         } : null,
         assumptions: allAssumptions || [],
         rejectedAssumptions: rejectedAssumptions || [],
@@ -2417,6 +2439,250 @@
         })(f);
         container.appendChild(el);
       }
+    }
+
+    // --- Attack surface (attacker-affected code slice) panel ------------
+    function renderAttackSurface() {
+      var container = document.getElementById('panelSurface');
+      if (!container) return;
+      var slice = attackerSliceResults;
+      if (!slice || !Array.isArray(slice.statements) || !slice.statements.length) {
+        setEmptyPanelMessage(container, 'No code affected by attacker-controlled sources detected');
+        return;
+      }
+      container.replaceChildren();
+      var summary = slice.summary || {};
+      var sound = slice.soundness || {};
+      var allSources = Array.isArray(slice.sources) ? slice.sources : [];
+      if (activeSurfaceSourceFilter !== 'all' && allSources.indexOf(activeSurfaceSourceFilter) === -1) {
+        activeSurfaceSourceFilter = 'all';
+      }
+
+      var matchesFilters = function (item) {
+        if (!item) return false;
+        if (!surfaceIncludeControl && item.dependence === 'control') return false;
+        if (activeSurfaceSourceFilter !== 'all') {
+          if (!Array.isArray(item.sources) || item.sources.indexOf(activeSurfaceSourceFilter) === -1) return false;
+        }
+        return true;
+      };
+      var filteredFns = (slice.functions || []).filter(matchesFilters);
+      var filteredStmts = (slice.statements || []).filter(matchesFilters);
+
+      var bar = document.createElement('div');
+      bar.className = 'panel-toolbar';
+      bar.style.flexWrap = 'wrap';
+      bar.style.gap = '0.45rem';
+
+      var sumLabel = document.createElement('span');
+      sumLabel.className = 'row-sub';
+      sumLabel.style.marginTop = '0';
+      var pct = summary.totalLines > 0
+        ? Math.round((summary.affectedLines / summary.totalLines) * 100)
+        : 0;
+      sumLabel.textContent = (summary.affectedLines || 0) + '/' + (summary.totalLines || 0) +
+        ' lines (' + pct + '% of app) · ' +
+        filteredFns.length + ' fn(s) · ' + filteredStmts.length + ' stmt(s)' +
+        (sound.provablyComplete ? '' : ' (soundness assumptions present)');
+      bar.appendChild(sumLabel);
+
+      var viewBtn = document.createElement('button');
+      viewBtn.className = 'btn-mini';
+      viewBtn.type = 'button';
+      viewBtn.textContent = surfaceShowCode ? 'Show List' : 'View Slice Code';
+      viewBtn.addEventListener('click', function () {
+        surfaceShowCode = !surfaceShowCode;
+        renderAttackSurface();
+      });
+      bar.appendChild(viewBtn);
+
+      var ctrlBtn = document.createElement('button');
+      ctrlBtn.className = 'btn-mini';
+      ctrlBtn.type = 'button';
+      ctrlBtn.textContent = surfaceIncludeControl ? 'Control-Flow: On' : 'Control-Flow: Off';
+      ctrlBtn.addEventListener('click', function () {
+        surfaceIncludeControl = !surfaceIncludeControl;
+        renderAttackSurface();
+      });
+      bar.appendChild(ctrlBtn);
+
+      var copyBtn = document.createElement('button');
+      copyBtn.className = 'btn-mini';
+      copyBtn.type = 'button';
+      copyBtn.textContent = 'Copy Slice';
+      copyBtn.addEventListener('click', function () {
+        var text = buildFilteredSurfaceCode(slice, filteredStmts);
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            copyBtn.textContent = 'Copied!';
+            setTimeout(function () { copyBtn.textContent = 'Copy Slice'; }, 1200);
+          });
+        }
+      });
+      bar.appendChild(copyBtn);
+      container.appendChild(bar);
+
+      if (allSources.length > 0) {
+        var filterBar = document.createElement('div');
+        filterBar.className = 'panel-toolbar';
+        filterBar.style.flexWrap = 'wrap';
+        filterBar.style.gap = '0.35rem';
+        var chips = ['all'].concat(allSources);
+        for (var ci = 0; ci < chips.length; ci++) {
+          (function (srcName) {
+            var chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'btn-mini' + (activeSurfaceSourceFilter === srcName ? ' active' : '');
+            chip.textContent = srcName === 'all' ? 'All Sources' : srcName;
+            chip.addEventListener('click', function () {
+              activeSurfaceSourceFilter = srcName;
+              renderAttackSurface();
+            });
+            filterBar.appendChild(chip);
+          })(chips[ci]);
+        }
+        container.appendChild(filterBar);
+      }
+
+      if (surfaceShowCode) {
+        var slicePre = document.createElement('pre');
+        slicePre.className = 'fetch-meta';
+        slicePre.style.cssText = 'white-space: pre; overflow: auto; margin: 0.5rem 0.75rem; padding: 0.65rem; background: #16181d; border: 1px solid #2b2f3a; border-radius: 4px; max-height: 280px;';
+        slicePre.textContent = buildFilteredSurfaceCode(slice, filteredStmts) || '// No matching attacker-affected statements';
+        container.appendChild(slicePre);
+        return;
+      }
+
+      if (filteredFns.length > 0) {
+        var fnHdr = document.createElement('div');
+        fnHdr.className = 'row-sub';
+        fnHdr.style.padding = '0.35rem 0.75rem 0.1rem';
+        fnHdr.style.fontWeight = '600';
+        fnHdr.textContent = 'Affected Functions (' + filteredFns.length + ')';
+        container.appendChild(fnHdr);
+        for (var fi = 0; fi < filteredFns.length; fi++) {
+          var fnItem = filteredFns[fi];
+          var fnRow = document.createElement('div');
+          fnRow.className = 'row';
+          var fnHead = document.createElement('div');
+          fnHead.className = 'row-head';
+          var depTag = document.createElement('span');
+          depTag.className = 'severity ' + (fnItem.sinkFlowIds && fnItem.sinkFlowIds.length ? 'high' : (fnItem.dependence === 'control' ? 'low' : 'medium'));
+          depTag.textContent = fnItem.dependence;
+          fnHead.appendChild(depTag);
+          var fnNameEl = document.createElement('span');
+          fnNameEl.className = 'rejected-reason';
+          fnNameEl.textContent = fnItem.name ? ('fn ' + fnItem.name + '()') : '<anonymous fn>';
+          fnHead.appendChild(fnNameEl);
+          var srcTag = document.createElement('span');
+          srcTag.className = 'row-sub';
+          srcTag.style.marginTop = '0';
+          srcTag.textContent = '[' + (fnItem.sources || []).join(', ') + '] · ' + fnItem.statementCount + ' stmt(s)';
+          fnHead.appendChild(srcTag);
+          if (fnItem.location && fnItem.location.file) {
+            var fnLoc = document.createElement('span');
+            fnLoc.className = 'row-loc';
+            fnLoc.textContent = fnItem.location.file + (fnItem.location.line ? ':' + fnItem.location.line : '');
+            fnHead.appendChild(fnLoc);
+          }
+          fnRow.appendChild(fnHead);
+          if (fnItem.snippet) {
+            var fnSnip = document.createElement('div');
+            fnSnip.className = 'fetch-meta';
+            fnSnip.textContent = fnItem.snippet;
+            fnRow.appendChild(fnSnip);
+          }
+          (function (item) {
+            fnRow.addEventListener('click', function () {
+              if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
+                selectFile(item.location.file, 'input');
+                if (item.location.line) editor.revealLineInCenter(item.location.line);
+              }
+            });
+          })(fnItem);
+          container.appendChild(fnRow);
+        }
+      }
+
+      var stHdr = document.createElement('div');
+      stHdr.className = 'row-sub';
+      stHdr.style.padding = '0.35rem 0.75rem 0.1rem';
+      stHdr.style.fontWeight = '600';
+      stHdr.textContent = 'Affected Statements (' + filteredStmts.length + ')';
+      container.appendChild(stHdr);
+
+      for (var si = 0; si < filteredStmts.length; si++) {
+        var st = filteredStmts[si];
+        var stRow = document.createElement('div');
+        stRow.className = 'row';
+        var stHead = document.createElement('div');
+        stHead.className = 'row-head';
+        var stDep = document.createElement('span');
+        stDep.className = 'severity ' + (st.hasSink ? 'critical' : (st.hasEscape ? 'high' : (st.dependence === 'control' ? 'low' : 'medium')));
+        stDep.textContent = st.hasSink ? 'sink' : (st.hasEscape ? 'escape' : st.dependence);
+        stHead.appendChild(stDep);
+        var stSrc = document.createElement('span');
+        stSrc.className = 'rejected-reason';
+        stSrc.textContent = (st.sources || []).join(', ');
+        stHead.appendChild(stSrc);
+        if (st.functionName) {
+          var inFn = document.createElement('span');
+          inFn.className = 'row-sub';
+          inFn.style.marginTop = '0';
+          inFn.textContent = 'in ' + st.functionName + '()';
+          stHead.appendChild(inFn);
+        }
+        if (st.location && st.location.file) {
+          var stLoc = document.createElement('span');
+          stLoc.className = 'row-loc';
+          stLoc.textContent = st.location.file + (st.location.line ? ':' + st.location.line : '');
+          stHead.appendChild(stLoc);
+        }
+        stRow.appendChild(stHead);
+        if (st.snippet) {
+          var stSnip = document.createElement('div');
+          stSnip.className = 'fetch-meta';
+          stSnip.textContent = st.snippet;
+          stRow.appendChild(stSnip);
+        }
+        (function (item) {
+          stRow.addEventListener('click', function () {
+            if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
+              selectFile(item.location.file, 'input');
+              if (item.location.line) editor.revealLineInCenter(item.location.line);
+            }
+          });
+        })(st);
+        container.appendChild(stRow);
+      }
+    }
+
+    function buildFilteredSurfaceCode(slice, filteredStmts) {
+      if (activeSurfaceSourceFilter === 'all' && surfaceIncludeControl && typeof slice.code === 'string') {
+        return slice.code;
+      }
+      var byFile = Object.create(null);
+      for (var i = 0; i < filteredStmts.length; i++) {
+        var st = filteredStmts[i];
+        var f = st.file || '<unknown>';
+        if (!byFile[f]) byFile[f] = [];
+        byFile[f].push(st);
+      }
+      var files = Object.keys(byFile).sort();
+      var sections = [];
+      for (var fi = 0; fi < files.length; fi++) {
+        var fname = files[fi];
+        var items = byFile[fname];
+        var chunks = [];
+        for (var ji = 0; ji < items.length; ji++) {
+          var it = items[ji];
+          var l0 = it.location ? it.location.line : 0;
+          var l1 = it.location && it.location.endLine ? it.location.endLine : l0;
+          chunks.push('// line ' + (l0 === l1 ? l0 : (l0 + '-' + l1)) + ' [' + it.dependence + ': ' + (it.sources || []).join(', ') + ']\n' + (it.code || it.snippet || ''));
+        }
+        sections.push('// === ' + fname + ' ===\n' + chunks.join('\n\n'));
+      }
+      return sections.join('\n\n');
     }
 
     // --- Rejected assumptions panel -------------------------------------

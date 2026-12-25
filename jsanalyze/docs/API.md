@@ -363,6 +363,17 @@ type Trace = {
   // (site, role, argument index). See `query.taintEscapes`.
   taintEscapes: TaintEscape[];
 
+  // Instruction-level data-flow and CFG post-dominator control-flow sites
+  // reached by attacker-controlled taint labels. Consumed directly by
+  // `query.attackerSlice(trace, options?)`.
+  taintSites: ReadonlyArray<{
+    fnId: string;
+    op: string;
+    kind: 'data' | 'control' | 'both';
+    labels: readonly string[];
+    location: Location;
+  }>;
+
   // Assumptions that were raised during the walk AND whose
   // reason code was NOT in `options.accept`. Empty when the
   // consumer didn't pass an accept set or when every raised
@@ -1276,12 +1287,85 @@ type DeadCodeReport = {
 };
 ```
 
+## Core Query: Attacker-Affected Code Slicing (`api.query.attackerSlice`)
+
+Forward attacker-affected code slicing lives directly in shared core (`src/attacker-slice.js`, re-exported on `api.query`), reading `trace.units`, `trace.taintSites` (instruction-level data-flow + exact CFG post-dominator control-flow sites recorded during the worklist walk), `trace.taintFlows`, `trace.taintEscapes`, and `trace.assumptions`:
+
+```ts
+query.attackerSlice(trace, options?) → AttackerSliceReport
+
+type AttackerSliceOptions = {
+  sources?: string[];            // optional allowlist of attacker source labels (e.g. ['url', 'postMessage'])
+  files?: string[];              // optional allowlist of file paths
+  includeExternal?: boolean;     // default true (include fetched external scripts / node_modules)
+  includeHandlers?: boolean;     // default true (include inline HTML on* event handlers)
+  includeControlFlow?: boolean;  // default true (set false for data-flow-only slice)
+  contextLines?: number;         // default 0 (extra surrounding source lines per range)
+};
+
+type AttackerSliceReport = {
+  functions: Array<{
+    name: string | null;
+    file: string;
+    isExternal: boolean;
+    dependence: 'data' | 'control' | 'both';
+    sources: string[];
+    statementCount: number;
+    sinkFlowIds: number[];
+    escapeIds: number[];
+    location: { file, line, col, endLine, endCol, pos, endPos };
+    snippet: string;
+    code: string;
+  }>;
+  statements: Array<{
+    file: string;
+    functionName: string | null;
+    isExternal: boolean;
+    dependence: 'data' | 'control' | 'both';
+    sources: string[];
+    hasSink: boolean;
+    hasEscape: boolean;
+    sinkFlowIds: number[];
+    escapeIds: number[];
+    location: { file, line, col, endLine, endCol, pos, endPos };
+    snippet: string;
+    code: string;
+  }>;
+  files: Array<{
+    file: string;
+    isExternal: boolean;
+    totalLines: number;
+    affectedLines: number;
+    ratio: number;
+    sources: string[];
+    functionCount: number;
+    statementCount: number;
+    sinkCount: number;
+    escapeCount: number;
+    ranges: Array<{ startLine: number; endLine: number; code: string }>;
+    code: string;
+  }>;
+  code: string;                  // combined extracted source slice across affected files
+  sources: string[];             // sorted attacker source labels present in the slice
+  soundness: {
+    provablyComplete: boolean;
+    partial: boolean;
+    blockingAssumptions: Assumption[];
+    blockingReasonCounts: Record<string, number>;
+  };
+  summary: {
+    totalFiles, affectedFiles, totalLines, affectedLines, reductionRatio,
+    functions, statements, dataOnly, controlOnly, both, sinks, escapes, sources
+  };
+};
+```
+
 ## Security Namespace (`api.security` / `jsanalyze/security`)
 
 All security consumers import only the public core API (`jsanalyze/core`) and accept either raw input (`string | FileMap`) or an already-computed `Trace` directly:
 
-- `security.audit(inputOrTrace, options?) → Promise<AuditReport>` — runs `analyze()` once (or reuses a `Trace`) and projects `taint`, `deadCode`, `csp`, `fetches`, and optionally `converted` (`{ convert: true }`) with per-pass fault isolation (`partial`, `warnings`). Opt out of individual passes with `{ taint: false, deadCode: false, csp: false, fetches: false }`.
-- `security.taintReport.analyze(inputOrTrace, options?)` — taint report + Z3 PoC synthesis + `report.deadCode` (from `query.deadCode`; disable via `{ deadCode: false }`).
+- `security.audit(inputOrTrace, options?) → Promise<AuditReport>` — runs `analyze()` once (or reuses a `Trace`) and projects `taint`, `deadCode`, `attackerSlice`, `csp`, `fetches`, and optionally `converted` (`{ convert: true }`) with per-pass fault isolation (`partial`, `warnings`). Opt out of individual passes with `{ taint: false, deadCode: false, attackerSlice: false, csp: false, fetches: false }`.
+- `security.taintReport.analyze(inputOrTrace, options?)` — taint report + Z3 PoC synthesis + `report.deadCode` (from `query.deadCode`; disable via `{ deadCode: false }`) + `report.attackerSlice` (from `query.attackerSlice`; disable via `{ attackerSlice: false }`).
 - `security.cspDerive.derive(inputOrTrace, options?)` (async) / `security.cspDerive.fromTrace(trace, options?)` (sync) — minimal Content-Security-Policy with taint-derived warnings.
 - `security.fetchTrace.trace(inputOrTrace, options?)` (async) / `security.fetchTrace.fromTrace(trace, options?)` (sync) — network request endpoint discovery.
 - `security.domConvert.convertProject(filesOrTrace, options?)` / `convertProjectDetailed(filesOrTrace, options?)` — safe DOM / CSP source-to-source rewriter (allowlist runtime fragment helper).

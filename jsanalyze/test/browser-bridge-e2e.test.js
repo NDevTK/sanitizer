@@ -335,6 +335,9 @@ const tests = [
       assert(res.deadCode && res.deadCode.unreachableFunctions.length === 1 &&
         res.deadCode.unreachableFunctions[0].name === 'neverCalled',
         '__runAllConsumers must include deadCode report from shared trace');
+      assert(res.attackerSlice && res.attackerSlice.statements.length >= 1 &&
+        res.attackerSlice.code.includes('eval(location.hash)'),
+        '__runAllConsumers must include attackerSlice report from shared trace');
     },
   },
 

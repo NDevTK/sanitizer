@@ -147,6 +147,13 @@ const {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
 } = require('./worklist/loop-exit-narrow.js');
+const {
+  hasLabels,
+  recordInstrTaintSite,
+  recordTerminatorTaintSite,
+  stampBlockControlTaint,
+  computeControlDependentBlocks,
+} = require('./taint-sites.js');
 
 function valueHasUntaggedOpaque(val) {
   if (!val || val.kind === D.V.BOTTOM) return false;
@@ -321,7 +328,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
 // through all 5 layers in order, stopping at the first layer that can decide.
-async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
+async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit, onTaintedBranchSplit) {
   const varPath = state.path;
   const rawCond = term.cond ? D.overlayGet(state.regs, term.cond) : undefined;
   const cond = rawCond || D.bottom();
@@ -487,7 +494,10 @@ async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, 
     }
   }
   recordBranchProbe(!trueDead, !falseDead);
-  if (!trueDead && !falseDead && onBranchSplit) onBranchSplit();
+  if (!trueDead && !falseDead) {
+    if (onBranchSplit) onBranchSplit();
+    if (onTaintedBranchSplit && hasLabels(cond)) onTaintedBranchSplit(cond.labels);
+  }
   if (!trueDead) {
     enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
   }
@@ -510,6 +520,37 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   let latestState = initialState;
   let done = false;
   let finalResult = null;
+  const entryCtrlLabels = (ctx && ctx.step && ctx.step.activeCtrlTaintLabels && ctx.step.activeCtrlTaintLabels.size > 0)
+    ? new Set(ctx.step.activeCtrlTaintLabels)
+    : null;
+  const fnCtrlTaint = new Map();
+  const getBlockCtrlLabels = (bid) => {
+    const local = fnCtrlTaint.get(bid);
+    if (!entryCtrlLabels) return local || null;
+    if (!local) return entryCtrlLabels;
+    const merged = new Set(entryCtrlLabels);
+    for (const l of local) merged.add(l);
+    return merged;
+  };
+  const markTaintedCtrlSplit = (bid, labels) => {
+    if (!labels || labels.size === 0 || (ctx && ctx.taintEnabled === false)) return;
+    const depBlocks = computeControlDependentBlocks(cfg, bid);
+    for (let i = 0; i < depBlocks.length; i++) {
+      const dbid = depBlocks[i];
+      let set = fnCtrlTaint.get(dbid);
+      if (!set) {
+        set = new Set();
+        fnCtrlTaint.set(dbid, set);
+      }
+      let added = false;
+      for (const l of labels) {
+        if (!set.has(l)) { set.add(l); added = true; }
+      }
+      if (added && blockVariants.has(dbid)) {
+        stampBlockControlTaint(ctx, module, fn, dbid, labels);
+      }
+    }
+  };
 
   // Per-block in-state: each block holds a list of variants
   // merged from its predecessors. Equivalent shapes collapse;
@@ -1782,7 +1823,10 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         const resumeNextActive = resumed ? resumed.nextActive : null;
         const resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
         const prevCallSplitStates = ctx.step.callSplitStates;
+        const prevCtrlTaint = ctx.step.activeCtrlTaintLabels;
+        const blockCtrlLabels = getBlockCtrlLabels(blockId);
         ctx.step.callSplitStates = null;
+        ctx.step.activeCtrlTaintLabels = blockCtrlLabels;
         let blockSuspended = false;
         try {
           if (!resumed) activeStates[0].state = D.unfreezeState(activeStates[0].state);
@@ -2169,6 +2213,15 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           ctx.step.preservedOpaqueDynKey = null;
           const splits = ctx.step.callSplitStates;
           ctx.step.callSplitStates = null;
+          if (ctx.taintEnabled !== false) {
+            if (splits && splits.length >= 2) {
+              for (let si = 0; si < splits.length; si++) {
+                recordInstrTaintSite(ctx, module, fn.id, blockId, splits[si], instr, blockCtrlLabels);
+              }
+            } else {
+              recordInstrTaintSite(ctx, module, fn.id, blockId, curState, instr, blockCtrlLabels);
+            }
+          }
           if (ctx.profiler && instr.dest != null) {
             const checkOriginState = (st) => {
               if (!st) return;
@@ -2401,6 +2454,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       ctx.frame.activeForInKey = prevForInKey;
       ctx.step.instrThrew = false;
       ctx.step.callSplitStates = prevCallSplitStates;
+      ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
     }
 
     if (blockSuspended) continue;
@@ -2438,6 +2492,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     if (liveOut.length >= 2) disableConcreteLoopsForBlock(blockId);
     for (let li = 0; li < liveOut.length; li++) {
       const outState = liveOut[li];
+      if (ctx.taintEnabled !== false) {
+        recordTerminatorTaintSite(ctx, module, fn.id, blockId, outState, term, blockCtrlLabels);
+      }
       switch (term.op) {
         case OP.JUMP: {
           enqueue(term.target, outState, blockId);
@@ -2446,7 +2503,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         case OP.BRANCH: {
           await handleBranchTerminator(
             module, fn, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
-            () => disableConcreteLoopsForBlock(blockId)
+            () => disableConcreteLoopsForBlock(blockId),
+            (condLabels) => markTaintedCtrlSplit(blockId, condLabels)
           );
           break;
         }
@@ -2457,8 +2515,13 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           break;
         }
         case OP.SWITCH: {
-          if ((term.cases ? term.cases.length : 0) + (term.default ? 1 : 0) >= 2) {
+          const branchCount = (term.cases ? term.cases.length : 0) + (term.default ? 1 : 0);
+          if (branchCount >= 2) {
             disableConcreteLoopsForBlock(blockId);
+            if (ctx.taintEnabled !== false && term.discriminant != null) {
+              const discVal = D.getReg(outState, term.discriminant);
+              if (hasLabels(discVal)) markTaintedCtrlSplit(blockId, discVal.labels);
+            }
           }
           for (const c of term.cases) enqueue(c.target, outState, blockId);
           if (term.default) enqueue(term.default, outState, blockId);

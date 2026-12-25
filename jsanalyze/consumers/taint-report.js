@@ -1809,6 +1809,14 @@ async function analyzeReport(inputOrTrace, options) {
     deadCode = query.deadCode(enrichedTrace, dcOpts);
   }
 
+  let attackerSlice = null;
+  if (options.attackerSlice !== false) {
+    const asOpts = (options.attackerSlice && typeof options.attackerSlice === 'object')
+      ? options.attackerSlice
+      : undefined;
+    attackerSlice = query.attackerSlice(enrichedTrace, asOpts);
+  }
+
   const counts = {
     total:    flows.length,
     critical: (bySeverity.critical || []).length,
@@ -1818,6 +1826,7 @@ async function analyzeReport(inputOrTrace, options) {
     refuted:  refuted.length,
     escapes:  escapes.length,
     deadCode: deadCode ? deadCode.summary.total : 0,
+    attackSurface: attackerSlice ? attackerSlice.summary.statements : 0,
   };
 
   return {
@@ -1826,6 +1835,7 @@ async function analyzeReport(inputOrTrace, options) {
     refuted,
     escapes,
     deadCode,
+    attackerSlice,
     grouped: { bySource, bySink, bySeverity, byFile },
     counts,
     partial:  enrichedTrace.partial,
@@ -1846,7 +1856,8 @@ function render(report, opts) {
     (c.low      ? '  ' + c.low      + ' low'      : '') +
     (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : '') +
     (c.escapes  ? '  [' + c.escapes + ' taint escape(s) into unanalysed code]' : '') +
-    (c.deadCode ? '  [' + c.deadCode + ' dead-code finding(s)]' : ''));
+    (c.deadCode ? '  [' + c.deadCode + ' dead-code finding(s)]' : '') +
+    (c.attackSurface ? '  [' + c.attackSurface + ' attacker-affected stmt(s)]' : ''));
   if (report.partial) lines.push('  partial trace — analysis incomplete');
   if (report.warnings && report.warnings.length) {
     for (const w of report.warnings) {

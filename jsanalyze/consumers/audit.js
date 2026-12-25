@@ -53,15 +53,33 @@ async function audit(inputOrTrace, options) {
     }
   }
 
+  let attackerSlice = null;
+  if (options.attackerSlice !== false) {
+    try {
+      const asOpts = (options.attackerSlice && typeof options.attackerSlice === 'object')
+        ? options.attackerSlice
+        : undefined;
+      attackerSlice = query.attackerSlice(baseTrace, asOpts);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      partial = true;
+      recordError(warnings, 'attackerSlice', err);
+    }
+  }
+
   let taint = null;
   if (options.taint !== false) {
     try {
-      const trOpts = Object.assign({}, options, { deadCode: false, includeTrace: true });
+      const trOpts = Object.assign({}, options, { deadCode: false, attackerSlice: false, includeTrace: true });
       taint = await trMod.analyze(baseTrace, trOpts);
       if (taint && taint.trace) enrichedTrace = taint.trace;
       if (taint && deadCode !== null) {
         taint.deadCode = deadCode;
         if (taint.counts) taint.counts.deadCode = deadCode.summary.total;
+      }
+      if (taint && attackerSlice !== null) {
+        taint.attackerSlice = attackerSlice;
+        if (taint.counts) taint.counts.attackSurface = attackerSlice.summary.statements;
       }
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
@@ -113,6 +131,7 @@ async function audit(inputOrTrace, options) {
     trace: enrichedTrace,
     taint,
     deadCode,
+    attackerSlice,
     csp,
     fetches,
     converted,

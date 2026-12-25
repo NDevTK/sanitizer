@@ -573,11 +573,13 @@ function probes(trace, filter) {
 }
 
 const { deadCode, DEAD_CODE_BLOCKING_REASONS } = require('./dead-code.js');
+const { attackerSlice } = require('./attacker-slice.js');
 
 module.exports = Object.freeze({
   calls, effects, taintFlows, taintEscapes, innerHtmlAssignments, domMutations, stringLiterals,
   valueSetOf, callGraph, assumptions, reachability, pathTo, probes,
   asConcrete, enumerate, typeName, serializeTrace,
   deadCode, DEAD_CODE_BLOCKING_REASONS,
+  attackerSlice,
   value: valueView,
 });

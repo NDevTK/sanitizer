@@ -280,6 +280,7 @@ function createInitialTrace(files, activeSolver) {
     // findings: places where a real flow may continue unseen. Each
     // entry names the soundness assumption raised at the same site.
     taintEscapes: [],
+    taintSites: [],
     innerHtmlAssignments: [],
     // Every syntactic innerHTML / outerHTML write the
     // worklist actually executed, DOM-typed receiver or

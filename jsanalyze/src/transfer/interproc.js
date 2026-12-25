@@ -13,6 +13,7 @@ const { REASONS } = require('../assumptions.js');
 const TDB = require('../typedb.js');
 const { effectSummaryOf } = require('./effects.js');
 const { getFunctionById } = require('./primitives.js');
+const { addFnCtrlTaint, recordFnCallEdge } = require('../taint-sites.js');
 const { checkBudget, profilerRecordRecNonCutoff, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 const {
   computeStaticUsedParams,
@@ -283,6 +284,10 @@ function createInterproc(deps) {
   // expanded `effectiveArgs`, returning `{ state, value }`.
   async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
+    recordFnCallEdge(ctx, ctx.step.currentFnId, calleeFn.id);
+    if (ctx.step.activeCtrlTaintLabels) {
+      addFnCtrlTaint(ctx, calleeFn.id, ctx.step.activeCtrlTaintLabels);
+    }
     const parentCalledFns = ctx.frame.calleeCalledFns || null;
     const parentRootHeapUsedFns = ctx.frame.ancRootHeapUsedFns || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);

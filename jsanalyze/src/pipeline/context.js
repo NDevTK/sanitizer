@@ -1261,6 +1261,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     resumeCallIn: null,
     resumeCallOut: null,
     callbackProgress: null,
+    taintSites: new Map(),
+    ctrlTaintedFns: new Map(),
+    fnCallees: new Map(),
   });
 
   // Sealed transient per-instruction / re-entrancy / cancellation step slots
@@ -1274,6 +1277,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     instrSliced: false,
     callSplitStates: null,
     stateAssumptionIds: null,
+    activeCtrlTaintLabels: null,
     inCustomIter: false,
     inToPrimitive: false,
     currentGeneratorNextArg: null,

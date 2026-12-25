@@ -2152,6 +2152,635 @@ module.exports = Object.freeze({
 
   };
 
+  __modules["src/attacker-slice.js"] = function (module, exports, require, __id) {
+// attacker-slice.js — Forward attacker-affected code slicing over Trace.
+//
+// Core module exposed on `api.query.attackerSlice(trace, options?)`. Consumes
+// the engine's pre-normalized `trace.units` together with `trace.taintSites`,
+// `trace.taintFlows`, `trace.taintEscapes`, `trace.assumptions`, and
+// `ast-scope.js` to extract every function, statement, line range, and
+// readable source slice reachable from attacker-controlled sources (both
+// data-flow and CFG post-dominator control-flow dependence).
+//
+// Zero HTML/multi-file/external duplication, strictly iterative, zero catch
+// clauses (uses `tryParse`).
+
+'use strict';
+
+const { tryParse } = require('./parse.js');
+const AST = require('./ast-scope.js');
+const {
+  cmpPos,
+  lowerBoundPoint,
+  upperBoundPoint,
+  nodeLocation,
+  snippetForNode,
+  inferFunctionName,
+  computeSoundness,
+  resolveUnitsFromTrace,
+} = require('./unit-ast-helpers.js');
+
+const LEAF_STATEMENT_TYPES = new Set([
+  'ExpressionStatement',
+  'VariableDeclaration',
+  'ReturnStatement',
+  'ThrowStatement',
+  'BreakStatement',
+  'ContinueStatement',
+  'DebuggerStatement',
+  'ImportDeclaration',
+  'ExportNamedDeclaration',
+  'ExportDefaultDeclaration',
+  'ExportAllDeclaration',
+  'ClassDeclaration',
+  'FunctionDeclaration',
+  'MethodDefinition',
+  'PropertyDefinition',
+]);
+
+const COMPOUND_STATEMENT_TYPES = new Set([
+  'IfStatement',
+  'SwitchStatement',
+  'WhileStatement',
+  'DoWhileStatement',
+  'ForStatement',
+  'ForInStatement',
+  'ForOfStatement',
+  'TryStatement',
+  'WithStatement',
+  'LabeledStatement',
+  'SwitchCase',
+]);
+
+function normalizeOptions(options) {
+  if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+    throw new TypeError('query.attackerSlice: options must be a plain object');
+  }
+  const o = options || {};
+  let sources = null;
+  if (o.sources !== undefined && o.sources !== null) {
+    if (!Array.isArray(o.sources) || !o.sources.every(s => typeof s === 'string')) {
+      throw new TypeError('query.attackerSlice: options.sources must be an array of strings');
+    }
+    sources = new Set(o.sources);
+  }
+  let files = null;
+  if (o.files !== undefined && o.files !== null) {
+    if (!Array.isArray(o.files) || !o.files.every(f => typeof f === 'string')) {
+      throw new TypeError('query.attackerSlice: options.files must be an array of strings');
+    }
+    files = new Set(o.files);
+  }
+  let contextLines = 0;
+  if (o.contextLines !== undefined) {
+    if (typeof o.contextLines !== 'number' || !Number.isInteger(o.contextLines) || o.contextLines < 0) {
+      throw new TypeError('query.attackerSlice: options.contextLines must be a non-negative integer');
+    }
+    contextLines = o.contextLines;
+  }
+  return {
+    sources,
+    files,
+    includeExternal: o.includeExternal !== false,
+    includeHandlers: o.includeHandlers !== false,
+    includeControlFlow: o.includeControlFlow !== false,
+    contextLines,
+  };
+}
+
+function dependenceLabel(hasData, hasControl) {
+  if (hasData && hasControl) return 'both';
+  return hasData ? 'data' : 'control';
+}
+
+function indexTraceTaintPoints(trace, opts) {
+  const byFile = new Map();
+  const addPoint = (loc, hasData, hasControl, labels, sinkFlowId, escapeId) => {
+    if (!loc || !loc.file || typeof loc.line !== 'number' || loc.line <= 0) return;
+    if (opts.files && !opts.files.has(loc.file)) return;
+    const matched = [];
+    for (let i = 0; i < labels.length; i++) {
+      const lbl = labels[i];
+      if (!lbl) continue;
+      if (opts.sources && !opts.sources.has(lbl)) continue;
+      matched.push(lbl);
+    }
+    if (matched.length === 0) return;
+    let fileMap = byFile.get(loc.file);
+    if (!fileMap) {
+      fileMap = new Map();
+      byFile.set(loc.file, fileMap);
+    }
+    const col = typeof loc.col === 'number' ? loc.col : 0;
+    const key = loc.line + ':' + col;
+    let pt = fileMap.get(key);
+    if (!pt) {
+      pt = {
+        line: loc.line,
+        col,
+        hasData: !!hasData,
+        hasControl: !!hasControl,
+        labels: new Set(matched),
+        sinkFlowIds: new Set(),
+        escapeIds: new Set(),
+      };
+      fileMap.set(key, pt);
+    } else {
+      if (hasData) pt.hasData = true;
+      if (hasControl) pt.hasControl = true;
+      for (let i = 0; i < matched.length; i++) pt.labels.add(matched[i]);
+    }
+    if (sinkFlowId != null) pt.sinkFlowIds.add(sinkFlowId);
+    if (escapeId != null) pt.escapeIds.add(escapeId);
+  };
+
+  const sites = (trace && Array.isArray(trace.taintSites)) ? trace.taintSites : [];
+  for (let i = 0; i < sites.length; i++) {
+    const s = sites[i];
+    if (!s || !s.location || !Array.isArray(s.labels) || s.labels.length === 0) continue;
+    const hasData = s.kind === 'data' || s.kind === 'both';
+    const hasControl = opts.includeControlFlow && (s.kind === 'control' || s.kind === 'both');
+    if (!hasData && !hasControl) continue;
+    addPoint(s.location, hasData, hasControl, s.labels, null, null);
+  }
+
+  const flows = (trace && Array.isArray(trace.taintFlows)) ? trace.taintFlows : [];
+  for (let i = 0; i < flows.length; i++) {
+    const f = flows[i];
+    if (!f) continue;
+    const flowLabels = [];
+    if (Array.isArray(f.source)) {
+      for (let j = 0; j < f.source.length; j++) {
+        const src = f.source[j];
+        if (!src || !src.label) continue;
+        flowLabels.push(src.label);
+        if (src.location) addPoint(src.location, true, false, [src.label], null, null);
+      }
+    }
+    if (f.sink && f.sink.location && flowLabels.length > 0) {
+      addPoint(f.sink.location, true, false, flowLabels, f.id, null);
+    }
+  }
+
+  const escapes = (trace && Array.isArray(trace.taintEscapes)) ? trace.taintEscapes : [];
+  for (let i = 0; i < escapes.length; i++) {
+    const e = escapes[i];
+    if (!e || !e.site) continue;
+    const escLabels = [];
+    if (Array.isArray(e.source)) {
+      for (let j = 0; j < e.source.length; j++) {
+        const src = e.source[j];
+        if (src && src.label) escLabels.push(src.label);
+      }
+    }
+    if (escLabels.length > 0) {
+      addPoint(e.site, true, false, escLabels, null, e.id);
+    }
+  }
+
+  return byFile;
+}
+
+function headerEndLineForCompound(stmt) {
+  if (!stmt || !stmt.loc || !stmt.loc.start) return 0;
+  const startLine = stmt.loc.start.line;
+  const pickEnd = (n) => (n && n.loc && n.loc.end && n.loc.end.line >= startLine) ? n.loc.end.line : startLine;
+  if (stmt.type === 'IfStatement' || stmt.type === 'WhileStatement') return pickEnd(stmt.test);
+  if (stmt.type === 'SwitchStatement') return pickEnd(stmt.discriminant);
+  if (stmt.type === 'SwitchCase') return stmt.test ? pickEnd(stmt.test) : startLine;
+  if (stmt.type === 'ForStatement') return Math.max(pickEnd(stmt.init), pickEnd(stmt.test), pickEnd(stmt.update));
+  if (stmt.type === 'ForInStatement' || stmt.type === 'ForOfStatement') return Math.max(pickEnd(stmt.left), pickEnd(stmt.right));
+  if (stmt.type === 'WithStatement') return pickEnd(stmt.object);
+  return startLine;
+}
+
+function sliceLines(lines, startLine, endLine) {
+  const s = Math.max(1, startLine);
+  const e = Math.min(lines.length, Math.max(s, endLine));
+  return lines.slice(s - 1, e).join('\n');
+}
+
+function mergeLineSpans(spans, maxLine, contextLines) {
+  if (spans.length === 0) return [];
+  const expanded = spans.map((sp) => ({
+    startLine: Math.max(1, sp.startLine - contextLines),
+    endLine: Math.min(maxLine, sp.endLine + contextLines),
+  }));
+  expanded.sort((a, b) => (a.startLine - b.startLine) || (a.endLine - b.endLine));
+  const merged = [expanded[0]];
+  for (let i = 1; i < expanded.length; i++) {
+    const cur = expanded[i];
+    const last = merged[merged.length - 1];
+    if (cur.startLine <= last.endLine + 1) {
+      if (cur.endLine > last.endLine) last.endLine = cur.endLine;
+    } else {
+      merged.push({ startLine: cur.startLine, endLine: cur.endLine });
+    }
+  }
+  return merged;
+}
+
+function findEnclosingStatementAndFn(node, scopeInfo) {
+  let stmtNode = null;
+  let stmtIsCompoundHeader = false;
+  let fnNode = null;
+  let cur = node;
+  let prevChild = null;
+  let prevKey = null;
+  let crossedFnBody = false;
+
+  while (cur) {
+    if (!stmtNode && !crossedFnBody) {
+      if (LEAF_STATEMENT_TYPES.has(cur.type)) {
+        // Avoid collapsing an entire FunctionDeclaration or ClassDeclaration when
+        // the point came from inside a statement/method inside its body.
+        if ((cur.type === 'FunctionDeclaration' || cur.type === 'ClassDeclaration') &&
+            prevKey === 'body') {
+          // Skip — keep walking to find enclosing function only.
+        } else {
+          stmtNode = cur;
+        }
+      } else if (COMPOUND_STATEMENT_TYPES.has(cur.type)) {
+        // Only treat a compound control statement as the matched statement if
+        // the point sits in its header (e.g. `if (cond)`, `switch (x)`, `for (...)`).
+        const inBodyChild =
+          prevKey === 'body' || prevKey === 'consequent' || prevKey === 'alternate' ||
+          prevKey === 'block' || prevKey === 'handler' || prevKey === 'finalizer' ||
+          prevKey === 'cases';
+        if (!inBodyChild) {
+          stmtNode = cur;
+          stmtIsCompoundHeader = true;
+        }
+      }
+    }
+    if (!fnNode && AST.isFunctionNode(cur)) {
+      if (prevChild === null || prevKey === 'body' || prevKey === 'params') {
+        fnNode = cur;
+      }
+    }
+    const link = scopeInfo.link(cur);
+    if (!link || !link.parent) break;
+    if (AST.isFunctionNode(link.parent) && link.key === 'body') {
+      crossedFnBody = true;
+    }
+    prevChild = cur;
+    prevKey = link.key;
+    cur = link.parent;
+  }
+  return { stmtNode, stmtIsCompoundHeader, fnNode };
+}
+
+function analyzeUnitForSlice(unit, filePointMap, opts) {
+  const source = unit.source || '';
+  const lines = source.length > 0 ? source.split(/\r?\n/) : [];
+  const totalLines = lines.length;
+  if (!filePointMap || filePointMap.size === 0 || source.trim().length === 0) {
+    return { totalLines, functions: [], statements: [], lineSpans: [], sources: new Set(), sinkFlowIds: new Set(), escapeIds: new Set() };
+  }
+  const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
+  const tree = tryParse(source, unit.file, parseOpts);
+  if (!tree || !tree.loc || !tree.loc.start || !tree.loc.end) {
+    return { totalLines, functions: [], statements: [], lineSpans: [], sources: new Set(), sinkFlowIds: new Set(), escapeIds: new Set() };
+  }
+  const scopeInfo = AST.analyzeScopes(tree);
+  const points = Array.from(filePointMap.values());
+  points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
+
+  const stmtMap = new Map();
+  const fnMap = new Map();
+  const unitSources = new Set();
+  const unitSinkFlowIds = new Set();
+  const unitEscapeIds = new Set();
+
+  const recordMatch = (node, pt) => {
+    const { stmtNode, stmtIsCompoundHeader, fnNode } = findEnclosingStatementAndFn(node, scopeInfo);
+    const targetStmt = stmtNode || node;
+    let sAcc = stmtMap.get(targetStmt);
+    if (!sAcc) {
+      sAcc = {
+        node: targetStmt,
+        isCompoundHeader: stmtNode ? stmtIsCompoundHeader : false,
+        fnNode,
+        hasData: false,
+        hasControl: false,
+        labels: new Set(),
+        sinkFlowIds: new Set(),
+        escapeIds: new Set(),
+      };
+      stmtMap.set(targetStmt, sAcc);
+    }
+    if (pt.hasData) sAcc.hasData = true;
+    if (pt.hasControl) sAcc.hasControl = true;
+    for (const l of pt.labels) { sAcc.labels.add(l); unitSources.add(l); }
+    for (const fid of pt.sinkFlowIds) { sAcc.sinkFlowIds.add(fid); unitSinkFlowIds.add(fid); }
+    for (const eid of pt.escapeIds) { sAcc.escapeIds.add(eid); unitEscapeIds.add(eid); }
+
+    if (fnNode) {
+      let fAcc = fnMap.get(fnNode);
+      if (!fAcc) {
+        const link = scopeInfo.link(fnNode);
+        fAcc = {
+          node: fnNode,
+          name: inferFunctionName(fnNode, link ? link.parent : null),
+          hasData: false,
+          hasControl: false,
+          labels: new Set(),
+          sinkFlowIds: new Set(),
+          escapeIds: new Set(),
+          stmtNodes: new Set(),
+        };
+        fnMap.set(fnNode, fAcc);
+      }
+      if (pt.hasData) fAcc.hasData = true;
+      if (pt.hasControl) fAcc.hasControl = true;
+      for (const l of pt.labels) fAcc.labels.add(l);
+      for (const fid of pt.sinkFlowIds) fAcc.sinkFlowIds.add(fid);
+      for (const eid of pt.escapeIds) fAcc.escapeIds.add(eid);
+      fAcc.stmtNodes.add(targetStmt);
+    }
+  };
+
+  // Iterative interval-sliced DFS claiming each taint point by its exact
+  // innermost AST node in O(N log P + P * depth) time.
+  const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
+  const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
+  if (rootLo < rootHi) {
+    const claimed = new Uint8Array(points.length);
+    const dfs = [{ node: tree, lo: rootLo, hi: rootHi, phase: 0 }];
+    while (dfs.length > 0) {
+      const fr = dfs.pop();
+      const node = fr.node;
+      if (fr.phase === 1) {
+        if (node !== tree) {
+          for (let pi = fr.lo; pi < fr.hi; pi++) {
+            if (claimed[pi]) continue;
+            claimed[pi] = 1;
+            recordMatch(node, points[pi]);
+          }
+        }
+        continue;
+      }
+      dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
+      const keys = Object.keys(node);
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const k = keys[ki];
+        if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
+        const child = node[k];
+        if (!child || typeof child !== 'object') continue;
+        if (Array.isArray(child)) {
+          for (let ci = child.length - 1; ci >= 0; ci--) {
+            const cn = child[ci];
+            if (!AST.isAstNode(cn) || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+            const cLo = lowerBoundPoint(points, fr.lo, fr.hi, cn.loc.start.line, cn.loc.start.column);
+            const cHi = upperBoundPoint(points, cLo, fr.hi, cn.loc.end.line, cn.loc.end.column);
+            if (cLo < cHi) dfs.push({ node: cn, lo: cLo, hi: cHi, phase: 0 });
+          }
+        } else if (AST.isAstNode(child) && child.loc && child.loc.start && child.loc.end) {
+          const cLo = lowerBoundPoint(points, fr.lo, fr.hi, child.loc.start.line, child.loc.start.column);
+          const cHi = upperBoundPoint(points, cLo, fr.hi, child.loc.end.line, child.loc.end.column);
+          if (cLo < cHi) dfs.push({ node: child, lo: cLo, hi: cHi, phase: 0 });
+        }
+      }
+    }
+  }
+
+  const isExternal = !!unit.isExternal;
+  const lineSpans = [];
+  const statements = [];
+  for (const sAcc of stmtMap.values()) {
+    const loc = nodeLocation(unit.file, sAcc.node);
+    const startLine = loc.line > 0 ? loc.line : 1;
+    const endLine = sAcc.isCompoundHeader
+      ? headerEndLineForCompound(sAcc.node)
+      : (loc.endLine >= startLine ? loc.endLine : startLine);
+    lineSpans.push({ startLine, endLine });
+    const fnEntry = sAcc.fnNode ? fnMap.get(sAcc.fnNode) : null;
+    statements.push(Object.freeze({
+      file: unit.file,
+      functionName: fnEntry ? fnEntry.name : null,
+      isExternal,
+      dependence: dependenceLabel(sAcc.hasData, sAcc.hasControl),
+      sources: Object.freeze(Array.from(sAcc.labels).sort()),
+      hasSink: sAcc.sinkFlowIds.size > 0,
+      hasEscape: sAcc.escapeIds.size > 0,
+      sinkFlowIds: Object.freeze(Array.from(sAcc.sinkFlowIds).sort((a, b) => a - b)),
+      escapeIds: Object.freeze(Array.from(sAcc.escapeIds).sort((a, b) => a - b)),
+      location: Object.freeze({
+        file: loc.file,
+        line: startLine,
+        col: loc.col,
+        endLine,
+        endCol: loc.endCol,
+        pos: loc.pos,
+        endPos: loc.endPos,
+      }),
+      snippet: snippetForNode(source, sAcc.node),
+      code: sliceLines(lines, startLine, endLine),
+    }));
+  }
+
+  const functions = [];
+  for (const fAcc of fnMap.values()) {
+    const loc = nodeLocation(unit.file, fAcc.node);
+    const startLine = loc.line > 0 ? loc.line : 1;
+    const endLine = loc.endLine >= startLine ? loc.endLine : startLine;
+    // Include each affected function's declaration header line so extracted
+    // file slices retain enclosing function signature context.
+    lineSpans.push({ startLine, endLine: startLine });
+    functions.push(Object.freeze({
+      name: fAcc.name,
+      file: unit.file,
+      isExternal,
+      dependence: dependenceLabel(fAcc.hasData, fAcc.hasControl),
+      sources: Object.freeze(Array.from(fAcc.labels).sort()),
+      statementCount: fAcc.stmtNodes.size,
+      sinkFlowIds: Object.freeze(Array.from(fAcc.sinkFlowIds).sort((a, b) => a - b)),
+      escapeIds: Object.freeze(Array.from(fAcc.escapeIds).sort((a, b) => a - b)),
+      location: loc,
+      snippet: snippetForNode(source, fAcc.node),
+      code: sliceLines(lines, startLine, endLine),
+    }));
+  }
+
+  return {
+    totalLines,
+    functions,
+    statements,
+    lineSpans,
+    sources: unitSources,
+    sinkFlowIds: unitSinkFlowIds,
+    escapeIds: unitEscapeIds,
+  };
+}
+
+function sortByLocation(a, b) {
+  if (a.location.file !== b.location.file) return a.location.file < b.location.file ? -1 : 1;
+  if (a.location.line !== b.location.line) return a.location.line - b.location.line;
+  if (a.location.col !== b.location.col) return a.location.col - b.location.col;
+  return (a.location.pos || 0) - (b.location.pos || 0);
+}
+
+function attackerSlice(trace, options) {
+  if (!trace || typeof trace !== 'object') {
+    throw new TypeError('query.attackerSlice: trace must be a Trace returned by analyze()');
+  }
+  const opts = normalizeOptions(options);
+  const soundness = computeSoundness(trace);
+  const byFilePoints = indexTraceTaintPoints(trace, opts);
+  const units = resolveUnitsFromTrace(trace, opts);
+
+  const allFunctions = [];
+  const allStatements = [];
+  const allSources = new Set();
+  const perFileAcc = new Map();
+
+  for (let i = 0; i < units.length; i++) {
+    const unit = units[i];
+    if (opts.files && !opts.files.has(unit.file)) continue;
+    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts);
+    let fAcc = perFileAcc.get(unit.file);
+    if (!fAcc) {
+      const fullSource = (trace.files && typeof trace.files[unit.file] === 'string')
+        ? trace.files[unit.file]
+        : unit.source;
+      const fullLines = fullSource && fullSource.length > 0 ? fullSource.split(/\r?\n/) : [];
+      fAcc = {
+        file: unit.file,
+        isExternal: !!unit.isExternal,
+        lines: fullLines,
+        totalLines: fullLines.length,
+        lineSpans: [],
+        sources: new Set(),
+        functionCount: 0,
+        statementCount: 0,
+        sinkFlowIds: new Set(),
+        escapeIds: new Set(),
+      };
+      perFileAcc.set(unit.file, fAcc);
+    }
+    for (let j = 0; j < res.functions.length; j++) {
+      allFunctions.push(res.functions[j]);
+      fAcc.functionCount++;
+    }
+    for (let j = 0; j < res.statements.length; j++) {
+      allStatements.push(res.statements[j]);
+      fAcc.statementCount++;
+    }
+    for (let j = 0; j < res.lineSpans.length; j++) fAcc.lineSpans.push(res.lineSpans[j]);
+    for (const l of res.sources) { fAcc.sources.add(l); allSources.add(l); }
+    for (const fid of res.sinkFlowIds) fAcc.sinkFlowIds.add(fid);
+    for (const eid of res.escapeIds) fAcc.escapeIds.add(eid);
+  }
+
+  allFunctions.sort(sortByLocation);
+  allStatements.sort(sortByLocation);
+
+  const fileEntries = [];
+  const codeSections = [];
+  let totalLinesAll = 0;
+  let affectedLinesAll = 0;
+  let affectedFilesCount = 0;
+
+  const sortedFileNames = Array.from(perFileAcc.keys()).sort();
+  for (let i = 0; i < sortedFileNames.length; i++) {
+    const fAcc = perFileAcc.get(sortedFileNames[i]);
+    totalLinesAll += fAcc.totalLines;
+    if (fAcc.lineSpans.length === 0) continue;
+    affectedFilesCount++;
+    const merged = mergeLineSpans(fAcc.lineSpans, fAcc.totalLines, opts.contextLines);
+    const ranges = [];
+    let affectedLines = 0;
+    const rangeBlocks = [];
+    for (let ri = 0; ri < merged.length; ri++) {
+      const r = merged[ri];
+      affectedLines += (r.endLine - r.startLine + 1);
+      const chunk = sliceLines(fAcc.lines, r.startLine, r.endLine);
+      ranges.push(Object.freeze({
+        startLine: r.startLine,
+        endLine: r.endLine,
+        code: chunk,
+      }));
+      rangeBlocks.push('// lines ' + r.startLine + '-' + r.endLine + '\n' + chunk);
+    }
+    affectedLinesAll += affectedLines;
+    const fileCode = rangeBlocks.join('\n\n');
+    const fileSources = Object.freeze(Array.from(fAcc.sources).sort());
+    const ratio = fAcc.totalLines > 0 ? Number((affectedLines / fAcc.totalLines).toFixed(4)) : 0;
+    fileEntries.push(Object.freeze({
+      file: fAcc.file,
+      isExternal: fAcc.isExternal,
+      totalLines: fAcc.totalLines,
+      affectedLines,
+      ratio,
+      sources: fileSources,
+      functionCount: fAcc.functionCount,
+      statementCount: fAcc.statementCount,
+      sinkCount: fAcc.sinkFlowIds.size,
+      escapeCount: fAcc.escapeIds.size,
+      ranges: Object.freeze(ranges),
+      code: fileCode,
+    }));
+    codeSections.push(
+      '// === ' + fAcc.file + ' (' + affectedLines + '/' + fAcc.totalLines +
+      ' lines | sources: ' + fileSources.join(', ') + ') ===\n' + fileCode
+    );
+  }
+
+  let dataOnly = 0;
+  let controlOnly = 0;
+  let both = 0;
+  const totalSinks = new Set();
+  const totalEscapes = new Set();
+  for (let i = 0; i < allStatements.length; i++) {
+    const st = allStatements[i];
+    if (st.dependence === 'both') both++;
+    else if (st.dependence === 'data') dataOnly++;
+    else controlOnly++;
+    for (let j = 0; j < st.sinkFlowIds.length; j++) totalSinks.add(st.sinkFlowIds[j]);
+    for (let j = 0; j < st.escapeIds.length; j++) totalEscapes.add(st.escapeIds[j]);
+  }
+
+  const sortedSources = Object.freeze(Array.from(allSources).sort());
+  const reductionRatio = totalLinesAll > 0
+    ? Number((1 - (affectedLinesAll / totalLinesAll)).toFixed(4))
+    : 0;
+
+  return Object.freeze({
+    functions: Object.freeze(allFunctions),
+    statements: Object.freeze(allStatements),
+    files: Object.freeze(fileEntries),
+    code: codeSections.join('\n\n'),
+    sources: sortedSources,
+    soundness: Object.freeze({
+      provablyComplete: soundness.provablyComplete,
+      partial: soundness.partial,
+      blockingAssumptions: soundness.blockingAssumptions,
+      blockingReasonCounts: soundness.blockingReasonCounts,
+    }),
+    summary: Object.freeze({
+      totalFiles: perFileAcc.size,
+      affectedFiles: affectedFilesCount,
+      totalLines: totalLinesAll,
+      affectedLines: affectedLinesAll,
+      reductionRatio,
+      functions: allFunctions.length,
+      statements: allStatements.length,
+      dataOnly,
+      controlOnly,
+      both,
+      sinks: totalSinks.size,
+      escapes: totalEscapes.size,
+      sources: sortedSources.length,
+    }),
+  });
+}
+
+module.exports = Object.freeze({
+  attackerSlice,
+});
+
+  };
+
   __modules["src/bounds.js"] = function (module, exports, require, __id) {
 // bounds.js — every numeric bound of the guard / sanitizer / solver
 // layer, named and documented in ONE place.
@@ -2290,101 +2919,18 @@ module.exports = Object.freeze({
 
 const { tryParse } = require('./parse.js');
 const AST = require('./ast-scope.js');
-const { REASONS } = require('./assumptions.js');
-
-// Assumptions that can cause concrete runtime execution to reach code the
-// analyzer marked unreachable (missed callees, dynamic code, unloaded external
-// modules, unmodeled syntax, stopped budgets, or unresolved SMT branches).
-const DEAD_CODE_BLOCKING_REASONS = Object.freeze([
-  REASONS.OPAQUE_CALL,
-  REASONS.CODE_FROM_DATA,
-  REASONS.EXTERNAL_MODULE,
-  REASONS.UNIMPLEMENTED,
-  REASONS.BUDGET_EXCEEDED,
-  REASONS.UNSOLVABLE_MATH,
-  REASONS.HEAP_ESCAPE,
-]);
-const BLOCKING_REASON_SET = new Set(DEAD_CODE_BLOCKING_REASONS);
-
-function cmpPos(lineA, colA, lineB, colB) {
-  if (lineA !== lineB) return lineA - lineB;
-  return colA - colB;
-}
-
-function lowerBoundPoint(points, lo, hi, line, col) {
-  let l = lo;
-  let r = hi;
-  while (l < r) {
-    const mid = (l + r) >>> 1;
-    if (cmpPos(points[mid].line, points[mid].col, line, col) < 0) l = mid + 1;
-    else r = mid;
-  }
-  return l;
-}
-
-function upperBoundPoint(points, lo, hi, line, col) {
-  let l = lo;
-  let r = hi;
-  while (l < r) {
-    const mid = (l + r) >>> 1;
-    if (cmpPos(points[mid].line, points[mid].col, line, col) <= 0) l = mid + 1;
-    else r = mid;
-  }
-  return l;
-}
-
-function locContainsNode(outer, inner) {
-  if (!outer || !inner || !outer.loc || !inner.loc) return false;
-  return cmpPos(outer.loc.start.line, outer.loc.start.column, inner.loc.start.line, inner.loc.start.column) <= 0 &&
-    cmpPos(inner.loc.end.line, inner.loc.end.column, outer.loc.end.line, outer.loc.end.column) <= 0;
-}
-
-function nodeLocation(file, node) {
-  const s = (node && node.loc && node.loc.start) || { line: 0, column: 0 };
-  const e = (node && node.loc && node.loc.end) || s;
-  return Object.freeze({
-    file,
-    line: s.line,
-    col: s.column,
-    endLine: e.line,
-    endCol: e.column,
-    pos: (node && typeof node.start === 'number') ? node.start : -1,
-    endPos: (node && typeof node.end === 'number') ? node.end : -1,
-  });
-}
-
-function snippetForNode(source, node) {
-  if (typeof source !== 'string' || !node) return '';
-  let raw = '';
-  if (typeof node.start === 'number' && typeof node.end === 'number' && node.start >= 0 && node.end >= node.start) {
-    raw = source.slice(node.start, Math.min(node.end, node.start + 140));
-  } else if (node.loc && node.loc.start) {
-    const lines = source.split('\n');
-    raw = lines[node.loc.start.line - 1] || '';
-  }
-  const firstLine = raw.split(/\r?\n/)[0].trim();
-  return firstLine.length > 100 ? firstLine.slice(0, 97) + '...' : firstLine;
-}
-
-function inferFunctionName(fnNode, parent) {
-  if (fnNode && fnNode.id && fnNode.id.name) return fnNode.id.name;
-  if (!parent) return null;
-  if (parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
-    return parent.id.name;
-  }
-  if (parent.type === 'MethodDefinition' || parent.type === 'Property' || parent.type === 'PropertyDefinition') {
-    if (parent.key && !parent.computed && parent.key.type === 'Identifier') return parent.key.name;
-    if (parent.key && parent.key.type === 'Literal') return String(parent.key.value);
-  }
-  if (parent.type === 'AssignmentExpression' && parent.right === fnNode && parent.left) {
-    if (parent.left.type === 'Identifier') return parent.left.name;
-    if (parent.left.type === 'MemberExpression') {
-      const m = AST.memberName(parent.left);
-      if (m) return m;
-    }
-  }
-  return null;
-}
+const {
+  SOUNDNESS_BLOCKING_REASONS: DEAD_CODE_BLOCKING_REASONS,
+  cmpPos,
+  lowerBoundPoint,
+  upperBoundPoint,
+  locContainsNode,
+  nodeLocation,
+  snippetForNode,
+  inferFunctionName,
+  computeSoundness,
+  resolveUnitsFromTrace,
+} = require('./unit-ast-helpers.js');
 
 // Group `trace.reachability` by file, coalescing duplicate entries at the same
 // `(line, col)` so any `'reachable'` observation wins over `'unreachable'`.
@@ -2409,68 +2955,6 @@ function indexTraceReachability(trace) {
     }
   }
   return byFile;
-}
-
-function computeSoundness(trace) {
-  const all = (trace && Array.isArray(trace.assumptions)) ? trace.assumptions : [];
-  const blocking = [];
-  const counts = Object.create(null);
-  for (let i = 0; i < all.length; i++) {
-    const a = all[i];
-    if (!a || !a.reason) continue;
-    if (BLOCKING_REASON_SET.has(a.reason)) {
-      blocking.push(a);
-      counts[a.reason] = (counts[a.reason] || 0) + 1;
-    }
-  }
-  const partial = !!(trace && trace.partial);
-  const provablyComplete = !partial && blocking.length === 0;
-  return Object.freeze({
-    provablyComplete,
-    partial,
-    blockingAssumptions: Object.freeze(blocking),
-    blockingReasonCounts: Object.freeze(counts),
-    blockingIds: Object.freeze(blocking.map(a => a.id).filter(id => id != null)),
-  });
-}
-
-// Read normalized JS units directly from `trace.units` (populated once by
-// `pipeline/prepare.js`). Falls back to `trace.files` for minimal synthetic
-// traces created without `prepareAnalysis`.
-function resolveUnitsFromTrace(trace, opts) {
-  if (trace && Array.isArray(trace.units) && trace.units.length > 0) {
-    const out = [];
-    for (let i = 0; i < trace.units.length; i++) {
-      const u = trace.units[i];
-      if (!u || typeof u.source !== 'string') continue;
-      if (u.isHandler && !opts.includeHandlers) continue;
-      if (u.isExternal && !opts.includeExternal) continue;
-      out.push(u);
-    }
-    return out;
-  }
-  // Fallback for unit-less synthetic traces: use plain JS files on trace.files.
-  const out = [];
-  if (trace && trace.files && typeof trace.files === 'object') {
-    const names = Object.keys(trace.files).sort();
-    for (let i = 0; i < names.length; i++) {
-      const file = names[i];
-      const src = trace.files[file];
-      if (typeof src !== 'string' || /\.html?$/i.test(file)) continue;
-      const isExternal = /^https?:\/\//i.test(file);
-      if (isExternal && !opts.includeExternal) continue;
-      out.push({
-        id: file,
-        file,
-        source: src,
-        isModule: /\.mjs$/i.test(file),
-        isInline: false,
-        isHandler: false,
-        isExternal,
-      });
-    }
-  }
-  return out;
 }
 
 function analyzeUnit(unit, fileReachPoints, soundness, opts) {
@@ -9620,6 +10104,7 @@ function createInitialTrace(files, activeSolver) {
     // findings: places where a real flow may continue unseen. Each
     // entry names the soundness assumption raised at the same site.
     taintEscapes: [],
+    taintSites: [],
     innerHtmlAssignments: [],
     // Every syntactic innerHTML / outerHTML write the
     // worklist actually executed, DOM-typed receiver or
@@ -17939,12 +18424,14 @@ function probes(trace, filter) {
 }
 
 const { deadCode, DEAD_CODE_BLOCKING_REASONS } = require('./dead-code.js');
+const { attackerSlice } = require('./attacker-slice.js');
 
 module.exports = Object.freeze({
   calls, effects, taintFlows, taintEscapes, innerHtmlAssignments, domMutations, stringLiterals,
   valueSetOf, callGraph, assumptions, reachability, pathTo, probes,
   asConcrete, enumerate, typeName, serializeTrace,
   deadCode, DEAD_CODE_BLOCKING_REASONS,
+  attackerSlice,
   value: valueView,
 });
 
@@ -20994,6 +21481,398 @@ module.exports = {
 
   };
 
+  __modules["src/taint-sites.js"] = function (module, exports, require, __id) {
+// taint-sites.js — Instruction-level taint-site recording and exact CFG
+// post-dominator control-dependence tracking for attacker-affected code slicing.
+//
+// Strictly iterative, zero silent catches, zero hidden caps, zero cycles
+// (depends only on ir.js and domain.js).
+
+'use strict';
+
+const { OP } = require('./ir.js');
+const D = require('./domain.js');
+
+const _pdomCache = new WeakMap(); // cfg -> { ipdom: Map<blockId, blockId | '__EXIT__'> }
+
+function hasLabels(v) {
+  return !!(v && v.labels && v.labels.size > 0);
+}
+
+function addLabelsInto(target, labels) {
+  if (!labels) return;
+  for (const l of labels) target.add(l);
+}
+
+function addRegLabels(state, reg, out) {
+  if (reg == null) return out;
+  const v = D.getReg(state, reg);
+  if (!v || !v.labels || v.labels.size === 0) return out;
+  if (!out) out = new Set();
+  addLabelsInto(out, v.labels);
+  return out;
+}
+
+// Allocation-free fast path when an instruction touches zero tainted values.
+function collectInstrDataLabels(state, instr) {
+  if (!state || !instr) return null;
+  // Function declarations capturing a tainted outer binding do not execute
+  // their body at declaration time; reachable uses inside the body are recorded
+  // when the function actually runs.
+  if (instr.op === OP.FUNC) return null;
+  let out = null;
+  if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+  out = addRegLabels(state, instr.callee, out);
+  out = addRegLabels(state, instr.ctor, out);
+  out = addRegLabels(state, instr.thisArg, out);
+  out = addRegLabels(state, instr.object, out);
+  out = addRegLabels(state, instr.key, out);
+  out = addRegLabels(state, instr.value, out);
+  out = addRegLabels(state, instr.left, out);
+  out = addRegLabels(state, instr.right, out);
+  out = addRegLabels(state, instr.arg, out);
+  out = addRegLabels(state, instr.operand, out);
+  out = addRegLabels(state, instr.target, out);
+  out = addRegLabels(state, instr.src, out);
+  out = addRegLabels(state, instr.source, out);
+  out = addRegLabels(state, instr.iterable, out);
+  out = addRegLabels(state, instr.restSource, out);
+  if (Array.isArray(instr.args)) {
+    for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
+  }
+  if (instr.op === OP.ALLOC) {
+    if (Array.isArray(instr.elements)) {
+      for (let i = 0; i < instr.elements.length; i++) out = addRegLabels(state, instr.elements[i], out);
+    }
+    if (instr.properties) {
+      for (const k in instr.properties) out = addRegLabels(state, instr.properties[k], out);
+    }
+    if (Array.isArray(instr.fields)) {
+      for (let i = 0; i < instr.fields.length; i++) {
+        if (Array.isArray(instr.fields[i])) out = addRegLabels(state, instr.fields[i][1], out);
+      }
+    }
+    if (Array.isArray(instr.entries)) {
+      for (let i = 0; i < instr.entries.length; i++) {
+        const e = instr.entries[i];
+        if (e) {
+          out = addRegLabels(state, e.valReg, out);
+          out = addRegLabels(state, e.keyReg, out);
+          out = addRegLabels(state, e.reg, out);
+        }
+      }
+    }
+    if (Array.isArray(instr.computed)) {
+      for (let i = 0; i < instr.computed.length; i++) {
+        out = addRegLabels(state, instr.computed[i].keyReg, out);
+        out = addRegLabels(state, instr.computed[i].valReg, out);
+      }
+    }
+    if (Array.isArray(instr.spreads)) {
+      for (let i = 0; i < instr.spreads.length; i++) {
+        const sp = instr.spreads[i];
+        if (typeof sp === 'string') out = addRegLabels(state, sp, out);
+        else if (sp && sp.reg) out = addRegLabels(state, sp.reg, out);
+      }
+    }
+  }
+  return out;
+}
+
+function recordTaintSite(ctx, module, fnId, blockId, instr, kind, labels) {
+  if (!ctx || !ctx.walk || !ctx.walk.taintSites || !module || !instr || instr._id == null || !labels) return;
+  if (ctx.taintEnabled === false) return;
+  const rawLoc = module.sourceMap && module.sourceMap.get(instr._id);
+  if (!rawLoc || !rawLoc.file) return;
+  const siteKey = fnId + ':' + blockId + ':' + instr._id;
+  let entry = ctx.walk.taintSites.get(siteKey);
+  if (!entry) {
+    entry = {
+      fnId,
+      blockId,
+      op: instr.op,
+      hasData: kind === 'data',
+      hasControl: kind === 'control',
+      labels: new Set(),
+      location: rawLoc,
+    };
+    ctx.walk.taintSites.set(siteKey, entry);
+  } else {
+    if (kind === 'data') entry.hasData = true;
+    if (kind === 'control') entry.hasControl = true;
+  }
+  addLabelsInto(entry.labels, labels);
+}
+
+function recordInstrTaintSite(ctx, module, fnId, blockId, state, instr, activeCtrlLabels) {
+  if (!ctx || ctx.taintEnabled === false || !ctx.walk || !ctx.walk.taintSites) return;
+  const dataLabels = collectInstrDataLabels(state, instr);
+  if (!dataLabels && !activeCtrlLabels) return;
+  if (dataLabels) recordTaintSite(ctx, module, fnId, blockId, instr, 'data', dataLabels);
+  if (activeCtrlLabels) recordTaintSite(ctx, module, fnId, blockId, instr, 'control', activeCtrlLabels);
+}
+
+function recordTerminatorTaintSite(ctx, module, fnId, blockId, state, term, activeCtrlLabels) {
+  if (!ctx || ctx.taintEnabled === false || !ctx.walk || !ctx.walk.taintSites || !term) return;
+  if (term.op === OP.RETURN || term.op === OP.THROW) {
+    const valLabels = addRegLabels(state, term.value, null);
+    if (valLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'data', valLabels);
+    if (activeCtrlLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', activeCtrlLabels);
+    return;
+  }
+  if (term.op === OP.BRANCH) {
+    const condLabels = addRegLabels(state, term.cond, null);
+    if (condLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', condLabels);
+    if (activeCtrlLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', activeCtrlLabels);
+    return;
+  }
+  if (term.op === OP.SWITCH) {
+    let swLabels = addRegLabels(state, term.discriminant, null);
+    if (Array.isArray(term.cases)) {
+      for (let i = 0; i < term.cases.length; i++) {
+        swLabels = addRegLabels(state, term.cases[i].test, swLabels);
+      }
+    }
+    if (swLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', swLabels);
+    if (activeCtrlLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', activeCtrlLabels);
+    return;
+  }
+  if (activeCtrlLabels) {
+    recordTaintSite(ctx, module, fnId, blockId, term, 'control', activeCtrlLabels);
+  }
+}
+
+function stampBlockControlTaint(ctx, module, fn, blockId, labels) {
+  if (!ctx || !module || !fn || !fn.cfg || !labels || labels.size === 0) return;
+  const block = fn.cfg.blocks.get(blockId);
+  if (!block) return;
+  const instrs = block.instructions;
+  for (let i = 0; i < instrs.length; i++) {
+    if (instrs[i].op !== OP.FUNC) {
+      recordTaintSite(ctx, module, fn.id, blockId, instrs[i], 'control', labels);
+    }
+  }
+  if (block.terminator) {
+    recordTaintSite(ctx, module, fn.id, blockId, block.terminator, 'control', labels);
+  }
+}
+
+function addFnCtrlTaint(ctx, fnId, labels) {
+  if (!ctx || !ctx.walk || !ctx.walk.ctrlTaintedFns || !fnId || !labels || labels.size === 0) return;
+  if (ctx.taintEnabled === false) return;
+  let set = ctx.walk.ctrlTaintedFns.get(fnId);
+  if (!set) {
+    set = new Set();
+    ctx.walk.ctrlTaintedFns.set(fnId, set);
+  }
+  addLabelsInto(set, labels);
+}
+
+function recordFnCallEdge(ctx, callerFnId, calleeFnId) {
+  if (!ctx || !ctx.walk || !ctx.walk.fnCallees || !callerFnId || !calleeFnId) return;
+  if (callerFnId === calleeFnId) return;
+  let set = ctx.walk.fnCallees.get(callerFnId);
+  if (!set) {
+    set = new Set();
+    ctx.walk.fnCallees.set(callerFnId, set);
+  }
+  set.add(calleeFnId);
+}
+
+// Compute immediate post-dominators of `cfg` using iterative Cooper–Harvey–Kennedy
+// on the reversed CFG rooted at a virtual EXIT node. Strictly iterative; cached
+// per CFG object via WeakMap (never mutates cached IR modules).
+function getPostDominators(cfg) {
+  let cached = _pdomCache.get(cfg);
+  if (cached) return cached;
+
+  const EXIT = '__EXIT__';
+  const blocks = cfg.blocks;
+  const succsOf = new Map();
+  const predsOf = new Map();
+  succsOf.set(EXIT, []);
+  predsOf.set(EXIT, []);
+
+  for (const [bid, blk] of blocks) {
+    const s = Array.isArray(blk.succs) ? blk.succs.slice() : [];
+    const p = Array.isArray(blk.preds) ? blk.preds.slice() : [];
+    succsOf.set(bid, s);
+    predsOf.set(bid, p);
+    if (s.length === 0) {
+      s.push(EXIT);
+      predsOf.get(EXIT).push(bid);
+    }
+  }
+
+  // Ensure every block (including infinite-loop SCCs with no natural exit) can
+  // reach EXIT in the reversed CFG by running reverse DFS from EXIT and
+  // connecting any unvisited block directly to EXIT.
+  const computeRevRpo = () => {
+    const visited = new Set([EXIT]);
+    const postorder = [];
+    const stack = [{ id: EXIT, idx: 0 }];
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const ps = predsOf.get(top.id) || [];
+      if (top.idx < ps.length) {
+        const prev = ps[top.idx++];
+        if (!visited.has(prev)) {
+          visited.add(prev);
+          stack.push({ id: prev, idx: 0 });
+        }
+      } else {
+        stack.pop();
+        postorder.push(top.id);
+      }
+    }
+    return { visited, postorder };
+  };
+
+  let rev = computeRevRpo();
+  if (rev.visited.size < blocks.size + 1) {
+    let added = false;
+    for (const bid of blocks.keys()) {
+      if (!rev.visited.has(bid)) {
+        succsOf.get(bid).push(EXIT);
+        predsOf.get(EXIT).push(bid);
+        added = true;
+      }
+    }
+    if (added) rev = computeRevRpo();
+  }
+
+  const rpo = rev.postorder.reverse(); // EXIT is rpo[0]
+  const rpoIdx = new Map();
+  for (let i = 0; i < rpo.length; i++) rpoIdx.set(rpo[i], i);
+
+  const ipdom = new Map();
+  ipdom.set(EXIT, EXIT);
+
+  const intersect = (b1, b2) => {
+    let f1 = b1;
+    let f2 = b2;
+    while (f1 !== f2) {
+      while (rpoIdx.get(f1) > rpoIdx.get(f2)) f1 = ipdom.get(f1);
+      while (rpoIdx.get(f2) > rpoIdx.get(f1)) f2 = ipdom.get(f2);
+    }
+    return f1;
+  };
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 1; i < rpo.length; i++) {
+      const b = rpo[i];
+      const ss = succsOf.get(b) || [];
+      let newIdom = null;
+      for (let si = 0; si < ss.length; si++) {
+        const s = ss[si];
+        if (!ipdom.has(s)) continue;
+        newIdom = newIdom === null ? s : intersect(s, newIdom);
+      }
+      if (newIdom !== null && ipdom.get(b) !== newIdom) {
+        ipdom.set(b, newIdom);
+        changed = true;
+      }
+    }
+  }
+
+  cached = { ipdom, byBranch: new Map() };
+  _pdomCache.set(cfg, cached);
+  return cached;
+}
+
+// Return the set of blocks strictly control-dependent on `branchBlockId`
+// (all blocks reachable from `branchBlockId`'s successors before reaching
+// `ipdom(branchBlockId)`).
+function computeControlDependentBlocks(cfg, branchBlockId) {
+  if (!cfg || !cfg.blocks || !cfg.blocks.has(branchBlockId)) return [];
+  const pdom = getPostDominators(cfg);
+  const hit = pdom.byBranch.get(branchBlockId);
+  if (hit) return hit;
+
+  const stop = pdom.ipdom.get(branchBlockId);
+  const blk = cfg.blocks.get(branchBlockId);
+  const succs = blk && Array.isArray(blk.succs) ? blk.succs : [];
+  const visited = new Set();
+  const queue = [];
+  for (let i = 0; i < succs.length; i++) {
+    const s = succs[i];
+    if (s !== stop && s !== branchBlockId && !visited.has(s)) {
+      visited.add(s);
+      queue.push(s);
+    }
+  }
+  const out = [];
+  let qi = 0;
+  while (qi < queue.length) {
+    const cur = queue[qi++];
+    out.push(cur);
+    const cb = cfg.blocks.get(cur);
+    const cSuccs = cb && Array.isArray(cb.succs) ? cb.succs : [];
+    for (let i = 0; i < cSuccs.length; i++) {
+      const ns = cSuccs[i];
+      if (ns !== stop && ns !== branchBlockId && !visited.has(ns)) {
+        visited.add(ns);
+        queue.push(ns);
+      }
+    }
+  }
+  pdom.byBranch.set(branchBlockId, out);
+  return out;
+}
+
+// Propagate `ctx.walk.ctrlTaintedFns` transitively across `ctx.walk.fnCallees`
+// so control-tainted calls that hit the summary cache still mark every reached
+// block in their transitive callees.
+function expandControlTaintedFunctions(ctrlTaintedFns, fnCallees) {
+  const expanded = new Map();
+  if (!ctrlTaintedFns || ctrlTaintedFns.size === 0) return expanded;
+  const queue = [];
+  for (const [fnId, lbls] of ctrlTaintedFns) {
+    if (!lbls || lbls.size === 0) continue;
+    expanded.set(fnId, new Set(lbls));
+    queue.push(fnId);
+  }
+  let qi = 0;
+  while (qi < queue.length) {
+    const curFn = queue[qi++];
+    const curLbls = expanded.get(curFn);
+    const callees = fnCallees ? fnCallees.get(curFn) : null;
+    if (!callees) continue;
+    for (const calleeId of callees) {
+      let targetSet = expanded.get(calleeId);
+      let grew = false;
+      if (!targetSet) {
+        targetSet = new Set();
+        expanded.set(calleeId, targetSet);
+        grew = true;
+      }
+      for (const l of curLbls) {
+        if (!targetSet.has(l)) {
+          targetSet.add(l);
+          grew = true;
+        }
+      }
+      if (grew) queue.push(calleeId);
+    }
+  }
+  return expanded;
+}
+
+module.exports = Object.freeze({
+  hasLabels,
+  recordInstrTaintSite,
+  recordTerminatorTaintSite,
+  stampBlockControlTaint,
+  addFnCtrlTaint,
+  recordFnCallEdge,
+  computeControlDependentBlocks,
+  expandControlTaintedFunctions,
+});
+
+  };
+
   __modules["src/transfer.js"] = function (module, exports, require, __id) {
 // transfer.js — transfer functions per IR instruction kind
 //
@@ -23854,6 +24733,186 @@ module.exports = {
 
   };
 
+  __modules["src/unit-ast-helpers.js"] = function (module, exports, require, __id) {
+// unit-ast-helpers.js — Shared AST interval-query, unit-resolution, and
+// soundness helpers used by both `dead-code.js` and `attacker-slice.js`.
+//
+// Strictly iterative, zero catch clauses, zero external dependencies.
+
+'use strict';
+
+const AST = require('./ast-scope.js');
+const { REASONS } = require('./assumptions.js');
+
+// Assumptions that can cause concrete runtime execution to reach code or taint
+// propagation paths outside what the static trace observed.
+const SOUNDNESS_BLOCKING_REASONS = Object.freeze([
+  REASONS.OPAQUE_CALL,
+  REASONS.CODE_FROM_DATA,
+  REASONS.EXTERNAL_MODULE,
+  REASONS.UNIMPLEMENTED,
+  REASONS.BUDGET_EXCEEDED,
+  REASONS.UNSOLVABLE_MATH,
+  REASONS.HEAP_ESCAPE,
+]);
+const BLOCKING_REASON_SET = new Set(SOUNDNESS_BLOCKING_REASONS);
+
+function cmpPos(lineA, colA, lineB, colB) {
+  if (lineA !== lineB) return lineA - lineB;
+  return colA - colB;
+}
+
+function lowerBoundPoint(points, lo, hi, line, col) {
+  let l = lo;
+  let r = hi;
+  while (l < r) {
+    const mid = (l + r) >>> 1;
+    if (cmpPos(points[mid].line, points[mid].col, line, col) < 0) l = mid + 1;
+    else r = mid;
+  }
+  return l;
+}
+
+function upperBoundPoint(points, lo, hi, line, col) {
+  let l = lo;
+  let r = hi;
+  while (l < r) {
+    const mid = (l + r) >>> 1;
+    if (cmpPos(points[mid].line, points[mid].col, line, col) <= 0) l = mid + 1;
+    else r = mid;
+  }
+  return l;
+}
+
+function locContainsNode(outer, inner) {
+  if (!outer || !inner || !outer.loc || !inner.loc) return false;
+  return cmpPos(outer.loc.start.line, outer.loc.start.column, inner.loc.start.line, inner.loc.start.column) <= 0 &&
+    cmpPos(inner.loc.end.line, inner.loc.end.column, outer.loc.end.line, outer.loc.end.column) <= 0;
+}
+
+function nodeLocation(file, node) {
+  const s = (node && node.loc && node.loc.start) || { line: 0, column: 0 };
+  const e = (node && node.loc && node.loc.end) || s;
+  return Object.freeze({
+    file,
+    line: s.line,
+    col: s.column,
+    endLine: e.line,
+    endCol: e.column,
+    pos: (node && typeof node.start === 'number') ? node.start : -1,
+    endPos: (node && typeof node.end === 'number') ? node.end : -1,
+  });
+}
+
+function snippetForNode(source, node) {
+  if (typeof source !== 'string' || !node) return '';
+  let raw = '';
+  if (typeof node.start === 'number' && typeof node.end === 'number' && node.start >= 0 && node.end >= node.start) {
+    raw = source.slice(node.start, Math.min(node.end, node.start + 140));
+  } else if (node.loc && node.loc.start) {
+    const lines = source.split('\n');
+    raw = lines[node.loc.start.line - 1] || '';
+  }
+  const firstLine = raw.split(/\r?\n/)[0].trim();
+  return firstLine.length > 100 ? firstLine.slice(0, 97) + '...' : firstLine;
+}
+
+function inferFunctionName(fnNode, parent) {
+  if (fnNode && fnNode.id && fnNode.id.name) return fnNode.id.name;
+  if (!parent) return null;
+  if (parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
+    return parent.id.name;
+  }
+  if (parent.type === 'MethodDefinition' || parent.type === 'Property' || parent.type === 'PropertyDefinition') {
+    if (parent.key && !parent.computed && parent.key.type === 'Identifier') return parent.key.name;
+    if (parent.key && parent.key.type === 'Literal') return String(parent.key.value);
+  }
+  if (parent.type === 'AssignmentExpression' && parent.right === fnNode && parent.left) {
+    if (parent.left.type === 'Identifier') return parent.left.name;
+    if (parent.left.type === 'MemberExpression') {
+      const m = AST.memberName(parent.left);
+      if (m) return m;
+    }
+  }
+  return null;
+}
+
+function computeSoundness(trace) {
+  const all = (trace && Array.isArray(trace.assumptions)) ? trace.assumptions : [];
+  const blocking = [];
+  const counts = Object.create(null);
+  for (let i = 0; i < all.length; i++) {
+    const a = all[i];
+    if (!a || !a.reason) continue;
+    if (BLOCKING_REASON_SET.has(a.reason)) {
+      blocking.push(a);
+      counts[a.reason] = (counts[a.reason] || 0) + 1;
+    }
+  }
+  const partial = !!(trace && trace.partial);
+  const provablyComplete = !partial && blocking.length === 0;
+  return Object.freeze({
+    provablyComplete,
+    partial,
+    blockingAssumptions: Object.freeze(blocking),
+    blockingReasonCounts: Object.freeze(counts),
+    blockingIds: Object.freeze(blocking.map(a => a.id).filter(id => id != null)),
+  });
+}
+
+// Read normalized JS units directly from `trace.units` (populated once by
+// `pipeline/prepare.js`). Falls back to `trace.files` for minimal synthetic
+// traces created without `prepareAnalysis`.
+function resolveUnitsFromTrace(trace, opts) {
+  if (trace && Array.isArray(trace.units) && trace.units.length > 0) {
+    const out = [];
+    for (let i = 0; i < trace.units.length; i++) {
+      const u = trace.units[i];
+      if (!u || typeof u.source !== 'string') continue;
+      if (u.isHandler && !opts.includeHandlers) continue;
+      if (u.isExternal && !opts.includeExternal) continue;
+      out.push(u);
+    }
+    return out;
+  }
+  const out = [];
+  if (trace && trace.files && typeof trace.files === 'object') {
+    const names = Object.keys(trace.files).sort();
+    for (let i = 0; i < names.length; i++) {
+      const file = names[i];
+      const src = trace.files[file];
+      if (typeof src !== 'string' || /\.html?$/i.test(file)) continue;
+      const isExternal = /^https?:\/\//i.test(file);
+      if (isExternal && !opts.includeExternal) continue;
+      out.push({
+        id: file,
+        file,
+        source: src,
+        isModule: /\.mjs$/i.test(file),
+        isInline: false,
+        isHandler: false,
+        isExternal,
+      });
+    }
+  }
+  return out;
+}
+
+module.exports = Object.freeze({
+  SOUNDNESS_BLOCKING_REASONS,
+  cmpPos,
+  lowerBoundPoint,
+  upperBoundPoint,
+  locContainsNode,
+  nodeLocation,
+  snippetForNode,
+  inferFunctionName,
+  computeSoundness,
+  resolveUnitsFromTrace,
+});
+
+  };
+
   __modules["src/value-view.js"] = function (module, exports, require, __id) {
 // value-view.js — clean, exhaustive public query & projection helpers over
 // abstract `Value` records on a `Trace`.
@@ -24642,6 +25701,13 @@ const {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
 } = require('./worklist/loop-exit-narrow.js');
+const {
+  hasLabels,
+  recordInstrTaintSite,
+  recordTerminatorTaintSite,
+  stampBlockControlTaint,
+  computeControlDependentBlocks,
+} = require('./taint-sites.js');
 
 function valueHasUntaggedOpaque(val) {
   if (!val || val.kind === D.V.BOTTOM) return false;
@@ -24816,7 +25882,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
 // through all 5 layers in order, stopping at the first layer that can decide.
-async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
+async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit, onTaintedBranchSplit) {
   const varPath = state.path;
   const rawCond = term.cond ? D.overlayGet(state.regs, term.cond) : undefined;
   const cond = rawCond || D.bottom();
@@ -24982,7 +26048,10 @@ async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, 
     }
   }
   recordBranchProbe(!trueDead, !falseDead);
-  if (!trueDead && !falseDead && onBranchSplit) onBranchSplit();
+  if (!trueDead && !falseDead) {
+    if (onBranchSplit) onBranchSplit();
+    if (onTaintedBranchSplit && hasLabels(cond)) onTaintedBranchSplit(cond.labels);
+  }
   if (!trueDead) {
     enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
   }
@@ -25005,6 +26074,37 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   let latestState = initialState;
   let done = false;
   let finalResult = null;
+  const entryCtrlLabels = (ctx && ctx.step && ctx.step.activeCtrlTaintLabels && ctx.step.activeCtrlTaintLabels.size > 0)
+    ? new Set(ctx.step.activeCtrlTaintLabels)
+    : null;
+  const fnCtrlTaint = new Map();
+  const getBlockCtrlLabels = (bid) => {
+    const local = fnCtrlTaint.get(bid);
+    if (!entryCtrlLabels) return local || null;
+    if (!local) return entryCtrlLabels;
+    const merged = new Set(entryCtrlLabels);
+    for (const l of local) merged.add(l);
+    return merged;
+  };
+  const markTaintedCtrlSplit = (bid, labels) => {
+    if (!labels || labels.size === 0 || (ctx && ctx.taintEnabled === false)) return;
+    const depBlocks = computeControlDependentBlocks(cfg, bid);
+    for (let i = 0; i < depBlocks.length; i++) {
+      const dbid = depBlocks[i];
+      let set = fnCtrlTaint.get(dbid);
+      if (!set) {
+        set = new Set();
+        fnCtrlTaint.set(dbid, set);
+      }
+      let added = false;
+      for (const l of labels) {
+        if (!set.has(l)) { set.add(l); added = true; }
+      }
+      if (added && blockVariants.has(dbid)) {
+        stampBlockControlTaint(ctx, module, fn, dbid, labels);
+      }
+    }
+  };
 
   // Per-block in-state: each block holds a list of variants
   // merged from its predecessors. Equivalent shapes collapse;
@@ -26277,7 +27377,10 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         const resumeNextActive = resumed ? resumed.nextActive : null;
         const resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
         const prevCallSplitStates = ctx.step.callSplitStates;
+        const prevCtrlTaint = ctx.step.activeCtrlTaintLabels;
+        const blockCtrlLabels = getBlockCtrlLabels(blockId);
         ctx.step.callSplitStates = null;
+        ctx.step.activeCtrlTaintLabels = blockCtrlLabels;
         let blockSuspended = false;
         try {
           if (!resumed) activeStates[0].state = D.unfreezeState(activeStates[0].state);
@@ -26664,6 +27767,15 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           ctx.step.preservedOpaqueDynKey = null;
           const splits = ctx.step.callSplitStates;
           ctx.step.callSplitStates = null;
+          if (ctx.taintEnabled !== false) {
+            if (splits && splits.length >= 2) {
+              for (let si = 0; si < splits.length; si++) {
+                recordInstrTaintSite(ctx, module, fn.id, blockId, splits[si], instr, blockCtrlLabels);
+              }
+            } else {
+              recordInstrTaintSite(ctx, module, fn.id, blockId, curState, instr, blockCtrlLabels);
+            }
+          }
           if (ctx.profiler && instr.dest != null) {
             const checkOriginState = (st) => {
               if (!st) return;
@@ -26896,6 +28008,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       ctx.frame.activeForInKey = prevForInKey;
       ctx.step.instrThrew = false;
       ctx.step.callSplitStates = prevCallSplitStates;
+      ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
     }
 
     if (blockSuspended) continue;
@@ -26933,6 +28046,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     if (liveOut.length >= 2) disableConcreteLoopsForBlock(blockId);
     for (let li = 0; li < liveOut.length; li++) {
       const outState = liveOut[li];
+      if (ctx.taintEnabled !== false) {
+        recordTerminatorTaintSite(ctx, module, fn.id, blockId, outState, term, blockCtrlLabels);
+      }
       switch (term.op) {
         case OP.JUMP: {
           enqueue(term.target, outState, blockId);
@@ -26941,7 +28057,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         case OP.BRANCH: {
           await handleBranchTerminator(
             module, fn, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
-            () => disableConcreteLoopsForBlock(blockId)
+            () => disableConcreteLoopsForBlock(blockId),
+            (condLabels) => markTaintedCtrlSplit(blockId, condLabels)
           );
           break;
         }
@@ -26952,8 +28069,13 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           break;
         }
         case OP.SWITCH: {
-          if ((term.cases ? term.cases.length : 0) + (term.default ? 1 : 0) >= 2) {
+          const branchCount = (term.cases ? term.cases.length : 0) + (term.default ? 1 : 0);
+          if (branchCount >= 2) {
             disableConcreteLoopsForBlock(blockId);
+            if (ctx.taintEnabled !== false && term.discriminant != null) {
+              const discVal = D.getReg(outState, term.discriminant);
+              if (hasLabels(discVal)) markTaintedCtrlSplit(blockId, discVal.labels);
+            }
           }
           for (const c of term.cases) enqueue(c.target, outState, blockId);
           if (term.default) enqueue(term.default, outState, blockId);
@@ -62625,6 +63747,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     resumeCallIn: null,
     resumeCallOut: null,
     callbackProgress: null,
+    taintSites: new Map(),
+    ctrlTaintedFns: new Map(),
+    fnCallees: new Map(),
   });
 
   // Sealed transient per-instruction / re-entrancy / cancellation step slots
@@ -62638,6 +63763,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     instrSliced: false,
     callSplitStates: null,
     stateAssumptionIds: null,
+    activeCtrlTaintLabels: null,
     inCustomIter: false,
     inToPrimitive: false,
     currentGeneratorNextArg: null,
@@ -62793,6 +63919,7 @@ const {
   collectHtmlResources,
 } = require('./prepare.js');
 const { checkAborted, checkBudget, finalizeProfilerStats, finalizeProbes } = require('./context.js');
+const { stampBlockControlTaint, expandControlTaintedFunctions } = require('../taint-sites.js');
 
 // Iteratively join two trace-projected Values while preserving `.props` and
 // `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
@@ -62987,6 +64114,83 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     }
     esc.id = trace.taintEscapes.length + 1;
     trace.taintEscapes.push(esc);
+  }
+
+  // Instruction-level taint sites (data- and control-dependent) for
+  // `query.attackerSlice()`. Expand control-tainted functions transitively
+  // across call edges so callees served from summary cache still stamp their
+  // reached blocks, then project with inlineOrigin remapping.
+  if (ctx.walk.ctrlTaintedFns && ctx.walk.ctrlTaintedFns.size > 0) {
+    const expandedCtrl = expandControlTaintedFunctions(ctx.walk.ctrlTaintedFns, ctx.walk.fnCallees);
+    if (expandedCtrl.size > 0) {
+      const fnById = new Map();
+      for (const fn of module.functions) {
+        if (fn && fn.id) fnById.set(fn.id, fn);
+      }
+      for (const [fnId, lbls] of expandedCtrl) {
+        const fn = fnById.get(fnId);
+        if (!fn || !fn.cfg) continue;
+        for (const [blockId] of fn.cfg.blocks) {
+          const reached = (fn === module.top && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
+            !!(ctx.walk.reachedBlocks && ctx.walk.reachedBlocks.has(fn.id + ':' + blockId));
+          if (reached) stampBlockControlTaint(ctx, module, fn, blockId, lbls);
+        }
+      }
+    }
+  }
+  if (ctx.walk.taintSites && ctx.walk.taintSites.size > 0) {
+    const siteByKey = new Map();
+    for (let i = 0; i < trace.taintSites.length; i++) {
+      const prev = trace.taintSites[i];
+      const pl = prev.location;
+      const pk = (pl ? (pl.file + ':' + pl.line + ':' + pl.col + ':' + pl.pos) : '?') + '|' + prev.fnId + '|' + prev.op;
+      siteByKey.set(pk, {
+        fnId: prev.fnId,
+        op: prev.op,
+        hasData: prev.kind === 'data' || prev.kind === 'both',
+        hasControl: prev.kind === 'control' || prev.kind === 'both',
+        labels: new Set(prev.labels),
+        location: pl,
+      });
+    }
+    for (const raw of ctx.walk.taintSites.values()) {
+      const loc = remapLocation(raw.location, inlineOrigin);
+      if (!loc || !loc.file) continue;
+      const sk = loc.file + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos != null ? loc.pos : -1) +
+        '|' + raw.fnId + '|' + raw.op;
+      let acc = siteByKey.get(sk);
+      if (!acc) {
+        acc = {
+          fnId: raw.fnId,
+          op: raw.op,
+          hasData: raw.hasData,
+          hasControl: raw.hasControl,
+          labels: new Set(raw.labels),
+          location: loc,
+        };
+        siteByKey.set(sk, acc);
+      } else {
+        if (raw.hasData) acc.hasData = true;
+        if (raw.hasControl) acc.hasControl = true;
+        for (const l of raw.labels) acc.labels.add(l);
+      }
+    }
+    const projected = Array.from(siteByKey.values()).map((e) => Object.freeze({
+      fnId: e.fnId,
+      op: e.op,
+      kind: e.hasData && e.hasControl ? 'both' : (e.hasData ? 'data' : 'control'),
+      labels: Object.freeze(Array.from(e.labels).sort()),
+      location: Object.freeze(e.location),
+    }));
+    projected.sort((a, b) => {
+      if (a.location.file !== b.location.file) return a.location.file < b.location.file ? -1 : 1;
+      if ((a.location.line || 0) !== (b.location.line || 0)) return (a.location.line || 0) - (b.location.line || 0);
+      if ((a.location.col || 0) !== (b.location.col || 0)) return (a.location.col || 0) - (b.location.col || 0);
+      if ((a.location.pos || 0) !== (b.location.pos || 0)) return (a.location.pos || 0) - (b.location.pos || 0);
+      if (a.fnId !== b.fnId) return a.fnId < b.fnId ? -1 : 1;
+      return a.op < b.op ? -1 : (a.op > b.op ? 1 : 0);
+    });
+    trace.taintSites = projected;
   }
 
   if (ctx.symbols && ctx.symbols.table) {
@@ -82254,6 +83458,7 @@ const { REASONS } = require('../assumptions.js');
 const TDB = require('../typedb.js');
 const { effectSummaryOf } = require('./effects.js');
 const { getFunctionById } = require('./primitives.js');
+const { addFnCtrlTaint, recordFnCallEdge } = require('../taint-sites.js');
 const { checkBudget, profilerRecordRecNonCutoff, profilerRecordOpaqueCall } = require('../pipeline/context.js');
 const {
   computeStaticUsedParams,
@@ -82524,6 +83729,10 @@ function createInterproc(deps) {
   // expanded `effectiveArgs`, returning `{ state, value }`.
   async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
+    recordFnCallEdge(ctx, ctx.step.currentFnId, calleeFn.id);
+    if (ctx.step.activeCtrlTaintLabels) {
+      addFnCtrlTaint(ctx, calleeFn.id, ctx.step.activeCtrlTaintLabels);
+    }
     const parentCalledFns = ctx.frame.calleeCalledFns || null;
     const parentRootHeapUsedFns = ctx.frame.ancRootHeapUsedFns || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);
@@ -120839,6 +122048,7 @@ const SMT = require('../../smt.js');
 const { REASONS } = require('../../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 const { getFunctionById } = require('../primitives.js');
+const { addFnCtrlTaint } = require('../../taint-sites.js');
 const { profilerRecordOpaqueCall } = require('../../pipeline/context.js');
 
 function createCallbackHelpers(deps, hooks) {
@@ -121778,6 +122988,9 @@ function createCallbackHelpers(deps, hooks) {
       ? getFunctionById(ctx.module, closureValue.functionId)
       : null;
     if (!nativeCallee && (!calleeFn || !calleeFn.cfg)) return;
+    if (calleeFn && ctx.step.activeCtrlTaintLabels) {
+      addFnCtrlTaint(ctx, calleeFn.id, ctx.step.activeCtrlTaintLabels);
+    }
     const cbThis = (callOpts && callOpts.thisValue) || null;
     const boundArgs = (callOpts && callOpts.boundArgs && callOpts.boundArgs.length > 0)
       ? callOpts.boundArgs.slice() : null;
@@ -160658,15 +161871,33 @@ async function audit(inputOrTrace, options) {
     }
   }
 
+  let attackerSlice = null;
+  if (options.attackerSlice !== false) {
+    try {
+      const asOpts = (options.attackerSlice && typeof options.attackerSlice === 'object')
+        ? options.attackerSlice
+        : undefined;
+      attackerSlice = query.attackerSlice(baseTrace, asOpts);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      partial = true;
+      recordError(warnings, 'attackerSlice', err);
+    }
+  }
+
   let taint = null;
   if (options.taint !== false) {
     try {
-      const trOpts = Object.assign({}, options, { deadCode: false, includeTrace: true });
+      const trOpts = Object.assign({}, options, { deadCode: false, attackerSlice: false, includeTrace: true });
       taint = await trMod.analyze(baseTrace, trOpts);
       if (taint && taint.trace) enrichedTrace = taint.trace;
       if (taint && deadCode !== null) {
         taint.deadCode = deadCode;
         if (taint.counts) taint.counts.deadCode = deadCode.summary.total;
+      }
+      if (taint && attackerSlice !== null) {
+        taint.attackerSlice = attackerSlice;
+        if (taint.counts) taint.counts.attackSurface = attackerSlice.summary.statements;
       }
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
@@ -160718,6 +161949,7 @@ async function audit(inputOrTrace, options) {
     trace: enrichedTrace,
     taint,
     deadCode,
+    attackerSlice,
     csp,
     fetches,
     converted,
@@ -167592,6 +168824,14 @@ async function analyzeReport(inputOrTrace, options) {
     deadCode = query.deadCode(enrichedTrace, dcOpts);
   }
 
+  let attackerSlice = null;
+  if (options.attackerSlice !== false) {
+    const asOpts = (options.attackerSlice && typeof options.attackerSlice === 'object')
+      ? options.attackerSlice
+      : undefined;
+    attackerSlice = query.attackerSlice(enrichedTrace, asOpts);
+  }
+
   const counts = {
     total:    flows.length,
     critical: (bySeverity.critical || []).length,
@@ -167601,6 +168841,7 @@ async function analyzeReport(inputOrTrace, options) {
     refuted:  refuted.length,
     escapes:  escapes.length,
     deadCode: deadCode ? deadCode.summary.total : 0,
+    attackSurface: attackerSlice ? attackerSlice.summary.statements : 0,
   };
 
   return {
@@ -167609,6 +168850,7 @@ async function analyzeReport(inputOrTrace, options) {
     refuted,
     escapes,
     deadCode,
+    attackerSlice,
     grouped: { bySource, bySink, bySeverity, byFile },
     counts,
     partial:  enrichedTrace.partial,
@@ -167629,7 +168871,8 @@ function render(report, opts) {
     (c.low      ? '  ' + c.low      + ' low'      : '') +
     (c.refuted  ? '  (' + c.refuted + ' refuted by SMT)' : '') +
     (c.escapes  ? '  [' + c.escapes + ' taint escape(s) into unanalysed code]' : '') +
-    (c.deadCode ? '  [' + c.deadCode + ' dead-code finding(s)]' : ''));
+    (c.deadCode ? '  [' + c.deadCode + ' dead-code finding(s)]' : '') +
+    (c.attackSurface ? '  [' + c.attackSurface + ' attacker-affected stmt(s)]' : ''));
   if (report.partial) lines.push('  partial trace — analysis incomplete');
   if (report.warnings && report.warnings.length) {
     for (const w of report.warnings) {
