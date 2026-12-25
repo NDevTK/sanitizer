@@ -5312,6 +5312,7 @@ module.exports = {
   productFacetsLeq: product.productFacetsLeq,
   attachProductFacets: product.attachProductFacets,
   // Branch & type refinement
+  preserveValueMeta: valueRefine.preserveValueMeta,
   refineEq: valueRefine.refineEq,
   refineNeq: valueRefine.refineNeq,
   refineNumericRange: valueRefine.refineNumericRange,
@@ -19875,7 +19876,7 @@ function trustedOperand(v) {
     : null;
   const s = v.sanitizedFor ? summaryFromTokens(v.sanitizedFor) : null;
   if (s) {
-    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content };
+    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content, noDocNamed: !!s.noDocNamed };
     if (wrap) out.wrap = wrap;
     return out;
   }
@@ -19966,20 +19967,66 @@ function concatTrustedPair(db, da, dbb) {
   const sa = da.k === 'lit' ? (da._litSum || litSummary(db, da.text)) : (da.built ? da : TRUSTED_ATOM);
   const sb = dbb.k === 'lit' ? (dbb._litSum || litSummary(db, dbb.text)) : (dbb.built ? dbb : TRUSTED_ATOM);
   // Appending nothing, or one unknown well-formed value to another.
-  if (!sa.built && !sb.built) return TRUSTED_ATOM;
+  if (!sa.built && !sb.built) {
+    if (da.num && dbb.num) {
+      return {
+        built: true,
+        h: HTML_DATA,
+        u: '0',
+        uAscii: true,
+        content: new Set(['!<', '!>', '!"', "!'", '!ws']),
+        simple: false,
+        noDocNamed: true,
+      };
+    }
+    return TRUSTED_ATOM;
+  }
   if (da.k === 'lit' && da.text === '') return sb;
   if (dbb.k === 'lit' && dbb.text === '') return sa;
   const lead = leadSummary(db, da);
   let h = lead.html;
+  let noDocNamed = da.k === 'lit'
+    ? (da.text === '' || !!(sa && sa.noDocNamed))
+    : (!!da.num || !!(da.built && da.noDocNamed));
+  const holeStaysSafe = (st, contentSet) => {
+    if (!contentSet || !st || st.k === 'unknown' || st.k === 'plaintext') return false;
+    if (st.k === 'data') return contentSet.has('!<');
+    if (st.k === 'val') {
+      if (st.q === 'd') return contentSet.has('!"');
+      if (st.q === 's') return contentSet.has("!'");
+      return contentSet.has(T_WS) && contentSet.has('!>') && contentSet.has('!"') && contentSet.has("!'");
+    }
+    if (st.k === 'raw') return !st.m && contentSet.has('!<');
+    return false;
+  };
+  const sink = { bad: false, hasDocNamed: false };
   if (dbb.k === 'lit') {
-    h = htmlRun(db, h, dbb.text, null);
+    h = htmlRun(db, h, dbb.text, sink);
+    if (sink.hasDocNamed) noDocNamed = false;
   } else if (dbb.wrap) {
-    if (dbb.wrap.prefix) h = htmlRun(db, h, dbb.wrap.prefix, null);
+    if (dbb.wrap.prefix) h = htmlRun(db, h, dbb.wrap.prefix, sink);
+    const holeSafe = !!(dbb.built && holeStaysSafe(h, dbb.content));
+    if (!holeSafe) noDocNamed = false;
     h = htmlTrusted(db, h, TRUSTED_ATOM);
-    if (dbb.wrap.suffix) h = htmlRun(db, h, dbb.wrap.suffix, null);
+    if (dbb.wrap.suffix) h = htmlRun(db, h, dbb.wrap.suffix, sink);
+    if (sink.hasDocNamed) noDocNamed = false;
   } else {
+    const prevH = h;
     h = htmlTrusted(db, h, dbb);
+    if (noDocNamed) {
+      if (dbb.num) {
+        if (h.k === 'unknown' || h.k === 'plaintext') noDocNamed = false;
+      } else if (dbb.built) {
+        const okInData = prevH.k === 'data' && (dbb.content.has('!<') || (!prevH.fo && !!dbb.noDocNamed));
+        const okInVal = prevH.k === 'val' && holeStaysSafe(prevH, dbb.content);
+        const okInRaw = prevH.k === 'raw' && !prevH.m && dbb.content.has('!<');
+        if (!okInData && !okInVal && !okInRaw) noDocNamed = false;
+      } else {
+        noDocNamed = false;
+      }
+    }
   }
+  if (h.k === 'unknown' || h.k === 'plaintext') noDocNamed = false;
   let u = lead.url;
   let uAscii = !!lead.uAscii;
   if (dbb.k === 'lit') {
@@ -19999,7 +20046,7 @@ function concatTrustedPair(db, da, dbb) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false };
+  return { built: true, h, u, uAscii, content, simple: false, noDocNamed };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -20227,7 +20274,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
@@ -20236,8 +20283,8 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       }
     } else if (d.k === 'trusted') {
       const k = d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d))
-        : 'T|0';
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0))
+        : ('T|0|' + (d.num ? 1 : 0));
       if (!seen.has(k)) { seen.add(k); out.push(d); }
     } else {
       out.push(d);
@@ -20259,8 +20306,8 @@ function prepareRightDescriptors(db, dbs) {
     } else if (d.k === 'trusted') {
       const wrapKey = d.wrap ? ('|W:' + d.wrap.prefix + '\u0000' + d.wrap.suffix) : '';
       const k = (d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d))
-        : 'T|0') + wrapKey;
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0))
+        : ('T|0|' + (d.num ? 1 : 0))) + wrapKey;
       if (!seenTrusted.has(k)) { seenTrusted.add(k); out.push(d); }
     } else {
       out.push(d);
@@ -22398,7 +22445,7 @@ const {
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
   'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
   'invalidateAllCelDomSubtreeHtml', 'isDetachedCelCell', 'markDomDocDirty',
-  'isStaticDocQueryEmpty', 'markDomAttrsDirty',
+  'attachDomSubtreeNamedEffects', 'isStaticDocQueryEmpty', 'markDomAttrsDirty',
 ])));
 
 const {
@@ -34001,6 +34048,13 @@ const T_MARKUP = 'markup';
 const U_PREFIX = 'U:st:';
 const U_ASCII = 'U:ascii';
 const H_PREFIX = 'H:end:';
+const H_NO_DOC_NAMED = 'H:no-doc-named';
+// WHATWG HTML §3.1.5 (Document named properties: embed, form, iframe, img,
+// object) plus HTML5 tree-builder alias/quirk/foreign-content tags that can
+// produce one of those elements or switch into opaque parsing states.
+const DOC_NAMED_OR_FORM_TAGS = freezeSet([
+  'embed', 'form', 'iframe', 'img', 'image', 'object', 'isindex', 'noscript', 'plaintext', 'svg', 'math',
+]);
 
 const C_HTML = 'html';
 const C_URL = 'url';
@@ -34441,14 +34495,28 @@ function attrSinkIndex(db) {
 // attacker-influenced unsafe URL while reading trusted text (the
 // attacker supplied the scheme name, the trusted text the colon).
 function htmlRun(db, state, text, sink) {
-  if (state.k === 'unknown' || state.k === 'plaintext' || text.length === 0) return state;
+  if (state.k === 'unknown' || state.k === 'plaintext') {
+    if (sink) sink.hasDocNamed = true;
+    return state;
+  }
+  if (text.length === 0) return state;
   let s = Object.assign({}, state);
+  const checkAttr = () => {
+    if (sink && !s.end) {
+      if (s.attr === 'form') sink.hasDocNamed = true;
+      if (s.attr === 'id' || s.attr === 'name') sink.hasIdOrName = true;
+    }
+  };
   const emitTag = () => {
     const tag = s.tag || '';
     const fo = !!s.fo;
     if (s.end) {
       s = fo ? { k: 'data', fo: true } : { k: 'data' };
       return;
+    }
+    if (sink && DOC_NAMED_OR_FORM_TAGS.has(tag)) sink.hasDocNamed = true;
+    if (sink && (tag === 'isindex' || tag === 'noscript' || tag === 'plaintext' || tag === 'svg' || tag === 'math')) {
+      sink.hasIdOrName = true;
     }
     if (tag === 'svg' || tag === 'math') { s = { k: 'data', fo: true }; return; }
     if (tag === 'plaintext') { s = { k: 'plaintext' }; return; }
@@ -34520,10 +34588,10 @@ function htmlRun(db, state, text, sink) {
         else { s.k = 'attrname'; s.attr = lowerChar(c); i++; }
         break;
       case 'attrname':
-        if (isWsCode(c)) s.k = 'aattrname';
-        else if (c === 0x2F) s.k = 'selfclose';
-        else if (c === 0x3E) emitTag();
-        else if (c === 0x3D) s.k = 'battrval';
+        if (isWsCode(c)) { checkAttr(); s.k = 'aattrname'; }
+        else if (c === 0x2F) { checkAttr(); s.k = 'selfclose'; }
+        else if (c === 0x3E) { checkAttr(); emitTag(); }
+        else if (c === 0x3D) { checkAttr(); s.k = 'battrval'; }
         else s.attr += lowerChar(c);
         i++;
         break;
@@ -34633,6 +34701,7 @@ function htmlRun(db, state, text, sink) {
         break;
     }
   }
+  if (sink && (s.k === 'unknown' || s.k === 'plaintext')) sink.hasDocNamed = true;
   return s;
 }
 
@@ -34796,13 +34865,15 @@ function litSummary(db, text) {
   if (s) return s;
   const content = new Set(TRUSTED_CONTENT);
   dropTokensViolatedBy(content, text);
-  const h = htmlRun(db || null, HTML_DATA, text, null);
+  const sink = { bad: false, hasDocNamed: false };
+  const h = htmlRun(db || null, HTML_DATA, text, sink);
   // Text an unknown well-formed value may equally stand for: no markup,
   // no quote, no scheme delimiter.
   const simple = h.k === 'data' && !h.fo && content.has('!<') && content.has('!>') &&
     content.has('!"') && content.has("!'") && text.indexOf(':') === -1;
+  const noDocNamed = !sink.hasDocNamed && h.k !== 'unknown' && h.k !== 'plaintext';
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple });
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -34814,7 +34885,15 @@ function summaryFromTokens(set) {
   const uTok = findPrefixed(set, U_PREFIX);
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) if (set.has(TRUSTED_CONTENT[i])) content.add(TRUSTED_CONTENT[i]);
-  return { built: true, h: htmlDe(hTok), u: uTok !== null ? uTok : 'B', uAscii: set.has(U_ASCII), content, simple: false };
+  return {
+    built: true,
+    h: htmlDe(hTok),
+    u: uTok !== null ? uTok : 'B',
+    uAscii: set.has(U_ASCII),
+    content,
+    simple: false,
+    noDocNamed: set.has(H_NO_DOC_NAMED),
+  };
 }
 
 function sameValContext(a, b) {
@@ -34860,13 +34939,15 @@ function mergeSummaries(x, y) {
     uAscii: xu === yu && !!(x.built && x.uAscii) && !!(y.built && y.uAscii),
     content,
     simple: false,
+    noDocNamed: !!(x.built && x.noDocNamed && y.built && y.noDocNamed &&
+      mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
   };
 }
 
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -34907,6 +34988,7 @@ function summaryTokens(s) {
   if (!s.built) return null;
   const out = new Set(s.content);
   out.add(H_PREFIX + htmlSer(s.h));
+  if (s.noDocNamed) out.add(H_NO_DOC_NAMED);
   if (s.u !== 'B') {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
@@ -35004,10 +35086,136 @@ function leqPositional(a, b, dbArg) {
   const su = s.built ? s.u : '0';
   if (bH !== null && !htmlStateLeq(sh, bH)) return false;
   if (bU !== null && bU !== su) return false;
-  if (!isLabelled(b) && s.built) {
-    for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
-      if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
+  if (!isLabelled(b)) {
+    if (bs && bs.has(H_NO_DOC_NAMED) && !(s.built && s.noDocNamed)) return false;
+    if (s.built) {
+      for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
+        if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
+      }
     }
+  }
+  return true;
+}
+
+// True iff every concrete/abstract string represented by `val` is proven by
+// the HTML5 tokenizer (`htmlRun`) to produce ZERO Document-named elements
+// (WHATWG HTML §3.1.5: embed, form, iframe, img, object) and ZERO `form`
+// attributes (WHATWG HTML §4.10.18.3).
+function htmlValueHasNoDocNamed(val, db) {
+  if (!val || val.kind === V.BOTTOM) return true;
+  const checkStr = (str) => {
+    const sink = { bad: false, hasDocNamed: false };
+    const endSt = htmlRun(db || null, HTML_DATA, str, sink);
+    if (sink.hasDocNamed || endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+    if (endSt.tag && !endSt.end && DOC_NAMED_OR_FORM_TAGS.has(endSt.tag)) return false;
+    if (endSt.attr && !endSt.end && endSt.attr === 'form') return false;
+    return true;
+  };
+  const vars = (val.kind === V.DISJUNCT && Array.isArray(val.variants)) ? val.variants : [val];
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.CONCRETE) {
+      if (v.value === null || v.value === undefined ||
+          typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+        continue;
+      }
+      if (typeof v.value === 'string') {
+        if (!checkStr(v.value)) return false;
+        continue;
+      }
+      return false;
+    }
+    if (v.kind === V.INTERVAL) continue;
+    if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      for (let oi = 0; oi < v.values.length; oi++) {
+        const x = v.values[oi];
+        if (x === null || x === undefined ||
+            typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint') continue;
+        if (typeof x === 'string') {
+          if (!checkStr(x)) return false;
+          continue;
+        }
+        return false;
+      }
+      continue;
+    }
+    if (v.kind === V.OPAQUE) {
+      if (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' ||
+          v.typeName === 'Null' || v.typeName === 'Undefined') {
+        continue;
+      }
+      if (!isLabelled(v) && v.sanitizedFor && v.sanitizedFor.has(H_NO_DOC_NAMED)) {
+        const hTok = findPrefixed(v.sanitizedFor, H_PREFIX);
+        if (hTok !== null) {
+          const endSt = htmlDe(hTok);
+          if (endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+          if (endSt.tag && !endSt.end && DOC_NAMED_OR_FORM_TAGS.has(endSt.tag)) return false;
+          if (endSt.attr && !endSt.end && endSt.attr === 'form') return false;
+          continue;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
+// True iff every concrete/primitive string represented by `val` is proven by
+// the HTML5 tokenizer (`htmlRun`) to contain ZERO `id` or `name` attributes
+// (and zero opaque parsing states), so assigning it to `innerHTML` / `outerHTML`
+// / `insertAdjacentHTML` cannot introduce any named DOM property (WHATWG HTML
+// §3.1.5 / §4.10.3 / §7.3.3).
+function htmlValueHasNoIdOrName(val, db) {
+  if (!val || val.kind === V.BOTTOM) return true;
+  const checkStr = (str) => {
+    const sink = { bad: false, hasDocNamed: false, hasIdOrName: false };
+    const endSt = htmlRun(db || null, HTML_DATA, str, sink);
+    if (sink.hasIdOrName || endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+    if (endSt.attr && !endSt.end && (endSt.attr === 'id' || endSt.attr === 'name')) return false;
+    return true;
+  };
+  const vars = (val.kind === V.DISJUNCT && Array.isArray(val.variants)) ? val.variants : [val];
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.CONCRETE) {
+      if (v.value === null || v.value === undefined ||
+          typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+        continue;
+      }
+      if (typeof v.value === 'string') {
+        if (!checkStr(v.value)) return false;
+        continue;
+      }
+      return false;
+    }
+    if (v.kind === V.INTERVAL) continue;
+    if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      for (let oi = 0; oi < v.values.length; oi++) {
+        const x = v.values[oi];
+        if (x === null || x === undefined ||
+            typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint') continue;
+        if (typeof x === 'string') {
+          if (!checkStr(x)) return false;
+          continue;
+        }
+        return false;
+      }
+      continue;
+    }
+    if (v.kind === V.OPAQUE) {
+      if (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' ||
+          v.typeName === 'Null' || v.typeName === 'Undefined') {
+        continue;
+      }
+      if (!isLabelled(v) && v.sanitizedFor && v.sanitizedFor.has('!<')) {
+        continue;
+      }
+      return false;
+    }
+    return false;
   }
   return true;
 }
@@ -35045,7 +35253,7 @@ module.exports = Object.freeze({
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
-  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
+  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName,
   attrClass, valueClassFor, dropTokensViolatedBy,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
@@ -43545,6 +43753,7 @@ function refineNotInstanceof(value, ctorName, db) {
 }
 
 module.exports = {
+  preserveValueMeta,
   refineEq,
   refineNeq,
   refineNumericRange,
@@ -75010,6 +75219,44 @@ const { REASONS } = require('../assumptions.js');
 const PRIM = require('./primitives.js');
 const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 const { strPatternOfKey, strPatternMatches } = require('./props/helpers.js');
+const { htmlValueHasNoDocNamed, htmlValueHasNoIdOrName } = require('../domain/positional-facts.js');
+
+// WHATWG HTML §3.1.5: only `<embed>`, `<form>`, `<iframe>`, `<img>`, and
+// `<object>` expose named properties on `Document` (generic supertypes included
+// conservatively when `domSelfTag` is absent).
+const DOC_NAMED_TAG_NAMES = D.freezeSet(['embed', 'form', 'iframe', 'img', 'object']);
+const DOC_NAMED_TYPE_NAMES = D.freezeSet([
+  'HTMLEmbedElement', 'HTMLFormElement', 'HTMLIFrameElement', 'HTMLImageElement', 'HTMLObjectElement',
+  'Node', 'Element', 'HTMLElement', 'Document',
+]);
+// Element types that may themselves be an `HTMLFormElement` (WHATWG HTML §4.10.3).
+const FORM_OR_GENERIC_CONTAINER_TYPES = D.freezeSet([
+  'HTMLFormElement', 'Node', 'Element', 'HTMLElement', 'Document',
+]);
+// WHATWG DOM CharacterData nodes (Text, Comment) never have attributes or element children.
+const CHARACTER_DATA_TYPES = D.freezeSet(['CharacterData', 'Text', 'Comment']);
+
+function isCharacterDataVariant(v) {
+  return !!(v && v.kind === D.V.OPAQUE && v.typeName && CHARACTER_DATA_TYPES.has(v.typeName));
+}
+
+function isDocNamedVariant(v) {
+  if (!v) return true;
+  if (isCharacterDataVariant(v)) return false;
+  if (typeof v.domSelfTag === 'string' && v.domSelfTag.length > 0) {
+    return DOC_NAMED_TAG_NAMES.has(v.domSelfTag.toLowerCase());
+  }
+  return !v.typeName || DOC_NAMED_TYPE_NAMES.has(v.typeName);
+}
+
+function isFormOrGenericContainerVariant(v) {
+  if (!v) return true;
+  if (isCharacterDataVariant(v)) return false;
+  if (typeof v.domSelfTag === 'string' && v.domSelfTag.length > 0) {
+    return v.domSelfTag.toLowerCase() === 'form';
+  }
+  return !v.typeName || FORM_OR_GENERIC_CONTAINER_TYPES.has(v.typeName);
+}
 
 const DOM_POOL_CELL = 'dom:pool';
 const DOM_TEXT_WRITE_PROPS = new Set([
@@ -76293,16 +76540,128 @@ function createCells(deps) {
     return !!(c && c.fields && c.fields[key]);
   }
 
-  function markDomDocDirty(state) {
+  function markDomDocDirty(state, includeNamed) {
     if (!state || !state.heap) return state;
     let cur = state;
     if (!isDomAttrDirtyKey(cur.heap, 'doc:*')) {
       cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
     }
-    if (!isDomAttrDirtyKey(cur.heap, 'named:*')) {
+    if (includeNamed !== false && !isDomAttrDirtyKey(cur.heap, 'named:*')) {
       cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
     }
     return cur;
+  }
+
+  function mergeGlobalNamedKey(st, keyVal, ctx) {
+    if (!keyVal || keyVal.kind === D.V.BOTTOM || isDomAttrDirtyKey(st.heap, 'named:*')) return st;
+    const cell = D.overlayGetStruct(st.heap, DOM_ATTRS_DIRTY_CELL);
+    const prevK = cell ? D.cellMeta(cell, 'namedKey') : null;
+    const nextK = prevK ? D.join(prevK, keyVal, ctx ? ctx.typeDB : null) : keyVal;
+    return writeHeapMeta(st, DOM_ATTRS_DIRTY_CELL, 'namedKey', nextK);
+  }
+
+  function flushCelNamedToGlobal(st, celCell, includeFormNamed, ctx) {
+    if (!celCell || !celCell.meta || isDomAttrDirtyKey(st.heap, 'named:*')) return st;
+    const m = celCell.meta;
+    if (m.hasForeignChild || m.celDocNamedDirty || (includeFormNamed && m.celNamedDirty)) {
+      return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+    }
+    if (m.celDocNamedKey) {
+      st = mergeGlobalNamedKey(st, m.celDocNamedKey, ctx);
+    }
+    if (includeFormNamed && m.celNamedKey) {
+      st = mergeGlobalNamedKey(st, m.celNamedKey, ctx);
+    }
+    return st;
+  }
+
+  function isNonFormDocRootParent(st, pv) {
+    if (!pv || pv.kind !== D.V.OPAQUE || typeof pv.domCell !== 'string') return false;
+    if (pv.domCell === 'dom:Document.documentElement' ||
+        pv.domCell === 'dom:Document.head' ||
+        pv.domCell === 'dom:Document.body') {
+      return true;
+    }
+    if (pv.domCell.startsWith('cel:') && !isFormOrGenericContainerVariant(pv)) {
+      const pc = D.overlayGet(st.heap, pv.domCell);
+      return !!(pc && pc.meta && pc.meta.attachedDirectToDocRoot && !pc.meta.mayBeInForm && !pc.meta.hasFormAttr);
+    }
+    return false;
+  }
+
+  // Synchronize WHATWG HTML §3.1.5 (`Document`) and §4.10.3 (`HTMLFormElement`)
+  // named-property dirtiness when `childVal` is inserted into `parentVariant`.
+  // `parentAttached` indicates whether `parentVariant` is attached to the live
+  // document (false for unattached detached `cel:` parents).
+  function attachDomSubtreeNamedEffects(state, parentVariant, childVal, parentAttached, loc, ctx) {
+    if (!state || !state.heap || !childVal || childVal.kind === D.V.BOTTOM) return state;
+    const underNonFormDocRoot = parentAttached && isNonFormDocRootParent(state, parentVariant);
+    const parentMayBeForm = !underNonFormDocRoot &&
+      (parentAttached || (parentVariant && isFormOrGenericContainerVariant(parentVariant)));
+    if (!parentAttached && !parentMayBeForm) return state;
+
+    let st = state;
+    let needsNamedAll = false;
+    const seen = new Set();
+    const stack = [];
+    const cVars = D.disjunctVariants(childVal);
+    for (let i = 0; i < cVars.length; i++) {
+      const cv = cVars[i];
+      if (!cv || cv.kind === D.V.BOTTOM || isCharacterDataVariant(cv) ||
+          (cv.kind === D.V.CONCRETE && (cv.value === null || cv.value === undefined))) {
+        continue;
+      }
+      if (cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' && cv.domCell.startsWith('cel:')) {
+        const cvMayBeForm = parentMayBeForm || isFormOrGenericContainerVariant(cv);
+        stack.push({ cid: cv.domCell, mayBeForm: cvMayBeForm });
+      } else {
+        needsNamedAll = true;
+        if (cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' && cv.domCell.startsWith('celchild:')) {
+          stack.push({ cid: cv.domCell, mayBeForm: true });
+          if (cv.domCell.startsWith('celchild:cel:')) {
+            stack.push({ cid: cv.domCell.slice('celchild:'.length), mayBeForm: true });
+          }
+        }
+      }
+    }
+    while (stack.length > 0) {
+      const item = stack.pop();
+      const cid = item.cid;
+      if (seen.has(cid)) continue;
+      seen.add(cid);
+      const existing = D.overlayGet(st.heap, cid);
+      const childMayBeForm = item.mayBeForm || !!(existing && existing.meta && (existing.meta.mayBeInForm || existing.meta.hasFormAttr));
+      if (parentAttached && !(existing && existing.meta && existing.meta.attachedToDoc)) {
+        st = writeHeapMeta(st, cid, 'attachedToDoc', D.concrete(true, 'boolean', loc));
+      }
+      if (underNonFormDocRoot && !childMayBeForm) {
+        if (!(existing && existing.meta && existing.meta.attachedDirectToDocRoot)) {
+          st = writeHeapMeta(st, cid, 'attachedDirectToDocRoot', D.concrete(true, 'boolean', loc));
+        }
+      } else if (childMayBeForm) {
+        if (!(existing && existing.meta && existing.meta.mayBeInForm)) {
+          st = writeHeapMeta(st, cid, 'mayBeInForm', D.concrete(true, 'boolean', loc));
+        }
+      }
+      if (existing) {
+        st = flushCelNamedToGlobal(st, existing, childMayBeForm, ctx);
+      }
+      const kids = existing && existing.meta ? existing.meta.domSubtreeChildren : null;
+      if (kids && kids.kind === D.V.ONE_OF && Array.isArray(kids.values)) {
+        for (let ki = 0; ki < kids.values.length; ki++) {
+          const kidId = kids.values[ki];
+          if (typeof kidId === 'string' && !seen.has(kidId)) {
+            stack.push({ cid: kidId, mayBeForm: childMayBeForm });
+          }
+        }
+      }
+    }
+    if (parentAttached) {
+      st = markDomDocDirty(st, needsNamedAll);
+    } else if (needsNamedAll && !isDomAttrDirtyKey(st.heap, 'named:*')) {
+      st = writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+    }
+    return st;
   }
 
   function camelToKebabAttr(prop) {
@@ -76427,9 +76786,29 @@ function createCells(deps) {
     }
     const markNamedDirty = (st, v, docKey, propLower) => {
       if (isDomAttrDirtyKey(st.heap, 'named:*')) return st;
+      const isCel = !!(v && typeof v.domCell === 'string' && v.domCell.startsWith('cel:'));
+      if (isCel && (propLower === 'form' || docKey === 'docAttr:form')) {
+        st = writeHeapMeta(st, v.domCell, 'hasFormAttr', D.concrete(true, 'boolean'));
+        st = writeHeapMeta(st, v.domCell, 'mayBeInForm', D.concrete(true, 'boolean'));
+        const curCel = D.overlayGet(st.heap, v.domCell);
+        return flushCelNamedToGlobal(st, curCel, true, ctx);
+      }
       const isNamedAttr = docKey === 'docAttr:id' || docKey === 'docAttr:name' ||
         propLower === 'id' || propLower === 'name';
+      const celCell = isCel ? D.overlayGet(st.heap, v.domCell) : null;
+      const celDetachedNonForm = !!(isCel && isDetachedCelCell(st, v.domCell) &&
+        !isFormOrGenericContainerVariant(v));
+      const celDirectRootNonForm = !!(isCel && celCell && celCell.meta &&
+        celCell.meta.attachedDirectToDocRoot && !celCell.meta.mayBeInForm && !celCell.meta.hasFormAttr &&
+        !isDocNamedVariant(v));
+      const recordCelKey = (curSt, cid, metaKey, keyVal) => {
+        const cur = D.overlayGetStruct(curSt.heap, cid);
+        const prev = cur ? D.cellMeta(cur, metaKey) : null;
+        const next = prev ? D.join(prev, keyVal, ctx ? ctx.typeDB : null) : keyVal;
+        return writeHeapMeta(curSt, cid, metaKey, next);
+      };
       if (isNamedAttr) {
+        let boundedKey = null;
         if (writtenVal && writtenVal.kind !== D.V.BOTTOM) {
           const coerced = D.coercePropertyKeyForMeta(writtenVal, null, ctx ? ctx.typeDB : null);
           const vars = D.disjunctVariants(coerced);
@@ -76437,23 +76816,45 @@ function createCells(deps) {
             kv && (kv.kind === D.V.CONCRETE || kv.kind === D.V.ONE_OF || kv.kind === D.V.STR_PATTERN ||
               (kv.kind === D.V.OPAQUE && kv.strPattern && (kv.strPattern.prefix || kv.strPattern.suffix)))
           );
-          if (allBounded) {
-            const cell = D.overlayGetStruct(st.heap, DOM_ATTRS_DIRTY_CELL);
-            const prevK = cell ? D.cellMeta(cell, 'namedKey') : null;
-            const nextK = prevK ? D.join(prevK, coerced, ctx ? ctx.typeDB : null) : coerced;
-            return writeHeapMeta(st, DOM_ATTRS_DIRTY_CELL, 'namedKey', nextK);
-          }
+          if (allBounded) boundedKey = coerced;
         }
+        if (celDetachedNonForm || celDirectRootNonForm) {
+          if (boundedKey) {
+            st = recordCelKey(st, v.domCell, 'celNamedKey', boundedKey);
+            if (celDetachedNonForm && isDocNamedVariant(v)) {
+              st = recordCelKey(st, v.domCell, 'celDocNamedKey', boundedKey);
+            }
+          } else {
+            st = writeHeapMeta(st, v.domCell, 'celNamedDirty', D.concrete(true, 'boolean'));
+            if (celDetachedNonForm && isDocNamedVariant(v)) {
+              st = writeHeapMeta(st, v.domCell, 'celDocNamedDirty', D.concrete(true, 'boolean'));
+            }
+          }
+          return st;
+        }
+        if (boundedKey) return mergeGlobalNamedKey(st, boundedKey, ctx);
         return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
       }
       if (docKey === 'doc:*') {
-        const detachedNonForm = !!(v && v.domCell &&
-          (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) &&
+        if ((propLower === 'innerhtml' || propLower === 'outerhtml' || propLower === 'insertadjacenthtml') &&
+            writtenVal && htmlValueHasNoIdOrName(writtenVal, ctx ? ctx.typeDB : null)) {
+          return st;
+        }
+        if (celDetachedNonForm || celDirectRootNonForm) {
+          if ((propLower === 'innerhtml' || propLower === 'insertadjacenthtml') &&
+              writtenVal && htmlValueHasNoDocNamed(writtenVal, ctx ? ctx.typeDB : null)) {
+            return writeHeapMeta(st, v.domCell, 'celNamedDirty', D.concrete(true, 'boolean'));
+          }
+          if (celDetachedNonForm) {
+            st = writeHeapMeta(st, v.domCell, 'celNamedDirty', D.concrete(true, 'boolean'));
+            return writeHeapMeta(st, v.domCell, 'celDocNamedDirty', D.concrete(true, 'boolean'));
+          }
+        }
+        const detachedNonFormChild = !!(v && v.domCell &&
+          v.domCell.startsWith('celchild:') &&
           isDetachedCelCell(st, v.domCell) &&
-          v.typeName && v.typeName !== 'HTMLFormElement' &&
-          v.typeName !== 'Element' && v.typeName !== 'HTMLElement' &&
-          v.typeName !== 'Node' && v.typeName !== 'Document');
-        if (!detachedNonForm) {
+          !isFormOrGenericContainerVariant(v));
+        if (!detachedNonFormChild) {
           return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
         }
       }
@@ -76750,6 +77151,7 @@ function createCells(deps) {
     staticDomAttrsForId,
     isDetachedCelCell,
     markDomDocDirty,
+    attachDomSubtreeNamedEffects,
     isStaticDocQueryEmpty,
     markDomAttrsDirty,
     coerceTypedArrayWriteVal,
@@ -91716,6 +92118,7 @@ function createTypedbCalls(deps) {
     isValidCssSelectorList,
     isDetachedCelCell,
     markDomDocDirty,
+    attachDomSubtreeNamedEffects,
     isStaticDocQueryEmpty,
     markDomAttrsDirty,
   } = deps;
@@ -92903,37 +93306,6 @@ function createTypedbCalls(deps) {
          callName === 'createDocumentFragment')) {
       state = domSubtreeInitCell(state, resultVal.domCell, loc);
     }
-    const markChildAttachedToDoc = (st, childVal) => {
-      if (!childVal || childVal.kind === D.V.BOTTOM) return st;
-      const seen = new Set();
-      const stack = [];
-      for (const cv of D.disjunctVariants(childVal)) {
-        if (cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string') {
-          if (cv.domCell.startsWith('cel:')) stack.push(cv.domCell);
-          else if (cv.domCell.startsWith('celchild:')) {
-            stack.push(cv.domCell);
-            if (cv.domCell.startsWith('celchild:cel:')) stack.push(cv.domCell.slice('celchild:'.length));
-          }
-        }
-      }
-      while (stack.length > 0) {
-        const cid = stack.pop();
-        if (seen.has(cid)) continue;
-        seen.add(cid);
-        const existing = D.overlayGet(st.heap, cid);
-        if (!(existing && existing.meta && existing.meta.attachedToDoc)) {
-          st = writeHeapMeta(st, cid, 'attachedToDoc', D.concrete(true, 'boolean', loc));
-        }
-        const kids = existing && existing.meta ? existing.meta.domSubtreeChildren : null;
-        if (kids && kids.kind === D.V.ONE_OF && Array.isArray(kids.values)) {
-          for (let ki = 0; ki < kids.values.length; ki++) {
-            const kidId = kids.values[ki];
-            if (typeof kidId === 'string' && !seen.has(kidId)) stack.push(kidId);
-          }
-        }
-      }
-      return st;
-    };
     const isUnattachedDetachedParent = (st, pv) => {
       if (!pv || pv.kind !== D.V.OPAQUE || typeof pv.domCell !== 'string') return false;
       if (pv.domCell.startsWith('cel:')) {
@@ -92957,10 +93329,8 @@ function createTypedbCalls(deps) {
         const pv = pVars[pi];
         if (!pv || pv.kind === D.V.BOTTOM ||
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
-        if (!isUnattachedDetachedParent(state, pv)) {
-          state = markChildAttachedToDoc(state, inserted);
-          state = markDomDocDirty(state);
-        }
+        const parentAttached = !isUnattachedDetachedParent(state, pv);
+        state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
             state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc, ctx);
@@ -92970,6 +93340,7 @@ function createTypedbCalls(deps) {
               if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
                 state = domSubtreeLinkChild(state, pv.domCell, cv.domCell, loc);
               } else if (cv && cv.kind === D.V.OPAQUE &&
+                  cv.typeName !== 'Comment' && cv.typeName !== 'Text' && cv.typeName !== 'CharacterData' &&
                   !(typeof cv.domCell === 'string' && cv.domCell.startsWith('celchild:'))) {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
               }
@@ -92997,13 +93368,24 @@ function createTypedbCalls(deps) {
         const pv = pVars[pi];
         if (!pv || pv.kind === D.V.BOTTOM ||
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
-        if (!isUnattachedDetachedParent(state, pv)) {
-          state = markDomDocDirty(state);
-          if (callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
-            const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
+        const parentAttached = !isUnattachedDetachedParent(state, pv);
+        if (callName === 'insertAdjacentHTML' || callName === 'setHTMLUnsafe') {
+          if (parentAttached) {
+            const htmlArg = callName === 'insertAdjacentHTML' ? argValues[1] : argValues[0];
+            state = markDomAttrsDirty(state, pv, callName, false, htmlArg, ctx);
+            state = markDomDocDirty(state, false);
+          }
+        } else {
+          const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
+          const isSiblingInsert = callName === 'before' || callName === 'after' || callName === 'replaceWith';
+          if (argValues.length > startArg) {
             for (let ai = startArg; ai < argValues.length; ai++) {
-              state = markChildAttachedToDoc(state, argValues[ai]);
+              state = attachDomSubtreeNamedEffects(
+                state, isSiblingInsert ? null : pv, argValues[ai], parentAttached, loc, ctx
+              );
             }
+          } else if (parentAttached) {
+            state = markDomDocDirty(state, false);
           }
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {

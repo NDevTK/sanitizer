@@ -89,6 +89,7 @@ module.exports = {
   productFacetsLeq: product.productFacetsLeq,
   attachProductFacets: product.attachProductFacets,
   // Branch & type refinement
+  preserveValueMeta: valueRefine.preserveValueMeta,
   refineEq: valueRefine.refineEq,
   refineNeq: valueRefine.refineNeq,
   refineNumericRange: valueRefine.refineNumericRange,

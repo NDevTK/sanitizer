@@ -1019,6 +1019,70 @@ const tests = [
       assertEqual(r2.partial, false);
       assertEqual(r2.taintFlows.length, 1,
         'unconstrained dynamic id write must invalidate WebIDL-disjoint named-property assumption');
+
+      // 3. WHATWG HTML §3.1.5 / §4.10.3: appending a fresh empty <fieldset> or Comment
+      // to document.documentElement, setting id/innerHTML with no embed/form/iframe/img/object
+      // tags or form= attribute under document.documentElement, or writing innerHTML with zero
+      // id/name attributes (`<form></form><form></form>`) cannot create a named property on
+      // Document or HTMLFormElement.
+      const htmlSizzleClean = `<!doctype html><html><body><div id="tip"></div><script>
+        var exp = "sizzle" + (1 * new Date());
+        var root = document.documentElement;
+        var fs = document.createElement("fieldset");
+        root.appendChild(fs).appendChild(document.createComment(""));
+        fs.id = exp;
+        fs.innerHTML = "<a id='" + exp + "'></a><select id='" + exp + "-x'><option></option></select>";
+        var doc2 = document.implementation.createHTMLDocument("");
+        doc2.body.innerHTML = "<form></form><form></form>";
+        var n = document.getElementById("tip").parentNode;
+        var cache = n[exp];
+        if (cache) document.getElementById("tip").innerHTML = location.hash;
+      </script></body></html>`;
+      const r3 = await analyze({ 'index.html': htmlSizzleClean }, { z3: false, closedWorld: true });
+      assertEqual(r3.partial, false);
+      assertEqual(r3.taintFlows.length, 0,
+        'non-form doc-root fieldset id/innerHTML and id/name-free form HTML must not dirty named:*');
+
+      // 4. Soundness: attaching a detached <img> with dynamic id to document.body MUST dirty named:*.
+      const htmlImgAttach = `<!doctype html><html><body><div id="tip"></div><script>
+        var exp = "sizzle" + (1 * new Date());
+        var img = document.createElement("img");
+        img.id = window.dynamicId;
+        document.body.appendChild(img);
+        var cache = document[exp];
+        if (cache) document.getElementById("tip").innerHTML = location.hash;
+      </script></body></html>`;
+      const r4 = await analyze({ 'index.html': htmlImgAttach }, { z3: false, closedWorld: true });
+      assertEqual(r4.partial, false);
+      assertEqual(r4.taintFlows.length, 1,
+        'attaching a detached <img> with dynamic id to document.body must flush named:*');
+
+      // 5. Soundness: moving a detached <input name=dynamicName> into a <form> MUST dirty named:*.
+      const htmlFormAttach = `<!doctype html><html><body><div id="tip"></div><script>
+        var exp = "sizzle" + (1 * new Date());
+        var f = document.createElement("form");
+        var inp = document.createElement("input");
+        inp.name = window.dynamicName;
+        f.appendChild(inp);
+        var cache = f[exp];
+        if (cache) document.getElementById("tip").innerHTML = location.hash;
+      </script></body></html>`;
+      const r5 = await analyze({ 'index.html': htmlFormAttach }, { z3: false, closedWorld: true });
+      assertEqual(r5.partial, false);
+      assertEqual(r5.taintFlows.length, 1,
+        'appending an <input> with dynamic name into a <form> must flush named:*');
+
+      // 6. Soundness: narrowDisjunctByProp partially narrowing a ONE_OF primitive union
+      // must preserve value metadata without throwing.
+      const r6 = await analyze(`
+        var v = Math.random() > 0.5 ? "hello" : null;
+        if (v && v.length === 5) {
+          document.getElementById("out").innerHTML = v;
+        }
+      `, { z3: false, closedWorld: true });
+      assertEqual(r6.warnings.length, 0, 'narrowDisjunctByProp on ONE_OF must not throw or warn');
+      assertEqual(r6.partial, false);
+      assertEqual(r6.taintFlows.length, 0);
     },
   },
 ];

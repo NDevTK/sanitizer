@@ -56,6 +56,7 @@ function createTypedbCalls(deps) {
     isValidCssSelectorList,
     isDetachedCelCell,
     markDomDocDirty,
+    attachDomSubtreeNamedEffects,
     isStaticDocQueryEmpty,
     markDomAttrsDirty,
   } = deps;
@@ -1243,37 +1244,6 @@ function createTypedbCalls(deps) {
          callName === 'createDocumentFragment')) {
       state = domSubtreeInitCell(state, resultVal.domCell, loc);
     }
-    const markChildAttachedToDoc = (st, childVal) => {
-      if (!childVal || childVal.kind === D.V.BOTTOM) return st;
-      const seen = new Set();
-      const stack = [];
-      for (const cv of D.disjunctVariants(childVal)) {
-        if (cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string') {
-          if (cv.domCell.startsWith('cel:')) stack.push(cv.domCell);
-          else if (cv.domCell.startsWith('celchild:')) {
-            stack.push(cv.domCell);
-            if (cv.domCell.startsWith('celchild:cel:')) stack.push(cv.domCell.slice('celchild:'.length));
-          }
-        }
-      }
-      while (stack.length > 0) {
-        const cid = stack.pop();
-        if (seen.has(cid)) continue;
-        seen.add(cid);
-        const existing = D.overlayGet(st.heap, cid);
-        if (!(existing && existing.meta && existing.meta.attachedToDoc)) {
-          st = writeHeapMeta(st, cid, 'attachedToDoc', D.concrete(true, 'boolean', loc));
-        }
-        const kids = existing && existing.meta ? existing.meta.domSubtreeChildren : null;
-        if (kids && kids.kind === D.V.ONE_OF && Array.isArray(kids.values)) {
-          for (let ki = 0; ki < kids.values.length; ki++) {
-            const kidId = kids.values[ki];
-            if (typeof kidId === 'string' && !seen.has(kidId)) stack.push(kidId);
-          }
-        }
-      }
-      return st;
-    };
     const isUnattachedDetachedParent = (st, pv) => {
       if (!pv || pv.kind !== D.V.OPAQUE || typeof pv.domCell !== 'string') return false;
       if (pv.domCell.startsWith('cel:')) {
@@ -1297,10 +1267,8 @@ function createTypedbCalls(deps) {
         const pv = pVars[pi];
         if (!pv || pv.kind === D.V.BOTTOM ||
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
-        if (!isUnattachedDetachedParent(state, pv)) {
-          state = markChildAttachedToDoc(state, inserted);
-          state = markDomDocDirty(state);
-        }
+        const parentAttached = !isUnattachedDetachedParent(state, pv);
+        state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
             state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc, ctx);
@@ -1310,6 +1278,7 @@ function createTypedbCalls(deps) {
               if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
                 state = domSubtreeLinkChild(state, pv.domCell, cv.domCell, loc);
               } else if (cv && cv.kind === D.V.OPAQUE &&
+                  cv.typeName !== 'Comment' && cv.typeName !== 'Text' && cv.typeName !== 'CharacterData' &&
                   !(typeof cv.domCell === 'string' && cv.domCell.startsWith('celchild:'))) {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
               }
@@ -1337,13 +1306,24 @@ function createTypedbCalls(deps) {
         const pv = pVars[pi];
         if (!pv || pv.kind === D.V.BOTTOM ||
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
-        if (!isUnattachedDetachedParent(state, pv)) {
-          state = markDomDocDirty(state);
-          if (callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
-            const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
+        const parentAttached = !isUnattachedDetachedParent(state, pv);
+        if (callName === 'insertAdjacentHTML' || callName === 'setHTMLUnsafe') {
+          if (parentAttached) {
+            const htmlArg = callName === 'insertAdjacentHTML' ? argValues[1] : argValues[0];
+            state = markDomAttrsDirty(state, pv, callName, false, htmlArg, ctx);
+            state = markDomDocDirty(state, false);
+          }
+        } else {
+          const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
+          const isSiblingInsert = callName === 'before' || callName === 'after' || callName === 'replaceWith';
+          if (argValues.length > startArg) {
             for (let ai = startArg; ai < argValues.length; ai++) {
-              state = markChildAttachedToDoc(state, argValues[ai]);
+              state = attachDomSubtreeNamedEffects(
+                state, isSiblingInsert ? null : pv, argValues[ai], parentAttached, loc, ctx
+              );
             }
+          } else if (parentAttached) {
+            state = markDomDocDirty(state, false);
           }
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {

@@ -1481,7 +1481,7 @@ const {
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
   'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
   'invalidateAllCelDomSubtreeHtml', 'isDetachedCelCell', 'markDomDocDirty',
-  'isStaticDocQueryEmpty', 'markDomAttrsDirty',
+  'attachDomSubtreeNamedEffects', 'isStaticDocQueryEmpty', 'markDomAttrsDirty',
 ])));
 
 const {

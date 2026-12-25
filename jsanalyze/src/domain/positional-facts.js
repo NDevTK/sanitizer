@@ -34,6 +34,13 @@ const T_MARKUP = 'markup';
 const U_PREFIX = 'U:st:';
 const U_ASCII = 'U:ascii';
 const H_PREFIX = 'H:end:';
+const H_NO_DOC_NAMED = 'H:no-doc-named';
+// WHATWG HTML §3.1.5 (Document named properties: embed, form, iframe, img,
+// object) plus HTML5 tree-builder alias/quirk/foreign-content tags that can
+// produce one of those elements or switch into opaque parsing states.
+const DOC_NAMED_OR_FORM_TAGS = freezeSet([
+  'embed', 'form', 'iframe', 'img', 'image', 'object', 'isindex', 'noscript', 'plaintext', 'svg', 'math',
+]);
 
 const C_HTML = 'html';
 const C_URL = 'url';
@@ -474,14 +481,28 @@ function attrSinkIndex(db) {
 // attacker-influenced unsafe URL while reading trusted text (the
 // attacker supplied the scheme name, the trusted text the colon).
 function htmlRun(db, state, text, sink) {
-  if (state.k === 'unknown' || state.k === 'plaintext' || text.length === 0) return state;
+  if (state.k === 'unknown' || state.k === 'plaintext') {
+    if (sink) sink.hasDocNamed = true;
+    return state;
+  }
+  if (text.length === 0) return state;
   let s = Object.assign({}, state);
+  const checkAttr = () => {
+    if (sink && !s.end) {
+      if (s.attr === 'form') sink.hasDocNamed = true;
+      if (s.attr === 'id' || s.attr === 'name') sink.hasIdOrName = true;
+    }
+  };
   const emitTag = () => {
     const tag = s.tag || '';
     const fo = !!s.fo;
     if (s.end) {
       s = fo ? { k: 'data', fo: true } : { k: 'data' };
       return;
+    }
+    if (sink && DOC_NAMED_OR_FORM_TAGS.has(tag)) sink.hasDocNamed = true;
+    if (sink && (tag === 'isindex' || tag === 'noscript' || tag === 'plaintext' || tag === 'svg' || tag === 'math')) {
+      sink.hasIdOrName = true;
     }
     if (tag === 'svg' || tag === 'math') { s = { k: 'data', fo: true }; return; }
     if (tag === 'plaintext') { s = { k: 'plaintext' }; return; }
@@ -553,10 +574,10 @@ function htmlRun(db, state, text, sink) {
         else { s.k = 'attrname'; s.attr = lowerChar(c); i++; }
         break;
       case 'attrname':
-        if (isWsCode(c)) s.k = 'aattrname';
-        else if (c === 0x2F) s.k = 'selfclose';
-        else if (c === 0x3E) emitTag();
-        else if (c === 0x3D) s.k = 'battrval';
+        if (isWsCode(c)) { checkAttr(); s.k = 'aattrname'; }
+        else if (c === 0x2F) { checkAttr(); s.k = 'selfclose'; }
+        else if (c === 0x3E) { checkAttr(); emitTag(); }
+        else if (c === 0x3D) { checkAttr(); s.k = 'battrval'; }
         else s.attr += lowerChar(c);
         i++;
         break;
@@ -666,6 +687,7 @@ function htmlRun(db, state, text, sink) {
         break;
     }
   }
+  if (sink && (s.k === 'unknown' || s.k === 'plaintext')) sink.hasDocNamed = true;
   return s;
 }
 
@@ -829,13 +851,15 @@ function litSummary(db, text) {
   if (s) return s;
   const content = new Set(TRUSTED_CONTENT);
   dropTokensViolatedBy(content, text);
-  const h = htmlRun(db || null, HTML_DATA, text, null);
+  const sink = { bad: false, hasDocNamed: false };
+  const h = htmlRun(db || null, HTML_DATA, text, sink);
   // Text an unknown well-formed value may equally stand for: no markup,
   // no quote, no scheme delimiter.
   const simple = h.k === 'data' && !h.fo && content.has('!<') && content.has('!>') &&
     content.has('!"') && content.has("!'") && text.indexOf(':') === -1;
+  const noDocNamed = !sink.hasDocNamed && h.k !== 'unknown' && h.k !== 'plaintext';
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple });
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -847,7 +871,15 @@ function summaryFromTokens(set) {
   const uTok = findPrefixed(set, U_PREFIX);
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) if (set.has(TRUSTED_CONTENT[i])) content.add(TRUSTED_CONTENT[i]);
-  return { built: true, h: htmlDe(hTok), u: uTok !== null ? uTok : 'B', uAscii: set.has(U_ASCII), content, simple: false };
+  return {
+    built: true,
+    h: htmlDe(hTok),
+    u: uTok !== null ? uTok : 'B',
+    uAscii: set.has(U_ASCII),
+    content,
+    simple: false,
+    noDocNamed: set.has(H_NO_DOC_NAMED),
+  };
 }
 
 function sameValContext(a, b) {
@@ -893,13 +925,15 @@ function mergeSummaries(x, y) {
     uAscii: xu === yu && !!(x.built && x.uAscii) && !!(y.built && y.uAscii),
     content,
     simple: false,
+    noDocNamed: !!(x.built && x.noDocNamed && y.built && y.noDocNamed &&
+      mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
   };
 }
 
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -940,6 +974,7 @@ function summaryTokens(s) {
   if (!s.built) return null;
   const out = new Set(s.content);
   out.add(H_PREFIX + htmlSer(s.h));
+  if (s.noDocNamed) out.add(H_NO_DOC_NAMED);
   if (s.u !== 'B') {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
@@ -1037,10 +1072,136 @@ function leqPositional(a, b, dbArg) {
   const su = s.built ? s.u : '0';
   if (bH !== null && !htmlStateLeq(sh, bH)) return false;
   if (bU !== null && bU !== su) return false;
-  if (!isLabelled(b) && s.built) {
-    for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
-      if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
+  if (!isLabelled(b)) {
+    if (bs && bs.has(H_NO_DOC_NAMED) && !(s.built && s.noDocNamed)) return false;
+    if (s.built) {
+      for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
+        if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
+      }
     }
+  }
+  return true;
+}
+
+// True iff every concrete/abstract string represented by `val` is proven by
+// the HTML5 tokenizer (`htmlRun`) to produce ZERO Document-named elements
+// (WHATWG HTML §3.1.5: embed, form, iframe, img, object) and ZERO `form`
+// attributes (WHATWG HTML §4.10.18.3).
+function htmlValueHasNoDocNamed(val, db) {
+  if (!val || val.kind === V.BOTTOM) return true;
+  const checkStr = (str) => {
+    const sink = { bad: false, hasDocNamed: false };
+    const endSt = htmlRun(db || null, HTML_DATA, str, sink);
+    if (sink.hasDocNamed || endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+    if (endSt.tag && !endSt.end && DOC_NAMED_OR_FORM_TAGS.has(endSt.tag)) return false;
+    if (endSt.attr && !endSt.end && endSt.attr === 'form') return false;
+    return true;
+  };
+  const vars = (val.kind === V.DISJUNCT && Array.isArray(val.variants)) ? val.variants : [val];
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.CONCRETE) {
+      if (v.value === null || v.value === undefined ||
+          typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+        continue;
+      }
+      if (typeof v.value === 'string') {
+        if (!checkStr(v.value)) return false;
+        continue;
+      }
+      return false;
+    }
+    if (v.kind === V.INTERVAL) continue;
+    if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      for (let oi = 0; oi < v.values.length; oi++) {
+        const x = v.values[oi];
+        if (x === null || x === undefined ||
+            typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint') continue;
+        if (typeof x === 'string') {
+          if (!checkStr(x)) return false;
+          continue;
+        }
+        return false;
+      }
+      continue;
+    }
+    if (v.kind === V.OPAQUE) {
+      if (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' ||
+          v.typeName === 'Null' || v.typeName === 'Undefined') {
+        continue;
+      }
+      if (!isLabelled(v) && v.sanitizedFor && v.sanitizedFor.has(H_NO_DOC_NAMED)) {
+        const hTok = findPrefixed(v.sanitizedFor, H_PREFIX);
+        if (hTok !== null) {
+          const endSt = htmlDe(hTok);
+          if (endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+          if (endSt.tag && !endSt.end && DOC_NAMED_OR_FORM_TAGS.has(endSt.tag)) return false;
+          if (endSt.attr && !endSt.end && endSt.attr === 'form') return false;
+          continue;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
+// True iff every concrete/primitive string represented by `val` is proven by
+// the HTML5 tokenizer (`htmlRun`) to contain ZERO `id` or `name` attributes
+// (and zero opaque parsing states), so assigning it to `innerHTML` / `outerHTML`
+// / `insertAdjacentHTML` cannot introduce any named DOM property (WHATWG HTML
+// §3.1.5 / §4.10.3 / §7.3.3).
+function htmlValueHasNoIdOrName(val, db) {
+  if (!val || val.kind === V.BOTTOM) return true;
+  const checkStr = (str) => {
+    const sink = { bad: false, hasDocNamed: false, hasIdOrName: false };
+    const endSt = htmlRun(db || null, HTML_DATA, str, sink);
+    if (sink.hasIdOrName || endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+    if (endSt.attr && !endSt.end && (endSt.attr === 'id' || endSt.attr === 'name')) return false;
+    return true;
+  };
+  const vars = (val.kind === V.DISJUNCT && Array.isArray(val.variants)) ? val.variants : [val];
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.CONCRETE) {
+      if (v.value === null || v.value === undefined ||
+          typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+        continue;
+      }
+      if (typeof v.value === 'string') {
+        if (!checkStr(v.value)) return false;
+        continue;
+      }
+      return false;
+    }
+    if (v.kind === V.INTERVAL) continue;
+    if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      for (let oi = 0; oi < v.values.length; oi++) {
+        const x = v.values[oi];
+        if (x === null || x === undefined ||
+            typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint') continue;
+        if (typeof x === 'string') {
+          if (!checkStr(x)) return false;
+          continue;
+        }
+        return false;
+      }
+      continue;
+    }
+    if (v.kind === V.OPAQUE) {
+      if (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' ||
+          v.typeName === 'Null' || v.typeName === 'Undefined') {
+        continue;
+      }
+      if (!isLabelled(v) && v.sanitizedFor && v.sanitizedFor.has('!<')) {
+        continue;
+      }
+      return false;
+    }
+    return false;
   }
   return true;
 }
@@ -1078,7 +1239,7 @@ module.exports = Object.freeze({
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
-  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
+  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName,
   attrClass, valueClassFor, dropTokensViolatedBy,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,

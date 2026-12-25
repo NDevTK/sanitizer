@@ -518,6 +518,7 @@ function refineNotInstanceof(value, ctorName, db) {
 }
 
 module.exports = {
+  preserveValueMeta,
   refineEq,
   refineNeq,
   refineNumericRange,

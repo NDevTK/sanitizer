@@ -16,6 +16,44 @@ const { REASONS } = require('../assumptions.js');
 const PRIM = require('./primitives.js');
 const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 const { strPatternOfKey, strPatternMatches } = require('./props/helpers.js');
+const { htmlValueHasNoDocNamed, htmlValueHasNoIdOrName } = require('../domain/positional-facts.js');
+
+// WHATWG HTML §3.1.5: only `<embed>`, `<form>`, `<iframe>`, `<img>`, and
+// `<object>` expose named properties on `Document` (generic supertypes included
+// conservatively when `domSelfTag` is absent).
+const DOC_NAMED_TAG_NAMES = D.freezeSet(['embed', 'form', 'iframe', 'img', 'object']);
+const DOC_NAMED_TYPE_NAMES = D.freezeSet([
+  'HTMLEmbedElement', 'HTMLFormElement', 'HTMLIFrameElement', 'HTMLImageElement', 'HTMLObjectElement',
+  'Node', 'Element', 'HTMLElement', 'Document',
+]);
+// Element types that may themselves be an `HTMLFormElement` (WHATWG HTML §4.10.3).
+const FORM_OR_GENERIC_CONTAINER_TYPES = D.freezeSet([
+  'HTMLFormElement', 'Node', 'Element', 'HTMLElement', 'Document',
+]);
+// WHATWG DOM CharacterData nodes (Text, Comment) never have attributes or element children.
+const CHARACTER_DATA_TYPES = D.freezeSet(['CharacterData', 'Text', 'Comment']);
+
+function isCharacterDataVariant(v) {
+  return !!(v && v.kind === D.V.OPAQUE && v.typeName && CHARACTER_DATA_TYPES.has(v.typeName));
+}
+
+function isDocNamedVariant(v) {
+  if (!v) return true;
+  if (isCharacterDataVariant(v)) return false;
+  if (typeof v.domSelfTag === 'string' && v.domSelfTag.length > 0) {
+    return DOC_NAMED_TAG_NAMES.has(v.domSelfTag.toLowerCase());
+  }
+  return !v.typeName || DOC_NAMED_TYPE_NAMES.has(v.typeName);
+}
+
+function isFormOrGenericContainerVariant(v) {
+  if (!v) return true;
+  if (isCharacterDataVariant(v)) return false;
+  if (typeof v.domSelfTag === 'string' && v.domSelfTag.length > 0) {
+    return v.domSelfTag.toLowerCase() === 'form';
+  }
+  return !v.typeName || FORM_OR_GENERIC_CONTAINER_TYPES.has(v.typeName);
+}
 
 const DOM_POOL_CELL = 'dom:pool';
 const DOM_TEXT_WRITE_PROPS = new Set([
@@ -1299,16 +1337,128 @@ function createCells(deps) {
     return !!(c && c.fields && c.fields[key]);
   }
 
-  function markDomDocDirty(state) {
+  function markDomDocDirty(state, includeNamed) {
     if (!state || !state.heap) return state;
     let cur = state;
     if (!isDomAttrDirtyKey(cur.heap, 'doc:*')) {
       cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
     }
-    if (!isDomAttrDirtyKey(cur.heap, 'named:*')) {
+    if (includeNamed !== false && !isDomAttrDirtyKey(cur.heap, 'named:*')) {
       cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
     }
     return cur;
+  }
+
+  function mergeGlobalNamedKey(st, keyVal, ctx) {
+    if (!keyVal || keyVal.kind === D.V.BOTTOM || isDomAttrDirtyKey(st.heap, 'named:*')) return st;
+    const cell = D.overlayGetStruct(st.heap, DOM_ATTRS_DIRTY_CELL);
+    const prevK = cell ? D.cellMeta(cell, 'namedKey') : null;
+    const nextK = prevK ? D.join(prevK, keyVal, ctx ? ctx.typeDB : null) : keyVal;
+    return writeHeapMeta(st, DOM_ATTRS_DIRTY_CELL, 'namedKey', nextK);
+  }
+
+  function flushCelNamedToGlobal(st, celCell, includeFormNamed, ctx) {
+    if (!celCell || !celCell.meta || isDomAttrDirtyKey(st.heap, 'named:*')) return st;
+    const m = celCell.meta;
+    if (m.hasForeignChild || m.celDocNamedDirty || (includeFormNamed && m.celNamedDirty)) {
+      return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+    }
+    if (m.celDocNamedKey) {
+      st = mergeGlobalNamedKey(st, m.celDocNamedKey, ctx);
+    }
+    if (includeFormNamed && m.celNamedKey) {
+      st = mergeGlobalNamedKey(st, m.celNamedKey, ctx);
+    }
+    return st;
+  }
+
+  function isNonFormDocRootParent(st, pv) {
+    if (!pv || pv.kind !== D.V.OPAQUE || typeof pv.domCell !== 'string') return false;
+    if (pv.domCell === 'dom:Document.documentElement' ||
+        pv.domCell === 'dom:Document.head' ||
+        pv.domCell === 'dom:Document.body') {
+      return true;
+    }
+    if (pv.domCell.startsWith('cel:') && !isFormOrGenericContainerVariant(pv)) {
+      const pc = D.overlayGet(st.heap, pv.domCell);
+      return !!(pc && pc.meta && pc.meta.attachedDirectToDocRoot && !pc.meta.mayBeInForm && !pc.meta.hasFormAttr);
+    }
+    return false;
+  }
+
+  // Synchronize WHATWG HTML §3.1.5 (`Document`) and §4.10.3 (`HTMLFormElement`)
+  // named-property dirtiness when `childVal` is inserted into `parentVariant`.
+  // `parentAttached` indicates whether `parentVariant` is attached to the live
+  // document (false for unattached detached `cel:` parents).
+  function attachDomSubtreeNamedEffects(state, parentVariant, childVal, parentAttached, loc, ctx) {
+    if (!state || !state.heap || !childVal || childVal.kind === D.V.BOTTOM) return state;
+    const underNonFormDocRoot = parentAttached && isNonFormDocRootParent(state, parentVariant);
+    const parentMayBeForm = !underNonFormDocRoot &&
+      (parentAttached || (parentVariant && isFormOrGenericContainerVariant(parentVariant)));
+    if (!parentAttached && !parentMayBeForm) return state;
+
+    let st = state;
+    let needsNamedAll = false;
+    const seen = new Set();
+    const stack = [];
+    const cVars = D.disjunctVariants(childVal);
+    for (let i = 0; i < cVars.length; i++) {
+      const cv = cVars[i];
+      if (!cv || cv.kind === D.V.BOTTOM || isCharacterDataVariant(cv) ||
+          (cv.kind === D.V.CONCRETE && (cv.value === null || cv.value === undefined))) {
+        continue;
+      }
+      if (cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' && cv.domCell.startsWith('cel:')) {
+        const cvMayBeForm = parentMayBeForm || isFormOrGenericContainerVariant(cv);
+        stack.push({ cid: cv.domCell, mayBeForm: cvMayBeForm });
+      } else {
+        needsNamedAll = true;
+        if (cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' && cv.domCell.startsWith('celchild:')) {
+          stack.push({ cid: cv.domCell, mayBeForm: true });
+          if (cv.domCell.startsWith('celchild:cel:')) {
+            stack.push({ cid: cv.domCell.slice('celchild:'.length), mayBeForm: true });
+          }
+        }
+      }
+    }
+    while (stack.length > 0) {
+      const item = stack.pop();
+      const cid = item.cid;
+      if (seen.has(cid)) continue;
+      seen.add(cid);
+      const existing = D.overlayGet(st.heap, cid);
+      const childMayBeForm = item.mayBeForm || !!(existing && existing.meta && (existing.meta.mayBeInForm || existing.meta.hasFormAttr));
+      if (parentAttached && !(existing && existing.meta && existing.meta.attachedToDoc)) {
+        st = writeHeapMeta(st, cid, 'attachedToDoc', D.concrete(true, 'boolean', loc));
+      }
+      if (underNonFormDocRoot && !childMayBeForm) {
+        if (!(existing && existing.meta && existing.meta.attachedDirectToDocRoot)) {
+          st = writeHeapMeta(st, cid, 'attachedDirectToDocRoot', D.concrete(true, 'boolean', loc));
+        }
+      } else if (childMayBeForm) {
+        if (!(existing && existing.meta && existing.meta.mayBeInForm)) {
+          st = writeHeapMeta(st, cid, 'mayBeInForm', D.concrete(true, 'boolean', loc));
+        }
+      }
+      if (existing) {
+        st = flushCelNamedToGlobal(st, existing, childMayBeForm, ctx);
+      }
+      const kids = existing && existing.meta ? existing.meta.domSubtreeChildren : null;
+      if (kids && kids.kind === D.V.ONE_OF && Array.isArray(kids.values)) {
+        for (let ki = 0; ki < kids.values.length; ki++) {
+          const kidId = kids.values[ki];
+          if (typeof kidId === 'string' && !seen.has(kidId)) {
+            stack.push({ cid: kidId, mayBeForm: childMayBeForm });
+          }
+        }
+      }
+    }
+    if (parentAttached) {
+      st = markDomDocDirty(st, needsNamedAll);
+    } else if (needsNamedAll && !isDomAttrDirtyKey(st.heap, 'named:*')) {
+      st = writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+    }
+    return st;
   }
 
   function camelToKebabAttr(prop) {
@@ -1433,9 +1583,29 @@ function createCells(deps) {
     }
     const markNamedDirty = (st, v, docKey, propLower) => {
       if (isDomAttrDirtyKey(st.heap, 'named:*')) return st;
+      const isCel = !!(v && typeof v.domCell === 'string' && v.domCell.startsWith('cel:'));
+      if (isCel && (propLower === 'form' || docKey === 'docAttr:form')) {
+        st = writeHeapMeta(st, v.domCell, 'hasFormAttr', D.concrete(true, 'boolean'));
+        st = writeHeapMeta(st, v.domCell, 'mayBeInForm', D.concrete(true, 'boolean'));
+        const curCel = D.overlayGet(st.heap, v.domCell);
+        return flushCelNamedToGlobal(st, curCel, true, ctx);
+      }
       const isNamedAttr = docKey === 'docAttr:id' || docKey === 'docAttr:name' ||
         propLower === 'id' || propLower === 'name';
+      const celCell = isCel ? D.overlayGet(st.heap, v.domCell) : null;
+      const celDetachedNonForm = !!(isCel && isDetachedCelCell(st, v.domCell) &&
+        !isFormOrGenericContainerVariant(v));
+      const celDirectRootNonForm = !!(isCel && celCell && celCell.meta &&
+        celCell.meta.attachedDirectToDocRoot && !celCell.meta.mayBeInForm && !celCell.meta.hasFormAttr &&
+        !isDocNamedVariant(v));
+      const recordCelKey = (curSt, cid, metaKey, keyVal) => {
+        const cur = D.overlayGetStruct(curSt.heap, cid);
+        const prev = cur ? D.cellMeta(cur, metaKey) : null;
+        const next = prev ? D.join(prev, keyVal, ctx ? ctx.typeDB : null) : keyVal;
+        return writeHeapMeta(curSt, cid, metaKey, next);
+      };
       if (isNamedAttr) {
+        let boundedKey = null;
         if (writtenVal && writtenVal.kind !== D.V.BOTTOM) {
           const coerced = D.coercePropertyKeyForMeta(writtenVal, null, ctx ? ctx.typeDB : null);
           const vars = D.disjunctVariants(coerced);
@@ -1443,23 +1613,45 @@ function createCells(deps) {
             kv && (kv.kind === D.V.CONCRETE || kv.kind === D.V.ONE_OF || kv.kind === D.V.STR_PATTERN ||
               (kv.kind === D.V.OPAQUE && kv.strPattern && (kv.strPattern.prefix || kv.strPattern.suffix)))
           );
-          if (allBounded) {
-            const cell = D.overlayGetStruct(st.heap, DOM_ATTRS_DIRTY_CELL);
-            const prevK = cell ? D.cellMeta(cell, 'namedKey') : null;
-            const nextK = prevK ? D.join(prevK, coerced, ctx ? ctx.typeDB : null) : coerced;
-            return writeHeapMeta(st, DOM_ATTRS_DIRTY_CELL, 'namedKey', nextK);
-          }
+          if (allBounded) boundedKey = coerced;
         }
+        if (celDetachedNonForm || celDirectRootNonForm) {
+          if (boundedKey) {
+            st = recordCelKey(st, v.domCell, 'celNamedKey', boundedKey);
+            if (celDetachedNonForm && isDocNamedVariant(v)) {
+              st = recordCelKey(st, v.domCell, 'celDocNamedKey', boundedKey);
+            }
+          } else {
+            st = writeHeapMeta(st, v.domCell, 'celNamedDirty', D.concrete(true, 'boolean'));
+            if (celDetachedNonForm && isDocNamedVariant(v)) {
+              st = writeHeapMeta(st, v.domCell, 'celDocNamedDirty', D.concrete(true, 'boolean'));
+            }
+          }
+          return st;
+        }
+        if (boundedKey) return mergeGlobalNamedKey(st, boundedKey, ctx);
         return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
       }
       if (docKey === 'doc:*') {
-        const detachedNonForm = !!(v && v.domCell &&
-          (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) &&
+        if ((propLower === 'innerhtml' || propLower === 'outerhtml' || propLower === 'insertadjacenthtml') &&
+            writtenVal && htmlValueHasNoIdOrName(writtenVal, ctx ? ctx.typeDB : null)) {
+          return st;
+        }
+        if (celDetachedNonForm || celDirectRootNonForm) {
+          if ((propLower === 'innerhtml' || propLower === 'insertadjacenthtml') &&
+              writtenVal && htmlValueHasNoDocNamed(writtenVal, ctx ? ctx.typeDB : null)) {
+            return writeHeapMeta(st, v.domCell, 'celNamedDirty', D.concrete(true, 'boolean'));
+          }
+          if (celDetachedNonForm) {
+            st = writeHeapMeta(st, v.domCell, 'celNamedDirty', D.concrete(true, 'boolean'));
+            return writeHeapMeta(st, v.domCell, 'celDocNamedDirty', D.concrete(true, 'boolean'));
+          }
+        }
+        const detachedNonFormChild = !!(v && v.domCell &&
+          v.domCell.startsWith('celchild:') &&
           isDetachedCelCell(st, v.domCell) &&
-          v.typeName && v.typeName !== 'HTMLFormElement' &&
-          v.typeName !== 'Element' && v.typeName !== 'HTMLElement' &&
-          v.typeName !== 'Node' && v.typeName !== 'Document');
-        if (!detachedNonForm) {
+          !isFormOrGenericContainerVariant(v));
+        if (!detachedNonFormChild) {
           return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
         }
       }
@@ -1756,6 +1948,7 @@ function createCells(deps) {
     staticDomAttrsForId,
     isDetachedCelCell,
     markDomDocDirty,
+    attachDomSubtreeNamedEffects,
     isStaticDocQueryEmpty,
     markDomAttrsDirty,
     coerceTypedArrayWriteVal,
