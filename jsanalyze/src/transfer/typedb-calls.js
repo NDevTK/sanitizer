@@ -1058,7 +1058,8 @@ function createTypedbCalls(deps) {
       if (isShallow) {
         cloneEx.domHtml = D.EMPTY_DOM_HTML;
       } else if (thisValue.domCell && isTrackedDomSubtreeCell(thisValue.domCell)) {
-        const tc = D.overlayGet(state.heap, thisValue.domCell);
+        const tc = D.overlayGetStruct(state.heap, thisValue.domCell);
+        D.noteAuxMetaRead(state.heap, thisValue.domCell, D.AUX_META_DOM_SUBTREE);
         const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
         if (sub && sub.domHtml) cloneEx.domHtml = sub.domHtml;
       } else if (thisValue.domHtml) {
@@ -1133,7 +1134,8 @@ function createTypedbCalls(deps) {
           let tvDh = null;
           if (tv.domCell) {
             if (!isTrackedDomSubtreeCell(tv.domCell)) { allEmpty = false; break; }
-            const tc = D.overlayGet(state.heap, tv.domCell);
+            const tc = D.overlayGetStruct(state.heap, tv.domCell);
+            D.noteAuxMetaRead(state.heap, tv.domCell, D.AUX_META_DOM_SUBTREE);
             const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
             if (!sub || !sub.domHtml) { allEmpty = false; break; }
             tvDh = sub.domHtml;

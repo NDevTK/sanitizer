@@ -844,6 +844,7 @@ async function runCalleeWalkAndFixpoint(args) {
         calleeReadLog.clear();
         if (calleeReadLog._full) calleeReadLog._full.clear();
         if (calleeReadLog._fields) calleeReadLog._fields.clear();
+        if (calleeReadLog._auxMeta) calleeReadLog._auxMeta.clear();
         delete calleeReadLog._fullScan;
       }
       if (calleeSlotReadLog) calleeSlotReadLog.clear();
@@ -1661,6 +1662,11 @@ async function runCalleeWalkAndFixpoint(args) {
               parentReadLog._fields.set(rk, dstFields);
             }
             for (const fn of srcFields) dstFields.add(fn);
+            const srcAux = calleeReadLog._auxMeta ? (calleeReadLog._auxMeta.get(rk) || 0) : 0;
+            if (srcAux && parentReadLog._auxMeta) {
+              const prevAux = parentReadLog._auxMeta.get(rk) || 0;
+              if ((prevAux | srcAux) !== prevAux) parentReadLog._auxMeta.set(rk, prevAux | srcAux);
+            }
           } else {
             parentReadLog._full.add(rk);
           }

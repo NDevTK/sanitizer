@@ -83,7 +83,7 @@ function createGetPropOpaque(deps, hooks) {
       return dv;
     }
     if (obj.boundCall && obj.fnCell) {
-      const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
+      const fnHeapCell = D.overlayGetField(state.heap, obj.fnCell, instr.propName);
       if (fnHeapCell && fnHeapCell.fields && fnHeapCell.fields[instr.propName] !== undefined) {
         return fnHeapCell.fields[instr.propName];
       }
@@ -591,6 +591,7 @@ function createGetPropOpaque(deps, hooks) {
           if (obj.domCell) {
             if (isTrackedDomSubtreeCell(obj.domCell)) {
               const tc = D.overlayGetStruct(state.heap, obj.domCell);
+              D.noteAuxMetaRead(state.heap, obj.domCell, D.AUX_META_DOM_SUBTREE);
               const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
               if (sub && sub.domHtml) subDh = sub.domHtml;
               if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {

@@ -1104,7 +1104,7 @@ function createSetProp(deps, hooks) {
           }
         }
       } else if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
-        const cell = D.overlayGet(newState.heap, variant.fnCell);
+        const cell = D.overlayGetField(newState.heap, variant.fnCell, propName);
         if (!defineOwnOnly && propName === '__proto__' && inheritsObjectPrototype(newState.heap, cell)) {
           if (cell && (cell.frozen || cell.nonExtensible)) {
             newState = markMayThrow(newState);
@@ -1177,7 +1177,7 @@ function createSetProp(deps, hooks) {
       } else if (variant && variant.kind === D.V.BOUND_METHOD) {
         if (ctx) ctx.tamper.builtinProtoTouched = true;
         const bKey = boundMethodCellKey(variant);
-        const cell = D.overlayGet(newState.heap, bKey);
+        const cell = D.overlayGetField(newState.heap, bKey, propName);
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
         newState = writeHeapField(newState, bKey, propName, writeVal);
@@ -1249,7 +1249,7 @@ function createSetProp(deps, hooks) {
             D.concrete(propName, 'string', loc), val, loc);
         }
         if (writeDomCell) {
-          const cell = D.overlayGet(newState.heap, writeDomCell);
+          const cell = D.overlayGetField(newState.heap, writeDomCell, propName);
           const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
           newState = writeHeapField(newState, writeDomCell, propName, writeVal);

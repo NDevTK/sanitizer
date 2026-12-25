@@ -492,7 +492,9 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      fieldSnapArr.push(rk, rc, fieldNames);
+      const rlAux = calleeReadLog && calleeReadLog._auxMeta;
+      const auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
+      fieldSnapArr.push(rk, rc, fieldNames, auxMask);
       if (wDelta) {
         writtenPatch.delete(rk);
         if (wDelta.entries.length > 0) {
@@ -641,9 +643,12 @@ function checkProjectedPathInvariance(opts) {
             }
           }
           if (fieldReadSnap && foreignSyms.size > 0) {
-            for (let fi = 0; fi < fieldReadSnap.length; fi += 3) {
+            for (let fi = 0; fi < fieldReadSnap.length; fi += 4) {
               const rc = fieldReadSnap[fi + 1];
               const fns = fieldReadSnap[fi + 2];
+              const auxMask = fieldReadSnap[fi + 3];
+              const skipDh = !(auxMask & D.AUX_META_DOM_SUBTREE);
+              const skipNw = !(auxMask & D.AUX_META_HAS_NON_WRITABLE);
               if (!rc) continue;
               for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
                 const mName = D.CELL_VALUE_MAPS[mi];
@@ -652,7 +657,12 @@ function checkProjectedPathInvariance(opts) {
                 if (mName === 'fields') {
                   for (let k = 0; k < fns.length; k++) dropInputValSyms(m[fns[k]]);
                 } else {
-                  for (const fk in m) dropInputValSyms(m[fk]);
+                  for (const fk in m) {
+                    if (mName === 'meta' && ((skipDh && fk === 'domSubtreeHtml') || (skipNw && fk === 'hasNonWritable'))) {
+                      continue;
+                    }
+                    dropInputValSyms(m[fk]);
+                  }
                 }
               }
               if (foreignSyms.size === 0) break;

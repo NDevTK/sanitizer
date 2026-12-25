@@ -181,6 +181,10 @@ module.exports = {
   // Persistent 32-way HAMT overlay operations
   overlayEmpty: hamt.overlayEmpty,
   createReadLog: hamt.createReadLog,
+  AUX_META_DOM_SUBTREE: hamt.AUX_META_DOM_SUBTREE,
+  AUX_META_HAS_NON_WRITABLE: hamt.AUX_META_HAS_NON_WRITABLE,
+  AUX_META_ALL: hamt.AUX_META_ALL,
+  noteAuxMetaRead: hamt.noteAuxMetaRead,
   overlayGet: hamt.overlayGet,
   overlayGetField: hamt.overlayGetField,
   overlayGetStruct: hamt.overlayGetStruct,

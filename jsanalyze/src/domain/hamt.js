@@ -692,11 +692,24 @@ function overlayGetRaw(overlay, key) {
   return undefined;
 }
 
+const AUX_META_DOM_SUBTREE = 1;
+const AUX_META_HAS_NON_WRITABLE = 2;
+const AUX_META_ALL = 3;
+
 function createReadLog() {
   const rl = new Set();
   rl._full = new Set();
   rl._fields = new Map();
+  rl._auxMeta = new Map();
   return rl;
+}
+
+function noteAuxMetaRead(overlay, key, bits) {
+  if (!overlay || overlay._readLog === undefined || !bits) return;
+  const rl = overlay._readLog;
+  if (!rl._auxMeta || (rl._full && rl._full.has(key))) return;
+  const prev = rl._auxMeta.get(key) || 0;
+  if ((prev | bits) !== prev) rl._auxMeta.set(key, prev | bits);
 }
 
 function overlayMarkFullRead(overlay, key) {
@@ -928,6 +941,10 @@ module.exports = {
   overlayChild,
   flushMutableOverlayInPlace,
   createReadLog,
+  AUX_META_DOM_SUBTREE,
+  AUX_META_HAS_NON_WRITABLE,
+  AUX_META_ALL,
+  noteAuxMetaRead,
   overlayGet,
   overlayGetField,
   overlayGetStruct,

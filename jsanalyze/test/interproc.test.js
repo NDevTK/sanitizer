@@ -877,6 +877,38 @@ const tests = [
         JSON.stringify(spot && { hits: spot.summaryHits, miss: spot.summaryMisses, mr: spot.missReasons, hcd: spot.sampleHeapCellDiff }));
     },
   },
+  {
+    name: 'interproc auxMeta filtering: unread hasNonWritable and domSubtreeHtml preserve summary hits while subtree readers invalidate soundly',
+    fn: async () => {
+      const t = await analyze(`
+        function holder() {}
+        holder.guid = "safe";
+        var box = document.createElement("div");
+        box.tag = "ok";
+        function readMetaFree(fn, el) {
+          return fn.guid + ":" + el.tag;
+        }
+        function hasImg(el, payload) {
+          var imgs = el.getElementsByTagName("img");
+          if (imgs.length > 0) document.getElementById("vuln").innerHTML = payload;
+        }
+        var a1 = readMetaFree(holder, box);
+        hasImg(box, "safe");
+        Object.defineProperty(holder, "lockedProp", { value: 1, writable: false });
+        box.innerHTML = "<img src=x>";
+        var a2 = readMetaFree(holder, box);
+        hasImg(box, location.hash);
+        document.getElementById("safe").innerHTML = a2;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'auxMeta filtering test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'domSubtreeHtml mutation must invalidate hasImg (flagging #vuln) while a2 stays clean');
+      const rSpot = t.stats.hotspots.find(h => h.name === 'readMetaFree');
+      assert(rSpot && rSpot.summaryHits >= 1,
+        'unread hasNonWritable and domSubtreeHtml mutations must NOT bust readMetaFree cache, got ' +
+        JSON.stringify(rSpot && { hits: rSpot.summaryHits, miss: rSpot.summaryMisses, mr: rSpot.missReasons, hcd: rSpot.sampleHeapCellDiff }));
+    },
+  },
 ];
 
 module.exports = { tests };

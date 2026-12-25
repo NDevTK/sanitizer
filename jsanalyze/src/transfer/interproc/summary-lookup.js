@@ -136,7 +136,7 @@ function lookupCallSummary(args) {
           if (!inFull) {
             let propTouched = false;
             let foundInField = false;
-            for (let fi = 0; fi < e.fieldReadSnap.length; fi += 3) {
+            for (let fi = 0; fi < e.fieldReadSnap.length; fi += 4) {
               if (e.fieldReadSnap[fi] === chk.cid) {
                 foundInField = true;
                 if (e.fieldReadSnap[fi + 2].indexOf(chk.prop) !== -1) propTouched = true;
@@ -391,11 +391,12 @@ function lookupCallSummary(args) {
         }
         const fSnap = entry.fieldReadSnap;
         if (fSnap && fSnap.length > 0) {
-          for (let fi = 0; fi < fSnap.length; fi += 3) {
+          for (let fi = 0; fi < fSnap.length; fi += 4) {
             const curCell = readCellCached(fSnap[fi]);
             const cachedCell = fSnap[fi + 1];
             const fNames = fSnap[fi + 2];
-            if (curCell !== cachedCell && (!D.cellsFieldsEquivForCache(curCell, cachedCell, fNames) || (checkFlow && !cellsFieldsFlowMetaEqual(curCell, cachedCell, fNames)))) {
+            const auxMask = fSnap[fi + 3];
+            if (curCell !== cachedCell && (!D.cellsFieldsEquivForCache(curCell, cachedCell, fNames, auxMask) || (checkFlow && !cellsFieldsFlowMetaEqual(curCell, cachedCell, fNames)))) {
               if (trackMiss) recordHeapMiss(fSnap[fi], curCell, cachedCell, fNames);
               return false;
             }
@@ -448,7 +449,7 @@ function lookupCallSummary(args) {
         if (bucket.byFirstField) {
           for (const fSlot of bucket.byFirstField.values()) {
             const curCell = readCellCached(fSlot.firstId);
-            const list = fSlot.fpMap.get(D.cellFieldsCacheFingerprint(curCell, fSlot.fieldNames));
+            const list = fSlot.fpMap.get(D.cellFieldsCacheFingerprint(curCell, fSlot.fieldNames, fSlot.auxMetaMask));
             if (!list) {
               if (trackMiss && !missReason) {
                 missReason = 'heapCellDiff';
@@ -457,7 +458,7 @@ function lookupCallSummary(args) {
                   const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
                   let cachedFirst = undefined;
                   if (sampleEntry && sampleEntry.fieldReadSnap) {
-                    for (let fi = 0; fi < sampleEntry.fieldReadSnap.length; fi += 3) {
+                    for (let fi = 0; fi < sampleEntry.fieldReadSnap.length; fi += 4) {
                       if (sampleEntry.fieldReadSnap[fi] === fSlot.firstId) { cachedFirst = sampleEntry.fieldReadSnap[fi + 1]; break; }
                     }
                   }
@@ -545,10 +546,10 @@ function lookupCallSummary(args) {
               const ofs = e.otherFieldReadSnap;
               if (ofs && ofs.length > 0) {
                 let fieldOk = true;
-                for (let fi = 0; fi < ofs.length; fi += 3) {
+                for (let fi = 0; fi < ofs.length; fi += 4) {
                   const curC = readCellCached(ofs[fi]);
                   const cabC = ofs[fi + 1];
-                  if (curC !== cabC && !D.cellsFieldsEquivForCache(curC, cabC, ofs[fi + 2])) {
+                  if (curC !== cabC && !D.cellsFieldsEquivForCache(curC, cabC, ofs[fi + 2], ofs[fi + 3])) {
                     fieldOk = false;
                     if (trackMiss) recordHeapMiss(ofs[fi], curC, cabC, ofs[fi + 2]);
                     break;
@@ -1007,7 +1008,7 @@ function lookupCallSummary(args) {
         parentReadLog.add(cid);
         if (parentReadLog._full) parentReadLog._full.add(cid);
       };
-      const markParentFields = (cid, fieldNames) => {
+      const markParentFields = (cid, fieldNames, auxMask) => {
         parentReadLog.add(cid);
         if (!parentReadLog._full || parentReadLog._full.has(cid)) return;
         let fset = parentReadLog._fields.get(cid);
@@ -1016,6 +1017,10 @@ function lookupCallSummary(args) {
           parentReadLog._fields.set(cid, fset);
         }
         for (let fi = 0; fi < fieldNames.length; fi++) fset.add(fieldNames[fi]);
+        if (auxMask && parentReadLog._auxMeta) {
+          const prev = parentReadLog._auxMeta.get(cid) || 0;
+          if ((prev | auxMask) !== prev) parentReadLog._auxMeta.set(cid, prev | auxMask);
+        }
       };
       const hitStructCanon = isStructHit ? getStructCanon() : null;
       if (isStructHit && hitStructCanon) {
@@ -1028,7 +1033,7 @@ function lookupCallSummary(args) {
         }
         const ofs = calleeResult.otherFieldReadSnap;
         if (ofs) {
-          for (let fi = 0; fi < ofs.length; fi += 3) markParentFields(ofs[fi], ofs[fi + 2]);
+          for (let fi = 0; fi < ofs.length; fi += 4) markParentFields(ofs[fi], ofs[fi + 2], ofs[fi + 3]);
         }
       } else if (calleeResult.readSnap || calleeResult.fieldReadSnap) {
         if (calleeResult.readSnap) {
@@ -1037,8 +1042,8 @@ function lookupCallSummary(args) {
           }
         }
         if (calleeResult.fieldReadSnap) {
-          for (let fi = 0; fi < calleeResult.fieldReadSnap.length; fi += 3) {
-            markParentFields(calleeResult.fieldReadSnap[fi], calleeResult.fieldReadSnap[fi + 2]);
+          for (let fi = 0; fi < calleeResult.fieldReadSnap.length; fi += 4) {
+            markParentFields(calleeResult.fieldReadSnap[fi], calleeResult.fieldReadSnap[fi + 2], calleeResult.fieldReadSnap[fi + 3]);
           }
         }
       } else if (!calleeResult.isPureHit) {

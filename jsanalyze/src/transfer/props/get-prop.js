@@ -723,7 +723,7 @@ function createGetProp(deps, hooks) {
         return symAcc || D.concrete(undefined, undefined, loc);
       }
       if (obj.kind === D.V.CLOSURE && obj.fnCell) {
-        const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
+        const fnHeapCell = D.overlayGetStruct(state.heap, obj.fnCell);
         const ownSym = D.cellMapGet(fnHeapCell, 'symbols', instr.propName);
         if (ownSym !== undefined) return ownSym;
         const customSym = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'symbols', loc);
@@ -734,14 +734,14 @@ function createGetProp(deps, hooks) {
       }
       if (obj.kind === D.V.OPAQUE) {
         if (obj.boundCall && obj.fnCell) {
-          const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
+          const fnHeapCell = D.overlayGetStruct(state.heap, obj.fnCell);
           const ownSym = D.cellMapGet(fnHeapCell, 'symbols', instr.propName);
           if (ownSym !== undefined) return ownSym;
           const customSym = lookupFnCellCustomProto(ctx, state, fnHeapCell, instr.propName, 'symbols', loc);
           if (customSym !== undefined) return customSym;
         }
         if (obj.domCell) {
-          const domHeapCell = D.overlayGet(state.heap, obj.domCell);
+          const domHeapCell = D.overlayGetStruct(state.heap, obj.domCell);
           const domSym = D.cellMapGet(domHeapCell, 'symbols', instr.propName);
           if (domSym !== undefined) return domSym;
         }
@@ -1821,7 +1821,7 @@ function createGetProp(deps, hooks) {
     // Function-as-object own property lookup (`fn.prop`, `jQuery.ajax`,
     // `fn.prototype`, etc.) via the closure's lazy heap cell `fnCell`.
     if (obj.kind === D.V.CLOSURE && obj.fnCell) {
-      const fnHeapCell = D.overlayGet(state.heap, obj.fnCell);
+      const fnHeapCell = D.overlayGetField(state.heap, obj.fnCell, instr.propName);
       if (fnHeapCell && fnHeapCell.fields && fnHeapCell.fields[instr.propName] !== undefined) {
         return fnHeapCell.fields[instr.propName];
       }

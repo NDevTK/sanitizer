@@ -61,18 +61,19 @@ function putFpBucket(map, fpKey, entry, snap) {
     }
     if (preferFront) list.unshift(entry);
     else list.push(entry);
-  } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 3) {
+  } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 4) {
     if (!bucket.byFirstField) bucket.byFirstField = new Map();
     const firstId = entry.fieldReadSnap[0];
     const firstCell = entry.fieldReadSnap[1];
     const firstFields = entry.fieldReadSnap[2];
-    const slotKey = firstId + '\0' + firstFields.join('\x1f');
+    const firstAuxMask = entry.fieldReadSnap[3];
+    const slotKey = firstId + '\0' + firstFields.join('\x1f') + (firstAuxMask !== D.AUX_META_ALL ? ('\x1e' + firstAuxMask) : '');
     let fSlot = bucket.byFirstField.get(slotKey);
     if (!fSlot) {
-      fSlot = { firstId, fieldNames: firstFields, fpMap: new Map() };
+      fSlot = { firstId, fieldNames: firstFields, auxMetaMask: firstAuxMask, fpMap: new Map() };
       bucket.byFirstField.set(slotKey, fSlot);
     }
-    const firstFp = D.cellFieldsCacheFingerprint(firstCell, firstFields);
+    const firstFp = D.cellFieldsCacheFingerprint(firstCell, firstFields, firstAuxMask);
     let list = fSlot.fpMap.get(firstFp);
     if (!list) {
       list = [];
@@ -627,10 +628,10 @@ function storeCallSummary(args) {
             }
             let otherFieldReadSnap = null;
             if (fieldReadSnap && fieldReadSnap.length > 0) {
-              for (let fi = 0; fi < fieldReadSnap.length; fi += 3) {
+              for (let fi = 0; fi < fieldReadSnap.length; fi += 4) {
                 if (!sc.oidToCanon.has(fieldReadSnap[fi])) {
                   if (!otherFieldReadSnap) otherFieldReadSnap = [];
-                  otherFieldReadSnap.push(fieldReadSnap[fi], fieldReadSnap[fi + 1], fieldReadSnap[fi + 2]);
+                  otherFieldReadSnap.push(fieldReadSnap[fi], fieldReadSnap[fi + 1], fieldReadSnap[fi + 2], fieldReadSnap[fi + 3]);
                 }
               }
             }
