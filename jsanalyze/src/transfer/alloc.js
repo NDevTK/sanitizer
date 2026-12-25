@@ -517,7 +517,8 @@ function createAlloc(deps) {
 
   async function applyAlloc(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
-    const objId = siteObjId(ctx, state, instr, instr.kind === 'ClosureCell' ? 'cc' : 'a');
+    const allocTag = instr.kind === 'ClosureCell' ? 'cc' : (instr.kind === 'Class' ? 'cls' : 'a');
+    const objId = siteObjId(ctx, state, instr, allocTag);
     const fields = Object.create(null);
     const meta = Object.create(null);
     const getters = Object.create(null);

@@ -386,6 +386,29 @@ const tests = [
     name: 'typeLUB: subtype + base = base',
     fn: () => assertEqual(T.typeLUB(db, 'HTMLAnchorElement', 'HTMLElement'), 'HTMLElement'),
   },
+  {
+    name: 'WebIDL DOM interface constructors: typeof === function and instanceof refinement',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      assertEqual(db.roots.HTMLIFrameElement, 'GlobalHTMLIFrameElementCtor');
+      assertEqual(db.roots.HTMLCanvasElement, 'GlobalHTMLCanvasElementCtor');
+      assertEqual(db.types.Window.props.HTMLIFrameElement.readType, 'GlobalHTMLIFrameElementCtor');
+      assertEqual(db.tagMap.canvas, 'HTMLCanvasElement');
+      const t = await analyze(
+        'var f = document.createElement("iframe");\n' +
+        'var d = document.createElement("div");\n' +
+        'var c = document.createElement("canvas");\n' +
+        'if (typeof window.HTMLIFrameElement === "function" && typeof HTMLCanvasElement === "function" &&\n' +
+        '    typeof Document === "function" && f instanceof window.HTMLIFrameElement &&\n' +
+        '    !(d instanceof window.HTMLIFrameElement) && c instanceof HTMLCanvasElement &&\n' +
+        '    document instanceof Document) {\n' +
+        '  document.body.innerHTML = location.hash;\n' +
+        '}',
+        { typeDB: db, z3: false });
+      assertEqual(t.partial, false);
+      assertEqual(t.taintFlows.length, 1, 'WebIDL DOM interface constructors must resolve typeof and instanceof accurately');
+    },
+  },
 ];
 
 module.exports = { tests };

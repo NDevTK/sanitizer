@@ -3002,7 +3002,7 @@ function createEvalOps(deps) {
             if (tn === 'BigInt') return 'bigint';
             if (ctx.typeDB && dbType(ctx.typeDB, tn)) {
               const td = dbType(ctx.typeDB, tn);
-              return (td && (td.call || td.construct)) ? 'function' : 'object';
+              return (td && (td.call || td.construct || td.prototypeName)) ? 'function' : 'object';
             }
             return null;
           };

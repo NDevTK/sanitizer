@@ -195,6 +195,69 @@ const tests = [
       assertEqual(t.partial, false);
     },
   },
+  {
+    name: 'ES6 class: O:cls: prototype.constructor, Object.create(C.prototype).constructor, and non-enumerable keys',
+    fn: async () => {
+      const t = await analyze(
+        'class C { m() { return 1; } }\n' +
+        'var a = new C();\n' +
+        'var b = Object.create(C.prototype);\n' +
+        'if (C.prototype.constructor === C && a.constructor === C && b.constructor === C && ' +
+        '    Object.keys(C.prototype).indexOf("constructor") === -1 && ' +
+        '    Object.getOwnPropertyNames(C.prototype).indexOf("constructor") !== -1) {\n' +
+        '  document.body.innerHTML = location.hash;\n' +
+        '}',
+        { typeDB: TDB, z3: false });
+      assertEqual(t.partial, false);
+      assertEqual(t.taintFlows.length, 1, 'C.prototype.constructor, inst.constructor, Object.create(C.prototype).constructor, and key enumerability must hold per ECMA-262');
+    },
+  },
+  {
+    name: 'ES6 class: repeated (new this.constructor).clone() preserves classChain across joinObject folds',
+    fn: async () => {
+      const t = await analyze(
+        'class Mat {\n' +
+        '  constructor() { this.v = ""; }\n' +
+        '  from(s) { this.v = s; return this; }\n' +
+        '  clone() { return (new this.constructor).from(this.v); }\n' +
+        '}\n' +
+        'function cloneVal(x) { return x.clone(); }\n' +
+        'var m0 = new Mat().from("safe");\n' +
+        'var m1 = cloneVal(m0);\n' +
+        'var m2 = cloneVal(m0);\n' +
+        'var m3 = cloneVal(m2).from(location.hash);\n' +
+        'var m4 = cloneVal(m3);\n' +
+        'document.body.innerHTML = m4.v;',
+        { typeDB: TDB, z3: false });
+      assertEqual(t.partial, false);
+      assertEqual(t.taintFlows.length, 1, 'classChain must survive repeated cloning folds so new this.constructor succeeds on cloned instances');
+    },
+  },
+  {
+    name: 'ES6 class extends Function: super(), default derived ctor, super.method(), super getter, and instanceof',
+    fn: async () => {
+      const t = await analyze(
+        'function Base(x) { this.baseVal = x; }\n' +
+        'Base.prototype.wrap = function(y) { return this.baseVal + ":" + y; };\n' +
+        'Object.defineProperty(Base.prototype, "tag", { get: function() { return this.baseVal; } });\n' +
+        'class Derived extends Base {\n' +
+        '  constructor(x) { super(x); this.own = 1; }\n' +
+        '  wrap(y) { return super.wrap(y); }\n' +
+        '  readTag() { return super.tag; }\n' +
+        '}\n' +
+        'class ImplicitDerived extends Base {}\n' +
+        'var d = new Derived(location.hash);\n' +
+        'var i = new ImplicitDerived(location.search);\n' +
+        'if (d instanceof Base && i instanceof Base) {\n' +
+        '  document.body.innerHTML = d.wrap("ok");\n' +
+        '  document.body.innerHTML = d.readTag();\n' +
+        '  document.body.innerHTML = i.baseVal;\n' +
+        '}',
+        { typeDB: TDB, z3: false });
+      assertEqual(t.partial, false);
+      assertEqual(t.taintFlows.length, 3, 'super(), super.method(), super getter, default derived ctor, and instanceof Base must all work when extending a function');
+    },
+  },
 ];
 
 module.exports = { tests };

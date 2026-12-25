@@ -117,16 +117,30 @@ function createGetProp(deps, hooks) {
       }
       const protoValMap = propKind === 'symbol' ? 'protoSymbols' : 'protoFields';
       const protoGetMap = propKind === 'symbol' ? 'protoSymbolGetters' : 'protoGetters';
+      const instValMap = propKind === 'symbol' ? 'symbols' : 'fields';
+      const instGetMap = propKind === 'symbol' ? 'symbolGetters' : 'getters';
+      const thisValForSuper = instr.superFallbackThis != null ? D.getReg(state, instr.superFallbackThis) : obj;
       let cur = obj;
       const seen = new Set();
       while (cur && cur.kind === D.V.OBJECT && !seen.has(cur.objId)) {
         seen.add(cur.objId);
         const cell = D.overlayGet(state.heap, cur.objId);
+        const matProto = D.overlayGet(state.heap, cur.objId + ':proto');
+        if (matProto) {
+          const matGetter = D.cellMapGet(matProto, instGetMap, instr.propName);
+          if (matGetter !== undefined) {
+            const r = await invokeAccessor(ctx, state, matGetter, thisValForSuper, [], loc);
+            return D.setReg(r.state, instr.dest, r.value);
+          }
+          const matMember = D.cellMapGet(matProto, instValMap, instr.propName);
+          if (matMember !== undefined) {
+            return D.setReg(state, instr.dest, matMember);
+          }
+        }
         if (cell) {
           const protoGetter = D.cellMapGet(cell, protoGetMap, instr.propName);
           if (protoGetter !== undefined) {
-            const thisVal = instr.superFallbackThis != null ? D.getReg(state, instr.superFallbackThis) : obj;
-            const r = await invokeAccessor(ctx, state, protoGetter, thisVal, [], loc);
+            const r = await invokeAccessor(ctx, state, protoGetter, thisValForSuper, [], loc);
             return D.setReg(r.state, instr.dest, r.value);
           }
           const protoMember = D.cellMapGet(cell, protoValMap, instr.propName);
@@ -135,6 +149,27 @@ function createGetProp(deps, hooks) {
           }
         }
         cur = D.cellMeta(cell, 'parent') || null;
+      }
+      if (cur && cur.kind === D.V.CLOSURE && cur.fnCell) {
+        const fc = D.overlayGet(state.heap, cur.fnCell);
+        const fnProtoId = (fc && fc.fields && fc.fields.prototype &&
+            fc.fields.prototype.kind === D.V.OBJECT && fc.fields.prototype.objId)
+          ? fc.fields.prototype.objId
+          : (cur.fnCell + ':proto');
+        const fnProtoRef = D.objectRef(fnProtoId, 'Object', loc);
+        const gClosures = accessorClosures(state, fnProtoRef, 'get', instr.propName, propNs);
+        if (gClosures.length > 0) {
+          let joined = null;
+          let curSt = state;
+          for (const fnVal of gClosures) {
+            const r = await invokeAccessor(ctx, curSt, fnVal, thisValForSuper, [], loc);
+            curSt = r.state;
+            joined = joined ? D.join(joined, r.value) : r.value;
+          }
+          return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+        }
+        const fnProtoVal = propLookupForVariant(ctx, state, fnProtoRef, instr, loc);
+        return D.setReg(state, instr.dest, fnProtoVal);
       }
       if (instr.superFallbackThis != null) {
         obj = D.getReg(state, instr.superFallbackThis);
@@ -579,7 +614,9 @@ function createGetProp(deps, hooks) {
     }
     // Disjoint internal metadata read (`super()` reading `meta.ctor`, etc.):
     if (instr.propKind === 'meta') {
-      if (instr.propName === 'ctor' && obj.kind !== D.V.OBJECT && TDB.builtinNameOf(ctx.typeDB, obj)) {
+      if (instr.propName === 'ctor' &&
+          (obj.kind === D.V.CLOSURE || obj.kind === D.V.BOUND_METHOD || obj.boundCall ||
+           (obj.kind !== D.V.OBJECT && TDB.builtinNameOf(ctx.typeDB, obj)))) {
         return obj;
       }
       if (obj.kind === D.V.OBJECT && obj.objId) {
@@ -2327,7 +2364,7 @@ function createGetProp(deps, hooks) {
         // Callable TypeDB globals (`Object`, `Array`, `String`, `XMLHttpRequest`, etc.)
         // inherit `Function.prototype` methods (`call`, `apply`, `bind`, `toString`).
         const tdCallable = dbType(db, obj.typeName);
-        if (tdCallable && (tdCallable.call || tdCallable.construct) && TDB.lookupMethod(db, 'Function', instr.propName)) {
+        if (tdCallable && (tdCallable.call || tdCallable.construct || tdCallable.prototypeName) && TDB.lookupMethod(db, 'Function', instr.propName)) {
           return D.boundMethod('Function', instr.propName, loc);
         }
         if (obj.typeName === 'HTMLCollection' && instr.propName !== 'length' &&

@@ -731,6 +731,13 @@ function cellProtosEqual(ca, cb) {
   return true;
 }
 
+function classChainsEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 const _NO_DB_OBJ_CACHE = Object.freeze({});
 const _joinObjCacheByDb = new WeakMap();
 const _widenObjCacheByDb = new WeakMap();
@@ -917,7 +924,7 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
     sameAsA = false;
   }
   if (sameAsA && !cellProtosEqual(a, cell)) sameAsA = false;
-  if (a.classChain && b.classChain && a.classChain === b.classChain) {
+  if (a.classChain && b.classChain && classChainsEqual(a.classChain, b.classChain)) {
     cell.classChain = a.classChain;
   } else if (a.classChain && !b.classChain) {
     cell.classChain = a.classChain;
@@ -1571,7 +1578,7 @@ function cellCacheFingerprint(c) {
 function cellsEquivalentForCache(ca, cb) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
-  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || ca.classChain !== cb.classChain) {
+  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
   if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;
@@ -1666,7 +1673,7 @@ function cellStructEquivForFieldCache(ca, cb) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
   if (ca.kind !== cb.kind || ca.typeName !== cb.typeName ||
-      ca.builtinBase !== cb.builtinBase || ca.classChain !== cb.classChain) {
+      ca.builtinBase !== cb.builtinBase || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
   if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;

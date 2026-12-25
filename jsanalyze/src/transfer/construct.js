@@ -276,6 +276,9 @@ function createConstruct(deps) {
           : null;
         if (cfn && cfn.hasExplicitSuper) { chainHasExplicitSuper = true; break; }
       }
+      if (!chainHasExplicitSuper && cur && cur.kind === D.V.CLOSURE && cur.functionId) {
+        ctorChain.unshift(cur);
+      }
       ctorValue = ctorClassInfo.cellCtor;
     }
     // ECMA-262 §10.2.2: prototype & classChain (`instanceof`, prototype methods)

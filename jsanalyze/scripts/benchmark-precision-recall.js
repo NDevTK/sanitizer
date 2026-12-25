@@ -1291,6 +1291,178 @@ const CORPUS_CASES = [
       return hit ? null : 'expected innerHTML html flow inside vue.prod.min.js';
     },
   },
+  // Three.js r128 (603 KB minified ES6 classes + inheritance)
+  {
+    id: 'corpus-three-r128-fileloader-html-tp',
+    bundle: 'three.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var fl = new THREE.FileLoader(); fl.setResponseType("document"); fl.load("data:text/html," + location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'parseFromString.arg0' &&
+        f.sink.location && f.sink.location.file === 'three.min.js'
+      );
+      return hit ? null : 'expected DOMParser.parseFromString html flow inside three.min.js';
+    },
+  },
+  {
+    id: 'corpus-three-r128-fileloader-text-tn',
+    bundle: 'three.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var fl = new THREE.FileLoader(); fl.setResponseType("text"); fl.load("data:text/plain," + location.hash.slice(1));',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hasLoad = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'load');
+      return hasLoad ? null : 'app script on index.html did not invoke FileLoader.load() (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-three-r128-object3d-name-tp',
+    bundle: 'three.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var o = new THREE.Object3D(); o.name = location.hash.slice(1); document.getElementById("out").innerHTML = o.name;',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML html flow through THREE.Object3D#name on index.html';
+    },
+  },
+  {
+    id: 'corpus-three-r128-color-hex-tn',
+    bundle: 'three.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = new THREE.Color(location.hash.slice(1)).getHexString();',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hasHex = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'getHexString');
+      if (!hasHex) return 'app script on index.html did not invoke Color.getHexString() (vacuous)';
+      const hasSink = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hasSink ? null : 'innerHTML assignment on index.html was not reached (vacuous)';
+    },
+  },
+  // ReactDOM 18.2.0 (131 KB minified UMD with minimal React host shim)
+  {
+    id: 'corpus-reactdom-18-text-tn',
+    bundle: 'react-dom.min.js',
+    bodyHtml: '<div id="root"></div>',
+    preScript: 'window.React={Component:function(p){this.props=p;this.refs={};},createElement:function(t,p,c){var o=p?Object.assign({},p):{};if(arguments.length>2)o.children=c;return{$$typeof:Symbol.for("react.element"),type:t,key:o.key||null,ref:o.ref||null,props:o,_owner:null};},__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED:{ReactCurrentDispatcher:{current:null},ReactCurrentBatchConfig:{transition:null},ReactCurrentOwner:{current:null},Scheduler:{unstable_ImmediatePriority:1,unstable_UserBlockingPriority:2,unstable_NormalPriority:3,unstable_LowPriority:4,unstable_IdlePriority:5,unstable_now:function(){return 0;},unstable_shouldYield:function(){return false;},unstable_requestPaint:function(){},unstable_getCurrentPriorityLevel:function(){return 3;},unstable_cancelCallback:function(){},unstable_scheduleCallback:function(p,cb){cb(false);return{};}}}};window.React.Component.prototype.isReactComponent={};',
+    appJs: 'ReactDOM.render(React.createElement("div", null, location.hash.slice(1)), document.getElementById("root"));',
+    expectedMaxFlows: 0,
+    allowPartial: true,
+    options: { z3: false },
+    budget: { timeoutMs: 12000 },
+    verify: (trace) => {
+      const appRender = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'render');
+      if (!appRender) return 'app script on index.html did not invoke ReactDOM.render() (vacuous)';
+      const textMut = trace.domMutations.some(m => m.kind === 'textContent' && m.site && m.site.file === 'react-dom.min.js');
+      return textMut ? null : 'ReactDOM.render() did not reach textContent DOM mutation inside react-dom.min.js (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-reactdom-18-dangerous-html-tp',
+    bundle: 'react-dom.min.js',
+    bodyHtml: '<div id="root"></div>',
+    preScript: 'window.React={Component:function(p){this.props=p;this.refs={};},createElement:function(t,p,c){var o=p?Object.assign({},p):{};if(arguments.length>2)o.children=c;return{$$typeof:Symbol.for("react.element"),type:t,key:o.key||null,ref:o.ref||null,props:o,_owner:null};},__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED:{ReactCurrentDispatcher:{current:null},ReactCurrentBatchConfig:{transition:null},ReactCurrentOwner:{current:null},Scheduler:{unstable_ImmediatePriority:1,unstable_UserBlockingPriority:2,unstable_NormalPriority:3,unstable_LowPriority:4,unstable_IdlePriority:5,unstable_now:function(){return 0;},unstable_shouldYield:function(){return false;},unstable_requestPaint:function(){},unstable_getCurrentPriorityLevel:function(){return 3;},unstable_cancelCallback:function(){},unstable_scheduleCallback:function(p,cb){cb(false);return{};}}}};window.React.Component.prototype.isReactComponent={};',
+    appJs: 'ReactDOM.render(React.createElement("div", { dangerouslySetInnerHTML: { __html: location.hash.slice(1) } }), document.getElementById("root"));',
+    expectedMinFlows: 1,
+    allowPartial: true,
+    options: { z3: false },
+    budget: { timeoutMs: 12000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'react-dom.min.js'
+      );
+      return hit ? null : 'expected innerHTML html flow inside react-dom.min.js';
+    },
+  },
+  {
+    id: 'corpus-reactdom-18-href-tp',
+    bundle: 'react-dom.min.js',
+    bodyHtml: '<div id="root"></div>',
+    preScript: 'window.React={Component:function(p){this.props=p;this.refs={};},createElement:function(t,p,c){var o=p?Object.assign({},p):{};if(arguments.length>2)o.children=c;return{$$typeof:Symbol.for("react.element"),type:t,key:o.key||null,ref:o.ref||null,props:o,_owner:null};},__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED:{ReactCurrentDispatcher:{current:null},ReactCurrentBatchConfig:{transition:null},ReactCurrentOwner:{current:null},Scheduler:{unstable_ImmediatePriority:1,unstable_UserBlockingPriority:2,unstable_NormalPriority:3,unstable_LowPriority:4,unstable_IdlePriority:5,unstable_now:function(){return 0;},unstable_shouldYield:function(){return false;},unstable_requestPaint:function(){},unstable_getCurrentPriorityLevel:function(){return 3;},unstable_cancelCallback:function(){},unstable_scheduleCallback:function(p,cb){cb(false);return{};}}}};window.React.Component.prototype.isReactComponent={};',
+    appJs: 'ReactDOM.render(React.createElement("a", { href: location.hash.slice(1) }, "go"), document.getElementById("root"));',
+    expectedMinFlows: 1,
+    allowPartial: true,
+    options: { z3: false },
+    budget: { timeoutMs: 12000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'url' && f.sink.prop === 'setAttribute(href)' &&
+        f.sink.location && f.sink.location.file === 'react-dom.min.js'
+      );
+      return hit ? null : 'expected setAttribute(href) url flow inside react-dom.min.js';
+    },
+  },
+  // AngularJS 1.8.3 (177 KB minified jqLite)
+  {
+    id: 'corpus-angular-1.8-text-tn',
+    bundle: 'angular.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'angular.element(document.getElementById("out")).text(location.hash.slice(1));',
+    expectedMaxFlows: 0,
+    allowPartial: true,
+    options: { z3: false },
+    budget: { timeoutMs: 12000 },
+    verify: (trace) => {
+      const appText = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'text');
+      if (!appText) return 'app script on index.html did not invoke jqLite .text() (vacuous)';
+      const textMut = trace.domMutations.some(m =>
+        m.kind === 'textContent' && m.site && m.site.file === 'angular.min.js'
+      );
+      return textMut ? null : 'jqLite .text() did not reach textContent DOM mutation inside angular.min.js (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-angular-1.8-html-tp',
+    bundle: 'angular.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'angular.element(document.getElementById("out")).html(location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: true,
+    options: { z3: false },
+    budget: { timeoutMs: 12000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'angular.min.js'
+      );
+      return hit ? null : 'expected innerHTML html flow inside angular.min.js';
+    },
+  },
+  {
+    id: 'corpus-angular-1.8-attr-href-tp',
+    bundle: 'angular.min.js',
+    bodyHtml: '<a id="link"></a>',
+    appJs: 'angular.element(document.getElementById("link")).attr("href", location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: true,
+    options: { z3: false },
+    budget: { timeoutMs: 12000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'url' && f.sink.prop === 'setAttribute(href)' &&
+        f.sink.location && f.sink.location.file === 'angular.min.js'
+      );
+      return hit ? null : 'expected setAttribute(href) url flow inside angular.min.js';
+    },
+  },
   // --- Real Minified CVE A/B Pairs (jsanalyze/.corpus/cve-ab/) ---
   // 1. Lodash 4.17.11 vs 4.17.15 — CVE-2019-10744 (_.defaultsDeep prototype pollution)
   {
@@ -1946,6 +2118,37 @@ const CORPUS_ORACLE_PAIRS = [
       if (p.html.includes('" onerror="') || !p.html.includes('%22')) {
         return 'marked 4.3.0 did not percent-encode quote breakout in V8';
       }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-three-fileloader-and-color',
+    bundles: ['three.min.js'],
+    run(cacheDir) {
+      const r = runBundleInFreshVm(cacheDir, this.bundles[0], `
+        var parsed = [];
+        globalThis.DOMParser = function() {};
+        globalThis.DOMParser.prototype.parseFromString = function(s, mime) {
+          parsed.push({ s, mime });
+          return {};
+        };
+        var flDoc = new THREE.FileLoader();
+        flDoc.setResponseType('document');
+        flDoc.load('data:text/html,<img src=x>');
+        var flTxt = new THREE.FileLoader();
+        flTxt.setResponseType('text');
+        flTxt.load('data:text/plain,<img src=x>');
+        var hex = new THREE.Color('<img src=x onerror=1>').getHexString();
+        var o = new THREE.Object3D();
+        o.name = '<img src=x>';
+        ({ parsed, hex, objName: o.name, rev: THREE.REVISION });
+      `, false);
+      if (r.rev !== '128') return 'three.min.js did not initialize REVISION 128 in V8';
+      if (r.parsed.length !== 1 || r.parsed[0].s !== '<img src=x>' || r.parsed[0].mime !== 'text/html') {
+        return 'THREE.FileLoader document vs text responseType diverged in V8';
+      }
+      if (!/^[0-9a-f]{6}$/.test(r.hex)) return 'THREE.Color.getHexString() did not return 6-char hex in V8: ' + r.hex;
+      if (r.objName !== '<img src=x>') return 'THREE.Object3D#name did not preserve string in V8';
       return null;
     },
   },
