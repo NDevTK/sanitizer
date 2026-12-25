@@ -235,6 +235,62 @@ const tests = [
         'wrapping a non-array Object in a 1-element Array [x] must still recurse into the Array branch');
     },
   },
+  {
+    name: 'interproc recency hoisting: hoisted factory summaries cache cleanly, preserve singleton isolation, and guard against live rid reuse',
+    fn: async () => {
+      // 1. Repeated invocations of a caller invoking a factory that promotes a
+      //    recency-hoisted allocation reuse the hoisted summary while preserving
+      //    per-invocation singleton field isolation (no cross-call taint bleed).
+      const t1 = await analyze(`
+        function mk(val) {
+          var box = { v: val };
+          return box;
+        }
+        // Prime baseId so subsequent calls allocate the #r recency singleton.
+        var seed = mk("seed");
+        function run(tainted) {
+          var b = mk("safe");
+          if (tainted) b.v = location.hash;
+          return b.v;
+        }
+        var dirty = run(true);
+        var clean1 = run(false);
+        var clean2 = run(false);
+        document.getElementById("c1").innerHTML = clean1;
+        document.getElementById("c2").innerHTML = clean2;
+        document.getElementById("d").innerHTML = dirty;
+      `, { typeDB: TDB });
+      assertEqual(t1.partial, false, 'hoisted recency factory calls converge cleanly');
+      assertEqual(t1.taintFlows.length, 1,
+        'only dirty reaches innerHTML; clean1 and clean2 stay isolated with zero taint bleed');
+      assert(t1.assumptions.some(a => a.reason === 'summary-reused' && /`mk`/.test(a.details || '')),
+        'hoisted recency summary for mk must be reused from summary cache');
+
+      // 2. Two live calls to the same factory inside one frame: Call 2 sees rid
+      //    already live in rawPreCallHeap, MUST reject the hoisted summary (not
+      //    clobber Call 1's singleton cell), and Call 1's taint must be preserved.
+      const t2 = await analyze(`
+        function mk() {
+          return { v: "init" };
+        }
+        var keep = mk();
+        function twoLive() {
+          var a = mk();
+          a.v = location.hash;
+          var b = mk();
+          b.v = "safe";
+          return a.v;
+        }
+        var r1 = twoLive();
+        var r2 = twoLive();
+        document.getElementById("r1").innerHTML = r1;
+        document.getElementById("r2").innerHTML = r2;
+      `, { typeDB: TDB });
+      assertEqual(t2.partial, false, 'two-live recency calls converge cleanly');
+      assertEqual(t2.taintFlows.length, 2,
+        'Call 2 in the same frame must not clobber Call 1 live recency singleton cell (both r1 and r2 must keep url taint)');
+    },
+  },
 ];
 
 module.exports = { tests };

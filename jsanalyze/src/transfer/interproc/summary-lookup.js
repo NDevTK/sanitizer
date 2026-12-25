@@ -28,7 +28,7 @@ const {
 
 function lookupCallSummary(args) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, entryDynCellChecks, epochKey, exactFlowOk, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, instr, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state
+    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, enclosingSccHead, entryDynCellChecks, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state
   } = args;
   let calleeResult = null;
   let cacheHit = false;
@@ -77,6 +77,28 @@ function lookupCallSummary(args) {
             if (trackMiss) {
               lastGuardReason = 'stackAllocDiff';
               if (needGuardDetail) lastGuardDetail = 'stackAlloc:' + bid + '(' + wantMask + '->' + curMask + ')';
+            }
+            return false;
+          }
+        }
+      }
+      if (e.hoistedRecency && e.hoistedRecency.length > 0) {
+        if (!ctx.frame || !ctx.frame.recencyPreHeap || isRecursive || existingRecRoot || enclosingSccHead) {
+          if (trackMiss) {
+            lastGuardReason = 'hoistedRecencyDiff';
+            if (needGuardDetail) lastGuardDetail = 'hoistedRecency:frame';
+          }
+          return false;
+        }
+        const leaked = ctx.alloc && ctx.alloc.leakedRecencyIds;
+        for (let hi = 0; hi < e.hoistedRecency.length; hi++) {
+          const rid = e.hoistedRecency[hi][0];
+          if ((leaked && leaked.has(rid)) ||
+              D.overlayGetRaw(rawPreCallHeap, rid) !== undefined ||
+              D.overlayGetRaw(ctx.frame.recencyPreHeap, rid) !== undefined) {
+            if (trackMiss) {
+              lastGuardReason = 'hoistedRecencyDiff';
+              if (needGuardDetail) lastGuardDetail = 'hoistedRecency:' + rid;
             }
             return false;
           }
@@ -929,6 +951,13 @@ function lookupCallSummary(args) {
       if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
       for (let si = 0; si < calleeResult.stackAllocChecks.length; si += 2) {
         ctx.frame.stackAllocObjIds.add(calleeResult.stackAllocChecks[si]);
+      }
+    }
+    if (calleeResult.hoistedRecency && calleeResult.hoistedRecency.length > 0) {
+      if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+      for (let hi = 0; hi < calleeResult.hoistedRecency.length; hi++) {
+        const pair = calleeResult.hoistedRecency[hi];
+        ctx.frame.recencyAllocs.set(pair[0], pair[1]);
       }
     }
     if (calleeResult.shrunkArrLength) {

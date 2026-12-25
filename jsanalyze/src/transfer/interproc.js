@@ -831,8 +831,8 @@ function createInterproc(deps) {
     let { cacheHit, calleeResult, isFpHit } = lookupCallSummary({
       ...summaryMeta,
       activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx,
-      instr, isObjIdDeadGarbage, loc, parentCalledFns, parentRootHeapUsedFns,
-      parentScopeFromSym, state,
+      enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
+      loc, parentCalledFns, parentRootHeapUsedFns, parentScopeFromSym, state,
     });
 
     if ((!calleeFn.params || calleeFn.params.length === 0) &&

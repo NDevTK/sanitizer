@@ -27,11 +27,17 @@ const {
 } = require('./alpha-canon.js');
 
 function putMapSlot(map, k, entry, appendList) {
-  if (!appendList) { map.set(k, entry); return; }
   const prev = map.get(k);
-  if (Array.isArray(prev)) prev.push(entry);
-  else if (prev) map.set(k, [prev, entry]);
-  else map.set(k, [entry]);
+  if (!appendList && !Array.isArray(prev)) { map.set(k, entry); return; }
+  const preferFront = !!(entry && entry.hoistedRecency && entry.hoistedRecency.length > 0);
+  if (Array.isArray(prev)) {
+    if (preferFront) prev.unshift(entry);
+    else prev.push(entry);
+  } else if (prev) {
+    map.set(k, preferFront ? [entry, prev] : [prev, entry]);
+  } else {
+    map.set(k, [entry]);
+  }
 }
 
 function putFpBucket(map, fpKey, entry, snap) {
@@ -40,6 +46,7 @@ function putFpBucket(map, fpKey, entry, snap) {
     bucket = { byFirst: null, byFirstField: null, empty: null };
     map.set(fpKey, bucket);
   }
+  const preferFront = !!(entry && entry.hoistedRecency && entry.hoistedRecency.length > 0);
   if (snap.length >= 2) {
     if (!bucket.byFirst) bucket.byFirst = new Map();
     const firstId = snap[0];
@@ -54,7 +61,8 @@ function putFpBucket(map, fpKey, entry, snap) {
       list = [];
       fpMap.set(firstFp, list);
     }
-    list.push(entry);
+    if (preferFront) list.unshift(entry);
+    else list.push(entry);
   } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 3) {
     if (!bucket.byFirstField) bucket.byFirstField = new Map();
     const firstId = entry.fieldReadSnap[0];
@@ -72,10 +80,12 @@ function putFpBucket(map, fpKey, entry, snap) {
       list = [];
       fSlot.fpMap.set(firstFp, list);
     }
-    list.push(entry);
+    if (preferFront) list.unshift(entry);
+    else list.push(entry);
   } else {
     if (!bucket.empty) bucket.empty = [];
-    bucket.empty.push(entry);
+    if (preferFront) bucket.empty.unshift(entry);
+    else bucket.empty.push(entry);
   }
 }
 
@@ -179,7 +189,7 @@ function promoteConvergedPassCache(rf) {
 
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   } = args;
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && !exitDynBlocksCache && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
@@ -1018,6 +1028,7 @@ function storeCallSummary(args) {
             return checks;
           })()
         : null,
+      hoistedRecency: (calleeHoistedRecency && calleeHoistedRecency.length > 0) ? calleeHoistedRecency : null,
       shrunkArrLength: !!calleeShrunkArrLength,
       exitDynIdx: cachedExitDynIdx,
       ctxSideEffects,
@@ -1105,10 +1116,12 @@ function storeCallSummary(args) {
       profilerRecordSummaryStore(ctx.profiler, calleeFn, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id });
     }
     const hasStackAllocChecks = !!(cacheEntry.stackAllocChecks && cacheEntry.stackAllocChecks.length > 0);
+    const hasHoistedRecency = !!(cacheEntry.hoistedRecency && cacheEntry.hoistedRecency.length > 0);
+    const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency);
     if (isPureStore && anyPathAllowed && pureAnyPathKey) {
-      storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
+      storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
     } else {
-      storeMapSlot(storeTargetMap, storeKey, cacheEntry, !!(isPassCacheStore || hasStackAllocChecks));
+      storeMapSlot(storeTargetMap, storeKey, cacheEntry, needListSlot);
     }
     if (canFpCache && readSnap) {
       const siteFree = siteFreeEntry;
@@ -1477,7 +1490,7 @@ function storeCallSummary(args) {
         : cacheEntry;
       if (allowPure && ac.pureKey) {
         const apk = (anyPathAllowed && ac.pureAnyPKey) ? ac.pureAnyPKey : ac.pureKey;
-        storeMapSlot(storeTargetMap, apk, alphaEntry, !!(alphaTestedSyms || isPassCacheStore));
+        storeMapSlot(storeTargetMap, apk, alphaEntry, !!(alphaTestedSyms || needListSlot));
       }
       if (allowFp && readSnap) {
         const afpKey = anyPathAllowed
@@ -1603,7 +1616,7 @@ function storeCallSummary(args) {
             const mpKey = anyPathAllowed
               ? ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp)
               : ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp);
-            storeMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
+            storeMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
           } else if (canFpCache && readSnap) {
             const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
             const mFpBase = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
