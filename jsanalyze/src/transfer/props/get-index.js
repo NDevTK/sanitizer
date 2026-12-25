@@ -21,18 +21,26 @@ const {
   builtinProtoHasUnknown,
   cwKeyCouldMatchProp,
   exactStrKey,
+  keyDisjointFromPattern,
   numericKeyCouldMatchProp,
   protoRefTypeName,
+  readOpaqueWriteSummary,
   strPatternMatches,
   strPatternOfKey,
 } = require('./helpers.js');
+const {
+  nextJsonDepthForRead,
+  protoCellStaysInJsonClosure,
+  valueStaysInJsonClosure,
+} = require('./json-closure.js');
+const { tagProtoPollutionRead } = require('./proto-provenance.js');
 
 function createGetIndex(deps, hooks) {
   const {
     accessorClosures, allocArrayFromValues, coerceObjectToPrimitive, collectMapEntries, collectSetElements, dbType, extractStringCandidates, getFunctionById, hasOwn, instrLoc, invokeAccessor, invokeCalleeValue, iteratedElementType, markDefiniteThrow, markMayThrow, mergeLabelSets, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, staticDomAttrsForId, unwrapPromiseValue
   } = deps;
   const {
-    PROMISE_METHODS, applyGetProp, attachViaIfFlowCarrier, builtinCtorValue, builtinProtoId, closureDefaultProtoId, ctorGlobalProtoStart, dynamicProtoChainIds, flushDirectIndexOut, highestNumericKey, inBoundsSetMatchesToken, indexKeyCouldBeSymbol, isDefinitelyNumberVal, isKeyInBoundsForDenseArray, keyDisjointFromPattern, lookupFnCellCustomProto, nextJsonDepthForRead, primitiveWrapperType, propLookupForVariant, protoCellStaysInJsonClosure, protoOpaqueReadValue, pushProtoChainIndexMatches, readOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, resolveSummaryArrRegToken, tagProtoPollutionRead, toProxyTrapKey, valueStaysInJsonClosure
+    PROMISE_METHODS, applyGetProp, attachViaIfFlowCarrier, builtinCtorValue, builtinProtoId, closureDefaultProtoId, ctorGlobalProtoStart, dynamicProtoChainIds, flushDirectIndexOut, highestNumericKey, inBoundsSetMatchesToken, indexKeyCouldBeSymbol, isDefinitelyNumberVal, isKeyInBoundsForDenseArray, lookupFnCellCustomProto, primitiveWrapperType, propLookupForVariant, protoOpaqueReadValue, pushProtoChainIndexMatches, resolveDynRef, resolveOwnKeyRefToken, resolveSummaryArrRegToken, toProxyTrapKey
   } = hooks;
 
   function getMultiUseRegSet(fn) {

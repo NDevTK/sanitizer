@@ -6,6 +6,7 @@
 'use strict';
 
 const D = require('../../domain.js');
+const { REASONS } = require('../../assumptions.js');
 
 // Complete ECMA-262 + Annex B property name sets for primitive wrapper prototypes
 // (plus Object.prototype). Any property outside these sets on a primitive
@@ -460,6 +461,65 @@ function numericKeyCouldMatchProp(key, propName) {
   return false;
 }
 
+// A top-level `var` / function declaration IS a property of the global
+// object. The spellings the IR can see (`window.g`, `self.g`,
+// `globalThis["g"]`, top-level `this.g`) are lowered as the variable
+// itself (see global-alias.js). One that reaches the engine as a
+// property access went through a route it could not: an alias
+// (`var w = window; w.g`), a shadowed name. The variable and the
+// property are then tracked separately, which can miss a flow — say so.
+function globalVarAliasGap(ctx, obj, propName, loc, isWrite) {
+  const names = ctx.module && ctx.module._globalVarNames;
+  if (!names || !obj || obj.domCell !== 'dom:global:window' || typeof propName !== 'string') return null;
+  if (!names.has(propName)) return null;
+  return ctx.assumptions.raise(
+    REASONS.UNIMPLEMENTED,
+    'top-level variable `' + propName + '` is ' + (isWrite ? 'written' : 'read') +
+      ' as a property of the global object through an alias — the property and the variable are tracked separately',
+    loc
+  );
+}
+
+function keyDisjointFromPattern(key, readPat, cwPat) {
+  if (!cwPat) return false;
+  if (readPat && !strPatternsCouldOverlap(cwPat, readPat)) return true;
+  // A purely numeric key (`Interval`, `Opaque('Number')`, numeric `OneOf` or
+  // `Concrete(number)`) stringifies only to characters in `[0-9.+-eEInfinityNaN]`,
+  // so it can never match a write pattern whose fixed prefix/suffix contains
+  // a non-numeric character (such as a jQuery expando `"jQuery..."`).
+  if (key && (key.kind === D.V.INTERVAL ||
+      (key.kind === D.V.OPAQUE && key.typeName === 'Number') ||
+      (key.kind === D.V.CONCRETE && typeof key.value === 'number') ||
+      (key.kind === D.V.ONE_OF && key.typeName === 'number'))) {
+    if ((cwPat.prefix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.prefix)) ||
+        (cwPat.suffix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.suffix))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, readPat) {
+  if (!state.heap) return null;
+  const scell = D.overlayGet(state.heap, summaryCellId);
+  if (!scell || !scell.fields) return null;
+  let acc = null;
+  for (const ut in scell.fields) {
+    if (ut === '*' || !objTypeName || ut === objTypeName ||
+        D.typeChainIncludes(ctx.typeDB, objTypeName, ut) ||
+        D.typeChainIncludes(ctx.typeDB, ut, objTypeName)) {
+      const cwKey = D.cellMeta(scell, 'key:' + ut);
+      const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
+      if (keyDisjointFromPattern(key, readPat, cwPat)) continue;
+      const uv = scell.fields[ut];
+      if (uv && uv.kind !== D.V.BOTTOM) {
+        acc = acc ? D.join(acc, uv, ctx.typeDB) : uv;
+      }
+    }
+  }
+  return acc;
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -476,8 +536,11 @@ module.exports = Object.freeze({
   cellSpecialCwForProp,
   cwKeyCouldMatchProp,
   exactStrKey,
+  globalVarAliasGap,
+  keyDisjointFromPattern,
   numericKeyCouldMatchProp,
   protoRefTypeName,
+  readOpaqueWriteSummary,
   strPatternMatches,
   strPatternOfKey,
   strPatternsCouldOverlap,

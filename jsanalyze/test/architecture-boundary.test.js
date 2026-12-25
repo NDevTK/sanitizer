@@ -697,6 +697,9 @@ const tests = [
         'typedb-calls must be strictly acyclic over lower layers (no props dependency)');
       assert(!T.transferModuleGraph.props.includes('builtins') && !T.transferModuleGraph.props.includes('construct'),
         'props must not depend on builtins or construct');
+      const propsFacadeSrc = fs.readFileSync(path.join(transferDir, 'props.js'), 'utf8');
+      assert(!/=>\s*setProp\./.test(propsFacadeSrc),
+        'transfer/props.js must not wire lazy `=> setProp.` circular forwarders (keep shared leaves in props/helpers.js, props/json-closure.js, props/proto-provenance.js)');
       assert(!T.transferModuleGraph.construct.includes('props'),
         'construct must not depend on props (Proxy traversal lives in cells.js)');
       assert(!T.transferModuleGraph['eval-ops'].includes('builtins'),

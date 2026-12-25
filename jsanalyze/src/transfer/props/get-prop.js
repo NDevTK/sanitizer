@@ -28,16 +28,23 @@ const {
   builtinProtoHasUnknownSymbol,
   cellSpecialCwForProp,
   cwKeyCouldMatchProp,
+  globalVarAliasGap,
   protoRefTypeName,
+  readOpaqueWriteSummary,
   uniqueTagForElementType,
 } = require('./helpers.js');
+const {
+  nextJsonDepthForRead,
+  protoCellStaysInJsonClosure,
+} = require('./json-closure.js');
+const { tagProtoPollutionRead } = require('./proto-provenance.js');
 
 function createGetProp(deps, hooks) {
   const {
     CLASS_PROTO_SUFFIX, DEFAULT_ITERATOR_METHOD, accessorClosures, allocChildSym, allocSourceSym, classBodyMember, classProtoParentId, classPrototypeCells, dbRoot, dbType, domCellKey, domCellRead, domStateFallbackRead, formulaForValue, getFunctionById, hasOwn, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isClosedShapeCell, isTrackedDomSubtreeCell, iteratedElementTypeForValue, markDefiniteThrow, markMayThrow, parentScopeFromSym, readTypeToSort, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, staticDomAttrsForId, unwrapPromiseValue
   } = deps;
   const {
-    attachViaIfFlowCarrier, builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId, concreteRegExpProp, dynamicProtoChainIds, functionMemberFallback, globalVarAliasGap, lookupUserBuiltinProto, nextJsonDepthForRead, primitiveTypeOfValue, protoCellStaysInJsonClosure, protoOpaqueReadValue, readOpaqueWriteSummary, resolveDynRef, resolveDynRefWithDefs, tagProtoPollutionRead, unknownBuiltinMember
+    attachViaIfFlowCarrier, builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId, concreteRegExpProp, dynamicProtoChainIds, functionMemberFallback, lookupUserBuiltinProto, primitiveTypeOfValue, protoOpaqueReadValue, resolveDynRef, resolveDynRefWithDefs, unknownBuiltinMember
   } = hooks;
 
   const PROMISE_METHODS = new Set(['then', 'catch', 'finally']);
