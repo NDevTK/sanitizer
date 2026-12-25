@@ -772,7 +772,8 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       }
     }
   }
-  if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped ||
+  const dsiFlipped = (ctx.epochs.domSubtreeInvalidated || 0) > (sideEffBefore.domSubtreeInvalidatedEpoch || 0);
+  if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped || dsiFlipped ||
       pwDelta || jsonEscDelta || jsonProtoEscDelta) {
     return {
       bpTouched: bpFlipped,
@@ -786,6 +787,7 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       opaqueJsonProp: ojpFlipped,
       opaqueJsonTree: ojtFlipped,
       opaqueJsonOrProto: ojopFlipped,
+      domSubtreeInvalidated: dsiFlipped,
       pwDelta,
       jsonEscDelta,
       jsonProtoEscDelta,

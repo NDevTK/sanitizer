@@ -49,6 +49,7 @@ function createInterproc(deps) {
     valueStaysInJsonClosure, protoCellStaysInJsonClosure,
     resolveOwnKeyRefToken, resolveSummaryArrRegToken, isObjIdDeadGarbage,
     implicitCallInstr, applyOpaqueCallArgEffects, allocChildSym, parentScopeFromSym,
+    invalidateAllCelDomSubtreeHtml,
   } = deps;
 
   const {
@@ -999,10 +1000,10 @@ function createInterproc(deps) {
           (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0))) ||
         (calleeResult.thrownHeap && calleeResult.thrownHeap !== state.heap))
     );
-    const preCallState = (callerWantsExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
+    let preCallState = (callerWantsExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
-    ({ calleeResult, effectiveArgs, state, thisValue } = replayAndRemapCalleeResult({
-      applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue,
+    ({ calleeResult, effectiveArgs, preCallState, state, thisValue } = replayAndRemapCalleeResult({
+      applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, invalidateAllCelDomSubtreeHtml, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, preCallState, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue,
     }));
     let reboundExitDyn = null;
     const rawExitDyn = calleeResult && (

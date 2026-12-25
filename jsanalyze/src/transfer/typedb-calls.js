@@ -1263,7 +1263,7 @@ function createTypedbCalls(deps) {
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
-            state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc);
+            state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc, ctx);
             const cVars = D.disjunctVariants(inserted);
             for (let ci = 0; ci < cVars.length; ci++) {
               const cv = cVars[ci];
@@ -1276,14 +1276,14 @@ function createTypedbCalls(deps) {
             }
           } else if (pv.domCell.startsWith('celchild:')) {
             if (pv.domCell.startsWith('celchild:cel:')) {
-              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc);
+              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
             } else {
-              state = invalidateAllCelDomSubtreeHtml(state);
+              state = invalidateAllCelDomSubtreeHtml(state, ctx);
             }
           }
         } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
             (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
-          state = invalidateAllCelDomSubtreeHtml(state);
+          state = invalidateAllCelDomSubtreeHtml(state, ctx);
         }
       }
     } else if ((callName === 'insertAdjacentHTML' || callName === 'insertAdjacentElement' ||
@@ -1310,23 +1310,23 @@ function createTypedbCalls(deps) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
             if (callName === 'insertAdjacentHTML' && argValues.length >= 2) {
               const adjDh = D.domHtmlFromValue(argValues[1]);
-              state = domSubtreeMutateCell(state, pv.domCell, adjDh, adjDh ? 'append' : 'clear', weak, loc);
+              state = domSubtreeMutateCell(state, pv.domCell, adjDh, adjDh ? 'append' : 'clear', weak, loc, ctx);
             } else {
-              state = domSubtreeMutateCell(state, pv.domCell, null, 'clear', weak, loc);
+              state = domSubtreeMutateCell(state, pv.domCell, null, 'clear', weak, loc, ctx);
               if (callName !== 'setHTMLUnsafe') {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
               }
             }
           } else if (pv.domCell.startsWith('celchild:')) {
             if (pv.domCell.startsWith('celchild:cel:')) {
-              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc);
+              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
             } else {
-              state = invalidateAllCelDomSubtreeHtml(state);
+              state = invalidateAllCelDomSubtreeHtml(state, ctx);
             }
           }
         } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
             (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
-          state = invalidateAllCelDomSubtreeHtml(state);
+          state = invalidateAllCelDomSubtreeHtml(state, ctx);
         }
       }
     }

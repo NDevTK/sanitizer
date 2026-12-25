@@ -195,13 +195,13 @@ function createSetIndex(deps, hooks) {
       }
       if (isTrackedDomSubtreeCell(writeDomCell) &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
-        cur = domSubtreeMutateCell(cur, writeDomCell, null, 'clear', true, loc);
+        cur = domSubtreeMutateCell(cur, writeDomCell, null, 'clear', true, loc, ctx);
       } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         if (writeDomCell.startsWith('celchild:cel:')) {
-          cur = domSubtreeMutateCell(cur, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc);
+          cur = domSubtreeMutateCell(cur, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
         } else {
-          cur = invalidateAllCelDomSubtreeHtml(cur);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
@@ -216,7 +216,7 @@ function createSetIndex(deps, hooks) {
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         const writeDh = D.domHtmlFromValue(val);
         if (!writeDh || writeDh.tags.size > 0) {
-          cur = invalidateAllCelDomSubtreeHtml(cur);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||

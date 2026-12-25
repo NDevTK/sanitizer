@@ -25,7 +25,7 @@ const {
 } = require('./param-remap.js');
 
 function replayAndRemapCalleeResult(args) {
-  let { applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue } = args;
+  let { applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, invalidateAllCelDomSubtreeHtml, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, preCallState, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue } = args;
   if (cacheHit && calleeResult) {
     const se = calleeResult.ctxSideEffects;
     if (se) {
@@ -40,10 +40,15 @@ function replayAndRemapCalleeResult(args) {
         ctx.opaque.jsonPropDeleted = true;
         ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
         state = D.stripKeyFreshFromState(state, true);
+        if (preCallState) preCallState = D.stripKeyFreshFromState(preCallState, true);
       }
       if (se.opaqueJsonProp) ctx.opaque.jsonPropMutated = true;
       if (se.opaqueJsonTree) ctx.opaque.jsonTreeMutated = true;
       if (se.opaqueJsonOrProto) ctx.opaque.jsonOrProtoMutated = true;
+      if (se.domSubtreeInvalidated) {
+        state = invalidateAllCelDomSubtreeHtml(state, ctx);
+        if (preCallState) preCallState = invalidateAllCelDomSubtreeHtml(preCallState, null);
+      }
       if (se.jsonEscDelta && se.jsonEscDelta.length > 0 && ctx.opaque.jsonEscapedObjIds) {
         for (let ji = 0; ji < se.jsonEscDelta.length; ji++) {
           const oid = se.jsonEscDelta[ji];
@@ -558,7 +563,7 @@ function replayAndRemapCalleeResult(args) {
       }
     }
   }
-  return { calleeResult, effectiveArgs, state, thisValue };
+  return { calleeResult, effectiveArgs, preCallState, state, thisValue };
 }
 
 function applyThrownHeapWeakening(args) {

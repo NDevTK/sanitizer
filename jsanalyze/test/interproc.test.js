@@ -373,6 +373,66 @@ const tests = [
         'allocating mutator at distinct call sites must keep a.box and b.box disjoint');
     },
   },
+  {
+    name: 'interproc fieldGranular & noFullScan: unrelated same-object mutations reuse field-granular summaries and opaque delete/DOM writes stay FP-cacheable',
+    fn: async () => {
+      // 1. Field-granular reads AND writes hit summary cache even when an
+      //    unrelated field on the SAME object changes between calls, while
+      //    preserving the unrelated field's new value across replay.
+      const t1 = await analyze(`
+        function readTag(o) { return o.tag; }
+        function setTag(o, v) { o.tag = v; return o; }
+        var obj = { tag: "safe", other: "clean" };
+        var r1 = readTag(obj);
+        obj.other = location.hash;
+        var r2 = readTag(obj);
+        var w1 = setTag(obj, "ok");
+        obj.other = "clean2";
+        var w2 = setTag(obj, "ok");
+        obj.other = location.hash;
+        var w3 = setTag(obj, "ok");
+        document.getElementById("r1").innerHTML = r1;
+        document.getElementById("r2").innerHTML = r2;
+        document.getElementById("w3tag").innerHTML = w3.tag;
+        document.getElementById("w3other").innerHTML = w3.other;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t1.partial, false, 'field-granular read/write calls converge cleanly');
+      assertEqual(t1.taintFlows.length, 1, 'only w3.other carries location.hash; writtenFieldPatch must preserve untouched fields');
+      const readSpot = t1.stats.hotspots.find(h => h.name === 'readTag');
+      const setSpot = t1.stats.hotspots.find(h => h.name === 'setTag');
+      assert(readSpot && readSpot.summaryHits >= 1,
+        'readTag must hit fieldReadSnap when only obj.other changed');
+      assert(setSpot && setSpot.summaryHits >= 1,
+        'setTag must hit fieldReadSnap + writtenFieldPatch when only obj.other changed');
+
+      // 2. Opaque `delete` and unindexed DOM writes must NOT poison `_readLog._fullScan`,
+      //    allowing repeated calls (after the one-time `|ojpd=1` epoch flip) to hit FP
+      //    summaries while still replaying DOM subtree invalidation.
+      const t2 = await analyze(`
+        function cleanAndDetach(opaqueObj, unknownNode) {
+          delete opaqueObj.$$hashKey;
+          unknownNode.innerHTML = "<img src=x onerror=1>";
+          return "done";
+        }
+        var o1 = window.someExternal;
+        var n1 = window.someUnknownNode;
+        var d = document.createElement("div");
+        d.textContent = "safe";
+        var a = cleanAndDetach(o1, n1);
+        var extra = { unrelated: 1 };
+        extra.unrelated = 2;
+        var b = cleanAndDetach(o1, n1);
+        extra.unrelated = 3;
+        var c = cleanAndDetach(o1, n1);
+        document.getElementById("out").innerHTML = a + b + c;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t2.partial, false, 'opaque delete + unindexed DOM write calls converge cleanly');
+      assertEqual(t2.taintFlows.length, 0, 'clean return string must not taint innerHTML');
+      const cleanSpot = t2.stats.hotspots.find(h => h.name === 'cleanAndDetach');
+      assert(cleanSpot && cleanSpot.summaryHits >= 1,
+        'cleanAndDetach must hit summary cache instead of suffering _readLog._fullScan poisoning');
+    },
+  },
 ];
 
 module.exports = { tests };

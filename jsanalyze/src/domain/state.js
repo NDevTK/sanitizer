@@ -16,6 +16,7 @@ const {
   overlayGet,
   overlayGetRaw,
   overlayWithReadLog,
+  overlayWithoutReadLog,
   overlaySet,
   overlayMergeMap,
   overlayForEach,
@@ -1267,7 +1268,7 @@ function stripKeyFreshFromState(state, includeHeap) {
   }
   let heapPatch = null;
   if (includeHeap && state.heap) {
-    overlayForEach(state.heap, (cell, hk) => {
+    overlayForEach(overlayWithoutReadLog(state.heap), (cell, hk) => {
       const sc = stripKeyFreshFromCell(cell);
       if (sc !== cell) {
         if (!heapPatch) heapPatch = new Map();

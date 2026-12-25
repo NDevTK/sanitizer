@@ -27989,7 +27989,7 @@ const {
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
   'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow',
-  'allocChildSym', 'parentScopeFromSym',
+  'allocChildSym', 'parentScopeFromSym', 'invalidateAllCelDomSubtreeHtml',
 ])));
 
 const {
@@ -31880,7 +31880,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const seen = new Set();
                 while (curId && !seen.has(curId)) {
                   seen.add(curId);
-                  const c = D.overlayGet(curState.heap, curId);
+                  const c = D.overlayGetRaw(curState.heap, curId);
                   if (!c) return true;
                   if (D.cellMeta(c, 'proxyTarget') || D.cellMeta(c, 'hasAccessor') ||
                       D.cellMeta(c, 'protoOpaque') || c.protoUnknown) {
@@ -32113,7 +32113,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const em = loopEntryArrCells.get(h);
                 if (!em) continue;
                 for (const oid of em.keys()) {
-                  if (D.overlayGet(st.heap, oid) !== D.overlayGet(prevHeap, oid)) {
+                  if (D.overlayGetRaw(st.heap, oid) !== D.overlayGetRaw(prevHeap, oid)) {
                     loopHadOpaqueCall.add(h);
                     break;
                   }
@@ -45529,6 +45529,7 @@ const {
   overlayGet,
   overlayGetRaw,
   overlayWithReadLog,
+  overlayWithoutReadLog,
   overlaySet,
   overlayMergeMap,
   overlayForEach,
@@ -46780,7 +46781,7 @@ function stripKeyFreshFromState(state, includeHeap) {
   }
   let heapPatch = null;
   if (includeHeap && state.heap) {
-    overlayForEach(state.heap, (cell, hk) => {
+    overlayForEach(overlayWithoutReadLog(state.heap), (cell, hk) => {
       const sc = stripKeyFreshFromCell(cell);
       if (sc !== cell) {
         if (!heapPatch) heapPatch = new Map();
@@ -67463,6 +67464,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     channelMsg: 0,
     generatorMeta: 0,
     siteAlloc: 0,
+    domSubtreeInvalidated: 0,
   });
 
   // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).
@@ -75427,10 +75429,14 @@ function createCells(deps) {
     return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domSubtreeHtml'), false);
   }
 
-  function invalidateAllCelDomSubtreeHtml(state) {
+  function invalidateAllCelDomSubtreeHtml(state, ctx) {
     if (!state || !state.heap) return state;
+    if (ctx && ctx.epochs) {
+      ctx.epochs.domSubtreeInvalidated = (ctx.epochs.domSubtreeInvalidated || 0) + 1;
+    }
+    const rawHeap = D.overlayWithoutReadLog(state.heap);
     const toClear = [];
-    D.overlayForEach(state.heap, (cell, key) => {
+    D.overlayForEach(rawHeap, (cell, key) => {
       if (isTrackedDomSubtreeCell(key) && cell && cell.meta && hasOwn(cell.meta, 'domSubtreeHtml')) {
         toClear.push(key);
       }
@@ -75441,7 +75447,7 @@ function createCells(deps) {
     return state;
   }
 
-  function propagateDomSubtreeToAncestors(state, startCellId, addedDh, loc) {
+  function propagateDomSubtreeToAncestors(state, startCellId, addedDh, loc, ctx) {
     const queue = [startCellId];
     const visited = new Set([startCellId]);
     while (queue.length > 0) {
@@ -75455,7 +75461,7 @@ function createCells(deps) {
       } else if (pVal.kind === D.V.ONE_OF && pVal.typeName === 'string' && Array.isArray(pVal.values)) {
         parentIds = pVal.values;
       } else {
-        return invalidateAllCelDomSubtreeHtml(state);
+        return invalidateAllCelDomSubtreeHtml(state, ctx);
       }
       for (let i = 0; i < parentIds.length; i++) {
         const pid = parentIds[i];
@@ -75493,7 +75499,7 @@ function createCells(deps) {
     return writeHeapMeta(state, cellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(D.EMPTY_DOM_HTML, loc));
   }
 
-  function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc) {
+  function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc, ctx) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
     const cell = D.overlayGet(state.heap, cellId);
     const prevMeta = cell && cell.meta ? cell.meta.domSubtreeHtml : null;
@@ -75515,7 +75521,7 @@ function createCells(deps) {
       state = clearDomSubtreeMeta(state, cellId);
     }
     if (mode === 'clear' || !dh || dh.tags.size > 0) {
-      state = propagateDomSubtreeToAncestors(state, cellId, dh || null, loc);
+      state = propagateDomSubtreeToAncestors(state, cellId, dh || null, loc, ctx);
     }
     return state;
   }
@@ -75912,7 +75918,7 @@ function createCells(deps) {
       mutatedKeys.add(oid);
     }
     for (let ci = 0; ci < celInvalidate.length; ci++) {
-      nextState = domSubtreeMutateCell(nextState, celInvalidate[ci], null, 'clear', true, loc);
+      nextState = domSubtreeMutateCell(nextState, celInvalidate[ci], null, 'clear', true, loc, ctx);
       nextState = writeHeapMeta(nextState, celInvalidate[ci], 'attachedToDoc', D.concrete(true, 'boolean', loc));
     }
     for (let di = 0; di < domAttrDirty.length; di++) {
@@ -83410,6 +83416,7 @@ function createInterproc(deps) {
     valueStaysInJsonClosure, protoCellStaysInJsonClosure,
     resolveOwnKeyRefToken, resolveSummaryArrRegToken, isObjIdDeadGarbage,
     implicitCallInstr, applyOpaqueCallArgEffects, allocChildSym, parentScopeFromSym,
+    invalidateAllCelDomSubtreeHtml,
   } = deps;
 
   const {
@@ -84360,10 +84367,10 @@ function createInterproc(deps) {
           (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0))) ||
         (calleeResult.thrownHeap && calleeResult.thrownHeap !== state.heap))
     );
-    const preCallState = (callerWantsExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
+    let preCallState = (callerWantsExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
-    ({ calleeResult, effectiveArgs, state, thisValue } = replayAndRemapCalleeResult({
-      applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue,
+    ({ calleeResult, effectiveArgs, preCallState, state, thisValue } = replayAndRemapCalleeResult({
+      applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, invalidateAllCelDomSubtreeHtml, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, preCallState, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue,
     }));
     let reboundExitDyn = null;
     const rawExitDyn = calleeResult && (
@@ -94035,7 +94042,7 @@ function createTypedbCalls(deps) {
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
-            state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc);
+            state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc, ctx);
             const cVars = D.disjunctVariants(inserted);
             for (let ci = 0; ci < cVars.length; ci++) {
               const cv = cVars[ci];
@@ -94048,14 +94055,14 @@ function createTypedbCalls(deps) {
             }
           } else if (pv.domCell.startsWith('celchild:')) {
             if (pv.domCell.startsWith('celchild:cel:')) {
-              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc);
+              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
             } else {
-              state = invalidateAllCelDomSubtreeHtml(state);
+              state = invalidateAllCelDomSubtreeHtml(state, ctx);
             }
           }
         } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
             (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
-          state = invalidateAllCelDomSubtreeHtml(state);
+          state = invalidateAllCelDomSubtreeHtml(state, ctx);
         }
       }
     } else if ((callName === 'insertAdjacentHTML' || callName === 'insertAdjacentElement' ||
@@ -94082,23 +94089,23 @@ function createTypedbCalls(deps) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
             if (callName === 'insertAdjacentHTML' && argValues.length >= 2) {
               const adjDh = D.domHtmlFromValue(argValues[1]);
-              state = domSubtreeMutateCell(state, pv.domCell, adjDh, adjDh ? 'append' : 'clear', weak, loc);
+              state = domSubtreeMutateCell(state, pv.domCell, adjDh, adjDh ? 'append' : 'clear', weak, loc, ctx);
             } else {
-              state = domSubtreeMutateCell(state, pv.domCell, null, 'clear', weak, loc);
+              state = domSubtreeMutateCell(state, pv.domCell, null, 'clear', weak, loc, ctx);
               if (callName !== 'setHTMLUnsafe') {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
               }
             }
           } else if (pv.domCell.startsWith('celchild:')) {
             if (pv.domCell.startsWith('celchild:cel:')) {
-              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc);
+              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
             } else {
-              state = invalidateAllCelDomSubtreeHtml(state);
+              state = invalidateAllCelDomSubtreeHtml(state, ctx);
             }
           }
         } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
             (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
-          state = invalidateAllCelDomSubtreeHtml(state);
+          state = invalidateAllCelDomSubtreeHtml(state, ctx);
         }
       }
     }
@@ -119844,6 +119851,7 @@ async function runCalleeWalkAndFixpoint(args) {
       opaqueJsonOrProto: !!ctx.opaque.jsonOrProtoMutated,
       jsonEscSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
       jsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
+      domSubtreeInvalidatedEpoch: ctx.epochs.domSubtreeInvalidated || 0,
       pwLens,
     };
   };
@@ -123680,7 +123688,7 @@ const {
 } = require('./param-remap.js');
 
 function replayAndRemapCalleeResult(args) {
-  let { applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue } = args;
+  let { applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, invalidateAllCelDomSubtreeHtml, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, preCallState, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue } = args;
   if (cacheHit && calleeResult) {
     const se = calleeResult.ctxSideEffects;
     if (se) {
@@ -123695,10 +123703,15 @@ function replayAndRemapCalleeResult(args) {
         ctx.opaque.jsonPropDeleted = true;
         ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
         state = D.stripKeyFreshFromState(state, true);
+        if (preCallState) preCallState = D.stripKeyFreshFromState(preCallState, true);
       }
       if (se.opaqueJsonProp) ctx.opaque.jsonPropMutated = true;
       if (se.opaqueJsonTree) ctx.opaque.jsonTreeMutated = true;
       if (se.opaqueJsonOrProto) ctx.opaque.jsonOrProtoMutated = true;
+      if (se.domSubtreeInvalidated) {
+        state = invalidateAllCelDomSubtreeHtml(state, ctx);
+        if (preCallState) preCallState = invalidateAllCelDomSubtreeHtml(preCallState, null);
+      }
       if (se.jsonEscDelta && se.jsonEscDelta.length > 0 && ctx.opaque.jsonEscapedObjIds) {
         for (let ji = 0; ji < se.jsonEscDelta.length; ji++) {
           const oid = se.jsonEscDelta[ji];
@@ -124213,7 +124226,7 @@ function replayAndRemapCalleeResult(args) {
       }
     }
   }
-  return { calleeResult, effectiveArgs, state, thisValue };
+  return { calleeResult, effectiveArgs, preCallState, state, thisValue };
 }
 
 function applyThrownHeapWeakening(args) {
@@ -131646,7 +131659,8 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       }
     }
   }
-  if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped ||
+  const dsiFlipped = (ctx.epochs.domSubtreeInvalidated || 0) > (sideEffBefore.domSubtreeInvalidatedEpoch || 0);
+  if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped || dsiFlipped ||
       pwDelta || jsonEscDelta || jsonProtoEscDelta) {
     return {
       bpTouched: bpFlipped,
@@ -131660,6 +131674,7 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       opaqueJsonProp: ojpFlipped,
       opaqueJsonTree: ojtFlipped,
       opaqueJsonOrProto: ojopFlipped,
+      domSubtreeInvalidated: dsiFlipped,
       pwDelta,
       jsonEscDelta,
       jsonProtoEscDelta,
@@ -141146,13 +141161,13 @@ function createSetIndex(deps, hooks) {
       }
       if (isTrackedDomSubtreeCell(writeDomCell) &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
-        cur = domSubtreeMutateCell(cur, writeDomCell, null, 'clear', true, loc);
+        cur = domSubtreeMutateCell(cur, writeDomCell, null, 'clear', true, loc, ctx);
       } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         if (writeDomCell.startsWith('celchild:cel:')) {
-          cur = domSubtreeMutateCell(cur, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc);
+          cur = domSubtreeMutateCell(cur, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
         } else {
-          cur = invalidateAllCelDomSubtreeHtml(cur);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
@@ -141167,7 +141182,7 @@ function createSetIndex(deps, hooks) {
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         const writeDh = D.domHtmlFromValue(val);
         if (!writeDh || writeDh.tags.size > 0) {
-          cur = invalidateAllCelDomSubtreeHtml(cur);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
@@ -143286,9 +143301,9 @@ function createSetProp(deps, hooks) {
           if (isTrackedDomSubtreeCell(writeDomCell)) {
             if (propName === 'innerHTML') {
               const dh = D.domHtmlFromValue(val);
-              newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc);
+              newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc, ctx);
             } else if (propName === 'outerHTML') {
-              newState = domSubtreeMutateCell(newState, writeDomCell, null, 'clear', useWeak, loc);
+              newState = domSubtreeMutateCell(newState, writeDomCell, null, 'clear', useWeak, loc, ctx);
             }
           } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
               (propName === 'innerHTML' || propName === 'outerHTML')) {
@@ -143296,10 +143311,10 @@ function createSetProp(deps, hooks) {
             if (!writeDh || writeDh.tags.size > 0) {
               if (writeDomCell.startsWith('celchild:cel:')) {
                 newState = domSubtreeMutateCell(
-                  newState, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc
+                  newState, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx
                 );
               } else {
-                newState = invalidateAllCelDomSubtreeHtml(newState);
+                newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
               }
             }
           }
@@ -143309,7 +143324,7 @@ function createSetProp(deps, hooks) {
           // `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`, `noscript`).
           if ((propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
             if (isTrackedDomSubtreeCell(writeDomCell)) {
-              newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc);
+              newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc, ctx);
             }
             let isRawTextElem = !!(
               (variant.typeName && RAW_TEXT_DOM_TYPES.has(variant.typeName)) ||
@@ -143356,7 +143371,7 @@ function createSetProp(deps, hooks) {
               (!variant.typeName || D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Node'))) {
             const writeDh = D.domHtmlFromValue(val);
             if (!writeDh || writeDh.tags.size > 0) {
-              newState = invalidateAllCelDomSubtreeHtml(newState);
+              newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
             }
           }
           if (!registeredOnHandler) {

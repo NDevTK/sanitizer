@@ -1268,9 +1268,9 @@ function createSetProp(deps, hooks) {
           if (isTrackedDomSubtreeCell(writeDomCell)) {
             if (propName === 'innerHTML') {
               const dh = D.domHtmlFromValue(val);
-              newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc);
+              newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc, ctx);
             } else if (propName === 'outerHTML') {
-              newState = domSubtreeMutateCell(newState, writeDomCell, null, 'clear', useWeak, loc);
+              newState = domSubtreeMutateCell(newState, writeDomCell, null, 'clear', useWeak, loc, ctx);
             }
           } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
               (propName === 'innerHTML' || propName === 'outerHTML')) {
@@ -1278,10 +1278,10 @@ function createSetProp(deps, hooks) {
             if (!writeDh || writeDh.tags.size > 0) {
               if (writeDomCell.startsWith('celchild:cel:')) {
                 newState = domSubtreeMutateCell(
-                  newState, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc
+                  newState, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx
                 );
               } else {
-                newState = invalidateAllCelDomSubtreeHtml(newState);
+                newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
               }
             }
           }
@@ -1291,7 +1291,7 @@ function createSetProp(deps, hooks) {
           // `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`, `noscript`).
           if ((propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
             if (isTrackedDomSubtreeCell(writeDomCell)) {
-              newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc);
+              newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc, ctx);
             }
             let isRawTextElem = !!(
               (variant.typeName && RAW_TEXT_DOM_TYPES.has(variant.typeName)) ||
@@ -1338,7 +1338,7 @@ function createSetProp(deps, hooks) {
               (!variant.typeName || D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Node'))) {
             const writeDh = D.domHtmlFromValue(val);
             if (!writeDh || writeDh.tags.size > 0) {
-              newState = invalidateAllCelDomSubtreeHtml(newState);
+              newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
             }
           }
           if (!registeredOnHandler) {

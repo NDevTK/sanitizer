@@ -1155,6 +1155,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     channelMsg: 0,
     generatorMeta: 0,
     siteAlloc: 0,
+    domSubtreeInvalidated: 0,
   });
 
   // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).

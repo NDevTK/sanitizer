@@ -1969,7 +1969,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const seen = new Set();
                 while (curId && !seen.has(curId)) {
                   seen.add(curId);
-                  const c = D.overlayGet(curState.heap, curId);
+                  const c = D.overlayGetRaw(curState.heap, curId);
                   if (!c) return true;
                   if (D.cellMeta(c, 'proxyTarget') || D.cellMeta(c, 'hasAccessor') ||
                       D.cellMeta(c, 'protoOpaque') || c.protoUnknown) {
@@ -2202,7 +2202,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const em = loopEntryArrCells.get(h);
                 if (!em) continue;
                 for (const oid of em.keys()) {
-                  if (D.overlayGet(st.heap, oid) !== D.overlayGet(prevHeap, oid)) {
+                  if (D.overlayGetRaw(st.heap, oid) !== D.overlayGetRaw(prevHeap, oid)) {
                     loopHadOpaqueCall.add(h);
                     break;
                   }
