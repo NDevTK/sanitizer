@@ -257,6 +257,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         const evs = ctx.events;
         const prevEv = evs.dispatchedEvents.get(evType);
         evs.dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
+        ctx.epochs.dispatchedEvent++;
         if (evs.customEventListeners.has(evType)) {
           const listeners = evs.customEventListeners.get(evType);
           const evFp = D.valueFingerprint(evVar) + detailFp;
@@ -319,6 +320,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         if (!msgList) { msgList = []; evs.channelMessages.set(targetChanKey, msgList); }
         if (!msgList.some(entry => entry.senderObjId === tv.objId && entry.fp === fp)) {
           msgList.push({ evRef, senderObjId: tv.objId, fp });
+          ctx.epochs.channelMsg++;
         }
         if (evs.channelListeners.has(targetChanKey)) {
           const listeners = evs.channelListeners.get(targetChanKey);

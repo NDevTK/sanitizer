@@ -269,6 +269,47 @@ const tests = [
         'an unwritten key does not inherit another key\'s value');
     },
   },
+  {
+    name: 'channelMessages GC: fresh local object posted via MessageChannel inside callee stays live for listener',
+    fn: async () => {
+      const trace = await analyze([
+        'var mc = new MessageChannel();',
+        'function sendFresh(port, val) {',
+        '  var box = { html: val };',
+        '  port.postMessage(box);',
+        '}',
+        'sendFresh(mc.port1, location.hash);',
+        'mc.port2.onmessage = function(e) {',
+        '  document.body.innerHTML = e.data.html;',
+        '};',
+      ].join('\n'), { z3: false });
+      assert(trace.taintFlows.some(f => f.source && f.source.some(s => s.label === 'url')),
+        'fresh local object posted to MessageChannel before callee exit must survive dead-local GC and deliver url taint');
+    },
+  },
+  {
+    name: 'sliced callbacks: mid-slice re-registration with wider capture and unrelated peer heap writes stay sound',
+    fn: async () => {
+      const trace = await analyze([
+        'var shared = { v: "safe" };',
+        'var unrelated = { count: 0 };',
+        'function registerReader(val) {',
+        '  window.addEventListener("click", function reader() {',
+        '    var acc = 0;',
+        '    for (var i = 0; i < 40; i++) acc += i;',
+        '    if (acc >= 0) document.body.innerHTML = val;',
+        '  });',
+        '}',
+        'registerReader("safe");',
+        'window.addEventListener("mousemove", function peer() {',
+        '  unrelated.count = unrelated.count + 1;',
+        '  registerReader(location.hash);',
+        '});',
+      ].join('\n'), { z3: false, budget: { worklistSteps: 50000 } });
+      assertEqual(trace.partial, false, 'sliced sibling callbacks must converge cleanly');
+      assert(trace.taintFlows.length >= 1, 'mid-slice callback re-registration (cb._dirty) must re-walk reader with tainted capture');
+    },
+  },
 ];
 
 // Write a field into a fresh heap cell, mirroring what

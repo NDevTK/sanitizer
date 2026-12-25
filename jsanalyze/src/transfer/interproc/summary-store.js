@@ -179,13 +179,14 @@ function promoteConvergedPassCache(rf) {
 
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   } = args;
+  const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && !exitDynBlocksCache && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
-    const rawExitHeapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ||
-      (rawExitHeap && D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys.size === 0);
-    const thrownClean = !rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap) ||
-      D.overlaysDelta(rawPreCallHeap, rawThrownHeap).keys.size === 0;
+    const exitDeltaKeySet = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ? null : deltaKeysFor(rawExitHeap);
+    const rawExitHeapClean = !exitDeltaKeySet || exitDeltaKeySet.size === 0;
+    const thrownDeltaKeySet = (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)) ? null : deltaKeysFor(rawThrownHeap);
+    const thrownClean = !thrownDeltaKeySet || thrownDeltaKeySet.size === 0;
     // Cross-call-site caching is alias-safe whenever the callee does not
     // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
     // payload referencing call-site-scoped state (factory functions still
@@ -214,7 +215,7 @@ function storeCallSummary(args) {
     const thrownHasCallScopedRef = !!(calleeResult.thrownValue && hasCallScopedRef(calleeResult.thrownValue));
     const thrownHeapKeys = thrownClean
       ? null
-      : Array.from(D.overlaysDelta(rawPreCallHeap, rawThrownHeap).keys);
+      : Array.from(thrownDeltaKeySet);
     let thrownOnlyNewCells = thrownClean;
     let thrownAllLocalKinds = thrownClean;
     if (!thrownClean && thrownHeapKeys && thrownHeapKeys.length > 0) {
@@ -439,7 +440,8 @@ function storeCallSummary(args) {
             let bFreshWriteKeys = null;
             let bDeletedKeys = null;
             if (b.heap) {
-              const bDelta = Array.from(D.overlaysDelta(rawPreCallHeap, b.heap).keys);
+              const bDeltaSet = deltaKeysFor(b.heap);
+              const bDelta = bDeltaSet ? Array.from(bDeltaSet) : [];
               if (bDelta.length > 0) {
                 bWrittenPatch = new Map();
                 for (let di = 0; di < bDelta.length; di++) {
@@ -495,7 +497,7 @@ function storeCallSummary(args) {
     }
     const writtenHeapKeys = rawExitHeapClean
       ? null
-      : Array.from(D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys);
+      : Array.from(exitDeltaKeySet);
     // Calls that allocate only dead local temporaries (e.g. `var t = [e]; ... return t.join('\n')`),
     // mutating zero pre-existing/global/DOM/builtin/env heap cells and escaping zero object refs,
     // are observationally heap-clean and eligible for site-free & structural summary reuse.

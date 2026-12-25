@@ -13,7 +13,7 @@ const { paramSplitFp, paramCallabilityTag } = require('./recursion-helpers.js');
 
 function computeFreshExitSplits(args) {
   let {
-    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
+    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, getDeltaKeys, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
   } = args;
   const isCallerArgLiveAfterCall = (pi) => {
     if (!callerFn || !instr || !Array.isArray(instr.args) ||
@@ -184,9 +184,11 @@ function computeFreshExitSplits(args) {
     if (calleeFn.isAsync || calleeFn.isGenerator) return false;
     const isHeapSemanticallyUnchanged = (exitH, preH) => {
       if (!exitH || isEmptyOverlayOver(exitH, preH)) return true;
-      const d = D.overlaysDelta(exitH, preH);
-      if (!d || !d.keys || d.keys.size === 0) return true;
-      for (const k of d.keys) {
+      const dKeys = (getDeltaKeys && preH === rawPreCallHeap)
+        ? getDeltaKeys(exitH)
+        : D.overlaysDelta(exitH, preH).keys;
+      if (!dKeys || dKeys.size === 0) return true;
+      for (const k of dKeys) {
         const preC = D.overlayGetRaw(preH, k);
         const postC = D.overlayGetRaw(exitH, k);
         if (!preC || !postC || !D.cellsEquivalentForCache(preC, postC)) return false;

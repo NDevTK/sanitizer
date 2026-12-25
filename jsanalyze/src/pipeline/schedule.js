@@ -438,6 +438,22 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       }
       cb._watchedCells = watched;
     };
+    const registerWatchersFromKeys = (cb, keySet) => {
+      detachWatchers(cb);
+      if (!keySet) {
+        globalWatchers.add(cb);
+        return;
+      }
+      const watched = new Array(keySet.size);
+      let wi = 0;
+      for (const ck of keySet) {
+        watched[wi++] = ck;
+        let set = cellWatchers.get(ck);
+        if (!set) { set = new Set(); cellWatchers.set(ck, set); }
+        set.add(cb);
+      }
+      cb._watchedCells = watched;
+    };
     const wakeForHeapDelta = (targetSet, prevHeap, nextHeap) => {
       if (!targetSet || prevHeap === nextHeap) return;
       const delta = D.overlaysDelta(prevHeap, nextHeap);
@@ -619,20 +635,37 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           }
           const cleanCbHeap = D.overlayWithoutReadLog(cbEnd.heap);
           const ep = item.epSnap;
-          const heapShiftedWhileSliced = persistedState.heap !== item.startedPersistedHeap ||
-            persistedState.path !== ep.path;
+          const pathShifted = persistedState.path !== ep.path;
+          const heapPointerShifted = persistedState.heap !== item.startedPersistedHeap;
+          let readKeyChanged = false;
+          if (heapPointerShifted) {
+            if (item.readLog._fullScan) {
+              readKeyChanged = true;
+            } else {
+              for (const rk of item.readLog) {
+                const curCell = D.overlayGetRaw(persistedState.heap, rk);
+                const preCell = D.overlayGetRaw(item.preCbHeap, rk);
+                if (curCell !== preCell && !D.cellsEquivalentForCache(curCell, preCell)) {
+                  readKeyChanged = true;
+                  break;
+                }
+              }
+            }
+          }
+          const shiftedWhileSliced = pathShifted || readKeyChanged || !!cb._dirty;
           if (!cbResult.partial && !(ctx.budget && ctx.budget.exceeded) &&
-              !heapShiftedWhileSliced &&
+              !shiftedWhileSliced &&
               !item.readLog._fullScan && !cb.promiseBox &&
               (ctx.epochs.promise || 0) === ep.promise &&
               (ctx.epochs.mutCount || 0) === ep.mutCount &&
               (ctx.tamper.epoch || 0) === ep.tamper &&
               !!ctx.tamper.builtinProtoTouched === ep.bpTouched) {
+            const snapHeap = heapPointerShifted ? persistedState.heap : item.preCbHeap;
             const snap = new Array(item.readLog.size * 2);
             let si = 0;
             for (const rk of item.readLog) {
               snap[si++] = rk;
-              snap[si++] = D.overlayGetRaw(item.preCbHeap, rk);
+              snap[si++] = D.overlayGetRaw(snapHeap, rk);
             }
             cb._lastReadSnap = snap;
             cb._lastPromiseEpoch = ep.promise;
@@ -643,8 +676,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             registerWatchers(cb, snap);
           } else {
             cb._lastReadSnap = null;
-            registerWatchers(cb, null);
-            if (heapShiftedWhileSliced) {
+            if (item.readLog._fullScan || cb.promiseBox || cbResult.partial ||
+                (ctx.budget && ctx.budget.exceeded)) {
+              registerWatchers(cb, null);
+            } else {
+              registerWatchersFromKeys(cb, item.readLog);
+            }
+            if (shiftedWhileSliced) {
               nextDirty.add(cb);
               iterChanged = true;
             }

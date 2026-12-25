@@ -1142,6 +1142,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     ownKeyCellUid: 0,
     recFrameId: 0,
     fnAct: 0,
+    dispatchedEvent: 0,
+    channelMsg: 0,
+    generatorMeta: 0,
   });
 
   // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).

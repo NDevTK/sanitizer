@@ -1098,6 +1098,7 @@ function createInterproc(deps) {
         throwArg: null,
         loc,
       });
+      ctx.epochs.generatorMeta++;
       return { state, value: D.objectRef(genId, 'Generator', loc) };
     }
 

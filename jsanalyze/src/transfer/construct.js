@@ -607,6 +607,8 @@ function createConstruct(deps) {
     const callbacksBefore = ctx && ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
     const promiseBoxesBefore = ctx && ctx.events.promiseResolveBoxes ? ctx.events.promiseResolveBoxes.size : 0;
     const promiseEpochBefore = (ctx && ctx.epochs && ctx.epochs.promise) || 0;
+    const dispatchedEventBefore = (ctx && ctx.epochs && ctx.epochs.dispatchedEvent) || 0;
+    const channelMsgBefore = (ctx && ctx.epochs && ctx.epochs.channelMsg) || 0;
     const yieldsBefore = (ctx && Array.isArray(ctx.frame.generatorYields)) ? ctx.frame.generatorYields.length : 0;
 
     const didWorkObjEscape = (curSt, thrownVal, retVal) => {
@@ -616,15 +618,19 @@ function createConstruct(deps) {
       if (ctx && Array.isArray(ctx.frame.generatorYields) && ctx.frame.generatorYields.length !== yieldsBefore) return true;
       if (ctx && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) return true;
       if (ctx && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) return true;
-      if (ctx && ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
+      if (ctx && ((ctx.epochs && ctx.epochs.dispatchedEvent) || 0) !== dispatchedEventBefore &&
+          ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
         for (const evVal of ctx.events.dispatchedEvents.values()) {
           if (valueMentionsObjId(evVal, workObjId)) return true;
         }
       }
-      if (ctx && ctx.events.channelMessages && ctx.events.channelMessages.size > 0) {
+      if (ctx && ((ctx.epochs && ctx.epochs.channelMsg) || 0) !== channelMsgBefore &&
+          ctx.events.channelMessages && ctx.events.channelMessages.size > 0) {
         for (const msgList of ctx.events.channelMessages.values()) {
           for (let mi = 0; mi < msgList.length; mi++) {
-            if (valueMentionsObjId(msgList[mi], workObjId)) return true;
+            const msg = msgList[mi];
+            if (!msg) continue;
+            if (msg.senderObjId === workObjId || (msg.evRef && valueMentionsObjId(msg.evRef, workObjId))) return true;
           }
         }
       }

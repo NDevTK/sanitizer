@@ -67116,6 +67116,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     ownKeyCellUid: 0,
     recFrameId: 0,
     fnAct: 0,
+    dispatchedEvent: 0,
+    channelMsg: 0,
+    generatorMeta: 0,
   });
 
   // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).
@@ -70102,6 +70105,22 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       }
       cb._watchedCells = watched;
     };
+    const registerWatchersFromKeys = (cb, keySet) => {
+      detachWatchers(cb);
+      if (!keySet) {
+        globalWatchers.add(cb);
+        return;
+      }
+      const watched = new Array(keySet.size);
+      let wi = 0;
+      for (const ck of keySet) {
+        watched[wi++] = ck;
+        let set = cellWatchers.get(ck);
+        if (!set) { set = new Set(); cellWatchers.set(ck, set); }
+        set.add(cb);
+      }
+      cb._watchedCells = watched;
+    };
     const wakeForHeapDelta = (targetSet, prevHeap, nextHeap) => {
       if (!targetSet || prevHeap === nextHeap) return;
       const delta = D.overlaysDelta(prevHeap, nextHeap);
@@ -70283,20 +70302,37 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           }
           const cleanCbHeap = D.overlayWithoutReadLog(cbEnd.heap);
           const ep = item.epSnap;
-          const heapShiftedWhileSliced = persistedState.heap !== item.startedPersistedHeap ||
-            persistedState.path !== ep.path;
+          const pathShifted = persistedState.path !== ep.path;
+          const heapPointerShifted = persistedState.heap !== item.startedPersistedHeap;
+          let readKeyChanged = false;
+          if (heapPointerShifted) {
+            if (item.readLog._fullScan) {
+              readKeyChanged = true;
+            } else {
+              for (const rk of item.readLog) {
+                const curCell = D.overlayGetRaw(persistedState.heap, rk);
+                const preCell = D.overlayGetRaw(item.preCbHeap, rk);
+                if (curCell !== preCell && !D.cellsEquivalentForCache(curCell, preCell)) {
+                  readKeyChanged = true;
+                  break;
+                }
+              }
+            }
+          }
+          const shiftedWhileSliced = pathShifted || readKeyChanged || !!cb._dirty;
           if (!cbResult.partial && !(ctx.budget && ctx.budget.exceeded) &&
-              !heapShiftedWhileSliced &&
+              !shiftedWhileSliced &&
               !item.readLog._fullScan && !cb.promiseBox &&
               (ctx.epochs.promise || 0) === ep.promise &&
               (ctx.epochs.mutCount || 0) === ep.mutCount &&
               (ctx.tamper.epoch || 0) === ep.tamper &&
               !!ctx.tamper.builtinProtoTouched === ep.bpTouched) {
+            const snapHeap = heapPointerShifted ? persistedState.heap : item.preCbHeap;
             const snap = new Array(item.readLog.size * 2);
             let si = 0;
             for (const rk of item.readLog) {
               snap[si++] = rk;
-              snap[si++] = D.overlayGetRaw(item.preCbHeap, rk);
+              snap[si++] = D.overlayGetRaw(snapHeap, rk);
             }
             cb._lastReadSnap = snap;
             cb._lastPromiseEpoch = ep.promise;
@@ -70307,8 +70343,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             registerWatchers(cb, snap);
           } else {
             cb._lastReadSnap = null;
-            registerWatchers(cb, null);
-            if (heapShiftedWhileSliced) {
+            if (item.readLog._fullScan || cb.promiseBox || cbResult.partial ||
+                (ctx.budget && ctx.budget.exceeded)) {
+              registerWatchers(cb, null);
+            } else {
+              registerWatchersFromKeys(cb, item.readLog);
+            }
+            if (shiftedWhileSliced) {
               nextDirty.add(cb);
               iterChanged = true;
             }
@@ -78265,6 +78306,8 @@ function createConstruct(deps) {
     const callbacksBefore = ctx && ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
     const promiseBoxesBefore = ctx && ctx.events.promiseResolveBoxes ? ctx.events.promiseResolveBoxes.size : 0;
     const promiseEpochBefore = (ctx && ctx.epochs && ctx.epochs.promise) || 0;
+    const dispatchedEventBefore = (ctx && ctx.epochs && ctx.epochs.dispatchedEvent) || 0;
+    const channelMsgBefore = (ctx && ctx.epochs && ctx.epochs.channelMsg) || 0;
     const yieldsBefore = (ctx && Array.isArray(ctx.frame.generatorYields)) ? ctx.frame.generatorYields.length : 0;
 
     const didWorkObjEscape = (curSt, thrownVal, retVal) => {
@@ -78274,15 +78317,19 @@ function createConstruct(deps) {
       if (ctx && Array.isArray(ctx.frame.generatorYields) && ctx.frame.generatorYields.length !== yieldsBefore) return true;
       if (ctx && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) return true;
       if (ctx && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) return true;
-      if (ctx && ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
+      if (ctx && ((ctx.epochs && ctx.epochs.dispatchedEvent) || 0) !== dispatchedEventBefore &&
+          ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
         for (const evVal of ctx.events.dispatchedEvents.values()) {
           if (valueMentionsObjId(evVal, workObjId)) return true;
         }
       }
-      if (ctx && ctx.events.channelMessages && ctx.events.channelMessages.size > 0) {
+      if (ctx && ((ctx.epochs && ctx.epochs.channelMsg) || 0) !== channelMsgBefore &&
+          ctx.events.channelMessages && ctx.events.channelMessages.size > 0) {
         for (const msgList of ctx.events.channelMessages.values()) {
           for (let mi = 0; mi < msgList.length; mi++) {
-            if (valueMentionsObjId(msgList[mi], workObjId)) return true;
+            const msg = msgList[mi];
+            if (!msg) continue;
+            if (msg.senderObjId === workObjId || (msg.evRef && valueMentionsObjId(msg.evRef, workObjId))) return true;
           }
         }
       }
@@ -84785,6 +84832,7 @@ function createInterproc(deps) {
         throwArg: null,
         loc,
       });
+      ctx.epochs.generatorMeta++;
       return { state, value: D.objectRef(genId, 'Generator', loc) };
     }
 
@@ -100281,6 +100329,7 @@ function createCollectionBuiltins(deps) {
             const nextJoined = meta.nextArg ? D.join(meta.nextArg, passedArg) : passedArg;
             if (!meta.nextArg || !D.leq(nextJoined, meta.nextArg, ctx.typeDB)) {
               meta.nextArg = nextJoined;
+              ctx.epochs.generatorMeta++;
               const savedNextArg = ctx.step.currentGeneratorNextArg;
               ctx.step.currentGeneratorNextArg = nextJoined;
               try {
@@ -113380,6 +113429,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         const evs = ctx.events;
         const prevEv = evs.dispatchedEvents.get(evType);
         evs.dispatchedEvents.set(evType, prevEv ? D.join(prevEv, evVar) : evVar);
+        ctx.epochs.dispatchedEvent++;
         if (evs.customEventListeners.has(evType)) {
           const listeners = evs.customEventListeners.get(evType);
           const evFp = D.valueFingerprint(evVar) + detailFp;
@@ -113442,6 +113492,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         if (!msgList) { msgList = []; evs.channelMessages.set(targetChanKey, msgList); }
         if (!msgList.some(entry => entry.senderObjId === tv.objId && entry.fp === fp)) {
           msgList.push({ evRef, senderObjId: tv.objId, fp });
+          ctx.epochs.channelMsg++;
         }
         if (evs.channelListeners.has(targetChanKey)) {
           const listeners = evs.channelListeners.get(targetChanKey);
@@ -118191,6 +118242,9 @@ async function runCalleeWalkAndFixpoint(args) {
   let pathObsBefore = ctx.epochs.pathObs || 0;
   let pathPrunedBefore = ctx.epochs.pathPruned || 0;
   let sinkObsBefore = ctx.epochs.sinkObs || 0;
+  const dispatchedEventBefore = ctx.epochs.dispatchedEvent || 0;
+  const channelMsgBefore = ctx.epochs.channelMsg || 0;
+  const generatorMetaBefore = ctx.epochs.generatorMeta || 0;
   let calleeFreshArgsIds = null;
   let calleeHitEntryDynIdx = false;
   let calleeHoistedRecency = false;
@@ -118831,6 +118885,19 @@ async function runCalleeWalkAndFixpoint(args) {
   let rawThrownHeap = (calleeResult && calleeResult.thrownHeap)
     ? D.overlayWithoutReadLog(calleeResult.thrownHeap)
     : null;
+  // Memoize `D.overlaysDelta(rawPreCallHeap, h).keys` by immutable heap `h`
+  // across canonicalization, env-escape scanning, dead-local GC, exit-split
+  // discrimination, and summary-cache storage within this call.
+  const deltaKeyCache = new Map();
+  const getDeltaKeys = (h) => {
+    if (!h || h === rawPreCallHeap) return null;
+    let ks = deltaKeyCache.get(h);
+    if (ks === undefined) {
+      ks = D.overlaysDelta(rawPreCallHeap, h).keys;
+      deltaKeyCache.set(h, ks);
+    }
+    return ks;
+  };
   if (calleeResult && calleeResult._actId != null && !calleeResult.alwaysThrows &&
       !calleeFn.isAsync && !calleeFn.isGenerator) {
     const calleeActPrefix = 'reg:' + calleeFn.id + '#' + calleeResult._actId + ':';
@@ -118849,22 +118916,32 @@ async function runCalleeWalkAndFixpoint(args) {
     const storeSeOpt = { fromEpoch: (ctx && ctx.epochs.arrShrink) || 0, toTag: 'EXIT' };
     const nextRet = remapValKeyOwners(calleeResult.returnValue, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
     let nextRawExitHeap = rawExitHeap;
+    const preCanonExitHeap = rawExitHeap;
     if (rawExitHeap && rawExitHeap !== rawPreCallHeap) {
-      const dKeys = D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys;
+      const dKeys = getDeltaKeys(rawExitHeap);
       if (dKeys && dKeys.size > 0) {
         nextRawExitHeap = remapHeapDeltaKeyOwners(rawExitHeap, dKeys, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
       }
     }
     let nextEvs = null;
     if (Array.isArray(calleeResult.exitVariants) && calleeResult.exitVariants.length > 0) {
+      const remappedVarHeaps = new Map();
+      if (preCanonExitHeap) remappedVarHeaps.set(preCanonExitHeap, nextRawExitHeap);
       for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
         const ev = calleeResult.exitVariants[vi];
         if (!ev || !ev.heap) continue;
         const rawVh = D.overlayWithoutReadLog(ev.heap);
         if (!rawVh || rawVh === rawPreCallHeap) continue;
-        const dKeys = D.overlaysDelta(rawPreCallHeap, rawVh).keys;
-        if (!dKeys || dKeys.size === 0) continue;
-        const nextVh = remapHeapDeltaKeyOwners(rawVh, dKeys, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt);
+        let nextVh;
+        if (remappedVarHeaps.has(rawVh)) {
+          nextVh = remappedVarHeaps.get(rawVh);
+        } else {
+          const dKeys = getDeltaKeys(rawVh);
+          nextVh = (dKeys && dKeys.size > 0)
+            ? remapHeapDeltaKeyOwners(rawVh, dKeys, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt)
+            : rawVh;
+          remappedVarHeaps.set(rawVh, nextVh);
+        }
         if (nextVh !== rawVh) {
           if (!nextEvs) nextEvs = calleeResult.exitVariants.slice();
           nextEvs[vi] = D.withHeap(ev, nextVh);
@@ -119018,9 +119095,12 @@ async function runCalleeWalkAndFixpoint(args) {
         }
       }
     };
+    const scannedDeltaHeaps = new Set();
     const scanHeapDeltaForEnv = (h) => {
-      if (envEscapes || !h || h === rawPreCallHeap) return;
-      const dKeys = D.overlaysDelta(rawPreCallHeap, h).keys;
+      if (envEscapes || !h || h === rawPreCallHeap || scannedDeltaHeaps.has(h)) return;
+      scannedDeltaHeaps.add(h);
+      const dKeys = getDeltaKeys(h);
+      if (!dKeys || dKeys.size === 0) return;
       for (const dk of dKeys) {
         if (dk === calleeEnvCellId) continue;
         const c = D.overlayGetRaw(h, dk);
@@ -119086,12 +119166,8 @@ async function runCalleeWalkAndFixpoint(args) {
       !calleeFn.isAsync &&
       (ctx.epochs.promise || 0) === preEp.promiseEpoch
     );
-    const exitDeltaKeys = (rawExitHeap && rawExitHeap !== rawPreCallHeap)
-      ? D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys
-      : null;
-    const thrownDeltaKeys = (rawThrownHeap && rawThrownHeap !== rawPreCallHeap)
-      ? D.overlaysDelta(rawPreCallHeap, rawThrownHeap).keys
-      : null;
+    const exitDeltaKeys = getDeltaKeys(rawExitHeap);
+    const thrownDeltaKeys = getDeltaKeys(rawThrownHeap);
     const freshArgsSet = new Set();
     if (calleeFreshArgsIds && calleeFreshArgsIds.length > 0) {
       for (let ai = 0; ai < calleeFreshArgsIds.length; ai++) {
@@ -119224,21 +119300,31 @@ async function runCalleeWalkAndFixpoint(args) {
           }
         }
       }
-      if (ctx.events.dispatchedEvents.size > 0) {
+      if ((ctx.epochs.dispatchedEvent || 0) !== dispatchedEventBefore &&
+          ctx.events.dispatchedEvents.size > 0) {
         for (const evVal of ctx.events.dispatchedEvents.values()) scanLiveVal(evVal);
       }
-      if (ctx.events.channelMessages.size > 0) {
+      if ((ctx.epochs.channelMsg || 0) !== channelMsgBefore &&
+          ctx.events.channelMessages.size > 0) {
         for (const msgList of ctx.events.channelMessages.values()) {
           if (Array.isArray(msgList)) {
-            for (let mi = 0; mi < msgList.length; mi++) scanLiveVal(msgList[mi]);
+            for (let mi = 0; mi < msgList.length; mi++) {
+              const msg = msgList[mi];
+              if (!msg) continue;
+              if (msg.senderObjId) markLiveId(msg.senderObjId);
+              if (msg.evRef) scanLiveVal(msg.evRef);
+            }
           }
         }
       }
-      if (ctx.walk.generatorMeta && ctx.walk.generatorMeta.size > 0) {
+      if ((ctx.epochs.generatorMeta || 0) !== generatorMetaBefore &&
+          ctx.walk.generatorMeta && ctx.walk.generatorMeta.size > 0) {
         for (const [gid, gm] of ctx.walk.generatorMeta) {
           markLiveId(gid);
           if (gm) {
+            scanLiveVal(gm.callee);
             scanLiveVal(gm.thisValue);
+            scanLiveVal(gm.nextArg);
             if (Array.isArray(gm.args)) {
               for (let gi = 0; gi < gm.args.length; gi++) scanLiveVal(gm.args[gi]);
             }
@@ -119289,6 +119375,19 @@ async function runCalleeWalkAndFixpoint(args) {
         }
         D.forEachCellValue(c, scanLiveVal);
       };
+      let distinctExtraVariantHeaps = null;
+      if (Array.isArray(calleeResult.exitVariants) && calleeResult.exitVariants.length > 0) {
+        const seenEvHeaps = new Set([rawPreCallHeap, rawExitHeap, rawThrownHeap]);
+        for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
+          const ev = calleeResult.exitVariants[vi];
+          if (!ev || !ev.heap) continue;
+          const rawVh = D.overlayWithoutReadLog(ev.heap);
+          if (!rawVh || seenEvHeaps.has(rawVh)) continue;
+          seenEvHeaps.add(rawVh);
+          if (!distinctExtraVariantHeaps) distinctExtraVariantHeaps = [];
+          distinctExtraVariantHeaps.push(rawVh);
+        }
+      }
       for (let qi = 0; qi < rootIds.length; qi++) {
         const id = rootIds[qi];
         // Implicit `:proto` sibling cell pairing (ECMA-262 constructor/class
@@ -119309,10 +119408,9 @@ async function runCalleeWalkAndFixpoint(args) {
         const tc = rawThrownHeap ? D.overlayGetRaw(rawThrownHeap, id) : undefined;
         if (ec && ec !== preC) scanCellObj(ec);
         if (tc && tc !== ec && tc !== preC) scanCellObj(tc);
-        if (Array.isArray(calleeResult.exitVariants)) {
-          for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
-            const ev = calleeResult.exitVariants[vi];
-            const vc = (ev && ev.heap) ? D.overlayGetRaw(ev.heap, id) : undefined;
+        if (distinctExtraVariantHeaps) {
+          for (let vi = 0; vi < distinctExtraVariantHeaps.length; vi++) {
+            const vc = D.overlayGetRaw(distinctExtraVariantHeaps[vi], id);
             if (vc && vc !== ec && vc !== tc && vc !== preC) scanCellObj(vc);
           }
         }
@@ -119322,20 +119420,35 @@ async function runCalleeWalkAndFixpoint(args) {
         if (!liveIds.has(dk)) deadIds.push(dk);
       }
       if (deadIds.length > 0) {
+        const deadSet = new Set(deadIds);
+        const cleanedHeapMap = new Map();
         const restoreDeadInHeap = (h) => {
           if (!h || h === rawPreCallHeap) return h;
+          if (cleanedHeapMap.has(h)) return cleanedHeapMap.get(h);
           let out = h;
           for (let di = 0; di < deadIds.length; di++) {
             const dk = deadIds[di];
-            const preVal = D.overlayGetRaw(rawPreCallHeap, dk);
-            const curVal = D.overlayGetRaw(out, dk);
-            if (curVal !== preVal) {
-              out = preVal === undefined ? D.overlayDelete(out, dk) : D.overlaySet(out, dk, preVal);
+            // Every `dk` in `candDead` was strictly absent from `rawPreCallHeap`,
+            // so restoring it simply deletes it from `out`.
+            if (D.overlayGetRaw(out, dk) !== undefined) {
+              out = D.overlayDelete(out, dk);
             }
           }
-          if (out !== rawPreCallHeap && D.overlaysDelta(rawPreCallHeap, out).keys.size === 0) {
-            return rawPreCallHeap;
+          if (out !== h) {
+            const preDelta = getDeltaKeys(h);
+            const remaining = new Set();
+            if (preDelta) {
+              for (const k of preDelta) {
+                if (!deadSet.has(k)) remaining.add(k);
+              }
+            }
+            if (remaining.size === 0) {
+              out = rawPreCallHeap;
+            } else {
+              deltaKeyCache.set(out, remaining);
+            }
           }
+          cleanedHeapMap.set(h, out);
           return out;
         };
         rawExitHeap = restoreDeadInHeap(rawExitHeap);
@@ -119432,7 +119545,7 @@ async function runCalleeWalkAndFixpoint(args) {
     splitChangedParamIndices, splitDiscPropPairs,
     freshExitPath, freshThrownPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
   } = computeFreshExitSplits({
-    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
+    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, getDeltaKeys, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
   }));
   let cachedExitDynIdx = null;
   let exitDynBlocksCache = false;
@@ -119484,7 +119597,7 @@ async function runCalleeWalkAndFixpoint(args) {
     innerHtmlAfter === innerHtmlBefore
   );
   storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRecency, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRecency, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (calleeResult) {
     const calleeDidOpaqueDelete = !!((ctx.opaque.jsonPropDeletedEpoch || 0) > (sideEffBefore.opaqueJsonPropDeletedEpoch || 0));
@@ -119522,7 +119635,7 @@ const { paramSplitFp, paramCallabilityTag } = require('./recursion-helpers.js');
 
 function computeFreshExitSplits(args) {
   let {
-    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
+    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, getDeltaKeys, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
   } = args;
   const isCallerArgLiveAfterCall = (pi) => {
     if (!callerFn || !instr || !Array.isArray(instr.args) ||
@@ -119693,9 +119806,11 @@ function computeFreshExitSplits(args) {
     if (calleeFn.isAsync || calleeFn.isGenerator) return false;
     const isHeapSemanticallyUnchanged = (exitH, preH) => {
       if (!exitH || isEmptyOverlayOver(exitH, preH)) return true;
-      const d = D.overlaysDelta(exitH, preH);
-      if (!d || !d.keys || d.keys.size === 0) return true;
-      for (const k of d.keys) {
+      const dKeys = (getDeltaKeys && preH === rawPreCallHeap)
+        ? getDeltaKeys(exitH)
+        : D.overlaysDelta(exitH, preH).keys;
+      if (!dKeys || dKeys.size === 0) return true;
+      for (const k of dKeys) {
         const preC = D.overlayGetRaw(preH, k);
         const postC = D.overlayGetRaw(exitH, k);
         if (!preC || !postC || !D.cellsEquivalentForCache(preC, postC)) return false;
@@ -128621,13 +128736,14 @@ function promoteConvergedPassCache(rf) {
 
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   } = args;
+  const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && !exitDynBlocksCache && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
-    const rawExitHeapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ||
-      (rawExitHeap && D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys.size === 0);
-    const thrownClean = !rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap) ||
-      D.overlaysDelta(rawPreCallHeap, rawThrownHeap).keys.size === 0;
+    const exitDeltaKeySet = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ? null : deltaKeysFor(rawExitHeap);
+    const rawExitHeapClean = !exitDeltaKeySet || exitDeltaKeySet.size === 0;
+    const thrownDeltaKeySet = (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)) ? null : deltaKeysFor(rawThrownHeap);
+    const thrownClean = !thrownDeltaKeySet || thrownDeltaKeySet.size === 0;
     // Cross-call-site caching is alias-safe whenever the callee does not
     // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
     // payload referencing call-site-scoped state (factory functions still
@@ -128656,7 +128772,7 @@ function storeCallSummary(args) {
     const thrownHasCallScopedRef = !!(calleeResult.thrownValue && hasCallScopedRef(calleeResult.thrownValue));
     const thrownHeapKeys = thrownClean
       ? null
-      : Array.from(D.overlaysDelta(rawPreCallHeap, rawThrownHeap).keys);
+      : Array.from(thrownDeltaKeySet);
     let thrownOnlyNewCells = thrownClean;
     let thrownAllLocalKinds = thrownClean;
     if (!thrownClean && thrownHeapKeys && thrownHeapKeys.length > 0) {
@@ -128881,7 +128997,8 @@ function storeCallSummary(args) {
             let bFreshWriteKeys = null;
             let bDeletedKeys = null;
             if (b.heap) {
-              const bDelta = Array.from(D.overlaysDelta(rawPreCallHeap, b.heap).keys);
+              const bDeltaSet = deltaKeysFor(b.heap);
+              const bDelta = bDeltaSet ? Array.from(bDeltaSet) : [];
               if (bDelta.length > 0) {
                 bWrittenPatch = new Map();
                 for (let di = 0; di < bDelta.length; di++) {
@@ -128937,7 +129054,7 @@ function storeCallSummary(args) {
     }
     const writtenHeapKeys = rawExitHeapClean
       ? null
-      : Array.from(D.overlaysDelta(rawPreCallHeap, rawExitHeap).keys);
+      : Array.from(exitDeltaKeySet);
     // Calls that allocate only dead local temporaries (e.g. `var t = [e]; ... return t.join('\n')`),
     // mutating zero pre-existing/global/DOM/builtin/env heap cells and escaping zero object refs,
     // are observationally heap-clean and eligible for site-free & structural summary reuse.

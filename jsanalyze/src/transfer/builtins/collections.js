@@ -1177,6 +1177,7 @@ function createCollectionBuiltins(deps) {
             const nextJoined = meta.nextArg ? D.join(meta.nextArg, passedArg) : passedArg;
             if (!meta.nextArg || !D.leq(nextJoined, meta.nextArg, ctx.typeDB)) {
               meta.nextArg = nextJoined;
+              ctx.epochs.generatorMeta++;
               const savedNextArg = ctx.step.currentGeneratorNextArg;
               ctx.step.currentGeneratorNextArg = nextJoined;
               try {
