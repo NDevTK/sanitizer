@@ -207,6 +207,7 @@ function storeCallSummary(args) {
     valHasRefinedProps,
   } = args;
   let requiredEntryDynIdx = null;
+  let unhitEntryDynIdx = null;
   let missingRequiredDynIdx = false;
   if (calleeHitEntryDynKeys && calleeHitEntryDynKeys.size > 0) {
     requiredEntryDynIdx = [];
@@ -216,6 +217,14 @@ function storeCallSummary(args) {
       requiredEntryDynIdx.push({ key: dk, entry: ent });
     }
     if (missingRequiredDynIdx) requiredEntryDynIdx = null;
+  }
+  if (!missingRequiredDynIdx && entryDynEntryByKey && entryDynEntryByKey.size > 0) {
+    for (const [dk, ent] of entryDynEntryByKey) {
+      if (calleeHitEntryDynKeys && calleeHitEntryDynKeys.has(dk)) continue;
+      if (!ent || ent.specialOnly || (ent.sameValRegs && ent.sameValRegs.length > 0)) continue;
+      if (!unhitEntryDynIdx) unhitEntryDynIdx = [];
+      unhitEntryDynIdx.push({ key: dk, entry: ent });
+    }
   }
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !missingRequiredDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
@@ -459,6 +468,7 @@ function storeCallSummary(args) {
         slotReadSnap,
         requiredMutCount: readCellHasRefinedProps ? preEp.mutCount : null,
         requiredEntryDynIdx,
+        unhitEntryDynIdx,
         _hotIdx: 0,
         mutatedRefinements,
         isPureHit: isPureStore,
@@ -590,7 +600,8 @@ function storeCallSummary(args) {
       const hasHoistedRecency = !!(cacheEntry.hoistedRecency && cacheEntry.hoistedRecency.length > 0);
       const hasUnaliasedObjIds = !!(cacheEntry.unaliasedObjIds && cacheEntry.unaliasedObjIds.length > 0);
       const hasRequiredEntryDynIdx = !!(cacheEntry.requiredEntryDynIdx && cacheEntry.requiredEntryDynIdx.length > 0);
-      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx);
+      const hasUnhitEntryDynIdx = !!(cacheEntry.unhitEntryDynIdx && cacheEntry.unhitEntryDynIdx.length > 0);
+      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
       if (isPureStore && anyPathAllowed && pureAnyPathKey) {
         storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
       } else {

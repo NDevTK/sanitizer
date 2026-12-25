@@ -130805,6 +130805,7 @@ function lookupCallSummary(args) {
     };
     const dynIdxSafeHit = (e) => {
       const reqList = e && e.requiredEntryDynIdx;
+      const unhitList = e && e.unhitEntryDynIdx;
       const checkFlow = !!(e && e.exactFlowOnly);
       if (reqList && reqList.length > 0) {
         if (!entryDynEntryByKey || entryDynEntryByKey.size < reqList.length) {
@@ -130821,11 +130822,28 @@ function lookupCallSummary(args) {
         }
       }
       if (!entryDynEntryByKey || entryDynEntryByKey.size === 0) return true;
-      for (const dk of entryDynEntryByKey.keys()) {
+      for (const [dk, curE] of entryDynEntryByKey) {
         let covered = false;
         if (reqList && reqList.length > 0) {
           for (let ri = 0; ri < reqList.length; ri++) {
             if (reqList[ri].key === dk) { covered = true; break; }
+          }
+        }
+        if (covered) continue;
+        if (unhitList && unhitList.length > 0 && curE && !curE.specialOnly &&
+            !(curE.sameValRegs && curE.sameValRegs.length > 0)) {
+          for (let ui = 0; ui < unhitList.length; ui++) {
+            if (unhitList[ui].key === dk) {
+              const uE = unhitList[ui].entry;
+              if (uE && !!curE.partial === !!uE.partial &&
+                  arrEq(curE.regs, uE.regs) &&
+                  arrEq(curE.cells, uE.cells) &&
+                  arrEq(curE.objIds, uE.objIds) &&
+                  arrEq(curE.coveredObjIds, uE.coveredObjIds)) {
+                covered = true;
+              }
+              break;
+            }
           }
         }
         if (covered) continue;
@@ -133313,6 +133331,7 @@ function storeCallSummary(args) {
     valHasRefinedProps,
   } = args;
   let requiredEntryDynIdx = null;
+  let unhitEntryDynIdx = null;
   let missingRequiredDynIdx = false;
   if (calleeHitEntryDynKeys && calleeHitEntryDynKeys.size > 0) {
     requiredEntryDynIdx = [];
@@ -133322,6 +133341,14 @@ function storeCallSummary(args) {
       requiredEntryDynIdx.push({ key: dk, entry: ent });
     }
     if (missingRequiredDynIdx) requiredEntryDynIdx = null;
+  }
+  if (!missingRequiredDynIdx && entryDynEntryByKey && entryDynEntryByKey.size > 0) {
+    for (const [dk, ent] of entryDynEntryByKey) {
+      if (calleeHitEntryDynKeys && calleeHitEntryDynKeys.has(dk)) continue;
+      if (!ent || ent.specialOnly || (ent.sameValRegs && ent.sameValRegs.length > 0)) continue;
+      if (!unhitEntryDynIdx) unhitEntryDynIdx = [];
+      unhitEntryDynIdx.push({ key: dk, entry: ent });
+    }
   }
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !missingRequiredDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
@@ -133565,6 +133592,7 @@ function storeCallSummary(args) {
         slotReadSnap,
         requiredMutCount: readCellHasRefinedProps ? preEp.mutCount : null,
         requiredEntryDynIdx,
+        unhitEntryDynIdx,
         _hotIdx: 0,
         mutatedRefinements,
         isPureHit: isPureStore,
@@ -133696,7 +133724,8 @@ function storeCallSummary(args) {
       const hasHoistedRecency = !!(cacheEntry.hoistedRecency && cacheEntry.hoistedRecency.length > 0);
       const hasUnaliasedObjIds = !!(cacheEntry.unaliasedObjIds && cacheEntry.unaliasedObjIds.length > 0);
       const hasRequiredEntryDynIdx = !!(cacheEntry.requiredEntryDynIdx && cacheEntry.requiredEntryDynIdx.length > 0);
-      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx);
+      const hasUnhitEntryDynIdx = !!(cacheEntry.unhitEntryDynIdx && cacheEntry.unhitEntryDynIdx.length > 0);
+      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
       if (isPureStore && anyPathAllowed && pureAnyPathKey) {
         storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
       } else {

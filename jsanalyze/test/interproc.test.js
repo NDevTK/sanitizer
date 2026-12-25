@@ -605,6 +605,31 @@ const tests = [
       const wSpot4 = t4.stats.hotspots.find(h => h.name === 'wrap');
       assert(wSpot4 && wSpot4.missReasons.dynIdxBypass >= 1,
         'wrap must inherit requiredEntryDynIdx from cached readSlot hit and reject unguarded replay');
+
+      // Unhit entry dynIdx witness: `readOther(el, k)` reads a different field
+      // on `el` (`el.tag`) and never looks up `el[k]`. When called repeatedly
+      // under a `typeof el[k] === "number"` guard (which seeds an entry dynIdx
+      // key on `el`), the first call records `unhitEntryDynIdx` and subsequent
+      // calls hit the cached summary even though `readOther` touched `el`.
+      const t5 = await analyze(`
+        function readOther(el, k) { return el.tag; }
+        var node = {};
+        node[window.k1] = 42;
+        node[window.k2] = location.hash;
+        node.tag = "ok";
+        var k = window.k;
+        var out = "";
+        if (typeof node[k] === "number") {
+          out = readOther(node, k) + readOther(node, k);
+        }
+        document.getElementById("out").innerHTML = out;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t5.partial, false, 'unhitEntryDynIdx test converges cleanly');
+      assertEqual(t5.taintFlows.length, 0, 'readOther returns untainted tag');
+      const oSpot5 = t5.stats.hotspots.find(h => h.name === 'readOther');
+      assert(oSpot5 && oSpot5.summaryHits >= 1 && !oSpot5.missReasons.dynIdxBypass,
+        'readOther must reuse summary via unhitEntryDynIdx witness with zero dynIdxBypass misses, got ' +
+        JSON.stringify(oSpot5 && { hits: oSpot5.summaryHits, mr: oSpot5.missReasons }));
     },
   },
   {

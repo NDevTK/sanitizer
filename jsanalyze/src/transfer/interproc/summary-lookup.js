@@ -177,6 +177,7 @@ function lookupCallSummary(args) {
     };
     const dynIdxSafeHit = (e) => {
       const reqList = e && e.requiredEntryDynIdx;
+      const unhitList = e && e.unhitEntryDynIdx;
       const checkFlow = !!(e && e.exactFlowOnly);
       if (reqList && reqList.length > 0) {
         if (!entryDynEntryByKey || entryDynEntryByKey.size < reqList.length) {
@@ -193,11 +194,28 @@ function lookupCallSummary(args) {
         }
       }
       if (!entryDynEntryByKey || entryDynEntryByKey.size === 0) return true;
-      for (const dk of entryDynEntryByKey.keys()) {
+      for (const [dk, curE] of entryDynEntryByKey) {
         let covered = false;
         if (reqList && reqList.length > 0) {
           for (let ri = 0; ri < reqList.length; ri++) {
             if (reqList[ri].key === dk) { covered = true; break; }
+          }
+        }
+        if (covered) continue;
+        if (unhitList && unhitList.length > 0 && curE && !curE.specialOnly &&
+            !(curE.sameValRegs && curE.sameValRegs.length > 0)) {
+          for (let ui = 0; ui < unhitList.length; ui++) {
+            if (unhitList[ui].key === dk) {
+              const uE = unhitList[ui].entry;
+              if (uE && !!curE.partial === !!uE.partial &&
+                  arrEq(curE.regs, uE.regs) &&
+                  arrEq(curE.cells, uE.cells) &&
+                  arrEq(curE.objIds, uE.objIds) &&
+                  arrEq(curE.coveredObjIds, uE.coveredObjIds)) {
+                covered = true;
+              }
+              break;
+            }
           }
         }
         if (covered) continue;
