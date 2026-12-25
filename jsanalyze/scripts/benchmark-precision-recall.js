@@ -2020,6 +2020,189 @@ const CORPUS_CASES = [
       return hit ? null : 'app.js did not invoke _.zipObjectDeep (vacuous)';
     },
   },
+  // 13. Node CJS Handlebars 4.5.2 vs 4.7.7 — CVE-2019-19919 / CVE-2021-23369 (prototype property access -> child_process.execSync)
+  {
+    id: 'cve-node-handlebars-4.5.2-proto-vuln',
+    mode: 'node-cjs',
+    pkgName: 'handlebars',
+    bundle: 'cve-ab/handlebars-4.5.2.min.js',
+    appJs: 'const Handlebars = require("handlebars"); const cp = require("node:child_process"); function User() {} User.prototype.cmd = process.argv[2]; const tpl = Handlebars.compile("{{{cmd}}}"); const out = tpl(new User()); if (out) cp.execSync(out);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow on app.js via handlebars 4.5.2 prototype access';
+    },
+  },
+  {
+    id: 'cve-node-handlebars-4.7.7-proto-patch',
+    mode: 'node-cjs',
+    pkgName: 'handlebars',
+    bundle: 'cve-ab/handlebars-4.7.7.min.js',
+    appJs: 'const Handlebars = require("handlebars"); const cp = require("node:child_process"); function User() {} User.prototype.cmd = process.argv[2]; const tpl = Handlebars.compile("{{{cmd}}}"); const out = tpl(new User()); if (out) cp.execSync(out);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'compile');
+      return hit ? null : 'app.js did not invoke Handlebars.compile (vacuous)';
+    },
+  },
+  // 14. Node CJS Marked 0.3.19 vs 4.3.0 — SSR http.createServer Renderer.prototype.image XSS -> res.end HTML sink
+  {
+    id: 'cve-node-marked-0.3.19-ssr-image-vuln',
+    mode: 'node-cjs',
+    pkgName: 'marked',
+    bundle: 'cve-ab/marked-0.3.19.min.js',
+    appJs: 'const http = require("node:http"); const { Renderer } = require("marked"); http.createServer((req, res) => { const r = new Renderer({ sanitize: true }); res.end(r.image(req.url, "", "alt")); });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected SSR html sink flow on app.js via marked 0.3.19 Renderer.prototype.image';
+    },
+  },
+  {
+    id: 'cve-node-marked-4.3.0-ssr-image-patch',
+    mode: 'node-cjs',
+    pkgName: 'marked',
+    bundle: 'cve-ab/marked-4.3.0.min.js',
+    appJs: 'const http = require("node:http"); const { Renderer } = require("marked"); http.createServer((req, res) => { const r = new Renderer({ sanitize: true }); res.end(r.image(req.url, "", "alt")); });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hitImg = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'image');
+      const hitEnd = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'end');
+      return (hitImg && hitEnd) ? null : 'app.js did not invoke r.image and res.end (vacuous)';
+    },
+  },
+  // 15. Node CJS Lodash 4.17.15 vs 4.17.21 — CVE-2021-23337 (_.template variable code injection)
+  {
+    id: 'cve-node-lodash-4.17.15-template-vuln',
+    mode: 'node-cjs',
+    pkgName: 'lodash',
+    bundle: 'cve-ab/lodash-4.17.15.min.js',
+    appJs: 'const _ = require("lodash"); _.template("hello", { variable: process.argv[2] });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'code');
+      return hit ? null : 'expected code sink flow via lodash 4.17.15 _.template variable injection';
+    },
+  },
+  {
+    id: 'cve-node-lodash-4.17.21-template-warn',
+    classification: 'sound-warning',
+    mode: 'node-cjs',
+    pkgName: 'lodash',
+    bundle: 'cve-ab/lodash-4.17.21.min.js',
+    appJs: 'const _ = require("lodash"); _.template("hello", { variable: process.argv[2] });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'code');
+      return hit ? null : 'expected sound-warning code sink flow for lodash 4.17.21 denylist-guarded _.template';
+    },
+  },
+  // 16. Node CJS Lodash 4.17.11 vs 4.17.15 — CVE-2019-10744 (_.defaultsDeep constructor.prototype PP -> child_process.execSync)
+  {
+    id: 'cve-node-lodash-4.17.11-defaultsDeep-vuln',
+    mode: 'node-cjs',
+    pkgName: 'lodash',
+    bundle: 'cve-ab/lodash-4.17.11.min.js',
+    appJs: 'const _ = require("lodash"); const cp = require("node:child_process"); const p = JSON.parse(process.argv[2]); _.defaultsDeep({}, p); const o = {}; if (o.polluted) cp.execSync(o.polluted);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 45000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow on app.js via lodash 4.17.11 defaultsDeep prototype pollution';
+    },
+  },
+  {
+    id: 'cve-node-lodash-4.17.15-defaultsDeep-patch',
+    mode: 'node-cjs',
+    pkgName: 'lodash',
+    bundle: 'cve-ab/lodash-4.17.15.min.js',
+    appJs: 'const _ = require("lodash"); const cp = require("node:child_process"); const p = JSON.parse(process.argv[2]); _.defaultsDeep({}, p); const o = {}; if (o.polluted) cp.execSync(o.polluted);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'defaultsDeep');
+      return hit ? null : 'app.js did not invoke _.defaultsDeep (vacuous)';
+    },
+  },
+  // 17. Node CJS qs 6.10.1 vs 6.10.3 — CVE-2022-24999 (__proto__ override) + unencoded query-parameter injection TP + safe TN
+  {
+    id: 'cve-node-qs-6.10.1-proto-override-vuln',
+    mode: 'node-cjs',
+    pkgName: 'qs',
+    bundle: 'cve-ab/qs-6.10.1.js',
+    appJs: 'const qs = require("qs"); const cp = require("node:child_process"); const r = qs.parse("a[__proto__][cmd]=" + encodeURIComponent(process.argv[2]), { allowPrototypes: true }); if (r.a && r.a.cmd) cp.execSync(r.a.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow on app.js via qs 6.10.1 prototype override';
+    },
+  },
+  {
+    id: 'cve-node-qs-6.10.3-param-inject-vuln',
+    mode: 'node-cjs',
+    pkgName: 'qs',
+    bundle: 'cve-ab/qs-6.10.3.js',
+    // Unencoded concatenation into a query string allows `&a[cmd]=...` parameter injection even in patched qs 6.10.3 (V8-verified).
+    appJs: 'const qs = require("qs"); const cp = require("node:child_process"); const r = qs.parse("a[__proto__][cmd]=" + process.argv[2], { allowPrototypes: true }); if (r.a && r.a.cmd) cp.execSync(r.a.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow on app.js via unencoded &a[cmd]= query-parameter injection in qs 6.10.3';
+    },
+  },
+  {
+    id: 'cve-node-qs-6.10.3-safe-tn',
+    mode: 'node-cjs',
+    pkgName: 'qs',
+    bundle: 'cve-ab/qs-6.10.3.js',
+    appJs: 'const qs = require("qs"); const cp = require("node:child_process"); const r = qs.parse("cmd=safe"); if (r.cmd) cp.execSync(r.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'parse');
+      return hit ? null : 'app.js did not invoke qs.parse (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2262,18 +2445,24 @@ const CORPUS_ORACLE_PAIRS = [
     run(cacheDir) {
       const v = runBundleInFreshVm(cacheDir, this.bundles[0], `
         var r = Qs.parse('a[__proto__][x]=<svg>', { allowPrototypes: true });
-        ({ val: r.a && r.a.x, ownX: Object.prototype.hasOwnProperty.call(r.a, 'x') });
+        var rEnc = Qs.parse('a[__proto__][cmd]=' + encodeURIComponent('x&a[cmd]=PWNED'), { allowPrototypes: true });
+        ({ val: r.a && r.a.x, ownX: Object.prototype.hasOwnProperty.call(r.a, 'x'), encCmd: rEnc.a && rEnc.a.cmd });
       `, false);
       const p = runBundleInFreshVm(cacheDir, this.bundles[1], `
         ({
           safe: Qs.parse('msg=safe').msg,
           tainted: Qs.parse('msg=<svg>').msg,
           protoBlocked: (Qs.parse('a[__proto__][x]=<svg>').a || {}).x || null,
+          encBlocked: (Qs.parse('a[__proto__][cmd]=' + encodeURIComponent('x&a[cmd]=PWNED'), { allowPrototypes: true }).a || {}).cmd || null,
+          unencInjected: (Qs.parse('a[__proto__][cmd]=x&a[cmd]=PWNED', { allowPrototypes: true }).a || {}).cmd || null,
         });
       `, false);
-      if (v.val !== '<svg>' || v.ownX) return 'qs 6.10.1 allowPrototypes did not override prototype in V8';
-      if (p.safe !== 'safe' || p.tainted !== '<svg>' || p.protoBlocked !== null) {
-        return 'qs 6.10.3 default parse behavior diverged in V8';
+      if (v.val !== '<svg>' || v.ownX || v.encCmd !== 'x&a[cmd]=PWNED') {
+        return 'qs 6.10.1 allowPrototypes did not override prototype in V8';
+      }
+      if (p.safe !== 'safe' || p.tainted !== '<svg>' || p.protoBlocked !== null ||
+          p.encBlocked !== null || p.unencInjected !== 'PWNED') {
+        return 'qs 6.10.3 parse / parameter-injection behavior diverged in V8';
       }
       return null;
     },
