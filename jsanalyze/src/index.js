@@ -676,12 +676,14 @@ async function analyzeInternal(input, options, moduleCache) {
     checkAborted(signal);
     if (budgetState && checkBudget(budgetState, null, null, false)) break;
     const filename = unit.name;
+    const unitImportMap = unit.importMap !== undefined ? unit.importMap : importMap;
+    const unitHtmlDomIndex = unit.htmlDomIndex !== undefined ? unit.htmlDomIndex : htmlDomIndex;
     const tIr0 = profiler ? Date.now() : 0;
     let module = null;
     let cacheEntry = null;
     if (moduleCache) {
       const unitKey = computeUnitCacheKey(
-        unit, workingFiles, effectiveOptions, importMap, moduleCache, jsonFiles, resolvedSpecifiers
+        unit, workingFiles, effectiveOptions, unitImportMap, moduleCache, jsonFiles, resolvedSpecifiers
       );
       const existing = moduleCache.modules.get(unitKey);
       if (existing && !existing.busy) {
@@ -693,7 +695,7 @@ async function analyzeInternal(input, options, moduleCache) {
       } else {
         if (profiler) profiler.cache.moduleMisses++;
         module = buildUnit(
-          unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles, resolvedSpecifiers
+          unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
         );
         if (module !== null && !existing) {
           cacheEntry = { module, busy: true };
@@ -702,7 +704,7 @@ async function analyzeInternal(input, options, moduleCache) {
       }
     } else {
       module = buildUnit(
-        unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles, resolvedSpecifiers
+        unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
       );
     }
     if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
@@ -731,14 +733,14 @@ async function analyzeInternal(input, options, moduleCache) {
       smtTimeoutMs,
       solverCheckPathSat,
       accept,
-      htmlDomIndex,
+      htmlDomIndex: unitHtmlDomIndex,
       signal,
       budget: budgetState,
       profiler,
       probes: probeCollector,
     });
     const unitRootFiles = computeUnitRootFiles(
-      unit, workingFiles, importMap, module._moduleResolveOpts || null
+      unit, workingFiles, unitImportMap, module._moduleResolveOpts || null
     );
     const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
 

@@ -714,6 +714,89 @@ const tests = [
         'mixed valid/invalid OneOf selector must keep both normal continuation and catch reachable');
     },
   },
+  {
+    name: 'Multi-HTML isolation: distinct DOM IDs, single-script shared files, unloaded external scripts, and per-document importmaps stay isolated per HTML document',
+    async fn() {
+      // 1. Distinct DOM schemas: page1.html has <a id="box"> (href is a
+      //    navigation sink) while page2.html has <div id="box"> (href is
+      //    inert). page1's <a> must NOT leak into page2's script.
+      const tDom = await analyze({
+        'page1.html': '<!doctype html><html><body><a id="box">Link</a><script src="p1.js"></script></body></html>',
+        'p1.js': 'document.getElementById("box").href = location.hash.slice(1);',
+        'page2.html': '<!doctype html><html><body><div id="box">Box</div><script src="p2.js"></script></body></html>',
+        'p2.js': 'document.getElementById("box").href = location.hash.slice(1);',
+      }, { z3: false });
+      assert(tDom.taintFlows.some(f => f.sink.location.file === 'p1.js' && f.sink.kind === 'url' && f.sink.prop === 'href'),
+        'page1.html <a id="box"> must flag href url sink in p1.js');
+      assert(!tDom.taintFlows.some(f => f.sink.location.file === 'p2.js'),
+        'page2.html <div id="box"> must NOT inherit page1.html <a id="box">');
+
+      // 2. Single-script HTML page sharing a script with a multi-script HTML
+      //    page: page1.html loads only shared.js (grp.length === 1) with
+      //    <a id="target">, while page2.html loads [shared.js, extra.js] with
+      //    <div id="target">. page1.html must still run its own walk unit so
+      //    shared.js's href sink on page1 is detected, and page2's global must
+      //    not leak into page1.
+      const tShared = await analyze({
+        'page1.html': '<!doctype html><html><body><a id="target">Go</a><script src="shared.js"></script></body></html>',
+        'page2.html': '<!doctype html><html><body><div id="target">Box</div><script src="extra.js"></script><script src="shared.js"></script></body></html>',
+        'extra.js': 'window.__p2Flag = location.hash.slice(1);',
+        'shared.js': 'document.getElementById("target").href = location.hash.slice(1);',
+      }, { z3: false });
+      assert(tShared.taintFlows.some(f => f.sink.location.file === 'shared.js' && f.sink.kind === 'url' && f.sink.prop === 'href'),
+        'single-script page1.html must still execute shared.js with page1 DOM schema');
+
+      // 3. Per-document `<script type="importmap">` isolation for both local
+      //    and external ES modules sharing the same entry module.
+      const tImLocal = await analyze({
+        'safe.html': '<!doctype html><html><body><div id="out"></div><script type="importmap">{"imports":{"render":"./safe-render.js"}}</script><script type="module" src="entry.js"></script></body></html>',
+        'vuln.html': '<!doctype html><html><body><div id="out"></div><script type="importmap">{"imports":{"render":"./vuln-render.js"}}</script><script type="module" src="entry.js"></script></body></html>',
+        'entry.js': 'import { show } from "render"; show(location.hash.slice(1));',
+        'safe-render.js': 'export function show(v) { document.getElementById("out").textContent = v; }',
+        'vuln-render.js': 'export function show(v) { document.getElementById("out").innerHTML = v; }',
+      }, { z3: false });
+      assert(tImLocal.taintFlows.some(f => f.sink.location.file === 'vuln-render.js' && f.sink.kind === 'html'),
+        'vuln.html importmap must resolve "render" to vuln-render.js even when safe.html also declares "render"');
+      assert(!tImLocal.taintFlows.some(f => f.sink.location.file === 'safe-render.js'),
+        'safe-render.js must stay clean');
+
+      const tImExt = await analyze({
+        'p1.html': '<!doctype html><html><body><div id="out"></div><script type="importmap">{"imports":{"pkg":"https://cdn.a.example/safe.js"}}</script><script type="module" src="app.js"></script></body></html>',
+        'p2.html': '<!doctype html><html><body><div id="out"></div><script type="importmap">{"imports":{"pkg":"https://cdn.b.example/sink.js"}}</script><script type="module" src="app.js"></script></body></html>',
+        'app.js': 'import { run } from "pkg"; run(location.hash.slice(1));',
+      }, {
+        z3: false,
+        loadExternal(url) {
+          if (url === 'https://cdn.a.example/safe.js') {
+            return 'export function run(v) { document.getElementById("out").textContent = v; }';
+          }
+          if (url === 'https://cdn.b.example/sink.js') {
+            return 'export function run(v) { document.getElementById("out").innerHTML = v; }';
+          }
+          return null;
+        },
+      });
+      assert(tImExt.taintFlows.some(f => f.sink.location.file === 'https://cdn.b.example/sink.js'),
+        'p2.html external importmap must resolve and fetch https://cdn.b.example/sink.js without collision with p1.html');
+
+      // 4. Per-document unloaded external script & <frameset> isolation:
+      //    other.html has an unloaded CDN script and <frameset>, which must
+      //    NOT disable normal.html's static HTML DOM/attribute precision.
+      const tExtIso = await analyze({
+        'other.html': '<!doctype html><html><frameset></frameset><script src="https://cdn.example/missing.js"></script><script src="other.js"></script></html>',
+        'other.js': 'if (document.body.nodeName === "FRAMESET") eval(location.hash.slice(1));',
+        'normal.html': '<!doctype html><html><body><button id="tip" data-mode="safe">Go</button><script src="normal.js"></script></body></html>',
+        'normal.js': [
+          'if (document.body.nodeName !== "BODY") document.body.innerHTML = location.hash.slice(1);',
+          'if (document.getElementById("tip").attributes[1].value !== "safe") document.body.innerHTML = location.hash.slice(1);',
+        ].join('\n'),
+      }, { closedWorld: true, z3: false });
+      assert(tExtIso.taintFlows.some(f => f.sink.location.file === 'other.js'),
+        'frameset on other.html must keep document.body.nodeName === FRAMESET reachable in other.js');
+      assert(!tExtIso.taintFlows.some(f => f.sink.location.file === 'normal.js'),
+        'frameset and unloaded external script on other.html must NOT poison normal.html DOM precision');
+    },
+  },
 ];
 
 module.exports = { tests };

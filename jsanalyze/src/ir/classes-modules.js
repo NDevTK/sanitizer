@@ -303,6 +303,10 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts
     const mapped = applyImportMap(fromFile, cleaned, importMap);
     if (mapped && mapped !== cleaned) {
       cleaned = mapped.trim();
+      if (opts && opts.resolvedSpecifiers) {
+        const mappedExtKey = opts.resolvedSpecifiers.get((fromFile || '') + '\0' + cleaned);
+        if (mappedExtKey && hasFile(mappedExtKey)) return mappedExtKey;
+      }
       if (hasFile(cleaned)) return cleaned;
     }
   }

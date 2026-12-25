@@ -10773,12 +10773,14 @@ async function analyzeInternal(input, options, moduleCache) {
     checkAborted(signal);
     if (budgetState && checkBudget(budgetState, null, null, false)) break;
     const filename = unit.name;
+    const unitImportMap = unit.importMap !== undefined ? unit.importMap : importMap;
+    const unitHtmlDomIndex = unit.htmlDomIndex !== undefined ? unit.htmlDomIndex : htmlDomIndex;
     const tIr0 = profiler ? Date.now() : 0;
     let module = null;
     let cacheEntry = null;
     if (moduleCache) {
       const unitKey = computeUnitCacheKey(
-        unit, workingFiles, effectiveOptions, importMap, moduleCache, jsonFiles, resolvedSpecifiers
+        unit, workingFiles, effectiveOptions, unitImportMap, moduleCache, jsonFiles, resolvedSpecifiers
       );
       const existing = moduleCache.modules.get(unitKey);
       if (existing && !existing.busy) {
@@ -10790,7 +10792,7 @@ async function analyzeInternal(input, options, moduleCache) {
       } else {
         if (profiler) profiler.cache.moduleMisses++;
         module = buildUnit(
-          unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles, resolvedSpecifiers
+          unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
         );
         if (module !== null && !existing) {
           cacheEntry = { module, busy: true };
@@ -10799,7 +10801,7 @@ async function analyzeInternal(input, options, moduleCache) {
       }
     } else {
       module = buildUnit(
-        unit, workingFiles, trace, assumptions, effectiveOptions, importMap, jsonFiles, resolvedSpecifiers
+        unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
       );
     }
     if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
@@ -10828,14 +10830,14 @@ async function analyzeInternal(input, options, moduleCache) {
       smtTimeoutMs,
       solverCheckPathSat,
       accept,
-      htmlDomIndex,
+      htmlDomIndex: unitHtmlDomIndex,
       signal,
       budget: budgetState,
       profiler,
       probes: probeCollector,
     });
     const unitRootFiles = computeUnitRootFiles(
-      unit, workingFiles, importMap, module._moduleResolveOpts || null
+      unit, workingFiles, unitImportMap, module._moduleResolveOpts || null
     );
     const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
 
@@ -52945,6 +52947,10 @@ function resolveRelativeModulePath(fromFile, specifier, fileSet, importMap, opts
     const mapped = applyImportMap(fromFile, cleaned, importMap);
     if (mapped && mapped !== cleaned) {
       cleaned = mapped.trim();
+      if (opts && opts.resolvedSpecifiers) {
+        const mappedExtKey = opts.resolvedSpecifiers.get((fromFile || '') + '\0' + cleaned);
+        if (mappedExtKey && hasFile(mappedExtKey)) return mappedExtKey;
+      }
       if (hasFile(cleaned)) return cleaned;
     }
   }
@@ -66028,7 +66034,18 @@ function topoSortModuleDeps(nodes, depMap) {
   return ordered;
 }
 
-function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, jsonFiles, resolvedSpecifiers) {
+function buildWalkUnits(
+  workingFiles,
+  htmlScriptGroups,
+  options,
+  importMap,
+  jsonFiles,
+  resolvedSpecifiers,
+  htmlModuleGroups,
+  htmlDomIndicesByFile,
+  htmlImportMapsByFile,
+  fallbackHtmlDomIndex
+) {
   // Assemble the list of walk units. Each unit is either a single
   // file (`order: null`) or an ordered shared-scope bundle
   // (`order: string[]`) lowered via `buildProjectModule`.
@@ -66044,16 +66061,35 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
     const expandedOrder = [];
     const seen = new Set();
     let hasHtmlGroup = false;
+    const projHtmlFiles = [];
     for (const entry of options.project) {
+      let matchedHtml = false;
       if (htmlScriptGroups[entry]) {
         hasHtmlGroup = true;
+        matchedHtml = true;
         for (const s of htmlScriptGroups[entry]) {
           if (!seen.has(s)) { seen.add(s); expandedOrder.push(s); }
         }
+      }
+      if (htmlModuleGroups && htmlModuleGroups[entry]) {
+        matchedHtml = true;
+        for (const m of htmlModuleGroups[entry]) {
+          if (!seen.has(m)) { seen.add(m); expandedOrder.push(m); }
+        }
+      }
+      if (matchedHtml) {
+        projHtmlFiles.push(entry);
       } else if (workingFiles[entry] != null) {
         if (!seen.has(entry)) { seen.add(entry); expandedOrder.push(entry); }
       }
     }
+    const singleProjHtml = projHtmlFiles.length === 1 ? projHtmlFiles[0] : null;
+    const projImportMap = (singleProjHtml && htmlImportMapsByFile && htmlImportMapsByFile[singleProjHtml])
+      ? htmlImportMapsByFile[singleProjHtml]
+      : importMap;
+    const projHtmlDomIndex = (singleProjHtml && htmlDomIndicesByFile && htmlDomIndicesByFile[singleProjHtml])
+      ? htmlDomIndicesByFile[singleProjHtml]
+      : fallbackHtmlDomIndex;
     if (expandedOrder.length > 0) {
       // Honor static ES module import/re-export dependencies even when the caller
       // lists entry files first in `options.project` (e.g. `['main.js', 'lib.js']`),
@@ -66062,7 +66098,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
       const projDepMap = new Map();
       let hasEsEdge = false;
       for (const fn of expandedOrder) {
-        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap, esmResolveOpts)
+        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, projImportMap, esmResolveOpts)
           .filter(d => projSet.has(d));
         if (deps.length > 0) {
           projDepMap.set(fn, deps);
@@ -66079,7 +66115,7 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
         const q = cjsOrder.slice();
         while (q.length > 0) {
           const cur = q.shift();
-          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts);
+          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, projImportMap, cjsResolveOpts);
           for (let di = 0; di < deps.length; di++) {
             const d = deps[di];
             requiredByOther.add(d);
@@ -66102,11 +66138,17 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
         return walkUnits;
       }
       const finalOrder = hasEsEdge ? topoSortModuleDeps(expandedOrder, projDepMap) : expandedOrder;
-      walkUnits.push({
+      const projUnit = {
         name: hasEsEdge ? finalOrder[finalOrder.length - 1] : finalOrder[0],
         order: finalOrder,
         isEsModuleGroup: hasEsEdge && !hasHtmlGroup,
-      });
+      };
+      if (singleProjHtml) {
+        projUnit.htmlFile = singleProjHtml;
+        if (projHtmlDomIndex !== undefined) projUnit.htmlDomIndex = projHtmlDomIndex;
+        projUnit.importMap = projImportMap || null;
+      }
+      walkUnits.push(projUnit);
     }
     return walkUnits;
   }
@@ -66114,9 +66156,68 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
   const groupedSynths = new Set();
   for (const htmlFile of Object.keys(htmlScriptGroups)) {
     const grp = htmlScriptGroups[htmlFile];
-    if (grp.length > 1) {
+    if (grp.length > 0) {
       for (const s of grp) groupedSynths.add(s);
-      walkUnits.push({ name: grp[0], order: grp, isEsModuleGroup: false });
+      const docDom = (htmlDomIndicesByFile && htmlDomIndicesByFile[htmlFile]) || fallbackHtmlDomIndex;
+      const docIm = (htmlImportMapsByFile && htmlImportMapsByFile[htmlFile]) || null;
+      const u = {
+        name: grp[0],
+        order: grp.length > 1 ? grp : null,
+        isEsModuleGroup: false,
+        htmlFile,
+        importMap: docIm,
+      };
+      if (docDom !== undefined) u.htmlDomIndex = docDom;
+      walkUnits.push(u);
+    }
+  }
+
+  // Group `<script type="module">` roots per HTML document so each page resolves
+  // its own `<script type="importmap">` and sees its own document DOM schema.
+  if (htmlModuleGroups) {
+    for (const htmlFile of Object.keys(htmlModuleGroups)) {
+      const roots = htmlModuleGroups[htmlFile];
+      if (!roots || roots.length === 0) continue;
+      const docDom = (htmlDomIndicesByFile && htmlDomIndicesByFile[htmlFile]) || fallbackHtmlDomIndex;
+      const docIm = (htmlImportMapsByFile && htmlImportMapsByFile[htmlFile]) || null;
+      const docDepMap = new Map();
+      const visited = new Set();
+      const q = [];
+      for (let ri = 0; ri < roots.length; ri++) {
+        const r = roots[ri];
+        if (workingFiles[r] != null && !visited.has(r)) {
+          visited.add(r);
+          q.push(r);
+        }
+      }
+      const reachable = [];
+      while (q.length > 0) {
+        const cur = q.shift();
+        reachable.push(cur);
+        const deps = extractStaticModuleDeps(cur, workingFiles[cur], workingFiles, docIm, esmResolveOpts);
+        if (deps.length > 0) {
+          docDepMap.set(cur, deps);
+          for (let di = 0; di < deps.length; di++) {
+            const d = deps[di];
+            if (workingFiles[d] != null && !visited.has(d)) {
+              visited.add(d);
+              q.push(d);
+            }
+          }
+        }
+      }
+      if (reachable.length === 0) continue;
+      const ordered = topoSortModuleDeps(reachable, docDepMap);
+      for (let oi = 0; oi < ordered.length; oi++) groupedSynths.add(ordered[oi]);
+      const u = {
+        name: ordered[ordered.length - 1],
+        order: ordered.length > 1 ? ordered : null,
+        isEsModuleGroup: true,
+        htmlFile,
+        importMap: docIm,
+      };
+      if (docDom !== undefined) u.htmlDomIndex = docDom;
+      walkUnits.push(u);
     }
   }
 
@@ -66292,7 +66393,30 @@ function buildWalkUnits(workingFiles, htmlScriptGroups, options, importMap, json
   return walkUnits;
 }
 
-function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
+function createEmptyHtmlDomIndex() {
+  return {
+    byId: new Map(),
+    attrsById: new Map(),
+    byClass: new Map(),
+    byName: new Map(),
+    allAttrNames: new Set(),
+    allClassNamesLower: new Set(),
+    allIdsLower: new Set(),
+    isHtmlDocument: false,
+    hasFrameset: false,
+    hasUnloadedExternalScripts: false,
+    loadedScriptFiles: new Set(),
+  };
+}
+
+function freezeImportMap(importsObj, scopesObj) {
+  Object.freeze(importsObj);
+  for (const sk in scopesObj) Object.freeze(scopesObj[sk]);
+  Object.freeze(scopesObj);
+  return Object.freeze({ imports: importsObj, scopes: scopesObj });
+}
+
+function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDomIndicesByFile) {
   // Extract inline <script> content from HTML files so the
   // walker sees the JS. Skip non-JS data/template scripts
   // (e.g. type="text/template", "application/ld+json", "importmap").
@@ -66305,6 +66429,8 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
   const inlineOrigin = Object.create(null);
   const inlineModuleFiles = new Set();
   const htmlScriptGroups = Object.create(null);
+  const htmlModuleGroups = Object.create(null);
+  const htmlImportMapsByFile = Object.create(null);
   const pendingExternalScripts = [];
   const importMapImports = Object.create(null);
   const importMapScopes = Object.create(null);
@@ -66334,17 +66460,15 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
     return trailingSlash && joined && !joined.endsWith('/') ? (joined + '/') : (joined || s);
   };
 
-  const mergeImportMapJson = (rawText, docFile, baseHref) => {
-    const parsed = parseJsonSafe(rawText);
-    if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) return;
-    const rec = parsed.value;
+  const mergeImportMapInto = (rec, docFile, baseHref, targetImports, targetScopes) => {
+    let wrote = false;
     if (rec.imports && typeof rec.imports === 'object' && !Array.isArray(rec.imports)) {
       for (const spec in rec.imports) {
         if (typeof rec.imports[spec] !== 'string') continue;
         const norm = normalizeImportMapAddr(docFile, baseHref, rec.imports[spec]);
         if (norm) {
-          importMapImports[spec] = norm;
-          hasImportMap = true;
+          targetImports[spec] = norm;
+          wrote = true;
         }
       }
     }
@@ -66353,17 +66477,18 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
         const scObj = rec.scopes[scopeKey];
         if (!scObj || typeof scObj !== 'object' || Array.isArray(scObj)) continue;
         const normScope = normalizeImportMapAddr(docFile, baseHref, scopeKey) || scopeKey;
-        if (!importMapScopes[normScope]) importMapScopes[normScope] = Object.create(null);
+        if (!targetScopes[normScope]) targetScopes[normScope] = Object.create(null);
         for (const spec in scObj) {
           if (typeof scObj[spec] !== 'string') continue;
           const norm = normalizeImportMapAddr(docFile, baseHref, scObj[spec]);
           if (norm) {
-            importMapScopes[normScope][spec] = norm;
-            hasImportMap = true;
+            targetScopes[normScope][spec] = norm;
+            wrote = true;
           }
         }
       }
     }
+    return wrote;
   };
 
   if (htmlDomIndex && options && Array.isArray(options.htmlSchemaSources)) {
@@ -66400,12 +66525,22 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
     if (htmlDomIndex) htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
     if (htmlDomIndex) indexHtmlDomTokens(toks, htmlDomIndex);
+    if (htmlDomIndicesByFile) {
+      const docDomIndex = createEmptyHtmlDomIndex();
+      docDomIndex.isHtmlDocument = true;
+      indexHtmlDomTokens(toks, docDomIndex);
+      htmlDomIndicesByFile[filename] = docDomIndex;
+    }
     if (htmlResources) collectHtmlResources(filename, toks, htmlResources);
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
     const group = [];
+    const modGroup = [];
     const handlerSynths = [];
+    const docImImports = Object.create(null);
+    const docImScopes = Object.create(null);
+    let docHasIm = false;
     // The document itself, then — depth first, at the place of its
     // `<iframe>` — every static `srcdoc` document nested in it. Each is
     // tokenized as a document, so one set of rules decides what executes
@@ -66474,7 +66609,9 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
                   site: scriptSite,
                 });
               }
-              if (!isMod && !group.includes(resolved)) {
+              if (isMod) {
+                if (!modGroup.includes(resolved)) modGroup.push(resolved);
+              } else if (!group.includes(resolved)) {
                 group.push(resolved);
               }
             } else {
@@ -66493,7 +66630,9 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
                 scriptSite,
                 scriptRecordIdx,
               });
-              if (!isMod) {
+              if (isMod) {
+                modGroup.push({ pendingExtIdx: pendingIdx });
+              } else {
                 group.push({ pendingExtIdx: pendingIdx });
               }
             }
@@ -66532,7 +66671,15 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
         }
         if (isImportMap) {
           if (body.trim().length > 0) {
-            mergeImportMapJson(body, filename, doc.baseHref);
+            const parsed = parseJsonSafe(body);
+            if (parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
+              if (mergeImportMapInto(parsed.value, filename, doc.baseHref, importMapImports, importMapScopes)) {
+                hasImportMap = true;
+              }
+              if (mergeImportMapInto(parsed.value, filename, doc.baseHref, docImImports, docImScopes)) {
+                docHasIm = true;
+              }
+            }
           }
           continue;
         }
@@ -66547,6 +66694,8 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
           if (isMod) inlineModuleFiles.add(synth);
           if (doc.host || !isMod) {
             group.push(synth);
+          } else {
+            modGroup.push(synth);
           }
         }
         continue;
@@ -66603,18 +66752,14 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
     // functions declared later in the same HTML document.
     for (const hs of handlerSynths) group.push(hs);
     if (group.length > 0) htmlScriptGroups[filename] = group;
+    if (modGroup.length > 0) htmlModuleGroups[filename] = modGroup;
+    if (docHasIm) htmlImportMapsByFile[filename] = freezeImportMap(docImImports, docImScopes);
   }
 
   for (const k of Object.keys(files)) {
     if (/\.html?$/i.test(k)) delete extracted[k];
   }
-  let importMap = null;
-  if (hasImportMap) {
-    Object.freeze(importMapImports);
-    for (const sk in importMapScopes) Object.freeze(importMapScopes[sk]);
-    Object.freeze(importMapScopes);
-    importMap = Object.freeze({ imports: importMapImports, scopes: importMapScopes });
-  }
+  const importMap = hasImportMap ? freezeImportMap(importMapImports, importMapScopes) : null;
 
   return {
     workingFiles: extracted,
@@ -66623,6 +66768,8 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex) {
     inlineOrigin,
     inlineModuleFiles,
     htmlScriptGroups,
+    htmlModuleGroups,
+    htmlImportMapsByFile,
     importMap,
     pendingExternalScripts,
   };
@@ -66698,14 +66845,19 @@ function prepareSyncUnits(inputOrTrace, options) {
   }
   const opts = options || {};
   const files = normalizeInputFiles(inputOrTrace, opts);
-  const local = extractLocalSources(files, opts, null, null);
+  const local = extractLocalSources(files, opts, null, null, null);
   finalizeHtmlScriptGroups(local.htmlScriptGroups, null);
+  finalizeHtmlScriptGroups(local.htmlModuleGroups, null);
   const walkUnits = buildWalkUnits(
     local.workingFiles,
     local.htmlScriptGroups,
     opts,
     local.importMap,
     local.hasJsonFiles ? local.jsonFiles : null,
+    null,
+    local.htmlModuleGroups,
+    null,
+    local.htmlImportMapsByFile,
     null
   );
   return buildSourceUnits(
@@ -66718,27 +66870,18 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const moduleScanQueue = [];
   const scannedModuleFiles = new Set();
 
-  const htmlDomIndex = {
-    byId: new Map(),
-    attrsById: new Map(),
-    byClass: new Map(),
-    byName: new Map(),
-    allAttrNames: new Set(),
-    allClassNamesLower: new Set(),
-    allIdsLower: new Set(),
-    isHtmlDocument: false,
-    hasFrameset: false,
-    hasUnloadedExternalScripts: false,
-    loadedScriptFiles: new Set(),
-  };
+  const htmlDomIndex = createEmptyHtmlDomIndex();
+  const htmlDomIndicesByFile = Object.create(null);
 
-  const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex);
+  const local = extractLocalSources(files, options, trace.htmlResources, htmlDomIndex, htmlDomIndicesByFile);
   const {
     workingFiles,
     jsonFiles,
     inlineOrigin,
     inlineModuleFiles,
     htmlScriptGroups,
+    htmlModuleGroups,
+    htmlImportMapsByFile,
     importMap,
     pendingExternalScripts,
   } = local;
@@ -66774,9 +66917,8 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
           site: p.scriptSite,
         };
       }
-      if (!p.isMod) {
-        resolvedByPendingIdx.set(pi, fetchedKey);
-      } else {
+      resolvedByPendingIdx.set(pi, fetchedKey);
+      if (p.isMod) {
         moduleScanQueue.push(fetchedKey);
       }
     } else {
@@ -66806,6 +66948,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     }
   }
   finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx);
+  finalizeHtmlScriptGroups(htmlModuleGroups, resolvedByPendingIdx);
 
   // Resolve static ES `import` / `export ... from` and (in `platform: 'node'`)
   // CommonJS `require('...')` specifiers that are not in `workingFiles` or
@@ -66818,6 +66961,11 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   const resolvedSpecifiers = new Map();
   let hasJsonFiles = !!local.hasJsonFiles;
   const externalImportSites = new Set();
+  const perDocImportMaps = [];
+  for (const hf of Object.keys(htmlImportMapsByFile)) {
+    perDocImportMaps.push(htmlImportMapsByFile[hf]);
+  }
+  const hasMultipleDocImportMaps = perDocImportMaps.length > 1;
   for (const fn of Object.keys(workingFiles)) {
     moduleScanQueue.push(fn);
   }
@@ -66841,83 +66989,99 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
         resolvedSpecifiers,
         condition: isRequire ? 'require' : 'import',
       };
-      if (resolveRelativeModulePath(fn, spec, workingFiles, importMap, resolveOpts)) continue;
-      if (isRequire && hasJsonFiles &&
-          resolveRelativeModulePath(fn, spec, jsonFiles, importMap, Object.assign({ allowJson: true }, resolveOpts))) {
-        continue;
-      }
-      const impSite = remapLocation({
-        file: fn,
-        pos: impPos,
-        endPos: impEndPos,
-        line: countNewlines(src, 0, impPos) + 1,
-        col: 0,
-      }, inlineOrigin);
-      const mappedSpec = (!isRequire && importMap) ? applyImportMap(fn, spec, importMap) : spec;
-      const loadKind = isRequire ? 'cjs-require' : 'es-import';
-      const outcome = await externalLoader.resolveAndLoad(mappedSpec, {
-        fromFile: fn,
-        kind: loadKind,
-        isModule: !isRequire,
-      });
-      if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
-        const fetchedKey = outcome.resolvedUrl || mappedSpec;
-        resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
-        if (isNodePlatform && /\.json$/i.test(fetchedKey)) {
-          jsonFiles[fetchedKey] = outcome.source;
-          hasJsonFiles = true;
-        } else {
-          if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
-          if (!(fetchedKey in workingFiles)) {
-            workingFiles[fetchedKey] = outcome.source;
-            moduleScanQueue.push(fetchedKey);
-          }
+      const candidateMaps = (!isRequire && hasMultipleDocImportMaps)
+        ? (inlineOrigin[fn] && htmlImportMapsByFile[inlineOrigin[fn]]
+            ? [htmlImportMapsByFile[inlineOrigin[fn]]]
+            : perDocImportMaps)
+        : [importMap];
+      const seenMapped = new Set();
+      for (let cmi = 0; cmi < candidateMaps.length; cmi++) {
+        const curIm = candidateMaps[cmi];
+        if (resolveRelativeModulePath(fn, spec, workingFiles, curIm, resolveOpts)) continue;
+        if (isRequire && hasJsonFiles &&
+            resolveRelativeModulePath(fn, spec, jsonFiles, curIm, Object.assign({ allowJson: true }, resolveOpts))) {
+          continue;
         }
-        trace.htmlResources.scripts.push({
-          url: spec,
-          resolvedUrl: outcome.resolvedUrl,
-          resolvedPath: fetchedKey,
-          fromFile: impSite.file,
+        const mappedSpec = (!isRequire && curIm) ? applyImportMap(fn, spec, curIm) : spec;
+        if (seenMapped.has(mappedSpec)) continue;
+        seenMapped.add(mappedSpec);
+        const impSite = remapLocation({
+          file: fn,
+          pos: impPos,
+          endPos: impEndPos,
+          line: countNewlines(src, 0, impPos) + 1,
+          col: 0,
+        }, inlineOrigin);
+        const loadKind = isRequire ? 'cjs-require' : 'es-import';
+        const outcome = await externalLoader.resolveAndLoad(mappedSpec, {
+          fromFile: fn,
           kind: loadKind,
           isModule: !isRequire,
-          integrity: null,
-          crossorigin: null,
-          async: false,
-          defer: false,
-          status: 'fetched',
-          error: null,
-          site: impSite,
         });
-      } else {
-        trace.htmlResources.scripts.push({
-          url: spec,
-          resolvedUrl: outcome.resolvedUrl,
-          resolvedPath: null,
-          fromFile: impSite.file,
-          kind: loadKind,
-          isModule: !isRequire,
-          integrity: null,
-          crossorigin: null,
-          async: false,
-          defer: false,
-          status: outcome.status,
-          error: outcome.error || null,
-          site: impSite,
-        });
-        if (!isRequire) {
-          externalImportSites.add(fn + ':' + impPos);
-          assumptions.raise(
-            REASONS.EXTERNAL_MODULE,
-            'external ES module `' + spec + '` was not analyzed' +
-              (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
-            impSite
-          );
-        } else if (outcome.status === 'fetch-failed') {
-          assumptions.raise(
-            REASONS.EXTERNAL_MODULE,
-            'external CommonJS module `' + spec + '` failed to load (' + (outcome.error || 'unknown error') + ')',
-            impSite
-          );
+        if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
+          const fetchedKey = outcome.resolvedUrl || mappedSpec;
+          if (mappedSpec !== spec) {
+            resolvedSpecifiers.set(fn + '\0' + mappedSpec, fetchedKey);
+            if (!hasMultipleDocImportMaps) resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
+          } else {
+            resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
+          }
+          if (isNodePlatform && /\.json$/i.test(fetchedKey)) {
+            jsonFiles[fetchedKey] = outcome.source;
+            hasJsonFiles = true;
+          } else {
+            if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+            if (!(fetchedKey in workingFiles)) {
+              workingFiles[fetchedKey] = outcome.source;
+              moduleScanQueue.push(fetchedKey);
+            }
+          }
+          trace.htmlResources.scripts.push({
+            url: spec,
+            resolvedUrl: outcome.resolvedUrl,
+            resolvedPath: fetchedKey,
+            fromFile: impSite.file,
+            kind: loadKind,
+            isModule: !isRequire,
+            integrity: null,
+            crossorigin: null,
+            async: false,
+            defer: false,
+            status: 'fetched',
+            error: null,
+            site: impSite,
+          });
+        } else {
+          trace.htmlResources.scripts.push({
+            url: spec,
+            resolvedUrl: outcome.resolvedUrl,
+            resolvedPath: null,
+            fromFile: impSite.file,
+            kind: loadKind,
+            isModule: !isRequire,
+            integrity: null,
+            crossorigin: null,
+            async: false,
+            defer: false,
+            status: outcome.status,
+            error: outcome.error || null,
+            site: impSite,
+          });
+          if (!isRequire) {
+            externalImportSites.add(fn + ':' + impPos);
+            assumptions.raise(
+              REASONS.EXTERNAL_MODULE,
+              'external ES module `' + spec + '` was not analyzed' +
+                (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
+              impSite
+            );
+          } else if (outcome.status === 'fetch-failed') {
+            assumptions.raise(
+              REASONS.EXTERNAL_MODULE,
+              'external CommonJS module `' + spec + '` failed to load (' + (outcome.error || 'unknown error') + ')',
+              impSite
+            );
+          }
         }
       }
     }
@@ -66927,15 +67091,29 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   if (trace.htmlResources && Array.isArray(trace.htmlResources.scripts)) {
     for (const sc of trace.htmlResources.scripts) {
       if (!sc || !sc.status) continue;
+      const docDom = sc.fromFile ? htmlDomIndicesByFile[sc.fromFile] : null;
       if (sc.status === 'fetched' || sc.status === 'local') {
-        if (sc.resolvedPath) htmlDomIndex.loadedScriptFiles.add(sc.resolvedPath);
+        if (sc.resolvedPath) {
+          htmlDomIndex.loadedScriptFiles.add(sc.resolvedPath);
+          if (docDom) docDom.loadedScriptFiles.add(sc.resolvedPath);
+        }
       } else {
         htmlDomIndex.hasUnloadedExternalScripts = true;
+        if (docDom) docDom.hasUnloadedExternalScripts = true;
       }
     }
   }
   const walkUnits = buildWalkUnits(
-    workingFiles, htmlScriptGroups, options, importMap, frozenJsonFiles, resolvedSpecifiers
+    workingFiles,
+    htmlScriptGroups,
+    options,
+    importMap,
+    frozenJsonFiles,
+    resolvedSpecifiers,
+    htmlModuleGroups,
+    htmlDomIndicesByFile,
+    htmlImportMapsByFile,
+    htmlDomIndex
   );
 
   // Build normalized analyzed JS unit descriptors once on `trace.units` so
