@@ -2628,26 +2628,28 @@ function mergeProtoPath(pa, pb) {
 
 const TRUTHY_OPAQUE_TYPES = new Set([
   'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
-  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
+  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
   'Window', 'Document', 'HTMLDocument', 'XMLDocument', 'DocumentFragment', 'ShadowRoot',
   'Node', 'Element', 'HTMLElement', 'SVGElement', 'MathMLElement', 'Text', 'Comment', 'CharacterData', 'Attr',
   'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
   'XMLHttpRequest', 'WebSocket', 'EventSource', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
-  'FormData', 'Blob', 'File', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
-  'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
+  'FormData', 'Blob', 'File', 'FileReader', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
+  'NamedNodeMap', 'MediaQueryList', 'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
   'DOMParser', 'Range', 'Selection', 'TreeWalker', 'NodeIterator',
   'MutationObserver', 'ResizeObserver', 'IntersectionObserver',
-  'AbortController', 'AbortSignal', 'Worker', 'MessagePort', 'BroadcastChannel',
-  'Event', 'EventTarget',
-  'Buffer', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView',
+  'AbortController', 'AbortSignal', 'Worker', 'MessagePort', 'MessageChannel', 'BroadcastChannel',
+  'TextEncoder', 'TextDecoder', 'Event', 'EventTarget', 'ImportMeta',
+  'Buffer', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'TypedArray',
   'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
   'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+  'TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory',
 ]);
 
 function isTruthyOpaqueType(typeName) {
   if (!typeName) return false;
   if (TRUTHY_OPAQUE_TYPES.has(typeName)) return true;
   if (typeName.startsWith('Global')) return true;
+  if (typeName.startsWith('Node')) return true;
   if (typeName.endsWith('Event') && typeName.length > 5) return true;
   if ((typeName.startsWith('HTML') || typeName.startsWith('SVG')) && typeName.endsWith('Element')) return true;
   return false;
@@ -2659,8 +2661,15 @@ function isTruthyOpaqueValue(v) {
     return true;
   }
   if (v.kind === V.OPAQUE) {
-    return !!(v.boundCall || (!v.objectOrNull && isTruthyOpaqueType(v.typeName)) ||
-      (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix)));
+    if (v.boundCall || (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) return true;
+    if (v.objectOrNull) return false;
+    if (v.typeNames && v.typeNames.size > 0) {
+      for (const tn of v.typeNames) {
+        if (!isTruthyOpaqueType(tn)) return false;
+      }
+      return true;
+    }
+    return isTruthyOpaqueType(v.typeName);
   }
   return false;
 }
@@ -2925,6 +2934,7 @@ module.exports = {
   formulaHasSym,
   valueFormula,
   // Truthy opaque helper
+  isTruthyOpaqueType,
   isTruthyOpaqueValue,
   // Reduced product registry & combinators
   SEMANTIC_FACETS,

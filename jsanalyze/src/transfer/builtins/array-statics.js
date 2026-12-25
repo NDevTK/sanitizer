@@ -54,6 +54,157 @@ function createArrayStatics(deps, helpers) {
       }
       return { state, value: acc || D.opaque([], 'Boolean', loc) };
     }
+    // Node.js `process.binding('util')` returns the internal C++ util binding
+    // exposing the same V8 internal-slot type guards re-exported by `util.types`.
+    if (tv && tv.kind === D.V.OPAQUE && tv.typeName === 'NodeProcess' && m === 'binding') {
+      const arg0 = effectiveArgs[0];
+      if (arg0 && arg0.kind === D.V.CONCRETE && arg0.value === 'util' &&
+          ctx.typeDB && dbType(ctx.typeDB, 'NodeUtilTypes')) {
+        return { state, value: D.opaque([], 'NodeUtilTypes', loc) };
+      }
+      return null;
+    }
+    // Node.js `Buffer.isBuffer(v)` & `util.types.is*(v)`: exact V8 internal-slot
+    // predicates (do NOT unwrap Promises, and Proxy wrappers do not inherit
+    // target internal slots).
+    if ((tvBuiltin === 'Buffer' && m === 'isBuffer') || tvBuiltin === 'util.types') {
+      const UTIL_SLOT_PRED = {
+        isBuffer:           'NodeBuffer',
+        isTypedArray:       'TypedArray',
+        isArrayBufferView:  'ArrayBufferView',
+        isArrayBuffer:      'ArrayBuffer',
+        isSharedArrayBuffer:'SharedArrayBuffer',
+        isAnyArrayBuffer:   'AnyArrayBuffer',
+        isDataView:         'DataView',
+        isDate:             'Date',
+        isRegExp:           'RegExp',
+        isMap:              'Map',
+        isSet:              'Set',
+        isWeakMap:          'WeakMap',
+        isWeakSet:          'WeakSet',
+        isPromise:          'Promise',
+        isArgumentsObject:  'Arguments',
+        isNativeError:      'Error',
+        isGeneratorObject:  'Generator',
+        isProxy:            'Proxy',
+        isInt8Array:        'Int8Array',
+        isUint8Array:       'Uint8Array',
+        isUint8ClampedArray:'Uint8ClampedArray',
+        isInt16Array:       'Int16Array',
+        isUint16Array:      'Uint16Array',
+        isInt32Array:       'Int32Array',
+        isUint32Array:      'Uint32Array',
+        isFloat32Array:     'Float32Array',
+        isFloat64Array:     'Float64Array',
+        isBigInt64Array:    'BigInt64Array',
+        isBigUint64Array:   'BigUint64Array',
+      };
+      const want = hasOwn(UTIL_SLOT_PRED, m) ? UTIL_SLOT_PRED[m] : null;
+      if (want) {
+        const arg = effectiveArgs[0];
+        if (!arg || arg.kind === D.V.BOTTOM) {
+          return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+        }
+        const matchesTypeName = (tn) => {
+          if (!tn || tn === 'Object') return null;
+          if (want === 'NodeBuffer') {
+            if (tn === 'NodeBuffer') return true;
+            if (tn === 'Uint8Array' || tn === 'TypedArray') return null;
+            return false;
+          }
+          if (want === 'TypedArray') {
+            if (tn === 'NodeBuffer' || tn === 'TypedArray' || hasOwn(TYPED_ARRAY_BPE, tn)) return true;
+            return false;
+          }
+          if (want === 'ArrayBufferView') {
+            if (tn === 'DataView' || tn === 'NodeBuffer' || tn === 'TypedArray' || hasOwn(TYPED_ARRAY_BPE, tn)) return true;
+            return false;
+          }
+          if (want === 'AnyArrayBuffer') {
+            if (tn === 'ArrayBuffer' || tn === 'SharedArrayBuffer') return true;
+            return false;
+          }
+          if (want === 'Uint8Array') {
+            if (tn === 'Uint8Array' || tn === 'NodeBuffer') return true;
+            if (tn === 'TypedArray') return null;
+            return false;
+          }
+          if (want === 'Error') {
+            if (tn === 'Error' || (ctx.typeDB && D.typeChainIncludes(ctx.typeDB, tn, 'Error'))) return true;
+            return false;
+          }
+          if (hasOwn(TYPED_ARRAY_BPE, want)) {
+            if (tn === want) return true;
+            if (tn === 'TypedArray') return null;
+            return false;
+          }
+          return tn === want;
+        };
+        const KNOWN_NON_CLASS_KINDS = {
+          Object: true, object: true, Array: true, Arguments: true, Function: true,
+          ClosureCell: true, Map: true, Set: true, WeakMap: true, WeakSet: true,
+          RegExp: true, Date: true, Promise: true, ArrayBuffer: true,
+          SharedArrayBuffer: true, DataView: true, TypedArray: true, Error: true,
+          Generator: true, Proxy: true, NodeBuffer: true,
+        };
+        const vars = D.disjunctVariants(arg);
+        let acc = null;
+        for (let vi = 0; vi < vars.length; vi++) {
+          const v = vars[vi];
+          let res = null;
+          if (!v || v.kind === D.V.BOTTOM) {
+            res = false;
+          } else if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+              v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST ||
+              v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) {
+            res = false;
+          } else if (v.kind === D.V.OPAQUE && (v.jsonDecoded || v.jsonOrProto)) {
+            res = false;
+          } else if (v.kind === D.V.OBJECT && v.objId) {
+            const c = D.overlayGetStruct(state.heap, v.objId);
+            const vtn = v.typeName || (c && c.typeName) || null;
+            if (vtn && typeof vtn === 'string' && vtn.startsWith('class:')) {
+              res = (want === 'Proxy') ? false : null;
+            } else if (c && hasOwn(KNOWN_NON_CLASS_KINDS, c.kind)) {
+              const effKind = (c.kind === 'Object' || c.kind === 'object')
+                ? (c.typeName || v.typeName || 'Object')
+                : (c.kind === 'TypedArray' ? (c.typeName || v.typeName || 'TypedArray') : c.kind);
+              if (effKind === 'Object' || effKind === 'object' || effKind === 'Array' ||
+                  effKind === 'Function' || effKind === 'ClosureCell') {
+                res = false;
+              } else {
+                res = matchesTypeName(effKind);
+              }
+            }
+          } else if (v.kind === D.V.OPAQUE) {
+            if (v.typeNames && v.typeNames.size > 1) {
+              let allT = true;
+              let allF = true;
+              for (const tn of v.typeNames) {
+                const mRes = matchesTypeName(tn);
+                if (mRes !== true) allT = false;
+                if (mRes !== false) allF = false;
+              }
+              res = allT ? true : (allF ? false : null);
+            } else if (v.typeName) {
+              if (v.typeName === 'Object' || v.typeName === 'Proxy') {
+                res = (v.typeName === 'Proxy') ? (want === 'Proxy') : null;
+              } else if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+                  v.typeName === 'BigInt' || v.typeName === 'Symbol' || v.typeName === 'Function' ||
+                  v.typeName.startsWith('Global') ||
+                  (ctx.typeDB && dbType(ctx.typeDB, v.typeName))) {
+                res = matchesTypeName(v.typeName);
+              }
+            }
+          }
+          const bv = res !== null
+            ? D.withFormula(D.concrete(res, 'boolean', loc), SMT.mkConst(res))
+            : D.opaque([], 'Boolean', loc);
+          acc = acc ? D.join(acc, bv) : bv;
+        }
+        return { state, value: acc || D.opaque([], 'Boolean', loc) };
+      }
+    }
     // --- 6. Array & TypedArray static methods ---
     const isTypedArrayCtor = !!(tvBuiltin && hasOwn(TYPED_ARRAY_BPE, tvBuiltin));
     if (tvBuiltin === 'Array' || isTypedArrayCtor) {

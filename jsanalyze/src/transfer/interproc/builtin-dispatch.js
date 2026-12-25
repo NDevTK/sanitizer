@@ -203,11 +203,15 @@ function createBuiltinDispatch(deps, hooks) {
             typeName: 'Object',
             origin: loc,
           }));
+          const boundReq = D.boundMethod('CjsRequire', targetFile, loc);
+          const dirName = cjsDirnameOf(targetFile);
           const modFields = Object.create(null);
           modFields.exports = expRef;
           modFields.id = D.concrete(targetFile, 'string', loc);
           modFields.filename = D.concrete(targetFile, 'string', loc);
+          modFields.path = D.concrete(dirName, 'string', loc);
           modFields.loaded = D.concrete(false, 'boolean', loc);
+          modFields.require = boundReq;
           curState = writeHeapCell(curState, modId, Object.freeze({
             kind: 'Object',
             fields: Object.freeze(modFields),
@@ -218,8 +222,6 @@ function createBuiltinDispatch(deps, hooks) {
 
           const modFn = mod._cjsModules.get(targetFile);
           const closureVal = D.closure(modFn.id, null, null, loc);
-          const boundReq = D.boundMethod('CjsRequire', targetFile, loc);
-          const dirName = cjsDirnameOf(targetFile);
           const modArgs = [
             expRef,
             boundReq,

@@ -5279,6 +5279,7 @@ module.exports = {
   equals: valueOrder.equals,
   commonStringPatternOfValues: value.commonStringPatternOfValues,
   truthiness: valueCore.truthiness,
+  isTruthyOpaqueType: product.isTruthyOpaqueType,
   withLabels: value.withLabels,
   unionLabels: product.unionLabels,
   freezeLabels: product.freezeLabels,
@@ -13230,6 +13231,9 @@ const NODE_PATCH = {
     },
     NodeReadableStream: {
       extends: 'NodeEventEmitter',
+      props: {
+        isTTY: { readType: 'Boolean', nullable: true },
+      },
       eventTypes: {
         data:  'NodeBuffer',
         error: 'Error',
@@ -13246,6 +13250,9 @@ const NODE_PATCH = {
     },
     NodeWritableStream: {
       extends: 'NodeEventEmitter',
+      props: {
+        isTTY: { readType: 'Boolean', nullable: true },
+      },
       methods: {
         write:   { returnType: 'Boolean' },
         end:     { returnType: 'NodeWritableStream' },
@@ -13334,57 +13341,132 @@ const NODE_PATCH = {
         byteLength: { readType: 'Number' },
       },
       methods: {
-        toString: { returnType: 'String',     preservesLabelsFromReceiver: true },
-        slice:    { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
-        subarray: { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
-        toJSON:   { returnType: 'Object',     preservesLabelsFromReceiver: true },
-        equals:   { returnType: 'Boolean' },
-        compare:  { returnType: 'Number' },
-        indexOf:  { returnType: 'Number' },
-        includes: { returnType: 'Boolean' },
-        write:    { returnType: 'Number' },
-        copy:     { returnType: 'Number' },
+        toString:        { returnType: 'String',     preservesLabelsFromReceiver: true },
+        slice:           { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
+        subarray:        { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
+        toJSON:          { returnType: 'Object',     preservesLabelsFromReceiver: true },
+        equals:          { returnType: 'Boolean' },
+        compare:         { returnType: 'Number' },
+        indexOf:         { returnType: 'Number' },
+        lastIndexOf:     { returnType: 'Number' },
+        includes:        { returnType: 'Boolean' },
+        fill:            { returnType: 'NodeBuffer' },
+        swap16:          { returnType: 'NodeBuffer' },
+        swap32:          { returnType: 'NodeBuffer' },
+        swap64:          { returnType: 'NodeBuffer' },
+        write:           { returnType: 'Number' },
+        copy:            { returnType: 'Number' },
+        readInt8:        { returnType: 'Number' },
+        readUInt8:       { returnType: 'Number' },
+        readInt16LE:     { returnType: 'Number' },
+        readInt16BE:     { returnType: 'Number' },
+        readUInt16LE:    { returnType: 'Number' },
+        readUInt16BE:    { returnType: 'Number' },
+        readInt32LE:     { returnType: 'Number' },
+        readInt32BE:     { returnType: 'Number' },
+        readUInt32LE:    { returnType: 'Number' },
+        readUInt32BE:    { returnType: 'Number' },
+        readFloatLE:     { returnType: 'Number' },
+        readFloatBE:     { returnType: 'Number' },
+        readDoubleLE:    { returnType: 'Number' },
+        readDoubleBE:    { returnType: 'Number' },
+        readBigInt64LE:  { returnType: 'BigInt' },
+        readBigInt64BE:  { returnType: 'BigInt' },
+        readBigUInt64LE: { returnType: 'BigInt' },
+        readBigUInt64BE: { returnType: 'BigInt' },
+        writeInt8:       { returnType: 'Number' },
+        writeUInt8:      { returnType: 'Number' },
+        writeInt16LE:    { returnType: 'Number' },
+        writeInt16BE:    { returnType: 'Number' },
+        writeUInt16LE:   { returnType: 'Number' },
+        writeUInt16BE:   { returnType: 'Number' },
+        writeInt32LE:    { returnType: 'Number' },
+        writeInt32BE:    { returnType: 'Number' },
+        writeUInt32LE:   { returnType: 'Number' },
+        writeUInt32BE:   { returnType: 'Number' },
+        writeFloatLE:    { returnType: 'Number' },
+        writeFloatBE:    { returnType: 'Number' },
+        writeDoubleLE:   { returnType: 'Number' },
+        writeDoubleBE:   { returnType: 'Number' },
+        writeBigInt64LE: { returnType: 'Number' },
+        writeBigInt64BE: { returnType: 'Number' },
+        writeBigUInt64LE:{ returnType: 'Number' },
+        writeBigUInt64BE:{ returnType: 'Number' },
       },
     },
     GlobalBufferCtor: {
       builtinName: 'Buffer',
       construct: { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
+      props: {
+        poolSize: { readType: 'Number' },
+      },
       methods: {
-        from:        { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
-        alloc:       { returnType: 'NodeBuffer' },
-        allocUnsafe: { returnType: 'NodeBuffer' },
-        concat:      { returnType: 'NodeBuffer', preservesLabelsFromArgs: true },
-        isBuffer:    { returnType: 'Boolean' },
-        byteLength:  { returnType: 'Number' },
-        compare:     { returnType: 'Number' },
+        from:            { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
+        alloc:           { returnType: 'NodeBuffer' },
+        allocUnsafe:     { returnType: 'NodeBuffer' },
+        allocUnsafeSlow: { returnType: 'NodeBuffer' },
+        concat:          { returnType: 'NodeBuffer', preservesLabelsFromArgs: true },
+        isBuffer:        { returnType: 'Boolean' },
+        isEncoding:      { returnType: 'Boolean' },
+        byteLength:      { returnType: 'Number' },
+        compare:         { returnType: 'Number' },
       },
     },
     NodeProcess: {
       extends: 'NodeEventEmitter',
       props: {
-        argv:     { source: 'argv',  readType: 'Array',              delivery: 'node-argv'  },
-        argv0:    { source: 'argv',  readType: 'String',             delivery: 'node-argv'  },
-        env:      { source: 'env',   readType: 'Object',             delivery: 'node-env'   },
-        stdin:    { source: 'stdin', readType: 'NodeReadableStream', delivery: 'node-stdin' },
-        stdout:   { readType: 'NodeWritableStream' },
-        stderr:   { readType: 'NodeWritableStream' },
-        platform: { readType: 'String' },
-        arch:     { readType: 'String' },
-        version:  { readType: 'String' },
-        versions: { readType: 'Object' },
-        pid:      { readType: 'Number' },
-        ppid:     { readType: 'Number' },
-        exitCode: { readType: 'Number' },
+        argv:                        { source: 'argv',  readType: 'Array',              delivery: 'node-argv'  },
+        argv0:                       { source: 'argv',  readType: 'String',             delivery: 'node-argv'  },
+        env:                         { source: 'env',   readType: 'Object',             delivery: 'node-env'   },
+        stdin:                       { source: 'stdin', readType: 'NodeReadableStream', delivery: 'node-stdin' },
+        stdout:                      { readType: 'NodeWritableStream' },
+        stderr:                      { readType: 'NodeWritableStream' },
+        platform:                    { readType: 'String' },
+        arch:                        { readType: 'String' },
+        version:                     { readType: 'String' },
+        versions:                    { readType: 'Object' },
+        execPath:                    { readType: 'String' },
+        execArgv:                    { readType: 'Array' },
+        title:                       { readType: 'String' },
+        release:                     { readType: 'Object' },
+        config:                      { readType: 'Object' },
+        features:                    { readType: 'Object' },
+        debugPort:                   { readType: 'Number' },
+        allowedNodeEnvironmentFlags: { readType: 'Set' },
+        connected:                   { readType: 'Boolean' },
+        noDeprecation:               { readType: 'Boolean' },
+        throwDeprecation:            { readType: 'Boolean' },
+        traceDeprecation:            { readType: 'Boolean' },
+        mainModule:                  { readType: 'Object', nullable: true },
+        report:                      { readType: 'Object' },
+        pid:                         { readType: 'Number' },
+        ppid:                        { readType: 'Number' },
+        exitCode:                    { readType: 'Number' },
       },
       methods: {
-        cwd:         { returnType: 'String' },
-        chdir:       { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
-        exit:        {},
-        nextTick:    { args: [{}], callbackArgs: [0] },
-        hrtime:      { returnType: 'Array' },
-        memoryUsage: { returnType: 'Object' },
-        uptime:      { returnType: 'Number' },
-        kill:        {},
+        cwd:                    { returnType: 'String' },
+        chdir:                  { args: [{ sink: 'path', severity: 'high', exploit: 'path-traversal' }] },
+        exit:                   {},
+        reallyExit:             {},
+        abort:                  {},
+        nextTick:               { args: [{}], callbackArgs: [0] },
+        hrtime:                 { returnType: 'Array' },
+        memoryUsage:            { returnType: 'Object' },
+        cpuUsage:               { returnType: 'Object' },
+        resourceUsage:          { returnType: 'Object' },
+        uptime:                 { returnType: 'Number' },
+        umask:                  { returnType: 'Number' },
+        binding:                { returnType: 'Object' },
+        emitWarning:            {},
+        getuid:                 { returnType: 'Number' },
+        geteuid:                { returnType: 'Number' },
+        getgid:                 { returnType: 'Number' },
+        getegid:                { returnType: 'Number' },
+        getgroups:              { returnType: 'Array' },
+        send:                   { returnType: 'Boolean' },
+        disconnect:             {},
+        getActiveResourcesInfo: { returnType: 'Array' },
+        kill:                   {},
       },
     },
     NodeGlobal: {
@@ -13740,12 +13822,70 @@ const NODE_PATCH = {
         unescape:  { returnType: 'String', preservesLabelsFromArg: 0 },
       },
     },
-    NodeUtil: {
+    NodeUtilTypes: {
+      builtinName: 'util.types',
       methods: {
-        format:    { returnType: 'String', preservesLabelsFromArgs: true },
-        inspect:   { returnType: 'String', preservesLabelsFromArg: 0 },
-        promisify: { returnType: 'Function' },
-        deprecate: { returnType: 'Function' },
+        isAnyArrayBuffer:         { returnType: 'Boolean' },
+        isArrayBuffer:            { returnType: 'Boolean' },
+        isArrayBufferView:        { returnType: 'Boolean' },
+        isArgumentsObject:        { returnType: 'Boolean' },
+        isAsyncFunction:          { returnType: 'Boolean' },
+        isBigInt64Array:          { returnType: 'Boolean' },
+        isBigIntObject:           { returnType: 'Boolean' },
+        isBigUint64Array:         { returnType: 'Boolean' },
+        isBooleanObject:          { returnType: 'Boolean' },
+        isBoxedPrimitive:         { returnType: 'Boolean' },
+        isCryptoKey:              { returnType: 'Boolean' },
+        isDataView:               { returnType: 'Boolean' },
+        isDate:                   { returnType: 'Boolean' },
+        isExternal:               { returnType: 'Boolean' },
+        isFloat32Array:           { returnType: 'Boolean' },
+        isFloat64Array:           { returnType: 'Boolean' },
+        isGeneratorFunction:      { returnType: 'Boolean' },
+        isGeneratorObject:        { returnType: 'Boolean' },
+        isInt8Array:              { returnType: 'Boolean' },
+        isInt16Array:             { returnType: 'Boolean' },
+        isInt32Array:             { returnType: 'Boolean' },
+        isKeyObject:              { returnType: 'Boolean' },
+        isMap:                    { returnType: 'Boolean' },
+        isMapIterator:            { returnType: 'Boolean' },
+        isModuleNamespaceObject:  { returnType: 'Boolean' },
+        isNativeError:            { returnType: 'Boolean' },
+        isNumberObject:           { returnType: 'Boolean' },
+        isPromise:                { returnType: 'Boolean' },
+        isProxy:                  { returnType: 'Boolean' },
+        isRegExp:                 { returnType: 'Boolean' },
+        isSet:                    { returnType: 'Boolean' },
+        isSetIterator:            { returnType: 'Boolean' },
+        isSharedArrayBuffer:      { returnType: 'Boolean' },
+        isStringObject:           { returnType: 'Boolean' },
+        isSymbolObject:           { returnType: 'Boolean' },
+        isTypedArray:             { returnType: 'Boolean' },
+        isUint8Array:             { returnType: 'Boolean' },
+        isUint8ClampedArray:      { returnType: 'Boolean' },
+        isUint16Array:            { returnType: 'Boolean' },
+        isUint32Array:            { returnType: 'Boolean' },
+        isWeakMap:                { returnType: 'Boolean' },
+        isWeakSet:                { returnType: 'Boolean' },
+      },
+    },
+    NodeUtil: {
+      props: {
+        types:       { readType: 'NodeUtilTypes' },
+        TextDecoder: { readType: 'Function' },
+        TextEncoder: { readType: 'Function' },
+      },
+      methods: {
+        format:                   { returnType: 'String', preservesLabelsFromArgs: true },
+        inspect:                  { returnType: 'String', preservesLabelsFromArg: 0 },
+        promisify:                { returnType: 'Function' },
+        callbackify:              { returnType: 'Function' },
+        deprecate:                { returnType: 'Function' },
+        inherits:                 {},
+        isDeepStrictEqual:        { returnType: 'Boolean' },
+        stripVTControlCharacters: { returnType: 'String', preservesLabelsFromArg: 0 },
+        parseArgs:                { returnType: 'Object' },
+        getSystemErrorName:       { returnType: 'String' },
       },
     },
     NodeStream: {
@@ -26653,8 +26793,10 @@ function applyGetGlobal(ctx, state, instr) {
     // UMD exports (`window.$ = jQuery`) and implicit globals share
     // state across scripts just like in a browser.
     const rootVal = D.opaque([], typeName, loc);
-    if (typeName === 'Window' &&
-        (instr.name === 'window' || instr.name === 'self' || instr.name === 'globalThis')) {
+    if ((typeName === 'Window' &&
+        (instr.name === 'window' || instr.name === 'self' || instr.name === 'globalThis')) ||
+        (typeName === 'NodeGlobal' &&
+        (instr.name === 'global' || instr.name === 'globalThis'))) {
       return D.setReg(state, instr.dest, D.withDomCell(rootVal, 'dom:global:window'));
     }
     if (typeName === 'Document' && instr.name === 'document') {
@@ -26721,6 +26863,21 @@ function applyGetGlobal(ctx, state, instr) {
     );
     return D.setReg(state, instr.dest, D.concrete(undefined, [envA.id], loc));
   }
+  // Symmetrically, in Node.js mode (`NodeGlobal` without browser `Window`),
+  // browser-only globals (`window`, `self`, `document`) and AMD `define` are
+  // not defined by the Node.js runtime unless explicitly assigned on `global`
+  // (checked via `domCellRead` above).
+  if (db && dbType(db, 'NodeGlobal') && !dbType(db, 'Window') &&
+      (instr.name === 'window' || instr.name === 'self' || instr.name === 'document' || instr.name === 'define')) {
+    state = markMayThrow(state);
+    const envA = ctx.assumptions.raise(
+      REASONS.ENVIRONMENTAL,
+      'Node.js runtime assumes non-Node UMD/browser global `' + instr.name + '` is absent',
+      loc,
+      { affects: instr.name }
+    );
+    return D.setReg(state, instr.dest, D.concrete(undefined, [envA.id], loc));
+  }
   // Truly unknown identifier (or standard JS builtin under a minimal custom TypeDB).
   // Reading an undeclared global may throw ReferenceError at runtime.
   state = markMayThrow(state);
@@ -26751,9 +26908,12 @@ function applyGetThis(ctx, state, instr) {
   if (ctx.frame.thisValue) {
     return D.setReg(state, instr.dest, ctx.frame.thisValue);
   }
-  // Top-level / unbound `this` in browser script mode resolves to `window`.
+  // Top-level / unbound `this` resolves to the active platform's global object
+  // (`Window` in browser mode, `NodeGlobal` in Node.js mode).
+  const globalType = (ctx.typeDB && dbType(ctx.typeDB, 'NodeGlobal') && !dbType(ctx.typeDB, 'Window'))
+    ? 'NodeGlobal' : 'Window';
   return D.setReg(state, instr.dest,
-    D.withDomCell(D.opaque([], 'Window', loc), 'dom:global:window'));
+    D.withDomCell(D.opaque([], globalType, loc), 'dom:global:window'));
 }
 
 function applyGetArgs(ctx, state, instr) {
@@ -42858,26 +43018,28 @@ function mergeProtoPath(pa, pb) {
 
 const TRUTHY_OPAQUE_TYPES = new Set([
   'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
-  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
+  'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
   'Window', 'Document', 'HTMLDocument', 'XMLDocument', 'DocumentFragment', 'ShadowRoot',
   'Node', 'Element', 'HTMLElement', 'SVGElement', 'MathMLElement', 'Text', 'Comment', 'CharacterData', 'Attr',
   'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
   'XMLHttpRequest', 'WebSocket', 'EventSource', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
-  'FormData', 'Blob', 'File', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
-  'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
+  'FormData', 'Blob', 'File', 'FileReader', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
+  'NamedNodeMap', 'MediaQueryList', 'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
   'DOMParser', 'Range', 'Selection', 'TreeWalker', 'NodeIterator',
   'MutationObserver', 'ResizeObserver', 'IntersectionObserver',
-  'AbortController', 'AbortSignal', 'Worker', 'MessagePort', 'BroadcastChannel',
-  'Event', 'EventTarget',
-  'Buffer', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView',
+  'AbortController', 'AbortSignal', 'Worker', 'MessagePort', 'MessageChannel', 'BroadcastChannel',
+  'TextEncoder', 'TextDecoder', 'Event', 'EventTarget', 'ImportMeta',
+  'Buffer', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'TypedArray',
   'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
   'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+  'TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory',
 ]);
 
 function isTruthyOpaqueType(typeName) {
   if (!typeName) return false;
   if (TRUTHY_OPAQUE_TYPES.has(typeName)) return true;
   if (typeName.startsWith('Global')) return true;
+  if (typeName.startsWith('Node')) return true;
   if (typeName.endsWith('Event') && typeName.length > 5) return true;
   if ((typeName.startsWith('HTML') || typeName.startsWith('SVG')) && typeName.endsWith('Element')) return true;
   return false;
@@ -42889,8 +43051,15 @@ function isTruthyOpaqueValue(v) {
     return true;
   }
   if (v.kind === V.OPAQUE) {
-    return !!(v.boundCall || (!v.objectOrNull && isTruthyOpaqueType(v.typeName)) ||
-      (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix)));
+    if (v.boundCall || (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix))) return true;
+    if (v.objectOrNull) return false;
+    if (v.typeNames && v.typeNames.size > 0) {
+      for (const tn of v.typeNames) {
+        if (!isTruthyOpaqueType(tn)) return false;
+      }
+      return true;
+    }
+    return isTruthyOpaqueType(v.typeName);
   }
   return false;
 }
@@ -43155,6 +43324,7 @@ module.exports = {
   formulaHasSym,
   valueFormula,
   // Truthy opaque helper
+  isTruthyOpaqueType,
   isTruthyOpaqueValue,
   // Reduced product registry & combinators
   SEMANTIC_FACETS,
@@ -86442,8 +86612,15 @@ function computeBinOp(op, a, b, loc, db, ctx) {
           tn === 'WeakMap' || tn === 'WeakSet' || tn === 'Error' || tn === 'Promise' ||
           tn === 'ArrayBuffer' || tn === 'DataView') return T_OBJ;
       if (tn.startsWith('Global')) {
+        const gtd = db && db.types && Object.prototype.hasOwnProperty.call(db.types, tn) ? db.types[tn] : null;
+        if (gtd && (gtd.call || gtd.construct)) return T_FN;
         return (tn.endsWith('Ctor') || tn === 'GlobalNumber' || tn === 'GlobalBoolean' || tn === 'GlobalBigInt')
           ? T_FN : T_OBJ;
+      }
+      if (D.isTruthyOpaqueType(tn)) {
+        const td = db && db.types && Object.prototype.hasOwnProperty.call(db.types, tn) ? db.types[tn] : null;
+        if (td && (td.call || td.construct)) return T_FN;
+        return T_OBJ;
       }
       return 0;
     };
@@ -86478,6 +86655,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return ((v.typeName && v.typeName.startsWith('class:')) || v.objId === 'builtin:Function.prototype') ? T_FN : T_OBJ;
       }
       if (v.kind === D.V.OPAQUE) {
+        const extraNull = (v.objectOrNull && !v.notNull) ? T_NULL : 0;
         if (v.typeNames && v.typeNames.size > 0) {
           const tns = D.allTypeNames(v);
           let mask = 0;
@@ -86487,15 +86665,15 @@ function computeBinOp(op, a, b, loc, db, ctx) {
             if (!m) return 0;
             mask |= m;
           }
-          return mask;
+          return mask | extraNull;
         }
         if (v.boundCall) return T_FN;
         if (v.strPattern) return T_STR;
         if (v.typeName) {
           const m = tagMaskForTypeName(v.typeName, v.jsonDecoded);
-          if (m) return m;
+          if (m) return m | extraNull;
         }
-        if (v.domCell) return T_OBJ;
+        if (v.domCell) return T_OBJ | extraNull;
         if (v.objectOrNull) return v.notNull ? (T_OBJ | T_FN) : (T_NULL | T_OBJ | T_FN);
         if (v.jsonDecoded) return T_NULL | T_BOOL | T_NUM | T_STR | T_OBJ;
       }
@@ -87825,11 +88003,8 @@ const RAW_TEXT_TAG_NAMES = new Set([
   'style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript',
 ]);
 
-const GUARANTEED_NON_NULL_TYPES = new Set([
-  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance',
-  'Crypto', 'Math', 'JSON', 'Reflect', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
-  'Array', 'Object', 'Function', 'Map', 'Set', 'RegExp', 'Date', 'URL', 'URLSearchParams',
-  'Headers', 'Request', 'Response', 'FormData', 'Promise', 'Error',
+const NON_NULL_PRIM_TYPES = new Set([
+  'Math', 'JSON', 'Reflect', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
 ]);
 
 // --- Prototype-safe TypeDB helpers --------------------------------------
@@ -88786,10 +88961,7 @@ function nextObjId(ctx) {
 
 function isGuaranteedNonNullOpaqueType(typeName) {
   if (!typeName) return false;
-  return GUARANTEED_NON_NULL_TYPES.has(typeName) ||
-    typeName.startsWith('Global') ||
-    typeName === 'Event' ||
-    (typeName.endsWith('Event') && typeName.length > 5);
+  return NON_NULL_PRIM_TYPES.has(typeName) || D.isTruthyOpaqueType(typeName);
 }
 
 function markMayThrow(state) {
@@ -88838,7 +89010,15 @@ function receiverNullishThrowKind(val) {
       allDef = false;
     } else if (cur.kind === D.V.OPAQUE) {
       allDef = false;
-      if (!isGuaranteedNonNullOpaqueType(cur.typeName)) anyNull = true;
+      if (cur.objectOrNull) {
+        anyNull = true;
+      } else if (cur.typeNames && cur.typeNames.size > 0) {
+        for (const tn of cur.typeNames) {
+          if (!isGuaranteedNonNullOpaqueType(tn)) { anyNull = true; break; }
+        }
+      } else if (!isGuaranteedNonNullOpaqueType(cur.typeName)) {
+        anyNull = true;
+      }
     } else if (cur.kind === D.V.ONE_OF && Array.isArray(cur.values)) {
       let localAnyNull = false;
       let localAllNull = cur.values.length > 0;
@@ -93909,7 +94089,7 @@ function createTypedbCalls(deps) {
   // --- Code from data ------------------------------------------------------
   function codeEvaluatorOf(ctx, callee) {
     if (!callee) return null;
-    if (callee.kind === D.V.BOUND_METHOD && callee.ownerType === 'Window') {
+    if (callee.kind === D.V.BOUND_METHOD && (callee.ownerType === 'Window' || callee.ownerType === 'NodeGlobal')) {
       if (callee.methodName === 'eval') return 'eval';
       if (callee.methodName === 'setTimeout' || callee.methodName === 'setInterval') return 'timer';
       return null;
@@ -99297,6 +99477,157 @@ function createArrayStatics(deps, helpers) {
         acc = acc ? D.join(acc, bv) : bv;
       }
       return { state, value: acc || D.opaque([], 'Boolean', loc) };
+    }
+    // Node.js `process.binding('util')` returns the internal C++ util binding
+    // exposing the same V8 internal-slot type guards re-exported by `util.types`.
+    if (tv && tv.kind === D.V.OPAQUE && tv.typeName === 'NodeProcess' && m === 'binding') {
+      const arg0 = effectiveArgs[0];
+      if (arg0 && arg0.kind === D.V.CONCRETE && arg0.value === 'util' &&
+          ctx.typeDB && dbType(ctx.typeDB, 'NodeUtilTypes')) {
+        return { state, value: D.opaque([], 'NodeUtilTypes', loc) };
+      }
+      return null;
+    }
+    // Node.js `Buffer.isBuffer(v)` & `util.types.is*(v)`: exact V8 internal-slot
+    // predicates (do NOT unwrap Promises, and Proxy wrappers do not inherit
+    // target internal slots).
+    if ((tvBuiltin === 'Buffer' && m === 'isBuffer') || tvBuiltin === 'util.types') {
+      const UTIL_SLOT_PRED = {
+        isBuffer:           'NodeBuffer',
+        isTypedArray:       'TypedArray',
+        isArrayBufferView:  'ArrayBufferView',
+        isArrayBuffer:      'ArrayBuffer',
+        isSharedArrayBuffer:'SharedArrayBuffer',
+        isAnyArrayBuffer:   'AnyArrayBuffer',
+        isDataView:         'DataView',
+        isDate:             'Date',
+        isRegExp:           'RegExp',
+        isMap:              'Map',
+        isSet:              'Set',
+        isWeakMap:          'WeakMap',
+        isWeakSet:          'WeakSet',
+        isPromise:          'Promise',
+        isArgumentsObject:  'Arguments',
+        isNativeError:      'Error',
+        isGeneratorObject:  'Generator',
+        isProxy:            'Proxy',
+        isInt8Array:        'Int8Array',
+        isUint8Array:       'Uint8Array',
+        isUint8ClampedArray:'Uint8ClampedArray',
+        isInt16Array:       'Int16Array',
+        isUint16Array:      'Uint16Array',
+        isInt32Array:       'Int32Array',
+        isUint32Array:      'Uint32Array',
+        isFloat32Array:     'Float32Array',
+        isFloat64Array:     'Float64Array',
+        isBigInt64Array:    'BigInt64Array',
+        isBigUint64Array:   'BigUint64Array',
+      };
+      const want = hasOwn(UTIL_SLOT_PRED, m) ? UTIL_SLOT_PRED[m] : null;
+      if (want) {
+        const arg = effectiveArgs[0];
+        if (!arg || arg.kind === D.V.BOTTOM) {
+          return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+        }
+        const matchesTypeName = (tn) => {
+          if (!tn || tn === 'Object') return null;
+          if (want === 'NodeBuffer') {
+            if (tn === 'NodeBuffer') return true;
+            if (tn === 'Uint8Array' || tn === 'TypedArray') return null;
+            return false;
+          }
+          if (want === 'TypedArray') {
+            if (tn === 'NodeBuffer' || tn === 'TypedArray' || hasOwn(TYPED_ARRAY_BPE, tn)) return true;
+            return false;
+          }
+          if (want === 'ArrayBufferView') {
+            if (tn === 'DataView' || tn === 'NodeBuffer' || tn === 'TypedArray' || hasOwn(TYPED_ARRAY_BPE, tn)) return true;
+            return false;
+          }
+          if (want === 'AnyArrayBuffer') {
+            if (tn === 'ArrayBuffer' || tn === 'SharedArrayBuffer') return true;
+            return false;
+          }
+          if (want === 'Uint8Array') {
+            if (tn === 'Uint8Array' || tn === 'NodeBuffer') return true;
+            if (tn === 'TypedArray') return null;
+            return false;
+          }
+          if (want === 'Error') {
+            if (tn === 'Error' || (ctx.typeDB && D.typeChainIncludes(ctx.typeDB, tn, 'Error'))) return true;
+            return false;
+          }
+          if (hasOwn(TYPED_ARRAY_BPE, want)) {
+            if (tn === want) return true;
+            if (tn === 'TypedArray') return null;
+            return false;
+          }
+          return tn === want;
+        };
+        const KNOWN_NON_CLASS_KINDS = {
+          Object: true, object: true, Array: true, Arguments: true, Function: true,
+          ClosureCell: true, Map: true, Set: true, WeakMap: true, WeakSet: true,
+          RegExp: true, Date: true, Promise: true, ArrayBuffer: true,
+          SharedArrayBuffer: true, DataView: true, TypedArray: true, Error: true,
+          Generator: true, Proxy: true, NodeBuffer: true,
+        };
+        const vars = D.disjunctVariants(arg);
+        let acc = null;
+        for (let vi = 0; vi < vars.length; vi++) {
+          const v = vars[vi];
+          let res = null;
+          if (!v || v.kind === D.V.BOTTOM) {
+            res = false;
+          } else if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
+              v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST ||
+              v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) {
+            res = false;
+          } else if (v.kind === D.V.OPAQUE && (v.jsonDecoded || v.jsonOrProto)) {
+            res = false;
+          } else if (v.kind === D.V.OBJECT && v.objId) {
+            const c = D.overlayGetStruct(state.heap, v.objId);
+            const vtn = v.typeName || (c && c.typeName) || null;
+            if (vtn && typeof vtn === 'string' && vtn.startsWith('class:')) {
+              res = (want === 'Proxy') ? false : null;
+            } else if (c && hasOwn(KNOWN_NON_CLASS_KINDS, c.kind)) {
+              const effKind = (c.kind === 'Object' || c.kind === 'object')
+                ? (c.typeName || v.typeName || 'Object')
+                : (c.kind === 'TypedArray' ? (c.typeName || v.typeName || 'TypedArray') : c.kind);
+              if (effKind === 'Object' || effKind === 'object' || effKind === 'Array' ||
+                  effKind === 'Function' || effKind === 'ClosureCell') {
+                res = false;
+              } else {
+                res = matchesTypeName(effKind);
+              }
+            }
+          } else if (v.kind === D.V.OPAQUE) {
+            if (v.typeNames && v.typeNames.size > 1) {
+              let allT = true;
+              let allF = true;
+              for (const tn of v.typeNames) {
+                const mRes = matchesTypeName(tn);
+                if (mRes !== true) allT = false;
+                if (mRes !== false) allF = false;
+              }
+              res = allT ? true : (allF ? false : null);
+            } else if (v.typeName) {
+              if (v.typeName === 'Object' || v.typeName === 'Proxy') {
+                res = (v.typeName === 'Proxy') ? (want === 'Proxy') : null;
+              } else if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+                  v.typeName === 'BigInt' || v.typeName === 'Symbol' || v.typeName === 'Function' ||
+                  v.typeName.startsWith('Global') ||
+                  (ctx.typeDB && dbType(ctx.typeDB, v.typeName))) {
+                res = matchesTypeName(v.typeName);
+              }
+            }
+          }
+          const bv = res !== null
+            ? D.withFormula(D.concrete(res, 'boolean', loc), SMT.mkConst(res))
+            : D.opaque([], 'Boolean', loc);
+          acc = acc ? D.join(acc, bv) : bv;
+        }
+        return { state, value: acc || D.opaque([], 'Boolean', loc) };
+      }
     }
     // --- 6. Array & TypedArray static methods ---
     const isTypedArrayCtor = !!(tvBuiltin && hasOwn(TYPED_ARRAY_BPE, tvBuiltin));
@@ -116064,11 +116395,15 @@ function createBuiltinDispatch(deps, hooks) {
             typeName: 'Object',
             origin: loc,
           }));
+          const boundReq = D.boundMethod('CjsRequire', targetFile, loc);
+          const dirName = cjsDirnameOf(targetFile);
           const modFields = Object.create(null);
           modFields.exports = expRef;
           modFields.id = D.concrete(targetFile, 'string', loc);
           modFields.filename = D.concrete(targetFile, 'string', loc);
+          modFields.path = D.concrete(dirName, 'string', loc);
           modFields.loaded = D.concrete(false, 'boolean', loc);
+          modFields.require = boundReq;
           curState = writeHeapCell(curState, modId, Object.freeze({
             kind: 'Object',
             fields: Object.freeze(modFields),
@@ -116079,8 +116414,6 @@ function createBuiltinDispatch(deps, hooks) {
 
           const modFn = mod._cjsModules.get(targetFile);
           const closureVal = D.closure(modFn.id, null, null, loc);
-          const boundReq = D.boundMethod('CjsRequire', targetFile, loc);
-          const dirName = cjsDirnameOf(targetFile);
           const modArgs = [
             expRef,
             boundReq,
@@ -118430,8 +118763,10 @@ function createCallbackHelpers(deps, hooks) {
     // Lexical `this` register: nested arrow functions read the
     // handler's `this` through it.
     if (cb.fn.thisReg != null) {
+      const globalType = (ctx.typeDB && dbType(ctx.typeDB, 'NodeGlobal') && !dbType(ctx.typeDB, 'Window'))
+        ? 'NodeGlobal' : 'Window';
       init = D.setReg(init, cb.fn.thisReg, cb.thisValue ||
-        D.withDomCell(D.opaque([], 'Window', cb.registrationLoc), 'dom:global:window'));
+        D.withDomCell(D.opaque([], globalType, cb.registrationLoc), 'dom:global:window'));
     }
     const params = cb.fn.params || [];
     const nBound = cb.boundArgs ? cb.boundArgs.length : 0;
@@ -135358,6 +135693,12 @@ function createGetPropOpaque(deps, hooks) {
         if (obj.domCell === 'dom:global:window' && instr.propName === 'document' && resultType === 'Document') {
           return D.withDomCell(v, 'dom:global:document');
         }
+        if (obj.domCell === 'dom:global:window' &&
+            (resultType === 'Window' || resultType === 'NodeGlobal') &&
+            (instr.propName === 'window' || instr.propName === 'self' ||
+             instr.propName === 'global' || instr.propName === 'globalThis')) {
+          return D.withDomCell(v, 'dom:global:window');
+        }
         if (instr.propName === 'ownerDocument' && resultType === 'Document') {
           if (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) {
             return D.concrete(null, 'null', loc);
@@ -135414,14 +135755,15 @@ function createGetPropOpaque(deps, hooks) {
           return D.disjunct(parts, loc, db);
         }
       }
-      // ECMA-262 §9.3.1 / HTML Window: every global root binding (e.g.
-      // TypeError, BigInt, Float64Array, URL, parseInt) is an own property
-      // of the global object (`window` / `globalThis` / `self`).
-      if (obj.typeName === 'Window' && typeof instr.propName === 'string') {
+      // ECMA-262 §9.3.1 / HTML Window / Node.js global: every global root
+      // binding (e.g. TypeError, BigInt, Float64Array, Map, Set, WeakMap,
+      // DataView, Symbol, URL, parseInt) is an own property of the realm's
+      // global object (`window` / `globalThis` / `self` / Node `global`).
+      if ((obj.typeName === 'Window' || obj.typeName === 'NodeGlobal') && typeof instr.propName === 'string') {
         const rootType = dbRoot(db, instr.propName);
         if (rootType && dbType(db, rootType)) {
-          if (rootType === 'Window') {
-            return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Window', loc, obj.labels), 'dom:global:window');
+          if (rootType === 'Window' || rootType === 'NodeGlobal') {
+            return D.withDomCell(D.opaque(obj.assumptionIds || [], rootType, loc, obj.labels), 'dom:global:window');
           }
           if (rootType === 'Document' && instr.propName === 'document' && obj.domCell === 'dom:global:window') {
             return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Document', loc, obj.labels), 'dom:global:document');
@@ -135433,8 +135775,9 @@ function createGetPropOpaque(deps, hooks) {
         // `Window` unless assigned by analyzed code (checked via `domCellRead`
         // above), declared in a custom TypeDB, exposed via a DOM `id`/`name`,
         // or potentially installed by an unloaded external script/module.
-        if (instr.propName === 'process' || instr.propName === 'Buffer' ||
-            instr.propName === 'require' || instr.propName === '__core-js_shared__') {
+        if (obj.typeName === 'Window' &&
+            (instr.propName === 'process' || instr.propName === 'Buffer' ||
+             instr.propName === 'require' || instr.propName === '__core-js_shared__')) {
           const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
           const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
             D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
@@ -135447,6 +135790,18 @@ function createGetPropOpaque(deps, hooks) {
           const hasUnloadedExt = !!(ctx.externalScripts &&
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
           if (!winUnknown && !domHasNamed && !hasUnloadedExt && !builtinProtoHasUnknown(state, 'Window')) {
+            return D.concrete(undefined, undefined, loc);
+          }
+        }
+        // Symmetrically, browser-only / AMD globals are absent on NodeGlobal
+        // unless written to `dom:global:window` (checked above).
+        if (obj.typeName === 'NodeGlobal' &&
+            (instr.propName === 'window' || instr.propName === 'self' ||
+             instr.propName === 'document' || instr.propName === 'define')) {
+          const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
+          const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
+            D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
+          if (!winUnknown && !builtinProtoHasUnknown(state, 'NodeGlobal')) {
             return D.concrete(undefined, undefined, loc);
           }
         }
@@ -139365,7 +139720,7 @@ function createSetProp(deps, hooks) {
   function propCouldMutateDomAttrs(db, variant, propOrKey, isDynamicKey) {
     if (!variant || variant.kind !== D.V.OPAQUE) return false;
     const tn = variant.typeName;
-    if (tn === 'Document' || tn === 'Window') return false;
+    if (tn === 'Document' || tn === 'Window' || tn === 'NodeGlobal') return false;
     if (tn === 'DOMStringMap' || tn === 'CSSStyleDeclaration' ||
         tn === 'DOMTokenList' || tn === 'NamedNodeMap' || tn === 'Attr') {
       return true;

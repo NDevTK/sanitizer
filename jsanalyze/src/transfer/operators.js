@@ -813,8 +813,15 @@ function computeBinOp(op, a, b, loc, db, ctx) {
           tn === 'WeakMap' || tn === 'WeakSet' || tn === 'Error' || tn === 'Promise' ||
           tn === 'ArrayBuffer' || tn === 'DataView') return T_OBJ;
       if (tn.startsWith('Global')) {
+        const gtd = db && db.types && Object.prototype.hasOwnProperty.call(db.types, tn) ? db.types[tn] : null;
+        if (gtd && (gtd.call || gtd.construct)) return T_FN;
         return (tn.endsWith('Ctor') || tn === 'GlobalNumber' || tn === 'GlobalBoolean' || tn === 'GlobalBigInt')
           ? T_FN : T_OBJ;
+      }
+      if (D.isTruthyOpaqueType(tn)) {
+        const td = db && db.types && Object.prototype.hasOwnProperty.call(db.types, tn) ? db.types[tn] : null;
+        if (td && (td.call || td.construct)) return T_FN;
+        return T_OBJ;
       }
       return 0;
     };
@@ -849,6 +856,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return ((v.typeName && v.typeName.startsWith('class:')) || v.objId === 'builtin:Function.prototype') ? T_FN : T_OBJ;
       }
       if (v.kind === D.V.OPAQUE) {
+        const extraNull = (v.objectOrNull && !v.notNull) ? T_NULL : 0;
         if (v.typeNames && v.typeNames.size > 0) {
           const tns = D.allTypeNames(v);
           let mask = 0;
@@ -858,15 +866,15 @@ function computeBinOp(op, a, b, loc, db, ctx) {
             if (!m) return 0;
             mask |= m;
           }
-          return mask;
+          return mask | extraNull;
         }
         if (v.boundCall) return T_FN;
         if (v.strPattern) return T_STR;
         if (v.typeName) {
           const m = tagMaskForTypeName(v.typeName, v.jsonDecoded);
-          if (m) return m;
+          if (m) return m | extraNull;
         }
-        if (v.domCell) return T_OBJ;
+        if (v.domCell) return T_OBJ | extraNull;
         if (v.objectOrNull) return v.notNull ? (T_OBJ | T_FN) : (T_NULL | T_OBJ | T_FN);
         if (v.jsonDecoded) return T_NULL | T_BOOL | T_NUM | T_STR | T_OBJ;
       }

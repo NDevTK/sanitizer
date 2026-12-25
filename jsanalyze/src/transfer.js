@@ -344,8 +344,10 @@ function applyGetGlobal(ctx, state, instr) {
     // UMD exports (`window.$ = jQuery`) and implicit globals share
     // state across scripts just like in a browser.
     const rootVal = D.opaque([], typeName, loc);
-    if (typeName === 'Window' &&
-        (instr.name === 'window' || instr.name === 'self' || instr.name === 'globalThis')) {
+    if ((typeName === 'Window' &&
+        (instr.name === 'window' || instr.name === 'self' || instr.name === 'globalThis')) ||
+        (typeName === 'NodeGlobal' &&
+        (instr.name === 'global' || instr.name === 'globalThis'))) {
       return D.setReg(state, instr.dest, D.withDomCell(rootVal, 'dom:global:window'));
     }
     if (typeName === 'Document' && instr.name === 'document') {
@@ -412,6 +414,21 @@ function applyGetGlobal(ctx, state, instr) {
     );
     return D.setReg(state, instr.dest, D.concrete(undefined, [envA.id], loc));
   }
+  // Symmetrically, in Node.js mode (`NodeGlobal` without browser `Window`),
+  // browser-only globals (`window`, `self`, `document`) and AMD `define` are
+  // not defined by the Node.js runtime unless explicitly assigned on `global`
+  // (checked via `domCellRead` above).
+  if (db && dbType(db, 'NodeGlobal') && !dbType(db, 'Window') &&
+      (instr.name === 'window' || instr.name === 'self' || instr.name === 'document' || instr.name === 'define')) {
+    state = markMayThrow(state);
+    const envA = ctx.assumptions.raise(
+      REASONS.ENVIRONMENTAL,
+      'Node.js runtime assumes non-Node UMD/browser global `' + instr.name + '` is absent',
+      loc,
+      { affects: instr.name }
+    );
+    return D.setReg(state, instr.dest, D.concrete(undefined, [envA.id], loc));
+  }
   // Truly unknown identifier (or standard JS builtin under a minimal custom TypeDB).
   // Reading an undeclared global may throw ReferenceError at runtime.
   state = markMayThrow(state);
@@ -442,9 +459,12 @@ function applyGetThis(ctx, state, instr) {
   if (ctx.frame.thisValue) {
     return D.setReg(state, instr.dest, ctx.frame.thisValue);
   }
-  // Top-level / unbound `this` in browser script mode resolves to `window`.
+  // Top-level / unbound `this` resolves to the active platform's global object
+  // (`Window` in browser mode, `NodeGlobal` in Node.js mode).
+  const globalType = (ctx.typeDB && dbType(ctx.typeDB, 'NodeGlobal') && !dbType(ctx.typeDB, 'Window'))
+    ? 'NodeGlobal' : 'Window';
   return D.setReg(state, instr.dest,
-    D.withDomCell(D.opaque([], 'Window', loc), 'dom:global:window'));
+    D.withDomCell(D.opaque([], globalType, loc), 'dom:global:window'));
 }
 
 function applyGetArgs(ctx, state, instr) {

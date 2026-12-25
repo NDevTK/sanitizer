@@ -1987,6 +1987,39 @@ const CORPUS_CASES = [
       return hit ? null : 'app.js did not invoke immer.applyPatches (vacuous)';
     },
   },
+  // 12. Node CJS Lodash 4.17.15 vs 4.17.21 — CVE-2020-8203 (_.zipObjectDeep PP -> child_process.execSync)
+  {
+    id: 'cve-node-lodash-4.17.15-zipObjectDeep-vuln',
+    mode: 'node-cjs',
+    pkgName: 'lodash',
+    bundle: 'cve-ab/lodash-4.17.15.min.js',
+    appJs: 'const _ = require("lodash"); const cp = require("node:child_process"); const p = JSON.parse(process.argv[2]); _.zipObjectDeep([p.path], [p.val]); cp.execSync(({}).polluted);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow on app.js via lodash 4.17.15 zipObjectDeep prototype pollution';
+    },
+  },
+  {
+    id: 'cve-node-lodash-4.17.21-zipObjectDeep-patch',
+    mode: 'node-cjs',
+    pkgName: 'lodash',
+    bundle: 'cve-ab/lodash-4.17.21.min.js',
+    appJs: 'const _ = require("lodash"); const cp = require("node:child_process"); const p = JSON.parse(process.argv[2]); _.zipObjectDeep([p.path], [p.val]); cp.execSync(({}).polluted);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'zipObjectDeep');
+      return hit ? null : 'app.js did not invoke _.zipObjectDeep (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

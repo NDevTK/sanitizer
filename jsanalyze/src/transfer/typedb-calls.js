@@ -499,7 +499,7 @@ function createTypedbCalls(deps) {
   // --- Code from data ------------------------------------------------------
   function codeEvaluatorOf(ctx, callee) {
     if (!callee) return null;
-    if (callee.kind === D.V.BOUND_METHOD && callee.ownerType === 'Window') {
+    if (callee.kind === D.V.BOUND_METHOD && (callee.ownerType === 'Window' || callee.ownerType === 'NodeGlobal')) {
       if (callee.methodName === 'eval') return 'eval';
       if (callee.methodName === 'setTimeout' || callee.methodName === 'setInterval') return 'timer';
       return null;

@@ -56,6 +56,7 @@ module.exports = {
   equals: valueOrder.equals,
   commonStringPatternOfValues: value.commonStringPatternOfValues,
   truthiness: valueCore.truthiness,
+  isTruthyOpaqueType: product.isTruthyOpaqueType,
   withLabels: value.withLabels,
   unionLabels: product.unionLabels,
   freezeLabels: product.freezeLabels,

@@ -44,7 +44,7 @@ function createSetProp(deps, hooks) {
   function propCouldMutateDomAttrs(db, variant, propOrKey, isDynamicKey) {
     if (!variant || variant.kind !== D.V.OPAQUE) return false;
     const tn = variant.typeName;
-    if (tn === 'Document' || tn === 'Window') return false;
+    if (tn === 'Document' || tn === 'Window' || tn === 'NodeGlobal') return false;
     if (tn === 'DOMStringMap' || tn === 'CSSStyleDeclaration' ||
         tn === 'DOMTokenList' || tn === 'NamedNodeMap' || tn === 'Attr') {
       return true;

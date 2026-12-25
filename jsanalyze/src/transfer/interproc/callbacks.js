@@ -1223,8 +1223,10 @@ function createCallbackHelpers(deps, hooks) {
     // Lexical `this` register: nested arrow functions read the
     // handler's `this` through it.
     if (cb.fn.thisReg != null) {
+      const globalType = (ctx.typeDB && dbType(ctx.typeDB, 'NodeGlobal') && !dbType(ctx.typeDB, 'Window'))
+        ? 'NodeGlobal' : 'Window';
       init = D.setReg(init, cb.fn.thisReg, cb.thisValue ||
-        D.withDomCell(D.opaque([], 'Window', cb.registrationLoc), 'dom:global:window'));
+        D.withDomCell(D.opaque([], globalType, cb.registrationLoc), 'dom:global:window'));
     }
     const params = cb.fn.params || [];
     const nBound = cb.boundArgs ? cb.boundArgs.length : 0;

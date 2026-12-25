@@ -633,6 +633,12 @@ function createGetPropOpaque(deps, hooks) {
         if (obj.domCell === 'dom:global:window' && instr.propName === 'document' && resultType === 'Document') {
           return D.withDomCell(v, 'dom:global:document');
         }
+        if (obj.domCell === 'dom:global:window' &&
+            (resultType === 'Window' || resultType === 'NodeGlobal') &&
+            (instr.propName === 'window' || instr.propName === 'self' ||
+             instr.propName === 'global' || instr.propName === 'globalThis')) {
+          return D.withDomCell(v, 'dom:global:window');
+        }
         if (instr.propName === 'ownerDocument' && resultType === 'Document') {
           if (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) {
             return D.concrete(null, 'null', loc);
@@ -689,14 +695,15 @@ function createGetPropOpaque(deps, hooks) {
           return D.disjunct(parts, loc, db);
         }
       }
-      // ECMA-262 §9.3.1 / HTML Window: every global root binding (e.g.
-      // TypeError, BigInt, Float64Array, URL, parseInt) is an own property
-      // of the global object (`window` / `globalThis` / `self`).
-      if (obj.typeName === 'Window' && typeof instr.propName === 'string') {
+      // ECMA-262 §9.3.1 / HTML Window / Node.js global: every global root
+      // binding (e.g. TypeError, BigInt, Float64Array, Map, Set, WeakMap,
+      // DataView, Symbol, URL, parseInt) is an own property of the realm's
+      // global object (`window` / `globalThis` / `self` / Node `global`).
+      if ((obj.typeName === 'Window' || obj.typeName === 'NodeGlobal') && typeof instr.propName === 'string') {
         const rootType = dbRoot(db, instr.propName);
         if (rootType && dbType(db, rootType)) {
-          if (rootType === 'Window') {
-            return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Window', loc, obj.labels), 'dom:global:window');
+          if (rootType === 'Window' || rootType === 'NodeGlobal') {
+            return D.withDomCell(D.opaque(obj.assumptionIds || [], rootType, loc, obj.labels), 'dom:global:window');
           }
           if (rootType === 'Document' && instr.propName === 'document' && obj.domCell === 'dom:global:window') {
             return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Document', loc, obj.labels), 'dom:global:document');
@@ -708,8 +715,9 @@ function createGetPropOpaque(deps, hooks) {
         // `Window` unless assigned by analyzed code (checked via `domCellRead`
         // above), declared in a custom TypeDB, exposed via a DOM `id`/`name`,
         // or potentially installed by an unloaded external script/module.
-        if (instr.propName === 'process' || instr.propName === 'Buffer' ||
-            instr.propName === 'require' || instr.propName === '__core-js_shared__') {
+        if (obj.typeName === 'Window' &&
+            (instr.propName === 'process' || instr.propName === 'Buffer' ||
+             instr.propName === 'require' || instr.propName === '__core-js_shared__')) {
           const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
           const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
             D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
@@ -722,6 +730,18 @@ function createGetPropOpaque(deps, hooks) {
           const hasUnloadedExt = !!(ctx.externalScripts &&
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
           if (!winUnknown && !domHasNamed && !hasUnloadedExt && !builtinProtoHasUnknown(state, 'Window')) {
+            return D.concrete(undefined, undefined, loc);
+          }
+        }
+        // Symmetrically, browser-only / AMD globals are absent on NodeGlobal
+        // unless written to `dom:global:window` (checked above).
+        if (obj.typeName === 'NodeGlobal' &&
+            (instr.propName === 'window' || instr.propName === 'self' ||
+             instr.propName === 'document' || instr.propName === 'define')) {
+          const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
+          const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
+            D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
+          if (!winUnknown && !builtinProtoHasUnknown(state, 'NodeGlobal')) {
             return D.concrete(undefined, undefined, loc);
           }
         }

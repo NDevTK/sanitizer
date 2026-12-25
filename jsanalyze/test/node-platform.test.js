@@ -706,6 +706,96 @@ const tests = [
         'untainted sibling element through UMD .call(this) + Array.map must stay untainted in Node mode');
     },
   },
+  {
+    name: 'node platform: CommonJS module.require/module.path, util.types, process.binding, Buffer methods, and stream isTTY resolve without opaque calls',
+    async fn() {
+      const tr = await api.analyze({
+        'app.js': `
+          const helper = require('type-probe');
+          const cp = require('node:child_process');
+          if (helper.ready && helper.modPath === 'node_modules/type-probe') {
+            cp.execSync(process.argv[2]);
+          }
+        `,
+        'node_modules/type-probe/index.js': `
+          const types = module.require('util').types;
+          const legacy = process.binding('util');
+          const buf = Buffer.allocUnsafeSlow(16);
+          const n = buf.readUInt32LE(0);
+          const isTty = Boolean(process.stdout.isTTY);
+          const ok = typeof types.isDate === 'function' &&
+            typeof types.isTypedArray === 'function' &&
+            typeof types.isMap === 'function' &&
+            typeof types.isSet === 'function' &&
+            typeof types.isRegExp === 'function' &&
+            typeof types.isArrayBuffer === 'function' &&
+            typeof legacy === 'object' &&
+            typeof n === 'number' &&
+            typeof isTty === 'boolean';
+          module.exports = { ready: ok, modPath: module.path };
+        `,
+      }, { platform: 'node', z3: false });
+      assertEqual(tr.partial, false, 'Node module.require + util.types probe must converge cleanly');
+      assertEqual(tr.taintFlows.length, 1,
+        'module.require("util").types, process.binding("util"), Buffer.allocUnsafeSlow/readUInt32LE, process.stdout.isTTY, and module.path must resolve accurately');
+      const opaqueCalls = api.query.assumptions(tr, { reason: api.REASONS.OPAQUE_CALL });
+      assertEqual(opaqueCalls.length, 0,
+        'standard Node module.require/util.types/process.binding/Buffer calls must emit zero opaque-call assumptions (got ' + opaqueCalls.length + ')');
+
+      // NodeGlobal realm parity, try/catch non-nullishness, and exact V8 internal-slot
+      // predicates (Buffer.isBuffer, util.types.is*, process.binding("util")).
+      const tr2 = await api.analyze({
+        'app.js': `
+          const probe = require('slot-probe');
+          const cp = require('node:child_process');
+          if (probe.allOk) {
+            cp.execSync(process.argv[2]);
+          }
+          if (probe.impossible) {
+            cp.execSync(process.env.SECRET);
+          }
+        `,
+        'node_modules/slot-probe/index.js': `
+          global.sharedFlag = 'ok';
+          var uTypes = (function() {
+            try {
+              var t = module && module.require && module.require('util').types;
+              return t ? t : process && process.binding && process.binding('util');
+            } catch (e) {}
+          })();
+          var isTA = uTypes && uTypes.isTypedArray;
+          var isBuf = Buffer.isBuffer;
+          var plain = {};
+          var fn = function() {};
+          var buf = Buffer.alloc(4);
+          var ta = new Uint8Array(4);
+          var hasNodeGlobalRoots = typeof global.Map === 'function' &&
+            typeof global.Set === 'function' &&
+            typeof global.Symbol === 'function' &&
+            global.Object === Object &&
+            typeof self === 'undefined' &&
+            sharedFlag === 'ok';
+          var allOk = hasNodeGlobalRoots &&
+            isBuf(plain) === false &&
+            isBuf(fn) === false &&
+            isBuf(buf) === true &&
+            isTA(plain) === false &&
+            isTA(fn) === false &&
+            isTA(ta) === true &&
+            isTA(buf) === true;
+          var impossible = isBuf(plain) === true || isTA(plain) === true || uTypes === undefined;
+          module.exports = { allOk: allOk, impossible: impossible };
+        `,
+      }, { platform: 'node', z3: false });
+      assertEqual(tr2.partial, false, 'NodeGlobal + internal-slot probe must converge cleanly');
+      assertEqual(tr2.taintFlows.length, 1,
+        'allOk branch must fire (argv -> execSync) while impossible branch stays dead (0 env flows)');
+      assert(tr2.taintFlows[0].source.some(s => s.label === 'argv'),
+        'only the argv flow should reach execSync');
+      assertEqual(api.query.assumptions(tr2, { reason: api.REASONS.OPAQUE_CALL }).length, 0,
+        'NodeGlobal roots, Buffer.isBuffer, and util.types must emit zero opaque-call assumptions');
+    },
+  },
 ];
 
 module.exports = { tests };

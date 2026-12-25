@@ -39,11 +39,8 @@ const RAW_TEXT_TAG_NAMES = new Set([
   'style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript',
 ]);
 
-const GUARANTEED_NON_NULL_TYPES = new Set([
-  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance',
-  'Crypto', 'Math', 'JSON', 'Reflect', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
-  'Array', 'Object', 'Function', 'Map', 'Set', 'RegExp', 'Date', 'URL', 'URLSearchParams',
-  'Headers', 'Request', 'Response', 'FormData', 'Promise', 'Error',
+const NON_NULL_PRIM_TYPES = new Set([
+  'Math', 'JSON', 'Reflect', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
 ]);
 
 // --- Prototype-safe TypeDB helpers --------------------------------------
@@ -1000,10 +997,7 @@ function nextObjId(ctx) {
 
 function isGuaranteedNonNullOpaqueType(typeName) {
   if (!typeName) return false;
-  return GUARANTEED_NON_NULL_TYPES.has(typeName) ||
-    typeName.startsWith('Global') ||
-    typeName === 'Event' ||
-    (typeName.endsWith('Event') && typeName.length > 5);
+  return NON_NULL_PRIM_TYPES.has(typeName) || D.isTruthyOpaqueType(typeName);
 }
 
 function markMayThrow(state) {
@@ -1052,7 +1046,15 @@ function receiverNullishThrowKind(val) {
       allDef = false;
     } else if (cur.kind === D.V.OPAQUE) {
       allDef = false;
-      if (!isGuaranteedNonNullOpaqueType(cur.typeName)) anyNull = true;
+      if (cur.objectOrNull) {
+        anyNull = true;
+      } else if (cur.typeNames && cur.typeNames.size > 0) {
+        for (const tn of cur.typeNames) {
+          if (!isGuaranteedNonNullOpaqueType(tn)) { anyNull = true; break; }
+        }
+      } else if (!isGuaranteedNonNullOpaqueType(cur.typeName)) {
+        anyNull = true;
+      }
     } else if (cur.kind === D.V.ONE_OF && Array.isArray(cur.values)) {
       let localAnyNull = false;
       let localAllNull = cur.values.length > 0;
