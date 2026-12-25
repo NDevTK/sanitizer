@@ -26434,6 +26434,7 @@ module.exports = {
   // construction
   closeAtom, factsFromLiterals, factsFromUrlPrefixStates,
   factsFromRegexGuard, factsFromNegatedRegexTest, factsFromNegatedRegexValue, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
+  ENCODE_URI_COMPONENT_SET, ENCODE_URI_SET,
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations
@@ -112259,6 +112260,110 @@ const PURE_CONCRETE_STR_METHODS = new Set([
 ]);
 const VALID_NORM_FORMS = new Set(['NFC', 'NFD', 'NFKC', 'NFKD']);
 
+// Sound structural check: returns true iff every concrete string produced by
+// SMT AST `root` is guaranteed not to contain the single UTF-16 code unit `ch`.
+function astExcludesChar(root, ch) {
+  if (!root || typeof ch !== 'string' || ch.length !== 1) return false;
+  const cp = ch.charCodeAt(0);
+  const stack = [root];
+  const seen = new Set();
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') return false;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    if (typeof n.lit === 'string') {
+      if (n.lit.indexOf(ch) !== -1) return false;
+      continue;
+    }
+    if (n.op === 'str.++' && Array.isArray(n.args) && n.args.length > 0) {
+      for (let i = 0; i < n.args.length; i++) stack.push(n.args[i]);
+      continue;
+    }
+    if (n.op === 'js.encodeURIComponent') {
+      if (RX.csHas(TF.ENCODE_URI_COMPONENT_SET, cp)) return false;
+      continue;
+    }
+    if (n.op === 'js.encodeURI') {
+      if (RX.csHas(TF.ENCODE_URI_SET, cp)) return false;
+      continue;
+    }
+    if ((n.op === 'str.substr' || n.op === 'js.trim') && Array.isArray(n.args) && n.args.length >= 1) {
+      stack.push(n.args[0]);
+      continue;
+    }
+    if (n.op === 'ite' && Array.isArray(n.args) && n.args.length === 3) {
+      stack.push(n.args[1], n.args[2]);
+      continue;
+    }
+    if (n.op === 'int.to.str') {
+      if (cp === 0x2D || (cp >= 0x30 && cp <= 0x39)) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// Sound structural check: returns true iff every concrete string produced by
+// SMT AST `root` is guaranteed not to contain the non-empty concrete substring
+// `needle`.
+function astCannotContainSubstr(root, needle) {
+  if (!root || typeof needle !== 'string' || needle.length === 0) return false;
+  for (let i = 0; i < needle.length; i++) {
+    if (astExcludesChar(root, needle[i])) return true;
+  }
+  if (needle.length === 1) return false;
+  // Multi-character needle on a concrete-prefix concatenation: if the leading
+  // concrete prefix does not contain `needle`, the remaining parts exclude at
+  // least one character of `needle`, and no split `needle = p + q` can
+  // straddle the prefix/tail boundary, then `needle` cannot occur anywhere.
+  const parts = [];
+  const flatStack = [root];
+  const flatSeen = new Set();
+  while (flatStack.length > 0) {
+    const cur = flatStack.pop();
+    if (!cur || typeof cur !== 'object') return false;
+    if (cur.op === 'str.++' && Array.isArray(cur.args) && cur.args.length > 0) {
+      if (flatSeen.has(cur)) return false;
+      flatSeen.add(cur);
+      for (let i = cur.args.length - 1; i >= 0; i--) flatStack.push(cur.args[i]);
+    } else {
+      parts.push(cur);
+    }
+  }
+  if (parts.length < 2) return false;
+  let pre = '';
+  let idx = 0;
+  while (idx < parts.length && typeof parts[idx].lit === 'string') {
+    pre += parts[idx].lit;
+    idx++;
+  }
+  if (idx === 0 || idx === parts.length) return false;
+  if (pre.indexOf(needle) !== -1) return false;
+  const tailExcludes = (ch) => {
+    for (let k = idx; k < parts.length; k++) {
+      if (!astExcludesChar(parts[k], ch)) return false;
+    }
+    return true;
+  };
+  let tailBlocksWhole = false;
+  for (let i = 0; i < needle.length; i++) {
+    if (tailExcludes(needle[i])) { tailBlocksWhole = true; break; }
+  }
+  if (!tailBlocksWhole) return false;
+  for (let split = 1; split < needle.length; split++) {
+    if (!pre.endsWith(needle.slice(0, split))) continue;
+    const rem = needle.slice(split);
+    let remBlocked = false;
+    for (let j = 0; j < rem.length; j++) {
+      if (tailExcludes(rem[j])) { remBlocked = true; break; }
+    }
+    if (!remBlocked) return false;
+  }
+  return true;
+}
+
 function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
   const {
     mergeLabelSets,
@@ -112791,6 +112896,97 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             return { state, value: buildSliceOpaque(nextSp, extraExcl, sliceF) };
           }
         }
+        // ECMA-262 §22.1.3.22 / §22.1.3.25: when both endpoints lie inside the
+        // known literal prefix `tv.strPattern.prefix`, the slice is exact.
+        if (tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0 &&
+            a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number') {
+          const pre = tv.strPattern.prefix;
+          const a0Undef = !a0 || (a0.kind === D.V.CONCRETE && a0.value === undefined);
+          if (a0Undef || (a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'number')) {
+            const raw0 = a0Undef ? 0 : a0.value;
+            const raw1 = a1.value;
+            const s0 = Number.isNaN(raw0) ? 0 : Math.trunc(raw0);
+            const s1 = Number.isNaN(raw1) ? 0 : Math.trunc(raw1);
+            let resStr = null;
+            if (m === 'slice') {
+              if (Number.isFinite(s0) && Number.isFinite(s1) &&
+                  s0 >= 0 && s1 >= 0 && s0 <= pre.length && s1 <= pre.length) {
+                resStr = pre.slice(s0, s1);
+              }
+            } else {
+              const na = s0 < 0 ? 0 : s0;
+              const nb = s1 < 0 ? 0 : s1;
+              if (Number.isFinite(na) && Number.isFinite(nb) &&
+                  na <= pre.length && nb <= pre.length) {
+                resStr = pre.substring(na, nb);
+              }
+            }
+            if (resStr !== null) {
+              let out = D.concrete(resStr, 'string', loc, tv.labels);
+              if (tv.assumptionIds && tv.assumptionIds.length > 0) out = D.withAssumptionIds(out, tv.assumptionIds);
+              if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+                out = D.withSanitizedFor(out, TF.propagate('substring', tv.sanitizedFor));
+              }
+              return { state, value: D.withFormula(out, SMT.mkConst(resStr)) };
+            }
+          }
+        }
+      }
+      if (m === 'substr' && tv.kind === D.V.OPAQUE &&
+          tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
+        const pre = tv.strPattern.prefix;
+        const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        const a0Undef = !a0 || (a0.kind === D.V.CONCRETE && a0.value === undefined);
+        if ((a0Undef || (a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'number')) &&
+            a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number') {
+          const raw0 = a0Undef ? 0 : a0.value;
+          const s0 = Number.isNaN(raw0) ? 0 : Math.trunc(raw0);
+          const len = Number.isNaN(a1.value) ? 0 : Math.trunc(a1.value);
+          if (Number.isFinite(s0) && Number.isFinite(len) &&
+              s0 >= 0 && len >= 0 && s0 + len <= pre.length) {
+            const resStr = pre.substr(s0, len);
+            let out = D.concrete(resStr, 'string', loc, tv.labels);
+            if (tv.assumptionIds && tv.assumptionIds.length > 0) out = D.withAssumptionIds(out, tv.assumptionIds);
+            if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+              out = D.withSanitizedFor(out, TF.propagate('substring', tv.sanitizedFor));
+            }
+            return { state, value: D.withFormula(out, SMT.mkConst(resStr)) };
+          }
+        }
+      }
+      if ((m === 'charAt' || m === 'charCodeAt' || m === 'codePointAt') && tv.kind === D.V.OPAQUE &&
+          tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
+        const pre = tv.strPattern.prefix;
+        const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        if (isNumericCoercionThrow(a0)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        const a0Undef = !a0 || (a0.kind === D.V.CONCRETE && a0.value === undefined);
+        if (a0Undef || (a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'number')) {
+          const raw0 = a0Undef ? 0 : a0.value;
+          const idx = Number.isNaN(raw0) ? 0 : Math.trunc(raw0);
+          if (Number.isFinite(idx) && idx >= 0 && idx < pre.length) {
+            if (m === 'charAt') {
+              const ch = pre.charAt(idx);
+              let out = D.concrete(ch, 'string', loc, tv.labels);
+              if (tv.assumptionIds && tv.assumptionIds.length > 0) out = D.withAssumptionIds(out, tv.assumptionIds);
+              if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) {
+                out = D.withSanitizedFor(out, TF.propagate('substring', tv.sanitizedFor));
+              }
+              return { state, value: D.withFormula(out, SMT.mkConst(ch)) };
+            }
+            if (m === 'charCodeAt') {
+              const code = pre.charCodeAt(idx);
+              return { state, value: D.withFormula(D.concrete(code, 'number', loc), SMT.mkConst(code)) };
+            }
+            const cu = pre.charCodeAt(idx);
+            if (idx + 1 < pre.length || cu < 0xD800 || cu > 0xDBFF) {
+              const cp = pre.codePointAt(idx);
+              return { state, value: D.withFormula(D.concrete(cp, 'number', loc), SMT.mkConst(cp)) };
+            }
+          }
+        }
       }
     }
 
@@ -112943,6 +113139,16 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         joinedMeta.elem && joinedMeta.elem.sanitizedFor && joinedMeta.elem.sanitizedFor.size > 0)
         ? joinedMeta.elem.sanitizedFor
         : null;
+      // ECMA-262 §22.1.3.23: when concrete non-empty separator provably cannot
+      // occur anywhere in `tv` (e.g. `"k=" + encodeURIComponent(x)` split on `'&'`)
+      // and `limit` is omitted or >= 1, `split` returns the exact 1-element array `[tv]`.
+      if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
+          sepArg.value.length > 0 &&
+          (!limArg || (limArg.kind === D.V.CONCRETE && (limArg.value === undefined || (typeof limArg.value === 'number' && (limArg.value >>> 0) >= 1)))) &&
+          tv.formula && astCannotContainSubstr(SMT.astOf(tv.formula), sepArg.value)) {
+        const res = allocArrayFromValues(ctx, state, instr, 'spl', [tv], 1, loc);
+        return { state: res.state, value: res.ref };
+      }
       if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
           sepArg.value.length > 0 && tv.formula && tv.formula.expr &&
           tv.labels && tv.labels.size > 0) {
@@ -113058,6 +113264,54 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           if (suf.length >= ns.length || !ns.endsWith(suf)) {
             return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
           }
+        }
+      }
+    }
+
+    // Substring search decision on `Opaque('String')`:
+    //  1. If concrete needle already occurs inside `tv.strPattern.prefix` at or
+    //     after `fromIndex`, `indexOf` / `includes` are exact regardless of tail.
+    //  2. If `astCannotContainSubstr(tv.formula, needle)` proves the non-empty
+    //     needle cannot occur anywhere in `tv`, `indexOf`/`lastIndexOf` === -1
+    //     and `includes` === false.
+    if ((m === 'indexOf' || m === 'includes' || m === 'lastIndexOf') &&
+        tv && tv.kind === D.V.OPAQUE &&
+        (tv.typeName === 'String' || tv.typeName === 'string' || tv.strPattern) &&
+        effectiveArgs.length >= 1) {
+      const needle = unwrapPromiseValue(effectiveArgs[0]);
+      const arg1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      if (isNumericCoercionThrow(arg1)) {
+        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      const arg1Undef = !arg1 || (arg1.kind === D.V.CONCRETE && arg1.value === undefined);
+      if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
+        const ns = needle.value;
+        if ((m === 'indexOf' || m === 'includes') &&
+            tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
+          const pre = tv.strPattern.prefix;
+          let pos = null;
+          if (arg1Undef) {
+            pos = 0;
+          } else if (arg1 && arg1.kind === D.V.CONCRETE && typeof arg1.value === 'number') {
+            const p = Number.isNaN(arg1.value) ? 0 : Math.trunc(arg1.value);
+            pos = p < 0 ? 0 : p;
+          }
+          if (pos !== null && pos <= pre.length) {
+            const idx = pre.indexOf(ns, pos);
+            if (idx !== -1) {
+              if (m === 'indexOf') {
+                return { state, value: D.withFormula(D.concrete(idx, 'number', loc), SMT.mkConst(idx)) };
+              }
+              return { state, value: D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true)) };
+            }
+          }
+        }
+        if (ns.length > 0 && (arg1Undef || isCoercionFreeNumericArg(arg1)) &&
+            tv.formula && astCannotContainSubstr(SMT.astOf(tv.formula), ns)) {
+          if (m === 'includes') {
+            return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
+          }
+          return { state, value: D.withFormula(D.concrete(-1, 'number', loc), SMT.mkConst(-1)) };
         }
       }
     }

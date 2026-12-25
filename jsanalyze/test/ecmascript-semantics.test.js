@@ -671,6 +671,48 @@ const tests = [
       assertEqual(rRec.taintFlows[0].sink.location.line, 6);
     },
   },
+
+  {
+    name: 'ECMA §22.1.3 & §19.2.6: strPattern.prefix slice/indexOf/charAt folding and encoder-alphabet split/indexOf exclusion',
+    async fn() {
+      // 1. Exact prefix & encodeURIComponent delimiter exclusion.
+      const rExact = await analyze([
+        'var raw = location.hash.slice(1);',
+        'var s = "a[__proto__][cmd]=" + encodeURIComponent(raw);',
+        'var parts = s.split("&", 1000);',
+        'var p0 = parts[0];',
+        'if (parts.length !== 1) eval(raw);',
+        'if (p0.indexOf("]=") !== 16) eval(raw);',
+        'if (!p0.includes("]=")) eval(raw);',
+        'if (p0.indexOf("[]=") !== -1) eval(raw);',
+        'if (p0.includes("[]=")) eval(raw);',
+        'if (p0.lastIndexOf("&") !== -1) eval(raw);',
+        'if (p0.slice(0, 17) !== "a[__proto__][cmd]") eval(raw);',
+        'if (p0.substring(0, 17) !== "a[__proto__][cmd]") eval(raw);',
+        'if (p0.substr(2, 9) !== "__proto__") eval(raw);',
+        'if (p0.charAt(1) !== "[") eval(raw);',
+        'if (p0.charCodeAt(0) !== 97) eval(raw);',
+        // encodeURI excludes '<' (ECMA-262 §19.2.6.4) so split("<") stays length 1.
+        'var u = "https://example.com/?q=" + encodeURI(raw);',
+        'if (u.split("<").length !== 1) eval(raw);',
+      ].join('\n'), { z3: false });
+      assertEqual(rExact.partial, false);
+      assertEqual(rExact.taintFlows.length, 0,
+        'prefix slices, indexOf, charAt, and excluded-delimiter splits must fold cleanly with 0 FPs');
+
+      // 2. Soundness: unencoded concatenation may contain '&', and encodeURI preserves '&'.
+      const rSound = await analyze([
+        'var raw = location.hash.slice(1);',
+        'var unenc = ("a=1" + raw).split("&");',
+        'if (unenc.length > 1) eval(raw);',
+        'var uri = ("a=1" + encodeURI(raw)).split("&");',
+        'if (uri.length > 1) document.getElementById("s").innerHTML = raw;',
+      ].join('\n'), { z3: false });
+      assertEqual(rSound.partial, false);
+      assertEqual(rSound.taintFlows.length, 2,
+        'both unencoded split("&") and encodeURI split("&") must remain multi-piece reachable');
+    },
+  },
 ];
 
 module.exports = { tests };

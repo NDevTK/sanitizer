@@ -1592,6 +1592,7 @@ module.exports = {
   // construction
   closeAtom, factsFromLiterals, factsFromUrlPrefixStates,
   factsFromRegexGuard, factsFromNegatedRegexTest, factsFromNegatedRegexValue, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
+  ENCODE_URI_COMPONENT_SET, ENCODE_URI_SET,
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations
