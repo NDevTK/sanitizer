@@ -1596,7 +1596,8 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
         ? outState.dynIdx[meta.dynKey]
         : null;
       if (prevDyn && rctx && rctx.walk && rctx.walk.entryDynIdxKeys && rctx.walk.entryDynIdxKeys.has(meta.dynKey)) {
-        rctx.walk.entryDynIdxHit = true;
+        if (!rctx.walk.entryDynIdxHitKeys) rctx.walk.entryDynIdxHitKeys = new Set();
+        rctx.walk.entryDynIdxHitKeys.add(meta.dynKey);
       }
       const aliasReg = (prevDyn && prevDyn.aliasReg && !meta.partial) ? prevDyn.aliasReg : null;
       const sameValRegs = (!meta.partial && prevDyn && prevDyn.sameValRegs) ? prevDyn.sameValRegs : null;
@@ -1918,7 +1919,8 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
         if (!extra) extra = [];
         if (extra.indexOf(r) === -1) extra.push(r);
         if (rctx && rctx.walk && rctx.walk.entryDynIdxKeys && rctx.walk.entryDynIdxKeys.has(dk)) {
-          rctx.walk.entryDynIdxHit = true;
+          if (!rctx.walk.entryDynIdxHitKeys) rctx.walk.entryDynIdxHitKeys = new Set();
+          rctx.walk.entryDynIdxHitKeys.add(dk);
         }
       };
       if (!e.partial && e.aliasReg != null) pushDep(e.aliasReg);

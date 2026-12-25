@@ -1180,7 +1180,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     syncInvokedZeroArgFns: new Set(),
     generatorMeta: new Map(),
     entryDynIdxKeys: null,
-    entryDynIdxHit: false,
+    entryDynIdxHitKeys: null,
     calledParamAssumptions: new Set(),
     calledParamAssumptionIds: Object.create(null),
     fnMayBe: Object.create(null),

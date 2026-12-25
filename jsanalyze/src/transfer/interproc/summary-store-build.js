@@ -559,6 +559,7 @@ function checkProjectedPathInvariance(opts) {
     thrownPathDelta,
     splitSummaries,
     cachedExitDynIdx,
+    requiredEntryDynIdx,
   } = opts;
 
   let projPathInvariant = false;
@@ -593,6 +594,12 @@ function checkProjectedPathInvariance(opts) {
           if (thisValue) dropInputValSyms(thisValue);
           if (effectiveArgs) {
             for (let ai = 0; ai < effectiveArgs.length; ai++) dropInputValSyms(effectiveArgs[ai]);
+          }
+          if (requiredEntryDynIdx) {
+            for (let ri = 0; ri < requiredEntryDynIdx.length; ri++) {
+              const req = requiredEntryDynIdx[ri];
+              if (req && req.entry && req.entry.val) dropInputValSyms(req.entry.val);
+            }
           }
           if (slotReadSnap) {
             for (let si = 1; si < slotReadSnap.length; si += 2) dropInputValSyms(slotReadSnap[si]);

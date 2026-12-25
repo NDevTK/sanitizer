@@ -199,7 +199,8 @@ function narrowValidatedArrayOnExit(hdrBid, guardMeta, state, env) {
         const dk = oRef.key + '\0' + kRef.key;
         const dEntry = Object.prototype.hasOwnProperty.call(bs.dynIdx, dk) ? bs.dynIdx[dk] : null;
         if (dEntry && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
-          ctx.walk.entryDynIdxHit = true;
+          if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
+          ctx.walk.entryDynIdxHitKeys.add(dk);
         }
         if (dEntry && !dEntry.partial && Array.isArray(dEntry.objIds)) {
           let coversAll = true;

@@ -28,7 +28,7 @@ const {
 
 function lookupCallSummary(args) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, enclosingSccHead, entryDynCellChecks, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state
+    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state
   } = args;
   let calleeResult = null;
   let cacheHit = false;
@@ -44,7 +44,7 @@ function lookupCallSummary(args) {
   const needPassDetail = trackMiss && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'passMetaDiff');
   const needDynDetail = trackMiss && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'dynIdxBypass');
   const needGuardDetail = trackMiss && profilerNeedsMissDetail(ctx.profiler, calleeFn, 'guard');
-  if (cacheAllowed && !dynIdxBypassCache) {
+  if (cacheAllowed) {
     if (trackMiss && calleeFn._summaryCache.size === 0) missReason = 'cold';
     let lastGuardReason = 'mutCountDiff';
     let lastGuardDetail = null;
@@ -150,19 +150,71 @@ function lookupCallSummary(args) {
       }
       return true;
     };
+    const arrEq = (a, b) => {
+      const al = a ? a.length : 0;
+      const bl = b ? b.length : 0;
+      if (al !== bl) return false;
+      for (let i = 0; i < al; i++) if (a[i] !== b[i]) return false;
+      return true;
+    };
+    const dynEntryEq = (curE, reqE, checkFlow) => {
+      if (curE === reqE) return true;
+      if (!curE || !reqE) return false;
+      if (!!curE.partial !== !!reqE.partial) return false;
+      if (!!curE.specialOnly !== !!reqE.specialOnly) return false;
+      if (!!curE.protoStable !== !!reqE.protoStable) return false;
+      if (!!curE.ctorStable !== !!reqE.ctorStable) return false;
+      if (!arrEq(curE.objIds, reqE.objIds)) return false;
+      if (!arrEq(curE.coveredObjIds, reqE.coveredObjIds)) return false;
+      if (!arrEq(curE.sameValRegs, reqE.sameValRegs)) return false;
+      if (!arrEq(curE.cells, reqE.cells)) return false;
+      if (!arrEq(curE.stableProps, reqE.stableProps)) return false;
+      if (!curE.specialOnly && curE.val !== reqE.val) {
+        if (!(curE.val && reqE.val && D.equals(curE.val, reqE.val))) return false;
+        if (checkFlow && valueFlowMetaSig(curE.val) !== valueFlowMetaSig(reqE.val)) return false;
+      }
+      return true;
+    };
     const dynIdxSafeHit = (e) => {
-      if (!entryDynCellChecks) return true;
-      if (!e || e.readLogFullScan) {
-        if (needDynDetail) lastDynFailDetail = 'readLogFullScan';
-        return false;
+      const reqList = e && e.requiredEntryDynIdx;
+      const checkFlow = !!(e && e.exactFlowOnly);
+      if (reqList && reqList.length > 0) {
+        if (!entryDynEntryByKey || entryDynEntryByKey.size < reqList.length) {
+          if (needDynDetail) lastDynFailDetail = 'reqMissing:' + reqList[0].key.replace('\0', '][');
+          return false;
+        }
+        for (let ri = 0; ri < reqList.length; ri++) {
+          const req = reqList[ri];
+          const curE = entryDynEntryByKey.get(req.key);
+          if (!curE || !dynEntryEq(curE, req.entry, checkFlow)) {
+            if (needDynDetail) lastDynFailDetail = 'reqDiff:' + req.key.replace('\0', '][');
+            return false;
+          }
+        }
       }
-      if (e.isPureHit) return true;
-      if (!e.readKeysSet) {
-        if (needDynDetail) lastDynFailDetail = 'noReadKeysSet';
-        return false;
-      }
-      for (let gi = 0; gi < entryDynCellChecks.length; gi++) {
-        const g = entryDynCellChecks[gi];
+      if (!entryDynEntryByKey || entryDynEntryByKey.size === 0) return true;
+      for (const dk of entryDynEntryByKey.keys()) {
+        let covered = false;
+        if (reqList && reqList.length > 0) {
+          for (let ri = 0; ri < reqList.length; ri++) {
+            if (reqList[ri].key === dk) { covered = true; break; }
+          }
+        }
+        if (covered) continue;
+        const g = entryDynCellChecksByKey && entryDynCellChecksByKey.get(dk);
+        if (!g) {
+          if (needDynDetail) lastDynFailDetail = 'entry:' + dk.replace('\0', '][');
+          return false;
+        }
+        if (!e || e.readLogFullScan) {
+          if (needDynDetail) lastDynFailDetail = 'readLogFullScan';
+          return false;
+        }
+        if (e.isPureHit) continue;
+        if (!e.readKeysSet) {
+          if (needDynDetail) lastDynFailDetail = 'noReadKeysSet';
+          return false;
+        }
         if (partUntouched(e, g.roChecks) || partUntouched(e, g.rkChecks)) continue;
         if (needDynDetail) {
           const sample = (g.roChecks && g.roChecks[0]) || (g.rkChecks && g.rkChecks[0]);
@@ -805,8 +857,7 @@ function lookupCallSummary(args) {
     }
     if (!cacheHit && trackMiss && !missReason) missReason = 'argsOrPathMiss';
   } else if (trackMiss) {
-    missReason = !cacheAllowed ? 'ineligible' : 'dynIdxBypass';
-    if (missReason === 'dynIdxBypass' && dynIdxBypassDetail) missDetail = dynIdxBypassDetail;
+    missReason = 'ineligible';
   }
   if (ctx && ctx.profiler) {
     if (cacheHit) profilerRecordSummaryHit(ctx.profiler, calleeFn, hitKind);
@@ -1012,6 +1063,16 @@ function lookupCallSummary(args) {
     }
     if (calleeResult.shrunkArrLength) {
       noteArrayLengthShrunk(ctx);
+    }
+    if (calleeResult.requiredEntryDynIdx && calleeResult.requiredEntryDynIdx.length > 0 &&
+        ctx.walk.entryDynIdxKeys && entryDynSrcKeyByKey) {
+      for (let ri = 0; ri < calleeResult.requiredEntryDynIdx.length; ri++) {
+        const srcKey = entryDynSrcKeyByKey.get(calleeResult.requiredEntryDynIdx[ri].key);
+        if (srcKey && ctx.walk.entryDynIdxKeys.has(srcKey)) {
+          if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
+          ctx.walk.entryDynIdxHitKeys.add(srcKey);
+        }
+      }
     }
     ctx.assumptions.raise(
       REASONS.SUMMARY_REUSED,

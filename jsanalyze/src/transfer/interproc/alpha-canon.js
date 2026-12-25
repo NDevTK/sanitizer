@@ -90,6 +90,7 @@ function rebindDynIdx(srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisOb
     out.push({
       key: ro.part + '\0' + rk.part,
       entry: reboundEntry,
+      srcKey: dk,
     });
   }
   return out;

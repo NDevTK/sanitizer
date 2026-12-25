@@ -408,7 +408,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     storeFpBucket,
   } = opts;
   const readSnap = cacheEntry.readSnap;
-  if (exactNoOpFlowReplay || !(isPureStore || (canFpCache && readSnap))) return;
+  if (exactNoOpFlowReplay || cacheEntry.requiredEntryDynIdx || !(isPureStore || (canFpCache && readSnap))) return;
 
   const alphaOpts = {
     anyPathAllowed,

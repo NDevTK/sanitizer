@@ -382,16 +382,14 @@ function createSummaryKeyBuilder(deps, hooks) {
     const entryReboundDynIdx = (!isRecursive && state.dynIdx)
       ? rebindDynIdx(state.dynIdx, callerThisDynKey, calleeThisDynKey, null, thisObjIdForDyn, callerToParamDyn)
       : null;
-    let entryDynCellChecks = null;
+    let entryDynCellChecksByKey = null;
     let entryDynKeys = null;
     let entryDynEntryByKey = null;
-    let dynIdxBypassCache = false;
-    let dynIdxBypassDetail = null;
+    let entryDynSrcKeyByKey = null;
     if (entryReboundDynIdx && entryReboundDynIdx.length > 0) {
       entryDynKeys = new Set();
       entryDynEntryByKey = new Map();
-      const checks = [];
-      let allCellBacked = true;
+      entryDynSrcKeyByKey = new Map();
       const extractPartCellChecks = (part) => {
         if (!part) return null;
         if (part.startsWith('c:')) return [{ cid: part.slice(2), prop: null }];
@@ -444,6 +442,7 @@ function createSummaryKeyBuilder(deps, hooks) {
         calleeInit = D.setDynIdx(calleeInit, item.key, item.entry);
         entryDynKeys.add(item.key);
         entryDynEntryByKey.set(item.key, item.entry);
+        if (item.srcKey) entryDynSrcKeyByKey.set(item.key, item.srcKey);
         const sep = item.key.indexOf('\0');
         const ro = sep !== -1 ? item.key.slice(0, sep) : '';
         const rk = sep !== -1 ? item.key.slice(sep + 1) : '';
@@ -455,18 +454,9 @@ function createSummaryKeyBuilder(deps, hooks) {
         const roChecks = hasSameValScan ? null : extractPartCellChecks(ro);
         const rkChecks = hasSameValScan ? null : extractPartCellChecks(rk);
         if ((roChecks && roChecks.length > 0) || (rkChecks && rkChecks.length > 0)) {
-          checks.push({ roChecks, rkChecks });
-        } else {
-          allCellBacked = false;
-          if (!dynIdxBypassDetail && ctx && ctx.profiler) {
-            dynIdxBypassDetail = 'entry:' + item.key.replace('\0', '][');
-          }
+          if (!entryDynCellChecksByKey) entryDynCellChecksByKey = new Map();
+          entryDynCellChecksByKey.set(item.key, { roChecks, rkChecks });
         }
-      }
-      if (allCellBacked && checks.length > 0) {
-        entryDynCellChecks = checks;
-      } else {
-        dynIdxBypassCache = true;
       }
     }
     let calleeSameValPairs = null;
@@ -717,12 +707,11 @@ function createSummaryKeyBuilder(deps, hooks) {
         callerThisDynKey,
         canParamMask,
         directArgRegs,
-        dynIdxBypassCache,
-        dynIdxBypassDetail,
         eff,
-        entryDynCellChecks,
+        entryDynCellChecksByKey,
         entryDynEntryByKey,
         entryDynKeys,
+        entryDynSrcKeyByKey,
         entryKeyOwnerRel,
         entryParamSregBindings,
         epochKey,

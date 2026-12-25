@@ -551,8 +551,8 @@ const tests = [
       assertEqual(t2.partial, false, 'raw-then-guarded soundness check converges cleanly');
       assertEqual(t2.taintFlows.length, 1, 'rawRes must detect taint while guarded safeRes stays clean');
       const rSpot2 = t2.stats.hotspots.find(h => h.name === 'readSlot');
-      assert(rSpot2 && rSpot2.missReasons.dynIdxBypass >= 1 && rSpot2.storeSkips.dynIdxBypass >= 1,
-        'readSlot must reject unsafe replay and skip storing when hitting entryDynIdxKeys');
+      assert(rSpot2 && rSpot2.missReasons.dynIdxBypass >= 1,
+        'readSlot must reject unsafe replay of unguarded summary when entryDynIdx entry is active');
 
       const t3 = await analyze(`
         function readSlot(el, k) {
@@ -563,18 +563,48 @@ const tests = [
         node[window.k2] = location.hash;
         var k = window.k;
         var safeRes = "";
+        var safeRes2 = "";
         if (typeof node[k] === "number") {
           safeRes = readSlot(node, k);
+          safeRes2 = readSlot(node, k);
         }
         var rawRes = readSlot(node, k);
-        document.getElementById("safe").innerHTML = safeRes;
+        document.getElementById("safe").innerHTML = safeRes + safeRes2;
         document.getElementById("raw").innerHTML = rawRes;
       `, { typeDB: TDB, profile: true });
       assertEqual(t3.partial, false, 'guarded-then-raw soundness check converges cleanly');
       assertEqual(t3.taintFlows.length, 1, 'guarded call must not pollute cache for later unguarded rawRes');
       const rSpot3 = t3.stats.hotspots.find(h => h.name === 'readSlot');
-      assert(rSpot3 && rSpot3.storeSkips.dynIdxBypass >= 1,
-        'guarded readSlot call must skip storing entry-dependent summary');
+      assert(rSpot3 && rSpot3.summaryHits >= 1 && rSpot3.missReasons.dynIdxBypass >= 1,
+        'readSlot must hit cached requiredEntryDynIdx summary on identical guard and reject replay on unguarded rawRes, got ' +
+        JSON.stringify(rSpot3 && { hits: rSpot3.summaryHits, mr: rSpot3.missReasons }));
+
+      // Interprocedural propagation: when `wrap(el, k)` hits a cached
+      // `requiredEntryDynIdx` summary for `readSlot(el, k)`, `wrap`'s own
+      // stored summary must inherit the same `requiredEntryDynIdx` guard so
+      // a subsequent unguarded `wrap(node, k)` cannot replay the guarded result.
+      const t4 = await analyze(`
+        function readSlot(el, k) { return el[k]; }
+        function wrap(el, k) { return readSlot(el, k); }
+        var node = {};
+        node[window.k1] = 42;
+        node[window.k2] = location.hash;
+        var k = window.k;
+        var safe1 = "";
+        var safe2 = "";
+        if (typeof node[k] === "number") {
+          safe1 = readSlot(node, k);
+          safe2 = wrap(node, k);
+        }
+        var raw = wrap(node, k);
+        document.getElementById("safe").innerHTML = safe1 + safe2;
+        document.getElementById("raw").innerHTML = raw;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t4.partial, false, 'nested requiredEntryDynIdx propagation test converges cleanly');
+      assertEqual(t4.taintFlows.length, 1, 'unguarded wrap(node, k) must not replay cached guarded summary');
+      const wSpot4 = t4.stats.hotspots.find(h => h.name === 'wrap');
+      assert(wSpot4 && wSpot4.missReasons.dynIdxBypass >= 1,
+        'wrap must inherit requiredEntryDynIdx from cached readSlot hit and reject unguarded replay');
     },
   },
   {

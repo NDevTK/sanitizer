@@ -191,11 +191,11 @@ function storeCallSummary(args) {
     ancestorCutoffsClean,
     baseCacheKey, baseEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx,
     calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn,
-    calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog,
+    calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeReadLog,
     calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength,
     calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
     closureCaptures, ctx, deferredOwnRecFixpoint,
-    effectiveArgs, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
+    effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
     fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot,
     freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
     freshThrownPath, getDeltaKeys, getFlowInputKey, getStructCanon,
@@ -206,8 +206,19 @@ function storeCallSummary(args) {
     sideEffBefore, sinkObsBefore, siteCacheKey, state, thisValue,
     valHasRefinedProps,
   } = args;
+  let requiredEntryDynIdx = null;
+  let missingRequiredDynIdx = false;
+  if (calleeHitEntryDynKeys && calleeHitEntryDynKeys.size > 0) {
+    requiredEntryDynIdx = [];
+    for (const dk of calleeHitEntryDynKeys) {
+      const ent = entryDynEntryByKey && entryDynEntryByKey.get(dk);
+      if (!ent) { missingRequiredDynIdx = true; break; }
+      requiredEntryDynIdx.push({ key: dk, entry: ent });
+    }
+    if (missingRequiredDynIdx) requiredEntryDynIdx = null;
+  }
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
-  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !calleeHitEntryDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
+  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !missingRequiredDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const exitDeltaKeySet = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ? null : deltaKeysFor(rawExitHeap);
     const rawExitHeapClean = !exitDeltaKeySet || exitDeltaKeySet.size === 0;
     const thrownDeltaKeySet = (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)) ? null : deltaKeysFor(rawThrownHeap);
@@ -270,6 +281,15 @@ function storeCallSummary(args) {
     if (!skipSplitStore) {
       let slotReadSnap = null;
       let readCellHasRefinedProps = false;
+      if (requiredEntryDynIdx && ctx.gens.hasRefinements) {
+        for (let ri = 0; ri < requiredEntryDynIdx.length; ri++) {
+          const rv = requiredEntryDynIdx[ri].entry && requiredEntryDynIdx[ri].entry.val;
+          if (rv && valHasRefinedProps(rv, preEp.mutCount)) {
+            readCellHasRefinedProps = true;
+            break;
+          }
+        }
+      }
       if (calleeSlotReadLog && calleeSlotReadLog.size > 0) {
         slotReadSnap = new Array(calleeSlotReadLog.size * 2);
         let ssi = 0;
@@ -303,7 +323,7 @@ function storeCallSummary(args) {
         }
       }
       const effHeapClean = (rawExitHeapClean || localAllocOnly) && effThrownClean;
-      const isPureStore = !exactNoOpFlowReplay && !cachedExitDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
+      const isPureStore = !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
       let readSnap = null;
       let fieldReadSnap = null;
       let writtenPatch = null;
@@ -389,6 +409,7 @@ function storeCallSummary(args) {
           thrownPathDelta,
           splitSummaries,
           cachedExitDynIdx,
+          requiredEntryDynIdx,
         });
         projPathInvariant = projRes.projPathInvariant;
         testedSymsForEntry = projRes.testedSymsForEntry;
@@ -437,6 +458,7 @@ function storeCallSummary(args) {
         readLogFullScan,
         slotReadSnap,
         requiredMutCount: readCellHasRefinedProps ? preEp.mutCount : null,
+        requiredEntryDynIdx,
         _hotIdx: 0,
         mutatedRefinements,
         isPureHit: isPureStore,
@@ -567,7 +589,8 @@ function storeCallSummary(args) {
       const hasStackAllocChecks = !!(cacheEntry.stackAllocChecks && cacheEntry.stackAllocChecks.length > 0);
       const hasHoistedRecency = !!(cacheEntry.hoistedRecency && cacheEntry.hoistedRecency.length > 0);
       const hasUnaliasedObjIds = !!(cacheEntry.unaliasedObjIds && cacheEntry.unaliasedObjIds.length > 0);
-      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds);
+      const hasRequiredEntryDynIdx = !!(cacheEntry.requiredEntryDynIdx && cacheEntry.requiredEntryDynIdx.length > 0);
+      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx);
       if (isPureStore && anyPathAllowed && pureAnyPathKey) {
         storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
       } else {
@@ -582,7 +605,7 @@ function storeCallSummary(args) {
         // allocated plain Object/Array literals so subsequent calls at different
         // literal sites share the cached summary.
         if (!isPassCacheStore && siteFreeEntry && effThrownClean && !splitSummaries && !freshEnvSnapshot &&
-            !thrownHasCallScopedRef) {
+            !thrownHasCallScopedRef && !hasRequiredEntryDynIdx) {
           const sc = getStructCanon();
           if (sc && (!calleeUnaliasedObjIds || calleeUnaliasedObjIds.every(uoid => !sc.oidToCanon.has(uoid)))) {
             const otherReadSnap = [];
@@ -635,7 +658,7 @@ function storeCallSummary(args) {
   } else if (ctx.profiler) {
     const reason = !cacheAllowed ? 'ineligible'
       : (!ancestorCutoffsClean && !passCacheStoreRf) ? 'multiAncestorCutoff'
-      : calleeHitEntryDynIdx ? 'dynIdxBypass'
+      : missingRequiredDynIdx ? 'dynIdxBypass'
       : !(calleeResult && calleeResult.exitState) ? 'noExitState'
       : flowsAfter !== flowsBefore ? 'flowsEmitted'
       : 'other';

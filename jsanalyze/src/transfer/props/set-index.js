@@ -328,7 +328,8 @@ function createSetIndex(deps, hooks) {
     const preDynKey = (state.dynIdx && preORef && preKRef) ? (preORef.key + '\0' + preKRef.key) : null;
     const prevDynEntry = preDynKey ? state.dynIdx[preDynKey] : null;
     if (prevDynEntry && preDynKey && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(preDynKey)) {
-      ctx.walk.entryDynIdxHit = true;
+      if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
+      ctx.walk.entryDynIdxHitKeys.add(preDynKey);
     }
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {

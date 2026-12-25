@@ -208,7 +208,8 @@ function createGetProp(deps, hooks) {
         }
       }
       if (dynHit && dynHitKey && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dynHitKey)) {
-        ctx.walk.entryDynIdxHit = true;
+        if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
+        ctx.walk.entryDynIdxHitKeys.add(dynHitKey);
       }
       if (dynHit && ctx.opaque.metaMutated && dynHit.coveredObjIds &&
           (dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||

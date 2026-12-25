@@ -668,7 +668,8 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       const dk = 'own:' + oRef.key + '\0lit:' + ks;
       const entry = state.dynIdx[dk];
       if (entry && ctx && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
-        ctx.walk.entryDynIdxHit = true;
+        if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
+        ctx.walk.entryDynIdxHitKeys.add(dk);
       }
       return !!(entry && entry.val && entry.val.kind === D.V.CONCRETE && entry.val.value === true &&
         (!entry.refMarker || GEN.refinementLive(ctx, entry.refMarker)));
