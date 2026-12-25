@@ -2212,6 +2212,29 @@ const COMPOUND_STATEMENT_TYPES = new Set([
   'SwitchCase',
 ]);
 
+const NON_STATEMENT_CONTAINERS = new Set([
+  'Program',
+  'BlockStatement',
+  'ClassBody',
+  'FunctionDeclaration',
+  'FunctionExpression',
+  'ArrowFunctionExpression',
+  'ClassDeclaration',
+  'ClassExpression',
+]);
+
+const NESTED_BODY_NODE_TYPES = new Set([
+  'FunctionDeclaration',
+  'FunctionExpression',
+  'ArrowFunctionExpression',
+  'ClassDeclaration',
+  'ClassExpression',
+]);
+
+const MINIFIED_LINE_CHARS = 400;
+const MINIFIED_AVG_LINE_CHARS = 200;
+const MINIFIED_FILE_LINE_CHARS = 500;
+
 function normalizeOptions(options) {
   if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
     throw new TypeError('query.attackerSlice: options must be a plain object');
@@ -2244,6 +2267,7 @@ function normalizeOptions(options) {
     includeExternal: o.includeExternal !== false,
     includeHandlers: o.includeHandlers !== false,
     includeControlFlow: o.includeControlFlow !== false,
+    excludeMinified: o.excludeMinified === true,
     contextLines,
   };
 }
@@ -2354,10 +2378,150 @@ function headerEndLineForCompound(stmt) {
   return startLine;
 }
 
+function headerEndPosForCompound(stmt, startPos) {
+  if (!stmt) return startPos;
+  const pickPos = (n) => (n && typeof n.end === 'number' && n.end >= startPos) ? n.end : startPos;
+  if (stmt.type === 'IfStatement' || stmt.type === 'WhileStatement') return pickPos(stmt.test);
+  if (stmt.type === 'SwitchStatement') return pickPos(stmt.discriminant);
+  if (stmt.type === 'SwitchCase') return stmt.test ? pickPos(stmt.test) : startPos;
+  if (stmt.type === 'ForStatement') return Math.max(pickPos(stmt.init), pickPos(stmt.test), pickPos(stmt.update));
+  if (stmt.type === 'ForInStatement' || stmt.type === 'ForOfStatement') return Math.max(pickPos(stmt.left), pickPos(stmt.right));
+  if (stmt.type === 'WithStatement') return pickPos(stmt.object);
+  return startPos;
+}
+
+// Compute effective line and character bounds for a matched statement,
+// clamping before any nested multi-line or large minified function/class body
+// so an outer call/IIFE/event-registration statement never swallows hundreds
+// of untouched lines inside an inner callback.
+function effectiveStatementBounds(stmtNode, loc, isCompoundHeader) {
+  const startLine = loc.line > 0 ? loc.line : 1;
+  let endLine = isCompoundHeader
+    ? headerEndLineForCompound(stmtNode)
+    : (loc.endLine >= startLine ? loc.endLine : startLine);
+  const pos = typeof loc.pos === 'number' ? loc.pos : -1;
+  let endPos = typeof loc.endPos === 'number' ? loc.endPos : pos;
+  if (isCompoundHeader && pos >= 0) {
+    const hp = headerEndPosForCompound(stmtNode, pos);
+    if (hp > pos) endPos = Math.min(endPos, hp + 1);
+  }
+  if (!isCompoundHeader && stmtNode && (endLine > startLine || (pos >= 0 && endPos - pos > 300))) {
+    let earliestBodyLine = Infinity;
+    let earliestBodyPos = Infinity;
+    const stack = [stmtNode];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object') continue;
+      if (cur !== stmtNode && NESTED_BODY_NODE_TYPES.has(cur.type)) {
+        const cStart = cur.loc && cur.loc.start ? cur.loc.start.line : 0;
+        const cEnd = cur.loc && cur.loc.end ? cur.loc.end.line : 0;
+        const cLen = (typeof cur.start === 'number' && typeof cur.end === 'number') ? (cur.end - cur.start) : 0;
+        if (cEnd > cStart || cLen > 240) {
+          const bodyNode = cur.body || cur;
+          const bLine = (bodyNode.loc && bodyNode.loc.start && bodyNode.loc.start.line >= startLine)
+            ? bodyNode.loc.start.line
+            : (cStart >= startLine ? cStart : startLine);
+          if (bLine < earliestBodyLine) earliestBodyLine = bLine;
+          if (typeof bodyNode.start === 'number' && bodyNode.start > pos && bodyNode.start < earliestBodyPos) {
+            earliestBodyPos = bodyNode.start;
+          }
+        }
+        continue;
+      }
+      const keys = Object.keys(cur);
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const k = keys[ki];
+        if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
+        const child = cur[k];
+        if (!child || typeof child !== 'object') continue;
+        if (Array.isArray(child)) {
+          for (let ci = child.length - 1; ci >= 0; ci--) {
+            if (AST.isAstNode(child[ci])) stack.push(child[ci]);
+          }
+        } else if (AST.isAstNode(child)) {
+          stack.push(child);
+        }
+      }
+    }
+    if (earliestBodyLine < endLine) endLine = Math.max(startLine, earliestBodyLine);
+    if (pos >= 0 && earliestBodyPos < endPos) endPos = Math.max(pos + 1, earliestBodyPos);
+  }
+  return {
+    startLine,
+    endLine: Math.max(startLine, endLine),
+    pos,
+    endPos: pos >= 0 ? Math.max(pos, endPos) : endPos,
+    clamped: pos >= 0 && typeof loc.endPos === 'number' && endPos < loc.endPos,
+  };
+}
+
+function detectMinifiedFile(source, lines) {
+  if (!source || !lines || lines.length === 0) return false;
+  if (source.length / lines.length > MINIFIED_AVG_LINE_CHARS) return true;
+  let longLineBytes = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].length > MINIFIED_FILE_LINE_CHARS) {
+      longLineBytes += lines[i].length;
+    }
+  }
+  return longLineBytes > 0 && (longLineBytes / source.length) >= 0.4;
+}
+
+function isMinifiedLine(lines, lineNum) {
+  if (!lines || lineNum < 1 || lineNum > lines.length) return false;
+  return lines[lineNum - 1].length > MINIFIED_LINE_CHARS;
+}
+
 function sliceLines(lines, startLine, endLine) {
   const s = Math.max(1, startLine);
   const e = Math.min(lines.length, Math.max(s, endLine));
   return lines.slice(s - 1, e).join('\n');
+}
+
+function mergeCharSpans(spans, source) {
+  if (spans.length === 0) return [];
+  const sorted = spans.slice().sort((a, b) => (a.pos - b.pos) || (a.endPos - b.endPos));
+  const merged = [{
+    pos: sorted[0].pos,
+    endPos: sorted[0].endPos,
+    startLine: sorted[0].startLine,
+    endLine: sorted[0].endLine,
+    col: sorted[0].col,
+    clamped: !!sorted[0].clamped,
+  }];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i];
+    const last = merged[merged.length - 1];
+    if (cur.pos <= last.endPos + 2) {
+      if (cur.endPos > last.endPos) {
+        last.endPos = cur.endPos;
+        last.endLine = Math.max(last.endLine, cur.endLine);
+        last.clamped = !!cur.clamped;
+      }
+    } else {
+      merged.push({
+        pos: cur.pos,
+        endPos: cur.endPos,
+        startLine: cur.startLine,
+        endLine: cur.endLine,
+        col: cur.col,
+        clamped: !!cur.clamped,
+      });
+    }
+  }
+  return merged.map((sp) => {
+    let chunk = source.slice(sp.pos, sp.endPos).replace(/\s+$/, '');
+    if (sp.clamped) chunk += ' { /* ... */ }';
+    return {
+      startLine: sp.startLine,
+      endLine: sp.endLine,
+      col: sp.col,
+      pos: sp.pos,
+      endPos: sp.endPos,
+      code: chunk,
+      isCharSpan: true,
+    };
+  });
 }
 
 function mergeLineSpans(spans, maxLine, contextLines) {
@@ -2435,12 +2599,30 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
   const lines = source.length > 0 ? source.split(/\r?\n/) : [];
   const totalLines = lines.length;
   if (!filePointMap || filePointMap.size === 0 || source.trim().length === 0) {
-    return { totalLines, functions: [], statements: [], lineSpans: [], sources: new Set(), sinkFlowIds: new Set(), escapeIds: new Set() };
+    return {
+      totalLines,
+      functions: [],
+      statements: [],
+      lineSpans: [],
+      charRanges: [],
+      sources: new Set(),
+      sinkFlowIds: new Set(),
+      escapeIds: new Set(),
+    };
   }
   const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
   const tree = tryParse(source, unit.file, parseOpts);
   if (!tree || !tree.loc || !tree.loc.start || !tree.loc.end) {
-    return { totalLines, functions: [], statements: [], lineSpans: [], sources: new Set(), sinkFlowIds: new Set(), escapeIds: new Set() };
+    return {
+      totalLines,
+      functions: [],
+      statements: [],
+      lineSpans: [],
+      charRanges: [],
+      sources: new Set(),
+      sinkFlowIds: new Set(),
+      escapeIds: new Set(),
+    };
   }
   const scopeInfo = AST.analyzeScopes(tree);
   const points = Array.from(filePointMap.values());
@@ -2454,26 +2636,29 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
 
   const recordMatch = (node, pt) => {
     const { stmtNode, stmtIsCompoundHeader, fnNode } = findEnclosingStatementAndFn(node, scopeInfo);
-    const targetStmt = stmtNode || node;
-    let sAcc = stmtMap.get(targetStmt);
-    if (!sAcc) {
-      sAcc = {
-        node: targetStmt,
-        isCompoundHeader: stmtNode ? stmtIsCompoundHeader : false,
-        fnNode,
-        hasData: false,
-        hasControl: false,
-        labels: new Set(),
-        sinkFlowIds: new Set(),
-        escapeIds: new Set(),
-      };
-      stmtMap.set(targetStmt, sAcc);
+    const skipStmt = !stmtNode && NON_STATEMENT_CONTAINERS.has(node.type);
+    const targetStmt = skipStmt ? null : (stmtNode || node);
+    if (targetStmt) {
+      let sAcc = stmtMap.get(targetStmt);
+      if (!sAcc) {
+        sAcc = {
+          node: targetStmt,
+          isCompoundHeader: stmtNode ? stmtIsCompoundHeader : false,
+          fnNode,
+          hasData: false,
+          hasControl: false,
+          labels: new Set(),
+          sinkFlowIds: new Set(),
+          escapeIds: new Set(),
+        };
+        stmtMap.set(targetStmt, sAcc);
+      }
+      if (pt.hasData) sAcc.hasData = true;
+      if (pt.hasControl) sAcc.hasControl = true;
+      for (const l of pt.labels) { sAcc.labels.add(l); unitSources.add(l); }
+      for (const fid of pt.sinkFlowIds) { sAcc.sinkFlowIds.add(fid); unitSinkFlowIds.add(fid); }
+      for (const eid of pt.escapeIds) { sAcc.escapeIds.add(eid); unitEscapeIds.add(eid); }
     }
-    if (pt.hasData) sAcc.hasData = true;
-    if (pt.hasControl) sAcc.hasControl = true;
-    for (const l of pt.labels) { sAcc.labels.add(l); unitSources.add(l); }
-    for (const fid of pt.sinkFlowIds) { sAcc.sinkFlowIds.add(fid); unitSinkFlowIds.add(fid); }
-    for (const eid of pt.escapeIds) { sAcc.escapeIds.add(eid); unitEscapeIds.add(eid); }
 
     if (fnNode) {
       let fAcc = fnMap.get(fnNode);
@@ -2493,10 +2678,10 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
       }
       if (pt.hasData) fAcc.hasData = true;
       if (pt.hasControl) fAcc.hasControl = true;
-      for (const l of pt.labels) fAcc.labels.add(l);
-      for (const fid of pt.sinkFlowIds) fAcc.sinkFlowIds.add(fid);
-      for (const eid of pt.escapeIds) fAcc.escapeIds.add(eid);
-      fAcc.stmtNodes.add(targetStmt);
+      for (const l of pt.labels) { fAcc.labels.add(l); unitSources.add(l); }
+      for (const fid of pt.sinkFlowIds) { fAcc.sinkFlowIds.add(fid); unitSinkFlowIds.add(fid); }
+      for (const eid of pt.escapeIds) { fAcc.escapeIds.add(eid); unitEscapeIds.add(eid); }
+      if (targetStmt) fAcc.stmtNodes.add(targetStmt);
     }
   };
 
@@ -2546,19 +2731,36 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
 
   const isExternal = !!unit.isExternal;
   const lineSpans = [];
+  const rawCharSpans = [];
   const statements = [];
   for (const sAcc of stmtMap.values()) {
     const loc = nodeLocation(unit.file, sAcc.node);
-    const startLine = loc.line > 0 ? loc.line : 1;
-    const endLine = sAcc.isCompoundHeader
-      ? headerEndLineForCompound(sAcc.node)
-      : (loc.endLine >= startLine ? loc.endLine : startLine);
-    lineSpans.push({ startLine, endLine });
+    const bounds = effectiveStatementBounds(sAcc.node, loc, sAcc.isCompoundHeader);
+    const startLine = bounds.startLine;
+    const endLine = bounds.endLine;
+    const touchesMinified = isMinifiedLine(lines, startLine) || isMinifiedLine(lines, endLine);
+    let stmtCode;
+    if (touchesMinified && bounds.pos >= 0 && bounds.endPos > bounds.pos) {
+      rawCharSpans.push({
+        pos: bounds.pos,
+        endPos: bounds.endPos,
+        startLine,
+        endLine,
+        col: loc.col,
+        clamped: bounds.clamped,
+      });
+      stmtCode = source.slice(bounds.pos, bounds.endPos).replace(/\s+$/, '');
+      if (bounds.clamped) stmtCode += ' { /* ... */ }';
+    } else {
+      lineSpans.push({ startLine, endLine });
+      stmtCode = sliceLines(lines, startLine, endLine);
+    }
     const fnEntry = sAcc.fnNode ? fnMap.get(sAcc.fnNode) : null;
     statements.push(Object.freeze({
       file: unit.file,
       functionName: fnEntry ? fnEntry.name : null,
       isExternal,
+      isMinified: touchesMinified,
       dependence: dependenceLabel(sAcc.hasData, sAcc.hasControl),
       sources: Object.freeze(Array.from(sAcc.labels).sort()),
       hasSink: sAcc.sinkFlowIds.size > 0,
@@ -2571,11 +2773,11 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
         col: loc.col,
         endLine,
         endCol: loc.endCol,
-        pos: loc.pos,
-        endPos: loc.endPos,
+        pos: bounds.pos,
+        endPos: bounds.endPos,
       }),
       snippet: snippetForNode(source, sAcc.node),
-      code: sliceLines(lines, startLine, endLine),
+      code: stmtCode,
     }));
   }
 
@@ -2584,13 +2786,24 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
     const loc = nodeLocation(unit.file, fAcc.node);
     const startLine = loc.line > 0 ? loc.line : 1;
     const endLine = loc.endLine >= startLine ? loc.endLine : startLine;
-    // Include each affected function's declaration header line so extracted
-    // file slices retain enclosing function signature context.
-    lineSpans.push({ startLine, endLine: startLine });
+    const fnMinified = isMinifiedLine(lines, startLine) || isMinifiedLine(lines, endLine);
+    // Include each affected function's declaration header line on non-minified
+    // files so extracted slices retain enclosing function signature context.
+    if (!fnMinified) {
+      lineSpans.push({ startLine, endLine: startLine });
+    }
+    let fnCode;
+    if (fnMinified && typeof loc.pos === 'number' && typeof loc.endPos === 'number' && loc.endPos > loc.pos) {
+      const capEnd = Math.min(loc.endPos, loc.pos + MINIFIED_LINE_CHARS);
+      fnCode = source.slice(loc.pos, capEnd) + (capEnd < loc.endPos ? ' …' : '');
+    } else {
+      fnCode = sliceLines(lines, startLine, endLine);
+    }
     functions.push(Object.freeze({
       name: fAcc.name,
       file: unit.file,
       isExternal,
+      isMinified: fnMinified,
       dependence: dependenceLabel(fAcc.hasData, fAcc.hasControl),
       sources: Object.freeze(Array.from(fAcc.labels).sort()),
       statementCount: fAcc.stmtNodes.size,
@@ -2598,15 +2811,17 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
       escapeIds: Object.freeze(Array.from(fAcc.escapeIds).sort((a, b) => a - b)),
       location: loc,
       snippet: snippetForNode(source, fAcc.node),
-      code: sliceLines(lines, startLine, endLine),
+      code: fnCode,
     }));
   }
 
+  const charRanges = rawCharSpans.length > 0 ? mergeCharSpans(rawCharSpans, source) : [];
   return {
     totalLines,
     functions,
     statements,
     lineSpans,
+    charRanges,
     sources: unitSources,
     sinkFlowIds: unitSinkFlowIds,
     escapeIds: unitEscapeIds,
@@ -2637,19 +2852,23 @@ function attackerSlice(trace, options) {
   for (let i = 0; i < units.length; i++) {
     const unit = units[i];
     if (opts.files && !opts.files.has(unit.file)) continue;
-    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts);
     let fAcc = perFileAcc.get(unit.file);
     if (!fAcc) {
       const fullSource = (trace.files && typeof trace.files[unit.file] === 'string')
         ? trace.files[unit.file]
-        : unit.source;
-      const fullLines = fullSource && fullSource.length > 0 ? fullSource.split(/\r?\n/) : [];
+        : (unit.source || '');
+      const fullLines = fullSource.length > 0 ? fullSource.split(/\r?\n/) : [];
+      const fileMinified = detectMinifiedFile(fullSource, fullLines);
+      if (opts.excludeMinified && fileMinified) continue;
       fAcc = {
         file: unit.file,
         isExternal: !!unit.isExternal,
+        isMinified: fileMinified,
         lines: fullLines,
         totalLines: fullLines.length,
+        totalChars: fullSource.length,
         lineSpans: [],
+        charRanges: [],
         sources: new Set(),
         functionCount: 0,
         statementCount: 0,
@@ -2658,6 +2877,7 @@ function attackerSlice(trace, options) {
       };
       perFileAcc.set(unit.file, fAcc);
     }
+    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts);
     for (let j = 0; j < res.functions.length; j++) {
       allFunctions.push(res.functions[j]);
       fAcc.functionCount++;
@@ -2667,6 +2887,7 @@ function attackerSlice(trace, options) {
       fAcc.statementCount++;
     }
     for (let j = 0; j < res.lineSpans.length; j++) fAcc.lineSpans.push(res.lineSpans[j]);
+    for (let j = 0; j < res.charRanges.length; j++) fAcc.charRanges.push(res.charRanges[j]);
     for (const l of res.sources) { fAcc.sources.add(l); allSources.add(l); }
     for (const fid of res.sinkFlowIds) fAcc.sinkFlowIds.add(fid);
     for (const eid of res.escapeIds) fAcc.escapeIds.add(eid);
@@ -2679,39 +2900,78 @@ function attackerSlice(trace, options) {
   const codeSections = [];
   let totalLinesAll = 0;
   let affectedLinesAll = 0;
+  let totalCharsAll = 0;
+  let affectedCharsAll = 0;
   let affectedFilesCount = 0;
 
   const sortedFileNames = Array.from(perFileAcc.keys()).sort();
   for (let i = 0; i < sortedFileNames.length; i++) {
     const fAcc = perFileAcc.get(sortedFileNames[i]);
     totalLinesAll += fAcc.totalLines;
-    if (fAcc.lineSpans.length === 0) continue;
+    totalCharsAll += fAcc.totalChars;
+    if (fAcc.lineSpans.length === 0 && fAcc.charRanges.length === 0) continue;
     affectedFilesCount++;
-    const merged = mergeLineSpans(fAcc.lineSpans, fAcc.totalLines, opts.contextLines);
+    const mergedLines = mergeLineSpans(fAcc.lineSpans, fAcc.totalLines, opts.contextLines);
     const ranges = [];
-    let affectedLines = 0;
+    const touchedLineSet = new Set();
+    let affectedChars = 0;
     const rangeBlocks = [];
-    for (let ri = 0; ri < merged.length; ri++) {
-      const r = merged[ri];
-      affectedLines += (r.endLine - r.startLine + 1);
-      const chunk = sliceLines(fAcc.lines, r.startLine, r.endLine);
-      ranges.push(Object.freeze({
-        startLine: r.startLine,
-        endLine: r.endLine,
-        code: chunk,
-      }));
-      rangeBlocks.push('// lines ' + r.startLine + '-' + r.endLine + '\n' + chunk);
+
+    const combined = [];
+    for (let ri = 0; ri < mergedLines.length; ri++) {
+      combined.push({ kind: 'line', startLine: mergedLines[ri].startLine, endLine: mergedLines[ri].endLine, col: 0 });
     }
+    for (let ci = 0; ci < fAcc.charRanges.length; ci++) {
+      const cr = fAcc.charRanges[ci];
+      combined.push({ kind: 'char', startLine: cr.startLine, endLine: cr.endLine, col: cr.col, code: cr.code });
+    }
+    combined.sort((a, b) => (a.startLine - b.startLine) || (a.col - b.col));
+
+    for (let ri = 0; ri < combined.length; ri++) {
+      const item = combined[ri];
+      if (item.kind === 'line') {
+        for (let ln = item.startLine; ln <= item.endLine; ln++) touchedLineSet.add(ln);
+        const chunk = sliceLines(fAcc.lines, item.startLine, item.endLine);
+        affectedChars += chunk.length;
+        ranges.push(Object.freeze({
+          startLine: item.startLine,
+          endLine: item.endLine,
+          code: chunk,
+        }));
+        rangeBlocks.push('// lines ' + item.startLine + '-' + item.endLine + '\n' + chunk);
+      } else {
+        for (let ln = item.startLine; ln <= item.endLine; ln++) touchedLineSet.add(ln);
+        const chunk = item.code || '';
+        affectedChars += chunk.length;
+        ranges.push(Object.freeze({
+          startLine: item.startLine,
+          endLine: item.endLine,
+          col: item.col,
+          isCharSpan: true,
+          code: chunk,
+        }));
+        rangeBlocks.push('// line ' + item.startLine + ' (col ' + item.col + ', minified excerpt)\n' + chunk);
+      }
+    }
+    const affectedLines = touchedLineSet.size;
     affectedLinesAll += affectedLines;
+    affectedCharsAll += Math.min(fAcc.totalChars, affectedChars);
     const fileCode = rangeBlocks.join('\n\n');
     const fileSources = Object.freeze(Array.from(fAcc.sources).sort());
     const ratio = fAcc.totalLines > 0 ? Number((affectedLines / fAcc.totalLines).toFixed(4)) : 0;
+    const charRatio = fAcc.totalChars > 0
+      ? Number((Math.min(fAcc.totalChars, affectedChars) / fAcc.totalChars).toFixed(4))
+      : 0;
     fileEntries.push(Object.freeze({
       file: fAcc.file,
       isExternal: fAcc.isExternal,
+      isMinified: fAcc.isMinified,
       totalLines: fAcc.totalLines,
       affectedLines,
       ratio,
+      totalChars: fAcc.totalChars,
+      affectedChars: Math.min(fAcc.totalChars, affectedChars),
+      charRatio,
       sources: fileSources,
       functionCount: fAcc.functionCount,
       statementCount: fAcc.statementCount,
@@ -2720,9 +2980,12 @@ function attackerSlice(trace, options) {
       ranges: Object.freeze(ranges),
       code: fileCode,
     }));
+    const headerMetric = fAcc.isMinified
+      ? (Math.min(fAcc.totalChars, affectedChars) + '/' + fAcc.totalChars + ' chars [minified]')
+      : (affectedLines + '/' + fAcc.totalLines + ' lines');
     codeSections.push(
-      '// === ' + fAcc.file + ' (' + affectedLines + '/' + fAcc.totalLines +
-      ' lines | sources: ' + fileSources.join(', ') + ') ===\n' + fileCode
+      '// === ' + fAcc.file + ' (' + headerMetric +
+      ' | sources: ' + fileSources.join(', ') + ') ===\n' + fileCode
     );
   }
 
@@ -2744,6 +3007,9 @@ function attackerSlice(trace, options) {
   const reductionRatio = totalLinesAll > 0
     ? Number((1 - (affectedLinesAll / totalLinesAll)).toFixed(4))
     : 0;
+  const charReductionRatio = totalCharsAll > 0
+    ? Number((1 - (affectedCharsAll / totalCharsAll)).toFixed(4))
+    : 0;
 
   return Object.freeze({
     functions: Object.freeze(allFunctions),
@@ -2763,6 +3029,9 @@ function attackerSlice(trace, options) {
       totalLines: totalLinesAll,
       affectedLines: affectedLinesAll,
       reductionRatio,
+      totalChars: totalCharsAll,
+      affectedChars: affectedCharsAll,
+      charReductionRatio,
       functions: allFunctions.length,
       statements: allStatements.length,
       dataOnly,
@@ -12567,7 +12836,7 @@ function lowerStatement(ctx, node) {
 // the full function expression (rejecting parameter-escape syntax errors), then
 // lowers directly into disjoint function/block/register IDs and appends the
 // resulting IR functions to `targetModule`.
-function compileDynamicFunction(targetModule, kind, paramStrs, bodyStr, filename) {
+function compileDynamicFunction(targetModule, kind, paramStrs, bodyStr, filename, originLoc) {
   if (!targetModule) return null;
   const prefix = kind === 'AsyncFunction' ? 'async function'
     : kind === 'GeneratorFunction' ? 'function*'
@@ -12620,7 +12889,9 @@ function compileDynamicFunction(targetModule, kind, paramStrs, bodyStr, filename
   const dynFn = subMod.functions.length >= 2 ? subMod.functions[1] : null;
   if (!dynFn) return { syntaxError: true, fn: null };
   dynFn.name = 'anonymous';
+  const normOrigin = originLoc && originLoc.file ? originLoc : null;
   for (let i = 1; i < subMod.functions.length; i++) {
+    if (normOrigin) subMod.functions[i].dynamicOrigin = normOrigin;
     targetModule.functions.push(subMod.functions[i]);
   }
   return { syntaxError: false, fn: dynFn };
@@ -64347,6 +64618,13 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     }
   }
   if (ctx.walk.taintSites && ctx.walk.taintSites.size > 0) {
+    const dynOriginByFnId = new Map();
+    if (module && Array.isArray(module.functions)) {
+      for (let i = 0; i < module.functions.length; i++) {
+        const fn = module.functions[i];
+        if (fn && fn.id && fn.dynamicOrigin) dynOriginByFnId.set(fn.id, fn.dynamicOrigin);
+      }
+    }
     const siteByKey = new Map();
     for (let i = 0; i < trace.taintSites.length; i++) {
       const prev = trace.taintSites[i];
@@ -64362,7 +64640,10 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
       });
     }
     for (const raw of ctx.walk.taintSites.values()) {
-      const loc = remapLocation(raw.location, inlineOrigin);
+      const baseLoc = (raw.fnId && dynOriginByFnId.has(raw.fnId))
+        ? dynOriginByFnId.get(raw.fnId)
+        : raw.location;
+      const loc = remapLocation(baseLoc, inlineOrigin);
       if (!loc || !loc.file) continue;
       const sk = loc.file + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos != null ? loc.pos : -1) +
         '|' + raw.fnId + '|' + raw.op;
@@ -92200,11 +92481,12 @@ function createTypedbCalls(deps) {
       paramStrs.push(String(unwrapPromiseValue(args[i]).value));
     }
     const bodyStr = args.length > 0 ? String(unwrapPromiseValue(args[args.length - 1]).value) : '';
-    const cacheKey = kind + '\0' + paramStrs.join('\x1f') + '\0' + bodyStr;
+    const originTag = loc && loc.file ? (loc.file + ':' + (loc.pos || 0)) : '';
+    const cacheKey = kind + '\0' + originTag + '\0' + paramStrs.join('\x1f') + '\0' + bodyStr;
     if (!ctx.caches.dynamicFn) ctx.caches.dynamicFn = new Map();
     let entry = ctx.caches.dynamicFn.get(cacheKey);
     if (!entry) {
-      entry = compileDynamicFunction(ctx.module, kind, paramStrs, bodyStr, (loc && loc.file) || '<dynamic-function>');
+      entry = compileDynamicFunction(ctx.module, kind, paramStrs, bodyStr, (loc && loc.file) || '<dynamic-function>', loc);
       ctx.caches.dynamicFn.set(cacheKey, entry);
     }
     if (!entry) return null;

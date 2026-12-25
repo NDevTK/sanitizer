@@ -643,7 +643,7 @@ function lowerStatement(ctx, node) {
 // the full function expression (rejecting parameter-escape syntax errors), then
 // lowers directly into disjoint function/block/register IDs and appends the
 // resulting IR functions to `targetModule`.
-function compileDynamicFunction(targetModule, kind, paramStrs, bodyStr, filename) {
+function compileDynamicFunction(targetModule, kind, paramStrs, bodyStr, filename, originLoc) {
   if (!targetModule) return null;
   const prefix = kind === 'AsyncFunction' ? 'async function'
     : kind === 'GeneratorFunction' ? 'function*'
@@ -696,7 +696,9 @@ function compileDynamicFunction(targetModule, kind, paramStrs, bodyStr, filename
   const dynFn = subMod.functions.length >= 2 ? subMod.functions[1] : null;
   if (!dynFn) return { syntaxError: true, fn: null };
   dynFn.name = 'anonymous';
+  const normOrigin = originLoc && originLoc.file ? originLoc : null;
   for (let i = 1; i < subMod.functions.length; i++) {
+    if (normOrigin) subMod.functions[i].dynamicOrigin = normOrigin;
     targetModule.functions.push(subMod.functions[i]);
   }
   return { syntaxError: false, fn: dynFn };

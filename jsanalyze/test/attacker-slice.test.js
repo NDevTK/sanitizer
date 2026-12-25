@@ -265,6 +265,93 @@ const tests = [
       assert(threwCtx, 'negative contextLines must throw TypeError');
     },
   },
+  {
+    name: 'attacker-slice: dynamic new Function() maps taintSites to host call site without colliding with outer IIFE lines',
+    fn: async () => {
+      const code = [
+        '/* header comment */',
+        '(function () {',
+        '  "use strict";',
+        '  // unrelated comment lines 4..10',
+        '  function cleanHelper() {',
+        '    var a = 1;',
+        '    var b = 2;',
+        '    return a + b;',
+        '  }',
+        '  cleanHelper();',
+        '  var render = new Function("x", "var y = x;\\ndocument.body.innerHTML = y;");',
+        '  render(location.hash);',
+        '})();',
+      ].join('\n');
+      const trace = await api.analyze({ 'app.js': code });
+      const slice = api.query.attackerSlice(trace, { includeControlFlow: false });
+      assertEqual(slice.files.length, 1, 'app.js must appear in slice');
+      assert(slice.files[0].affectedLines <= 6,
+        'dynamic Function must not collide with lines 1..4 or swallow outer IIFE, got ' +
+        slice.files[0].affectedLines + '/' + slice.files[0].totalLines + ' lines');
+      assert(!slice.files[0].code.includes('cleanHelper'),
+        'unrelated cleanHelper inside IIFE must not be swallowed into slice');
+      assert(slice.files[0].code.includes('new Function'),
+        'slice must point to the host new Function() call site');
+    },
+  },
+  {
+    name: 'attacker-slice: outer statement wrapping multi-line callback clamps before untouched inner body',
+    fn: async () => {
+      const code = [
+        'function run() {',
+        '  var h = location.hash;',
+        '  var out = h.replace(/a/g, function () {',
+        '    var local1 = 1;',
+        '    var local2 = 2;',
+        '    var local3 = 3;',
+        '    var local4 = 4;',
+        '    return "x";',
+        '  });',
+        '  document.body.innerHTML = out;',
+        '}',
+        'run();',
+      ].join('\n');
+      const trace = await api.analyze({ 'cb.js': code });
+      const slice = api.query.attackerSlice(trace, { includeControlFlow: false });
+      assertEqual(slice.files.length, 1);
+      assert(!slice.files[0].code.includes('local3'),
+        'untouched multi-line callback body must not be swallowed by outer call statement');
+    },
+  },
+  {
+    name: 'attacker-slice: minified single-line bundles extract AST char spans instead of dumping full line, while normal files with one long string stay non-minified',
+    fn: async () => {
+      const pad = Array.from({ length: 60 }, (_, i) => 'function u' + i + '(){return ' + i + ';}').join('');
+      const minBundle = '/* license header */\n' + pad + 'function sinkFn(v){document.body.innerHTML=v;}sinkFn(location.hash);' + pad;
+      const normalLines = ['var longConst = "' + 'a'.repeat(700) + '";'];
+      for (let i = 1; i <= 50; i++) {
+        normalLines.push('function cleanHelper' + i + '(x) { return x + ' + i + '; }');
+      }
+      normalLines.push('function bad() { document.body.innerHTML = location.search; }');
+      normalLines.push('bad();');
+      const normalFile = normalLines.join('\n');
+
+      const trace = await api.analyze({
+        'index.html': '<script src="vendor.min.js"></script><script src="app.js"></script>',
+        'vendor.min.js': minBundle,
+        'app.js': normalFile,
+      });
+      const slice = api.query.attackerSlice(trace, { includeControlFlow: false });
+      const minEntry = slice.files.find(f => f.file === 'vendor.min.js');
+      const appEntry = slice.files.find(f => f.file === 'app.js');
+      assert(minEntry && minEntry.isMinified === true, 'vendor.min.js must be flagged isMinified=true');
+      assert(minEntry.affectedChars < minBundle.length * 0.25,
+        'minified slice must extract compact AST char spans, not entire line: ' + minEntry.affectedChars + '/' + minBundle.length);
+      assert(minEntry.code.includes('innerHTML'), 'minified excerpt must retain affected sink statement');
+      assert(appEntry && appEntry.isMinified === false,
+        'formatted file with one long string literal must remain isMinified=false');
+
+      const noMin = api.query.attackerSlice(trace, { includeControlFlow: false, excludeMinified: true });
+      assert(!noMin.files.some(f => f.file === 'vendor.min.js'), 'excludeMinified: true must omit minified bundle');
+      assert(noMin.files.some(f => f.file === 'app.js'), 'excludeMinified: true must keep normal app.js');
+    },
+  },
 ];
 
 module.exports = { tests };

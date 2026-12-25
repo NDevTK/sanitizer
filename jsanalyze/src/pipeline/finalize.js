@@ -242,6 +242,13 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     }
   }
   if (ctx.walk.taintSites && ctx.walk.taintSites.size > 0) {
+    const dynOriginByFnId = new Map();
+    if (module && Array.isArray(module.functions)) {
+      for (let i = 0; i < module.functions.length; i++) {
+        const fn = module.functions[i];
+        if (fn && fn.id && fn.dynamicOrigin) dynOriginByFnId.set(fn.id, fn.dynamicOrigin);
+      }
+    }
     const siteByKey = new Map();
     for (let i = 0; i < trace.taintSites.length; i++) {
       const prev = trace.taintSites[i];
@@ -257,7 +264,10 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
       });
     }
     for (const raw of ctx.walk.taintSites.values()) {
-      const loc = remapLocation(raw.location, inlineOrigin);
+      const baseLoc = (raw.fnId && dynOriginByFnId.has(raw.fnId))
+        ? dynOriginByFnId.get(raw.fnId)
+        : raw.location;
+      const loc = remapLocation(baseLoc, inlineOrigin);
       if (!loc || !loc.file) continue;
       const sk = loc.file + ':' + (loc.line || 0) + ':' + (loc.col || 0) + ':' + (loc.pos != null ? loc.pos : -1) +
         '|' + raw.fnId + '|' + raw.op;
